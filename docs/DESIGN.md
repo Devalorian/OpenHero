@@ -85,6 +85,10 @@
   rotation button uses it through the same `Intent::Use`; the bars can also
   just highlight it. It never moves, targets or acts faster than the global
   cooldown.
+- **Ability queue** (`play::queue`): an ability or rotation press up to
+  400 ms before the global cooldown or a cast ends is held and used the
+  moment it can be; earlier presses are dropped, and a newer press replaces
+  a held one. A held rotation press decides its ability when it fires.
 - The sim stays deterministic (as kjk's is, and `swtor_prep::combat`), so
   co-op and replays work whatever mix of these the players use.
 

@@ -21,6 +21,7 @@ use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use input::{Action, Device, Frame, Mapper, PadAxis, Profile, Source};
 use play::camera::{Mode, Rig};
+use play::queue::{Press, Queue};
 use play::repeat::Repeater;
 use play::rotation::{Priority, ability};
 use play::targeting::{self, Candidate, Soft};
@@ -60,6 +61,8 @@ struct Game {
     rig: Rig,
     soft: Soft,
     repeat: Repeater,
+    /// A press held for the end of the GCD (`play::queue`).
+    queue: Queue,
     queued: Vec<Intent>,
     /// Sim-space movement this frame, x right / y forward, length ≤ 1.
     movement: (f32, f32),
@@ -88,6 +91,7 @@ fn new_game(scripted: bool) -> Game {
             ..Soft::default()
         },
         repeat: Repeater::default(),
+        queue: Queue::default(),
         queued: vec![],
         movement: (0.0, 0.0),
         frame: Frame::default(),
@@ -303,14 +307,7 @@ fn act(g: &mut Game, f: &Frame) {
     for a in &f.pressed {
         match *a {
             Action::ToggleActionCamera => g.rig.toggle(),
-            Action::Rotation => {
-                if let Some(next) = g.rotation.next(&g.world.view(PLAYER)) {
-                    g.queued.push(Intent::Use {
-                        ability: next,
-                        aim: Aim::None,
-                    });
-                }
-            }
+            Action::Rotation => press(g, Press::Rotation),
             Action::Attack => g.repeat.press(),
             Action::Slot { bar, slot } => {
                 // Keyboard bar 0 has 12 slots; the pad's bars have 4 each.
@@ -320,10 +317,7 @@ fn act(g: &mut Game, f: &Frame) {
                     bar as usize * 4 + slot as usize
                 };
                 if let Some(name) = DEMO_SLOTS.get(i) {
-                    g.queued.push(Intent::Use {
-                        ability: ability(name),
-                        aim: Aim::None,
-                    });
+                    press(g, Press::Ability(ability(name)));
                 }
             }
             Action::TargetNext | Action::TargetPrevious | Action::TargetNearest => {
@@ -372,6 +366,36 @@ fn act(g: &mut Game, f: &Frame) {
     g.movement = camera_relative(f.movement.0, f.movement.1, g.rig.yaw);
 }
 
+/// When the player is next free to use an ability on the GCD: the end of
+/// the global cooldown or of a cast, whichever is later.
+fn busy_until(w: &World) -> u64 {
+    w.unit(PLAYER).map_or(0, |u| {
+        u.gcd_until.max(u.caster.activating.map_or(0, |a| a.ends))
+    })
+}
+
+/// A press, through the ability queue: used now if free, held if the GCD
+/// is about to end.
+fn press(g: &mut Game, p: Press) {
+    let (now, busy) = (g.world.now, busy_until(&g.world));
+    if let Some(p) = g.queue.press(p, now, busy) {
+        fire(g, p);
+    }
+}
+
+fn fire(g: &mut Game, p: Press) {
+    let ability = match p {
+        Press::Ability(a) => Some(a),
+        Press::Rotation => g.rotation.next(&g.world.view(PLAYER)),
+    };
+    if let Some(ability) = ability {
+        g.queued.push(Intent::Use {
+            ability,
+            aim: Aim::None,
+        });
+    }
+}
+
 fn candidates(w: &World) -> Vec<Candidate> {
     w.units
         .iter()
@@ -413,6 +437,10 @@ fn aim(mut game: ResMut<Game>) {
 /// One sim tick: queued intents, movement, hold-to-attack, respawns.
 fn step(mut game: ResMut<Game>) {
     let g = &mut *game;
+    let (now, busy) = (g.world.now, busy_until(&g.world));
+    if let Some(p) = g.queue.ready(now, busy) {
+        fire(g, p);
+    }
     let mut intents: Vec<(EntityId, Intent)> = g.queued.drain(..).map(|i| (PLAYER, i)).collect();
     if g.movement != (0.0, 0.0) {
         intents.push((
