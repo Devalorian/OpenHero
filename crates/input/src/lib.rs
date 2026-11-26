@@ -146,6 +146,124 @@ impl Profile {
     }
 }
 
+// ---------------------------------------------------------------------
+// Profiles as files: what an options screen saves and players share
+// ---------------------------------------------------------------------
+//
+// ```text
+// dead_zone 0.15
+// look_speed 3
+// chord lt            # which triggers pick bars: lt, rt, both, none
+// bind pad:south lt = slot 1 0
+// bind key:KeyR = rotation
+// bind mouse:0 = attack
+// ```
+
+impl PadButton {
+    const ALL: [(PadButton, &'static str); 16] = [
+        (PadButton::South, "south"), (PadButton::East, "east"), (PadButton::West, "west"), (PadButton::North, "north"),
+        (PadButton::LeftBumper, "lb"), (PadButton::RightBumper, "rb"), (PadButton::LeftTrigger, "lt"), (PadButton::RightTrigger, "rt"),
+        (PadButton::Select, "select"), (PadButton::Start, "start"), (PadButton::LeftStick, "ls"), (PadButton::RightStick, "rs"),
+        (PadButton::DPadUp, "up"), (PadButton::DPadDown, "down"), (PadButton::DPadLeft, "left"), (PadButton::DPadRight, "right"),
+    ];
+    pub fn name(self) -> &'static str { Self::ALL.iter().find(|(b, _)| *b == self).unwrap().1 }
+    pub fn from_name(n: &str) -> Option<Self> { Self::ALL.iter().find(|(_, s)| *s == n).map(|(b, _)| *b) }
+}
+
+const SIMPLE_ACTIONS: [(Action, &str); 16] = [
+    (Action::Rotation, "rotation"), (Action::Attack, "attack"), (Action::LockTarget, "lock_target"),
+    (Action::Jump, "jump"), (Action::Dodge, "dodge"), (Action::Interact, "interact"), (Action::Sprint, "sprint"),
+    (Action::TargetNext, "target_next"), (Action::TargetPrevious, "target_previous"), (Action::TargetNearest, "target_nearest"),
+    (Action::ClearTarget, "clear_target"), (Action::ToggleActionCamera, "toggle_action_camera"), (Action::ShowCursor, "show_cursor"),
+    (Action::Menu, "menu"), (Action::Map, "map"), (Action::Inventory, "inventory"),
+];
+
+impl Action {
+    pub fn to_text(self) -> String {
+        match self {
+            Action::Slot { bar, slot } => format!("slot {bar} {slot}"),
+            a => SIMPLE_ACTIONS.iter().find(|(x, _)| *x == a).unwrap().1.to_string(),
+        }
+    }
+    pub fn parse(t: &str) -> Option<Self> {
+        let w: Vec<_> = t.split_whitespace().collect();
+        match w.as_slice() {
+            ["slot", bar, slot] => Some(Action::Slot { bar: bar.parse().ok()?, slot: slot.parse().ok()? }),
+            [name] => SIMPLE_ACTIONS.iter().find(|(_, s)| s == name).map(|(a, _)| *a),
+            _ => None,
+        }
+    }
+}
+
+impl Source {
+    pub fn to_text(&self) -> String {
+        match self { Source::Key(k) => format!("key:{k}"), Source::Mouse(b) => format!("mouse:{b}"), Source::Pad(b) => format!("pad:{}", b.name()) }
+    }
+    pub fn parse(t: &str) -> Option<Self> {
+        let (kind, v) = t.split_once(':')?;
+        match kind { "key" => Some(Source::Key(v.into())), "mouse" => v.parse().ok().map(Source::Mouse), "pad" => PadButton::from_name(v).map(Source::Pad), _ => None }
+    }
+}
+
+fn modifiers_text(m: Modifiers) -> &'static str {
+    match (m.lt, m.rt) { (false, false) => "none", (true, false) => "lt", (false, true) => "rt", (true, true) => "both" }
+}
+fn parse_modifiers(t: &str) -> Option<Modifiers> {
+    Some(match t { "none" => Modifiers::default(), "lt" => Modifiers { lt: true, rt: false }, "rt" => Modifiers { lt: false, rt: true }, "both" => Modifiers { lt: true, rt: true }, _ => return None })
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ProfileError { pub line: usize, pub message: String }
+
+impl Profile {
+    /// The profile as text, sorted so saving the same profile twice gives
+    /// the same file.
+    pub fn to_text(&self) -> String {
+        let mut out = format!("dead_zone {}\nlook_speed {}\nchord {}\n", self.dead_zone, self.look_speed, modifiers_text(self.chord_triggers));
+        let mut binds: Vec<_> = self.binds.iter().map(|(b, a)| {
+            let when = if b.when == Modifiers::default() { String::new() } else { format!(" {}", modifiers_text(b.when)) };
+            format!("bind {}{} = {}\n", b.source.to_text(), when, a.to_text())
+        }).collect();
+        binds.sort();
+        out.extend(binds);
+        out
+    }
+
+    /// Reads a profile. Unknown lines are errors with their line number, so
+    /// a hand-edited file never half-loads silently.
+    pub fn parse(text: &str) -> Result<Profile, ProfileError> {
+        let mut p = Profile::default();
+        for (n, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap().trim();
+            if line.is_empty() { continue; }
+            let err = |m: &str| ProfileError { line: n + 1, message: m.into() };
+            let (key, rest) = line.split_once(' ').ok_or_else(|| err("expected a setting and a value"))?;
+            match key {
+                "dead_zone" => p.dead_zone = rest.trim().parse().map_err(|_| err("dead_zone needs a number"))?,
+                "look_speed" => p.look_speed = rest.trim().parse().map_err(|_| err("look_speed needs a number"))?,
+                "chord" => p.chord_triggers = parse_modifiers(rest.trim()).ok_or_else(|| err("chord is lt, rt, both or none"))?,
+                "bind" => {
+                    let (lhs, action) = rest.split_once('=').ok_or_else(|| err("bind needs `=`"))?;
+                    let mut w = lhs.split_whitespace();
+                    let source = w.next().and_then(Source::parse).ok_or_else(|| err("unknown input, e.g. key:KeyR, mouse:0, pad:south"))?;
+                    let when = match w.next() { None => Modifiers::default(), Some(m) => parse_modifiers(m).ok_or_else(|| err("modifier is lt, rt or both"))? };
+                    let action = Action::parse(action.trim()).ok_or_else(|| err("unknown action"))?;
+                    p.binds.insert(Binding { source, when }, action);
+                }
+                _ => return Err(err(&format!("unknown setting `{key}`"))),
+            }
+        }
+        Ok(p)
+    }
+
+    /// Rebinds `action` to `source` (an options screen's "press a button"),
+    /// freeing whatever `source` did before. Returns the action it replaced.
+    pub fn rebind(&mut self, action: Action, source: Source, when: Modifiers) -> Option<Action> {
+        self.binds.retain(|_, a| *a != action);
+        self.binds.insert(Binding { source, when }, action)
+    }
+}
+
 /// One frame of input, as actions.
 #[derive(Debug, Clone, Default)]
 pub struct Frame {
@@ -314,6 +432,27 @@ mod tests {
         let f = m.finish(0.016);
         assert_eq!(f.pressed, vec![Action::Rotation]);
         assert_eq!(f.last_device, Device::Gamepad);
+    }
+
+    #[test]
+    fn profiles_round_trip_as_text() {
+        for p in [Profile::keyboard_mouse(), Profile::gamepad(), Profile::gamepad_action()] {
+            let text = p.to_text();
+            let back = Profile::parse(&text).unwrap();
+            assert_eq!(back.binds, p.binds);
+            assert_eq!(back.chord_triggers, p.chord_triggers);
+            assert_eq!(back.to_text(), text);
+        }
+        let e = Profile::parse("dead_zone 0.1\nbind pad:nope = jump\n").unwrap_err();
+        assert_eq!(e.line, 2);
+    }
+
+    #[test]
+    fn rebinding_moves_an_action() {
+        let mut p = Profile::gamepad_action();
+        let old = p.rebind(Action::Rotation, Source::Pad(RightBumper), Modifiers::default());
+        assert_eq!(old, Some(Action::Dodge), "dodge lost its button");
+        assert_eq!(p.binds.values().filter(|a| **a == Action::Rotation).count(), 1);
     }
 
     #[test]

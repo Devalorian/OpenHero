@@ -52,6 +52,14 @@ name = "play"
 version = "0.1.0"
 
 [[package]]
+name = "sim"
+version = "0.1.0"
+dependencies = [
+ "play",
+ "swtor_prep",
+]
+
+[[package]]
 name = "swtor_prep"
 version = "0.1.0"
 

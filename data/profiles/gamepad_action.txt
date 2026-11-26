@@ -1,0 +1,22 @@
+dead_zone 0.15
+look_speed 3
+chord lt
+bind pad:down = interact
+bind pad:east = slot 0 1
+bind pad:east lt = slot 1 1
+bind pad:lb = lock_target
+bind pad:left = target_previous
+bind pad:ls = sprint
+bind pad:north = slot 0 3
+bind pad:north lt = slot 1 3
+bind pad:rb = dodge
+bind pad:right = target_next
+bind pad:rs = jump
+bind pad:rt = attack
+bind pad:select = map
+bind pad:south = slot 0 0
+bind pad:south lt = slot 1 0
+bind pad:start = menu
+bind pad:up = rotation
+bind pad:west = slot 0 2
+bind pad:west lt = slot 1 2

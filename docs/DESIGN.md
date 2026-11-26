@@ -80,3 +80,25 @@
   cooldown.
 - The sim stays deterministic (as kjk's is, and `swtor_prep::combat`), so
   co-op and replays work whatever mix of these the players use.
+
+## 5. Later: import a player's own SWTOR interface and hotbars
+
+Not a priority, but keep the UI and bars shaped so it can be added.
+
+- **Interface layouts.** SWTOR's interface editor saves layouts as XML in
+  the player's local settings folder (`%LOCALAPPDATA%\SWTOR\swtor\settings\GUIState`
+  on Windows [verify]). Read them like any other install file: in place,
+  never copied into OpenHero's own folders, and with unknown elements
+  reported, not fatal.
+- **Hotbars and keybindings.** Where SWTOR keeps which ability sits in
+  which slot is not confirmed: per-character files in the same settings
+  folder, or the game's servers [verify on the owner's machine]. If they
+  are server-side only, the import is limited to what local files hold.
+- **What it maps onto.** Layout positions go to the HUD's element anchors;
+  bar slots go to `input::Action::Slot { bar, slot }` plus the ability in
+  that slot, keyed by its `abl.*` name (`play::AbilityId`), so a SWTOR
+  bar's contents land on the same bar here; SWTOR key names go to
+  `input::Source::Key`. The gamepad schemes keep their own bars, with an
+  option to fill them from the imported first bars.
+- Build the HUD with this in mind: element positions as data (anchor,
+  offset, scale), not code, so an import is a file, as profiles are.

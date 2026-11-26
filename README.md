@@ -15,6 +15,7 @@ The rules this is built by are in [`docs/DESIGN.md`](docs/DESIGN.md).
 | `swtor_prep` | from the "KJK/Remote session recovery" session: `.jba` animations, FaceFX lip sync, `.mat` materials, Wwise containers, camera and actor marks, mark-convention finder, stats, dialogue wheel, combat mechanics (106 tests) | none (was KJK's planned SWTOR layer) |
 | `cli` (`tor`) | `hash`, `ls`, `check` (patches, versions), `extract` (one file, by hand); later `dump`, `view` | `kjk ls/extract/check` |
 | `input` | keyboard, mouse and gamepad to actions; trigger chords for gamepad bars | parts of `game`'s input |
+| `sim` | deterministic world at 40 ticks a second: units, GCD, casts, cooldowns, resources, debuffs; the rotation reads it through `World::view` | `sim` |
 | `play` | intents, classic and action cameras, tab and reticle targeting, one-button rotation | parts of `sim`/`ui` |
 | *next:* `asset_swtor` | formats to engine-neutral meshes, materials, skeletons, clips | `asset_odyssey` |
 | *next:* `game` | Bevy app: area view, camera, conversation playback | `game` |
@@ -66,6 +67,7 @@ the slice-1 reader on a real `.tor` before building on them.
 4. One room with its materials, then a whole area you can walk.
 5. Conversations with SWTOR's own cameras and actor marks.
 6. Our own gameplay (movement and combat from kjk's JA-style rules).
+7. Later: import a player's SWTOR interface layouts and hotbars (`docs/DESIGN.md` §5).
 
 ```bash
 cargo test

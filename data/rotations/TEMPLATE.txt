@@ -1,0 +1,15 @@
+# A one-button rotation: read top to bottom, the first line whose
+# conditions all hold is the ability suggested next.
+#
+# Ability names are the game's own `abl.*` names, read from your install;
+# none are shipped here. Conditions:
+#   ready, in_range, resource_at_least N, resource_below N,
+#   target_health_below PCT, self_health_below PCT,
+#   has_buff NAME, buff_missing NAME, target_debuff_missing NAME,
+#   enemies_near_target_at_least N
+#
+# discipline <name>
+# use <dot ability>      if ready, in_range, target_debuff_missing <its effect>
+# use <execute ability>  if ready, in_range, target_health_below 30
+# use <spender ability>  if ready, in_range, resource_at_least 3
+# use <filler ability>   if ready, in_range

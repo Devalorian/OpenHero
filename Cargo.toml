@@ -12,6 +12,9 @@ publish = false
 tor_vfs = { path = "crates/tor_vfs" }
 fmt_swtor = { path = "crates/fmt_swtor" }
 swtor_prep = { path = "crates/swtor_prep" }
+input = { path = "crates/input" }
+play = { path = "crates/play" }
+sim = { path = "crates/sim" }
 # Same zlib inflater kjk uses.
 miniz_oxide = "0.9.1"
 # Archives are mapped, not read into memory or extracted.
