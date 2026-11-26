@@ -25,14 +25,26 @@ pub struct Rig {
 }
 
 impl Default for Rig {
-    fn default() -> Self { Rig { mode: Mode::Classic, yaw: 0.0, pitch: -0.25, distance: 4.5, shoulder: 0.0, cursor_free: true } }
+    fn default() -> Self {
+        Rig {
+            mode: Mode::Classic,
+            yaw: 0.0,
+            pitch: -0.25,
+            distance: 4.5,
+            shoulder: 0.0,
+            cursor_free: true,
+        }
+    }
 }
 
 pub const PITCH_LIMIT: f32 = 1.3;
 
 impl Rig {
     pub fn toggle(&mut self) {
-        self.mode = match self.mode { Mode::Classic => Mode::Action, Mode::Action => Mode::Classic };
+        self.mode = match self.mode {
+            Mode::Classic => Mode::Action,
+            Mode::Action => Mode::Classic,
+        };
         self.cursor_free = self.mode == Mode::Classic;
         self.shoulder = if self.mode == Mode::Action { 0.6 } else { 0.0 };
     }
@@ -40,8 +52,13 @@ impl Rig {
     /// Applies a frame's look. In classic mode the mouse only looks while
     /// `orbit_held`; a gamepad's stick always looks, in either mode.
     pub fn look(&mut self, dx: f32, dy: f32, orbit_held: bool, from_pad: bool) {
-        let active = match self.mode { Mode::Action => !self.cursor_free, Mode::Classic => orbit_held } || from_pad;
-        if !active { return; }
+        let active = match self.mode {
+            Mode::Action => !self.cursor_free,
+            Mode::Classic => orbit_held,
+        } || from_pad;
+        if !active {
+            return;
+        }
         self.yaw = (self.yaw + dx).rem_euclid(std::f32::consts::TAU);
         self.pitch = (self.pitch - dy).clamp(-PITCH_LIMIT, PITCH_LIMIT);
     }
@@ -54,7 +71,9 @@ impl Rig {
     }
 
     /// Whether the character should turn to face the camera's yaw now.
-    pub fn character_follows(&self, moving: bool) -> bool { self.mode == Mode::Action || moving }
+    pub fn character_follows(&self, moving: bool) -> bool {
+        self.mode == Mode::Action || moving
+    }
 }
 
 #[cfg(test)]
@@ -65,7 +84,10 @@ mod tests {
     fn modes_differ_in_who_looks() {
         let mut r = Rig::default();
         r.look(0.5, 0.0, false, false);
-        assert_eq!(r.yaw, 0.0, "classic: mouse without a held button doesn't orbit");
+        assert_eq!(
+            r.yaw, 0.0,
+            "classic: mouse without a held button doesn't orbit"
+        );
         r.look(0.5, 0.0, false, true);
         assert!(r.yaw > 0.0, "a stick always looks");
         r.toggle();

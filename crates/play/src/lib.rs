@@ -37,11 +37,20 @@ pub enum Aim {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Intent {
-    Use { ability: AbilityId, aim: Aim },
+    Use {
+        ability: AbilityId,
+        aim: Aim,
+    },
     SetTarget(Option<EntityId>),
     /// x right / y forward, relative to the camera, length at most 1.
-    Move { x: f32, y: f32 },
-    Dodge { x: f32, y: f32 },
+    Move {
+        x: f32,
+        y: f32,
+    },
+    Dodge {
+        x: f32,
+        y: f32,
+    },
     Jump,
     Interact(EntityId),
 }

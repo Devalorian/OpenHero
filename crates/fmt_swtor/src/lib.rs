@@ -12,13 +12,21 @@
 //! | `gr2` | Granny models, skeletons, animations | engine-neutral mesh/skeleton/clip |
 //! | `mat` | XML materials | shader + texture bindings |
 //! | `area` | area and room `.dat`, terrain | placed rooms and objects |
-//! | `wem` | Wwise audio | PCM |
+//! | `wwise` | Wwise containers (`.bnk`, `.wem`) | audio streams |
+//! | `jba` | skeletal animations | bone tracks |
+//! | `facefx` | FaceFX lip sync and face graphs | face bone poses, wrinkle weights |
 
+// Readers written (from swtor_prep): no game data needed to build or test.
+pub mod facefx;
+pub mod jba;
+pub mod mat;
+pub mod math;
+pub mod wwise;
+
+// To come: port from slices 1-4 on the owner's computer, or write anew.
 pub mod stb {}
 pub mod gom {}
 pub mod cnv {}
 pub mod stg {}
 pub mod gr2 {}
-pub mod mat {}
 pub mod area {}
-pub mod wem {}

@@ -27,36 +27,62 @@ use std::path::{Path, PathBuf};
 
 /// Where a hash lives.
 #[derive(Debug, Clone)]
-pub struct Located { pub archive: usize, pub entry: myp::Entry }
+pub struct Located {
+    pub archive: usize,
+    pub entry: myp::Entry,
+}
 
 /// What an entry holds, independent of which archive or offset it is at.
 /// Key derived caches by this: a patch that only moves files keeps them,
 /// and one that changes a file invalidates exactly that file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ContentKey { pub hash: u64, pub crc: u32, pub size: u32 }
+pub struct ContentKey {
+    pub hash: u64,
+    pub crc: u32,
+    pub size: u32,
+}
 
 impl Located {
     pub fn content_key(&self) -> ContentKey {
-        ContentKey { hash: self.entry.hash, crc: self.entry.crc, size: self.entry.size }
+        ContentKey {
+            hash: self.entry.hash,
+            crc: self.entry.crc,
+            size: self.entry.size,
+        }
     }
 }
 
 /// An archive's identity on disk: changes whenever the game patches it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Fingerprint { pub len: u64, pub modified: u64, pub tables: u64 }
+pub struct Fingerprint {
+    pub len: u64,
+    pub modified: u64,
+    pub tables: u64,
+}
 
 /// Something about the install this reader has not been checked against.
 /// Reported, never fatal, so an update degrades instead of breaking.
 #[derive(Debug, Clone)]
 pub enum Notice {
-    UnknownArchiveVersion { archive: PathBuf, version: u32 },
-    Unreadable { archive: PathBuf, error: String },
+    UnknownArchiveVersion {
+        archive: PathBuf,
+        version: u32,
+    },
+    Unreadable {
+        archive: PathBuf,
+        error: String,
+    },
     /// A flat override file whose name matches several game files: move it
     /// into the folders of the one it replaces.
-    OverrideAmbiguous { file: PathBuf, candidates: Vec<String> },
+    OverrideAmbiguous {
+        file: PathBuf,
+        candidates: Vec<String>,
+    },
     /// A flat override file that matches no known game file (or no hash
     /// dictionary is loaded yet). It is ignored.
-    OverrideUnmatched { file: PathBuf },
+    OverrideUnmatched {
+        file: PathBuf,
+    },
 }
 
 pub struct Archive {
@@ -81,7 +107,10 @@ pub struct Install {
 
 /// FNV-1a: stable across Rust versions and platforms, unlike std's hasher.
 fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
-    for b in bytes { h ^= *b as u64; h = h.wrapping_mul(0x100_0000_01b3); }
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
     h
 }
 
@@ -90,7 +119,9 @@ impl Install {
     /// else the usual Steam / EA folders.
     pub fn find() -> Option<PathBuf> {
         for var in ["OPENHERO_GAME_DIR", "SWTOR_DIR"] {
-            if let Ok(p) = std::env::var(var) { return Some(PathBuf::from(p)); }
+            if let Ok(p) = std::env::var(var) {
+                return Some(PathBuf::from(p));
+            }
         }
         let home = std::env::var("HOME").unwrap_or_default();
         [
@@ -99,7 +130,9 @@ impl Install {
             r"C:\Program Files (x86)\Electronic Arts\BioWare\Star Wars - The Old Republic",
             &format!("{home}/.steam/steam/steamapps/common/Star Wars - The Old Republic"),
         ]
-        .iter().map(PathBuf::from).find(|p| p.join("Assets").is_dir())
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.join("Assets").is_dir())
     }
 
     /// Maps every `.tor` in `root/Assets` and reads their file tables.
@@ -112,17 +145,28 @@ impl Install {
             .collect();
         paths.sort();
         let mut me = Install {
-            root: root.into(), archives: vec![], notices: vec![], index: HashMap::new(), names: HashMap::new(),
-            override_dir: overrides::default_dir(), overrides: HashMap::new(), override_notices: vec![],
+            root: root.into(),
+            archives: vec![],
+            notices: vec![],
+            index: HashMap::new(),
+            names: HashMap::new(),
+            override_dir: overrides::default_dir(),
+            overrides: HashMap::new(),
+            override_notices: vec![],
         };
         for p in paths {
             match Self::map(&p) {
                 Ok((archive, entries)) => {
                     if !myp::KNOWN_VERSIONS.contains(&archive.header.version) {
-                        me.notices.push(Notice::UnknownArchiveVersion { archive: p.clone(), version: archive.header.version });
+                        me.notices.push(Notice::UnknownArchiveVersion {
+                            archive: p.clone(),
+                            version: archive.header.version,
+                        });
                     }
                     let i = me.archives.len();
-                    for entry in entries { me.index.insert(entry.hash, Located { archive: i, entry }); }
+                    for entry in entries {
+                        me.index.insert(entry.hash, Located { archive: i, entry });
+                    }
                     me.archives.push(archive);
                 }
                 Err(error) => me.notices.push(Notice::Unreadable { archive: p, error }),
@@ -142,7 +186,12 @@ impl Install {
     /// after loading names (flat files are matched by name). Cheap enough
     /// to call whenever the folder changes.
     pub fn rescan_overrides(&mut self) {
-        self.notices.retain(|n| !matches!(n, Notice::OverrideAmbiguous { .. } | Notice::OverrideUnmatched { .. }));
+        self.notices.retain(|n| {
+            !matches!(
+                n,
+                Notice::OverrideAmbiguous { .. } | Notice::OverrideUnmatched { .. }
+            )
+        });
         let (map, notices) = match &self.override_dir {
             Some(d) => overrides::scan(d, &self.names),
             None => (HashMap::new(), vec![]),
@@ -153,12 +202,20 @@ impl Install {
     }
 
     /// Every file the mod folder replaces or adds: (hash, the loose file).
-    pub fn overridden(&self) -> impl Iterator<Item = (&u64, &overrides::Loose)> { self.overrides.iter() }
+    pub fn overridden(&self) -> impl Iterator<Item = (&u64, &overrides::Loose)> {
+        self.overrides.iter()
+    }
 
     /// What a hash holds, from the mod folder if a mod replaces it. Key
     /// caches by this, so removing a mod brings the original back.
     pub fn content_key(&self, h: u64) -> Option<ContentKey> {
-        if let Some(o) = self.overrides.get(&h) { return Some(ContentKey { hash: h, crc: o.checksum, size: o.size }); }
+        if let Some(o) = self.overrides.get(&h) {
+            return Some(ContentKey {
+                hash: h,
+                crc: o.checksum,
+                size: o.size,
+            });
+        }
         self.index.get(&h).map(Located::content_key)
     }
 
@@ -175,27 +232,53 @@ impl Install {
             tables = fnv(tables, &e.hash.to_le_bytes());
             tables = fnv(tables, &e.crc.to_le_bytes());
         }
-        let modified = meta.modified().ok()
+        let modified = meta
+            .modified()
+            .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        let fingerprint = Fingerprint { len: meta.len(), modified, tables };
-        Ok((Archive { path: p.into(), name, fingerprint, header, map }, entries))
+        let fingerprint = Fingerprint {
+            len: meta.len(),
+            modified,
+            tables,
+        };
+        Ok((
+            Archive {
+                path: p.into(),
+                name,
+                fingerprint,
+                header,
+                map,
+            },
+            entries,
+        ))
     }
 
     /// Archives added, removed or changed since a saved manifest
     /// (`manifest()` from an earlier run). Empty means nothing patched.
     pub fn changes_since(&self, old: &str) -> Vec<String> {
         let parse = |t: &str| -> HashMap<String, String> {
-            t.lines().filter_map(|l| l.split_once('\t')).map(|(a, b)| (a.to_string(), b.to_string())).collect()
+            t.lines()
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect()
         };
         let (before, now) = (parse(old), parse(&self.manifest()));
-        let mut out: Vec<String> = now.iter().filter_map(|(name, f)| match before.get(name) {
-            None => Some(format!("added {name}")),
-            Some(g) if g != f => Some(format!("changed {name}")),
-            _ => None,
-        }).collect();
-        out.extend(before.keys().filter(|n| !now.contains_key(*n)).map(|n| format!("removed {n}")));
+        let mut out: Vec<String> = now
+            .iter()
+            .filter_map(|(name, f)| match before.get(name) {
+                None => Some(format!("added {name}")),
+                Some(g) if g != f => Some(format!("changed {name}")),
+                _ => None,
+            })
+            .collect();
+        out.extend(
+            before
+                .keys()
+                .filter(|n| !now.contains_key(*n))
+                .map(|n| format!("removed {n}")),
+        );
         out.sort();
         out
     }
@@ -203,9 +286,18 @@ impl Install {
     /// One line per archive (and one for the mod folder, if it holds
     /// anything): name, tab, fingerprint. Save it after a run.
     pub fn manifest(&self) -> String {
-        let mut out: String = self.archives.iter().map(|a| format!("{}\t{}\n", a.name, fingerprint_text(&a.fingerprint))).collect();
+        let mut out: String = self
+            .archives
+            .iter()
+            .map(|a| format!("{}\t{}\n", a.name, fingerprint_text(&a.fingerprint)))
+            .collect();
         // Mods change what the game reads too: co-op peers and caches must see it.
-        if !self.overrides.is_empty() { out += &format!("override\t{:016x}\n", overrides::fingerprint(&self.overrides)); }
+        if !self.overrides.is_empty() {
+            out += &format!(
+                "override\t{:016x}\n",
+                overrides::fingerprint(&self.overrides)
+            );
+        }
         out
     }
 
@@ -231,21 +323,38 @@ impl Install {
     /// Hashes in the archives that no loaded name accounts for: what a new
     /// patch added, or what the dictionary is missing.
     pub fn unnamed(&self) -> impl Iterator<Item = u64> + '_ {
-        self.index.keys().copied().filter(|h| !self.names.contains_key(h))
+        self.index
+            .keys()
+            .copied()
+            .filter(|h| !self.names.contains_key(h))
     }
 
     /// Files in the game's archives (mods that only add files not counted).
-    pub fn len(&self) -> usize { self.index.len() }
-    pub fn is_empty(&self) -> bool { self.index.is_empty() }
-    pub fn name(&self, h: u64) -> Option<&str> { self.names.get(&h).map(|s| s.as_str()) }
-    pub fn archive_path(&self, i: usize) -> &Path { &self.archives[i].path }
-    pub fn iter(&self) -> impl Iterator<Item = (&u64, &Located)> { self.index.iter() }
-    pub fn locate(&self, path: &str) -> Option<&Located> { self.index.get(&hash::file_hash(path)) }
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+    pub fn name(&self, h: u64) -> Option<&str> {
+        self.names.get(&h).map(|s| s.as_str())
+    }
+    pub fn archive_path(&self, i: usize) -> &Path {
+        &self.archives[i].path
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&u64, &Located)> {
+        self.index.iter()
+    }
+    pub fn locate(&self, path: &str) -> Option<&Located> {
+        self.index.get(&hash::file_hash(path))
+    }
 
     /// A file's contents: the mod folder's copy if there is one, else the
     /// archives', read in place.
     pub fn read_hash(&self, h: u64) -> Option<Result<Cow<'_, [u8]>, myp::Error>> {
-        if let Some(o) = self.overrides.get(&h) { return Some(o.read().map(Cow::Owned)); }
+        if let Some(o) = self.overrides.get(&h) {
+            return Some(o.read().map(Cow::Owned));
+        }
         let l = self.index.get(&h)?;
         Some(myp::read(&self.archives[l.archive].map, &l.entry))
     }
@@ -255,13 +364,20 @@ impl Install {
     /// The first `n` bytes only: for checking a file's magic and version.
     pub fn read_prefix(&self, path: &str, n: usize) -> Option<Result<Cow<'_, [u8]>, myp::Error>> {
         let h = hash::file_hash(path);
-        if let Some(o) = self.overrides.get(&h) { return Some(o.read().map(|mut v| { v.truncate(n); Cow::Owned(v) })); }
+        if let Some(o) = self.overrides.get(&h) {
+            return Some(o.read().map(|mut v| {
+                v.truncate(n);
+                Cow::Owned(v)
+            }));
+        }
         let l = self.index.get(&h)?;
         Some(myp::read_prefix(&self.archives[l.archive].map, &l.entry, n))
     }
 }
 
-fn fingerprint_text(f: &Fingerprint) -> String { format!("{}:{}:{:016x}", f.len, f.modified, f.tables) }
+fn fingerprint_text(f: &Fingerprint) -> String {
+    format!("{}:{}:{:016x}", f.len, f.modified, f.tables)
+}
 
 #[cfg(test)]
 mod tests {
@@ -270,7 +386,10 @@ mod tests {
     fn install(files: &[(&str, &[u8], bool)]) -> (tempdir::Dir, Install) {
         let dir = tempdir::Dir::new();
         std::fs::create_dir_all(dir.0.join("Assets")).unwrap();
-        let built: Vec<_> = files.iter().map(|(p, d, z)| (hash::file_hash(p), *d, *z)).collect();
+        let built: Vec<_> = files
+            .iter()
+            .map(|(p, d, z)| (hash::file_hash(p), *d, *z))
+            .collect();
         std::fs::write(dir.0.join("Assets/main_test_1.tor"), myp::build(&built)).unwrap();
         let mut i = Install::open(&dir.0).unwrap();
         i.set_override_dir(None);
@@ -279,8 +398,14 @@ mod tests {
 
     #[test]
     fn reads_in_place() {
-        let (_d, i) = install(&[("/resources/a.stb", b"stored", false), ("/resources/b.mat", &[1u8; 500], true)]);
-        assert!(matches!(i.read("/resources/A.stb").unwrap().unwrap(), Cow::Borrowed(b"stored")));
+        let (_d, i) = install(&[
+            ("/resources/a.stb", b"stored", false),
+            ("/resources/b.mat", &[1u8; 500], true),
+        ]);
+        assert!(matches!(
+            i.read("/resources/A.stb").unwrap().unwrap(),
+            Cow::Borrowed(b"stored")
+        ));
         assert_eq!(i.read("/resources/b.mat").unwrap().unwrap().len(), 500);
         assert!(i.read("/resources/missing").is_none());
         assert!(i.notices.is_empty());
@@ -292,11 +417,17 @@ mod tests {
         let (_e, b) = install(&[("/x", b"two", false)]);
         let (_f, c) = install(&[("/x", b"one", false)]);
         assert!(c.changes_since(&a.manifest()).is_empty());
-        assert_eq!(b.changes_since(&a.manifest()), vec!["changed main_test_1.tor"]);
+        assert_eq!(
+            b.changes_since(&a.manifest()),
+            vec!["changed main_test_1.tor"]
+        );
         let key = |i: &Install| i.locate("/x").unwrap().content_key();
         assert_eq!(key(&a), key(&c));
         assert_ne!(key(&a), key(&b));
-        assert_eq!(a.changes_since("main_test_1.tor\t0:0:0\nold.tor\t1:1:1\n"), vec!["changed main_test_1.tor", "removed old.tor"]);
+        assert_eq!(
+            a.changes_since("main_test_1.tor\t0:0:0\nold.tor\t1:1:1\n"),
+            vec!["changed main_test_1.tor", "removed old.tor"]
+        );
     }
 
     #[test]
@@ -312,26 +443,52 @@ mod tests {
         std::fs::write(ov.join("a.dds"), b"modded a").unwrap(); // flat, KOTOR style
         std::fs::write(ov.join("same.mat"), b"?").unwrap(); // flat but ambiguous
         std::fs::write(ov.join("resources/art/y/same.mat"), b"modded y").unwrap(); // nested
-        std::fs::write(ov.join(format!("{:016x}.stb", hash::file_hash("/resources/gfx/b.stb"))), b"modded b").unwrap(); // by hash
+        std::fs::write(
+            ov.join(format!(
+                "{:016x}.stb",
+                hash::file_hash("/resources/gfx/b.stb")
+            )),
+            b"modded b",
+        )
+        .unwrap(); // by hash
         std::fs::write(ov.join("nothing.txt"), b"").unwrap();
         let before = i.manifest();
-        i.load_names("/resources/art/a.dds\n/resources/art/x/same.mat\n/resources/art/y/same.mat\n");
+        i.load_names(
+            "/resources/art/a.dds\n/resources/art/x/same.mat\n/resources/art/y/same.mat\n",
+        );
         i.set_override_dir(Some(ov.clone()));
         let read = |i: &Install, p: &str| i.read(p).unwrap().unwrap().into_owned();
         assert_eq!(read(&i, "/resources/art/a.dds"), b"modded a");
-        assert_eq!(read(&i, "/resources/art/x/same.mat"), b"x", "ambiguous flat file replaces neither");
+        assert_eq!(
+            read(&i, "/resources/art/x/same.mat"),
+            b"x",
+            "ambiguous flat file replaces neither"
+        );
         assert_eq!(read(&i, "/resources/art/y/same.mat"), b"modded y");
         assert_eq!(read(&i, "/resources/gfx/b.stb"), b"modded b");
-        assert_eq!(&*i.read_prefix("/resources/art/a.dds", 5).unwrap().unwrap(), b"modde");
-        assert!(i.notices.iter().any(|n| matches!(n, Notice::OverrideAmbiguous { candidates, .. } if candidates.len() == 2)));
-        assert!(i.notices.iter().any(|n| matches!(n, Notice::OverrideUnmatched { file } if file.ends_with("nothing.txt"))));
-        assert!(i.changes_since(&before).contains(&"added override".to_string()));
+        assert_eq!(
+            &*i.read_prefix("/resources/art/a.dds", 5).unwrap().unwrap(),
+            b"modde"
+        );
+        assert!(i.notices.iter().any(
+            |n| matches!(n, Notice::OverrideAmbiguous { candidates, .. } if candidates.len() == 2)
+        ));
+        assert!(i.notices.iter().any(
+            |n| matches!(n, Notice::OverrideUnmatched { file } if file.ends_with("nothing.txt"))
+        ));
+        assert!(
+            i.changes_since(&before)
+                .contains(&"added override".to_string())
+        );
         let modded = i.content_key(hash::file_hash("/resources/art/a.dds"));
         // Removing the mod brings the original back, with its own cache key.
         std::fs::remove_file(ov.join("a.dds")).unwrap();
         i.rescan_overrides();
         assert_eq!(read(&i, "/resources/art/a.dds"), b"original a");
-        assert_ne!(modded, i.content_key(hash::file_hash("/resources/art/a.dds")));
+        assert_ne!(
+            modded,
+            i.content_key(hash::file_hash("/resources/art/a.dds"))
+        );
     }
 
     /// A temporary folder without a dependency.
@@ -341,11 +498,19 @@ mod tests {
             pub fn new() -> Self {
                 use std::sync::atomic::{AtomicU32, Ordering};
                 static N: AtomicU32 = AtomicU32::new(0);
-                let p = std::env::temp_dir().join(format!("tor_vfs_test_{}_{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+                let p = std::env::temp_dir().join(format!(
+                    "tor_vfs_test_{}_{}",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::Relaxed)
+                ));
                 std::fs::create_dir_all(&p).unwrap();
                 Dir(p)
             }
         }
-        impl Drop for Dir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
     }
 }

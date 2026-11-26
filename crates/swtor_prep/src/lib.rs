@@ -20,10 +20,8 @@
 pub mod camera;
 pub mod combat;
 pub mod conventions;
-pub mod facefx;
-pub mod jba;
-pub mod mat;
-pub mod math;
 pub mod stats;
 pub mod wheel;
-pub mod wwise;
+
+// The format readers moved to `fmt_swtor`; re-exported so paths stay the same.
+pub use fmt_swtor::{facefx, jba, mat, math, wwise};

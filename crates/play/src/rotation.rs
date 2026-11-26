@@ -38,10 +38,16 @@ pub enum Condition {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Rule { pub ability: AbilityId, pub when: Vec<Condition> }
+pub struct Rule {
+    pub ability: AbilityId,
+    pub when: Vec<Condition>,
+}
 
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct Priority { pub discipline: String, pub rules: Vec<Rule> }
+pub struct Priority {
+    pub discipline: String,
+    pub rules: Vec<Rule>,
+}
 
 /// What the rotation may know: exactly what the player's own UI shows.
 pub trait View {
@@ -60,8 +66,13 @@ pub trait View {
 
 impl Priority {
     pub fn next(&self, v: &dyn View) -> Option<AbilityId> {
-        if v.busy() { return None; }
-        self.rules.iter().find(|r| r.when.iter().all(|c| holds(c, r.ability, v))).map(|r| r.ability)
+        if v.busy() {
+            return None;
+        }
+        self.rules
+            .iter()
+            .find(|r| r.when.iter().all(|c| holds(c, r.ability, v)))
+            .map(|r| r.ability)
     }
 }
 
@@ -83,28 +94,56 @@ fn holds(c: &Condition, a: AbilityId, v: &dyn View) -> bool {
 /// Ability names are hashed the same way wherever they are read, so the
 /// text file names abilities as the GOM does.
 pub fn ability(name: &str) -> AbilityId {
-    AbilityId(name.to_ascii_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)))
+    AbilityId(
+        name.to_ascii_lowercase()
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+            }),
+    )
 }
 
 #[derive(Debug, PartialEq)]
-pub struct ParseError { pub line: usize, pub message: String }
+pub struct ParseError {
+    pub line: usize,
+    pub message: String,
+}
 
 pub fn parse(text: &str) -> Result<Priority, ParseError> {
     let mut p = Priority::default();
     for (n, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap().trim();
-        if line.is_empty() { continue; }
-        let err = |m: &str| ParseError { line: n + 1, message: m.to_string() };
-        if let Some(d) = line.strip_prefix("discipline ") { p.discipline = d.trim().into(); continue; }
-        let rest = line.strip_prefix("use ").ok_or_else(|| err("expected `use` or `discipline`"))?;
-        let (name, conds) = match rest.split_once(" if ") { Some((a, c)) => (a.trim(), c), None => (rest.trim(), "") };
+        if line.is_empty() {
+            continue;
+        }
+        let err = |m: &str| ParseError {
+            line: n + 1,
+            message: m.to_string(),
+        };
+        if let Some(d) = line.strip_prefix("discipline ") {
+            p.discipline = d.trim().into();
+            continue;
+        }
+        let rest = line
+            .strip_prefix("use ")
+            .ok_or_else(|| err("expected `use` or `discipline`"))?;
+        let (name, conds) = match rest.split_once(" if ") {
+            Some((a, c)) => (a.trim(), c),
+            None => (rest.trim(), ""),
+        };
         let mut when = vec![];
         for c in conds.split(',').map(str::trim).filter(|c| !c.is_empty()) {
             let mut w = c.split_whitespace();
             let key = w.next().unwrap();
             let arg = w.next();
-            let num = || arg.and_then(|a| a.parse::<f32>().ok()).ok_or_else(|| err(&format!("`{key}` needs a number")));
-            let id = || arg.map(ability).ok_or_else(|| err(&format!("`{key}` needs an ability name")));
+            let num = || {
+                arg.and_then(|a| a.parse::<f32>().ok())
+                    .ok_or_else(|| err(&format!("`{key}` needs a number")))
+            };
+            let id = || {
+                arg.map(ability)
+                    .ok_or_else(|| err(&format!("`{key}` needs an ability name")))
+            };
             when.push(match key {
                 "ready" => Ready,
                 "in_range" => InRange,
@@ -119,7 +158,10 @@ pub fn parse(text: &str) -> Result<Priority, ParseError> {
                 other => return Err(err(&format!("unknown condition `{other}`"))),
             });
         }
-        p.rules.push(Rule { ability: ability(name), when });
+        p.rules.push(Rule {
+            ability: ability(name),
+            when,
+        });
     }
     Ok(p)
 }
@@ -130,17 +172,41 @@ mod tests {
     use std::collections::HashSet;
 
     #[derive(Default)]
-    struct Fake { ready: HashSet<AbilityId>, resource: f32, target: Option<f32>, debuffs: HashSet<AbilityId>, busy: bool }
+    struct Fake {
+        ready: HashSet<AbilityId>,
+        resource: f32,
+        target: Option<f32>,
+        debuffs: HashSet<AbilityId>,
+        busy: bool,
+    }
     impl View for Fake {
-        fn ready(&self, a: AbilityId) -> bool { self.ready.contains(&a) }
-        fn in_range(&self, _: AbilityId) -> bool { true }
-        fn resource(&self) -> f32 { self.resource }
-        fn self_health(&self) -> f32 { 100.0 }
-        fn target_health(&self) -> Option<f32> { self.target }
-        fn has_buff(&self, _: AbilityId) -> bool { false }
-        fn target_has_debuff(&self, d: AbilityId) -> bool { self.debuffs.contains(&d) }
-        fn enemies_near_target(&self) -> u32 { 1 }
-        fn busy(&self) -> bool { self.busy }
+        fn ready(&self, a: AbilityId) -> bool {
+            self.ready.contains(&a)
+        }
+        fn in_range(&self, _: AbilityId) -> bool {
+            true
+        }
+        fn resource(&self) -> f32 {
+            self.resource
+        }
+        fn self_health(&self) -> f32 {
+            100.0
+        }
+        fn target_health(&self) -> Option<f32> {
+            self.target
+        }
+        fn has_buff(&self, _: AbilityId) -> bool {
+            false
+        }
+        fn target_has_debuff(&self, d: AbilityId) -> bool {
+            self.debuffs.contains(&d)
+        }
+        fn enemies_near_target(&self) -> u32 {
+            1
+        }
+        fn busy(&self) -> bool {
+            self.busy
+        }
     }
 
     const LIST: &str = "discipline test\nuse a.dot if ready, target_debuff_missing a.dot_effect\nuse a.execute if ready, target_health_below 30\nuse a.spender if ready, resource_at_least 3\nuse a.filler  # always\n";
@@ -148,8 +214,13 @@ mod tests {
     #[test]
     fn first_rule_that_holds_wins() {
         let p = parse(LIST).unwrap();
-        let mut v = Fake { target: Some(80.0), ..Default::default() };
-        for a in ["a.dot", "a.execute", "a.spender", "a.filler"] { v.ready.insert(ability(a)); }
+        let mut v = Fake {
+            target: Some(80.0),
+            ..Default::default()
+        };
+        for a in ["a.dot", "a.execute", "a.spender", "a.filler"] {
+            v.ready.insert(ability(a));
+        }
         assert_eq!(p.next(&v), Some(ability("a.dot")));
         v.debuffs.insert(ability("a.dot_effect"));
         assert_eq!(p.next(&v), Some(ability("a.filler")));
@@ -164,6 +235,11 @@ mod tests {
     #[test]
     fn errors_name_the_line() {
         assert_eq!(parse("use x if sometimes").unwrap_err().line, 1);
-        assert!(parse("\n\nuse x if resource_at_least lots").unwrap_err().message.contains("number"));
+        assert!(
+            parse("\n\nuse x if resource_at_least lots")
+                .unwrap_err()
+                .message
+                .contains("number")
+        );
     }
 }

@@ -62,6 +62,9 @@ dependencies = [
 [[package]]
 name = "swtor_prep"
 version = "0.1.0"
+dependencies = [
+ "fmt_swtor",
+]
 
 [[package]]
 name = "tor_vfs"

@@ -307,13 +307,13 @@ impl Transform {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn close(a: f32, b: f32, tolerance: f32) -> bool {
+/// Approximate equality, for tests here and in crates that use these types.
+pub fn close(a: f32, b: f32, tolerance: f32) -> bool {
     (a - b).abs() <= tolerance
 }
 
-#[cfg(test)]
-pub(crate) fn close_v3(a: V3, b: V3, tolerance: f32) -> bool {
+/// Approximate equality of vectors, for tests.
+pub fn close_v3(a: V3, b: V3, tolerance: f32) -> bool {
     close(a.x, b.x, tolerance) && close(a.y, b.y, tolerance) && close(a.z, b.z, tolerance)
 }
 

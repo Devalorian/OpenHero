@@ -33,41 +33,59 @@ pub struct Loose {
 
 impl Loose {
     pub fn read(&self) -> Result<Vec<u8>, crate::myp::Error> {
-        std::fs::read(&self.path).map_err(|e| crate::myp::Error::Io(format!("{}: {e}", self.path.display())))
+        std::fs::read(&self.path)
+            .map_err(|e| crate::myp::Error::Io(format!("{}: {e}", self.path.display())))
     }
 }
 
 pub fn default_dir() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("OPENHERO_OVERRIDE") { return Some(PathBuf::from(p)); }
+    if let Ok(p) = std::env::var("OPENHERO_OVERRIDE") {
+        return Some(PathBuf::from(p));
+    }
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
     } else {
-        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
     };
     base.map(|b| b.join("OpenHero").join("override"))
 }
 
 fn fnv32(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(0x811c_9dc5u32, |h, b| (h ^ *b as u32).wrapping_mul(0x0100_0193))
+    bytes.iter().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ *b as u32).wrapping_mul(0x0100_0193)
+    })
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     let mut entries: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
     entries.sort();
     for p in entries {
-        let hidden = p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
-        if hidden { continue; }
-        if p.is_dir() { walk(&p, out) } else { out.push(p) }
+        let hidden = p
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+        if hidden {
+            continue;
+        }
+        if p.is_dir() {
+            walk(&p, out)
+        } else {
+            out.push(p)
+        }
     }
 }
 
 fn hash_name(p: &Path) -> Option<u64> {
     let stem = p.file_stem()?.to_str()?;
-    (stem.len() == 16).then(|| u64::from_str_radix(stem, 16).ok()).flatten()
+    (stem.len() == 16)
+        .then(|| u64::from_str_radix(stem, 16).ok())
+        .flatten()
 }
 
 /// Scans `dir`: what each file replaces, and anything to tell the player.
@@ -84,7 +102,9 @@ pub fn scan(dir: &Path, names: &HashMap<u64, String>) -> (HashMap<u64, Loose>, V
     let mut map = HashMap::new();
     let mut notices = vec![];
     for f in files {
-        let Ok(rel) = f.strip_prefix(dir) else { continue };
+        let Ok(rel) = f.strip_prefix(dir) else {
+            continue;
+        };
         let flat = rel.components().count() == 1;
         let target = if let Some(h) = hash_name(&f) {
             Some(h)
@@ -92,13 +112,20 @@ pub fn scan(dir: &Path, names: &HashMap<u64, String>) -> (HashMap<u64, Loose>, V
             let path = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
             Some(hash::file_hash(&path))
         } else {
-            let base = f.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+            let base = f
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase();
             match by_base.get(&base).map(|v| v.as_slice()) {
                 Some([one]) => Some(hash::file_hash(one)),
                 Some(many) => {
                     let mut candidates: Vec<String> = many.iter().map(|s| s.to_string()).collect();
                     candidates.sort();
-                    notices.push(Notice::OverrideAmbiguous { file: f.clone(), candidates });
+                    notices.push(Notice::OverrideAmbiguous {
+                        file: f.clone(),
+                        candidates,
+                    });
                     None
                 }
                 None => {
@@ -108,10 +135,21 @@ pub fn scan(dir: &Path, names: &HashMap<u64, String>) -> (HashMap<u64, Loose>, V
             }
         };
         let Some(h) = target else { continue };
-        let Ok(bytes) = std::fs::read(&f) else { continue };
+        let Ok(bytes) = std::fs::read(&f) else {
+            continue;
+        };
         // An exact (nested or hash) file beats a flat one for the same target.
-        if flat && map.contains_key(&h) { continue; }
-        map.insert(h, Loose { path: f, size: bytes.len() as u32, checksum: fnv32(&bytes) });
+        if flat && map.contains_key(&h) {
+            continue;
+        }
+        map.insert(
+            h,
+            Loose {
+                path: f,
+                size: bytes.len() as u32,
+                checksum: fnv32(&bytes),
+            },
+        );
     }
     (map, notices)
 }
@@ -120,12 +158,18 @@ pub fn scan(dir: &Path, names: &HashMap<u64, String>) -> (HashMap<u64, Loose>, V
 pub fn fingerprint(map: &HashMap<u64, Loose>) -> u64 {
     let mut rows: Vec<_> = map.iter().map(|(h, l)| (*h, l.size, l.checksum)).collect();
     rows.sort();
-    rows.iter().fold(0xcbf2_9ce4_8422_2325u64, |acc, (h, s, c)| {
-        let mut x = acc;
-        for b in h.to_le_bytes().iter().chain(&s.to_le_bytes()).chain(&c.to_le_bytes()) {
-            x ^= *b as u64;
-            x = x.wrapping_mul(0x100_0000_01b3);
-        }
-        x
-    })
+    rows.iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |acc, (h, s, c)| {
+            let mut x = acc;
+            for b in h
+                .to_le_bytes()
+                .iter()
+                .chain(&s.to_le_bytes())
+                .chain(&c.to_le_bytes())
+            {
+                x ^= *b as u64;
+                x = x.wrapping_mul(0x100_0000_01b3);
+            }
+            x
+        })
 }

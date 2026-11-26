@@ -3,14 +3,22 @@
 //! each time the sim says it can be, with no need to re-press.
 
 #[derive(Debug, Default, Clone, Copy)]
-pub struct Repeater { held: bool }
+pub struct Repeater {
+    held: bool,
+}
 
 impl Repeater {
-    pub fn press(&mut self) { self.held = true; }
-    pub fn release(&mut self) { self.held = false; }
+    pub fn press(&mut self) {
+        self.held = true;
+    }
+    pub fn release(&mut self) {
+        self.held = false;
+    }
     /// Call each tick with whether the attack could start now. True means
     /// issue its `Intent::Use` this tick.
-    pub fn tick(&mut self, ready: bool) -> bool { self.held && ready }
+    pub fn tick(&mut self, ready: bool) -> bool {
+        self.held && ready
+    }
 }
 
 #[cfg(test)]

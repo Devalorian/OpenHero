@@ -14,44 +14,86 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PadButton {
-    South, East, West, North, LeftBumper, RightBumper, LeftTrigger, RightTrigger,
-    Select, Start, LeftStick, RightStick, DPadUp, DPadDown, DPadLeft, DPadRight,
+    South,
+    East,
+    West,
+    North,
+    LeftBumper,
+    RightBumper,
+    LeftTrigger,
+    RightTrigger,
+    Select,
+    Start,
+    LeftStick,
+    RightStick,
+    DPadUp,
+    DPadDown,
+    DPadLeft,
+    DPadRight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PadAxis { LeftX, LeftY, RightX, RightY, LeftTrigger, RightTrigger }
+pub enum PadAxis {
+    LeftX,
+    LeftY,
+    RightX,
+    RightY,
+    LeftTrigger,
+    RightTrigger,
+}
 
 /// A button-like input from any device. Keys are named as the platform
 /// layer names them (Bevy's `KeyCode` debug names, e.g. "KeyW").
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Source { Key(String), Mouse(u8), Pad(PadButton) }
+pub enum Source {
+    Key(String),
+    Mouse(u8),
+    Pad(PadButton),
+}
 
 /// What the player means. Everything downstream reads these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
     /// Bar 0..4, slot 0..12. The ability in it is the play layer's business.
-    Slot { bar: u8, slot: u8 },
+    Slot {
+        bar: u8,
+        slot: u8,
+    },
     /// The one-button rotation: use whatever the rotation helper suggests.
     Rotation,
     /// The basic attack. Held, it repeats as soon as it can (`play::repeat`).
     Attack,
     /// Lock the current soft target, or unlock (`play::targeting::Soft`).
     LockTarget,
-    Jump, Dodge, Interact, Sprint,
-    TargetNext, TargetPrevious, TargetNearest, ClearTarget,
+    Jump,
+    Dodge,
+    Interact,
+    Sprint,
+    TargetNext,
+    TargetPrevious,
+    TargetNearest,
+    ClearTarget,
     /// Action camera on or off (classic tab-target and mouse cursor otherwise).
     ToggleActionCamera,
     /// In action camera: free the cursor while held, for the UI.
     ShowCursor,
-    Menu, Map, Inventory,
+    Menu,
+    Map,
+    Inventory,
 }
 
 /// Held buttons that change what other buttons do (gamepad bars).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct Modifiers { pub lt: bool, pub rt: bool }
+pub struct Modifiers {
+    pub lt: bool,
+    pub rt: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Binding { pub source: Source, pub when: Modifiers }
+pub struct Binding {
+    pub source: Source,
+    pub when: Modifiers,
+}
 
 /// A control scheme. Several can be active (keyboard and pad together).
 #[derive(Debug, Clone, Default)]
@@ -72,11 +114,28 @@ impl Profile {
 
     /// A starting keyboard and mouse scheme, in the spirit of most MMOs.
     pub fn keyboard_mouse() -> Self {
-        let mut p = Profile { dead_zone: 0.0, look_speed: 1.0, ..Default::default() };
+        let mut p = Profile {
+            dead_zone: 0.0,
+            look_speed: 1.0,
+            ..Default::default()
+        };
         p.bind(Source::Mouse(0), Modifiers::default(), Action::Attack);
         let none = Modifiers::default();
-        for (i, k) in ["Digit1","Digit2","Digit3","Digit4","Digit5","Digit6","Digit7","Digit8","Digit9","Digit0","Minus","Equal"].iter().enumerate() {
-            p.bind(Source::Key(k.to_string()), none, Action::Slot { bar: 0, slot: i as u8 });
+        for (i, k) in [
+            "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8",
+            "Digit9", "Digit0", "Minus", "Equal",
+        ]
+        .iter()
+        .enumerate()
+        {
+            p.bind(
+                Source::Key(k.to_string()),
+                none,
+                Action::Slot {
+                    bar: 0,
+                    slot: i as u8,
+                },
+            );
         }
         p.bind(Source::Key("Space".into()), none, Action::Jump)
             .bind(Source::Key("KeyF".into()), none, Action::Interact)
@@ -95,12 +154,24 @@ impl Profile {
     /// the bar, bumpers target, sticks move and look.
     pub fn gamepad() -> Self {
         use PadButton::*;
-        let mut p = Profile { dead_zone: 0.15, look_speed: 3.0, chord_triggers: Modifiers { lt: true, rt: true }, ..Default::default() };
+        let mut p = Profile {
+            dead_zone: 0.15,
+            look_speed: 3.0,
+            chord_triggers: Modifiers { lt: true, rt: true },
+            ..Default::default()
+        };
         let faces = [South, East, West, North];
         let bars = [(false, false), (true, false), (false, true), (true, true)];
         for (bar, (lt, rt)) in bars.iter().enumerate() {
             for (slot, b) in faces.iter().enumerate() {
-                p.bind(Source::Pad(*b), Modifiers { lt: *lt, rt: *rt }, Action::Slot { bar: bar as u8, slot: slot as u8 });
+                p.bind(
+                    Source::Pad(*b),
+                    Modifiers { lt: *lt, rt: *rt },
+                    Action::Slot {
+                        bar: bar as u8,
+                        slot: slot as u8,
+                    },
+                );
             }
         }
         let none = Modifiers::default();
@@ -124,10 +195,25 @@ impl Profile {
     /// trigger; the rotation button covers the rest of a long rotation.
     pub fn gamepad_action() -> Self {
         use PadButton::*;
-        let mut p = Profile { dead_zone: 0.15, look_speed: 3.0, chord_triggers: Modifiers { lt: true, rt: false }, ..Default::default() };
+        let mut p = Profile {
+            dead_zone: 0.15,
+            look_speed: 3.0,
+            chord_triggers: Modifiers {
+                lt: true,
+                rt: false,
+            },
+            ..Default::default()
+        };
         for (bar, lt) in [(0u8, false), (1, true)] {
             for (slot, b) in [South, East, West, North].iter().enumerate() {
-                p.bind(Source::Pad(*b), Modifiers { lt, rt: false }, Action::Slot { bar, slot: slot as u8 });
+                p.bind(
+                    Source::Pad(*b),
+                    Modifiers { lt, rt: false },
+                    Action::Slot {
+                        bar,
+                        slot: slot as u8,
+                    },
+                );
             }
         }
         let none = Modifiers::default();
@@ -161,35 +247,73 @@ impl Profile {
 
 impl PadButton {
     const ALL: [(PadButton, &'static str); 16] = [
-        (PadButton::South, "south"), (PadButton::East, "east"), (PadButton::West, "west"), (PadButton::North, "north"),
-        (PadButton::LeftBumper, "lb"), (PadButton::RightBumper, "rb"), (PadButton::LeftTrigger, "lt"), (PadButton::RightTrigger, "rt"),
-        (PadButton::Select, "select"), (PadButton::Start, "start"), (PadButton::LeftStick, "ls"), (PadButton::RightStick, "rs"),
-        (PadButton::DPadUp, "up"), (PadButton::DPadDown, "down"), (PadButton::DPadLeft, "left"), (PadButton::DPadRight, "right"),
+        (PadButton::South, "south"),
+        (PadButton::East, "east"),
+        (PadButton::West, "west"),
+        (PadButton::North, "north"),
+        (PadButton::LeftBumper, "lb"),
+        (PadButton::RightBumper, "rb"),
+        (PadButton::LeftTrigger, "lt"),
+        (PadButton::RightTrigger, "rt"),
+        (PadButton::Select, "select"),
+        (PadButton::Start, "start"),
+        (PadButton::LeftStick, "ls"),
+        (PadButton::RightStick, "rs"),
+        (PadButton::DPadUp, "up"),
+        (PadButton::DPadDown, "down"),
+        (PadButton::DPadLeft, "left"),
+        (PadButton::DPadRight, "right"),
     ];
-    pub fn name(self) -> &'static str { Self::ALL.iter().find(|(b, _)| *b == self).unwrap().1 }
-    pub fn from_name(n: &str) -> Option<Self> { Self::ALL.iter().find(|(_, s)| *s == n).map(|(b, _)| *b) }
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(b, _)| *b == self).unwrap().1
+    }
+    pub fn from_name(n: &str) -> Option<Self> {
+        Self::ALL.iter().find(|(_, s)| *s == n).map(|(b, _)| *b)
+    }
 }
 
 const SIMPLE_ACTIONS: [(Action, &str); 16] = [
-    (Action::Rotation, "rotation"), (Action::Attack, "attack"), (Action::LockTarget, "lock_target"),
-    (Action::Jump, "jump"), (Action::Dodge, "dodge"), (Action::Interact, "interact"), (Action::Sprint, "sprint"),
-    (Action::TargetNext, "target_next"), (Action::TargetPrevious, "target_previous"), (Action::TargetNearest, "target_nearest"),
-    (Action::ClearTarget, "clear_target"), (Action::ToggleActionCamera, "toggle_action_camera"), (Action::ShowCursor, "show_cursor"),
-    (Action::Menu, "menu"), (Action::Map, "map"), (Action::Inventory, "inventory"),
+    (Action::Rotation, "rotation"),
+    (Action::Attack, "attack"),
+    (Action::LockTarget, "lock_target"),
+    (Action::Jump, "jump"),
+    (Action::Dodge, "dodge"),
+    (Action::Interact, "interact"),
+    (Action::Sprint, "sprint"),
+    (Action::TargetNext, "target_next"),
+    (Action::TargetPrevious, "target_previous"),
+    (Action::TargetNearest, "target_nearest"),
+    (Action::ClearTarget, "clear_target"),
+    (Action::ToggleActionCamera, "toggle_action_camera"),
+    (Action::ShowCursor, "show_cursor"),
+    (Action::Menu, "menu"),
+    (Action::Map, "map"),
+    (Action::Inventory, "inventory"),
 ];
 
 impl Action {
     pub fn to_text(self) -> String {
         match self {
             Action::Slot { bar, slot } => format!("slot {bar} {slot}"),
-            a => SIMPLE_ACTIONS.iter().find(|(x, _)| *x == a).unwrap().1.to_string(),
+            a => SIMPLE_ACTIONS
+                .iter()
+                .find(|(x, _)| *x == a)
+                .unwrap()
+                .1
+                .to_string(),
         }
     }
     pub fn parse(t: &str) -> Option<Self> {
         let w: Vec<_> = t.split_whitespace().collect();
         match w.as_slice() {
-            ["slot", bar, slot] => Some(Action::Slot { bar: bar.parse().ok()?, slot: slot.parse().ok()? }),
-            [name] => SIMPLE_ACTIONS.iter().find(|(_, s)| s == name).map(|(a, _)| *a),
+            ["slot", bar, slot] => Some(Action::Slot {
+                bar: bar.parse().ok()?,
+                slot: slot.parse().ok()?,
+            }),
+            [name] => SIMPLE_ACTIONS
+                .iter()
+                .find(|(_, s)| s == name)
+                .map(|(a, _)| *a),
             _ => None,
         }
     }
@@ -197,33 +321,75 @@ impl Action {
 
 impl Source {
     pub fn to_text(&self) -> String {
-        match self { Source::Key(k) => format!("key:{k}"), Source::Mouse(b) => format!("mouse:{b}"), Source::Pad(b) => format!("pad:{}", b.name()) }
+        match self {
+            Source::Key(k) => format!("key:{k}"),
+            Source::Mouse(b) => format!("mouse:{b}"),
+            Source::Pad(b) => format!("pad:{}", b.name()),
+        }
     }
     pub fn parse(t: &str) -> Option<Self> {
         let (kind, v) = t.split_once(':')?;
-        match kind { "key" => Some(Source::Key(v.into())), "mouse" => v.parse().ok().map(Source::Mouse), "pad" => PadButton::from_name(v).map(Source::Pad), _ => None }
+        match kind {
+            "key" => Some(Source::Key(v.into())),
+            "mouse" => v.parse().ok().map(Source::Mouse),
+            "pad" => PadButton::from_name(v).map(Source::Pad),
+            _ => None,
+        }
     }
 }
 
 fn modifiers_text(m: Modifiers) -> &'static str {
-    match (m.lt, m.rt) { (false, false) => "none", (true, false) => "lt", (false, true) => "rt", (true, true) => "both" }
+    match (m.lt, m.rt) {
+        (false, false) => "none",
+        (true, false) => "lt",
+        (false, true) => "rt",
+        (true, true) => "both",
+    }
 }
 fn parse_modifiers(t: &str) -> Option<Modifiers> {
-    Some(match t { "none" => Modifiers::default(), "lt" => Modifiers { lt: true, rt: false }, "rt" => Modifiers { lt: false, rt: true }, "both" => Modifiers { lt: true, rt: true }, _ => return None })
+    Some(match t {
+        "none" => Modifiers::default(),
+        "lt" => Modifiers {
+            lt: true,
+            rt: false,
+        },
+        "rt" => Modifiers {
+            lt: false,
+            rt: true,
+        },
+        "both" => Modifiers { lt: true, rt: true },
+        _ => return None,
+    })
 }
 
 #[derive(Debug, PartialEq)]
-pub struct ProfileError { pub line: usize, pub message: String }
+pub struct ProfileError {
+    pub line: usize,
+    pub message: String,
+}
 
 impl Profile {
     /// The profile as text, sorted so saving the same profile twice gives
     /// the same file.
     pub fn to_text(&self) -> String {
-        let mut out = format!("dead_zone {}\nlook_speed {}\nchord {}\n", self.dead_zone, self.look_speed, modifiers_text(self.chord_triggers));
-        let mut binds: Vec<_> = self.binds.iter().map(|(b, a)| {
-            let when = if b.when == Modifiers::default() { String::new() } else { format!(" {}", modifiers_text(b.when)) };
-            format!("bind {}{} = {}\n", b.source.to_text(), when, a.to_text())
-        }).collect();
+        let mut out = format!(
+            "dead_zone {}\nlook_speed {}\nchord {}\n",
+            self.dead_zone,
+            self.look_speed,
+            modifiers_text(self.chord_triggers)
+        );
+        let mut binds: Vec<_> = self
+            .binds
+            .iter()
+            .map(|(b, a)| {
+                let when = if b.when == Modifiers::default() {
+                    String::new()
+                } else {
+                    format!(" {}", modifiers_text(b.when))
+                };
+                format!("bind {}{} = {}\n", b.source.to_text(), when, a.to_text())
+            })
+            .collect();
         binds.sort();
         out.extend(binds);
         out
@@ -235,19 +401,49 @@ impl Profile {
         let mut p = Profile::default();
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap().trim();
-            if line.is_empty() { continue; }
-            let err = |m: &str| ProfileError { line: n + 1, message: m.into() };
-            let (key, rest) = line.split_once(' ').ok_or_else(|| err("expected a setting and a value"))?;
+            if line.is_empty() {
+                continue;
+            }
+            let err = |m: &str| ProfileError {
+                line: n + 1,
+                message: m.into(),
+            };
+            let (key, rest) = line
+                .split_once(' ')
+                .ok_or_else(|| err("expected a setting and a value"))?;
             match key {
-                "dead_zone" => p.dead_zone = rest.trim().parse().map_err(|_| err("dead_zone needs a number"))?,
-                "look_speed" => p.look_speed = rest.trim().parse().map_err(|_| err("look_speed needs a number"))?,
-                "chord" => p.chord_triggers = parse_modifiers(rest.trim()).ok_or_else(|| err("chord is lt, rt, both or none"))?,
+                "dead_zone" => {
+                    p.dead_zone = rest
+                        .trim()
+                        .parse()
+                        .map_err(|_| err("dead_zone needs a number"))?
+                }
+                "look_speed" => {
+                    p.look_speed = rest
+                        .trim()
+                        .parse()
+                        .map_err(|_| err("look_speed needs a number"))?
+                }
+                "chord" => {
+                    p.chord_triggers = parse_modifiers(rest.trim())
+                        .ok_or_else(|| err("chord is lt, rt, both or none"))?
+                }
                 "bind" => {
-                    let (lhs, action) = rest.split_once('=').ok_or_else(|| err("bind needs `=`"))?;
+                    let (lhs, action) =
+                        rest.split_once('=').ok_or_else(|| err("bind needs `=`"))?;
                     let mut w = lhs.split_whitespace();
-                    let source = w.next().and_then(Source::parse).ok_or_else(|| err("unknown input, e.g. key:KeyR, mouse:0, pad:south"))?;
-                    let when = match w.next() { None => Modifiers::default(), Some(m) => parse_modifiers(m).ok_or_else(|| err("modifier is lt, rt or both"))? };
-                    let action = Action::parse(action.trim()).ok_or_else(|| err("unknown action"))?;
+                    let source = w
+                        .next()
+                        .and_then(Source::parse)
+                        .ok_or_else(|| err("unknown input, e.g. key:KeyR, mouse:0, pad:south"))?;
+                    let when = match w.next() {
+                        None => Modifiers::default(),
+                        Some(m) => {
+                            parse_modifiers(m).ok_or_else(|| err("modifier is lt, rt or both"))?
+                        }
+                    };
+                    let action =
+                        Action::parse(action.trim()).ok_or_else(|| err("unknown action"))?;
                     p.binds.insert(Binding { source, when }, action);
                 }
                 _ => return Err(err(&format!("unknown setting `{key}`"))),
@@ -281,7 +477,11 @@ pub struct Frame {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Device { #[default] KeyboardMouse, Gamepad }
+pub enum Device {
+    #[default]
+    KeyboardMouse,
+    Gamepad,
+}
 
 /// Turns device state into `Frame`s.
 #[derive(Default)]
@@ -301,7 +501,12 @@ pub struct Mapper {
 const TRIGGER_HELD: f32 = 0.5;
 
 impl Mapper {
-    pub fn new(profiles: Vec<Profile>) -> Self { Mapper { profiles, ..Default::default() } }
+    pub fn new(profiles: Vec<Profile>) -> Self {
+        Mapper {
+            profiles,
+            ..Default::default()
+        }
+    }
 
     fn modifiers(&self) -> Modifiers {
         let chord = |f: fn(&Modifiers) -> bool| self.profiles.iter().any(|p| f(&p.chord_triggers));
@@ -314,21 +519,40 @@ impl Mapper {
 
     fn lookup(&self, source: &Source) -> Option<Action> {
         // Keyboard and mouse ignore pad chords.
-        let when = if matches!(source, Source::Pad(_)) { self.modifiers() } else { Modifiers::default() };
-        self.profiles.iter().find_map(|p| p.binds.get(&Binding { source: source.clone(), when }).copied())
+        let when = if matches!(source, Source::Pad(_)) {
+            self.modifiers()
+        } else {
+            Modifiers::default()
+        };
+        self.profiles.iter().find_map(|p| {
+            p.binds
+                .get(&Binding {
+                    source: source.clone(),
+                    when,
+                })
+                .copied()
+        })
     }
 
     fn device(&mut self, s: &Source) {
-        self.frame.last_device = if matches!(s, Source::Pad(_)) { Device::Gamepad } else { Device::KeyboardMouse };
+        self.frame.last_device = if matches!(s, Source::Pad(_)) {
+            Device::Gamepad
+        } else {
+            Device::KeyboardMouse
+        };
     }
 
     pub fn press(&mut self, s: Source) {
         self.device(&s);
-        if !self.down.insert(s.clone()) { return; }
+        if !self.down.insert(s.clone()) {
+            return;
+        }
         if let Some(a) = self.lookup(&s) {
             self.active.insert(s, a);
             // Already held from another device: one action, not two presses.
-            if self.frame.held.insert(a) { self.frame.pressed.push(a); }
+            if self.frame.held.insert(a) {
+                self.frame.pressed.push(a);
+            }
         }
     }
 
@@ -336,15 +560,23 @@ impl Mapper {
         self.down.remove(&s);
         if let Some(a) = self.active.remove(&s) {
             self.frame.released.push(a);
-            if !self.active.values().any(|x| *x == a) { self.frame.held.remove(&a); }
+            if !self.active.values().any(|x| *x == a) {
+                self.frame.held.remove(&a);
+            }
         }
     }
 
     pub fn axis(&mut self, a: PadAxis, v: f32) {
-        if v.abs() > 0.3 { self.frame.last_device = Device::Gamepad; }
+        if v.abs() > 0.3 {
+            self.frame.last_device = Device::Gamepad;
+        }
         let before = self.axes.insert(a, v).unwrap_or(0.0);
         // Analog triggers act as buttons past the halfway point.
-        let button = match a { PadAxis::LeftTrigger => Some(PadButton::LeftTrigger), PadAxis::RightTrigger => Some(PadButton::RightTrigger), _ => None };
+        let button = match a {
+            PadAxis::LeftTrigger => Some(PadButton::LeftTrigger),
+            PadAxis::RightTrigger => Some(PadButton::RightTrigger),
+            _ => None,
+        };
         if let Some(b) = button {
             match (before > TRIGGER_HELD, v > TRIGGER_HELD) {
                 (false, true) => self.press(Source::Pad(b)),
@@ -354,25 +586,50 @@ impl Mapper {
         }
     }
     /// WASD-style movement from the platform layer, x right / y forward.
-    pub fn key_movement(&mut self, x: f32, y: f32) { self.keys_move = (x, y); }
-    pub fn mouse_motion(&mut self, dx: f32, dy: f32) { self.mouse.0 += dx; self.mouse.1 += dy; self.frame.last_device = Device::KeyboardMouse; }
+    pub fn key_movement(&mut self, x: f32, y: f32) {
+        self.keys_move = (x, y);
+    }
+    pub fn mouse_motion(&mut self, dx: f32, dy: f32) {
+        self.mouse.0 += dx;
+        self.mouse.1 += dy;
+        self.frame.last_device = Device::KeyboardMouse;
+    }
 
     /// This frame's actions. Pressed and released lists start empty again.
     pub fn finish(&mut self, dt: f32) -> Frame {
-        let dead = self.profiles.iter().map(|p| p.dead_zone).fold(0.0, f32::max);
-        let look_speed = self.profiles.iter().map(|p| p.look_speed).fold(1.0, f32::max);
+        let dead = self
+            .profiles
+            .iter()
+            .map(|p| p.dead_zone)
+            .fold(0.0, f32::max);
+        let look_speed = self
+            .profiles
+            .iter()
+            .map(|p| p.look_speed)
+            .fold(1.0, f32::max);
         let stick = |x: f32, y: f32| radial_dead_zone(x, y, dead);
         let ax = |a| self.axes.get(&a).copied().unwrap_or(0.0);
         let (mx, my) = stick(ax(PadAxis::LeftX), ax(PadAxis::LeftY));
         let (kx, ky) = self.keys_move;
         let (x, y) = (mx + kx, my + ky);
         let len = (x * x + y * y).sqrt();
-        self.frame.movement = if len > 1.0 { (x / len, y / len) } else { (x, y) };
+        self.frame.movement = if len > 1.0 {
+            (x / len, y / len)
+        } else {
+            (x, y)
+        };
         let (rx, ry) = stick(ax(PadAxis::RightX), ax(PadAxis::RightY));
-        self.frame.look = (self.mouse.0 * 0.0025 + rx * look_speed * dt, self.mouse.1 * 0.0025 + ry * look_speed * dt);
+        self.frame.look = (
+            self.mouse.0 * 0.0025 + rx * look_speed * dt,
+            self.mouse.1 * 0.0025 + ry * look_speed * dt,
+        );
         self.mouse = (0.0, 0.0);
         self.frame.modifiers = self.modifiers();
-        let next = Frame { held: self.frame.held.clone(), last_device: self.frame.last_device, ..Default::default() };
+        let next = Frame {
+            held: self.frame.held.clone(),
+            last_device: self.frame.last_device,
+            ..Default::default()
+        };
         std::mem::replace(&mut self.frame, next)
     }
 }
@@ -380,7 +637,9 @@ impl Mapper {
 /// A radial dead zone, rescaled so motion starts smoothly at its edge.
 pub fn radial_dead_zone(x: f32, y: f32, dead: f32) -> (f32, f32) {
     let len = (x * x + y * y).sqrt();
-    if len <= dead || len == 0.0 { return (0.0, 0.0); }
+    if len <= dead || len == 0.0 {
+        return (0.0, 0.0);
+    }
     let scaled = ((len - dead) / (1.0 - dead)).min(1.0);
     (x / len * scaled, y / len * scaled)
 }
@@ -394,7 +653,10 @@ mod tests {
     fn chords_pick_bars() {
         let mut m = Mapper::new(vec![Profile::gamepad()]);
         m.press(Source::Pad(South));
-        assert_eq!(m.finish(0.016).pressed, vec![Action::Slot { bar: 0, slot: 0 }]);
+        assert_eq!(
+            m.finish(0.016).pressed,
+            vec![Action::Slot { bar: 0, slot: 0 }]
+        );
         m.release(Source::Pad(South));
         m.axis(PadAxis::LeftTrigger, 1.0);
         m.press(Source::Pad(North));
@@ -404,7 +666,10 @@ mod tests {
         // Letting go of the trigger first still releases bar 1's slot.
         m.axis(PadAxis::LeftTrigger, 0.0);
         m.release(Source::Pad(North));
-        assert_eq!(m.finish(0.016).released, vec![Action::Slot { bar: 1, slot: 3 }]);
+        assert_eq!(
+            m.finish(0.016).released,
+            vec![Action::Slot { bar: 1, slot: 3 }]
+        );
     }
 
     #[test]
@@ -415,11 +680,17 @@ mod tests {
         assert_eq!(f.pressed, vec![Action::Attack]);
         assert!(!f.modifiers.rt, "the right trigger is no modifier here");
         m.press(Source::Pad(West));
-        assert_eq!(m.finish(0.016).pressed, vec![Action::Slot { bar: 0, slot: 2 }]);
+        assert_eq!(
+            m.finish(0.016).pressed,
+            vec![Action::Slot { bar: 0, slot: 2 }]
+        );
         m.release(Source::Pad(West));
         m.axis(PadAxis::LeftTrigger, 1.0);
         m.press(Source::Pad(West));
-        assert_eq!(m.finish(0.016).pressed, vec![Action::Slot { bar: 1, slot: 2 }]);
+        assert_eq!(
+            m.finish(0.016).pressed,
+            vec![Action::Slot { bar: 1, slot: 2 }]
+        );
         m.axis(PadAxis::RightTrigger, 0.1);
         assert_eq!(m.finish(0.016).released, vec![Action::Attack]);
     }
@@ -436,7 +707,11 @@ mod tests {
 
     #[test]
     fn profiles_round_trip_as_text() {
-        for p in [Profile::keyboard_mouse(), Profile::gamepad(), Profile::gamepad_action()] {
+        for p in [
+            Profile::keyboard_mouse(),
+            Profile::gamepad(),
+            Profile::gamepad_action(),
+        ] {
             let text = p.to_text();
             let back = Profile::parse(&text).unwrap();
             assert_eq!(back.binds, p.binds);
@@ -450,9 +725,16 @@ mod tests {
     #[test]
     fn rebinding_moves_an_action() {
         let mut p = Profile::gamepad_action();
-        let old = p.rebind(Action::Rotation, Source::Pad(RightBumper), Modifiers::default());
+        let old = p.rebind(
+            Action::Rotation,
+            Source::Pad(RightBumper),
+            Modifiers::default(),
+        );
         assert_eq!(old, Some(Action::Dodge), "dodge lost its button");
-        assert_eq!(p.binds.values().filter(|a| **a == Action::Rotation).count(), 1);
+        assert_eq!(
+            p.binds.values().filter(|a| **a == Action::Rotation).count(),
+            1
+        );
     }
 
     #[test]
@@ -461,7 +743,8 @@ mod tests {
         let (x, _) = radial_dead_zone(1.0, 0.0, 0.15);
         assert!((x - 1.0).abs() < 1e-6);
         let mut m = Mapper::new(vec![Profile::gamepad()]);
-        m.axis(PadAxis::LeftX, 1.0); m.axis(PadAxis::LeftY, 1.0);
+        m.axis(PadAxis::LeftX, 1.0);
+        m.axis(PadAxis::LeftY, 1.0);
         let (x, y) = m.finish(0.016).movement;
         assert!(((x * x + y * y).sqrt() - 1.0).abs() < 1e-5);
     }
