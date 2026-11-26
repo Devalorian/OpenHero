@@ -1,0 +1,131 @@
+//! The mod folder, after KOTOR's `Override`: loose files that replace the
+//! game's own. Three ways to name what a file replaces, tried in order:
+//!
+//! 1. **By hash:** a file named by the 16 hex digits of a name hash, with
+//!    any extension (`0123456789abcdef.dds`). For files the hash
+//!    dictionary can't name yet, and it survives renames between patches.
+//! 2. **Nested:** a file at the same path as in the archives
+//!    (`override/resources/art/.../x.dds` replaces `/resources/art/.../x.dds`).
+//!    Always exact. A nested path the game doesn't have is added as a new file.
+//! 3. **Flat, KOTOR style:** a file directly in the folder replaces the
+//!    game file of the same name (`override/x.dds`), when exactly one known
+//!    name ends that way; otherwise it is reported and ignored. Flat
+//!    matching needs a loaded hash dictionary.
+//!
+//! The folder belongs to OpenHero, not to the game: `OPENHERO_OVERRIDE`,
+//! else the platform's data folder (`%APPDATA%\OpenHero\override`,
+//! `~/Library/Application Support/OpenHero/override`,
+//! `~/.local/share/OpenHero/override`). Files are read from disk when
+//! asked for; nothing is copied.
+
+use crate::{Notice, hash};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// One loose file standing in for a game file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loose {
+    pub path: PathBuf,
+    pub size: u32,
+    /// FNV-1a of the contents, so caches and co-op peers see a changed mod.
+    pub checksum: u32,
+}
+
+impl Loose {
+    pub fn read(&self) -> Result<Vec<u8>, crate::myp::Error> {
+        std::fs::read(&self.path).map_err(|e| crate::myp::Error::Io(format!("{}: {e}", self.path.display())))
+    }
+}
+
+pub fn default_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("OPENHERO_OVERRIDE") { return Some(PathBuf::from(p)); }
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    };
+    base.map(|b| b.join("OpenHero").join("override"))
+}
+
+fn fnv32(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5u32, |h, b| (h ^ *b as u32).wrapping_mul(0x0100_0193))
+}
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort();
+    for p in entries {
+        let hidden = p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
+        if hidden { continue; }
+        if p.is_dir() { walk(&p, out) } else { out.push(p) }
+    }
+}
+
+fn hash_name(p: &Path) -> Option<u64> {
+    let stem = p.file_stem()?.to_str()?;
+    (stem.len() == 16).then(|| u64::from_str_radix(stem, 16).ok()).flatten()
+}
+
+/// Scans `dir`: what each file replaces, and anything to tell the player.
+/// A folder that doesn't exist is no mods, not an error.
+pub fn scan(dir: &Path, names: &HashMap<u64, String>) -> (HashMap<u64, Loose>, Vec<Notice>) {
+    let mut files = vec![];
+    walk(dir, &mut files);
+    // Basename to every known full name, for flat files.
+    let mut by_base: HashMap<String, Vec<&str>> = HashMap::new();
+    for n in names.values() {
+        let base = n.rsplit('/').next().unwrap_or(n).to_ascii_lowercase();
+        by_base.entry(base).or_default().push(n);
+    }
+    let mut map = HashMap::new();
+    let mut notices = vec![];
+    for f in files {
+        let Ok(rel) = f.strip_prefix(dir) else { continue };
+        let flat = rel.components().count() == 1;
+        let target = if let Some(h) = hash_name(&f) {
+            Some(h)
+        } else if !flat {
+            let path = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+            Some(hash::file_hash(&path))
+        } else {
+            let base = f.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+            match by_base.get(&base).map(|v| v.as_slice()) {
+                Some([one]) => Some(hash::file_hash(one)),
+                Some(many) => {
+                    let mut candidates: Vec<String> = many.iter().map(|s| s.to_string()).collect();
+                    candidates.sort();
+                    notices.push(Notice::OverrideAmbiguous { file: f.clone(), candidates });
+                    None
+                }
+                None => {
+                    notices.push(Notice::OverrideUnmatched { file: f.clone() });
+                    None
+                }
+            }
+        };
+        let Some(h) = target else { continue };
+        let Ok(bytes) = std::fs::read(&f) else { continue };
+        // An exact (nested or hash) file beats a flat one for the same target.
+        if flat && map.contains_key(&h) { continue; }
+        map.insert(h, Loose { path: f, size: bytes.len() as u32, checksum: fnv32(&bytes) });
+    }
+    (map, notices)
+}
+
+/// One number for the whole mod set, for the manifest and co-op checks.
+pub fn fingerprint(map: &HashMap<u64, Loose>) -> u64 {
+    let mut rows: Vec<_> = map.iter().map(|(h, l)| (*h, l.size, l.checksum)).collect();
+    rows.sort();
+    rows.iter().fold(0xcbf2_9ce4_8422_2325u64, |acc, (h, s, c)| {
+        let mut x = acc;
+        for b in h.to_le_bytes().iter().chain(&s.to_le_bytes()).chain(&c.to_le_bytes()) {
+            x ^= *b as u64;
+            x = x.wrapping_mul(0x100_0000_01b3);
+        }
+        x
+    })
+}

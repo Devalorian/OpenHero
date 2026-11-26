@@ -102,3 +102,17 @@ Not a priority, but keep the UI and bars shaped so it can be added.
   option to fill them from the imported first bars.
 - Build the HUD with this in mind: element positions as data (anchor,
   offset, scale), not code, so an import is a file, as profiles are.
+
+## 6. Mods: the override folder
+
+Loose files in OpenHero's own override folder win over every archive
+(`tor_vfs::overrides`; the folder and naming rules are in the README).
+
+- The game's install is never written to; the folder is OpenHero's.
+- Flat files (KOTOR style) are matched by file name only when exactly one
+  game file has that name; nested paths and hash names are exact. Problems
+  are `Notice`s, shown by `tor check`, never fatal.
+- Mods enter the manifest (`override` line), so caches rebuild and co-op
+  peers can be told their mods differ before the sim could diverge.
+- `Install::rescan_overrides` reads the folder again, for an in-game mod
+  list or reloading while modding.

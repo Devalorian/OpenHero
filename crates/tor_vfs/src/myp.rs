@@ -39,6 +39,8 @@ pub enum Error {
     Unsupported(u16),
     Inflate(String),
     SizeMismatch { want: u32, got: usize },
+    /// An override file could not be read from disk.
+    Io(String),
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{self:?}") }

@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use tor_vfs::{hash, Install};
 
 fn usage() -> ! {
-    eprintln!("usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path> [--out dir]   (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch and version report)\n\nThe install is $SWTOR_DIR or the usual Steam folder.");
+    eprintln!("usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path> [--out dir]   (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch and version report)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.");
     std::process::exit(2)
 }
 
 fn open(names: Option<&str>) -> Install {
-    let root = Install::find().unwrap_or_else(|| { eprintln!("no SWTOR install found; set SWTOR_DIR"); std::process::exit(1) });
+    let root = Install::find().unwrap_or_else(|| { eprintln!("no game install found; set OPENHERO_GAME_DIR"); std::process::exit(1) });
     let mut i = Install::open(&root).unwrap_or_else(|e| { eprintln!("{}: {e}", root.display()); std::process::exit(1) });
     if let Some(d) = names {
         let n = i.load_names(&std::fs::read_to_string(d).expect("hash dictionary"));
@@ -37,6 +37,11 @@ fn main() {
                 if filter.as_ref().is_some_and(|f| !shown.to_ascii_lowercase().contains(f)) { continue; }
                 println!("{:>10}  {:?}  {}  [{}]", l.entry.size, l.entry.compression, shown,
                     i.archive_path(l.archive).file_name().unwrap().to_string_lossy());
+            }
+            for (h, o) in i.overridden() {
+                let shown = i.name(*h).map(str::to_string).unwrap_or_else(|| format!("{h:016x}"));
+                if filter.as_ref().is_some_and(|f| !shown.to_ascii_lowercase().contains(f)) { continue; }
+                println!("{:>10}  Loose  {}  [override: {}]", o.size, shown, o.path.display());
             }
             eprintln!("{} entries", i.len());
         }
