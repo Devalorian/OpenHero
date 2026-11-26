@@ -1,0 +1,1113 @@
+//! The combat mechanics SWTOR's abilities need and KJK's sim lacks:
+//! damage and healing over time, cast bars and channels, interrupts,
+//! cooldowns scaled by alacrity, threat with taunts and guarding, executes,
+//! class resources (Focus, Centering) and timed buffs.
+//!
+//! Written the way KJK's sim keeps numbers (`docs/COMBAT.md`): hit points
+//! in whole hundredths (`Centi`), times in milliseconds, no randomness and
+//! no floating point, so every machine in a session works out the same
+//! result. Each piece is a plain state machine: the sim calls it with the
+//! time and the facts (who was hit, who is in range), and it answers with
+//! events for the sim to apply through its own damage path (guards, the
+//! landing share, Force protect...). None of it touches KJK's types.
+
+/// Hit points (and other pools) in hundredths.
+pub type Centi = i64;
+/// Milliseconds on the sim's clock.
+pub type Ms = u64;
+/// A character, as the sim numbers them.
+pub type Id = u32;
+/// An ability, as the SWTOR layer numbers them (its `abl.*` node, say).
+pub type Ability = u32;
+
+/// Time scaled by a pace in percent (100 normal, 110 is 10% alacrity):
+/// `ms × 100 ÷ pace`, rounded to the nearest millisecond.
+pub fn paced(ms: Ms, pace_percent: u32) -> Ms {
+    let pace = u64::from(pace_percent.max(1));
+    (ms * 100 + pace / 2) / pace
+}
+
+// ---------------------------------------------------------------------
+// Damage and healing over time
+// ---------------------------------------------------------------------
+
+/// Whether an over-time effect hurts or heals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    Damage,
+    Heal,
+}
+
+/// An effect that ticks on its target: a damage-over-time (Rupture, Mind
+/// Crush, Sever Force) or a heal-over-time (Rejuvenate).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverTime {
+    pub ability: Ability,
+    pub source: Id,
+    pub target: Id,
+    pub flow: Flow,
+    /// Per tick, before the target's guards.
+    pub per_tick: Centi,
+    /// KOTOR's damage type row the sim guards it by (none for a heal).
+    pub damage_type: Option<u8>,
+    pub interval: Ms,
+    /// Ticks still to come.
+    pub ticks_left: u32,
+    pub next_at: Ms,
+}
+
+/// One tick for the sim to apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tick {
+    pub at: Ms,
+    pub ability: Ability,
+    pub source: Id,
+    pub target: Id,
+    pub flow: Flow,
+    pub amount: Centi,
+    pub damage_type: Option<u8>,
+}
+
+/// What happens when an effect lands on a target that already has it from
+/// the same source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reapply {
+    /// The tick count starts again; the next tick keeps its time, so a
+    /// refresh never delays or hurries a tick (SWTOR's usual rule [verify]).
+    Refresh,
+    /// The new application stands beside the old.
+    Stack,
+}
+
+/// Every over-time effect running, in the order they were applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OverTimes {
+    pub running: Vec<OverTime>,
+}
+
+impl OverTimes {
+    /// Lays an effect: `ticks` ticks every `interval`, the first one
+    /// `interval` after `now` (or at once with `tick_now`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply(
+        &mut self,
+        now: Ms,
+        (ability, source, target): (Ability, Id, Id),
+        flow: Flow,
+        per_tick: Centi,
+        damage_type: Option<u8>,
+        (interval, ticks, tick_now): (Ms, u32, bool),
+        reapply: Reapply,
+    ) {
+        let interval = interval.max(1);
+        if reapply == Reapply::Refresh
+            && let Some(old) = self
+                .running
+                .iter_mut()
+                .find(|e| e.ability == ability && e.source == source && e.target == target)
+        {
+            old.ticks_left = ticks;
+            old.per_tick = per_tick;
+            old.interval = interval;
+            return;
+        }
+        self.running.push(OverTime {
+            ability,
+            source,
+            target,
+            flow,
+            per_tick,
+            damage_type,
+            interval,
+            ticks_left: ticks,
+            next_at: if tick_now { now } else { now + interval },
+        });
+    }
+
+    /// The ticks due up to `now`, in time order (ties in the order the
+    /// effects were applied). Effects with no ticks left are dropped.
+    pub fn advance(&mut self, now: Ms) -> Vec<Tick> {
+        let mut due = Vec::new();
+        for (order, effect) in self.running.iter_mut().enumerate() {
+            while effect.ticks_left > 0 && effect.next_at <= now {
+                due.push((
+                    effect.next_at,
+                    order,
+                    Tick {
+                        at: effect.next_at,
+                        ability: effect.ability,
+                        source: effect.source,
+                        target: effect.target,
+                        flow: effect.flow,
+                        amount: effect.per_tick,
+                        damage_type: effect.damage_type,
+                    },
+                ));
+                effect.ticks_left -= 1;
+                effect.next_at += effect.interval;
+            }
+        }
+        self.running.retain(|e| e.ticks_left > 0);
+        due.sort_by_key(|(at, order, _)| (*at, *order));
+        due.into_iter().map(|(_, _, tick)| tick).collect()
+    }
+
+    /// Ends every effect on `target` (it died, or was cleansed: pass a
+    /// `flow` to end only those).
+    pub fn clear(&mut self, target: Id, flow: Option<Flow>) {
+        self.running
+            .retain(|e| e.target != target || flow.is_some_and(|f| f != e.flow));
+    }
+}
+
+// ---------------------------------------------------------------------
+// Cast bars, channels and interrupts
+// ---------------------------------------------------------------------
+
+/// How an ability runs once started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activation {
+    /// A cast bar: the ability fires when it fills (Disturbance).
+    Cast { ms: Ms },
+    /// A channel: it fires every `interval` while it runs (Telekinetic
+    /// Throw, Healing Trance), `ticks` times in all, the first at once.
+    Channel { interval: Ms, ticks: u32 },
+}
+
+/// An activation under way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Activating {
+    pub ability: Ability,
+    pub caster: Id,
+    pub target: Option<Id>,
+    pub activation: Activation,
+    pub started: Ms,
+    /// When it fills (a cast) or its last tick falls (a channel), after
+    /// the caster's pace.
+    pub ends: Ms,
+    pub interruptible: bool,
+    /// Ticks already fired (a channel).
+    pub fired: u32,
+    pace_percent: u32,
+}
+
+/// What an activation did since the last look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastEvent {
+    /// A cast filled: apply the ability.
+    Fired {
+        ability: Ability,
+        caster: Id,
+        target: Option<Id>,
+        at: Ms,
+    },
+    /// A channel ticked (`tick` from 0).
+    Ticked {
+        ability: Ability,
+        caster: Id,
+        target: Option<Id>,
+        at: Ms,
+        tick: u32,
+    },
+    /// It ended without firing (moved, interrupted, stunned, cancelled).
+    Broken {
+        ability: Ability,
+        caster: Id,
+        at: Ms,
+        why: Break,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Break {
+    Moved,
+    Interrupted,
+    Held,
+    Cancelled,
+}
+
+/// A caster's activation, its cooldowns and its interrupt lockouts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Caster {
+    pub id: Id,
+    pub activating: Option<Activating>,
+    /// (ability, ready again at).
+    pub cooldowns: Vec<(Ability, Ms)>,
+    /// (ability, usable again at): what an interrupt locked.
+    pub locked: Vec<(Ability, Ms)>,
+}
+
+/// Why an ability could not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    Busy,
+    Cooling { ready_at: Ms },
+    Locked { until: Ms },
+}
+
+impl Caster {
+    pub fn new(id: Id) -> Caster {
+        Caster {
+            id,
+            ..Caster::default()
+        }
+    }
+
+    /// When `ability` is next ready, if it is cooling down or locked.
+    pub fn ready_at(&self, ability: Ability, now: Ms) -> Option<Refused> {
+        if let Some(&(_, until)) = self.locked.iter().find(|(a, t)| *a == ability && *t > now) {
+            return Some(Refused::Locked { until });
+        }
+        self.cooldowns
+            .iter()
+            .find(|(a, t)| *a == ability && *t > now)
+            .map(|&(_, ready_at)| Refused::Cooling { ready_at })
+    }
+
+    /// Starts a cooldown of `base` ms, shortened by the caster's pace.
+    pub fn start_cooldown(&mut self, ability: Ability, now: Ms, base: Ms, pace_percent: u32) {
+        let ready = now + paced(base, pace_percent);
+        self.cooldowns.retain(|(a, _)| *a != ability);
+        self.cooldowns.push((ability, ready));
+    }
+
+    /// Starts `ability`. A cast or channel's length is shortened by the
+    /// caster's pace (alacrity).
+    pub fn start(
+        &mut self,
+        now: Ms,
+        ability: Ability,
+        target: Option<Id>,
+        activation: Activation,
+        interruptible: bool,
+        pace_percent: u32,
+    ) -> Result<(), Refused> {
+        if self.activating.is_some() {
+            return Err(Refused::Busy);
+        }
+        if let Some(refused) = self.ready_at(ability, now) {
+            return Err(refused);
+        }
+        let ends = now
+            + match activation {
+                Activation::Cast { ms } => paced(ms, pace_percent),
+                Activation::Channel { interval, ticks } => {
+                    paced(interval, pace_percent) * u64::from(ticks.saturating_sub(1))
+                }
+            };
+        self.activating = Some(Activating {
+            ability,
+            caster: self.id,
+            target,
+            activation,
+            started: now,
+            ends,
+            interruptible,
+            fired: 0,
+            pace_percent,
+        });
+        Ok(())
+    }
+
+    /// What the activation did up to `now`.
+    pub fn advance(&mut self, now: Ms) -> Vec<CastEvent> {
+        let mut events = Vec::new();
+        let Some(mut a) = self.activating else {
+            return events;
+        };
+        match a.activation {
+            Activation::Cast { .. } => {
+                if now >= a.ends {
+                    events.push(CastEvent::Fired {
+                        ability: a.ability,
+                        caster: a.caster,
+                        target: a.target,
+                        at: a.ends,
+                    });
+                    self.activating = None;
+                }
+            }
+            Activation::Channel { interval, ticks } => {
+                let step = paced(interval, a.pace_percent);
+                while a.fired < ticks {
+                    let at = a.started + step * u64::from(a.fired);
+                    if at > now {
+                        break;
+                    }
+                    events.push(CastEvent::Ticked {
+                        ability: a.ability,
+                        caster: a.caster,
+                        target: a.target,
+                        at,
+                        tick: a.fired,
+                    });
+                    a.fired += 1;
+                }
+                self.activating = (a.fired < ticks).then_some(a);
+            }
+        }
+        events
+    }
+
+    /// Ends the activation without firing (what is left of a channel).
+    pub fn break_off(&mut self, now: Ms, why: Break) -> Option<CastEvent> {
+        let a = self.activating.take()?;
+        Some(CastEvent::Broken {
+            ability: a.ability,
+            caster: a.caster,
+            at: now,
+            why,
+        })
+    }
+
+    /// Another's interrupt (Force Kick, Mind Snap) lands: an interruptible
+    /// activation breaks, and its ability is locked for `lockout` ms. `None`
+    /// when there was nothing to interrupt (the interrupter's cooldown is
+    /// spent either way, as the sim decides).
+    pub fn interrupt(&mut self, now: Ms, lockout: Ms) -> Option<CastEvent> {
+        let a = self.activating.filter(|a| a.interruptible)?;
+        self.locked.retain(|(ability, _)| *ability != a.ability);
+        self.locked.push((a.ability, now + lockout));
+        self.break_off(now, Break::Interrupted)
+    }
+
+    /// How full the cast bar is, in thousandths (for the HUD).
+    pub fn bar(&self, now: Ms) -> Option<u32> {
+        let a = self.activating?;
+        let span = a.ends.saturating_sub(a.started).max(1);
+        let done = now.saturating_sub(a.started).min(span);
+        let filled = done * 1000 / span;
+        Some(match a.activation {
+            Activation::Cast { .. } => filled as u32,
+            // A channel's bar empties as it runs.
+            Activation::Channel { .. } => 1000 - filled as u32,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------
+// Threat, taunts and guarding
+// ---------------------------------------------------------------------
+
+/// How much threat each thing makes, in percent of the hundredths dealt
+/// or healed. Placeholders. [verify]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreatRules {
+    pub per_damage: i64,
+    /// Healing's threat, which SWTOR splits among the enemies fighting the
+    /// one healed; here it goes to every table the healed one is on.
+    pub per_heal: i64,
+    /// A tank's stance multiplies its threat.
+    pub tank_stance: i64,
+    /// A new attacker takes the enemy's attention only past this share of
+    /// the current target's threat (SWTOR's 110% rule [verify]).
+    pub switch_at: i64,
+    /// A guarded character makes this share of its normal threat.
+    pub guarded: i64,
+}
+
+impl Default for ThreatRules {
+    fn default() -> ThreatRules {
+        ThreatRules {
+            per_damage: 100,
+            per_heal: 50,
+            tank_stance: 250,
+            switch_at: 110,
+            guarded: 75,
+        }
+    }
+}
+
+/// One enemy's threat table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Threat {
+    /// (character, threat).
+    pub table: Vec<(Id, i64)>,
+    /// Whom it attacks now.
+    pub target: Option<Id>,
+    /// A taunt: whom it must attack, until when.
+    pub forced: Option<(Id, Ms)>,
+}
+
+impl Threat {
+    fn entry(&mut self, who: Id) -> &mut i64 {
+        if let Some(i) = self.table.iter().position(|(id, _)| *id == who) {
+            &mut self.table[i].1
+        } else {
+            self.table.push((who, 0));
+            &mut self.table.last_mut().unwrap().1
+        }
+    }
+
+    pub fn of(&self, who: Id) -> i64 {
+        self.table
+            .iter()
+            .find(|(id, _)| *id == who)
+            .map_or(0, |(_, t)| *t)
+    }
+
+    /// Adds `amount` of threat (already worked out).
+    pub fn add(&mut self, who: Id, amount: i64) {
+        *self.entry(who) += amount.max(0);
+    }
+
+    /// Threat for dealing `damage` (hundredths), with the dealer's stance
+    /// and guard.
+    pub fn damage(
+        &mut self,
+        rules: &ThreatRules,
+        who: Id,
+        damage: Centi,
+        tank: bool,
+        guarded: bool,
+    ) {
+        let mut threat = damage * rules.per_damage / 100;
+        if tank {
+            threat = threat * rules.tank_stance / 100;
+        }
+        if guarded {
+            threat = threat * rules.guarded / 100;
+        }
+        self.add(who, threat);
+    }
+
+    /// A taunt: the taunter's threat rises to the highest on the table,
+    /// and the enemy attacks it until `now + ms`.
+    pub fn taunt(&mut self, who: Id, now: Ms, ms: Ms) {
+        let top = self.table.iter().map(|(_, t)| *t).max().unwrap_or(0);
+        let entry = self.entry(who);
+        *entry = (*entry).max(top);
+        self.forced = Some((who, now + ms));
+        self.target = Some(who);
+    }
+
+    /// Whom the enemy attacks at `now`, among those `alive` (the sim's
+    /// say: dead, gone or out of reach are not).
+    pub fn choose(
+        &mut self,
+        rules: &ThreatRules,
+        now: Ms,
+        alive: impl Fn(Id) -> bool,
+    ) -> Option<Id> {
+        if let Some((who, until)) = self.forced {
+            if now < until && alive(who) {
+                self.target = Some(who);
+                return self.target;
+            }
+            self.forced = None;
+        }
+        let top = self
+            .table
+            .iter()
+            .filter(|(id, _)| alive(*id))
+            .max_by_key(|(_, t)| *t)
+            .copied();
+        self.target = match (self.target.filter(|t| alive(*t)), top) {
+            (Some(current), Some((leader, lead))) if leader != current => {
+                let held = self.of(current);
+                if lead * 100 > held * rules.switch_at {
+                    Some(leader)
+                } else {
+                    Some(current)
+                }
+            }
+            (Some(current), _) => Some(current),
+            (None, top) => top.map(|(id, _)| id),
+        };
+        self.target
+    }
+
+    /// Forgets a character (it died or left the fight).
+    pub fn drop(&mut self, who: Id) {
+        self.table.retain(|(id, _)| *id != who);
+        if self.target == Some(who) {
+            self.target = None;
+        }
+        if self.forced.is_some_and(|(id, _)| id == who) {
+            self.forced = None;
+        }
+    }
+}
+
+/// A guard: the guardian takes a share of the damage aimed at its ward,
+/// while the sim says it is in range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Guard {
+    pub guardian: Id,
+    pub ward: Id,
+    /// The share of each blow on the ward the guardian takes instead, in
+    /// percent (SWTOR's 50 [verify]).
+    pub share: i64,
+}
+
+impl Guard {
+    /// Splits a blow on the ward: (the ward's part, the guardian's part).
+    /// The sim applies each through its guards as its own blow.
+    pub fn split(&self, damage: Centi, in_range: bool) -> (Centi, Centi) {
+        if !in_range {
+            return (damage, 0);
+        }
+        let taken = damage * self.share.clamp(0, 100) / 100;
+        (damage - taken, taken)
+    }
+}
+
+// ---------------------------------------------------------------------
+// Executes
+// ---------------------------------------------------------------------
+
+/// Whether a target is low enough for an execute (Dispatch, Spinning
+/// Strike): at or under `threshold_percent` of its most hit points.
+pub fn can_execute(hp: Centi, max_hp: Centi, threshold_percent: i64) -> bool {
+    max_hp > 0 && hp * 100 <= max_hp * threshold_percent
+}
+
+// ---------------------------------------------------------------------
+// Class resources
+// ---------------------------------------------------------------------
+
+/// A pool that fills or drains over time: Focus, Force, energy, heat.
+/// Amounts in hundredths; the rate is per second, kept exact by carrying
+/// the remainder between steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pool {
+    pub current: Centi,
+    pub max: Centi,
+    /// Hundredths a second (negative drains, as heat cooling does).
+    pub per_second: Centi,
+    last: Ms,
+    carry: i64,
+}
+
+impl Pool {
+    pub fn new(current: Centi, max: Centi, per_second: Centi, now: Ms) -> Pool {
+        Pool {
+            current: current.clamp(0, max),
+            max,
+            per_second,
+            last: now,
+            carry: 0,
+        }
+    }
+
+    /// Moves the pool on to `now`.
+    pub fn advance(&mut self, now: Ms) {
+        let elapsed = now.saturating_sub(self.last) as i64;
+        self.last = self.last.max(now);
+        let total = self.per_second * elapsed + self.carry;
+        let whole = total / 1000;
+        self.carry = total % 1000;
+        self.current = (self.current + whole).clamp(0, self.max);
+        if self.current == self.max || self.current == 0 {
+            self.carry = 0;
+        }
+    }
+
+    /// Spends `cost`, if there is that much; `false` changes nothing.
+    pub fn spend(&mut self, cost: Centi) -> bool {
+        if self.current < cost {
+            return false;
+        }
+        self.current -= cost;
+        true
+    }
+
+    pub fn gain(&mut self, amount: Centi) {
+        self.current = (self.current + amount).clamp(0, self.max);
+    }
+}
+
+/// A stack count that builds and is spent whole: Centering, which a
+/// Sentinel builds by fighting and spends on Zen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stacks {
+    pub count: u32,
+    pub max: u32,
+}
+
+impl Stacks {
+    pub fn add(&mut self, n: u32) {
+        self.count = (self.count + n).min(self.max);
+    }
+
+    /// Spends every stack if it is full (Zen needs 30 [verify]).
+    pub fn spend_full(&mut self) -> bool {
+        if self.count < self.max {
+            return false;
+        }
+        self.count = 0;
+        true
+    }
+}
+
+// ---------------------------------------------------------------------
+// Timed buffs, on one or many (group buffs)
+// ---------------------------------------------------------------------
+
+/// A timed buff or debuff on a character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Buff {
+    pub ability: Ability,
+    pub source: Id,
+    pub target: Id,
+    pub stacks: u32,
+    pub ends: Ms,
+}
+
+/// Every timed buff running.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Buffs {
+    pub running: Vec<Buff>,
+}
+
+impl Buffs {
+    /// Puts `ability` on each of `targets` (a group buff: Transcendence,
+    /// Inspiration) until `now + ms`; on one that has it already, the time
+    /// starts again and the stacks add up to `max_stacks`.
+    pub fn apply(
+        &mut self,
+        now: Ms,
+        ability: Ability,
+        source: Id,
+        targets: &[Id],
+        ms: Ms,
+        max_stacks: u32,
+    ) {
+        for &target in targets {
+            match self
+                .running
+                .iter_mut()
+                .find(|b| b.ability == ability && b.target == target)
+            {
+                Some(b) => {
+                    b.ends = now + ms;
+                    b.stacks = (b.stacks + 1).min(max_stacks.max(1));
+                    b.source = source;
+                }
+                None => self.running.push(Buff {
+                    ability,
+                    source,
+                    target,
+                    stacks: 1,
+                    ends: now + ms,
+                }),
+            }
+        }
+    }
+
+    /// Drops what has run out by `now`, and says which.
+    pub fn advance(&mut self, now: Ms) -> Vec<Buff> {
+        let (ended, kept): (Vec<_>, Vec<_>) = self.running.iter().partition(|b| b.ends <= now);
+        self.running = kept;
+        ended
+    }
+
+    pub fn on(&self, target: Id, ability: Ability) -> Option<&Buff> {
+        self.running
+            .iter()
+            .find(|b| b.target == target && b.ability == ability)
+    }
+}
+
+/// A ground area that ticks on whoever stands in it (Salvation, Forcequake):
+/// the sim says who is inside at each tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroundArea {
+    pub ability: Ability,
+    pub source: Id,
+    pub centre: [i32; 3],
+    /// Radius in the sim's units.
+    pub radius: i32,
+    pub flow: Flow,
+    pub per_tick: Centi,
+    pub interval: Ms,
+    pub ticks_left: u32,
+    pub next_at: Ms,
+}
+
+impl GroundArea {
+    /// The tick times due up to `now`; for each, the sim lists who is
+    /// inside and applies `per_tick` to them.
+    pub fn advance(&mut self, now: Ms) -> Vec<Ms> {
+        let mut due = Vec::new();
+        while self.ticks_left > 0 && self.next_at <= now {
+            due.push(self.next_at);
+            self.ticks_left -= 1;
+            self.next_at += self.interval.max(1);
+        }
+        due
+    }
+
+    /// Whether a point is inside (squared distances, whole units).
+    pub fn holds(&self, at: [i32; 3]) -> bool {
+        let d: i64 = (0..3)
+            .map(|i| i64::from(at[i] - self.centre[i]).pow(2))
+            .sum();
+        d <= i64::from(self.radius).pow(2)
+    }
+
+    pub fn finished(&self) -> bool {
+        self.ticks_left == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pace_shortens_time() {
+        assert_eq!(paced(1500, 100), 1500);
+        assert_eq!(paced(1500, 110), 1364);
+        assert_eq!(paced(1500, 0), 150_000, "a zero pace is read as 1%");
+    }
+
+    #[test]
+    fn dot_ticks_on_time_and_ends() {
+        let mut o = OverTimes::default();
+        o.apply(
+            0,
+            (7, 1, 2),
+            Flow::Damage,
+            300,
+            Some(2),
+            (3000, 6, false),
+            Reapply::Refresh,
+        );
+        assert!(o.advance(2999).is_empty());
+        let ticks = o.advance(18_000);
+        assert_eq!(ticks.len(), 6);
+        assert_eq!(ticks[0].at, 3000);
+        assert_eq!(ticks[5].at, 18_000);
+        assert!(ticks.iter().all(|t| t.amount == 300 && t.target == 2));
+        assert!(o.running.is_empty());
+    }
+
+    #[test]
+    fn refresh_keeps_the_tick_time() {
+        let mut o = OverTimes::default();
+        o.apply(
+            0,
+            (7, 1, 2),
+            Flow::Damage,
+            300,
+            None,
+            (3000, 2, false),
+            Reapply::Refresh,
+        );
+        assert_eq!(o.advance(3000).len(), 1);
+        // Refreshed at 4.5 s: two more ticks, still on the 3 s beat.
+        o.apply(
+            4500,
+            (7, 1, 2),
+            Flow::Damage,
+            300,
+            None,
+            (3000, 2, false),
+            Reapply::Refresh,
+        );
+        let ticks = o.advance(20_000);
+        assert_eq!(
+            ticks.iter().map(|t| t.at).collect::<Vec<_>>(),
+            vec![6000, 9000]
+        );
+    }
+
+    #[test]
+    fn another_source_stacks_beside() {
+        let mut o = OverTimes::default();
+        o.apply(
+            0,
+            (7, 1, 2),
+            Flow::Damage,
+            100,
+            None,
+            (1000, 1, false),
+            Reapply::Refresh,
+        );
+        o.apply(
+            0,
+            (7, 9, 2),
+            Flow::Damage,
+            100,
+            None,
+            (1000, 1, false),
+            Reapply::Refresh,
+        );
+        assert_eq!(o.advance(1000).len(), 2);
+    }
+
+    #[test]
+    fn hot_ticks_at_once_and_cleanse_spares_it() {
+        let mut o = OverTimes::default();
+        o.apply(
+            0,
+            (3, 1, 1),
+            Flow::Heal,
+            200,
+            None,
+            (3000, 3, true),
+            Reapply::Refresh,
+        );
+        o.apply(
+            0,
+            (7, 9, 1),
+            Flow::Damage,
+            100,
+            None,
+            (1000, 5, false),
+            Reapply::Refresh,
+        );
+        o.clear(1, Some(Flow::Damage));
+        let ticks = o.advance(6000);
+        assert_eq!(
+            ticks.iter().map(|t| t.at).collect::<Vec<_>>(),
+            vec![0, 3000, 6000]
+        );
+        assert!(ticks.iter().all(|t| t.flow == Flow::Heal));
+    }
+
+    #[test]
+    fn cast_fires_when_full_and_alacrity_hurries_it() {
+        let mut c = Caster::new(1);
+        c.start(0, 10, Some(2), Activation::Cast { ms: 1500 }, true, 110)
+            .unwrap();
+        assert_eq!(c.bar(682), Some(500));
+        assert!(c.advance(1363).is_empty());
+        assert_eq!(
+            c.advance(1364),
+            vec![CastEvent::Fired {
+                ability: 10,
+                caster: 1,
+                target: Some(2),
+                at: 1364
+            }]
+        );
+        assert!(c.activating.is_none());
+    }
+
+    #[test]
+    fn busy_and_cooling_refuse() {
+        let mut c = Caster::new(1);
+        c.start(0, 10, None, Activation::Cast { ms: 1000 }, true, 100)
+            .unwrap();
+        assert_eq!(
+            c.start(10, 11, None, Activation::Cast { ms: 1000 }, true, 100),
+            Err(Refused::Busy)
+        );
+        c.advance(1000);
+        c.start_cooldown(10, 1000, 6000, 100);
+        assert_eq!(
+            c.start(2000, 10, None, Activation::Cast { ms: 1000 }, true, 100),
+            Err(Refused::Cooling { ready_at: 7000 })
+        );
+        assert!(
+            c.start(7000, 10, None, Activation::Cast { ms: 1000 }, true, 100)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn interrupt_breaks_and_locks() {
+        let mut c = Caster::new(1);
+        c.start(0, 10, None, Activation::Cast { ms: 2000 }, true, 100)
+            .unwrap();
+        let broken = c.interrupt(800, 4000);
+        assert_eq!(
+            broken,
+            Some(CastEvent::Broken {
+                ability: 10,
+                caster: 1,
+                at: 800,
+                why: Break::Interrupted
+            })
+        );
+        assert_eq!(
+            c.start(1000, 10, None, Activation::Cast { ms: 2000 }, true, 100),
+            Err(Refused::Locked { until: 4800 })
+        );
+        // Another ability is free.
+        assert!(
+            c.start(1000, 11, None, Activation::Cast { ms: 2000 }, true, 100)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn uninterruptible_casts_ignore_interrupts() {
+        let mut c = Caster::new(1);
+        c.start(0, 10, None, Activation::Cast { ms: 2000 }, false, 100)
+            .unwrap();
+        assert_eq!(c.interrupt(500, 4000), None);
+        assert!(c.activating.is_some());
+    }
+
+    #[test]
+    fn channel_ticks_from_the_start_and_can_break() {
+        let mut c = Caster::new(1);
+        c.start(
+            0,
+            20,
+            Some(5),
+            Activation::Channel {
+                interval: 1000,
+                ticks: 4,
+            },
+            true,
+            100,
+        )
+        .unwrap();
+        let first = c.advance(0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(c.advance(2000).len(), 2);
+        assert_eq!(c.bar(1500), Some(500));
+        let broken = c.break_off(2500, Break::Moved).unwrap();
+        assert!(matches!(
+            broken,
+            CastEvent::Broken {
+                why: Break::Moved,
+                ..
+            }
+        ));
+        assert!(c.advance(5000).is_empty());
+    }
+
+    #[test]
+    fn threat_switches_past_110_percent_only() {
+        let rules = ThreatRules::default();
+        let mut t = Threat::default();
+        t.damage(&rules, 1, 1000, false, false);
+        assert_eq!(t.choose(&rules, 0, |_| true), Some(1));
+        t.damage(&rules, 2, 1050, false, false);
+        assert_eq!(
+            t.choose(&rules, 0, |_| true),
+            Some(1),
+            "105% keeps the target"
+        );
+        t.damage(&rules, 2, 100, false, false);
+        assert_eq!(t.choose(&rules, 0, |_| true), Some(2), "115% takes it");
+    }
+
+    #[test]
+    fn taunt_forces_then_threat_holds() {
+        let rules = ThreatRules::default();
+        let mut t = Threat::default();
+        t.damage(&rules, 1, 5000, false, false);
+        t.damage(&rules, 2, 100, true, false);
+        t.choose(&rules, 0, |_| true);
+        t.taunt(2, 1000, 6000);
+        assert_eq!(t.of(2), 5000);
+        assert_eq!(t.choose(&rules, 3000, |_| true), Some(2));
+        // After the taunt the tank keeps it unless outdone by 10%.
+        assert_eq!(t.choose(&rules, 8000, |_| true), Some(2));
+        // A forced target that dies frees the enemy.
+        t.taunt(2, 9000, 6000);
+        assert_eq!(t.choose(&rules, 9500, |id| id != 2), Some(1));
+    }
+
+    #[test]
+    fn tank_and_guarded_threat_scale() {
+        let rules = ThreatRules::default();
+        let mut t = Threat::default();
+        t.damage(&rules, 1, 1000, true, false);
+        t.damage(&rules, 2, 1000, false, true);
+        assert_eq!(t.of(1), 2500);
+        assert_eq!(t.of(2), 750);
+    }
+
+    #[test]
+    fn guard_splits_in_range_only() {
+        let g = Guard {
+            guardian: 1,
+            ward: 2,
+            share: 50,
+        };
+        assert_eq!(g.split(1001, true), (501, 500));
+        assert_eq!(g.split(1001, false), (1001, 0));
+    }
+
+    #[test]
+    fn execute_threshold() {
+        assert!(can_execute(3000, 10_000, 30));
+        assert!(!can_execute(3001, 10_000, 30));
+        assert!(!can_execute(0, 0, 30));
+    }
+
+    #[test]
+    fn pool_regenerates_exactly() {
+        // 1.5 points a second, in hundredths.
+        let mut p = Pool::new(0, 1200, 150, 0);
+        for t in (0..=1000).step_by(7) {
+            p.advance(t);
+        }
+        p.advance(1000);
+        assert_eq!(p.current, 150);
+        assert!(p.spend(100));
+        assert!(!p.spend(100));
+        assert_eq!(p.current, 50);
+        p.gain(5000);
+        assert_eq!(p.current, 1200);
+    }
+
+    #[test]
+    fn heat_drains_to_zero() {
+        let mut p = Pool::new(1000, 1000, -500, 0);
+        p.advance(3000);
+        assert_eq!(p.current, 0);
+    }
+
+    #[test]
+    fn centering_spends_only_when_full() {
+        let mut s = Stacks { count: 0, max: 30 };
+        s.add(29);
+        assert!(!s.spend_full());
+        s.add(5);
+        assert_eq!(s.count, 30);
+        assert!(s.spend_full());
+        assert_eq!(s.count, 0);
+    }
+
+    #[test]
+    fn group_buff_lands_on_all_and_runs_out() {
+        let mut b = Buffs::default();
+        b.apply(0, 50, 1, &[1, 2, 3], 10_000, 1);
+        assert!(b.on(3, 50).is_some());
+        b.apply(4000, 50, 1, &[2], 10_000, 1);
+        let ended = b.advance(10_000);
+        assert_eq!(
+            ended.iter().map(|x| x.target).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert!(b.on(2, 50).is_some());
+        assert_eq!(b.advance(14_000).len(), 1);
+    }
+
+    #[test]
+    fn stacking_debuff_caps() {
+        let mut b = Buffs::default();
+        for t in 0..5 {
+            b.apply(t * 100, 60, 1, &[9], 5000, 3);
+        }
+        assert_eq!(b.on(9, 60).unwrap().stacks, 3);
+    }
+
+    #[test]
+    fn ground_area_ticks_and_holds() {
+        let mut a = GroundArea {
+            ability: 70,
+            source: 1,
+            centre: [0, 0, 0],
+            radius: 400,
+            flow: Flow::Heal,
+            per_tick: 250,
+            interval: 1000,
+            ticks_left: 3,
+            next_at: 1000,
+        };
+        assert_eq!(a.advance(2500), vec![1000, 2000]);
+        assert!(a.holds([300, 200, 0]));
+        assert!(!a.holds([300, 300, 0]));
+        assert_eq!(a.advance(9000), vec![3000]);
+        assert!(a.finished());
+    }
+}

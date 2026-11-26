@@ -1,0 +1,82 @@
+# Design rules
+
+## 1. Read the archives in place
+
+- Each `.tor` is memory-mapped (`tor_vfs::Install::open`). Start-up reads
+  only the file tables; the operating system pages in the parts actually used.
+- A stored entry is a borrowed slice of the map: no copy, no decompression.
+- A zlib entry is inflated in memory when asked for, that entry alone, and
+  dropped when done. `read_prefix` inflates only the first bytes, for
+  checking a file's magic and version.
+- Nothing is written to disk from the archives. `tor extract` exists only
+  to look at a single file by hand.
+- Derived data that is slow to build (converted meshes, compiled shaders)
+  may be cached, keyed by `ContentKey` (name hash, CRC, size). Raw SWTOR
+  data is never cached.
+- Caveat: while the launcher patches an archive, a mapped read of it can
+  fault. Start-up should refuse to open an install whose launcher is
+  patching (to add: detect the launcher's lock or a size change mid-run).
+
+## 2. Survive game updates
+
+- **Content, not location.** Caches and references use name hashes and
+  `ContentKey`, never archive offsets or archive names, so a patch that
+  repacks archives changes nothing.
+- **Notice, don't guess.** Every reader checks the versions it knows
+  (`myp::KNOWN_VERSIONS`, FaceFX class versions in `swtor_prep::facefx`),
+  reads on when the layout is unchanged, and reports a `Notice` either way.
+  `tor check` prints them and exits non-zero, and says which archives
+  changed since the last run (`manifest.txt`).
+- **Names by hash, data by name.** The hash dictionary may lag a patch:
+  `Install::unnamed()` lists what it does not cover. GOM records are looked
+  up by their names (`abl.*`, `npc.*`), not numeric ids, which patches
+  renumber.
+- **Settings, not constants.** Anything a patch could retune (stat curves,
+  ability numbers, mark conventions) is data or a `[verify]` setting, as in
+  `swtor_prep`. Rotations are text files (`play::rotation::parse`).
+- **Known breakage to plan for.** Since game update 7.2.1 (64-bit client),
+  `.jba` animations no longer carry bone names; `swtor_prep::jba` treats
+  names as optional.
+- **To add:** a small fixture set of known entries (hash, CRC, size, first
+  bytes) checked by `tor check`, so a patch that changes a format we read
+  is caught on the first launch after it.
+
+## 3. Input: actions, not keys (gamepad first-class)
+
+- `input` turns keyboard, mouse and gamepad into `Action`s. Gameplay and
+  UI read actions only; both devices can be used at once, and the UI shows
+  the prompts of the last device used (`Frame::last_device`).
+- Gamepad bars by chord: triggers select one of four bars, face buttons
+  pick slots (16 abilities, no mouse). D-pad and bumpers for dodge,
+  interact, rotation and targeting. Every screen must be usable by focus
+  navigation (kjk's `ui` crate works this way already).
+- Two gamepad schemes to start: `gamepad()` (both triggers select bars,
+  16 slots) for classic play, and `gamepad_action()` after Dragon Age:
+  Inquisition for the action camera: the right trigger held keeps
+  attacking (`play::repeat`), four face-button abilities plus four more
+  with the left trigger held, the left bumper locks the target, the d-pad
+  cycles targets. 8 slots instead of 16; the rotation button (d-pad up)
+  covers the rest of a long SWTOR rotation.
+- Control schemes are `Profile`s (data), to be saved and loaded as files.
+
+## 4. One path for every way of playing
+
+- `play` turns actions into `Intent`s, the only thing the sim applies.
+- **Classic camera:** free cursor, tab targeting (`targeting::cycle`),
+  orbit while a mouse button is held.
+- **Action camera** (ESO/WildStar style): cursor locked, the character
+  faces the camera, the reticle's soft target (`targeting::soft_target`)
+  is the target, ground and cone abilities aim where the camera looks.
+  As in Dragon Age: Inquisition, the soft target is sticky
+  (`targeting::Soft`: another enemy has to be clearly nearer the reticle
+  to take over), can be locked, and using an ability turns the character
+  to face its target first (`targeting::face_yaw`).
+  `ShowCursor` frees the cursor for the UI while held. Telegraphs (ground
+  shapes for enemy attacks) belong in the renderer and will matter most here.
+- **One-button rotation:** `play::rotation` reads a priority list and
+  suggests the next ability from what the player's own UI shows. The
+  rotation button uses it through the same `Intent::Use`; the bars can also
+  just highlight it. It never moves, targets or acts faster than the global
+  cooldown.
+- The sim stays deterministic (as kjk's is, and `swtor_prep::combat`), so
+  co-op and replays work whatever mix of these the players use.

@@ -1,0 +1,11 @@
+/target
+/tor-artifacts
+# Never commit SWTOR data: anything read or extracted from an install.
+*.tor
+*.gr2
+*.jba
+*.dds
+*.wem
+*.bnk
+*.fxe
+*.fxa

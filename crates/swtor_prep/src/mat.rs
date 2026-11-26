@@ -1,0 +1,1026 @@
+//! SWTOR's material files (`resources/art/shaders/materials/*.mat`), and
+//! the texture maps they give a KJK mesh.
+//!
+//! A `.mat` file is XML. Its root element holds a few plain fields and a
+//! list of inputs:
+//!
+//! - `Derived`: the shader the material uses (`Uber`, `Creature`,
+//!   `Garment`, `SkinB`, `Eye`, `HairC`, `EmissiveOnly`, `AnimatedUV`, and
+//!   others).
+//! - `AlphaMode`: `None`, `Test` or `Blend`. A tested or blended material
+//!   takes its opacity from the red channel of its RotationMap.
+//! - `AlphaTestValue`: the cut-off of a tested material.
+//! - `IsTwoSided`: whether both faces are drawn.
+//! - Each `input` has a `semantic` (its name, such as `DiffuseMap`), a
+//!   `type` (`texture`, `float`, a vector, a boolean) and a `value`.
+//!   A texture's value is a path under `resources` without the `.dds`
+//!   extension, written with backslashes.
+//!
+//! The layout follows the SWTOR Slicers' wiki, described in our own words.
+//! The way vectors are written in `value` is not documented there, so the
+//! reader takes numbers split by commas, spaces or both [verify]. The
+//! palette inputs' names are also from the wiki's descriptions and are
+//! matched without regard to case [verify].
+//!
+//! [`Material::surface_maps`] gives the mesh's texture maps in the shape of
+//! KJK's `asset_odyssey::model::SurfaceMaps`, [`Material::wrinkles`] its
+//! animated wrinkle maps, and [`Material::palette`] its recolouring.
+
+use std::fmt;
+
+/// Why a material file could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatError(pub String);
+
+impl fmt::Display for MatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "material file: {}", self.0)
+    }
+}
+
+impl std::error::Error for MatError {}
+
+/// An XML element: its name, its text and its child elements. Attributes
+/// are not kept, because `.mat` files keep everything in elements.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Element {
+    pub name: String,
+    pub text: String,
+    pub children: Vec<Element>,
+}
+
+impl Element {
+    /// The first child named `name`, matched without regard to case.
+    pub fn child(&self, name: &str) -> Option<&Element> {
+        self.children
+            .iter()
+            .find(|child| child.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The trimmed text of the first child named `name`.
+    pub fn child_text(&self, name: &str) -> Option<&str> {
+        self.child(name).map(|child| child.text.trim())
+    }
+}
+
+/// Reads an XML document into its root element. It understands elements,
+/// text, the five named entities and numeric character references,
+/// comments, CDATA sections, processing instructions (`<?xml ... ?>`) and
+/// a doctype. That is all the material files use.
+pub fn read_xml(source: &str) -> Result<Element, MatError> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut stack: Vec<Element> = vec![Element::default()];
+    let mut rest = source;
+    while !rest.is_empty() {
+        let Some(open) = rest.find('<') else {
+            push_text(&mut stack, rest)?;
+            break;
+        };
+        push_text(&mut stack, &rest[..open])?;
+        rest = &rest[open..];
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let end = after
+                .find("-->")
+                .ok_or_else(|| MatError("a comment is not closed".into()))?;
+            rest = &after[end + 3..];
+        } else if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            let end = after
+                .find("]]>")
+                .ok_or_else(|| MatError("a CDATA section is not closed".into()))?;
+            if let Some(top) = stack.last_mut() {
+                top.text.push_str(&after[..end]);
+            }
+            rest = &after[end + 3..];
+        } else if rest.starts_with("<?") || rest.starts_with("<!") {
+            let end = rest
+                .find('>')
+                .ok_or_else(|| MatError("a declaration is not closed".into()))?;
+            rest = &rest[end + 1..];
+        } else if let Some(after) = rest.strip_prefix("</") {
+            let end = after
+                .find('>')
+                .ok_or_else(|| MatError("a closing tag is not closed".into()))?;
+            let name = after[..end].trim();
+            let done = stack
+                .pop()
+                .filter(|_| !stack.is_empty())
+                .ok_or_else(|| MatError(format!("`</{name}>` closes nothing")))?;
+            if done.name != name {
+                return Err(MatError(format!(
+                    "`<{}>` is closed by `</{name}>`",
+                    done.name
+                )));
+            }
+            if let Some(parent) = stack.last_mut() {
+                parent.children.push(done);
+            }
+            rest = &after[end + 1..];
+        } else {
+            let end = tag_end(rest).ok_or_else(|| MatError("a tag is not closed".into()))?;
+            let inside = &rest[1..end];
+            let empty = inside.ends_with('/');
+            let inside = inside.strip_suffix('/').unwrap_or(inside);
+            let name: String = inside.chars().take_while(|c| !c.is_whitespace()).collect();
+            if name.is_empty() {
+                return Err(MatError("a tag has no name".into()));
+            }
+            let element = Element {
+                name,
+                ..Element::default()
+            };
+            if empty {
+                if let Some(parent) = stack.last_mut() {
+                    parent.children.push(element);
+                }
+            } else {
+                stack.push(element);
+            }
+            rest = &rest[end + 1..];
+        }
+    }
+    if stack.len() != 1 {
+        let open = stack.last().map_or("", |element| element.name.as_str());
+        return Err(MatError(format!("`<{open}>` is never closed")));
+    }
+    let document = stack.pop().unwrap_or_default();
+    let mut roots = document.children.into_iter();
+    match (roots.next(), roots.next()) {
+        (Some(root), None) => Ok(root),
+        (None, _) => Err(MatError("the document has no element".into())),
+        (Some(_), Some(_)) => Err(MatError("the document has more than one root".into())),
+    }
+}
+
+/// Where the tag starting `rest` ends: its `>`, outside any quoted
+/// attribute value.
+fn tag_end(rest: &str) -> Option<usize> {
+    let mut quote = None;
+    for (at, c) in rest.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(open), _) if c == open => quote = None,
+            (None, '>') => return Some(at),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn push_text(stack: &mut [Element], raw: &str) -> Result<(), MatError> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let text = decode_entities(raw)?;
+    if let Some(top) = stack.last_mut() {
+        top.text.push_str(&text);
+    }
+    Ok(())
+}
+
+fn decode_entities(raw: &str) -> Result<String, MatError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let end = after
+            .find(';')
+            .ok_or_else(|| MatError("an entity has no `;`".into()))?;
+        let name = &after[..end];
+        let c = match name {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let number = if let Some(hex) = name.strip_prefix("#x").or(name.strip_prefix("#X"))
+                {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    name.strip_prefix('#').and_then(|dec| dec.parse().ok())
+                };
+                number
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| MatError(format!("unknown entity `&{name};`")))?
+            }
+        };
+        out.push(c);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// How a material's opacity is decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlphaMode {
+    /// Opaque everywhere.
+    None,
+    /// Opaque where the opacity passes the cut-off, else left out.
+    Test,
+    /// See-through by the opacity.
+    Blend,
+    /// A mode the reader does not know, as written.
+    Other(String),
+}
+
+/// An input's value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// A texture: its path under `resources`, without `.dds`, as written.
+    Texture(String),
+    /// One number.
+    Float(f32),
+    /// Two to four numbers.
+    Vector(Vec<f32>),
+    Bool(bool),
+    /// Anything else, as written. An input whose type is not known, or
+    /// whose numbers do not parse, keeps its text here.
+    Text(String),
+}
+
+/// One `input` of a material.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Input {
+    pub semantic: String,
+    /// Its `type`, as written.
+    pub kind: String,
+    pub value: Value,
+}
+
+/// A material file, read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Material {
+    /// The shader (`Derived`), or empty if the file names none.
+    pub derived: String,
+    pub alpha_mode: AlphaMode,
+    /// The cut-off of a tested material. The game's default is 0.5.
+    pub alpha_test: f32,
+    pub two_sided: bool,
+    pub inputs: Vec<Input>,
+}
+
+/// The game's default cut-off of a tested material.
+pub const DEFAULT_ALPHA_TEST: f32 = 0.5;
+
+/// Numbers split by commas, spaces or both, or `None` if any part is not a
+/// number.
+fn numbers(text: &str) -> Option<Vec<f32>> {
+    let parts: Vec<&str> = text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    parts.iter().map(|part| part.parse().ok()).collect()
+}
+
+fn boolean(text: &str) -> Option<bool> {
+    match text.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+impl Value {
+    fn read(kind: &str, text: &str) -> Value {
+        let text = text.trim();
+        let lower = kind.to_ascii_lowercase();
+        let parsed = if lower == "texture" {
+            Some(Value::Texture(text.to_string()))
+        } else if lower == "float" || lower == "single" {
+            text.parse().ok().map(Value::Float)
+        } else if lower.starts_with("vector") || lower.starts_with("float") {
+            numbers(text).map(Value::Vector)
+        } else if lower == "bool" || lower == "boolean" {
+            boolean(text).map(Value::Bool)
+        } else {
+            None
+        };
+        parsed.unwrap_or_else(|| Value::Text(text.to_string()))
+    }
+
+    /// The value as numbers: a float is one, a vector its own, and a text
+    /// that reads as numbers those.
+    pub fn numbers(&self) -> Option<Vec<f32>> {
+        match self {
+            Value::Float(x) => Some(vec![*x]),
+            Value::Vector(v) => Some(v.clone()),
+            Value::Text(text) => numbers(text),
+            _ => None,
+        }
+    }
+}
+
+impl Material {
+    /// Reads a `.mat` file's text.
+    pub fn read(source: &str) -> Result<Material, MatError> {
+        let root = read_xml(source)?;
+        let alpha_mode = match root.child_text("AlphaMode") {
+            None => AlphaMode::None,
+            Some(mode) if mode.eq_ignore_ascii_case("none") || mode.is_empty() => AlphaMode::None,
+            Some(mode) if mode.eq_ignore_ascii_case("test") => AlphaMode::Test,
+            Some(mode) if mode.eq_ignore_ascii_case("blend") => AlphaMode::Blend,
+            Some(mode) => AlphaMode::Other(mode.to_string()),
+        };
+        let alpha_test = root
+            .child_text("AlphaTestValue")
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(DEFAULT_ALPHA_TEST);
+        let two_sided = root
+            .child_text("IsTwoSided")
+            .and_then(boolean)
+            .unwrap_or(false);
+        let mut inputs = Vec::new();
+        for input in root
+            .children
+            .iter()
+            .filter(|child| child.name.eq_ignore_ascii_case("input"))
+        {
+            let Some(semantic) = input.child_text("semantic").filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let kind = input.child_text("type").unwrap_or("").to_string();
+            let value = Value::read(&kind, input.child_text("value").unwrap_or(""));
+            inputs.push(Input {
+                semantic: semantic.to_string(),
+                kind,
+                value,
+            });
+        }
+        Ok(Material {
+            derived: root.child_text("Derived").unwrap_or("").to_string(),
+            alpha_mode,
+            alpha_test,
+            two_sided,
+            inputs,
+        })
+    }
+
+    /// The input named `semantic`, matched without regard to case.
+    pub fn input(&self, semantic: &str) -> Option<&Input> {
+        self.inputs
+            .iter()
+            .find(|input| input.semantic.eq_ignore_ascii_case(semantic))
+    }
+
+    /// The texture of the input named `semantic`, if it names one. An
+    /// empty path counts as none.
+    pub fn texture(&self, semantic: &str) -> Option<&str> {
+        match &self.input(semantic)?.value {
+            Value::Texture(path) if !path.is_empty() => Some(path),
+            _ => None,
+        }
+    }
+
+    /// The texture of the first of `semantics` that names one.
+    fn first_texture(&self, semantics: &[&str]) -> Option<&str> {
+        semantics.iter().find_map(|semantic| self.texture(semantic))
+    }
+
+    /// The numbers of the input named `semantic`, padded or cut to `N`
+    /// with `fill`.
+    pub fn vector<const N: usize>(&self, semantic: &str, fill: f32) -> Option<[f32; N]> {
+        let found = self.input(semantic)?.value.numbers()?;
+        let mut out = [fill; N];
+        for (slot, value) in out.iter_mut().zip(found) {
+            *slot = value;
+        }
+        Some(out)
+    }
+
+    /// The one number of the input named `semantic`.
+    pub fn float(&self, semantic: &str) -> Option<f32> {
+        self.vector::<1>(semantic, 0.0).map(|[x]| x)
+    }
+
+    /// Whether the shader is one of `names`, matched without regard to
+    /// case.
+    pub fn is(&self, names: &[&str]) -> bool {
+        names
+            .iter()
+            .any(|name| self.derived.eq_ignore_ascii_case(name))
+    }
+
+    /// The mesh's diffuse texture.
+    pub fn diffuse(&self) -> Option<&str> {
+        self.texture("DiffuseMap")
+    }
+
+    /// The texture maps this material gives a mesh, in the shape of KJK's
+    /// `SurfaceMaps`. The names are KJK resource names ([`texture_name`]).
+    ///
+    /// - The RotationMap (`_n`, the semantic `RotationMap1`, or
+    ///   `RotationMap`) is the normal map, in the packed layout with green
+    ///   down.
+    /// - The GlossMap (`_s`) is the gloss map.
+    /// - There is no separate glow map. The RotationMap's blue channel is
+    ///   the glow, which KJK reads from a packed normal map. An
+    ///   `EmissiveOnly` material glows whole instead
+    ///   ([`MaterialLook::glows`]).
+    /// - There is no bump map.
+    pub fn surface_maps(&self) -> SurfaceMaps {
+        let normal = self
+            .first_texture(&["RotationMap1", "RotationMap"])
+            .map(texture_name);
+        SurfaceMaps {
+            normal,
+            normal_layout: NormalLayout::Packed,
+            green_down: true,
+            bump: None,
+            gloss: self.texture("GlossMap").map(texture_name),
+            glow: None,
+            wrinkle: self.texture("AnimatedWrinkleMap").map(texture_name),
+            wrinkle_mask: self.texture("AnimatedWrinkleMask").map(texture_name),
+            recolour: self.palette().and_then(|recolour| {
+                let palette = |p: &Palette| SurfacePalette {
+                    hue: p.hsbc[0],
+                    saturation: p.hsbc[1],
+                    brightness: p.hsbc[2],
+                    contrast: p.hsbc[3],
+                    specular: [p.specular[0], p.specular[1], p.specular[2]],
+                    metallic_specular: [
+                        p.metallic_specular[0],
+                        p.metallic_specular[1],
+                        p.metallic_specular[2],
+                    ],
+                };
+                Some(SurfaceRecolour {
+                    palette_map: recolour.palette_map,
+                    mask_map: recolour.mask_map?,
+                    palettes: recolour.palettes.each_ref().map(palette),
+                    skin: self.is(&["SkinB"]),
+                })
+            }),
+            ..SurfaceMaps::default()
+        }
+    }
+
+    /// What else the material asks of the mesh's look.
+    pub fn look(&self) -> MaterialLook {
+        MaterialLook {
+            cut: match self.alpha_mode {
+                AlphaMode::Test => Some(self.alpha_test),
+                _ => None,
+            },
+            blended: self.alpha_mode == AlphaMode::Blend,
+            two_sided: self.two_sided,
+            glows: self.is(&["EmissiveOnly"]),
+            recoloured: self.is(&["Garment", "SkinB", "Eye", "HairC"]),
+        }
+    }
+
+    /// The animated wrinkle maps of a head's material, if it names the
+    /// wrinkle map. The `.mat` names the maps `AnimatedWrinkleMap` and
+    /// `AnimatedWrinkleMask`, and the numbers `animatedWrinkleIntensity`,
+    /// `animatedWrinkleMult1` and `animatedWrinkleMult2`. A missing number
+    /// takes the value that leaves the wrinkles as the face graph drives
+    /// them (an intensity of 1, multipliers of 1).
+    pub fn wrinkles(&self) -> Option<Wrinkles> {
+        let map = self.texture("AnimatedWrinkleMap").map(texture_name)?;
+        Some(Wrinkles {
+            map,
+            mask: self.texture("AnimatedWrinkleMask").map(texture_name),
+            intensity: self.float("animatedWrinkleIntensity").unwrap_or(1.0),
+            mult1: self.vector("animatedWrinkleMult1", 1.0).unwrap_or([1.0; 4]),
+            mult2: self.vector("animatedWrinkleMult2", 1.0).unwrap_or([1.0; 4]),
+        })
+    }
+
+    /// The recolouring of a recolourable material (`Garment`, `SkinB`,
+    /// `Eye`, `HairC`), with its default palettes. A character's own
+    /// colours (its skin, its dyes) come from other game data, which
+    /// replaces these.
+    pub fn palette(&self) -> Option<Recolour> {
+        let palette_map = self.texture("PaletteMap").map(texture_name)?;
+        let palette = |n: u32| Palette {
+            hsbc: self.vector(&format!("palette{n}"), 0.0).unwrap_or([0.0; 4]),
+            specular: self
+                .vector(&format!("palette{n}Specular"), 1.0)
+                .unwrap_or([1.0; 4]),
+            metallic_specular: self
+                .vector(&format!("palette{n}MetallicSpecular"), 1.0)
+                .unwrap_or([1.0; 4]),
+        };
+        Some(Recolour {
+            palette_map,
+            mask_map: self.texture("PaletteMaskMap").map(texture_name),
+            palettes: [palette(1), palette(2)],
+            complexion: self.texture("ComplexionMap").map(texture_name),
+            facepaint: self.texture("FacepaintMap").map(texture_name),
+            age: self.texture("AgeMap").map(texture_name),
+            direction: self.texture("DirectionMap").map(texture_name),
+        })
+    }
+}
+
+/// The KJK resource name of a texture path from a `.mat` file: its last
+/// part, lower case, without any extension. KJK finds textures by that
+/// name, so the SWTOR layer serves each `.dds` under it. Two textures with
+/// the same last part in different folders would share a name, so the
+/// layer must check for that when it lists them ([`full_path`] gives the
+/// file to read).
+pub fn texture_name(path: &str) -> String {
+    let last = path
+        .rsplit(['\\', '/'])
+        .find(|part| !part.is_empty())
+        .unwrap_or("");
+    let stem = last.strip_suffix(".dds").unwrap_or(last);
+    stem.to_ascii_lowercase()
+}
+
+/// The file a `.mat` texture path names inside the extracted or archived
+/// resources: `resources/` before it, forward slashes, and `.dds` after
+/// it, all in lower case.
+pub fn full_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let path = path.trim_start_matches('/');
+    let path = path.strip_prefix("resources/").unwrap_or(path);
+    let mut full = format!("resources/{path}");
+    if !full.to_ascii_lowercase().ends_with(".dds") {
+        full.push_str(".dds");
+    }
+    full.to_ascii_lowercase()
+}
+
+/// How a normal map stores its normal (KJK's `NormalLayout`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormalLayout {
+    Rgb,
+    Packed,
+}
+
+/// A mesh's texture maps beyond its diffuse, field for field as KJK's
+/// `asset_odyssey::model::SurfaceMaps` has them. The layer copies each
+/// field across.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SurfaceMaps {
+    pub normal: Option<String>,
+    pub normal_layout: NormalLayout,
+    pub green_down: bool,
+    pub bump: Option<String>,
+    pub gloss: Option<String>,
+    pub glow: Option<String>,
+    /// The wrinkle map (`_w`): four height layers, one a channel.
+    pub wrinkle: Option<String>,
+    /// The wrinkle mask (`_wm`), which scales each layer.
+    pub wrinkle_mask: Option<String>,
+    /// A wrinkle layer's height in metres at full white and full weight.
+    pub wrinkle_height: f32,
+    /// The recolouring, where the material has a palette map and a mask
+    /// map.
+    pub recolour: Option<SurfaceRecolour>,
+    /// The normal map's turn, the bump map's height in metres at full
+    /// white, the gloss and the glow.
+    pub strength: [f32; 4],
+}
+
+impl Default for SurfaceMaps {
+    fn default() -> SurfaceMaps {
+        SurfaceMaps {
+            normal: None,
+            normal_layout: NormalLayout::Rgb,
+            green_down: false,
+            bump: None,
+            gloss: None,
+            glow: None,
+            wrinkle: None,
+            wrinkle_mask: None,
+            wrinkle_height: 0.002,
+            recolour: None,
+            strength: [1.0, 0.005, 1.0, 1.0],
+        }
+    }
+}
+
+/// A recolouring, field for field as KJK's
+/// `asset_odyssey::model::Recolour` has it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SurfaceRecolour {
+    pub palette_map: String,
+    pub mask_map: String,
+    pub palettes: [SurfacePalette; 2],
+    /// Skin's saturation rule (a `SkinB` material).
+    pub skin: bool,
+}
+
+/// A palette, field for field as KJK's `asset_odyssey::model::Palette` has
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfacePalette {
+    pub hue: f32,
+    pub saturation: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+    pub specular: [f32; 3],
+    pub metallic_specular: [f32; 3],
+}
+
+/// What a material asks of a mesh's look, beyond its texture maps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaterialLook {
+    /// A tested material's cut-off. Its opacity is the RotationMap's red
+    /// channel, where 0 is opaque and 1 is see-through, so a texel is kept
+    /// where `1 - red` passes the cut-off.
+    pub cut: Option<f32>,
+    /// It is see-through by that opacity.
+    pub blended: bool,
+    pub two_sided: bool,
+    /// An `EmissiveOnly` material: holograms, signs, glass. It is drawn
+    /// unlit at full brightness.
+    pub glows: bool,
+    /// A recolourable material ([`Material::palette`]).
+    pub recoloured: bool,
+}
+
+/// A head material's animated wrinkle maps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wrinkles {
+    /// `AnimatedWrinkleMap` (`_w`).
+    pub map: String,
+    /// `AnimatedWrinkleMask` (`_wm`).
+    pub mask: Option<String>,
+    pub intensity: f32,
+    pub mult1: [f32; 4],
+    pub mult2: [f32; 4],
+}
+
+/// Which face graph nodes drive which wrinkle layer. SWTOR's face graphs
+/// have material target nodes (`facefx::material_values`) whose names are
+/// not documented. Each entry here names a node, the layer it raises (0 to
+/// 3, the wrinkle map's red, green, blue and alpha), and which of the
+/// material's two multipliers scales it (`Wrinkles::mult1` or `mult2`).
+/// [verify] the names and layers on a real head: play one expression at a
+/// time and see which folds come up.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WrinkleChannels {
+    pub nodes: Vec<WrinkleNode>,
+}
+
+/// One face graph node's part in the wrinkles.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WrinkleNode {
+    pub name: String,
+    /// The wrinkle map's channel it raises, 0 to 3.
+    pub layer: usize,
+    /// It is scaled by `mult2` rather than `mult1`.
+    pub second: bool,
+}
+
+impl WrinkleChannels {
+    /// The first eight of `names`, in order: the first four each raise one
+    /// layer scaled by `mult1`, the next four the same layers scaled by
+    /// `mult2`. A guess to start from, when nothing better is known.
+    pub fn in_order<S: AsRef<str>>(names: &[S]) -> WrinkleChannels {
+        WrinkleChannels {
+            nodes: names
+                .iter()
+                .take(8)
+                .enumerate()
+                .map(|(i, name)| WrinkleNode {
+                    name: name.as_ref().to_string(),
+                    layer: i % 4,
+                    second: i >= 4,
+                })
+                .collect(),
+        }
+    }
+
+    /// The four layers' weights this frame, from the material target
+    /// nodes' values (`facefx::material_values`, by node name): each
+    /// node's value times its multiplier's channel, summed per layer, times
+    /// the material's intensity, and kept from 0 to 1. This is what KJK's
+    /// `Animated::wrinkle` takes.
+    pub fn weights(&self, wrinkles: &Wrinkles, values: &[(String, f32)]) -> [f32; 4] {
+        let mut out = [0.0f32; 4];
+        for node in &self.nodes {
+            let Some(layer) = out.get_mut(node.layer) else {
+                continue;
+            };
+            let Some((_, value)) = values
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&node.name))
+            else {
+                continue;
+            };
+            let mult = if node.second {
+                wrinkles.mult2
+            } else {
+                wrinkles.mult1
+            };
+            *layer += value * mult[node.layer];
+        }
+        out.map(|weight| (weight * wrinkles.intensity).clamp(0.0, 1.0))
+    }
+}
+
+/// One recolouring palette: a hue, saturation, brightness and contrast
+/// change, and the shine's colours.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Palette {
+    /// Hue, saturation, brightness and contrast (the `.mat`'s x, y, z and
+    /// w).
+    pub hsbc: [f32; 4],
+    pub specular: [f32; 4],
+    pub metallic_specular: [f32; 4],
+}
+
+/// A recolourable material's maps and default palettes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recolour {
+    /// `PaletteMap` (`_h`): ambient occlusion, hue, saturation and
+    /// lightness.
+    pub palette_map: String,
+    /// `PaletteMaskMap` (`_m`): the two palettes' masks and the metallic
+    /// mask.
+    pub mask_map: Option<String>,
+    pub palettes: [Palette; 2],
+    pub complexion: Option<String>,
+    pub facepaint: Option<String>,
+    pub age: Option<String>,
+    /// A hair material's `DirectionMap`, a lookup table for its shine.
+    pub direction: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A head material made here, in the shape the wiki shows.
+    const HEAD: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<!-- made for the tests -->
+<Material>
+  <Derived>SkinB</Derived>
+  <AlphaMode>Test</AlphaMode>
+  <AlphaTestValue>0.25</AlphaTestValue>
+  <IsTwoSided>False</IsTwoSided>
+  <input>
+    <semantic>DiffuseMap</semantic>
+    <type>texture</type>
+    <value>\art\dynamic\head\texture\head_test_d</value>
+    <variable>art\dynamic\head\texture\other_d</variable>
+  </input>
+  <input>
+    <semantic>RotationMap1</semantic>
+    <type>texture</type>
+    <value>\art\dynamic\head\texture\Head_Test_N</value>
+    <variable></variable>
+  </input>
+  <input>
+    <semantic>GlossMap</semantic>
+    <type>texture</type>
+    <value>\art\dynamic\head\texture\head_test_s</value>
+  </input>
+  <input>
+    <semantic>PaletteMap</semantic>
+    <type>texture</type>
+    <value>\art\dynamic\head\texture\head_test_h</value>
+  </input>
+  <input>
+    <semantic>PaletteMaskMap</semantic>
+    <type>texture</type>
+    <value>\art\dynamic\head\texture\head_test_m</value>
+  </input>
+  <input>
+    <semantic>AnimatedWrinkleMap</semantic>
+    <type>texture</type>
+    <value>\art\dynamic\head\texture\wrinkles_test_w</value>
+  </input>
+  <input>
+    <semantic>AnimatedWrinkleMask</semantic>
+    <type>texture</type>
+    <value>\art\dynamic\head\texture\wrinkles_test_wm</value>
+  </input>
+  <input>
+    <semantic>animatedWrinkleIntensity</semantic>
+    <type>float</type>
+    <value>0.75</value>
+  </input>
+  <input>
+    <semantic>animatedWrinkleMult1</semantic>
+    <type>vector4</type>
+    <value>1,0.5,0.25,0</value>
+  </input>
+  <input>
+    <semantic>animatedWrinkleMult2</semantic>
+    <type>vector4</type>
+    <value>2 2 2</value>
+  </input>
+  <input>
+    <semantic>palette1</semantic>
+    <type>vector4</type>
+    <value>0.1, 0.2, 0.3, 0.4</value>
+  </input>
+  <input>
+    <semantic>palette1Specular</semantic>
+    <type>vector3</type>
+    <value>0.5,0.5,0.5</value>
+  </input>
+  <input>
+    <semantic>FlushTone</semantic>
+    <type>vector4</type>
+    <value>not, numbers</value>
+  </input>
+</Material>
+"#;
+
+    #[test]
+    fn reads_the_plain_fields() {
+        let mat = Material::read(HEAD).unwrap();
+        assert_eq!(mat.derived, "SkinB");
+        assert_eq!(mat.alpha_mode, AlphaMode::Test);
+        assert_eq!(mat.alpha_test, 0.25);
+        assert!(!mat.two_sided);
+        assert_eq!(mat.inputs.len(), 13);
+        assert_eq!(
+            mat.diffuse(),
+            Some(r"\art\dynamic\head\texture\head_test_d")
+        );
+    }
+
+    #[test]
+    fn surface_maps_take_the_rotation_and_gloss_maps() {
+        let maps = Material::read(HEAD).unwrap().surface_maps();
+        assert_eq!(maps.normal.as_deref(), Some("head_test_n"));
+        assert_eq!(maps.normal_layout, NormalLayout::Packed);
+        assert!(maps.green_down);
+        assert_eq!(maps.gloss.as_deref(), Some("head_test_s"));
+        assert_eq!(maps.bump, None);
+        assert_eq!(maps.glow, None);
+    }
+
+    #[test]
+    fn a_material_without_maps_gives_none() {
+        let mat = Material::read("<Material><Derived>Uber</Derived></Material>").unwrap();
+        let maps = mat.surface_maps();
+        assert_eq!(maps.normal, None);
+        assert_eq!(maps.gloss, None);
+        assert_eq!(mat.alpha_mode, AlphaMode::None);
+        assert_eq!(mat.alpha_test, DEFAULT_ALPHA_TEST);
+        assert_eq!(mat.wrinkles(), None);
+        assert_eq!(mat.palette(), None);
+    }
+
+    #[test]
+    fn an_empty_texture_path_counts_as_none() {
+        let mat = Material::read(
+            "<Material><input><semantic>GlossMap</semantic><type>texture</type><value></value></input></Material>",
+        )
+        .unwrap();
+        assert_eq!(mat.surface_maps().gloss, None);
+    }
+
+    #[test]
+    fn the_older_rotation_map_name_is_read_too() {
+        let mat = Material::read(
+            r"<Material><input><semantic>RotationMap</semantic><type>texture</type><value>\a\b_n</value></input></Material>",
+        )
+        .unwrap();
+        assert_eq!(mat.surface_maps().normal.as_deref(), Some("b_n"));
+    }
+
+    #[test]
+    fn wrinkles_read_their_maps_and_numbers() {
+        let wrinkles = Material::read(HEAD).unwrap().wrinkles().unwrap();
+        assert_eq!(wrinkles.map, "wrinkles_test_w");
+        assert_eq!(wrinkles.mask.as_deref(), Some("wrinkles_test_wm"));
+        assert_eq!(wrinkles.intensity, 0.75);
+        assert_eq!(wrinkles.mult1, [1.0, 0.5, 0.25, 0.0]);
+        // Three numbers, the fourth filled with 1.
+        assert_eq!(wrinkles.mult2, [2.0, 2.0, 2.0, 1.0]);
+    }
+
+    #[test]
+    fn surface_maps_name_the_wrinkle_maps() {
+        let maps = Material::read(HEAD).unwrap().surface_maps();
+        assert_eq!(maps.wrinkle.as_deref(), Some("wrinkles_test_w"));
+        assert_eq!(maps.wrinkle_mask.as_deref(), Some("wrinkles_test_wm"));
+        assert_eq!(maps.wrinkle_height, 0.002);
+    }
+
+    #[test]
+    fn surface_maps_carry_the_recolouring() {
+        let recolour = Material::read(HEAD)
+            .unwrap()
+            .surface_maps()
+            .recolour
+            .unwrap();
+        assert_eq!(recolour.palette_map, "head_test_h");
+        assert_eq!(recolour.mask_map, "head_test_m");
+        assert!(recolour.skin);
+        assert_eq!(recolour.palettes[0].hue, 0.1);
+        assert_eq!(recolour.palettes[0].contrast, 0.4);
+        assert_eq!(recolour.palettes[0].specular, [0.5; 3]);
+        // A palette map without a mask map gives no recolouring.
+        let unmasked = Material::read(
+            r"<Material><input><semantic>PaletteMap</semantic><type>texture</type><value>_h</value></input></Material>",
+        )
+        .unwrap();
+        assert!(unmasked.palette().is_some());
+        assert_eq!(unmasked.surface_maps().recolour, None);
+    }
+
+    #[test]
+    fn wrinkle_weights_follow_the_nodes() {
+        let wrinkles = Material::read(HEAD).unwrap().wrinkles().unwrap();
+        // intensity 0.75, mult1 (1, 0.5, 0.25, 0), mult2 (2, 2, 2, 1)
+        let channels = WrinkleChannels::in_order(&["brow", "smile", "squint", "none", "brow_up"]);
+        assert_eq!(channels.nodes[4].layer, 0);
+        assert!(channels.nodes[4].second);
+        let values = vec![
+            ("Brow".to_string(), 0.4),
+            ("smile".to_string(), 1.0),
+            ("brow_up".to_string(), 0.1),
+            ("unused".to_string(), 1.0),
+        ];
+        let weights = channels.weights(&wrinkles, &values);
+        // Layer 0: (0.4 × 1 + 0.1 × 2) × 0.75 = 0.45.
+        assert!((weights[0] - 0.45).abs() < 1e-6);
+        // Layer 1: 1 × 0.5 × 0.75 = 0.375.
+        assert!((weights[1] - 0.375).abs() < 1e-6);
+        // Layer 2 has no value this frame, and layer 3's multiplier is 0.
+        assert_eq!(weights[2], 0.0);
+        assert_eq!(weights[3], 0.0);
+        let strong = vec![("brow".to_string(), 5.0)];
+        assert_eq!(channels.weights(&wrinkles, &strong)[0], 1.0);
+    }
+
+    #[test]
+    fn palette_reads_the_maps_and_the_defaults() {
+        let recolour = Material::read(HEAD).unwrap().palette().unwrap();
+        assert_eq!(recolour.palette_map, "head_test_h");
+        assert_eq!(recolour.mask_map.as_deref(), Some("head_test_m"));
+        assert_eq!(recolour.palettes[0].hsbc, [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(recolour.palettes[0].specular, [0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(recolour.palettes[0].metallic_specular, [1.0; 4]);
+        assert_eq!(recolour.palettes[1].hsbc, [0.0; 4]);
+        assert_eq!(recolour.complexion, None);
+    }
+
+    #[test]
+    fn numbers_that_do_not_parse_stay_text() {
+        let mat = Material::read(HEAD).unwrap();
+        assert_eq!(
+            mat.input("flushtone").unwrap().value,
+            Value::Text("not, numbers".into())
+        );
+        assert_eq!(mat.vector::<4>("FlushTone", 0.0), None);
+    }
+
+    #[test]
+    fn look_follows_the_shader_and_alpha() {
+        let look = Material::read(HEAD).unwrap().look();
+        assert_eq!(look.cut, Some(0.25));
+        assert!(!look.blended && !look.two_sided && !look.glows && look.recoloured);
+        let glass = Material::read(
+            "<Material><Derived>EmissiveOnly</Derived><AlphaMode>Blend</AlphaMode><IsTwoSided>True</IsTwoSided></Material>",
+        )
+        .unwrap()
+        .look();
+        assert!(glass.blended && glass.two_sided && glass.glows && !glass.recoloured);
+        assert_eq!(glass.cut, None);
+    }
+
+    #[test]
+    fn unknown_alpha_modes_are_kept() {
+        let mat = Material::read("<Material><AlphaMode>Additive</AlphaMode></Material>").unwrap();
+        assert_eq!(mat.alpha_mode, AlphaMode::Other("Additive".into()));
+    }
+
+    #[test]
+    fn texture_names_and_paths() {
+        assert_eq!(texture_name(r"\art\x\Head_Test_D"), "head_test_d");
+        assert_eq!(texture_name("art/x/y_s.dds"), "y_s");
+        assert_eq!(texture_name(r"\art\x\"), "x");
+        assert_eq!(
+            full_path(r"\art\Dynamic\x_d"),
+            "resources/art/dynamic/x_d.dds"
+        );
+        assert_eq!(full_path("resources/art/x_d.DDS"), "resources/art/x_d.dds");
+    }
+
+    #[test]
+    fn xml_reads_entities_cdata_and_empty_tags() {
+        let root = read_xml(
+            "\u{feff}<a x=\"1 > 0\"><b>&lt;&amp;&#65;&#x42;</b><c/><d><![CDATA[<raw>]]></d></a>",
+        )
+        .unwrap();
+        assert_eq!(root.name, "a");
+        assert_eq!(root.child_text("b"), Some("<&AB"));
+        assert!(root.child("c").is_some());
+        assert_eq!(root.child_text("d"), Some("<raw>"));
+    }
+
+    #[test]
+    fn xml_refuses_broken_documents() {
+        assert!(read_xml("<a><b></a>").is_err());
+        assert!(read_xml("<a>").is_err());
+        assert!(read_xml("</a>").is_err());
+        assert!(read_xml("<a/><b/>").is_err());
+        assert!(read_xml("").is_err());
+        assert!(read_xml("<a>&bogus;</a>").is_err());
+    }
+}

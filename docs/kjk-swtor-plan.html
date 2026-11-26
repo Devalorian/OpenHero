@@ -1,0 +1,283 @@
+<title>KJK SWTOR Layer Plan</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@500;600;700&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: a dev-journal sheet. Status strip, then the ordered roadmap, then topic cards in a two-column grid, then sources and open questions. */
+:root {
+  --bg: #f3f5f8;
+  --panel: #ffffff;
+  --fg: #18202b;
+  --muted: #5a6575;
+  --rule: #d6dce4;
+  --accent: #1f5fae;
+  --accent-soft: #e3ecf8;
+  --decided: #9a5a0c;
+  --decided-soft: #fbefdc;
+  --code-bg: #eceff4;
+  --display: "Barlow Semi Condensed", "Arial Narrow", system-ui, sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11161d; --panel: #18202a; --fg: #e3e8ef; --muted: #9aa6b6; --rule: #2a3441;
+    --accent: #7fb0ec; --accent-soft: #1b2a3d; --decided: #e7b066; --decided-soft: #2e2315; --code-bg: #212b37;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #11161d; --panel: #18202a; --fg: #e3e8ef; --muted: #9aa6b6; --rule: #2a3441;
+  --accent: #7fb0ec; --accent-soft: #1b2a3d; --decided: #e7b066; --decided-soft: #2e2315; --code-bg: #212b37;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--fg); font-family: var(--body); font-size: 15px; line-height: 1.55;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 56px;
+}
+.wrap { max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column; gap: 28px; }
+h1, h2, h3 { font-family: var(--display); text-wrap: balance; margin: 0; line-height: 1.15; }
+h1 { font-size: clamp(30px, 5vw, 42px); font-weight: 700; letter-spacing: 0.01em; }
+h2 { font-size: 24px; font-weight: 600; }
+h3 { font-size: 18px; font-weight: 600; }
+p { margin: 0; }
+code { font-family: var(--mono); font-size: 0.86em; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+a { color: var(--accent); }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.eyebrow { font-family: var(--mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+header { display: flex; flex-direction: column; gap: 10px; }
+.lede { color: var(--muted); max-width: 68ch; }
+
+.status { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.stat { background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.stat b { font-family: var(--display); font-size: 17px; font-weight: 600; }
+.stat span { color: var(--muted); font-size: 14px; }
+
+section { display: flex; flex-direction: column; gap: 14px; }
+.road { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0; border-left: 2px solid var(--rule); margin-left: 12px; }
+.road li { position: relative; padding: 0 0 16px 26px; display: flex; flex-direction: column; gap: 2px; }
+.road li::before { content: attr(data-n); position: absolute; left: -14px; top: -1px; width: 26px; height: 26px; border-radius: 50%; background: var(--panel); border: 2px solid var(--accent); color: var(--accent); font-family: var(--mono); font-size: 12px; display: grid; place-items: center; }
+.road li.now::before { background: var(--accent); color: var(--panel); }
+.road strong { font-family: var(--display); font-size: 17px; font-weight: 600; }
+.road span { color: var(--muted); font-size: 14px; max-width: 75ch; }
+.tag { display: inline-block; font-family: var(--mono); font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); vertical-align: 2px; margin-left: 6px; }
+.tag.decided { background: var(--decided-soft); color: var(--decided); }
+
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+@media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+.card { background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; padding: 16px 18px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.card ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.card li { font-size: 14px; }
+.card .decision { font-size: 14px; background: var(--decided-soft); color: var(--fg); border-radius: 6px; padding: 6px 10px; }
+.card .decision b { color: var(--decided); }
+
+.tablewrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th { font-family: var(--mono); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 500; }
+tr:last-child td { border-bottom: 0; }
+.cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+.plain { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; font-size: 14px; }
+footer { color: var(--muted); font-size: 13px; border-top: 1px solid var(--rule); padding-top: 14px; }
+</style>
+
+<div class="wrap">
+  <header>
+    <div class="eyebrow">Cloud session summary · 25 November 2026</div>
+    <h1>KJK SWTOR Layer Plan</h1>
+    <p class="lede">Everything worked out while the computer was asleep: what was sent to the session on the computer, the order of work, the decisions made, and what the public data does and doesn't hold. Based on the public KJK repository, the Kessel extractor's notes, TORCommunity and Jedipedia records, and HeroEngine's old developer wiki. Nothing here has been run against your local tree yet.</p>
+  </header>
+
+  <div class="status">
+    <div class="stat"><b>Computer session</b><span>"SWTOR readers slice 3 plan". Slice 4 (C2-N2 in the ship) is done. It stopped cleanly; nothing was lost to sleep.</span></div>
+    <div class="stat"><b>19 notes queued</b><span>Delivered to that session, five of them carrying code. It picks them up when the computer reconnects, and works without waiting for you unless blocked.</span></div>
+    <div class="stat"><b>Tests</b><span>178 approved tests pass; <code>script_vm</code> and <code>tsl_sisters_made_dressed</code> fail because of the TSL install.</span></div>
+    <div class="stat"><b>Keeping it awake</b><span>Run <code>systemd-inhibit --what=sleep:idle sleep infinity</code> during long runs, or set up Wake-on-LAN over a wired connection.</span></div>
+  </div>
+
+  <section>
+    <h2>Order of work</h2>
+    <ol class="road">
+      <li data-n="1" class="now"><strong>Conversation cameras and actor marks <span class="tag">next</span></strong><span>Work out the stage origin from C2-N2's spawn and the NPC1 mark, then plain cuts as placed cameras, then camera moves as generated camera clips. No engine change needed.</span></li>
+      <li data-n="2"><strong>Dialogue wheel</strong><span>A wheel screen beside the existing conversation screen, built like the power wheel. Short wheel text vs. spoken line (<code>LocalizedOptionText</code> vs <code>Text</code>), slots and markers.</span></li>
+      <li data-n="3"><strong>Player character (slice 5) and voice (slice 6)</strong><span>Voice needs Wwise decoding; per-line FaceFX lip-sync files ship in <code>en-us/</code>.</span></li>
+      <li data-n="4"><strong>Combat prototype on one fight</strong><span>SWTOR stats converted into a KJK character sheet; early-level abilities only; calibrated with a hits-to-kill test.</span></li>
+      <li data-n="5"><strong>The Esseles, solo mode <span class="tag decided">chosen</span></strong><span>The second-stage vertical slice. Solo with a companion suits KJK's party and puts off the group-roll decision.</span></li>
+      <li data-n="6"><strong>The Black Talon</strong><span>The Imperial mirror of the Esseles, to prove the Empire side.</span></li>
+    </ol>
+    <p class="lede">Side tracks to fit in where they suit: modular armour (after the player character), SWTOR animations, effects, small mappings, the quest-logic investigation, Persuade shortcuts, and restorations. The computer session may reorder these and will note any change in its journal.</p>
+  </section>
+
+  <section>
+    <h2>Code written ahead of time</h2>
+    <p class="lede">Two pieces of work were built and tested in the cloud session, without the game files. Every setting the public data leaves open is marked to be checked against the real files.</p>
+    <div class="grid">
+      <div class="card">
+        <h3>The swtor_prep crate</h3>
+        <p>A standalone Rust crate with no dependencies, in <code>/home/user/kjk-swtor-prep</code>. Its 73 tests pass.</p>
+        <ul>
+          <li><b>Cameras:</b> works out the stage origin from C2-N2's spawn, turns camera marks into KOTOR placed cameras, and builds the key frames for camera moves.</li>
+          <li><b>Convention finder:</b> tries all 6,912 ways of reading SWTOR's camera marks and ranks them by how well every camera frames its actors.</li>
+          <li><b>Stats:</b> converts SWTOR stats into KJK's character sheet, so the share of a blow that lands equals accuracy minus defense.</li>
+          <li><b>Dialogue wheel:</b> the layout of six reply slots, and picking a slot with the mouse or a stick.</li>
+          <li><b>Combat mechanics:</b> damage and healing over time, cast bars, interrupts, threat and taunts, guarding, executes, class resources and group buffs.</li>
+          <li><b>Wwise reader:</b> lists the sounds a sound bank holds and reads a sound file's format and length.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Clothing pieces in KJK</h3>
+        <p>Three commits on a <code>worn-parts</code> branch of KJK, in <code>/home/user/kjk</code>. All 192 approved tests pass, and the lint and format checks are clean.</p>
+        <ul>
+          <li>Two new equipment slots, legs and feet, which neither game uses.</li>
+          <li>Pants, boots, gloves, bracers and a belt are drawn on the player, companions and other characters. Each piece is merged into the body model, matched bone by bone.</li>
+          <li>An optional table, <code>wornhides.2da</code>, says which body parts a piece hides, such as bare legs under pants.</li>
+          <li>Not pushed: the clone's only remote is upstream KJK. The computer session has the patches.</li>
+        </ul>
+        <div class="decision"><b>Needs your approval:</b> the proposed approved test <code>worn_pieces</code>, which runs eight checks.</div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Topics and decisions</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>Cameras and staging</h3>
+        <ul>
+          <li>The ship-intro stage has 11 camera marks (position, rotation, 12–25° field of view), 15 actor marks and 10 "AUTO" marks.</li>
+          <li>KJK already plays animated conversation cameras (<code>CameraAnimation</code> 1200+, <code>camerahook</code>), so "Move Camera To Mark" becomes a generated clip.</li>
+          <li>KJK treats a placed camera's field of view as vertical; check SWTOR's convention.</li>
+          <li>Leads: <code>cam.auto.*</code> presets (probably the AUTO marks) and the <code>cnvcameratable</code>.</li>
+          <li>Correction: server spawn definitions are named but not shipped in the client, so the origin must be derived.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Dialogue interface</h3>
+        <ul>
+          <li>SWTOR's interface is Scaleform: redraw the wheel in KJK's own style and reuse only icons, read from your install.</li>
+          <li>Optional new DLG fields filled only by the SWTOR layer: wheel text, slot and markers.</li>
+          <li>Approval and alignment pop-ups can build on the existing feed and floating-text screens.</li>
+          <li>Group-conversation rolls change who decides co-op replies, so write them up rather than build them for now.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Combat and stats</h3>
+        <div class="decision"><b>Decided:</b> keep KJK's JA-style fighting.</div>
+        <ul>
+          <li>Client files hold ability definitions, effect graphs, talents and per-level curves; final damage and hit results are server-side.</li>
+          <li>Convert SWTOR stats into KJK's sheet (Endurance → HP, Mastery → STR/DEX and WIS/CHA, Accuracy → attack bonus, Defense → defence, Armor → damage reduction, and so on). KJK's combat code stays unchanged.</li>
+          <li>Leave out item rating, mods, augments, set bonuses and expertise at first.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Animations and effects</h3>
+        <div class="decision"><b>Decided:</b> SWTOR animations are visual only, except for reconstructed abilities.</div>
+        <ul>
+          <li>Clips are <code>.jba</code>, cue data <code>.amx</code>; they play natively on SWTOR bodies.</li>
+          <li>Saber swings: use a SWTOR clip only where KJK's blade-agreement check passes, otherwise keep JA's move.</li>
+          <li>Effects: ability → <code>.epp</code> → <code>.fxspec</code> (XML) → <code>.prt</code> (undocumented). Convert into KJK's existing effect primitives; Force Lightning first.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Modular armour</h3>
+        <ul>
+          <li>KJK's inventory already has head, body, hands, arms, belt and implant slots; only the look is limited to body and headgear.</li>
+          <li>Merge the worn pieces into one body model in the SWTOR layer, so the engine still sees one body.</li>
+          <li>Add legs and feet slots (a save-format change), covering rules and bare skin, then dyes (baked first).</li>
+          <li>The engine side is now built: see "Clothing pieces in KJK" above.</li>
+          <li>Still to do: legs and feet boxes on the equipment screen, and pieces in the inventory screen's 3D preview.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Quests and conversations</h3>
+        <ul>
+          <li>Quests are mostly data: branches, steps with journal text, tasks with stored counts, NPC and object links, items, next and previous missions.</li>
+          <li>Conversation lines record quest actions, rewards, alignment, approval and level limits.</li>
+          <li>Rules in compiled HeroScript, boss mechanics and phased areas still need writing by hand.</li>
+          <li>Pilot: the Republic ship tour. Filter out <code>*.test.*</code> records such as <code>qst.test.damion.introducing_c2n2</code>.</li>
+          <li>Persuade shortcuts: find outcomes needing two or more choices and add a skill-checked reply. The Esseles has few or none.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Easy mappings</h3>
+        <ul>
+          <li>Approval → KOTOR 2 influence; light/dark → alignment and its looks; holocom → hologram drawing; ambient lines → barks.</li>
+          <li>Vendors, loot, map notes, minimaps, doors and consoles onto existing KJK screens.</li>
+          <li>Moderate: galaxy map, crafting, music, datacrons, NPC paths, a codex screen.</li>
+          <li>Skip: mounts, achievements, titles, auction house, conquest, starfighter.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Restored content</h3>
+        <ul>
+          <li>Killing Skadge appears to be beta-era only, which makes it the hardest kind to recover.</li>
+          <li>Look for unreachable lines and unused voice in current files, and compare versions on TORCommunity (history back to 1.0.0a).</li>
+          <li>Ship restorations as an opt-in overlay, like TSLRCM, with flags gating later scenes.</li>
+          <li>No AI voices imitating the actors.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Knight and Consular abilities in KJK</h2>
+    <p class="lede">About half the abilities are reskins or small adaptations of KJK's existing powers, feat specials, saber moves and stealth. The rest need seven new mechanics, each built once. The ability list is from memory and should be checked against the game's own ability data.</p>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>New mechanic</th><th>Abilities it covers</th></tr></thead>
+        <tbody>
+          <tr><td>Interrupts</td><td>Force Kick, Mind Snap</td></tr>
+          <tr><td>Damage and healing over time</td><td>Rupture, Cauterize, Mind Crush, Weaken Mind, Sever Force, Rejuvenate, Salvation (also covers KOTOR's poisons)</td></tr>
+          <tr><td>Cast times with a cast bar</td><td>Disturbance, Deliverance, Turbulence</td></tr>
+          <tr><td>Threat, taunts and guarding</td><td>Guard, Challenge, Challenging Call, Mind Control, Guardian Leap</td></tr>
+          <tr><td>Executes</td><td>Dispatch, Spinning Strike</td></tr>
+          <tr><td>Second class resources</td><td>Focus, Centering (Valorous Call, Zen)</td></tr>
+          <tr><td>Group buffs and ground areas</td><td>Transcendence, Salvation</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Sources and open questions</h2>
+    <div class="cols">
+      <div class="card">
+        <h3>Sources</h3>
+        <ul>
+          <li><a href="https://github.com/kjk-engine/kjk" target="_blank" rel="noopener">KJK on GitHub</a>: the upstream engine. Your SWTOR layer isn't in it.</li>
+          <li><a href="https://github.com/ssilvius/kessel" target="_blank" rel="noopener">Kessel</a> (oracle branch): the archive map and decoded fields.</li>
+          <li><a href="https://torcommunity.com/database/npc/S6J8O2E/0" target="_blank" rel="noopener">TORCommunity</a>: decoded records with version history; stops at 6.2.1.</li>
+          <li><a href="https://swtor.jedipedia.net/en/nco/c2-n2" target="_blank" rel="noopener">Jedipedia</a>: current, but its terms forbid copying or reuse, so look things up by hand only.</li>
+          <li><a href="http://hewiki.heroengine.com/wiki/GOM" target="_blank" rel="noopener">HEWIKI</a>: HeroEngine's DOM/GOM, singleton and spec model.</li>
+          <li>Guides (Dulfy, Vulkk, Swtorista, Fandom): reference only, nothing copied into the repo.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Still to check</h3>
+        <ul>
+          <li>Where the ship-intro stage's origin is, if deriving it from the actor marks fails.</li>
+          <li>Whether SWTOR's camera field of view is vertical or horizontal.</li>
+          <li>What the AUTO marks and the extra floats on each camera mark are.</li>
+          <li>Where SWTOR stores the wheel slot, and the markers.</li>
+          <li>The <code>.prt</code> particle format.</li>
+          <li>Whether kill counts in objective text are stored or filled in.</li>
+          <li>Which saber moves pass the blade-agreement check with SWTOR clips.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Ground rules</h3>
+        <ul>
+          <li>Read SWTOR data from your own install at runtime; never commit extracted data or art.</li>
+          <li>Changes to KJK's own crates go to the project before upstream.</li>
+          <li>Prefer data over guides where they disagree, and note the disagreement.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <footer>This cloud session's environment now also allows torcommunity.com and swtor.jedipedia.net. Adding Wikipedia and the Wayback Machine was refused without a reason; add hewiki.heroengine.com, wiki.heroengine.com and web.archive.org in the environment's network settings to read those sources in full.</footer>
+</div>

@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+tor_vfs = { path = "crates/tor_vfs" }
+fmt_swtor = { path = "crates/fmt_swtor" }
+swtor_prep = { path = "crates/swtor_prep" }
+# Same zlib inflater kjk uses.
+miniz_oxide = "0.9.1"
+# Archives are mapped, not read into memory or extracted.
+memmap2 = "0.9"
