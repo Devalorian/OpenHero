@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path> [--out dir]   (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch and version report)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path> [--out dir]   (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
     );
     std::process::exit(2)
 }
@@ -130,8 +130,41 @@ fn main() {
             }
             std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
             std::fs::write(saved, i.manifest()).unwrap();
+            // Known files: a sample per kind of file, to catch format changes.
+            let known_path = std::path::Path::new("tor-artifacts/known.txt");
+            let mut warned = false;
+            match std::fs::read_to_string(known_path) {
+                Ok(old) => {
+                    let findings = tor_vfs::known::check(&i, &tor_vfs::known::parse(&old));
+                    let (warn, info): (Vec<_>, Vec<_>) =
+                        findings.iter().partition(|f| f.is_warning());
+                    for f in &warn {
+                        println!("{}", f.describe(&i));
+                    }
+                    if !info.is_empty() {
+                        println!(
+                            "{} sampled files patched or gone (normal after an update)",
+                            info.len()
+                        );
+                    }
+                    warned = !warn.is_empty();
+                    // Keep comparing against the last good sample until warnings are dealt with.
+                    if !warned {
+                        std::fs::write(
+                            known_path,
+                            tor_vfs::known::to_text(&tor_vfs::known::sample(&i)),
+                        )
+                        .unwrap();
+                    }
+                }
+                Err(_) => {
+                    let s = tor_vfs::known::sample(&i);
+                    std::fs::write(known_path, tor_vfs::known::to_text(&s)).unwrap();
+                    println!("known files recorded: {} samples", s.len());
+                }
+            }
             println!("{} archives, {} entries", i.archives.len(), i.len());
-            if !i.notices.is_empty() {
+            if !i.notices.is_empty() || warned {
                 std::process::exit(1);
             }
         }

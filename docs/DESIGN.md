@@ -13,9 +13,13 @@
 - Derived data that is slow to build (converted meshes, compiled shaders)
   may be cached, keyed by `ContentKey` (name hash, CRC, size). Raw SWTOR
   data is never cached.
-- Caveat: while the launcher patches an archive, a mapped read of it can
-  fault. Start-up should refuse to open an install whose launcher is
-  patching (to add: detect the launcher's lock or a size change mid-run).
+- **Patching while open.** An archive whose file table points past its
+  end (an interrupted or running patch) is skipped with a
+  `Notice::Incomplete`. While running, `Install::changed_on_disk` lists
+  archives whose size or time changed; the game checks it before loading
+  an area and every few seconds, and stops reading them. On Windows the
+  launcher can't change a mapped archive at all, so players close OpenHero
+  to patch.
 
 ## 2. Survive game updates
 
@@ -37,9 +41,12 @@
 - **Known breakage to plan for.** Since game update 7.2.1 (64-bit client),
   `.jba` animations no longer carry bone names; `swtor_prep::jba` treats
   names as optional.
-- **To add:** a small fixture set of known entries (hash, CRC, size, first
-  bytes) checked by `tor check`, so a patch that changes a format we read
-  is caught on the first launch after it.
+- **Known files** (`tor_vfs::known`). `tor check` records a sample of a
+  few files of each kind (by their first four bytes) on its first run. After
+  a patch it compares them: a changed CRC with the same leading bytes is an
+  ordinary content patch, changed leading bytes are flagged as a possible
+  format change, and a kind of file never seen before is reported. It keeps
+  comparing against the last good sample until warnings are dealt with.
 
 ## 3. Input: actions, not keys (gamepad first-class)
 

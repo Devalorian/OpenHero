@@ -16,6 +16,7 @@
 //! Modelled on kjk's `vfs` crate: find the install, index archives, resolve.
 
 pub mod hash;
+pub mod known;
 pub mod myp;
 pub mod overrides;
 
@@ -71,6 +72,13 @@ pub enum Notice {
     Unreadable {
         archive: PathBuf,
         error: String,
+    },
+    /// An archive whose file table points past its end: the launcher was
+    /// interrupted, or is patching it now. Skipped: finish the patch (with
+    /// OpenHero closed) and start again.
+    Incomplete {
+        archive: PathBuf,
+        short_by: u64,
     },
     /// A flat override file whose name matches several game files: move it
     /// into the folders of the one it replaces.
@@ -169,7 +177,13 @@ impl Install {
                     }
                     me.archives.push(archive);
                 }
-                Err(error) => me.notices.push(Notice::Unreadable { archive: p, error }),
+                Err(MapError::Incomplete(short_by)) => me.notices.push(Notice::Incomplete {
+                    archive: p,
+                    short_by,
+                }),
+                Err(MapError::Other(error)) => {
+                    me.notices.push(Notice::Unreadable { archive: p, error })
+                }
             }
         }
         me.rescan_overrides();
@@ -219,14 +233,27 @@ impl Install {
         self.index.get(&h).map(Located::content_key)
     }
 
-    fn map(p: &Path) -> Result<(Archive, Vec<myp::Entry>), String> {
-        let file = File::open(p).map_err(|e| e.to_string())?;
-        let meta = file.metadata().map_err(|e| e.to_string())?;
-        // SAFETY: the map is read-only. If the game's launcher rewrites an
-        // archive while we run, reads from it may fault; the launcher is
-        // expected not to patch while the game (or we) are open.
-        let map = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
-        let (header, entries) = myp::open(&map).map_err(|e| e.to_string())?;
+    fn map(p: &Path) -> Result<(Archive, Vec<myp::Entry>), MapError> {
+        let other = |e: &dyn std::fmt::Display| MapError::Other(e.to_string());
+        let file = File::open(p).map_err(|e| other(&e))?;
+        let meta = file.metadata().map_err(|e| other(&e))?;
+        // SAFETY: the map is read-only. Another program changing the file
+        // while it is mapped is what could make a read fault:
+        // - Windows refuses to shrink or replace a mapped file, so the
+        //   launcher's patch fails rather than us (close OpenHero to patch).
+        // - Unix lets it; `changed_on_disk` is how the game notices and
+        //   stops reading before it touches a shortened file.
+        // An archive cut short before we open it is caught below.
+        let map = unsafe { Mmap::map(&file) }.map_err(|e| other(&e))?;
+        let (header, entries) = myp::open(&map).map_err(|e| other(&e))?;
+        let end = entries
+            .iter()
+            .map(|e| e.offset + e.header_size as u64 + e.stored_size as u64)
+            .max()
+            .unwrap_or(0);
+        if end > map.len() as u64 {
+            return Err(MapError::Incomplete(end - map.len() as u64));
+        }
         let mut tables = fnv(0xcbf2_9ce4_8422_2325, &map[..map.len().min(64)]);
         for e in &entries {
             tables = fnv(tables, &e.hash.to_le_bytes());
@@ -253,6 +280,28 @@ impl Install {
             },
             entries,
         ))
+    }
+
+    /// Archives whose size or modification time changed since they were
+    /// opened: the launcher is patching. The game should check this before
+    /// loading an area and every few seconds, and if anything is listed,
+    /// stop reading those archives and ask the player to restart.
+    pub fn changed_on_disk(&self) -> Vec<&Path> {
+        self.archives
+            .iter()
+            .filter(|a| {
+                let Ok(meta) = std::fs::metadata(&a.path) else {
+                    return true;
+                };
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                meta.len() != a.fingerprint.len || modified != a.fingerprint.modified
+            })
+            .map(|a| a.path.as_path())
+            .collect()
     }
 
     /// Archives added, removed or changed since a saved manifest
@@ -361,6 +410,18 @@ impl Install {
     pub fn read(&self, path: &str) -> Option<Result<Cow<'_, [u8]>, myp::Error>> {
         self.read_hash(hash::file_hash(path))
     }
+    /// The first `n` bytes of a file by hash (the mod folder's copy first).
+    pub fn read_hash_prefix(&self, h: u64, n: usize) -> Option<Result<Cow<'_, [u8]>, myp::Error>> {
+        if let Some(o) = self.overrides.get(&h) {
+            return Some(o.read().map(|mut v| {
+                v.truncate(n);
+                Cow::Owned(v)
+            }));
+        }
+        let l = self.index.get(&h)?;
+        Some(myp::read_prefix(&self.archives[l.archive].map, &l.entry, n))
+    }
+
     /// The first `n` bytes only: for checking a file's magic and version.
     pub fn read_prefix(&self, path: &str, n: usize) -> Option<Result<Cow<'_, [u8]>, myp::Error>> {
         let h = hash::file_hash(path);
@@ -375,12 +436,17 @@ impl Install {
     }
 }
 
+enum MapError {
+    Incomplete(u64),
+    Other(String),
+}
+
 fn fingerprint_text(f: &Fingerprint) -> String {
     format!("{}:{}:{:016x}", f.len, f.modified, f.tables)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn install(files: &[(&str, &[u8], bool)]) -> (tempdir::Dir, Install) {
@@ -491,8 +557,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn half_patched_archive_is_skipped() {
+        let dir = tempdir::Dir::new();
+        std::fs::create_dir_all(dir.0.join("Assets")).unwrap();
+        let whole = myp::build(&[(hash::file_hash("/a"), &[9u8; 1000], false)]);
+        std::fs::write(dir.0.join("Assets/a.tor"), &whole[..whole.len() - 100]).unwrap();
+        let i = Install::open(&dir.0).unwrap();
+        assert!(i.is_empty());
+        assert!(matches!(
+            i.notices[..],
+            [Notice::Incomplete { short_by: 100, .. }]
+        ));
+    }
+
+    // Windows won't let another program grow a mapped file this way either,
+    // which is the protection there; the check matters on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn notices_a_patch_while_running() {
+        let (d, i) = install(&[("/x", b"one", false)]);
+        assert!(i.changed_on_disk().is_empty());
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.0.join("Assets/main_test_1.tor"))
+            .unwrap();
+        f.write_all(b"more").unwrap();
+        assert_eq!(i.changed_on_disk().len(), 1);
+    }
+
     /// A temporary folder without a dependency.
-    mod tempdir {
+    pub(crate) mod tempdir {
         pub struct Dir(pub std::path::PathBuf);
         impl Dir {
             pub fn new() -> Self {
