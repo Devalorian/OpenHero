@@ -42,7 +42,8 @@ pub enum Intent {
         aim: Aim,
     },
     SetTarget(Option<EntityId>),
-    /// x right / y forward, relative to the camera, length at most 1.
+    /// In world directions (x east, y north), length at most 1. The viewer
+    /// turns stick and key input by the camera's yaw before sending it.
     Move {
         x: f32,
         y: f32,

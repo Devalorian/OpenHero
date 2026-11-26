@@ -29,8 +29,8 @@ impl Default for Rig {
         Rig {
             mode: Mode::Classic,
             yaw: 0.0,
-            pitch: -0.25,
-            distance: 4.5,
+            pitch: -0.38,
+            distance: 6.5,
             shoulder: 0.0,
             cursor_free: true,
         }

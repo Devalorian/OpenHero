@@ -15,7 +15,32 @@ swtor_prep = { path = "crates/swtor_prep" }
 input = { path = "crates/input" }
 play = { path = "crates/play" }
 sim = { path = "crates/sim" }
+# The viewer's engine, at kjk's version and with its feature set trimmed to
+# what a window, 3D shapes, text and gamepads need.
+bevy = { version = "0.19.1", default-features = false, features = [
+    "bevy_window",
+    "bevy_winit",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_pbr",
+    "bevy_ui",
+    "bevy_ui_render",
+    "bevy_text",
+    "default_font",
+    "bevy_gilrs",
+    "bevy_log",
+    "keyboard",
+    "mouse",
+    "png",
+    "multi_threaded",
+    "x11",
+    "wayland",
+] }
 # Same zlib inflater kjk uses.
 miniz_oxide = "0.9.1"
 # Archives are mapped, not read into memory or extracted.
 memmap2 = "0.9"
+
+# Bevy is unusably slow unoptimised; our own crates stay quick to build.
+[profile.dev.package."*"]
+opt-level = 2

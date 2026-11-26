@@ -227,7 +227,7 @@ impl Profile {
             .bind(Source::Pad(LeftStick), none, Action::Sprint)
             .bind(Source::Pad(RightStick), none, Action::Jump)
             .bind(Source::Pad(Start), none, Action::Menu)
-            .bind(Source::Pad(Select), none, Action::Map);
+            .bind(Source::Pad(Select), none, Action::ToggleActionCamera);
         p
     }
 }

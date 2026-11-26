@@ -65,6 +65,7 @@ pub struct Soft {
     /// current one before it takes over.
     pub switch_margin: f32,
     pub cone: f32,
+    /// In the same units as the candidates' positions (the sim's are centimetres).
     pub range: f32,
 }
 

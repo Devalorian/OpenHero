@@ -22,8 +22,35 @@ The design rules are in [`docs/DESIGN.md`](docs/DESIGN.md).
 ## Status
 
 Early. The archive reader, input, cameras, targeting, the rotation helper and
-a deterministic combat simulation are in place and tested. There is no
-renderer yet.
+a deterministic combat simulation are in place and tested. A viewer runs
+them all on placeholder shapes; it draws nothing from the game yet.
+
+| Classic camera, tab target | Action camera, reticle target |
+|---|---|
+| ![Classic camera](docs/images/viewer-classic.png) | ![Action camera](docs/images/viewer-action.png) |
+
+## The viewer
+
+```bash
+cargo run -p viewer --release
+```
+
+A practice arena: you (blue) and six targets (red) that come back five
+seconds after they fall. Everything goes through the real input, targeting
+and combat code.
+
+| | Keyboard and mouse | Gamepad |
+|---|---|---|
+| Move / look | WASD, right mouse to orbit | left stick / right stick |
+| Attack (hold to repeat) | left mouse | right trigger |
+| Abilities | 1-5 | A, B, X, Y (hold left trigger for more) |
+| One-button rotation | R | D-pad up |
+| Targets | Tab | D-pad left / right, left bumper locks |
+| Action camera on/off | V (Alt frees the cursor) | View / Select |
+| Dodge | Shift | right bumper |
+
+Both devices work at once; the on-screen help follows whichever you touched
+last.
 
 ## Building
 
@@ -69,6 +96,7 @@ told when their mods differ.
 | `play` | intents, classic and action cameras, tab and reticle targeting, hold-to-attack, one-button rotation |
 | `sim` | the deterministic world: abilities, global cooldown, casts, cooldowns, resources, buffs |
 | `cli` | the `tor` command: `check`, `ls`, `hash`, `extract` |
+| `viewer` | the `openhero` window: placeholder arena running all of the above (Bevy) |
 
 Some pieces are adapted from [kjk](https://github.com/kjk-engine/kjk) (MIT).
 

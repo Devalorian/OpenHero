@@ -1,0 +1,681 @@
+//! `openhero`: a window onto the sim, on placeholder shapes.
+//!
+//! Everything a player does goes through the same layers as the real game
+//! will: devices to `input` actions, actions to `play` intents, intents to
+//! the deterministic `sim` at 40 ticks a second. Classic and action cameras,
+//! keyboard and mouse or gamepad (or both), tab and reticle targeting,
+//! hold-to-attack and the one-button rotation all work here.
+//!
+//! `OPENHERO_SHOT=out.png` runs a short scripted fight (action camera if
+//! `OPENHERO_SHOT_ACTION=1`), saves a screenshot and exits: for checking the
+//! viewer on a machine with no one at it.
+
+// Bevy's queries spell out their filters; that is how it is meant to read.
+#![allow(clippy::type_complexity)]
+
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
+use bevy::input::mouse::AccumulatedMouseMotion;
+use bevy::prelude::*;
+use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+use input::{Action, Device, Frame, Mapper, PadAxis, Profile, Source};
+use play::camera::{Mode, Rig};
+use play::repeat::Repeater;
+use play::rotation::{Priority, ability};
+use play::targeting::{self, Candidate, Soft};
+use play::{AbilityId, Aim, EntityId, Intent};
+use sim::{Event, World};
+use viewer::*;
+
+fn main() {
+    let shot = std::env::var("OPENHERO_SHOT").ok();
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+        primary_window: Some(Window {
+            title: "OpenHero viewer".into(),
+            resolution: (1280, 720).into(),
+            ..default()
+        }),
+        ..default()
+    }))
+    .insert_resource(Time::<Fixed>::from_hz(1000.0 / sim::TICK as f64))
+    .insert_resource(ClearColor(Color::srgb(0.52, 0.62, 0.72)))
+    .insert_resource(new_game(shot.is_some()))
+    .add_systems(Startup, setup)
+    .add_systems(Update, (read_input, aim, sync, hud, cursor).chain())
+    .add_systems(FixedUpdate, step);
+    if let Some(path) = shot {
+        app.insert_resource(Shot { path, frame: 0 })
+            .add_systems(Update, scripted);
+    }
+    app.run();
+}
+
+#[derive(Resource)]
+struct Game {
+    world: World,
+    rotation: Priority,
+    mapper: Mapper,
+    rig: Rig,
+    soft: Soft,
+    repeat: Repeater,
+    queued: Vec<Intent>,
+    /// Sim-space movement this frame, x right / y forward, length ≤ 1.
+    movement: (f32, f32),
+    frame: Frame,
+    facing: f32,
+    log: Vec<String>,
+    /// Practice targets to bring back: (who, when).
+    respawn: Vec<(EntityId, u64)>,
+    orbit: bool,
+}
+
+fn new_game(scripted: bool) -> Game {
+    let (mut world, rotation) = demo_world();
+    if scripted {
+        // Start beside a target so the scripted fight has something to hit.
+        world.units[0].position = [0, 550, 0];
+    }
+    Game {
+        world,
+        rotation,
+        mapper: Mapper::new(vec![Profile::keyboard_mouse(), Profile::gamepad_action()]),
+        rig: Rig::default(),
+        // The sim measures in centimetres: a 30 m reach.
+        soft: Soft {
+            range: 3_000.0,
+            ..Soft::default()
+        },
+        repeat: Repeater::default(),
+        queued: vec![],
+        movement: (0.0, 0.0),
+        frame: Frame::default(),
+        facing: 0.0,
+        log: vec![],
+        respawn: vec![],
+        orbit: false,
+    }
+}
+
+fn name_of(a: AbilityId) -> String {
+    DEMO_SLOTS
+        .iter()
+        .chain(std::iter::once(&BASIC_ATTACK))
+        .find(|n| ability(n) == a)
+        .map_or_else(|| format!("{:x}", a.0), |n| n.to_string())
+}
+
+#[derive(Component)]
+struct Body(EntityId);
+#[derive(Component)]
+struct MainCamera;
+#[derive(Component)]
+struct Hud;
+#[derive(Component)]
+struct Reticle;
+#[derive(Component)]
+struct TargetMarker;
+
+fn setup(
+    mut commands: Commands,
+    game: Res<Game>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    commands.spawn((
+        Camera3d::default(),
+        Tonemapping::Reinhard,
+        Transform::from_xyz(0.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
+        MainCamera,
+    ));
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 9_000.0,
+            shadow_maps_enabled: true,
+            ..default()
+        },
+        Transform::from_xyz(4.0, 10.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    commands.spawn((
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(80.0, 80.0))),
+        MeshMaterial3d(materials.add(Color::srgb(0.36, 0.42, 0.33))),
+    ));
+    // A few pillars, so movement and the camera have something to read against.
+    let pillar = meshes.add(Cuboid::new(0.8, 4.0, 0.8));
+    let stone = materials.add(Color::srgb(0.6, 0.58, 0.55));
+    for (x, z) in [
+        (-12.0, -12.0),
+        (12.0, -12.0),
+        (-12.0, 12.0),
+        (12.0, 12.0),
+        (0.0, -20.0),
+    ] {
+        commands.spawn((
+            Mesh3d(pillar.clone()),
+            MeshMaterial3d(stone.clone()),
+            Transform::from_xyz(x, 2.0, z),
+        ));
+    }
+    let capsule = meshes.add(Capsule3d::new(0.35, 1.1));
+    let nose = meshes.add(Cuboid::new(0.2, 0.2, 0.4));
+    let me = materials.add(Color::srgb(0.25, 0.45, 0.85));
+    let foe = materials.add(Color::srgb(0.8, 0.25, 0.22));
+    for u in &game.world.units {
+        let material = if u.hostile { foe.clone() } else { me.clone() };
+        commands
+            .spawn((
+                Mesh3d(capsule.clone()),
+                MeshMaterial3d(material.clone()),
+                Transform::default(),
+                Body(u.id),
+            ))
+            .with_children(|c| {
+                // Shows which way the body faces.
+                c.spawn((
+                    Mesh3d(nose.clone()),
+                    MeshMaterial3d(material),
+                    Transform::from_xyz(0.0, 0.35, -0.4),
+                ));
+            });
+    }
+    commands.spawn((
+        Mesh3d(meshes.add(Torus::new(0.5, 0.62))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(1.0, 0.85, 0.2),
+            unlit: true,
+            ..default()
+        })),
+        Transform::default(),
+        Visibility::Hidden,
+        TargetMarker,
+    ));
+    commands.spawn((
+        Text::new(""),
+        TextFont {
+            font_size: FontSize::Px(15.0),
+            ..default()
+        },
+        TextColor(Color::WHITE),
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(12.0),
+            top: Val::Px(10.0),
+            ..default()
+        },
+        Hud,
+    ));
+    commands.spawn((
+        Text::new("+"),
+        TextFont {
+            font_size: FontSize::Px(28.0),
+            ..default()
+        },
+        TextColor(Color::WHITE),
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(50.0),
+            top: Val::Percent(50.0),
+            margin: UiRect {
+                left: Val::Px(-8.0),
+                top: Val::Px(-17.0),
+                ..default()
+            },
+            ..default()
+        },
+        Visibility::Hidden,
+        Reticle,
+    ));
+}
+
+fn read_input(
+    mut game: ResMut<Game>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    pads: Query<&Gamepad>,
+    time: Res<Time>,
+) {
+    let g = &mut *game;
+    for k in keys.get_just_pressed() {
+        g.mapper.press(Source::Key(key_name(*k)));
+    }
+    for k in keys.get_just_released() {
+        g.mapper.release(Source::Key(key_name(*k)));
+    }
+    for (b, i) in [
+        (MouseButton::Left, 0),
+        (MouseButton::Right, 1),
+        (MouseButton::Middle, 2),
+    ] {
+        if mouse.just_pressed(b) {
+            g.mapper.press(Source::Mouse(i));
+        }
+        if mouse.just_released(b) {
+            g.mapper.release(Source::Mouse(i));
+        }
+    }
+    let axis =
+        |a: KeyCode, b: KeyCode| keys.pressed(b) as i32 as f32 - keys.pressed(a) as i32 as f32;
+    g.mapper.key_movement(
+        axis(KeyCode::KeyA, KeyCode::KeyD),
+        axis(KeyCode::KeyS, KeyCode::KeyW),
+    );
+    if motion.delta != Vec2::ZERO {
+        g.mapper.mouse_motion(motion.delta.x, motion.delta.y);
+    }
+    for pad in &pads {
+        for b in pad.digital().get_just_pressed() {
+            if let Some(p) = pad_button(*b) {
+                g.mapper.press(Source::Pad(p));
+            }
+        }
+        for b in pad.digital().get_just_released() {
+            if let Some(p) = pad_button(*b) {
+                g.mapper.release(Source::Pad(p));
+            }
+        }
+        let get = |a: GamepadAxis| pad.get(a).unwrap_or(0.0);
+        g.mapper.axis(PadAxis::LeftX, get(GamepadAxis::LeftStickX));
+        g.mapper.axis(PadAxis::LeftY, get(GamepadAxis::LeftStickY));
+        g.mapper
+            .axis(PadAxis::RightX, get(GamepadAxis::RightStickX));
+        // Stick up looks up; the rig's pitch takes "down" as positive, as the mouse gives it.
+        g.mapper
+            .axis(PadAxis::RightY, -get(GamepadAxis::RightStickY));
+        g.mapper.axis(
+            PadAxis::LeftTrigger,
+            pad.get(GamepadButton::LeftTrigger2).unwrap_or(0.0),
+        );
+        g.mapper.axis(
+            PadAxis::RightTrigger,
+            pad.get(GamepadButton::RightTrigger2).unwrap_or(0.0),
+        );
+    }
+    g.orbit = mouse.pressed(MouseButton::Right);
+    let frame = g.mapper.finish(time.delta_secs());
+    act(g, &frame);
+    g.frame = frame;
+}
+
+/// A frame's actions, as intents and camera changes.
+fn act(g: &mut Game, f: &Frame) {
+    for a in &f.pressed {
+        match *a {
+            Action::ToggleActionCamera => g.rig.toggle(),
+            Action::Rotation => {
+                if let Some(next) = g.rotation.next(&g.world.view(PLAYER)) {
+                    g.queued.push(Intent::Use {
+                        ability: next,
+                        aim: Aim::None,
+                    });
+                }
+            }
+            Action::Attack => g.repeat.press(),
+            Action::Slot { bar, slot } => {
+                // Keyboard bar 0 has 12 slots; the pad's bars have 4 each.
+                let i = if bar == 0 {
+                    slot as usize
+                } else {
+                    bar as usize * 4 + slot as usize
+                };
+                if let Some(name) = DEMO_SLOTS.get(i) {
+                    g.queued.push(Intent::Use {
+                        ability: ability(name),
+                        aim: Aim::None,
+                    });
+                }
+            }
+            Action::TargetNext | Action::TargetPrevious | Action::TargetNearest => {
+                let me = g
+                    .world
+                    .unit(PLAYER)
+                    .map_or([0.0; 3], |u| u.position.map(|v| v as f32));
+                let step = if *a == Action::TargetPrevious { -1 } else { 1 };
+                let current = if *a == Action::TargetNearest {
+                    None
+                } else {
+                    g.soft.current
+                };
+                let t = targeting::cycle(me, &candidates(&g.world), current, 4_000.0, step);
+                g.soft.current = t;
+                g.queued.push(Intent::SetTarget(t));
+            }
+            Action::LockTarget => g.soft.toggle_lock(),
+            Action::ClearTarget => {
+                g.soft.current = None;
+                g.soft.locked = false;
+                g.queued.push(Intent::SetTarget(None));
+            }
+            Action::Dodge => {
+                let (x, y) = if g.movement == (0.0, 0.0) {
+                    camera_relative(0.0, -1.0, g.rig.yaw)
+                } else {
+                    g.movement
+                };
+                g.queued.push(Intent::Dodge { x, y });
+            }
+            Action::Jump => g.queued.push(Intent::Jump),
+            _ => {}
+        }
+    }
+    for a in &f.released {
+        if *a == Action::Attack {
+            g.repeat.release();
+        }
+    }
+    if g.rig.mode == Mode::Action {
+        g.rig.cursor_free = f.held.contains(&Action::ShowCursor);
+    }
+    let from_pad = f.last_device == Device::Gamepad;
+    g.rig.look(f.look.0, f.look.1, g.orbit, from_pad);
+    g.movement = camera_relative(f.movement.0, f.movement.1, g.rig.yaw);
+}
+
+fn candidates(w: &World) -> Vec<Candidate> {
+    w.units
+        .iter()
+        .filter(|u| u.alive())
+        .map(|u| Candidate {
+            id: u.id,
+            // The chest, not the feet: what the reticle is aimed at.
+            position: [
+                u.position[0] as f32,
+                u.position[1] as f32,
+                u.position[2] as f32 + 100.0,
+            ],
+            hostile: u.hostile,
+            visible: true,
+        })
+        .collect()
+}
+
+/// The action camera's reticle picks the target, every frame.
+fn aim(mut game: ResMut<Game>) {
+    let g = &mut *game;
+    if g.rig.mode != Mode::Action {
+        return;
+    }
+    let feet = g
+        .world
+        .unit(PLAYER)
+        .map_or(Vec3::ZERO, |u| to_bevy(u.position));
+    let (eye, _) = camera_pose(&g.rig, feet);
+    let before = g.soft.current;
+    let now = g
+        .soft
+        .update(from_bevy(eye), g.rig.forward(), &candidates(&g.world));
+    if now != before {
+        g.queued.push(Intent::SetTarget(now));
+    }
+}
+
+/// One sim tick: queued intents, movement, hold-to-attack, respawns.
+fn step(mut game: ResMut<Game>) {
+    let g = &mut *game;
+    let mut intents: Vec<(EntityId, Intent)> = g.queued.drain(..).map(|i| (PLAYER, i)).collect();
+    if g.movement != (0.0, 0.0) {
+        intents.push((
+            PLAYER,
+            Intent::Move {
+                x: g.movement.0,
+                y: g.movement.1,
+            },
+        ));
+    }
+    let target = g.world.unit(PLAYER).and_then(|u| u.target);
+    let ready = g.world.check(PLAYER, ability(BASIC_ATTACK), target).is_ok();
+    // A button press this tick goes first; the held attack waits for the next GCD.
+    let pressed_use = intents.iter().any(|(_, i)| matches!(i, Intent::Use { .. }));
+    if g.repeat.tick(ready && !pressed_use) {
+        intents.push((
+            PLAYER,
+            Intent::Use {
+                ability: ability(BASIC_ATTACK),
+                aim: Aim::None,
+            },
+        ));
+    }
+    // Using an ability on a target turns you to face it.
+    if intents.iter().any(|(_, i)| matches!(i, Intent::Use { .. }))
+        && let (Some(me), Some(t)) = (g.world.unit(PLAYER), target.and_then(|t| g.world.unit(t)))
+    {
+        let to = |p: [i32; 3]| p.map(|v| v as f32);
+        g.facing = targeting::face_yaw(to(me.position), to(t.position));
+    }
+    g.world.step(&intents);
+    let now = g.world.now;
+    for e in g.world.events.clone() {
+        let line = match e {
+            Event::Used { ability, .. } => format!("used {}", name_of(ability)),
+            Event::Refused { ability, why, .. } => format!("{} refused: {why:?}", name_of(ability)),
+            Event::Hit {
+                on,
+                ability,
+                amount,
+                ..
+            } => format!("{} hit #{} for {}", name_of(ability), on.0, amount / 100),
+            Event::CastBroken { ability, .. } => format!("{} broken off", name_of(ability)),
+            Event::Died { who } => {
+                g.respawn.push((who, now + 5_000));
+                if g.soft.current == Some(who) {
+                    g.soft.current = None;
+                    g.soft.locked = false;
+                }
+                format!("#{} defeated", who.0)
+            }
+        };
+        g.log.push(line);
+    }
+    let keep = g.log.len().saturating_sub(6);
+    g.log.drain(..keep);
+    let due: Vec<EntityId> = g
+        .respawn
+        .iter()
+        .filter(|(_, at)| *at <= now)
+        .map(|(w, _)| *w)
+        .collect();
+    g.respawn.retain(|(_, at)| *at > now);
+    for who in due {
+        if let Some(u) = g.world.units.iter_mut().find(|u| u.id == who) {
+            u.hp = u.max_hp;
+        }
+    }
+}
+
+fn sync(
+    mut game: ResMut<Game>,
+    mut bodies: Query<(&Body, &mut Transform, &mut Visibility), Without<MainCamera>>,
+    mut camera: Query<&mut Transform, (With<MainCamera>, Without<Body>, Without<TargetMarker>)>,
+    mut marker: Query<
+        (&mut Transform, &mut Visibility),
+        (With<TargetMarker>, Without<Body>, Without<MainCamera>),
+    >,
+) {
+    let g = &mut *game;
+    let moving = g.movement != (0.0, 0.0);
+    if g.rig.character_follows(moving) && g.rig.mode == Mode::Action {
+        g.facing = g.rig.yaw;
+    } else if moving {
+        g.facing = g.movement.0.atan2(g.movement.1);
+    }
+    for (body, mut t, mut vis) in &mut bodies {
+        let Some(u) = g.world.unit(body.0) else {
+            continue;
+        };
+        t.translation = to_bevy(u.position) + Vec3::Y * 0.9;
+        if u.id == PLAYER {
+            t.rotation = Quat::from_rotation_y(-g.facing);
+        }
+        *vis = if u.alive() {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+    }
+    let feet = g
+        .world
+        .unit(PLAYER)
+        .map_or(Vec3::ZERO, |u| to_bevy(u.position));
+    let (eye, look) = camera_pose(&g.rig, feet);
+    if let Ok(mut c) = camera.single_mut() {
+        *c = Transform::from_translation(eye).looking_at(look, Vec3::Y);
+    }
+    let target = g
+        .world
+        .unit(PLAYER)
+        .and_then(|u| u.target)
+        .and_then(|t| g.world.unit(t))
+        .filter(|t| t.alive());
+    if let Ok((mut t, mut vis)) = marker.single_mut() {
+        match target {
+            Some(u) => {
+                t.translation = to_bevy(u.position) + Vec3::Y * 0.03;
+                *vis = Visibility::Visible;
+            }
+            None => *vis = Visibility::Hidden,
+        }
+    }
+}
+
+fn hud(
+    game: Res<Game>,
+    mut text: Query<&mut Text, With<Hud>>,
+    mut reticle: Query<&mut Visibility, With<Reticle>>,
+) {
+    let g = &*game;
+    let w = &g.world;
+    let Some(me) = w.unit(PLAYER) else { return };
+    let pad = g.frame.last_device == Device::Gamepad;
+    let mode = match g.rig.mode {
+        Mode::Classic => "Classic (tab targeting)",
+        Mode::Action => "Action (reticle targeting)",
+    };
+    let target = me
+        .target
+        .and_then(|t| w.unit(t))
+        .filter(|t| t.alive())
+        .map_or("none".to_string(), |t| {
+            format!(
+                "#{}  {}%{}",
+                t.id.0,
+                t.hp * 100 / t.max_hp,
+                if g.soft.locked { "  [locked]" } else { "" }
+            )
+        });
+    let gcd = me.gcd_until.saturating_sub(w.now);
+    let cast = me
+        .caster
+        .bar(w.now)
+        .map_or(String::new(), |b| format!("  casting {}%", b / 10));
+    let next = g
+        .rotation
+        .next(&w.view(PLAYER))
+        .map_or("(waiting)".to_string(), name_of);
+    let controls = if pad {
+        "Pad: L stick move, R stick look, RT hold attack, A/B/X/Y abilities (LT for more), \
+         D-pad up rotation, LB lock, D-pad L/R targets, RB dodge"
+    } else {
+        "Keys: WASD move, right mouse orbit, left mouse hold attack, 1-5 abilities, R rotation, \
+         Tab target, V action camera, Alt cursor, Shift dodge"
+    };
+    let mut s = format!(
+        "OpenHero viewer: placeholder arena\n\
+         Camera: {mode}    Input: {}\n\
+         Target: {target}\n\
+         You: {}%  resource {:.1}  GCD {:.1}s{cast}\n\
+         Rotation suggests: {next}\n",
+        if pad { "gamepad" } else { "keyboard & mouse" },
+        me.hp * 100 / me.max_hp,
+        me.resource.current as f32 / 100.0,
+        gcd as f32 / 1000.0,
+    );
+    for l in &g.log {
+        s += &format!("  {l}\n");
+    }
+    s += controls;
+    if let Ok(mut t) = text.single_mut() {
+        t.0 = s;
+    }
+    if let Ok(mut v) = reticle.single_mut() {
+        *v = if g.rig.mode == Mode::Action {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+}
+
+fn cursor(game: Res<Game>, mut windows: Query<&mut CursorOptions, With<PrimaryWindow>>) {
+    let Ok(mut c) = windows.single_mut() else {
+        return;
+    };
+    let grab = game.rig.mode == Mode::Action && !game.rig.cursor_free;
+    let (mode, visible) = if grab {
+        (CursorGrabMode::Locked, false)
+    } else {
+        (CursorGrabMode::None, true)
+    };
+    if c.grab_mode != mode {
+        c.grab_mode = mode;
+    }
+    if c.visible != visible {
+        c.visible = visible;
+    }
+}
+
+#[derive(Resource)]
+struct Shot {
+    path: String,
+    frame: u32,
+}
+
+/// The scripted run for `OPENHERO_SHOT`: target, hold attack, press the
+/// rotation each GCD, then a screenshot and exit.
+fn scripted(
+    mut commands: Commands,
+    mut shot: ResMut<Shot>,
+    mut game: ResMut<Game>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    shot.frame += 1;
+    let g = &mut *game;
+    match shot.frame {
+        2 => {
+            if std::env::var("OPENHERO_SHOT_ACTION").is_ok_and(|v| v == "1") {
+                g.rig.toggle();
+                g.rig.pitch = -0.12;
+            } else {
+                g.rig.yaw = 0.0;
+            }
+            if g.rig.mode == Mode::Classic {
+                act(
+                    g,
+                    &Frame {
+                        pressed: vec![Action::TargetNearest],
+                        ..default()
+                    },
+                );
+            }
+            g.repeat.press();
+        }
+        3..=400 if shot.frame.is_multiple_of(20) => {
+            act(
+                g,
+                &Frame {
+                    pressed: vec![Action::Rotation],
+                    ..default()
+                },
+            );
+        }
+        _ => {}
+    }
+    if shot.frame == 420 {
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(shot.path.clone()));
+    }
+    if shot.frame == 460 {
+        exit.write(AppExit::Success);
+    }
+}
