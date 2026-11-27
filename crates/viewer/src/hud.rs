@@ -159,6 +159,7 @@ pub enum Kind {
     TalkSpeaker,
     TalkLine,
     TalkWheel,
+    TalkSubtitle,
     TalkWheelArt,
     TalkWheelArtSix,
     TalkFallback,
@@ -954,20 +955,23 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>, wheel_six: Han
         });
 
         // SWTOR puts the speaker and subtitle under the wheel, unboxed.
-        root.spawn(Node {
-            position_type: PositionType::Absolute,
-            left: Val::Percent(50.0),
-            bottom: Val::Px(22.0),
-            width: Val::Px(900.0),
-            margin: UiRect {
-                left: Val::Px(-450.0),
+        root.spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(50.0),
+                bottom: Val::Px(22.0),
+                width: Val::Px(900.0),
+                margin: UiRect {
+                    left: Val::Px(-450.0),
+                    ..default()
+                },
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(2.0),
                 ..default()
             },
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::Center,
-            row_gap: Val::Px(2.0),
-            ..default()
-        })
+            Part(Kind::TalkSubtitle),
+        ))
         .with_children(|f| {
             shadowed(
                 f,
@@ -1154,6 +1158,12 @@ pub fn apply(
     }
 
     for (part, mut n) in node.iter_mut() {
+        // Subtitles sit above the wheel when there are choices, and at the
+        // bottom for a line with no reply to pick.
+        if part.0 == Kind::TalkSubtitle {
+            n.bottom = Val::Px(if wheel { 390.0 } else { 22.0 });
+            continue;
+        }
         let percent = match part.0 {
             Kind::PlayerHpFill => fill(model.hp_percent as f32 / 100.0),
             Kind::PlayerResFill => fill(model.resource_percent as f32 / 100.0),
