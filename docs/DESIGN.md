@@ -348,8 +348,10 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    speakers and lines (`--text` prints the lines from the player's
    install). The viewer finds it (`OPENHERO_CNV`) and picks its start
    node from the quest log (`sim::quests`), checked on the droid: its
-   main node at its quest's step 11, a short line otherwise. Next: play
-   it node to node with choices.
+   main node at its quest's step 11, a short line otherwise. It plays
+   node to node with choices (`talk::Walk`; text only with
+   `OPENHERO_CNV_TEXT=1`). Next: voice from the node's bank and sound,
+   then the dialogue wheel and cameras.
 3. **The player character**: body, head and armour assembled from parts,
    animated with real `.jba` clips.
 4. **One fight on the Esseles**: the faithful combat model with

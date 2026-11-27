@@ -100,6 +100,9 @@ struct Game {
     log: Vec<String>,
     /// The demo tour's caption for the part playing, shown under the title.
     caption: String,
+    /// A conversation being played (`OPENHERO_CNV`), with what the panel
+    /// needs: speakers' names, and each node's line.
+    talk: Option<Talk>,
     /// Practice targets to bring back: (who, when).
     respawn: Vec<(EntityId, u64)>,
     orbit: bool,
@@ -226,6 +229,7 @@ fn new_game(scripted: bool) -> Game {
         facing: 0.0,
         log,
         caption: String::new(),
+        talk: None,
         respawn: vec![],
         orbit: false,
         menu: Menu {
@@ -260,6 +264,65 @@ struct Hud;
 struct Reticle;
 #[derive(Component)]
 struct TargetMarker;
+
+struct Talk {
+    walk: viewer::talk::Walk,
+    speakers: std::collections::HashMap<u64, String>,
+    /// Per node: its line's text, shown only with `OPENHERO_CNV_TEXT=1`;
+    /// otherwise a stand-in with the line's number and length.
+    lines: std::collections::HashMap<i64, String>,
+}
+
+impl Talk {
+    fn panel(&self) -> Vec<String> {
+        let speaker = |s: Option<u64>| match s {
+            None => "you".to_string(),
+            Some(id) => self
+                .speakers
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| format!("{id:016x}")),
+        };
+        let line = |n: &fmt_swtor::cnv::Node| {
+            self.lines
+                .get(&n.id)
+                .cloned()
+                .unwrap_or_else(|| "(no line)".into())
+        };
+        self.walk.panel(&speaker, &line)
+    }
+}
+
+/// Each node's line for the panel: the text itself if `show_text`, else
+/// the line's number and length. Tables come from the install.
+fn node_lines(
+    install: &tor_vfs::Install,
+    c: &fmt_swtor::cnv::Conversation,
+    show_text: bool,
+) -> std::collections::HashMap<i64, String> {
+    let mut tables: std::collections::HashMap<String, Option<Vec<u8>>> = Default::default();
+    let mut out = std::collections::HashMap::new();
+    for n in &c.nodes {
+        let Some((table, id)) = &n.line else { continue };
+        let t = table.strip_prefix("str.").unwrap_or(table).to_string();
+        let bytes = tables.entry(t.clone()).or_insert_with(|| {
+            install
+                .read(&fmt_swtor::stb::path("en-us", &t))
+                .and_then(|b| b.ok())
+                .map(|b| b.to_vec())
+        });
+        let shown = match bytes.as_deref().map(fmt_swtor::stb::read) {
+            Some(Ok(entries)) => match fmt_swtor::stb::lookup(&entries, *id).first() {
+                Some(e) if show_text => e.text.to_string(),
+                Some(e) => format!("(line {id}, {} characters)", e.text.chars().count()),
+                None => format!("(line {id}: not in its table)"),
+            },
+            _ => format!("(line {id}: table not in the install)"),
+        };
+        out.insert(n.id, shown);
+    }
+    out
+}
 
 /// `OPENHERO_MODEL`: a model's path or 16-hex-digit hash, read from the
 /// install (`OPENHERO_GAME_DIR`) and shown on a stand, drawn with a checker
@@ -466,6 +529,17 @@ fn report_conversation(game: &mut Game) {
                 .map_or("the player".into(), short);
             game.log
                 .push(format!("  starts at node {id}, spoken by {speaker}"));
+            let show_text = std::env::var("OPENHERO_CNV_TEXT").is_ok_and(|v| v == "1");
+            let lines = node_lines(&install, &c, show_text);
+            let speakers = names
+                .iter()
+                .map(|(k, v)| (*k, v.rsplit('.').next().unwrap_or(v).to_string()))
+                .collect();
+            game.talk = Some(Talk {
+                walk: viewer::talk::Walk::new(c.clone(), id),
+                speakers,
+                lines,
+            });
         }
         None => game.log.push("  no start node applies".into()),
     }
@@ -702,6 +776,29 @@ fn setup(
     ));
 }
 
+/// Keys while a conversation is open: 1-9 pick a choice, Space continues
+/// (or ends it at its last node).
+fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>) {
+    const DIGITS: [KeyCode; 9] = [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+    ];
+    if t.walk.is_choice() {
+        if let Some(i) = DIGITS.iter().position(|k| keys.just_pressed(*k)) {
+            t.walk.pick(i);
+        }
+    } else if keys.just_pressed(KeyCode::Space) && !t.walk.ended() {
+        t.walk.pick(0);
+    }
+}
+
 fn read_input(
     mut game: ResMut<Game>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -713,6 +810,13 @@ fn read_input(
     let g = &mut *game;
     if g.menu.open {
         menu_input(g, &keys, &mouse, &pads);
+        return;
+    }
+    if let Some(t) = &mut g.talk {
+        talk_input(t, &keys);
+        if keys.just_pressed(KeyCode::Escape) {
+            g.talk = None;
+        }
         return;
     }
     for k in keys.get_just_pressed() {
@@ -1388,6 +1492,10 @@ fn hud(
         s += &format!("  {l}\n");
     }
     s += controls;
+    if let Some(t) = &g.talk {
+        s += "\n\nConversation (number keys choose, Space continues, Esc closes):\n";
+        s += &t.panel().join("\n");
+    }
     if g.menu.open {
         s = g.menu.lines(&g.mapper.profiles).join("\n");
     }

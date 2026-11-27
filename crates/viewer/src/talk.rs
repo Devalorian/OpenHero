@@ -109,6 +109,94 @@ pub fn start(
     .map(|n| n.id)
 }
 
+/// Playing a conversation: the node it is at and what can follow.
+#[derive(Debug, Clone)]
+pub struct Walk {
+    pub conversation: Conversation,
+    pub at: Option<i64>,
+}
+
+impl Walk {
+    pub fn new(conversation: Conversation, start: i64) -> Walk {
+        Walk {
+            conversation,
+            at: Some(start),
+        }
+    }
+
+    pub fn node(&self) -> Option<&fmt_swtor::cnv::Node> {
+        self.conversation.node(self.at?)
+    }
+
+    /// The nodes that can follow the current one, through link nodes.
+    /// Several, or any spoken by the player, are choices; one spoken by
+    /// someone else is simply what comes next.
+    pub fn options(&self) -> Vec<&fmt_swtor::cnv::Node> {
+        let Some(n) = self.node() else { return vec![] };
+        n.next
+            .iter()
+            .filter_map(|id| self.conversation.resolve(*id))
+            .collect()
+    }
+
+    /// Whether the player must pick among [`Walk::options`].
+    pub fn is_choice(&self) -> bool {
+        let o = self.options();
+        o.len() > 1 || o.iter().any(|n| n.speaker.is_none())
+    }
+
+    /// Follow option `i` (0-based); the end of the conversation when there
+    /// is none. False if `i` is not an option.
+    pub fn pick(&mut self, i: usize) -> bool {
+        let options = self.options();
+        if options.is_empty() {
+            self.at = None;
+            return true;
+        }
+        match options.get(i) {
+            Some(n) => {
+                self.at = Some(n.id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn ended(&self) -> bool {
+        self.at.is_none()
+    }
+
+    /// What to show: the current node and its options, one line each.
+    /// `line` gives a node's text if it may be shown, else a stand-in is
+    /// shown (its line's number and length).
+    pub fn panel(
+        &self,
+        speaker: &dyn Fn(Option<u64>) -> String,
+        line: &dyn Fn(&fmt_swtor::cnv::Node) -> String,
+    ) -> Vec<String> {
+        let Some(n) = self.node() else {
+            return vec!["(the conversation has ended: Esc to close)".into()];
+        };
+        let mut out = vec![format!(
+            "[node {}] {}: {}",
+            n.id,
+            speaker(n.speaker),
+            line(n)
+        )];
+        let options = self.options();
+        if options.is_empty() {
+            out.push("  Space: end".into());
+        } else if self.is_choice() {
+            for (i, o) in options.iter().enumerate() {
+                out.push(format!("  {}: [node {}] {}", i + 1, o.id, line(o)));
+            }
+        } else {
+            out.push("  Space: continue".into());
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +258,65 @@ mod tests {
             start(&conv, &quests, &log),
             Some(2),
             "step 2 opens the main node"
+        );
+    }
+
+    fn talk() -> Conversation {
+        let npc = Some(0xe000_0000_0000_0001);
+        let node = |id, next: &[i64], speaker| Node {
+            id,
+            next: next.to_vec(),
+            speaker,
+            ..Default::default()
+        };
+        Conversation {
+            // 1 (npc) -> choices 2, 3 (player); 2 -> 4 (npc); 3 -> link 9 -> 4.
+            nodes: vec![
+                node(1, &[2, 3], npc),
+                node(2, &[4], None),
+                node(3, &[9], None),
+                node(4, &[], npc),
+            ],
+            links: vec![(9, 4)],
+            root: vec![1],
+        }
+    }
+
+    #[test]
+    fn walking_through_choices_and_links() {
+        let mut w = Walk::new(talk(), 1);
+        assert!(w.is_choice());
+        assert_eq!(w.options().iter().map(|n| n.id).collect::<Vec<_>>(), [2, 3]);
+        assert!(!w.pick(5), "no fifth option");
+        assert!(w.pick(1));
+        assert_eq!(w.at, Some(3));
+        // The player's line leads, through link 9, to node 4.
+        assert!(!w.is_choice());
+        assert!(w.pick(0));
+        assert_eq!(w.at, Some(4));
+        assert!(w.options().is_empty());
+        assert!(w.pick(0));
+        assert!(w.ended());
+    }
+
+    #[test]
+    fn the_panel_shows_nodes_and_choices() {
+        let w = Walk::new(talk(), 1);
+        let speaker = |s: Option<u64>| {
+            if s.is_some() {
+                "npc".into()
+            } else {
+                "you".into()
+            }
+        };
+        let line = |n: &Node| format!("line of node {}", n.id);
+        assert_eq!(
+            w.panel(&speaker, &line),
+            [
+                "[node 1] npc: line of node 1",
+                "  1: [node 2] line of node 2",
+                "  2: [node 3] line of node 3",
+            ]
         );
     }
 }
