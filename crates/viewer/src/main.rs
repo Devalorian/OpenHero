@@ -41,9 +41,12 @@ use play::repeat::Repeater;
 use play::rotation::{Priority, ability};
 use play::targeting::{self, Candidate, Soft};
 use play::{AbilityId, Aim, EntityId, Intent};
-use sim::{Defence, Event, World};
-use viewer::options::{Menu, Nav, Outcome};
+use sim::{Defence, Event, Refusal, World};
+use swtor_prep::combat::Refused;
+use viewer::options::{KEYBOARD, Menu, Nav, Outcome, PAD, bound};
 use viewer::*;
+
+mod hud;
 
 fn main() {
     let shot = std::env::var("OPENHERO_SHOT").ok();
@@ -259,8 +262,6 @@ struct MainCamera;
 #[derive(Component)]
 struct Spin;
 #[derive(Component)]
-struct Hud;
-#[derive(Component)]
 struct Reticle;
 #[derive(Component)]
 struct TargetMarker;
@@ -279,8 +280,22 @@ struct Talk {
 }
 
 impl Talk {
-    fn panel(&self) -> Vec<String> {
-        let speaker = |s: Option<u64>| match s {
+    /// What the HUD's conversation panel needs, in the same shape.
+    fn scene(&self) -> hud::Talk {
+        let line = |n: &fmt_swtor::cnv::Node| {
+            self.lines
+                .get(&n.id)
+                .cloned()
+                .unwrap_or_else(|| "(no line)".into())
+        };
+        let Some(n) = self.walk.node() else {
+            return hud::Talk {
+                speaker: String::new(),
+                line: "(the conversation has ended: Esc to close)".into(),
+                options: vec![],
+            };
+        };
+        let speaker = match n.speaker {
             None => "you".to_string(),
             Some(id) => self
                 .speakers
@@ -288,13 +303,23 @@ impl Talk {
                 .cloned()
                 .unwrap_or_else(|| format!("{id:016x}")),
         };
-        let line = |n: &fmt_swtor::cnv::Node| {
-            self.lines
-                .get(&n.id)
-                .cloned()
-                .unwrap_or_else(|| "(no line)".into())
+        let options = self.walk.options();
+        let choices = if self.walk.is_choice() {
+            options
+                .iter()
+                .enumerate()
+                .map(|(i, o)| format!("{}. {}", i + 1, line(o)))
+                .collect()
+        } else if options.is_empty() {
+            vec!["Space: end".into()]
+        } else {
+            vec!["Space: continue".into()]
         };
-        self.walk.panel(&speaker, &line)
+        hud::Talk {
+            speaker,
+            line: line(n),
+            options: choices,
+        }
     }
 }
 
@@ -800,21 +825,7 @@ fn setup(
         Visibility::Hidden,
         TargetMarker,
     ));
-    commands.spawn((
-        Text::new(""),
-        TextFont {
-            font_size: FontSize::Px(15.0),
-            ..default()
-        },
-        TextColor(Color::WHITE),
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(12.0),
-            top: Val::Px(10.0),
-            ..default()
-        },
-        Hud,
-    ));
+    hud::spawn(&mut commands);
     commands.spawn((
         Text::new("+"),
         TextFont {
@@ -1521,46 +1532,116 @@ fn threats(w: &World) -> Vec<String> {
         .collect()
 }
 
-fn hud(
-    game: Res<Game>,
-    mut text: Query<&mut Text, With<Hud>>,
-    mut reticle: Query<&mut Visibility, With<Reticle>>,
-) {
-    let g = &*game;
-    let w = &g.world;
-    let Some(me) = w.unit(PLAYER) else { return };
-    let pad = g.frame.last_device == Device::Gamepad;
-    let mode = match g.rig.mode {
-        Mode::Classic => "Classic (tab targeting)",
-        Mode::Action => "Action (reticle targeting)",
-    };
-    let target = me
-        .target
-        .and_then(|t| w.unit(t))
-        .filter(|t| t.alive())
-        .map_or("none".to_string(), |t| {
-            format!(
-                "#{}  {}%{}",
-                t.id.0,
-                t.hp * 100 / t.max_hp,
-                if g.soft.locked { "  [locked]" } else { "" }
-            )
-        });
-    let gcd = me.gcd_until.saturating_sub(w.now);
-    let mut cast = me
-        .caster
-        .bar(w.now)
-        .map_or(String::new(), |b| format!("  casting {}%", b / 10));
-    match state(w, me) {
-        State::Blocking => cast += "  BLOCKING",
-        State::Staggered => cast += "  STAGGERED",
-        _ => {}
+fn percent(value: i64, max: i64) -> u32 {
+    if max <= 0 {
+        return 0;
     }
-    let next = g
-        .rotation
-        .next(&w.view(PLAYER))
-        .map_or("(waiting)".to_string(), name_of);
-    let controls = match (w.rules.action, pad) {
+    ((value as f32 / max as f32) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u32
+}
+
+fn short_name(name: &str) -> String {
+    name.strip_prefix("demo.")
+        .or_else(|| name.strip_prefix("foe."))
+        .unwrap_or(name)
+        .to_string()
+}
+
+fn unit_name(u: &sim::Unit) -> String {
+    if u.id == PLAYER {
+        "You".into()
+    } else if u.hostile {
+        format!("Practice droid #{}", u.id.0)
+    } else {
+        format!("Unit #{}", u.id.0)
+    }
+}
+
+/// Timed buffs or debuffs on one character, as one short line.
+fn effects_line(w: &World, who: EntityId) -> String {
+    let mut listed: Vec<String> = w
+        .buffs
+        .running
+        .iter()
+        .filter(|b| b.target == who.0)
+        .filter_map(|b| {
+            let a = w.abilities.get(b.ability as usize)?;
+            let left = b.ends.saturating_sub(w.now) as f32 / 1000.0;
+            let stacks = if b.stacks > 1 {
+                format!(" x{}", b.stacks)
+            } else {
+                String::new()
+            };
+            Some(format!("{} {left:.1}s{stacks}", short_name(&name_of(a.id))))
+        })
+        .collect();
+    listed.sort();
+    listed.join("   ")
+}
+
+/// A cast or channel now running, for the player's or a target's bar.
+fn cast_of(w: &World, u: &sim::Unit) -> Option<hud::Cast> {
+    let a = u.caster.activating?;
+    let def = w.abilities.get(a.ability as usize)?;
+    let total = a.ends.saturating_sub(a.started).max(1);
+    let elapsed = w.now.saturating_sub(a.started).min(total);
+    let kind = if u.id == PLAYER {
+        hud::CastKind::Player
+    } else if a.interruptible {
+        hud::CastKind::Interruptible
+    } else {
+        hud::CastKind::Unavoidable
+    };
+    Some(hud::Cast {
+        name: short_name(&name_of(def.id)),
+        percent: ((elapsed * 100) / total).min(100) as u32,
+        left: hud::seconds(a.ends.saturating_sub(w.now)),
+        kind,
+    })
+}
+
+fn slot_model(g: &Game, id: AbilityId, action: Action, suggestion: Option<AbilityId>) -> hud::Slot {
+    let w = &g.world;
+    let me = w.unit(PLAYER);
+    let def = w.ability(id);
+    let state = match w.check(PLAYER, id, me.and_then(|m| m.target)) {
+        Err(Refusal::Cooling | Refusal::Locked) => hud::SlotState::Cooling,
+        Err(Refusal::Cost) => hud::SlotState::Unaffordable,
+        Err(Refusal::OutOfRange) => hud::SlotState::OutOfRange,
+        Err(Refusal::Gcd | Refusal::Busy) => hud::SlotState::Gcd,
+        _ => hud::SlotState::Ready,
+    };
+    let cooldown = me.and_then(|m| {
+        let idx = w.abilities.iter().position(|a| a.id == id)? as u32;
+        match m.caster.ready_at(idx, w.now)? {
+            Refused::Cooling { ready_at } | Refused::Locked { until: ready_at } => {
+                let left = ready_at.saturating_sub(w.now);
+                Some((left, def.map_or(left, |d| d.cooldown.max(left))))
+            }
+            Refused::Busy => None,
+        }
+    });
+    let pad = g.frame.last_device == Device::Gamepad;
+    let profile = if pad { PAD } else { KEYBOARD };
+    let key = bound(&g.mapper.profiles[profile], action)
+        .split(',')
+        .next()
+        .unwrap_or("-")
+        .trim()
+        .to_string();
+    hud::Slot {
+        key,
+        name: short_name(&name_of(id)),
+        cost: def.map_or(0, |d| d.cost / 100),
+        cooldown,
+        state,
+        suggested: suggestion == Some(id),
+    }
+}
+
+fn controls_text(action: bool, pad: bool) -> &'static str {
+    match (action, pad) {
         (true, true) => {
             "Pad: L stick move, R stick look, RT hold attack, A/B/X/Y abilities (LT: blast, kick), \
              LB block, D-pad up rotation, R stick click lock, D-pad L/R targets, RB dodge, View camera"
@@ -1577,42 +1658,141 @@ fn hud(
             "Keys: WASD move, right mouse look, 1-6 abilities (6 kick), Tab target, \
              R one-button rotation. Esc: options (combat style)"
         }
+    }
+}
+
+/// What the HUD draws this frame, from the sim and the viewer's own state.
+fn build_hud(g: &Game) -> hud::Model {
+    let w = &g.world;
+    let pad = g.frame.last_device == Device::Gamepad;
+    let mut m = hud::Model::default();
+    let Some(me) = w.unit(PLAYER) else {
+        return m;
     };
-    let mut s = format!(
-        "OpenHero viewer: placeholder arena\n{}\
-         Camera: {mode}    Input: {}\n\
-         Target: {target}\n\
-         You: {}%  resource {:.1}  GCD {:.1}s{cast}\n\
-         Rotation suggests: {next}\n",
-        if g.caption.is_empty() {
-            String::new()
-        } else {
-            format!("{}\n", g.caption)
-        },
-        if pad { "gamepad" } else { "keyboard & mouse" },
-        me.hp * 100 / me.max_hp,
+    m.hp_percent = percent(me.hp, me.max_hp);
+    m.hp_text = format!("{}%", m.hp_percent);
+    m.resource_percent = percent(me.resource.current, me.resource.max);
+    m.resource_text = format!(
+        "Resource   {:.0} / {:.0}",
         me.resource.current as f32 / 100.0,
-        gcd as f32 / 1000.0,
+        me.resource.max as f32 / 100.0
     );
-    for t in threats(w) {
-        s += &format!("{t}\n");
+    m.player_buffs = effects_line(w, PLAYER);
+    m.state = match state(w, me) {
+        State::Blocking => "BLOCKING".into(),
+        State::Staggered => "STAGGERED".into(),
+        _ => String::new(),
+    };
+
+    let target = me.target.and_then(|t| w.unit(t)).filter(|t| t.alive());
+    m.target = target.map(|t| hud::Target {
+        name: unit_name(t),
+        hp_percent: percent(t.hp, t.max_hp),
+        hp_text: format!("{}%", percent(t.hp, t.max_hp)),
+        locked: g.soft.locked,
+        distance: format!("{:.0} m", hud::distance(me.position, t.position)),
+        cast: cast_of(w, t),
+        debuffs: effects_line(w, t.id),
+    });
+
+    m.cast = cast_of(w, me).or_else(|| {
+        let left = me.gcd_until.saturating_sub(w.now);
+        (left > 0).then(|| {
+            let total = sim::GCD.max(1);
+            hud::Cast {
+                name: "Global cooldown".into(),
+                percent: (((total.saturating_sub(left)) * 100) / total).min(100) as u32,
+                left: hud::seconds(left),
+                kind: hud::CastKind::Gcd,
+            }
+        })
+    });
+
+    let suggestion = g.rotation.next(&w.view(PLAYER));
+    let mut slots = Vec::with_capacity(hud::SLOTS);
+    for (i, name) in DEMO_SLOTS.iter().enumerate() {
+        slots.push(slot_model(
+            g,
+            ability(name),
+            Action::Slot {
+                bar: 0,
+                slot: i as u8,
+            },
+            suggestion,
+        ));
     }
-    for l in &g.log {
-        s += &format!("  {l}\n");
+    slots.push(slot_model(
+        g,
+        ability(BASIC_ATTACK),
+        Action::Attack,
+        suggestion,
+    ));
+    m.slots = slots;
+    m.threats = threats(w);
+    m.log = g.log.iter().rev().take(6).rev().cloned().collect();
+    m.help = controls_text(w.rules.action, pad).into();
+
+    let mode = match g.rig.mode {
+        Mode::Classic => "Classic (tab targeting)",
+        Mode::Action => "Action (reticle targeting)",
+    };
+    m.status.push(format!(
+        "{}  ·  {}",
+        mode,
+        if pad { "gamepad" } else { "keyboard & mouse" }
+    ));
+    if !g.caption.is_empty() {
+        m.status.push(g.caption.clone());
     }
-    s += controls;
-    if let Some(t) = &g.talk {
-        s += "\n\nConversation (number keys choose, Space continues, Esc closes):\n";
-        s += &t.panel().join("\n");
+    m.status.push(format!(
+        "Rotation suggests: {}",
+        suggestion.map_or_else(|| "(waiting)".to_string(), |a| short_name(&name_of(a)))
+    ));
+    if !m.state.is_empty() {
+        m.status.push(m.state.clone());
     }
-    if g.menu.open {
-        s = g.menu.lines(&g.mapper.profiles).join("\n");
+    let quests: Vec<String> = w
+        .quests
+        .iter()
+        .take(4)
+        .map(|(q, p)| match p {
+            sim::quests::Progress::At(s) => format!("{q:016x} step {s}"),
+            sim::quests::Progress::Done => format!("{q:016x} done"),
+        })
+        .collect();
+    if !quests.is_empty() {
+        m.status.push(format!("Quests: {}", quests.join(", ")));
     }
-    if let Ok(mut t) = text.single_mut() {
-        t.0 = s;
-    }
+    m.talk = g.talk.as_ref().map(Talk::scene);
+    m.menu = g.menu.open.then(|| hud::Menu {
+        rows: g.menu.lines(&g.mapper.profiles),
+    });
+    m
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hud(
+    game: Res<Game>,
+    mut text: Query<(&hud::Part, &mut Text)>,
+    mut node: Query<(&hud::Part, &mut Node)>,
+    mut background: Query<(&hud::Part, &mut BackgroundColor)>,
+    mut border: Query<(&hud::Part, &mut BorderColor)>,
+    mut visibility: Query<(&hud::Part, &mut Visibility)>,
+    mut colour: Query<(&hud::Part, &mut TextColor)>,
+    mut reticle: Query<&mut Visibility, (With<Reticle>, Without<hud::Part>)>,
+) {
+    let g = &*game;
+    hud::apply(
+        &build_hud(g),
+        &mut text,
+        &mut node,
+        &mut background,
+        &mut border,
+        &mut visibility,
+        &mut colour,
+    );
     if let Ok(mut v) = reticle.single_mut() {
-        *v = if g.rig.mode == Mode::Action && !g.menu.open {
+        *v = if g.rig.mode == Mode::Action && !g.menu.open && g.talk.is_none() {
             Visibility::Visible
         } else {
             Visibility::Hidden
