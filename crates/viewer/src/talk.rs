@@ -5,7 +5,7 @@
 use crate::model::{Spawner, SpawnerKind};
 use fmt_swtor::cnv::Conversation;
 use fmt_swtor::gom::fields::{Fields, Value};
-use fmt_swtor::gom::prototype;
+use fmt_swtor::gom::{bucket, prototype};
 use fmt_swtor::qst::Quest;
 use std::collections::HashMap;
 
@@ -31,11 +31,51 @@ const HYD_GUARDS: [u64; 3] = [
     0x4000_0034_bc12_6750,
 ];
 
-/// Prototype names to file hashes, built once per area load. Name lookup is
-/// a hash-table hit instead of a walk of every prototype for each spawner.
+/// Prototype and bucket-object names, built once per area load. Name lookup
+/// is a hash-table hit instead of a walk of every object for each spawner.
 #[derive(Default)]
 pub struct PrototypeCatalog {
     by_name: HashMap<String, u64>,
+    /// Objects held inside `PBUK` buckets, by their full FQN. The bucket is
+    /// read again on lookup; keeping only its hash and the record's slice
+    /// avoids copying all of `global` into the catalog.
+    bucket_names: HashMap<String, BucketRecord>,
+    /// The full name of each indexed bucket object, by id.
+    bucket_ids: HashMap<u64, String>,
+}
+
+/// Where one field record sits inside its bucket: the bucket entry hash and
+/// the record's compressed payload range. `data_at` is used for the field
+/// stream's padding; `header_ids` is the record's id count.
+#[derive(Clone, Copy)]
+struct BucketRecord {
+    bucket: u64,
+    raw_at: u32,
+    raw_len: u32,
+    data_at: u16,
+    header_ids: u16,
+}
+
+impl BucketRecord {
+    fn fields(self, install: &tor_vfs::Install) -> Result<Fields, String> {
+        let bytes = install
+            .read_hash(self.bucket)
+            .ok_or_else(|| "bucket is not in the install".to_string())?
+            .map_err(|e| e.to_string())?;
+        let start = self.raw_at as usize;
+        let end = start + self.raw_len as usize;
+        let raw = bytes
+            .get(start..end)
+            .ok_or_else(|| "bucket record is outside its bucket".to_string())?;
+        let node = fmt_swtor::gom::Node {
+            id: 0,
+            name: "",
+            raw,
+            compressed: true,
+            layout: Some((self.data_at as usize, self.header_ids as usize)),
+        };
+        node.decode().map_err(|e| e.to_string())
+    }
 }
 
 trait PrototypeSource {
@@ -65,37 +105,83 @@ impl PrototypeSource for InstallSource<'_> {
 impl PrototypeCatalog {
     pub fn new(install: &tor_vfs::Install) -> Self {
         let mut by_name = HashMap::new();
+        let mut bucket_names = HashMap::new();
+        let mut bucket_ids = HashMap::new();
         for (hash, _) in install.iter() {
             let Some(Ok(head)) = install.read_hash_prefix(*hash, 4) else {
                 continue;
             };
-            if &head[..] != prototype::MAGIC {
+            if &head[..] == prototype::MAGIC {
+                let Some(Ok(bytes)) = install.read_hash(*hash) else {
+                    continue;
+                };
+                let Ok(node) = prototype::read(&bytes) else {
+                    continue;
+                };
+                by_name.entry(node.name.to_string()).or_insert(*hash);
+                continue;
+            }
+            if &head[..] != bucket::MAGIC {
                 continue;
             }
             let Some(Ok(bytes)) = install.read_hash(*hash) else {
                 continue;
             };
-            let Ok(node) = prototype::read(&bytes) else {
+            let Ok(nodes) = bucket::read(&bytes) else {
                 continue;
             };
-            by_name.entry(node.name.to_string()).or_insert(*hash);
+            let base = bytes.as_ptr() as usize;
+            for node in nodes {
+                // These are the records the spawner chain asks for. `hyd`
+                // supplies placeable programs and `cnv` is included because
+                // a few conversations are stored in buckets, not prototypes.
+                if !matches!(node.kind(), "npc" | "plc" | "spn" | "enc" | "hyd" | "cnv") {
+                    continue;
+                }
+                let Some((data_at, header_ids)) = node.layout else {
+                    continue;
+                };
+                let Ok(raw_at) = u32::try_from(node.raw.as_ptr() as usize - base) else {
+                    continue;
+                };
+                let Ok(raw_len) = u32::try_from(node.raw.len()) else {
+                    continue;
+                };
+                let record = BucketRecord {
+                    bucket: *hash,
+                    raw_at,
+                    raw_len,
+                    data_at: data_at as u16,
+                    header_ids: header_ids as u16,
+                };
+                bucket_names.entry(node.name.to_string()).or_insert(record);
+                bucket_ids
+                    .entry(node.id)
+                    .or_insert_with(|| node.name.to_string());
+            }
         }
-        Self { by_name }
+        Self {
+            by_name,
+            bucket_names,
+            bucket_ids,
+        }
     }
 
     fn fields_by_name(&self, install: &tor_vfs::Install, name: &str) -> Result<Fields, String> {
-        let hash = self
-            .by_name
+        if let Some(hash) = self.by_name.get(name) {
+            let bytes = install
+                .read_hash(*hash)
+                .ok_or_else(|| format!("object {name} is not in the install"))?
+                .map_err(|e| e.to_string())?;
+            return prototype::read(&bytes)
+                .map_err(|e| e.to_string())?
+                .decode()
+                .map_err(|e| e.to_string());
+        }
+        self.bucket_names
             .get(name)
-            .ok_or_else(|| format!("no object named {name}"))?;
-        let bytes = install
-            .read_hash(*hash)
-            .ok_or_else(|| format!("object {name} is not in the install"))?
-            .map_err(|e| e.to_string())?;
-        prototype::read(&bytes)
-            .map_err(|e| e.to_string())?
-            .decode()
-            .map_err(|e| e.to_string())
+            .ok_or_else(|| format!("no object named {name}"))?
+            .fields(install)
     }
 
     fn fields_and_name_by_id(
@@ -103,6 +189,10 @@ impl PrototypeCatalog {
         install: &tor_vfs::Install,
         id: u64,
     ) -> Result<(String, Fields), String> {
+        if let Some(name) = self.bucket_ids.get(&id) {
+            let fields = self.fields_by_name(install, name)?;
+            return Ok((name.clone(), fields));
+        }
         let path = format!("/resources/systemgenerated/prototypes/{id}.node");
         let bytes = install
             .read(&path)
@@ -618,6 +708,9 @@ mod tests {
     use fmt_swtor::cnv::{Node, QuestCondition};
     use fmt_swtor::gom::fields::{Field, Fields, Value};
     use fmt_swtor::qst::{Branch, Step, Task};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tor_vfs::{Install, hash, myp};
 
     fn fields(values: Vec<(u64, Value)>) -> Fields {
         Fields {
@@ -829,6 +922,125 @@ mod tests {
             ),
         );
         FixtureSource { by_name, by_id }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_install(bucket: &[u8]) -> (TempDir, Install) {
+        let path = std::env::temp_dir().join(format!(
+            "openhero-talk-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(path.join("Assets")).unwrap();
+        let hash = hash::file_hash("/resources/test/bucket.pbuk");
+        std::fs::write(
+            path.join("Assets/test_1.tor"),
+            myp::build(&[(hash, bucket, false)]),
+        )
+        .unwrap();
+        let mut install = Install::open(&path).unwrap();
+        install.set_override_dir(None);
+        (TempDir(path), install)
+    }
+
+    /// A bucket with an empty, valid field stream per record. The point is
+    /// the record's full name and id, not its decoded fields.
+    fn empty_bucket(records: &[(u64, &str)]) -> Vec<u8> {
+        const NAME_AT: u16 = 40;
+        let mut bucket = b"PBUK".to_vec();
+        bucket.extend(2u16.to_le_bytes());
+        bucket.extend(5u16.to_le_bytes());
+        bucket.extend(12u32.to_le_bytes());
+        bucket.extend(b"DBLB");
+        bucket.extend(2u32.to_le_bytes());
+        bucket.extend(0u32.to_le_bytes());
+        bucket.extend(0u32.to_le_bytes());
+        bucket.extend(b"DBLB");
+        bucket.extend(2u32.to_le_bytes());
+        for (id, name) in records {
+            let data_at = NAME_AT as usize + name.len() + 1;
+            let mut fields = vec![0; (8 - data_at % 8) % 8];
+            fields.push(0); // class
+            fields.push(0); // field count
+            let mut record = vec![0; NAME_AT as usize];
+            record[8..16].copy_from_slice(&id.to_le_bytes());
+            record[16..18].copy_from_slice(&15u16.to_le_bytes());
+            record[18..20].copy_from_slice(&(data_at as u16).to_le_bytes());
+            record[20..22].copy_from_slice(&NAME_AT.to_le_bytes());
+            record.extend(name.as_bytes());
+            record.push(0);
+            record.extend(miniz_oxide::deflate::compress_to_vec_zlib(&fields, 6));
+            let len = record.len() as u32;
+            record[0..4].copy_from_slice(&len.to_le_bytes());
+            bucket.extend(record);
+            while !(bucket.len() - 36).is_multiple_of(8) {
+                bucket.push(0);
+            }
+        }
+        bucket.extend(0u32.to_le_bytes());
+        bucket
+    }
+
+    #[test]
+    fn prototype_catalog_indexes_full_names_and_ids_in_buckets() {
+        let spn = "spn.location.ship.generic.c2n2";
+        let npc = "npc.alliance.c2n2";
+        let plc = "plc.generic.social.chair_rep_ship_01_sit_normal";
+        let enc = "enc.location.ship.jedi_knight.enc_c2n2";
+        let bucket = empty_bucket(&[(10, spn), (11, npc), (12, plc), (13, enc)]);
+        let (_dir, install) = temp_install(&bucket);
+        let catalog = PrototypeCatalog::new(&install);
+        for name in [spn, npc, plc, enc] {
+            assert!(
+                catalog.fields_by_name(&install, name).is_ok(),
+                "missing bucket object {name}"
+            );
+        }
+        assert_eq!(catalog.fields_and_name_by_id(&install, 11).unwrap().0, npc);
+    }
+
+    #[test]
+    fn a_full_spawner_fqn_reaches_its_npc_conversation() {
+        let npc_id = 0xe000_0000_0000_0101;
+        let conversation_id = 0xe000_0000_0000_0201;
+        let mut by_name = HashMap::new();
+        by_name.insert(
+            "spn.location.ship.generic.c2n2".into(),
+            fields(vec![(
+                SPAWNER_ROWS,
+                Value::List(vec![spawner_row("npc.alliance.c2n2", npc_id)]),
+            )]),
+        );
+        by_name.insert(
+            "npc.alliance.c2n2".into(),
+            fields(vec![(NPC_CONVERSATION, Value::Ref(conversation_id))]),
+        );
+        let source = FixtureSource {
+            by_name,
+            by_id: HashMap::new(),
+        };
+        let spawner = Spawner {
+            name: "c2n2".into(),
+            path: "\\spn\\location\\ship\\generic\\c2n2.spn_c".into(),
+            fqn: "spn.location.ship.generic.c2n2".into(),
+            kind: SpawnerKind::Creature,
+            encounter: None,
+            position: [0.0; 3],
+            heading: 0.0,
+        };
+        assert_eq!(
+            conversation_spec_for_spawner_from(&source, &spawner).unwrap(),
+            format!("{conversation_id:016x}")
+        );
     }
 
     fn fixture_spawner(kind: SpawnerKind, encounter: &str, slot: &str) -> Spawner {

@@ -2189,6 +2189,7 @@ name = "fmt_swtor"
 version = "0.1.1"
 dependencies = [
  "miniz_oxide 0.9.1",
+ "ruzstd",
  "ww2ogg",
 ]
 
@@ -4782,6 +4783,7 @@ dependencies = [
  "bevy",
  "fmt_swtor",
  "input",
+ "miniz_oxide 0.9.1",
  "play",
  "sim",
  "swtor_prep",

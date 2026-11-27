@@ -8,4 +8,5 @@ publish.workspace = true
 
 [dependencies]
 miniz_oxide.workspace = true
+ruzstd.workspace = true
 ww2ogg.workspace = true

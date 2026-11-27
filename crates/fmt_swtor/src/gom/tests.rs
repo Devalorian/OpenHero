@@ -8,10 +8,9 @@ fn pad8(v: &mut Vec<u8>) {
     }
 }
 
-/// A bucket record: id, name, and fields compressed.
-fn bucket_record(id: u64, name: &str, fields: &[u8]) -> Vec<u8> {
+/// A bucket record with its fields already compressed.
+fn bucket_record_raw(id: u64, name: &str, stored: &[u8]) -> Vec<u8> {
     let name_at = 24u16;
-    let z = miniz_oxide::deflate::compress_to_vec_zlib(fields, 6);
     let data_at = name_at as usize + name.len() + 1;
     let mut r = vec![0u8; 24];
     r[8..16].copy_from_slice(&id.to_le_bytes());
@@ -20,10 +19,16 @@ fn bucket_record(id: u64, name: &str, fields: &[u8]) -> Vec<u8> {
     r[20..22].copy_from_slice(&name_at.to_le_bytes());
     r.extend(name.as_bytes());
     r.push(0);
-    r.extend(&z);
+    r.extend(stored);
     let len = r.len() as u32;
     r[0..4].copy_from_slice(&len.to_le_bytes());
     r
+}
+
+/// A bucket record: id, name, and zlib-compressed fields.
+fn bucket_record(id: u64, name: &str, fields: &[u8]) -> Vec<u8> {
+    let z = miniz_oxide::deflate::compress_to_vec_zlib(fields, 6);
+    bucket_record_raw(id, name, &z)
 }
 
 fn bucket(records: &[Vec<u8>]) -> Vec<u8> {
@@ -61,6 +66,18 @@ fn reads_a_bucket() {
     assert_eq!(nodes[0].id, 7);
     assert_eq!(nodes[0].stream().unwrap(), b"field values");
     assert_eq!(nodes[1].kind(), "npc");
+}
+
+#[test]
+fn reads_a_zstd_bucket_record() {
+    let fields = b"zstd field values";
+    let z =
+        ruzstd::encoding::compress_to_vec(&fields[..], ruzstd::encoding::CompressionLevel::Fastest);
+    let file = bucket(&[bucket_record_raw(9, "npc.test.zstd", &z)]);
+    let nodes = bucket::read(&file).unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert!(nodes[0].raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]));
+    assert_eq!(nodes[0].stream().unwrap(), fields);
 }
 
 #[test]

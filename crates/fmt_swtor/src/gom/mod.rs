@@ -17,7 +17,7 @@
 //! - **Prototypes** (`PROT`, same archive) hold one object each, mostly
 //!   conversations. See `prototype`.
 //! - **An object** has an id, a name (`abl.<...>`, `npc.<...>`) and its
-//!   field values, zlib-compressed in buckets, decoded by `fields`.
+//!   field values, zlib- or zstd-compressed in buckets, decoded by `fields`.
 
 pub mod bucket;
 pub mod fields;
@@ -113,7 +113,7 @@ pub struct Node<'a> {
     pub id: u64,
     /// Dotted, kind first: `abl.`, `npc.`, `itm.`, `spn.`, `cnv.`...
     pub name: &'a str,
-    /// The field values as stored (zlib in buckets).
+    /// The field values as stored (zlib or zstd in buckets).
     pub raw: &'a [u8],
     pub compressed: bool,
     /// Where `raw` sits in its record, and how many ids the decoded
@@ -142,10 +142,21 @@ impl Node<'_> {
         fields::decode(&self.stream()?, data_at, ids)
     }
 
-    /// The field values' bytes, decompressed.
+    /// The field values' bytes, decompressed. Buckets in the current
+    /// 64-bit client use zstd; older archives use zlib.
     pub fn stream(&self) -> Result<Vec<u8>, Error> {
         if !self.compressed {
             return Ok(self.raw.to_vec());
+        }
+        if self.raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+            use std::io::Read;
+            let mut decoder = ruzstd::decoding::StreamingDecoder::new(self.raw)
+                .map_err(|e| Error::Inflate(format!("zstd: {e}")))?;
+            let mut out = Vec::new();
+            decoder
+                .read_to_end(&mut out)
+                .map_err(|e| Error::Inflate(format!("zstd: {e}")))?;
+            return Ok(out);
         }
         miniz_oxide::inflate::decompress_to_vec_zlib(self.raw)
             .map_err(|e| Error::Inflate(format!("{e:?}")))
