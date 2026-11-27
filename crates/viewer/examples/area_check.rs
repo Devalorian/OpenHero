@@ -19,8 +19,16 @@ fn main() {
             }
         }
     }
-    println!("{}: {} models placed, {verts} vertices, {} problems", area.name, placed.len(), problems.len());
-    println!("extent in metres: x {:.1}..{:.1}, y {:.1}..{:.1}, z {:.1}..{:.1}", lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
+    println!(
+        "{}: {} models placed, {verts} vertices, {} problems",
+        area.name,
+        placed.len(),
+        problems.len()
+    );
+    println!(
+        "extent in metres: x {:.1}..{:.1}, y {:.1}..{:.1}, z {:.1}..{:.1}",
+        lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]
+    );
     for p in problems.iter().take(5) {
         println!("  {p}");
     }

@@ -86,60 +86,6 @@ pub fn checker(size: u32, cells: u32) -> Vec<u8> {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use fmt_swtor::gr2::{Mesh as GMesh, Vertex};
-
-    fn quad(indices: Vec<u16>) -> GMesh {
-        let v = |x: f32, y: f32| Vertex {
-            position: [x, y, 0.0],
-            normal: [0.0, 0.0, 1.0],
-            ..Default::default()
-        };
-        GMesh {
-            name: "quad".into(),
-            vertex_size: 24,
-            vertices: vec![v(0.0, 0.0), v(1.0, 0.0), v(1.0, 1.0), v(0.0, 1.0)],
-            indices,
-            pieces: vec![],
-            bones: vec![],
-        }
-    }
-
-    #[test]
-    fn winding_follows_the_normals() {
-        // Facing +z: counter-clockwise seen from +z.
-        assert!(winds_counter_clockwise(&quad(vec![0, 1, 2, 0, 2, 3])));
-        assert!(!winds_counter_clockwise(&quad(vec![0, 2, 1, 0, 3, 2])));
-    }
-
-    #[test]
-    fn converts_to_metres_and_flips_when_needed() {
-        let model = gr2::Model {
-            kind: gr2::Kind::Model,
-            bounds: Default::default(),
-            meshes: vec![quad(vec![0, 2, 1, 0, 3, 2]), quad(vec![])],
-            materials: vec![],
-            skeleton: vec![],
-            attachments: vec![],
-        };
-        let out = meshes(&model);
-        assert_eq!(out.len(), 1, "the empty mesh is left out");
-        let mesh = &out[0].1;
-        let Some(Indices::U16(i)) = mesh.indices() else {
-            panic!()
-        };
-        assert_eq!(i[..3], [0, 1, 2], "flipped to counter-clockwise");
-        let pos = mesh
-            .attribute(Mesh::ATTRIBUTE_POSITION)
-            .unwrap()
-            .as_float3()
-            .unwrap();
-        assert_eq!(pos[2], [10.0, 10.0, 0.0]);
-    }
-}
-
 /// One model placed in an area: its path, where, how big, and the model.
 pub struct Placed {
     pub path: String,
@@ -209,4 +155,58 @@ pub fn area_models(
     problems.sort();
     problems.dedup();
     Ok((area, placed, problems))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fmt_swtor::gr2::{Mesh as GMesh, Vertex};
+
+    fn quad(indices: Vec<u16>) -> GMesh {
+        let v = |x: f32, y: f32| Vertex {
+            position: [x, y, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            ..Default::default()
+        };
+        GMesh {
+            name: "quad".into(),
+            vertex_size: 24,
+            vertices: vec![v(0.0, 0.0), v(1.0, 0.0), v(1.0, 1.0), v(0.0, 1.0)],
+            indices,
+            pieces: vec![],
+            bones: vec![],
+        }
+    }
+
+    #[test]
+    fn winding_follows_the_normals() {
+        // Facing +z: counter-clockwise seen from +z.
+        assert!(winds_counter_clockwise(&quad(vec![0, 1, 2, 0, 2, 3])));
+        assert!(!winds_counter_clockwise(&quad(vec![0, 2, 1, 0, 3, 2])));
+    }
+
+    #[test]
+    fn converts_to_metres_and_flips_when_needed() {
+        let model = gr2::Model {
+            kind: gr2::Kind::Model,
+            bounds: Default::default(),
+            meshes: vec![quad(vec![0, 2, 1, 0, 3, 2]), quad(vec![])],
+            materials: vec![],
+            skeleton: vec![],
+            attachments: vec![],
+        };
+        let out = meshes(&model);
+        assert_eq!(out.len(), 1, "the empty mesh is left out");
+        let mesh = &out[0].1;
+        let Some(Indices::U16(i)) = mesh.indices() else {
+            panic!()
+        };
+        assert_eq!(i[..3], [0, 1, 2], "flipped to counter-clockwise");
+        let pos = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .unwrap()
+            .as_float3()
+            .unwrap();
+        assert_eq!(pos[2], [10.0, 10.0, 0.0]);
+    }
 }
