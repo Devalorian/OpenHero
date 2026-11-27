@@ -204,7 +204,9 @@ pub fn conversation_spec_for_spawner(
         };
         let npc_id = object_field(row, SPAWNED_ID).and_then(as_id);
         let npc = match npc_id {
-            Some(id) if id != 0 => fields_by_id(install, id),
+            Some(id) if id != 0 => {
+                fields_by_id(install, id).or_else(|_| fields_by_name(install, npc_name))
+            }
             _ => fields_by_name(install, npc_name),
         };
         match npc {
