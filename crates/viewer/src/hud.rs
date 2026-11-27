@@ -14,7 +14,8 @@ use bevy::ecs::hierarchy::ChildSpawnerCommands;
 use bevy::image::Image;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use viewer::options::ROWS;
+use bevy::ui::RelativeCursorPosition;
+use viewer::options::{ROWS, SubtitleStyle};
 
 /// Six bar abilities and the basic attack.
 pub const SLOTS: usize = 7;
@@ -26,6 +27,31 @@ pub const MENU_ROWS: usize = ROWS.len() + 4;
 /// side, Mass Effect style, for conversations with more replies.
 pub const WHEEL_SIDE: usize = 3;
 pub const WHEEL_CHOICES: usize = WHEEL_SIDE * 2;
+/// The wheel's on-screen box and the hub's place in it.
+pub const WHEEL_BOX: [f32; 2] = [700.0, 230.0];
+pub const WHEEL_HUB: [f32; 2] = [350.0, 115.0];
+
+/// The reply under a point from the wheel's hub: one of the six bearings,
+/// if the point is far enough out and close enough to one.
+pub fn wheel_reply(offset: [f32; 2], count: usize) -> Option<usize> {
+    // Right top-to-bottom, then left top-to-bottom (the label order).
+    const BEARINGS: [f32; WHEEL_CHOICES] = [45.0, 90.0, 135.0, 315.0, 270.0, 225.0];
+    if (offset[0] * offset[0] + offset[1] * offset[1]).sqrt() < 35.0 {
+        return None;
+    }
+    let bearing = offset[0].atan2(-offset[1]).to_degrees().rem_euclid(360.0);
+    (0..count.min(WHEEL_CHOICES))
+        .map(|i| (i, (bearing - BEARINGS[i] + 180.0).rem_euclid(360.0) - 180.0))
+        .filter(|(_, apart)| apart.abs() <= 40.0)
+        .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .map(|(i, _)| i)
+}
+
+/// The HUD is laid out for 1280×720. Scale it with the window, within
+/// limits, so panels keep their proportions on a Steam Deck or a 4K screen.
+pub fn hud_scale(width: f32, height: f32) -> f32 {
+    (width / 1280.0).min(height / 720.0).clamp(0.5, 4.0)
+}
 
 /// What a slot is doing, in the order the HUD colours it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +119,8 @@ pub struct Talk {
     pub line: String,
     /// What the wheel offers, one paraphrase per wedge (not numbered).
     pub choices: Vec<String>,
+    /// The focused reply, picked with Enter/Space, a click or the pad.
+    pub selected: usize,
     /// The keys that move the conversation on.
     pub hint: String,
 }
@@ -103,7 +131,7 @@ pub struct Menu {
 }
 
 /// Everything the HUD draws for one frame.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Model {
     pub hp_percent: u32,
     pub hp_text: String,
@@ -119,6 +147,7 @@ pub struct Model {
     pub status: Vec<String>,
     pub help: String,
     pub talk: Option<Talk>,
+    pub subtitle: SubtitleStyle,
     pub menu: Option<Menu>,
 }
 
@@ -172,6 +201,14 @@ pub enum Kind {
 
 #[derive(Component, Clone, Copy, Debug)]
 pub struct Part(pub Kind);
+
+/// A clickable wheel reply; its index matches the conversation's order.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct TalkChoice(pub usize);
+
+/// The wheel's box, used to turn a pointer position into a wedge.
+#[derive(Component)]
+pub struct WheelArea;
 
 /// Milliseconds as seconds, one decimal.
 pub fn seconds(ms: u64) -> String {
@@ -821,6 +858,37 @@ fn ability_bar(p: &mut ChildSpawnerCommands) {
     });
 }
 
+/// A reply label is a button: hover it to focus, click it to pick.
+fn wheel_option(parent: &mut ChildSpawnerCommands, i: usize, far: bool) {
+    parent.spawn((
+        Text::new(""),
+        TextFont {
+            font_size: FontSize::Px(16.0),
+            ..default()
+        },
+        TextColor(talk_blue()),
+        TextLayout::justify(if far { Justify::Right } else { Justify::Left }),
+        TextShadow {
+            offset: Vec2::new(1.0, 2.0),
+            color: Color::srgba(0.0, 0.0, 0.0, 0.85),
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(if far { 15.0 } else { 435.0 }),
+            top: Val::Px(50.0 + (i % WHEEL_SIDE) as f32 * 54.0),
+            width: Val::Px(250.0),
+            padding: UiRect::axes(Val::Px(4.0), Val::Px(1.0)),
+            border: UiRect::all(Val::Px(1.0)),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.0)),
+        BorderColor::all(Color::srgba(0.0, 0.0, 0.0, 0.0)),
+        Button,
+        TalkChoice(i),
+        Part(Kind::TalkOption(i)),
+    ));
+}
+
 fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>, wheel_six: Handle<Image>) {
     p.spawn((
         Node {
@@ -850,6 +918,8 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>, wheel_six: Han
                 ..default()
             },
             Part(Kind::TalkWheel),
+            WheelArea,
+            RelativeCursorPosition::default(),
             Visibility::Hidden,
         ))
         .with_children(|w| {
@@ -900,22 +970,7 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>, wheel_six: Han
                 );
             }
             for i in 0..WHEEL_CHOICES {
-                let far = i >= WHEEL_SIDE;
-                shadowed(
-                    w,
-                    Kind::TalkOption(i),
-                    "",
-                    16.0,
-                    talk_blue(),
-                    if far { Justify::Right } else { Justify::Left },
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: Val::Px(if far { 15.0 } else { 435.0 }),
-                        top: Val::Px(50.0 + (i % WHEEL_SIDE) as f32 * 54.0),
-                        width: Val::Px(250.0),
-                        ..default()
-                    },
-                );
+                wheel_option(w, i, i >= WHEEL_SIDE);
             }
         });
 
@@ -954,7 +1009,8 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>, wheel_six: Han
             );
         });
 
-        // SWTOR puts the speaker and subtitle under the wheel, unboxed.
+        // The speaker and subtitle; the player can put them above the wheel
+        // or at the bottom, and add a dark backing.
         root.spawn((
             Node {
                 position_type: PositionType::Absolute,
@@ -965,11 +1021,13 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>, wheel_six: Han
                     left: Val::Px(-450.0),
                     ..default()
                 },
+                padding: UiRect::all(Val::Px(8.0)),
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Center,
                 row_gap: Val::Px(2.0),
                 ..default()
             },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.0)),
             Part(Kind::TalkSubtitle),
         ))
         .with_children(|f| {
@@ -994,7 +1052,14 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>, wheel_six: Han
                     ..default()
                 },
             );
-            text(f, Kind::TalkHint, "", 10.0, dim(), Node::default());
+            text(
+                f,
+                Kind::TalkHint,
+                "",
+                11.0,
+                Color::srgb(0.78, 0.84, 0.92),
+                Node::default(),
+            );
         });
     });
 }
@@ -1039,11 +1104,13 @@ pub fn apply(
     border: &mut Query<(&Part, &mut BorderColor)>,
     visibility: &mut Query<(&Part, &mut Visibility)>,
     colour: &mut Query<(&Part, &mut TextColor)>,
+    fonts: &mut Query<(&Part, &mut TextFont)>,
 ) {
     let combat = model.talk.is_none() && model.menu.is_none();
     let talk = model.talk.as_ref().filter(|_| model.menu.is_none());
     let wheel_choices = talk.map_or(0, |t| t.choices.len());
     let wheel = (1..=WHEEL_CHOICES).contains(&wheel_choices);
+    let selected = talk.map_or(usize::MAX, |t| t.selected);
     for (part, mut v) in visibility.iter_mut() {
         let show = match part.0 {
             Kind::Combat => combat,
@@ -1158,10 +1225,14 @@ pub fn apply(
     }
 
     for (part, mut n) in node.iter_mut() {
-        // Subtitles sit above the wheel when there are choices, and at the
-        // bottom for a line with no reply to pick.
+        // Subtitles sit above the wheel when the player asked for that and
+        // there are choices; otherwise at the bottom.
         if part.0 == Kind::TalkSubtitle {
-            n.bottom = Val::Px(if wheel { 390.0 } else { 22.0 });
+            n.bottom = Val::Px(if wheel && model.subtitle.above {
+                390.0
+            } else {
+                22.0
+            });
             continue;
         }
         let percent = match part.0 {
@@ -1212,6 +1283,14 @@ pub fn apply(
                 .map_or(Color::srgba(0.1, 0.14, 0.2, 0.95), |s| {
                     slot_background(s.state, s.suggested)
                 }),
+            Kind::TalkSubtitle => Color::srgba(0.005, 0.01, 0.02, model.subtitle.background),
+            Kind::TalkOption(i) => {
+                if i == selected {
+                    Color::srgba(0.95, 0.8, 0.35, 0.16)
+                } else {
+                    Color::srgba(0.0, 0.0, 0.0, 0.0)
+                }
+            }
             _ => continue,
         };
         if b.0 != colour {
@@ -1220,14 +1299,17 @@ pub fn apply(
     }
 
     for (part, mut c) in border.iter_mut() {
-        if let Kind::Slot(i) = part.0 {
-            let colour = model
+        let colour = match part.0 {
+            Kind::Slot(i) => model
                 .slots
                 .get(i)
-                .map_or(edge(), |s| slot_border(s.state, s.suggested));
-            if c.top != colour {
-                *c = BorderColor::all(colour);
-            }
+                .map_or(edge(), |s| slot_border(s.state, s.suggested)),
+            Kind::TalkOption(i) if i == selected => gold(),
+            Kind::TalkOption(_) => Color::srgba(0.0, 0.0, 0.0, 0.0),
+            _ => continue,
+        };
+        if c.top != colour {
+            *c = BorderColor::all(colour);
         }
     }
 
@@ -1241,6 +1323,24 @@ pub fn apply(
                 .slots
                 .get(i)
                 .map_or_else(white, |s| slot_text(s.state, s.suggested)),
+            Kind::TalkSpeaker => {
+                let [r, g, b] = model.subtitle.speaker_rgb();
+                Color::srgb(r, g, b)
+            }
+            Kind::TalkOption(i) => {
+                if i == selected {
+                    white()
+                } else {
+                    talk_blue()
+                }
+            }
+            Kind::TalkNumber(i) => {
+                if i == selected {
+                    Color::srgb(1.0, 0.94, 0.7)
+                } else {
+                    wedge_ink()
+                }
+            }
             Kind::MenuRow(i) => {
                 if model
                     .menu
@@ -1259,6 +1359,18 @@ pub fn apply(
             c.0 = value;
         }
     }
+
+    for (part, mut font) in fonts.iter_mut() {
+        let size = match part.0 {
+            Kind::TalkSpeaker => 15.0 * model.subtitle.scale,
+            Kind::TalkLine => 21.0 * model.subtitle.scale,
+            _ => continue,
+        };
+        let size = FontSize::Px(size);
+        if font.font_size != size {
+            font.font_size = size;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1270,6 +1382,27 @@ mod tests {
         assert_eq!(seconds(0), "0.0");
         assert_eq!(seconds(1_500), "1.5");
         assert_eq!(seconds(60), "0.1");
+    }
+
+    #[test]
+    fn a_point_maps_to_the_nearest_wedge() {
+        assert_eq!(wheel_reply([100.0, -100.0], 6), Some(0));
+        assert_eq!(wheel_reply([100.0, 0.0], 6), Some(1));
+        assert_eq!(wheel_reply([100.0, 100.0], 6), Some(2));
+        assert_eq!(wheel_reply([-100.0, -100.0], 6), Some(3));
+        assert_eq!(wheel_reply([-100.0, 0.0], 6), Some(4));
+        assert_eq!(wheel_reply([-100.0, 100.0], 6), Some(5));
+        assert_eq!(wheel_reply([0.0, 0.0], 6), None);
+        assert_eq!(wheel_reply([-100.0, 0.0], 3), None);
+    }
+
+    #[test]
+    fn the_hud_scales_with_the_window() {
+        assert_eq!(hud_scale(1280.0, 720.0), 1.0);
+        assert_eq!(hud_scale(1920.0, 1080.0), 1.5);
+        assert_eq!(hud_scale(3840.0, 2160.0), 3.0);
+        assert_eq!(hud_scale(1280.0, 800.0), 1.0);
+        assert_eq!(hud_scale(640.0, 360.0), 0.5);
     }
 
     #[test]

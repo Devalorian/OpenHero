@@ -17,6 +17,14 @@ pub enum Row {
     StickSpeed,
     DeadZone,
     InvertY,
+    /// Subtitles above the wheel (or at the bottom of the screen).
+    SubtitlesAbove,
+    /// Subtitle text size, 0.8 to 1.6 times.
+    SubtitleSize,
+    /// Opacity of the subtitle backing, 0 to 0.8.
+    SubtitleBackground,
+    /// One of [`SPEAKER_COLOURS`].
+    SpeakerColour,
     /// A binding: the action on the keyboard, the action on the pad
     /// (bars are numbered differently on each), and its label.
     Bind(Action, Action, &'static str),
@@ -29,6 +37,10 @@ pub const ROWS: &[Row] = &[
     Row::StickSpeed,
     Row::DeadZone,
     Row::InvertY,
+    Row::SubtitlesAbove,
+    Row::SubtitleSize,
+    Row::SubtitleBackground,
+    Row::SpeakerColour,
     Row::Bind(Action::Attack, Action::Attack, "Attack (hold)"),
     Row::Bind(Action::Block, Action::Block, "Block (hold)"),
     Row::Bind(Action::Dodge, Action::Dodge, "Dodge"),
@@ -71,6 +83,92 @@ pub enum Nav {
     Back,
 }
 
+/// Presets for the speaker's name; a colour picker would be a separate
+/// screen, and these cover the readable choices.
+pub const SPEAKER_COLOURS: [(&str, [f32; 3]); 4] = [
+    ("gold", [0.95, 0.80, 0.35]),
+    ("white", [0.93, 0.95, 0.98]),
+    ("cyan", [0.55, 0.85, 1.00]),
+    ("amber", [1.00, 0.62, 0.30]),
+];
+
+/// How conversation subtitles are drawn, saved beside the controls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubtitleStyle {
+    /// Above the reply wheel; false keeps them at the bottom.
+    pub above: bool,
+    /// Text size multiplier.
+    pub scale: f32,
+    /// Opacity of the dark backing behind the text.
+    pub background: f32,
+    /// Index into [`SPEAKER_COLOURS`].
+    pub speaker: usize,
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self {
+            above: true,
+            scale: 1.0,
+            background: 0.0,
+            speaker: 0,
+        }
+    }
+}
+
+impl SubtitleStyle {
+    pub fn speaker_name(self) -> &'static str {
+        SPEAKER_COLOURS[self.speaker.min(SPEAKER_COLOURS.len() - 1)].0
+    }
+
+    pub fn speaker_rgb(self) -> [f32; 3] {
+        SPEAKER_COLOURS[self.speaker.min(SPEAKER_COLOURS.len() - 1)].1
+    }
+
+    /// One line per setting, for the `subtitles.txt` file.
+    pub fn to_text(self) -> String {
+        format!(
+            "above {}\nscale {:.2}\nbackground {:.2}\nspeaker {}\n",
+            u8::from(self.above),
+            self.scale,
+            self.background,
+            self.speaker
+        )
+    }
+
+    /// Reads what [`SubtitleStyle::to_text`] writes; anything missing or
+    /// out of range keeps the default.
+    pub fn from_text(text: &str) -> Self {
+        let mut out = Self::default();
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let (Some(key), Some(value)) = (words.next(), words.next()) else {
+                continue;
+            };
+            match key {
+                "above" => out.above = value == "1" || value == "true",
+                "scale" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        out.scale = (v.clamp(0.8, 1.6) * 10.0).round() / 10.0;
+                    }
+                }
+                "background" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        out.background = (v.clamp(0.0, 0.8) * 100.0).round() / 100.0;
+                    }
+                }
+                "speaker" => {
+                    if let Ok(v) = value.parse::<usize>() {
+                        out.speaker = v.min(SPEAKER_COLOURS.len() - 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Menu {
     pub open: bool,
@@ -83,6 +181,8 @@ pub struct Menu {
     pub dirty: bool,
     /// The opt-in action style is on (the viewer keeps this in step).
     pub action_style: bool,
+    /// Subtitle placement, size, backing and speaker colour.
+    pub subtitle: SubtitleStyle,
 }
 
 /// What a navigation did, for the viewer.
@@ -147,6 +247,19 @@ impl Menu {
                         let v = !profiles[KEYBOARD].invert_y;
                         profiles.iter_mut().for_each(|p| p.invert_y = v);
                     }
+                    Row::SubtitlesAbove => self.subtitle.above = !self.subtitle.above,
+                    Row::SubtitleSize => {
+                        step(&mut self.subtitle.scale, 0.1 * sign, 0.8, 1.6);
+                    }
+                    Row::SubtitleBackground => {
+                        step(&mut self.subtitle.background, 0.05 * sign, 0.0, 0.8);
+                    }
+                    Row::SpeakerColour => {
+                        let n = SPEAKER_COLOURS.len();
+                        self.subtitle.speaker = (self.subtitle.speaker as isize + sign as isize)
+                            .rem_euclid(n as isize)
+                            as usize;
+                    }
                     _ => return Outcome::Stay,
                 }
                 self.dirty = true;
@@ -157,7 +270,9 @@ impl Menu {
                     self.note =
                         format!("Press a key or pad button for {label} (Esc / Start cancels).");
                 }
-                Row::InvertY | Row::Style => return self.nav(Nav::Right, profiles),
+                Row::InvertY | Row::Style | Row::SubtitlesAbove | Row::SpeakerColour => {
+                    return self.nav(Nav::Right, profiles);
+                }
                 Row::Reset => {
                     let (keys, pad) = defaults(self.action_style);
                     profiles[KEYBOARD] = keys;
@@ -234,6 +349,25 @@ impl Menu {
                     } else {
                         "off"
                     }
+                ),
+                Row::SubtitlesAbove => format!(
+                    "Subtitles              < {} >",
+                    if self.subtitle.above {
+                        "above wheel"
+                    } else {
+                        "bottom"
+                    }
+                ),
+                Row::SubtitleSize => {
+                    format!("Subtitle size          < {:.1}x >", self.subtitle.scale)
+                }
+                Row::SubtitleBackground => format!(
+                    "Subtitle background    < {:.0}% >",
+                    self.subtitle.background * 100.0
+                ),
+                Row::SpeakerColour => format!(
+                    "Speaker colour         < {} >",
+                    self.subtitle.speaker_name()
                 ),
                 Row::Bind(keys, pad, label) => format!(
                     "{label:<22} keys: {:<22} pad: {}",
@@ -340,6 +474,13 @@ mod tests {
         vec![k, p]
     }
 
+    /// The row that rebinds `action` on the keyboard.
+    fn bind_row(action: Action) -> usize {
+        ROWS.iter()
+            .position(|r| matches!(r, Row::Bind(keys, _, _) if *keys == action))
+            .expect("an action row")
+    }
+
     #[test]
     fn adjusts_values_within_limits() {
         let mut p = profiles();
@@ -365,13 +506,14 @@ mod tests {
     #[test]
     fn rebinds_by_pressing() {
         let mut p = profiles();
+        let block = bind_row(Action::Block);
         let mut m = Menu {
             open: true,
-            cursor: 6,
+            cursor: block,
             ..Default::default()
-        }; // Block
+        };
         m.nav(Nav::Select, &mut p);
-        assert_eq!(m.awaiting, Some(6));
+        assert_eq!(m.awaiting, Some(block));
         assert!(m.capture(Source::Key("KeyE".into()), Modifiers::default(), &mut p));
         assert_eq!(bound(&p[KEYBOARD], Action::Block), "E");
         // A pad button with the left trigger held binds the chord.
@@ -394,7 +536,7 @@ mod tests {
         let mut p = profiles();
         let mut m = Menu {
             open: true,
-            cursor: 5,
+            cursor: bind_row(Action::Attack),
             ..Default::default()
         };
         m.nav(Nav::Select, &mut p);
@@ -407,12 +549,13 @@ mod tests {
     #[test]
     fn rows_know_each_devices_action() {
         let mut p = profiles();
+        let cursor = bind_row(Action::Slot { bar: 0, slot: 4 });
         let mut m = Menu {
             open: true,
-            cursor: 13,
+            cursor,
             ..Default::default()
         };
-        let line = m.lines(&p)[2 + 13].clone();
+        let line = m.lines(&p)[2 + cursor].clone();
         assert!(
             line.contains("keys: 5") && line.contains("pad: LT+A"),
             "{line}"
@@ -425,6 +568,32 @@ mod tests {
             "LT+A",
             "the pad is untouched"
         );
+    }
+
+    #[test]
+    fn subtitle_settings_round_trip_and_change() {
+        let style = SubtitleStyle {
+            above: false,
+            scale: 1.3,
+            background: 0.25,
+            speaker: 2,
+        };
+        assert_eq!(SubtitleStyle::from_text(&style.to_text()), style);
+        let repaired = SubtitleStyle::from_text("scale nope\nspeaker 99");
+        assert_eq!(repaired.scale, 1.0);
+        assert_eq!(repaired.speaker, SPEAKER_COLOURS.len() - 1);
+
+        let mut p = profiles();
+        let mut m = Menu {
+            cursor: ROWS.iter().position(|r| *r == Row::SubtitlesAbove).unwrap(),
+            ..Menu::default()
+        };
+        m.nav(Nav::Right, &mut p);
+        assert!(!m.subtitle.above);
+        m.nav(Nav::Down, &mut p);
+        m.nav(Nav::Right, &mut p);
+        assert!((m.subtitle.scale - 1.1).abs() < 1e-6);
+        assert!(m.dirty);
     }
 
     #[test]

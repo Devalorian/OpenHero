@@ -110,11 +110,15 @@
     filter: drop-shadow(0 0 10px rgba(60, 180, 240, .45));
   }
   .wheel-label {
-    position: absolute; left: 435px; width: 250px;
+    position: absolute; left: 435px; width: 250px; box-sizing: border-box;
+    padding: 1px 4px; border: 1px solid transparent;
     font-size: 16px; line-height: 1.25; color: #ade0f6;
     text-shadow: 0 2px 3px #000, 0 0 6px rgba(0,0,0,.9);
   }
   .wheel-label.far { left: 15px; text-align: right; }
+  .wheel-label.selected {
+    color: #fff; background: rgba(242, 204, 89, .16); border-color: #f2cc59;
+  }
   .subtitle {
     position: absolute; left: 50%; bottom: 390px; width: 900px; margin-left: -450px;
     display: flex; flex-direction: column; align-items: center; gap: 2px; text-align: center;
@@ -128,8 +132,8 @@
     text-shadow: 0 2px 3px #000, 0 0 6px rgba(0,0,0,.9);
   }
   .hint {
-    font-size: 10px; color: var(--dim); margin-top: 3px;
-    text-shadow: 0 1px 2px #000;
+    font-size: 11px; color: #c4cfd8; margin-top: 3px;
+    text-shadow: 0 1px 3px #000, 0 0 6px #000;
   }
 
   .menu {
@@ -195,14 +199,14 @@
       <div class="wheel-label far" style="top:50px">Is the crew ready?</div>
       <div class="wheel-label far" style="top:104px">What is our next stop?</div>
       <div class="wheel-label far" style="top:158px">I should go.</div>
-      <div class="wheel-label" style="top:50px">What have you learned?</div>
+      <div class="wheel-label selected" style="top:50px">What have you learned?</div>
       <div class="wheel-label" style="top:104px">Tell me about the ship.</div>
       <div class="wheel-label" style="top:158px">That will be all.</div>
     </div>
     <div class="subtitle">
       <div class="speaker">C2-N2</div>
       <div class="line">Welcome back, Master Jedi. The ship is fueled, the cargo is stowed, and I have taken the liberty of polishing the astromech.</div>
-      <div class="hint">1-6 choose&nbsp;&nbsp; Space continue&nbsp;&nbsp; Esc close</div>
+      <div class="hint">1-6 / arrows / click choose&nbsp;&nbsp; Enter pick&nbsp;&nbsp; Esc close</div>
     </div>
   </section>
 
@@ -227,6 +231,10 @@
       <div class="menu-row">  Stick look speed       &lt; 3.00 &gt;</div>
       <div class="menu-row">  Stick dead zone        &lt; 0.15 &gt;</div>
       <div class="menu-row">  Invert look up/down    &lt; off &gt;</div>
+      <div class="menu-row">  Subtitles              &lt; above wheel &gt;</div>
+      <div class="menu-row">  Subtitle size          &lt; 1.0x &gt;</div>
+      <div class="menu-row">  Subtitle background    &lt; 0% &gt;</div>
+      <div class="menu-row">  Speaker colour         &lt; gold &gt;</div>
       <div class="menu-row cursor">  Attack (hold)          keys: Left mouse             pad: RT</div>
       <div class="menu-row">  Block (hold)           keys: Q, Right mouse         pad: LB</div>
       <div class="menu-row">  Dodge                  keys: Left Shift             pad: RB</div>

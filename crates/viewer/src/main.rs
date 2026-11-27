@@ -33,6 +33,7 @@ use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+use bevy::ui::{RelativeCursorPosition, UiScale};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use input::{Action, Device, Frame, Mapper, Modifiers, PadAxis, Profile, Source};
 use play::camera::{Mode, Rig};
@@ -43,7 +44,7 @@ use play::targeting::{self, Candidate, Soft};
 use play::{AbilityId, Aim, EntityId, Intent};
 use sim::{Defence, Event, Refusal, World};
 use swtor_prep::combat::Refused;
-use viewer::options::{KEYBOARD, Menu, Nav, Outcome, PAD, bound};
+use viewer::options::{KEYBOARD, Menu, Nav, Outcome, PAD, SubtitleStyle, bound};
 use viewer::*;
 
 mod hud;
@@ -69,7 +70,19 @@ fn main() {
     )
     .add_systems(
         Update,
-        (read_input, aim, sync, hud, cursor, spin, play_clip, speak).chain(),
+        (
+            fit_ui,
+            read_input,
+            aim,
+            sync,
+            talk_pointer,
+            hud,
+            cursor,
+            spin,
+            play_clip,
+            speak,
+        )
+            .chain(),
     )
     .add_systems(FixedUpdate, step);
     if let Some(path) = shot {
@@ -155,6 +168,32 @@ fn load_profiles(action: bool, log: &mut Vec<String>) -> Vec<Profile> {
         .collect()
 }
 
+fn subtitle_path() -> Option<std::path::PathBuf> {
+    Some(input::settings_dir()?.join("subtitles.txt"))
+}
+
+/// The saved subtitle placement and look, or the defaults.
+fn load_subtitles() -> SubtitleStyle {
+    subtitle_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map_or_else(SubtitleStyle::default, |s| SubtitleStyle::from_text(&s))
+}
+
+fn save_subtitles(g: &mut Game) {
+    let Some(path) = subtitle_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, g.menu.subtitle.to_text()) {
+        g.log
+            .push(format!("subtitles not saved: {}: {e}", path.display()));
+        return;
+    }
+    g.log.push(format!("subtitles saved to {}", path.display()));
+}
+
 fn save_profiles(g: &mut Game) {
     let Some(paths) = profile_paths(g.world.rules.action) else {
         return;
@@ -170,6 +209,7 @@ fn save_profiles(g: &mut Game) {
         "controls saved to {}",
         paths[0].parent().unwrap().display()
     ));
+    save_subtitles(g);
 }
 
 /// Switches between SWTOR's own combat and the opt-in action style: the
@@ -237,6 +277,7 @@ fn new_game(scripted: bool) -> Game {
         orbit: false,
         menu: Menu {
             action_style: action,
+            subtitle: load_subtitles(),
             ..Menu::default()
         },
     }
@@ -268,6 +309,8 @@ struct TargetMarker;
 
 struct Talk {
     walk: viewer::talk::Walk,
+    /// The reply the wheel has focused.
+    selected: usize,
     /// The conversation's name, and its own voice bank if the install has it.
     name: String,
     bank: Option<Vec<u8>>,
@@ -293,6 +336,7 @@ impl Talk {
                 speaker: String::new(),
                 line: "(the conversation has ended: Esc to close)".into(),
                 choices: Vec::new(),
+                selected: 0,
                 hint: "Esc close".into(),
             };
         };
@@ -306,15 +350,21 @@ impl Talk {
         };
         let options = self.walk.options();
         let choices: Vec<String> = if self.walk.is_choice() {
-            options.iter().map(|o| line(o)).collect()
+            options
+                .iter()
+                .map(|o| viewer::talk::wheel_text(&line(o)))
+                .collect()
         } else {
             Vec::new()
         };
         let hint = if !choices.is_empty() {
             if choices.len() <= 9 {
-                format!("1-{} choose   Space continue   Esc close", choices.len())
+                format!(
+                    "1-{} / arrows / click choose   Enter pick   Esc close",
+                    choices.len()
+                )
             } else {
-                "1-9 choose   Space continue   Esc close".into()
+                "1-9 / arrows / click choose   Enter pick   Esc close".into()
             }
         } else if options.is_empty() {
             "Space end   Esc close".into()
@@ -324,6 +374,7 @@ impl Talk {
         hud::Talk {
             speaker,
             line: line(n),
+            selected: self.selected.min(choices.len().saturating_sub(1)),
             choices,
             hint,
         }
@@ -628,6 +679,7 @@ fn report_conversation(game: &mut Game) {
             ));
             game.talk = Some(Talk {
                 walk: viewer::talk::Walk::new(c.clone(), id),
+                selected: 0,
                 name: name.clone(),
                 bank,
                 voiced: None,
@@ -904,9 +956,10 @@ fn speak(mut commands: Commands, mut game: ResMut<Game>, mut sources: ResMut<Ass
     }
 }
 
-/// Keys while a conversation is open: 1-9 pick a choice, Space continues
-/// (or ends it at its last node).
-fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>) {
+/// Keys and pad buttons while a conversation is open: 1-9 pick directly,
+/// arrows or the D-pad move the focus, Enter/Space/A pick it, and B/Menu
+/// closes. Space also continues a line with no choices.
+fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>, pads: &Query<&Gamepad>) -> bool {
     const DIGITS: [KeyCode; 9] = [
         KeyCode::Digit1,
         KeyCode::Digit2,
@@ -918,12 +971,120 @@ fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>) {
         KeyCode::Digit8,
         KeyCode::Digit9,
     ];
+    let mut closed = false;
     if t.walk.is_choice() {
-        if let Some(i) = DIGITS.iter().position(|k| keys.just_pressed(*k)) {
-            t.walk.pick(i);
+        let count = t.walk.options().len();
+        let mut step = 0isize;
+        if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::ArrowLeft) {
+            step -= 1;
         }
-    } else if keys.just_pressed(KeyCode::Space) && !t.walk.ended() {
-        t.walk.pick(0);
+        if keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::ArrowRight) {
+            step += 1;
+        }
+        let mut pick = DIGITS.iter().position(|k| keys.just_pressed(*k));
+        if keys.just_pressed(KeyCode::Enter)
+            || keys.just_pressed(KeyCode::NumpadEnter)
+            || keys.just_pressed(KeyCode::Space)
+        {
+            pick = pick.or(Some(t.selected));
+        }
+        for pad in pads {
+            for b in pad.digital().get_just_pressed() {
+                match b {
+                    GamepadButton::DPadUp | GamepadButton::DPadLeft => step -= 1,
+                    GamepadButton::DPadDown | GamepadButton::DPadRight => step += 1,
+                    GamepadButton::South => pick = pick.or(Some(t.selected)),
+                    GamepadButton::East | GamepadButton::Start => closed = true,
+                    _ => {}
+                }
+            }
+        }
+        if count > 0 {
+            t.selected = (t.selected as isize + step).rem_euclid(count as isize) as usize;
+        }
+        if let Some(i) = pick
+            && t.walk.pick(i)
+        {
+            t.selected = 0;
+        }
+    } else {
+        let mut next = keys.just_pressed(KeyCode::Space);
+        for pad in pads {
+            for b in pad.digital().get_just_pressed() {
+                match b {
+                    GamepadButton::South => next = true,
+                    GamepadButton::East | GamepadButton::Start => closed = true,
+                    _ => {}
+                }
+            }
+        }
+        if next && !t.walk.ended() {
+            t.walk.pick(0);
+            t.selected = 0;
+        }
+    }
+    closed
+}
+
+/// The wheel labels are real buttons: hovering moves the focus and a click
+/// picks the reply.
+fn talk_pointer(
+    mut game: ResMut<Game>,
+    choices: Query<(&Interaction, &hud::TalkChoice), Changed<Interaction>>,
+    labels: Query<(&Interaction, &hud::TalkChoice)>,
+    wheel: Query<&RelativeCursorPosition, With<hud::WheelArea>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+) {
+    let Some(t) = &mut game.talk else { return };
+    if !t.walk.is_choice() {
+        return;
+    }
+    let count = t.walk.options().len();
+    let over_label = labels.iter().any(|(i, choice)| {
+        choice.0 < count && matches!(i, Interaction::Hovered | Interaction::Pressed)
+    });
+    for (interaction, choice) in &choices {
+        if !matches!(interaction, Interaction::Hovered | Interaction::Pressed) {
+            continue;
+        }
+        if choice.0 >= count {
+            continue;
+        }
+        t.selected = choice.0;
+        if *interaction == Interaction::Pressed && t.walk.pick(choice.0) {
+            t.selected = 0;
+            break;
+        }
+    }
+    if over_label {
+        return;
+    }
+    // Clicking a wedge away from its label works too.
+    let Some(pointer) = wheel.single().ok().filter(|r| r.cursor_over()) else {
+        return;
+    };
+    let Some(normalized) = pointer.normalized else {
+        return;
+    };
+    let offset = [
+        normalized.x * hud::WHEEL_BOX[0] - hud::WHEEL_HUB[0],
+        normalized.y * hud::WHEEL_BOX[1] - hud::WHEEL_HUB[1],
+    ];
+    if let Some(i) = hud::wheel_reply(offset, count) {
+        t.selected = i;
+        if mouse.just_pressed(MouseButton::Left) && t.walk.pick(i) {
+            t.selected = 0;
+        }
+    }
+}
+
+/// Keep the HUD's proportions on any window shape. The layout is drawn for
+/// 1280×720; `UiScale` scales its pixels without touching its anchors.
+fn fit_ui(window: Query<&Window, With<PrimaryWindow>>, mut scale: ResMut<UiScale>) {
+    let Ok(window) = window.single() else { return };
+    let target = hud::hud_scale(window.width(), window.height());
+    if (scale.0 - target).abs() > 0.001 {
+        scale.0 = target;
     }
 }
 
@@ -941,8 +1102,8 @@ fn read_input(
         return;
     }
     if let Some(t) = &mut g.talk {
-        talk_input(t, &keys);
-        if keys.just_pressed(KeyCode::Escape) {
+        let closed = talk_input(t, &keys, &pads);
+        if closed || keys.just_pressed(KeyCode::Escape) {
             g.talk = None;
         }
         return;
@@ -1772,6 +1933,7 @@ fn build_hud(g: &Game) -> hud::Model {
         m.status.push(format!("Quests: {}", quests.join(", ")));
     }
     m.talk = g.talk.as_ref().map(Talk::scene);
+    m.subtitle = g.menu.subtitle;
     m.menu = g.menu.open.then(|| hud::Menu {
         rows: g.menu.lines(&g.mapper.profiles),
     });
@@ -1787,6 +1949,7 @@ fn hud(
     mut border: Query<(&hud::Part, &mut BorderColor)>,
     mut visibility: Query<(&hud::Part, &mut Visibility)>,
     mut colour: Query<(&hud::Part, &mut TextColor)>,
+    mut fonts: Query<(&hud::Part, &mut TextFont)>,
     mut reticle: Query<&mut Visibility, (With<Reticle>, Without<hud::Part>)>,
 ) {
     let g = &*game;
@@ -1798,6 +1961,7 @@ fn hud(
         &mut border,
         &mut visibility,
         &mut colour,
+        &mut fonts,
     );
     if let Ok(mut v) = reticle.single_mut() {
         *v = if g.rig.mode == Mode::Action && !g.menu.open && g.talk.is_none() {
@@ -1812,7 +1976,10 @@ fn cursor(game: Res<Game>, mut windows: Query<&mut CursorOptions, With<PrimaryWi
     let Ok(mut c) = windows.single_mut() else {
         return;
     };
-    let grab = game.rig.mode == Mode::Action && !game.rig.cursor_free && !game.menu.open;
+    let grab = game.rig.mode == Mode::Action
+        && !game.rig.cursor_free
+        && !game.menu.open
+        && game.talk.is_none();
     let (mode, visible) = if grab {
         (CursorGrabMode::Locked, false)
     } else {

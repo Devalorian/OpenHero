@@ -127,6 +127,24 @@ pub struct Walk {
     pub at: Option<i64>,
 }
 
+/// A reply as the wheel shows it: one line, short enough not to run into
+/// the next wedge. SWTOR keeps a separate short option string
+/// (`LocalizedOptionText`); the cnv reader does not decode that field yet,
+/// so this trims the spoken line at a word boundary until it does.
+pub fn wheel_text(line: &str) -> String {
+    const MAX: usize = 32;
+    let one_line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= MAX {
+        return one_line;
+    }
+    let mut cut: String = one_line.chars().take(MAX).collect();
+    if let Some((at, _)) = cut.rsplit_once(' ') {
+        cut.truncate(at.len());
+    }
+    let cut = cut.trim_end_matches([' ', ',', '.', ';', ':', '!', '?', '-']);
+    format!("{cut}…")
+}
+
 impl Walk {
     pub fn new(conversation: Conversation, start: i64) -> Walk {
         Walk {
@@ -293,6 +311,17 @@ mod tests {
             links: vec![(9, 4)],
             root: vec![1],
         }
+    }
+
+    #[test]
+    fn wheel_text_stays_short_and_whole_worded() {
+        assert_eq!(wheel_text("I should go."), "I should go.");
+        assert_eq!(
+            wheel_text("Welcome back, Master Jedi. The ship is fueled."),
+            "Welcome back, Master Jedi. The…"
+        );
+        assert_eq!(wheel_text("one\n  two"), "one two");
+        assert!(wheel_text(&"word ".repeat(20)).ends_with('…'));
     }
 
     #[test]
