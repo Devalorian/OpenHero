@@ -17,8 +17,8 @@ pub const MAGIC: &[u8; 4] = b"PBUK";
 /// Where the records start: after the bucket header and two `DBLB` headers.
 pub const RECORDS_AT: usize = 36;
 
-/// The named objects in a bucket. Records without a name (other kinds,
-/// not yet understood) are skipped.
+/// The named objects in a bucket, dotted (`abl.`...) or not (tables such
+/// as `cbtStandardDamageInfo`). Records without a name are skipped.
 pub fn read(file: &[u8]) -> Result<Vec<Node<'_>>, Error> {
     if file.get(..4) != Some(MAGIC) {
         return Err(Error::BadMagic("PBUK"));
@@ -35,7 +35,9 @@ pub fn read(file: &[u8]) -> Result<Vec<Node<'_>>, Error> {
         let Ok(name) = cstr(r.bytes, name) else {
             continue;
         };
-        if !name.contains('.') {
+        // Most names are dotted (`abl.`, `npc.`); tables such as
+        // `cbtStandardDamageInfo` are not. Skip only empty names.
+        if name.is_empty() {
             continue;
         }
         out.push(Node {

@@ -259,3 +259,89 @@ mod effect_tests {
         assert_eq!(d[1].coefficient, 1.0);
     }
 }
+
+// --- Per-level tables --------------------------------------------------
+//
+// Undotted objects hold the game's tables. `cbtStandardDamageInfo` and
+// `cbtStandardHealingInfo` each hold one field: a map from a small key (2
+// to 11 in the 32-bit client; meaning not yet known, perhaps an NPC rank or
+// tier [verify]) to a map from level to a whole number, rising with level.
+// These are the "standard" amounts an ability's standard-health share
+// multiplies (`Damage`). Other tables: `cbtArmorPerLevel`,
+// `cbtShieldPerLevel`, `cbtWeaponPerLevelPrototype`, `cbtStandardRatingInfo`.
+
+pub const STANDARD_DAMAGE: &str = "cbtStandardDamageInfo";
+pub const STANDARD_HEALING: &str = "cbtStandardHealingInfo";
+
+/// A standard table: per key, level -> amount.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StandardTable {
+    pub by_key: Vec<(i64, Vec<(i64, i64)>)>,
+}
+
+impl StandardTable {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut by_key = vec![];
+        for field in &f.fields {
+            let Value::Map(outer) = &field.value else {
+                continue;
+            };
+            for (k, v) in outer {
+                let (Value::Int(k) | Value::Enum(k)) = k else {
+                    continue;
+                };
+                let Value::Map(levels) = v else { continue };
+                let mut rows: Vec<(i64, i64)> = levels
+                    .iter()
+                    .filter_map(|(l, x)| match (l, x) {
+                        (Value::Int(l) | Value::Enum(l), Value::Int(x)) => Some((*l, *x)),
+                        _ => None,
+                    })
+                    .collect();
+                rows.sort();
+                by_key.push((*k, rows));
+            }
+        }
+        by_key.sort_by_key(|(k, _)| *k);
+        StandardTable { by_key }
+    }
+
+    /// The amount for `key` at `level`, if the table has it.
+    pub fn get(&self, key: i64, level: i64) -> Option<i64> {
+        let rows = &self.by_key.iter().find(|(k, _)| *k == key)?.1;
+        rows.iter().find(|(l, _)| *l == level).map(|(_, x)| *x)
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_standard_table() {
+        let levels = |base: i64| {
+            Value::Map(
+                (1..=3)
+                    .map(|l| (Value::Int(l), Value::Int(base * l)))
+                    .collect(),
+            )
+        };
+        let f = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: 1,
+                kind: 8,
+                value: Value::Map(vec![
+                    (Value::Int(3), levels(100)),
+                    (Value::Int(2), levels(10)),
+                ]),
+            }],
+        };
+        let t = StandardTable::from_fields(&f);
+        assert_eq!(t.by_key.len(), 2);
+        assert_eq!(t.get(2, 3), Some(30));
+        assert_eq!(t.get(3, 1), Some(100));
+        assert_eq!(t.get(9, 1), None);
+    }
+}

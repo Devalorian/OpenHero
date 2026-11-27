@@ -86,6 +86,12 @@ Against `swtor_main_systemgenerated_gom_1.tor` (whole) and samples of
   float parameters. Blade Storm's two damage branches match the effect
   parameters Jedipedia lists for it exactly. Across all ranks: 7,609
   damage actions in 6,413 objects, with plausible values throughout.
+- **Per-level tables** (`fmt_swtor::gom::known::StandardTable`):
+  undotted objects such as `cbtStandardDamageInfo` and
+  `cbtStandardHealingInfo` hold, per small key (2 to 11), an amount for
+  each of 80 levels, rising with level; armour, shield, weapon and rating
+  tables sit beside them. What the keys mean (perhaps NPC rank or tier) and
+  which one player abilities use are not yet known.
 - **Not yet known**: field and class names (not in the client files; the
   schema knows fields only by id and type), what each field means, the
   header ids, prototypes' field layout, and `pth` objects. Jedipedia's File

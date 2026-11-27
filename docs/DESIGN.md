@@ -304,8 +304,10 @@ Agreed next work, in order:
    costs and range (`gom::known::Ability`), matched against Jedipedia's
    tooltips, and its direct damage from its rank objects' effect actions,
    with SWTOR's damage formula in `sim::resolve::ability_damage` [verify].
-   Next: healing, damage over time, and building the sim's abilities from
-   this data (which needs the standard-health table and bonus damage).
+   The per-level standard damage and healing tables are read too
+   (`gom::known::StandardTable`). Next: which table key an attacker uses,
+   bonus damage from stats, healing and damage over time, then building the
+   sim's abilities from this data.
 2. **Area and room reader** (`fmt_swtor::area`): rooms, terrain heightmaps,
    placed objects, informed by how STE2 fits them together.
 3. **More archive checks** against the 32-bit client's animation archives (the

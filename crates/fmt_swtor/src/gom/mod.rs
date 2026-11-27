@@ -123,9 +123,14 @@ pub struct Node<'a> {
 }
 
 impl Node<'_> {
-    /// The kind, from the name's first part (`abl`, `npc`, ...).
+    /// The kind, from the name's first part (`abl`, `npc`, ...); `table`
+    /// for undotted names such as `cbtStandardDamageInfo`.
     pub fn kind(&self) -> &str {
-        self.name.split('.').next().unwrap_or("")
+        if self.name.contains('.') {
+            self.name.split('.').next().unwrap_or("")
+        } else {
+            "table"
+        }
     }
 
     /// The field values, decoded (`fields`).

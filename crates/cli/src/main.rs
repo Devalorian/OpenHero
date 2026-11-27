@@ -453,6 +453,22 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
         }
     }
     println!("{name} ({id:016x}), class value {}:", f.class);
+    if name == fmt_swtor::gom::known::STANDARD_DAMAGE
+        || name == fmt_swtor::gom::known::STANDARD_HEALING
+    {
+        for (k, rows) in fmt_swtor::gom::known::StandardTable::from_fields(f).by_key {
+            let first = rows.first().copied().unwrap_or_default();
+            let last = rows.last().copied().unwrap_or_default();
+            println!(
+                "  table key {k}: {} levels, level {} = {} .. level {} = {}",
+                rows.len(),
+                first.0,
+                first.1,
+                last.0,
+                last.1
+            );
+        }
+    }
     if name.starts_with("abl.") {
         println!(
             "  as an ability: {:?}",
