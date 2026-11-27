@@ -38,6 +38,30 @@ pub struct PrototypeCatalog {
     by_name: HashMap<String, u64>,
 }
 
+trait PrototypeSource {
+    fn fields_by_name(&self, name: &str) -> Result<Fields, String>;
+    fn fields_and_name_by_id(&self, id: u64) -> Result<(String, Fields), String>;
+
+    fn fields_by_id(&self, id: u64) -> Result<Fields, String> {
+        self.fields_and_name_by_id(id).map(|(_, fields)| fields)
+    }
+}
+
+struct InstallSource<'a> {
+    catalog: &'a PrototypeCatalog,
+    install: &'a tor_vfs::Install,
+}
+
+impl PrototypeSource for InstallSource<'_> {
+    fn fields_by_name(&self, name: &str) -> Result<Fields, String> {
+        self.catalog.fields_by_name(self.install, name)
+    }
+
+    fn fields_and_name_by_id(&self, id: u64) -> Result<(String, Fields), String> {
+        self.catalog.fields_and_name_by_id(self.install, id)
+    }
+}
+
 impl PrototypeCatalog {
     pub fn new(install: &tor_vfs::Install) -> Self {
         let mut by_name = HashMap::new();
@@ -90,80 +114,17 @@ impl PrototypeCatalog {
         Ok((name, fields))
     }
 
-    fn fields_by_id(&self, install: &tor_vfs::Install, id: u64) -> Result<Fields, String> {
-        self.fields_and_name_by_id(install, id)
-            .map(|(_, fields)| fields)
-    }
-
     /// A conversation by name (`cnv....`) or by 16-hex-digit id.
     pub fn find_conversation(
         &self,
         install: &tor_vfs::Install,
         spec: &str,
     ) -> Result<(String, Conversation), String> {
-        let decode = |fields: Fields, name: &str| {
-            fmt_swtor::cnv::read(&fields)
-                .map(|c| (name.to_string(), c))
-                .ok_or_else(|| "not a conversation".to_string())
+        let source = InstallSource {
+            catalog: self,
+            install,
         };
-        if spec.len() == 16
-            && let Ok(id) = u64::from_str_radix(spec, 16)
-        {
-            let (name, fields) = self.fields_and_name_by_id(install, id)?;
-            return decode(fields, &name);
-        }
-        let fields = self.fields_by_name(install, spec)?;
-        decode(fields, spec)
-    }
-
-    fn fields_by_spawner_name(
-        &self,
-        install: &tor_vfs::Install,
-        name: &str,
-    ) -> Result<Fields, String> {
-        self.fields_by_name(install, name).or_else(|error| {
-            let leaf = name.rsplit(['.', ':']).next().unwrap_or(name);
-            if leaf == name {
-                Err(error)
-            } else {
-                self.fields_by_name(install, leaf)
-            }
-        })
-    }
-
-    fn spawner_fields(
-        &self,
-        install: &tor_vfs::Install,
-        spawner: &Spawner,
-    ) -> Result<Fields, String> {
-        let Some(encounter) = &spawner.encounter else {
-            return self.fields_by_spawner_name(install, &spawner.fqn);
-        };
-        let encounter_fields = self.fields_by_spawner_name(install, &encounter.fqn)?;
-        let Some(map) = field(&encounter_fields, ENCOUNTER_SPAWNERS) else {
-            // Some placeable paths name a spawner record directly rather
-            // than an encounter record with a slot map.
-            if field(&encounter_fields, SPAWNER_ROWS).is_some() {
-                return Ok(encounter_fields);
-            }
-            return Err(format!("encounter {} has no spawner map", encounter.fqn));
-        };
-        let Some(fqn) = map_value(map, &encounter.slot).and_then(as_text) else {
-            if field(&encounter_fields, SPAWNER_ROWS).is_some() {
-                return Ok(encounter_fields);
-            }
-            return Err(format!(
-                "encounter {} has no spawner for slot {}",
-                encounter.fqn, encounter.slot
-            ));
-        };
-        if fqn.is_empty() {
-            return Err(format!(
-                "encounter {} has an empty spawner for slot {}",
-                encounter.fqn, encounter.slot
-            ));
-        }
-        self.fields_by_spawner_name(install, fqn)
+        find_conversation_from(&source, spec)
     }
 
     /// The conversation spec a spawner's data links to. Spawner rows name an
@@ -174,80 +135,11 @@ impl PrototypeCatalog {
         install: &tor_vfs::Install,
         spawner: &Spawner,
     ) -> Result<String, String> {
-        let spawner_fields = self.spawner_fields(install, spawner)?;
-        let rows = field(&spawner_fields, SPAWNER_ROWS)
-            .map(rows)
-            .ok_or_else(|| "spawner has no spawn rows".to_string())?;
-        let prefix = match spawner.kind {
-            SpawnerKind::Creature => "npc.",
-            SpawnerKind::Placeable => "plc.",
+        let source = InstallSource {
+            catalog: self,
+            install,
         };
-        let mut problems = vec![];
-        for row in rows {
-            let Some(record_name) = object_field(row, SPAWNED_FQN)
-                .and_then(as_text)
-                .filter(|name| name.starts_with(prefix))
-            else {
-                continue;
-            };
-            let record_id = object_field(row, SPAWNED_ID).and_then(as_id);
-            let record = match record_id {
-                Some(id) if id != 0 => self
-                    .fields_by_id(install, id)
-                    .or_else(|_| self.fields_by_name(install, record_name)),
-                _ => self.fields_by_name(install, record_name),
-            };
-            match record {
-                Ok(record) => {
-                    let spec = match spawner.kind {
-                        SpawnerKind::Creature => conversation_specs(&record).into_iter().next(),
-                        SpawnerKind::Placeable => self.placeable_conversation(install, &record),
-                    };
-                    if let Some(spec) = spec {
-                        return Ok(spec);
-                    }
-                }
-                Err(problem) => problems.push(problem),
-            }
-        }
-        Err(if problems.is_empty() {
-            format!("no {prefix} conversation link in the spawner rows")
-        } else {
-            problems.join("; ")
-        })
-    }
-
-    fn placeable_conversation(
-        &self,
-        install: &tor_vfs::Install,
-        record: &Fields,
-    ) -> Option<String> {
-        if let Some(spec) = field(record, PLACEABLE_CONVERSATION)
-            .and_then(spec_from_value)
-            .filter(|spec| !spec.is_empty())
-        {
-            return Some(spec);
-        }
-        let program = field(record, PLACEABLE_PROGRAM)
-            .and_then(as_id)
-            .filter(|id| *id != 0)?;
-        let program = self.fields_by_id(install, program).ok()?;
-        let events = field(&program, HYD_EVENTS)?;
-        let on_use = map_value(events, "On Use")?;
-        let mut actions = vec![];
-        unguarded_actions(on_use, &mut actions);
-        let mut specs: Vec<String> = actions
-            .into_iter()
-            .filter(|action| {
-                object_field(action, HYD_ACTION).and_then(as_text) == Some("Play Conversation")
-            })
-            .filter_map(|action| object_field(action, HYD_ARGUMENT).and_then(as_text))
-            .filter(|spec| !spec.is_empty())
-            .map(str::to_string)
-            .collect();
-        specs.sort();
-        specs.dedup();
-        (specs.len() == 1).then(|| specs.remove(0))
+        conversation_spec_for_spawner_from(&source, spawner)
     }
 
     /// The conversation a spawner links to, decoded.
@@ -256,9 +148,157 @@ impl PrototypeCatalog {
         install: &tor_vfs::Install,
         spawner: &Spawner,
     ) -> Result<(String, Conversation), String> {
-        let spec = self.conversation_spec_for_spawner(install, spawner)?;
-        self.find_conversation(install, &spec)
+        let source = InstallSource {
+            catalog: self,
+            install,
+        };
+        conversation_for_spawner_from(&source, spawner)
     }
+}
+
+fn find_conversation_from(
+    source: &dyn PrototypeSource,
+    spec: &str,
+) -> Result<(String, Conversation), String> {
+    let decode = |fields: Fields, name: &str| {
+        fmt_swtor::cnv::read(&fields)
+            .map(|c| (name.to_string(), c))
+            .ok_or_else(|| "not a conversation".to_string())
+    };
+    if spec.len() == 16
+        && let Ok(id) = u64::from_str_radix(spec, 16)
+    {
+        let (name, fields) = source.fields_and_name_by_id(id)?;
+        return decode(fields, &name);
+    }
+    let fields = source.fields_by_name(spec)?;
+    decode(fields, spec)
+}
+
+fn fields_by_spawner_name(source: &dyn PrototypeSource, name: &str) -> Result<Fields, String> {
+    source.fields_by_name(name).or_else(|error| {
+        let leaf = name.rsplit(['.', ':']).next().unwrap_or(name);
+        if leaf == name {
+            Err(error)
+        } else {
+            source.fields_by_name(leaf)
+        }
+    })
+}
+
+fn spawner_fields_from(source: &dyn PrototypeSource, spawner: &Spawner) -> Result<Fields, String> {
+    let Some(encounter) = &spawner.encounter else {
+        return fields_by_spawner_name(source, &spawner.fqn);
+    };
+    let encounter_fields = fields_by_spawner_name(source, &encounter.fqn)?;
+    let Some(map) = field(&encounter_fields, ENCOUNTER_SPAWNERS) else {
+        // Some placeable paths name a spawner record directly rather
+        // than an encounter record with a slot map.
+        if field(&encounter_fields, SPAWNER_ROWS).is_some() {
+            return Ok(encounter_fields);
+        }
+        return Err(format!("encounter {} has no spawner map", encounter.fqn));
+    };
+    let Some(fqn) = map_value(map, &encounter.slot).and_then(as_text) else {
+        if field(&encounter_fields, SPAWNER_ROWS).is_some() {
+            return Ok(encounter_fields);
+        }
+        return Err(format!(
+            "encounter {} has no spawner for slot {}",
+            encounter.fqn, encounter.slot
+        ));
+    };
+    if fqn.is_empty() {
+        return Err(format!(
+            "encounter {} has an empty spawner for slot {}",
+            encounter.fqn, encounter.slot
+        ));
+    }
+    fields_by_spawner_name(source, fqn)
+}
+
+fn conversation_spec_for_spawner_from(
+    source: &dyn PrototypeSource,
+    spawner: &Spawner,
+) -> Result<String, String> {
+    let spawner_fields = spawner_fields_from(source, spawner)?;
+    let rows = field(&spawner_fields, SPAWNER_ROWS)
+        .map(rows)
+        .ok_or_else(|| "spawner has no spawn rows".to_string())?;
+    let prefix = match spawner.kind {
+        SpawnerKind::Creature => "npc.",
+        SpawnerKind::Placeable => "plc.",
+    };
+    let mut problems = vec![];
+    for row in rows {
+        let Some(record_name) = object_field(row, SPAWNED_FQN)
+            .and_then(as_text)
+            .filter(|name| name.starts_with(prefix))
+        else {
+            continue;
+        };
+        let record_id = object_field(row, SPAWNED_ID).and_then(as_id);
+        let record = match record_id {
+            Some(id) if id != 0 => source
+                .fields_by_id(id)
+                .or_else(|_| source.fields_by_name(record_name)),
+            _ => source.fields_by_name(record_name),
+        };
+        match record {
+            Ok(record) => {
+                let spec = match spawner.kind {
+                    SpawnerKind::Creature => conversation_specs(&record).into_iter().next(),
+                    SpawnerKind::Placeable => placeable_conversation_from(source, &record),
+                };
+                if let Some(spec) = spec {
+                    return Ok(spec);
+                }
+            }
+            Err(problem) => problems.push(problem),
+        }
+    }
+    Err(if problems.is_empty() {
+        format!("no {prefix} conversation link in the spawner rows")
+    } else {
+        problems.join("; ")
+    })
+}
+
+fn placeable_conversation_from(source: &dyn PrototypeSource, record: &Fields) -> Option<String> {
+    if let Some(spec) = field(record, PLACEABLE_CONVERSATION)
+        .and_then(spec_from_value)
+        .filter(|spec| !spec.is_empty())
+    {
+        return Some(spec);
+    }
+    let program = field(record, PLACEABLE_PROGRAM)
+        .and_then(as_id)
+        .filter(|id| *id != 0)?;
+    let program = source.fields_by_id(program).ok()?;
+    let events = field(&program, HYD_EVENTS)?;
+    let on_use = map_value(events, "On Use")?;
+    let mut actions = vec![];
+    unguarded_actions(on_use, &mut actions);
+    let mut specs: Vec<String> = actions
+        .into_iter()
+        .filter(|action| {
+            object_field(action, HYD_ACTION).and_then(as_text) == Some("Play Conversation")
+        })
+        .filter_map(|action| object_field(action, HYD_ARGUMENT).and_then(as_text))
+        .filter(|spec| !spec.is_empty())
+        .map(str::to_string)
+        .collect();
+    specs.sort();
+    specs.dedup();
+    (specs.len() == 1).then(|| specs.remove(0))
+}
+
+fn conversation_for_spawner_from(
+    source: &dyn PrototypeSource,
+    spawner: &Spawner,
+) -> Result<(String, Conversation), String> {
+    let spec = conversation_spec_for_spawner_from(source, spawner)?;
+    find_conversation_from(source, &spec)
 }
 
 /// A conversation by name (`cnv....`) or by 16-hex-digit id.
@@ -630,6 +670,175 @@ mod tests {
                 .map(|(id, value)| Field { id, kind: 0, value })
                 .collect(),
         )
+    }
+
+    struct FixtureSource {
+        by_name: HashMap<String, Fields>,
+        by_id: HashMap<u64, (String, Fields)>,
+    }
+
+    impl PrototypeSource for FixtureSource {
+        fn fields_by_name(&self, name: &str) -> Result<Fields, String> {
+            self.by_name
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("no fixture {name}"))
+        }
+
+        fn fields_and_name_by_id(&self, id: u64) -> Result<(String, Fields), String> {
+            self.by_id
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| format!("no fixture id {id:#x}"))
+        }
+    }
+
+    fn fixture_conversation() -> Fields {
+        fields(vec![
+            (
+                fmt_swtor::cnv::NODES,
+                Value::Map(vec![(
+                    Value::Int(1),
+                    Value::Object(vec![
+                        Field {
+                            id: fmt_swtor::cnv::NODE_ID,
+                            kind: 0,
+                            value: Value::Int(1),
+                        },
+                        Field {
+                            id: fmt_swtor::cnv::NEXT,
+                            kind: 0,
+                            value: Value::List(vec![]),
+                        },
+                    ]),
+                )]),
+            ),
+            (
+                fmt_swtor::cnv::ROOT,
+                Value::Object(vec![Field {
+                    id: fmt_swtor::cnv::NEXT,
+                    kind: 0,
+                    value: Value::List(vec![Value::Int(1)]),
+                }]),
+            ),
+        ])
+    }
+
+    fn spawner_row(record: &str, id: u64) -> Value {
+        object(vec![
+            (SPAWNED_FQN, Value::Str(record.into())),
+            (SPAWNED_ID, Value::Ref(id)),
+        ])
+    }
+
+    fn encounter_fields(slot: &str, spawner: &str) -> Fields {
+        fields(vec![(
+            ENCOUNTER_SPAWNERS,
+            Value::Map(vec![(Value::Str(slot.into()), Value::Str(spawner.into()))]),
+        )])
+    }
+
+    fn fixture() -> FixtureSource {
+        let conversation = fixture_conversation();
+        let npc_id = 0xe000_0000_0000_0101;
+        let conversation_id = 0xe000_0000_0000_0201;
+        let placeable_id = 0xe000_0000_0000_0102;
+        let program_id = 0xe000_0000_0000_0202;
+        let action = object(vec![
+            (HYD_ACTION, Value::Str("Play Conversation".into())),
+            (HYD_ARGUMENT, Value::Str("cnv.ship.placeable".into())),
+        ]);
+        let program = fields(vec![(
+            HYD_EVENTS,
+            Value::Map(vec![(
+                Value::Str("On Use".into()),
+                object(vec![(
+                    HYD_EVENT_GROUPS,
+                    Value::List(vec![object(vec![(
+                        HYD_GROUP_ACTIONS,
+                        Value::List(vec![action]),
+                    )])]),
+                )]),
+            )]),
+        )]);
+        let mut by_name = HashMap::new();
+        by_name.insert(
+            "enc.ship.crew".into(),
+            encounter_fields("CREW", "spn.ship.crew"),
+        );
+        by_name.insert(
+            "spn.ship.crew".into(),
+            fields(vec![(
+                SPAWNER_ROWS,
+                Value::List(vec![spawner_row("npc.ship.crew", npc_id)]),
+            )]),
+        );
+        by_name.insert(
+            "enc.ship.placeable".into(),
+            encounter_fields("SHOP", "spn.ship.placeable"),
+        );
+        by_name.insert(
+            "spn.ship.placeable".into(),
+            fields(vec![(
+                SPAWNER_ROWS,
+                Value::List(vec![spawner_row("plc.ship.placeable", placeable_id)]),
+            )]),
+        );
+        by_name.insert("cnv.ship.placeable".into(), conversation.clone());
+        let mut by_id = HashMap::new();
+        by_id.insert(
+            npc_id,
+            (
+                "npc.ship.crew".into(),
+                fields(vec![(NPC_CONVERSATION, Value::Ref(conversation_id))]),
+            ),
+        );
+        by_id.insert(
+            conversation_id,
+            ("cnv.ship.crew".into(), conversation.clone()),
+        );
+        by_id.insert(
+            placeable_id,
+            (
+                "plc.ship.placeable".into(),
+                fields(vec![(PLACEABLE_PROGRAM, Value::Ref(program_id))]),
+            ),
+        );
+        by_id.insert(program_id, ("hyd.ship.placeable".into(), program));
+        FixtureSource { by_name, by_id }
+    }
+
+    fn fixture_spawner(kind: SpawnerKind, encounter: &str, slot: &str) -> Spawner {
+        Spawner {
+            name: "fixture".into(),
+            path: "\\fixture.spn".into(),
+            fqn: encounter.into(),
+            kind,
+            encounter: Some(crate::model::EncounterSlot {
+                fqn: encounter.into(),
+                slot: slot.into(),
+            }),
+            position: [0.0; 3],
+            heading: 0.0,
+        }
+    }
+
+    #[test]
+    fn encounter_slot_chain_reaches_the_npc_conversation() {
+        let source = fixture();
+        let spawner = fixture_spawner(SpawnerKind::Creature, "enc.ship.crew", "CREW");
+        let (name, conversation) = conversation_for_spawner_from(&source, &spawner).unwrap();
+        assert_eq!(name, "cnv.ship.crew");
+        assert_eq!(conversation.nodes.len(), 1);
+    }
+
+    #[test]
+    fn encounter_slot_chain_reaches_a_placeable_hydra_conversation() {
+        let source = fixture();
+        let spawner = fixture_spawner(SpawnerKind::Placeable, "enc.ship.placeable", "SHOP");
+        let (name, conversation) = conversation_for_spawner_from(&source, &spawner).unwrap();
+        assert_eq!(name, "cnv.ship.placeable");
+        assert_eq!(conversation.nodes.len(), 1);
     }
 
     #[test]

@@ -661,6 +661,15 @@ fn show_area(
                         if spawner.kind == viewer::model::SpawnerKind::Creature
                             || conversation.is_some()
                         {
+                            let placeable = spawner.kind == viewer::model::SpawnerKind::Placeable;
+                            if placeable && conversation.is_some() {
+                                spawn_placeable_marker(
+                                    &mut commands,
+                                    &mut meshes,
+                                    &mut materials,
+                                    spawner,
+                                );
+                            }
                             npcs.push(Npc {
                                 name: spawner.name.clone(),
                                 position: viewer::from_bevy(Vec3::from(spawner.position))
@@ -774,6 +783,40 @@ fn spawn_area_npc(
                     Transform::from_xyz(x * 2.1, 1.0, 0.0),
                 ));
             }
+        });
+}
+
+/// A visible placeable anchor: placeables have no stand-in body, so a
+/// linked one gets a bright post at the point the room places it.
+fn spawn_placeable_marker(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    spawner: &viewer::model::Spawner,
+) {
+    let marker = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.95, 0.78, 0.2),
+        metallic: 0.5,
+        perceptual_roughness: 0.35,
+        ..default()
+    });
+    commands
+        .spawn((
+            Transform::from_translation(Vec3::from(spawner.position))
+                .with_rotation(Quat::from_rotation_y(spawner.heading)),
+            Visibility::Inherited,
+        ))
+        .with_children(|p| {
+            p.spawn((
+                Mesh3d(meshes.add(Cuboid::new(0.22, 1.15, 0.22))),
+                MeshMaterial3d(marker.clone()),
+                Transform::from_xyz(0.0, 0.58, 0.0),
+            ));
+            p.spawn((
+                Mesh3d(meshes.add(Cuboid::new(0.52, 0.12, 0.52))),
+                MeshMaterial3d(marker),
+                Transform::from_xyz(0.0, 1.2, 0.0),
+            ));
         });
 }
 
