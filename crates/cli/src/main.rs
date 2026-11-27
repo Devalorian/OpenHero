@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor cnv <cnv name | --check> [--text] (a conversation's nodes and links; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor cnv <cnv name | --check> [--text] (a conversation's nodes and links; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
     );
     std::process::exit(2)
 }
@@ -116,11 +116,13 @@ fn main() {
         Some("gom") => {
             let prefix = args.get(1).filter(|a| !a.starts_with("--")).cloned();
             let all = args.iter().any(|a| a == "--all");
+            let find = flag("--find").and_then(|v| v.parse::<i64>().ok());
             gom(
                 &open(flag("--names")),
                 prefix.as_deref(),
                 flag("--show"),
                 all,
+                find,
             );
         }
         Some("cnv") => {
@@ -351,7 +353,13 @@ fn scan(i: &tor_vfs::Install) {
 
 /// The install's game objects: schema check, counts by kind, and names
 /// under a prefix.
-fn gom(i: &tor_vfs::Install, prefix: Option<&str>, show: Option<&str>, all: bool) {
+fn gom(
+    i: &tor_vfs::Install,
+    prefix: Option<&str>,
+    show: Option<&str>,
+    all: bool,
+    find: Option<i64>,
+) {
     let cap = if all { usize::MAX } else { 200 };
     use fmt_swtor::gom::{bucket, prototype, schema};
     use std::collections::{BTreeMap, HashMap};
@@ -418,6 +426,12 @@ fn gom(i: &tor_vfs::Install, prefix: Option<&str>, show: Option<&str>, all: bool
             if show_name(show, n.name, n.id) {
                 print_fields(n.name, n.id, &f);
             }
+            if let Some(want) = find {
+                let mut path = vec![];
+                find_int(&f.fields, want, &mut path, &mut |p| {
+                    println!("  found in {} ({:016x}) at {p}", n.name, n.id)
+                });
+            }
         }
         Err(e) => {
             undecoded += 1;
@@ -466,6 +480,39 @@ fn gom(i: &tor_vfs::Install, prefix: Option<&str>, show: Option<&str>, all: bool
     );
     if let Some(f) = first_failure {
         println!("  first not decoded: {f}");
+    }
+}
+
+/// Reports each place `want` stands in `fields` (as an int, enum, or ref),
+/// as a path of field ids.
+fn find_int(
+    fields: &[fmt_swtor::gom::fields::Field],
+    want: i64,
+    path: &mut Vec<String>,
+    hit: &mut dyn FnMut(&str),
+) {
+    use fmt_swtor::gom::fields::Value;
+    fn walk(v: &Value, want: i64, path: &mut Vec<String>, hit: &mut dyn FnMut(&str)) {
+        match v {
+            Value::Int(x) | Value::Enum(x) if *x == want => hit(&path.join(" > ")),
+            Value::Ref(x) | Value::Ref2(x) if *x as i64 == want => hit(&path.join(" > ")),
+            Value::List(items) => items.iter().for_each(|x| walk(x, want, path, hit)),
+            Value::Map(m) => {
+                for (k, x) in m {
+                    path.push("(key)".into());
+                    walk(k, want, path, hit);
+                    path.pop();
+                    walk(x, want, path, hit);
+                }
+            }
+            Value::Object(f) => find_int(f, want, path, hit),
+            _ => {}
+        }
+    }
+    for f in fields {
+        path.push(format!("{:016x}", f.id));
+        walk(&f.value, want, path, hit);
+        path.pop();
     }
 }
 
@@ -668,6 +715,33 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
             "speakers: {named} of {} speaker references name a game object",
             refs.len()
         );
+        let (mut cond, mut plain, mut both, mut neither, mut rootless) = (0, 0, 0, 0, 0);
+        let (mut other, mut sole) = (0, 0);
+        for (_, c) in &all {
+            if c.root.is_empty() {
+                rootless += 1;
+            }
+            for n in c.root.iter().filter_map(|id| c.node(*id)) {
+                match (!n.quests.is_empty(), n.plain_start) {
+                    (true, false) => cond += 1,
+                    (false, true) => plain += 1,
+                    (true, true) => both += 1,
+                    (false, false) if n.other_conditions > 0 => other += 1,
+                    (false, false) => {
+                        neither += 1;
+                        if c.root.len() == 1 {
+                            sole += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "start nodes: {cond} with quest conditions only, {plain} flagged plain only, \
+             {both} both, {other} other conditions only, {neither} none at all \
+             ({sole} of them a conversation's only start); \
+             {rootless} conversations without a root"
+        );
         println!(
             "{} conversations, {nodes} nodes and {link_nodes} link nodes, {links} links \
              ({dangling} reach no node, even through link nodes), {lines} nodes with a line, \
@@ -688,9 +762,9 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
     names.sort_unstable();
     names.dedup();
     println!(
-        "{name}: {} nodes, starts {:?}, lines from {names:?}",
+        "{name}: {} nodes, starts in order {:?}, lines from {names:?}",
         c.nodes.len(),
-        c.starts()
+        c.root
     );
     let names = object_names(i);
     let mut speakers: Vec<u64> = c.nodes.iter().filter_map(|n| n.speaker).collect();
@@ -726,8 +800,18 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
                 }
             }
         };
+        let mut when = String::new();
+        for q in &n.quests {
+            let quest = names
+                .get(&q.quest)
+                .map_or_else(|| format!("{:016x}", q.quest), String::clone);
+            when += &format!("  [when {quest} at steps {:?}]", q.steps);
+        }
+        if n.plain_start {
+            when += "  [plain start]";
+        }
         println!(
-            "  {:>4} -> {:?}  speaker {}  {line}",
+            "  {:>4} -> {:?}  speaker {}  {line}{when}",
             n.id,
             n.next,
             n.speaker

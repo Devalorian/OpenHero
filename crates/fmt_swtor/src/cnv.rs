@@ -16,6 +16,18 @@ use crate::gom::fields::{Field, Fields, Value};
 
 /// The map of nodes, keyed by node number.
 pub const NODES: u64 = 0x4000_0007_6683_c66d;
+/// The root object; its follow-on field lists the start nodes in order.
+pub const ROOT: u64 = 0x4000_0035_5028_1a20;
+/// A node's quest conditions: quest -> a flag, and quest -> step ids
+/// (the quest's own step id field is `...4164287098`).
+pub const QUEST_FLAG: u64 = 0x4000_0034_c458_52d2;
+pub const QUEST_STEPS: u64 = 0x4000_0041_6428_709a;
+/// A flag mostly set on start nodes without quest conditions (9,410 have
+/// only it, 12,452 only quest conditions, 137 both). Meaning unconfirmed.
+pub const PLAIN_START: u64 = 0x4000_0002_e82b_5106;
+/// A list of other conditions (objects; not decoded yet).
+pub const OTHER_CONDITIONS: u64 = 0x4000_0003_1a4f_51c8;
+
 /// Link nodes: a second map whose entries only jump to another node.
 pub const LINKS: u64 = 0x4000_0007_6683_c66e;
 /// Where a link node jumps to.
@@ -43,6 +55,18 @@ pub struct Node {
     pub sound: Option<i64>,
     /// The string table (`str.cnv...`) and the string's id in it.
     pub line: Option<(String, u64)>,
+    /// Quest conditions: (quest, its flag, the step ids it must be at).
+    pub quests: Vec<QuestCondition>,
+    pub plain_start: bool,
+    /// How many entries the other-conditions list holds.
+    pub other_conditions: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct QuestCondition {
+    pub quest: u64,
+    pub flag: Option<bool>,
+    pub steps: Vec<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -51,6 +75,8 @@ pub struct Conversation {
     pub nodes: Vec<Node>,
     /// Link nodes: (number, the node it jumps to), in number order.
     pub links: Vec<(i64, i64)>,
+    /// The start nodes in the root's order (empty if it has no root).
+    pub root: Vec<i64>,
 }
 
 impl Conversation {
@@ -70,7 +96,8 @@ impl Conversation {
         None
     }
 
-    /// Nodes no other node leads to: where the conversation can start.
+    /// Nodes no other node leads to. The game's own list is [`Self::root`]
+    /// (in order); this is a check against it.
     pub fn starts(&self) -> Vec<i64> {
         self.nodes
             .iter()
@@ -106,6 +133,17 @@ fn ints(v: Option<&Value>) -> Vec<i64> {
     }
 }
 
+fn quest_entry(quests: &mut Vec<QuestCondition>, quest: u64) -> usize {
+    if let Some(i) = quests.iter().position(|q| q.quest == quest) {
+        return i;
+    }
+    quests.push(QuestCondition {
+        quest,
+        ..Default::default()
+    });
+    quests.len() - 1
+}
+
 fn node(fields: &[Field]) -> Option<Node> {
     let Some(Value::Int(id)) = get(fields, NODE_ID) else {
         return None;
@@ -120,7 +158,30 @@ fn node(fields: &[Field]) -> Option<Node> {
         }),
         _ => None,
     };
+    let mut quests: Vec<QuestCondition> = vec![];
+    if let Some(Value::Map(m)) = get(fields, QUEST_FLAG) {
+        for (k, v) in m {
+            if let (Value::Ref(q) | Value::Ref2(q), Value::Bool(b)) = (k, v) {
+                let i = quest_entry(&mut quests, *q);
+                quests[i].flag = Some(*b);
+            }
+        }
+    }
+    if let Some(Value::Map(m)) = get(fields, QUEST_STEPS) {
+        for (k, v) in m {
+            if let Value::Ref(q) | Value::Ref2(q) = k {
+                let i = quest_entry(&mut quests, *q);
+                quests[i].steps = ints(Some(v));
+            }
+        }
+    }
     Some(Node {
+        quests,
+        plain_start: matches!(get(fields, PLAIN_START), Some(Value::Bool(true))),
+        other_conditions: match get(fields, OTHER_CONDITIONS) {
+            Some(Value::List(l)) => l.len(),
+            _ => 0,
+        },
         id: *id,
         next: ints(get(fields, NEXT)),
         speaker: match get(fields, SPEAKER) {
@@ -167,7 +228,11 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
         _ => vec![],
     };
     links.sort_unstable();
-    Some(Conversation { nodes, links })
+    let root = match get(&fields.fields, ROOT) {
+        Some(Value::Object(f)) => ints(get(f, NEXT)),
+        _ => vec![],
+    };
+    Some(Conversation { nodes, links, root })
 }
 
 #[cfg(test)]
@@ -216,6 +281,13 @@ mod tests {
                     ]),
                 ),
                 f(
+                    ROOT,
+                    Value::Object(vec![f(
+                        NEXT,
+                        Value::List(vec![Value::Int(2), Value::Int(1)]),
+                    )]),
+                ),
+                f(
                     LINKS,
                     Value::Map(vec![(
                         Value::Int(7),
@@ -231,6 +303,7 @@ mod tests {
         assert_eq!(c.node(1).unwrap().voice_bank.as_deref(), Some("cnv.bank"));
         assert_eq!(c.starts(), [1]);
         assert_eq!(c.links, [(7, 1)]);
+        assert_eq!(c.root, [2, 1]);
         assert_eq!(c.resolve(7).map(|n| n.id), Some(1));
         assert_eq!(c.dangling(), [(2, 9)]);
     }
@@ -243,5 +316,42 @@ mod tests {
             fields: vec![],
         };
         assert!(read(&fields).is_none());
+    }
+
+    #[test]
+    fn reads_quest_conditions() {
+        let quest = 0xe000_0000_0000_00aa;
+        let mut node = match node_value(4, &[], 400) {
+            Value::Object(f) => f,
+            _ => unreachable!(),
+        };
+        node.push(f(
+            QUEST_FLAG,
+            Value::Map(vec![(Value::Ref(quest), Value::Bool(true))]),
+        ));
+        node.push(f(
+            QUEST_STEPS,
+            Value::Map(vec![(Value::Ref(quest), Value::List(vec![Value::Int(77)]))]),
+        ));
+        node.push(f(PLAIN_START, Value::Bool(true)));
+        let fields = Fields {
+            header_ids: vec![],
+            class: 25,
+            fields: vec![f(
+                NODES,
+                Value::Map(vec![(Value::Int(4), Value::Object(node))]),
+            )],
+        };
+        let n = read(&fields).unwrap().nodes.remove(0);
+        assert_eq!(
+            n.quests,
+            [QuestCondition {
+                quest,
+                flag: Some(true),
+                steps: vec![77]
+            }]
+        );
+        assert!(n.plain_start);
+        assert_eq!(n.other_conditions, 0);
     }
 }

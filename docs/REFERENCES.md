@@ -168,7 +168,19 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   `...24cd478e`): how a conversation loops back to a hub. Through link
   nodes, all but 10 of the 656,043 links reach a node. A node's speaker
   is a game object reference: 308,237 of 309,939 name an object in the
-  global archives (the ship droid's is `npc.companion.jedi_knight.t7`). On the Jedi Knight ship
+  global archives (the ship droid's is `npc.companion.jedi_knight.t7`).
+  **Starting a conversation**: a root object (`...3550281a20`) lists the
+  start nodes in order. A start node may carry quest conditions: quest ->
+  a flag (`...34c45852d2`) and quest -> step ids (`...416428709a`); those
+  step ids are the values of quests' own step id field (`...4164287098`,
+  found by `tor gom --find`), shared across many quests. Other start nodes
+  carry a flag (`...2e82b5106`) instead: of 34,233 start nodes, 12,452
+  have only quest conditions, 9,410 only that flag, 137 both, 1,197 only a
+  list of other conditions (`...31a4f51c8`, not decoded), and 11,037 none
+  of these (1,629 of them their conversation's only start). The ship
+  droid's conversation: one start conditioned on its quest step, three
+  short flagged ones beside it. How the game picks among unconditioned
+  starts (order, chance, or a condition elsewhere) is not known yet. On the Jedi Knight ship
   droid's conversation every one of its 11 lines resolves in its string
   table (`/resources/en-us/str/cnv/...`, in the global text archive);
   checked by count and length only.
