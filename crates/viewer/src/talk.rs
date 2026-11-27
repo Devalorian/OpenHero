@@ -46,54 +46,187 @@ pub fn find_conversation(
     Err("no such conversation in the install".into())
 }
 
-/// The conversation for a spawner name. A spawner carries only its short
-/// name, so match it against the last part of a conversation's name, then
-/// against any whole part of it. The closest match wins.
-pub fn find_conversation_for_npc(
-    install: &tor_vfs::Install,
-    npc: &str,
-) -> Result<(String, Conversation), String> {
-    use fmt_swtor::gom::prototype;
-    let needle = npc.rsplit('.').next().unwrap_or(npc).to_ascii_lowercase();
-    if needle.is_empty() {
-        return Err("the spawner has no name".into());
+/// Field ids in the spawner -> NPC -> conversation chain. These are
+/// data-model ids, not names or viewer-specific paths.
+const SPAWNED_FQN: u64 = 0x4000_0049_b78d_6eec;
+const SPAWNED_ID: u64 = 0x4000_000a_731c_d8ba;
+const SPAWNER_ROWS: u64 = 0x4000_0002_aa61_0ec0;
+const NPC_CONVERSATION: u64 = 0x4000_03d2_f6bc_02c2;
+const CONVERSATION_NAME: u64 = 0x4000_0000_24c9_7989;
+
+fn field(
+    fields: &fmt_swtor::gom::fields::Fields,
+    id: u64,
+) -> Option<&fmt_swtor::gom::fields::Value> {
+    fields.fields.iter().find(|f| f.id == id).map(|f| &f.value)
+}
+
+fn object_field(
+    value: &fmt_swtor::gom::fields::Value,
+    id: u64,
+) -> Option<&fmt_swtor::gom::fields::Value> {
+    use fmt_swtor::gom::fields::Value;
+    match value {
+        Value::Object(fields) => fields.iter().find(|f| f.id == id).map(|f| &f.value),
+        Value::Map(entries) => entries
+            .iter()
+            .find_map(|(key, value)| (as_id(key) == Some(id)).then_some(value)),
+        _ => None,
     }
-    let mut best: Option<(u8, String, Conversation)> = None;
-    for (h, _) in install.iter() {
-        let Some(Ok(head)) = install.read_hash_prefix(*h, 4) else {
+}
+
+fn as_id(value: &fmt_swtor::gom::fields::Value) -> Option<u64> {
+    use fmt_swtor::gom::fields::Value;
+    match value {
+        Value::Ref(id) | Value::Ref2(id) => Some(*id),
+        Value::Int(id) | Value::Enum(id) => u64::try_from(*id).ok(),
+        _ => None,
+    }
+}
+
+fn as_text(value: &fmt_swtor::gom::fields::Value) -> Option<&str> {
+    match value {
+        fmt_swtor::gom::fields::Value::Str(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn rows(value: &fmt_swtor::gom::fields::Value) -> Vec<&fmt_swtor::gom::fields::Value> {
+    use fmt_swtor::gom::fields::Value;
+    match value {
+        Value::List(items) => items.iter().collect(),
+        Value::Map(entries) => entries.iter().map(|(_, value)| value).collect(),
+        _ => vec![],
+    }
+}
+
+fn fields_by_id(
+    install: &tor_vfs::Install,
+    id: u64,
+) -> Result<fmt_swtor::gom::fields::Fields, String> {
+    use fmt_swtor::gom::prototype;
+    let path = format!("/resources/systemgenerated/prototypes/{id}.node");
+    let bytes = install
+        .read(&path)
+        .ok_or_else(|| format!("object {id:#018x} is not in the install"))?
+        .map_err(|e| e.to_string())?;
+    prototype::read(&bytes)
+        .map_err(|e| e.to_string())?
+        .decode()
+        .map_err(|e| e.to_string())
+}
+
+fn fields_by_name(
+    install: &tor_vfs::Install,
+    name: &str,
+) -> Result<fmt_swtor::gom::fields::Fields, String> {
+    use fmt_swtor::gom::prototype;
+    for (hash, _) in install.iter() {
+        let Some(Ok(head)) = install.read_hash_prefix(*hash, 4) else {
             continue;
         };
         if &head[..] != prototype::MAGIC {
             continue;
         }
-        let Some(Ok(bytes)) = install.read_hash(*h) else {
+        let Some(Ok(bytes)) = install.read_hash(*hash) else {
             continue;
         };
         let Ok(node) = prototype::read(&bytes) else {
             continue;
         };
-        let name = node.name.to_ascii_lowercase();
-        let score = if name == needle {
-            3
-        } else if name.ends_with(&format!(".{needle}")) {
-            2
-        } else if name.split('.').any(|part| part == needle) {
-            1
-        } else {
-            continue;
-        };
-        let Some(conversation) = node.decode().ok().and_then(|f| fmt_swtor::cnv::read(&f)) else {
-            continue;
-        };
-        if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
-            best = Some((score, node.name.to_string(), conversation));
-            if score == 3 {
-                break;
-            }
+        if node.name == name {
+            return node.decode().map_err(|e| e.to_string());
         }
     }
-    best.map(|(_, name, c)| (name, c))
-        .ok_or_else(|| format!("no conversation for {npc}"))
+    Err(format!("no object named {name}"))
+}
+
+fn spawner_fields(
+    install: &tor_vfs::Install,
+    path: &str,
+) -> Result<fmt_swtor::gom::fields::Fields, String> {
+    use fmt_swtor::gom::prototype;
+    let relative = path.trim_start_matches(['\\', '/']);
+    let file = format!("/resources/{}", relative.replace('\\', "/"));
+    if let Some(Ok(bytes)) = install.read(&file)
+        && bytes.get(..4) == Some(prototype::MAGIC)
+    {
+        return prototype::read(&bytes)
+            .map_err(|e| e.to_string())?
+            .decode()
+            .map_err(|e| e.to_string());
+    }
+    let stem = relative
+        .strip_suffix(".spn_c")
+        .or_else(|| relative.strip_suffix(".SPN_C"))
+        .unwrap_or(relative);
+    let fqn = stem.replace(['\\', '/'], ".");
+    fields_by_name(install, &fqn)
+}
+
+fn conversation_specs(fields: &fmt_swtor::gom::fields::Fields) -> Vec<String> {
+    let mut specs = vec![];
+    if let Some(value) = field(fields, NPC_CONVERSATION) {
+        if let Some(id) = as_id(value).filter(|id| *id != 0) {
+            specs.push(format!("{id:016x}"));
+        } else if let Some(name) = as_text(value) {
+            specs.push(name.to_string());
+        }
+    }
+    if let Some(name) = field(fields, CONVERSATION_NAME).and_then(as_text) {
+        specs.push(name.to_string());
+    }
+    specs
+}
+
+/// The conversation spec a spawner's data links to: its spawner row names an
+/// NPC record, and that NPC record names its conversation. No name matching
+/// is involved, so the `_ship` variants and same-named characters outside
+/// the area resolve to their own records.
+pub fn conversation_spec_for_spawner(
+    install: &tor_vfs::Install,
+    path: &str,
+) -> Result<String, String> {
+    let spawner = spawner_fields(install, path)?;
+    let rows = field(&spawner, SPAWNER_ROWS)
+        .map(rows)
+        .ok_or_else(|| "spawner has no spawn rows".to_string())?;
+    let mut problems = vec![];
+    for row in rows {
+        let npc_name = object_field(row, SPAWNED_FQN)
+            .and_then(as_text)
+            .filter(|name| name.starts_with("npc."));
+        let npc_id = object_field(row, SPAWNED_ID).and_then(as_id);
+        let npc = match npc_id {
+            Some(id) if id != 0 => fields_by_id(install, id),
+            _ => match npc_name {
+                Some(name) => fields_by_name(install, name),
+                None => continue,
+            },
+        };
+        match npc {
+            Ok(npc) => {
+                if let Some(spec) = conversation_specs(&npc).into_iter().next() {
+                    return Ok(spec);
+                }
+            }
+            Err(problem) => problems.push(problem),
+        }
+    }
+    Err(if problems.is_empty() {
+        "no NPC conversation link in the spawner rows".to_string()
+    } else {
+        problems.join("; ")
+    })
+}
+
+/// The conversation a spawner links to, decoded.
+pub fn conversation_for_spawner(
+    install: &tor_vfs::Install,
+    path: &str,
+) -> Result<(String, Conversation), String> {
+    let spec = conversation_spec_for_spawner(install, path)?;
+    find_conversation(install, &spec)
 }
 
 /// What [`read_objects`] finds for the objects asked about.
@@ -282,7 +415,69 @@ impl Walk {
 mod tests {
     use super::*;
     use fmt_swtor::cnv::{Node, QuestCondition};
+    use fmt_swtor::gom::fields::{Field, Fields, Value};
     use fmt_swtor::qst::{Branch, Step, Task};
+
+    fn fields(values: Vec<(u64, Value)>) -> Fields {
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: values
+                .into_iter()
+                .map(|(id, value)| Field { id, kind: 0, value })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn spawn_rows_read_object_and_map_entries() {
+        let object = Value::Object(vec![
+            Field {
+                id: SPAWNED_FQN,
+                kind: 0,
+                value: Value::Str("npc.crew".into()),
+            },
+            Field {
+                id: SPAWNED_ID,
+                kind: 0,
+                value: Value::Ref(0xe000_0000_0000_00aa),
+            },
+        ]);
+        let map = Value::Map(vec![(
+            Value::Int(SPAWNED_FQN as i64),
+            Value::Str("npc.other".into()),
+        )]);
+        assert_eq!(
+            object_field(&object, SPAWNED_FQN).and_then(as_text),
+            Some("npc.crew")
+        );
+        assert_eq!(
+            object_field(&object, SPAWNED_ID).and_then(as_id),
+            Some(0xe000_0000_0000_00aa)
+        );
+        assert_eq!(
+            object_field(&map, SPAWNED_FQN).and_then(as_text),
+            Some("npc.other")
+        );
+        assert_eq!(rows(&Value::List(vec![object, map])).len(), 2);
+    }
+
+    #[test]
+    fn a_conversation_link_wins_over_a_conversation_name() {
+        let npc = fields(vec![
+            (NPC_CONVERSATION, Value::Ref(0xe000_0000_0000_00bb)),
+            (CONVERSATION_NAME, Value::Str("cnv.other.name".into())),
+        ]);
+        assert_eq!(
+            conversation_specs(&npc),
+            ["e0000000000000bb".to_string(), "cnv.other.name".to_string()]
+        );
+        let named = fields(vec![(
+            CONVERSATION_NAME,
+            Value::Str("cnv.ship.crew".into()),
+        )]);
+        assert_eq!(conversation_specs(&named), ["cnv.ship.crew".to_string()]);
+    }
 
     #[test]
     fn the_log_picks_the_start() {

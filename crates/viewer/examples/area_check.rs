@@ -50,7 +50,7 @@ fn main() {
         let spawners = viewer::model::area_spawners(&install, &id).expect("spawners");
         println!("{} spawners", spawners.len());
         for s in &spawners {
-            let talk = viewer::talk::find_conversation_for_npc(&install, &s.name)
+            let talk = viewer::talk::conversation_for_spawner(&install, &s.path)
                 .map(|(name, c)| format!("{name} ({} nodes)", c.nodes.len()))
                 .unwrap_or_else(|e| format!("none: {e}"));
             println!(

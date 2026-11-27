@@ -59,8 +59,10 @@ run the viewer from its folder:
 `--demo` plays a captioned tour on its own, looping: SWTOR's own combat
 with the one-button rotation, the opt-in action style with block and
 stagger, and the options screen. With an install (`OPENHERO_GAME_DIR`) it
-also shows a real animation clip from your files on an original mannequin
-(`OPENHERO_CLIP=<path or hash>`). Leave out `--demo` to play yourself.
+also animates the player, area NPCs and an original mannequin from real
+clips in your files: `OPENHERO_IDLE_CLIP=<path or hash>` and
+`OPENHERO_WALK_CLIP=<path or hash>`, or `OPENHERO_CLIP` for one clip used
+for both. Leave out `--demo` to play yourself.
 Bazzite and other immutable distributions need nothing installed: the
 build uses only the system's graphics, sound and input libraries.
 
@@ -125,8 +127,10 @@ by hand only.
 An area from your install can be assembled in the viewer by its id:
 `OPENHERO_AREA=<area id>`: models placed and turned, the player starting at
 the area's first arrival path, with the practice arena left out (untextured).
-`OPENHERO_CNV=<conversation name or id>` reports where a conversation
-starts for your saved quest progress (`quests.txt` in the settings folder;
+Spawner anchors are linked to their conversations through the area's own
+spawner and NPC records; the Interact action talks to a linked anchor when
+you are close enough. `OPENHERO_CNV=<conversation name or id>` reports where
+a conversation starts for your saved quest progress (`quests.txt` in the settings folder;
 `OPENHERO_QUEST_STEP=<n>` puts its quests at step n), then plays it:
 number keys pick a choice, Space continues, Esc closes, and each line is
 voiced from your install where its conversation has its own voice bank. Lines show as

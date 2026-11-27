@@ -22,8 +22,10 @@
 //! its quests to step n first).
 //!
 //! `OPENHERO_CLIP=<path or hash>` plays a `.jba` clip from the install on
-//! an original mannequin: a block at each joint of the game's humanoid
-//! skeleton (`OPENHERO_SKELETON` names another).
+//! an original mannequin and on the player: a block at each joint of the
+//! game's humanoid skeleton (`OPENHERO_SKELETON` names another).
+//! `OPENHERO_IDLE_CLIP` and `OPENHERO_WALK_CLIP` supply separate idle and
+//! movement clips; without them, `OPENHERO_CLIP` is used for both.
 
 // Bevy's queries spell out their filters; that is how it is meant to read.
 #![allow(clippy::type_complexity)]
@@ -63,11 +65,11 @@ fn main() {
     .insert_resource(Time::<Fixed>::from_hz(1000.0 / sim::TICK as f64))
     .insert_resource(ClearColor(Color::srgb(0.52, 0.62, 0.72)))
     .insert_resource(new_game(shot.is_some()))
-    .add_systems(Startup, load_area_play.before(setup))
+    .add_systems(Startup, (load_animations, load_area_play).before(setup))
     .add_systems(Startup, setup)
     .add_systems(
         Startup,
-        (show_model, show_area, show_clip, show_conversation).after(setup),
+        (show_model, show_area, show_conversation).after(setup),
     )
     .add_systems(
         Update,
@@ -81,7 +83,7 @@ fn main() {
             hud,
             cursor,
             spin,
-            play_clip,
+            animate_bodies,
             speak,
         )
             .chain(),
@@ -307,11 +309,13 @@ struct AreaPlay {
     area: fmt_swtor::area::Area,
 }
 
-/// An NPC anchor from the area data. Its place is in sim centimetres.
+/// An NPC anchor from the area data. Its place is in sim centimetres and
+/// `conversation` is the spec its spawner's data links to, when it has one.
 #[derive(Clone)]
 struct Npc {
     name: String,
     position: [i32; 3],
+    conversation: Option<String>,
 }
 
 #[derive(Component)]
@@ -578,6 +582,7 @@ fn show_area(
     mut commands: Commands,
     mut game: ResMut<Game>,
     area_play: Option<Res<AreaPlay>>,
+    animation: Option<Res<AnimationSet>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -638,19 +643,35 @@ fn show_area(
             }
             match viewer::model::area_spawners(&install, &id) {
                 Ok(spawners) => {
+                    let mut linked = 0;
                     game.npcs = spawners
                         .iter()
-                        .map(|s| Npc {
-                            name: s.name.clone(),
-                            position: viewer::from_bevy(Vec3::from(s.position))
-                                .map(|x| x.round() as i32),
+                        .map(|s| {
+                            let conversation =
+                                viewer::talk::conversation_spec_for_spawner(&install, &s.path).ok();
+                            linked += usize::from(conversation.is_some());
+                            Npc {
+                                name: s.name.clone(),
+                                position: viewer::from_bevy(Vec3::from(s.position))
+                                    .map(|x| x.round() as i32),
+                                conversation,
+                            }
                         })
                         .collect();
+                    let animation = animation
+                        .as_ref()
+                        .map(|set| std::sync::Arc::new((**set).clone()));
                     for spawner in &spawners {
-                        spawn_area_npc(&mut commands, &mut meshes, &mut materials, spawner);
+                        spawn_area_npc(
+                            &mut commands,
+                            &mut meshes,
+                            &mut materials,
+                            animation.clone(),
+                            spawner,
+                        );
                     }
                     game.log.push(format!(
-                        "area {}: {} spawners placed",
+                        "area {}: {} spawners placed, {linked} linked to conversations",
                         area.name,
                         spawners.len()
                     ));
@@ -675,6 +696,7 @@ fn spawn_area_npc(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    animation: Option<std::sync::Arc<AnimationSet>>,
     spawner: &viewer::model::Spawner,
 ) {
     let gold = materials.add(StandardMaterial {
@@ -683,6 +705,18 @@ fn spawn_area_npc(
         perceptual_roughness: 0.55,
         ..default()
     });
+    if let Some(set) = animation {
+        let root = commands
+            .spawn((
+                Transform::from_translation(Vec3::from(spawner.position))
+                    .with_rotation(Quat::from_rotation_y(spawner.heading)),
+                Visibility::Inherited,
+                AreaNpc,
+            ))
+            .id();
+        attach_animated_body(commands, meshes, set, root, gold);
+        return;
+    }
     let dark = materials.add(StandardMaterial {
         base_color: Color::srgb(0.12, 0.1, 0.08),
         perceptual_roughness: 0.8,
@@ -750,23 +784,15 @@ fn report_conversation(game: &mut Game) {
     open_conversation(game, &spec);
 }
 
-/// Open the conversation named by a spawner into the same Talk panel the
-/// environment path uses.
-fn open_npc_conversation(game: &mut Game, npc: &str) {
-    let Some(root) = tor_vfs::Install::find() else {
-        game.log
-            .push("interact: no game install found; set OPENHERO_GAME_DIR".into());
-        return;
+/// Open the conversation the spawner's data linked to, in the same Talk
+/// panel the environment path uses.
+fn open_npc_conversation(game: &mut Game, npc: &str, spec: Option<&str>) {
+    let Some(spec) = spec else {
+        return game
+            .log
+            .push(format!("interact {npc}: no conversation link"));
     };
-    let install = match tor_vfs::Install::open(&root) {
-        Ok(i) => i,
-        Err(e) => return game.log.push(format!("interact: {e}")),
-    };
-    let spec = match viewer::talk::find_conversation_for_npc(&install, npc) {
-        Ok((spec, _)) => spec,
-        Err(e) => return game.log.push(format!("interact {npc}: {e}")),
-    };
-    open_conversation(game, &spec);
+    open_conversation(game, spec);
 }
 
 fn open_conversation(game: &mut Game, spec: &str) {
@@ -915,87 +941,170 @@ fn load_model(spec: &str) -> Result<fmt_swtor::gr2::Model, String> {
 /// another.
 const MANNEQUIN_SKELETON: &str = "/resources/art/dynamic/spec/bmanew_skeleton.gr2";
 
-/// The mannequin: a skeleton, a clip, and a block per bone.
-#[derive(Resource)]
-struct Mannequin {
-    skeleton: fmt_swtor::gr2::Model,
-    clip: fmt_swtor::jba::Jba,
-    /// For each skeleton bone, its clip bone, if the clip has one.
-    clip_bone: Vec<Option<usize>>,
-    blocks: Vec<Entity>,
+/// The clips every stand-in body can play, matched to the game's skeleton
+/// once. Each body shares this set; nothing from the install is stored.
+#[derive(Resource, Clone)]
+struct AnimationSet {
+    skeleton: std::sync::Arc<fmt_swtor::gr2::Model>,
+    idle: std::sync::Arc<fmt_swtor::jba::Jba>,
+    walk: std::sync::Arc<fmt_swtor::jba::Jba>,
+    idle_bone: Vec<Option<usize>>,
+    walk_bone: Vec<Option<usize>>,
 }
 
-/// `OPENHERO_CLIP`: plays a `.jba` clip from the install on an original
-/// mannequin (a block at each of the game skeleton's joints) beside the
-/// start. Nothing is stored.
-fn show_clip(
+/// A stand-in body posed by [`animate_bodies`]. The root carries the body's
+/// world transform; one child block per skeleton bone carries the pose.
+#[derive(Component)]
+struct AnimatedBody {
+    set: std::sync::Arc<AnimationSet>,
+    bones: Vec<Entity>,
+    phase: f32,
+    walking: bool,
+}
+
+/// `OPENHERO_CLIP` (or `OPENHERO_IDLE_CLIP` / `OPENHERO_WALK_CLIP`): loads
+/// real clips on the game's skeleton and makes the shared animated-body
+/// setup used by the player, area NPCs and the demo mannequin.
+fn load_animations(
     mut commands: Commands,
     mut game: ResMut<Game>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let Ok(spec) = std::env::var("OPENHERO_CLIP") else {
+    let env = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
+    let fallback = env("OPENHERO_CLIP");
+    let walk_spec = env("OPENHERO_WALK_CLIP");
+    let Some(idle_spec) = env("OPENHERO_IDLE_CLIP")
+        .or_else(|| fallback.clone())
+        .or_else(|| walk_spec.clone())
+    else {
         return;
     };
+    let walk_spec = walk_spec.unwrap_or_else(|| idle_spec.clone());
     let skel_spec =
         std::env::var("OPENHERO_SKELETON").unwrap_or_else(|_| MANNEQUIN_SKELETON.to_string());
-    let loaded = load_model(&skel_spec).and_then(|skeleton| {
-        let clip = fmt_swtor::jba::read(&read_install(&spec)?).map_err(|e| e.to_string())?;
-        Ok((skeleton, clip))
-    });
-    let (skeleton, mut clip) = match loaded {
-        Ok(x) => x,
+    let skeleton = match load_model(&skel_spec) {
+        Ok(s) => s,
         Err(e) => {
-            game.log.push(format!("clip {spec}: {e}"));
-            return;
+            return game
+                .log
+                .push(format!("animation skeleton {skel_spec}: {e}"));
         }
     };
     let names: Vec<&str> = skeleton.skeleton.iter().map(|b| b.name.as_str()).collect();
-    clip.name_bones(&names);
-    let clip_bone = viewer::model::match_bones(&skeleton, &clip);
+    let load_clip = |spec: &str| {
+        let mut clip = fmt_swtor::jba::read(&read_install(spec)?).map_err(|e| e.to_string())?;
+        clip.name_bones(&names);
+        Ok::<_, String>(clip)
+    };
+    let idle = match load_clip(&idle_spec) {
+        Ok(c) => c,
+        Err(e) => return game.log.push(format!("animation idle {idle_spec}: {e}")),
+    };
+    let walk = if walk_spec == idle_spec {
+        idle.clone()
+    } else {
+        match load_clip(&walk_spec) {
+            Ok(c) => c,
+            Err(e) => return game.log.push(format!("animation walk {walk_spec}: {e}")),
+        }
+    };
+    let skeleton = std::sync::Arc::new(skeleton);
+    let idle = std::sync::Arc::new(idle);
+    let walk = std::sync::Arc::new(walk);
+    let idle_bone = viewer::model::match_bones(&skeleton, &idle);
+    let walk_bone = viewer::model::match_bones(&skeleton, &walk);
     game.log.push(format!(
-        "clip {spec}: {:.1} s at {} fps, {} of {} bones keyed",
-        clip.length,
-        clip.fps,
-        clip_bone.iter().flatten().count(),
+        "animation: idle {idle_spec} ({:.1} s), walk {walk_spec} ({:.1} s), {} of {} bones keyed",
+        idle.length,
+        walk.length,
+        idle_bone.iter().flatten().count(),
         skeleton.skeleton.len()
     ));
-    let at = to_bevy([-250, 250, 0]);
+    let set = std::sync::Arc::new(AnimationSet {
+        skeleton,
+        idle,
+        walk,
+        idle_bone,
+        walk_bone,
+    });
+    commands.insert_resource((*set).clone());
+
+    // The original demo mannequin beside the start, now using the same
+    // animated body as the player and NPCs.
     let root = commands
-        .spawn((Transform::from_translation(at), Visibility::Inherited))
+        .spawn((
+            Transform::from_translation(to_bevy([-250, 250, 0])),
+            Visibility::Inherited,
+        ))
         .id();
-    let block = meshes.add(Cuboid::new(0.05, 0.05, 0.05));
     let paint = materials.add(Color::srgb(0.85, 0.55, 0.2));
-    let blocks = skeleton
+    attach_animated_body(&mut commands, &mut meshes, set, root, paint);
+}
+
+/// Give one root a block per skeleton joint and the shared clip playback.
+fn attach_animated_body(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    set: std::sync::Arc<AnimationSet>,
+    root: Entity,
+    material: Handle<StandardMaterial>,
+) {
+    let block = meshes.add(Cuboid::new(0.05, 0.05, 0.05));
+    let bones = set
+        .skeleton
         .skeleton
         .iter()
         .map(|_| {
-            let b = commands
-                .spawn((Mesh3d(block.clone()), MeshMaterial3d(paint.clone())))
+            let bone = commands
+                .spawn((Mesh3d(block.clone()), MeshMaterial3d(material.clone())))
                 .id();
-            commands.entity(root).add_child(b);
-            b
+            commands.entity(root).add_child(bone);
+            bone
         })
         .collect();
-    commands.insert_resource(Mannequin {
-        skeleton,
-        clip,
-        clip_bone,
-        blocks,
+    commands.entity(root).insert(AnimatedBody {
+        set,
+        bones,
+        phase: 0.0,
+        walking: false,
     });
 }
 
-fn play_clip(
+/// Only the player uses the walk clip, and only while movement input is
+/// active. Area NPCs and the demo mannequin stay idle.
+fn uses_walk_clip(moving: bool, id: Option<EntityId>) -> bool {
+    moving && id == Some(PLAYER)
+}
+
+/// Pose every animated body. The player switches to the walk clip while the
+/// sim is moving; the demo mannequin and area NPCs stay idle.
+fn animate_bodies(
     time: Res<Time>,
-    mannequin: Option<Res<Mannequin>>,
-    mut blocks: Query<&mut Transform>,
+    game: Res<Game>,
+    mut bodies: Query<(&mut AnimatedBody, Option<&Body>)>,
+    mut transforms: Query<&mut Transform, Without<AnimatedBody>>,
 ) {
-    let Some(m) = mannequin else { return };
-    let t = time.elapsed_secs() % m.clip.length.max(0.001);
-    let joints = viewer::model::mannequin_joints(&m.skeleton, &m.clip, &m.clip_bone, t);
-    for (entity, at) in m.blocks.iter().zip(joints) {
-        if let Ok(mut tr) = blocks.get_mut(*entity) {
-            tr.translation = at;
+    let moving = game.movement != (0.0, 0.0);
+    for (mut body, sim) in &mut bodies {
+        let walking = uses_walk_clip(moving, sim.map(|b| b.0));
+        if walking != body.walking {
+            body.walking = walking;
+            body.phase = 0.0;
+        }
+        let set = body.set.clone();
+        let (clip, clip_bone) = if body.walking {
+            (&set.walk, &set.walk_bone)
+        } else {
+            (&set.idle, &set.idle_bone)
+        };
+        let length = clip.length.max(0.001);
+        body.phase = (body.phase + time.delta_secs()) % length;
+        let joints = viewer::model::mannequin_joints(&set.skeleton, clip, clip_bone, body.phase);
+        for (entity, at) in body.bones.iter().zip(joints) {
+            if let Ok(mut transform) = transforms.get_mut(*entity) {
+                transform.translation = at;
+            }
         }
     }
 }
@@ -1010,6 +1119,7 @@ fn setup(
     mut commands: Commands,
     game: Res<Game>,
     area_play: Option<Res<AreaPlay>>,
+    animation: Option<Res<AnimationSet>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -1066,22 +1176,33 @@ fn setup(
             Color::srgb(0.8, 0.22, 0.22) // melee
         };
         let material = materials.add(colour);
-        commands
+        let root = commands
             .spawn((
-                Mesh3d(capsule.clone()),
-                MeshMaterial3d(material.clone()),
                 Transform::default(),
+                Visibility::Inherited,
                 Body(u.id),
                 Tint(material.clone(), colour),
             ))
-            .with_children(|c| {
-                // Shows which way the body faces.
-                c.spawn((
-                    Mesh3d(nose.clone()),
-                    MeshMaterial3d(material),
-                    Transform::from_xyz(0.0, 0.35, -0.4),
-                ));
-            });
+            .id();
+        let animated = animation
+            .as_ref()
+            .filter(|_| u.id == PLAYER)
+            .map(|set| std::sync::Arc::new((**set).clone()));
+        if let Some(set) = animated {
+            attach_animated_body(&mut commands, &mut meshes, set, root, material);
+        } else {
+            commands
+                .entity(root)
+                .insert((Mesh3d(capsule.clone()), MeshMaterial3d(material.clone())))
+                .with_children(|c| {
+                    // Shows which way the body faces.
+                    c.spawn((
+                        Mesh3d(nose.clone()),
+                        MeshMaterial3d(material),
+                        Transform::from_xyz(0.0, 0.35, -0.4),
+                    ));
+                });
+        }
     }
     if !area_mode {
         commands.spawn((
@@ -1491,11 +1612,12 @@ fn close_menu(g: &mut Game) {
     }
 }
 
-/// The nearest spawner anchor within interaction reach.
+/// The nearest conversational spawner anchor within interaction reach.
 fn near_npc(g: &Game) -> Option<&Npc> {
     let me = g.world.unit(PLAYER)?;
     g.npcs
         .iter()
+        .filter(|n| n.conversation.is_some())
         .filter_map(|n| {
             let dx = i64::from(n.position[0]) - i64::from(me.position[0]);
             let dy = i64::from(n.position[1]) - i64::from(me.position[1]);
@@ -1508,8 +1630,8 @@ fn near_npc(g: &Game) -> Option<&Npc> {
 }
 
 /// The Interact action opens the nearest spawner's conversation when the
-/// player is close enough. No name is assumed: the spawner names the NPC and
-/// the conversation lookup follows that name.
+/// player is close enough. No name is assumed: the area load follows the
+/// spawner -> NPC -> conversation fields and keeps the resulting spec.
 fn interact(mut game: ResMut<Game>) {
     if !std::mem::take(&mut game.interact) {
         return;
@@ -1520,7 +1642,7 @@ fn interact(mut game: ResMut<Game>) {
     let Some(npc) = near_npc(&game).cloned() else {
         return;
     };
-    open_npc_conversation(&mut game, &npc.name);
+    open_npc_conversation(&mut game, &npc.name, npc.conversation.as_deref());
 }
 
 /// A frame's actions, as intents and camera changes.
@@ -1824,7 +1946,16 @@ fn step(mut game: ResMut<Game>) {
 fn sync(
     mut game: ResMut<Game>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut bodies: Query<(&Body, &Tint, &mut Transform, &mut Visibility), Without<MainCamera>>,
+    mut bodies: Query<
+        (
+            &Body,
+            &Tint,
+            &mut Transform,
+            &mut Visibility,
+            Option<&AnimatedBody>,
+        ),
+        Without<MainCamera>,
+    >,
     mut camera: Query<&mut Transform, (With<MainCamera>, Without<Body>, Without<TargetMarker>)>,
     mut marker: Query<
         (&mut Transform, &mut Visibility),
@@ -1838,11 +1969,14 @@ fn sync(
     } else if moving {
         g.facing = g.movement.0.atan2(g.movement.1);
     }
-    for (body, tint, mut t, mut vis) in &mut bodies {
+    for (body, tint, mut t, mut vis, animated) in &mut bodies {
         let Some(u) = g.world.unit(body.0) else {
             continue;
         };
-        t.translation = to_bevy(u.position) + Vec3::Y * 0.9;
+        // A capsule is centred on the body; a skeleton root stands at the
+        // feet, where its joint blocks already carry the height.
+        let lift = if animated.is_some() { 0.0 } else { 0.9 };
+        t.translation = to_bevy(u.position) + Vec3::Y * lift;
         if u.id == PLAYER {
             t.rotation = Quat::from_rotation_y(-g.facing);
         } else if let Some(goal) = u.target.and_then(|t| g.world.unit(t)) {
@@ -2284,14 +2418,14 @@ const DEMO_PARTS: [&str; 4] = [
     "Demo 1/4: SWTOR's own combat. Classic camera, Tab targeting, and the one-button rotation (R) choosing each ability.",
     "Demo 2/4: the opt-in action style. Free aim, hold to attack, and blocking a heavy blow to stagger the attacker.",
     "Demo 3/4: the options screen. Every binding for keyboard, mouse and gamepad, and the combat style switch.",
-    "Demo 4/4: an original mannequin on the game's skeleton playing a real animation clip from your install (OPENHERO_CLIP), if one was given.",
+    "Demo 4/4: the player and the original mannequin on the game's skeleton, playing real animation clips from your install (OPENHERO_IDLE_CLIP and OPENHERO_WALK_CLIP, or OPENHERO_CLIP for both), if given.",
 ];
 
 fn demo(
     time: Res<Time>,
     mut demo: ResMut<Demo>,
     mut game: ResMut<Game>,
-    mannequin: Option<Res<Mannequin>>,
+    animation: Option<Res<AnimationSet>>,
 ) {
     let now = time.elapsed_secs();
     let part = (now / DEMO_PART_SECONDS) as usize % DEMO_PARTS.len();
@@ -2328,9 +2462,9 @@ fn demo(
                 }
             }
             _ => {
-                if mannequin.is_none() {
+                if animation.is_none() {
                     g.log.push(
-                        "  (no clip given: set OPENHERO_GAME_DIR and OPENHERO_CLIP to see it)"
+                        "  (no clip given: set OPENHERO_GAME_DIR and OPENHERO_IDLE_CLIP / OPENHERO_WALK_CLIP to see it)"
                             .to_string(),
                     );
                 }
@@ -2421,5 +2555,18 @@ fn scripted(
     }
     if shot.frame == 460 {
         exit.write(AppExit::Success);
+    }
+}
+
+#[cfg(test)]
+mod animation_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_moving_player_uses_the_walk_clip() {
+        assert!(uses_walk_clip(true, Some(PLAYER)));
+        assert!(!uses_walk_clip(false, Some(PLAYER)));
+        assert!(!uses_walk_clip(true, Some(EntityId(10))));
+        assert!(!uses_walk_clip(true, None));
     }
 }
