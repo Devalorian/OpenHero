@@ -9,8 +9,11 @@
 //! resource, cooldowns and refusals, the rotation's suggestion, the buffs
 //! and the enemies' casts. It never changes a rule.
 
+use bevy::asset::RenderAssetUsages;
 use bevy::ecs::hierarchy::ChildSpawnerCommands;
+use bevy::image::Image;
 use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use viewer::options::ROWS;
 
 /// Six bar abilities and the basic attack.
@@ -18,6 +21,10 @@ pub const SLOTS: usize = 7;
 
 /// Room for options' header, rows and note.
 pub const MENU_ROWS: usize = ROWS.len() + 4;
+
+/// The response wheel's wedges. SWTOR's wheel shows three; more choices fall
+/// back to a plain numbered list.
+pub const WHEEL_CHOICES: usize = 3;
 
 /// What a slot is doing, in the order the HUD colours it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,8 +90,10 @@ pub struct Target {
 pub struct Talk {
     pub speaker: String,
     pub line: String,
-    /// Numbered choices, or the continue/end hint.
-    pub options: Vec<String>,
+    /// What the wheel offers, one paraphrase per wedge (not numbered).
+    pub choices: Vec<String>,
+    /// The keys that move the conversation on.
+    pub hint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +157,10 @@ pub enum Kind {
     HelpText,
     TalkSpeaker,
     TalkLine,
+    TalkWheel,
+    TalkFallback,
+    TalkOption(usize),
+    TalkNumber(usize),
     TalkOptions,
     TalkHint,
     MenuRow(usize),
@@ -190,6 +203,16 @@ fn dim() -> Color {
 
 fn white() -> Color {
     Color::srgb(0.93, 0.95, 0.98)
+}
+
+/// The subtitle and wheel labels: SWTOR's pale blue.
+fn talk_blue() -> Color {
+    Color::srgb(0.68, 0.86, 0.96)
+}
+
+/// Text on the gold wedges.
+fn wedge_ink() -> Color {
+    Color::srgb(0.22, 0.15, 0.04)
 }
 
 fn hp_color(fraction: f32) -> Color {
@@ -259,6 +282,31 @@ fn text(
     ));
 }
 
+/// Text with the dark offset shadow SWTOR's subtitles use.
+fn shadowed(
+    parent: &mut ChildSpawnerCommands,
+    kind: Kind,
+    value: &str,
+    size: f32,
+    color: Color,
+    node: Node,
+) {
+    parent.spawn((
+        Text::new(value),
+        TextFont {
+            font_size: FontSize::Px(size),
+            ..default()
+        },
+        TextColor(color),
+        TextShadow {
+            offset: Vec2::new(1.0, 2.0),
+            color: Color::srgba(0.0, 0.0, 0.0, 0.85),
+        },
+        node,
+        Part(kind),
+    ));
+}
+
 fn bar(parent: &mut ChildSpawnerCommands, fill_kind: Kind, width: f32, height: f32) {
     parent
         .spawn((
@@ -302,8 +350,102 @@ fn framed(width: f32, left: Val, top: Val, margin_left: f32) -> Node {
     }
 }
 
+const WHEEL_SIZE: u32 = 256;
+
+/// The response wheel as pixels: three gold wedges on the right half, a pale
+/// blue crescent on the left and the alignment hub in the middle. Drawn once
+/// at start-up, so the HUD needs no image file.
+fn wheel_rgba() -> Vec<u8> {
+    let n = WHEEL_SIZE as usize;
+    let mut data = vec![0u8; n * n * 4];
+    for y in 0..n {
+        for x in 0..n {
+            let dx = x as f32 - 127.5;
+            let dy = y as f32 - 127.5;
+            let r = (dx * dx + dy * dy).sqrt();
+            let a = dy.atan2(dx).to_degrees();
+            let mut c = [0u8, 0, 0, 0];
+            if r > 126.0 {
+                let i = (y * n + x) * 4;
+                data[i..i + 4].copy_from_slice(&c);
+                continue;
+            }
+
+            // The blue crescent on the left, then the thin outer ring.
+            if r > 60.0 && r < 118.0 && a.abs() > 92.0 {
+                c = [30, 120, 190, 70];
+            }
+            if (118.5..124.0).contains(&r) {
+                c = [70, 190, 245, 220];
+            }
+
+            // Three wedges on the right: top, middle, bottom.
+            let in_wedge = (60.0..118.0).contains(&r)
+                && ((-62.0..=-22.0).contains(&a)
+                    || (-18.0..=18.0).contains(&a)
+                    || (22.0..=62.0).contains(&a));
+            if in_wedge {
+                let edge_angle = [-62.0, -22.0, -18.0, 18.0, 22.0, 62.0]
+                    .iter()
+                    .any(|e| (a - e).abs() < 1.2);
+                let edge_radius = (r - 60.0).abs() < 1.5 || (r - 118.0).abs() < 1.5;
+                if edge_angle || edge_radius {
+                    c = [120, 80, 25, 255];
+                } else {
+                    let t = (r - 60.0) / 58.0;
+                    c = [
+                        (230.0 - 30.0 * t) as u8,
+                        (178.0 - 40.0 * t) as u8,
+                        (70.0 - 30.0 * t) as u8,
+                        255,
+                    ];
+                }
+            }
+
+            // The hub: dark disc, blue ring, blue core and four short rays.
+            if r < 60.0 {
+                c = [8, 20, 34, 255];
+            }
+            if (46.0..52.0).contains(&r) {
+                c = [60, 180, 235, 255];
+            }
+            if r < 26.0 {
+                c = [20, 70, 110, 255];
+            }
+            if r > 26.0
+                && r < 42.0
+                && (a.abs() < 6.0 || (a.abs() - 90.0).abs() < 6.0 || (a.abs() - 180.0).abs() < 6.0)
+            {
+                c = [90, 200, 245, 255];
+            }
+            if r < 13.0 {
+                c = [140, 225, 255, 255];
+            }
+
+            let i = (y * n + x) * 4;
+            data[i..i + 4].copy_from_slice(&c);
+        }
+    }
+    data
+}
+
+fn wheel_texture(images: &mut Assets<Image>) -> Handle<Image> {
+    images.add(Image::new(
+        Extent3d {
+            width: WHEEL_SIZE,
+            height: WHEEL_SIZE,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        wheel_rgba(),
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    ))
+}
+
 /// Creates the HUD once, at start-up.
-pub fn spawn(commands: &mut Commands) {
+pub fn spawn(commands: &mut Commands, images: &mut Assets<Image>) {
+    let wheel = wheel_texture(images);
     commands
         .spawn(Node {
             position_type: PositionType::Absolute,
@@ -335,7 +477,7 @@ pub fn spawn(commands: &mut Commands) {
                 cast_frame(c);
                 ability_bar(c);
             });
-            talk_frame(root);
+            talk_frame(root, wheel);
             menu_frame(root);
         });
 }
@@ -662,60 +804,152 @@ fn ability_bar(p: &mut ChildSpawnerCommands) {
     });
 }
 
-fn talk_frame(p: &mut ChildSpawnerCommands) {
+fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>) {
     p.spawn((
         Node {
             position_type: PositionType::Absolute,
-            left: Val::Percent(50.0),
-            bottom: Val::Px(24.0),
-            width: Val::Px(780.0),
-            margin: UiRect {
-                left: Val::Px(-390.0),
-                ..default()
-            },
-            padding: UiRect::all(Val::Px(16.0)),
-            flex_direction: FlexDirection::Column,
-            row_gap: Val::Px(8.0),
-            border: UiRect::all(Val::Px(1.0)),
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
             ..default()
         },
-        panel(),
-        BorderColor::all(Color::srgba(0.85, 0.72, 0.4, 0.6)),
         Part(Kind::Talk),
         Visibility::Hidden,
     ))
-    .with_children(|f| {
-        text(f, Kind::TalkSpeaker, "", 15.0, gold(), Node::default());
-        text(
-            f,
-            Kind::TalkLine,
-            "",
-            18.0,
-            white(),
+    .with_children(|root| {
+        // The wheel sits bottom-centre; its hub is on the screen's midline.
+        root.spawn((
             Node {
-                max_width: Val::Px(748.0),
+                position_type: PositionType::Absolute,
+                left: Val::Percent(50.0),
+                bottom: Val::Px(150.0),
+                width: Val::Px(700.0),
+                height: Val::Px(230.0),
+                margin: UiRect {
+                    left: Val::Px(-350.0),
+                    ..default()
+                },
                 ..default()
             },
-        );
-        text(
-            f,
-            Kind::TalkOptions,
-            "",
-            14.0,
-            Color::srgb(0.82, 0.9, 0.98),
+            Part(Kind::TalkWheel),
+            Visibility::Hidden,
+        ))
+        .with_children(|w| {
+            w.spawn((
+                ImageNode::new(wheel),
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(260.0),
+                    top: Val::Px(25.0),
+                    width: Val::Px(180.0),
+                    height: Val::Px(180.0),
+                    ..default()
+                },
+            ));
+            // Numbers sit inside the wedges; the labels fan out to their right.
+            for (i, (x, y)) in [(140.0, 52.0), (150.0, 90.0), (140.0, 128.0)]
+                .iter()
+                .enumerate()
+            {
+                text(
+                    w,
+                    Kind::TalkNumber(i),
+                    "",
+                    17.0,
+                    wedge_ink(),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(260.0 + x - 8.0),
+                        top: Val::Px(25.0 + y - 10.0),
+                        width: Val::Px(18.0),
+                        ..default()
+                    },
+                );
+            }
+            for i in 0..WHEEL_CHOICES {
+                shadowed(
+                    w,
+                    Kind::TalkOption(i),
+                    "",
+                    16.0,
+                    talk_blue(),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(435.0),
+                        top: Val::Px(50.0 + i as f32 * 54.0),
+                        width: Val::Px(250.0),
+                        ..default()
+                    },
+                );
+            }
+        });
+
+        // More than three choices: a numbered list instead of the wheel.
+        root.spawn((
             Node {
-                max_width: Val::Px(748.0),
+                position_type: PositionType::Absolute,
+                left: Val::Percent(50.0),
+                bottom: Val::Px(150.0),
+                width: Val::Px(780.0),
+                margin: UiRect {
+                    left: Val::Px(-390.0),
+                    ..default()
+                },
+                padding: UiRect::all(Val::Px(12.0)),
+                flex_direction: FlexDirection::Column,
+                border: UiRect::all(Val::Px(1.0)),
                 ..default()
             },
-        );
-        text(
-            f,
-            Kind::TalkHint,
-            "1-9 choose   Space continue   Esc close",
-            10.0,
-            dim(),
-            Node::default(),
-        );
+            panel(),
+            BorderColor::all(Color::srgba(0.85, 0.72, 0.4, 0.6)),
+            Part(Kind::TalkFallback),
+            Visibility::Hidden,
+        ))
+        .with_children(|f| {
+            text(
+                f,
+                Kind::TalkOptions,
+                "",
+                14.0,
+                talk_blue(),
+                Node {
+                    max_width: Val::Px(756.0),
+                    ..default()
+                },
+            );
+        });
+
+        // SWTOR puts the speaker and subtitle under the wheel, unboxed.
+        root.spawn(Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(50.0),
+            bottom: Val::Px(22.0),
+            width: Val::Px(900.0),
+            margin: UiRect {
+                left: Val::Px(-450.0),
+                ..default()
+            },
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            row_gap: Val::Px(2.0),
+            ..default()
+        })
+        .with_children(|f| {
+            shadowed(f, Kind::TalkSpeaker, "", 15.0, gold(), Node::default());
+            shadowed(
+                f,
+                Kind::TalkLine,
+                "",
+                21.0,
+                talk_blue(),
+                Node {
+                    max_width: Val::Px(900.0),
+                    ..default()
+                },
+            );
+            text(f, Kind::TalkHint, "", 10.0, dim(), Node::default());
+        });
     });
 }
 
@@ -761,10 +995,16 @@ pub fn apply(
     colour: &mut Query<(&Part, &mut TextColor)>,
 ) {
     let combat = model.talk.is_none() && model.menu.is_none();
+    let talk = model.talk.as_ref().filter(|_| model.menu.is_none());
+    let wheel_choices = talk.map_or(0, |t| t.choices.len());
+    let wheel = (1..=WHEEL_CHOICES).contains(&wheel_choices);
     for (part, mut v) in visibility.iter_mut() {
         let show = match part.0 {
             Kind::Combat => combat,
-            Kind::Talk => model.talk.is_some() && model.menu.is_none(),
+            Kind::Talk => talk.is_some(),
+            Kind::TalkWheel => wheel,
+            Kind::TalkFallback => talk.is_some() && wheel_choices > WHEEL_CHOICES,
+            Kind::TalkOption(i) | Kind::TalkNumber(i) => wheel && i < wheel_choices,
             Kind::Menu => model.menu.is_some(),
             Kind::TargetPanel => model.target.is_some(),
             Kind::CastPanel => model.cast.is_some(),
@@ -837,10 +1077,25 @@ pub fn apply(
                 .talk
                 .as_ref()
                 .map_or_else(String::new, |t| t.line.clone()),
-            Kind::TalkOptions => model
+            Kind::TalkOption(i) => model
                 .talk
                 .as_ref()
-                .map_or_else(String::new, |t| t.options.join("\n")),
+                .and_then(|t| t.choices.get(i))
+                .cloned()
+                .unwrap_or_default(),
+            Kind::TalkNumber(i) => format!("{}", i + 1),
+            Kind::TalkOptions => model.talk.as_ref().map_or_else(String::new, |t| {
+                t.choices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("{}. {c}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }),
+            Kind::TalkHint => model
+                .talk
+                .as_ref()
+                .map_or_else(String::new, |t| t.hint.clone()),
             Kind::MenuRow(i) => model
                 .menu
                 .as_ref()
@@ -974,6 +1229,22 @@ mod tests {
     fn distance_is_metres() {
         assert_eq!(distance([0, 0, 0], [300, 400, 0]), 5.0);
         assert_eq!(distance([0, 0, 0], [0, 0, 0]), 0.0);
+    }
+
+    #[test]
+    fn the_wheel_has_gold_wedges_a_blue_hub_and_clear_corners() {
+        let data = wheel_rgba();
+        let px = |x: usize, y: usize| {
+            let i = (y * WHEEL_SIZE as usize + x) * 4;
+            [data[i], data[i + 1], data[i + 2], data[i + 3]]
+        };
+        let gold = px(218, 128);
+        assert!(gold[0] > 150 && gold[1] > 100 && gold[2] < 120, "{gold:?}");
+        let hub = px(128, 128);
+        assert!(hub[2] > hub[0], "{hub:?}");
+        let crescent = px(30, 128);
+        assert_eq!(crescent[3], 70, "{crescent:?}");
+        assert_eq!(px(2, 2)[3], 0);
     }
 
     #[test]

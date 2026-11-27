@@ -292,7 +292,8 @@ impl Talk {
             return hud::Talk {
                 speaker: String::new(),
                 line: "(the conversation has ended: Esc to close)".into(),
-                options: vec![],
+                choices: Vec::new(),
+                hint: "Esc close".into(),
             };
         };
         let speaker = match n.speaker {
@@ -304,21 +305,27 @@ impl Talk {
                 .unwrap_or_else(|| format!("{id:016x}")),
         };
         let options = self.walk.options();
-        let choices = if self.walk.is_choice() {
-            options
-                .iter()
-                .enumerate()
-                .map(|(i, o)| format!("{}. {}", i + 1, line(o)))
-                .collect()
-        } else if options.is_empty() {
-            vec!["Space: end".into()]
+        let choices: Vec<String> = if self.walk.is_choice() {
+            options.iter().map(|o| line(o)).collect()
         } else {
-            vec!["Space: continue".into()]
+            Vec::new()
+        };
+        let hint = if !choices.is_empty() {
+            if choices.len() <= 9 {
+                format!("1-{} choose   Space continue   Esc close", choices.len())
+            } else {
+                "1-9 choose   Space continue   Esc close".into()
+            }
+        } else if options.is_empty() {
+            "Space end   Esc close".into()
+        } else {
+            "Space continue   Esc close".into()
         };
         hud::Talk {
             speaker,
             line: line(n),
-            options: choices,
+            choices,
+            hint,
         }
     }
 }
@@ -751,6 +758,7 @@ fn setup(
     game: Res<Game>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
 ) {
     commands.spawn((
         Camera3d::default(),
@@ -825,7 +833,7 @@ fn setup(
         Visibility::Hidden,
         TargetMarker,
     ));
-    hud::spawn(&mut commands);
+    hud::spawn(&mut commands, &mut images);
     commands.spawn((
         Text::new("+"),
         TextFont {

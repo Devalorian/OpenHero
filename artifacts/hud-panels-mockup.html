@@ -102,15 +102,34 @@
     background: rgba(5, 9, 15, .6); border: 1px solid rgba(140, 166, 204, .3);
   }
 
-  .talk {
-    position: absolute; left: 50%; bottom: 24px; width: 780px; margin-left: -390px;
-    padding: 16px; display: flex; flex-direction: column; gap: 8px;
-    background: var(--panel); border: 1px solid rgba(217, 184, 102, .6);
+  .talk-wheel {
+    position: absolute; left: 50%; bottom: 150px; width: 700px; margin-left: -350px; height: 230px;
   }
-  .speaker { font-size: 15px; font-weight: 600; color: var(--gold); letter-spacing: .3px; }
-  .line { font-size: 18px; line-height: 1.35; color: var(--white); max-width: 748px; }
-  .choices { font-size: 14px; line-height: 1.4; color: var(--blue); white-space: pre-line; max-width: 748px; }
-  .hint { font-size: 10px; color: var(--dim); }
+  .wheel {
+    position: absolute; left: 260px; top: 25px;
+    filter: drop-shadow(0 0 10px rgba(60, 180, 240, .45));
+  }
+  .wheel-label {
+    position: absolute; left: 435px; width: 250px;
+    font-size: 16px; line-height: 1.25; color: #ade0f6;
+    text-shadow: 0 2px 3px #000, 0 0 6px rgba(0,0,0,.9);
+  }
+  .subtitle {
+    position: absolute; left: 50%; bottom: 22px; width: 900px; margin-left: -450px;
+    display: flex; flex-direction: column; align-items: center; gap: 2px; text-align: center;
+  }
+  .speaker {
+    font-size: 15px; font-weight: 600; color: var(--gold); letter-spacing: .3px;
+    text-shadow: 0 2px 3px #000, 0 0 6px rgba(0,0,0,.9);
+  }
+  .line {
+    font-size: 21px; line-height: 1.25; color: #ade0f6; max-width: 900px;
+    text-shadow: 0 2px 3px #000, 0 0 6px rgba(0,0,0,.9);
+  }
+  .hint {
+    font-size: 10px; color: var(--dim); margin-top: 3px;
+    text-shadow: 0 1px 2px #000;
+  }
 
   .menu {
     position: absolute; left: 50%; top: 50px; width: 660px; margin-left: -330px;
@@ -144,14 +163,39 @@
       <div class="shade"></div>
     </div>
     <div class="tag">CONVERSATION</div>
-    <section class="talk">
+    <div class="talk-wheel">
+      <svg class="wheel" width="180" height="180" viewBox="0 0 180 180" aria-hidden="true">
+        <defs>
+          <linearGradient id="gold" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0" stop-color="#f0c45e"/>
+            <stop offset="1" stop-color="#b97a24"/>
+          </linearGradient>
+        </defs>
+        <!-- left crescent -->
+        <path d="M90 12 A78 78 0 0 0 90 168 L90 130 A40 40 0 0 1 90 50 Z" fill="#1e7fbf" opacity=".38"/>
+        <circle cx="90" cy="90" r="84" fill="none" stroke="#46b8ee" stroke-width="3" opacity=".85"/>
+        <!-- three wedges on the right -->
+        <path d="M126.62 21.13 A78 78 0 0 1 162.32 60.78 L127.09 75.02 A40 40 0 0 0 108.78 54.68 Z" fill="url(#gold)" stroke="#7d5218" stroke-width="1.5"/>
+        <path d="M164.18 65.90 A78 78 0 0 1 164.18 114.10 L128.04 102.36 A40 40 0 0 0 128.04 77.64 Z" fill="url(#gold)" stroke="#7d5218" stroke-width="1.5"/>
+        <path d="M162.32 119.22 A78 78 0 0 1 126.62 158.87 L108.78 125.32 A40 40 0 0 0 127.09 104.98 Z" fill="url(#gold)" stroke="#7d5218" stroke-width="1.5"/>
+        <!-- alignment hub -->
+        <circle cx="90" cy="90" r="40" fill="#081a2c" stroke="#3fb8f0" stroke-width="2.5"/>
+        <circle cx="90" cy="90" r="26" fill="#0e3a5e"/>
+        <path d="M90 64 V74 M90 106 V116 M64 90 H74 M106 90 H116" stroke="#6fd3ff" stroke-width="3"/>
+        <circle cx="90" cy="90" r="12" fill="#8fe3ff"/>
+        <text x="134" y="59" font-size="16" font-weight="700" fill="#241806" text-anchor="middle">1</text>
+        <text x="148" y="96" font-size="16" font-weight="700" fill="#241806" text-anchor="middle">2</text>
+        <text x="134" y="133" font-size="16" font-weight="700" fill="#241806" text-anchor="middle">3</text>
+      </svg>
+      <div class="wheel-label" style="top:50px">What have you learned?</div>
+      <div class="wheel-label" style="top:104px">Tell me about the ship.</div>
+      <div class="wheel-label" style="top:158px">That will be all.</div>
+    </div>
+    <div class="subtitle">
       <div class="speaker">C2-N2</div>
       <div class="line">Welcome back, Master Jedi. The ship is fueled, the cargo is stowed, and I have taken the liberty of polishing the astromech.</div>
-      <div class="choices">1. What have you learned while I was away?
-2. Tell me about the ship.
-3. That will be all.</div>
-      <div class="hint">1-9 choose&nbsp;&nbsp; Space continue&nbsp;&nbsp; Esc close</div>
-    </section>
+      <div class="hint">1-3 choose&nbsp;&nbsp; Space continue&nbsp;&nbsp; Esc close</div>
+    </div>
   </section>
 
   <!-- Options -->
