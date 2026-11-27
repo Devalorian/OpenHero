@@ -59,7 +59,7 @@ fn reads_a_bucket() {
     assert_eq!(nodes[0].name, "abl.test.strike");
     assert_eq!(nodes[0].kind(), "abl");
     assert_eq!(nodes[0].id, 7);
-    assert_eq!(nodes[0].fields().unwrap(), b"field values");
+    assert_eq!(nodes[0].stream().unwrap(), b"field values");
     assert_eq!(nodes[1].kind(), "npc");
 }
 
@@ -110,4 +110,165 @@ fn reads_schema_enums() {
     assert_eq!(recs.len(), 1);
     assert_eq!(schema::kind(&recs[0]), schema::Kind::Enum);
     assert_eq!(schema::enum_values(&recs[0]).unwrap(), names);
+}
+
+// --- Field streams: a small encoder, and the decoder reading it back ---
+
+use super::fields::{Field, Value, decode};
+
+fn num(out: &mut Vec<u8>, v: i128) {
+    let m = v.unsigned_abs() as u64;
+    if v >= 0 && m < 0xc0 {
+        out.push(m as u8);
+        return;
+    }
+    let bytes: Vec<u8> = m
+        .to_be_bytes()
+        .into_iter()
+        .skip_while(|b| *b == 0)
+        .collect();
+    let len = bytes.len().max(1);
+    out.push(if v < 0 {
+        0xbf + len as u8
+    } else {
+        0xc7 + len as u8
+    });
+    out.extend(if bytes.is_empty() { vec![0] } else { bytes });
+}
+
+fn put(out: &mut Vec<u8>, kind: u8, v: &Value) {
+    match v {
+        Value::Ref(x) | Value::Ref2(x) => num(out, *x as i128),
+        Value::Int(x) | Value::Enum(x) | Value::Time(x) => num(out, *x as i128),
+        Value::Bool(b) => out.push(*b as u8),
+        Value::Float(f) => out.extend(f.to_le_bytes()),
+        Value::Vec3(v) => v.iter().for_each(|f| out.extend(f.to_le_bytes())),
+        Value::Str(s) => {
+            num(out, s.len() as i128);
+            out.extend(s.as_bytes());
+        }
+        Value::List(items) => {
+            let element = if items.is_empty() {
+                2
+            } else {
+                kind_of(&items[0])
+            };
+            out.push(element);
+            num(out, items.len() as i128);
+            num(out, items.len() as i128);
+            for (i, x) in items.iter().enumerate() {
+                num(out, i as i128 + 1);
+                put(out, element, x);
+            }
+        }
+        Value::Map(entries) => {
+            let (k, v) = entries
+                .first()
+                .map_or((6, 2), |(k, v)| (kind_of(k), kind_of(v)));
+            out.push(k);
+            out.push(v);
+            num(out, entries.len() as i128);
+            num(out, entries.len() as i128);
+            for (key, value) in entries {
+                if k == 6 {
+                    out.push(0xd2);
+                }
+                put(out, k, key);
+                put(out, v, value);
+            }
+        }
+        Value::Object(fields) => {
+            out.push(8);
+            put_fields(out, fields);
+        }
+    }
+    let _ = kind;
+}
+
+fn kind_of(v: &Value) -> u8 {
+    match v {
+        Value::Ref(_) => 1,
+        Value::Int(_) => 2,
+        Value::Bool(_) => 3,
+        Value::Float(_) => 4,
+        Value::Enum(_) => 5,
+        Value::Str(_) => 6,
+        Value::List(_) => 7,
+        Value::Map(_) => 8,
+        Value::Object(_) => 9,
+        Value::Ref2(_) => 0x0f,
+        Value::Vec3(_) => 0x12,
+        Value::Time(_) => 0x14,
+    }
+}
+
+fn put_fields(out: &mut Vec<u8>, fields: &[Field]) {
+    num(out, fields.len() as i128);
+    let mut last = 0u64;
+    for f in fields {
+        num(out, (f.id - last) as i128);
+        last = f.id;
+        out.push(f.kind);
+        put(out, f.kind, &f.value);
+    }
+}
+
+fn field(id: u64, value: Value) -> Field {
+    Field {
+        id,
+        kind: kind_of(&value),
+        value,
+    }
+}
+
+#[test]
+fn decodes_every_field_type() {
+    let fields = vec![
+        field(0x4000_0000_0000_0010, Value::Enum(30)),
+        field(0x4000_0000_0000_0020, Value::Int(-1)),
+        field(0x4000_0000_0000_0030, Value::Int(1_500)),
+        field(0x4000_0000_0000_0031, Value::Ref(0xE000_0196_BF63_FF2F)),
+        field(0x4000_0000_0000_0040, Value::Bool(true)),
+        field(0x4000_0000_0000_0050, Value::Float(1.2)),
+        field(
+            0x4000_0000_0000_0060,
+            Value::Str("Can't do that now.".into()),
+        ),
+        field(0x4000_0000_0000_0070, Value::Vec3([1.0, 2.0, 3.0])),
+        field(0x4000_0000_0000_0080, Value::Time(1_500)),
+        field(0x4000_0000_0000_0090, Value::Ref2(0xE000_0000_0000_0001)),
+        field(
+            0x4000_0000_0000_00A0,
+            Value::List(vec![Value::Object(vec![field(
+                0x4000_0000_0000_0001,
+                Value::Int(5),
+            )])]),
+        ),
+        field(
+            0x4000_0000_0000_00B0,
+            Value::Map(vec![(Value::Str("On Use".into()), Value::Int(-7))]),
+        ),
+    ];
+    // Data at record offset 106: padding to 112 is 6 zero bytes; one header id.
+    let mut stream = vec![0u8; 6];
+    stream.extend(0x4000_0004_BCCA_E2B3u64.to_le_bytes());
+    num(&mut stream, 0x5d);
+    put_fields(&mut stream, &fields);
+    let decoded = decode(&stream, 106, 1).unwrap();
+    assert_eq!(decoded.header_ids, [0x4000_0004_BCCA_E2B3]);
+    assert_eq!(decoded.class, 0x5d);
+    assert_eq!(decoded.fields, fields);
+}
+
+#[test]
+fn rejects_what_it_doesnt_know() {
+    let mut stream = vec![];
+    num(&mut stream, 1); // class
+    stream.extend([1, 1, 0x63]); // one field, id 1, type 0x63
+    assert!(matches!(decode(&stream, 0, 0), Err(Error::Value { .. })));
+    // Leftover bytes are an error, not silently ignored.
+    let mut stream = vec![];
+    num(&mut stream, 1);
+    stream.extend([0, 0xFF]);
+    assert!(matches!(decode(&stream, 0, 0), Err(Error::Value { .. })));
 }

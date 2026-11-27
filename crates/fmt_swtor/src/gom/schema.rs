@@ -40,3 +40,11 @@ pub fn enum_values<'a>(r: &Record<'a>) -> Result<Vec<&'a str>, Error> {
         .map(|i| super::cstr(r.bytes, u16_at(r.bytes, table + i * 2)? as usize))
         .collect()
 }
+
+/// A field definition's type byte: the type its values are stored as
+/// (`fields`). At +32 in the 32-bit client's schema.
+pub fn field_type(r: &Record) -> Option<u8> {
+    (kind(r) == Kind::Field)
+        .then(|| r.bytes.get(32).copied())
+        .flatten()
+}

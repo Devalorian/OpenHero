@@ -4,7 +4,8 @@
 //!
 //! - **`DBLB` record blocks** hold everything. A block is `DBLB` and a u32
 //!   version (2), then records, each starting at an 8-byte boundary:
-//!   `u32 length | u32 | u64 id | ...`; a zero length ends the block.
+//!   `u32 length | u32 | u64 id | ...` (the id at +8); a zero length ends
+//!   the block.
 //! - **The schema** is `/resources/systemgenerated/client.gom`: a `DBLB`
 //!   block straight after its header (12,670 records in the 32-bit client).
 //!   Records are told apart by the u16 at +16: 146 and 150 are enums (a
@@ -16,10 +17,10 @@
 //! - **Prototypes** (`PROT`, same archive) hold one object each, mostly
 //!   conversations. See `prototype`.
 //! - **An object** has an id, a name (`abl.<...>`, `npc.<...>`) and its
-//!   field values, zlib-compressed in buckets. The values are a tagged
-//!   stream of field ids, types and values: not yet decoded (`Node::raw`).
+//!   field values, zlib-compressed in buckets, decoded by `fields`.
 
 pub mod bucket;
+pub mod fields;
 pub mod prototype;
 pub mod schema;
 
@@ -28,9 +29,18 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     BadMagic(&'static str),
-    Short { at: usize },
-    Name { at: usize },
+    Short {
+        at: usize,
+    },
+    Name {
+        at: usize,
+    },
     Inflate(String),
+    /// A field stream that doesn't follow the known grammar.
+    Value {
+        at: usize,
+        what: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -77,8 +87,7 @@ pub struct Record<'a> {
 }
 
 /// The records of a `DBLB` block whose first record starts at `start`.
-/// Records are 8-byte aligned relative to `start`. `Record::id` reads the
-/// u64 at +4, where the schema keeps it; buckets keep theirs at +8.
+/// Records are 8-byte aligned relative to `start`; a record's id is at +8.
 pub fn records(file: &[u8], start: usize) -> Result<Vec<Record<'_>>, Error> {
     let mut at = start;
     let mut out = vec![];
@@ -89,7 +98,7 @@ pub fn records(file: &[u8], start: usize) -> Result<Vec<Record<'_>>, Error> {
         }
         let bytes = file.get(at..at + len).ok_or(Error::Short { at })?;
         out.push(Record {
-            id: u64_at(file, at + 4)?,
+            id: u64_at(file, at + 8)?,
             bytes,
         });
         at += len.div_ceil(8) * 8; // relative to start: `len` is from `at`
@@ -106,6 +115,10 @@ pub struct Node<'a> {
     /// The field values as stored (zlib in buckets).
     pub raw: &'a [u8],
     pub compressed: bool,
+    /// Where `raw` sits in its record, and how many ids the decoded
+    /// stream's header carries: what `decode` needs. `None` where the
+    /// layout isn't known yet (prototypes).
+    pub layout: Option<(usize, usize)>,
 }
 
 impl Node<'_> {
@@ -114,8 +127,17 @@ impl Node<'_> {
         self.name.split('.').next().unwrap_or("")
     }
 
-    /// The field values, decompressed. Their encoding is not yet decoded.
-    pub fn fields(&self) -> Result<Vec<u8>, Error> {
+    /// The field values, decoded (`fields`).
+    pub fn decode(&self) -> Result<fields::Fields, Error> {
+        let (data_at, ids) = self.layout.ok_or(Error::Value {
+            at: 0,
+            what: "field layout not known for this kind of file".into(),
+        })?;
+        fields::decode(&self.stream()?, data_at, ids)
+    }
+
+    /// The field values' bytes, decompressed.
+    pub fn stream(&self) -> Result<Vec<u8>, Error> {
         if !self.compressed {
             return Ok(self.raw.to_vec());
         }

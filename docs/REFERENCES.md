@@ -66,10 +66,17 @@ Against `swtor_main_systemgenerated_gom_1.tor` (whole) and samples of
   items, 463 spawns, 301 NPCs and more; prototypes (`PROT`) read as one
   object each. `tor gom <prefix>` lists them. Object names often end in a
   suffix such as `/24/1`, meaning not yet known.
-- **Not yet decoded**: the field values (a tagged stream of 64-bit field
-  ids, type bytes and values) and the schema's field and class records.
-  Jedipedia's File Reader shows the decoded fields of any object, so it is
-  the reference to check against, by hand.
+- **Field values** (`fmt_swtor::gom::fields`): worked out from real
+  buckets. In one bucket, 1,289 of 1,291 objects decode to exactly their
+  last byte. Across three buckets, 3,868 objects decode (10 `pth` path
+  objects don't yet), and every one of the 40,917 fields whose id the
+  schema defines has exactly the type the schema gives it (none differ);
+  13,708 more fields use ids the schema doesn't list.
+- **Not yet known**: field and class names (not in the client files; the
+  schema knows fields only by id and type), what each field means, the
+  header ids, prototypes' field layout, and `pth` objects. Jedipedia's File
+  Reader shows objects' fields with names, so it is the reference for
+  meanings, looked up by hand.
 
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),
 the 64-bit client's archives, and every other format.

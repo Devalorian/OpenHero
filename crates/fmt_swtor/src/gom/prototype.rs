@@ -23,5 +23,7 @@ pub fn read(file: &[u8]) -> Result<Node<'_>, Error> {
         name,
         raw: &file[20 + len..],
         compressed: false,
+        // Prototypes' field layout isn't worked out yet.
+        layout: None,
     })
 }

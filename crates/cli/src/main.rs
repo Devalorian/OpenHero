@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix]             (game objects by name, e.g. `tor gom abl.`; checks the schema)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name] (game objects by name; decodes and checks their fields)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
     );
     std::process::exit(2)
 }
@@ -115,7 +115,7 @@ fn main() {
         }
         Some("gom") => {
             let prefix = args.get(1).filter(|a| !a.starts_with("--")).cloned();
-            gom(&open(flag("--names")), prefix.as_deref());
+            gom(&open(flag("--names")), prefix.as_deref(), flag("--show"));
         }
         Some("scan") => {
             scan(&open(flag("--names")));
@@ -289,10 +289,22 @@ fn scan(i: &tor_vfs::Install) {
 
 /// The install's game objects: schema check, counts by kind, and names
 /// under a prefix.
-fn gom(i: &tor_vfs::Install, prefix: Option<&str>) {
+fn gom(i: &tor_vfs::Install, prefix: Option<&str>, show: Option<&str>) {
     use fmt_swtor::gom::{bucket, prototype, schema};
-    use std::collections::BTreeMap;
-    if let Some(Ok(bytes)) = i.read("/resources/systemgenerated/client.gom") {
+    use std::collections::{BTreeMap, HashMap};
+    // Field id -> the schema's type byte, to check decoded fields against.
+    let mut field_types: HashMap<u64, u8> = HashMap::new();
+    let schema_bytes = i.read("/resources/systemgenerated/client.gom");
+    if let Some(Ok(bytes)) = &schema_bytes
+        && let Ok(recs) = schema::read(bytes)
+    {
+        for r in &recs {
+            if let Some(t) = schema::field_type(r) {
+                field_types.insert(r.id, t);
+            }
+        }
+    }
+    if let Some(Ok(bytes)) = schema_bytes {
         match schema::read(&bytes) {
             Ok(recs) => {
                 let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
@@ -317,9 +329,11 @@ fn gom(i: &tor_vfs::Install, prefix: Option<&str>) {
     }
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     let (mut buckets, mut prototypes, mut listed) = (0, 0, 0);
+    let (mut decoded, mut undecoded, mut agree, mut disagree, mut unknown) = (0, 0, 0, 0, 0);
+    let mut first_failure: Option<String> = None;
     let mut hashes: Vec<u64> = i.iter().map(|(h, _)| *h).collect();
     hashes.sort_unstable();
-    let mut show = |kinds: &mut BTreeMap<String, usize>, n: &fmt_swtor::gom::Node| {
+    let mut tally = |kinds: &mut BTreeMap<String, usize>, n: &fmt_swtor::gom::Node| {
         *kinds.entry(n.kind().to_string()).or_default() += 1;
         if prefix.is_some_and(|p| n.name.starts_with(p)) {
             listed += 1;
@@ -340,7 +354,26 @@ fn gom(i: &tor_vfs::Install, prefix: Option<&str>) {
                 if let Ok(nodes) = bucket::read(&bytes) {
                     buckets += 1;
                     for n in &nodes {
-                        show(&mut kinds, n);
+                        tally(&mut kinds, n);
+                        match n.decode() {
+                            Ok(f) => {
+                                decoded += 1;
+                                for field in &f.fields {
+                                    match field_types.get(&field.id) {
+                                        Some(t) if *t == field.kind => agree += 1,
+                                        Some(_) => disagree += 1,
+                                        None => unknown += 1,
+                                    }
+                                }
+                                if show_name(show, n.name) {
+                                    print_fields(n.name, n.id, &f);
+                                }
+                            }
+                            Err(e) => {
+                                undecoded += 1;
+                                first_failure.get_or_insert_with(|| format!("{}: {e}", n.name));
+                            }
+                        }
                     }
                 }
             }
@@ -350,7 +383,7 @@ fn gom(i: &tor_vfs::Install, prefix: Option<&str>) {
                 };
                 if let Ok(n) = prototype::read(&bytes) {
                     prototypes += 1;
-                    show(&mut kinds, &n);
+                    tally(&mut kinds, &n);
                 }
             }
             _ => {}
@@ -362,4 +395,54 @@ fn gom(i: &tor_vfs::Install, prefix: Option<&str>) {
     let mut by: Vec<_> = kinds.into_iter().collect();
     by.sort_by_key(|k| std::cmp::Reverse(k.1));
     println!("{buckets} buckets, {prototypes} prototypes; objects by kind: {by:?}");
+    println!(
+        "fields: {decoded} objects decoded, {undecoded} not; field types: {agree} agree with the schema, \
+         {disagree} disagree, {unknown} not in it"
+    );
+    if let Some(f) = first_failure {
+        println!("  first not decoded: {f}");
+    }
+}
+
+fn show_name(show: Option<&str>, name: &str) -> bool {
+    show.is_some_and(|s| name == s || name.split('/').next() == Some(s))
+}
+
+fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
+    use fmt_swtor::gom::fields::{Field, Value};
+    fn line(v: &Value) -> String {
+        match v {
+            Value::Str(s) if s.len() > 60 => format!("{:?}...", &s[..s.floor_char_boundary(60)]),
+            Value::List(items) => format!("list of {}", items.len()),
+            Value::Map(entries) => format!("map of {}", entries.len()),
+            Value::Object(fields) => format!("object of {} fields", fields.len()),
+            Value::Ref(x) | Value::Ref2(x) => format!("ref {x:016x}"),
+            other => format!("{other:?}"),
+        }
+    }
+    fn walk(fields: &[Field], depth: usize) {
+        for f in fields {
+            println!(
+                "  {:indent$}{:016x} type {:#04x}: {}",
+                "",
+                f.id,
+                f.kind,
+                line(&f.value),
+                indent = depth * 2
+            );
+            match &f.value {
+                Value::Object(inner) if depth < 3 => walk(inner, depth + 1),
+                Value::List(items) if depth < 3 => {
+                    for item in items.iter().take(3) {
+                        if let Value::Object(inner) = item {
+                            walk(inner, depth + 1);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    println!("{name} ({id:016x}), class value {}:", f.class);
+    walk(&f.fields, 0);
 }

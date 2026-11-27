@@ -3,6 +3,7 @@
 //! ```text
 //! "PBUK" u16 2 u16 5 u32 12 | "DBLB" u32 2 u32 0 u32 length | "DBLB" u32 2 | records
 //! record: u32 length | u32 0 | u64 id | u16 | u16 data offset | u16 name offset | ...
+//!         | u16 at +36: how many ids the decoded fields' header carries
 //!         name (zero-terminated) | the fields, zlib, to the record's end
 //! ```
 //!
@@ -37,13 +38,12 @@ pub fn read(file: &[u8]) -> Result<Vec<Node<'_>>, Error> {
         if !name.contains('.') {
             continue;
         }
-        // A bucket record's id is at +8, after a zero word (the schema's
-        // records have theirs at +4, which `records` reads).
         out.push(Node {
             id: u64_at(r.bytes, 8)?,
             name,
             raw: &r.bytes[data..],
             compressed: true,
+            layout: Some((data, u16_at(r.bytes, 36)? as usize)),
         });
     }
     Ok(out)
