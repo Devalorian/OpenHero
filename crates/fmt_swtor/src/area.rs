@@ -244,7 +244,9 @@ pub fn read_room(file: &[u8]) -> Result<Vec<Instance>, Error> {
                     let l = r.u32(p)? as usize;
                     let raw = r.get(p + 4, l)?;
                     let units: Vec<u16> = raw
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|c| u16::from_le_bytes([c[0], c[1]]))
                         .collect();
                     let s = String::from_utf16_lossy(&units)
