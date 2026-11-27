@@ -13,6 +13,10 @@
 //!
 //! `OPENHERO_MODEL=<path or hash>` shows a `.gr2` model from the install
 //! (`OPENHERO_GAME_DIR`) on a stand, checker-textured.
+//!
+//! `OPENHERO_CLIP=<path or hash>` plays a `.jba` clip from the install on
+//! an original mannequin: a block at each joint of the game's humanoid
+//! skeleton (`OPENHERO_SKELETON` names another).
 
 // Bevy's queries spell out their filters; that is how it is meant to read.
 #![allow(clippy::type_complexity)]
@@ -49,8 +53,11 @@ fn main() {
     .insert_resource(ClearColor(Color::srgb(0.52, 0.62, 0.72)))
     .insert_resource(new_game(shot.is_some()))
     .add_systems(Startup, setup)
-    .add_systems(Startup, (show_model, show_area).after(setup))
-    .add_systems(Update, (read_input, aim, sync, hud, cursor, spin).chain())
+    .add_systems(Startup, (show_model, show_area, show_clip).after(setup))
+    .add_systems(
+        Update,
+        (read_input, aim, sync, hud, cursor, spin, play_clip).chain(),
+    )
     .add_systems(FixedUpdate, step);
     if let Some(path) = shot {
         app.insert_resource(Shot { path, frame: 0 })
@@ -364,7 +371,8 @@ fn show_area(
     }
 }
 
-fn load_model(spec: &str) -> Result<fmt_swtor::gr2::Model, String> {
+/// A file from the install by path or 16-hex-digit hash.
+fn read_install(spec: &str) -> Result<Vec<u8>, String> {
     let root = tor_vfs::Install::find().ok_or("no game install found; set OPENHERO_GAME_DIR")?;
     let install = tor_vfs::Install::open(&root).map_err(|e| e.to_string())?;
     let hash = (spec.len() == 16)
@@ -375,7 +383,100 @@ fn load_model(spec: &str) -> Result<fmt_swtor::gr2::Model, String> {
         .read_hash(hash)
         .ok_or("not in the install")?
         .map_err(|e| e.to_string())?;
-    fmt_swtor::gr2::read(&bytes).map_err(|e| e.to_string())
+    Ok(bytes.to_vec())
+}
+
+fn load_model(spec: &str) -> Result<fmt_swtor::gr2::Model, String> {
+    fmt_swtor::gr2::read(&read_install(spec)?).map_err(|e| e.to_string())
+}
+
+/// The skeleton the mannequin stands on unless `OPENHERO_SKELETON` names
+/// another.
+const MANNEQUIN_SKELETON: &str = "/resources/art/dynamic/spec/bmanew_skeleton.gr2";
+
+/// The mannequin: a skeleton, a clip, and a block per bone.
+#[derive(Resource)]
+struct Mannequin {
+    skeleton: fmt_swtor::gr2::Model,
+    clip: fmt_swtor::jba::Jba,
+    /// For each skeleton bone, its clip bone, if the clip has one.
+    clip_bone: Vec<Option<usize>>,
+    blocks: Vec<Entity>,
+}
+
+/// `OPENHERO_CLIP`: plays a `.jba` clip from the install on an original
+/// mannequin (a block at each of the game skeleton's joints) beside the
+/// start. Nothing is stored.
+fn show_clip(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let Ok(spec) = std::env::var("OPENHERO_CLIP") else {
+        return;
+    };
+    let skel_spec =
+        std::env::var("OPENHERO_SKELETON").unwrap_or_else(|_| MANNEQUIN_SKELETON.to_string());
+    let loaded = load_model(&skel_spec).and_then(|skeleton| {
+        let clip = fmt_swtor::jba::read(&read_install(&spec)?).map_err(|e| e.to_string())?;
+        Ok((skeleton, clip))
+    });
+    let (skeleton, mut clip) = match loaded {
+        Ok(x) => x,
+        Err(e) => {
+            game.log.push(format!("clip {spec}: {e}"));
+            return;
+        }
+    };
+    let names: Vec<&str> = skeleton.skeleton.iter().map(|b| b.name.as_str()).collect();
+    clip.name_bones(&names);
+    let clip_bone = viewer::model::match_bones(&skeleton, &clip);
+    game.log.push(format!(
+        "clip {spec}: {:.1} s at {} fps, {} of {} bones keyed",
+        clip.length,
+        clip.fps,
+        clip_bone.iter().flatten().count(),
+        skeleton.skeleton.len()
+    ));
+    let at = to_bevy([-250, 250, 0]);
+    let root = commands
+        .spawn((Transform::from_translation(at), Visibility::Inherited))
+        .id();
+    let block = meshes.add(Cuboid::new(0.05, 0.05, 0.05));
+    let paint = materials.add(Color::srgb(0.85, 0.55, 0.2));
+    let blocks = skeleton
+        .skeleton
+        .iter()
+        .map(|_| {
+            let b = commands
+                .spawn((Mesh3d(block.clone()), MeshMaterial3d(paint.clone())))
+                .id();
+            commands.entity(root).add_child(b);
+            b
+        })
+        .collect();
+    commands.insert_resource(Mannequin {
+        skeleton,
+        clip,
+        clip_bone,
+        blocks,
+    });
+}
+
+fn play_clip(
+    time: Res<Time>,
+    mannequin: Option<Res<Mannequin>>,
+    mut blocks: Query<&mut Transform>,
+) {
+    let Some(m) = mannequin else { return };
+    let t = time.elapsed_secs() % m.clip.length.max(0.001);
+    let joints = viewer::model::mannequin_joints(&m.skeleton, &m.clip, &m.clip_bone, t);
+    for (entity, at) in m.blocks.iter().zip(joints) {
+        if let Ok(mut tr) = blocks.get_mut(*entity) {
+            tr.translation = at;
+        }
+    }
 }
 
 fn spin(time: Res<Time>, mut shown: Query<&mut Transform, With<Spin>>) {

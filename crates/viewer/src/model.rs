@@ -2,6 +2,7 @@
 //! the viewer runs. Nothing from the game is stored or shipped.
 
 use bevy::asset::RenderAssetUsages;
+use bevy::math::Vec3;
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 use fmt_swtor::gr2;
 
@@ -155,6 +156,41 @@ pub fn area_models(
     problems.sort();
     problems.dedup();
     Ok((area, placed, problems))
+}
+
+/// For each skeleton bone, the clip bone of the same name, if any.
+pub fn match_bones(skeleton: &gr2::Model, clip: &fmt_swtor::jba::Jba) -> Vec<Option<usize>> {
+    skeleton
+        .skeleton
+        .iter()
+        .map(|b| {
+            clip.bones
+                .iter()
+                .position(|c| c.name.as_deref() == Some(b.name.as_str()))
+        })
+        .collect()
+}
+
+/// Every joint's place at `seconds` into the clip, in Bevy's space
+/// (metres, y up). The skeleton is y up already, in units of 10 m.
+pub fn mannequin_joints(
+    skeleton: &gr2::Model,
+    clip: &fmt_swtor::jba::Jba,
+    clip_bone: &[Option<usize>],
+    seconds: f32,
+) -> Vec<Vec3> {
+    let pose = clip.skeleton_pose_at(seconds);
+    let index: std::collections::HashMap<&str, usize> = skeleton
+        .skeleton
+        .iter()
+        .zip(clip_bone)
+        .filter_map(|(b, c)| Some((b.name.as_str(), (*c)?)))
+        .collect();
+    skeleton
+        .posed(&|name: &str| index.get(name).map(|&i| pose[i]))
+        .iter()
+        .map(|m| Vec3::new(m[3][0], m[3][1], m[3][2]) * 10.0)
+        .collect()
 }
 
 #[cfg(test)]

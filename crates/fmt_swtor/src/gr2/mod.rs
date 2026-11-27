@@ -180,6 +180,39 @@ impl Model {
         out
     }
 
+    /// Every bone's world transform with some bones posed: `key` gives a
+    /// bone's local turn and offset from its parent (in the skeleton's own
+    /// space and unit, as [`crate::jba::Jba::skeleton_pose_at`] gives
+    /// them), and bones it has none for keep their rest pose.
+    pub fn posed(
+        &self,
+        key: &dyn Fn(&str) -> Option<(crate::math::Quat, crate::math::V3)>,
+    ) -> Vec<Mat4> {
+        use crate::math::V3;
+        let mut out: Vec<Mat4> = Vec::with_capacity(self.skeleton.len());
+        for b in &self.skeleton {
+            let local = match key(&b.name) {
+                // For row vectors each row is the turned axis.
+                Some((q, t)) => {
+                    let row = |v: V3, w: f32| [v.x, v.y, v.z, w];
+                    [
+                        row(q.rotate(V3::X), 0.0),
+                        row(q.rotate(V3::Y), 0.0),
+                        row(q.rotate(V3::Z), 0.0),
+                        row(t, 1.0),
+                    ]
+                }
+                None => b.local,
+            };
+            let w = match b.parent.and_then(|p| out.get(p as usize)) {
+                Some(parent) => mul(&local, parent),
+                None => local,
+            };
+            out.push(w);
+        }
+        out
+    }
+
     /// The largest difference between a stored inverse bind matrix and the
     /// one the bones' own matrices give: near zero for a well-read skeleton.
     pub fn skeleton_mismatch(&self) -> f32 {

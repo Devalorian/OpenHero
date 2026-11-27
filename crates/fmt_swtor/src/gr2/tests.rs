@@ -174,6 +174,17 @@ fn problems_catch_a_misread() {
 
 #[test]
 fn reads_a_skeleton() {
+    let s = read(&skeleton_file()).unwrap();
+    assert!(s.skeleton_mismatch() < 1e-5, "{}", s.skeleton_mismatch());
+    assert_eq!(s.world_transforms()[1][3][1], 2.0);
+    assert_eq!(s.kind, Kind::Skeleton);
+    assert_eq!(s.skeleton[0].parent, None);
+    assert_eq!(s.skeleton[1].parent, Some(0));
+    assert_eq!(s.skeleton[1].name, "Bip01_Spine");
+}
+
+/// Two bones: the root at the origin and a spine 2 units up.
+fn skeleton_file() -> Vec<u8> {
     let mut w = W(vec![]);
     header(&mut w, 2, 0, 0, 2, 0);
     let bones = w.at() as usize;
@@ -212,13 +223,7 @@ fn reads_a_skeleton() {
     w.put_u32(bones + 4, u32::MAX); // -1
     w.put_u32(bones + 136, spine);
     w.put_u32(bones + 140, 0);
-    let s = read(&w.0).unwrap();
-    assert!(s.skeleton_mismatch() < 1e-5, "{}", s.skeleton_mismatch());
-    assert_eq!(s.world_transforms()[1][3][1], 2.0);
-    assert_eq!(s.kind, Kind::Skeleton);
-    assert_eq!(s.skeleton[0].parent, None);
-    assert_eq!(s.skeleton[1].parent, Some(0));
-    assert_eq!(s.skeleton[1].name, "Bip01_Spine");
+    w.0
 }
 
 #[test]
@@ -235,4 +240,32 @@ fn half_floats() {
     assert_eq!(half(0x3C00), 1.0);
     assert_eq!(half(0xC000), -2.0);
     assert_eq!(half(0x3555), 0.333_251_95);
+}
+
+#[test]
+fn posing_with_rest_keys_gives_the_rest_pose_and_turns_carry_down() {
+    use crate::math::{Quat, V3};
+    let model = read(&skeleton_file()).unwrap();
+    let rest_key = |name: &str| {
+        let b = model.skeleton.iter().find(|b| b.name == name)?;
+        let m = b.local;
+        let col = |i: usize| V3::new(m[i][0], m[i][1], m[i][2]);
+        Some((
+            Quat::from_columns(col(0), col(1), col(2)),
+            V3::new(m[3][0], m[3][1], m[3][2]),
+        ))
+    };
+    let rest = model.world_transforms();
+    let posed = model.posed(&rest_key);
+    for (a, b) in rest.iter().flatten().zip(posed.iter().flatten()) {
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 1e-5);
+        }
+    }
+    // Turning the root a quarter about z carries the spine from up to -x.
+    let turned = model.posed(&|name: &str| {
+        (name == "Bip01").then(|| (Quat::from_axis_degrees(V3::Z, 90.0), V3::ZERO))
+    });
+    let at = turned[1][3];
+    assert!((at[0] + 2.0).abs() < 1e-5 && at[1].abs() < 1e-5, "{at:?}");
 }

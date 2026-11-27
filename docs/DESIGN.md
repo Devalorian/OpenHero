@@ -305,7 +305,7 @@ Agreed next work, in order (what the first vertical slices need first):
    skeleton's unit. The clips' space is settled: a quarter turn about X
    from the skeleton's (`jba::SkeletonSpace`, `Jba::skeleton_pose_at`),
    checked on real clips. Next: playback in the viewer, posing a model
-   from the install (an NPC stand-in for the droid slice).
+   from the install (a mannequin stand-in for the droid slice).
 3. **The faithful combat model, continued** (paused here): `sim::resolve`
    resolves attacks as SWTOR does with seeded rolls; the GOM reader gives
    each ability's cooldown, costs, range and direct-damage parameters, and
@@ -334,12 +334,13 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    its spawn and actor mark (`swtor_prep::camera`), its first conversation
    with SWTOR's own cameras, the dialogue wheel, voice from `.acb`/`.wem`
    and FaceFX lip sync. Until slice 3 builds the player character, an
-   existing game NPC stands in for the player (Satele Shan's; Arn Peralun
-   is not in the current client), loaded from the player's install like
-   any other asset. The chain so far: the `npc.` record names a body type
-   (`bfn`) and an appearance record (`npp.`); the appearance names a body
-   type, a head preset, an armour kind, and a slot list whose ids lead to
-   the model parts. Next: what those slot ids point at.
+   original mannequin stands in for the player: simple shapes on the
+   game's own humanoid skeleton, playing real `.jba` clips. No named game
+   character is used as a stand-in. Appearance lookup stays a general
+   tool: an `npc.` record names a body type and an appearance (`npp.`),
+   whose slots carry a model id; each body-part folder under
+   `/resources/art/dynamic/` has an index mapping model ids to a base
+   mesh, attachments and materials (in the `art_dynamic` archives).
 3. **The player character**: body, head and armour assembled from parts,
    animated with real `.jba` clips.
 4. **One fight on the Esseles**: the faithful combat model with
