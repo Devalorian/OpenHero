@@ -37,8 +37,11 @@
 //! | 7 | four floats |
 //! | 8 | string: u32 byte length, UTF-16 |
 //!
-//! Positions are in metres [verify against the drawn geometry]; models
-//! (`.gr2`) are in units of 10 m.
+//! Positions are in the same units as models (`.gr2`), 10 m each: in the
+//! ship, each room's shell model is placed at the origin, and nearly all of
+//! the room's other placements fall inside the shell's bounds at that scale
+//! (cargo 54 of 55, cockpit 49 of 53, commons 88 of 92, lounge 88 of 89,
+//! medbay 16 of 17) and none at ten times it.
 
 use std::fmt;
 

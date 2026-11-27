@@ -108,6 +108,9 @@ guide:
   and whose properties (eight value types, worked out from the files)
   fill exactly each instance's stated length: 529 of 529. Every instance's
   asset is in the area's list. `tor area <id>` reads and checks an area.
+  Placements are in the models' own unit (10 m): each room's shell model
+  sits at the origin and nearly all of the room's placements fall inside
+  its bounds at that scale, none at ten times it.
 
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),
 the 64-bit client's archives, and every other format.
