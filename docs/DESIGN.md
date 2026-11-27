@@ -291,10 +291,12 @@ do it.**
 Agreed next work, in order (what the first vertical slices need first):
 
 1. **Area and room reader** (`fmt_swtor::area`): areas and rooms read and
-   checked on the Jedi Knight ship (every instance of every room). Next:
-   confirm units and rotation by comparing models' bounds with their
-   placements, then assemble the ship's geometry in the viewer from the
-   install; terrain heightmaps later (the ship has none).
+   checked on the Jedi Knight ship (every instance of every room);
+   placements share the models' 10 m unit. The viewer assembles an area
+   from the install (`OPENHERO_AREA`); the ship comes out about 57 by 22 by
+   103 m. Next: rotation (placements' angles aren't applied yet), the
+   ship's textures through `.mat`, collision so it can be walked, and
+   terrain heightmaps later (the ship has none).
 2. **Animations**: the `.jba` reader (`fmt_swtor::jba`) checked against the
    32-bit client's animation archives, then clips playing on a skeleton.
 3. **The faithful combat model, continued** (paused here): `sim::resolve`

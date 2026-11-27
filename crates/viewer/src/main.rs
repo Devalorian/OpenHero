@@ -49,7 +49,7 @@ fn main() {
     .insert_resource(ClearColor(Color::srgb(0.52, 0.62, 0.72)))
     .insert_resource(new_game(shot.is_some()))
     .add_systems(Startup, setup)
-    .add_systems(Startup, show_model.after(setup))
+    .add_systems(Startup, (show_model, show_area).after(setup))
     .add_systems(Update, (read_input, aim, sync, hud, cursor, spin).chain())
     .add_systems(FixedUpdate, step);
     if let Some(path) = shot {
@@ -295,6 +295,71 @@ fn show_model(
                         c.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material.clone())));
                     }
                 });
+        }
+    }
+}
+
+/// `OPENHERO_AREA`: an area's id, its rooms' models read from the install
+/// and placed as the game places them (rotation not yet applied).
+fn show_area(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let Ok(id) = std::env::var("OPENHERO_AREA") else {
+        return;
+    };
+    let Some(root) = tor_vfs::Install::find() else {
+        game.log
+            .push("area: no game install found; set OPENHERO_GAME_DIR".into());
+        return;
+    };
+    let install = match tor_vfs::Install::open(&root) {
+        Ok(i) => i,
+        Err(e) => {
+            game.log.push(format!("area: {e}"));
+            return;
+        }
+    };
+    match viewer::model::area_models(&install, &id) {
+        Err(e) => game.log.push(format!("area {id}: {e}")),
+        Ok((area, placed, problems)) => {
+            let grey = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.7, 0.7, 0.72),
+                perceptual_roughness: 0.8,
+                ..default()
+            });
+            let mut handles: std::collections::HashMap<
+                *const fmt_swtor::gr2::Model,
+                Vec<Handle<Mesh>>,
+            > = Default::default();
+            let mut parts = 0;
+            for p in &placed {
+                let key = std::rc::Rc::as_ptr(&p.model);
+                let hs = handles.entry(key).or_insert_with(|| {
+                    viewer::model::meshes(&p.model)
+                        .into_iter()
+                        .map(|(_, m)| meshes.add(m))
+                        .collect()
+                });
+                for h in hs.iter() {
+                    parts += 1;
+                    commands.spawn((
+                        Mesh3d(h.clone()),
+                        MeshMaterial3d(grey.clone()),
+                        Transform::from_translation(Vec3::from(p.position))
+                            .with_scale(Vec3::from(p.scale)),
+                    ));
+                }
+            }
+            game.log.push(format!(
+                "area {}: {} rooms, {} models placed ({parts} meshes); {} not drawn",
+                area.name,
+                area.rooms.len(),
+                placed.len(),
+                problems.len()
+            ));
         }
     }
 }

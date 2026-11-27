@@ -103,6 +103,10 @@ versions and mod problems. `ls` lists files (with names from a hash
 dictionary, if you have one). `extract` copies one file out, for looking at
 by hand only.
 
+An area from your install can be assembled in the viewer by its id:
+`OPENHERO_AREA=<area id>` (models placed, untextured, without rotation
+yet). `tor area <area id>` reads and checks an area's files.
+
 ## Mods: the override folder
 
 Put loose files in OpenHero's override folder and they replace the game's
