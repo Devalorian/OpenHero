@@ -26,10 +26,10 @@ pub mod gr2;
 pub mod jba;
 pub mod mat;
 pub mod math;
+pub mod stb;
 pub mod wwise;
 
 // To come: port from slices 1-4 on the owner's computer, or write anew.
-pub mod stb {}
 
 pub mod cnv {}
 pub mod stg {}

@@ -146,5 +146,15 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   importer notes: clips turn characters to face away from the camera.
   `examples/clip_fit` makes these comparisons.
 
+- **String tables (`.stb`)**: a 7-byte header (`01 00 00`, u32 count),
+  26-byte entries (u64 id, two bytes, a float, u32 length, u32 offset, the
+  length again), then UTF-8 text. Read without error from 23 tables of the
+  English text archive (437,433 strings, the item, ability and NPC tables
+  among them). References `str.<table>#<id>` map to
+  `/resources/<lang>/str/<table with dots as slashes>.stb`; an id's high
+  32 bits name the string and its low 32 bits a variant (0 or 1), so a
+  reference may only have variant 1. `tor str` reads them; checks here
+  report counts only, never the text.
+
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),
 the 64-bit client's archives, and every other format.

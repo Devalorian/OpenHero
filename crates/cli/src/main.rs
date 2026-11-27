@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
     );
     std::process::exit(2)
 }
@@ -122,6 +122,11 @@ fn main() {
                 flag("--show"),
                 all,
             );
+        }
+        Some("str") => {
+            let what = args.get(1).unwrap_or_else(|| usage());
+            let lang = flag("--lang").unwrap_or("en-us");
+            strings(&open(flag("--names")), what, lang);
         }
         Some("area") => {
             let id = args.get(1).unwrap_or_else(|| usage());
@@ -565,6 +570,45 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
 
 /// An area from the install: its rooms, assets and instances, read and
 /// checked (every instance's asset should be in the area's list).
+/// `tor str str.<table>#<id>` prints that string from the install;
+/// `tor str <table>` reads the whole table and reports what it holds.
+fn strings(i: &tor_vfs::Install, what: &str, lang: &str) {
+    use fmt_swtor::stb;
+    let (table, id) = match stb::parse_ref(what) {
+        Some((t, id)) => (t, Some(id)),
+        None => (what.strip_prefix("str.").unwrap_or(what), None),
+    };
+    let path = stb::path(lang, table);
+    let bytes = match i.read(&path) {
+        Some(Ok(b)) => b,
+        Some(Err(e)) => return println!("{path}: {e}"),
+        None => return println!("{path}: not in the install"),
+    };
+    let entries = match stb::read(&bytes) {
+        Ok(e) => e,
+        Err(e) => return println!("{path}: {e}"),
+    };
+    match id {
+        Some(id) => {
+            let found = stb::lookup(&entries, id);
+            if found.is_empty() {
+                println!("{path}: no string {id} among {}", entries.len());
+            }
+            for e in found {
+                println!("[{}] {}", e.id & 0xffff_ffff, e.text);
+            }
+        }
+        None => {
+            let empty = entries.iter().filter(|e| e.text.is_empty()).count();
+            let chars: usize = entries.iter().map(|e| e.text.chars().count()).sum();
+            println!(
+                "{path}: {} strings ({empty} empty), {chars} characters, all read",
+                entries.len()
+            );
+        }
+    }
+}
+
 fn area(i: &tor_vfs::Install, id: &str) {
     use fmt_swtor::area::{read_area, read_room};
     use std::collections::BTreeMap;
