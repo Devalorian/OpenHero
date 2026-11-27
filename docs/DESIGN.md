@@ -329,6 +329,49 @@ affect the world hash, so co-op is unaffected. Open questions for
 then: how they are named (clearly marked as simulated), how many per
 area, and whether they can be grouped with (likely not). Not started.
 
+## 14. Keep in mind now: ready for a future map and quest editor
+
+The owner's wish, long term: a map and quest editor. Nothing is built
+yet, but work done now should not close the door:
+
+- **Readers that can write back.** Where we decode a format (areas and
+  rooms, conversations, quests, string tables), keep enough of what we
+  read (ids, field order, unknown fields kept as raw bytes) that a writer
+  can later produce a file the game's own layout accepts, rather than
+  only the parts we use.
+- **Stable ids, not positions.** Refer to rooms, instances, nodes, quests
+  and steps by the ids the data gives them, never by list index, so an
+  edit that adds or removes something doesn't break references.
+- **The override folder is the editor's output.** Edits land as files in
+  the override folder (section on mods), never in the install, so a
+  player can remove them by deleting files.
+- **Data, not code, decides behaviour.** Quest steps, conversation
+  conditions and spawners stay driven by game data read at run time, so
+  an edited file changes what happens without a rebuild.
+
+## 15. Later: transmog, with dye colours from a colour picker
+
+The owner's wish: an option for a WoW/WildStar-style appearance system.
+Any piece of gear the character has unlocked can be shown in a slot
+while the equipped item keeps its stats; the look is cosmetic only and
+never changes the sim. On top of the game's own dyes, the player can set
+a garment's primary and secondary hues directly with a colour picker.
+SWTOR recolours gear with per-area hue palettes (hue, saturation,
+brightness and contrast; see the Slicers' notes on garment hues), so a
+picked colour becomes a custom palette stored with the character, not a
+change to game files. Optional and off by default.
+
+## 16. Later: restyle any NPC and save it as a mod
+
+The owner's wish: select an NPC in the world, change its outfit and
+colours with the same interface as section 15, and save the result as an
+override in the mod folder, so it applies whenever that NPC appears.
+The edit is keyed by the NPC's (or its appearance's) id, written in our
+own small override format next to the game's files rather than inside
+them, and removed by deleting it. Ties into sections 14 (the editor's
+output is the override folder) and 15 (the same appearance and dye
+tools).
+
 ## Queue
 
 Agreed next work, in order (what the first vertical slices need first):
