@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OpenHero conversation and options mockup</title>
+<style>
+  :root {
+    --panel: rgba(5, 9, 15, .84);
+    --border: rgba(140, 166, 204, .45);
+    --white: #edf2f9;
+    --dim: #9eaec2;
+    --gold: #f2cc59;
+    --blue: #d1e5fa;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 100vw; height: 100vh; overflow: hidden; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    font-family: system-ui, "DejaVu Sans", "Liberation Sans", sans-serif;
+    color: var(--white);
+    background: #04060a;
+    -webkit-font-smoothing: antialiased;
+  }
+  #sheet { width: 1280px; height: 1448px; flex: none; display: flex; flex-direction: column; gap: 8px; transform-origin: center center; }
+  .screen { position: relative; width: 1280px; height: 720px; overflow: hidden; background: #0b1018; flex: none; }
+
+  .scene { position: absolute; inset: 0; overflow: hidden; }
+  .sky {
+    position: absolute; inset: 0;
+    background:
+      radial-gradient(80% 60% at 62% 12%, rgba(255,255,255,.35), transparent 60%),
+      linear-gradient(180deg, #7d93ab 0%, #a9bacb 45%, #c4cfd8 62%, #6b7a63 62.2%, #46523f 100%);
+  }
+  .sun {
+    position: absolute; left: 780px; top: 72px; width: 90px; height: 90px; border-radius: 50%;
+    background: radial-gradient(circle, rgba(255,248,220,.9), rgba(255,240,190,.15) 60%, transparent 70%);
+  }
+  .ridge {
+    position: absolute; left: -40px; right: -40px; top: 300px; height: 180px;
+    background:
+      radial-gradient(45% 80% at 15% 100%, #6d7b66 0 60%, transparent 61%),
+      radial-gradient(50% 95% at 45% 100%, #5b6957 0 62%, transparent 63%),
+      radial-gradient(55% 75% at 78% 100%, #66745f 0 60%, transparent 61%),
+      radial-gradient(40% 65% at 98% 100%, #59664f 0 60%, transparent 61%);
+    filter: blur(1px);
+  }
+  .floor {
+    position: absolute; left: -10%; right: -10%; top: 440px; bottom: 0;
+    background:
+      repeating-linear-gradient(90deg, rgba(255,255,255,.07) 0 1px, transparent 1px 74px),
+      repeating-linear-gradient(0deg, rgba(255,255,255,.06) 0 1px, transparent 1px 58px),
+      linear-gradient(180deg, #6a775f, #3e4939 65%, #2c332a);
+    transform: perspective(360px) rotateX(42deg);
+    transform-origin: top center;
+    opacity: .95;
+  }
+  .pillar {
+    position: absolute; width: 44px; height: 168px; top: 300px;
+    background: linear-gradient(90deg, #9aa397, #cfd4c6 40%, #7f897d);
+    opacity: .55; border-radius: 3px;
+    box-shadow: 0 30px 25px rgba(0,0,0,.18);
+  }
+  .capsule {
+    position: absolute; width: 38px; height: 86px; border-radius: 19px / 24px;
+    background: linear-gradient(90deg, #223a63, #3f6fb8 55%, #27446f);
+    box-shadow: 0 12px 14px rgba(0,0,0,.35), inset 0 0 0 1px rgba(255,255,255,.15);
+  }
+  .capsule::after {
+    content: ""; position: absolute; left: 14px; top: 22px; width: 10px; height: 20px;
+    border-radius: 50%; background: rgba(255,255,255,.12);
+  }
+  .droid {
+    background: linear-gradient(90deg, #7a5a24, #d5a84c 55%, #85652c);
+  }
+  .droid::after { left: 12px; top: 18px; width: 14px; height: 8px; border-radius: 3px; }
+  .shadow {
+    position: absolute; height: 14px; border-radius: 50%;
+    background: radial-gradient(ellipse, rgba(0,0,0,.45), transparent 70%);
+  }
+  .shade {
+    position: absolute; inset: 0;
+    background:
+      radial-gradient(120% 90% at 50% 35%, transparent 45%, rgba(3,6,10,.45) 100%),
+      linear-gradient(180deg, rgba(0,0,0,.16), transparent 30%, transparent 70%, rgba(0,0,0,.38));
+  }
+  .close .capsule { width: 78px; height: 184px; border-radius: 39px / 48px; }
+  .close .capsule::after { width: 22px; height: 48px; left: 28px; top: 44px; }
+  .close .droid::after { width: 30px; height: 14px; left: 24px; top: 38px; }
+  .close .shadow { width: 150px; height: 22px; }
+  .close .shade {
+    background:
+      radial-gradient(85% 75% at 55% 38%, transparent 40%, rgba(3,6,10,.55) 100%),
+      linear-gradient(180deg, rgba(0,0,0,.28), transparent 35%, transparent 65%, rgba(0,0,0,.55));
+  }
+  .scrim {
+    position: absolute; inset: 0; background: rgba(3, 6, 10, .58);
+  }
+
+  .tag {
+    position: absolute; left: 14px; top: 12px; padding: 3px 7px;
+    font-size: 10px; letter-spacing: 1.4px; color: rgba(220, 232, 245, .6);
+    background: rgba(5, 9, 15, .6); border: 1px solid rgba(140, 166, 204, .3);
+  }
+
+  .talk {
+    position: absolute; left: 50%; bottom: 24px; width: 780px; margin-left: -390px;
+    padding: 16px; display: flex; flex-direction: column; gap: 8px;
+    background: var(--panel); border: 1px solid rgba(217, 184, 102, .6);
+  }
+  .speaker { font-size: 15px; font-weight: 600; color: var(--gold); letter-spacing: .3px; }
+  .line { font-size: 18px; line-height: 1.35; color: var(--white); max-width: 748px; }
+  .choices { font-size: 14px; line-height: 1.4; color: var(--blue); white-space: pre-line; max-width: 748px; }
+  .hint { font-size: 10px; color: var(--dim); }
+
+  .menu {
+    position: absolute; left: 50%; top: 50px; width: 660px; margin-left: -330px;
+    padding: 18px; display: flex; flex-direction: column; gap: 2px;
+    background: var(--panel); border: 1px solid rgba(178, 204, 242, .6);
+  }
+  .menu-row {
+    font-family: "DejaVu Sans Mono", "Liberation Mono", monospace;
+    font-size: 12.5px; line-height: 15px; color: var(--white);
+    white-space: pre-wrap;
+  }
+  .menu-row.cursor { color: var(--gold); }
+  .menu-row.header { font-size: 11.5px; }
+</style>
+</head>
+<body>
+<div id="sheet">
+  <!-- Conversation -->
+  <section class="screen close">
+    <div class="scene">
+      <div class="sky"></div>
+      <div class="sun"></div>
+      <div class="ridge"></div>
+      <div class="floor"></div>
+      <div class="pillar" style="left:120px"></div>
+      <div class="pillar" style="left:1120px; top:286px; height:150px"></div>
+      <div class="shadow" style="left:492px; top:492px"></div>
+      <div class="capsule" style="left:548px; top:310px"></div>
+      <div class="shadow" style="left:686px; top:492px"></div>
+      <div class="capsule droid" style="left:716px; top:308px; width:72px; height:188px"></div>
+      <div class="shade"></div>
+    </div>
+    <div class="tag">CONVERSATION</div>
+    <section class="talk">
+      <div class="speaker">C2-N2</div>
+      <div class="line">Welcome back, Master Jedi. The ship is fueled, the cargo is stowed, and I have taken the liberty of polishing the astromech.</div>
+      <div class="choices">1. What have you learned while I was away?
+2. Tell me about the ship.
+3. That will be all.</div>
+      <div class="hint">1-9 choose&nbsp;&nbsp; Space continue&nbsp;&nbsp; Esc close</div>
+    </section>
+  </section>
+
+  <!-- Options -->
+  <section class="screen">
+    <div class="scene">
+      <div class="sky"></div>
+      <div class="sun"></div>
+      <div class="ridge"></div>
+      <div class="floor"></div>
+      <div class="pillar" style="left:150px"></div>
+      <div class="pillar" style="left:1090px; top:286px; height:150px"></div>
+      <div class="shade"></div>
+      <div class="scrim"></div>
+    </div>
+    <div class="tag">OPTIONS</div>
+    <section class="menu">
+      <div class="menu-row header">OPTIONS   (arrows / D-pad move, left-right change, Enter / A rebind, Esc / B close)</div>
+      <div class="menu-row"> </div>
+      <div class="menu-row">  Combat style           &lt; Action (opt-in) &gt;</div>
+      <div class="menu-row">  Mouse sensitivity      &lt; 1.0 &gt;</div>
+      <div class="menu-row">  Stick look speed       &lt; 3.00 &gt;</div>
+      <div class="menu-row">  Stick dead zone        &lt; 0.15 &gt;</div>
+      <div class="menu-row">  Invert look up/down    &lt; off &gt;</div>
+      <div class="menu-row cursor">  Attack (hold)          keys: Left mouse             pad: RT</div>
+      <div class="menu-row">  Block (hold)           keys: Q, Right mouse         pad: LB</div>
+      <div class="menu-row">  Dodge                  keys: Left Shift             pad: RB</div>
+      <div class="menu-row">  One-button rotation    keys: R                      pad: D-pad up</div>
+      <div class="menu-row">  Ability 1              keys: 1                      pad: A</div>
+      <div class="menu-row">  Ability 2              keys: 2                      pad: B</div>
+      <div class="menu-row">  Ability 3              keys: 3                      pad: X</div>
+      <div class="menu-row">  Ability 4              keys: 4                      pad: Y</div>
+      <div class="menu-row">  Ability 5              keys: 5                      pad: LT+A</div>
+      <div class="menu-row">  Ability 6 (kick)       keys: 6                      pad: LT+B</div>
+      <div class="menu-row">  Lock target            keys: -                      pad: R stick click</div>
+      <div class="menu-row">  Next target            keys: Tab                    pad: D-pad right</div>
+      <div class="menu-row">  Previous target        keys: -                      pad: D-pad left</div>
+      <div class="menu-row">  Action camera on/off   keys: V                      pad: -</div>
+      <div class="menu-row">  Sprint                 keys: -                      pad: L stick click</div>
+      <div class="menu-row">  Interact               keys: F                      pad: D-pad down</div>
+      <div class="menu-row">  Reset controls to defaults</div>
+      <div class="menu-row"> </div>
+      <div class="menu-row">  Action style: action camera, aiming, block and stagger. Not in the original.</div>
+    </section>
+  </section>
+</div>
+<script>
+  const sheet = document.getElementById('sheet');
+  function fit() {
+    const s = Math.min(window.innerWidth / 1280, window.innerHeight / 1448);
+    sheet.style.transform = `scale(${s})`;
+  }
+  window.addEventListener('resize', fit);
+  fit();
+</script>
+</body>
+</html>
