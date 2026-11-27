@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor cnv <cnv name | --check> [--text] (a conversation's nodes and links; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor cnv <cnv name | --check> [--text] [--at step] (a conversation's nodes and links; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
     );
     std::process::exit(2)
 }
@@ -779,6 +779,18 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
     for (from, to) in &c.links {
         println!("  {from:>4} => {to} (link)");
     }
+    // `--at <step>`: every quest the conversation checks is at that step;
+    // without it, the player has none of them.
+    let step = std::env::args()
+        .skip_while(|a| a != "--at")
+        .nth(1)
+        .and_then(|v| v.parse::<i64>().ok());
+    let chosen = c.start(&|_| step).map(|n| n.id);
+    println!(
+        "  starts at {} ({})",
+        chosen.map_or("nothing".into(), |id| id.to_string()),
+        step.map_or("no quests".into(), |s| format!("quests at step {s}"))
+    );
     for n in &c.nodes {
         let line = match &n.line {
             None => "no line".to_string(),

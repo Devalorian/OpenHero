@@ -180,7 +180,10 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   of these (1,629 of them their conversation's only start). The ship
   droid's conversation: one start conditioned on its quest step, three
   short flagged ones beside it. How the game picks among unconditioned
-  starts (order, chance, or a condition elsewhere) is not known yet. On the Jedi Knight ship
+  starts (order, chance, or a condition elsewhere) is not known yet.
+  `Conversation::start` picks the first start whose quest conditions hold,
+  else the first unconditioned one; on the droid's conversation that is
+  node 201 at its quest step and node 95 otherwise (`tor cnv --at`). On the Jedi Knight ship
   droid's conversation every one of its 11 lines resolves in its string
   table (`/resources/en-us/str/cnv/...`, in the global text archive);
   checked by count and length only.

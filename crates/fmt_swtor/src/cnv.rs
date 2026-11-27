@@ -106,6 +106,38 @@ impl Conversation {
             .collect()
     }
 
+    /// Where the conversation starts, given each quest's current step
+    /// (`None`: the player doesn't have the quest).
+    ///
+    /// The first start in the root's order whose quest conditions all hold
+    /// wins. A condition with step ids holds when the quest is at one of
+    /// them; one with only a flag holds when having the quest matches the
+    /// flag [verify]. Failing those, the first start with no conditions at
+    /// all [verify: the game may choose among these by chance]. Starts
+    /// with conditions not decoded yet (`other_conditions`) are passed
+    /// over, as their conditions can't be checked.
+    pub fn start(&self, quest_step: &dyn Fn(u64) -> Option<i64>) -> Option<&Node> {
+        let holds = |q: &QuestCondition| match (quest_step(q.quest), q.steps.is_empty()) {
+            (Some(step), false) => q.steps.contains(&step),
+            (None, false) => false,
+            (at, true) => q.flag.is_none_or(|f| f == at.is_some()),
+        };
+        let starts: Vec<&Node> = self
+            .root
+            .iter()
+            .filter_map(|id| self.resolve(*id))
+            .collect();
+        starts
+            .iter()
+            .find(|n| !n.quests.is_empty() && n.quests.iter().all(holds))
+            .or_else(|| {
+                starts
+                    .iter()
+                    .find(|n| n.quests.is_empty() && n.other_conditions == 0)
+            })
+            .copied()
+    }
+
     /// Follow-on numbers that reach no node, even through link nodes.
     pub fn dangling(&self) -> Vec<(i64, i64)> {
         self.nodes
@@ -353,5 +385,54 @@ mod tests {
         );
         assert!(n.plain_start);
         assert_eq!(n.other_conditions, 0);
+    }
+
+    #[test]
+    fn the_start_follows_quest_steps() {
+        let quest = 0xe000_0000_0000_00aa;
+        let conditioned = |id: i64, steps: Vec<i64>| {
+            let Value::Object(mut f) = node_value(id, &[], 0) else {
+                unreachable!()
+            };
+            f.push(super::tests::f(
+                QUEST_STEPS,
+                Value::Map(vec![(
+                    Value::Ref(quest),
+                    Value::List(steps.into_iter().map(Value::Int).collect()),
+                )]),
+            ));
+            Value::Object(f)
+        };
+        let fields = Fields {
+            header_ids: vec![],
+            class: 25,
+            fields: vec![
+                f(
+                    NODES,
+                    Value::Map(vec![
+                        (Value::Int(1), node_value(1, &[], 0)),
+                        (Value::Int(2), node_value(2, &[], 0)),
+                        (Value::Int(3), conditioned(3, vec![77, 78])),
+                    ]),
+                ),
+                f(
+                    ROOT,
+                    Value::Object(vec![f(
+                        NEXT,
+                        Value::List(vec![Value::Int(2), Value::Int(3), Value::Int(1)]),
+                    )]),
+                ),
+            ],
+        };
+        let c = read(&fields).unwrap();
+        let at = |step: Option<i64>| {
+            c.start(&move |q| (q == quest).then_some(step).flatten())
+                .map(|n| n.id)
+        };
+        // At a listed step, the conditioned start wins though it comes second.
+        assert_eq!(at(Some(78)), Some(3));
+        // Otherwise the first unconditioned start in the root's order.
+        assert_eq!(at(Some(5)), Some(2));
+        assert_eq!(at(None), Some(2));
     }
 }
