@@ -314,6 +314,21 @@ summoned character's level and gear scale to the content, what it may
 keep from the outing (likely nothing), and how a switch shows in the
 interface. Not started.
 
+## 13. Later: wandering "players" to fill large areas
+
+The owner's wish, for later: an option to add NPCs that look and move
+like other players (wandering between points of interest, mounting,
+stopping at vendors and terminals, now and then fighting nearby
+enemies), so big zones and fleets don't feel empty without a real
+population. **Optional and off by default**, like every addition beyond
+the original. Built from the game's own parts: bodies, gear and
+animations from the player's install, routes from the area's points of
+interest and paths. They never take part in the player's story: no
+quest credit, no loot taken, no blocking of objectives, and they never
+affect the world hash, so co-op is unaffected. Open questions for
+then: how they are named (clearly marked as simulated), how many per
+area, and whether they can be grouped with (likely not). Not started.
+
 ## Queue
 
 Agreed next work, in order (what the first vertical slices need first):

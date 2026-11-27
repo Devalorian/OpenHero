@@ -317,8 +317,8 @@ mod tests {
     fn wheel_text_stays_short_and_whole_worded() {
         assert_eq!(wheel_text("I should go."), "I should go.");
         assert_eq!(
-            wheel_text("Welcome back, Master Jedi. The ship is fueled."),
-            "Welcome back, Master Jedi. The…"
+            wheel_text("Welcome back, traveller. The engines are warm."),
+            "Welcome back, traveller. The…"
         );
         assert_eq!(wheel_text("one\n  two"), "one two");
         assert!(wheel_text(&"word ".repeat(20)).ends_with('…'));
