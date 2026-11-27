@@ -3,6 +3,7 @@
 
 pub mod model;
 pub mod options;
+pub mod talk;
 
 use bevy::input::gamepad::GamepadButton;
 use bevy::input::keyboard::KeyCode;

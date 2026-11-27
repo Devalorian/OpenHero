@@ -17,6 +17,10 @@
 //! `OPENHERO_MODEL=<path or hash>` shows a `.gr2` model from the install
 //! (`OPENHERO_GAME_DIR`) on a stand, checker-textured.
 //!
+//! `OPENHERO_CNV=<name or id>` reports where a conversation from the
+//! install starts for the saved quest log (`OPENHERO_QUEST_STEP=<n>` sets
+//! its quests to step n first).
+//!
 //! `OPENHERO_CLIP=<path or hash>` plays a `.jba` clip from the install on
 //! an original mannequin: a block at each joint of the game's humanoid
 //! skeleton (`OPENHERO_SKELETON` names another).
@@ -56,7 +60,10 @@ fn main() {
     .insert_resource(ClearColor(Color::srgb(0.52, 0.62, 0.72)))
     .insert_resource(new_game(shot.is_some()))
     .add_systems(Startup, setup)
-    .add_systems(Startup, (show_model, show_area, show_clip).after(setup))
+    .add_systems(
+        Startup,
+        (show_model, show_area, show_clip, show_conversation).after(setup),
+    )
     .add_systems(
         Update,
         (read_input, aim, sync, hud, cursor, spin, play_clip).chain(),
@@ -381,6 +388,86 @@ fn show_area(
                 problems.len()
             ));
         }
+    }
+}
+
+/// `OPENHERO_CNV=<name or 16-hex id>`: finds a conversation in the
+/// install and reports where it starts for the player's quest log (read
+/// from `quests.txt` in the settings folder; `OPENHERO_QUEST_STEP=<n>` puts
+/// every quest it checks at step n first). Node numbers and speakers only.
+fn show_conversation(mut game: ResMut<Game>) {
+    let from = game.log.len();
+    report_conversation(&mut game);
+    // Also to the terminal: the HUD log scrolls.
+    for line in &game.log[from..] {
+        println!("{line}");
+    }
+}
+
+fn report_conversation(game: &mut Game) {
+    let Ok(spec) = std::env::var("OPENHERO_CNV") else {
+        return;
+    };
+    let root = match tor_vfs::Install::find() {
+        Some(r) => r,
+        None => return game.log.push("conversation: no game install found".into()),
+    };
+    let install = match tor_vfs::Install::open(&root) {
+        Ok(i) => i,
+        Err(e) => return game.log.push(format!("conversation: {e}")),
+    };
+    let (name, c) = match viewer::talk::find_conversation(&install, &spec) {
+        Ok(x) => x,
+        Err(e) => return game.log.push(format!("conversation {spec}: {e}")),
+    };
+    if let Some(text) =
+        input::settings_dir().and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
+    {
+        let (log, bad) = sim::quests::Log::from_text(&text);
+        game.world.quests = log;
+        for line in bad {
+            game.log.push(format!("quests.txt: can't read {line:?}"));
+        }
+    }
+    let checked = viewer::talk::quests_checked(&c);
+    if let Some(step) = std::env::var("OPENHERO_QUEST_STEP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        for q in &checked {
+            game.world.quests.take(*q);
+            game.world.quests.set_step(*q, step);
+        }
+    }
+    let mut wanted = checked.clone();
+    wanted.extend(c.nodes.iter().filter_map(|n| n.speaker));
+    let (quests, names) = viewer::talk::read_objects(&install, &wanted);
+    let short = |id: u64| {
+        names.get(&id).map_or_else(
+            || format!("{id:016x}"),
+            |n| n.rsplit('.').next().unwrap_or(n).to_string(),
+        )
+    };
+    game.log
+        .push(format!("conversation {name}: {} nodes", c.nodes.len()));
+    for q in &checked {
+        let at = match game.world.quests.progress(*q) {
+            None => "not taken".to_string(),
+            Some(sim::quests::Progress::Done) => "done".to_string(),
+            Some(sim::quests::Progress::At(s)) => format!("at step {s}"),
+        };
+        game.log.push(format!("  checks quest {}: {at}", short(*q)));
+    }
+    match viewer::talk::start(&c, &quests, &game.world.quests) {
+        Some(id) => {
+            let speaker = c
+                .node(id)
+                .and_then(|n| n.speaker)
+                .map_or("the player".into(), short);
+            game.log
+                .push(format!("  starts at node {id}, spoken by {speaker}"));
+        }
+        None => game.log.push("  no start node applies".into()),
     }
 }
 
