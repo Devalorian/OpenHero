@@ -6,6 +6,9 @@
 //! keyboard and mouse or gamepad (or both), tab and reticle targeting,
 //! hold-to-attack and the one-button rotation all work here.
 //!
+//! `--demo` (or `OPENHERO_DEMO=1`) plays a captioned tour of every
+//! feature on its own, looping.
+//!
 //! `OPENHERO_SHOT=out.png` runs a short scripted fight (action camera if
 //! `OPENHERO_SHOT_ACTION=1`, the options screen open at the end if
 //! `OPENHERO_SHOT_MENU=1`), saves a screenshot and exits: for checking the
@@ -63,6 +66,12 @@ fn main() {
         app.insert_resource(Shot { path, frame: 0 })
             .add_systems(Update, scripted);
     }
+    if std::env::args().any(|a| a == "--demo")
+        || std::env::var("OPENHERO_DEMO").is_ok_and(|v| v == "1")
+    {
+        app.init_resource::<Demo>()
+            .add_systems(Update, demo.before(read_input));
+    }
     app.run();
 }
 
@@ -82,6 +91,8 @@ struct Game {
     frame: Frame,
     facing: f32,
     log: Vec<String>,
+    /// The demo tour's caption for the part playing, shown under the title.
+    caption: String,
     /// Practice targets to bring back: (who, when).
     respawn: Vec<(EntityId, u64)>,
     orbit: bool,
@@ -150,7 +161,7 @@ fn save_profiles(g: &mut Game) {
 
 /// Switches between SWTOR's own combat and the opt-in action style: the
 /// sim's rules, the camera and the controls together.
-fn set_style(g: &mut Game, action: bool) {
+fn set_style(g: &mut Game, action: bool, persist: bool) {
     if std::mem::take(&mut g.menu.dirty) {
         save_profiles(g);
     }
@@ -165,7 +176,7 @@ fn set_style(g: &mut Game, action: bool) {
     if (g.rig.mode == Mode::Action) != action {
         g.rig.toggle();
     }
-    if let Some(dir) = input::settings_dir() {
+    if let Some(dir) = input::settings_dir().filter(|_| persist) {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(
             dir.join("style.txt"),
@@ -207,6 +218,7 @@ fn new_game(scripted: bool) -> Game {
         frame: Frame::default(),
         facing: 0.0,
         log,
+        caption: String::new(),
         respawn: vec![],
         orbit: false,
         menu: Menu {
@@ -773,7 +785,7 @@ fn menu_input(
             }
             Outcome::StyleChanged => {
                 let action = g.menu.action_style;
-                set_style(g, action);
+                set_style(g, action, true);
             }
             Outcome::Stay => {}
         }
@@ -1266,11 +1278,16 @@ fn hud(
         }
     };
     let mut s = format!(
-        "OpenHero viewer: placeholder arena\n\
+        "OpenHero viewer: placeholder arena\n{}\
          Camera: {mode}    Input: {}\n\
          Target: {target}\n\
          You: {}%  resource {:.1}  GCD {:.1}s{cast}\n\
          Rotation suggests: {next}\n",
+        if g.caption.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", g.caption)
+        },
         if pad { "gamepad" } else { "keyboard & mouse" },
         me.hp * 100 / me.max_hp,
         me.resource.current as f32 / 100.0,
@@ -1322,6 +1339,117 @@ struct Shot {
     frame: u32,
 }
 
+/// In the action style, raise a block when a heavy blow is coming and
+/// lower it once none is. Whether it did either.
+fn block_heavy_blows(g: &mut Game) -> bool {
+    let blocking = g.world.unit(PLAYER).is_some_and(|u| u.blocking);
+    let threats = threats(&g.world);
+    if g.world.rules.action && !blocking && threats.iter().any(|t| t.contains("BLOCK")) {
+        g.queued.push(Intent::Block(true));
+        true
+    } else if blocking && threats.is_empty() {
+        g.queued.push(Intent::Block(false));
+        true
+    } else {
+        false
+    }
+}
+
+/// `--demo` (or `OPENHERO_DEMO=1`): a tour that plays itself, looping
+/// through what the viewer can do, each part captioned in the log. Style
+/// changes it makes are not saved.
+#[derive(Resource, Default)]
+struct Demo {
+    part: Option<usize>,
+    since: f32,
+    beat: f32,
+}
+
+const DEMO_PART_SECONDS: f32 = 20.0;
+const DEMO_PARTS: [&str; 4] = [
+    "Demo 1/4: SWTOR's own combat. Classic camera, Tab targeting, and the one-button rotation (R) choosing each ability.",
+    "Demo 2/4: the opt-in action style. Free aim, hold to attack, and blocking a heavy blow to stagger the attacker.",
+    "Demo 3/4: the options screen. Every binding for keyboard, mouse and gamepad, and the combat style switch.",
+    "Demo 4/4: an original mannequin on the game's skeleton playing a real animation clip from your install (OPENHERO_CLIP), if one was given.",
+];
+
+fn demo(
+    time: Res<Time>,
+    mut demo: ResMut<Demo>,
+    mut game: ResMut<Game>,
+    mannequin: Option<Res<Mannequin>>,
+) {
+    let now = time.elapsed_secs();
+    let part = (now / DEMO_PART_SECONDS) as usize % DEMO_PARTS.len();
+    let g = &mut *game;
+    if demo.part != Some(part) {
+        // Leaving the options screen part: close it.
+        if demo.part == Some(2) && g.menu.open {
+            g.menu.toggle();
+        }
+        demo.part = Some(part);
+        demo.since = now;
+        demo.beat = now;
+        g.caption = DEMO_PARTS[part].to_string();
+        match part {
+            0 => {
+                set_style(g, false, false);
+                act(
+                    g,
+                    &Frame {
+                        pressed: vec![Action::TargetNearest],
+                        ..default()
+                    },
+                );
+            }
+            1 => {
+                set_style(g, true, false);
+                g.rig.pitch = -0.12;
+                g.repeat.press();
+            }
+            2 => {
+                set_style(g, false, false);
+                if !g.menu.open {
+                    g.menu.toggle();
+                }
+            }
+            _ => {
+                if mannequin.is_none() {
+                    g.log.push(
+                        "  (no clip given: set OPENHERO_GAME_DIR and OPENHERO_CLIP to see it)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    let beat = match part {
+        0 => 1.0,
+        2 => 0.8,
+        _ => 0.25,
+    };
+    if now - demo.beat < beat {
+        return;
+    }
+    demo.beat = now;
+    match part {
+        0 => act(
+            g,
+            &Frame {
+                pressed: vec![Action::TargetNearest, Action::Rotation],
+                ..default()
+            },
+        ),
+        1 => {
+            block_heavy_blows(g);
+        }
+        2 => {
+            g.menu.nav(Nav::Down, &mut g.mapper.profiles);
+        }
+        _ => {}
+    }
+}
+
 /// The scripted run for `OPENHERO_SHOT`: target, hold attack, press the
 /// rotation each GCD, then a screenshot and exit.
 fn scripted(
@@ -1353,18 +1481,7 @@ fn scripted(
             }
         }
         // Block a heavy blow aimed at us, to show the stagger.
-        3..=400
-            if g.world.rules.action
-                && threats(&g.world).iter().any(|t| t.contains("BLOCK"))
-                && !g.world.unit(PLAYER).is_some_and(|u| u.blocking) =>
-        {
-            g.queued.push(Intent::Block(true));
-        }
-        3..=400
-            if g.world.unit(PLAYER).is_some_and(|u| u.blocking) && threats(&g.world).is_empty() =>
-        {
-            g.queued.push(Intent::Block(false));
-        }
+        3..=400 if block_heavy_blows(g) => {}
         3..=400 if shot.frame.is_multiple_of(20) => {
             act(
                 g,

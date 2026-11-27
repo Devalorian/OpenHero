@@ -33,6 +33,16 @@ fn main() {
                 upright += 1;
             }
             lowest = lowest.min(y(foot) - y(pelvis));
+            if f == 0 && std::env::var("CLIP_BOUNDS").is_ok() {
+                let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+                for m in &world {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(m[3][k]);
+                        hi[k] = hi[k].max(m[3][k]);
+                    }
+                }
+                println!("  first frame bounds {lo:?} .. {hi:?}");
+            }
             highest = highest.max(y(head) - y(pelvis));
         }
         println!(

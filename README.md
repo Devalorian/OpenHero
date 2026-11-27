@@ -32,8 +32,10 @@ been checked against real game files, in [`docs/REFERENCES.md`](docs/REFERENCES.
 ## Status
 
 Early. The archive reader, input, cameras, targeting, the rotation helper and
-a deterministic combat simulation are in place and tested. A viewer runs
-them all on placeholder shapes; it draws nothing from the game yet.
+a deterministic combat simulation are in place and tested, along with
+readers for the game's models, skeletons, animation clips, areas and game
+data. A viewer runs them all on placeholder shapes, and can also show
+models, areas and animation clips from your own install.
 
 | Classic camera, tab target | Action camera, reticle target |
 |---|---|
@@ -44,6 +46,23 @@ them all on placeholder shapes; it draws nothing from the game yet.
 ```bash
 cargo run -p viewer --release
 ```
+
+### Running a release (Linux, including Bazzite)
+
+Download `openhero-linux-x64.zip` from the Releases page, unzip it, and
+run the viewer from its folder:
+
+```bash
+./openhero --demo
+```
+
+`--demo` plays a captioned tour on its own, looping: SWTOR's own combat
+with the one-button rotation, the opt-in action style with block and
+stagger, and the options screen. With an install (`OPENHERO_GAME_DIR`) it
+also shows a real animation clip from your files on an original mannequin
+(`OPENHERO_CLIP=<path or hash>`). Leave out `--demo` to play yourself.
+Bazzite and other immutable distributions need nothing installed: the
+build uses only the system's graphics, sound and input libraries.
 
 A practice arena: you (blue) and six enemies (red) that come back five
 seconds after they fall. Everything goes through the real input, targeting
