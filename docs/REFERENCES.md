@@ -166,7 +166,9 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   links. 14% of links name a link node instead, kept in a second map
   (field `...76683c66e`), whose only job is to jump to another node (field
   `...24cd478e`): how a conversation loops back to a hub. Through link
-  nodes, all but 10 of the 656,043 links reach a node. On the Jedi Knight ship
+  nodes, all but 10 of the 656,043 links reach a node. A node's speaker
+  is a game object reference: 308,237 of 309,939 name an object in the
+  global archives (the ship droid's is `npc.companion.jedi_knight.t7`). On the Jedi Knight ship
   droid's conversation every one of its 11 lines resolves in its string
   table (`/resources/en-us/str/cnv/...`, in the global text archive);
   checked by count and length only.

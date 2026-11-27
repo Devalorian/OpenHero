@@ -582,6 +582,31 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
 
 /// An area from the install: its rooms, assets and instances, read and
 /// checked (every instance's asset should be in the area's list).
+/// Every game object's id and name, from buckets and prototypes.
+fn object_names(i: &tor_vfs::Install) -> std::collections::HashMap<u64, String> {
+    use fmt_swtor::gom::{bucket, prototype};
+    let mut out = std::collections::HashMap::new();
+    for (h, _) in i.iter() {
+        let Some(Ok(head)) = i.read_hash_prefix(*h, 4) else {
+            continue;
+        };
+        if &head[..] != bucket::MAGIC && &head[..] != prototype::MAGIC {
+            continue;
+        }
+        let Some(Ok(bytes)) = i.read_hash(*h) else {
+            continue;
+        };
+        if &head[..] == bucket::MAGIC {
+            for n in bucket::read(&bytes).unwrap_or_default() {
+                out.insert(n.id, n.name.to_string());
+            }
+        } else if let Ok(n) = prototype::read(&bytes) {
+            out.insert(n.id, n.name.to_string());
+        }
+    }
+    out
+}
+
 /// Every conversation prototype in the install, decoded.
 fn conversations(i: &tor_vfs::Install) -> Vec<(String, fmt_swtor::cnv::Conversation)> {
     use fmt_swtor::gom::prototype;
@@ -632,6 +657,17 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
             .filter(|(_, c)| !c.nodes.is_empty() && c.starts().is_empty())
             .count();
         let link_nodes: usize = all.iter().map(|(_, c)| c.links.len()).sum();
+        let names = object_names(i);
+        let refs: Vec<u64> = all
+            .iter()
+            .flat_map(|(_, c)| &c.nodes)
+            .filter_map(|n| n.speaker)
+            .collect();
+        let named = refs.iter().filter(|r| names.contains_key(r)).count();
+        println!(
+            "speakers: {named} of {} speaker references name a game object",
+            refs.len()
+        );
         println!(
             "{} conversations, {nodes} nodes and {link_nodes} link nodes, {links} links \
              ({dangling} reach no node, even through link nodes), {lines} nodes with a line, \
@@ -656,6 +692,16 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
         c.nodes.len(),
         c.starts()
     );
+    let names = object_names(i);
+    let mut speakers: Vec<u64> = c.nodes.iter().filter_map(|n| n.speaker).collect();
+    speakers.sort_unstable();
+    speakers.dedup();
+    for s in &speakers {
+        println!(
+            "  speaker {s:016x} = {}",
+            names.get(s).map_or("(not found)", String::as_str)
+        );
+    }
     for (from, to) in &c.links {
         println!("  {from:>4} => {to} (link)");
     }
@@ -684,7 +730,11 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
             "  {:>4} -> {:?}  speaker {}  {line}",
             n.id,
             n.next,
-            n.speaker.map_or("-".to_string(), |s| format!("{s:016x}"))
+            n.speaker
+                .map_or("-".to_string(), |s| names.get(&s).map_or_else(
+                    || format!("{s:016x}"),
+                    |n| n.rsplit('.').next().unwrap_or(n).to_string()
+                ))
         );
     }
 }
