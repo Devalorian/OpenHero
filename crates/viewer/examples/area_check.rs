@@ -54,7 +54,10 @@ fn main() {
             let talk = catalog
                 .conversation_for_spawner(&install, s)
                 .map(|(name, c)| format!("{name} ({} nodes)", c.nodes.len()))
-                .unwrap_or_else(|e| format!("none: {e}"));
+                .unwrap_or_else(|e| match e.strip_prefix("dynamic conversation: ") {
+                    Some(detail) => format!("dynamic: {detail}"),
+                    None => format!("none: {e}"),
+                });
             let slot = s
                 .encounter
                 .as_ref()

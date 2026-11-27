@@ -320,6 +320,7 @@ fn conversation_spec_for_spawner_from(
         SpawnerKind::Placeable => "plc.",
     };
     let mut problems = vec![];
+    let mut dynamic = None;
     for row in rows {
         let Some(record_name) = object_field(row, SPAWNED_FQN)
             .and_then(as_text)
@@ -338,7 +339,14 @@ fn conversation_spec_for_spawner_from(
             Ok(record) => {
                 let spec = match spawner.kind {
                     SpawnerKind::Creature => conversation_specs(&record).into_iter().next(),
-                    SpawnerKind::Placeable => placeable_conversation_from(source, &record),
+                    SpawnerKind::Placeable => match placeable_conversation_from(source, &record) {
+                        PlaceableConversation::Single(spec) => Some(spec),
+                        PlaceableConversation::Dynamic { choices } => {
+                            dynamic.get_or_insert(choices);
+                            None
+                        }
+                        PlaceableConversation::None => None,
+                    },
                 };
                 if let Some(spec) = spec {
                     return Ok(spec);
@@ -347,28 +355,70 @@ fn conversation_spec_for_spawner_from(
             Err(problem) => problems.push(problem),
         }
     }
-    Err(if problems.is_empty() {
-        format!("no {prefix} conversation link in the spawner rows")
-    } else {
+    Err(if !problems.is_empty() {
         problems.join("; ")
+    } else if let Some(choices) = dynamic {
+        let noun = if choices == 1 { "choice" } else { "choices" };
+        format!(
+            "dynamic conversation: {choices} conditional Play Conversation {noun}; \
+             game-state selection required"
+        )
+    } else {
+        format!("no {prefix} conversation link in the spawner rows")
     })
 }
 
-fn placeable_conversation_from(source: &dyn PrototypeSource, record: &Fields) -> Option<String> {
+/// A single placeable link, a set of conditional conversations that needs
+/// game state to choose one, or no conversation-bearing program at all.
+enum PlaceableConversation {
+    Single(String),
+    Dynamic { choices: usize },
+    None,
+}
+
+fn placeable_conversation_from(
+    source: &dyn PrototypeSource,
+    record: &Fields,
+) -> PlaceableConversation {
     if let Some(spec) = field(record, PLACEABLE_CONVERSATION)
         .and_then(spec_from_value)
         .filter(|spec| !spec.is_empty())
     {
-        return Some(spec);
+        return PlaceableConversation::Single(spec);
     }
-    let program = field(record, PLACEABLE_PROGRAM)
+    let Some(program) = field(record, PLACEABLE_PROGRAM)
         .and_then(as_id)
-        .filter(|id| *id != 0)?;
-    let program = source.fields_by_id(program).ok()?;
-    let events = field(&program, HYD_EVENTS)?;
-    let on_use = map_value(events, "On Use")?;
-    let mut actions = vec![];
-    unguarded_actions(on_use, &mut actions);
+        .filter(|id| *id != 0)
+    else {
+        return PlaceableConversation::None;
+    };
+    let Ok(program) = source.fields_by_id(program) else {
+        return PlaceableConversation::None;
+    };
+    let Some(events) = field(&program, HYD_EVENTS) else {
+        return PlaceableConversation::None;
+    };
+    let Some(on_use) = map_value(events, "On Use") else {
+        return PlaceableConversation::None;
+    };
+    let mut all_actions = vec![];
+    actions_below(on_use, &mut all_actions);
+    let all_specs = action_specs(all_actions);
+    if all_specs.is_empty() {
+        return PlaceableConversation::None;
+    }
+    let mut unguarded = vec![];
+    unguarded_actions(on_use, &mut unguarded);
+    let unguarded_specs = action_specs(unguarded);
+    match unguarded_specs.as_slice() {
+        [spec] => PlaceableConversation::Single(spec.clone()),
+        _ => PlaceableConversation::Dynamic {
+            choices: all_specs.len(),
+        },
+    }
+}
+
+fn action_specs<'a>(actions: impl IntoIterator<Item = &'a Value>) -> Vec<String> {
     let mut specs: Vec<String> = actions
         .into_iter()
         .filter(|action| {
@@ -380,7 +430,7 @@ fn placeable_conversation_from(source: &dyn PrototypeSource, record: &Fields) ->
         .collect();
     specs.sort();
     specs.dedup();
-    (specs.len() == 1).then(|| specs.remove(0))
+    specs
 }
 
 fn conversation_for_spawner_from(
@@ -1083,6 +1133,64 @@ mod tests {
         let (name, conversation) = conversation_for_spawner_from(&source, &spawner).unwrap();
         assert_eq!(name, "cnv.ship.direct");
         assert_eq!(conversation.nodes.len(), 1);
+    }
+
+    #[test]
+    fn a_guarded_placeable_conversation_is_reported_as_dynamic() {
+        let placeable_id = 0xe000_0000_0000_0104;
+        let program_id = 0xe000_0000_0000_0204;
+        let action = object(vec![
+            (HYD_ACTION, Value::Str("Play Conversation".into())),
+            (HYD_ARGUMENT, Value::Str("cnv.ship.dynamic".into())),
+        ]);
+        let guarded = object(vec![
+            (
+                HYD_GROUP_CONDITION,
+                object(vec![(HYD_GUARDS[0], Value::List(vec![Value::Int(1)]))]),
+            ),
+            (HYD_GROUP_ACTIONS, Value::List(vec![action])),
+        ]);
+        let on_use = object(vec![(HYD_EVENT_GROUPS, Value::List(vec![guarded]))]);
+        let program = fields(vec![(
+            HYD_EVENTS,
+            Value::Map(vec![(Value::Str("On Use".into()), on_use)]),
+        )]);
+        let mut by_name = HashMap::new();
+        by_name.insert(
+            "spn.ship.dynamic".into(),
+            fields(vec![(
+                SPAWNER_ROWS,
+                Value::List(vec![spawner_row("plc.ship.dynamic", placeable_id)]),
+            )]),
+        );
+        let mut by_id = HashMap::new();
+        by_id.insert(
+            placeable_id,
+            (
+                "plc.ship.dynamic".into(),
+                fields(vec![(PLACEABLE_PROGRAM, Value::Ref(program_id))]),
+            ),
+        );
+        by_id.insert(program_id, ("hyd.ship.dynamic".into(), program));
+        let source = FixtureSource { by_name, by_id };
+        let spawner = Spawner {
+            name: "dynamic".into(),
+            path: "\\spn\\ship\\dynamic.spn_p".into(),
+            fqn: "spn.ship.dynamic".into(),
+            kind: SpawnerKind::Placeable,
+            encounter: None,
+            position: [0.0; 3],
+            heading: 0.0,
+        };
+        let error = conversation_for_spawner_from(&source, &spawner).unwrap_err();
+        assert!(
+            error.contains("dynamic conversation: 1 conditional"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("game-state selection required"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
