@@ -300,8 +300,12 @@ Agreed next work, in order (what the first vertical slices need first):
 2. **Animations**: the `.jba` reader is checked against real clips (all
    read, named, smooth), and skeletons' rest poses and inverse bind
    matrices are decoded (`gr2::Model::world_transforms`, checked on every
-   bone of 24 real skeletons). Next: a clip playing on a skeleton, its
-   bones matched by name, checked numerically.
+   bone of 24 real skeletons). Clips match skeletons by bone name (all
+   102 of a humanoid clip's bones) and their translations are 1,000x the
+   skeleton's unit. Next: settle the clips' rotation frame (likely the
+   animation middleware's own, which the community importers convert),
+   checked numerically against a clip known to hold the rest pose, then
+   playback in the viewer.
 3. **The faithful combat model, continued** (paused here): `sim::resolve`
    resolves attacks as SWTOR does with seeded rolls; the GOM reader gives
    each ability's cooldown, costs, range and direct-damage parameters, and

@@ -128,6 +128,16 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   and fingers in the middle of blocks, not at block edges, as fast gestures
   are, not as misread keys would be. `tor scan` tries the reader on an
   install's clips; `examples/jba_check` measures smoothness.
+- **Clips on skeletons**: humanoid skeletons are
+  `/resources/art/dynamic/spec/<body>new_skeleton.gr2` (`bfa`, `bfb`,
+  `bfn`, `bfs`, `bma`, `bmf`, `bmn`, `bms`; 137 bones for `bma`). Every
+  clip bone (102 of 102, in all 30 clips) has a skeleton bone of the same
+  name, and clip translations are 1,000 times the skeleton's unit (three
+  clips at exactly 1000.0), so about centimetres. Not yet settled: how
+  clip rotations relate to the skeleton's frames; first frames compared
+  with the rest pose under the obvious conventions don't agree (median
+  over 20 degrees), which may only mean those frames aren't the rest pose.
+  `examples/clip_fit` makes these comparisons.
 
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),
 the 64-bit client's archives, and every other format.
