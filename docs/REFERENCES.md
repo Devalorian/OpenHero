@@ -183,7 +183,17 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   starts (order, chance, or a condition elsewhere) is not known yet.
   `Conversation::start` picks the first start whose quest conditions hold,
   else the first unconditioned one; on the droid's conversation that is
-  node 201 at its quest step and node 95 otherwise (`tor cnv --at`). On the Jedi Knight ship
+  node 201 at its quest step and node 95 otherwise (`tor cnv --at`).
+- **Quests**: a quest holds branches (`...05a2a6d3`), a branch numbered
+  steps (`...05a2a6d1`, number `...308a9b02`), a step tasks
+  (`...05a2a6d0`), and each task a state value (`...4164287098`) and its
+  own id (the quest's id shifted 16 bits, plus an index). The value a
+  conversation's quest condition names is a task's state value: the ship
+  droid's main node needs its quest at step 11 of 17, the one step
+  holding that value (`fmt_swtor::qst`). Over 8,735 quests (35,665 steps),
+  19,852 of 20,700 condition values across all conversations name a state
+  their quest has; 782 do not (perhaps in parts of quests not read yet),
+  and 66 name quests outside the archives read. On the Jedi Knight ship
   droid's conversation every one of its 11 lines resolves in its string
   table (`/resources/en-us/str/cnv/...`, in the global text archive);
   checked by count and length only.

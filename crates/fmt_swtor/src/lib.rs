@@ -27,6 +27,7 @@ pub mod gr2;
 pub mod jba;
 pub mod mat;
 pub mod math;
+pub mod qst;
 pub mod stb;
 pub mod wwise;
 

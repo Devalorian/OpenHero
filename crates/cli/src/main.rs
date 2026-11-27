@@ -527,6 +527,15 @@ fn show_name(show: Option<&str>, name: &str, id: u64) -> bool {
     })
 }
 
+/// A dump limit from the environment (`GOM_DEPTH`, `GOM_ITEMS`), else
+/// `default`.
+fn limit(var: &str, default: usize) -> usize {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
     use fmt_swtor::gom::fields::{Field, Value};
     fn line(v: &Value) -> String {
@@ -552,9 +561,9 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
                 indent = depth * 2
             );
             match &f.value {
-                Value::Object(inner) if depth < 3 => walk(inner, depth + 1),
-                Value::List(items) if depth < 3 => {
-                    for item in items.iter().take(8) {
+                Value::Object(inner) if depth < limit("GOM_DEPTH", 3) => walk(inner, depth + 1),
+                Value::List(items) if depth < limit("GOM_DEPTH", 3) => {
+                    for item in items.iter().take(limit("GOM_ITEMS", 8)) {
                         match item {
                             Value::Object(inner) => walk(inner, depth + 1),
                             other => println!(
@@ -566,8 +575,8 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
                         }
                     }
                 }
-                Value::Map(entries) if depth < 3 => {
-                    for (k, v) in entries.iter().take(8) {
+                Value::Map(entries) if depth < limit("GOM_DEPTH", 3) => {
+                    for (k, v) in entries.iter().take(limit("GOM_ITEMS", 8)) {
                         println!(
                             "  {:indent$}{} =>  {}",
                             "",
@@ -578,7 +587,7 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
                         match v {
                             Value::Object(inner) => walk(inner, depth + 2),
                             Value::List(items) => {
-                                for item in items.iter().take(8) {
+                                for item in items.iter().take(limit("GOM_ITEMS", 8)) {
                                     match item {
                                         Value::Object(inner) => walk(inner, depth + 2),
                                         other => println!(
@@ -649,6 +658,32 @@ fn object_names(i: &tor_vfs::Install) -> std::collections::HashMap<u64, String> 
             }
         } else if let Ok(n) = prototype::read(&bytes) {
             out.insert(n.id, n.name.to_string());
+        }
+    }
+    out
+}
+
+/// Every quest in the install's buckets, decoded, by id.
+fn quests(i: &tor_vfs::Install) -> std::collections::HashMap<u64, fmt_swtor::qst::Quest> {
+    use fmt_swtor::gom::bucket;
+    let mut out = std::collections::HashMap::new();
+    for (h, _) in i.iter() {
+        let Some(Ok(head)) = i.read_hash_prefix(*h, 4) else {
+            continue;
+        };
+        if &head[..] != bucket::MAGIC {
+            continue;
+        }
+        let Some(Ok(bytes)) = i.read_hash(*h) else {
+            continue;
+        };
+        for n in bucket::read(&bytes).unwrap_or_default() {
+            if n.kind() != "qst" {
+                continue;
+            }
+            if let Some(q) = n.decode().ok().and_then(|f| fmt_swtor::qst::read(&f)) {
+                out.insert(n.id, q);
+            }
         }
     }
     out
@@ -741,6 +776,27 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
              {both} both, {other} other conditions only, {neither} none at all \
              ({sole} of them a conversation's only start); \
              {rootless} conversations without a root"
+        );
+        let quests = quests(i);
+        let (mut found, mut missing_quest, mut missing_state) = (0, 0, 0);
+        for q in all
+            .iter()
+            .flat_map(|(_, c)| &c.nodes)
+            .flat_map(|n| &n.quests)
+        {
+            for state in &q.steps {
+                match quests.get(&q.quest) {
+                    None => missing_quest += 1,
+                    Some(quest) if quest.has_state(*state) => found += 1,
+                    Some(_) => missing_state += 1,
+                }
+            }
+        }
+        let steps: usize = quests.values().map(|q| q.steps().count()).sum();
+        println!(
+            "quests: {} read, {steps} steps; conversation quest conditions: {found} name a state \
+             their quest has, {missing_state} one it lacks, {missing_quest} a quest not read",
+            quests.len()
         );
         println!(
             "{} conversations, {nodes} nodes and {link_nodes} link nodes, {links} links \
