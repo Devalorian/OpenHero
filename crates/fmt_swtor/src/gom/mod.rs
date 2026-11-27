@@ -21,6 +21,7 @@
 
 pub mod bucket;
 pub mod fields;
+pub mod known;
 pub mod prototype;
 pub mod schema;
 

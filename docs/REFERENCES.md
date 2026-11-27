@@ -72,6 +72,16 @@ Against `swtor_main_systemgenerated_gom_1.tor` (whole) and samples of
   objects don't yet), and every one of the 40,917 fields whose id the
   schema defines has exactly the type the schema gives it (none differ);
   13,708 more fields use ids the schema doesn't list.
+- **The whole of `swtor_main_global_1.tor`** (500 buckets, 17,081
+  prototypes): 656,518 objects decode (131,100 abilities, 123,839 items,
+  51,634 NPCs, 10,407 conversations, 8,767 quests...); 845 don't (mostly
+  `pth` paths). 6,956,534 fields agree with the schema's type; none differ.
+- **Field meanings** (`fmt_swtor::gom::known`): four Jedi abilities' ids
+  equal their Global IDs on Jedipedia's database; their tooltip cooldown,
+  Force or Focus cost and range (looked up by hand) are each exactly one
+  decoded field, and those fields hold the same type and plausible values
+  across all 131,061 abilities (cooldowns of 15, 30, 1.5, 12 s; ranges of
+  30 m and 4 m). Range is stored in units of 10 m, the `.gr2` scale.
 - **Not yet known**: field and class names (not in the client files; the
   schema knows fields only by id and type), what each field means, the
   header ids, prototypes' field layout, and `pth` objects. Jedipedia's File

@@ -429,8 +429,10 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
     }
     fn walk(fields: &[Field], depth: usize) {
         for f in fields {
+            let named =
+                fmt_swtor::gom::known::name(f.id).map_or(String::new(), |n| format!(" ({n})"));
             println!(
-                "  {:indent$}{:016x} type {:#04x}: {}",
+                "  {:indent$}{:016x}{named} type {:#04x}: {}",
                 "",
                 f.id,
                 f.kind,
@@ -451,5 +453,11 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
         }
     }
     println!("{name} ({id:016x}), class value {}:", f.class);
+    if name.starts_with("abl.") {
+        println!(
+            "  as an ability: {:?}",
+            fmt_swtor::gom::known::Ability::from_fields(f)
+        );
+    }
     walk(&f.fields, 0);
 }

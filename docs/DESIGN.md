@@ -300,9 +300,10 @@ Agreed next work, in order:
    regeneration, the GCD's alacrity tiers, threat, and above all each
    ability's numbers from the game's own data. The GOM reader
    (`fmt_swtor::gom`) now finds every ability and decodes every field,
-   checked against the schema's types. Next: what the fields mean (an
-   ability wires up effects; the numbers are in the effect objects it
-   references), named by hand against Jedipedia's File Reader.
+   checked against the schema's types, and reads an ability's cooldown,
+   costs and range (`gom::known::Ability`), matched against Jedipedia's
+   tooltips. Next: damage and healing, which live in the effect objects an
+   ability references; then building the sim's abilities from this data.
 2. **Area and room reader** (`fmt_swtor::area`): rooms, terrain heightmaps,
    placed objects, informed by how STE2 fits them together.
 3. **More archive checks** against the dump's animation archives (the
