@@ -169,11 +169,14 @@ fn conversation_specs(fields: &fmt_swtor::gom::fields::Fields) -> Vec<String> {
     if let Some(value) = field(fields, NPC_CONVERSATION) {
         if let Some(id) = as_id(value).filter(|id| *id != 0) {
             specs.push(format!("{id:016x}"));
-        } else if let Some(name) = as_text(value) {
+        } else if let Some(name) = as_text(value).filter(|name| !name.is_empty()) {
             specs.push(name.to_string());
         }
     }
-    if let Some(name) = field(fields, CONVERSATION_NAME).and_then(as_text) {
+    if let Some(name) = field(fields, CONVERSATION_NAME)
+        .and_then(as_text)
+        .filter(|name| !name.is_empty())
+    {
         specs.push(name.to_string());
     }
     specs
@@ -193,16 +196,16 @@ pub fn conversation_spec_for_spawner(
         .ok_or_else(|| "spawner has no spawn rows".to_string())?;
     let mut problems = vec![];
     for row in rows {
-        let npc_name = object_field(row, SPAWNED_FQN)
+        let Some(npc_name) = object_field(row, SPAWNED_FQN)
             .and_then(as_text)
-            .filter(|name| name.starts_with("npc."));
+            .filter(|name| name.starts_with("npc."))
+        else {
+            continue;
+        };
         let npc_id = object_field(row, SPAWNED_ID).and_then(as_id);
         let npc = match npc_id {
             Some(id) if id != 0 => fields_by_id(install, id),
-            _ => match npc_name {
-                Some(name) => fields_by_name(install, name),
-                None => continue,
-            },
+            _ => fields_by_name(install, npc_name),
         };
         match npc {
             Ok(npc) => {
