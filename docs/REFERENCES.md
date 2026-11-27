@@ -23,8 +23,6 @@ been checked against real game files. No game data is in this repository.
 | [SWTOR-Slicers/Granny2-Plug-In-Blender-2.8x](https://github.com/SWTOR-Slicers/Granny2-Plug-In-Blender-2.8x) | GPL-3.0 | how `.gr2` models are laid out (described, never copied) |
 | [UltimaKaosXIII/STE2](https://github.com/UltimaKaosXIII/STE2) | none | how areas, room `.dat` files and heightmaps fit together |
 | [ValkovAzranaeth/UE4_SWTOR_SHADERS.MATERIALS.MF](https://github.com/ValkovAzranaeth/UE4_SWTOR_SHADERS.MATERIALS.MF) | none | how SWTOR's shaders combine their texture maps |
-| SWTOR Mod Manager 1.0.5 (shared by the owner) | | that archives also live in `swtor/retailclient/`, and that current clients bundle a zstd decoder |
-| A dump of the 32-bit client's `.tor` files (shared by the owner) | game data | checking the readers; read in byte ranges, kept out of the repository |
 
 ## Checked against real files
 
