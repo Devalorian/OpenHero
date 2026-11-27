@@ -66,7 +66,7 @@ fn main() {
     )
     .add_systems(
         Update,
-        (read_input, aim, sync, hud, cursor, spin, play_clip).chain(),
+        (read_input, aim, sync, hud, cursor, spin, play_clip, speak).chain(),
     )
     .add_systems(FixedUpdate, step);
     if let Some(path) = shot {
@@ -267,6 +267,11 @@ struct TargetMarker;
 
 struct Talk {
     walk: viewer::talk::Walk,
+    /// The conversation's name, and its own voice bank if the install has it.
+    name: String,
+    bank: Option<Vec<u8>>,
+    /// The node last voiced, so each is spoken once.
+    voiced: Option<i64>,
     speakers: std::collections::HashMap<u64, String>,
     /// Per node: its line's text, shown only with `OPENHERO_CNV_TEXT=1`;
     /// otherwise a stand-in with the line's number and length.
@@ -535,8 +540,23 @@ fn report_conversation(game: &mut Game) {
                 .iter()
                 .map(|(k, v)| (*k, v.rsplit('.').next().unwrap_or(v).to_string()))
                 .collect();
+            let bank = install
+                .read(&fmt_swtor::cnv::voice_bank_path("en-us", &name))
+                .and_then(|b| b.ok())
+                .map(|b| b.to_vec());
+            game.log.push(format!(
+                "  voice bank: {}",
+                if bank.is_some() {
+                    "found"
+                } else {
+                    "not in the install"
+                }
+            ));
             game.talk = Some(Talk {
                 walk: viewer::talk::Walk::new(c.clone(), id),
+                name: name.clone(),
+                bank,
+                voiced: None,
                 speakers,
                 lines,
             });
@@ -774,6 +794,51 @@ fn setup(
         Visibility::Hidden,
         Reticle,
     ));
+}
+
+/// Voices each conversation node once, as it is reached: its sound from the
+/// conversation's bank, turned into Ogg Vorbis and played. The player's
+/// gender picks between `_m` and `_f` sounds (male until characters exist).
+fn speak(mut commands: Commands, mut game: ResMut<Game>, mut sources: ResMut<Assets<AudioSource>>) {
+    let g = &mut *game;
+    let Some(t) = &mut g.talk else { return };
+    if t.voiced == t.walk.at {
+        return;
+    }
+    t.voiced = t.walk.at;
+    let Some(node) = t.walk.at else { return };
+    let Some(bank) = &t.bank else { return };
+    let Ok(sounds) = fmt_swtor::acb::read(bank) else {
+        println!("voice bank unreadable");
+        return g.log.push("voice bank unreadable".into());
+    };
+    let wanted = fmt_swtor::cnv::voice_entries(&t.name, node, false);
+    let Some(sound) = wanted
+        .iter()
+        .find_map(|w| sounds.iter().find(|s| s.name == w))
+    else {
+        let names: Vec<&str> = sounds.iter().take(2).map(|s| s.name).collect();
+        let msg = format!(
+            "voice: node {node} has none (wanted {}, bank has e.g. {names:?})",
+            wanted[0]
+        );
+        println!("{msg}");
+        return g.log.push(msg);
+    };
+    match fmt_swtor::wwise::to_ogg(sound.bytes) {
+        Ok(ogg) => {
+            let msg = format!("voice: node {node}, {} KB", ogg.len() / 1024);
+            println!("{msg}");
+            g.log.push(msg);
+            let source = sources.add(AudioSource { bytes: ogg.into() });
+            commands.spawn((AudioPlayer(source), PlaybackSettings::DESPAWN));
+        }
+        Err(e) => {
+            let msg = format!("voice: node {node}: {e}");
+            println!("{msg}");
+            g.log.push(msg);
+        }
+    }
 }
 
 /// Keys while a conversation is open: 1-9 pick a choice, Space continues

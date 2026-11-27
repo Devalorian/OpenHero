@@ -42,7 +42,7 @@ jobs:
           mkdir -p "$dir/data"
           cp "target/release/openhero${{ matrix.exe }}" "target/release/tor${{ matrix.exe }}" "$dir/"
           cp -r data/profiles data/rotations "$dir/data/"
-          cp README.md LICENSE "$dir/"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "$dir/"
           if [ "${{ runner.os }}" = "Windows" ]; then 7z a "$dir.zip" "$dir"; else zip -r "$dir.zip" "$dir"; fi
       - uses: actions/upload-artifact@v4
         with:

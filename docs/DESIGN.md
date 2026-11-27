@@ -286,6 +286,19 @@ do it.**
   personal records are never rewritten.
 - **Per character, opt in or out**, so a character can play a story fresh.
 
+## 11. Later: a ConsolePort-style default for gamepads
+
+The owner's wish: the default gamepad scheme should follow the one the
+ConsolePort add-on gives World of Warcraft, as the scheme players of a
+tab-target MMO on a pad already know. In our words, its shape: face
+buttons and the d-pad hold abilities, triggers and shoulders act as
+modifiers that switch which set the face buttons fire, and menus, the
+interface and conversation choices are driven by the pad itself rather
+than a mouse. Our profiles already bind chorded bars (`input` crate);
+this would become the shipped default for the faithful style, with the
+current layout kept as an option. Not started; checked against the
+add-on's own documentation when it is.
+
 ## Queue
 
 Agreed next work, in order (what the first vertical slices need first):
@@ -350,7 +363,8 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    node from the quest log (`sim::quests`), checked on the droid: its
    main node at its quest's step 11, a short line otherwise. It plays
    node to node with choices (`talk::Walk`; text only with
-   `OPENHERO_CNV_TEXT=1`). Next: voice from the node's bank and sound,
+   `OPENHERO_CNV_TEXT=1`) and voices each node from the conversation's
+   own bank. Next: the droid's shared-bank sounds (bank plus sound id),
    then the dialogue wheel and cameras.
 3. **The player character**: body, head and armour assembled from parts,
    animated with real `.jba` clips.

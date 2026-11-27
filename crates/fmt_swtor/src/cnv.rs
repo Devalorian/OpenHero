@@ -149,6 +149,30 @@ impl Conversation {
     }
 }
 
+/// The voice bank of a conversation's own voiced lines:
+/// `/resources/<language>/bnk2/<name, dots as underscores>.acb`. Checked on a
+/// flashpoint conversation: all 15 of its bank's sounds are named for its
+/// nodes with lines. Some speakers (the ship droid) use a shared bank and a
+/// sound id instead ([`Node::voice_bank`], [`Node::sound`]), not mapped yet.
+pub fn voice_bank_path(language: &str, conversation: &str) -> String {
+    format!(
+        "/resources/{language}/bnk2/{}.acb",
+        conversation.replace('.', "_")
+    )
+}
+
+/// A node's sound in its conversation's bank: `<bank name>_<node>_<m|f>.wem`,
+/// the letter for the player character's gender. Returns both, the one
+/// for `female` first, as a bank may hold only one of them.
+pub fn voice_entries(conversation: &str, node: i64, female: bool) -> [String; 2] {
+    let base = format!("{}_{node}", conversation.replace('.', "_"));
+    let (first, second) = if female { ("f", "m") } else { ("m", "f") };
+    [
+        format!("{base}_{first}.wem"),
+        format!("{base}_{second}.wem"),
+    ]
+}
+
 fn get(fields: &[Field], id: u64) -> Option<&Value> {
     fields.iter().find(|f| f.id == id).map(|f| &f.value)
 }
@@ -435,5 +459,20 @@ mod tests {
         // Otherwise the first unconditioned start in the root's order.
         assert_eq!(at(Some(5)), Some(2));
         assert_eq!(at(None), Some(2));
+    }
+
+    #[test]
+    fn voice_files_follow_the_conversation_name() {
+        assert_eq!(
+            voice_bank_path("en-us", "cnv.qtr.1x3.event"),
+            "/resources/en-us/bnk2/cnv_qtr_1x3_event.acb"
+        );
+        assert_eq!(
+            voice_entries("cnv.a.b", 29, true),
+            [
+                "cnv_a_b_29_f.wem".to_string(),
+                "cnv_a_b_29_m.wem".to_string()
+            ]
+        );
     }
 }

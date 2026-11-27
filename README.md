@@ -127,7 +127,8 @@ An area from your install can be assembled in the viewer by its id:
 `OPENHERO_CNV=<conversation name or id>` reports where a conversation
 starts for your saved quest progress (`quests.txt` in the settings folder;
 `OPENHERO_QUEST_STEP=<n>` puts its quests at step n), then plays it:
-number keys pick a choice, Space continues, Esc closes. Lines show as
+number keys pick a choice, Space continues, Esc closes, and each line is
+voiced from your install where its conversation has its own voice bank. Lines show as
 their number and length unless `OPENHERO_CNV_TEXT=1`, which shows the
 text from your install. `tor cnv` shows a conversation's whole structure. `tor area <area id>` reads and checks an area's files.
 

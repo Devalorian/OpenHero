@@ -204,5 +204,16 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   table (`/resources/en-us/str/cnv/...`, in the global text archive);
   checked by count and length only.
 
+- **Voice**: Wwise Vorbis `.wem` becomes standard Ogg Vorbis through the
+  `ww2ogg` crate (a Rust port of hcs's ww2ogg, BSD-3-Clause; notice in
+  THIRD_PARTY_NOTICES.md), checked in memory on every sound of six voice
+  banks (158 of 158 convert and validate; `examples/wem_check`, numbers
+  only). A conversation's own voiced lines are in
+  `/resources/<lang>/bnk2/<conversation name, dots as underscores>.acb`,
+  each named `<that name>_<node>_<m|f>.wem`: in a flashpoint
+  conversation's bank, all 15 sounds name nodes with lines. Some speakers
+  (the ship droid) use a shared bank and a sound id instead, not mapped
+  yet. The viewer voices each node as it is reached.
+
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),
 the 64-bit client's archives, and every other format.

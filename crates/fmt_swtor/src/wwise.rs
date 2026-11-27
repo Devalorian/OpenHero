@@ -1,9 +1,10 @@
 //! Wwise sound banks (`.bnk`) and sounds (`.wem`), the containers SWTOR's
 //! voice, music and effects ship in (`bnk2/`, and `.wem` files on their
-//! own). This reads the containers only: which sounds a bank holds, where
-//! each one's bytes are, and what a sound's format is. Decoding the audio
-//! itself (Wwise's own Vorbis, ADPCM, Opus) is left to a tool built for it,
-//! such as vgmstream, which turns a `.wem` or a whole `.bnk` into `.wav`.
+//! own). This reads the containers: which sounds a bank holds, where each
+//! one's bytes are, and what a sound's format is. Wwise's own Vorbis is
+//! turned into standard Ogg Vorbis by [`to_ogg`], through the `ww2ogg`
+//! crate (a Rust port of hcs's ww2ogg, BSD-3-Clause); any player of Ogg
+//! Vorbis can then play it. Other codecs (ADPCM, Opus) are not handled.
 //!
 //! A bank is a run of chunks, each a four-letter tag, a little-endian
 //! length and its bytes:
@@ -126,6 +127,28 @@ fn tag_text(tag: [u8; 4]) -> String {
 
 /// One chunk of a bank or a sound: its tag, and where its bytes are in the
 /// file.
+/// A Wwise Vorbis `.wem` as standard Ogg Vorbis, checked as it is made.
+/// Tries the standard codebooks, then aoTuV's, and keeps the first output
+/// that validates.
+pub fn to_ogg(wem: &[u8]) -> Result<Vec<u8>, String> {
+    use ww2ogg::{CodebookLibrary, WwiseRiffVorbis};
+    let mut last = String::from("no codebooks to try");
+    for books in [
+        CodebookLibrary::default_codebooks,
+        CodebookLibrary::aotuv_codebooks,
+    ] {
+        let books = books().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        let made = WwiseRiffVorbis::new(std::io::Cursor::new(wem), books)
+            .and_then(|mut c| c.generate_ogg(&mut out));
+        match made.and_then(|_| ww2ogg::validate(&out)) {
+            Ok(_) => return Ok(out),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     pub tag: [u8; 4],
