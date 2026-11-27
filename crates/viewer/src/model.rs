@@ -161,18 +161,37 @@ pub fn area_models(
     Ok((area, placed, problems))
 }
 
-/// A creature spawner the area data places. `position` is in metres and
-/// `heading` is the spawner's forward direction about the vertical.
+/// The two kinds of spawner the area data places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnerKind {
+    Creature,
+    Placeable,
+}
+
+/// An encounter spawner's slot: the encounter record and the key its map
+/// uses to name the actual spawner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncounterSlot {
+    pub fqn: String,
+    pub slot: String,
+}
+
+/// A spawner the area data places. `position` is in metres and `heading` is
+/// the spawner's forward direction about the vertical. `fqn` is the record
+/// the room names, or the encounter record when `encounter` is set.
 pub struct Spawner {
     pub name: String,
     pub path: String,
+    pub fqn: String,
+    pub kind: SpawnerKind,
+    pub encounter: Option<EncounterSlot>,
     pub position: [f32; 3],
     pub heading: f32,
 }
 
-/// Every creature spawner in an area's rooms, with its authored transform.
-/// The spawner's name is the last part of its asset path, without `.spn_c`;
-/// this is the only name the client-side area data carries.
+/// Every creature and placeable spawner in an area's rooms, with its
+/// authored transform. A spawner path can name a record directly or a slot
+/// inside an encounter; both are kept so the caller can follow the data link.
 pub fn area_spawners(install: &tor_vfs::Install, area_id: &str) -> Result<Vec<Spawner>, String> {
     use fmt_swtor::area::{read_area, read_room};
     let base = format!("/resources/world/areas/{area_id}");
@@ -196,16 +215,27 @@ pub fn area_spawners(install: &tor_vfs::Install, area_id: &str) -> Result<Vec<Sp
             let Some(path) = area.asset(inst.asset) else {
                 continue;
             };
-            if !path.to_ascii_lowercase().ends_with(".spn_c") {
+            let Some(kind) = spawner_kind(path) else {
+                continue;
+            };
+            if kind == SpawnerKind::Placeable && inst.parent().is_some_and(|p| p != 0) {
                 continue;
             }
             let Some((at, turn)) = world_transform(&objects, inst.id) else {
                 continue;
             };
+            let parent_path = inst
+                .parent()
+                .and_then(|id| objects.get(&id))
+                .and_then(|parent| area.asset(parent.asset));
+            let (name, fqn, encounter) = spawner_identity(path, parent_path);
             let forward = turn * Vec3::Z;
             out.push(Spawner {
-                name: spawner_name(path),
+                name,
                 path: path.to_string(),
+                fqn,
+                kind,
+                encounter,
                 position: (at * GR2_TO_METRES).to_array(),
                 heading: forward.x.atan2(forward.z),
             });
@@ -215,13 +245,91 @@ pub fn area_spawners(install: &tor_vfs::Install, area_id: &str) -> Result<Vec<Sp
     Ok(out)
 }
 
-fn spawner_name(path: &str) -> String {
-    let leaf = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    let stem = leaf
-        .strip_suffix(".spn_c")
-        .or_else(|| leaf.strip_suffix(".SPN_C"))
-        .unwrap_or(leaf);
-    stem.rsplit(':').next().unwrap_or(stem).to_string()
+fn spawner_kind(path: &str) -> Option<SpawnerKind> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".spn_c") {
+        Some(SpawnerKind::Creature)
+    } else if lower.ends_with(".spn_p") {
+        Some(SpawnerKind::Placeable)
+    } else {
+        None
+    }
+}
+
+/// The record a spawner path names, plus the encounter slot when the path
+/// carries `slot:encounter` or `encounter:slot`.
+fn spawner_identity(
+    path: &str,
+    parent_path: Option<&str>,
+) -> (String, String, Option<EncounterSlot>) {
+    let full = asset_fqn(path);
+    let (name, fqn) = match full.rsplit_once('.') {
+        Some((_, leaf)) => (leaf.to_string(), full.clone()),
+        None => (full.clone(), full.clone()),
+    };
+    let Some((left, right)) = full.split_once(':') else {
+        return (name, fqn, None);
+    };
+    let parent = parent_path.map(parent_fqn);
+    let left_is_encounter = looks_like_encounter(left)
+        || parent
+            .as_deref()
+            .is_some_and(|parent| parent_matches(parent, left));
+    let right_is_encounter = looks_like_encounter(right)
+        || parent
+            .as_deref()
+            .is_some_and(|parent| parent_matches(parent, right));
+    let (encounter, slot) = if right_is_encounter && !left_is_encounter {
+        (right, last_segment(left))
+    } else if left_is_encounter && !right_is_encounter {
+        (left, right.to_string())
+    } else {
+        (right, last_segment(left))
+    };
+    let slot = slot.trim().to_ascii_uppercase();
+    if encounter.is_empty() || slot.is_empty() {
+        return (name, fqn, None);
+    }
+    (
+        last_segment(encounter),
+        encounter.to_string(),
+        Some(EncounterSlot {
+            fqn: encounter.to_string(),
+            slot,
+        }),
+    )
+}
+
+fn asset_fqn(path: &str) -> String {
+    let path = path.trim_start_matches(['\\', '/']);
+    let lower = path.to_ascii_lowercase();
+    let at = if lower.ends_with(".spn_c") || lower.ends_with(".spn_p") {
+        path.len() - 6
+    } else {
+        path.len()
+    };
+    path[..at].replace(['\\', '/'], ".").to_ascii_lowercase()
+}
+
+fn parent_fqn(path: &str) -> String {
+    let fqn = path
+        .trim_start_matches(['\\', '/'])
+        .replace(['\\', '/'], ".");
+    let lower = fqn.to_ascii_lowercase();
+    let at = lower.strip_suffix(".enc").map_or(fqn.len(), str::len);
+    fqn[..at].to_ascii_lowercase()
+}
+
+fn looks_like_encounter(fqn: &str) -> bool {
+    fqn.starts_with("enc.") || fqn.contains(".enc.") || fqn.ends_with(".enc")
+}
+
+fn parent_matches(parent: &str, candidate: &str) -> bool {
+    parent == candidate || parent.ends_with(&format!(".{candidate}"))
+}
+
+fn last_segment(fqn: &str) -> String {
+    fqn.rsplit(['.', ':']).next().unwrap_or(fqn).to_string()
 }
 
 fn world_transform(
@@ -344,6 +452,31 @@ mod tests {
             .as_float3()
             .unwrap();
         assert_eq!(pos[2], [10.0, 10.0, 0.0]);
+    }
+
+    #[test]
+    fn spawner_paths_keep_direct_and_encounter_identity() {
+        let (name, fqn, encounter) =
+            spawner_identity("\\world\\areas\\ship\\c2n2_ship.spn_c", None);
+        assert_eq!(
+            (name.as_str(), fqn.as_str()),
+            ("c2n2_ship", "world.areas.ship.c2n2_ship")
+        );
+        assert!(encounter.is_none());
+        assert_eq!(
+            spawner_kind("\\world\\areas\\ship\\vendor.spn_p"),
+            Some(SpawnerKind::Placeable)
+        );
+
+        let (name, fqn, encounter) =
+            spawner_identity("\\world\\areas\\ship\\SLOT:enc.foo.spn_c", None);
+        assert_eq!((name.as_str(), fqn.as_str()), ("foo", "enc.foo"));
+        assert_eq!(encounter.unwrap().slot, "SLOT");
+
+        let (_, fqn, encounter) =
+            spawner_identity("\\world\\areas\\ship\\enc.foo:SLOT.spn_c", None);
+        assert_eq!(fqn, "world.areas.ship.enc.foo");
+        assert_eq!(encounter.unwrap().slot, "SLOT");
     }
 
     #[test]

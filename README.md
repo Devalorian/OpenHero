@@ -127,10 +127,12 @@ by hand only.
 An area from your install can be assembled in the viewer by its id:
 `OPENHERO_AREA=<area id>`: models placed and turned, the player starting at
 the area's first arrival path, with the practice arena left out (untextured).
-Spawner anchors are linked to their conversations through the area's own
-spawner and NPC records; the Interact action talks to a linked anchor when
-you are close enough. `OPENHERO_CNV=<conversation name or id>` reports where
-a conversation starts for your saved quest progress (`quests.txt` in the settings folder;
+Spawner anchors, including encounter-slot spawners and conversational
+placeables, are linked to their conversations through the area's own spawner,
+encounter, NPC and placeable records; the Interact action talks to a linked
+anchor when you are close enough. The prototype-name index is built once per
+area, not once per spawner. `OPENHERO_CNV=<conversation name or id>` reports
+where a conversation starts for your saved quest progress (`quests.txt` in the settings folder;
 `OPENHERO_QUEST_STEP=<n>` puts its quests at step n), then plays it:
 number keys pick a choice, Space continues, Esc closes, and each line is
 voiced from your install where its conversation has its own voice bank. Lines show as

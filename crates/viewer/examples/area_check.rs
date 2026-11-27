@@ -48,14 +48,21 @@ fn main() {
     }
     if std::env::var("AREA_SPAWNERS").is_ok() {
         let spawners = viewer::model::area_spawners(&install, &id).expect("spawners");
+        let catalog = viewer::talk::PrototypeCatalog::new(&install);
         println!("{} spawners", spawners.len());
         for s in &spawners {
-            let talk = viewer::talk::conversation_for_spawner(&install, &s.path)
+            let talk = catalog
+                .conversation_for_spawner(&install, s)
                 .map(|(name, c)| format!("{name} ({} nodes)", c.nodes.len()))
                 .unwrap_or_else(|e| format!("none: {e}"));
+            let slot = s
+                .encounter
+                .as_ref()
+                .map(|e| format!(" slot {} of {}", e.slot, e.fqn))
+                .unwrap_or_default();
             println!(
-                "  {} at ({:.1}, {:.1}, {:.1}) -> {talk}",
-                s.name, s.position[0], s.position[1], s.position[2]
+                "  {:?} {} at ({:.1}, {:.1}, {:.1}){slot} -> {talk}",
+                s.kind, s.name, s.position[0], s.position[1], s.position[2]
             );
         }
     }

@@ -643,37 +643,50 @@ fn show_area(
             }
             match viewer::model::area_spawners(&install, &id) {
                 Ok(spawners) => {
+                    let catalog = viewer::talk::PrototypeCatalog::new(&install);
                     let mut linked = 0;
-                    game.npcs = spawners
-                        .iter()
-                        .map(|s| {
-                            let conversation =
-                                viewer::talk::conversation_spec_for_spawner(&install, &s.path).ok();
-                            linked += usize::from(conversation.is_some());
-                            Npc {
-                                name: s.name.clone(),
-                                position: viewer::from_bevy(Vec3::from(s.position))
+                    let mut creatures = 0;
+                    let mut placeables = 0;
+                    let mut npcs = vec![];
+                    for spawner in &spawners {
+                        let conversation = catalog
+                            .conversation_spec_for_spawner(&install, spawner)
+                            .ok();
+                        linked += usize::from(conversation.is_some());
+                        if spawner.kind == viewer::model::SpawnerKind::Creature {
+                            creatures += 1;
+                        } else if conversation.is_some() {
+                            placeables += 1;
+                        }
+                        if spawner.kind == viewer::model::SpawnerKind::Creature
+                            || conversation.is_some()
+                        {
+                            npcs.push(Npc {
+                                name: spawner.name.clone(),
+                                position: viewer::from_bevy(Vec3::from(spawner.position))
                                     .map(|x| x.round() as i32),
                                 conversation,
-                            }
-                        })
-                        .collect();
+                            });
+                        }
+                    }
+                    game.npcs = npcs;
                     let animation = animation
                         .as_ref()
                         .map(|set| std::sync::Arc::new((**set).clone()));
                     for spawner in &spawners {
-                        spawn_area_npc(
-                            &mut commands,
-                            &mut meshes,
-                            &mut materials,
-                            animation.clone(),
-                            spawner,
-                        );
+                        if spawner.kind == viewer::model::SpawnerKind::Creature {
+                            spawn_area_npc(
+                                &mut commands,
+                                &mut meshes,
+                                &mut materials,
+                                animation.clone(),
+                                spawner,
+                            );
+                        }
                     }
                     game.log.push(format!(
-                        "area {}: {} spawners placed, {linked} linked to conversations",
-                        area.name,
-                        spawners.len()
+                        "area {}: {creatures} creature spawners placed, {placeables} conversational placeables, {linked} linked to conversations",
+                        area.name
                     ));
                 }
                 Err(e) => game.log.push(format!("area {id}: spawners: {e}")),
