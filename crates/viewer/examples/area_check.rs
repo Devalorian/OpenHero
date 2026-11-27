@@ -46,6 +46,19 @@ fn main() {
             );
         }
     }
+    if std::env::var("AREA_SPAWNERS").is_ok() {
+        let spawners = viewer::model::area_spawners(&install, &id).expect("spawners");
+        println!("{} spawners", spawners.len());
+        for s in &spawners {
+            let talk = viewer::talk::find_conversation_for_npc(&install, &s.name)
+                .map(|(name, c)| format!("{name} ({} nodes)", c.nodes.len()))
+                .unwrap_or_else(|e| format!("none: {e}"));
+            println!(
+                "  {} at ({:.1}, {:.1}, {:.1}) -> {talk}",
+                s.name, s.position[0], s.position[1], s.position[2]
+            );
+        }
+    }
     for p in problems.iter().take(5) {
         println!("  {p}");
     }
