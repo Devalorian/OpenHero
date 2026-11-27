@@ -845,8 +845,23 @@ fn step(mut game: ResMut<Game>) {
                 on,
                 ability,
                 amount,
+                critical,
+                shielded,
                 ..
-            } => format!("{} hit #{} for {}", name_of(ability), on.0, amount / 100),
+            } => format!(
+                "{} hit #{} for {}{}{}",
+                name_of(ability),
+                on.0,
+                amount / 100,
+                if critical { " (critical)" } else { "" },
+                if shielded { " (shielded)" } else { "" }
+            ),
+            Event::Defended { on, ability, .. } => {
+                format!("{} defended by #{}", name_of(ability), on.0)
+            }
+            Event::Resisted { on, ability, .. } => {
+                format!("{} resisted by #{}", name_of(ability), on.0)
+            }
             Event::CastBroken { by, ability } => {
                 format!("#{} {} broken off", by.0, name_of(ability))
             }

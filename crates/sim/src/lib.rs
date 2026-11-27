@@ -22,8 +22,10 @@
 //!   through `use_ability` like the player's.
 
 pub mod ai;
+pub mod resolve;
 
 use play::{AbilityId, Aim, EntityId, Intent};
+use resolve::{Attack, DamageType, Outcome, Rng, Stats, Strike};
 use swtor_prep::combat::{self, Activation, Buffs, CastEvent, Caster, Centi, Ms, Pool};
 
 /// Milliseconds per tick (40 a second).
@@ -84,7 +86,13 @@ pub struct AbilityDef {
     pub range: i32,
     /// A debuff it leaves on the target: (id, ms).
     pub debuff: Option<(AbilityId, Ms)>,
+    /// Action style only: what a block does against it.
     pub defence: Defence,
+    /// How it is resolved (`resolve`): weapon or Force/tech, and which
+    /// damage type, for defence, resists and armour.
+    pub attack: Attack,
+    pub damage_type: DamageType,
+    pub can_crit: bool,
     /// Interrupts the target's interruptible cast, locking that ability for
     /// this many ms (0: not an interrupt).
     pub interrupts: Ms,
@@ -104,6 +112,9 @@ impl AbilityDef {
             range,
             debuff: None,
             defence: Defence::Blockable,
+            attack: Attack::Melee,
+            damage_type: DamageType::Kinetic,
+            can_crit: true,
             interrupts: 0,
         }
     }
@@ -131,6 +142,8 @@ pub struct Unit {
     pub staggerable: bool,
     /// How an enemy decides what to do (`ai`); `None` for players.
     pub brain: Option<ai::Brain>,
+    /// Accuracy, defence, criticals, shields, armour (`resolve`).
+    pub stats: Stats,
 }
 
 impl Unit {
@@ -148,6 +161,11 @@ impl Unit {
             stagger_immune_until: 0,
             staggerable: true,
             brain: None,
+            stats: if hostile {
+                Stats::STANDARD_ENEMY
+            } else {
+                Stats::PLAYER
+            },
             pace: 100,
             gcd_until: 0,
             resource: Pool::new(0, 10_000, 0, 0),
@@ -199,6 +217,20 @@ pub enum Event {
         on: EntityId,
         ability: AbilityId,
         amount: Centi,
+        critical: bool,
+        shielded: bool,
+    },
+    /// A weapon attack the target defended against.
+    Defended {
+        by: EntityId,
+        on: EntityId,
+        ability: AbilityId,
+    },
+    /// A Force or tech attack the target resisted.
+    Resisted {
+        by: EntityId,
+        on: EntityId,
+        ability: AbilityId,
     },
     CastBroken {
         by: EntityId,
@@ -233,6 +265,9 @@ pub enum Event {
 #[derive(Debug, Clone, Default)]
 pub struct World {
     pub rules: Rules,
+    /// Every roll comes from here, in a fixed order: same seed and same
+    /// intents, same world (`hash` includes it).
+    pub rng: Rng,
     pub now: Ms,
     pub units: Vec<Unit>,
     pub abilities: Vec<AbilityDef>,
@@ -597,13 +632,45 @@ impl World {
                 by,
             });
         }
-        let tu = self.unit(t).unwrap();
-        let blocked = tu.blocking && def.defence != Defence::Unblockable;
-        let amount = if blocked {
-            def.damage * BLOCKED_PERCENT / 100
-        } else {
-            def.damage
+        // SWTOR's own resolution first: hit, critical, shield, armour.
+        let strike = Strike {
+            attack: def.attack,
+            damage_type: def.damage_type,
+            damage: def.damage,
+            can_crit: def.can_crit,
+            periodic: false,
         };
+        let attacker = self.unit(by).map_or(Stats::PLAYER, |u| u.stats);
+        let target = self.unit(t).unwrap().stats;
+        let (mut amount, critical, shielded) =
+            match resolve::resolve(strike, &attacker, &target, &mut self.rng) {
+                Outcome::Defended => {
+                    self.events.push(Event::Defended {
+                        by,
+                        on: t,
+                        ability: def.id,
+                    });
+                    return;
+                }
+                Outcome::Resisted => {
+                    self.events.push(Event::Resisted {
+                        by,
+                        on: t,
+                        ability: def.id,
+                    });
+                    return;
+                }
+                Outcome::Hit {
+                    amount,
+                    critical,
+                    shielded,
+                } => (amount, critical, shielded),
+            };
+        // Then the action style's block, if on.
+        let blocked = self.unit(t).unwrap().blocking && def.defence != Defence::Unblockable;
+        if blocked {
+            amount = amount * BLOCKED_PERCENT / 100;
+        }
         let tu = self.unit_mut(t).unwrap();
         tu.hp = (tu.hp - amount).max(0);
         let died = !tu.alive();
@@ -623,6 +690,8 @@ impl World {
                 on: t,
                 ability: def.id,
                 amount,
+                critical,
+                shielded,
             }
         });
         if blocked && def.defence == Defence::Staggers {
@@ -689,6 +758,7 @@ impl World {
             }
         };
         eat(self.now as i64);
+        eat(self.rng.0 as i64);
         for u in &self.units {
             eat(u.id.0 as i64);
             eat(u.hp);

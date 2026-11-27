@@ -1,0 +1,360 @@
+//! How an attack lands, as SWTOR resolves it (§0 of DESIGN.md: faithful
+//! first). The final numbers were the game's servers', so the order of
+//! rolls and the base values here come from documented community testing;
+//! each is marked [verify] until checked against the game's own data or
+//! careful measurement.
+//!
+//! 1. **Hit.** Weapon attacks (melee, ranged) roll accuracy against the
+//!    target's defence; Force and tech attacks roll only against a resist
+//!    chance (none, without a buff that grants it). Accuracy over 100%
+//!    eats into defence or resist. Periodic ticks don't roll to hit.
+//! 2. **Critical**, if the ability can crit: the attacker's critical
+//!    chance; a critical adds the attacker's surge.
+//! 3. **Shield**, if the hit didn't crit and the target has a shield: the
+//!    target's shield chance; a shielded hit loses the absorb share.
+//!    [verify: whether a critical can also be shielded, and which attack
+//!    types shields apply to.]
+//! 4. **Armour** cuts kinetic and energy damage; internal and elemental
+//!    damage ignore it.
+//!
+//! All shares are in tenths of a percent (per mille) and rolls are integer,
+//! so every peer computes the same result from the same seed.
+
+use swtor_prep::combat::Centi;
+
+/// What kind of attack an ability makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Attack {
+    #[default]
+    Melee,
+    Ranged,
+    Force,
+    Tech,
+}
+
+impl Attack {
+    /// Weapon attacks can be defended against; Force and tech only resisted.
+    pub fn is_weapon(self) -> bool {
+        matches!(self, Attack::Melee | Attack::Ranged)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DamageType {
+    #[default]
+    Kinetic,
+    Energy,
+    Internal,
+    Elemental,
+}
+
+impl DamageType {
+    pub fn armour_applies(self) -> bool {
+        matches!(self, DamageType::Kinetic | DamageType::Energy)
+    }
+}
+
+/// A unit's combat statistics, in per mille (1000 = 100%).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    pub accuracy: i32,
+    /// Chance to avoid a weapon attack.
+    pub defence: i32,
+    /// Chance to resist a Force or tech attack.
+    pub resist: i32,
+    pub crit: i32,
+    /// Extra damage on a critical: 500 is +50%.
+    pub surge: i32,
+    /// Chance to shield a hit (0 without a shield).
+    pub shield: i32,
+    /// Share of a shielded hit absorbed.
+    pub absorb: i32,
+    /// Share of kinetic and energy damage removed by armour.
+    pub armour: i32,
+}
+
+impl Stats {
+    /// A player character with no gear bonuses. [verify] 100% accuracy,
+    /// 5% defence, 5% critical chance, +50% surge.
+    pub const PLAYER: Stats = Stats {
+        accuracy: 1000,
+        defence: 50,
+        resist: 0,
+        crit: 50,
+        surge: 500,
+        shield: 0,
+        absorb: 0,
+        armour: 0,
+    };
+
+    /// A standard enemy. [verify] 10% defence against weapon attacks (why
+    /// players aim for 110% accuracy), 100% accuracy.
+    pub const STANDARD_ENEMY: Stats = Stats {
+        accuracy: 1000,
+        defence: 100,
+        resist: 0,
+        crit: 50,
+        surge: 500,
+        shield: 0,
+        absorb: 0,
+        armour: 0,
+    };
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Stats::PLAYER
+    }
+}
+
+/// Armour's damage reduction, in per mille, from an armour rating and the
+/// attacker's level: rating / (rating + 240 x level + 800), the commonly
+/// cited formula. [verify]
+pub fn armour_reduction(rating: i64, level: i64) -> i32 {
+    if rating <= 0 {
+        return 0;
+    }
+    (rating * 1000 / (rating + 240 * level + 800)) as i32
+}
+
+/// A small, fast, seedable random number generator (SplitMix64). Its state
+/// is part of the world, so peers stay in step and replays repeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rng(pub u64);
+
+impl Rng {
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// True with a chance of `per_mille` in 1000.
+    pub fn chance(&mut self, per_mille: i32) -> bool {
+        if per_mille <= 0 {
+            return false;
+        }
+        if per_mille >= 1000 {
+            return true;
+        }
+        ((self.next_u64() % 1000) as i32) < per_mille
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// A weapon attack the target defended against (dodge, parry, deflect).
+    Defended,
+    /// A Force or tech attack the target resisted.
+    Resisted,
+    Hit {
+        amount: Centi,
+        critical: bool,
+        shielded: bool,
+    },
+}
+
+/// An attack's description, as its ability gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Strike {
+    pub attack: Attack,
+    pub damage_type: DamageType,
+    pub damage: Centi,
+    pub can_crit: bool,
+    /// A periodic tick: never rolls to hit. [verify]
+    pub periodic: bool,
+}
+
+/// Resolves one attack. Rolls are drawn in a fixed order, only as needed.
+pub fn resolve(s: Strike, attacker: &Stats, target: &Stats, rng: &mut Rng) -> Outcome {
+    if !s.periodic {
+        // Accuracy over 100% eats into the target's avoidance.
+        let over = (attacker.accuracy - 1000).max(0);
+        let avoid = if s.attack.is_weapon() {
+            target.defence
+        } else {
+            target.resist
+        };
+        if rng.chance((avoid - over).max(0)) {
+            return if s.attack.is_weapon() {
+                Outcome::Defended
+            } else {
+                Outcome::Resisted
+            };
+        }
+    }
+    let critical = s.can_crit && rng.chance(attacker.crit);
+    let mut amount = s.damage;
+    if critical {
+        amount += amount * attacker.surge as i64 / 1000;
+    }
+    let shielded = !critical && target.shield > 0 && rng.chance(target.shield);
+    if shielded {
+        amount -= amount * target.absorb as i64 / 1000;
+    }
+    if s.damage_type.armour_applies() {
+        amount -= amount * target.armour as i64 / 1000;
+    }
+    Outcome::Hit {
+        amount: amount.max(0),
+        critical,
+        shielded,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rate(n: u32, mut f: impl FnMut() -> bool) -> i32 {
+        ((0..n).filter(|_| f()).count() as u64 * 1000 / n as u64) as i32
+    }
+
+    #[test]
+    fn weapon_attacks_land_about_accuracy_minus_defence() {
+        let mut rng = Rng(7);
+        let s = Strike {
+            attack: Attack::Melee,
+            damage: 1000,
+            ..Default::default()
+        };
+        let landed = rate(20_000, || {
+            matches!(
+                resolve(s, &Stats::PLAYER, &Stats::STANDARD_ENEMY, &mut rng),
+                Outcome::Hit { .. }
+            )
+        });
+        assert!((880..=920).contains(&landed), "{landed}");
+        // 110% accuracy cancels 10% defence.
+        let sharp = Stats {
+            accuracy: 1100,
+            ..Stats::PLAYER
+        };
+        let landed = rate(5_000, || {
+            matches!(
+                resolve(s, &sharp, &Stats::STANDARD_ENEMY, &mut rng),
+                Outcome::Hit { .. }
+            )
+        });
+        assert_eq!(landed, 1000);
+    }
+
+    #[test]
+    fn force_and_tech_ignore_defence() {
+        let mut rng = Rng(1);
+        let s = Strike {
+            attack: Attack::Force,
+            damage: 1000,
+            ..Default::default()
+        };
+        let dodgy = Stats {
+            defence: 900,
+            ..Stats::STANDARD_ENEMY
+        };
+        let landed = rate(2_000, || {
+            matches!(
+                resolve(s, &Stats::PLAYER, &dodgy, &mut rng),
+                Outcome::Hit { .. }
+            )
+        });
+        assert_eq!(landed, 1000);
+        let resists = Stats {
+            resist: 1000,
+            ..Stats::STANDARD_ENEMY
+        };
+        assert_eq!(
+            resolve(s, &Stats::PLAYER, &resists, &mut rng),
+            Outcome::Resisted
+        );
+    }
+
+    #[test]
+    fn criticals_shields_and_armour() {
+        let mut rng = Rng(3);
+        let always = Stats {
+            crit: 1000,
+            ..Stats::PLAYER
+        };
+        let s = Strike {
+            attack: Attack::Tech,
+            damage: 1000,
+            can_crit: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve(s, &always, &Stats::PLAYER, &mut rng),
+            Outcome::Hit {
+                amount: 1500,
+                critical: true,
+                shielded: false
+            }
+        );
+        let tank = Stats {
+            shield: 1000,
+            absorb: 300,
+            armour: 400,
+            ..Stats::PLAYER
+        };
+        let never = Stats {
+            crit: 0,
+            ..Stats::PLAYER
+        };
+        assert_eq!(
+            resolve(s, &never, &tank, &mut rng),
+            Outcome::Hit {
+                amount: 420,
+                critical: false,
+                shielded: true
+            },
+            "1000, 30% absorbed, then 40% armour"
+        );
+        let internal = Strike {
+            damage_type: DamageType::Internal,
+            ..s
+        };
+        assert_eq!(
+            resolve(internal, &never, &tank, &mut rng),
+            Outcome::Hit {
+                amount: 700,
+                critical: false,
+                shielded: true
+            },
+            "internal damage ignores armour"
+        );
+    }
+
+    #[test]
+    fn periodic_ticks_never_miss() {
+        let mut rng = Rng(9);
+        let s = Strike {
+            attack: Attack::Melee,
+            damage: 100,
+            periodic: true,
+            ..Default::default()
+        };
+        let wall = Stats {
+            defence: 1000,
+            ..Stats::STANDARD_ENEMY
+        };
+        assert!(matches!(
+            resolve(s, &Stats::PLAYER, &wall, &mut rng),
+            Outcome::Hit { .. }
+        ));
+    }
+
+    #[test]
+    fn same_seed_same_rolls() {
+        let (mut a, mut b) = (Rng(42), Rng(42));
+        assert!((0..100).all(|_| a.next_u64() == b.next_u64()));
+        assert_ne!(Rng(1).next_u64(), Rng(2).next_u64());
+    }
+
+    #[test]
+    fn armour_formula() {
+        assert_eq!(armour_reduction(0, 50), 0);
+        // 8000 armour against a level-50 attacker: 8000 / (8000 + 12000 + 800).
+        assert_eq!(armour_reduction(8_000, 50), 384);
+    }
+}

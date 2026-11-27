@@ -11,6 +11,7 @@ use play::EntityId;
 use play::camera::Rig;
 use play::rotation::{self, Priority, ability};
 use sim::ai::Brain;
+use sim::resolve::{Attack, DamageType};
 use sim::{AbilityDef, Defence, Unit, World};
 use swtor_prep::combat::{Activation, Pool};
 
@@ -146,10 +147,14 @@ pub fn demo_world() -> (World, Priority) {
     slam.cost = 300;
     let mut bleed = def("demo.bleed", 500, 1_000);
     bleed.debuff = Some((ability("demo.bleeding"), 15_000));
+    bleed.attack = Attack::Ranged;
+    bleed.damage_type = DamageType::Internal;
     let mut charge = def("demo.charge", 2_500, 3_000);
     charge.cooldown = 15_000;
     let mut blast = def("demo.blast", 5_000, 3_000);
     blast.activation = Some(Activation::Cast { ms: 1_500 });
+    blast.attack = Attack::Force;
+    blast.damage_type = DamageType::Kinetic;
     blast.interruptible = true;
     let mut kick = def("demo.kick", 300, melee);
     kick.on_gcd = false;
@@ -163,10 +168,14 @@ pub fn demo_world() -> (World, Priority) {
     heavy.defence = Defence::Staggers;
     heavy.cooldown = 9_000;
     let mut bolt = def(FOE_BOLT, 700, 2_000);
+    bolt.attack = Attack::Ranged;
+    bolt.damage_type = DamageType::Energy;
     bolt.cooldown = 2_000;
     let mut zap = def(FOE_ZAP, 3_500, 2_000);
     zap.activation = Some(Activation::Cast { ms: 2_000 });
     zap.defence = Defence::Unblockable;
+    zap.attack = Attack::Force;
+    zap.damage_type = DamageType::Internal;
     zap.interruptible = true;
     zap.cooldown = 12_000;
     w.abilities = vec![

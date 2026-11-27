@@ -251,19 +251,50 @@ so co-op players can use different settings.
 Unknowns to settle with real files: how many variants actually share a
 vertex layout, and how SWTOR's `.gr2` skeletons for the body types differ.
 
+## 10. Later: a shared world state across a player's characters
+
+An option, off by default (§0), in the spirit of WoW's warbands: a
+player's characters share one galaxy. Story quests one character finished
+count as finished for the others, and choices made stay made.
+
+The rule that shapes it: **nothing is credited to a character that didn't
+do it.**
+
+- **Every outcome is recorded with who did it.** World state is never a
+  bare "this happened" but "this happened, done by this character, at
+  this point in their story". Build world state this way from the start
+  (§ slices 2 and on), even before the option exists, so it can be added
+  without converting saves.
+- **Two views of the same records.** The *galaxy* view (what is true in
+  the world: a planet saved, a villain dead, a choice's consequences) can
+  be shared. The *personal* view (what this character did: quest log
+  completion, titles, achievements, companions' affection, dialogue that
+  says "you did X", rewards) only ever reads the character's own records.
+- **Dialogue and quests check which view they need.** A conversation that
+  assumes "you killed him" needs the personal view; one that only needs
+  "he is dead" can use the galaxy view. Where a line can't tell, the
+  character is treated as not having done it; such lines are listed for
+  hand review rather than guessed.
+- **Class stories stay each character's own.** Only stories that more
+  than one class shares (planetary arcs, expansions) can be shared.
+- **Conflicts** (two characters made opposite choices): the player picks
+  which one the shared galaxy follows, per story, and can change it; the
+  personal records are never rewritten.
+- **Per character, opt in or out**, so a character can play a story fresh.
+
 ## Queue
 
 Agreed next work, in order:
 
-1. **The faithful combat model.** SWTOR's own resolution of an attack:
-   accuracy against defence (melee and ranged against Force and tech),
-   shield chance and absorb, critical chance and size, armour against
-   kinetic and energy damage, class resources, the GCD and alacrity, with
-   numbers from the game's data where the client holds them (abilities,
-   effects, stat curves; final results were the server's, so formulas come
-   from documented community testing, marked `[verify]`). Rolls use a
-   seeded random number generator kept in the world, so co-op peers and
-   replays stay in step.
+1. **The faithful combat model.** Started: `sim::resolve` resolves an
+   attack as SWTOR does (hit, critical, shield, armour; weapon attacks
+   against defence, Force and tech against resist; armour for kinetic and
+   energy only), with base numbers from community testing marked `[verify]`
+   and every roll from the world's seeded generator (`World::rng`), so
+   co-op peers and replays agree. Still to do: periodic damage and
+   healing ticks, healing and its criticals, class resources and their
+   regeneration, the GCD's alacrity tiers, threat, and above all each
+   ability's numbers from the game's own data (the GOM reader, slice 4).
 2. **Area and room reader** (`fmt_swtor::area`): rooms, terrain heightmaps,
    placed objects, informed by how STE2 fits them together.
 3. **More archive checks** against the dump's animation archives (the
@@ -274,7 +305,8 @@ skeletons and weapon models, and drawn in the viewer (`OPENHERO_MODEL`).
 Next for it: textures through `.mat` files, and the bone records' floats.
 
 Recorded for later: telegraphs (§7), a KOTOR-style tactical mode (§8),
-enhanced character models (§9), importing SWTOR's interface layouts (§5).
+enhanced character models (§9), importing SWTOR's interface layouts (§5),
+a shared world state across characters (§10).
 
 ## Vertical slices
 

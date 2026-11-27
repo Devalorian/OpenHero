@@ -1,4 +1,5 @@
 use super::*;
+use crate::resolve::Stats;
 use play::repeat::Repeater;
 use play::rotation::{self, ability};
 
@@ -11,6 +12,15 @@ fn world() -> World {
     me.target = Some(FOE);
     me.resource = Pool::new(0, 1_200, 0, 0);
     w.units = vec![me, Unit::new(FOE, 50_000, [0, 300, 0], true)];
+    // Certain outcomes for these tests: no defence, no criticals. Rolls are
+    // tested in `resolve` and in `faithful_rolls_*` below.
+    for u in &mut w.units {
+        u.stats = Stats {
+            defence: 0,
+            crit: 0,
+            ..Stats::PLAYER
+        };
+    }
     let mut builder = AbilityDef::instant(ability("t.builder"), 1_000, 400);
     builder.builds = 100;
     let mut spender = AbilityDef::instant(ability("t.spender"), 4_000, 400);
@@ -491,4 +501,79 @@ fn faithful_rules_by_default() {
             ..
         }
     )));
+}
+
+/// With SWTOR's base numbers, about one weapon attack in ten misses a
+/// standard enemy, and a Force attack never does.
+#[test]
+fn faithful_rolls_against_a_standard_enemy() {
+    let mut w = world();
+    w.units[0].stats = Stats::PLAYER;
+    w.units[1].stats = Stats::STANDARD_ENEMY;
+    w.units[1].hp = i64::MAX / 4;
+    w.units[1].max_hp = i64::MAX / 4;
+    let mut zap = AbilityDef::instant(ability("t.zap"), 100, 3_000);
+    zap.attack = crate::resolve::Attack::Force;
+    zap.on_gcd = false;
+    let mut swing = AbilityDef::instant(ability("t.swing"), 100, 3_000);
+    swing.on_gcd = false;
+    w.abilities.extend([zap, swing]);
+    let (mut defended, mut resisted, mut crits) = (0, 0, 0);
+    for _ in 0..2_000 {
+        w.step(&[
+            (
+                ME,
+                Intent::Use {
+                    ability: ability("t.swing"),
+                    aim: Aim::Target(FOE),
+                },
+            ),
+            (
+                ME,
+                Intent::Use {
+                    ability: ability("t.zap"),
+                    aim: Aim::Target(FOE),
+                },
+            ),
+        ]);
+        for e in &w.events {
+            match e {
+                Event::Defended { .. } => defended += 1,
+                Event::Resisted { .. } => resisted += 1,
+                Event::Hit { critical: true, .. } => crits += 1,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        (150..=250).contains(&defended),
+        "about 10% of 2000 swings: {defended}"
+    );
+    assert_eq!(resisted, 0, "no resist chance without a buff");
+    assert!(
+        (140..=260).contains(&crits),
+        "about 5% of ~3800 hits: {crits}"
+    );
+}
+
+/// The same seed and intents give the same rolls; another seed doesn't.
+#[test]
+fn rolls_are_part_of_the_world() {
+    let play = |seed: u64| {
+        let mut w = world();
+        w.rng = crate::resolve::Rng(seed);
+        w.units[1].stats = Stats::STANDARD_ENEMY;
+        for _ in 0..200 {
+            w.step(&[(
+                ME,
+                Intent::Use {
+                    ability: ability("t.builder"),
+                    aim: Aim::Target(FOE),
+                },
+            )]);
+        }
+        w.hash()
+    };
+    assert_eq!(play(5), play(5));
+    assert_ne!(play(5), play(6));
 }
