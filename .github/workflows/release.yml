@@ -1,12 +1,14 @@
 name: Release
 
 # Builds the viewer and the `tor` tool for Windows, macOS and Linux and
-# attaches them to a GitHub release. Run it by pushing a tag (v0.1.0) or by
-# hand from the Actions tab (then it makes a pre-release named after the run).
-# No game data is ever included.
+# attaches them to a GitHub release. Run it by pushing a tag (v0.1.0), by
+# pushing the `release` branch (the release is tagged v<viewer version>,
+# made here), or by hand from the Actions tab (then it makes a pre-release
+# named after the run). No game data is ever included.
 on:
   push:
     tags: ["v*"]
+    branches: [release]
   workflow_dispatch:
 
 permissions:
@@ -51,6 +53,19 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Name the release
+        id: name
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"; echo "pre=false" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.ref_name }}" = "release" ]; then
+            v=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/viewer/Cargo.toml | head -1)
+            echo "tag=v$v" >> "$GITHUB_OUTPUT"; echo "pre=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=build-${{ github.run_number }}" >> "$GITHUB_OUTPUT"; echo "pre=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -58,6 +73,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*.zip
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_number) }}
-          prerelease: ${{ github.ref_type != 'tag' }}
+          tag_name: ${{ steps.name.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ steps.name.outputs.pre == 'true' }}
           generate_release_notes: true
