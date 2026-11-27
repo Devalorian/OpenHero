@@ -1,13 +1,11 @@
 # OpenHero
 
-An open-source engine, in Rust, for games built on **HeroEngine**. It reads
-the game's files straight from an install you own and rebuilds the world
-from them.
+An open-source engine in Rust, for games built on **HeroEngine**. It reads straight from the game's files for everyhing it possibly can.
 
-- **No game data is included**, here or in any release. Installs are only
-  ever read, never changed.
-- **Nothing is extracted.** Archives are read in place: memory-mapped, each
-  file decoded only when it is needed, in memory.
+- **No game data is included**. Don't want to ruffle any feathers.
+
+- **Nothing is extracted.** Archives are read in place as much as possible.
+
 - **Built to survive game updates.** Patches are detected at start-up,
   unknown file versions are reported rather than misread, and caches are
   keyed by file contents, not by where a file sits.
