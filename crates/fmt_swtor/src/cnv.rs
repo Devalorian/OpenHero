@@ -8,13 +8,18 @@
 //!
 //! Field ids, worked out on the Jedi Knight's ship droid conversation:
 //! the follow-on field is the one whose numbers are other nodes' numbers
-//! (11 of its 13 there; the other two name no node of that map). Every
+//! (11 of its 13 there; the other two are link nodes, in a second map,
+//! that only jump to another node). Every
 //! conversation prototype decodes (17,081 of 17,081).
 
 use crate::gom::fields::{Field, Fields, Value};
 
 /// The map of nodes, keyed by node number.
 pub const NODES: u64 = 0x4000_0007_6683_c66d;
+/// Link nodes: a second map whose entries only jump to another node.
+pub const LINKS: u64 = 0x4000_0007_6683_c66e;
+/// Where a link node jumps to.
+pub const LINK_TO: u64 = 0x4000_0000_24cd_478e;
 /// A node's own number.
 pub const NODE_ID: u64 = 0x4000_0000_24c9_78e5;
 /// The numbers of the nodes that can follow.
@@ -44,11 +49,25 @@ pub struct Node {
 pub struct Conversation {
     /// In node number order.
     pub nodes: Vec<Node>,
+    /// Link nodes: (number, the node it jumps to), in number order.
+    pub links: Vec<(i64, i64)>,
 }
 
 impl Conversation {
     pub fn node(&self, id: i64) -> Option<&Node> {
         self.nodes.iter().find(|n| n.id == id)
+    }
+
+    /// The node a number leads to, following link nodes (at most a few
+    /// hops, so a loop of links can't hang).
+    pub fn resolve(&self, mut id: i64) -> Option<&Node> {
+        for _ in 0..8 {
+            if let Some(n) = self.node(id) {
+                return Some(n);
+            }
+            id = self.links.iter().find(|(from, _)| *from == id)?.1;
+        }
+        None
     }
 
     /// Nodes no other node leads to: where the conversation can start.
@@ -60,12 +79,12 @@ impl Conversation {
             .collect()
     }
 
-    /// Follow-on numbers that name no node here.
+    /// Follow-on numbers that reach no node, even through link nodes.
     pub fn dangling(&self) -> Vec<(i64, i64)> {
         self.nodes
             .iter()
             .flat_map(|n| n.next.iter().map(move |to| (n.id, *to)))
-            .filter(|(_, to)| self.node(*to).is_none())
+            .filter(|(_, to)| self.resolve(*to).is_none())
             .collect()
     }
 }
@@ -134,7 +153,21 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
         })
         .collect();
     nodes.sort_by_key(|n| n.id);
-    Some(Conversation { nodes })
+    let mut links: Vec<(i64, i64)> = match get(&fields.fields, LINKS) {
+        Some(Value::Map(entries)) => entries
+            .iter()
+            .filter_map(|(_, v)| {
+                let Value::Object(f) = v else { return None };
+                match (get(f, NODE_ID), get(f, LINK_TO)) {
+                    (Some(Value::Int(from)), Some(Value::Int(to))) => Some((*from, *to)),
+                    _ => None,
+                }
+            })
+            .collect(),
+        _ => vec![],
+    };
+    links.sort_unstable();
+    Some(Conversation { nodes, links })
 }
 
 #[cfg(test)]
@@ -173,14 +206,23 @@ mod tests {
         let fields = Fields {
             header_ids: vec![],
             class: 25,
-            fields: vec![f(
-                NODES,
-                Value::Map(vec![
-                    (Value::Int(3), node_value(3, &[], 300)),
-                    (Value::Int(1), node_value(1, &[2, 3], 100)),
-                    (Value::Int(2), node_value(2, &[3, 9], 200)),
-                ]),
-            )],
+            fields: vec![
+                f(
+                    NODES,
+                    Value::Map(vec![
+                        (Value::Int(3), node_value(3, &[], 300)),
+                        (Value::Int(1), node_value(1, &[2, 3], 100)),
+                        (Value::Int(2), node_value(2, &[3, 9, 7], 200)),
+                    ]),
+                ),
+                f(
+                    LINKS,
+                    Value::Map(vec![(
+                        Value::Int(7),
+                        Value::Object(vec![f(NODE_ID, Value::Int(7)), f(LINK_TO, Value::Int(1))]),
+                    )]),
+                ),
+            ],
         };
         let c = read(&fields).unwrap();
         assert_eq!(c.nodes.iter().map(|n| n.id).collect::<Vec<_>>(), [1, 2, 3]);
@@ -188,6 +230,8 @@ mod tests {
         assert_eq!(c.node(2).unwrap().line, Some(("str.cnv.test".into(), 200)));
         assert_eq!(c.node(1).unwrap().voice_bank.as_deref(), Some("cnv.bank"));
         assert_eq!(c.starts(), [1]);
+        assert_eq!(c.links, [(7, 1)]);
+        assert_eq!(c.resolve(7).map(|n| n.id), Some(1));
         assert_eq!(c.dangling(), [(2, 9)]);
     }
 

@@ -631,9 +631,11 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
             .iter()
             .filter(|(_, c)| !c.nodes.is_empty() && c.starts().is_empty())
             .count();
+        let link_nodes: usize = all.iter().map(|(_, c)| c.links.len()).sum();
         println!(
-            "{} conversations, {nodes} nodes, {links} links ({dangling} to no node of their own), \
-             {lines} nodes with a line, {no_start} with no node that nothing leads to",
+            "{} conversations, {nodes} nodes and {link_nodes} link nodes, {links} links \
+             ({dangling} reach no node, even through link nodes), {lines} nodes with a line, \
+             {no_start} with no node that nothing leads to",
             all.len()
         );
         return;
@@ -654,6 +656,9 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
         c.nodes.len(),
         c.starts()
     );
+    for (from, to) in &c.links {
+        println!("  {from:>4} => {to} (link)");
+    }
     for n in &c.nodes {
         let line = match &n.line {
             None => "no line".to_string(),

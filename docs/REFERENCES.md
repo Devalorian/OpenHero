@@ -163,8 +163,10 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   with its number, the numbers of the nodes that follow, a speaker, a
   voice bank and sound, and its line as `str.cnv...` table plus string id
   (`fmt_swtor::cnv`). Over 10,196 conversations: 597,374 nodes, 656,043
-  links, 14% of which name no node of their own map (likely another of
-  the conversation's maps, not worked out). On the Jedi Knight ship
+  links. 14% of links name a link node instead, kept in a second map
+  (field `...76683c66e`), whose only job is to jump to another node (field
+  `...24cd478e`): how a conversation loops back to a hub. Through link
+  nodes, all but 10 of the 656,043 links reach a node. On the Jedi Knight ship
   droid's conversation every one of its 11 lines resolves in its string
   table (`/resources/en-us/str/cnv/...`, in the global text archive);
   checked by count and length only.
