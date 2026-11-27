@@ -1,0 +1,63 @@
+name: Release
+
+# Builds the viewer and the `tor` tool for Windows, macOS and Linux and
+# attaches them to a GitHub release. Run it by pushing a tag (v0.1.0) or by
+# hand from the Actions tab (then it makes a pre-release named after the run).
+# No game data is ever included.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: windows-x64, exe: .exe }
+          - { os: macos-latest, target: macos-arm64, exe: "" }
+          - { os: ubuntu-latest, target: linux-x64, exe: "" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Linux libraries (window, input, gamepads)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev libudev-dev libasound2-dev
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked -p viewer -p cli
+      - name: Package
+        shell: bash
+        run: |
+          dir="openhero-${{ matrix.target }}"
+          mkdir -p "$dir/data"
+          cp "target/release/openhero${{ matrix.exe }}" "target/release/tor${{ matrix.exe }}" "$dir/"
+          cp -r data/profiles data/rotations "$dir/data/"
+          cp README.md LICENSE "$dir/"
+          if [ "${{ runner.os }}" = "Windows" ]; then 7z a "$dir.zip" "$dir"; else zip -r "$dir.zip" "$dir"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openhero-${{ matrix.target }}
+          path: openhero-${{ matrix.target }}.zip
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_number) }}
+          prerelease: ${{ github.ref_type != 'tag' }}
+          generate_release_notes: true
