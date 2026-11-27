@@ -29,6 +29,23 @@ fn main() {
         "extent in metres: x {:.1}..{:.1}, y {:.1}..{:.1}, z {:.1}..{:.1}",
         lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]
     );
+    if std::env::var("AREA_ROTATIONS").is_ok() {
+        for p in &placed {
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for m in &p.model.meshes {
+                for v in &m.vertices {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(v.position[k] * 10.0);
+                        hi[k] = hi[k].max(v.position[k] * 10.0);
+                    }
+                }
+            }
+            println!(
+                "ROT {:?} at {:?} model x {:.2}..{:.2} y {:.2}..{:.2} z {:.2}..{:.2} {}",
+                p.rotation, p.position, lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], p.path
+            );
+        }
+    }
     for p in problems.iter().take(5) {
         println!("  {p}");
     }

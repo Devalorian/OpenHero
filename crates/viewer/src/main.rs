@@ -368,6 +368,7 @@ fn show_area(
                         Mesh3d(h.clone()),
                         MeshMaterial3d(grey.clone()),
                         Transform::from_translation(Vec3::from(p.position))
+                            .with_rotation(viewer::model::placement_rotation(p.rotation))
                             .with_scale(Vec3::from(p.scale)),
                     ));
                 }

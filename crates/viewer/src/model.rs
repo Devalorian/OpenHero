@@ -2,7 +2,7 @@
 //! the viewer runs. Nothing from the game is stored or shipped.
 
 use bevy::asset::RenderAssetUsages;
-use bevy::math::Vec3;
+use bevy::math::{EulerRot, Quat, Vec3};
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 use fmt_swtor::gr2;
 
@@ -94,12 +94,14 @@ pub struct Placed {
     /// y-up, so no axes change).
     pub position: [f32; 3],
     pub scale: [f32; 3],
+    /// The instance's rotation property as stored: degrees, read as
+    /// (pitch about x, yaw about y, roll about z); see [`placement_rotation`].
+    pub rotation: [f32; 3],
     pub model: std::rc::Rc<gr2::Model>,
 }
 
 /// An area's placed models, read from the install: every room's instances
 /// whose asset is a `.gr2` the install holds. Models are read once each.
-/// Rotation is not applied yet (its encoding is unconfirmed).
 pub fn area_models(
     install: &tor_vfs::Install,
     area_id: &str,
@@ -149,6 +151,7 @@ pub fn area_models(
                 path: path.to_string(),
                 position: p.map(|x| x * GR2_TO_METRES),
                 scale: inst.scale().unwrap_or([1.0; 3]),
+                rotation: inst.rotation().unwrap_or([0.0; 3]),
                 model,
             });
         }
@@ -191,6 +194,17 @@ pub fn mannequin_joints(
         .iter()
         .map(|m| Vec3::new(m[3][0], m[3][1], m[3][2]) * 10.0)
         .collect()
+}
+
+/// An instance's rotation property as a turn. The three numbers are
+/// degrees. On the Jedi Knight's ship, upright furniture turns only by the
+/// second (0, ±90, 180), so it is yaw about the vertical (y); the first is
+/// read as pitch about x and the third as roll about z, applied yaw, then
+/// pitch, then roll. [verify] the direction of positive yaw, and the order
+/// when more than one is non-zero (none on that ship).
+pub fn placement_rotation(r: [f32; 3]) -> Quat {
+    let [pitch, yaw, roll] = r.map(f32::to_radians);
+    Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll)
 }
 
 #[cfg(test)]
@@ -244,5 +258,17 @@ mod tests {
             .as_float3()
             .unwrap();
         assert_eq!(pos[2], [10.0, 10.0, 0.0]);
+    }
+
+    #[test]
+    fn placement_yaw_turns_about_the_vertical() {
+        let q = super::placement_rotation([0.0, 90.0, 0.0]);
+        let up = q * bevy::math::Vec3::Y;
+        assert!((up - bevy::math::Vec3::Y).length() < 1e-5);
+        // A quarter yaw takes +z to +x (counter-clockwise seen from above).
+        let fwd = q * bevy::math::Vec3::Z;
+        assert!((fwd - bevy::math::Vec3::X).length() < 1e-5, "{fwd}");
+        let none = super::placement_rotation([0.0, 0.0, 0.0]);
+        assert!(none.angle_between(bevy::math::Quat::IDENTITY) < 1e-6);
     }
 }
