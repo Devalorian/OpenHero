@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] (game objects by name; decodes and checks their fields)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
     );
     std::process::exit(2)
 }
@@ -116,6 +116,10 @@ fn main() {
         Some("gom") => {
             let prefix = args.get(1).filter(|a| !a.starts_with("--")).cloned();
             gom(&open(flag("--names")), prefix.as_deref(), flag("--show"));
+        }
+        Some("area") => {
+            let id = args.get(1).unwrap_or_else(|| usage());
+            area(&open(flag("--names")), id);
         }
         Some("scan") => {
             scan(&open(flag("--names")));
@@ -479,4 +483,58 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
         }
     }
     walk(&f.fields, 0);
+}
+
+/// An area from the install: its rooms, assets and instances, read and
+/// checked (every instance's asset should be in the area's list).
+fn area(i: &tor_vfs::Install, id: &str) {
+    use fmt_swtor::area::{read_area, read_room};
+    use std::collections::BTreeMap;
+    let base = format!("/resources/world/areas/{id}");
+    let Some(Ok(bytes)) = i.read(&format!("{base}/area.dat")) else {
+        eprintln!("{base}/area.dat: not in the install");
+        std::process::exit(1)
+    };
+    let a = match read_area(&bytes) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("area.dat: {e}");
+            std::process::exit(1)
+        }
+    };
+    println!(
+        "{} ({}): {} rooms, {} assets",
+        a.name,
+        a.id,
+        a.rooms.len(),
+        a.assets.len()
+    );
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut total, mut missing) = (0, 0);
+    for room in &a.rooms {
+        let Some(Ok(bytes)) = i.read(&format!("{base}/{room}.dat")) else {
+            println!("  {room}: no .dat");
+            continue;
+        };
+        match read_room(&bytes) {
+            Ok(inst) => {
+                for x in &inst {
+                    total += 1;
+                    match a.asset(x.asset) {
+                        Some(p) => {
+                            *kinds
+                                .entry(p.rsplit('.').next().unwrap_or("").to_string())
+                                .or_default() += 1
+                        }
+                        None => missing += 1,
+                    }
+                }
+                println!("  {room}: {} instances", inst.len());
+            }
+            Err(e) => println!("  {room}: NOT READ: {e}"),
+        }
+    }
+    let mut by: Vec<_> = kinds.into_iter().collect();
+    by.sort_by_key(|k| std::cmp::Reverse(k.1));
+    println!("{total} instances; assets by kind {by:?}; {missing} not in the area's list");
 }

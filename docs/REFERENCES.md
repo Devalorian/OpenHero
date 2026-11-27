@@ -98,5 +98,16 @@ Against `swtor_main_systemgenerated_gom_1.tor` (whole) and samples of
   Reader shows objects' fields with names, so it is the reference for
   meanings, looked up by hand.
 
+Against the Jedi Knight ship (area 4611686051284476033, in
+`swtor_main_areadat_b_1.tor`), with STE2's reading of room files as a
+guide:
+
+- **Areas and rooms** (`fmt_swtor::area`): `area.dat` reads as 17 rooms,
+  263 assets (id and path) and the area's name; each room's `.dat` reads as
+  placed instances whose list ends exactly where the next section starts,
+  and whose properties (eight value types, worked out from the files)
+  fill exactly each instance's stated length: 529 of 529. Every instance's
+  asset is in the area's list. `tor area <id>` reads and checks an area.
+
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),
 the 64-bit client's archives, and every other format.

@@ -288,34 +288,25 @@ do it.**
 
 ## Queue
 
-Agreed next work, in order:
+Agreed next work, in order (what the first vertical slices need first):
 
-1. **The faithful combat model.** Started: `sim::resolve` resolves an
-   attack as SWTOR does (hit, critical, shield, armour; weapon attacks
-   against defence, Force and tech against resist; armour for kinetic and
-   energy only), with base numbers from community testing marked `[verify]`
-   and every roll from the world's seeded generator (`World::rng`), so
-   co-op peers and replays agree. Still to do: periodic damage and
-   healing ticks, healing and its criticals, class resources and their
-   regeneration, the GCD's alacrity tiers, threat, and above all each
-   ability's numbers from the game's own data. The GOM reader
-   (`fmt_swtor::gom`) now finds every ability and decodes every field,
-   checked against the schema's types, and reads an ability's cooldown,
-   costs and range (`gom::known::Ability`), matched against Jedipedia's
-   tooltips, and its direct damage from its rank objects' effect actions,
-   with SWTOR's damage formula in `sim::resolve::ability_damage` [verify].
-   The per-level standard damage and healing tables are read too
-   (`gom::known::StandardTable`). Next: which table key an attacker uses,
-   bonus damage from stats, healing and damage over time, then building the
-   sim's abilities from this data.
-2. **Area and room reader** (`fmt_swtor::area`): rooms, terrain heightmaps,
-   placed objects, informed by how STE2 fits them together.
-3. **More archive checks** against the 32-bit client's animation archives (the
-   `.jba` reader).
+1. **Area and room reader** (`fmt_swtor::area`): areas and rooms read and
+   checked on the Jedi Knight ship (every instance of every room). Next:
+   confirm units and rotation by comparing models' bounds with their
+   placements, then assemble the ship's geometry in the viewer from the
+   install; terrain heightmaps later (the ship has none).
+2. **Animations**: the `.jba` reader (`fmt_swtor::jba`) checked against the
+   32-bit client's animation archives, then clips playing on a skeleton.
+3. **The faithful combat model, continued** (paused here): `sim::resolve`
+   resolves attacks as SWTOR does with seeded rolls; the GOM reader gives
+   each ability's cooldown, costs, range and direct-damage parameters, and
+   the per-level standard damage and healing tables. Still to do: which
+   table key an attacker uses, bonus damage from stats, healing, damage
+   over time, resources, alacrity tiers, threat, then the sim's abilities
+   built from this data.
 
-Done: the `.gr2` reader (`fmt_swtor::gr2`), checked against real
-skeletons and weapon models, and drawn in the viewer (`OPENHERO_MODEL`).
-Next for it: textures through `.mat` files, and the bone records' floats.
+Done: the `.gr2` reader (checked on real skeletons and weapon models and
+drawn in the viewer); the GOM reader (every object and field decoded).
 
 Recorded for later: telegraphs (§7), a KOTOR-style tactical mode (§8),
 enhanced character models (§9), importing SWTOR's interface layouts (§5),
@@ -333,7 +324,9 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
 2. **Meet the ship's droid**: placed by the stage origin worked out from
    its spawn and actor mark (`swtor_prep::camera`), its first conversation
    with SWTOR's own cameras, the dialogue wheel, voice from `.acb`/`.wem`
-   and FaceFX lip sync.
+   and FaceFX lip sync. Until slice 3 builds the player character, an
+   existing game character stands in for the player: Arn Peralun's model,
+   loaded from the player's install like any other asset.
 3. **The player character**: body, head and armour assembled from parts,
    animated with real `.jba` clips.
 4. **One fight on the Esseles**: the faithful combat model with
