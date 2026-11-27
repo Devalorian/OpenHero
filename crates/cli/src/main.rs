@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
     );
     std::process::exit(2)
 }
@@ -115,7 +115,13 @@ fn main() {
         }
         Some("gom") => {
             let prefix = args.get(1).filter(|a| !a.starts_with("--")).cloned();
-            gom(&open(flag("--names")), prefix.as_deref(), flag("--show"));
+            let all = args.iter().any(|a| a == "--all");
+            gom(
+                &open(flag("--names")),
+                prefix.as_deref(),
+                flag("--show"),
+                all,
+            );
         }
         Some("area") => {
             let id = args.get(1).unwrap_or_else(|| usage());
@@ -330,7 +336,8 @@ fn scan(i: &tor_vfs::Install) {
 
 /// The install's game objects: schema check, counts by kind, and names
 /// under a prefix.
-fn gom(i: &tor_vfs::Install, prefix: Option<&str>, show: Option<&str>) {
+fn gom(i: &tor_vfs::Install, prefix: Option<&str>, show: Option<&str>, all: bool) {
+    let cap = if all { usize::MAX } else { 200 };
     use fmt_swtor::gom::{bucket, prototype, schema};
     use std::collections::{BTreeMap, HashMap};
     // Field id -> the schema's type byte, to check decoded fields against.
@@ -378,7 +385,7 @@ fn gom(i: &tor_vfs::Install, prefix: Option<&str>, show: Option<&str>) {
         *kinds.entry(n.kind().to_string()).or_default() += 1;
         if prefix.is_some_and(|p| n.name.starts_with(p)) {
             listed += 1;
-            if listed <= 200 {
+            if listed <= cap {
                 println!("  {:016x}  {}", n.id, n.name);
             }
         }
@@ -430,8 +437,8 @@ fn gom(i: &tor_vfs::Install, prefix: Option<&str>, show: Option<&str>) {
             _ => {}
         }
     }
-    if listed > 200 {
-        println!("  ... and {} more", listed - 200);
+    if listed > cap {
+        println!("  ... and {} more (--all lists them)", listed - cap);
     }
     let mut by: Vec<_> = kinds.into_iter().collect();
     by.sort_by_key(|k| std::cmp::Reverse(k.1));
@@ -483,9 +490,43 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
             match &f.value {
                 Value::Object(inner) if depth < 3 => walk(inner, depth + 1),
                 Value::List(items) if depth < 3 => {
-                    for item in items.iter().take(3) {
-                        if let Value::Object(inner) = item {
-                            walk(inner, depth + 1);
+                    for item in items.iter().take(8) {
+                        match item {
+                            Value::Object(inner) => walk(inner, depth + 1),
+                            other => println!(
+                                "  {:indent$}- {}",
+                                "",
+                                line(other),
+                                indent = depth * 2 + 2
+                            ),
+                        }
+                    }
+                }
+                Value::Map(entries) if depth < 3 => {
+                    for (k, v) in entries.iter().take(8) {
+                        println!(
+                            "  {:indent$}{} =>  {}",
+                            "",
+                            line(k),
+                            line(v),
+                            indent = depth * 2 + 2
+                        );
+                        match v {
+                            Value::Object(inner) => walk(inner, depth + 2),
+                            Value::List(items) => {
+                                for item in items.iter().take(8) {
+                                    match item {
+                                        Value::Object(inner) => walk(inner, depth + 2),
+                                        other => println!(
+                                            "  {:indent$}- {}",
+                                            "",
+                                            line(other),
+                                            indent = depth * 2 + 4
+                                        ),
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
