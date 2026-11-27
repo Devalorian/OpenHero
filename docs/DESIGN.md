@@ -366,8 +366,8 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    `OPENHERO_CNV_TEXT=1`) and voices each node from the conversation's
    own bank, by the player's class (`OPENHERO_CLASS`). The ship droid is
    the protocol droid's conversation (`...republic.c2n2.c2n2`), fully
-   voiced. Cameras and placement come from the KJK work. Next: the
-   player's own voiced lines.
+   voiced, the player's lines too (per class and gender, in the same
+   bank). Cameras and placement come from the KJK work.
 3. **The player character**: body, head and armour assembled from parts,
    animated with real `.jba` clips.
 4. **One fight on the Esseles**: the faithful combat model with

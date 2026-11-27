@@ -161,14 +161,15 @@ pub fn voice_bank_path(language: &str, conversation: &str) -> String {
     )
 }
 
-/// A node's sound in its conversation's bank, best match first. Lines
-/// that change with the player's class are named
+/// A node's sound in its conversation's bank, best match first. The
+/// player character's lines are voiced per class and gender:
 /// `<bank name>_<node>_<class>_<m|f>.wem` (class as the game names it:
-/// `jedi_knight`, `jedi_wizard`, `trooper`, ...); others
-/// `<bank name>_<node>_<m|f>.wem`, the letter for the player character's
-/// gender. A bank may hold only one gender, so both are offered. Checked
-/// on the Republic ship droid's conversation: 38 plain sounds, one per
-/// droid line, and 64 by class (8 lines, 4 classes, 2 genders).
+/// `jedi_knight`, `jedi_wizard`, `trooper`, `smuggler`, ...). Other
+/// speakers' lines are `<bank name>_<node>_<m|f>.wem`, the letter for the
+/// player's gender (often only `m`). Both are offered, class first.
+/// Checked on two conversations: the Republic ship droid's (its 38 lines
+/// plain; 12 of the player's 13 lines by class) and a Jedi Knight story
+/// one (the player's 3 lines as `jedi_knight_m` and `_f`).
 pub fn voice_entries(conversation: &str, node: i64, class: &str, female: bool) -> Vec<String> {
     let base = format!("{}_{node}", conversation.replace('.', "_"));
     let genders = if female { ["f", "m"] } else { ["m", "f"] };
