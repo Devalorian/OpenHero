@@ -72,6 +72,7 @@ fn reads_a_prototype() {
     let name = b"cnv.test.hello\0";
     f.extend((name.len() as u32).to_le_bytes());
     f.extend(name);
+    f.extend([0u8; prototype::FIELDS_AFTER_NAME]);
     f.extend(b"fields");
     let n = prototype::read(&f).unwrap();
     assert_eq!(
