@@ -30,8 +30,11 @@
 //! importer reads it.
 //!
 //! Keys are in "morpheme" space (NaturalMotion's Morpheme blends SWTOR's
-//! animations): Y up. [`MorphemeSpace`] turns them into KJK's Z-up space,
-//! as the importer's matrix does: (x, y, z) becomes (x, −z, y).
+//! animations): Y up. [`SkeletonSpace`] turns them into the `.gr2`
+//! skeleton's own space, (x, y, z) becoming (x, z, −y) over 1000, which is
+//! verified on real clips. [`MorphemeSpace`] is the older guess for KJK,
+//! (x, y, z) becoming (x, −z, y): the opposite turn. [verify] which one
+//! KJK's body needs before baking for it.
 //!
 //! **The 64-bit client.** The Slicers report that since SWTOR went 64-bit
 //! (game update 7.2.1, March 2023) the files no longer label their bones.
@@ -435,6 +438,48 @@ impl MorphemeSpace {
     }
 }
 
+/// Clip keys in the skeleton's own space (the `.gr2` bones' local
+/// transforms), which is how clips play on SWTOR's skeletons.
+///
+/// The two spaces differ by a quarter turn about X: a clip point
+/// (x, y, z) is (x, z, −y) on the skeleton, and a clip turn is seen through
+/// that same change of axes. Clip translations are also 1000 times the
+/// skeleton's unit. This is the change the Slicers' importer applies,
+/// checked on real clips against `bmanew_skeleton.gr2`: with it, every
+/// bone's translation in three clips equals its rest offset, and 35–38% of
+/// bones (the ones those clips leave alone) turn within 2° of rest, against
+/// about 6% with no change or the opposite one. The root (`Bip01`) is off
+/// rest by a half turn: SWTOR's clips turn characters to face away from
+/// the camera.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkeletonSpace;
+
+impl SkeletonSpace {
+    /// Clip translation units per skeleton unit.
+    pub const SCALE: f32 = 1000.0;
+
+    pub fn point(p: V3) -> V3 {
+        V3::new(p.x, p.z, -p.y) * (1.0 / Self::SCALE)
+    }
+
+    pub fn rotation(q: Quat) -> Quat {
+        let turn = Quat::from_axis_degrees(V3::X, 90.0);
+        (turn.inverse() * q * turn).normalized()
+    }
+}
+
+impl Jba {
+    /// [`Jba::pose_at`] in the skeleton's own space: each bone's local turn
+    /// and offset from its parent, as the `.gr2` skeleton holds its rest
+    /// pose.
+    pub fn skeleton_pose_at(&self, seconds: f32) -> Vec<(Quat, V3)> {
+        self.pose_at(seconds)
+            .into_iter()
+            .map(|(q, t)| (SkeletonSpace::rotation(q), SkeletonSpace::point(t)))
+            .collect()
+    }
+}
+
 /// How [`bake`] treats the bones.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bake {
@@ -776,6 +821,26 @@ mod tests {
         assert!(close_v3(
             s.point(q.rotate(p)),
             s.rotation(q).rotate(s.point(p)),
+            1e-5
+        ));
+    }
+
+    #[test]
+    fn skeleton_space_is_the_quarter_turn_back() {
+        assert!(close_v3(
+            SkeletonSpace::point(V3::new(1000.0, 2000.0, 3000.0)),
+            V3::new(1.0, 3.0, -2.0),
+            1e-6
+        ));
+        // A turn about the clip's Y is a turn about the skeleton's −Z.
+        let r = SkeletonSpace::rotation(Quat::from_axis_degrees(V3::Y, 30.0));
+        assert!(r.same_turn(Quat::from_axis_degrees(V3::Z, -30.0), 1e-5));
+        // Turning then converting equals converting then turning.
+        let q = Quat::from_axis_degrees(V3::new(1.0, 2.0, 0.5), 50.0);
+        let p = V3::new(300.0, -700.0, 1100.0);
+        assert!(close_v3(
+            SkeletonSpace::point(q.rotate(p)),
+            SkeletonSpace::rotation(q).rotate(SkeletonSpace::point(p)),
             1e-5
         ));
     }

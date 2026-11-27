@@ -133,10 +133,17 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   `bfn`, `bfs`, `bma`, `bmf`, `bmn`, `bms`; 137 bones for `bma`). Every
   clip bone (102 of 102, in all 30 clips) has a skeleton bone of the same
   name, and clip translations are 1,000 times the skeleton's unit (three
-  clips at exactly 1000.0), so about centimetres. Not yet settled: how
-  clip rotations relate to the skeleton's frames; first frames compared
-  with the rest pose under the obvious conventions don't agree (median
-  over 20 degrees), which may only mean those frames aren't the rest pose.
+  clips at exactly 1000.0), so about centimetres.
+- **Clip space**: a clip point (x, y, z) is (x, z, -y) / 1000 on the
+  skeleton, and clip turns are seen through the same quarter turn about
+  X; this is the change the Slicers' Blender importer applies, described
+  in our own words. Checked: with it, every bone's translation in the
+  three rest-scale clips equals its rest offset, and in 27 of 30 clips
+  32-44% of bones (face, fingers: the ones a clip leaves alone) turn
+  within 2 degrees of rest, against about 6% with no change or the
+  opposite one. The other three include the two clips whose translations
+  don't fit this body. The root (`Bip01`) is a half turn off rest, as the
+  importer notes: clips turn characters to face away from the camera.
   `examples/clip_fit` makes these comparisons.
 
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),

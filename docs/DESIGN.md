@@ -302,10 +302,10 @@ Agreed next work, in order (what the first vertical slices need first):
    matrices are decoded (`gr2::Model::world_transforms`, checked on every
    bone of 24 real skeletons). Clips match skeletons by bone name (all
    102 of a humanoid clip's bones) and their translations are 1,000x the
-   skeleton's unit. Next: settle the clips' rotation frame (likely the
-   animation middleware's own, which the community importers convert),
-   checked numerically against a clip known to hold the rest pose, then
-   playback in the viewer.
+   skeleton's unit. The clips' space is settled: a quarter turn about X
+   from the skeleton's (`jba::SkeletonSpace`, `Jba::skeleton_pose_at`),
+   checked on real clips. Next: playback in the viewer, posing a model
+   from the install (Arn Peralun for the droid slice).
 3. **The faithful combat model, continued** (paused here): `sim::resolve`
    resolves attacks as SWTOR does with seeded rolls; the GOM reader gives
    each ability's cooldown, costs, range and direct-damage parameters, and
