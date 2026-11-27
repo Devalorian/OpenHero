@@ -8,6 +8,9 @@ use super::{Error, Node, u32_at, u64_at};
 
 pub const MAGIC: &[u8; 4] = b"PROT";
 
+/// Bytes between the name and the field stream.
+pub const FIELDS_AFTER_NAME: usize = 33;
+
 pub fn read(file: &[u8]) -> Result<Node<'_>, Error> {
     if file.get(..4) != Some(MAGIC) {
         return Err(Error::BadMagic("PROT"));
@@ -21,9 +24,8 @@ pub fn read(file: &[u8]) -> Result<Node<'_>, Error> {
     Ok(Node {
         id,
         name,
-        raw: &file[20 + len..],
+        raw: file.get(20 + len + FIELDS_AFTER_NAME..).unwrap_or(&[]),
         compressed: false,
-        // Prototypes' field layout isn't worked out yet.
-        layout: None,
+        layout: Some((0, 0)),
     })
 }

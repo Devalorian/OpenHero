@@ -20,6 +20,7 @@
 // Readers written: no game data needed to build or test.
 pub mod acb;
 pub mod area;
+pub mod cnv;
 pub mod facefx;
 pub mod gom;
 pub mod gr2;
@@ -31,5 +32,4 @@ pub mod wwise;
 
 // To come: port from slices 1-4 on the owner's computer, or write anew.
 
-pub mod cnv {}
 pub mod stg {}

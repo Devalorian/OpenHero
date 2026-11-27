@@ -156,5 +156,18 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   reference may only have variant 1. `tor str` reads them; checks here
   report counts only, never the text.
 
+- **Prototypes (`PROT`) and conversations**: after a prototype's name come
+  33 bytes, then the same field stream as in buckets; all 17,081
+  prototypes decode, adding 127,155 fields that agree with the schema and
+  none that disagree. A conversation's fields hold a map of nodes, each
+  with its number, the numbers of the nodes that follow, a speaker, a
+  voice bank and sound, and its line as `str.cnv...` table plus string id
+  (`fmt_swtor::cnv`). Over 10,196 conversations: 597,374 nodes, 656,043
+  links, 14% of which name no node of their own map (likely another of
+  the conversation's maps, not worked out). On the Jedi Knight ship
+  droid's conversation every one of its 11 lines resolves in its string
+  table (`/resources/en-us/str/cnv/...`, in the global text archive);
+  checked by count and length only.
+
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),
 the 64-bit client's archives, and every other format.

@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor cnv <cnv name | --check> [--text] (a conversation's nodes and links; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
     );
     std::process::exit(2)
 }
@@ -121,6 +121,16 @@ fn main() {
                 prefix.as_deref(),
                 flag("--show"),
                 all,
+            );
+        }
+        Some("cnv") => {
+            let what = args.get(1).unwrap_or_else(|| usage());
+            let text = args.iter().any(|a| a == "--text");
+            conversation(
+                &open(flag("--names")),
+                what,
+                text,
+                flag("--lang").unwrap_or("en-us"),
             );
         }
         Some("str") => {
@@ -395,6 +405,25 @@ fn gom(i: &tor_vfs::Install, prefix: Option<&str>, show: Option<&str>, all: bool
             }
         }
     };
+    let mut check = |n: &fmt_swtor::gom::Node| match n.decode() {
+        Ok(f) => {
+            decoded += 1;
+            for field in &f.fields {
+                match field_types.get(&field.id) {
+                    Some(t) if *t == field.kind => agree += 1,
+                    Some(_) => disagree += 1,
+                    None => unknown += 1,
+                }
+            }
+            if show_name(show, n.name, n.id) {
+                print_fields(n.name, n.id, &f);
+            }
+        }
+        Err(e) => {
+            undecoded += 1;
+            first_failure.get_or_insert_with(|| format!("{}: {e}", n.name));
+        }
+    };
     for h in hashes {
         let Some(Ok(head)) = i.read_hash_prefix(h, 4) else {
             continue;
@@ -408,25 +437,7 @@ fn gom(i: &tor_vfs::Install, prefix: Option<&str>, show: Option<&str>, all: bool
                     buckets += 1;
                     for n in &nodes {
                         tally(&mut kinds, n);
-                        match n.decode() {
-                            Ok(f) => {
-                                decoded += 1;
-                                for field in &f.fields {
-                                    match field_types.get(&field.id) {
-                                        Some(t) if *t == field.kind => agree += 1,
-                                        Some(_) => disagree += 1,
-                                        None => unknown += 1,
-                                    }
-                                }
-                                if show_name(show, n.name, n.id) {
-                                    print_fields(n.name, n.id, &f);
-                                }
-                            }
-                            Err(e) => {
-                                undecoded += 1;
-                                first_failure.get_or_insert_with(|| format!("{}: {e}", n.name));
-                            }
-                        }
+                        check(n);
                     }
                 }
             }
@@ -437,6 +448,7 @@ fn gom(i: &tor_vfs::Install, prefix: Option<&str>, show: Option<&str>, all: bool
                 if let Ok(n) = prototype::read(&bytes) {
                     prototypes += 1;
                     tally(&mut kinds, &n);
+                    check(&n);
                 }
             }
             _ => {}
@@ -570,6 +582,108 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
 
 /// An area from the install: its rooms, assets and instances, read and
 /// checked (every instance's asset should be in the area's list).
+/// Every conversation prototype in the install, decoded.
+fn conversations(i: &tor_vfs::Install) -> Vec<(String, fmt_swtor::cnv::Conversation)> {
+    use fmt_swtor::gom::prototype;
+    let mut out = vec![];
+    for (h, _) in i.iter() {
+        let Some(Ok(head)) = i.read_hash_prefix(*h, 4) else {
+            continue;
+        };
+        if &head[..] != prototype::MAGIC {
+            continue;
+        }
+        let Some(Ok(bytes)) = i.read_hash(*h) else {
+            continue;
+        };
+        let Ok(node) = prototype::read(&bytes) else {
+            continue;
+        };
+        if node.kind() != "cnv" {
+            continue;
+        }
+        if let Some(c) = node.decode().ok().and_then(|f| fmt_swtor::cnv::read(&f)) {
+            out.push((node.name.to_string(), c));
+        }
+    }
+    out
+}
+
+/// `tor cnv <name>`: a conversation's nodes, links, speakers and line
+/// references (`--text`: the lines too, from the install's string
+/// tables). `tor cnv --check`: every conversation, counted.
+fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
+    let all = conversations(i);
+    if what == "--check" {
+        let nodes: usize = all.iter().map(|(_, c)| c.nodes.len()).sum();
+        let links: usize = all
+            .iter()
+            .flat_map(|(_, c)| &c.nodes)
+            .map(|n| n.next.len())
+            .sum();
+        let dangling: usize = all.iter().map(|(_, c)| c.dangling().len()).sum();
+        let lines = all
+            .iter()
+            .flat_map(|(_, c)| &c.nodes)
+            .filter(|n| n.line.is_some())
+            .count();
+        let no_start = all
+            .iter()
+            .filter(|(_, c)| !c.nodes.is_empty() && c.starts().is_empty())
+            .count();
+        println!(
+            "{} conversations, {nodes} nodes, {links} links ({dangling} to no node of their own), \
+             {lines} nodes with a line, {no_start} with no node that nothing leads to",
+            all.len()
+        );
+        return;
+    }
+    let Some((name, c)) = all.iter().find(|(n, _)| n == what) else {
+        return println!("{what}: no such conversation");
+    };
+    let mut tables: std::collections::HashMap<String, Option<Vec<u8>>> = Default::default();
+    let mut names: Vec<&str> = c
+        .nodes
+        .iter()
+        .filter_map(|n| Some(n.line.as_ref()?.0.as_str()))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    println!(
+        "{name}: {} nodes, starts {:?}, lines from {names:?}",
+        c.nodes.len(),
+        c.starts()
+    );
+    for n in &c.nodes {
+        let line = match &n.line {
+            None => "no line".to_string(),
+            Some((table, id)) => {
+                let t = table.strip_prefix("str.").unwrap_or(table);
+                let bytes = tables.entry(t.to_string()).or_insert_with(|| {
+                    i.read(&fmt_swtor::stb::path(lang, t))
+                        .and_then(|b| b.ok())
+                        .map(|b| b.to_vec())
+                });
+                match bytes.as_deref().map(fmt_swtor::stb::read) {
+                    None => format!("line {id} (table not in the install)"),
+                    Some(Err(e)) => format!("line {id} (table unreadable: {e})"),
+                    Some(Ok(entries)) => match fmt_swtor::stb::lookup(&entries, *id).first() {
+                        None => format!("line {id} (not in its table)"),
+                        Some(e) if text => format!("{:?}", e.text),
+                        Some(e) => format!("line {id} ({} characters)", e.text.chars().count()),
+                    },
+                }
+            }
+        };
+        println!(
+            "  {:>4} -> {:?}  speaker {}  {line}",
+            n.id,
+            n.next,
+            n.speaker.map_or("-".to_string(), |s| format!("{s:016x}"))
+        );
+    }
+}
+
 /// `tor str str.<table>#<id>` prints that string from the install;
 /// `tor str <table>` reads the whole table and reports what it holds.
 fn strings(i: &tor_vfs::Install, what: &str, lang: &str) {

@@ -344,6 +344,9 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    whose slots carry a model id; each body-part folder under
    `/resources/art/dynamic/` has an index mapping model ids to a base
    mesh, attachments and materials (in the `art_dynamic` archives).
+   The conversation itself reads: `tor cnv <name>` walks its nodes, links,
+   speakers and lines (`--text` prints the lines from the player's
+   install).
 3. **The player character**: body, head and armour assembled from parts,
    animated with real `.jba` clips.
 4. **One fight on the Esseles**: the faithful combat model with
