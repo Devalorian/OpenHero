@@ -169,6 +169,10 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   nodes, all but 10 of the 656,043 links reach a node. A node's speaker
   is a game object reference: 308,237 of 309,939 name an object in the
   global archives (the ship droid's is `npc.companion.jedi_knight.t7`).
+  An NPC's on-screen name is a string reference in the same map a node's
+  line uses (`...a787ee87`, table `str.npc`; `cnv::string_ref`): both
+  speakers of the Republic ship droid's conversation resolve (checked by
+  count).
   **Starting a conversation**: a root object (`...3550281a20`) lists the
   start nodes in order. A start node may carry quest conditions: quest ->
   a flag (`...34c45852d2`) and quest -> step ids (`...416428709a`); those

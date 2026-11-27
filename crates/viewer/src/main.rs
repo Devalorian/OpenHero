@@ -298,6 +298,16 @@ impl Talk {
     }
 }
 
+/// One string from the install's string tables (English), by reference.
+fn resolve_string(install: &tor_vfs::Install, table: &str, id: u64) -> Option<String> {
+    let t = table.strip_prefix("str.").unwrap_or(table);
+    let bytes = install.read(&fmt_swtor::stb::path("en-us", t))?.ok()?;
+    let entries = fmt_swtor::stb::read(&bytes).ok()?;
+    fmt_swtor::stb::lookup(&entries, id)
+        .first()
+        .map(|e| e.text.to_string())
+}
+
 /// Each node's line for the panel: the text itself if `show_text`, else
 /// the line's number and length. Tables come from the install.
 fn node_lines(
@@ -509,7 +519,8 @@ fn report_conversation(game: &mut Game) {
     }
     let mut wanted = checked.clone();
     wanted.extend(c.nodes.iter().filter_map(|n| n.speaker));
-    let (quests, names) = viewer::talk::read_objects(&install, &wanted);
+    let objects = viewer::talk::read_objects(&install, &wanted);
+    let (quests, names) = (&objects.quests, &objects.names);
     let short = |id: u64| {
         names.get(&id).map_or_else(
             || format!("{id:016x}"),
@@ -526,7 +537,7 @@ fn report_conversation(game: &mut Game) {
         };
         game.log.push(format!("  checks quest {}: {at}", short(*q)));
     }
-    match viewer::talk::start(&c, &quests, &game.world.quests) {
+    match viewer::talk::start(&c, quests, &game.world.quests) {
         Some(id) => {
             let speaker = c
                 .node(id)
@@ -536,10 +547,41 @@ fn report_conversation(game: &mut Game) {
                 .push(format!("  starts at node {id}, spoken by {speaker}"));
             let show_text = std::env::var("OPENHERO_CNV_TEXT").is_ok_and(|v| v == "1");
             let lines = node_lines(&install, &c, show_text);
-            let speakers = names
+            // On-screen names from the install's string tables when text is
+            // shown; the internal name's last part otherwise.
+            let mut found = 0;
+            let mut speakers: std::collections::HashMap<u64, String> = names
                 .iter()
                 .map(|(k, v)| (*k, v.rsplit('.').next().unwrap_or(v).to_string()))
                 .collect();
+            let speaker_ids: std::collections::HashSet<u64> =
+                c.nodes.iter().filter_map(|n| n.speaker).collect();
+            for (id, (table, sid)) in objects
+                .display
+                .iter()
+                .filter(|(id, _)| speaker_ids.contains(id))
+            {
+                if let Some(text) = resolve_string(&install, table, *sid) {
+                    found += 1;
+                    if show_text {
+                        speakers.insert(*id, text);
+                    }
+                }
+            }
+            let asked = c
+                .nodes
+                .iter()
+                .filter_map(|n| n.speaker)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            game.log.push(format!(
+                "  speakers' on-screen names: {found} of {asked} found{}",
+                if show_text {
+                    ""
+                } else {
+                    " (shown with OPENHERO_CNV_TEXT=1)"
+                }
+            ));
             let bank = install
                 .read(&fmt_swtor::cnv::voice_bank_path("en-us", &name))
                 .and_then(|b| b.ok())

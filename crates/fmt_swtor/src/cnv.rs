@@ -181,6 +181,23 @@ pub fn voice_entries(conversation: &str, node: i64, class: &str, female: bool) -
     out
 }
 
+/// A localized string reference held in an object's fields (`...a787ee87`:
+/// a map of one object holding the table and the string's id). The same
+/// map gives a conversation node its line and an NPC its on-screen name
+/// (table `str.npc`).
+pub fn string_ref(fields: &[Field]) -> Option<(String, u64)> {
+    match get(fields, LINE) {
+        Some(Value::Map(entries)) => entries.iter().find_map(|(_, v)| {
+            let Value::Object(f) = v else { return None };
+            match (get(f, LINE_TABLE), get(f, LINE_STRING)) {
+                (Some(Value::Str(t)), Some(Value::Int(s))) => Some((t.clone(), *s as u64)),
+                _ => None,
+            }
+        }),
+        _ => None,
+    }
+}
+
 fn get(fields: &[Field], id: u64) -> Option<&Value> {
     fields.iter().find(|f| f.id == id).map(|f| &f.value)
 }
@@ -213,16 +230,7 @@ fn node(fields: &[Field]) -> Option<Node> {
     let Some(Value::Int(id)) = get(fields, NODE_ID) else {
         return None;
     };
-    let line = match get(fields, LINE) {
-        Some(Value::Map(entries)) => entries.iter().find_map(|(_, v)| {
-            let Value::Object(f) = v else { return None };
-            match (get(f, LINE_TABLE), get(f, LINE_STRING)) {
-                (Some(Value::Str(t)), Some(Value::Int(s))) => Some((t.clone(), *s as u64)),
-                _ => None,
-            }
-        }),
-        _ => None,
-    };
+    let line = string_ref(fields);
     let mut quests: Vec<QuestCondition> = vec![];
     if let Some(Value::Map(m)) = get(fields, QUEST_FLAG) {
         for (k, v) in m {

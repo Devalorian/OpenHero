@@ -46,14 +46,21 @@ pub fn find_conversation(
     Err("no such conversation in the install".into())
 }
 
+/// What [`read_objects`] finds for the objects asked about.
+#[derive(Debug, Default)]
+pub struct Objects {
+    pub quests: HashMap<u64, Quest>,
+    /// Internal names (`npc.companion...`).
+    pub names: HashMap<u64, String>,
+    /// On-screen names, as string references (table, id).
+    pub display: HashMap<u64, (String, u64)>,
+}
+
 /// The quests among `wanted`, and the names of every object among `wanted`,
 /// read from the install's buckets.
-pub fn read_objects(
-    install: &tor_vfs::Install,
-    wanted: &[u64],
-) -> (HashMap<u64, Quest>, HashMap<u64, String>) {
+pub fn read_objects(install: &tor_vfs::Install, wanted: &[u64]) -> Objects {
     use fmt_swtor::gom::bucket;
-    let (mut quests, mut names) = (HashMap::new(), HashMap::new());
+    let mut out = Objects::default();
     for (h, _) in install.iter() {
         let Some(Ok(head)) = install.read_hash_prefix(*h, 4) else {
             continue;
@@ -68,15 +75,19 @@ pub fn read_objects(
             if !wanted.contains(&n.id) {
                 continue;
             }
-            names.insert(n.id, n.name.to_string());
+            out.names.insert(n.id, n.name.to_string());
+            let Ok(f) = n.decode() else { continue };
+            if let Some(r) = fmt_swtor::cnv::string_ref(&f.fields) {
+                out.display.insert(n.id, r);
+            }
             if n.kind() == "qst"
-                && let Some(q) = n.decode().ok().and_then(|f| fmt_swtor::qst::read(&f))
+                && let Some(q) = fmt_swtor::qst::read(&f)
             {
-                quests.insert(n.id, q);
+                out.quests.insert(n.id, q);
             }
         }
     }
-    (quests, names)
+    out
 }
 
 /// Every quest a conversation's nodes check, without repeats.
