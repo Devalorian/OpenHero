@@ -1662,7 +1662,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fmt_swtor",
  "tor_vfs",
@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "fmt_swtor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "miniz_oxide 0.9.1",
  "ww2ogg",
@@ -2727,7 +2727,7 @@ dependencies = [
 
 [[package]]
 name = "input"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "inventory"
@@ -3757,7 +3757,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "play"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "png"
@@ -4202,7 +4202,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sim"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "play",
  "swtor_prep",
@@ -4369,7 +4369,7 @@ dependencies = [
 
 [[package]]
 name = "swtor_prep"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fmt_swtor",
 ]
@@ -4569,7 +4569,7 @@ dependencies = [
 
 [[package]]
 name = "tor_vfs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "memmap2",
  "miniz_oxide 0.9.1",
@@ -4777,7 +4777,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viewer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bevy",
  "fmt_swtor",

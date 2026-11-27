@@ -299,6 +299,21 @@ this would become the shipped default for the faithful style, with the
 current layout kept as an option. Not started; checked against the
 add-on's own documentation when it is.
 
+## 12. Later: a player's other characters as companions
+
+The owner's wish, much later: bring one of the player's other characters
+along as a companion (in a flashpoint, say), and perhaps switch to
+playing it for a while. Like the shared world state (section 10) it is
+**strictly optional** and off by default, and the same rule holds:
+nothing is credited to a character that didn't do it. A summoned
+character fights with its own abilities and gear (through the same sim
+and companion AI as any companion), but quest progress, loot, rewards
+and story choices stay with the character whose game it is; switching
+hands over control, not ownership. Open questions for then: how a
+summoned character's level and gear scale to the content, what it may
+keep from the outing (likely nothing), and how a switch shows in the
+interface. Not started.
+
 ## Queue
 
 Agreed next work, in order (what the first vertical slices need first):
