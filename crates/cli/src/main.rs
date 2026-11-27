@@ -729,6 +729,18 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
             .map(|n| n.next.len())
             .sum();
         let dangling: usize = all.iter().map(|(_, c)| c.dangling().len()).sum();
+        if std::env::var("CNV_MISSES").is_ok() {
+            for (name, c) in &all {
+                for (from, to) in c.dangling() {
+                    println!(
+                        "  dangling: {name} node {from} -> {to} (nodes {}..{}, links {})",
+                        c.nodes.first().map_or(0, |n| n.id),
+                        c.nodes.last().map_or(0, |n| n.id),
+                        c.links.len()
+                    );
+                }
+            }
+        }
         let lines = all
             .iter()
             .flat_map(|(_, c)| &c.nodes)

@@ -60,6 +60,10 @@ pub struct Node {
     pub plain_start: bool,
     /// How many entries the other-conditions list holds.
     pub other_conditions: usize,
+    /// For a node from another node-shaped map than the main one (later
+    /// expansions' special nodes), that map's field id; their own fields
+    /// are not decoded.
+    pub special: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -250,6 +254,7 @@ fn node(fields: &[Field]) -> Option<Node> {
     }
     Some(Node {
         quests,
+        special: None,
         plain_start: matches!(get(fields, PLAIN_START), Some(Value::Bool(true))),
         other_conditions: match get(fields, OTHER_CONDITIONS) {
             Some(Value::List(l)) => l.len(),
@@ -286,6 +291,26 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
             _ => None,
         })
         .collect();
+    // Other maps of node-shaped objects (a number and a follow-on list):
+    // special nodes some conversations link to.
+    for top in &fields.fields {
+        if top.id == NODES || top.id == LINKS {
+            continue;
+        }
+        let Value::Map(entries) = &top.value else {
+            continue;
+        };
+        for (_, v) in entries {
+            let Value::Object(f) = v else { continue };
+            if get(f, NEXT).is_none() {
+                continue;
+            }
+            if let Some(mut n) = node(f) {
+                n.special = Some(top.id);
+                nodes.push(n);
+            }
+        }
+    }
     nodes.sort_by_key(|n| n.id);
     let mut links: Vec<(i64, i64)> = match get(&fields.fields, LINKS) {
         Some(Value::Map(entries)) => entries
@@ -492,5 +517,33 @@ mod tests {
                 "cnv_a_b_29_m.wem"
             ]
         );
+    }
+
+    #[test]
+    fn special_node_maps_are_followed() {
+        let special = 0x4000_0042_9801_f2f4;
+        let fields = Fields {
+            header_ids: vec![],
+            class: 25,
+            fields: vec![
+                f(
+                    NODES,
+                    Value::Map(vec![(Value::Int(1), node_value(1, &[5], 0))]),
+                ),
+                f(
+                    special,
+                    Value::Map(vec![(
+                        Value::Int(5),
+                        Value::Object(vec![
+                            f(NODE_ID, Value::Int(5)),
+                            f(NEXT, Value::List(vec![])),
+                        ]),
+                    )]),
+                ),
+            ],
+        };
+        let c = read(&fields).unwrap();
+        assert_eq!(c.node(5).unwrap().special, Some(special));
+        assert!(c.dangling().is_empty());
     }
 }

@@ -166,7 +166,11 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   links. 14% of links name a link node instead, kept in a second map
   (field `...76683c66e`), whose only job is to jump to another node (field
   `...24cd478e`): how a conversation loops back to a hub. Through link
-  nodes, all but 10 of the 656,043 links reach a node. A node's speaker
+  nodes, all but 10 of the 656,043 links reach a node. Nine of those ten
+  name special nodes in further node-shaped maps (number and follow-on
+  list, plus fields of their own), seen in later expansions' cinematics;
+  read as nodes of that kind, one link is left, in a developer test
+  conversation (`CNV_MISSES=1 tor cnv --check` lists it). A node's speaker
   is a game object reference: 308,237 of 309,939 name an object in the
   global archives (the ship droid's is `npc.companion.jedi_knight.t7`).
   An NPC's on-screen name is a string reference in the same map a node's
