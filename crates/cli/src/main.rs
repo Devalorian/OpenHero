@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix]             (game objects by name, e.g. `tor gom abl.`; checks the schema)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
     );
     std::process::exit(2)
 }
@@ -112,6 +112,10 @@ fn main() {
             std::fs::create_dir_all(out.parent().unwrap()).unwrap();
             std::fs::write(&out, &data).unwrap();
             println!("{} bytes -> {}", data.len(), out.display());
+        }
+        Some("gom") => {
+            let prefix = args.get(1).filter(|a| !a.starts_with("--")).cloned();
+            gom(&open(flag("--names")), prefix.as_deref());
         }
         Some("scan") => {
             scan(&open(flag("--names")));
@@ -281,4 +285,81 @@ fn scan(i: &tor_vfs::Install) {
     if gr2_ok + gr2_bad > 0 {
         println!(".gr2: {gr2_ok} read ({gr2_suspect} with problems), {gr2_bad} not");
     }
+}
+
+/// The install's game objects: schema check, counts by kind, and names
+/// under a prefix.
+fn gom(i: &tor_vfs::Install, prefix: Option<&str>) {
+    use fmt_swtor::gom::{bucket, prototype, schema};
+    use std::collections::BTreeMap;
+    if let Some(Ok(bytes)) = i.read("/resources/systemgenerated/client.gom") {
+        match schema::read(&bytes) {
+            Ok(recs) => {
+                let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+                let (mut enums_ok, mut enums_bad) = (0, 0);
+                for r in &recs {
+                    let k = schema::kind(r);
+                    *kinds.entry(format!("{k:?}")).or_default() += 1;
+                    if k == schema::Kind::Enum {
+                        match schema::enum_values(r) {
+                            Ok(_) => enums_ok += 1,
+                            Err(_) => enums_bad += 1,
+                        }
+                    }
+                }
+                println!(
+                    "schema: {} records {kinds:?}; enums read {enums_ok}, not {enums_bad}",
+                    recs.len()
+                );
+            }
+            Err(e) => println!("schema: not read: {e}"),
+        }
+    }
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut buckets, mut prototypes, mut listed) = (0, 0, 0);
+    let mut hashes: Vec<u64> = i.iter().map(|(h, _)| *h).collect();
+    hashes.sort_unstable();
+    let mut show = |kinds: &mut BTreeMap<String, usize>, n: &fmt_swtor::gom::Node| {
+        *kinds.entry(n.kind().to_string()).or_default() += 1;
+        if prefix.is_some_and(|p| n.name.starts_with(p)) {
+            listed += 1;
+            if listed <= 200 {
+                println!("  {:016x}  {}", n.id, n.name);
+            }
+        }
+    };
+    for h in hashes {
+        let Some(Ok(head)) = i.read_hash_prefix(h, 4) else {
+            continue;
+        };
+        match &head[..] {
+            b"PBUK" => {
+                let Some(Ok(bytes)) = i.read_hash(h) else {
+                    continue;
+                };
+                if let Ok(nodes) = bucket::read(&bytes) {
+                    buckets += 1;
+                    for n in &nodes {
+                        show(&mut kinds, n);
+                    }
+                }
+            }
+            b"PROT" => {
+                let Some(Ok(bytes)) = i.read_hash(h) else {
+                    continue;
+                };
+                if let Ok(n) = prototype::read(&bytes) {
+                    prototypes += 1;
+                    show(&mut kinds, &n);
+                }
+            }
+            _ => {}
+        }
+    }
+    if listed > 200 {
+        println!("  ... and {} more", listed - 200);
+    }
+    let mut by: Vec<_> = kinds.into_iter().collect();
+    by.sort_by_key(|k| std::cmp::Reverse(k.1));
+    println!("{buckets} buckets, {prototypes} prototypes; objects by kind: {by:?}");
 }

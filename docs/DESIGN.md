@@ -253,7 +253,10 @@ vertex layout, and how SWTOR's `.gr2` skeletons for the body types differ.
 
 ## 10. Later: a shared world state across a player's characters
 
-An option, off by default (§0), in the spirit of WoW's warbands: a
+**Strictly optional.** With it off (the default, always), each character
+plays its own galaxy exactly as in SWTOR, and nothing here changes the
+game; the faithful default never relies on it. In the spirit of WoW's
+warbands: a
 player's characters share one galaxy. Story quests one character finished
 count as finished for the others, and choices made stay made.
 
@@ -263,8 +266,9 @@ do it.**
 - **Every outcome is recorded with who did it.** World state is never a
   bare "this happened" but "this happened, done by this character, at
   this point in their story". Build world state this way from the start
-  (§ slices 2 and on), even before the option exists, so it can be added
-  without converting saves.
+  (slices 2 and on), even before the option exists, so it can be added
+  without converting saves. With the option off, this is only bookkeeping:
+  each character reads its own records and nothing else.
 - **Two views of the same records.** The *galaxy* view (what is true in
   the world: a planet saved, a villain dead, a choice's consequences) can
   be shared. The *personal* view (what this character did: quest log
@@ -294,7 +298,9 @@ Agreed next work, in order:
    co-op peers and replays agree. Still to do: periodic damage and
    healing ticks, healing and its criticals, class resources and their
    regeneration, the GCD's alacrity tiers, threat, and above all each
-   ability's numbers from the game's own data (the GOM reader, slice 4).
+   ability's numbers from the game's own data. The GOM reader
+   (`fmt_swtor::gom`) now finds every ability by name; decoding their
+   field values is next, checked against Jedipedia's File Reader by hand.
 2. **Area and room reader** (`fmt_swtor::area`): rooms, terrain heightmaps,
    placed objects, informed by how STE2 fits them together.
 3. **More archive checks** against the dump's animation archives (the

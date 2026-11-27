@@ -1,0 +1,50 @@
+//! Buckets (`PBUK`): many game objects in one file.
+//!
+//! ```text
+//! "PBUK" u16 2 u16 5 u32 12 | "DBLB" u32 2 u32 0 u32 length | "DBLB" u32 2 | records
+//! record: u32 length | u32 0 | u64 id | u16 | u16 data offset | u16 name offset | ...
+//!         name (zero-terminated) | the fields, zlib, to the record's end
+//! ```
+//!
+//! Records are 8-byte aligned counting from where they start (36), not from
+//! the file's start. Offsets are from the record's start. In a real bucket of 1,294 records,
+//! all 1,093 named ones fit this, and 1,091 of their fields inflate.
+
+use super::{Error, Node, cstr, records, u16_at, u64_at};
+
+pub const MAGIC: &[u8; 4] = b"PBUK";
+/// Where the records start: after the bucket header and two `DBLB` headers.
+pub const RECORDS_AT: usize = 36;
+
+/// The named objects in a bucket. Records without a name (other kinds,
+/// not yet understood) are skipped.
+pub fn read(file: &[u8]) -> Result<Vec<Node<'_>>, Error> {
+    if file.get(..4) != Some(MAGIC) {
+        return Err(Error::BadMagic("PBUK"));
+    }
+    if file.get(12..16) != Some(b"DBLB") || file.get(28..32) != Some(b"DBLB") {
+        return Err(Error::BadMagic("DBLB"));
+    }
+    let mut out = vec![];
+    for r in records(file, RECORDS_AT)? {
+        let (data, name) = (u16_at(r.bytes, 18)? as usize, u16_at(r.bytes, 20)? as usize);
+        if name == 0 || name >= r.bytes.len() || data > r.bytes.len() || data < name {
+            continue;
+        }
+        let Ok(name) = cstr(r.bytes, name) else {
+            continue;
+        };
+        if !name.contains('.') {
+            continue;
+        }
+        // A bucket record's id is at +8, after a zero word (the schema's
+        // records have theirs at +4, which `records` reads).
+        out.push(Node {
+            id: u64_at(r.bytes, 8)?,
+            name,
+            raw: &r.bytes[data..],
+            compressed: true,
+        });
+    }
+    Ok(out)
+}

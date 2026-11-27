@@ -55,5 +55,21 @@ Against samples of `swtor_main_art_dynamic_mags_1.tor` and
   `Master` -> `Bip01` -> `Root` -> `FK001`. `tor scan` runs these checks
   on any install.
 
+Against `swtor_main_systemgenerated_gom_1.tor` (whole) and samples of
+`swtor_main_global_1.tor` (its three largest buckets and 20 prototypes):
+
+- **GOM** (`fmt_swtor::gom`): the schema `client.gom` reads as 12,670
+  `DBLB` records (2,170 classes, 9,618 field definitions, 717 enums), and
+  every enum's names decode. Buckets (`PBUK`) read as named objects with
+  64-bit ids; in one bucket all 1,093 named records fit the layout and
+  1,091 of their fields inflate. Three buckets hold 799 abilities, 736
+  items, 463 spawns, 301 NPCs and more; prototypes (`PROT`) read as one
+  object each. `tor gom <prefix>` lists them. Object names often end in a
+  suffix such as `/24/1`, meaning not yet known.
+- **Not yet decoded**: the field values (a tagged stream of 64-bit field
+  ids, type bytes and values) and the schema's field and class records.
+  Jedipedia's File Reader shows the decoded fields of any object, so it is
+  the reference to check against, by hand.
+
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),
 the 64-bit client's archives, and every other format.
