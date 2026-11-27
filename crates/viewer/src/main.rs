@@ -1737,7 +1737,7 @@ fn build_hud(g: &Game) -> hud::Model {
         Mode::Action => "Action (reticle targeting)",
     };
     m.status.push(format!(
-        "{}  ·  {}",
+        "{}  |  {}",
         mode,
         if pad { "gamepad" } else { "keyboard & mouse" }
     ));

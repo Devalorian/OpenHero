@@ -150,10 +150,12 @@ impl Walk {
             .collect()
     }
 
-    /// Whether the player must pick among [`Walk::options`].
+    /// Whether the player must pick among [`Walk::options`]: several of
+    /// them, or a single line of the player's own. A single silent player
+    /// node (no line) is just passed through with Space.
     pub fn is_choice(&self) -> bool {
         let o = self.options();
-        o.len() > 1 || o.iter().any(|n| n.speaker.is_none())
+        o.len() > 1 || o.iter().any(|n| n.speaker.is_none() && n.line.is_some())
     }
 
     /// Follow option `i` (0-based); the end of the conversation when there
@@ -328,6 +330,43 @@ mod tests {
                 "  1: [node 2] line of node 2",
                 "  2: [node 3] line of node 3",
             ]
+        );
+    }
+
+    #[test]
+    fn a_silent_player_node_is_not_a_choice() {
+        let npc = Some(0xe000_0000_0000_0001);
+        let conv = Conversation {
+            nodes: vec![
+                Node {
+                    id: 1,
+                    next: vec![2],
+                    speaker: npc,
+                    ..Default::default()
+                },
+                // The player's turn, but nothing to say: no line.
+                Node {
+                    id: 2,
+                    next: vec![3],
+                    speaker: None,
+                    ..Default::default()
+                },
+                Node {
+                    id: 3,
+                    speaker: None,
+                    line: Some(("str.cnv.t".into(), 1)),
+                    ..Default::default()
+                },
+            ],
+            links: vec![],
+            root: vec![1],
+        };
+        let mut w = Walk::new(conv, 1);
+        assert!(!w.is_choice(), "one silent player node: Space continues");
+        assert!(w.pick(0));
+        assert!(
+            w.is_choice(),
+            "one spoken player line: still the player's to pick"
         );
     }
 }
