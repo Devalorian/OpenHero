@@ -237,7 +237,7 @@ so co-op players can use different settings.
   wrinkle maps). Bevy supports morph targets on skinned meshes.
 - **Body types.** Body types use different skeletons, and their animation
   archives are separate (the `main_anim_humanoid_bfab`, `bfns`, `bmaf`,
-  `bmns` archives in the dump: female and male, athletic and
+  `bmns` archives in the 32-bit client: female and male, athletic and
   normal/slim builds). Morphing between body types needs the skeleton to
   morph too, or animations retargeted between them; a first version can
   stay within one body type.
@@ -302,11 +302,13 @@ Agreed next work, in order:
    (`fmt_swtor::gom`) now finds every ability and decodes every field,
    checked against the schema's types, and reads an ability's cooldown,
    costs and range (`gom::known::Ability`), matched against Jedipedia's
-   tooltips. Next: damage and healing, which live in the effect objects an
-   ability references; then building the sim's abilities from this data.
+   tooltips, and its direct damage from its rank objects' effect actions,
+   with SWTOR's damage formula in `sim::resolve::ability_damage` [verify].
+   Next: healing, damage over time, and building the sim's abilities from
+   this data (which needs the standard-health table and bonus damage).
 2. **Area and room reader** (`fmt_swtor::area`): rooms, terrain heightmaps,
    placed objects, informed by how STE2 fits them together.
-3. **More archive checks** against the dump's animation archives (the
+3. **More archive checks** against the 32-bit client's animation archives (the
    `.jba` reader).
 
 Done: the `.gr2` reader (`fmt_swtor::gr2`), checked against real

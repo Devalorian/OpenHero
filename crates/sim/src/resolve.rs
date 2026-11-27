@@ -117,6 +117,28 @@ pub fn armour_reduction(rating: i64, level: i64) -> i32 {
     (rating * 1000 / (rating + 240 * level + 800)) as i32
 }
 
+/// An ability's direct damage before the attack roll, from its numbers in
+/// the game's data (`fmt_swtor::gom::known::Damage`): the commonly cited
+/// formula, (coefficient x bonus damage + standard-health share x standard
+/// health) x (1 + amount modifier). Standard health is a per-level table and
+/// bonus damage comes from the attacker's stats. `roll` picks between the
+/// share's minimum and maximum, 0..=1000. [verify] the formula and its
+/// rounding against the game.
+pub fn ability_damage(
+    coefficient: f32,
+    standard_health_min: f32,
+    standard_health_max: f32,
+    amount_modifier: f32,
+    bonus_damage: f32,
+    standard_health: f32,
+    roll: i32,
+) -> Centi {
+    let share = standard_health_min
+        + (standard_health_max - standard_health_min) * (roll.clamp(0, 1000) as f32 / 1000.0);
+    let raw = (coefficient * bonus_damage + share * standard_health) * (1.0 + amount_modifier);
+    (raw * 100.0).round() as Centi
+}
+
 /// A small, fast, seedable random number generator (SplitMix64). Its state
 /// is part of the world, so peers stay in step and replays repeat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -349,6 +371,18 @@ mod tests {
         let (mut a, mut b) = (Rng(42), Rng(42));
         assert!((0..100).all(|_| a.next_u64() == b.next_u64()));
         assert_ne!(Rng(1).next_u64(), Rng(2).next_u64());
+    }
+
+    #[test]
+    fn ability_damage_formula() {
+        // 1.87 x 1000 bonus + 0.167..0.207 of 10000 standard health, +1%.
+        assert_eq!(
+            ability_damage(1.87, 0.167, 0.207, 0.01, 1000.0, 10000.0, 0),
+            357_540
+        );
+        let low = ability_damage(1.87, 0.167, 0.207, 0.01, 1000.0, 10000.0, 0);
+        let high = ability_damage(1.87, 0.167, 0.207, 0.01, 1000.0, 10000.0, 1000);
+        assert!(high > low);
     }
 
     #[test]

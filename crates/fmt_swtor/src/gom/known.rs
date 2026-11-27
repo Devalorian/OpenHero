@@ -8,7 +8,7 @@
 //! plausible values. Nothing from Jedipedia is copied; only which field
 //! holds which kind of number.
 
-use super::fields::{Fields, Value};
+use super::fields::{Field, Fields, Value};
 
 /// (field id, our name, what it holds)
 pub const ABILITY_FIELDS: &[(u64, &str, &str)] = &[
@@ -110,5 +110,152 @@ mod tests {
         assert_eq!(a.action_point_cost, None);
         assert_eq!(a.max_range_metres, Some(5.0));
         assert_eq!(a.animation.as_deref(), Some("swing"));
+    }
+}
+
+// --- Effects: what an ability does -------------------------------------
+//
+// An ability's rank objects (`abl.<...>/<level>/<rank>`) hold its effects
+// as a small program: a list of effects (`EFFECTS`), each with lists of
+// actions (`ACTIONS`). An action has a type (`ACTION_TYPE`) and three
+// parameter maps, keyed by small numbers: strings, integers and floats.
+// Conditions (named, such as `InRange`) choose which actions run.
+//
+// Found on Blade Storm: Jedipedia's page lists its damage effect's
+// parameters (two branches); each number is exactly one float parameter of
+// one action of type 91 here, in both branches.
+
+pub const EFFECTS: u64 = 0x4000_0004_e251_d1b2;
+pub const ACTIONS: u64 = 0x4000_0004_e251_d1bb;
+pub const ACTION_TYPE: u64 = 0x4000_0004_e251_d1cc;
+pub const STRING_PARAMS: u64 = 0x4000_0004_e251_d1d4;
+pub const INT_PARAMS: u64 = 0x4000_0004_e251_d1d5;
+pub const FLOAT_PARAMS: u64 = 0x4000_0004_e251_d1d6;
+
+/// Action types.
+pub const ACTION_DAMAGE: i64 = 91;
+
+/// Float parameters of a damage action.
+pub const PARAM_COEFFICIENT: i64 = 136;
+pub const PARAM_STANDARD_HEALTH_MAX: i64 = 20;
+pub const PARAM_STANDARD_HEALTH_MIN: i64 = 21;
+pub const PARAM_AMOUNT_MODIFIER: i64 = 46;
+
+/// One direct-damage action's numbers, as SWTOR's damage formula takes
+/// them (see `sim::resolve::ability_damage`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Damage {
+    /// Scales the attacker's bonus damage.
+    pub coefficient: f32,
+    /// The share of "standard health" (a per-level table) dealt, min and max.
+    pub standard_health_min: f32,
+    pub standard_health_max: f32,
+    /// Added to 1 and multiplied in.
+    pub amount_modifier: f32,
+}
+
+fn field(fields: &[Field], id: u64) -> Option<&Value> {
+    fields.iter().find(|f| f.id == id).map(|f| &f.value)
+}
+
+fn float_param(params: &[(Value, Value)], key: i64) -> Option<f32> {
+    params.iter().find_map(|(k, v)| match (k, v) {
+        (Value::Int(k) | Value::Enum(k), Value::Float(x)) if *k == key => Some(*x),
+        _ => None,
+    })
+}
+
+/// Every direct-damage action in a decoded object (an ability's rank), in
+/// order, whichever condition branch it is on.
+pub fn damage_actions(fields: &[Field]) -> Vec<Damage> {
+    let mut out = vec![];
+    collect(fields, &mut out);
+    out
+}
+
+fn collect(fields: &[Field], out: &mut Vec<Damage>) {
+    if let Some(Value::Enum(t) | Value::Int(t)) = field(fields, ACTION_TYPE)
+        && *t == ACTION_DAMAGE
+    {
+        let params = match field(fields, FLOAT_PARAMS) {
+            Some(Value::Map(m)) => m.as_slice(),
+            _ => &[],
+        };
+        out.push(Damage {
+            coefficient: float_param(params, PARAM_COEFFICIENT).unwrap_or(0.0),
+            standard_health_min: float_param(params, PARAM_STANDARD_HEALTH_MIN).unwrap_or(0.0),
+            standard_health_max: float_param(params, PARAM_STANDARD_HEALTH_MAX).unwrap_or(0.0),
+            amount_modifier: float_param(params, PARAM_AMOUNT_MODIFIER).unwrap_or(0.0),
+        });
+    }
+    for f in fields {
+        walk(&f.value, out);
+    }
+}
+
+fn walk(v: &Value, out: &mut Vec<Damage>) {
+    match v {
+        Value::Object(inner) => collect(inner, out),
+        Value::List(items) => items.iter().for_each(|x| walk(x, out)),
+        Value::Map(entries) => entries.iter().for_each(|(_, x)| walk(x, out)),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod effect_tests {
+    use super::*;
+
+    fn fl(id: u64, v: Value) -> Field {
+        Field {
+            id,
+            kind: 0,
+            value: v,
+        }
+    }
+
+    #[test]
+    fn finds_damage_actions_in_every_branch() {
+        let action = |c: f32, min: f32, max: f32, m: f32| {
+            Value::Object(vec![
+                fl(ACTION_TYPE, Value::Enum(ACTION_DAMAGE)),
+                fl(
+                    FLOAT_PARAMS,
+                    Value::Map(vec![
+                        (Value::Int(PARAM_STANDARD_HEALTH_MAX), Value::Float(max)),
+                        (Value::Int(PARAM_STANDARD_HEALTH_MIN), Value::Float(min)),
+                        (Value::Int(PARAM_AMOUNT_MODIFIER), Value::Float(m)),
+                        (Value::Int(PARAM_COEFFICIENT), Value::Float(c)),
+                    ]),
+                ),
+            ])
+        };
+        let other = Value::Object(vec![fl(ACTION_TYPE, Value::Enum(5))]);
+        let rank = vec![fl(
+            EFFECTS,
+            Value::List(vec![
+                Value::Object(vec![fl(ACTIONS, Value::List(vec![other]))]),
+                Value::Object(vec![fl(
+                    ACTIONS,
+                    Value::List(vec![action(1.5, 0.1, 0.2, 0.05)]),
+                )]),
+                Value::Object(vec![fl(
+                    ACTIONS,
+                    Value::List(vec![action(1.0, 0.08, 0.12, 0.0)]),
+                )]),
+            ]),
+        )];
+        let d = damage_actions(&rank);
+        assert_eq!(d.len(), 2);
+        assert_eq!(
+            d[0],
+            Damage {
+                coefficient: 1.5,
+                standard_health_min: 0.1,
+                standard_health_max: 0.2,
+                amount_modifier: 0.05
+            }
+        );
+        assert_eq!(d[1].coefficient, 1.0);
     }
 }

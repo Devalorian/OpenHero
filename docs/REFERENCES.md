@@ -80,6 +80,12 @@ Against `swtor_main_systemgenerated_gom_1.tor` (whole) and samples of
   decoded field, and those fields hold the same type and plausible values
   across all 131,061 abilities (cooldowns of 15, 30, 1.5, 12 s; ranges of
   30 m and 4 m). Range is stored in units of 10 m, the `.gr2` scale.
+- **Damage** (`fmt_swtor::gom::known::damage_actions`): an ability's rank
+  objects hold its effects as conditions and actions; a direct-damage
+  action (type 91) carries the coefficient and standard-health share as
+  float parameters. Blade Storm's two damage branches match the effect
+  parameters Jedipedia lists for it exactly. Across all ranks: 7,609
+  damage actions in 6,413 objects, with plausible values throughout.
 - **Not yet known**: field and class names (not in the client files; the
   schema knows fields only by id and type), what each field means, the
   header ids, prototypes' field layout, and `pth` objects. Jedipedia's File

@@ -458,6 +458,9 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
             "  as an ability: {:?}",
             fmt_swtor::gom::known::Ability::from_fields(f)
         );
+        for d in fmt_swtor::gom::known::damage_actions(&f.fields) {
+            println!("  damage action: {d:?}");
+        }
     }
     walk(&f.fields, 0);
 }
