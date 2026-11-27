@@ -2021,7 +2021,7 @@ fn slot_model(g: &Game, id: AbilityId, action: Action, suggestion: Option<Abilit
     let state = match w.check(PLAYER, id, me.and_then(|m| m.target)) {
         Err(Refusal::Cooling | Refusal::Locked) => hud::SlotState::Cooling,
         Err(Refusal::Cost) => hud::SlotState::Unaffordable,
-        Err(Refusal::OutOfRange | Refusal::WrongTarget) => hud::SlotState::OutOfRange,
+        Err(Refusal::OutOfRange) => hud::SlotState::OutOfRange,
         Err(Refusal::Gcd | Refusal::Busy) => hud::SlotState::Gcd,
         _ => hud::SlotState::Ready,
     };
