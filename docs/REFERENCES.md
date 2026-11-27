@@ -42,6 +42,16 @@ byte ranges needed:
   files; every one fits. Their sounds read as Wwise Vorbis `.wem`
   (`fmt_swtor::wwise::read_wem`): mono, 48 kHz.
 
-Not yet checked: compressed entries (that archive stores everything
-uncompressed; zlib and zstd are recognised by their own first bytes), the
-64-bit client's archives, and every other format.
+Against samples of `swtor_main_art_dynamic_mags_1.tor` and
+`swtor_main_art_weapon_1.tor` (each table, plus 40 and 30 entries):
+
+- **zlib entries** decode (art archives are almost all zlib, code 1).
+- **`.gr2`** (`fmt_swtor::gr2`, written from the Slicers wiki's notes):
+  26 skeletons and 13 weapon models read, and all pass `Model::problems`
+  (indices in range, vertices inside the stated bounds, normals of unit
+  length, pieces adding up). A real skeleton reads as `GrannyRootBone` ->
+  `Master` -> `Bip01` -> `Root` -> `FK001`. `tor scan` runs these checks
+  on any install.
+
+Not yet checked: zstd entries (none seen yet; recognised by their first bytes),
+the 64-bit client's archives, and every other format.

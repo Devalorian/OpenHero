@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path> [--out dir]   (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path> [--out dir]   (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
     );
     std::process::exit(2)
 }
@@ -109,6 +109,9 @@ fn main() {
             std::fs::write(&out, &data).unwrap();
             println!("{} bytes -> {}", data.len(), out.display());
         }
+        Some("scan") => {
+            scan(&open(flag("--names")));
+        }
         Some("check") => {
             let i = open(None);
             for n in &i.notices {
@@ -169,5 +172,109 @@ fn main() {
             }
         }
         _ => usage(),
+    }
+}
+
+/// A file's first four bytes as a label: text if printable, else hex.
+fn magic_label(p: &[u8]) -> String {
+    if p.len() >= 4 && p[..4].iter().all(|b| b.is_ascii_graphic()) {
+        String::from_utf8_lossy(&p[..4]).into_owned()
+    } else {
+        p.iter().take(4).map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// Every entry's kind, by magic, and how the format readers do on them: a
+/// check of the readers against a real install.
+fn scan(i: &tor_vfs::Install) {
+    use std::collections::BTreeMap;
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unreadable: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut gr2_ok, mut gr2_bad, mut shown) = (0, 0, 0);
+    let mut skeleton_shown = false;
+    let mut gr2_suspect = 0;
+    let mut hashes: Vec<u64> = i.iter().map(|(h, _)| *h).collect();
+    hashes.sort_unstable();
+    let name = |h: u64| {
+        i.name(h)
+            .map_or_else(|| format!("{h:016x}"), str::to_string)
+    };
+    for h in hashes {
+        let prefix = match i.read_hash_prefix(h, 4) {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => {
+                let kind = format!("{e}")
+                    .split(['(', ' ', '{'])
+                    .next()
+                    .unwrap_or("?")
+                    .to_string();
+                *unreadable.entry(kind).or_default() += 1;
+                continue;
+            }
+            None => continue,
+        };
+        let label = magic_label(&prefix);
+        *kinds.entry(label.clone()).or_default() += 1;
+        if label == "GAWB" {
+            match i
+                .read_hash(h)
+                .unwrap()
+                .map_err(|e| e.to_string())
+                .and_then(|b| fmt_swtor::gr2::read(&b).map_err(|e| e.to_string()))
+            {
+                Ok(m) => {
+                    gr2_ok += 1;
+                    let problems = m.problems();
+                    if !problems.is_empty() {
+                        gr2_suspect += 1;
+                        if gr2_suspect <= 5 {
+                            println!("  gr2 {} SUSPECT: {}", name(h), problems.join("; "));
+                        }
+                    }
+                    if !skeleton_shown && !m.skeleton.is_empty() {
+                        skeleton_shown = true;
+                        let bones: Vec<String> = m
+                            .skeleton
+                            .iter()
+                            .map(|b| match b.parent {
+                                Some(p) => format!("{} <- {}", b.name, m.skeleton[p as usize].name),
+                                None => format!("{} (root)", b.name),
+                            })
+                            .collect();
+                        println!("  skeleton {}: {}", name(h), bones.join(", "));
+                    }
+                    if shown < 5 {
+                        shown += 1;
+                        let v: usize = m.meshes.iter().map(|m| m.vertices.len()).sum();
+                        let t: usize = m.meshes.iter().map(|m| m.indices.len() / 3).sum();
+                        println!(
+                            "  gr2 {}: {:?}, {} meshes, {v} vertices, {t} triangles, materials {:?}, {} bones",
+                            name(h),
+                            m.kind,
+                            m.meshes.len(),
+                            m.materials,
+                            m.skeleton.len()
+                                + m.meshes.iter().map(|m| m.bones.len()).sum::<usize>()
+                        );
+                    }
+                }
+                Err(e) => {
+                    gr2_bad += 1;
+                    println!("  gr2 {} NOT READ: {e}", name(h));
+                }
+            }
+        }
+    }
+    println!("kinds of file (by their first four bytes):");
+    let mut by_count: Vec<_> = kinds.into_iter().collect();
+    by_count.sort_by_key(|k| std::cmp::Reverse(k.1));
+    for (k, n) in by_count.iter().take(25) {
+        println!("  {n:>8}  {k}");
+    }
+    for (k, n) in &unreadable {
+        println!("  {n:>8}  unreadable: {k}");
+    }
+    if gr2_ok + gr2_bad > 0 {
+        println!(".gr2: {gr2_ok} read ({gr2_suspect} with problems), {gr2_bad} not");
     }
 }

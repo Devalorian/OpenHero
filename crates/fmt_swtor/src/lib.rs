@@ -20,6 +20,7 @@
 // Readers written: no game data needed to build or test.
 pub mod acb;
 pub mod facefx;
+pub mod gr2;
 pub mod jba;
 pub mod mat;
 pub mod math;
@@ -30,5 +31,5 @@ pub mod stb {}
 pub mod gom {}
 pub mod cnv {}
 pub mod stg {}
-pub mod gr2 {}
+
 pub mod area {}

@@ -229,8 +229,9 @@ vertex layout, and how SWTOR's `.gr2` skeletons for the body types differ.
 
 Agreed next work, in order:
 
-1. **`.gr2` model reader** (`fmt_swtor::gr2`), from the Slicers wiki's
-   format notes; check against models in the dump.
+1. ~~`.gr2` model reader~~: done (`fmt_swtor::gr2`), checked against real
+   skeletons and weapon models. Next for it: drawing a real model in the
+   viewer, and the bone records' 32 floats.
 2. **Area and room reader** (`fmt_swtor::area`): rooms, terrain heightmaps,
    placed objects, informed by how STE2 fits them together.
 3. **More archive checks** against the dump's animation archives (the

@@ -11,3 +11,4 @@ path = "src/main.rs"
 
 [dependencies]
 tor_vfs.workspace = true
+fmt_swtor.workspace = true
