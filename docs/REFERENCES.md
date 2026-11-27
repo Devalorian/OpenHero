@@ -112,6 +112,12 @@ guide:
   sits at the origin and nearly all of the room's placements fall inside
   its bounds at that scale, none at ten times it.
 
+- **Skeleton matrices** (`fmt_swtor::gr2`): a skeleton bone's 32 floats are
+  two 4x4 matrices (row vectors, translation in the last row): the bone
+  relative to its parent, and the inverse bind matrix, which equals the
+  inverse of (world x a half turn about y) on every bone of 24 real
+  skeletons (128 bones), to within 0.001.
+
 Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
 
 - **Animations** (`fmt_swtor::jba`, written from the Slicers' description):
