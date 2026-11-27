@@ -35,19 +35,25 @@ them all on placeholder shapes; it draws nothing from the game yet.
 cargo run -p viewer --release
 ```
 
-A practice arena: you (blue) and six targets (red) that come back five
+A practice arena: you (blue) and six enemies (red) that come back five
 seconds after they fall. Everything goes through the real input, targeting
 and combat code.
 
 | | Keyboard and mouse | Gamepad |
 |---|---|---|
-| Move / look | WASD, right mouse to orbit | left stick / right stick |
+| Move / look | WASD, right mouse to orbit (classic camera) | left stick / right stick |
 | Attack (hold to repeat) | left mouse | right trigger |
-| Abilities | 1-5 | A, B, X, Y (hold left trigger for more) |
+| Abilities | 1-5, 6 kick (interrupt) | A, B, X, Y (hold left trigger: blast, kick) |
+| Block (hold) | Q, or right mouse in the action camera | left bumper |
 | One-button rotation | R | D-pad up |
-| Targets | Tab | D-pad left / right, left bumper locks |
+| Targets | Tab | D-pad left / right, right stick click locks |
 | Action camera on/off | V (Alt frees the cursor) | View / Select |
 | Dodge | Shift | right bumper |
+
+The enemies fight back. Melee ones wind up heavy blows (they glow orange):
+block in time and they are staggered. Ranged ones cast an unblockable Force
+attack (purple): interrupt it with Kick or get out of reach. In the action
+camera, attacks go where you aim and can miss.
 
 Both devices work at once; the on-screen help follows whichever you touched
 last.

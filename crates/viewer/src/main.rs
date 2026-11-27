@@ -26,7 +26,7 @@ use play::repeat::Repeater;
 use play::rotation::{Priority, ability};
 use play::targeting::{self, Candidate, Soft};
 use play::{AbilityId, Aim, EntityId, Intent};
-use sim::{Event, World};
+use sim::{Defence, Event, World};
 use viewer::*;
 
 fn main() {
@@ -105,13 +105,17 @@ fn new_game(scripted: bool) -> Game {
 fn name_of(a: AbilityId) -> String {
     DEMO_SLOTS
         .iter()
-        .chain(std::iter::once(&BASIC_ATTACK))
+        .chain(&[BASIC_ATTACK, FOE_SLASH, FOE_HEAVY, FOE_BOLT, FOE_ZAP])
         .find(|n| ability(n) == a)
         .map_or_else(|| format!("{:x}", a.0), |n| n.to_string())
 }
 
 #[derive(Component)]
 struct Body(EntityId);
+/// A body's own material and resting colour, recoloured to show what it is
+/// doing: winding up, casting, staggered, blocking.
+#[derive(Component)]
+struct Tint(Handle<StandardMaterial>, Color);
 #[derive(Component)]
 struct MainCamera;
 #[derive(Component)]
@@ -163,16 +167,22 @@ fn setup(
     }
     let capsule = meshes.add(Capsule3d::new(0.35, 1.1));
     let nose = meshes.add(Cuboid::new(0.2, 0.2, 0.4));
-    let me = materials.add(Color::srgb(0.25, 0.45, 0.85));
-    let foe = materials.add(Color::srgb(0.8, 0.25, 0.22));
     for u in &game.world.units {
-        let material = if u.hostile { foe.clone() } else { me.clone() };
+        let colour = if !u.hostile {
+            Color::srgb(0.25, 0.45, 0.85)
+        } else if u.brain.as_ref().is_some_and(|b| b.reach > 1_000) {
+            Color::srgb(0.75, 0.35, 0.25) // ranged
+        } else {
+            Color::srgb(0.8, 0.22, 0.22) // melee
+        };
+        let material = materials.add(colour);
         commands
             .spawn((
                 Mesh3d(capsule.clone()),
                 MeshMaterial3d(material.clone()),
                 Transform::default(),
                 Body(u.id),
+                Tint(material.clone(), colour),
             ))
             .with_children(|c| {
                 // Shows which way the body faces.
@@ -350,12 +360,19 @@ fn act(g: &mut Game, f: &Frame) {
                 g.queued.push(Intent::Dodge { x, y });
             }
             Action::Jump => g.queued.push(Intent::Jump),
+            // In the classic camera the right mouse button orbits; it only
+            // blocks in the action camera (Q blocks in both).
+            Action::Block if !(g.rig.mode == Mode::Classic && g.orbit) => {
+                g.queued.push(Intent::Block(true))
+            }
             _ => {}
         }
     }
     for a in &f.released {
-        if *a == Action::Attack {
-            g.repeat.release();
+        match *a {
+            Action::Attack => g.repeat.release(),
+            Action::Block => g.queued.push(Intent::Block(false)),
+            _ => {}
         }
     }
     if g.rig.mode == Mode::Action {
@@ -389,10 +406,37 @@ fn fire(g: &mut Game, p: Press) {
         Press::Rotation => g.rotation.next(&g.world.view(PLAYER)),
     };
     if let Some(ability) = ability {
-        g.queued.push(Intent::Use {
-            ability,
-            aim: Aim::None,
-        });
+        let aim = aim_for(g, ability);
+        g.queued.push(Intent::Use { ability, aim });
+    }
+}
+
+/// Where an ability goes. The classic camera: the current target. The
+/// action camera: a locked target, or the reticle's target if it is in the
+/// ability's reach, else straight ahead, where it may strike something on
+/// the way or nothing at all.
+fn aim_for(g: &Game, ability: AbilityId) -> Aim {
+    if g.rig.mode == Mode::Classic {
+        return Aim::None;
+    }
+    let w = &g.world;
+    let reach = w.ability(ability).map_or(0, |a| a.range) as i64;
+    let in_reach = |t: EntityId| {
+        let (Some(me), Some(u)) = (w.unit(PLAYER), w.unit(t)) else {
+            return false;
+        };
+        let d: i64 = (0..3)
+            .map(|i| ((me.position[i] - u.position[i]) as i64).pow(2))
+            .sum();
+        u.alive() && d <= reach * reach
+    };
+    match g.soft.current {
+        Some(t) if g.soft.locked => Aim::Target(t),
+        Some(t) if in_reach(t) => Aim::Target(t),
+        _ => {
+            let (s, c) = g.rig.yaw.sin_cos();
+            Aim::Facing([s, c, 0.0])
+        }
     }
 }
 
@@ -451,8 +495,11 @@ fn step(mut game: ResMut<Game>) {
             },
         ));
     }
-    let target = g.world.unit(PLAYER).and_then(|u| u.target);
-    let ready = g.world.check(PLAYER, ability(BASIC_ATTACK), target).is_ok();
+    let attack_aim = aim_for(g, ability(BASIC_ATTACK));
+    let ready = g
+        .world
+        .check_aim(PLAYER, ability(BASIC_ATTACK), attack_aim)
+        .is_ok();
     // A button press this tick goes first; the held attack waits for the next GCD.
     let pressed_use = intents.iter().any(|(_, i)| matches!(i, Intent::Use { .. }));
     if g.repeat.tick(ready && !pressed_use) {
@@ -460,14 +507,20 @@ fn step(mut game: ResMut<Game>) {
             PLAYER,
             Intent::Use {
                 ability: ability(BASIC_ATTACK),
-                aim: Aim::None,
+                aim: attack_aim,
             },
         ));
     }
     // Using an ability on a target turns you to face it.
-    if intents.iter().any(|(_, i)| matches!(i, Intent::Use { .. }))
-        && let (Some(me), Some(t)) = (g.world.unit(PLAYER), target.and_then(|t| g.world.unit(t)))
-    {
+    let aimed_at = intents.iter().find_map(|(_, i)| match i {
+        Intent::Use {
+            aim: Aim::Target(t),
+            ..
+        } => Some(*t),
+        Intent::Use { aim: Aim::None, .. } => g.world.unit(PLAYER).and_then(|u| u.target),
+        _ => None,
+    });
+    if let (Some(me), Some(t)) = (g.world.unit(PLAYER), aimed_at.and_then(|t| g.world.unit(t))) {
         let to = |p: [i32; 3]| p.map(|v| v as f32);
         g.facing = targeting::face_yaw(to(me.position), to(t.position));
     }
@@ -483,14 +536,38 @@ fn step(mut game: ResMut<Game>) {
                 amount,
                 ..
             } => format!("{} hit #{} for {}", name_of(ability), on.0, amount / 100),
-            Event::CastBroken { ability, .. } => format!("{} broken off", name_of(ability)),
+            Event::CastBroken { by, ability } => {
+                format!("#{} {} broken off", by.0, name_of(ability))
+            }
+            Event::Whiffed { ability, .. } => format!("{} hit nothing", name_of(ability)),
+            Event::Blocked {
+                on,
+                ability,
+                amount,
+                ..
+            } => {
+                format!(
+                    "#{} BLOCKED {} ({} got through)",
+                    on.0,
+                    name_of(ability),
+                    amount / 100
+                )
+            }
+            Event::Staggered { who, .. } => format!("#{} STAGGERED", who.0),
+            Event::Interrupted { who, ability, .. } => {
+                format!("#{} INTERRUPTED: {} locked out", who.0, name_of(ability))
+            }
             Event::Died { who } => {
                 g.respawn.push((who, now + 5_000));
                 if g.soft.current == Some(who) {
                     g.soft.current = None;
                     g.soft.locked = false;
                 }
-                format!("#{} defeated", who.0)
+                if who == PLAYER {
+                    "you were defeated: back in 5 s".to_string()
+                } else {
+                    format!("#{} defeated", who.0)
+                }
             }
         };
         g.log.push(line);
@@ -507,13 +584,18 @@ fn step(mut game: ResMut<Game>) {
     for who in due {
         if let Some(u) = g.world.units.iter_mut().find(|u| u.id == who) {
             u.hp = u.max_hp;
+            u.target = None;
+            u.blocking = false;
+            // Back where it started: its post, or the arena's centre.
+            u.position = u.brain.as_ref().map_or([0, 0, 0], |b| b.home);
         }
     }
 }
 
 fn sync(
     mut game: ResMut<Game>,
-    mut bodies: Query<(&Body, &mut Transform, &mut Visibility), Without<MainCamera>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut bodies: Query<(&Body, &Tint, &mut Transform, &mut Visibility), Without<MainCamera>>,
     mut camera: Query<&mut Transform, (With<MainCamera>, Without<Body>, Without<TargetMarker>)>,
     mut marker: Query<
         (&mut Transform, &mut Visibility),
@@ -527,13 +609,29 @@ fn sync(
     } else if moving {
         g.facing = g.movement.0.atan2(g.movement.1);
     }
-    for (body, mut t, mut vis) in &mut bodies {
+    for (body, tint, mut t, mut vis) in &mut bodies {
         let Some(u) = g.world.unit(body.0) else {
             continue;
         };
         t.translation = to_bevy(u.position) + Vec3::Y * 0.9;
         if u.id == PLAYER {
             t.rotation = Quat::from_rotation_y(-g.facing);
+        } else if let Some(goal) = u.target.and_then(|t| g.world.unit(t)) {
+            let to = |p: [i32; 3]| p.map(|v| v as f32);
+            t.rotation =
+                Quat::from_rotation_y(-targeting::face_yaw(to(u.position), to(goal.position)));
+        }
+        let colour = match state(&g.world, u) {
+            State::Staggered => Color::srgb(0.55, 0.55, 0.6),
+            State::WindingUp => Color::srgb(1.0, 0.55, 0.1),
+            State::ForceCast => Color::srgb(0.65, 0.3, 0.95),
+            State::Blocking => Color::srgb(0.7, 0.85, 1.0),
+            State::Normal => tint.1,
+        };
+        if let Some(mut m) = materials.get_mut(&tint.0)
+            && m.base_color != colour
+        {
+            m.base_color = colour;
         }
         *vis = if u.alive() {
             Visibility::Inherited
@@ -566,6 +664,58 @@ fn sync(
     }
 }
 
+enum State {
+    Normal,
+    Staggered,
+    /// Winding up a blow that blocking turns into a stagger.
+    WindingUp,
+    /// Casting something unblockable that an interrupt stops.
+    ForceCast,
+    Blocking,
+}
+
+fn state(w: &World, u: &sim::Unit) -> State {
+    if u.staggered(w.now) {
+        return State::Staggered;
+    }
+    if u.blocking {
+        return State::Blocking;
+    }
+    let casting = u
+        .caster
+        .activating
+        .and_then(|a| w.abilities.get(a.ability as usize));
+    match casting {
+        Some(d) if d.defence == Defence::Staggers => State::WindingUp,
+        Some(d) if d.interruptible => State::ForceCast,
+        _ => State::Normal,
+    }
+}
+
+/// Enemies about to land something on the player, and the answer to each.
+fn threats(w: &World) -> Vec<String> {
+    w.units
+        .iter()
+        .filter(|u| u.alive() && u.hostile && u.target == Some(PLAYER))
+        .filter_map(|u| {
+            let a = u.caster.activating?;
+            let d = w.abilities.get(a.ability as usize)?;
+            let answer = match d.defence {
+                Defence::Staggers => "BLOCK to stagger it",
+                Defence::Unblockable if d.interruptible => "INTERRUPT (Kick) or get away",
+                Defence::Unblockable => "get away",
+                Defence::Blockable => "block",
+            };
+            Some(format!(
+                "!! #{} {} {}%  -> {answer}",
+                u.id.0,
+                name_of(d.id),
+                u.caster.bar(w.now).unwrap_or(0) / 10
+            ))
+        })
+        .collect()
+}
+
 fn hud(
     game: Res<Game>,
     mut text: Query<&mut Text, With<Hud>>,
@@ -592,20 +742,25 @@ fn hud(
             )
         });
     let gcd = me.gcd_until.saturating_sub(w.now);
-    let cast = me
+    let mut cast = me
         .caster
         .bar(w.now)
         .map_or(String::new(), |b| format!("  casting {}%", b / 10));
+    match state(w, me) {
+        State::Blocking => cast += "  BLOCKING",
+        State::Staggered => cast += "  STAGGERED",
+        _ => {}
+    }
     let next = g
         .rotation
         .next(&w.view(PLAYER))
         .map_or("(waiting)".to_string(), name_of);
     let controls = if pad {
-        "Pad: L stick move, R stick look, RT hold attack, A/B/X/Y abilities (LT for more), \
-         D-pad up rotation, LB lock, D-pad L/R targets, RB dodge"
+        "Pad: L stick move, R stick look, RT hold attack, A/B/X/Y abilities (LT: blast, kick), \
+         LB block, D-pad up rotation, R stick click lock, D-pad L/R targets, RB dodge, View camera"
     } else {
-        "Keys: WASD move, right mouse orbit, left mouse hold attack, 1-5 abilities, R rotation, \
-         Tab target, V action camera, Alt cursor, Shift dodge"
+        "Keys: WASD move, left mouse hold attack, 1-5 abilities, 6 kick, R rotation, Q block \
+         (right mouse in action camera, orbit in classic), Tab target, V action camera, Shift dodge"
     };
     let mut s = format!(
         "OpenHero viewer: placeholder arena\n\
@@ -618,6 +773,9 @@ fn hud(
         me.resource.current as f32 / 100.0,
         gcd as f32 / 1000.0,
     );
+    for t in threats(w) {
+        s += &format!("{t}\n");
+    }
     for l in &g.log {
         s += &format!("  {l}\n");
     }
@@ -686,6 +844,18 @@ fn scripted(
                 );
             }
             g.repeat.press();
+        }
+        // Block a heavy blow aimed at us, to show the stagger.
+        3..=400
+            if threats(&g.world).iter().any(|t| t.contains("BLOCK"))
+                && !g.world.unit(PLAYER).is_some_and(|u| u.blocking) =>
+        {
+            g.queued.push(Intent::Block(true));
+        }
+        3..=400
+            if g.world.unit(PLAYER).is_some_and(|u| u.blocking) && threats(&g.world).is_empty() =>
+        {
+            g.queued.push(Intent::Block(false));
         }
         3..=400 if shot.frame.is_multiple_of(20) => {
             act(

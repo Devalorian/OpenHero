@@ -53,6 +53,8 @@ pub enum Intent {
         x: f32,
         y: f32,
     },
+    /// Start (true) or stop (false) blocking.
+    Block(bool),
     Jump,
     Interact(EntityId),
 }

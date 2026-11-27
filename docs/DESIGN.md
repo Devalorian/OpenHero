@@ -127,3 +127,57 @@ Loose files in OpenHero's own override folder win over every archive
   peers can be told their mods differ before the sim could diverge.
 - `Install::rescan_overrides` reads the folder again, for an in-game mod
   list or reloading while modding.
+
+## 7. Action combat: free aim, block and stagger
+
+**Free aim.** In the action camera an ability goes to a locked target, or
+to the reticle's target if it is within the ability's reach; otherwise it
+is aimed straight ahead (`Aim::Facing`). The sim strikes the first enemy
+in reach along that line (`World::along`: a wide arc for melee, a narrow
+line for ranged), or nothing (`Event::Whiffed`). A swing at nothing still
+costs its resource and starts the GCD and its cooldown, as in ESO and DAI.
+
+**Block** (held; `Intent::Block`). It follows a rule SWTOR already has:
+weapon attacks can be defended against, Force and tech attacks cannot.
+
+| Enemy attack | What block does | The answer |
+|---|---|---|
+| Ordinary weapon attacks (slashes, blaster fire) | lets 25% through | block, or ignore |
+| Heavy wound-up blows, charges (`Defence::Staggers`) | lets 25% through and **staggers the attacker** | block during the wind-up |
+| Force and tech casts, area attacks (`Defence::Unblockable`) | nothing | interrupt (if interruptible), or move |
+| Anything from a boss (`staggerable: false`) | cuts damage, never staggers | |
+
+- A stagger stops the attacker for 1.5 s and breaks its cast; then it can't
+  be staggered again for 10 s (in the spirit of SWTOR's Resolve), so
+  blocking never locks an enemy down.
+- Blocking halves movement speed, lets go of a cast, and allows no
+  abilities while held. Direction isn't checked yet (a block covers all
+  round); a facing arc is a likely next step.
+- Interrupts (`AbilityDef::interrupts`) break an interruptible cast and
+  lock that ability for a while.
+- The viewer shows the state: enemies winding up a heavy blow glow orange,
+  casting something interruptible purple, staggered grey; the HUD names the
+  answer to each incoming attack.
+
+All numbers are placeholders to tune in play.
+
+**Telegraphs** (ground shapes for incoming attacks) are on hold. SWTOR
+does draw some, red circles and cones for many enemy area attacks and boss
+mechanics, so they match the original when we come back to them.
+
+## 8. Later: a KOTOR-style tactical mode
+
+Not a priority; recorded so the rest stays compatible.
+
+- **Pause** at any time; the sim simply isn't stepped, so this costs the
+  deterministic sim nothing. In co-op, a pause would need everyone's
+  agreement or a host's rule.
+- **An action queue per character** shown on screen, filled while paused or
+  running, each action used when the last finishes (a longer
+  `play::queue`).
+- **Auto-pause options**: on a new enemy, a party member's low health, the
+  queue running dry.
+- **A KOTOR-like combat interface**: target-centred action menus rather
+  than hotbars. It reads the same `Action`s and sends the same intents, so
+  it is one more front end, not another combat system.
+- **Party control**: switching which character the player drives.

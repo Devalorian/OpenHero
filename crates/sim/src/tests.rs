@@ -211,3 +211,243 @@ fn same_intents_same_world() {
     a.step(&[]);
     assert_ne!(a.hash(), b.hash());
 }
+
+// --- Free aim, block, stagger, interrupts, enemies ---------------------
+
+fn arena() -> World {
+    let mut w = world();
+    // ME at the origin facing +y; FOE 3 m ahead.
+    let mut heavy = AbilityDef::instant(ability("foe.heavy"), 4_000, 400);
+    heavy.activation = Some(Activation::Cast { ms: 1_000 });
+    heavy.defence = Defence::Staggers;
+    heavy.cooldown = 8_000;
+    let mut slash = AbilityDef::instant(ability("foe.slash"), 800, 400);
+    slash.cooldown = 2_000;
+    let mut zap = AbilityDef::instant(ability("foe.zap"), 3_000, 2_000);
+    zap.activation = Some(Activation::Cast { ms: 2_000 });
+    zap.defence = Defence::Unblockable;
+    zap.interruptible = true;
+    let mut kick = AbilityDef::instant(ability("t.kick"), 100, 400);
+    kick.on_gcd = false;
+    kick.interrupts = 4_000;
+    w.abilities.extend([heavy, slash, zap, kick]);
+    w
+}
+
+fn foe_uses(w: &mut World, a: &str) {
+    w.step(&[(
+        FOE,
+        Intent::Use {
+            ability: ability(a),
+            aim: Aim::Target(ME),
+        },
+    )]);
+}
+
+#[test]
+fn free_aim_hits_what_is_in_front_and_whiffs_otherwise() {
+    let mut w = arena();
+    // Facing the foe (+y), in melee reach: hits.
+    w.units[1].position = [50, 300, 0];
+    w.step(&[(
+        ME,
+        Intent::Use {
+            ability: ability("t.builder"),
+            aim: Aim::Facing([0.0, 1.0, 0.0]),
+        },
+    )]);
+    assert!(
+        w.events
+            .iter()
+            .any(|e| matches!(e, Event::Hit { on: FOE, .. }))
+    );
+    run(&mut w, GCD);
+    // Facing away: swings at nothing, but the GCD still runs and it costs.
+    w.step(&[(
+        ME,
+        Intent::Use {
+            ability: ability("t.builder"),
+            aim: Aim::Facing([0.0, -1.0, 0.0]),
+        },
+    )]);
+    assert!(
+        w.events
+            .iter()
+            .any(|e| matches!(e, Event::Whiffed { by: ME, .. }))
+    );
+    assert!(w.units[0].gcd_until > w.now);
+    run(&mut w, GCD);
+    // Facing it but out of reach: a whiff too, never a refusal.
+    w.units[1].position = [0, 2_000, 0];
+    w.step(&[(
+        ME,
+        Intent::Use {
+            ability: ability("t.builder"),
+            aim: Aim::Facing([0.0, 1.0, 0.0]),
+        },
+    )]);
+    assert!(w.events.iter().any(|e| matches!(e, Event::Whiffed { .. })));
+    // A ranged ability aimed along a line strikes it at range.
+    run(&mut w, GCD);
+    w.step(&[(
+        ME,
+        Intent::Use {
+            ability: ability("t.dot"),
+            aim: Aim::Facing([0.0, 1.0, 0.0]),
+        },
+    )]);
+    assert!(
+        w.events
+            .iter()
+            .any(|e| matches!(e, Event::Hit { on: FOE, .. }))
+    );
+}
+
+#[test]
+fn blocking_cuts_weapon_damage_but_not_force() {
+    let mut w = arena();
+    w.step(&[(ME, Intent::Block(true))]);
+    foe_uses(&mut w, "foe.slash");
+    assert!(
+        w.events
+            .iter()
+            .any(|e| matches!(e, Event::Blocked { amount: 200, .. }))
+    );
+    assert_eq!(w.unit(ME).unwrap().hp, 100_000 - 200);
+    // While blocking: no abilities.
+    w.step(&[(
+        ME,
+        Intent::Use {
+            ability: ability("t.builder"),
+            aim: Aim::None,
+        },
+    )]);
+    assert!(w.events.iter().any(|e| matches!(
+        e,
+        Event::Refused {
+            why: Refusal::Blocking,
+            ..
+        }
+    )));
+    // Force lightning goes straight through a block.
+    run(&mut w, GCD);
+    foe_uses(&mut w, "foe.zap");
+    run(&mut w, 2_000);
+    assert_eq!(w.unit(ME).unwrap().hp, 100_000 - 200 - 3_000);
+}
+
+#[test]
+fn a_blocked_heavy_blow_staggers_its_attacker_once_in_a_while() {
+    let mut w = arena();
+    foe_uses(&mut w, "foe.heavy");
+    // The player sees the wind-up and blocks in time.
+    run(&mut w, 500);
+    w.step(&[(ME, Intent::Block(true))]);
+    run(&mut w, 600);
+    let foe = w.unit(FOE).unwrap();
+    assert!(foe.staggered(w.now), "staggered on landing");
+    assert_eq!(w.unit(ME).unwrap().hp, 100_000 - 1_000);
+    // Staggered: it can't act or move.
+    foe_uses(&mut w, "foe.slash");
+    assert!(w.events.iter().any(|e| matches!(
+        e,
+        Event::Refused {
+            why: Refusal::Staggered,
+            ..
+        }
+    )));
+    // Another stagger soon after does nothing (no stagger-locking).
+    run(&mut w, STAGGER);
+    w.stagger(FOE);
+    assert!(!w.unit(FOE).unwrap().staggered(w.now));
+    // Bosses are never staggered.
+    w.units[1].staggerable = false;
+    w.units[1].stagger_immune_until = 0;
+    w.stagger(FOE);
+    assert!(!w.unit(FOE).unwrap().staggered(w.now));
+}
+
+#[test]
+fn an_interrupt_stops_a_force_cast_and_locks_it() {
+    let mut w = arena();
+    foe_uses(&mut w, "foe.zap");
+    run(&mut w, 500);
+    w.step(&[(
+        ME,
+        Intent::Use {
+            ability: ability("t.kick"),
+            aim: Aim::Target(FOE),
+        },
+    )]);
+    assert!(
+        w.events
+            .iter()
+            .any(|e| matches!(e, Event::Interrupted { who: FOE, .. }))
+    );
+    run(&mut w, 2_000);
+    assert_eq!(w.unit(ME).unwrap().hp, 100_000, "the zap never landed");
+    foe_uses(&mut w, "foe.zap");
+    assert!(w.events.iter().any(|e| matches!(
+        e,
+        Event::Refused {
+            why: Refusal::Locked,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn enemies_close_in_and_fight_through_the_same_rules() {
+    let mut w = arena();
+    w.units[1].position = [0, 1_000, 0];
+    w.units[1].speed = 12;
+    w.units[1].brain = Some(ai::Brain::new(
+        [0, 1_000, 0],
+        vec![ability("foe.heavy"), ability("foe.slash")],
+        300,
+    ));
+    run(&mut w, 3_000);
+    let foe = w.unit(FOE).unwrap();
+    assert!(
+        dist2(foe.position, [0, 0, 0]) <= 400 * 400,
+        "closed to striking distance"
+    );
+    assert!(w.unit(ME).unwrap().hp < 100_000, "and hit");
+    // The player runs off past the leash: it gives up and walks home.
+    w.units[0].position = [0, -5_000, 0];
+    run(&mut w, 10_000);
+    let foe = w.unit(FOE).unwrap();
+    assert_eq!(foe.target, None);
+    assert!(dist2(foe.position, [0, 1_000, 0]) <= 100 * 100);
+    assert_eq!(foe.hp, foe.max_hp);
+}
+
+#[test]
+fn isqrt_is_exact() {
+    for n in [
+        0i64,
+        1,
+        2,
+        3,
+        4,
+        15,
+        16,
+        17,
+        999_999,
+        1_000_000,
+        1 << 40,
+        (1 << 40) + 1,
+    ] {
+        let r = isqrt(n);
+        assert!(r * r <= n && (r + 1) * (r + 1) > n, "{n}");
+    }
+}
+
+/// A cast with a cooldown used to be refused after paying for it.
+#[test]
+fn a_cast_with_a_cooldown_starts() {
+    let mut w = arena();
+    foe_uses(&mut w, "foe.heavy");
+    assert!(!w.events.iter().any(|e| matches!(e, Event::Refused { .. })));
+    assert!(w.unit(FOE).unwrap().caster.activating.is_some());
+}

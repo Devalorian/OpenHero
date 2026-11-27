@@ -11,6 +11,15 @@
 //!   with alacrity, resource pools, timed buffs and debuffs.
 //! - **Abilities are data** (`AbilityDef`), to be filled from the GOM's
 //!   `abl.*` nodes rather than written in code.
+//! - **Aimed or targeted.** An ability goes to a target, or (action camera)
+//!   along a direction, striking the first enemy in reach or nothing.
+//! - **Block and stagger** (`Defence`): blocking cuts weapon damage; a
+//!   blocked heavy blow staggers its attacker. Force and tech attacks can't
+//!   be blocked, only interrupted or avoided.
+//! - **Enemies act through the same rules** (`ai`): their intents go
+//!   through `use_ability` like the player's.
+
+pub mod ai;
 
 use play::{AbilityId, Aim, EntityId, Intent};
 use swtor_prep::combat::{self, Activation, Buffs, CastEvent, Caster, Centi, Ms, Pool};
@@ -19,6 +28,29 @@ use swtor_prep::combat::{self, Activation, Buffs, CastEvent, Caster, Centi, Ms, 
 pub const TICK: Ms = 25;
 /// The global cooldown, before alacrity.
 pub const GCD: Ms = 1500;
+/// How long a stagger stops its victim.
+pub const STAGGER: Ms = 1_500;
+/// After a stagger, how long before the same unit can be staggered again
+/// (in the spirit of SWTOR's Resolve: no stagger-locking).
+pub const STAGGER_IMMUNITY: Ms = 10_000;
+/// Share of damage a block lets through, in percent.
+pub const BLOCKED_PERCENT: i64 = 25;
+/// Abilities with at most this reach (cm) are melee: they strike in a wide
+/// arc in front when aimed; longer ones along a narrow line.
+pub const MELEE_REACH: i32 = 500;
+
+/// What blocking does against an ability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Defence {
+    /// Force and tech attacks, area effects: blocking does nothing.
+    Unblockable,
+    /// Ordinary weapon attacks: blocking cuts the damage.
+    #[default]
+    Blockable,
+    /// Heavy wound-up blows and charges: blocking cuts the damage and
+    /// staggers the attacker.
+    Staggers,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AbilityDef {
@@ -39,6 +71,10 @@ pub struct AbilityDef {
     pub range: i32,
     /// A debuff it leaves on the target: (id, ms).
     pub debuff: Option<(AbilityId, Ms)>,
+    pub defence: Defence,
+    /// Interrupts the target's interruptible cast, locking that ability for
+    /// this many ms (0: not an interrupt).
+    pub interrupts: Ms,
 }
 
 impl AbilityDef {
@@ -54,6 +90,8 @@ impl AbilityDef {
             damage,
             range,
             debuff: None,
+            defence: Defence::Blockable,
+            interrupts: 0,
         }
     }
 }
@@ -71,6 +109,15 @@ pub struct Unit {
     pub gcd_until: Ms,
     pub hostile: bool,
     pub target: Option<EntityId>,
+    /// Centimetres a tick at full speed (18 is 7.2 m/s).
+    pub speed: i32,
+    pub blocking: bool,
+    pub staggered_until: Ms,
+    pub stagger_immune_until: Ms,
+    /// Bosses: block cuts their damage but never staggers them.
+    pub staggerable: bool,
+    /// How an enemy decides what to do (`ai`); `None` for players.
+    pub brain: Option<ai::Brain>,
 }
 
 impl Unit {
@@ -82,6 +129,12 @@ impl Unit {
             position,
             hostile,
             target: None,
+            speed: 18,
+            blocking: false,
+            staggered_until: 0,
+            stagger_immune_until: 0,
+            staggerable: true,
+            brain: None,
             pace: 100,
             gcd_until: 0,
             resource: Pool::new(0, 10_000, 0, 0),
@@ -90,6 +143,13 @@ impl Unit {
     }
     pub fn alive(&self) -> bool {
         self.hp > 0
+    }
+    pub fn staggered(&self, now: Ms) -> bool {
+        now < self.staggered_until
+    }
+    /// Whether `other` is on the other side.
+    pub fn opposes(&self, other: &Unit) -> bool {
+        self.hostile != other.hostile
     }
 }
 
@@ -105,6 +165,8 @@ pub enum Refusal {
     NoTarget,
     OutOfRange,
     Cost,
+    Staggered,
+    Blocking,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +194,27 @@ pub enum Event {
     Died {
         who: EntityId,
     },
+    /// Aimed at nothing in reach: it went off and hit nobody.
+    Whiffed {
+        by: EntityId,
+        ability: AbilityId,
+    },
+    /// Landed on a blocker: `amount` is what got through.
+    Blocked {
+        by: EntityId,
+        on: EntityId,
+        ability: AbilityId,
+        amount: Centi,
+    },
+    Staggered {
+        who: EntityId,
+        until: Ms,
+    },
+    Interrupted {
+        who: EntityId,
+        ability: AbilityId,
+        by: EntityId,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -150,7 +233,7 @@ pub struct World {
 /// `Buffs` numbers effects as u32: abilities by index, other effects from here.
 const EFFECT_BASE: u32 = 1 << 31;
 
-fn dist2(a: [i32; 3], b: [i32; 3]) -> i64 {
+pub(crate) fn dist2(a: [i32; 3], b: [i32; 3]) -> i64 {
     (0..3)
         .map(|i| {
             let d = (a[i] - b[i]) as i64;
@@ -187,6 +270,8 @@ impl World {
         for (who, intent) in intents {
             self.apply(*who, intent);
         }
+        // Then every enemy, in a fixed order, through the same rules.
+        ai::act(self);
         let now = self.now;
         let mut fired = vec![];
         for u in &mut self.units {
@@ -241,49 +326,75 @@ impl World {
                 }
             }
             Intent::Move { x, y } | Intent::Dodge { x, y } => {
-                // Quantized at the boundary: floats never enter the world.
-                let step = if matches!(intent, Intent::Dodge { .. }) {
-                    400
-                } else {
-                    18
+                let Some(u) = self.unit(who) else { return };
+                let step = match intent {
+                    Intent::Dodge { .. } => 400,
+                    _ if u.blocking => u.speed / 2,
+                    _ => u.speed,
                 };
+                // Quantized at the boundary: floats never enter the world.
                 let (dx, dy) = (
                     (x * step as f32).round() as i32,
                     (y * step as f32).round() as i32,
                 );
+                self.move_by(who, dx, dy);
+            }
+            Intent::Block(on) => {
                 let now = self.now;
-                if let Some(u) = self.unit_mut(who)
-                    && (dx, dy) != (0, 0)
-                    && u.alive()
+                let Some(u) = self.unit_mut(who) else { return };
+                if *on && (!u.alive() || u.staggered(now)) {
+                    return;
+                }
+                u.blocking = *on;
+                // Raising a block lets go of a cast.
+                if *on
+                    && let Some(CastEvent::Broken { ability, .. }) =
+                        u.caster.break_off(now, combat::Break::Cancelled)
                 {
-                    u.position[0] += dx;
-                    u.position[1] += dy;
-                    if let Some(CastEvent::Broken { ability, .. }) =
-                        u.caster.break_off(now, combat::Break::Moved)
-                    {
-                        let id = self.abilities[ability as usize].id;
-                        self.events.push(Event::CastBroken {
-                            by: who,
-                            ability: id,
-                        });
-                    }
+                    let id = self.abilities[ability as usize].id;
+                    self.events.push(Event::CastBroken {
+                        by: who,
+                        ability: id,
+                    });
                 }
             }
             Intent::Jump | Intent::Interact(_) => {}
         }
     }
 
-    /// Why `who` couldn't use `ability` on `target` now, if it couldn't.
-    /// The rotation's view and the HUD ask this too, so all three agree.
-    pub fn check(
-        &self,
-        who: EntityId,
-        ability: AbilityId,
-        target: Option<EntityId>,
-    ) -> Result<(), Refusal> {
+    /// Moves a unit by whole centimetres; a move breaks its cast.
+    pub fn move_by(&mut self, who: EntityId, dx: i32, dy: i32) {
+        let now = self.now;
+        if let Some(u) = self.unit_mut(who)
+            && (dx, dy) != (0, 0)
+            && u.alive()
+            && !u.staggered(now)
+        {
+            u.position[0] += dx;
+            u.position[1] += dy;
+            if let Some(CastEvent::Broken { ability, .. }) =
+                u.caster.break_off(now, combat::Break::Moved)
+            {
+                let id = self.abilities[ability as usize].id;
+                self.events.push(Event::CastBroken {
+                    by: who,
+                    ability: id,
+                });
+            }
+        }
+    }
+
+    /// Whether `who` could use `ability` at all now, wherever it is aimed.
+    pub fn check_ready(&self, who: EntityId, ability: AbilityId) -> Result<(), Refusal> {
         let u = self.unit(who).ok_or(Refusal::Dead)?;
         if !u.alive() {
             return Err(Refusal::Dead);
+        }
+        if u.staggered(self.now) {
+            return Err(Refusal::Staggered);
+        }
+        if u.blocking {
+            return Err(Refusal::Blocking);
         }
         let def = self.ability(ability).ok_or(Refusal::UnknownAbility)?;
         let idx = slot(self, ability).unwrap();
@@ -298,6 +409,23 @@ impl World {
             Some(combat::Refused::Locked { .. }) => return Err(Refusal::Locked),
             _ => {}
         }
+        if u.resource.current < def.cost {
+            return Err(Refusal::Cost);
+        }
+        Ok(())
+    }
+
+    /// Why `who` couldn't use `ability` on `target` now, if it couldn't.
+    /// The rotation's view and the HUD ask this too, so all three agree.
+    pub fn check(
+        &self,
+        who: EntityId,
+        ability: AbilityId,
+        target: Option<EntityId>,
+    ) -> Result<(), Refusal> {
+        self.check_ready(who, ability)?;
+        let u = self.unit(who).unwrap();
+        let def = self.ability(ability).unwrap();
         if def.range > 0 {
             let t = target
                 .and_then(|t| self.unit(t))
@@ -307,10 +435,76 @@ impl World {
                 return Err(Refusal::OutOfRange);
             }
         }
-        if u.resource.current < def.cost {
-            return Err(Refusal::Cost);
-        }
         Ok(())
+    }
+
+    /// Where an aimed ability goes: the target it would strike (`None` for
+    /// a self-only ability, or a swing that will strike nothing), or why it
+    /// can't be used. A direction never refuses for range: it goes off.
+    pub fn check_aim(
+        &self,
+        who: EntityId,
+        ability: AbilityId,
+        aim: Aim,
+    ) -> Result<Option<EntityId>, Refusal> {
+        match aim {
+            Aim::Facing(d) => {
+                self.check_ready(who, ability)?;
+                let def = self.ability(ability).unwrap();
+                if def.range == 0 {
+                    return Ok(None);
+                }
+                Ok(self.along(who, def.range, d))
+            }
+            Aim::Target(t) => self.check(who, ability, Some(t)).map(|_| Some(t)),
+            Aim::None | Aim::Ground(_) => {
+                let t = self.unit(who).and_then(|u| u.target);
+                self.check(who, ability, t).map(|_| t)
+            }
+        }
+    }
+
+    /// The first opposing unit an attack aimed along `dir` (play space,
+    /// any length) would strike within `reach`: in a wide arc for melee, a
+    /// narrow line for ranged. Integer maths, so peers agree.
+    pub fn along(&self, who: EntityId, reach: i32, dir: [f32; 3]) -> Option<EntityId> {
+        let me = self.unit(who)?;
+        // The direction, flat and quantized to a length of 1000.
+        let (fx, fy) = (dir[0], dir[1]);
+        let len = (fx * fx + fy * fy).sqrt();
+        if len == 0.0 {
+            return None;
+        }
+        let (dx, dy) = (
+            (fx / len * 1000.0).round() as i64,
+            (fy / len * 1000.0).round() as i64,
+        );
+        // cos of the half-angle, in thousandths: ~60 degrees melee, ~10 ranged.
+        let cos_min: i64 = if reach <= MELEE_REACH { 500 } else { 985 };
+        let mut best: Option<(i64, EntityId)> = None;
+        for u in &self.units {
+            if !u.alive() || !me.opposes(u) {
+                continue;
+            }
+            let (ox, oy) = (
+                (u.position[0] - me.position[0]) as i64,
+                (u.position[1] - me.position[1]) as i64,
+            );
+            let d2 = ox * ox + oy * oy;
+            if d2 > (reach as i64).pow(2) {
+                continue;
+            }
+            let dot = ox * dx + oy * dy; // |o| * 1000 * cos
+            let dist = isqrt(d2);
+            // Standing on top of it counts as in front.
+            if dist > 0 && dot < cos_min * dist {
+                continue;
+            }
+            if best.is_none_or(|(b, _)| d2 < b) {
+                best = Some((d2, u.id));
+            }
+        }
+        best.map(|(_, id)| id)
     }
 
     pub fn use_ability(
@@ -319,21 +513,23 @@ impl World {
         ability: AbilityId,
         aim: Aim,
     ) -> Result<(), Refusal> {
-        let target = match aim {
-            Aim::Target(t) => Some(t),
-            _ => self.unit(who).and_then(|u| u.target),
-        };
-        self.check(who, ability, target)?;
+        let target = self.check_aim(who, ability, aim)?;
         let def = self.ability(ability).unwrap().clone();
         let idx = slot(self, ability).unwrap();
         let now = self.now;
         let u = self.unit_mut(who).unwrap();
+        let pace = u.pace;
+        // The cast first: its own check would see the cooldown as running.
+        if let Some(act) = def.activation {
+            u.caster
+                .start(now, idx, target.map(|t| t.0), act, def.interruptible, pace)
+                .map_err(|_| Refusal::Busy)?;
+        }
         u.resource.spend(def.cost);
         if def.on_gcd {
-            u.gcd_until = now + combat::paced(GCD, u.pace);
+            u.gcd_until = now + combat::paced(GCD, pace);
         }
         if def.cooldown > 0 {
-            let pace = u.pace;
             u.caster.start_cooldown(idx, now, def.cooldown, pace);
         }
         self.events.push(Event::Used {
@@ -341,15 +537,8 @@ impl World {
             ability,
             at: now,
         });
-        match def.activation {
-            None => self.land(who, &def, target),
-            Some(act) => {
-                let u = self.unit_mut(who).unwrap();
-                let pace = u.pace;
-                u.caster
-                    .start(now, idx, target.map(|t| t.0), act, def.interruptible, pace)
-                    .map_err(|_| Refusal::Busy)?;
-            }
+        if def.activation.is_none() {
+            self.land(who, &def, target);
         }
         Ok(())
     }
@@ -361,18 +550,62 @@ impl World {
         {
             u.resource.gain(def.builds)
         }
-        let Some(t) = target else { return };
-        let Some(tu) = self.unit_mut(t).filter(|u| u.alive()) else {
+        let target = target.filter(|t| self.unit(*t).is_some_and(|u| u.alive()));
+        let Some(t) = target else {
+            if def.range > 0 {
+                self.events.push(Event::Whiffed {
+                    by,
+                    ability: def.id,
+                });
+            }
             return;
         };
-        tu.hp = (tu.hp - def.damage).max(0);
+        // An interrupt breaks an interruptible cast and locks that ability.
+        if def.interrupts > 0
+            && let Some(CastEvent::Broken { ability, .. }) = self
+                .unit_mut(t)
+                .unwrap()
+                .caster
+                .interrupt(now, def.interrupts)
+        {
+            let id = self.abilities[ability as usize].id;
+            self.events.push(Event::Interrupted {
+                who: t,
+                ability: id,
+                by,
+            });
+        }
+        let tu = self.unit(t).unwrap();
+        let blocked = tu.blocking && def.defence != Defence::Unblockable;
+        let amount = if blocked {
+            def.damage * BLOCKED_PERCENT / 100
+        } else {
+            def.damage
+        };
+        let tu = self.unit_mut(t).unwrap();
+        tu.hp = (tu.hp - amount).max(0);
         let died = !tu.alive();
-        self.events.push(Event::Hit {
-            by,
-            on: t,
-            ability: def.id,
-            amount: def.damage,
+        if died {
+            tu.blocking = false;
+        }
+        self.events.push(if blocked {
+            Event::Blocked {
+                by,
+                on: t,
+                ability: def.id,
+                amount,
+            }
+        } else {
+            Event::Hit {
+                by,
+                on: t,
+                ability: def.id,
+                amount,
+            }
         });
+        if blocked && def.defence == Defence::Staggers {
+            self.stagger(by);
+        }
         if let Some((d, ms)) = def.debuff {
             let idx = self.effect_slot(d).unwrap_or_else(|| {
                 self.effects.push(d);
@@ -382,6 +615,29 @@ impl World {
         }
         if died {
             self.events.push(Event::Died { who: t });
+        }
+    }
+
+    /// Stops `who` for `STAGGER` ms and breaks its cast, unless it is a boss
+    /// or was staggered too recently.
+    pub fn stagger(&mut self, who: EntityId) {
+        let now = self.now;
+        let Some(u) = self.unit_mut(who) else { return };
+        if !u.staggerable || now < u.stagger_immune_until || !u.alive() {
+            return;
+        }
+        u.staggered_until = now + STAGGER;
+        u.stagger_immune_until = now + STAGGER_IMMUNITY;
+        u.blocking = false;
+        let until = u.staggered_until;
+        let broken = u.caster.break_off(now, combat::Break::Held);
+        self.events.push(Event::Staggered { who, until });
+        if let Some(CastEvent::Broken { ability, .. }) = broken {
+            let id = self.abilities[ability as usize].id;
+            self.events.push(Event::CastBroken {
+                by: who,
+                ability: id,
+            });
         }
     }
 
@@ -420,6 +676,9 @@ impl World {
                 eat(p as i64);
             }
             eat(u.caster.activating.map_or(-1, |a| a.ends as i64));
+            eat(u.blocking as i64);
+            eat(u.staggered_until as i64);
+            eat(u.target.map_or(-1, |t| t.0 as i64));
         }
         for b in &self.buffs.running {
             eat(b.ability as i64);
@@ -433,6 +692,22 @@ impl World {
     pub fn view(&self, who: EntityId) -> View<'_> {
         View { world: self, who }
     }
+}
+
+/// Integer square root (floor), for distances without floats.
+pub fn isqrt(n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut x = (n as f64).sqrt() as i64;
+    // Correct any float rounding, so every machine gets the same answer.
+    while x * x > n {
+        x -= 1;
+    }
+    while (x + 1) * (x + 1) <= n {
+        x += 1;
+    }
+    x
 }
 
 /// The rotation's window on the world: what the player's own UI shows,
@@ -499,8 +774,12 @@ impl play::rotation::View for View<'_> {
             .count() as u32
     }
     fn busy(&self) -> bool {
-        self.me()
-            .is_none_or(|u| self.world.now < u.gcd_until || u.caster.activating.is_some())
+        self.me().is_none_or(|u| {
+            self.world.now < u.gcd_until
+                || u.caster.activating.is_some()
+                || u.staggered(self.world.now)
+                || u.blocking
+        })
     }
 }
 

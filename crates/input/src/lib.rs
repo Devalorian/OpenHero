@@ -65,6 +65,9 @@ pub enum Action {
     Attack,
     /// Lock the current soft target, or unlock (`play::targeting::Soft`).
     LockTarget,
+    /// Held: block. Cuts weapon damage, and staggers an enemy whose heavy
+    /// blow lands on it (`sim`); no abilities while held.
+    Block,
     Jump,
     Dodge,
     Interact,
@@ -120,6 +123,12 @@ impl Profile {
             ..Default::default()
         };
         p.bind(Source::Mouse(0), Modifiers::default(), Action::Attack);
+        p.bind(Source::Mouse(1), Modifiers::default(), Action::Block);
+        p.bind(
+            Source::Key("KeyQ".into()),
+            Modifiers::default(),
+            Action::Block,
+        );
         let none = Modifiers::default();
         for (i, k) in [
             "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8",
@@ -190,7 +199,8 @@ impl Profile {
 
     /// The action-camera scheme, after Dragon Age: Inquisition's: hold the
     /// right trigger to keep attacking, four face-button abilities, the
-    /// left trigger held for four more, a sticky soft target you can lock.
+    /// left trigger held for four more, a sticky soft target you can lock
+    /// (right stick click), and the left bumper held to block.
     /// Fewer slots than `gamepad()` (8 against 16), traded for a free right
     /// trigger; the rotation button covers the rest of a long rotation.
     pub fn gamepad_action() -> Self {
@@ -218,14 +228,16 @@ impl Profile {
         }
         let none = Modifiers::default();
         p.bind(Source::Pad(RightTrigger), none, Action::Attack)
-            .bind(Source::Pad(LeftBumper), none, Action::LockTarget)
+            .bind(Source::Pad(LeftBumper), none, Action::Block)
             .bind(Source::Pad(RightBumper), none, Action::Dodge)
             .bind(Source::Pad(DPadLeft), none, Action::TargetPrevious)
             .bind(Source::Pad(DPadRight), none, Action::TargetNext)
             .bind(Source::Pad(DPadUp), none, Action::Rotation)
             .bind(Source::Pad(DPadDown), none, Action::Interact)
             .bind(Source::Pad(LeftStick), none, Action::Sprint)
-            .bind(Source::Pad(RightStick), none, Action::Jump)
+            // Clicking the right stick locks on, as in most action games.
+            // Jump has no button here: the combat doesn't need it.
+            .bind(Source::Pad(RightStick), none, Action::LockTarget)
             .bind(Source::Pad(Start), none, Action::Menu)
             .bind(Source::Pad(Select), none, Action::ToggleActionCamera);
         p
@@ -272,10 +284,11 @@ impl PadButton {
     }
 }
 
-const SIMPLE_ACTIONS: [(Action, &str); 16] = [
+const SIMPLE_ACTIONS: [(Action, &str); 17] = [
     (Action::Rotation, "rotation"),
     (Action::Attack, "attack"),
     (Action::LockTarget, "lock_target"),
+    (Action::Block, "block"),
     (Action::Jump, "jump"),
     (Action::Dodge, "dodge"),
     (Action::Interact, "interact"),

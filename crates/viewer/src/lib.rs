@@ -7,7 +7,8 @@ use bevy::math::Vec3;
 use play::EntityId;
 use play::camera::Rig;
 use play::rotation::{self, Priority, ability};
-use sim::{AbilityDef, Unit, World};
+use sim::ai::Brain;
+use sim::{AbilityDef, Defence, Unit, World};
 use swtor_prep::combat::{Activation, Pool};
 
 /// A key as `input` names it: Bevy's own name (`KeyW`, `Digit1`, `Tab`).
@@ -78,12 +79,13 @@ pub fn camera_pose(rig: &Rig, feet: Vec3) -> (Vec3, Vec3) {
 pub const PLAYER: EntityId = EntityId(1);
 
 /// Placeholder abilities: the slot each sits in on bar 0, and its name.
-pub const DEMO_SLOTS: [&str; 5] = [
+pub const DEMO_SLOTS: [&str; 6] = [
     "demo.strike",
     "demo.slam",
     "demo.bleed",
     "demo.charge",
     "demo.blast",
+    "demo.kick",
 ];
 pub const BASIC_ATTACK: &str = "demo.attack";
 
@@ -95,27 +97,39 @@ use demo.slam   if ready, in_range, resource_at_least 3
 use demo.strike if ready, in_range
 ";
 
-/// The arena: the player, a ring of practice targets, placeholder abilities.
+/// The enemies' abilities, and what each teaches.
+pub const FOE_SLASH: &str = "foe.slash"; // blockable
+pub const FOE_HEAVY: &str = "foe.heavy"; // wound up: block it to stagger
+pub const FOE_BOLT: &str = "foe.bolt"; // blaster fire: blockable
+pub const FOE_ZAP: &str = "foe.zap"; // Force: unblockable, interrupt it
+
+/// The arena: the player, melee and ranged practice enemies that fight
+/// back, placeholder abilities.
 pub fn demo_world() -> (World, Priority) {
     let mut w = World::default();
     let mut me = Unit::new(PLAYER, 100_000, [0, 0, 0], false);
     me.resource = Pool::new(0, 1_000, 0, 0);
     w.units.push(me);
-    let ring = [
-        (0, 900),
-        (500, 1300),
-        (-600, 1200),
-        (1200, 400),
-        (-1100, 300),
-        (200, -1000),
-    ];
-    for (i, (x, y)) in ring.iter().enumerate() {
-        w.units.push(Unit::new(
-            EntityId(10 + i as u32),
-            60_000,
-            [*x, *y, 0],
-            true,
-        ));
+    let melee_foes = [(0, 900), (500, 1300), (-600, 1200), (1200, 400)];
+    let ranged_foes = [(-1100, 300), (200, -1000)];
+    for (i, (x, y)) in melee_foes.iter().chain(&ranged_foes).enumerate() {
+        let mut u = Unit::new(EntityId(10 + i as u32), 60_000, [*x, *y, 0], true);
+        u.speed = 12;
+        let ranged = i >= melee_foes.len();
+        u.brain = Some(if ranged {
+            Brain::new(
+                [*x, *y, 0],
+                vec![ability(FOE_ZAP), ability(FOE_BOLT)],
+                1_500,
+            )
+        } else {
+            Brain::new(
+                [*x, *y, 0],
+                vec![ability(FOE_HEAVY), ability(FOE_SLASH)],
+                300,
+            )
+        });
+        w.units.push(u);
     }
     let melee = 450;
     let def =
@@ -133,7 +147,27 @@ pub fn demo_world() -> (World, Priority) {
     let mut blast = def("demo.blast", 5_000, 3_000);
     blast.activation = Some(Activation::Cast { ms: 1_500 });
     blast.interruptible = true;
-    w.abilities = vec![attack, strike, slam, bleed, charge, blast];
+    let mut kick = def("demo.kick", 300, melee);
+    kick.on_gcd = false;
+    kick.cooldown = 10_000;
+    kick.interrupts = 4_000;
+    // Enemies.
+    let mut slash = def(FOE_SLASH, 900, 350);
+    slash.cooldown = 2_500;
+    let mut heavy = def(FOE_HEAVY, 4_500, 350);
+    heavy.activation = Some(Activation::Cast { ms: 1_400 });
+    heavy.defence = Defence::Staggers;
+    heavy.cooldown = 9_000;
+    let mut bolt = def(FOE_BOLT, 700, 2_000);
+    bolt.cooldown = 2_000;
+    let mut zap = def(FOE_ZAP, 3_500, 2_000);
+    zap.activation = Some(Activation::Cast { ms: 2_000 });
+    zap.defence = Defence::Unblockable;
+    zap.interruptible = true;
+    zap.cooldown = 12_000;
+    w.abilities = vec![
+        attack, strike, slam, bleed, charge, blast, kick, slash, heavy, bolt, zap,
+    ];
     (w, rotation::parse(DEMO_ROTATION).expect("demo rotation"))
 }
 
