@@ -22,8 +22,10 @@ pub const ROOT: u64 = 0x4000_0035_5028_1a20;
 /// (the quest's own step id field is `...4164287098`).
 pub const QUEST_FLAG: u64 = 0x4000_0034_c458_52d2;
 pub const QUEST_STEPS: u64 = 0x4000_0041_6428_709a;
-/// A flag mostly set on start nodes without quest conditions (9,410 have
-/// only it, 12,452 only quest conditions, 137 both). Meaning unconfirmed.
+/// A flag on start nodes, almost never with quest conditions (9,410 have
+/// only it, 12,452 only quest conditions, 137 both). Likely "an ambient
+/// one-liner": 77% of the starts it marks are a line with nothing after
+/// it, against 15% of quest-conditioned starts and 27% of the rest.
 pub const PLAIN_START: u64 = 0x4000_0002_e82b_5106;
 /// A list of other conditions (objects; not decoded yet).
 pub const OTHER_CONDITIONS: u64 = 0x4000_0003_1a4f_51c8;

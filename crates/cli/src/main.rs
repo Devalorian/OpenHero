@@ -764,11 +764,20 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
         );
         let (mut cond, mut plain, mut both, mut neither, mut rootless) = (0, 0, 0, 0, 0);
         let (mut other, mut sole) = (0, 0);
+        let mut shape = [[0usize; 2]; 3];
         for (_, c) in &all {
             if c.root.is_empty() {
                 rootless += 1;
             }
             for n in c.root.iter().filter_map(|id| c.node(*id)) {
+                // One-liners: a line and nothing after it.
+                let one_liner = n.line.is_some() && n.next.is_empty();
+                let kind = match (!n.quests.is_empty(), n.plain_start) {
+                    (false, true) => 0,
+                    (true, false) => 1,
+                    _ => 2,
+                };
+                shape[kind][one_liner as usize] += 1;
                 match (!n.quests.is_empty(), n.plain_start) {
                     (true, false) => cond += 1,
                     (false, true) => plain += 1,
@@ -788,6 +797,16 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
              {both} both, {other} other conditions only, {neither} none at all \
              ({sole} of them a conversation's only start); \
              {rootless} conversations without a root"
+        );
+        println!(
+            "one-liner starts (a line, nothing after): flagged plain {} of {}, \
+             quest-conditioned {} of {}, the rest {} of {}",
+            shape[0][1],
+            shape[0][0] + shape[0][1],
+            shape[1][1],
+            shape[1][0] + shape[1][1],
+            shape[2][1],
+            shape[2][0] + shape[2][1]
         );
         let quests = quests(i);
         let (mut found, mut missing_quest, mut missing_state) = (0, 0, 0);

@@ -152,8 +152,11 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   English text archive (437,433 strings, the item, ability and NPC tables
   among them). References `str.<table>#<id>` map to
   `/resources/<lang>/str/<table with dots as slashes>.stb`; an id's high
-  32 bits name the string and its low 32 bits a variant (0 or 1), so a
-  reference may only have variant 1. `tor str` reads them; checks here
+  32 bits name the string and its low 32 bits a variant: 0 a name, 1 a
+  description (by length: ability names average 13 bytes, descriptions
+  82; NPC names have only variant 0), so a reference may only have
+  variant 1. The entry's first byte is always 65 and its float 1.0; the
+  second byte mostly marks text versus empty, not reliably. `tor str` reads them; checks here
   report counts only, never the text.
 
 - **Prototypes (`PROT`) and conversations**: after a prototype's name come
@@ -182,7 +185,9 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   a flag (`...34c45852d2`) and quest -> step ids (`...416428709a`); those
   step ids are the values of quests' own step id field (`...4164287098`,
   found by `tor gom --find`), shared across many quests. Other start nodes
-  carry a flag (`...2e82b5106`) instead: of 34,233 start nodes, 12,452
+  carry a flag (`...2e82b5106`) instead, likely "an ambient one-liner"
+  (77% of flagged starts are a line with nothing after it, against 15% of
+  quest-conditioned ones): of 34,233 start nodes, 12,452
   have only quest conditions, 9,410 only that flag, 137 both, 1,197 only a
   list of other conditions (`...31a4f51c8`, not decoded), and 11,037 none
   of these (1,629 of them their conversation's only start). The ship

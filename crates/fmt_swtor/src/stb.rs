@@ -9,15 +9,20 @@
 //! Checked on 23 tables from the English text archive, among them the item,
 //! ability and NPC tables (437,433 entries in all):
 //! every entry's two lengths agree, every string lies inside the file and
-//! is valid UTF-8, and the last one ends at the file's end. What the two
-//! bytes and the float mean is not known yet.
+//! is valid UTF-8, and the last one ends at the file's end. Of the two
+//! bytes, the first is always 65 and the second mostly 1 for a string with
+//! text and 0 for an empty one (not reliably: 66,759 empty item strings
+//! have 1); the float is always 1.0.
 //!
 //! An entry's id is in two halves: the high 32 bits name the string and
 //! the low 32 bits a variant of it (0 and 1 seen). A reference from game
 //! data gives the string with its low half 0 and may match no entry
 //! exactly: in the item table, one checked reference has only variant 1.
 //! Of the item table's 227,461 entries, all but two are variant 0 or 1.
-//! [`lookup`] finds the variants. What each variant is for is not known.
+//! [`lookup`] finds the variants. Variant 0 is a name and 1 a description:
+//! the NPC table holds only variant 0 (mean 16 bytes); in the ability
+//! table variant 0 averages 13 bytes and variant 1 82; the ability table
+//! also has variants 256, 258 and 260 (further tooltip text, unconfirmed).
 //!
 //! Game data names a string as `str.<table>#<id>`; the table is the file
 //! `/resources/<language>/str/<table, dots as slashes>.stb` (checked:
