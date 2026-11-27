@@ -4,7 +4,7 @@ An open-source engine in Rust, for games built on **HeroEngine**.
 
 It reads straight from the game's files for everything it possibly can.  Edge cases may require limited extraction, but, like.. MMOs aren't small, and ideally nobody should have to double up on a hundred gigabyte game.
 
-Current focus is authenticity to the game.  Everybody's favorite HeroEngine game from a recently-defunct development team has combat I hate, but I can deal with that later.
+Current focus is authenticity to the game.  Everybody's favorite HeroEngine game from a recently-defunct development team has combat I hate, but I can deal with that later.  The agent is building with hooks for alternative modes in mind (notably a KOTOR-style mode and an action-camera mode along the lines of ESO), but fidelity is the immediate priority.
 
 **An important caveat: I can't code.**  I have a month's worth of Claude leftover from a job that laid me off, and I am morally opposed to giving Anthropic any of my own money.
 
