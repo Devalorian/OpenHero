@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name] (game objects by name; decodes and checks their fields)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] (game objects by name; decodes and checks their fields)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
     );
     std::process::exit(2)
 }
@@ -365,7 +365,7 @@ fn gom(i: &tor_vfs::Install, prefix: Option<&str>, show: Option<&str>) {
                                         None => unknown += 1,
                                     }
                                 }
-                                if show_name(show, n.name) {
+                                if show_name(show, n.name, n.id) {
                                     print_fields(n.name, n.id, &f);
                                 }
                             }
@@ -404,8 +404,15 @@ fn gom(i: &tor_vfs::Install, prefix: Option<&str>, show: Option<&str>) {
     }
 }
 
-fn show_name(show: Option<&str>, name: &str) -> bool {
-    show.is_some_and(|s| name == s || name.split('/').next() == Some(s))
+/// Whether `--show` picks this object: by exact name, by name without its
+/// `/n/n` suffix, or by id (decimal, as Jedipedia gives it, or 16 hex digits).
+fn show_name(show: Option<&str>, name: &str, id: u64) -> bool {
+    show.is_some_and(|s| {
+        name == s
+            || s.parse::<u64>() == Ok(id)
+            || (s.len() == 16 && u64::from_str_radix(s, 16) == Ok(id))
+            || (!s.contains('/') && name == s)
+    })
 }
 
 fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
