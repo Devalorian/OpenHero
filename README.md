@@ -59,6 +59,15 @@ camera, attacks go where you aim and can miss.
 Both devices work at once; the on-screen help follows whichever you touched
 last.
 
+**Options** (Esc, or Menu on the pad): mouse sensitivity, stick look speed
+and dead zone, invert look, and rebinding: pick a row and press the new key
+or button (hold the left trigger first for a pad chord). Settings are saved
+as editable text files in OpenHero's settings folder (`OPENHERO_SETTINGS`,
+else `%APPDATA%\OpenHero\settings`, `~/Library/Application Support/OpenHero/settings`
+or `~/.local/share/OpenHero/settings`).
+
+![Options screen](docs/images/viewer-options.png)
+
 ## Building
 
 ```bash

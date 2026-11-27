@@ -7,7 +7,8 @@
 //! hold-to-attack and the one-button rotation all work here.
 //!
 //! `OPENHERO_SHOT=out.png` runs a short scripted fight (action camera if
-//! `OPENHERO_SHOT_ACTION=1`), saves a screenshot and exits: for checking the
+//! `OPENHERO_SHOT_ACTION=1`, the options screen open at the end if
+//! `OPENHERO_SHOT_MENU=1`), saves a screenshot and exits: for checking the
 //! viewer on a machine with no one at it.
 
 // Bevy's queries spell out their filters; that is how it is meant to read.
@@ -19,7 +20,7 @@ use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
-use input::{Action, Device, Frame, Mapper, PadAxis, Profile, Source};
+use input::{Action, Device, Frame, Mapper, Modifiers, PadAxis, Profile, Source};
 use play::camera::{Mode, Rig};
 use play::queue::{Press, Queue};
 use play::repeat::Repeater;
@@ -27,6 +28,7 @@ use play::rotation::{Priority, ability};
 use play::targeting::{self, Candidate, Soft};
 use play::{AbilityId, Aim, EntityId, Intent};
 use sim::{Defence, Event, World};
+use viewer::options::{Menu, Nav, Outcome};
 use viewer::*;
 
 fn main() {
@@ -72,9 +74,53 @@ struct Game {
     /// Practice targets to bring back: (who, when).
     respawn: Vec<(EntityId, u64)>,
     orbit: bool,
+    /// The options screen (`viewer::options`).
+    menu: Menu,
+}
+
+/// Where the control schemes are saved: keyboard first, pad second.
+fn profile_paths() -> Option<[std::path::PathBuf; 2]> {
+    let dir = input::settings_dir()?;
+    Some([dir.join("keyboard_mouse.txt"), dir.join("gamepad.txt")])
+}
+
+/// The saved control schemes, or the defaults. A broken file is noted and
+/// replaced by the default for this run (the file itself is left alone).
+fn load_profiles(log: &mut Vec<String>) -> Vec<Profile> {
+    let defaults = [Profile::keyboard_mouse(), Profile::gamepad_action()];
+    let Some(paths) = profile_paths() else {
+        return defaults.to_vec();
+    };
+    paths
+        .iter()
+        .zip(defaults)
+        .map(|(path, d)| {
+            let (p, warning) = Profile::load_or(path, d);
+            if let Some(w) = warning {
+                log.push(format!("controls: {w}"));
+            }
+            p
+        })
+        .collect()
+}
+
+fn save_profiles(g: &mut Game) {
+    let Some(paths) = profile_paths() else { return };
+    for (p, path) in g.mapper.profiles.iter().zip(&paths) {
+        if let Err(e) = p.save(path) {
+            g.log
+                .push(format!("controls not saved: {}: {e}", path.display()));
+            return;
+        }
+    }
+    g.log.push(format!(
+        "controls saved to {}",
+        paths[0].parent().unwrap().display()
+    ));
 }
 
 fn new_game(scripted: bool) -> Game {
+    let mut log = vec![];
     let (mut world, rotation) = demo_world();
     if scripted {
         // Start beside a target so the scripted fight has something to hit.
@@ -83,7 +129,7 @@ fn new_game(scripted: bool) -> Game {
     Game {
         world,
         rotation,
-        mapper: Mapper::new(vec![Profile::keyboard_mouse(), Profile::gamepad_action()]),
+        mapper: Mapper::new(load_profiles(&mut log)),
         rig: Rig::default(),
         // The sim measures in centimetres: a 30 m reach.
         soft: Soft {
@@ -96,9 +142,10 @@ fn new_game(scripted: bool) -> Game {
         movement: (0.0, 0.0),
         frame: Frame::default(),
         facing: 0.0,
-        log: vec![],
+        log,
         respawn: vec![],
         orbit: false,
+        menu: Menu::default(),
     }
 }
 
@@ -251,6 +298,10 @@ fn read_input(
     time: Res<Time>,
 ) {
     let g = &mut *game;
+    if g.menu.open {
+        menu_input(g, &keys, &mouse, &pads);
+        return;
+    }
     for k in keys.get_just_pressed() {
         g.mapper.press(Source::Key(key_name(*k)));
     }
@@ -310,6 +361,110 @@ fn read_input(
     let frame = g.mapper.finish(time.delta_secs());
     act(g, &frame);
     g.frame = frame;
+    if g.menu.open {
+        // The menu takes over: let go of everything held (running,
+        // blocking, a held attack) as if each button were released.
+        g.mapper.release_all();
+        let released = g.mapper.finish(0.0);
+        act(
+            g,
+            &Frame {
+                released: released.released,
+                ..default()
+            },
+        );
+        g.movement = (0.0, 0.0);
+    }
+}
+
+/// Keys and buttons while the options screen is open: they move through
+/// it, or (rebinding) become the new binding. None reach the game.
+fn menu_input(
+    g: &mut Game,
+    keys: &ButtonInput<KeyCode>,
+    mouse: &ButtonInput<MouseButton>,
+    pads: &Query<&Gamepad>,
+) {
+    // Only presses after the rebind began count, not the one that began it.
+    let awaiting = g.menu.awaiting.is_some();
+    let mut navs = vec![];
+    let mut captured = None;
+    for k in keys.get_just_pressed() {
+        let nav = match k {
+            KeyCode::ArrowUp => Some(Nav::Up),
+            KeyCode::ArrowDown => Some(Nav::Down),
+            KeyCode::ArrowLeft => Some(Nav::Left),
+            KeyCode::ArrowRight => Some(Nav::Right),
+            KeyCode::Enter | KeyCode::NumpadEnter => Some(Nav::Select),
+            KeyCode::Escape => Some(Nav::Back),
+            _ => None,
+        };
+        match (awaiting, nav) {
+            (true, Some(Nav::Back)) | (false, Some(_)) => navs.extend(nav),
+            (true, _) => {
+                captured = captured.or(Some((Source::Key(key_name(*k)), Modifiers::default())))
+            }
+            _ => {}
+        }
+    }
+    if awaiting {
+        for (b, i) in [
+            (MouseButton::Left, 0),
+            (MouseButton::Right, 1),
+            (MouseButton::Middle, 2),
+        ] {
+            if mouse.just_pressed(b) {
+                captured = captured.or(Some((Source::Mouse(i), Modifiers::default())));
+            }
+        }
+    }
+    for pad in pads {
+        let lt = pad.get(GamepadButton::LeftTrigger2).unwrap_or(0.0) > 0.5;
+        let rt = pad.get(GamepadButton::RightTrigger2).unwrap_or(0.0) > 0.5;
+        for b in pad.digital().get_just_pressed() {
+            let nav = match b {
+                GamepadButton::DPadUp => Some(Nav::Up),
+                GamepadButton::DPadDown => Some(Nav::Down),
+                GamepadButton::DPadLeft => Some(Nav::Left),
+                GamepadButton::DPadRight => Some(Nav::Right),
+                GamepadButton::South => Some(Nav::Select),
+                GamepadButton::East => Some(Nav::Back),
+                GamepadButton::Start => Some(Nav::Back),
+                _ => None,
+            };
+            if awaiting {
+                // Start cancels a rebind; every other button can be bound.
+                if *b == GamepadButton::Start {
+                    navs.push(Nav::Back);
+                } else if let Some(p) = pad_button(*b) {
+                    captured = captured.or(Some((Source::Pad(p), Modifiers { lt, rt })));
+                } else if *b == GamepadButton::RightTrigger2 {
+                    captured = captured.or(Some((
+                        Source::Pad(input::PadButton::RightTrigger),
+                        Modifiers::default(),
+                    )));
+                }
+            } else {
+                navs.extend(nav);
+            }
+        }
+    }
+    if let Some((source, held)) = captured {
+        g.menu.capture(source, held, &mut g.mapper.profiles);
+    }
+    for n in navs {
+        if g.menu.nav(n, &mut g.mapper.profiles) == Outcome::Closed {
+            close_menu(g);
+            return;
+        }
+    }
+}
+
+fn close_menu(g: &mut Game) {
+    g.menu.open = false;
+    if std::mem::take(&mut g.menu.dirty) {
+        save_profiles(g);
+    }
 }
 
 /// A frame's actions, as intents and camera changes.
@@ -317,6 +472,7 @@ fn act(g: &mut Game, f: &Frame) {
     for a in &f.pressed {
         match *a {
             Action::ToggleActionCamera => g.rig.toggle(),
+            Action::Menu => g.menu.toggle(),
             Action::Rotation => press(g, Press::Rotation),
             Action::Attack => g.repeat.press(),
             Action::Slot { bar, slot } => {
@@ -780,11 +936,14 @@ fn hud(
         s += &format!("  {l}\n");
     }
     s += controls;
+    if g.menu.open {
+        s = g.menu.lines(&g.mapper.profiles).join("\n");
+    }
     if let Ok(mut t) = text.single_mut() {
         t.0 = s;
     }
     if let Ok(mut v) = reticle.single_mut() {
-        *v = if g.rig.mode == Mode::Action {
+        *v = if g.rig.mode == Mode::Action && !g.menu.open {
             Visibility::Visible
         } else {
             Visibility::Hidden
@@ -796,7 +955,7 @@ fn cursor(game: Res<Game>, mut windows: Query<&mut CursorOptions, With<PrimaryWi
     let Ok(mut c) = windows.single_mut() else {
         return;
     };
-    let grab = game.rig.mode == Mode::Action && !game.rig.cursor_free;
+    let grab = game.rig.mode == Mode::Action && !game.rig.cursor_free && !game.menu.open;
     let (mode, visible) = if grab {
         (CursorGrabMode::Locked, false)
     } else {
@@ -867,6 +1026,13 @@ fn scripted(
             );
         }
         _ => {}
+    }
+    // `OPENHERO_SHOT_MENU=1`: show the options screen, cursor on a binding.
+    if shot.frame == 410 && std::env::var("OPENHERO_SHOT_MENU").is_ok_and(|v| v == "1") {
+        g.menu.toggle();
+        for _ in 0..5 {
+            g.menu.nav(Nav::Down, &mut g.mapper.profiles);
+        }
     }
     if shot.frame == 420 {
         commands

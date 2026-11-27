@@ -99,17 +99,83 @@ pub struct Binding {
 }
 
 /// A control scheme. Several can be active (keyboard and pad together).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Profile {
     pub binds: HashMap<Binding, Action>,
     pub dead_zone: f32,
+    /// Stick look speed, radians a second at full tilt.
     pub look_speed: f32,
+    /// Mouse look, as a multiple of the base sensitivity.
+    pub mouse_speed: f32,
+    /// Looking up and down the other way round.
+    pub invert_y: bool,
     /// Which triggers act as bar modifiers. A trigger that isn't one is an
     /// ordinary button (the action scheme's attack on the right trigger).
     pub chord_triggers: Modifiers,
 }
 
+impl Default for Profile {
+    fn default() -> Self {
+        Profile {
+            binds: HashMap::new(),
+            dead_zone: 0.0,
+            look_speed: 1.0,
+            mouse_speed: 1.0,
+            invert_y: false,
+            chord_triggers: Modifiers::default(),
+        }
+    }
+}
+
+/// Where OpenHero keeps its settings (control schemes and the like):
+/// `OPENHERO_SETTINGS`, else the platform's data folder
+/// (`%APPDATA%\OpenHero\settings`, `~/Library/Application Support/OpenHero/settings`,
+/// `~/.local/share/OpenHero/settings`).
+pub fn settings_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    if let Ok(p) = std::env::var("OPENHERO_SETTINGS") {
+        return Some(PathBuf::from(p));
+    }
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    };
+    base.map(|b| b.join("OpenHero").join("settings"))
+}
+
 impl Profile {
+    /// The profile saved at `path`, or `default` if there is none or it
+    /// can't be read (a broken file is reported, never half-loaded).
+    pub fn load_or(path: &std::path::Path, default: Profile) -> (Profile, Option<String>) {
+        match std::fs::read_to_string(path) {
+            Err(_) => (default, None),
+            Ok(text) => match Profile::parse(&text) {
+                Ok(p) => (p, None),
+                Err(e) => (
+                    default,
+                    Some(format!(
+                        "{}: line {}: {}",
+                        path.display(),
+                        e.line,
+                        e.message
+                    )),
+                ),
+            },
+        }
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, self.to_text())
+    }
+
     pub fn bind(&mut self, source: Source, when: Modifiers, action: Action) -> &mut Self {
         self.binds.insert(Binding { source, when }, action);
         self
@@ -386,9 +452,11 @@ impl Profile {
     /// the same file.
     pub fn to_text(&self) -> String {
         let mut out = format!(
-            "dead_zone {}\nlook_speed {}\nchord {}\n",
+            "dead_zone {}\nlook_speed {}\nmouse_speed {}\ninvert_y {}\nchord {}\n",
             self.dead_zone,
             self.look_speed,
+            self.mouse_speed,
+            self.invert_y,
             modifiers_text(self.chord_triggers)
         );
         let mut binds: Vec<_> = self
@@ -436,6 +504,18 @@ impl Profile {
                         .trim()
                         .parse()
                         .map_err(|_| err("look_speed needs a number"))?
+                }
+                "mouse_speed" => {
+                    p.mouse_speed = rest
+                        .trim()
+                        .parse()
+                        .map_err(|_| err("mouse_speed needs a number"))?
+                }
+                "invert_y" => {
+                    p.invert_y = rest
+                        .trim()
+                        .parse()
+                        .map_err(|_| err("invert_y is true or false"))?
                 }
                 "chord" => {
                     p.chord_triggers = parse_modifiers(rest.trim())
@@ -521,7 +601,20 @@ impl Mapper {
         }
     }
 
-    fn modifiers(&self) -> Modifiers {
+    /// Lets go of everything held, as if every button were released: for
+    /// when a menu takes over input. Each held action comes back released.
+    pub fn release_all(&mut self) {
+        let sources: Vec<Source> = self.down.iter().cloned().collect();
+        for s in sources {
+            self.release(s);
+        }
+        self.axes.clear();
+        self.keys_move = (0.0, 0.0);
+        self.mouse = (0.0, 0.0);
+    }
+
+    /// The bar modifiers held right now (for rebinding a chord).
+    pub fn modifiers(&self) -> Modifiers {
         let chord = |f: fn(&Modifiers) -> bool| self.profiles.iter().any(|p| f(&p.chord_triggers));
         let t = |b| self.down.contains(&Source::Pad(b));
         Modifiers {
@@ -632,9 +725,20 @@ impl Mapper {
             (x, y)
         };
         let (rx, ry) = stick(ax(PadAxis::RightX), ax(PadAxis::RightY));
+        let mouse_speed = self
+            .profiles
+            .iter()
+            .map(|p| p.mouse_speed)
+            .fold(0.0, f32::max)
+            .max(0.01);
+        let invert = if self.profiles.iter().any(|p| p.invert_y) {
+            -1.0
+        } else {
+            1.0
+        };
         self.frame.look = (
-            self.mouse.0 * 0.0025 + rx * look_speed * dt,
-            self.mouse.1 * 0.0025 + ry * look_speed * dt,
+            self.mouse.0 * 0.0025 * mouse_speed + rx * look_speed * dt,
+            (self.mouse.1 * 0.0025 * mouse_speed + ry * look_speed * dt) * invert,
         );
         self.mouse = (0.0, 0.0);
         self.frame.modifiers = self.modifiers();
@@ -733,6 +837,51 @@ mod tests {
         }
         let e = Profile::parse("dead_zone 0.1\nbind pad:nope = jump\n").unwrap_err();
         assert_eq!(e.line, 2);
+    }
+
+    #[test]
+    fn settings_save_and_load() {
+        let dir = std::env::temp_dir().join(format!("input_settings_{}", std::process::id()));
+        let path = dir.join("pad.txt");
+        let mut p = Profile::gamepad_action();
+        p.look_speed = 4.5;
+        p.invert_y = true;
+        p.save(&path).unwrap();
+        let (back, warn) = Profile::load_or(&path, Profile::default());
+        assert!(warn.is_none());
+        assert_eq!((back.look_speed, back.invert_y), (4.5, true));
+        std::fs::write(&path, "look_speed fast\n").unwrap();
+        let (back, warn) = Profile::load_or(&path, Profile::gamepad_action());
+        assert!(warn.unwrap().contains("line 1"));
+        assert_eq!(
+            back.binds,
+            Profile::gamepad_action().binds,
+            "a broken file falls back whole"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn release_all_lets_go() {
+        let mut m = Mapper::new(vec![Profile::gamepad_action()]);
+        m.axis(PadAxis::RightTrigger, 1.0);
+        m.press(Source::Pad(LeftBumper));
+        m.finish(0.016);
+        m.release_all();
+        let f = m.finish(0.016);
+        assert!(f.released.contains(&Action::Attack) && f.released.contains(&Action::Block));
+        assert!(f.held.is_empty());
+    }
+
+    #[test]
+    fn invert_and_mouse_speed() {
+        let mut p = Profile::keyboard_mouse();
+        p.mouse_speed = 2.0;
+        p.invert_y = true;
+        let mut m = Mapper::new(vec![p]);
+        m.mouse_motion(100.0, 100.0);
+        let (x, y) = m.finish(0.016).look;
+        assert!((x - 0.5).abs() < 1e-6 && (y + 0.5).abs() < 1e-6);
     }
 
     #[test]

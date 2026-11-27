@@ -1,6 +1,8 @@
 //! What the viewer needs that can be tested without a window: device names
 //! into `input`'s, sim space into Bevy's, the camera's place, the demo arena.
 
+pub mod options;
+
 use bevy::input::gamepad::GamepadButton;
 use bevy::input::keyboard::KeyCode;
 use bevy::math::Vec3;

@@ -68,7 +68,11 @@
   with the left trigger held, the left bumper locks the target, the d-pad
   cycles targets. 8 slots instead of 16; the rotation button (d-pad up)
   covers the rest of a long SWTOR rotation.
-- Control schemes are `Profile`s (data), to be saved and loaded as files.
+- Control schemes are `Profile`s (data), saved and loaded as text files in
+  OpenHero's settings folder (`input::settings_dir`). The viewer's options
+  screen (`viewer::options`) adjusts mouse sensitivity, stick speed, dead
+  zone and invert-Y, and rebinds by pressing the new key or button; a
+  broken settings file is reported and the defaults used for that run.
 
 ## 4. One path for every way of playing
 
@@ -223,7 +227,7 @@ vertex layout, and how SWTOR's `.gr2` skeletons for the body types differ.
 
 ## Queue
 
-Agreed next work, in order, after the options screen:
+Agreed next work, in order:
 
 1. **`.gr2` model reader** (`fmt_swtor::gr2`), from the Slicers wiki's
    format notes; check against models in the dump.
