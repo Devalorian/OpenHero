@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OpenHero HUD mockup</title>
+<style>
+  :root {
+    --panel: rgba(5, 9, 15, .84);
+    --border: rgba(140, 166, 204, .45);
+    --white: #edf2f9;
+    --dim: #9eaec2;
+    --gold: #f2cc59;
+    --green: #4db85c;
+    --amber: #db9a38;
+    --red: #d1473c;
+    --blue: #598ce6;
+    --violet: #ad59f2;
+    --orange: #f28c33;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 100vw; height: 100vh; overflow: hidden; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    font-family: system-ui, "DejaVu Sans", "Liberation Sans", sans-serif;
+    color: var(--white);
+    background: #0b1018;
+    -webkit-font-smoothing: antialiased;
+  }
+  .stage { position: relative; width: 1280px; height: 720px; flex: none; transform-origin: center center; }
+  .scene { position: absolute; inset: 0; overflow: hidden; }
+  .sky {
+    position: absolute; inset: 0;
+    background:
+      radial-gradient(80% 60% at 62% 12%, rgba(255,255,255,.35), transparent 60%),
+      linear-gradient(180deg, #7d93ab 0%, #a9bacb 45%, #c4cfd8 62%, #6b7a63 62.2%, #46523f 100%);
+  }
+  .sun {
+    position: absolute; left: 780px; top: 72px; width: 90px; height: 90px; border-radius: 50%;
+    background: radial-gradient(circle, rgba(255,248,220,.9), rgba(255,240,190,.15) 60%, transparent 70%);
+  }
+  .ridge {
+    position: absolute; left: -40px; right: -40px; top: 300px; height: 180px;
+    background:
+      radial-gradient(45% 80% at 15% 100%, #6d7b66 0 60%, transparent 61%),
+      radial-gradient(50% 95% at 45% 100%, #5b6957 0 62%, transparent 63%),
+      radial-gradient(55% 75% at 78% 100%, #66745f 0 60%, transparent 61%),
+      radial-gradient(40% 65% at 98% 100%, #59664f 0 60%, transparent 61%);
+    filter: blur(1px);
+  }
+  .floor {
+    position: absolute; left: -10%; right: -10%; top: 440px; bottom: 0;
+    background:
+      repeating-linear-gradient(90deg, rgba(255,255,255,.07) 0 1px, transparent 1px 74px),
+      repeating-linear-gradient(0deg, rgba(255,255,255,.06) 0 1px, transparent 1px 58px),
+      linear-gradient(180deg, #6a775f, #3e4939 65%, #2c332a);
+    transform: perspective(360px) rotateX(42deg);
+    transform-origin: top center;
+    opacity: .95;
+  }
+  .shade {
+    position: absolute; inset: 0;
+    background:
+      radial-gradient(120% 90% at 50% 35%, transparent 45%, rgba(3,6,10,.45) 100%),
+      linear-gradient(180deg, rgba(0,0,0,.16), transparent 30%, transparent 70%, rgba(0,0,0,.38));
+  }
+  .pillar {
+    position: absolute; width: 44px; height: 168px; top: 300px;
+    background: linear-gradient(90deg, #9aa397, #cfd4c6 40%, #7f897d);
+    opacity: .55; border-radius: 3px;
+    box-shadow: 0 30px 25px rgba(0,0,0,.18);
+  }
+  .capsule {
+    position: absolute; width: 38px; height: 86px; border-radius: 19px / 24px;
+    background: linear-gradient(90deg, #223a63, #3f6fb8 55%, #27446f);
+    box-shadow: 0 12px 14px rgba(0,0,0,.35), inset 0 0 0 1px rgba(255,255,255,.15);
+  }
+  .capsule::after {
+    content: ""; position: absolute; left: 14px; top: 22px; width: 10px; height: 20px;
+    border-radius: 50%; background: rgba(255,255,255,.12);
+  }
+  .foe { background: linear-gradient(90deg, #5e1d1d, #b13931 55%, #6a2321); }
+  .foe.ranged { background: linear-gradient(90deg, #63351f, #b96d38 55%, #6b3b24); }
+  .shadow {
+    position: absolute; height: 14px; border-radius: 50%;
+    background: radial-gradient(ellipse, rgba(0,0,0,.45), transparent 70%);
+  }
+  .marker {
+    position: absolute; width: 76px; height: 76px; border: 5px solid rgba(255,217,64,.85);
+    border-radius: 50%; box-shadow: 0 0 18px rgba(255,217,64,.55), inset 0 0 18px rgba(255,217,64,.35);
+  }
+  .hud { position: absolute; inset: 0; }
+
+  .panel {
+    position: absolute;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    padding: 9px;
+    display: flex; flex-direction: column; gap: 4px;
+    backdrop-filter: blur(2px);
+  }
+  .player { left: 16px; top: 14px; width: 300px; }
+  .target { left: 450px; top: 14px; width: 380px; }
+  .status { right: 16px; top: 14px; width: 320px; }
+  .help { right: 16px; top: 168px; width: 320px; padding: 7px; }
+  .threats { right: 16px; bottom: 96px; width: 380px; padding: 7px; border-color: rgba(217,115,77,.55); }
+  .log { left: 16px; bottom: 96px; width: 380px; padding: 7px; border-color: rgba(140,166,204,.25); }
+
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .name { font-size: 16px; font-weight: 600; letter-spacing: .2px; }
+  .small { font-size: 12px; color: var(--dim); }
+  .tiny { font-size: 10px; color: #aab6c6; line-height: 1.35; }
+  .buffs { font-size: 11px; color: #bfd8f2; min-height: 13px; }
+
+  .bar {
+    width: 100%; height: 16px; border: 1px solid rgba(140,159,184,.4);
+    background: rgba(8,10,14,.95); padding: 0; overflow: hidden;
+  }
+  .bar > i { display: block; height: 100%; background: var(--green); }
+  .bar.res { height: 9px; }
+  .bar.res > i { background: var(--blue); }
+  .bar.target-hp { height: 15px; }
+  .bar.target-hp > i { background: var(--amber); }
+  .bar.cast { height: 8px; }
+  .bar.cast > i { background: var(--violet); }
+  .bar.gcd { height: 12px; }
+  .bar.gcd > i { background: #7f8b9c; }
+
+  .target-name { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .locked {
+    font-size: 9px; letter-spacing: 1.1px; color: #d9e6f5;
+    border: 1px solid rgba(200,220,245,.45); padding: 1px 4px; border-radius: 2px;
+  }
+  .target-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--dim); }
+  .cast-line { font-size: 12px; color: #e3c8ff; }
+
+  .status-line { font-size: 12px; color: #d2dded; line-height: 1.35; }
+  .status-line b { color: var(--white); font-weight: 600; }
+  .status-gold { color: var(--gold); }
+
+  .threat { font-size: 12px; color: #ffb877; line-height: 1.4; }
+  .threat span { color: #ffd9a8; }
+  .log-line { font-size: 11px; color: #c7d2df; line-height: 1.4; }
+
+  .castbar {
+    position: absolute; left: 425px; bottom: 98px; width: 430px;
+    display: flex; flex-direction: column; align-items: center; gap: 2px;
+  }
+  .castbar .label { font-size: 13px; color: var(--white); text-shadow: 0 1px 2px #000; }
+
+  .slots {
+    position: absolute; left: 370px; bottom: 16px;
+    display: flex; gap: 6px;
+  }
+  .slot {
+    position: relative; width: 72px; height: 66px; padding: 3px;
+    background: rgba(26,36,51,.95);
+    border: 2px solid rgba(166,191,230,.8);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 1px;
+  }
+  .slot .key {
+    position: absolute; left: 4px; top: 1px; font-size: 10px; color: var(--dim);
+  }
+  .slot .ability { font-size: 11px; line-height: 1.15; text-align: center; max-width: 64px; }
+  .slot .cooldown { font-size: 15px; color: var(--white); min-height: 0; }
+  .slot .cost {
+    position: absolute; right: 4px; bottom: 1px; font-size: 9px; color: var(--gold);
+  }
+  .slot.ready { background: rgba(26,36,51,.95); }
+  .slot.cooling { background: rgba(13,15,23,.95); border-color: rgba(77,89,107,.55); color: var(--dim); }
+  .slot.cooling .cooldown { color: #c6d2e2; }
+  .slot.gcd { background: rgba(20,26,36,.95); border-color: rgba(102,115,140,.5); color: var(--dim); }
+  .slot.unaffordable { background: rgba(71,20,20,.95); border-color: rgba(204,77,77,.8); }
+  .slot.unaffordable .cost { color: #ff8d83; }
+  .slot.outofrange { background: rgba(36,31,20,.95); border-color: rgba(140,130,95,.6); color: #ccbf99; }
+  .slot.suggested {
+    background: rgba(128,102,31,.95); border-color: var(--gold);
+    box-shadow: 0 0 12px rgba(242,204,89,.35);
+  }
+  .slot.suggested .ability { color: #fff0bd; }
+  .slot.attack .key { color: #f2cc59; }
+
+  .corner-note {
+    position: absolute; left: 16px; top: 128px; font-size: 10px; color: rgba(230,240,250,.6);
+    letter-spacing: .4px;
+  }
+</style>
+</head>
+<body>
+<div style="position:fixed;left:16px;top:10px;font-size:11px;letter-spacing:.5px;color:rgba(200,215,230,.55)">OpenHero HUD mockup&nbsp;&nbsp;·&nbsp;&nbsp;1280×720 layout, scaled to fit</div>
+<div class="stage" id="stage">
+<div class="scene">
+  <div class="sky"></div>
+  <div class="sun"></div>
+  <div class="ridge"></div>
+  <div class="floor"></div>
+  <div class="pillar" style="left:150px"></div>
+  <div class="pillar" style="left:1090px; top:286px; height:150px"></div>
+  <div class="shadow" style="left:640px; top:474px; width:120px"></div>
+  <div class="capsule" style="left:634px; top:386px"></div>
+  <div class="shadow" style="left:350px; top:452px; width:80px"></div>
+  <div class="capsule foe" style="left:344px; top:378px; width:32px; height:72px"></div>
+  <div class="shadow" style="left:900px; top:452px; width:90px"></div>
+  <div class="capsule foe ranged" style="left:890px; top:374px; width:34px; height:76px"></div>
+  <div class="shadow" style="left:1040px; top:430px; width:70px"></div>
+  <div class="capsule foe" style="left:1024px; top:358px; width:28px; height:62px"></div>
+  <div class="marker" style="left:320px; top:338px"></div>
+  <div class="shade"></div>
+</div>
+
+<div class="hud">
+  <!-- Player -->
+  <section class="panel player">
+    <div class="row"><span class="name">You&nbsp;&nbsp; 87%</span></div>
+    <div class="bar"><i style="width:87%"></i></div>
+    <div class="small">Resource&nbsp;&nbsp; 6 / 10</div>
+    <div class="bar res"><i style="width:60%"></i></div>
+    <div class="buffs">centering 4.2s&nbsp;&nbsp; guard 12.8s</div>
+  </section>
+
+  <!-- Target -->
+  <section class="panel target">
+    <div class="target-name">Practice droid #10 <span class="locked">LOCKED</span></div>
+    <div class="target-meta"><span>64%</span><span>8 m</span></div>
+    <div class="bar target-hp"><i style="width:64%"></i></div>
+    <div class="cast-line">force zap&nbsp;&nbsp; 1.2s</div>
+    <div class="bar cast"><i style="width:41%"></i></div>
+    <div class="tiny" style="color:#e6b380">bleeding 6.4s</div>
+  </section>
+
+  <!-- Status -->
+  <section class="panel status">
+    <div class="status-line"><b>Classic (tab targeting)</b> &nbsp;·&nbsp; keyboard &amp; mouse</div>
+    <div class="status-line">OpenHero viewer: placeholder arena</div>
+    <div class="status-line">Rotation suggests: <span class="status-gold">bleed</span></div>
+    <div class="status-line">Quests: e0000000000000aa step 11</div>
+  </section>
+
+  <!-- Help -->
+  <section class="panel help">
+    <div class="tiny">Keys: WASD move, right mouse look, 1-6 abilities (6 kick), Tab target, R one-button rotation. Esc: options (combat style)</div>
+  </section>
+
+  <!-- Threats -->
+  <section class="panel threats">
+    <div class="threat">!! #12 heavy 72% &nbsp;-&gt;&nbsp; <span>BLOCK to stagger it</span></div>
+    <div class="threat">!! #13 force zap 35% &nbsp;-&gt;&nbsp; <span>INTERRUPT (Kick) or get away</span></div>
+  </section>
+
+  <!-- Log -->
+  <section class="panel log">
+    <div class="log-line">controls saved to ~/.local/share/OpenHero/settings</div>
+    <div class="log-line">target: Practice droid #10</div>
+    <div class="log-line">demo.strike hits #10 for 1,200</div>
+  </section>
+
+  <!-- Cast / GCD -->
+  <div class="castbar">
+    <div class="label">Global cooldown&nbsp;&nbsp; 0.6s</div>
+    <div class="bar gcd"><i style="width:40%"></i></div>
+  </div>
+
+  <!-- Ability bar -->
+  <div class="slots">
+    <div class="slot ready"><span class="key">1</span><span class="ability">strike</span><span class="cooldown"></span></div>
+    <div class="slot unaffordable"><span class="key">2</span><span class="ability">slam</span><span class="cooldown"></span><span class="cost">3</span></div>
+    <div class="slot suggested"><span class="key">3</span><span class="ability">bleed</span><span class="cooldown"></span></div>
+    <div class="slot cooling"><span class="key">4</span><span class="ability">charge</span><span class="cooldown">12.4</span></div>
+    <div class="slot gcd"><span class="key">5</span><span class="ability">blast</span><span class="cooldown"></span></div>
+    <div class="slot cooling"><span class="key">6</span><span class="ability">kick</span><span class="cooldown">7.1</span></div>
+    <div class="slot attack ready"><span class="key">LMB</span><span class="ability">attack</span><span class="cooldown"></span></div>
+  </div>
+</div>
+</div>
+<script>
+  const stage = document.getElementById('stage');
+  function fit() {
+    const s = Math.min(window.innerWidth / 1280, window.innerHeight / 720);
+    stage.style.transform = `scale(${s})`;
+  }
+  window.addEventListener('resize', fit);
+  fit();
+</script>
+</body>
+</html>
