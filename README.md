@@ -17,7 +17,8 @@ from them.
   tab-target camera or an action camera with a reticle, and an optional
   one-button rotation helper.
 
-The design rules are in [`docs/DESIGN.md`](docs/DESIGN.md).
+The design rules are in [`docs/DESIGN.md`](docs/DESIGN.md); sources, and what has
+been checked against real game files, in [`docs/REFERENCES.md`](docs/REFERENCES.md).
 
 ## Status
 

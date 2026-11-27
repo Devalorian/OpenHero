@@ -1,13 +1,18 @@
 //! File-name hashing. A `.tor` archive stores no names, only a 64-bit hash
 //! of each lower-cased path; names come back from a hash dictionary.
 //!
-//! The hash is Bob Jenkins' lookup3 `hashlittle2` (public domain). The seed
-//! and how the two halves are packed are from memory of community tools and
-//! are UNVERIFIED: check against a known name from the slice-1 reader and fix
-//! `SEED`/`file_hash` here if they differ.
+//! The hash is Bob Jenkins' lookup3 `hashlittle2` (public domain), seeded
+//! with zero. An entry's key is the second result (`b`) in the high half
+//! and the first (`c`) in the low half, matching the file table's two words
+//! (the word at +24 high, at +20 low).
+//!
+//! Verified against a real archive: `file_hash` of
+//! `/resources/en-us/bnk2/cnv_qtr_1x2_event_imperial_announcer.acb` is the
+//! key of an entry in `swtor_en-us_qtr_1.tor` whose contents name that
+//! conversation's voice lines (see the test below).
 
-/// Seed passed as both initial values (unverified, see above).
-pub const SEED: u32 = 0xDEAD_BEEF;
+/// Seed passed as both initial values.
+pub const SEED: u32 = 0;
 
 #[inline]
 fn mix(a: &mut u32, b: &mut u32, c: &mut u32) {
@@ -84,8 +89,8 @@ pub fn hashlittle2(key: &[u8], pc: u32, pb: u32) -> (u32, u32) {
 /// The 64-bit key an archive entry is filed under: primary in the high half.
 pub fn file_hash(path: &str) -> u64 {
     let lower = path.to_ascii_lowercase();
-    let (ph, sh) = hashlittle2(lower.as_bytes(), SEED, SEED);
-    ((ph as u64) << 32) | sh as u64
+    let (c, b) = hashlittle2(lower.as_bytes(), SEED, SEED);
+    ((b as u64) << 32) | c as u64
 }
 
 #[cfg(test)]
@@ -98,6 +103,17 @@ mod tests {
         let s = b"Four score and seven years ago";
         assert_eq!(hashlittle2(s, 0, 0), (0x1777_0551, 0xce72_26e6));
         assert_eq!(hashlittle2(b"", 0, 0), (0xdead_beef, 0xdead_beef));
+    }
+
+    /// A key read from a real archive's file table (the 32-bit client's
+    /// `swtor_en-us_qtr_1.tor`), whose entry lists this conversation's
+    /// voice lines.
+    #[test]
+    fn matches_the_game() {
+        assert_eq!(
+            file_hash("/resources/en-us/bnk2/cnv_qtr_1x2_event_imperial_announcer.acb"),
+            0xe18c_c407_6d7d_1a04
+        );
     }
 
     #[test]

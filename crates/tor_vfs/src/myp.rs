@@ -1,15 +1,24 @@
-//! The `.tor` container (MYP). Layout as community tools document it; the
-//! field order below is unverified against a real install until checked
-//! against the slice-1 reader:
+//! The `.tor` container (MYP).
 //!
 //! ```text
-//! header   u32 magic "MYP\0" | u32 version | u32 bom | u64 first_table_offset | ...
+//! header   u32 magic "MYP\0" | u32 version (5) | u32 0xFD23EC43 | u64 first_table_offset | ...
 //! table    u32 capacity | u64 next_table_offset (0 = last) | capacity x entry
 //! entry    u64 offset | u32 header_size | u32 stored_size | u32 size
-//!          | u32 secondary_hash | u32 primary_hash | u32 crc | u16 compression
-//! data     at offset + header_size; compression 0 = stored, 1 = zlib
+//!          | u32 hash low | u32 hash high | u32 checksum | u16 compression
+//! data     at offset + header_size
 //! ```
-//! An entry with offset 0 is an empty slot.
+//!
+//! Checked against a real archive from the 32-bit client (one table of 84
+//! entries; every entry's `offset + header_size + stored_size` within the
+//! file, the furthest ending exactly at its last byte; 36-byte entry
+//! headers; data where the layout says).
+//!
+//! - An entry with offset 0 is an empty slot.
+//! - The checksum is not a plain CRC-32 of the stored bytes (with or without
+//!   the entry header); it is only used here as a sign that a file changed.
+//! - Compression: 0 is stored. Anything else is decoded by what the data
+//!   itself starts with, zlib or zstd, so a code we haven't seen (newer
+//!   clients may use zstd) still reads.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -18,10 +27,51 @@ pub const MAGIC: u32 = u32::from_le_bytes(*b"MYP\0");
 const ENTRY_LEN: usize = 34;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Codec {
+    Zlib,
+    Zstd,
+}
+
+/// Which decoder the stored bytes need, from their own first bytes.
+fn sniff(raw: &[u8]) -> Option<Codec> {
+    match raw {
+        [0x28, 0xB5, 0x2F, 0xFD, ..] => Some(Codec::Zstd),
+        // A zlib header: deflate (low nibble 8), and the two bytes are a
+        // multiple of 31 read as a big-endian number.
+        [a, b, ..] if a & 0x0F == 8 && (u16::from(*a) << 8 | u16::from(*b)) % 31 == 0 => {
+            Some(Codec::Zlib)
+        }
+        _ => None,
+    }
+}
+
+/// Decodes a zstd frame, stopping after `limit` bytes (a prefix).
+fn zstd(raw: &[u8], size: usize, limit: usize) -> Result<Vec<u8>, Error> {
+    use std::io::Read;
+    let d = ruzstd::decoding::StreamingDecoder::new(raw)
+        .map_err(|e| Error::Inflate(format!("zstd: {e}")))?;
+    let mut out = Vec::with_capacity(size.min(limit));
+    d.take(limit as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| Error::Inflate(format!("zstd: {e}")))?;
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compression {
     Stored,
     Zlib,
     Other(u16),
+}
+
+impl Compression {
+    pub fn code(self) -> u16 {
+        match self {
+            Compression::Stored => 0,
+            Compression::Zlib => 1,
+            Compression::Other(n) => n,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -145,11 +195,14 @@ pub fn read<'a>(bytes: &'a [u8], e: &Entry) -> Result<Cow<'a, [u8]>, Error> {
     let raw = stored(bytes, e)?;
     let data: Cow<[u8]> = match e.compression {
         Compression::Stored => Cow::Borrowed(raw),
-        Compression::Zlib => Cow::Owned(
-            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(raw, e.size as usize)
-                .map_err(|err| Error::Inflate(format!("{err:?}")))?,
-        ),
-        Compression::Other(n) => return Err(Error::Unsupported(n)),
+        _ => Cow::Owned(match sniff(raw) {
+            Some(Codec::Zlib) => {
+                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(raw, e.size as usize)
+                    .map_err(|err| Error::Inflate(format!("{err:?}")))?
+            }
+            Some(Codec::Zstd) => zstd(raw, e.size as usize, usize::MAX)?,
+            None => return Err(Error::Unsupported(e.compression.code())),
+        }),
     };
     if data.len() != e.size as usize {
         return Err(Error::SizeMismatch {
@@ -179,7 +232,9 @@ pub fn read_prefix<'a>(bytes: &'a [u8], e: &Entry, n: usize) -> Result<Cow<'a, [
     let raw = stored(bytes, e)?;
     match e.compression {
         Compression::Stored => Ok(Cow::Borrowed(&raw[..n.min(raw.len())])),
-        Compression::Zlib => {
+        _ if sniff(raw) == Some(Codec::Zstd) => Ok(Cow::Owned(zstd(raw, e.size as usize, n)?)),
+        _ if sniff(raw).is_none() => Err(Error::Unsupported(e.compression.code())),
+        _ => {
             use miniz_oxide::inflate::{
                 TINFLStatus,
                 core::{DecompressorOxide, decompress, inflate_flags::*},
@@ -199,13 +254,27 @@ pub fn read_prefix<'a>(bytes: &'a [u8], e: &Entry, n: usize) -> Result<Cow<'a, [
                 other => Err(Error::Inflate(format!("{other:?}"))),
             }
         }
-        Compression::Other(n) => Err(Error::Unsupported(n)),
     }
 }
 
 /// Builds a small archive in memory, for tests and fixtures. Never used on
 /// real installs (they are only ever read).
 pub fn build(files: &[(u64, &[u8], bool)]) -> Vec<u8> {
+    let coded: Vec<_> = files
+        .iter()
+        .map(|(h, d, z)| {
+            if *z {
+                (*h, *d, 1, miniz_oxide::deflate::compress_to_vec_zlib(d, 6))
+            } else {
+                (*h, *d, 0, d.to_vec())
+            }
+        })
+        .collect();
+    build_coded(&coded)
+}
+
+/// As `build`, with each entry's compression code and stored bytes given.
+pub fn build_coded(files: &[(u64, &[u8], u16, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend(MAGIC.to_le_bytes());
     out.extend(5u32.to_le_bytes());
@@ -218,14 +287,9 @@ pub fn build(files: &[(u64, &[u8], bool)]) -> Vec<u8> {
     out.extend(0u64.to_le_bytes());
     let entries_at = out.len();
     out.resize(entries_at + cap as usize * ENTRY_LEN, 0);
-    for (i, (hash, data, zlib)) in files.iter().enumerate() {
-        let stored = if *zlib {
-            miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
-        } else {
-            data.to_vec()
-        };
+    for (i, (hash, data, code, stored)) in files.iter().enumerate() {
         let offset = out.len() as u64;
-        out.extend(&stored);
+        out.extend(stored);
         let mut e = Vec::with_capacity(ENTRY_LEN);
         e.extend(offset.to_le_bytes());
         e.extend(0u32.to_le_bytes());
@@ -241,7 +305,7 @@ pub fn build(files: &[(u64, &[u8], bool)]) -> Vec<u8> {
                 })
                 .to_le_bytes(),
         );
-        e.extend((*zlib as u16).to_le_bytes());
+        e.extend(code.to_le_bytes());
         let at = entries_at + i * ENTRY_LEN;
         out[at..at + ENTRY_LEN].copy_from_slice(&e);
     }
@@ -269,6 +333,23 @@ mod tests {
         assert_eq!(&*read_prefix(&bytes, &es[1], 16).unwrap(), &[7u8; 16][..]);
         assert_eq!(&*read_prefix(&bytes, &es[0], 3).unwrap(), b"hel");
         assert_eq!(es[1].hash, b);
+    }
+
+    /// Decoding goes by the data, not the code: a zstd entry under a code
+    /// we have never seen still reads, prefix and all.
+    #[test]
+    fn zstd_by_content() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let z = ruzstd::encoding::compress_to_vec(
+            &data[..],
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        let junk = [0x13u8, 0x37, 0, 0];
+        let bytes = build_coded(&[(1, &data, 7, z), (2, b"????", 9, junk.to_vec())]);
+        let es = entries(&bytes).unwrap();
+        assert_eq!(&*read(&bytes, &es[0]).unwrap(), &data[..]);
+        assert_eq!(&*read_prefix(&bytes, &es[0], 10).unwrap(), &data[..10]);
+        assert!(matches!(read(&bytes, &es[1]), Err(Error::Unsupported(9))));
     }
 
     #[test]

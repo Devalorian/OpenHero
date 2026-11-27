@@ -147,10 +147,24 @@ impl Install {
     /// When two archives hold the same name, the later one (by file name)
     /// wins; confirm against the game's own order.
     pub fn open(root: &Path) -> std::io::Result<Self> {
-        let mut paths: Vec<_> = std::fs::read_dir(root.join("Assets"))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("tor")))
-            .collect();
+        // Most archives are in Assets; the client keeps a few of its own
+        // (main_gfx_1.tor, for one) in swtor/retailclient.
+        let mut paths = vec![];
+        for dir in ["Assets", "swtor/retailclient"] {
+            let Ok(rd) = std::fs::read_dir(root.join(dir)) else {
+                continue;
+            };
+            paths.extend(
+                rd.filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("tor"))),
+            );
+        }
+        if paths.is_empty() && !root.join("Assets").is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{}: no Assets folder", root.display()),
+            ));
+        }
         paths.sort();
         let mut me = Install {
             root: root.into(),

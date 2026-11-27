@@ -38,6 +38,8 @@ bevy = { version = "0.19.1", default-features = false, features = [
 ] }
 # Same zlib inflater kjk uses.
 miniz_oxide = "0.9.1"
+# zstd, which newer game archives may use: pure Rust, no C toolchain needed.
+ruzstd = "0.8"
 # Archives are mapped, not read into memory or extracted.
 memmap2 = "0.9"
 

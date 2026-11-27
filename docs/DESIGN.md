@@ -38,6 +38,10 @@
 - **Settings, not constants.** Anything a patch could retune (stat curves,
   ability numbers, mark conventions) is data or a `[verify]` setting, as in
   `swtor_prep`. Rotations are text files (`play::rotation::parse`).
+- **Compression by content.** An entry's data is decoded by what it starts
+  with (zlib or zstd), not only by its compression code, so a client that
+  switches codec or code still reads. See `docs/REFERENCES.md` for what has
+  been checked against real files.
 - **Known breakage to plan for.** Since game update 7.2.1 (64-bit client),
   `.jba` animations no longer carry bone names; `swtor_prep::jba` treats
   names as optional.
