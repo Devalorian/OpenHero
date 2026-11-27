@@ -161,16 +161,23 @@ pub fn voice_bank_path(language: &str, conversation: &str) -> String {
     )
 }
 
-/// A node's sound in its conversation's bank: `<bank name>_<node>_<m|f>.wem`,
-/// the letter for the player character's gender. Returns both, the one
-/// for `female` first, as a bank may hold only one of them.
-pub fn voice_entries(conversation: &str, node: i64, female: bool) -> [String; 2] {
+/// A node's sound in its conversation's bank, best match first. Lines
+/// that change with the player's class are named
+/// `<bank name>_<node>_<class>_<m|f>.wem` (class as the game names it:
+/// `jedi_knight`, `jedi_wizard`, `trooper`, ...); others
+/// `<bank name>_<node>_<m|f>.wem`, the letter for the player character's
+/// gender. A bank may hold only one gender, so both are offered. Checked
+/// on the Republic ship droid's conversation: 38 plain sounds, one per
+/// droid line, and 64 by class (8 lines, 4 classes, 2 genders).
+pub fn voice_entries(conversation: &str, node: i64, class: &str, female: bool) -> Vec<String> {
     let base = format!("{}_{node}", conversation.replace('.', "_"));
-    let (first, second) = if female { ("f", "m") } else { ("m", "f") };
-    [
-        format!("{base}_{first}.wem"),
-        format!("{base}_{second}.wem"),
-    ]
+    let genders = if female { ["f", "m"] } else { ["m", "f"] };
+    let mut out: Vec<String> = genders
+        .iter()
+        .map(|g| format!("{base}_{class}_{g}.wem"))
+        .collect();
+    out.extend(genders.iter().map(|g| format!("{base}_{g}.wem")));
+    out
 }
 
 fn get(fields: &[Field], id: u64) -> Option<&Value> {
@@ -468,10 +475,12 @@ mod tests {
             "/resources/en-us/bnk2/cnv_qtr_1x3_event.acb"
         );
         assert_eq!(
-            voice_entries("cnv.a.b", 29, true),
+            voice_entries("cnv.a.b", 29, "trooper", true),
             [
-                "cnv_a_b_29_f.wem".to_string(),
-                "cnv_a_b_29_m.wem".to_string()
+                "cnv_a_b_29_trooper_f.wem",
+                "cnv_a_b_29_trooper_m.wem",
+                "cnv_a_b_29_f.wem",
+                "cnv_a_b_29_m.wem"
             ]
         );
     }

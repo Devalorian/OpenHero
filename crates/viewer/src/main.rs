@@ -798,7 +798,8 @@ fn setup(
 
 /// Voices each conversation node once, as it is reached: its sound from the
 /// conversation's bank, turned into Ogg Vorbis and played. The player's
-/// gender picks between `_m` and `_f` sounds (male until characters exist).
+/// class (`OPENHERO_CLASS`, else `jedi_knight`) and gender pick among a
+/// line's versions (male until characters exist).
 fn speak(mut commands: Commands, mut game: ResMut<Game>, mut sources: ResMut<Assets<AudioSource>>) {
     let g = &mut *game;
     let Some(t) = &mut g.talk else { return };
@@ -812,7 +813,8 @@ fn speak(mut commands: Commands, mut game: ResMut<Game>, mut sources: ResMut<Ass
         println!("voice bank unreadable");
         return g.log.push("voice bank unreadable".into());
     };
-    let wanted = fmt_swtor::cnv::voice_entries(&t.name, node, false);
+    let class = std::env::var("OPENHERO_CLASS").unwrap_or_else(|_| "jedi_knight".into());
+    let wanted = fmt_swtor::cnv::voice_entries(&t.name, node, &class, false);
     let Some(sound) = wanted
         .iter()
         .find_map(|w| sounds.iter().find(|s| s.name == w))

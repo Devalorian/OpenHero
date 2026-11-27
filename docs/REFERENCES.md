@@ -211,9 +211,15 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   only). A conversation's own voiced lines are in
   `/resources/<lang>/bnk2/<conversation name, dots as underscores>.acb`,
   each named `<that name>_<node>_<m|f>.wem`: in a flashpoint
-  conversation's bank, all 15 sounds name nodes with lines. Some speakers
-  (the ship droid) use a shared bank and a sound id instead, not mapped
-  yet. The viewer voices each node as it is reached.
+  conversation's bank, all 15 sounds name nodes with lines. Lines that
+  change with the player's class are `<that name>_<node>_<class>_<m|f>.wem`.
+  The Republic ship droid's conversation
+  (`cnv.location.companion_characters.multi.republic.c2n2.c2n2`): all 38
+  of the droid's lines have a sound, plus 64 by class (8 lines, 4
+  classes, 2 genders); all 102 convert. The player's own lines are not in
+  it (a separate bank, not found yet). Its two starts are silent entry
+  nodes. Astromech companions (T7) use a shared bank and a sound id
+  instead, not mapped yet. The viewer voices each node as it is reached.
 
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),
 the 64-bit client's archives, and every other format.
