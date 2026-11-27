@@ -16,3 +16,5 @@ input.workspace = true
 play.workspace = true
 sim.workspace = true
 swtor_prep.workspace = true
+tor_vfs.workspace = true
+fmt_swtor.workspace = true

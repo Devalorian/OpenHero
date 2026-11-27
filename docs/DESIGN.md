@@ -1,5 +1,25 @@
 # Design rules
 
+## 0. Faithful first
+
+OpenHero's first job is to replicate SWTOR as it plays, combat above all,
+so the game can be preserved and played in the years to come.
+
+- **The default is the original.** Rules, numbers, camera, targeting and
+  controls follow SWTOR's own. Where the game's files hold the answer
+  (ability data, stat curves, effects), use them rather than invent.
+- **Extras are opt-in and never change the original.** The action style
+  (action camera, aiming, block and stagger, held attack, dodge), the
+  KOTOR-style tactical mode and enhanced character models are always kept
+  possible, but each is switched on by the player and lives beside the
+  faithful game, not in place of it (`sim::Rules`, the viewer's combat
+  style option).
+- **Where SWTOR's own behaviour is unknown**, say so in the code (a
+  `[verify]` note) and pick the closest documented behaviour, never an
+  improvement.
+- Assists that change nothing about the rules, such as the one-button
+  rotation and gamepad support, are available in both styles.
+
 ## 1. Read the archives in place
 
 - Each `.tor` is memory-mapped (`tor_vfs::Install::open`). Start-up reads
@@ -74,7 +94,7 @@
   zone and invert-Y, and rebinds by pressing the new key or button; a
   broken settings file is reported and the defaults used for that run.
 
-## 4. One path for every way of playing
+## 4. One path for every way of playing (both styles)
 
 - `play` turns actions into `Intent`s, the only thing the sim applies.
 - **Classic camera:** free cursor, tab targeting (`targeting::cycle`),
@@ -136,7 +156,13 @@ Loose files in OpenHero's own override folder win over every archive
 - `Install::rescan_overrides` reads the folder again, for an in-game mod
   list or reloading while modding.
 
-## 7. Action combat: free aim, block and stagger
+## 7. The opt-in action style: free aim, block and stagger
+
+None of this is in SWTOR, so none of it is on by default (§0): the player
+switches it on with the combat style option, which sets `Rules::action`,
+the action camera and the action control schemes (each style keeps its
+own saved controls). In SWTOR's style a block does nothing, and an ability
+aimed in a direction goes to the target, as the original would.
 
 **Free aim.** In the action camera an ability goes to a locked target, or
 to the reticle's target if it is within the ability's reach; otherwise it
@@ -229,13 +255,45 @@ vertex layout, and how SWTOR's `.gr2` skeletons for the body types differ.
 
 Agreed next work, in order:
 
-1. ~~`.gr2` model reader~~: done (`fmt_swtor::gr2`), checked against real
-   skeletons and weapon models. Next for it: drawing a real model in the
-   viewer, and the bone records' 32 floats.
+1. **The faithful combat model.** SWTOR's own resolution of an attack:
+   accuracy against defence (melee and ranged against Force and tech),
+   shield chance and absorb, critical chance and size, armour against
+   kinetic and energy damage, class resources, the GCD and alacrity, with
+   numbers from the game's data where the client holds them (abilities,
+   effects, stat curves; final results were the server's, so formulas come
+   from documented community testing, marked `[verify]`). Rolls use a
+   seeded random number generator kept in the world, so co-op peers and
+   replays stay in step.
 2. **Area and room reader** (`fmt_swtor::area`): rooms, terrain heightmaps,
    placed objects, informed by how STE2 fits them together.
 3. **More archive checks** against the dump's animation archives (the
-   `.jba` reader, and any compressed entries).
+   `.jba` reader).
+
+Done: the `.gr2` reader (`fmt_swtor::gr2`), checked against real
+skeletons and weapon models, and drawn in the viewer (`OPENHERO_MODEL`).
+Next for it: textures through `.mat` files, and the bone records' floats.
 
 Recorded for later: telegraphs (§7), a KOTOR-style tactical mode (§8),
 enhanced character models (§9), importing SWTOR's interface layouts (§5).
+
+## Vertical slices
+
+Each slice is a small piece of the real game working end to end, faithful
+to the original, built only as far as it needs. Re-cut from the earlier
+KJK plan: KJK supplied levels, characters and conversations, so its slices
+brought SWTOR data into KJK; here each slice also builds what draws it.
+
+1. **Walk the Republic ship**: its area, rooms and materials, textured,
+   and walkable (`swtor_main_area_playership_1.tor`).
+2. **Meet the ship's droid**: placed by the stage origin worked out from
+   its spawn and actor mark (`swtor_prep::camera`), its first conversation
+   with SWTOR's own cameras, the dialogue wheel, voice from `.acb`/`.wem`
+   and FaceFX lip sync.
+3. **The player character**: body, head and armour assembled from parts,
+   animated with real `.jba` clips.
+4. **One fight on the Esseles**: the faithful combat model with
+   early-level abilities from the game's data, against one encounter.
+5. **The whole Esseles**, then **the Black Talon** for the Empire side.
+
+Development checks use generic props and numbers; screenshots of game
+content are never committed.

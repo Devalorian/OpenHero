@@ -4529,10 +4529,12 @@ name = "viewer"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "fmt_swtor",
  "input",
  "play",
  "sim",
  "swtor_prep",
+ "tor_vfs",
 ]
 
 [[package]]

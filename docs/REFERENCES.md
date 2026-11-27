@@ -12,6 +12,8 @@ been checked against real game files. No game data is in this repository.
   It is never copied, since OpenHero is MIT.
 - Code with no licence is all rights reserved: read for understanding only.
 - Jedipedia is for manual lookups only; its terms forbid copying its content.
+- Screenshots of game content are never committed; development checks use
+  generic props and numbers.
 
 ## Sources
 

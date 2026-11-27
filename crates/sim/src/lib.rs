@@ -13,8 +13,10 @@
 //!   `abl.*` nodes rather than written in code.
 //! - **Aimed or targeted.** An ability goes to a target, or (action camera)
 //!   along a direction, striking the first enemy in reach or nothing.
-//! - **Block and stagger** (`Defence`): blocking cuts weapon damage; a
-//!   blocked heavy blow staggers its attacker. Force and tech attacks can't
+//! - **Faithful first** (`Rules`): by default the world plays by SWTOR's
+//!   rules. The opt-in action style adds aiming along a direction, and
+//!   block and stagger (`Defence`): blocking cuts weapon damage, and a
+//!   blocked heavy blow staggers its attacker; Force and tech attacks can't
 //!   be blocked, only interrupted or avoided.
 //! - **Enemies act through the same rules** (`ai`): their intents go
 //!   through `use_ability` like the player's.
@@ -39,7 +41,18 @@ pub const BLOCKED_PERCENT: i64 = 25;
 /// arc in front when aimed; longer ones along a narrow line.
 pub const MELEE_REACH: i32 = 500;
 
-/// What blocking does against an ability.
+/// Which rules the world plays by. The default is SWTOR's own; anything
+/// the original doesn't have is opt-in here, so the faithful game is never
+/// changed by an extra.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rules {
+    /// The action style: abilities may be aimed along a direction and can
+    /// strike nothing (`Aim::Facing`), and players can block, which
+    /// staggers heavy blows. SWTOR has neither: off by default.
+    pub action: bool,
+}
+
+/// What blocking does against an ability (action style only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Defence {
     /// Force and tech attacks, area effects: blocking does nothing.
@@ -219,6 +232,7 @@ pub enum Event {
 
 #[derive(Debug, Clone, Default)]
 pub struct World {
+    pub rules: Rules,
     pub now: Ms,
     pub units: Vec<Unit>,
     pub abilities: Vec<AbilityDef>,
@@ -339,6 +353,8 @@ impl World {
                 );
                 self.move_by(who, dx, dy);
             }
+            // SWTOR has no player block: only the action style does.
+            Intent::Block(_) if !self.rules.action => {}
             Intent::Block(on) => {
                 let now = self.now;
                 let Some(u) = self.unit_mut(who) else { return };
@@ -447,6 +463,12 @@ impl World {
         ability: AbilityId,
         aim: Aim,
     ) -> Result<Option<EntityId>, Refusal> {
+        // Aiming along a direction is the action style's; SWTOR always
+        // needs a target, so without it a direction means the target.
+        let aim = match aim {
+            Aim::Facing(_) if !self.rules.action => Aim::None,
+            other => other,
+        };
         match aim {
             Aim::Facing(d) => {
                 self.check_ready(who, ability)?;

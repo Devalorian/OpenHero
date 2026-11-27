@@ -40,26 +40,39 @@ A practice arena: you (blue) and six enemies (red) that come back five
 seconds after they fall. Everything goes through the real input, targeting
 and combat code.
 
-| | Keyboard and mouse | Gamepad |
+It starts in SWTOR's own style: classic camera, tab targeting, abilities on
+the bars, no block or dodge.
+
+| SWTOR style (default) | Keyboard and mouse | Gamepad |
 |---|---|---|
-| Move / look | WASD, right mouse to orbit (classic camera) | left stick / right stick |
-| Attack (hold to repeat) | left mouse | right trigger |
-| Abilities | 1-5, 6 kick (interrupt) | A, B, X, Y (hold left trigger: blast, kick) |
-| Block (hold) | Q, or right mouse in the action camera | left bumper |
+| Move / look | WASD, right mouse to look | left stick / right stick |
+| Abilities | 1-6 (6 is Kick, an interrupt) | A, B, X, Y; hold LT, RT or both for more bars |
 | One-button rotation | R | D-pad up |
-| Targets | Tab | D-pad left / right, right stick click locks |
+| Targets | Tab | bumpers |
+| Options | Esc | Menu |
+
+**Action style** (opt-in, in Options under Combat style) adds what SWTOR
+doesn't have: an action camera, attacks aimed where you look (they can
+miss), a held attack, block and stagger, and dodge.
+
+| Action style | Keyboard and mouse | Gamepad |
+|---|---|---|
+| Attack (hold to repeat) | left mouse | right trigger |
+| Abilities | 1-6 | A, B, X, Y (hold left trigger: blast, kick) |
+| Block (hold) | Q or right mouse | left bumper |
+| Lock target | | right stick click |
 | Action camera on/off | V (Alt frees the cursor) | View / Select |
 | Dodge | Shift | right bumper |
 
-The enemies fight back. Melee ones wind up heavy blows (they glow orange):
-block in time and they are staggered. Ranged ones cast an unblockable Force
-attack (purple): interrupt it with Kick or get out of reach. In the action
-camera, attacks go where you aim and can miss.
+The enemies fight back. Ranged ones cast a Force attack (purple): interrupt
+it with Kick or get out of reach. In the action style, melee ones' heavy
+wind-ups (orange) can be blocked to stagger them. The numbers are
+placeholders until the faithful combat model.
 
 Both devices work at once; the on-screen help follows whichever you touched
 last.
 
-**Options** (Esc, or Menu on the pad): mouse sensitivity, stick look speed
+**Options** (Esc, or Menu on the pad): combat style, mouse sensitivity, stick look speed
 and dead zone, invert look, and rebinding: pick a row and press the new key
 or button (hold the left trigger first for a pad chord). Settings are saved
 as editable text files in OpenHero's settings folder (`OPENHERO_SETTINGS`,

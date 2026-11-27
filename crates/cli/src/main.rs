@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path> [--out dir]   (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
     );
     std::process::exit(2)
 }
@@ -93,8 +93,12 @@ fn main() {
         Some("extract") => {
             let p = args.get(1).unwrap_or_else(|| usage());
             let i = open(None);
-            let data = i
-                .read(p)
+            // A path, or a file's 16-hex-digit hash when it has no known name.
+            let by_hash = (p.len() == 16)
+                .then(|| u64::from_str_radix(p, 16).ok())
+                .flatten();
+            let data = by_hash
+                .map_or_else(|| i.read(p), |h| i.read_hash(h))
                 .unwrap_or_else(|| {
                     eprintln!("{p}: not in any archive");
                     std::process::exit(1)

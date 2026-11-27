@@ -181,20 +181,15 @@ impl Profile {
         self
     }
 
-    /// A starting keyboard and mouse scheme, in the spirit of most MMOs.
+    /// The classic keyboard and mouse scheme, as SWTOR plays: abilities on
+    /// the number keys, Tab to target. No block, dodge, held attack or
+    /// action camera: SWTOR has none of them (`keyboard_action` adds them).
     pub fn keyboard_mouse() -> Self {
         let mut p = Profile {
             dead_zone: 0.0,
             look_speed: 1.0,
             ..Default::default()
         };
-        p.bind(Source::Mouse(0), Modifiers::default(), Action::Attack);
-        p.bind(Source::Mouse(1), Modifiers::default(), Action::Block);
-        p.bind(
-            Source::Key("KeyQ".into()),
-            Modifiers::default(),
-            Action::Block,
-        );
         let none = Modifiers::default();
         for (i, k) in [
             "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8",
@@ -218,7 +213,19 @@ impl Profile {
             .bind(Source::Key("Escape".into()), none, Action::Menu)
             .bind(Source::Key("KeyM".into()), none, Action::Map)
             .bind(Source::Key("KeyI".into()), none, Action::Inventory)
-            .bind(Source::Key("KeyR".into()), none, Action::Rotation)
+            .bind(Source::Key("KeyR".into()), none, Action::Rotation);
+        p
+    }
+
+    /// The opt-in action style on keyboard and mouse: the classic scheme
+    /// plus a held attack on the left mouse button, block on Q or the right
+    /// mouse button, dodge on Shift, and V for the action camera.
+    pub fn keyboard_action() -> Self {
+        let mut p = Profile::keyboard_mouse();
+        let none = Modifiers::default();
+        p.bind(Source::Mouse(0), none, Action::Attack)
+            .bind(Source::Mouse(1), none, Action::Block)
+            .bind(Source::Key("KeyQ".into()), none, Action::Block)
             .bind(Source::Key("KeyV".into()), none, Action::ToggleActionCamera)
             .bind(Source::Key("AltLeft".into()), none, Action::ShowCursor)
             .bind(Source::Key("ShiftLeft".into()), none, Action::Dodge);
@@ -256,7 +263,6 @@ impl Profile {
             .bind(Source::Pad(LeftStick), none, Action::Sprint)
             .bind(Source::Pad(DPadDown), none, Action::Interact)
             .bind(Source::Pad(DPadUp), none, Action::Rotation)
-            .bind(Source::Pad(DPadLeft), none, Action::Dodge)
             .bind(Source::Pad(DPadRight), none, Action::Jump)
             .bind(Source::Pad(Start), none, Action::Menu)
             .bind(Source::Pad(Select), none, Action::Map);
@@ -814,7 +820,7 @@ mod tests {
 
     #[test]
     fn both_devices_at_once() {
-        let mut m = Mapper::new(vec![Profile::keyboard_mouse(), Profile::gamepad()]);
+        let mut m = Mapper::new(vec![Profile::keyboard_action(), Profile::gamepad()]);
         m.press(Source::Key("KeyR".into()));
         m.press(Source::Pad(DPadUp));
         let f = m.finish(0.016);
@@ -826,6 +832,7 @@ mod tests {
     fn profiles_round_trip_as_text() {
         for p in [
             Profile::keyboard_mouse(),
+            Profile::keyboard_action(),
             Profile::gamepad(),
             Profile::gamepad_action(),
         ] {

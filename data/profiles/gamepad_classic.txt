@@ -1,5 +1,7 @@
 dead_zone 0.15
 look_speed 3
+mouse_speed 1
+invert_y false
 chord both
 bind pad:down = interact
 bind pad:east = slot 0 1
@@ -7,7 +9,6 @@ bind pad:east both = slot 3 1
 bind pad:east lt = slot 1 1
 bind pad:east rt = slot 2 1
 bind pad:lb = target_previous
-bind pad:left = dodge
 bind pad:ls = sprint
 bind pad:north = slot 0 3
 bind pad:north both = slot 3 3

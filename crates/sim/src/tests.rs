@@ -214,8 +214,10 @@ fn same_intents_same_world() {
 
 // --- Free aim, block, stagger, interrupts, enemies ---------------------
 
+/// The opt-in action style: aiming, block and stagger.
 fn arena() -> World {
     let mut w = world();
+    w.rules.action = true;
     // ME at the origin facing +y; FOE 3 m ahead.
     let mut heavy = AbilityDef::instant(ability("foe.heavy"), 4_000, 400);
     heavy.activation = Some(Activation::Cast { ms: 1_000 });
@@ -450,4 +452,43 @@ fn a_cast_with_a_cooldown_starts() {
     foe_uses(&mut w, "foe.heavy");
     assert!(!w.events.iter().any(|e| matches!(e, Event::Refused { .. })));
     assert!(w.unit(FOE).unwrap().caster.activating.is_some());
+}
+
+/// By default the world plays by SWTOR's rules: no player block, and no
+/// aiming at nothing; a direction falls back to the target.
+#[test]
+fn faithful_rules_by_default() {
+    let mut w = arena();
+    w.rules = Rules::default();
+    w.step(&[(ME, Intent::Block(true))]);
+    assert!(!w.unit(ME).unwrap().blocking);
+    w.step(&[(
+        ME,
+        Intent::Use {
+            ability: ability("t.builder"),
+            aim: Aim::Facing([0.0, -1.0, 0.0]),
+        },
+    )]);
+    assert!(
+        w.events
+            .iter()
+            .any(|e| matches!(e, Event::Hit { on: FOE, .. })),
+        "hit the target behind, as SWTOR would"
+    );
+    run(&mut w, GCD);
+    w.units[0].target = None;
+    w.step(&[(
+        ME,
+        Intent::Use {
+            ability: ability("t.builder"),
+            aim: Aim::Facing([0.0, 1.0, 0.0]),
+        },
+    )]);
+    assert!(w.events.iter().any(|e| matches!(
+        e,
+        Event::Refused {
+            why: Refusal::NoTarget,
+            ..
+        }
+    )));
 }

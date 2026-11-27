@@ -11,6 +11,8 @@ pub const PAD: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Row {
+    /// SWTOR's own combat, or the opt-in action style.
+    Style,
     MouseSpeed,
     StickSpeed,
     DeadZone,
@@ -22,6 +24,7 @@ pub enum Row {
 }
 
 pub const ROWS: &[Row] = &[
+    Row::Style,
     Row::MouseSpeed,
     Row::StickSpeed,
     Row::DeadZone,
@@ -78,6 +81,8 @@ pub struct Menu {
     pub note: String,
     /// Something changed since the menu opened: save on close.
     pub dirty: bool,
+    /// The opt-in action style is on (the viewer keeps this in step).
+    pub action_style: bool,
 }
 
 /// What a navigation did, for the viewer.
@@ -85,6 +90,9 @@ pub struct Menu {
 pub enum Outcome {
     Stay,
     Closed,
+    /// The combat style was switched: the viewer swaps rules, camera and
+    /// controls (each style keeps its own saved controls).
+    StyleChanged,
 }
 
 fn step(v: &mut f32, by: f32, lo: f32, hi: f32) {
@@ -118,6 +126,16 @@ impl Menu {
                 self.open = false;
                 return Outcome::Closed;
             }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::Style => {
+                self.action_style = !self.action_style;
+                self.note = if self.action_style {
+                    "Action style: action camera, aiming, block and stagger. Not in the original."
+                        .into()
+                } else {
+                    "SWTOR style: the original's combat.".into()
+                };
+                return Outcome::StyleChanged;
+            }
             Nav::Left | Nav::Right => {
                 match ROWS[self.cursor] {
                     Row::MouseSpeed => {
@@ -139,10 +157,11 @@ impl Menu {
                     self.note =
                         format!("Press a key or pad button for {label} (Esc / Start cancels).");
                 }
-                Row::InvertY => return self.nav(Nav::Right, profiles),
+                Row::InvertY | Row::Style => return self.nav(Nav::Right, profiles),
                 Row::Reset => {
-                    profiles[KEYBOARD] = Profile::keyboard_mouse();
-                    profiles[PAD] = Profile::gamepad_action();
+                    let (keys, pad) = defaults(self.action_style);
+                    profiles[KEYBOARD] = keys;
+                    profiles[PAD] = pad;
                     self.dirty = true;
                     self.note = "Controls reset to the defaults.".into();
                 }
@@ -190,6 +209,14 @@ impl Menu {
         for (i, row) in ROWS.iter().enumerate() {
             let mark = if i == self.cursor { ">" } else { " " };
             let text = match row {
+                Row::Style => format!(
+                    "Combat style           < {} >",
+                    if self.action_style {
+                        "Action (opt-in)"
+                    } else {
+                        "SWTOR (original)"
+                    }
+                ),
                 Row::MouseSpeed => format!(
                     "Mouse sensitivity      < {:.1} >",
                     profiles[KEYBOARD].mouse_speed
@@ -220,6 +247,15 @@ impl Menu {
         out.push(String::new());
         out.push(self.note.clone());
         out
+    }
+}
+
+/// A style's default controls: (keyboard and mouse, pad).
+pub fn defaults(action_style: bool) -> (Profile, Profile) {
+    if action_style {
+        (Profile::keyboard_action(), Profile::gamepad_action())
+    } else {
+        (Profile::keyboard_mouse(), Profile::gamepad())
     }
 }
 
@@ -298,8 +334,10 @@ mod tests {
     use super::*;
     use input::PadButton;
 
+    /// The action style's controls (block and the LT bar live there).
     fn profiles() -> Vec<Profile> {
-        vec![Profile::keyboard_mouse(), Profile::gamepad_action()]
+        let (k, p) = defaults(true);
+        vec![k, p]
     }
 
     #[test]
@@ -307,6 +345,7 @@ mod tests {
         let mut p = profiles();
         let mut m = Menu {
             open: true,
+            cursor: 1,
             ..Default::default()
         };
         for _ in 0..100 {
@@ -328,11 +367,11 @@ mod tests {
         let mut p = profiles();
         let mut m = Menu {
             open: true,
-            cursor: 5,
+            cursor: 6,
             ..Default::default()
         }; // Block
         m.nav(Nav::Select, &mut p);
-        assert_eq!(m.awaiting, Some(5));
+        assert_eq!(m.awaiting, Some(6));
         assert!(m.capture(Source::Key("KeyE".into()), Modifiers::default(), &mut p));
         assert_eq!(bound(&p[KEYBOARD], Action::Block), "E");
         // A pad button with the left trigger held binds the chord.
@@ -355,7 +394,7 @@ mod tests {
         let mut p = profiles();
         let mut m = Menu {
             open: true,
-            cursor: 4,
+            cursor: 5,
             ..Default::default()
         };
         m.nav(Nav::Select, &mut p);
@@ -370,10 +409,10 @@ mod tests {
         let mut p = profiles();
         let mut m = Menu {
             open: true,
-            cursor: 12,
+            cursor: 13,
             ..Default::default()
         };
-        let line = m.lines(&p)[2 + 12].clone();
+        let line = m.lines(&p)[2 + 13].clone();
         assert!(
             line.contains("keys: 5") && line.contains("pad: LT+A"),
             "{line}"
@@ -394,6 +433,22 @@ mod tests {
         assert_eq!(source_name(&Source::Key("Digit1".into())), "1");
         assert_eq!(source_name(&Source::Mouse(1)), "Right mouse");
         assert_eq!(source_name(&Source::Pad(PadButton::LeftBumper)), "LB");
+    }
+
+    #[test]
+    fn style_switch_and_its_defaults() {
+        let mut p = profiles();
+        let mut m = Menu {
+            open: true,
+            ..Default::default()
+        };
+        assert_eq!(m.nav(Nav::Select, &mut p), Outcome::StyleChanged);
+        assert!(m.action_style);
+        let (keys, _) = defaults(false);
+        assert!(
+            !keys.binds.values().any(|a| *a == Action::Block),
+            "SWTOR has no block"
+        );
     }
 
     #[test]

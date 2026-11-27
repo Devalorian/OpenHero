@@ -5,6 +5,7 @@ fn main() {
     std::fs::create_dir_all(&dir).unwrap();
     for (name, p) in [
         ("keyboard_mouse", input::Profile::keyboard_mouse()),
+        ("keyboard_action", input::Profile::keyboard_action()),
         ("gamepad_classic", input::Profile::gamepad()),
         ("gamepad_action", input::Profile::gamepad_action()),
     ] {

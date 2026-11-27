@@ -1,6 +1,7 @@
 //! What the viewer needs that can be tested without a window: device names
 //! into `input`'s, sim space into Bevy's, the camera's place, the demo arena.
 
+pub mod model;
 pub mod options;
 
 use bevy::input::gamepad::GamepadButton;
@@ -109,7 +110,8 @@ pub const FOE_ZAP: &str = "foe.zap"; // Force: unblockable, interrupt it
 /// back, placeholder abilities.
 pub fn demo_world() -> (World, Priority) {
     let mut w = World::default();
-    let mut me = Unit::new(PLAYER, 100_000, [0, 0, 0], false);
+    // Placeholder numbers until the faithful combat model (DESIGN.md, Queue).
+    let mut me = Unit::new(PLAYER, 300_000, [0, 0, 0], false);
     me.resource = Pool::new(0, 1_000, 0, 0);
     w.units.push(me);
     let melee_foes = [(0, 900), (500, 1300), (-600, 1200), (1200, 400)];

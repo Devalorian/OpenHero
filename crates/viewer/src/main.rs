@@ -10,6 +10,9 @@
 //! `OPENHERO_SHOT_ACTION=1`, the options screen open at the end if
 //! `OPENHERO_SHOT_MENU=1`), saves a screenshot and exits: for checking the
 //! viewer on a machine with no one at it.
+//!
+//! `OPENHERO_MODEL=<path or hash>` shows a `.gr2` model from the install
+//! (`OPENHERO_GAME_DIR`) on a stand, checker-textured.
 
 // Bevy's queries spell out their filters; that is how it is meant to read.
 #![allow(clippy::type_complexity)]
@@ -46,7 +49,8 @@ fn main() {
     .insert_resource(ClearColor(Color::srgb(0.52, 0.62, 0.72)))
     .insert_resource(new_game(shot.is_some()))
     .add_systems(Startup, setup)
-    .add_systems(Update, (read_input, aim, sync, hud, cursor).chain())
+    .add_systems(Startup, show_model.after(setup))
+    .add_systems(Update, (read_input, aim, sync, hud, cursor, spin).chain())
     .add_systems(FixedUpdate, step);
     if let Some(path) = shot {
         app.insert_resource(Shot { path, frame: 0 })
@@ -78,17 +82,33 @@ struct Game {
     menu: Menu,
 }
 
-/// Where the control schemes are saved: keyboard first, pad second.
-fn profile_paths() -> Option<[std::path::PathBuf; 2]> {
+/// Where a combat style's control schemes are saved: keyboard first, pad
+/// second. Each style keeps its own.
+fn profile_paths(action: bool) -> Option<[std::path::PathBuf; 2]> {
     let dir = input::settings_dir()?;
-    Some([dir.join("keyboard_mouse.txt"), dir.join("gamepad.txt")])
+    Some(if action {
+        [
+            dir.join("keyboard_action.txt"),
+            dir.join("gamepad_action.txt"),
+        ]
+    } else {
+        [dir.join("keyboard_mouse.txt"), dir.join("gamepad.txt")]
+    })
+}
+
+/// The saved combat style: SWTOR's own unless the player chose otherwise.
+fn load_style() -> bool {
+    input::settings_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("style.txt")).ok())
+        .is_some_and(|s| s.trim() == "action")
 }
 
 /// The saved control schemes, or the defaults. A broken file is noted and
 /// replaced by the default for this run (the file itself is left alone).
-fn load_profiles(log: &mut Vec<String>) -> Vec<Profile> {
-    let defaults = [Profile::keyboard_mouse(), Profile::gamepad_action()];
-    let Some(paths) = profile_paths() else {
+fn load_profiles(action: bool, log: &mut Vec<String>) -> Vec<Profile> {
+    let (keys, pad) = viewer::options::defaults(action);
+    let defaults = [keys, pad];
+    let Some(paths) = profile_paths(action) else {
         return defaults.to_vec();
     };
     paths
@@ -105,7 +125,9 @@ fn load_profiles(log: &mut Vec<String>) -> Vec<Profile> {
 }
 
 fn save_profiles(g: &mut Game) {
-    let Some(paths) = profile_paths() else { return };
+    let Some(paths) = profile_paths(g.world.rules.action) else {
+        return;
+    };
     for (p, path) in g.mapper.profiles.iter().zip(&paths) {
         if let Err(e) = p.save(path) {
             g.log
@@ -119,9 +141,38 @@ fn save_profiles(g: &mut Game) {
     ));
 }
 
+/// Switches between SWTOR's own combat and the opt-in action style: the
+/// sim's rules, the camera and the controls together.
+fn set_style(g: &mut Game, action: bool) {
+    if std::mem::take(&mut g.menu.dirty) {
+        save_profiles(g);
+    }
+    g.world.rules.action = action;
+    g.menu.action_style = action;
+    let mut log = vec![];
+    g.mapper.release_all();
+    g.mapper.profiles = load_profiles(action, &mut log);
+    g.log.extend(log);
+    g.queued.push(Intent::Block(false));
+    g.repeat.release();
+    if (g.rig.mode == Mode::Action) != action {
+        g.rig.toggle();
+    }
+    if let Some(dir) = input::settings_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(
+            dir.join("style.txt"),
+            if action { "action\n" } else { "classic\n" },
+        );
+    }
+}
+
 fn new_game(scripted: bool) -> Game {
     let mut log = vec![];
+    let action =
+        load_style() || (scripted && std::env::var("OPENHERO_SHOT_ACTION").is_ok_and(|v| v == "1"));
     let (mut world, rotation) = demo_world();
+    world.rules.action = action;
     if scripted {
         // Start beside a target so the scripted fight has something to hit.
         world.units[0].position = [0, 550, 0];
@@ -129,8 +180,14 @@ fn new_game(scripted: bool) -> Game {
     Game {
         world,
         rotation,
-        mapper: Mapper::new(load_profiles(&mut log)),
-        rig: Rig::default(),
+        mapper: Mapper::new(load_profiles(action, &mut log)),
+        rig: {
+            let mut r = Rig::default();
+            if action {
+                r.toggle();
+            }
+            r
+        },
         // The sim measures in centimetres: a 30 m reach.
         soft: Soft {
             range: 3_000.0,
@@ -145,7 +202,10 @@ fn new_game(scripted: bool) -> Game {
         log,
         respawn: vec![],
         orbit: false,
-        menu: Menu::default(),
+        menu: Menu {
+            action_style: action,
+            ..Menu::default()
+        },
     }
 }
 
@@ -165,12 +225,99 @@ struct Body(EntityId);
 struct Tint(Handle<StandardMaterial>, Color);
 #[derive(Component)]
 struct MainCamera;
+/// A game model on show, turning slowly.
+#[derive(Component)]
+struct Spin;
 #[derive(Component)]
 struct Hud;
 #[derive(Component)]
 struct Reticle;
 #[derive(Component)]
 struct TargetMarker;
+
+/// `OPENHERO_MODEL`: a model's path or 16-hex-digit hash, read from the
+/// install (`OPENHERO_GAME_DIR`) and shown on a stand, drawn with a checker
+/// texture so bad texture coordinates show. Nothing is stored.
+fn show_model(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let Ok(spec) = std::env::var("OPENHERO_MODEL") else {
+        return;
+    };
+    match load_model(&spec) {
+        Err(e) => game.log.push(format!("model {spec}: {e}")),
+        Ok(model) => {
+            use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+            let parts = viewer::model::meshes(&model);
+            let verts: usize = model.meshes.iter().map(|m| m.vertices.len()).sum();
+            let tris: usize = model.meshes.iter().map(|m| m.indices.len() / 3).sum();
+            game.log.push(format!(
+                "model {spec}: {} meshes, {verts} vertices, {tris} triangles, materials {:?}",
+                parts.len(),
+                model.materials
+            ));
+            let size = 256;
+            let checker = images.add(Image::new(
+                Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                viewer::model::checker(size, 16),
+                TextureFormat::Rgba8UnormSrgb,
+                bevy::asset::RenderAssetUsages::default(),
+            ));
+            let material = materials.add(StandardMaterial {
+                base_color_texture: Some(checker),
+                perceptual_roughness: 0.6,
+                ..default()
+            });
+            // A stand beside the start, the model at chest height above it.
+            let at = to_bevy([250, 250, 0]);
+            commands.spawn((
+                Mesh3d(meshes.add(Cylinder::new(0.4, 1.0))),
+                MeshMaterial3d(materials.add(Color::srgb(0.3, 0.3, 0.32))),
+                Transform::from_translation(at + Vec3::Y * 0.5),
+            ));
+            commands
+                .spawn((
+                    Transform::from_translation(at + Vec3::Y * 1.4),
+                    Visibility::Inherited,
+                    Spin,
+                ))
+                .with_children(|c| {
+                    for (_, mesh) in parts {
+                        c.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material.clone())));
+                    }
+                });
+        }
+    }
+}
+
+fn load_model(spec: &str) -> Result<fmt_swtor::gr2::Model, String> {
+    let root = tor_vfs::Install::find().ok_or("no game install found; set OPENHERO_GAME_DIR")?;
+    let install = tor_vfs::Install::open(&root).map_err(|e| e.to_string())?;
+    let hash = (spec.len() == 16)
+        .then(|| u64::from_str_radix(spec, 16).ok())
+        .flatten()
+        .unwrap_or_else(|| tor_vfs::hash::file_hash(spec));
+    let bytes = install
+        .read_hash(hash)
+        .ok_or("not in the install")?
+        .map_err(|e| e.to_string())?;
+    fmt_swtor::gr2::read(&bytes).map_err(|e| e.to_string())
+}
+
+fn spin(time: Res<Time>, mut shown: Query<&mut Transform, With<Spin>>) {
+    for mut t in &mut shown {
+        t.rotate_y(time.delta_secs() * 0.6);
+    }
+}
 
 fn setup(
     mut commands: Commands,
@@ -453,9 +600,16 @@ fn menu_input(
         g.menu.capture(source, held, &mut g.mapper.profiles);
     }
     for n in navs {
-        if g.menu.nav(n, &mut g.mapper.profiles) == Outcome::Closed {
-            close_menu(g);
-            return;
+        match g.menu.nav(n, &mut g.mapper.profiles) {
+            Outcome::Closed => {
+                close_menu(g);
+                return;
+            }
+            Outcome::StyleChanged => {
+                let action = g.menu.action_style;
+                set_style(g, action);
+            }
+            Outcome::Stay => {}
         }
     }
 }
@@ -471,7 +625,8 @@ fn close_menu(g: &mut Game) {
 fn act(g: &mut Game, f: &Frame) {
     for a in &f.pressed {
         match *a {
-            Action::ToggleActionCamera => g.rig.toggle(),
+            // The action camera belongs to the action style.
+            Action::ToggleActionCamera if g.world.rules.action => g.rig.toggle(),
             Action::Menu => g.menu.toggle(),
             Action::Rotation => press(g, Press::Rotation),
             Action::Attack => g.repeat.press(),
@@ -856,11 +1011,11 @@ fn threats(w: &World) -> Vec<String> {
         .filter_map(|u| {
             let a = u.caster.activating?;
             let d = w.abilities.get(a.ability as usize)?;
-            let answer = match d.defence {
-                Defence::Staggers => "BLOCK to stagger it",
-                Defence::Unblockable if d.interruptible => "INTERRUPT (Kick) or get away",
-                Defence::Unblockable => "get away",
-                Defence::Blockable => "block",
+            let answer = match (w.rules.action, d.defence) {
+                (_, _) if d.interruptible => "INTERRUPT (Kick) or get away",
+                (true, Defence::Staggers) => "BLOCK to stagger it",
+                (true, Defence::Blockable) => "block",
+                _ => "get out of reach",
             };
             Some(format!(
                 "!! #{} {} {}%  -> {answer}",
@@ -911,12 +1066,23 @@ fn hud(
         .rotation
         .next(&w.view(PLAYER))
         .map_or("(waiting)".to_string(), name_of);
-    let controls = if pad {
-        "Pad: L stick move, R stick look, RT hold attack, A/B/X/Y abilities (LT: blast, kick), \
-         LB block, D-pad up rotation, R stick click lock, D-pad L/R targets, RB dodge, View camera"
-    } else {
-        "Keys: WASD move, left mouse hold attack, 1-5 abilities, 6 kick, R rotation, Q block \
-         (right mouse in action camera, orbit in classic), Tab target, V action camera, Shift dodge"
+    let controls = match (w.rules.action, pad) {
+        (true, true) => {
+            "Pad: L stick move, R stick look, RT hold attack, A/B/X/Y abilities (LT: blast, kick), \
+             LB block, D-pad up rotation, R stick click lock, D-pad L/R targets, RB dodge, View camera"
+        }
+        (true, false) => {
+            "Keys: WASD move, left mouse hold attack, 1-5 abilities, 6 kick, R rotation, Q or right \
+             mouse block, Tab target, V action camera, Shift dodge. Esc: options"
+        }
+        (false, true) => {
+            "Pad: L stick move, R stick look, A/B/X/Y abilities (LT, RT, both: more bars), \
+             D-pad up rotation, bumpers target. Menu: options (combat style)"
+        }
+        (false, false) => {
+            "Keys: WASD move, right mouse look, 1-6 abilities (6 kick), Tab target, \
+             R one-button rotation. Esc: options (combat style)"
+        }
     };
     let mut s = format!(
         "OpenHero viewer: placeholder arena\n\
@@ -987,8 +1153,7 @@ fn scripted(
     let g = &mut *game;
     match shot.frame {
         2 => {
-            if std::env::var("OPENHERO_SHOT_ACTION").is_ok_and(|v| v == "1") {
-                g.rig.toggle();
+            if g.world.rules.action {
                 g.rig.pitch = -0.12;
             } else {
                 g.rig.yaw = 0.0;
@@ -1002,11 +1167,14 @@ fn scripted(
                     },
                 );
             }
-            g.repeat.press();
+            if g.world.rules.action {
+                g.repeat.press();
+            }
         }
         // Block a heavy blow aimed at us, to show the stagger.
         3..=400
-            if threats(&g.world).iter().any(|t| t.contains("BLOCK"))
+            if g.world.rules.action
+                && threats(&g.world).iter().any(|t| t.contains("BLOCK"))
                 && !g.world.unit(PLAYER).is_some_and(|u| u.blocking) =>
         {
             g.queued.push(Intent::Block(true));

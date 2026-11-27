@@ -1,5 +1,7 @@
 dead_zone 0.15
 look_speed 3
+mouse_speed 1
+invert_y false
 chord lt
 bind pad:down = interact
 bind pad:east = slot 0 1
