@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor cnv <cnv name | --check> [--text] [--at step] (a conversation's nodes and links; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes and links; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
     );
     std::process::exit(2)
 }
@@ -788,7 +788,12 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
                 match quests.get(&q.quest) {
                     None => missing_quest += 1,
                     Some(quest) if quest.has_state(*state) => found += 1,
-                    Some(_) => missing_state += 1,
+                    Some(_) => {
+                        missing_state += 1;
+                        if missing_state <= 3 && std::env::var("CNV_MISSES").is_ok() {
+                            println!("  unmatched: quest {:016x} value {state}", q.quest);
+                        }
+                    }
                 }
             }
         }
@@ -835,17 +840,36 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
     for (from, to) in &c.links {
         println!("  {from:>4} => {to} (link)");
     }
-    // `--at <step>`: every quest the conversation checks is at that step;
-    // without it, the player has none of them.
-    let step = std::env::args()
-        .skip_while(|a| a != "--at")
-        .nth(1)
-        .and_then(|v| v.parse::<i64>().ok());
-    let chosen = c.start(&|_| step).map(|n| n.id);
+    // `--step <n>`: every quest the conversation checks is at its step n
+    // (`--at <value>`: at a step carrying that state value); without
+    // either, the player has none of them.
+    let arg = |name: &str| {
+        std::env::args()
+            .skip_while(|a| a != name)
+            .nth(1)
+            .and_then(|v| v.parse::<i64>().ok())
+    };
+    let (step, value) = (arg("--step"), arg("--at"));
+    let quests = if step.is_some() {
+        quests(i)
+    } else {
+        Default::default()
+    };
+    let chosen = c
+        .start(&|q| match (step, value) {
+            (Some(n), _) => quests.get(&q).map(|quest| quest.states_at(n)),
+            (None, Some(v)) => Some(vec![v]),
+            (None, None) => None,
+        })
+        .map(|n| n.id);
     println!(
         "  starts at {} ({})",
         chosen.map_or("nothing".into(), |id| id.to_string()),
-        step.map_or("no quests".into(), |s| format!("quests at step {s}"))
+        match (step, value) {
+            (Some(n), _) => format!("quests at step {n}"),
+            (None, Some(v)) => format!("quests at state {v}"),
+            (None, None) => "no quests".into(),
+        }
     );
     for n in &c.nodes {
         let line = match &n.line {

@@ -577,3 +577,14 @@ fn rolls_are_part_of_the_world() {
     assert_eq!(play(5), play(5));
     assert_ne!(play(5), play(6));
 }
+
+#[test]
+fn quest_progress_is_part_of_the_world() {
+    let mut w = world();
+    let before = w.hash();
+    w.quests.take(0xe000_dde9_0a0f_682e);
+    let taken = w.hash();
+    assert_ne!(before, taken);
+    w.quests.set_step(0xe000_dde9_0a0f_682e, 11);
+    assert_ne!(taken, w.hash());
+}

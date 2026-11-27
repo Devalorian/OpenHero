@@ -192,8 +192,14 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   droid's main node needs its quest at step 11 of 17, the one step
   holding that value (`fmt_swtor::qst`). Over 8,735 quests (35,665 steps),
   19,852 of 20,700 condition values across all conversations name a state
-  their quest has; 782 do not (perhaps in parts of quests not read yet),
-  and 66 name quests outside the archives read. On the Jedi Knight ship
+  their quest has; 782 do not, and 66 name quests outside the archives
+  read. The values are not particular to one quest: the same value stands
+  in many quests, so they label step positions rather than name steps.
+  Unmatched ones checked (`CNV_MISSES=1 tor cnv --check`) appear nowhere in
+  their quest at all, so they are likely leftovers for steps since
+  removed [verify]. Progress is kept per quest as a step number
+  (`sim::quests::Log`, part of the world hash, saved as text); `tor cnv
+  --step <n>` picks a conversation's start with its quests at step n. On the Jedi Knight ship
   droid's conversation every one of its 11 lines resolves in its string
   table (`/resources/en-us/str/cnv/...`, in the global text archive);
   checked by count and length only.

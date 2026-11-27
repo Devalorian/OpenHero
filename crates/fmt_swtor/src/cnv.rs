@@ -106,8 +106,9 @@ impl Conversation {
             .collect()
     }
 
-    /// Where the conversation starts, given each quest's current step
-    /// (`None`: the player doesn't have the quest).
+    /// Where the conversation starts, given the state values each quest's
+    /// current step carries ([`crate::qst::Quest::states_at`]; `None`: the
+    /// player doesn't have the quest).
     ///
     /// The first start in the root's order whose quest conditions all hold
     /// wins. A condition with step ids holds when the quest is at one of
@@ -116,9 +117,9 @@ impl Conversation {
     /// all [verify: the game may choose among these by chance]. Starts
     /// with conditions not decoded yet (`other_conditions`) are passed
     /// over, as their conditions can't be checked.
-    pub fn start(&self, quest_step: &dyn Fn(u64) -> Option<i64>) -> Option<&Node> {
-        let holds = |q: &QuestCondition| match (quest_step(q.quest), q.steps.is_empty()) {
-            (Some(step), false) => q.steps.contains(&step),
+    pub fn start(&self, quest_states: &dyn Fn(u64) -> Option<Vec<i64>>) -> Option<&Node> {
+        let holds = |q: &QuestCondition| match (quest_states(q.quest), q.steps.is_empty()) {
+            (Some(states), false) => q.steps.iter().any(|s| states.contains(s)),
             (None, false) => false,
             (at, true) => q.flag.is_none_or(|f| f == at.is_some()),
         };
@@ -426,7 +427,7 @@ mod tests {
         };
         let c = read(&fields).unwrap();
         let at = |step: Option<i64>| {
-            c.start(&move |q| (q == quest).then_some(step).flatten())
+            c.start(&move |q| (q == quest).then_some(step).flatten().map(|s| vec![s]))
                 .map(|n| n.id)
         };
         // At a listed step, the conditioned start wins though it comes second.

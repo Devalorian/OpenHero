@@ -22,6 +22,7 @@
 //!   through `use_ability` like the player's.
 
 pub mod ai;
+pub mod quests;
 pub mod resolve;
 
 use play::{AbilityId, Aim, EntityId, Intent};
@@ -274,6 +275,8 @@ pub struct World {
     pub buffs: Buffs,
     /// What happened in the last `step`.
     pub events: Vec<Event>,
+    /// The player's quests and how far along each is (`hash` includes it).
+    pub quests: quests::Log,
     /// Buffs and debuffs that are no ability of their own (a DoT's effect),
     /// numbered after the abilities for `swtor_prep::combat::Buffs`.
     effects: Vec<AbilityId>,
@@ -776,6 +779,13 @@ impl World {
             eat(b.ability as i64);
             eat(b.target as i64);
             eat(b.ends as i64);
+        }
+        for (q, p) in self.quests.iter() {
+            eat(q as i64);
+            eat(match p {
+                quests::Progress::At(s) => s,
+                quests::Progress::Done => i64::MIN,
+            });
         }
         h
     }
