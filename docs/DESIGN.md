@@ -185,3 +185,52 @@ Not a priority; recorded so the rest stays compatible.
   than hotbars. It reads the same `Action`s and sends the same intents, so
   it is one more front end, not another combat system.
 - **Party control**: switching which character the player drives.
+
+## 9. Later: optional enhanced character models, with real-time morphing
+
+An option, off by default, for more detailed characters than the
+original's, with shapes that change smoothly in real time. The original
+models stay the default, and this never changes the sim: it's cosmetic,
+so co-op players can use different settings.
+
+- **What the original does.** A character is assembled from discrete
+  parts: one of a few body types per species and gender, and head
+  "sliders" that each pick one of a fixed set of meshes, textures or
+  materials (the Slicers wiki's PCS node tree pages describe this). There
+  is nothing in between two choices.
+- **Morph targets.** Where two of the game's variants share a mesh's
+  vertex layout, the difference between them is a morph target (a blend
+  shape), worked out at load time from the player's own install and never
+  shipped. A slider can then blend continuously between variants, and
+  shapes can animate: breathing, muscle flex, facial expressions beyond
+  the FaceFX bones (`fmt_swtor::facefx` already drives the face bones and
+  wrinkle maps). Bevy supports morph targets on skinned meshes.
+- **Body types.** Body types use different skeletons, and their animation
+  archives are separate (the `main_anim_humanoid_bfab`, `bfns`, `bmaf`,
+  `bmns` archives in the dump: female and male, athletic and
+  normal/slim builds). Morphing between body types needs the skeleton to
+  morph too, or animations retargeted between them; a first version can
+  stay within one body type.
+- **More detail.** Optional higher-detail meshes or textures come from
+  mods (the override folder), or from processing at load (subdivision,
+  upscaled textures cached by content key, like other derived data).
+- **Character creation.** The enhanced mode would show continuous sliders;
+  a character saved with it falls back to the nearest original variant
+  when shown with the option off.
+
+Unknowns to settle with real files: how many variants actually share a
+vertex layout, and how SWTOR's `.gr2` skeletons for the body types differ.
+
+## Queue
+
+Agreed next work, in order, after the options screen:
+
+1. **`.gr2` model reader** (`fmt_swtor::gr2`), from the Slicers wiki's
+   format notes; check against models in the dump.
+2. **Area and room reader** (`fmt_swtor::area`): rooms, terrain heightmaps,
+   placed objects, informed by how STE2 fits them together.
+3. **More archive checks** against the dump's animation archives (the
+   `.jba` reader, and any compressed entries).
+
+Recorded for later: telegraphs (§7), a KOTOR-style tactical mode (§8),
+enhanced character models (§9), importing SWTOR's interface layouts (§5).
