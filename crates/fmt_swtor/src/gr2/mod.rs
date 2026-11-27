@@ -24,7 +24,12 @@
 //!   add a second and third UV.
 //! - **Indices**: u16, three to a triangle.
 //! - **Skeleton bone** (136 bytes): name, parent index (-1 for the root),
-//!   32 floats (transforms, not yet decoded here).
+//!   two 4x4 matrices, row-major, for row vectors (translation in the last
+//!   row): the bone relative to its parent, then the inverse bind matrix.
+//!   The bone's world transform is its matrix times its parent's world,
+//!   down from the root, and the stored inverse is the inverse of (world x
+//!   a half turn about y): `diag(-1, 1, -1)`. Checked on every bone of 24
+//!   real skeletons (128 bones) to within 0.001.
 //! - **Attachment**: object name, bone name, a 4x4 matrix.
 //! - **Mesh bone list**: name and 6 floats per bone the mesh uses.
 //!
@@ -99,12 +104,101 @@ pub struct Mesh {
     pub bones: Vec<String>,
 }
 
+/// A 4x4 matrix, row-major, for row vectors (`v * m`).
+pub type Mat4 = [[f32; 4]; 4];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bone {
     pub name: String,
     pub parent: Option<u32>,
-    /// The record's 32 floats, kept raw until their meaning is settled.
-    pub raw: [f32; 32],
+    /// The bone relative to its parent.
+    pub local: Mat4,
+    /// The inverse bind matrix, as stored (see the module notes).
+    pub inverse_bind: Mat4,
+}
+
+/// The half turn about y that stored inverse bind matrices include.
+pub const HALF_TURN_Y: Mat4 = [
+    [-1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, -1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+pub fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut out = [[0.0; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            out[i][j] = (0..4).map(|k| a[i][k] * b[k][j]).sum();
+        }
+    }
+    out
+}
+
+/// A general 4x4 inverse (Gauss-Jordan with pivoting); `None` if singular.
+pub fn inverse(m: &Mat4) -> Option<Mat4> {
+    let mut a = [[0.0f32; 8]; 4];
+    for i in 0..4 {
+        a[i][..4].copy_from_slice(&m[i]);
+        a[i][4 + i] = 1.0;
+    }
+    for c in 0..4 {
+        let p = (c..4).max_by(|&x, &y| a[x][c].abs().total_cmp(&a[y][c].abs()))?;
+        a.swap(c, p);
+        let pv = a[c][c];
+        if pv.abs() < 1e-12 {
+            return None;
+        }
+        a[c].iter_mut().for_each(|x| *x /= pv);
+        for r in 0..4 {
+            if r != c {
+                let f = a[r][c];
+                let row = a[c];
+                a[r].iter_mut().zip(row).for_each(|(x, y)| *x -= f * y);
+            }
+        }
+    }
+    let mut out = [[0.0; 4]; 4];
+    for i in 0..4 {
+        out[i].copy_from_slice(&a[i][4..]);
+    }
+    Some(out)
+}
+
+impl Model {
+    /// Each bone's world transform: its matrix times its parent's world.
+    /// Bones are listed parents first, as the files keep them.
+    pub fn world_transforms(&self) -> Vec<Mat4> {
+        let mut out: Vec<Mat4> = Vec::with_capacity(self.skeleton.len());
+        for b in &self.skeleton {
+            let w = match b.parent.and_then(|p| out.get(p as usize)) {
+                Some(parent) => mul(&b.local, parent),
+                None => b.local,
+            };
+            out.push(w);
+        }
+        out
+    }
+
+    /// The largest difference between a stored inverse bind matrix and the
+    /// one the bones' own matrices give: near zero for a well-read skeleton.
+    pub fn skeleton_mismatch(&self) -> f32 {
+        self.world_transforms()
+            .iter()
+            .zip(&self.skeleton)
+            .filter_map(|(w, b)| {
+                let expected = inverse(&mul(w, &HALF_TURN_Y))?;
+                Some(
+                    expected
+                        .iter()
+                        .flatten()
+                        .zip(b.inverse_bind.iter().flatten())
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0, f32::max),
+                )
+            })
+            .fold(0.0, f32::max)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -299,14 +393,18 @@ pub fn read(file: &[u8]) -> Result<Model, Error> {
         for i in 0..n_bones {
             let at = bones_at + i * 136;
             let parent = r.i32(at + 4)?;
-            let mut raw = [0f32; 32];
-            for (k, v) in raw.iter_mut().enumerate() {
-                *v = r.f32(at + 8 + k * 4)?;
-            }
+            let matrix = |base: usize| -> Result<Mat4, Error> {
+                let mut m = [[0f32; 4]; 4];
+                for (k, v) in m.iter_mut().flatten().enumerate() {
+                    *v = r.f32(base + k * 4)?;
+                }
+                Ok(m)
+            };
             skeleton.push(Bone {
                 name: r.string(r.u32(at)? as usize)?,
                 parent: (parent >= 0).then_some(parent as u32),
-                raw,
+                local: matrix(at + 8)?,
+                inverse_bind: matrix(at + 72)?,
             });
         }
     }

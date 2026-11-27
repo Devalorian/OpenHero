@@ -179,6 +179,33 @@ fn reads_a_skeleton() {
     let bones = w.at() as usize;
     w.put_u32(0x5C, bones as u32);
     w.0.extend([0u8; 2 * 136]);
+    // Root at the origin; spine 2 units up. Inverse binds as the game
+    // stores them: inverse(world x half turn about y).
+    let ident: Mat4 = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut up = ident;
+    up[3][1] = 2.0;
+    let put = |w: &mut W, at: usize, m: &Mat4| {
+        for (k, v) in m.iter().flatten().enumerate() {
+            w.0[at + k * 4..at + k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    put(&mut w, bones + 8, &ident);
+    put(
+        &mut w,
+        bones + 72,
+        &inverse(&mul(&ident, &HALF_TURN_Y)).unwrap(),
+    );
+    put(&mut w, bones + 136 + 8, &up);
+    put(
+        &mut w,
+        bones + 136 + 72,
+        &inverse(&mul(&up, &HALF_TURN_Y)).unwrap(),
+    );
     let root = w.string("Bip01");
     let spine = w.string("Bip01_Spine");
     w.put_u32(bones, root);
@@ -186,6 +213,8 @@ fn reads_a_skeleton() {
     w.put_u32(bones + 136, spine);
     w.put_u32(bones + 140, 0);
     let s = read(&w.0).unwrap();
+    assert!(s.skeleton_mismatch() < 1e-5, "{}", s.skeleton_mismatch());
+    assert_eq!(s.world_transforms()[1][3][1], 2.0);
     assert_eq!(s.kind, Kind::Skeleton);
     assert_eq!(s.skeleton[0].parent, None);
     assert_eq!(s.skeleton[1].parent, Some(0));

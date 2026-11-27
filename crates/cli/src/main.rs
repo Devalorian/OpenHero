@@ -267,7 +267,10 @@ fn scan(i: &tor_vfs::Install) {
             {
                 Ok(m) => {
                     gr2_ok += 1;
-                    let problems = m.problems();
+                    let mut problems = m.problems();
+                    if !m.skeleton.is_empty() && m.skeleton_mismatch() > 1e-3 {
+                        problems.push(format!("bind matrices off by {:.3}", m.skeleton_mismatch()));
+                    }
                     if !problems.is_empty() {
                         gr2_suspect += 1;
                         if gr2_suspect <= 5 {
