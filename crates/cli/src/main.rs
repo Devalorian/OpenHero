@@ -205,6 +205,7 @@ fn scan(i: &tor_vfs::Install) {
     let (mut gr2_ok, mut gr2_bad, mut shown) = (0, 0, 0);
     let mut skeleton_shown = false;
     let mut gr2_suspect = 0;
+    let (mut jba_ok, mut jba_odd, mut jba_shown) = (0, 0, 0);
     let mut hashes: Vec<u64> = i.iter().map(|(h, _)| *h).collect();
     hashes.sort_unstable();
     let name = |h: u64| {
@@ -227,6 +228,36 @@ fn scan(i: &tor_vfs::Install) {
         };
         let label = magic_label(&prefix);
         *kinds.entry(label.clone()).or_default() += 1;
+        // `.jba` clips have no magic: they start with a zero word.
+        if label == "00000000"
+            && let Some(Ok(bytes)) = i.read_hash(h)
+            && bytes.iter().any(|b| *b != 0)
+            && let Ok(clip) = fmt_swtor::jba::read(&bytes)
+        {
+            let pose = clip.pose_at(clip.length / 2.0);
+            let unit = pose.iter().all(|(q, _)| {
+                ((q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt() - 1.0).abs() < 0.01
+            });
+            let sane = (clip.fps == 15.0 || clip.fps == 30.0)
+                && clip.length > 0.0
+                && !clip.bones.is_empty();
+            if sane && unit {
+                jba_ok += 1;
+            } else {
+                jba_odd += 1;
+            }
+            if jba_shown < 4 {
+                jba_shown += 1;
+                println!(
+                    "  jba {}: {:.2} s at {} fps, {} frames, {} bones, rotations unit length: {unit}",
+                    name(h),
+                    clip.length,
+                    clip.fps,
+                    clip.frames,
+                    clip.bones.len()
+                );
+            }
+        }
         if label == "GAWB" {
             match i
                 .read_hash(h)
@@ -285,6 +316,9 @@ fn scan(i: &tor_vfs::Install) {
     }
     for (k, n) in &unreadable {
         println!("  {n:>8}  unreadable: {k}");
+    }
+    if jba_ok + jba_odd > 0 {
+        println!(".jba: {jba_ok} read and sane, {jba_odd} read but odd");
     }
     if gr2_ok + gr2_bad > 0 {
         println!(".gr2: {gr2_ok} read ({gr2_suspect} with problems), {gr2_bad} not");

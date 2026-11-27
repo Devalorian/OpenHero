@@ -112,5 +112,16 @@ guide:
   sits at the origin and nearly all of the room's placements fall inside
   its bounds at that scale, none at ten times it.
 
+Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
+
+- **Animations** (`fmt_swtor::jba`, written from the Slicers' description):
+  every clip reads, at 15 or 30 frames a second with frame counts matching
+  their lengths, 102 named bones each (`Master`, `Bip01`, `Root`,
+  `Pelvis`...), and unit-length rotations. Motion is smooth (median turn
+  per frame 0.04 degrees); the few large per-frame turns are on arms, wrists
+  and fingers in the middle of blocks, not at block edges, as fast gestures
+  are, not as misread keys would be. `tor scan` tries the reader on an
+  install's clips; `examples/jba_check` measures smoothness.
+
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),
 the 64-bit client's archives, and every other format.

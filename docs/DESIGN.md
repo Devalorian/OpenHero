@@ -297,8 +297,10 @@ Agreed next work, in order (what the first vertical slices need first):
    103 m. Next: rotation (placements' angles aren't applied yet), the
    ship's textures through `.mat`, collision so it can be walked, and
    terrain heightmaps later (the ship has none).
-2. **Animations**: the `.jba` reader (`fmt_swtor::jba`) checked against the
-   32-bit client's animation archives, then clips playing on a skeleton.
+2. **Animations**: the `.jba` reader is checked against real clips (all
+   read, named, smooth). Next: a clip playing on a skeleton, which needs
+   the skeleton's rest pose (the 32 floats per bone in `.gr2` skeletons,
+   not yet decoded) and bones matched by name.
 3. **The faithful combat model, continued** (paused here): `sim::resolve`
    resolves attacks as SWTOR does with seeded rolls; the GOM reader gives
    each ability's cooldown, costs, range and direct-damage parameters, and
