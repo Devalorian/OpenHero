@@ -341,8 +341,8 @@ fn conversation_spec_for_spawner_from(
                     SpawnerKind::Creature => conversation_specs(&record).into_iter().next(),
                     SpawnerKind::Placeable => match placeable_conversation_from(source, &record) {
                         PlaceableConversation::Single(spec) => Some(spec),
-                        PlaceableConversation::Dynamic { choices } => {
-                            dynamic.get_or_insert(choices);
+                        PlaceableConversation::Dynamic { candidates } => {
+                            dynamic.get_or_insert(candidates);
                             None
                         }
                         PlaceableConversation::None => None,
@@ -357,22 +357,28 @@ fn conversation_spec_for_spawner_from(
     }
     Err(if !problems.is_empty() {
         problems.join("; ")
-    } else if let Some(choices) = dynamic {
-        let noun = if choices == 1 { "choice" } else { "choices" };
+    } else if let Some(candidates) = dynamic {
+        let noun = if candidates.len() == 1 {
+            "choice"
+        } else {
+            "choices"
+        };
         format!(
-            "dynamic conversation: {choices} conditional Play Conversation {noun}; \
-             game-state selection required"
+            "dynamic conversation: {} conditional Play Conversation {noun} ({}); \
+             game-state selection required",
+            candidates.len(),
+            candidates.join(", ")
         )
     } else {
         format!("no {prefix} conversation link in the spawner rows")
     })
 }
 
-/// A single placeable link, a set of conditional conversations that needs
-/// game state to choose one, or no conversation-bearing program at all.
+/// A single placeable link, the distinct conditional conversations that
+/// need game state to choose one, or no conversation-bearing program at all.
 enum PlaceableConversation {
     Single(String),
-    Dynamic { choices: usize },
+    Dynamic { candidates: Vec<String> },
     None,
 }
 
@@ -413,7 +419,7 @@ fn placeable_conversation_from(
     match unguarded_specs.as_slice() {
         [spec] => PlaceableConversation::Single(spec.clone()),
         _ => PlaceableConversation::Dynamic {
-            choices: all_specs.len(),
+            candidates: all_specs,
         },
     }
 }
@@ -1139,18 +1145,27 @@ mod tests {
     fn a_guarded_placeable_conversation_is_reported_as_dynamic() {
         let placeable_id = 0xe000_0000_0000_0104;
         let program_id = 0xe000_0000_0000_0204;
-        let action = object(vec![
-            (HYD_ACTION, Value::Str("Play Conversation".into())),
-            (HYD_ARGUMENT, Value::Str("cnv.ship.dynamic".into())),
-        ]);
-        let guarded = object(vec![
-            (
-                HYD_GROUP_CONDITION,
-                object(vec![(HYD_GUARDS[0], Value::List(vec![Value::Int(1)]))]),
-            ),
-            (HYD_GROUP_ACTIONS, Value::List(vec![action])),
-        ]);
-        let on_use = object(vec![(HYD_EVENT_GROUPS, Value::List(vec![guarded]))]);
+        let guarded = |spec: &str| {
+            let action = object(vec![
+                (HYD_ACTION, Value::Str("Play Conversation".into())),
+                (HYD_ARGUMENT, Value::Str(spec.into())),
+            ]);
+            object(vec![
+                (
+                    HYD_GROUP_CONDITION,
+                    object(vec![(HYD_GUARDS[0], Value::List(vec![Value::Int(1)]))]),
+                ),
+                (HYD_GROUP_ACTIONS, Value::List(vec![action])),
+            ])
+        };
+        let on_use = object(vec![(
+            HYD_EVENT_GROUPS,
+            Value::List(vec![
+                guarded("cnv.ship.dynamic.a"),
+                guarded("cnv.ship.dynamic.b"),
+                guarded("cnv.ship.dynamic.a"),
+            ]),
+        )]);
         let program = fields(vec![(
             HYD_EVENTS,
             Value::Map(vec![(Value::Str("On Use".into()), on_use)]),
@@ -1184,7 +1199,11 @@ mod tests {
         };
         let error = conversation_for_spawner_from(&source, &spawner).unwrap_err();
         assert!(
-            error.contains("dynamic conversation: 1 conditional"),
+            error.contains("dynamic conversation: 2 conditional Play Conversation choices"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("cnv.ship.dynamic.a, cnv.ship.dynamic.b"),
             "unexpected error: {error}"
         );
         assert!(
