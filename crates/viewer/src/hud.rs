@@ -22,9 +22,10 @@ pub const SLOTS: usize = 7;
 /// Room for options' header, rows and note.
 pub const MENU_ROWS: usize = ROWS.len() + 4;
 
-/// The response wheel's wedges. SWTOR's wheel shows three; more choices fall
-/// back to a plain numbered list.
-pub const WHEEL_CHOICES: usize = 3;
+/// SWTOR's wheel has three wedges. OpenHero mirrors another three on the far
+/// side, Mass Effect style, for conversations with more replies.
+pub const WHEEL_SIDE: usize = 3;
+pub const WHEEL_CHOICES: usize = WHEEL_SIDE * 2;
 
 /// What a slot is doing, in the order the HUD colours it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +159,8 @@ pub enum Kind {
     TalkSpeaker,
     TalkLine,
     TalkWheel,
+    TalkWheelArt,
+    TalkWheelArtSix,
     TalkFallback,
     TalkOption(usize),
     TalkNumber(usize),
@@ -289,6 +292,7 @@ fn shadowed(
     value: &str,
     size: f32,
     color: Color,
+    justify: Justify,
     node: Node,
 ) {
     parent.spawn((
@@ -298,6 +302,7 @@ fn shadowed(
             ..default()
         },
         TextColor(color),
+        TextLayout::justify(justify),
         TextShadow {
             offset: Vec2::new(1.0, 2.0),
             color: Color::srgba(0.0, 0.0, 0.0, 0.85),
@@ -353,9 +358,10 @@ fn framed(width: f32, left: Val, top: Val, margin_left: f32) -> Node {
 const WHEEL_SIZE: u32 = 256;
 
 /// The response wheel as pixels: three gold wedges on the right half, a pale
-/// blue crescent on the left and the alignment hub in the middle. Drawn once
-/// at start-up, so the HUD needs no image file.
-fn wheel_rgba() -> Vec<u8> {
+/// blue crescent on the left and the alignment hub in the middle. With `six`,
+/// the crescent gives way to three mirrored wedges on the far side. Drawn
+/// once at start-up, so the HUD needs no image file.
+fn wheel_rgba(six: bool) -> Vec<u8> {
     let n = WHEEL_SIZE as usize;
     let mut data = vec![0u8; n * n * 4];
     for y in 0..n {
@@ -364,6 +370,7 @@ fn wheel_rgba() -> Vec<u8> {
             let dy = y as f32 - 127.5;
             let r = (dx * dx + dy * dy).sqrt();
             let a = dy.atan2(dx).to_degrees();
+            let aa = if a < 0.0 { a + 360.0 } else { a };
             let mut c = [0u8, 0, 0, 0];
             if r > 126.0 {
                 let i = (y * n + x) * 4;
@@ -372,22 +379,30 @@ fn wheel_rgba() -> Vec<u8> {
             }
 
             // The blue crescent on the left, then the thin outer ring.
-            if r > 60.0 && r < 118.0 && a.abs() > 92.0 {
+            if !six && r > 60.0 && r < 118.0 && a.abs() > 92.0 {
                 c = [30, 120, 190, 70];
             }
             if (118.5..124.0).contains(&r) {
                 c = [70, 190, 245, 220];
             }
 
-            // Three wedges on the right: top, middle, bottom.
-            let in_wedge = (60.0..118.0).contains(&r)
-                && ((-62.0..=-22.0).contains(&a)
-                    || (-18.0..=18.0).contains(&a)
-                    || (22.0..=62.0).contains(&a));
-            if in_wedge {
+            // Three wedges on the right: top, middle, bottom. A six-choice
+            // wheel adds the mirrored three on the far side.
+            let right = (-62.0..=-22.0).contains(&a)
+                || (-18.0..=18.0).contains(&a)
+                || (22.0..=62.0).contains(&a);
+            let left = six
+                && ((118.0..=158.0).contains(&aa)
+                    || (162.0..=198.0).contains(&aa)
+                    || (202.0..=242.0).contains(&aa));
+            if (60.0..118.0).contains(&r) && (right || left) {
                 let edge_angle = [-62.0, -22.0, -18.0, 18.0, 22.0, 62.0]
                     .iter()
-                    .any(|e| (a - e).abs() < 1.2);
+                    .any(|e| (a - e).abs() < 1.2)
+                    || (six
+                        && [118.0, 158.0, 162.0, 198.0, 202.0, 242.0]
+                            .iter()
+                            .any(|e| (aa - e).abs() < 1.2));
                 let edge_radius = (r - 60.0).abs() < 1.5 || (r - 118.0).abs() < 1.5;
                 if edge_angle || edge_radius {
                     c = [120, 80, 25, 255];
@@ -429,7 +444,7 @@ fn wheel_rgba() -> Vec<u8> {
     data
 }
 
-fn wheel_texture(images: &mut Assets<Image>) -> Handle<Image> {
+fn wheel_texture(images: &mut Assets<Image>, six: bool) -> Handle<Image> {
     images.add(Image::new(
         Extent3d {
             width: WHEEL_SIZE,
@@ -437,7 +452,7 @@ fn wheel_texture(images: &mut Assets<Image>) -> Handle<Image> {
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        wheel_rgba(),
+        wheel_rgba(six),
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::default(),
     ))
@@ -445,7 +460,8 @@ fn wheel_texture(images: &mut Assets<Image>) -> Handle<Image> {
 
 /// Creates the HUD once, at start-up.
 pub fn spawn(commands: &mut Commands, images: &mut Assets<Image>) {
-    let wheel = wheel_texture(images);
+    let wheel = wheel_texture(images, false);
+    let wheel_six = wheel_texture(images, true);
     commands
         .spawn(Node {
             position_type: PositionType::Absolute,
@@ -477,7 +493,7 @@ pub fn spawn(commands: &mut Commands, images: &mut Assets<Image>) {
                 cast_frame(c);
                 ability_bar(c);
             });
-            talk_frame(root, wheel);
+            talk_frame(root, wheel, wheel_six);
             menu_frame(root);
         });
 }
@@ -804,7 +820,7 @@ fn ability_bar(p: &mut ChildSpawnerCommands) {
     });
 }
 
-fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>) {
+fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>, wheel_six: Handle<Image>) {
     p.spawn((
         Node {
             position_type: PositionType::Absolute,
@@ -836,21 +852,36 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>) {
             Visibility::Hidden,
         ))
         .with_children(|w| {
-            w.spawn((
-                ImageNode::new(wheel),
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: Val::Px(260.0),
-                    top: Val::Px(25.0),
-                    width: Val::Px(180.0),
-                    height: Val::Px(180.0),
-                    ..default()
-                },
-            ));
-            // Numbers sit inside the wedges; the labels fan out to their right.
-            for (i, (x, y)) in [(140.0, 52.0), (150.0, 90.0), (140.0, 128.0)]
-                .iter()
-                .enumerate()
+            for (art, six) in [(wheel, false), (wheel_six, true)] {
+                w.spawn((
+                    ImageNode::new(art),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(260.0),
+                        top: Val::Px(25.0),
+                        width: Val::Px(180.0),
+                        height: Val::Px(180.0),
+                        ..default()
+                    },
+                    Part(if six {
+                        Kind::TalkWheelArtSix
+                    } else {
+                        Kind::TalkWheelArt
+                    }),
+                ));
+            }
+            // Numbers sit inside the wedges; labels fan right, or left on the
+            // far side for a four-to-six-choice (Mass Effect style) wheel.
+            for (i, (x, y)) in [
+                (140.0, 52.0),
+                (150.0, 90.0),
+                (140.0, 128.0),
+                (40.0, 52.0),
+                (30.0, 90.0),
+                (40.0, 128.0),
+            ]
+            .iter()
+            .enumerate()
             {
                 text(
                     w,
@@ -868,16 +899,18 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>) {
                 );
             }
             for i in 0..WHEEL_CHOICES {
+                let far = i >= WHEEL_SIDE;
                 shadowed(
                     w,
                     Kind::TalkOption(i),
                     "",
                     16.0,
                     talk_blue(),
+                    if far { Justify::Right } else { Justify::Left },
                     Node {
                         position_type: PositionType::Absolute,
-                        left: Val::Px(435.0),
-                        top: Val::Px(50.0 + i as f32 * 54.0),
+                        left: Val::Px(if far { 15.0 } else { 435.0 }),
+                        top: Val::Px(50.0 + (i % WHEEL_SIDE) as f32 * 54.0),
                         width: Val::Px(250.0),
                         ..default()
                     },
@@ -885,7 +918,7 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>) {
             }
         });
 
-        // More than three choices: a numbered list instead of the wheel.
+        // More than six choices: a numbered list instead of the wheel.
         root.spawn((
             Node {
                 position_type: PositionType::Absolute,
@@ -936,13 +969,22 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>) {
             ..default()
         })
         .with_children(|f| {
-            shadowed(f, Kind::TalkSpeaker, "", 15.0, gold(), Node::default());
+            shadowed(
+                f,
+                Kind::TalkSpeaker,
+                "",
+                15.0,
+                gold(),
+                Justify::Center,
+                Node::default(),
+            );
             shadowed(
                 f,
                 Kind::TalkLine,
                 "",
                 21.0,
                 talk_blue(),
+                Justify::Center,
                 Node {
                     max_width: Val::Px(900.0),
                     ..default()
@@ -1003,6 +1045,8 @@ pub fn apply(
             Kind::Combat => combat,
             Kind::Talk => talk.is_some(),
             Kind::TalkWheel => wheel,
+            Kind::TalkWheelArt => wheel && wheel_choices <= WHEEL_SIDE,
+            Kind::TalkWheelArtSix => wheel && wheel_choices > WHEEL_SIDE,
             Kind::TalkFallback => talk.is_some() && wheel_choices > WHEEL_CHOICES,
             Kind::TalkOption(i) | Kind::TalkNumber(i) => wheel && i < wheel_choices,
             Kind::Menu => model.menu.is_some(),
@@ -1233,18 +1277,23 @@ mod tests {
 
     #[test]
     fn the_wheel_has_gold_wedges_a_blue_hub_and_clear_corners() {
-        let data = wheel_rgba();
-        let px = |x: usize, y: usize| {
+        let sample = |six: bool, x: usize, y: usize| {
+            let data = wheel_rgba(six);
             let i = (y * WHEEL_SIZE as usize + x) * 4;
             [data[i], data[i + 1], data[i + 2], data[i + 3]]
         };
-        let gold = px(218, 128);
+        let gold = sample(false, 218, 128);
         assert!(gold[0] > 150 && gold[1] > 100 && gold[2] < 120, "{gold:?}");
-        let hub = px(128, 128);
+        let hub = sample(false, 128, 128);
         assert!(hub[2] > hub[0], "{hub:?}");
-        let crescent = px(30, 128);
+        let crescent = sample(false, 30, 128);
         assert_eq!(crescent[3], 70, "{crescent:?}");
-        assert_eq!(px(2, 2)[3], 0);
+        assert_eq!(sample(false, 2, 2)[3], 0);
+        // The far side is blue on a three-choice wheel, gold on a six.
+        let far_short = sample(false, 38, 128);
+        let far_six = sample(true, 38, 128);
+        assert_eq!(far_short[3], 70, "{far_short:?}");
+        assert!(far_six[0] > 150 && far_six[3] == 255, "{far_six:?}");
     }
 
     #[test]

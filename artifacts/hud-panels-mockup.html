@@ -114,6 +114,7 @@
     font-size: 16px; line-height: 1.25; color: #ade0f6;
     text-shadow: 0 2px 3px #000, 0 0 6px rgba(0,0,0,.9);
   }
+  .wheel-label.far { left: 15px; text-align: right; }
   .subtitle {
     position: absolute; left: 50%; bottom: 22px; width: 900px; margin-left: -450px;
     display: flex; flex-direction: column; align-items: center; gap: 2px; text-align: center;
@@ -171,13 +172,14 @@
             <stop offset="1" stop-color="#b97a24"/>
           </linearGradient>
         </defs>
-        <!-- left crescent -->
-        <path d="M90 12 A78 78 0 0 0 90 168 L90 130 A40 40 0 0 1 90 50 Z" fill="#1e7fbf" opacity=".38"/>
         <circle cx="90" cy="90" r="84" fill="none" stroke="#46b8ee" stroke-width="3" opacity=".85"/>
-        <!-- three wedges on the right -->
+        <!-- three wedges on the right, three mirrored on the far side -->
         <path d="M126.62 21.13 A78 78 0 0 1 162.32 60.78 L127.09 75.02 A40 40 0 0 0 108.78 54.68 Z" fill="url(#gold)" stroke="#7d5218" stroke-width="1.5"/>
         <path d="M164.18 65.90 A78 78 0 0 1 164.18 114.10 L128.04 102.36 A40 40 0 0 0 128.04 77.64 Z" fill="url(#gold)" stroke="#7d5218" stroke-width="1.5"/>
         <path d="M162.32 119.22 A78 78 0 0 1 126.62 158.87 L108.78 125.32 A40 40 0 0 0 127.09 104.98 Z" fill="url(#gold)" stroke="#7d5218" stroke-width="1.5"/>
+        <path d="M53.38 21.13 A78 78 0 0 0 17.68 60.78 L52.91 75.02 A40 40 0 0 1 71.22 54.68 Z" fill="url(#gold)" stroke="#7d5218" stroke-width="1.5"/>
+        <path d="M15.82 65.90 A78 78 0 0 0 15.82 114.10 L51.96 102.36 A40 40 0 0 1 51.96 77.64 Z" fill="url(#gold)" stroke="#7d5218" stroke-width="1.5"/>
+        <path d="M17.68 119.22 A78 78 0 0 0 53.38 158.87 L71.22 125.32 A40 40 0 0 1 52.91 104.98 Z" fill="url(#gold)" stroke="#7d5218" stroke-width="1.5"/>
         <!-- alignment hub -->
         <circle cx="90" cy="90" r="40" fill="#081a2c" stroke="#3fb8f0" stroke-width="2.5"/>
         <circle cx="90" cy="90" r="26" fill="#0e3a5e"/>
@@ -186,7 +188,13 @@
         <text x="134" y="59" font-size="16" font-weight="700" fill="#241806" text-anchor="middle">1</text>
         <text x="148" y="96" font-size="16" font-weight="700" fill="#241806" text-anchor="middle">2</text>
         <text x="134" y="133" font-size="16" font-weight="700" fill="#241806" text-anchor="middle">3</text>
+        <text x="46" y="59" font-size="16" font-weight="700" fill="#241806" text-anchor="middle">4</text>
+        <text x="32" y="96" font-size="16" font-weight="700" fill="#241806" text-anchor="middle">5</text>
+        <text x="46" y="133" font-size="16" font-weight="700" fill="#241806" text-anchor="middle">6</text>
       </svg>
+      <div class="wheel-label far" style="top:50px">Is the crew ready?</div>
+      <div class="wheel-label far" style="top:104px">What is our next stop?</div>
+      <div class="wheel-label far" style="top:158px">I should go.</div>
       <div class="wheel-label" style="top:50px">What have you learned?</div>
       <div class="wheel-label" style="top:104px">Tell me about the ship.</div>
       <div class="wheel-label" style="top:158px">That will be all.</div>
@@ -194,7 +202,7 @@
     <div class="subtitle">
       <div class="speaker">C2-N2</div>
       <div class="line">Welcome back, Master Jedi. The ship is fueled, the cargo is stowed, and I have taken the liberty of polishing the astromech.</div>
-      <div class="hint">1-3 choose&nbsp;&nbsp; Space continue&nbsp;&nbsp; Esc close</div>
+      <div class="hint">1-6 choose&nbsp;&nbsp; Space continue&nbsp;&nbsp; Esc close</div>
     </div>
   </section>
 
