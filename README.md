@@ -8,7 +8,7 @@ Current focus is authenticity to the game.  Everybody's favorite HeroEngine game
 
 **An important caveat: I can't code.**  I have a month's worth of Claude leftover from a job that laid me off, and I am morally opposed to giving Anthropic any of my own money.
 
-I can read code, and I can some light lua and java work, but that's where it ends.
+I can read code, and I can do some light lua and java work, but that's where it ends.
 
 When the month ends, my contribution to this project ends and it's in everybody else's hands.
 
