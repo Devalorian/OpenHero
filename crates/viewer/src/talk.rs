@@ -743,6 +743,7 @@ mod tests {
         let npc_id = 0xe000_0000_0000_0101;
         let conversation_id = 0xe000_0000_0000_0201;
         let placeable_id = 0xe000_0000_0000_0102;
+        let direct_placeable_id = 0xe000_0000_0000_0103;
         let program_id = 0xe000_0000_0000_0202;
         let action = object(vec![
             (HYD_ACTION, Value::Str("Play Conversation".into())),
@@ -785,6 +786,18 @@ mod tests {
             )]),
         );
         by_name.insert("cnv.ship.placeable".into(), conversation.clone());
+        by_name.insert(
+            "enc.ship.direct".into(),
+            encounter_fields("DIRECT", "spn.ship.direct"),
+        );
+        by_name.insert(
+            "spn.ship.direct".into(),
+            fields(vec![(
+                SPAWNER_ROWS,
+                Value::List(vec![spawner_row("plc.ship.direct", direct_placeable_id)]),
+            )]),
+        );
+        by_name.insert("cnv.ship.direct".into(), conversation.clone());
         let mut by_id = HashMap::new();
         by_id.insert(
             npc_id,
@@ -805,6 +818,16 @@ mod tests {
             ),
         );
         by_id.insert(program_id, ("hyd.ship.placeable".into(), program));
+        by_id.insert(
+            direct_placeable_id,
+            (
+                "plc.ship.direct".into(),
+                fields(vec![(
+                    PLACEABLE_CONVERSATION,
+                    Value::Str("cnv.ship.direct".into()),
+                )]),
+            ),
+        );
         FixtureSource { by_name, by_id }
     }
 
@@ -839,6 +862,26 @@ mod tests {
         let (name, conversation) = conversation_for_spawner_from(&source, &spawner).unwrap();
         assert_eq!(name, "cnv.ship.placeable");
         assert_eq!(conversation.nodes.len(), 1);
+    }
+
+    #[test]
+    fn encounter_slot_chain_reaches_a_placeable_direct_conversation() {
+        let source = fixture();
+        let spawner = fixture_spawner(SpawnerKind::Placeable, "enc.ship.direct", "DIRECT");
+        let (name, conversation) = conversation_for_spawner_from(&source, &spawner).unwrap();
+        assert_eq!(name, "cnv.ship.direct");
+        assert_eq!(conversation.nodes.len(), 1);
+    }
+
+    #[test]
+    fn an_encounter_slot_with_no_mapping_is_an_error() {
+        let source = fixture();
+        let spawner = fixture_spawner(SpawnerKind::Creature, "enc.ship.crew", "MISSING");
+        let error = conversation_spec_for_spawner_from(&source, &spawner).unwrap_err();
+        assert!(
+            error.contains("no spawner for slot MISSING"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
