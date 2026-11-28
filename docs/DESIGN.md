@@ -533,7 +533,13 @@ Agreed next work, in order (what the first vertical slices need first):
    [--eye x,y,z] [--look x,y,z]` runs the same grid and the same selection
    headlessly and names every part the frame would hide and the structures
    that cover it, with the pass's time, so the pass is checked without a
-   window. The test is conservative — one cell all round, and a hand's width of depth
+   window. Its frame — the vertical view, the window's shape and the eye's
+   height — is `play::camera`'s, which the viewer sets its camera from, so
+   a report cannot describe a frame the run never draws. `--sweep` turns
+   the look about the point a step at a time and prints each heading's
+   count, the structure hiding most there and the structures hiding most
+   across the whole area, which is where a box too large for what it stands
+   for gives itself away. The test is conservative — one cell all round, and a hand's width of depth
    — so where it cannot be sure, the prop draws.
    `tor materials <area id>` reports that same cost headlessly, texture by
    texture, before the viewer is opened at all: props at 512 and the heads

@@ -191,7 +191,13 @@ view, from everything else. `tor occlusion <area id> [--eye x,y,z] [--look
 x,y,z] [--fov deg]` checks a frame without opening the viewer: from the eye
 given, or the arrival path's own, it builds the same grid the pass builds,
 and prints each part it would hide with the structures that covered it, plus
-what the pass took in milliseconds (`--json` for a script). `tor spawners
+what the pass took in milliseconds. The frame's view, shape and eye height
+are the player camera's own (`play::camera`), so a report judges the frame
+the run draws; `--sweep` turns from that point all the way round, a heading
+every `--step` degrees (15 by default), and says what each heading hides and
+which structure hides most there, the structures that hide the most over the
+whole area — where a box too big for what it stands for shows — and the
+props hidden from every way (`--json` for a script). `tor spawners
 <area id>` prints every spawner an area
 places with its record and anchor, `tor coverage <area id>` says which
 spawners wear a head, link to a conversation and are voiced, and `tor dds

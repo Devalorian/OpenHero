@@ -13,3 +13,6 @@ path = "src/main.rs"
 tor_vfs.workspace = true
 fmt_swtor.workspace = true
 swtor_world.workspace = true
+# The frame's defaults (eye height, field of view, aspect) are the player
+# camera's, so a report judges the frame the run draws.
+play.workspace = true

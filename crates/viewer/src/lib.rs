@@ -17,7 +17,7 @@ use swtor_prep::camera::CameraPose;
 /// The camera's walk around the character, the area play report and the
 /// practice arena are all in crates that need no window, so they are tested
 /// there; these are the names the viewer and its log use.
-pub use play::camera::{EYE_HEIGHT, camera_relative};
+pub use play::camera::{ASPECT, EYE_HEIGHT, FOV_Y, camera_relative};
 pub use sim::demo::{
     BASIC_ATTACK, DEMO_ROTATION, DEMO_SLOTS, FOE_BOLT, FOE_HEAVY, FOE_SLASH, FOE_ZAP, PLAYER,
     demo_world,

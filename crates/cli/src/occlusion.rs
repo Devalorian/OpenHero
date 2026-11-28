@@ -1,17 +1,22 @@
-//! `tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg]`: what
-//! one frame of an area would hide, which structures cover it, and what the
-//! pass costs, without a window or a GPU.
+//! `tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg]
+//! [--sweep [--step deg]]`: what one frame of an area would hide, which
+//! structures cover it, and what the pass costs, without a window or a GPU;
+//! swept, the same from every way round, so the headings where the pass
+//! hides too much stand out and the structure doing it is named.
 //!
 //! The parts, their boxes, which of them are solid and which are rastered
-//! are all `swtor_world`'s, and the grid is the viewer's own, so from the
-//! same eye this prints what the viewer would do: the same structures, the
-//! same props hidden, the same cells covered. It reads each model once and
-//! no texture at all, so a whole ship's frame takes a fraction of a second.
+//! are all `swtor_world`'s, the grid is the viewer's own, and the frame's
+//! view, shape and eye height are `play::camera`'s, the same ones the run
+//! draws from. So from the same eye this prints what the viewer would do:
+//! the same structures, the same props hidden, the same cells covered. It
+//! reads each model once and no texture at all, so a whole ship's sweep
+//! takes a second or two.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fmt_swtor::area::Area;
 use fmt_swtor::math::V3;
+use play::camera::{ASPECT, EYE_HEIGHT, FOV_Y};
 use swtor_world::areas::{Placed, PlacedPart, area_models, placed_parts};
 use swtor_world::occlusion::{Box3, COLUMNS, Occluder, Occlusion, Sight, View, occluders_in_frame};
 use swtor_world::spawners::{GR2_TO_METRES, placement_turn};
@@ -19,17 +24,29 @@ use tor_vfs::Install;
 
 use crate::json;
 
-/// The viewer's camera stands this far above the feet it follows.
-const EYE_HEIGHT: f32 = 1.6;
-
-/// The viewer's window is 16:9 and its camera's vertical view 45 degrees,
-/// which is Bevy's own default, so a frame checked here is a frame it draws.
-const ASPECT: f32 = 16.0 / 9.0;
-const FOV_Y: f32 = 45.0;
-
 /// How many structures a hidden part's line names before it says how many
 /// more there are.
 const NAMED: usize = 3;
+
+/// Degrees between headings when a sweep is asked for and none is given:
+/// twenty-four ways round.
+const SWEEP_STEP: f32 = 15.0;
+
+/// How many structures a sweep's summary names.
+const TOP: usize = 5;
+
+/// What the command line asked for.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Ask<'a> {
+    pub eye: Option<&'a str>,
+    pub look: Option<&'a str>,
+    pub fov: Option<&'a str>,
+    /// Turn from the arrival point all the way round, a frame a heading.
+    pub sweep: bool,
+    /// Degrees between a sweep's headings.
+    pub step: Option<&'a str>,
+    pub json: bool,
+}
 
 /// A camera pose for the check: where the eye is, the way it looks, and its
 /// vertical field of view in degrees.
@@ -44,7 +61,7 @@ pub struct Pose {
 }
 
 /// The pose the command line asks for, or the arrival path's when it asks
-/// for none: the eye a player starts at, raised to the camera's height, and
+/// for none: the point the player's camera orbits, raised to eye height, and
 /// looking the way the arrival point is turned.
 pub fn pose(
     area: &Area,
@@ -116,6 +133,30 @@ pub fn view(pose: &Pose) -> View {
     }
 }
 
+/// `forward` turned `degrees` about the vertical, counter-clockwise seen
+/// from above, in the space the placements are in (x right, y forward, z
+/// up). Its rise or fall is kept: a sweep looks round, it does not tilt.
+pub fn turned(forward: [f32; 3], degrees: f32) -> [f32; 3] {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    [
+        forward[0] * cos - forward[1] * sin,
+        forward[0] * sin + forward[1] * cos,
+        forward[2],
+    ]
+}
+
+/// The ways a sweep looks: how far each heading is turned, and the way it
+/// looks, a step at a time all the way round from `base`.
+pub fn headings(base: [f32; 3], step: f32) -> Vec<(f32, [f32; 3])> {
+    let count = (360.0 / step).floor().max(1.0) as usize;
+    (0..count)
+        .map(|at| {
+            let turn = at as f32 * step;
+            (turn, turned(base, turn))
+        })
+        .collect()
+}
+
 /// `x,y,z` as a point or a direction.
 fn vec3(text: &str, flag: &str) -> Result<[f32; 3], String> {
     let parts: Vec<&str> = text.split(',').map(str::trim).collect();
@@ -131,38 +172,64 @@ fn vec3(text: &str, flag: &str) -> Result<[f32; 3], String> {
     Ok(out)
 }
 
-/// What one frame of the area hides, and what that costs.
-pub fn show(
-    install: &Install,
-    id: &str,
-    eye: Option<&str>,
-    look: Option<&str>,
-    fov: Option<&str>,
-    as_json: bool,
-) {
-    let (area, placed, problems) = match area_models(install, id) {
-        Ok(found) => found,
-        Err(e) => {
-            eprintln!("area {id}: {e}");
-            std::process::exit(1);
-        }
-    };
-    let pose = pose(&area, eye, look, fov).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1);
-    });
-    let parts = placed_parts(install, &placed);
-    let frame = view(&pose);
+/// Says what was asked for wrongly and stops.
+fn fail(problem: &str) -> ! {
+    eprintln!("{problem}");
+    std::process::exit(1)
+}
 
-    // The same selection and the same grid the viewer's pass builds.
-    let props: Vec<(Box3, Option<Occluder>)> = parts
-        .iter()
-        .map(|part| (part.bounds, part.occluder))
-        .collect();
-    let solid = props.iter().filter(|(_, hidden)| hidden.is_some()).count();
+/// The area, its parts, and what a frame makes of each of them: what every
+/// report this command prints is drawn from.
+struct Scene<'a> {
+    id: &'a str,
+    area: &'a Area,
+    placed: &'a [Placed],
+    parts: &'a [PlacedPart],
+    /// Each part's box and, when it is solid enough to hide what stands
+    /// behind it, the structure the pass rasteres.
+    props: &'a [(Box3, Option<Occluder>)],
+    solid: usize,
+    /// Placements whose model could not be read.
+    problems: usize,
+}
+
+impl Scene<'_> {
+    /// A part as the report names it: the model's file name and the part's
+    /// number in it.
+    fn name(&self, at: usize) -> String {
+        let part = &self.parts[at];
+        let path = &self.placed[part.placement].path;
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+        format!("{file}#{}", part.index)
+    }
+
+    /// A part's box in metres, wide by tall by deep.
+    fn size(&self, at: usize) -> [f32; 3] {
+        self.parts[at].bounds.half().map(|h| h * 2.0)
+    }
+}
+
+/// One frame's outcome.
+struct Frame {
+    /// The parts the pass hides, each with the structures that covered it,
+    /// as positions in `chosen`.
+    hidden: Vec<(usize, Vec<usize>)>,
+    /// The parts rastered as structures, in the order they went in.
+    chosen: Vec<usize>,
+    in_view: usize,
+    away: usize,
+    columns: u32,
+    rows: u32,
+    pass: Duration,
+}
+
+/// Builds one frame's grid from the box of every part solid enough to hide
+/// something, and asks it about every prop: the work the viewer's pass does
+/// each frame, on the same selection.
+fn frame(view: &View, props: &[(Box3, Option<Occluder>)]) -> Frame {
     let started = Instant::now();
-    let mut grid = Occlusion::new(frame, COLUMNS);
-    let chosen = occluders_in_frame(&frame, &props);
+    let mut grid = Occlusion::new(*view, COLUMNS);
+    let chosen = occluders_in_frame(view, props);
     for at in &chosen {
         if let Some(occluder) = props[*at].1 {
             grid.add(&occluder);
@@ -170,87 +237,136 @@ pub fn show(
     }
     let mut hidden = Vec::new();
     let (mut in_view, mut away) = (0, 0);
-    for (at, part) in parts.iter().enumerate() {
-        match grid.sight(&part.bounds) {
-            Sight::Hidden => hidden.push((at, grid.covering(&part.bounds))),
+    for (at, (bounds, _)) in props.iter().enumerate() {
+        match grid.sight(bounds) {
+            Sight::Hidden => hidden.push((at, grid.covering(bounds))),
             Sight::Visible => in_view += 1,
             Sight::OutOfFrame => away += 1,
         }
     }
-    let pass = started.elapsed();
+    Frame {
+        hidden,
+        chosen,
+        in_view,
+        away,
+        columns: grid.columns(),
+        rows: grid.rows(),
+        pass: started.elapsed(),
+    }
+}
 
-    // What covers a part is named by the part that does it.
-    let named = |covering: &[usize]| -> Vec<String> {
-        covering
-            .iter()
-            .map(|id| name(&placed, &parts, chosen[*id]))
-            .collect()
+/// What one frame hides, which structures covered it, and what it cost.
+pub fn show(install: &Install, id: &str, ask: Ask) {
+    let step = match (ask.sweep, ask.step) {
+        (false, Some(_)) => fail("--step needs --sweep"),
+        (_, None) => SWEEP_STEP,
+        (_, Some(text)) => text
+            .parse::<f32>()
+            .ok()
+            .filter(|degrees| (0.0..=360.0).contains(degrees) && *degrees > 0.0)
+            .unwrap_or_else(|| fail(&format!("--step {text}: degrees more than 0, at most 360"))),
     };
+    let (area, placed, problems) = match area_models(install, id) {
+        Ok(found) => found,
+        Err(e) => fail(&format!("area {id}: {e}")),
+    };
+    let pose = pose(&area, ask.eye, ask.look, ask.fov).unwrap_or_else(|e| fail(&e));
+    let parts = placed_parts(install, &placed);
+    let props: Vec<(Box3, Option<Occluder>)> = parts
+        .iter()
+        .map(|part| (part.bounds, part.occluder))
+        .collect();
+    let scene = Scene {
+        id,
+        area: &area,
+        placed: &placed,
+        parts: &parts,
+        props: &props,
+        solid: props.iter().filter(|(_, solid)| solid.is_some()).count(),
+        problems: problems.len(),
+    };
+    if ask.sweep {
+        sweep(&scene, &pose, step, ask.json);
+    } else {
+        single(&scene, &pose, ask.json);
+    }
+}
+
+/// The frame from one pose, part by part.
+fn single(scene: &Scene, pose: &Pose, as_json: bool) {
+    let view = view(pose);
+    let frame = frame(&view, scene.props);
+    let pass_ms = frame.pass.as_secs_f64() * 1000.0;
 
     if as_json {
-        let hidden_parts: Vec<String> = hidden
+        let hidden: Vec<String> = frame
+            .hidden
             .iter()
             .map(|(at, covering)| {
-                let bounds = parts[*at].bounds.centre();
+                let centre = scene.parts[*at].bounds.centre();
+                let covered_by: Vec<String> = covering
+                    .iter()
+                    .map(|chosen| json::str(&scene.name(frame.chosen[*chosen])))
+                    .collect();
                 format!(
                     "{{\"part\":{},\"at\":[{:.2},{:.2},{:.2}],\"covered_by\":[{}]}}",
-                    json::str(&name(&placed, &parts, *at)),
-                    bounds[0],
-                    bounds[1],
-                    bounds[2],
-                    named(covering)
-                        .iter()
-                        .map(|n| json::str(n))
-                        .collect::<Vec<_>>()
-                        .join(",")
+                    json::str(&scene.name(*at)),
+                    centre[0],
+                    centre[1],
+                    centre[2],
+                    covered_by.join(",")
                 )
             })
             .collect();
         println!(
-            "{{\"area\":{},\"placements\":{},\"parts\":{},\"solid\":{},\"rastered\":{},\"grid\":[{},{}],\"eye\":[{:.2},{:.2},{:.2}],\"forward\":[{:.4},{:.4},{:.4}],\"fov_y\":{:.2},\"pass_ms\":{:.3},\"hidden\":{},\"in_view\":{},\"off_frame\":{},\"hidden_parts\":[{}]}}",
-            json::str(id),
-            placed.len(),
-            parts.len(),
-            solid,
-            grid.occluders(),
-            grid.columns(),
-            grid.rows(),
+            "{{\"area\":{},\"placements\":{},\"parts\":{},\"solid\":{},\"rastered\":{},\"grid\":[{},{}],\"eye\":[{:.2},{:.2},{:.2}],\"forward\":[{:.4},{:.4},{:.4}],\"fov_y\":{:.2},\"aspect\":{:.3},\"pass_ms\":{:.3},\"hidden\":{},\"in_view\":{},\"off_frame\":{},\"hidden_parts\":[{}]}}",
+            json::str(scene.id),
+            scene.placed.len(),
+            scene.parts.len(),
+            scene.solid,
+            frame.chosen.len(),
+            frame.columns,
+            frame.rows,
             pose.eye[0],
             pose.eye[1],
             pose.eye[2],
-            frame.forward[0],
-            frame.forward[1],
-            frame.forward[2],
+            view.forward[0],
+            view.forward[1],
+            view.forward[2],
             pose.fov_y,
-            pass.as_secs_f64() * 1000.0,
-            hidden.len(),
-            in_view,
-            away,
-            hidden_parts.join(",")
+            view.aspect,
+            pass_ms,
+            frame.hidden.len(),
+            frame.in_view,
+            frame.away,
+            hidden.join(",")
         );
         return;
     }
 
     println!(
-        "area {} ({id}): {} placements, {} parts, {solid} solid enough to hide what stands behind them{}",
-        area.name,
-        placed.len(),
-        parts.len(),
-        if problems.is_empty() {
-            String::new()
+        "area {} ({}): {} placements, {} parts, {} solid enough to hide what stands behind them{}",
+        scene.area.name,
+        scene.id,
+        scene.placed.len(),
+        scene.parts.len(),
+        scene.solid,
+        if scene.problems > 0 {
+            format!("; {} could not be read", scene.problems)
         } else {
-            format!("; {} could not be read", problems.len())
-        }
+            String::new()
+        },
     );
     println!(
-        "view: eye ({:.1}, {:.1}, {:.1}), forward ({:.2}, {:.2}, {:.2}), {:.0} deg vertical, 16:9{}",
+        "view: eye ({:.1}, {:.1}, {:.1}), forward ({:.2}, {:.2}, {:.2}), {:.0} deg vertical, {:.3}:1{}",
         pose.eye[0],
         pose.eye[1],
         pose.eye[2],
-        frame.forward[0],
-        frame.forward[1],
-        frame.forward[2],
+        view.forward[0],
+        view.forward[1],
+        view.forward[2],
         pose.fov_y,
+        view.aspect,
         if pose.from_arrival {
             ", eye from the arrival path"
         } else {
@@ -258,35 +374,37 @@ pub fn show(
         }
     );
     println!(
-        "grid: {}x{}, {} structures rastered of the {solid} solid",
-        grid.columns(),
-        grid.rows(),
-        grid.occluders()
+        "grid: {}x{}, {} structures rastered of the {} solid",
+        frame.columns,
+        frame.rows,
+        frame.chosen.len(),
+        scene.solid
     );
     println!(
-        "pass: {:.2} ms, {} parts hidden, {} in view, {} off frame",
-        pass.as_secs_f64() * 1000.0,
-        hidden.len(),
-        in_view,
-        away
+        "pass: {pass_ms:.2} ms, {} parts hidden, {} in view, {} off frame",
+        frame.hidden.len(),
+        frame.in_view,
+        frame.away
     );
-    for (at, covering) in &hidden {
-        let centre = parts[*at].bounds.centre();
-        let names = named(covering);
-        let shown = names
+    for (at, covering) in &frame.hidden {
+        let centre = scene.parts[*at].bounds.centre();
+        let names: Vec<String> = covering
             .iter()
-            .take(NAMED)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
+            .map(|chosen| scene.name(frame.chosen[*chosen]))
+            .collect();
         let more = names.len().saturating_sub(NAMED);
         println!(
             "  {} at ({:.1}, {:.1}, {:.1}): hidden by {}{}",
-            name(&placed, &parts, *at),
+            scene.name(*at),
             centre[0],
             centre[1],
             centre[2],
-            shown,
+            names
+                .iter()
+                .take(NAMED)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
             if more > 0 {
                 format!(" and {more} more")
             } else {
@@ -296,19 +414,218 @@ pub fn show(
     }
 }
 
-/// A part as the report names it: the model's file name and the part's
-/// number in it.
-fn name(placed: &[Placed], parts: &[PlacedPart], at: usize) -> String {
-    let part = &parts[at];
-    let path = &placed[part.placement].path;
-    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    format!("{file}#{}", part.index)
+/// The frame from every way round the point, a step at a time: where the
+/// pass hides most, which structures do it, and the props it never lets
+/// through.
+fn sweep(scene: &Scene, base: &Pose, step: f32, as_json: bool) {
+    let headings = headings(base.forward, step);
+    let mut hidden_from = vec![0usize; scene.parts.len()];
+    let mut hides = vec![0usize; scene.parts.len()];
+    let mut frames = Vec::with_capacity(headings.len());
+    let mut total = Duration::ZERO;
+    for (turn, forward) in headings {
+        let view = view(&Pose { forward, ..*base });
+        let frame = frame(&view, scene.props);
+        total += frame.pass;
+        // What each structure hid this heading, and each part's count.
+        let mut by = vec![0usize; scene.parts.len()];
+        for (part, covering) in &frame.hidden {
+            hidden_from[*part] += 1;
+            for chosen in covering {
+                by[frame.chosen[*chosen]] += 1;
+            }
+        }
+        for (at, count) in by.iter().enumerate() {
+            hides[at] += count;
+        }
+        let most = by
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count > 0)
+            .max_by_key(|(_, count)| **count)
+            .map(|(at, count)| (at, *count));
+        frames.push((turn, view.forward, frame, most));
+    }
+    let pass_ms = total.as_secs_f64() * 1000.0;
+    // The structures that hid the most parts over the whole sweep, biggest
+    // first: a box too large for what it stands for hides from every way.
+    let mut coverers: Vec<usize> = (0..scene.parts.len()).filter(|at| hides[*at] > 0).collect();
+    coverers.sort_by(|a, b| hides[*b].cmp(&hides[*a]));
+    let everywhere: Vec<usize> = (0..scene.parts.len())
+        .filter(|at| hidden_from[*at] == frames.len())
+        .collect();
+
+    if as_json {
+        let headings: Vec<String> = frames
+            .iter()
+            .map(|(turn, forward, frame, most)| {
+                let most = match most {
+                    Some((at, count)) => format!(
+                        ",\"most_by\":{},\"most_by_hides\":{count}",
+                        json::str(&scene.name(*at))
+                    ),
+                    None => String::new(),
+                };
+                format!(
+                    "{{\"turn\":{turn:.1},\"forward\":[{:.4},{:.4},{:.4}],\"hidden\":{},\"in_view\":{},\"off_frame\":{},\"pass_ms\":{:.3}{most}}}",
+                    forward[0],
+                    forward[1],
+                    forward[2],
+                    frame.hidden.len(),
+                    frame.in_view,
+                    frame.away,
+                    frame.pass.as_secs_f64() * 1000.0
+                )
+            })
+            .collect();
+        let coverers: Vec<String> = coverers
+            .iter()
+            .take(TOP)
+            .map(|at| {
+                let size = scene.size(*at);
+                format!(
+                    "{{\"part\":{},\"hides\":{},\"size\":[{:.2},{:.2},{:.2}]}}",
+                    json::str(&scene.name(*at)),
+                    hides[*at],
+                    size[0],
+                    size[1],
+                    size[2]
+                )
+            })
+            .collect();
+        let everywhere: Vec<String> = everywhere
+            .iter()
+            .map(|at| json::str(&scene.name(*at)))
+            .collect();
+        println!(
+            "{{\"area\":{},\"placements\":{},\"parts\":{},\"solid\":{},\"eye\":[{:.2},{:.2},{:.2}],\"fov_y\":{:.2},\"aspect\":{:.3},\"step\":{step:.1},\"headings\":[{}],\"pass_ms\":{pass_ms:.3},\"everywhere\":[{}],\"coverers\":[{}]}}",
+            json::str(scene.id),
+            scene.placed.len(),
+            scene.parts.len(),
+            scene.solid,
+            base.eye[0],
+            base.eye[1],
+            base.eye[2],
+            base.fov_y,
+            ASPECT,
+            headings.join(","),
+            everywhere.join(","),
+            coverers.join(",")
+        );
+        return;
+    }
+
+    println!(
+        "area {} ({}): {} placements, {} parts, {} solid enough to hide what stands behind them{}",
+        scene.area.name,
+        scene.id,
+        scene.placed.len(),
+        scene.parts.len(),
+        scene.solid,
+        if scene.problems > 0 {
+            format!("; {} could not be read", scene.problems)
+        } else {
+            String::new()
+        },
+    );
+    println!(
+        "sweep: eye ({:.1}, {:.1}, {:.1}), {:.0} deg vertical, {:.3}:1, {} headings every {:.0} deg from {}",
+        base.eye[0],
+        base.eye[1],
+        base.eye[2],
+        base.fov_y,
+        ASPECT,
+        frames.len(),
+        step,
+        if base.from_arrival {
+            "the arrival's way"
+        } else {
+            "the way given"
+        }
+    );
+    for (turn, _, frame, most) in &frames {
+        println!(
+            "  +{turn:>3.0} deg: {} hidden ({} in view, {} off frame), {:.2} ms{}",
+            frame.hidden.len(),
+            frame.in_view,
+            frame.away,
+            frame.pass.as_secs_f64() * 1000.0,
+            match most {
+                Some((at, count)) => format!(", most by {} ({count})", scene.name(*at)),
+                None => String::new(),
+            }
+        );
+    }
+    let counts: Vec<usize> = frames.iter().map(|(_, _, f, _)| f.hidden.len()).collect();
+    let average = counts.iter().sum::<usize>() as f32 / counts.len().max(1) as f32;
+    let least = counts
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, count)| **count)
+        .map(|(at, _)| frames[at].0);
+    let most = counts
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, count)| **count)
+        .map(|(at, _)| frames[at].0);
+    println!(
+        "summary: {} to {} of {} hidden per heading ({average:.0} on average), least at +{:.0} deg, most at +{:.0} deg",
+        counts.iter().min().copied().unwrap_or(0),
+        counts.iter().max().copied().unwrap_or(0),
+        scene.parts.len(),
+        least.unwrap_or(0.0),
+        most.unwrap_or(0.0)
+    );
+    println!(
+        "cost: {pass_ms:.1} ms for {} frames, {:.2} ms each",
+        frames.len(),
+        pass_ms / frames.len().max(1) as f64
+    );
+    if coverers.is_empty() {
+        println!("coverers: nothing hid anything from any heading");
+    } else {
+        let named: Vec<String> = coverers
+            .iter()
+            .take(TOP)
+            .map(|at| {
+                let size = scene.size(*at);
+                format!(
+                    "{} hid {} ({:.1} x {:.1} x {:.1} m)",
+                    scene.name(*at),
+                    hides[*at],
+                    size[0],
+                    size[1],
+                    size[2]
+                )
+            })
+            .collect();
+        println!("coverers: {}", named.join(", "));
+    }
+    if !everywhere.is_empty() {
+        let more = everywhere.len().saturating_sub(TOP);
+        let named: Vec<String> = everywhere
+            .iter()
+            .take(TOP)
+            .map(|at| scene.name(*at))
+            .collect();
+        println!(
+            "everywhere: {} hidden from all {} headings{}",
+            named.join(", "),
+            frames.len(),
+            if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            }
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use fmt_swtor::area::{Path, PathPoint};
+    use fmt_swtor::math::Quat;
 
     fn area(points: Vec<PathPoint>) -> Area {
         Area {
@@ -348,10 +665,12 @@ mod tests {
             rotation: [0.0, 90.0, 0.0],
         };
         let pose = pose(&area(vec![place]), None, None, None).unwrap();
-        // Metres, and the camera's own height above the path's point.
-        assert_eq!(pose.eye, [10.0, 21.6, 30.0]);
+        // Metres, and the camera's own height above the path's point, from
+        // the one place the run and the report both read.
+        assert_eq!(pose.eye, [10.0, 20.0 + EYE_HEIGHT, 30.0]);
         assert!(pose.from_arrival);
-        assert!((pose.fov_y - FOV_Y).abs() < 1e-6);
+        assert_eq!(pose.fov_y, FOV_Y);
+        assert_eq!(view(&pose).aspect, ASPECT);
         // Turned a quarter about y, Bevy's forward (-z) points along -x.
         assert!(pose.forward[2].abs() < 1e-5, "{:?}", pose.forward);
         assert!(pose.forward[0].abs() > 0.99, "{:?}", pose.forward);
@@ -387,6 +706,65 @@ mod tests {
     }
 
     #[test]
+    fn a_sweep_turns_all_the_way_round_a_step_at_a_time() {
+        // Looking along the placements' +y, a quarter turn to the left is
+        // -x, another is -y.
+        let base = [0.0, 1.0, 0.0];
+        let quarter = turned(base, 90.0);
+        assert!(quarter[0].abs() > 0.99 && quarter[0] < 0.0, "{quarter:?}");
+        assert!(quarter[1].abs() < 1e-6, "{quarter:?}");
+        let half = turned(base, 180.0);
+        assert!(half[1] < -0.99, "{half:?}");
+        // A look with a rise keeps it.
+        assert_eq!(turned([0.0, 1.0, 0.5], 90.0)[2], 0.5);
+
+        let ways = headings(base, 90.0);
+        assert_eq!(ways.len(), 4);
+        assert_eq!(ways[0].0, 0.0);
+        assert_eq!(ways[0].1, base);
+        assert!((ways[3].0 - 270.0).abs() < 1e-5);
+        assert_eq!(headings(base, 15.0).len(), 24);
+        // A step that does not divide the circle stops before repeating it.
+        assert_eq!(headings(base, 7.0).len(), 51);
+        assert_eq!(headings(base, 360.0).len(), 1);
+    }
+
+    /// A wall across the view and a prop behind it: one frame's plumbing,
+    /// selection and all, without a GPU.
+    #[test]
+    fn a_frame_hides_what_a_structure_covers() {
+        let wall = Box3::new([-6.0, -4.0, -2.2], [6.0, 4.0, -2.0]);
+        let prop = Box3::new([-0.2, -0.2, -5.2], [0.2, 0.2, -4.8]);
+        let props = vec![
+            (prop, None),
+            (
+                wall,
+                Some(Occluder::placed(&wall, [0.0; 3], Quat::IDENTITY, [1.0; 3])),
+            ),
+        ];
+        let view = View {
+            eye: [0.0; 3],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, -1.0],
+            fov_y: FOV_Y,
+            aspect: ASPECT,
+        };
+        let one = frame(&view, &props);
+        assert_eq!(one.chosen, vec![1], "the wall is the only structure");
+        assert_eq!(one.hidden.len(), 1, "the prop behind it");
+        assert_eq!(one.hidden[0].0, 0);
+        assert_eq!(one.hidden[0].1, vec![0], "covered by the wall");
+        // The same prop, once the wall is out of the frame, is seen.
+        let aside = View {
+            forward: [1.0, 0.0, 0.0],
+            right: [0.0, 0.0, 1.0],
+            ..view
+        };
+        assert_eq!(frame(&aside, &props).hidden.len(), 0);
+    }
+
+    #[test]
     fn a_part_is_named_by_its_model_and_number() {
         let placed = vec![Placed {
             path: r"\world\areas\ship\prop.gr2".into(),
@@ -406,9 +784,20 @@ mod tests {
             placement: 0,
             index: 2,
             material: None,
-            bounds: Box3::new([0.0; 3], [1.0; 3]),
+            bounds: Box3::new([0.0; 3], [2.0, 4.0, 6.0]),
             occluder: None,
         }];
-        assert_eq!(name(&placed, &parts, 0), "prop.gr2#2");
+        let props = vec![(parts[0].bounds, None)];
+        let scene = Scene {
+            id: "ship",
+            area: &area(vec![]),
+            placed: &placed,
+            parts: &parts,
+            props: &props,
+            solid: 0,
+            problems: 0,
+        };
+        assert_eq!(scene.name(0), "prop.gr2#2");
+        assert_eq!(scene.size(0), [2.0, 4.0, 6.0]);
     }
 }

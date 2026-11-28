@@ -69,7 +69,9 @@ fn main() {
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
             title: "OpenHero viewer".into(),
-            resolution: (1280, 720).into(),
+            // The shape the occlusion pass judges from as well: `ASPECT`
+            // says how wide over tall, so the window and the report agree.
+            resolution: (play::camera::WINDOW_WIDTH, play::camera::WINDOW_HEIGHT).into(),
             ..default()
         }),
         ..default()
@@ -1710,6 +1712,13 @@ fn setup(
     let area_mode = area_play.is_some();
     commands.spawn((
         Camera3d::default(),
+        // The pass judges props from `play`'s frame, and `tor occlusion`
+        // reads the same one: said out loud rather than left to Bevy's
+        // default, so the two cannot drift.
+        Projection::Perspective(PerspectiveProjection {
+            fov: FOV_Y.to_radians(),
+            ..default()
+        }),
         Tonemapping::Reinhard,
         Transform::from_xyz(0.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
         MainCamera,
@@ -2671,7 +2680,7 @@ fn set_fov(projection: &mut Projection, degrees: f32) {
     let want = if degrees > 1.0 {
         degrees.to_radians()
     } else {
-        PerspectiveProjection::default().fov
+        FOV_Y.to_radians()
     };
     if let Projection::Perspective(p) = projection
         && (p.fov - want).abs() > 1e-4

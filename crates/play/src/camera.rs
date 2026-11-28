@@ -84,8 +84,26 @@ pub fn camera_relative(x: f32, y: f32, yaw: f32) -> (f32, f32) {
     (x * c + y * s, -x * s + y * c)
 }
 
+// The frame the viewer draws, in one place: what the occlusion pass judges
+// props from, and what `tor occlusion` checks them from, so a report cannot
+// describe a frame the run never draws.
+
 /// Height of the point the camera orbits, above the character's feet.
 pub const EYE_HEIGHT: f32 = 1.6;
+
+/// The camera's vertical field of view, in degrees. Bevy's own default is
+/// 45, said here so the viewer sets it and the report reads it.
+pub const FOV_Y: f32 = 45.0;
+
+/// Width over height of the viewer's window when it opens: 16 by 9. The
+/// window can be dragged to another shape, which the pass follows; the
+/// report has no window, so it judges this one.
+pub const ASPECT: f32 = 16.0 / 9.0;
+
+/// The window the viewer opens, in pixels: this wide, and as tall as
+/// `ASPECT` makes it, so the window's shape and the report's are one number.
+pub const WINDOW_WIDTH: u32 = 1280;
+pub const WINDOW_HEIGHT: u32 = (WINDOW_WIDTH as f32 / ASPECT) as u32;
 
 /// Where the orbit camera stands and what it looks at, in `play`'s space
 /// (metres, x right, y forward, z up): the character's feet, raised to eye
@@ -136,6 +154,24 @@ mod tests {
         let before = r.yaw;
         r.look(0.5, 10.0, false, false);
         assert!(r.yaw > before && r.pitch == -PITCH_LIMIT);
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn the_frame_the_viewer_draws_stands_where_the_report_reads_it() {
+        // With nothing behind it, the orbit camera stands on the focus, so
+        // the eye the report starts from is the viewer's own.
+        let rig = Rig {
+            distance: 0.0,
+            shoulder: 0.0,
+            ..Rig::default()
+        };
+        let (eye, _) = orbit(&rig, [1.0, 2.0, 3.0]);
+        assert_eq!(eye, [1.0, 2.0, 3.0 + EYE_HEIGHT]);
     }
 }
 
