@@ -1,78 +1,87 @@
 # OpenHero motion vocabulary.
 #
 # Abilities reuse a small set of body motions: the same overhead chop plays for
-# a dozen Knight and Warrior abilities. This file names those motions so a clip
-# can be bound once and used by every ability that shares it.
+# a dozen abilities across classes. This file names those motions, so a clip
+# can be bound once and played by every ability that shares it.
+#
+# Nothing here is game content. Names of abilities, their numbers and their
+# tooltips are in your install and are read from it; this file is our own
+# vocabulary of body motions, and the only thing in it that comes from the
+# game is the ids you fill in below.
 #
 # One motion per line, `|` separated:
 #
-#   motion id | description | representative abilities | clip
+#   motion id | what the body does | clip | abilities
 #
-# - description: what the body does, in plain words (see docs/ABILITIES.md for
-#   the per-ability version).
-# - representative abilities: examples, not the full list. An ability that
-#   reads like one of these belongs to that motion. Mirror abilities share the
-#   motion, so only one side's name is given.
-# - clip: empty (`-`) until it is bound. Clip names come from the player's own
-#   install and change between patches, so they are never shipped: fill this in
-#   from your install (path, or name hash) and the same motion plays for every
-#   ability above. Bodies with a single blade and dual wield use the same clip;
-#   the off-hand motion is absent rather than different.
+# - what the body does: our own plain words. It is a description to match
+#   clips against, not data.
+# - clip: empty (`-`) until it is bound. Clip names come from your own install
+#   and change between patches, so they are never shipped: fill this in from
+#   your install (path, or name hash) and the same motion plays for every
+#   ability bound to it. Bodies with a single blade and dual wields use the
+#   same clip; the off-hand motion is absent rather than different.
+# - abilities: empty (`-`) until it is bound, then the abilities that play this
+#   motion, named as your install names them (`abl.…`), comma separated. They
+#   are hashed on load exactly as a rotation hashes one, so a motion is keyed
+#   by the id your install gives the ability, never by a name typed from
+#   memory. An ability that reads like one of the motions below belongs to it;
+#   mirror abilities on the other faction share the motion, so bind one side or
+#   both.
 #
-# Casts, channels and instants are properties of the ability, not the motion:
+# Casts, channels and instants are properties of an ability, not the motion:
 # most motions below can be used by any of the three, and the clip is what
 # decides how long it runs.
 
 # --- melee (Knight, Warrior, Shadow, Assassin) ---------------------------
 
-motion.melee.chop | One heavy saber cut, overhead or diagonal, ending low | Slash, Overhead Slash, Concentrated Slice, Furious Strike | -
-motion.melee.combo | Several rapid saber strikes from a planted stance | Blade Barrage, Ravage, Zealous Strike, Double Strike | -
-motion.melee.sweep | A wide horizontal arc, or a full turn with the blade out | Cyclone Slash, Sweeping Slash, Whirling Blow, Lacerate | -
-motion.melee.slam | The weapon driven point-first into the ground, shockwave out | Force Sweep, Smash, Vengeful Slam, Vigilant Thrust | -
-motion.melee.thrust | A forward stab or impale, blade held in the target | Impale, Gore, Lance, Shadow Strike, Backstab | -
-motion.melee.kick | A kick from the standing leg, no weapon | Force Kick, Spinning Kick, Dirty Kick, Debilitate | -
-motion.melee.bash | Hilt, gauntlet or weapon butt across the target | Hilt Bash, Backhand, Stockstrike, Blaster Whip | -
-motion.melee.throw | The saber hurled spinning, then caught | Dispatch, Saber Throw, Twin Saber Throw, Whirling Blade | -
-motion.melee.leap | A leap onto the target, striking as it lands | Force Leap, Force Charge, Zealous Leap, Obliterate | -
-motion.melee.dash | A low forward dash or roll, weapon trailing | Blade Blitz, Mad Dash, Hightail It, Scamper | -
-motion.melee.guard | The blade held in a warding guard, glowing | Saber Ward, Saber Reflect, Rebuke, Deflection | -
-motion.melee.counter | A short deflecting flick into a counter-cut | Riposte | -
+motion.melee.chop | One heavy saber cut, overhead or diagonal, ending low | - | -
+motion.melee.combo | Several rapid saber strikes from a planted stance | - | -
+motion.melee.sweep | A wide horizontal arc, or a full turn with the blade out | - | -
+motion.melee.slam | The weapon driven point-first into the ground, shockwave out | - | -
+motion.melee.thrust | A forward stab or impale, blade held in the target | - | -
+motion.melee.kick | A kick from the standing leg, no weapon | - | -
+motion.melee.bash | Hilt, gauntlet or weapon butt across the target | - | -
+motion.melee.throw | The saber hurled spinning, then caught | - | -
+motion.melee.leap | A leap onto the target, striking as it lands | - | -
+motion.melee.dash | A low forward dash or roll, weapon trailing | - | -
+motion.melee.guard | The blade held in a warding guard, glowing | - | -
+motion.melee.counter | A short deflecting flick into a counter-cut | - | -
 
 # --- Force (Consular, Inquisitor) ---------------------------------------
 
-motion.force.push | Both palms thrust out, a cone of force leaving the hands | Force Wave, Overload, Force Push, Concussion Charge | -
-motion.force.pull | A hand snapped back, dragging the target across the floor | Force Pull, Harpoon, Grapple, Rescue | -
-motion.force.grip | Hand closed or raised, holding the target still | Force Stasis, Force Choke, Force Lift, Whirlwind | -
-motion.force.blast | A single bolt or fist of Force thrown from the hand | Project, Shock, Blade Storm, Focused Burst | -
-motion.force.lightning | One lightning strike, arm extended | Lightning Strike, Lightning Bolt, Chain Lightning, Thundering Blast | -
-motion.force.channel | A sustained stream from both hands, arms shaking | Force Lightning, Telekinetic Throw, Depredating Volts, Cascading Debris | -
-motion.force.storm | Arms overhead, a ground point erupting repeatedly | Force Storm, Forcequake | -
-motion.force.field | Hands pushed down, a pool on the floor that drains or heals | Death Field, Force in Balance, Salvation, Revivification | -
-motion.force.heal | A steady beam or channel of healing light | Deliverance, Dark Infusion, Healing Trance, Innervate | -
-motion.force.barrier | A bubble sealed around self or ally, arms crossed | Force Barrier, Static Barrier, Force Armor, Resilience | -
-motion.force.buff | A stance change or raised blade, auras out to the group | Zen, Berserk, Transcendence, Mental Alacrity, Force Valor | -
-motion.force.purge | A sharp shrug, arms flung wide, a burst of light | Resolute, Unleash, Force of Will, Unbreakable Will | -
-motion.force.taunt | A beckoning gesture or a shout with the blade raised | Taunt, Challenging Call, Mind Control | -
-motion.force.stealth | A crouch and a fade to a translucent shimmer | Stealth, Force Camouflage, Force Cloak, Cloaking Screen | -
+motion.force.push | Both palms thrust out, a cone of force leaving the hands | - | -
+motion.force.pull | A hand snapped back, dragging the target across the floor | - | -
+motion.force.grip | Hand closed or raised, holding the target still | - | -
+motion.force.blast | A single bolt or fist of Force thrown from the hand | - | -
+motion.force.lightning | One lightning strike, arm extended | - | -
+motion.force.channel | A sustained stream from both hands, arms shaking | - | -
+motion.force.storm | Arms overhead, a ground point erupting repeatedly | - | -
+motion.force.field | Hands pushed down, a pool on the floor that drains or heals | - | -
+motion.force.heal | A steady beam or channel of healing light | - | -
+motion.force.barrier | A bubble sealed around self or ally, arms crossed | - | -
+motion.force.buff | A stance change or raised blade, auras out to the group | - | -
+motion.force.purge | A sharp shrug, arms flung wide, a burst of light | - | -
+motion.force.taunt | A beckoning gesture or a shout with the blade raised | - | -
+motion.force.stealth | A crouch and a fade to a translucent shimmer | - | -
 
 # --- Tech (Trooper, Bounty Hunter, Smuggler, Agent) ---------------------
 
-motion.tech.shot | One aimed or braced shot | Snipe, Aimed Shot, Charged Bolts, Rail Shot | -
-motion.tech.auto | Sustained fire that holds the trigger down | Full Auto, Unload, Speed Shot, Suppressive Fire | -
-motion.tech.grenade | An underhand lob of a device or canister | Thermal Grenade, Plasma Grenade, Assault Plastique, Incendiary Grenade | -
-motion.tech.missile | A missile launched from the wrist or shoulder | Tracer Missile, Missile Blast, Heatseeker Missiles | -
-motion.tech.flame | A cone of flame swept across the front | Flame Sweep, Searing Wave, Firestorm, Immolate | -
-motion.tech.zap | A dart, shock or net fired from the gauntlet | Electro Dart, Neural Surge, Carbonize, Electro Net | -
-motion.tech.shield | A personal field snapping on over the armour | Reactive Shield, Energy Shield, Shield Probe, Defense Screen | -
-motion.tech.move | A jet or rocket move: backwards, forwards or into a charge | Rocket Out, Jet Charge, Storm, Propulsion Round | -
-motion.tech.cover | Down behind cover, blaster up | Take Cover, Crouch, Hunker Down, Entrench | -
-motion.tech.stealth | The stealth field folding the body away | Stealth, Cloaking Screen, Smuggle, Disappearing Act | -
-motion.tech.heal | A beam, probe or cloud of kolto | Healing Scan, Medical Probe, Kolto Waves, Kolto Bomb | -
-motion.tech.inject | An injector or stim pressed to a neck or thigh | Bacta Infusion, Kolto Infusion, Stim Boost, Slow-release Medpac | -
-motion.tech.scan | A scanner pass that cleanses or reveals | Diagnostic Scan, Field Aid, Toxin Scan, Triage | -
-motion.tech.revive | Kneeling to shock an ally back up | Onboard AED, Emergency Medical Probe, Resuscitation Probe | -
-motion.tech.deploy | A device, probe, drone or field projector set down | Stealth Scan, Diversion, Scrambling Field, Riot Gas | -
+motion.tech.shot | One aimed or braced shot | - | -
+motion.tech.auto | Sustained fire that holds the trigger down | - | -
+motion.tech.grenade | An underhand lob of a device or canister | - | -
+motion.tech.missile | A missile launched from the wrist or shoulder | - | -
+motion.tech.flame | A cone of flame swept across the front | - | -
+motion.tech.zap | A dart, shock or net fired from the gauntlet | - | -
+motion.tech.shield | A personal field snapping on over the armour | - | -
+motion.tech.move | A jet or rocket move: backwards, forwards or into a charge | - | -
+motion.tech.cover | Down behind cover, blaster up | - | -
+motion.tech.stealth | The stealth field folding the body away | - | -
+motion.tech.heal | A beam, probe or cloud of kolto | - | -
+motion.tech.inject | An injector or stim pressed to a neck or thigh | - | -
+motion.tech.scan | A scanner pass that cleanses or reveals | - | -
+motion.tech.revive | Kneeling to shock an ally back up | - | -
+motion.tech.deploy | A device, probe, drone or field projector set down | - | -
 
 # --- none ----------------------------------------------------------------
 
-motion.none | No animation: a passive, or a buff with a UI-only effect | Dual Wield, Shii-Cho Form, Centering, Spotter | -
+motion.none | No animation: a passive, or a buff with a UI-only effect | - | -

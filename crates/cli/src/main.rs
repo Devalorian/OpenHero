@@ -13,7 +13,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or every way round; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or every way round; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor ability <abl.…|short name|id> [--json] (one ability's cooldown, costs, range, animation and damage, from your install)\n  tor companions [--json] [--lang en-us] (the companion records your install names, with their on-screen names)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
     );
     std::process::exit(2)
 }
@@ -49,6 +49,121 @@ fn dds(install: &Install, path: &str) {
             );
         }
     }
+}
+
+/// `tor ability <abl.…|short name|id>`: one ability's numbers as the install
+/// holds them, so the catalog behind the sim can be checked on a real game
+/// before anything is built on it. Nothing is printed from a table in the
+/// repo: every number here comes from the object it names.
+fn ability(install: &Install, spec: &str, as_json: bool) {
+    // The one walk that also indexes ability names; nothing else wants them.
+    let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(install);
+    let a = match swtor_world::abilities::find(install, &catalog, spec) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+    };
+    let motions = play::motion::Motions::parse(play::motion::MOTIONS_TEXT).unwrap_or_default();
+    let motion = motions.of_ability(a.id);
+    let number = |v: Option<f32>| v.map_or_else(|| "null".to_string(), |x| format!("{x}"));
+    if as_json {
+        let damage: Vec<String> = a
+            .damage
+            .iter()
+            .map(|d| {
+                format!(
+                    "{{\"coefficient\":{},\"standard_health_min\":{},\"standard_health_max\":{},\"amount_modifier\":{}}}",
+                    d.coefficient, d.standard_health_min, d.standard_health_max, d.amount_modifier
+                )
+            })
+            .collect();
+        println!(
+            "{{\"name\":{},\"id\":\"{:016x}\",\"cooldown_seconds\":{},\"force_cost\":{},\"action_point_cost\":{},\"max_range_metres\":{},\"animation\":{},\"damage\":[{}],\"motion\":{}}}",
+            json::str(&a.name),
+            a.id.0,
+            number(a.numbers.cooldown_seconds),
+            number(a.numbers.force_cost),
+            number(a.numbers.action_point_cost),
+            number(a.numbers.max_range_metres),
+            a.numbers
+                .animation
+                .as_deref()
+                .map_or_else(|| "null".to_string(), json::str),
+            damage.join(","),
+            motion.map_or_else(|| "null".to_string(), |m| json::str(&m.id)),
+        );
+        return;
+    }
+    let mut facts: Vec<String> = Vec::new();
+    match a.cooldown_ms() {
+        Some(ms) => facts.push(format!("cooldown {} s", ms as f32 / 1000.0)),
+        None => facts.push("no cooldown".to_string()),
+    }
+    if let Some((what, amount)) = a.cost() {
+        facts.push(format!("{amount} {what}"));
+    }
+    match a.numbers.max_range_metres {
+        Some(metres) => facts.push(format!("range {metres} m")),
+        None => facts.push("no range limit".to_string()),
+    }
+    if let Some(animation) = &a.numbers.animation {
+        facts.push(format!("animation {animation:?}"));
+    }
+    facts.push(match a.damage.len() {
+        0 => "no direct-damage action".to_string(),
+        1 => "1 direct-damage action".to_string(),
+        n => format!("{n} direct-damage actions"),
+    });
+    println!("{} ({:#018x}): {}", a.name, a.id.0, facts.join(", "));
+    for d in &a.damage {
+        println!(
+            "  damage: coefficient {}, standard health {}..{}, amount modifier {}",
+            d.coefficient, d.standard_health_min, d.standard_health_max, d.amount_modifier
+        );
+    }
+    match motion {
+        Some(m) => println!("  motion {}: {}", m.id, m.about),
+        None => println!(
+            "  no motion bound: bind it in data/abilities/motions.txt as {}",
+            a.name
+        ),
+    }
+}
+
+/// `tor companions`: the roster as the install names it, `npc.companion.*`,
+/// with each one's on-screen name from its own string table.
+fn companions(install: &Install, language: &str, as_json: bool) {
+    let catalog = swtor_world::catalog::PrototypeCatalog::new(install);
+    let roster = swtor_world::companions::read(install, &catalog, language);
+    if as_json {
+        let rows: Vec<String> = roster
+            .companions
+            .iter()
+            .map(|c| {
+                format!(
+                    "{{\"record\":{},\"class\":{},\"display\":{}}}",
+                    json::str(&c.record),
+                    json::str(&c.class),
+                    c.display
+                        .as_deref()
+                        .map_or_else(|| "null".to_string(), json::str),
+                )
+            })
+            .collect();
+        println!("[{}]", rows.join(","));
+        return;
+    }
+    for c in &roster.companions {
+        println!(
+            "{} | {} | {}",
+            c.record,
+            c.display.as_deref().unwrap_or("-"),
+            c.class
+        );
+    }
+    println!("{} companion records", roster.companions.len());
 }
 
 fn open(names: Option<&str>) -> Install {
@@ -238,6 +353,21 @@ fn main() {
         Some("dds") => {
             let path = args.get(1).unwrap_or_else(|| usage());
             dds(&open(flag("--names")), path);
+        }
+        Some("ability") => {
+            let spec = args.get(1).unwrap_or_else(|| usage());
+            ability(
+                &open(flag("--names")),
+                spec,
+                args.iter().any(|a| a == "--json"),
+            );
+        }
+        Some("companions") => {
+            companions(
+                &open(flag("--names")),
+                flag("--lang").unwrap_or("en-us"),
+                args.iter().any(|a| a == "--json"),
+            );
         }
         Some("scan") => {
             scan(&open(flag("--names")));

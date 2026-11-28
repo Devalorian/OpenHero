@@ -400,15 +400,17 @@ smaller bar where one button stands for a group of abilities that do the same
 thing for the player, while every ability still exists in the sim.
 
 - **One button, the best member.** Pressing an umbrella uses the
-  highest-priority ready ability in its group — the `group` field of
-  `data/abilities/catalog.txt` — with the same information the one-button
-  rotation uses (`play::rotation`), scoped to that group. Nothing is merged in
-  the sim: what fires is a real ability with its own id, cost, cooldown and
-  animation.
+  highest-priority ready ability in its group — the umbrella group the
+  install's own ability catalog (`swtor_world::abilities`) gives it — with the
+  same information the one-button rotation uses (`play::rotation`), scoped to
+  that group. Nothing is merged in the sim: what fires is a real ability with
+  its own id, cost, cooldown and animation.
 - **Groups are by player-facing output**, not by name: single-target damage,
   area damage, damage over time, execute, interrupt, control, defence, taunt,
   the kinds of healing, cleanse, mobility, stealth, cover, threat, resource,
-  group buff. The taxonomy in the catalog is a first pass, to tune in play.
+  group buff. The taxonomy is ours, a first pass to tune in play; a group is
+  filled in from the install's own fields once the fields that tell one kind
+  of effect from another are identified, never from a written list.
 - **The bar shows the representative.** An umbrella icon shows the ability that
   would fire and its cooldown, so the player still reads real state; with
   nothing in the group ready it greys out. The mode's own slot count is
@@ -419,9 +421,9 @@ thing for the player, while every ability still exists in the sim.
 - **Why it stays honest.** It is an input filter like the rotation: it chooses
   which ability to use and never changes what the ability does, so co-op peers
   on faithful bars get identical results.
-- Built on the catalog (`play::catalog`) and per-group priority lists, which can
-  reuse the rotation text format with a `group` header instead of a
-  `discipline`.
+- Built on the install's ability catalog (`swtor_world::abilities`) and
+  per-group priority lists, which can reuse the rotation text format with a
+  `group` header instead of a `discipline`.
 
 Not started; recorded now so ability data keeps the grouping it will need.
 
@@ -447,15 +449,16 @@ alternative is Dragon Age: Origins' camp: the player standing in the middle of
 a backdrop, the unlocked followers spaced out around them, each one clickable.
 
 - **Who appears.** Only the companions this character has unlocked, read from
-  `data/abilities/companions.txt` (`play::companions`). The same roster the
-  party and role code use, so the screen adds no state of its own.
+  the install's own `npc.companion.*` records (`swtor_world::companions`). The
+  same roster the party and role code use, so the screen adds no state of its
+  own.
 - **Placement.** Angles and distances are settings (§2), with a fallback ring
   that spaces however many there are. Past the count a ring comfortably holds,
   the backdrop pans or pages rather than shrinking everyone.
 - **Selecting.** Click a companion and they are selected for use: they turn to
-  face the camera, play the motion their role and weapon give them
-  (`data/abilities/motions.txt`, with the clip from the player's install), and
-  speak their bark.
+  face the camera, play the motion bound to their abilities
+  (`data/abilities/motions.txt`, keyed by the ids the install gives the
+  abilities, with the clip from the player's install), and speak their bark.
 - **The bark is the line they already speak when summoned**, taken from the
   player's install, so no audio is shipped and no new dialogue is written. It
   plays on selection, every time: that is the confirmation the click worked.

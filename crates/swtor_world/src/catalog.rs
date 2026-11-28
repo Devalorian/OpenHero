@@ -141,7 +141,22 @@ impl PrototypeCatalog {
     pub fn index_name(&mut self, name: &str, id: u64) {
         self.by_name.insert(name.to_string(), id);
     }
+    /// The install's names, for the viewer and the area tools: every record
+    /// kind they ask for by name, but not the ~131,000 ability names, which
+    /// none of them looks up.
     pub fn new(install: &tor_vfs::Install) -> Self {
+        Self::build(install, false)
+    }
+
+    /// As [`new`](Self::new), and also indexes `abl` names, for the ability
+    /// reader ([`crate::abilities`]), which is the one caller that looks an
+    /// ability up by name. The walk is the same; only the ability names are
+    /// extra, so a run that does not read abilities pays nothing for them.
+    pub fn with_abilities(install: &tor_vfs::Install) -> Self {
+        Self::build(install, true)
+    }
+
+    fn build(install: &tor_vfs::Install, abilities: bool) -> Self {
         let mut by_name = HashMap::new();
         let mut bucket_names = HashMap::new();
         let mut objects_by_id = HashMap::new();
@@ -202,10 +217,14 @@ impl PrototypeCatalog {
                 // These are the records asked for by name: the spawner chain,
                 // `hyd` placeable programs, `cnv` (some conversations are in
                 // buckets, not prototypes) and `stg` (a conversation's stage).
-                if !matches!(
+                // `abl` names are indexed only when the ability reader asked
+                // for them: there are far more of them than of the rest, and
+                // the viewer and the area tools never look one up.
+                let wanted = matches!(
                     node.kind(),
                     "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv" | "stg"
-                ) {
+                ) || (abilities && node.kind() == "abl");
+                if !wanted {
                     continue;
                 }
                 bucket_names.entry(node.name.to_string()).or_insert(record);
@@ -274,6 +293,23 @@ impl PrototypeCatalog {
     pub fn name_by_id(&self, install: &tor_vfs::Install, id: u64) -> Option<String> {
         let record = *self.objects_by_id.get(&id)?;
         record.name_in(&record.bucket_bytes(install).ok()?).ok()
+    }
+
+    /// The records whose name starts with `prefix`, sorted and without
+    /// duplicates: a whole kind of record, such as the companion roster
+    /// (`npc.companion.`), from the catalog's one walk of the install.
+    pub fn names_starting_with(&self, prefix: &str) -> Vec<String> {
+        let prefix = prefix.to_ascii_lowercase();
+        let mut out: Vec<String> = self
+            .by_name
+            .keys()
+            .chain(self.bucket_names.keys())
+            .filter(|name| name.to_ascii_lowercase().starts_with(&prefix))
+            .cloned()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// The records whose last name part is `wanted`, sorted and without

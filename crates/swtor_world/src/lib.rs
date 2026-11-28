@@ -3,9 +3,11 @@
 //! head a record resolves to. The viewer and the `tor` command both use it,
 //! so a report and a running game agree on what the files say.
 
+pub mod abilities;
 pub mod appearance;
 pub mod areas;
 pub mod catalog;
+pub mod companions;
 pub mod materials;
 pub mod models;
 pub mod occlusion;

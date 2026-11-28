@@ -77,6 +77,12 @@ Against `swtor_main_systemgenerated_gom_1.tor` (whole) and samples of
   prototypes): 656,518 objects decode (131,100 abilities, 123,839 items,
   51,634 NPCs, 10,407 conversations, 8,767 quests...); 845 don't (mostly
   `pth` paths). 6,956,534 fields agree with the schema's type; none differ.
+- **The ability catalog** (`swtor_world::abilities`): an ability is keyed by
+  its own `abl.…` name and carries only what the fields above verify —
+  cooldown, Force or action-point cost, range, animation and its
+  direct-damage actions. Class, discipline, activation and tooltip text have
+  no identified field, so the catalog does not claim them. `tor ability`
+  prints one ability from a real install.
 - **Field meanings** (`fmt_swtor::gom::known`): four Jedi abilities' ids
   equal their Global IDs on Jedipedia's database; their tooltip cooldown,
   Force or Focus cost and range (looked up by hand) are each exactly one

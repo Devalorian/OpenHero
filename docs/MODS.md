@@ -314,15 +314,15 @@ applied first and the explicit `set` wins, reported as a notice.
 
 ## 5. Data patches
 
-OpenHero's own text data — `data/abilities/catalog.txt`, `motions.txt`,
-`companions.txt`, `data/bosses/catalog.txt`, rotations — is compiled in with
-`include_str!`, so today's override folder cannot reach it at all. A
-package's `data/` folder is meant to close that gap the same way overlays
+OpenHero's own text data — the motion vocabulary, rotations, control profiles
+— is compiled in or saved as text, and none of it is game content: an ability's
+name, numbers and tooltip are read from the player's install at run time. A
+package's `data/` folder is meant to close the gap the same way overlays
 close it for records: **a patch against the compiled default, not a whole
 replacement file.**
 
 The grammar is the overlay grammar with different targets (`record` becomes
-the entry being patched: an ability id, a companion name, a rotation name),
+the entry being patched: an ability id, a motion, a rotation name),
 so a mod changes an ability's group or a rotation's priority order in a few
 lines, and a stale patch is noticed instead of replacing the default
 outright. Not specified field by field here; it waits until the combat
@@ -330,9 +330,10 @@ catalog is settled enough to say what is safe to patch (`docs/DESIGN.md` §16
 wants the catalog's groups kept for this).
 
 Worth saying plainly: this section is the one that makes a *feature* a mod.
-Tuning a rotation, an ability's numbers or a boss's behaviour is already
-text; once `data/` patches exist, such a feature ships as a package and is
-an example of the format at the same time. The behaviour around those
+A rotation is already text, and an ability's numbers are the install's own and
+are patched at the record (with an overlay), never copied into `data/`; once
+`data/` patches exist, such a feature ships as a package and is an example of
+the format at the same time. The behaviour around those
 numbers — the one-button rotation, the action style's block and stagger
 (§7), umbrella abilities (§16) — stays engine Rust behind a `sim::Rules`
 option, because a folder of data cannot invent a rule.
