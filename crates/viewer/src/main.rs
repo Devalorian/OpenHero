@@ -26,6 +26,9 @@
 //! game's humanoid skeleton (`OPENHERO_SKELETON` names another).
 //! `OPENHERO_IDLE_CLIP` and `OPENHERO_WALK_CLIP` supply separate idle and
 //! movement clips; without them, `OPENHERO_CLIP` is used for both.
+//!
+//! `OPENHERO_APPEARANCE=<npc.…|npp.…>` dresses a stand-in beside the
+//! mannequin with that NPC's own head, read from the install.
 
 // Bevy's queries spell out their filters; that is how it is meant to read.
 #![allow(clippy::type_complexity)]
@@ -585,6 +588,7 @@ fn show_area(
     animation: Option<Res<AnimationSet>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
 ) {
     let Some(area_play) = area_play else {
         return;
@@ -682,17 +686,66 @@ fn show_area(
                     let animation = animation
                         .as_ref()
                         .map(|set| std::sync::Arc::new((**set).clone()));
+                    let mut heads = 0;
+                    let head_index = viewer::appearance::head_index(&install);
                     for spawner in &spawners {
-                        if spawner.kind == viewer::model::SpawnerKind::Creature {
-                            spawn_area_npc(
-                                &mut commands,
-                                &mut meshes,
-                                &mut materials,
-                                animation.clone(),
-                                spawner,
-                            );
+                        if spawner.kind != viewer::model::SpawnerKind::Creature {
+                            continue;
                         }
+                        let head =
+                            viewer::appearance::appearance_for_spawner(&install, &catalog, spawner)
+                                .and_then(|appearance| match &head_index {
+                                    Ok(index) => {
+                                        fmt_swtor::appearance::head_from(&appearance, index)
+                                    }
+                                    Err(e) => Err(e.clone()),
+                                })
+                                .map_err(|e| {
+                                    game.log.push(format!("appearance {}: {e}", spawner.name));
+                                })
+                                .ok()
+                                .and_then(|head| {
+                                    match head_assets(
+                                        &install,
+                                        &head,
+                                        &mut meshes,
+                                        &mut materials,
+                                        &mut images,
+                                    ) {
+                                        Ok(assets) => {
+                                            let material = head
+                                                .material
+                                                .as_deref()
+                                                .map(file_name)
+                                                .unwrap_or("no material");
+                                            game.log.push(format!(
+                                                "appearance {}: {} head {} ({material})",
+                                                spawner.name,
+                                                head.body_type,
+                                                file_name(&head.mesh)
+                                            ));
+                                            heads += 1;
+                                            Some(assets)
+                                        }
+                                        Err(e) => {
+                                            game.log
+                                                .push(format!("appearance {}: {e}", spawner.name));
+                                            None
+                                        }
+                                    }
+                                });
+                        spawn_area_npc(
+                            &mut commands,
+                            &mut meshes,
+                            &mut materials,
+                            animation.clone(),
+                            spawner,
+                            head,
+                        );
                     }
+                    game.log.push(format!(
+                        "appearance: {heads} creature heads from the install"
+                    ));
                     game.log.push(format!(
                         "area {}: {creatures} creature spawners placed, {placeables} conversational placeables, {linked} linked to conversations",
                         area.name
@@ -711,6 +764,79 @@ fn show_area(
     }
 }
 
+/// A resolved head's meshes and material, ready to attach to a body.
+struct HeadAssets {
+    meshes: Vec<Handle<Mesh>>,
+    material: Handle<StandardMaterial>,
+}
+
+/// The file name of an install path, for a log line.
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// A head's meshes and material, read from the player's install: the head
+/// model, any attachment models, and the material the index names with its
+/// diffuse texture (decoded here, never stored).
+fn head_assets(
+    install: &tor_vfs::Install,
+    head: &viewer::appearance::Head,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> Result<HeadAssets, String> {
+    let read = |path: &str| -> Result<Vec<u8>, String> {
+        install
+            .read(path)
+            .ok_or_else(|| format!("{} is not in the install", file_name(path)))?
+            .map(|bytes| bytes.to_vec())
+            .map_err(|e| e.to_string())
+    };
+    let model = fmt_swtor::gr2::read(&read(&head.mesh)?).map_err(|e| e.to_string())?;
+    let mut pieces: Vec<Handle<Mesh>> = viewer::model::meshes(&model)
+        .into_iter()
+        .map(|(_, mesh)| meshes.add(mesh))
+        .collect();
+    if pieces.is_empty() {
+        return Err(format!("{} has no meshes", file_name(&head.mesh)));
+    }
+    for attachment in &head.attachments {
+        let Ok(bytes) = read(attachment) else {
+            continue;
+        };
+        let Ok(model) = fmt_swtor::gr2::read(&bytes) else {
+            continue;
+        };
+        pieces.extend(
+            viewer::model::meshes(&model)
+                .into_iter()
+                .map(|(_, mesh)| meshes.add(mesh)),
+        );
+    }
+    let mut material = StandardMaterial {
+        base_color: Color::srgb(0.62, 0.5, 0.44),
+        perceptual_roughness: 0.75,
+        ..default()
+    };
+    if let Some(path) = &head.material {
+        let text = String::from_utf8_lossy(&read(path)?).into_owned();
+        if let Ok(mat) = fmt_swtor::mat::Material::read(&text) {
+            if let Some(diffuse) = mat.diffuse() {
+                let texture = fmt_swtor::mat::full_path(diffuse);
+                if let Ok(bytes) = read(&texture) {
+                    if let Ok(image) = viewer::dds::image(&bytes) {
+                        material.base_color_texture = Some(images.add(image));
+                    }
+                }
+            }
+        }
+    }
+    Ok(HeadAssets {
+        meshes: pieces,
+        material: materials.add(material),
+    })
+}
+
 /// A placeholder body for a spawner the area data places. The client-side
 /// area files carry no NPC model reference, so the anchor and its name are
 /// what matter here.
@@ -720,6 +846,7 @@ fn spawn_area_npc(
     materials: &mut Assets<StandardMaterial>,
     animation: Option<std::sync::Arc<AnimationSet>>,
     spawner: &viewer::model::Spawner,
+    head: Option<HeadAssets>,
 ) {
     let gold = materials.add(StandardMaterial {
         base_color: Color::srgb(0.72, 0.58, 0.3),
@@ -736,7 +863,7 @@ fn spawn_area_npc(
                 AreaNpc,
             ))
             .id();
-        attach_animated_body(commands, meshes, set, root, gold);
+        attach_animated_body(commands, meshes, set, root, gold, head);
         return;
     }
     let dark = materials.add(StandardMaterial {
@@ -745,7 +872,7 @@ fn spawn_area_npc(
         ..default()
     });
     let torso = meshes.add(Cuboid::new(0.42, 0.6, 0.28));
-    let head = meshes.add(Cuboid::new(0.24, 0.22, 0.22));
+    let face_cube = meshes.add(Cuboid::new(0.24, 0.22, 0.22));
     let leg = meshes.add(Cuboid::new(0.12, 0.68, 0.16));
     let arm = meshes.add(Cuboid::new(0.1, 0.55, 0.1));
     commands
@@ -761,11 +888,28 @@ fn spawn_area_npc(
                 MeshMaterial3d(gold.clone()),
                 Transform::from_xyz(0.0, 1.0, 0.0),
             ));
-            p.spawn((
-                Mesh3d(head),
-                MeshMaterial3d(gold.clone()),
-                Transform::from_xyz(0.0, 1.45, 0.0),
-            ));
+            match head {
+                Some(head) => {
+                    let HeadAssets {
+                        meshes: pieces,
+                        material,
+                    } = head;
+                    for mesh in pieces {
+                        p.spawn((
+                            Mesh3d(mesh),
+                            MeshMaterial3d(material.clone()),
+                            Transform::from_xyz(0.0, 1.45, 0.0),
+                        ));
+                    }
+                }
+                None => {
+                    p.spawn((
+                        Mesh3d(face_cube),
+                        MeshMaterial3d(gold.clone()),
+                        Transform::from_xyz(0.0, 1.45, 0.0),
+                    ));
+                }
+            }
             p.spawn((
                 Mesh3d(meshes.add(Cuboid::new(0.18, 0.05, 0.02))),
                 MeshMaterial3d(dark.clone()),
@@ -1026,6 +1170,7 @@ fn load_animations(
     mut game: ResMut<Game>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
 ) {
     let env = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
     let fallback = env("OPENHERO_CLIP");
@@ -1095,7 +1240,71 @@ fn load_animations(
         ))
         .id();
     let paint = materials.add(Color::srgb(0.85, 0.55, 0.2));
-    attach_animated_body(&mut commands, &mut meshes, set, root, paint);
+    attach_animated_body(&mut commands, &mut meshes, set.clone(), root, paint, None);
+    spawn_dressed_standin(
+        &mut commands,
+        &mut game,
+        &mut meshes,
+        &mut materials,
+        &mut images,
+        &set,
+    );
+}
+
+/// `OPENHERO_APPEARANCE=<npc.…|npp.…>`: a humanoid stand-in beside the
+/// mannequin wearing that NPC's own head, resolved from the install. It is
+/// the same shared appearance record an area NPC uses, so a humanoid whose
+/// area is not loaded can still be looked at.
+fn spawn_dressed_standin(
+    commands: &mut Commands,
+    game: &mut Game,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    set: &std::sync::Arc<AnimationSet>,
+) {
+    let Ok(name) = std::env::var("OPENHERO_APPEARANCE") else {
+        return;
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    let Some(root) = tor_vfs::Install::find() else {
+        game.log.push("appearance: no game install found".into());
+        return;
+    };
+    let install = match tor_vfs::Install::open(&root) {
+        Ok(i) => i,
+        Err(e) => return game.log.push(format!("appearance: {e}")),
+    };
+    let catalog = viewer::talk::PrototypeCatalog::new(&install);
+    let head = match viewer::appearance::head_for_record(&install, &catalog, name) {
+        Ok(head) => head,
+        Err(e) => return game.log.push(format!("appearance {name}: {e}")),
+    };
+    game.log.push(format!(
+        "appearance {name}: {} head {} ({})",
+        head.body_type,
+        file_name(&head.mesh),
+        head.material
+            .as_deref()
+            .map(file_name)
+            .unwrap_or("no material")
+    ));
+    match head_assets(&install, &head, meshes, materials, images) {
+        Ok(assets) => {
+            let body = commands
+                .spawn((
+                    Transform::from_translation(to_bevy([250, 0, 0])),
+                    Visibility::Inherited,
+                ))
+                .id();
+            let skin = materials.add(Color::srgb(0.3, 0.34, 0.4));
+            attach_animated_body(commands, meshes, set.clone(), body, skin, Some(assets));
+        }
+        Err(e) => game.log.push(format!("appearance {name}: {e}")),
+    }
 }
 
 /// Give one root a block per skeleton joint and the shared clip playback.
@@ -1105,9 +1314,10 @@ fn attach_animated_body(
     set: std::sync::Arc<AnimationSet>,
     root: Entity,
     material: Handle<StandardMaterial>,
+    head: Option<HeadAssets>,
 ) {
     let block = meshes.add(Cuboid::new(0.05, 0.05, 0.05));
-    let bones = set
+    let bones: Vec<Entity> = set
         .skeleton
         .skeleton
         .iter()
@@ -1119,6 +1329,27 @@ fn attach_animated_body(
             bone
         })
         .collect();
+    // A real head sits on the skeleton's head joint, so it moves with the
+    // body; without a head joint it stands where a head would be.
+    if let Some(head) = head {
+        let joint = set
+            .skeleton
+            .skeleton
+            .iter()
+            .position(|bone| bone.name.eq_ignore_ascii_case("Head"));
+        let parent = joint.and_then(|i| bones.get(i).copied()).unwrap_or(root);
+        let at = if joint.is_some() {
+            Transform::IDENTITY
+        } else {
+            Transform::from_xyz(0.0, 1.5, 0.0)
+        };
+        for mesh in head.meshes {
+            let piece = commands
+                .spawn((Mesh3d(mesh), MeshMaterial3d(head.material.clone()), at))
+                .id();
+            commands.entity(parent).add_child(piece);
+        }
+    }
     commands.entity(root).insert(AnimatedBody {
         set,
         bones,
@@ -1245,7 +1476,7 @@ fn setup(
             .filter(|_| u.id == PLAYER)
             .map(|set| std::sync::Arc::new((**set).clone()));
         if let Some(set) = animated {
-            attach_animated_body(&mut commands, &mut meshes, set, root, material);
+            attach_animated_body(&mut commands, &mut meshes, set, root, material, None);
         } else {
             commands
                 .entity(root)

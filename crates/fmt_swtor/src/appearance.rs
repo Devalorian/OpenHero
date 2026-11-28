@@ -1,0 +1,688 @@
+//! SWTOR's appearance records: one record for an NPC's look (an `npp.`
+//! spec) and the `art/dynamic` indexes that turn its model ids into meshes
+//! and materials.
+//!
+//! The record is shared on purpose: an NPC's `npp.` spec, the player
+//! character's own choices and a restyle override all describe the same
+//! thing — a body type and a list of slots, each with a model id, a
+//! material index and attachment indices — so they use this one type. Only
+//! the source differs, and the player's and an override's come from our
+//! own data rather than the install.
+//!
+//! **An `npp.` record's fields** (ids from the GOM's field list):
+//!
+//! | field | id | holds |
+//! |---|---|---|
+//! | `nppBodyType` | …5952330048 | the body type, `bfn`, `bmaf`, … |
+//! | `nppAppearanceSlotList` | …1694070062 | one entry per slot |
+//! | `appAppearanceSlotType` | …1694070054 | the slot, as a reference to an `appSlot…` |
+//! | `appAppearanceSlotModelID` | …1694070055 | model id |
+//! | `appAppearanceSlotMaterialIndex` | …1694070056 | material index, -1 for none |
+//! | `appAppearanceSlotAttachments` | …1694070057 | attachment indices |
+//! | `appAppearanceSlotHuePrimary` | …1694070058 | garment hue [not read yet] |
+//! | `appAppearanceSlotHueSecondary` | …1694070059 | garment hue [not read yet] |
+//!
+//! Slot entries may be embedded, or references to `appAppearanceSlot`
+//! objects, so reading takes a [`Names`] lookup: it names a slot type (a
+//! reference to `appSlotHead` and its like) and, for references, supplies
+//! the slot's fields.
+//!
+//! **An index (`resources/art/dynamic/<slot>/index.xml`)** maps model ids
+//! to a base mesh and material files. Its element names are the game's own
+//! (`appModelIndexTemplate`, `appModelData`), so reading does not depend on
+//! them: a model record is the element that holds a `.gr2` and whose
+//! children do not, its model id is the number before the mesh name, and
+//! each material is a `.mat` under it with the index beside it. Paths in an
+//! index are relative to that index's folder.
+
+use crate::gom::fields::{Field, Fields, Value};
+use crate::mat::{MatError, read_xml};
+
+/// `nppBodyType`: the body type an appearance is built for.
+pub const BODY_TYPE: u64 = 4611686025952330048;
+/// `nppAppearanceSlotList`: one entry per appearance slot.
+pub const SLOT_LIST: u64 = 4611686031694070062;
+/// `appAppearanceSlotType`: the slot a slot entry describes.
+const SLOT_TYPE: u64 = 4611686031694070054;
+/// `appAppearanceSlotModelID`: the model id in a slot.
+const SLOT_MODEL: u64 = 4611686031694070055;
+/// `appAppearanceSlotMaterialIndex`: the material index in a slot.
+const SLOT_MATERIAL: u64 = 4611686031694070056;
+/// `appAppearanceSlotAttachments`: the attachment indices in a slot.
+const SLOT_ATTACHMENTS: u64 = 4611686031694070057;
+
+/// What reading an appearance needs from the object database: the name of
+/// a referenced object (a slot type, a body type), and for slot entries
+/// held as references, their fields.
+pub trait Names {
+    /// The FQN a reference names, if it is in the database.
+    fn name(&self, _id: u64) -> Option<String> {
+        None
+    }
+
+    /// A referenced object's fields, if the caller can supply them.
+    fn fields(&self, _id: u64) -> Option<Vec<Field>> {
+        None
+    }
+}
+
+/// A lookup that knows no names: for records whose slots are embedded and
+/// whose slot types are written as names already.
+pub struct Unknown;
+
+impl Names for Unknown {}
+
+/// One appearance slot: what goes in it, and which variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Slot {
+    /// Ours, stable: the game's slot type without its prefix, lower case
+    /// (`head`, `hair`, `skincolor`, `haircolor`, `eyecolor`,
+    /// `complexion`, `facepaint`, and the gear slots).
+    pub slot: String,
+    /// The model id the slot's index knows.
+    pub model: u32,
+    /// The material index in that model's entry, when it names one.
+    pub material: Option<u32>,
+    /// Attachment indices, resolved through the same index.
+    pub attachments: Vec<u32>,
+}
+
+/// One character's or NPC's look: a body type and its slots. Shared by
+/// NPCs (read from `npp.` records), the player character and restyle
+/// overrides, which supply the same fields from our own data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Appearance {
+    /// The body type the slots were built for (`bfn`, `bmaf`, …).
+    pub body_type: String,
+    pub slots: Vec<Slot>,
+}
+
+impl Appearance {
+    /// Reads an `npp.` record's fields. Slot entries may be embedded
+    /// objects or references `lookup` can resolve.
+    pub fn read(fields: &Fields, lookup: &dyn Names) -> Result<Self, String> {
+        let value = field(&fields.fields, BODY_TYPE)
+            .ok_or_else(|| "appearance has no body type".to_string())?;
+        let body_type = body_type(value, lookup)
+            .ok_or_else(|| format!("appearance body type {value:?} is not a name"))?;
+        let value = field(&fields.fields, SLOT_LIST)
+            .ok_or_else(|| "appearance has no slot list".to_string())?;
+        let entries =
+            list(value).ok_or_else(|| "appearance slot list is not a list".to_string())?;
+        let mut slots = vec![];
+        for entry in entries {
+            let slot = match entry {
+                Value::Object(fields) => read_slot(fields, lookup)?,
+                Value::Ref(id) | Value::Ref2(id) => read_slot(&referenced(lookup, *id)?, lookup)?,
+                Value::Int(id) | Value::Enum(id) => {
+                    let id = u64::try_from(*id).map_err(|_| "negative slot reference")?;
+                    read_slot(&referenced(lookup, id)?, lookup)?
+                }
+                other => return Err(format!("appearance slot is {other:?}")),
+            };
+            slots.push(slot);
+        }
+        Ok(Self { body_type, slots })
+    }
+
+    /// The slot with our name for it (`head`, `hair`, …).
+    pub fn slot(&self, name: &str) -> Option<&Slot> {
+        self.slots.iter().find(|slot| slot.slot == name)
+    }
+
+    /// The head slot: the model a face is built from.
+    pub fn head(&self) -> Option<&Slot> {
+        self.slot("head")
+    }
+}
+
+fn referenced(lookup: &dyn Names, id: u64) -> Result<Vec<Field>, String> {
+    lookup
+        .fields(id)
+        .ok_or_else(|| format!("slot {id:#018x} is not readable"))
+}
+
+fn read_slot(fields: &[Field], lookup: &dyn Names) -> Result<Slot, String> {
+    let type_id = field(fields, SLOT_TYPE)
+        .and_then(id_of)
+        .ok_or_else(|| "slot has no type".to_string())?;
+    let slot = lookup
+        .name(type_id)
+        .map(|name| slot_name(&name))
+        .unwrap_or_else(|| format!("slot{type_id}"));
+    let model = field(fields, SLOT_MODEL)
+        .and_then(number)
+        .and_then(u32_of)
+        .ok_or_else(|| format!("slot {slot} has no model id"))?;
+    let material = field(fields, SLOT_MATERIAL)
+        .and_then(number)
+        .and_then(u32_of);
+    let attachments = field(fields, SLOT_ATTACHMENTS)
+        .and_then(list)
+        .map(|items| items.iter().filter_map(number).filter_map(u32_of).collect())
+        .unwrap_or_default();
+    Ok(Slot {
+        slot,
+        model,
+        material,
+        attachments,
+    })
+}
+
+/// A slot type's name without its `appSlot` prefix and separators, lower
+/// case: `appSlotHairColor`, `app.slot.hair_color` and `haircolor` all
+/// become `haircolor`.
+pub fn slot_name(raw: &str) -> String {
+    let leaf = raw.rsplit(['.', '/', '\\']).next().unwrap_or(raw);
+    let lower = leaf.to_ascii_lowercase().replace('_', "");
+    lower
+        .strip_prefix("appslot")
+        .or_else(|| lower.strip_prefix("slot"))
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&lower)
+        .to_string()
+}
+
+/// A body type's name as the install writes it: the leaf of a reference,
+/// lower case.
+pub fn body_type_name(raw: &str) -> String {
+    let leaf = raw.rsplit(['.', '/', '\\']).next().unwrap_or(raw);
+    leaf.to_ascii_lowercase()
+}
+
+fn body_type(value: &Value, lookup: &dyn Names) -> Option<String> {
+    match value {
+        Value::Str(name) => Some(body_type_name(name)),
+        Value::Ref(id) | Value::Ref2(id) => lookup.name(*id).map(|name| body_type_name(&name)),
+        Value::Int(id) | Value::Enum(id) => {
+            let id = u64::try_from(*id).ok()?;
+            lookup.name(id).map(|name| body_type_name(&name))
+        }
+        _ => None,
+    }
+}
+
+fn field<'a>(fields: &'a [Field], id: u64) -> Option<&'a Value> {
+    fields.iter().find(|f| f.id == id).map(|f| &f.value)
+}
+
+fn list(value: &Value) -> Option<&Vec<Value>> {
+    match value {
+        Value::List(items) => Some(items),
+        _ => None,
+    }
+}
+
+fn number(value: &Value) -> Option<i64> {
+    match value {
+        Value::Int(n) | Value::Enum(n) => Some(*n),
+        Value::Ref(id) | Value::Ref2(id) => i64::try_from(*id).ok(),
+        _ => None,
+    }
+}
+
+fn id_of(value: &Value) -> Option<u64> {
+    match value {
+        Value::Ref(id) | Value::Ref2(id) => Some(*id),
+        Value::Int(n) | Value::Enum(n) => u64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+fn u32_of(value: i64) -> Option<u32> {
+    u32::try_from(value).ok()
+}
+
+/// A resolved head: everything needed to put the game's own face on an
+/// NPC (or, later, the player). Shared like [`Appearance`] itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Head {
+    /// The body type the appearance is built for (`bfn`, `bmaf`, …).
+    pub body_type: String,
+    /// The head slot as the appearance gave it.
+    pub slot: Slot,
+    /// The head's mesh, an install path.
+    pub mesh: String,
+    /// The head's material, an install path, when the index names one.
+    pub material: Option<String>,
+    /// Attachment meshes, install paths.
+    pub attachments: Vec<String>,
+}
+
+/// The head an appearance's head slot names, through an index already
+/// read. An appearance with no head slot (a creature's whole model is its
+/// face) says which slots it does have.
+pub fn head_from(appearance: &Appearance, index: &Index) -> Result<Head, String> {
+    let slot = appearance.head().ok_or_else(|| {
+        format!(
+            "appearance {} has no head slot (slots: {})",
+            appearance.body_type,
+            appearance
+                .slots
+                .iter()
+                .map(|s| s.slot.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
+    let slot = slot.clone();
+    let mesh = index
+        .mesh(slot.model)
+        .ok_or_else(|| format!("head model {} is not in the head index", slot.model))?;
+    let material = index.material(slot.model, slot.material);
+    let attachments = slot
+        .attachments
+        .iter()
+        .filter_map(|id| index.mesh(*id))
+        .collect();
+    Ok(Head {
+        body_type: appearance.body_type.clone(),
+        slot,
+        mesh,
+        material,
+        attachments,
+    })
+}
+
+/// One model in an `art/dynamic` index: its mesh and the materials that
+/// variant can take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexEntry {
+    pub model: u32,
+    /// The mesh file, relative to the index's folder.
+    pub mesh: String,
+    /// Material index and file, relative to the index's folder. The file
+    /// is empty when the entry names a material index but no `.mat`.
+    pub materials: Vec<(u32, String)>,
+}
+
+/// An `art/dynamic/<slot>/index.xml`: model ids to meshes and materials.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Index {
+    /// The folder the index sits in, as an install path
+    /// (`resources/art/dynamic/head`).
+    pub folder: String,
+    pub entries: Vec<IndexEntry>,
+}
+
+impl Index {
+    /// Reads an index's XML. `folder` is where it sits, which is what its
+    /// relative paths are relative to.
+    pub fn read(folder: &str, xml: &str) -> Result<Self, MatError> {
+        let root = read_xml(xml)?;
+        let folder = folder.trim_end_matches('/').to_ascii_lowercase();
+        let mut found: Vec<IndexEntry> = vec![];
+        collect(&root, &mut vec![], &mut found);
+        let mut entries: Vec<IndexEntry> = vec![];
+        for entry in found {
+            if !entries.iter().any(|e| e.model == entry.model) {
+                entries.push(entry);
+            }
+        }
+        Ok(Self { folder, entries })
+    }
+
+    pub fn entry(&self, model: u32) -> Option<&IndexEntry> {
+        self.entries.iter().find(|entry| entry.model == model)
+    }
+
+    /// The install path of a model's mesh.
+    pub fn mesh(&self, model: u32) -> Option<String> {
+        let entry = self.entry(model)?;
+        Some(path(&self.folder, &entry.mesh))
+    }
+
+    /// The install path of a model's material: the one with `index`, or the
+    /// entry's only material when it names none or the index is unknown.
+    pub fn material(&self, model: u32, index: Option<u32>) -> Option<String> {
+        let entry = self.entry(model)?;
+        let file = match index {
+            Some(wanted) => entry
+                .materials
+                .iter()
+                .find(|(i, file)| *i == wanted && !file.is_empty())
+                .map(|(_, file)| file)
+                // A model with one material has no other variant to take,
+                // whatever index the slot names.
+                .or_else(|| {
+                    (entry.materials.len() == 1).then(|| &entry.materials[0].1)
+                }),
+            None => entry.materials.first().map(|(_, file)| file),
+        }?;
+        (!file.is_empty()).then(|| path(&self.folder, file))
+    }
+}
+
+/// Every model record in the document: for each `.gr2` text, the nearest
+/// ancestor that has a model id before it.
+fn collect<'a>(
+    element: &'a crate::mat::Element,
+    ancestors: &mut Vec<&'a crate::mat::Element>,
+    out: &mut Vec<IndexEntry>,
+) {
+    let own = element.text.trim();
+    if own.to_ascii_lowercase().ends_with(".gr2") {
+        for ancestor in ancestors.iter().rev() {
+            let mut texts = vec![];
+            leaves(ancestor, &mut texts);
+            let Some(mesh_at) = texts.iter().position(|text| text.trim() == own) else {
+                continue;
+            };
+            let Some(model) = texts[..mesh_at]
+                .iter()
+                .rev()
+                .find_map(|text| text.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let mut materials = vec![];
+            materials_below(ancestor, &mut materials);
+            out.push(IndexEntry {
+                model,
+                mesh: own.to_string(),
+                materials,
+            });
+            return;
+        }
+        return;
+    }
+    ancestors.push(element);
+    for child in &element.children {
+        collect(child, ancestors, out);
+    }
+    ancestors.pop();
+}
+
+fn leaves<'a>(element: &'a crate::mat::Element, out: &mut Vec<&'a str>) {
+    let text = element.text.trim();
+    if !text.is_empty() {
+        out.push(text);
+    }
+    for child in &element.children {
+        leaves(child, out);
+    }
+}
+
+/// The materials of a model record: each element that holds a `.mat` and
+/// the number beside it, not descending into a file element that holds the
+/// `.mat` alone.
+fn materials_below(element: &crate::mat::Element, out: &mut Vec<(u32, String)>) {
+    let mut texts = vec![];
+    leaves(element, &mut texts);
+    if !texts
+        .iter()
+        .any(|text| text.to_ascii_lowercase().ends_with(".mat"))
+    {
+        return;
+    }
+    let mut deeper = false;
+    for child in &element.children {
+        let mut child_texts = vec![];
+        leaves(child, &mut child_texts);
+        let holds_mat = child_texts
+            .iter()
+            .any(|text| text.to_ascii_lowercase().ends_with(".mat"));
+        if holds_mat && child_texts.len() > 1 {
+            deeper = true;
+            materials_below(child, out);
+        }
+    }
+    if deeper {
+        return;
+    }
+    let Some(at) = texts
+        .iter()
+        .position(|text| text.to_ascii_lowercase().ends_with(".mat"))
+    else {
+        return;
+    };
+    let index = texts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != at)
+        .find_map(|(_, text)| text.parse::<u32>().ok())
+        .unwrap_or(0);
+    out.push((index, texts[at].trim().to_string()));
+}
+
+/// A file an index names, as an install path: relative to `folder` unless
+/// it already names a resources path.
+pub fn path(folder: &str, file: &str) -> String {
+    let file = file.replace('\\', "/");
+    let file = file.trim_start_matches('/').to_ascii_lowercase();
+    if file.starts_with("resources/") {
+        file
+    } else {
+        format!("{}/{}", folder.trim_end_matches('/'), file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(id: u64, value: Value) -> Field {
+        Field { id, kind: 2, value }
+    }
+
+    struct Named;
+
+    impl Names for Named {
+        fn name(&self, id: u64) -> Option<String> {
+            (id == 7).then(|| "appSlotHead".to_string())
+        }
+    }
+
+    fn slot_entry() -> Value {
+        Value::Object(vec![
+            field(SLOT_TYPE, Value::Ref(7)),
+            field(SLOT_MODEL, Value::Int(1_000_970)),
+            field(SLOT_MATERIAL, Value::Int(1_583_915)),
+            field(SLOT_ATTACHMENTS, Value::List(vec![Value::Int(12)])),
+        ])
+    }
+
+    #[test]
+    fn reads_a_body_type_and_its_slots() {
+        let npp = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                field(BODY_TYPE, Value::Str("bfn".into())),
+                field(SLOT_LIST, Value::List(vec![slot_entry()])),
+            ],
+        };
+        let a = Appearance::read(&npp, &Named).unwrap();
+        assert_eq!(a.body_type, "bfn");
+        let head = a.head().unwrap();
+        assert_eq!(head.slot, "head");
+        assert_eq!(head.model, 1_000_970);
+        assert_eq!(head.material, Some(1_583_915));
+        assert_eq!(head.attachments, [12]);
+    }
+
+    #[test]
+    fn a_missing_material_index_is_no_material() {
+        let entry = Value::Object(vec![
+            field(SLOT_TYPE, Value::Ref(7)),
+            field(SLOT_MODEL, Value::Int(5)),
+            field(SLOT_MATERIAL, Value::Int(-1)),
+        ]);
+        let npp = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                field(BODY_TYPE, Value::Str("bmaf".into())),
+                field(SLOT_LIST, Value::List(vec![entry])),
+            ],
+        };
+        let a = Appearance::read(&npp, &Named).unwrap();
+        assert_eq!(a.head().unwrap().material, None);
+        assert!(a.head().unwrap().attachments.is_empty());
+    }
+
+    #[test]
+    fn an_appearance_without_a_body_type_says_so() {
+        let npp = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![field(SLOT_LIST, Value::List(vec![slot_entry()]))],
+        };
+        assert!(
+            Appearance::read(&npp, &Named)
+                .unwrap_err()
+                .contains("body type")
+        );
+    }
+
+    #[test]
+    fn slot_names_lose_their_prefix() {
+        assert_eq!(slot_name("appSlotHead"), "head");
+        assert_eq!(slot_name("appSlotHairColor"), "haircolor");
+        assert_eq!(slot_name("app.slot.eye_color"), "eyecolor");
+        assert_eq!(slot_name("head"), "head");
+        assert_eq!(body_type_name("npp.body_type.bfn"), "bfn");
+    }
+
+    const INDEX: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<appModelIndexTemplate>
+  <appModelData>
+    <appModelSlotType>head</appModelSlotType>
+    <ModelID>1000970</ModelID>
+    <BaseFile>head_human_bfn_asian_a02.gr2</BaseFile>
+    <Materials>
+      <Material>
+        <MaterialIndex>1583915</MaterialIndex>
+        <File>head_human_asian_a02c01_f.mat</File>
+      </Material>
+      <Material>
+        <MaterialIndex>1583916</MaterialIndex>
+        <File>head_human_asian_a02c02_f.mat</File>
+      </Material>
+    </Materials>
+  </appModelData>
+  <appModelData>
+    <ModelID>1000971</ModelID>
+    <BaseFile>head_human_bfn_bald_a01.gr2</BaseFile>
+    <Materials>
+      <Material>
+        <MaterialIndex>42</MaterialIndex>
+        <File>head_human_bald_a01.mat</File>
+      </Material>
+    </Materials>
+  </appModelData>
+</appModelIndexTemplate>
+"#;
+
+    #[test]
+    fn an_index_maps_model_ids_to_meshes_and_materials() {
+        let index = Index::read("resources/art/dynamic/head", INDEX).unwrap();
+        assert_eq!(index.entries.len(), 2);
+        assert_eq!(
+            index.mesh(1_000_970).unwrap(),
+            "resources/art/dynamic/head/head_human_bfn_asian_a02.gr2"
+        );
+        assert_eq!(
+            index.material(1_000_970, Some(1_583_916)).unwrap(),
+            "resources/art/dynamic/head/head_human_asian_a02c02_f.mat"
+        );
+        // An index the entry does not carry falls back to its only material.
+        assert_eq!(
+            index.material(1_000_971, Some(9)).unwrap(),
+            "resources/art/dynamic/head/head_human_bald_a01.mat"
+        );
+        // No material named: the entry's first.
+        assert_eq!(
+            index.material(1_000_970, None).unwrap(),
+            "resources/art/dynamic/head/head_human_asian_a02c01_f.mat"
+        );
+        assert!(index.mesh(3).is_none());
+    }
+
+    const HEAD_INDEX: &str = r#"<appModelIndexTemplate>
+  <appModelData>
+    <ModelID>1000970</ModelID>
+    <BaseFile>head_human_bfn_asian_a02.gr2</BaseFile>
+    <Materials>
+      <Material>
+        <MaterialIndex>1583915</MaterialIndex>
+        <File>head_human_asian_a02c01_f.mat</File>
+      </Material>
+    </Materials>
+  </appModelData>
+  <appModelData>
+    <ModelID>3053962</ModelID>
+    <BaseFile>hair_human_bfn_a01.gr2</BaseFile>
+  </appModelData>
+</appModelIndexTemplate>
+"#;
+
+    fn head_appearance() -> Appearance {
+        Appearance {
+            body_type: "bfn".into(),
+            slots: vec![Slot {
+                slot: "head".into(),
+                model: 1_000_970,
+                material: Some(1_583_915),
+                attachments: vec![3_053_962],
+            }],
+        }
+    }
+
+    #[test]
+    fn a_head_slot_resolves_to_its_mesh_and_material() {
+        let index = Index::read("resources/art/dynamic/head", HEAD_INDEX).unwrap();
+        let head = head_from(&head_appearance(), &index).unwrap();
+        assert_eq!(head.body_type, "bfn");
+        assert_eq!(
+            head.mesh,
+            "resources/art/dynamic/head/head_human_bfn_asian_a02.gr2"
+        );
+        assert_eq!(
+            head.material.unwrap(),
+            "resources/art/dynamic/head/head_human_asian_a02c01_f.mat"
+        );
+        assert_eq!(
+            head.attachments,
+            ["resources/art/dynamic/head/hair_human_bfn_a01.gr2"]
+        );
+    }
+
+    #[test]
+    fn an_appearance_without_a_head_slot_names_the_slots_it_has() {
+        let a = Appearance {
+            body_type: "wampa".into(),
+            slots: vec![Slot {
+                slot: "creature".into(),
+                model: 1,
+                material: None,
+                attachments: vec![],
+            }],
+        };
+        let index = Index::read("resources/art/dynamic/head", HEAD_INDEX).unwrap();
+        let error = head_from(&a, &index).unwrap_err();
+        assert!(error.contains("no head slot"), "{error}");
+        assert!(error.contains("creature"), "{error}");
+    }
+
+    #[test]
+    fn a_head_the_index_does_not_know_is_an_error() {
+        let mut a = head_appearance();
+        a.slots[0].model = 42;
+        let index = Index::read("resources/art/dynamic/head", HEAD_INDEX).unwrap();
+        let error = head_from(&a, &index).unwrap_err();
+        assert!(error.contains("42"), "{error}");
+    }
+
+    #[test]
+    fn index_paths_are_install_paths() {
+        assert_eq!(
+            path("resources/art/dynamic/head", "sub\\x.gr2"),
+            "resources/art/dynamic/head/sub/x.gr2"
+        );
+        assert_eq!(
+            path("resources/art/dynamic/head", "/resources/art/x.mat"),
+            "resources/art/x.mat"
+        );
+    }
+}

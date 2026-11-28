@@ -11,6 +11,8 @@
 //! | `stg` | stages: camera marks (pos, rot, fov, framed actors), actor marks | scene setups |
 //! | `gr2` | Granny models, skeletons, animations | engine-neutral mesh/skeleton/clip |
 //! | `mat` | XML materials | shader + texture bindings |
+//! | `appearance` | `npp.` appearance specs, `art/dynamic` indexes | slots, meshes, materials |
+//! | `dds` | DDS textures (DXT1, DXT5, 32-bit) | RGBA pixels |
 //! | `area` | area and room `.dat`, terrain | placed rooms and objects |
 //! | `acb` | per-conversation voice containers (`bnk2/*.acb`) | named `.wem` slices |
 //! | `wwise` | Wwise containers (`.bnk`, `.wem`) | audio streams |
@@ -19,8 +21,10 @@
 
 // Readers written: no game data needed to build or test.
 pub mod acb;
+pub mod appearance;
 pub mod area;
 pub mod cnv;
+pub mod dds;
 pub mod facefx;
 pub mod gom;
 pub mod gr2;

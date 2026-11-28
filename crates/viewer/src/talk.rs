@@ -135,7 +135,10 @@ impl PrototypeCatalog {
                 // These are the records the spawner chain asks for. `hyd`
                 // supplies placeable programs and `cnv` is included because
                 // a few conversations are stored in buckets, not prototypes.
-                if !matches!(node.kind(), "npc" | "plc" | "spn" | "enc" | "hyd" | "cnv") {
+                if !matches!(
+                    node.kind(),
+                    "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv"
+                ) {
                     continue;
                 }
                 let Some((data_at, header_ids)) = node.layout else {
@@ -167,7 +170,8 @@ impl PrototypeCatalog {
         }
     }
 
-    fn fields_by_name(&self, install: &tor_vfs::Install, name: &str) -> Result<Fields, String> {
+    /// A record by name, decoded.
+    pub fn fields_by_name(&self, install: &tor_vfs::Install, name: &str) -> Result<Fields, String> {
         if let Some(hash) = self.by_name.get(name) {
             let bytes = install
                 .read_hash(*hash)
@@ -184,7 +188,9 @@ impl PrototypeCatalog {
             .fields(install)
     }
 
-    fn fields_and_name_by_id(
+    /// A record and its name, by id: from the catalog's buckets, else from
+    /// the prototypes the install keeps by id.
+    pub fn fields_and_name_by_id(
         &self,
         install: &tor_vfs::Install,
         id: u64,
@@ -202,6 +208,24 @@ impl PrototypeCatalog {
         let name = node.name.to_string();
         let fields = node.decode().map_err(|e| e.to_string())?;
         Ok((name, fields))
+    }
+
+    /// The record a spawner's data names, after any encounter slot.
+    pub fn spawner_record(
+        &self,
+        install: &tor_vfs::Install,
+        spawner: &Spawner,
+    ) -> Result<Fields, String> {
+        let source = InstallSource {
+            catalog: self,
+            install,
+        };
+        spawner_fields_from(&source, spawner)
+    }
+
+    /// The name of an object the catalog indexed, by id.
+    pub fn name_by_id(&self, id: u64) -> Option<&str> {
+        self.bucket_ids.get(&id).map(String::as_str)
     }
 
     /// A conversation by name (`cnv....`) or by 16-hex-digit id.

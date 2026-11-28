@@ -140,6 +140,15 @@ voiced from your install where its conversation has its own voice bank. Lines sh
 their number and length unless `OPENHERO_CNV_TEXT=1`, which shows the
 text and the speakers' names from your install. `tor cnv` shows a conversation's whole structure. `tor area <area id>` reads and checks an area's files.
 
+Creature spawners also get their own faces from your install: an NPC's
+record names an `npp.` appearance, whose head slot resolves through
+`resources/art/dynamic/head/index.xml` to the head's mesh and material, and
+the real head goes on the body at the skeleton's head joint. Textures are
+decoded from the install and never stored. `OPENHERO_APPEARANCE=<npc. or
+npp. name>` dresses a stand-in beside the mannequin with any NPC's head, and
+`cargo run -p viewer --example appearance_probe -- <name>` prints what one
+resolves to: body type, every slot, and the head's files.
+
 ## Mods: the override folder
 
 Put loose files in OpenHero's override folder and they replace the game's

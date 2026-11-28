@@ -402,7 +402,9 @@ colours with the same interface as section 15, and save the result as an
 override in the mod folder, so it applies whenever that NPC appears.
 The edit is keyed by the NPC's (or its appearance's) id, written in our
 own small override format next to the game's files rather than inside
-them, and removed by deleting it. Ties into sections 14 (the editor's
+them, and removed by deleting it. What an override holds is the same
+`Appearance` record the player character uses, so the two share one
+format. Ties into sections 14 (the editor's
 output is the override folder) and 15 (the same appearance and dye
 tools).
 
@@ -498,6 +500,13 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    whose slots carry a model id; each body-part folder under
    `/resources/art/dynamic/` has an index mapping model ids to a base
    mesh, attachments and materials (in the `art_dynamic` archives).
+   That lookup is one shared record, `fmt_swtor::appearance::Appearance`:
+   a body type and its slots, whichever source they come from — an NPC's
+   `npp.` spec, the player character's own choices (§9) or a restyle
+   override (§17). `viewer::appearance` resolves an NPC's head slot to
+   the install's own mesh and material, and the viewer puts it on the
+   NPC at the skeleton's head joint; `cargo run -p viewer --example
+   appearance_probe -- npc.…` prints what one NPC resolves to.
    The conversation itself reads: `tor cnv <name>` walks its nodes, links,
    speakers and lines (`--text` prints the lines from the player's
    install). The viewer finds it (`OPENHERO_CNV`) and picks its start
