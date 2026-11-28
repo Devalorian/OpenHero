@@ -12,6 +12,7 @@ publish = false
 tor_vfs = { path = "crates/tor_vfs" }
 fmt_swtor = { path = "crates/fmt_swtor" }
 swtor_prep = { path = "crates/swtor_prep" }
+swtor_world = { path = "crates/swtor_world" }
 input = { path = "crates/input" }
 play = { path = "crates/play" }
 sim = { path = "crates/sim" }

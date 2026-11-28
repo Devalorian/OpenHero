@@ -1,0 +1,743 @@
+//! The object database as one walk: prototype and bucket records, by name
+//! and by id, so a spawner's chain, an NPC's appearance and a
+//! conversation's objects are lookups rather than walks of the install.
+//!
+//! Moved from the viewer so the `tor` command can resolve the same data
+//! without a window (and without the renderer's dependencies).
+
+use fmt_swtor::cnv::Conversation;
+use fmt_swtor::gom::fields::{Fields, Value};
+use fmt_swtor::gom::{bucket, prototype};
+use fmt_swtor::qst::Quest;
+use fmt_swtor::stg;
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use crate::spawners::{Spawner, SpawnerKind};
+
+/// Field ids in the spawner -> record -> conversation chain. These are
+/// data-model ids, not names or viewer-specific paths.
+pub const SPAWNED_FQN: u64 = 0x4000_0049_b78d_6eec;
+pub const SPAWNED_ID: u64 = 0x4000_000a_731c_d8ba;
+pub const SPAWNER_ROWS: u64 = 0x4000_0002_aa61_0ec0;
+pub const ENCOUNTER_SPAWNERS: u64 = 0x4000_0003_d9a5_2ab9;
+pub const NPC_CONVERSATION: u64 = 0x4000_03d2_f6bc_02c2;
+pub const CONVERSATION_NAME: u64 = 0x4000_0000_24c9_7989;
+pub const PLACEABLE_CONVERSATION: u64 = 0x4000_0000_f082_7b5d;
+pub const PLACEABLE_PROGRAM: u64 = 0x4000_000a_4fa1_4a25;
+pub const HYD_EVENTS: u64 = 0x4000_0001_e389_e2e3;
+pub const HYD_ACTION: u64 = 0x4000_0001_e534_6fa0;
+pub const HYD_ARGUMENT: u64 = 0x4000_0001_e534_6faf;
+pub const HYD_EVENT_GROUPS: u64 = 0x4000_0001_e52e_3b17;
+pub const HYD_GROUP_CONDITION: u64 = 0x4000_0001_e52e_4395;
+pub const HYD_GROUP_ACTIONS: u64 = 0x4000_0001_e52e_42ef;
+pub const HYD_GUARDS: [u64; 3] = [
+    0x4000_0002_9e1f_7013,
+    0x4000_0002_a918_9c1a,
+    0x4000_0034_bc12_6750,
+];
+
+#[derive(Default)]
+pub struct PrototypeCatalog {
+    by_name: HashMap<String, u64>,
+    /// Objects held inside `PBUK` buckets, by their full FQN. The bucket is
+    /// read again on lookup; keeping only its hash and the record's slice
+    /// avoids copying all of `global` into the catalog.
+    bucket_names: HashMap<String, BucketRecord>,
+    /// Every named bucket object by id, whatever its kind: a conversation's
+    /// speakers and the quests it checks are found here, in this same walk,
+    /// not by walking the install again when one opens.
+    objects_by_id: HashMap<u64, BucketRecord>,
+}
+
+/// Where one field record sits inside its bucket: the bucket entry hash, the
+/// record's compressed payload range, and its name. `data_at` is used for the
+/// field stream's padding; `header_ids` is the record's id count.
+#[derive(Clone, Copy)]
+struct BucketRecord {
+    bucket: u64,
+    raw_at: u32,
+    raw_len: u32,
+    data_at: u16,
+    header_ids: u16,
+    name_at: u32,
+    /// Names are short (`npc.location.ship.generic.c2n2`); a `u16` holds one.
+    name_len: u16,
+}
+
+impl BucketRecord {
+    fn bucket_bytes(self, install: &tor_vfs::Install) -> Result<Cow<'_, [u8]>, String> {
+        install
+            .read_hash(self.bucket)
+            .ok_or_else(|| "bucket is not in the install".to_string())?
+            .map_err(|e| e.to_string())
+    }
+
+    /// The record's name, from the bucket's own bytes.
+    fn name_in(self, bytes: &[u8]) -> Result<String, String> {
+        let start = self.name_at as usize;
+        let end = start + self.name_len as usize;
+        let name = bytes
+            .get(start..end)
+            .ok_or_else(|| "bucket record's name is outside its bucket".to_string())?;
+        Ok(String::from_utf8_lossy(name).into_owned())
+    }
+
+    /// The record's decoded fields, from the bucket's own bytes.
+    fn fields_in(self, bytes: &[u8]) -> Result<Fields, String> {
+        let start = self.raw_at as usize;
+        let end = start + self.raw_len as usize;
+        let raw = bytes
+            .get(start..end)
+            .ok_or_else(|| "bucket record is outside its bucket".to_string())?;
+        let node = fmt_swtor::gom::Node {
+            id: 0,
+            name: "",
+            raw,
+            compressed: true,
+            layout: Some((self.data_at as usize, self.header_ids as usize)),
+        };
+        node.decode().map_err(|e| e.to_string())
+    }
+
+    fn fields(self, install: &tor_vfs::Install) -> Result<Fields, String> {
+        self.fields_in(&self.bucket_bytes(install)?)
+    }
+
+    /// The record's name and decoded fields, from one read of its bucket.
+    fn object(self, install: &tor_vfs::Install) -> Result<(String, Fields), String> {
+        let bytes = self.bucket_bytes(install)?;
+        Ok((self.name_in(&bytes)?, self.fields_in(&bytes)?))
+    }
+}
+
+pub trait PrototypeSource {
+    fn fields_by_name(&self, name: &str) -> Result<Fields, String>;
+    fn fields_and_name_by_id(&self, id: u64) -> Result<(String, Fields), String>;
+
+    fn fields_by_id(&self, id: u64) -> Result<Fields, String> {
+        self.fields_and_name_by_id(id).map(|(_, fields)| fields)
+    }
+}
+
+struct InstallSource<'a> {
+    catalog: &'a PrototypeCatalog,
+    install: &'a tor_vfs::Install,
+}
+
+impl PrototypeSource for InstallSource<'_> {
+    fn fields_by_name(&self, name: &str) -> Result<Fields, String> {
+        self.catalog.fields_by_name(self.install, name)
+    }
+
+    fn fields_and_name_by_id(&self, id: u64) -> Result<(String, Fields), String> {
+        self.catalog.fields_and_name_by_id(self.install, id)
+    }
+}
+
+impl PrototypeCatalog {
+    /// Name `id` so lookups by that name find it, as building the catalog
+    /// from the install does.
+    pub fn index_name(&mut self, name: &str, id: u64) {
+        self.by_name.insert(name.to_string(), id);
+    }
+    pub fn new(install: &tor_vfs::Install) -> Self {
+        let mut by_name = HashMap::new();
+        let mut bucket_names = HashMap::new();
+        let mut objects_by_id = HashMap::new();
+        for (hash, _) in install.iter() {
+            let Some(Ok(head)) = install.read_hash_prefix(*hash, 4) else {
+                continue;
+            };
+            if &head[..] == prototype::MAGIC {
+                let Some(Ok(bytes)) = install.read_hash(*hash) else {
+                    continue;
+                };
+                let Ok(node) = prototype::read(&bytes) else {
+                    continue;
+                };
+                by_name.entry(node.name.to_string()).or_insert(*hash);
+                continue;
+            }
+            if &head[..] != bucket::MAGIC {
+                continue;
+            }
+            let Some(Ok(bytes)) = install.read_hash(*hash) else {
+                continue;
+            };
+            let Ok(nodes) = bucket::read(&bytes) else {
+                continue;
+            };
+            let base = bytes.as_ptr() as usize;
+            for node in nodes {
+                let Some((data_at, header_ids)) = node.layout else {
+                    continue;
+                };
+                let Ok(raw_at) = u32::try_from(node.raw.as_ptr() as usize - base) else {
+                    continue;
+                };
+                let Ok(raw_len) = u32::try_from(node.raw.len()) else {
+                    continue;
+                };
+                // The name sits in the record's header, before its payload.
+                let Ok(name_at) = u32::try_from(node.name.as_ptr() as usize - base) else {
+                    continue;
+                };
+                let Ok(name_len) = u16::try_from(node.name.len()) else {
+                    continue;
+                };
+                let record = BucketRecord {
+                    bucket: *hash,
+                    raw_at,
+                    raw_len,
+                    data_at: data_at as u16,
+                    header_ids: header_ids as u16,
+                    name_at,
+                    name_len,
+                };
+                // Every named object is here by id, whatever its kind, so a
+                // conversation's speakers and the quests it checks are a
+                // lookup rather than another walk of the install.
+                objects_by_id.entry(node.id).or_insert(record);
+                // These are the records asked for by name: the spawner chain,
+                // `hyd` placeable programs, `cnv` (some conversations are in
+                // buckets, not prototypes) and `stg` (a conversation's stage).
+                if !matches!(
+                    node.kind(),
+                    "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv" | "stg"
+                ) {
+                    continue;
+                }
+                bucket_names.entry(node.name.to_string()).or_insert(record);
+            }
+        }
+        Self {
+            by_name,
+            bucket_names,
+            objects_by_id,
+        }
+    }
+
+    /// A record by name, decoded.
+    pub fn fields_by_name(&self, install: &tor_vfs::Install, name: &str) -> Result<Fields, String> {
+        if let Some(hash) = self.by_name.get(name) {
+            let bytes = install
+                .read_hash(*hash)
+                .ok_or_else(|| format!("object {name} is not in the install"))?
+                .map_err(|e| e.to_string())?;
+            return prototype::read(&bytes)
+                .map_err(|e| e.to_string())?
+                .decode()
+                .map_err(|e| e.to_string());
+        }
+        self.bucket_names
+            .get(name)
+            .ok_or_else(|| format!("no object named {name}"))?
+            .fields(install)
+    }
+
+    /// A record and its name, by id: from the catalog's buckets, else from
+    /// the prototypes the install keeps by id.
+    pub fn fields_and_name_by_id(
+        &self,
+        install: &tor_vfs::Install,
+        id: u64,
+    ) -> Result<(String, Fields), String> {
+        if let Some(record) = self.objects_by_id.get(&id) {
+            return record.object(install);
+        }
+        let path = format!("/resources/systemgenerated/prototypes/{id}.node");
+        let bytes = install
+            .read(&path)
+            .ok_or_else(|| format!("object {id:#018x} is not in the install"))?
+            .map_err(|e| e.to_string())?;
+        let node = prototype::read(&bytes).map_err(|e| e.to_string())?;
+        let name = node.name.to_string();
+        let fields = node.decode().map_err(|e| e.to_string())?;
+        Ok((name, fields))
+    }
+
+    /// The record a spawner's data names, after any encounter slot.
+    pub fn spawner_record(
+        &self,
+        install: &tor_vfs::Install,
+        spawner: &Spawner,
+    ) -> Result<Fields, String> {
+        let source = InstallSource {
+            catalog: self,
+            install,
+        };
+        spawner_fields_from(&source, spawner)
+    }
+
+    /// The name of an object the catalog indexed, by id.
+    pub fn name_by_id(&self, install: &tor_vfs::Install, id: u64) -> Option<String> {
+        let record = *self.objects_by_id.get(&id)?;
+        record.name_in(&record.bucket_bytes(install).ok()?).ok()
+    }
+
+    /// The records whose last name part is `wanted`, sorted and without
+    /// duplicates: for a short name on the command line, where the full
+    /// FQN is what the install keys on.
+    pub fn names_ending_with(&self, wanted: &str) -> Vec<String> {
+        let wanted = wanted.trim().to_ascii_lowercase();
+        if wanted.is_empty() {
+            return vec![];
+        }
+        let matches = |name: &&String| {
+            let lower = name.to_ascii_lowercase();
+            lower == wanted
+                || lower
+                    .strip_suffix(&wanted)
+                    .is_some_and(|head| head.ends_with('.'))
+        };
+        let mut out: Vec<String> = self
+            .by_name
+            .keys()
+            .chain(self.bucket_names.keys())
+            .filter(matches)
+            .cloned()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// A conversation by name (`cnv....`) or by 16-hex-digit id.
+    pub fn find_conversation(
+        &self,
+        install: &tor_vfs::Install,
+        spec: &str,
+    ) -> Result<(String, Conversation), String> {
+        let source = InstallSource {
+            catalog: self,
+            install,
+        };
+        find_conversation_from(&source, spec)
+    }
+
+    /// A stage object (`stg.…`) by its name, or by the part of one, with its
+    /// marks read. The catalog already holds every stage's name from its one
+    /// walk of the install, so this reads that record alone.
+    pub fn stage(&self, install: &tor_vfs::Install, want: &str) -> Option<(String, stg::Stage)> {
+        let name = if self.by_name.contains_key(want) || self.bucket_names.contains_key(want) {
+            want
+        } else {
+            let found = self
+                .by_name
+                .keys()
+                .chain(self.bucket_names.keys())
+                .filter(|name| name.starts_with("stg.") && name.contains(want))
+                .min()?;
+            found.as_str()
+        };
+        let stage = stg::read(&self.fields_by_name(install, name).ok()?);
+        (!stage.is_empty()).then(|| (name.to_string(), stage))
+    }
+
+    /// The objects among `wanted` a conversation names: their names, the
+    /// string references their on-screen names come from, and the quests among
+    /// them. Every one was indexed by the catalog's own walk, so this reads the
+    /// buckets that hold them and nothing else.
+    pub fn objects(&self, install: &tor_vfs::Install, wanted: &[u64]) -> Objects {
+        let mut out = Objects::default();
+        // One read per bucket, however many of its objects are wanted.
+        let mut buckets: HashMap<u64, Option<Cow<'_, [u8]>>> = HashMap::new();
+        for id in wanted {
+            let Some(record) = self.objects_by_id.get(id) else {
+                continue;
+            };
+            let bytes = buckets
+                .entry(record.bucket)
+                .or_insert_with(|| install.read_hash(record.bucket).and_then(Result::ok));
+            let Some(bytes) = bytes.as_ref() else {
+                continue;
+            };
+            let (Ok(name), Ok(fields)) = (record.name_in(bytes), record.fields_in(bytes)) else {
+                continue;
+            };
+            if name.starts_with("qst.")
+                && let Some(quest) = fmt_swtor::qst::read(&fields)
+            {
+                out.quests.insert(*id, quest);
+            }
+            if let Some(display) = fmt_swtor::cnv::string_ref(&fields.fields) {
+                out.display.insert(*id, display);
+            }
+            out.names.insert(*id, name);
+        }
+        out
+    }
+
+    /// The conversation spec a spawner's data links to. Spawner rows name an
+    /// NPC or placeable record directly; encounter paths first select a row
+    /// from the encounter's slot map. No name matching is involved.
+    pub fn conversation_spec_for_spawner(
+        &self,
+        install: &tor_vfs::Install,
+        spawner: &Spawner,
+    ) -> Result<String, String> {
+        let source = InstallSource {
+            catalog: self,
+            install,
+        };
+        conversation_spec_for_spawner_from(&source, spawner)
+    }
+
+    /// The conversation a spawner links to, decoded.
+    pub fn conversation_for_spawner(
+        &self,
+        install: &tor_vfs::Install,
+        spawner: &Spawner,
+    ) -> Result<(String, Conversation), String> {
+        let source = InstallSource {
+            catalog: self,
+            install,
+        };
+        conversation_for_spawner_from(&source, spawner)
+    }
+}
+
+fn find_conversation_from(
+    source: &dyn PrototypeSource,
+    spec: &str,
+) -> Result<(String, Conversation), String> {
+    let decode = |fields: Fields, name: &str| {
+        fmt_swtor::cnv::read(&fields)
+            .map(|c| (name.to_string(), c))
+            .ok_or_else(|| "not a conversation".to_string())
+    };
+    if spec.len() == 16
+        && let Ok(id) = u64::from_str_radix(spec, 16)
+    {
+        let (name, fields) = source.fields_and_name_by_id(id)?;
+        return decode(fields, &name);
+    }
+    let fields = source.fields_by_name(spec)?;
+    decode(fields, spec)
+}
+
+pub fn fields_by_spawner_name(source: &dyn PrototypeSource, name: &str) -> Result<Fields, String> {
+    source.fields_by_name(name).or_else(|error| {
+        let leaf = name.rsplit(['.', ':']).next().unwrap_or(name);
+        if leaf == name {
+            Err(error)
+        } else {
+            source.fields_by_name(leaf)
+        }
+    })
+}
+
+pub fn spawner_fields_from(
+    source: &dyn PrototypeSource,
+    spawner: &Spawner,
+) -> Result<Fields, String> {
+    let Some(encounter) = &spawner.encounter else {
+        return fields_by_spawner_name(source, &spawner.fqn);
+    };
+    let encounter_fields = fields_by_spawner_name(source, &encounter.fqn)?;
+    let Some(map) = field(&encounter_fields, ENCOUNTER_SPAWNERS) else {
+        // Some placeable paths name a spawner record directly rather
+        // than an encounter record with a slot map.
+        if field(&encounter_fields, SPAWNER_ROWS).is_some() {
+            return Ok(encounter_fields);
+        }
+        return Err(format!("encounter {} has no spawner map", encounter.fqn));
+    };
+    let Some(fqn) = map_value(map, &encounter.slot).and_then(as_text) else {
+        if field(&encounter_fields, SPAWNER_ROWS).is_some() {
+            return Ok(encounter_fields);
+        }
+        return Err(format!(
+            "encounter {} has no spawner for slot {}",
+            encounter.fqn, encounter.slot
+        ));
+    };
+    if fqn.is_empty() {
+        return Err(format!(
+            "encounter {} has an empty spawner for slot {}",
+            encounter.fqn, encounter.slot
+        ));
+    }
+    fields_by_spawner_name(source, fqn)
+}
+
+pub fn conversation_spec_for_spawner_from(
+    source: &dyn PrototypeSource,
+    spawner: &Spawner,
+) -> Result<String, String> {
+    let spawner_fields = spawner_fields_from(source, spawner)?;
+    let rows = field(&spawner_fields, SPAWNER_ROWS)
+        .map(rows)
+        .ok_or_else(|| "spawner has no spawn rows".to_string())?;
+    let prefix = match spawner.kind {
+        SpawnerKind::Creature => "npc.",
+        SpawnerKind::Placeable => "plc.",
+    };
+    let mut problems = vec![];
+    let mut dynamic = None;
+    for row in rows {
+        let Some(record_name) = object_field(row, SPAWNED_FQN)
+            .and_then(as_text)
+            .filter(|name| name.starts_with(prefix))
+        else {
+            continue;
+        };
+        let record_id = object_field(row, SPAWNED_ID).and_then(as_id);
+        let record = match record_id {
+            Some(id) if id != 0 => source
+                .fields_by_id(id)
+                .or_else(|_| source.fields_by_name(record_name)),
+            _ => source.fields_by_name(record_name),
+        };
+        match record {
+            Ok(record) => {
+                let spec = match spawner.kind {
+                    SpawnerKind::Creature => conversation_specs(&record).into_iter().next(),
+                    SpawnerKind::Placeable => match placeable_conversation_from(source, &record) {
+                        PlaceableConversation::Single(spec) => Some(spec),
+                        PlaceableConversation::Dynamic { candidates } => {
+                            dynamic.get_or_insert(candidates);
+                            None
+                        }
+                        PlaceableConversation::None => None,
+                    },
+                };
+                if let Some(spec) = spec {
+                    return Ok(spec);
+                }
+            }
+            Err(problem) => problems.push(problem),
+        }
+    }
+    Err(if !problems.is_empty() {
+        problems.join("; ")
+    } else if let Some(candidates) = dynamic {
+        let noun = if candidates.len() == 1 {
+            "choice"
+        } else {
+            "choices"
+        };
+        format!(
+            "dynamic conversation: {} conditional Play Conversation {noun} ({}); \
+             game-state selection required",
+            candidates.len(),
+            candidates.join(", ")
+        )
+    } else {
+        format!("no {prefix} conversation link in the spawner rows")
+    })
+}
+
+/// A single placeable link, the distinct conditional conversations that
+/// need game state to choose one, or no conversation-bearing program at all.
+enum PlaceableConversation {
+    Single(String),
+    Dynamic { candidates: Vec<String> },
+    None,
+}
+
+fn placeable_conversation_from(
+    source: &dyn PrototypeSource,
+    record: &Fields,
+) -> PlaceableConversation {
+    if let Some(spec) = field(record, PLACEABLE_CONVERSATION)
+        .and_then(spec_from_value)
+        .filter(|spec| !spec.is_empty())
+    {
+        return PlaceableConversation::Single(spec);
+    }
+    let Some(program) = field(record, PLACEABLE_PROGRAM)
+        .and_then(as_id)
+        .filter(|id| *id != 0)
+    else {
+        return PlaceableConversation::None;
+    };
+    let Ok(program) = source.fields_by_id(program) else {
+        return PlaceableConversation::None;
+    };
+    let Some(events) = field(&program, HYD_EVENTS) else {
+        return PlaceableConversation::None;
+    };
+    let Some(on_use) = map_value(events, "On Use") else {
+        return PlaceableConversation::None;
+    };
+    let mut all_actions = vec![];
+    actions_below(on_use, &mut all_actions);
+    let all_specs = action_specs(all_actions);
+    if all_specs.is_empty() {
+        return PlaceableConversation::None;
+    }
+    let mut unguarded = vec![];
+    unguarded_actions(on_use, &mut unguarded);
+    let unguarded_specs = action_specs(unguarded);
+    match unguarded_specs.as_slice() {
+        [spec] => PlaceableConversation::Single(spec.clone()),
+        _ => PlaceableConversation::Dynamic {
+            candidates: all_specs,
+        },
+    }
+}
+
+fn action_specs<'a>(actions: impl IntoIterator<Item = &'a Value>) -> Vec<String> {
+    let mut specs: Vec<String> = actions
+        .into_iter()
+        .filter(|action| {
+            object_field(action, HYD_ACTION).and_then(as_text) == Some("Play Conversation")
+        })
+        .filter_map(|action| object_field(action, HYD_ARGUMENT).and_then(as_text))
+        .filter(|spec| !spec.is_empty())
+        .map(str::to_string)
+        .collect();
+    specs.sort();
+    specs.dedup();
+    specs
+}
+
+pub fn conversation_for_spawner_from(
+    source: &dyn PrototypeSource,
+    spawner: &Spawner,
+) -> Result<(String, Conversation), String> {
+    let spec = conversation_spec_for_spawner_from(source, spawner)?;
+    find_conversation_from(source, &spec)
+}
+
+/// A conversation by name (`cnv....`) or by 16-hex-digit id.
+pub fn find_conversation(
+    install: &tor_vfs::Install,
+    spec: &str,
+) -> Result<(String, Conversation), String> {
+    PrototypeCatalog::new(install).find_conversation(install, spec)
+}
+
+pub fn field(fields: &Fields, id: u64) -> Option<&Value> {
+    fields.fields.iter().find(|f| f.id == id).map(|f| &f.value)
+}
+
+pub fn object_field(value: &Value, id: u64) -> Option<&Value> {
+    match value {
+        Value::Object(fields) => fields.iter().find(|f| f.id == id).map(|f| &f.value),
+        Value::Map(entries) => entries
+            .iter()
+            .find_map(|(key, value)| (as_id(key) == Some(id)).then_some(value)),
+        _ => None,
+    }
+}
+
+fn map_value<'a>(value: &'a Value, wanted: &str) -> Option<&'a Value> {
+    match value {
+        Value::Map(entries) => entries.iter().find_map(|(key, value)| {
+            as_text(key)
+                .is_some_and(|text| text.eq_ignore_ascii_case(wanted))
+                .then_some(value)
+        }),
+        Value::Object(fields) => {
+            let id = wanted.parse::<u64>().ok()?;
+            fields.iter().find(|f| f.id == id).map(|f| &f.value)
+        }
+        _ => None,
+    }
+}
+
+pub fn as_id(value: &Value) -> Option<u64> {
+    match value {
+        Value::Ref(id) | Value::Ref2(id) => Some(*id),
+        Value::Int(id) | Value::Enum(id) => u64::try_from(*id).ok(),
+        _ => None,
+    }
+}
+
+pub fn as_text(value: &Value) -> Option<&str> {
+    match value {
+        Value::Str(text) => Some(text),
+        _ => None,
+    }
+}
+
+pub fn spec_from_value(value: &Value) -> Option<String> {
+    if let Some(id) = as_id(value).filter(|id| *id != 0) {
+        return Some(format!("{id:016x}"));
+    }
+    as_text(value)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+pub fn rows(value: &Value) -> Vec<&Value> {
+    match value {
+        Value::List(items) => items.iter().collect(),
+        Value::Map(entries) => entries.iter().map(|(_, value)| value).collect(),
+        Value::Object(fields) => fields.iter().map(|field| &field.value).collect(),
+        _ => vec![],
+    }
+}
+
+pub fn conversation_specs(fields: &Fields) -> Vec<String> {
+    let mut specs = vec![];
+    if let Some(spec) = field(fields, NPC_CONVERSATION).and_then(spec_from_value) {
+        specs.push(spec);
+    }
+    if let Some(name) = field(fields, CONVERSATION_NAME)
+        .and_then(as_text)
+        .filter(|name| !name.is_empty())
+    {
+        specs.push(name.to_string());
+    }
+    specs
+}
+
+pub fn unguarded_actions<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
+    let Some(groups) = object_field(value, HYD_EVENT_GROUPS) else {
+        actions_below(value, out);
+        return;
+    };
+    for group in rows(groups) {
+        let guarded = object_field(group, HYD_GROUP_CONDITION).is_some_and(|condition| {
+            HYD_GUARDS
+                .iter()
+                .any(|id| object_field(condition, *id).is_some_and(|v| !rows(v).is_empty()))
+        });
+        if guarded {
+            continue;
+        }
+        if let Some(actions) = object_field(group, HYD_GROUP_ACTIONS) {
+            actions_below(actions, out);
+        }
+    }
+}
+
+fn actions_below<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
+    if object_field(value, HYD_ACTION).is_some() {
+        out.push(value);
+        return;
+    }
+    match value {
+        Value::List(items) => {
+            for item in items {
+                actions_below(item, out);
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields {
+                actions_below(&field.value, out);
+            }
+        }
+        Value::Map(entries) => {
+            for (_, value) in entries {
+                actions_below(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What a conversation's objects resolve to: its speakers' names and the
+/// quests its nodes check, from [`PrototypeCatalog::objects`].
+#[derive(Debug, Default)]
+pub struct Objects {
+    pub quests: HashMap<u64, Quest>,
+    /// Internal names (`npc.companion...`).
+    pub names: HashMap<u64, String>,
+    /// On-screen names, as string references (table, id).
+    pub display: HashMap<u64, (String, u64)>,
+}

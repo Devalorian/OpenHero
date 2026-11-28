@@ -63,7 +63,7 @@ fn main() {
                 .as_ref()
                 .map(|e| format!(" slot {} of {}", e.slot, e.fqn))
                 .unwrap_or_default();
-            let forward = s.rotation * bevy::math::Vec3::Z;
+            let forward = viewer::model::bevy_turn(s.rotation) * bevy::math::Vec3::Z;
             let yaw = forward.x.atan2(forward.z).to_degrees();
             println!(
                 "  {:?} {} at ({:.1}, {:.1}, {:.1}) yaw {yaw:.1} deg{slot} -> {talk}",

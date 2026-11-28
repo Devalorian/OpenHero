@@ -1,0 +1,8 @@
+//! The install's own world data, read without a window: an area's spawned
+//! NPCs and props, the object database behind them, and the appearance and
+//! head a record resolves to. The viewer and the `tor` command both use it,
+//! so a report and a running game agree on what the files say.
+
+pub mod appearance;
+pub mod catalog;
+pub mod spawners;

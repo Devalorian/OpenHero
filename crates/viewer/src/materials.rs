@@ -27,8 +27,9 @@ use tor_vfs::Install;
 pub const PROP_MAX_SIDE: u32 = fmt_swtor::dds::MAX_SIDE;
 
 /// A head's texture, which a conversation camera fills the screen with and
-/// which is only ever one or two maps at a time.
-pub const HEAD_MAX_SIDE: u32 = 1024;
+/// which is only ever one or two maps at a time. Shared with the `tor`
+/// command so its cost projection prices heads at the size the viewer does.
+pub const HEAD_MAX_SIDE: u32 = swtor_world::appearance::HEAD_MAX_SIDE;
 
 /// The most texels one run decodes: 64 Mtexels, 256 MB at four bytes each.
 /// A whole ship's props would otherwise decode and upload every map they

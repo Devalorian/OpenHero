@@ -874,7 +874,7 @@ fn spawn_area_npc(
         let root = commands
             .spawn((
                 Transform::from_translation(Vec3::from(spawner.position))
-                    .with_rotation(spawner.rotation),
+                    .with_rotation(viewer::model::bevy_turn(spawner.rotation)),
                 Visibility::Inherited,
                 AreaNpc,
             ))
@@ -894,7 +894,7 @@ fn spawn_area_npc(
     commands
         .spawn((
             Transform::from_translation(Vec3::from(spawner.position))
-                .with_rotation(spawner.rotation),
+                .with_rotation(viewer::model::bevy_turn(spawner.rotation)),
             Visibility::Inherited,
             AreaNpc,
         ))
@@ -963,7 +963,7 @@ fn spawn_placeable_marker(
     commands
         .spawn((
             Transform::from_translation(Vec3::from(spawner.position))
-                .with_rotation(spawner.rotation),
+                .with_rotation(viewer::model::bevy_turn(spawner.rotation)),
             Visibility::Inherited,
         ))
         .with_children(|p| {

@@ -1,0 +1,11 @@
+[package]
+name = "swtor_world"
+description = "The install's own objects read as world data: spawners, appearances and the catalog behind them. No window."
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tor_vfs.workspace = true
+fmt_swtor.workspace = true

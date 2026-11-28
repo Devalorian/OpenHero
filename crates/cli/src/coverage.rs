@@ -3,13 +3,150 @@
 //! reads each model and each material, and only the header of each
 //! texture, so a whole ship's coverage takes seconds and no GPU.
 //!
-//! The cap it reports is the viewer's (`fmt_swtor::dds::MAX_SIDE`), so the
-//! cost printed here is the cost the viewer pays.
+//! Two groups are priced at the caps the viewer decodes at: the props the
+//! area's models draw, at [`fmt_swtor::dds::MAX_SIDE`], and the heads of
+//! the NPCs its creature spawners place, at
+//! [`swtor_world::appearance::HEAD_MAX_SIDE`]. Both groups are what the
+//! viewer loads, so the cost printed here is the cost it pays.
+//!
+//! Heads are reached through the same chain the viewer uses
+//! (`swtor_world`), and the ones that do not resolve are named rather than
+//! guessed at.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fmt_swtor::{area, dds, gr2, mat};
+use swtor_world::appearance::{HEAD_MAX_SIDE, appearance_for_spawner, head_from, head_index};
+use swtor_world::catalog::PrototypeCatalog;
+use swtor_world::spawners::{SpawnerKind, area_spawners};
 use tor_vfs::Install;
+
+/// What one group of textures costs at a cap: the texels as stored, the
+/// texels the viewer would decode, and what is not there to decode.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Cost {
+    /// The cap these were priced at.
+    pub cap: u32,
+    /// Textures the group references, and how many of those are in the
+    /// install and readable.
+    pub textures: usize,
+    pub missing: BTreeSet<String>,
+    pub unreadable: BTreeSet<String>,
+    /// The largest texture seen, and how many are over the cap.
+    pub largest: (u32, u32),
+    pub over_cap: usize,
+    /// Texels as stored, and as the viewer would decode them.
+    pub texels: u64,
+    pub capped_texels: u64,
+}
+
+impl Cost {
+    /// Textures that are in the install and readable.
+    pub fn present(&self) -> usize {
+        self.textures
+            .saturating_sub(self.missing.len() + self.unreadable.len())
+    }
+
+    /// Price `paths` at `cap`: only each texture's header is read, so
+    /// nothing is decoded and only the first bytes of a compressed entry
+    /// are inflated.
+    fn price(&mut self, install: &Install, paths: &BTreeSet<String>, cap: u32) {
+        self.cap = cap;
+        self.textures = paths.len();
+        for path in paths {
+            let header = match install.read_prefix(path, 148) {
+                Some(Ok(header)) => header,
+                Some(Err(e)) => {
+                    self.unreadable.insert(format!("{path}: {e}"));
+                    continue;
+                }
+                None => {
+                    self.missing.insert(path.clone());
+                    continue;
+                }
+            };
+            match dds::size(&header) {
+                Ok((width, height)) => {
+                    self.largest = (self.largest.0.max(width), self.largest.1.max(height));
+                    self.texels += u64::from(width) * u64::from(height);
+                    let (capped_width, capped_height) = dds::capped_size(width, height, cap);
+                    self.capped_texels += u64::from(capped_width) * u64::from(capped_height);
+                    if width.max(height) > cap {
+                        self.over_cap += 1;
+                    }
+                }
+                Err(e) => {
+                    self.unreadable.insert(format!("{path}: {e}"));
+                }
+            }
+        }
+    }
+
+    /// `label`'s counts and cost, as one line.
+    fn line(&self, label: &str) -> String {
+        format!(
+            "{label} at {} px: {} textures in the install, {} missing, {} unreadable; {} Mtexels becomes {} Mtexels; {} of {} over the cap; largest {}x{}",
+            self.cap,
+            self.present(),
+            self.missing.len(),
+            self.unreadable.len(),
+            mtexels(self.texels),
+            mtexels(self.capped_texels),
+            self.over_cap,
+            self.present(),
+            self.largest.0,
+            self.largest.1
+        )
+    }
+
+    /// The files this group could not use, labelled.
+    fn listings(&self, what: &str, out: &mut Vec<String>) {
+        for (label, set) in [
+            (format!("{what} not in the install"), &self.missing),
+            (format!("{what} not read"), &self.unreadable),
+        ] {
+            if let Some(line) = names(&label, set) {
+                out.push(line);
+            }
+        }
+    }
+}
+
+/// A material as the report needs it: its textures, whether it names a
+/// diffuse, or why it could not be read.
+enum Read {
+    Textures {
+        textures: BTreeSet<String>,
+        diffuse: bool,
+    },
+    Missing,
+    Unreadable(String),
+}
+
+/// A `.mat` read: its textures' install paths, and whether it has a diffuse.
+fn read_material(install: &Install, path: &str) -> Read {
+    let Some(bytes) = install.read(path) else {
+        return Read::Missing;
+    };
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(e) => return Read::Unreadable(e.to_string()),
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Read::Unreadable("the file is not text".into());
+    };
+    match mat::Material::read(text) {
+        Ok(material) => Read::Textures {
+            diffuse: material.diffuse().is_some(),
+            textures: material
+                .textures()
+                .into_iter()
+                .map(|(_, texture)| mat::full_path(texture))
+                .collect(),
+        },
+        Err(e) => Read::Unreadable(e.to_string()),
+    }
+}
 
 /// What an area's material and texture coverage came to.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -28,32 +165,34 @@ pub struct Coverage {
     pub unreadable_materials: BTreeSet<String>,
     /// Materials that are there but name no diffuse map.
     pub materials_without_diffuse: BTreeSet<String>,
-    /// Textures the materials reference, and the ones that are not there.
-    pub textures: usize,
-    pub missing_textures: BTreeSet<String>,
-    pub unreadable_textures: BTreeSet<String>,
-    /// The largest texture seen, and how many are over the viewer's cap.
-    pub largest: (u32, u32),
-    pub over_cap: usize,
-    /// Texels as stored, and as the viewer would decode them.
-    pub texels: u64,
-    pub capped_texels: u64,
+    /// The textures the models' materials name, at a prop's cap.
+    pub props: Cost,
+    /// Creature spawners placed, and the distinct ones that resolved to a
+    /// head; the ones that did not are named with the reason.
+    pub spawners_placed: usize,
+    pub spawners_resolved: usize,
+    pub heads_unresolved: BTreeSet<String>,
+    /// Head materials read, and the textures they name, at a head's cap.
+    pub head_materials: usize,
+    pub heads: Cost,
 }
 
 impl Coverage {
-    /// Textures that are in the install and readable.
-    fn textures_present(&self) -> usize {
-        self.textures
-            .saturating_sub(self.missing_textures.len() + self.unreadable_textures.len())
+    /// The two groups' texels at their caps, and their sum.
+    pub fn totals(&self) -> (u64, u64, u64) {
+        let props = self.props.capped_texels;
+        let heads = self.heads.capped_texels;
+        (props, heads, props + heads)
     }
 
     /// The report, a line at a time, so the command prints it and a test can
     /// check it without an install.
     pub fn lines(&self) -> Vec<String> {
+        let (props, heads, total) = self.totals();
         let mut out = vec![
             format!(
-                "{}: {} rooms, {} models read, {} materials named, {} textures referenced",
-                self.area, self.rooms, self.models, self.materials_named, self.textures
+                "{}: {} rooms, {} models read, {} materials named, {} prop textures referenced",
+                self.area, self.rooms, self.models, self.materials_named, self.props.textures
             ),
             format!(
                 "materials: {} in the install, {} missing, {} unreadable",
@@ -61,31 +200,33 @@ impl Coverage {
                 self.missing_materials.len(),
                 self.unreadable_materials.len()
             ),
+            self.props.line("props"),
             format!(
-                "textures: {} in the install, {} missing, {} unreadable",
-                self.textures_present(),
-                self.missing_textures.len(),
-                self.unreadable_textures.len()
+                "heads: {} spawners placed, {} resolved to a head, {} head materials, {} textures",
+                self.spawners_placed,
+                self.spawners_resolved,
+                self.head_materials,
+                self.heads.textures
             ),
+            self.heads.line("heads"),
             format!(
-                "cost at the {} px cap: {} Mtexels becomes {} Mtexels; {} of {} over the cap; largest {}x{}",
-                dds::MAX_SIDE,
-                mtexels(self.texels),
-                mtexels(self.capped_texels),
-                self.over_cap,
-                self.textures_present(),
-                self.largest.0,
-                self.largest.1
+                "cost at the caps: {} Mtexels (props {} at {} px, heads {} at {} px)",
+                mtexels(total),
+                mtexels(props),
+                self.props.cap,
+                mtexels(heads),
+                self.heads.cap
             ),
         ];
+        self.props.listings("prop textures", &mut out);
+        self.heads.listings("head textures", &mut out);
         for (label, set) in [
             ("rooms not read", &self.rooms_not_read),
             ("models not read", &self.unreadable_models),
             ("materials not in the install", &self.missing_materials),
             ("materials not read", &self.unreadable_materials),
             ("materials with no diffuse", &self.materials_without_diffuse),
-            ("textures not in the install", &self.missing_textures),
-            ("textures not read", &self.unreadable_textures),
+            ("spawners with no head", &self.heads_unresolved),
         ] {
             if let Some(line) = names(label, set) {
                 out.push(line);
@@ -95,8 +236,9 @@ impl Coverage {
     }
 }
 
-/// Every model an area places, the materials those models name, and the
-/// textures those materials reference, checked against the install.
+/// Every model an area places and the materials those models name, plus
+/// every creature it spawns and the head that spawner resolves to: the
+/// textures of both, priced at the caps the viewer decodes them at.
 pub fn collect(install: &Install, id: &str) -> Result<Coverage, String> {
     let base = format!("/resources/world/areas/{id}");
     let bytes = install
@@ -107,6 +249,16 @@ pub fn collect(install: &Install, id: &str) -> Result<Coverage, String> {
     let mut out = Coverage {
         area: area.name.clone(),
         rooms: area.rooms.len(),
+        // Named even when an area places nothing: the report says what cap
+        // each group would be priced at.
+        props: Cost {
+            cap: dds::MAX_SIDE,
+            ..Cost::default()
+        },
+        heads: Cost {
+            cap: HEAD_MAX_SIDE,
+            ..Cost::default()
+        },
         ..Coverage::default()
     };
     let mut material_names: BTreeSet<String> = BTreeSet::new();
@@ -161,75 +313,121 @@ pub fn collect(install: &Install, id: &str) -> Result<Coverage, String> {
         }
     }
     out.materials_named = material_names.len();
-    let mut textures: BTreeSet<String> = BTreeSet::new();
+    // By install path: a material read twice would count its textures
+    // twice, and a head may name a material a prop already named.
+    let mut materials: BTreeMap<String, Read> = BTreeMap::new();
+    let mut prop_textures: BTreeSet<String> = BTreeSet::new();
     for name in &material_names {
         let Some(path) = mat::install_path(name) else {
             out.unreadable_materials
                 .insert(format!("{name}: not a path"));
             continue;
         };
-        match install.read(&path) {
-            Some(Ok(bytes)) => match std::str::from_utf8(&bytes) {
-                Ok(text) => match mat::Material::read(text) {
-                    Ok(material) => {
-                        out.materials_found += 1;
-                        if material.diffuse().is_none() {
-                            out.materials_without_diffuse.insert(path.clone());
-                        }
-                        textures.extend(
-                            material
-                                .textures()
-                                .into_iter()
-                                .map(|(_, texture)| mat::full_path(texture)),
-                        );
-                    }
-                    Err(e) => {
-                        out.unreadable_materials.insert(format!("{path}: {e}"));
-                    }
-                },
-                Err(_) => {
-                    out.unreadable_materials.insert(format!("{path}: not text"));
+        if !materials.contains_key(&path) {
+            materials.insert(path.clone(), read_material(install, &path));
+        }
+        match &materials[&path] {
+            Read::Textures { textures, diffuse } => {
+                out.materials_found += 1;
+                if !diffuse {
+                    out.materials_without_diffuse.insert(path.clone());
                 }
-            },
-            Some(Err(e)) => {
-                out.unreadable_materials.insert(format!("{path}: {e}"));
+                prop_textures.extend(textures.iter().cloned());
             }
-            None => {
-                out.missing_materials.insert(path);
+            Read::Missing => {
+                out.missing_materials.insert(path.clone());
+            }
+            Read::Unreadable(e) => {
+                out.unreadable_materials.insert(format!("{path}: {e}"));
             }
         }
     }
-    out.textures = textures.len();
-    for path in &textures {
-        // A texture's header is all a size needs, so nothing is decoded and
-        // only the first bytes of a compressed entry are inflated.
-        let header = match install.read_prefix(path, 148) {
-            Some(Ok(header)) => header,
-            Some(Err(e)) => {
-                out.unreadable_textures.insert(format!("{path}: {e}"));
-                continue;
-            }
-            None => {
-                out.missing_textures.insert(path.clone());
+    out.props.price(install, &prop_textures, dds::MAX_SIDE);
+    collect_heads(install, id, &mut materials, &mut out);
+    Ok(out)
+}
+
+/// The heads the area's creature spawners resolve to, and what their
+/// materials cost at [`HEAD_MAX_SIDE`]. A spawner that does not resolve is
+/// named with the reason; nothing is stood in for silently.
+fn collect_heads(
+    install: &Install,
+    id: &str,
+    materials: &mut BTreeMap<String, Read>,
+    out: &mut Coverage,
+) {
+    let spawners = match area_spawners(install, id) {
+        Ok(spawners) => spawners,
+        Err(e) => {
+            out.heads_unresolved.insert(format!("spawners: {e}"));
+            return;
+        }
+    };
+    let creatures: Vec<_> = spawners
+        .iter()
+        .filter(|spawner| spawner.kind == SpawnerKind::Creature)
+        .collect();
+    out.spawners_placed = creatures.len();
+    let index = match head_index(install) {
+        Ok(index) => Some(index),
+        Err(e) => {
+            out.heads_unresolved.insert(format!("head index: {e}"));
+            None
+        }
+    };
+    let catalog = PrototypeCatalog::new(install);
+    let mut tried: BTreeSet<String> = BTreeSet::new();
+    let mut head_textures: BTreeSet<String> = BTreeSet::new();
+    let mut head_materials: BTreeSet<String> = BTreeSet::new();
+    for spawner in creatures {
+        if !tried.insert(spawner.name.clone()) {
+            continue;
+        }
+        let appearance = match appearance_for_spawner(install, &catalog, spawner) {
+            Ok(appearance) => appearance,
+            Err(e) => {
+                out.heads_unresolved
+                    .insert(format!("{}: {e}", spawner.name));
                 continue;
             }
         };
-        match dds::size(&header) {
-            Ok((width, height)) => {
-                out.largest = (out.largest.0.max(width), out.largest.1.max(height));
-                out.texels += u64::from(width) * u64::from(height);
-                let (capped_width, capped_height) = dds::capped_size(width, height, dds::MAX_SIDE);
-                out.capped_texels += u64::from(capped_width) * u64::from(capped_height);
-                if width.max(height) > dds::MAX_SIDE {
-                    out.over_cap += 1;
-                }
-            }
+        let Some(index) = &index else {
+            continue;
+        };
+        let head = match head_from(&appearance, index) {
+            Ok(head) => head,
             Err(e) => {
-                out.unreadable_textures.insert(format!("{path}: {e}"));
+                out.heads_unresolved
+                    .insert(format!("{}: {e}", spawner.name));
+                continue;
+            }
+        };
+        let Some(path) = head.material else {
+            out.heads_unresolved
+                .insert(format!("{}: the head names no material", spawner.name));
+            continue;
+        };
+        if !materials.contains_key(&path) {
+            materials.insert(path.clone(), read_material(install, &path));
+        }
+        match &materials[&path] {
+            Read::Textures { textures, .. } => {
+                out.spawners_resolved += 1;
+                head_materials.insert(path.clone());
+                head_textures.extend(textures.iter().cloned());
+            }
+            Read::Missing => {
+                out.heads_unresolved
+                    .insert(format!("{}: {path} is not in the install", spawner.name));
+            }
+            Read::Unreadable(e) => {
+                out.heads_unresolved
+                    .insert(format!("{}: {path}: {e}", spawner.name));
             }
         }
     }
-    Ok(out)
+    out.head_materials = head_materials.len();
+    out.heads.price(install, &head_textures, HEAD_MAX_SIDE);
 }
 
 /// The report, printed; exits non-zero when the area has no `area.dat`.
@@ -271,6 +469,18 @@ fn names(label: &str, set: &BTreeSet<String>) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn cost(cap: u32, textures: usize, texels: u64, capped: u64) -> Cost {
+        Cost {
+            cap,
+            textures,
+            texels,
+            capped_texels: capped,
+            largest: (4096, 2048),
+            over_cap: textures,
+            ..Cost::default()
+        }
+    }
+
     fn coverage() -> Coverage {
         Coverage {
             area: "Ship".into(),
@@ -279,21 +489,24 @@ mod tests {
             materials_named: 10,
             materials_found: 8,
             missing_materials: BTreeSet::from(["resources/a.mat".to_string()]),
-            textures: 20,
-            missing_textures: BTreeSet::from([
-                "resources/x.dds".to_string(),
-                "resources/y.dds".to_string(),
-            ]),
-            largest: (4096, 2048),
-            over_cap: 18,
-            texels: 20 * 4096 * 2048,
-            capped_texels: 20 * 512 * 256,
+            props: Cost {
+                missing: BTreeSet::from([
+                    "resources/x.dds".to_string(),
+                    "resources/y.dds".to_string(),
+                ]),
+                ..cost(dds::MAX_SIDE, 20, 20 * 4096 * 2048, 20 * 512 * 256)
+            },
+            spawners_placed: 5,
+            spawners_resolved: 4,
+            head_materials: 3,
+            heads_unresolved: BTreeSet::from(["npc.one: no appearance".to_string()]),
+            heads: cost(HEAD_MAX_SIDE, 6, 6 * 2048 * 2048, 6 * 1024 * 1024),
             ..Coverage::default()
         }
     }
 
     #[test]
-    fn the_report_counts_what_is_there_and_what_is_not() {
+    fn the_report_prices_props_and_heads_at_their_own_caps() {
         let lines = coverage().lines();
         assert!(lines[0].contains("12 rooms"), "{lines:?}");
         assert!(
@@ -301,11 +514,28 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines[2].starts_with("textures: 18 in the install, 2 missing"),
+            lines[2].starts_with("props at 512 px: 18 textures in the install, 2 missing"),
             "{lines:?}"
         );
-        assert!(lines[3].contains("512 px cap"), "{lines:?}");
-        assert!(lines[3].contains("largest 4096x2048"), "{lines:?}");
+        assert!(lines[2].contains("largest 4096x2048"), "{lines:?}");
+        assert!(
+            lines[3]
+                .starts_with("heads: 5 spawners placed, 4 resolved to a head, 3 head materials"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[4].starts_with("heads at 1024 px: 6 textures in the install"),
+            "{lines:?}"
+        );
+        // Props: 18 present at 512x256 each; heads: 6 at 1024x1024.
+        let (props, heads, total) = coverage().totals();
+        assert_eq!(props, 20 * 512 * 256, "{props}");
+        assert_eq!(heads, 6 * 1024 * 1024, "{heads}");
+        assert!(
+            lines[5].contains(&format!("{} Mtexels", mtexels(total))),
+            "{lines:?}"
+        );
+        assert!(lines[5].contains("heads 6.3 at 1024 px"), "{lines:?}");
         assert!(
             lines
                 .iter()
@@ -315,7 +545,13 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("textures not in the install: resources/x.dds")),
+                .any(|line| line.contains("prop textures not in the install: resources/x.dds")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("spawners with no head: npc.one")),
             "{lines:?}"
         );
     }
@@ -325,12 +561,14 @@ mod tests {
         let clean = Coverage {
             materials_found: 10,
             missing_materials: BTreeSet::new(),
-            missing_textures: BTreeSet::new(),
+            heads_unresolved: BTreeSet::new(),
+            props: cost(dds::MAX_SIDE, 20, 20 * 512, 20 * 512),
+            heads: cost(HEAD_MAX_SIDE, 4, 4 * 1024, 4 * 1024),
             ..coverage()
         };
         let lines = clean.lines();
-        assert_eq!(lines.len(), 4, "{lines:?}");
-        assert!(lines[2].starts_with("textures: 20 in the install, 0 missing"));
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        assert!(lines[2].starts_with("props at 512 px: 20 textures in the install, 0 missing"));
     }
 
     #[test]

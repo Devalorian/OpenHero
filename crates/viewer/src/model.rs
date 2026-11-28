@@ -2,13 +2,13 @@
 //! the viewer runs. Nothing from the game is stored or shipped.
 
 use bevy::asset::RenderAssetUsages;
-use bevy::math::{EulerRot, Quat, Vec3};
+use bevy::math::{Quat, Vec3};
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 use fmt_swtor::gr2;
 
-/// `.gr2` units to metres. A rifle measures about 0.09 units long, which
-/// makes a unit 10 m. [verify] against a character's height.
-pub const GR2_TO_METRES: f32 = 10.0;
+pub use swtor_world::spawners::{
+    EncounterSlot, GR2_TO_METRES, Spawner, SpawnerKind, area_spawners,
+};
 
 /// Whether these triangles of a mesh wind the way its own normals say they
 /// face (counter-clockwise, as Bevy draws front faces). Decided by
@@ -208,201 +208,6 @@ pub fn area_models(
     Ok((area, placed, problems))
 }
 
-/// The two kinds of spawner the area data places.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpawnerKind {
-    Creature,
-    Placeable,
-}
-
-/// An encounter spawner's slot: the encounter record and the key its map
-/// uses to name the actual spawner.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncounterSlot {
-    pub fqn: String,
-    pub slot: String,
-}
-
-/// A spawner the area data places. `position` is in metres (the models'
-/// unit) and `rotation` is its placement turn: its own rotation composed
-/// with its parents', in the same convention as [`placement_rotation`].
-/// `fqn` is the record the room names, or the encounter record when
-/// `encounter` is set.
-pub struct Spawner {
-    pub name: String,
-    pub path: String,
-    pub fqn: String,
-    pub kind: SpawnerKind,
-    pub encounter: Option<EncounterSlot>,
-    pub position: [f32; 3],
-    pub rotation: Quat,
-}
-
-/// Every creature and placeable spawner in an area's rooms, with its
-/// authored transform. A spawner path can name a record directly or a slot
-/// inside an encounter; both are kept so the caller can follow the data link.
-pub fn area_spawners(install: &tor_vfs::Install, area_id: &str) -> Result<Vec<Spawner>, String> {
-    use fmt_swtor::area::{read_area, read_room};
-    let base = format!("/resources/world/areas/{area_id}");
-    let bytes = install
-        .read(&format!("{base}/area.dat"))
-        .ok_or("area.dat is not in the install")?
-        .map_err(|e| e.to_string())?;
-    let area = read_area(&bytes).map_err(|e| e.to_string())?;
-    let mut out = vec![];
-    for room in &area.rooms {
-        let Some(Ok(bytes)) = install.read(&format!("{base}/{room}.dat")) else {
-            continue;
-        };
-        let instances = match read_room(&bytes) {
-            Ok(i) => i,
-            Err(_) => continue,
-        };
-        let objects: std::collections::HashMap<u64, &fmt_swtor::area::Instance> =
-            instances.iter().map(|i| (i.id, i)).collect();
-        for inst in &instances {
-            let Some(path) = area.asset(inst.asset) else {
-                continue;
-            };
-            let Some(kind) = spawner_kind(path) else {
-                continue;
-            };
-            if kind == SpawnerKind::Placeable && inst.parent().is_some_and(|p| p != 0) {
-                continue;
-            }
-            let Some((at, turn)) = world_transform(&objects, inst.id) else {
-                continue;
-            };
-            let parent_path = inst
-                .parent()
-                .and_then(|id| objects.get(&id))
-                .and_then(|parent| area.asset(parent.asset));
-            let (name, fqn, encounter) = spawner_identity(path, parent_path);
-            out.push(Spawner {
-                name,
-                path: path.to_string(),
-                fqn,
-                kind,
-                encounter,
-                position: (at * GR2_TO_METRES).to_array(),
-                rotation: turn,
-            });
-        }
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
-    Ok(out)
-}
-
-fn spawner_kind(path: &str) -> Option<SpawnerKind> {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".spn_c") {
-        Some(SpawnerKind::Creature)
-    } else if lower.ends_with(".spn_p") {
-        Some(SpawnerKind::Placeable)
-    } else {
-        None
-    }
-}
-
-/// The record a spawner path names, plus the encounter slot when the path
-/// carries `slot:encounter` or `encounter:slot`.
-fn spawner_identity(
-    path: &str,
-    parent_path: Option<&str>,
-) -> (String, String, Option<EncounterSlot>) {
-    let full = asset_fqn(path);
-    let (name, fqn) = match full.rsplit_once('.') {
-        Some((_, leaf)) => (leaf.to_string(), full.clone()),
-        None => (full.clone(), full.clone()),
-    };
-    let Some((left, right)) = full.split_once(':') else {
-        return (name, fqn, None);
-    };
-    let parent = parent_path.map(parent_fqn);
-    let left_is_encounter = looks_like_encounter(left)
-        || parent
-            .as_deref()
-            .is_some_and(|parent| parent_matches(parent, left));
-    let right_is_encounter = looks_like_encounter(right)
-        || parent
-            .as_deref()
-            .is_some_and(|parent| parent_matches(parent, right));
-    let (encounter, slot) = if right_is_encounter && !left_is_encounter {
-        (right, last_segment(left))
-    } else if left_is_encounter && !right_is_encounter {
-        (left, right.to_string())
-    } else {
-        (right, last_segment(left))
-    };
-    let slot = slot.trim().to_ascii_uppercase();
-    if encounter.is_empty() || slot.is_empty() {
-        return (name, fqn, None);
-    }
-    (
-        last_segment(encounter),
-        encounter.to_string(),
-        Some(EncounterSlot {
-            fqn: encounter.to_string(),
-            slot,
-        }),
-    )
-}
-
-fn asset_fqn(path: &str) -> String {
-    let path = path.trim_start_matches(['\\', '/']);
-    let lower = path.to_ascii_lowercase();
-    let at = if lower.ends_with(".spn_c") || lower.ends_with(".spn_p") {
-        path.len() - 6
-    } else {
-        path.len()
-    };
-    path[..at].replace(['\\', '/'], ".").to_ascii_lowercase()
-}
-
-fn parent_fqn(path: &str) -> String {
-    let fqn = path
-        .trim_start_matches(['\\', '/'])
-        .replace(['\\', '/'], ".");
-    let lower = fqn.to_ascii_lowercase();
-    let at = lower.strip_suffix(".enc").map_or(fqn.len(), str::len);
-    fqn[..at].to_ascii_lowercase()
-}
-
-fn looks_like_encounter(fqn: &str) -> bool {
-    fqn.starts_with("enc.") || fqn.contains(".enc.") || fqn.ends_with(".enc")
-}
-
-fn parent_matches(parent: &str, candidate: &str) -> bool {
-    parent == candidate || parent.ends_with(&format!(".{candidate}"))
-}
-
-fn last_segment(fqn: &str) -> String {
-    fqn.rsplit(['.', ':']).next().unwrap_or(fqn).to_string()
-}
-
-fn world_transform(
-    objects: &std::collections::HashMap<u64, &fmt_swtor::area::Instance>,
-    id: u64,
-) -> Option<(Vec3, Quat)> {
-    let start = *objects.get(&id)?;
-    let mut at = Vec3::from(start.position().unwrap_or([0.0; 3]));
-    let mut turn = placement_rotation(start.rotation().unwrap_or([0.0; 3]));
-    let mut seen = std::collections::HashSet::from([id]);
-    let mut next = start.parent();
-    while let Some(parent_id) = next {
-        if parent_id == 0 || !seen.insert(parent_id) {
-            break;
-        }
-        let parent = *objects.get(&parent_id)?;
-        let parent_turn = placement_rotation(parent.rotation().unwrap_or([0.0; 3]));
-        let scale = Vec3::from(parent.scale().unwrap_or([1.0; 3]));
-        at = Vec3::from(parent.position().unwrap_or([0.0; 3])) + parent_turn * (at * scale);
-        turn = parent_turn * turn;
-        next = parent.parent();
-    }
-    Some((at, turn))
-}
-
 /// For each skeleton bone, the clip bone of the same name, if any.
 pub fn match_bones(skeleton: &gr2::Model, clip: &fmt_swtor::jba::Jba) -> Vec<Option<usize>> {
     skeleton
@@ -445,8 +250,13 @@ pub fn mannequin_joints(
 /// pitch, then roll. [verify] the direction of positive yaw, and the order
 /// when more than one is non-zero (none on that ship).
 pub fn placement_rotation(r: [f32; 3]) -> Quat {
-    let [pitch, yaw, roll] = r.map(f32::to_radians);
-    Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll)
+    bevy_turn(swtor_world::spawners::placement_turn(r))
+}
+
+/// A turn from the world crate's math into Bevy's.
+pub fn bevy_turn(q: fmt_swtor::math::Quat) -> Quat {
+    let [x, y, z, w] = q.to_xyzw();
+    Quat::from_xyzw(x, y, z, w)
 }
 
 #[cfg(test)]
@@ -561,59 +371,6 @@ mod tests {
         );
         assert_eq!(parts[1].name, "quad.1");
         assert_eq!(parts[1].material, None, "no material at that index");
-    }
-
-    #[test]
-    fn spawner_paths_keep_direct_and_encounter_identity() {
-        let (name, fqn, encounter) =
-            spawner_identity("\\world\\areas\\ship\\c2n2_ship.spn_c", None);
-        assert_eq!(
-            (name.as_str(), fqn.as_str()),
-            ("c2n2_ship", "world.areas.ship.c2n2_ship")
-        );
-        assert!(encounter.is_none());
-        assert_eq!(
-            spawner_kind("\\world\\areas\\ship\\vendor.spn_p"),
-            Some(SpawnerKind::Placeable)
-        );
-
-        let (name, fqn, encounter) =
-            spawner_identity("\\world\\areas\\ship\\SLOT:enc.foo.spn_c", None);
-        assert_eq!((name.as_str(), fqn.as_str()), ("foo", "enc.foo"));
-        assert_eq!(encounter.unwrap().slot, "SLOT");
-
-        let (_, fqn, encounter) =
-            spawner_identity("\\world\\areas\\ship\\enc.foo:SLOT.spn_c", None);
-        assert_eq!(fqn, "world.areas.ship.enc.foo");
-        assert_eq!(encounter.unwrap().slot, "SLOT");
-    }
-
-    #[test]
-    fn spawner_rotation_is_composed_with_its_parents() {
-        use fmt_swtor::area::{Instance, PARENT, POSITION, Prop, ROTATION};
-        let parent = Instance {
-            id: 1,
-            asset: 10,
-            props: vec![
-                (POSITION, Prop::Vec3([10.0, 0.0, 0.0])),
-                (ROTATION, Prop::Vec3([0.0, 90.0, 0.0])),
-            ],
-        };
-        let child = Instance {
-            id: 2,
-            asset: 11,
-            props: vec![
-                (POSITION, Prop::Vec3([0.0, 0.0, 2.0])),
-                (PARENT, Prop::Long(1)),
-            ],
-        };
-        let objects: std::collections::HashMap<u64, &Instance> =
-            [(1, &parent), (2, &child)].into_iter().collect();
-        let (at, turn) = super::world_transform(&objects, 2).unwrap();
-        // A quarter yaw on the parent takes the child's +z offset to +x.
-        assert!((at - Vec3::new(12.0, 0.0, 0.0)).length() < 1e-5, "{at}");
-        let forward = turn * Vec3::Z;
-        assert!((forward - Vec3::X).length() < 1e-5, "{forward}");
     }
 
     #[test]
