@@ -22,6 +22,7 @@
 //!   through `use_ability` like the player's.
 
 pub mod ai;
+pub mod demo;
 pub mod quests;
 pub mod resolve;
 

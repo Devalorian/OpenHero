@@ -491,9 +491,16 @@ Agreed next work, in order (what the first vertical slices need first):
    tested or blended material's cut-out from that same map's red,
    two-sided faces and an `EmissiveOnly` glow, with every file decoded once
    per run and a missing one named in the log rather than substituted. A
-   recolourable material's palette is parsed and counted, and its hues are
-   not applied yet: the shader's meaning is not settled, so nothing is
-   guessed at. A prop's textures are
+   recolourable material takes its own palette: its palette map, mask map
+   and two palettes are decoded, the mask says which pixels each palette
+   covers, and each shifts their hue, saturation, brightness and contrast
+   (`swtor_world::palette`), so skin, hair, eyes and dyed cloth are not the
+   flat colours the textures were painted in. The numbers are read as
+   offsets, because a material with none reads as zeros and must change
+   nothing; [verify] that, the mask's channels and the palette map's axis
+   against a real head and a real garment. A palette whose maps are not in
+   the install is named in the log and leaves the texture's own colours
+   rather than guessing a hue. A prop's textures are
    capped at 512 px and a head's at 1024, and a run's decoding at a texel
    budget; past it the rest are decoded coarser rather than left grey.
    `tor materials <area id>` reports that same cost headlessly, texture by
@@ -517,9 +524,16 @@ Agreed next work, in order (what the first vertical slices need first):
    walk names the same unresolved spawners in the viewer's log and in
    `tor`'s. The material resolution, the caps and the texel budget live
    there and are tested without a GPU: the library takes a `Files` source,
-   so its tests read a map of synthetic `.mat` and `.dds` bytes. Next: a
-   material's palette hues, then collision so it can be walked (from the
-   KJK work), and terrain heightmaps later (the ship has none).
+   so its tests read a map of synthetic `.mat` and `.dds` bytes. The rest
+   of what used to be viewer code that needed no window moved out the same
+   way — conversations, their camera and the walk (`swtor_world::talk`),
+   the options model (`input::options`), model and clip math
+   (`swtor_world::models`), camera-relative movement (`play::camera`) and
+   the practice arena (`sim::demo`) — so all of it is tested by
+   `cargo test` without a display or a GPU; only the Bevy conversions and
+   the drawing stay in the viewer. Next: collision so the ship can be
+   walked (from the KJK work), and terrain heightmaps later (the ship has
+   none).
 2. **Animations**: the `.jba` reader is checked against real clips (all
    read, named, smooth), and skeletons' rest poses and inverse bind
    matrices are decoded (`gr2::Model::world_transforms`, checked on every

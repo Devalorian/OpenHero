@@ -1,0 +1,1360 @@
+//! Conversations without a window: find one in the install, read the quests
+//! it checks, pick where it starts from the player's quest log, walk it node
+//! to node, and work out the camera each line asks for. The viewer draws
+//! what this decides; nothing here needs one, so it is tested without a GPU.
+
+use fmt_swtor::cnv::{CameraAction, CameraActionKind, Conversation};
+use fmt_swtor::qst::Quest;
+use std::collections::HashMap;
+
+/// The catalog and what a conversation's objects resolve to, re-exported
+/// so a caller needs one path for both.
+pub use crate::catalog::{Objects, PrototypeCatalog, find_conversation};
+use swtor_prep::camera::{self, CameraClip, CameraPose, Conventions, Easing, Placement};
+use swtor_prep::conventions::{self, FramedCamera};
+use swtor_prep::math::{Quat, Transform, V3};
+
+/// Every quest a conversation's nodes check, without repeats.
+pub fn quests_checked(c: &Conversation) -> Vec<u64> {
+    let mut out: Vec<u64> = c
+        .nodes
+        .iter()
+        .flat_map(|n| n.quests.iter().map(|q| q.quest))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Where the conversation starts for a player with this quest log.
+pub fn start(
+    c: &Conversation,
+    quests: &HashMap<u64, Quest>,
+    log: &sim::quests::Log,
+) -> Option<i64> {
+    c.start(&|q| {
+        let step = log.step(q)?;
+        Some(
+            quests
+                .get(&q)
+                .map(|quest| quest.states_at(step))
+                .unwrap_or_default(),
+        )
+    })
+    .map(|n| n.id)
+}
+
+/// Playing a conversation: the node it is at and what can follow.
+#[derive(Debug, Clone)]
+pub struct Walk {
+    pub conversation: Conversation,
+    pub at: Option<i64>,
+}
+
+/// A reply as the wheel shows it: one line, short enough not to run into
+/// the next wedge. SWTOR keeps a separate short option string
+/// (`LocalizedOptionText`); the cnv reader does not decode that field yet,
+/// so this trims the spoken line at a word boundary until it does.
+pub fn wheel_text(line: &str) -> String {
+    const MAX: usize = 32;
+    let one_line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= MAX {
+        return one_line;
+    }
+    let mut cut: String = one_line.chars().take(MAX).collect();
+    if let Some((at, _)) = cut.rsplit_once(' ') {
+        cut.truncate(at.len());
+    }
+    let cut = cut.trim_end_matches([' ', ',', '.', ';', ':', '!', '?', '-']);
+    format!("{cut}…")
+}
+
+impl Walk {
+    pub fn new(conversation: Conversation, start: i64) -> Walk {
+        Walk {
+            conversation,
+            at: Some(start),
+        }
+    }
+
+    pub fn node(&self) -> Option<&fmt_swtor::cnv::Node> {
+        self.conversation.node(self.at?)
+    }
+
+    /// The nodes that can follow the current one, through link nodes.
+    /// Several, or any spoken by the player, are choices; one spoken by
+    /// someone else is simply what comes next.
+    pub fn options(&self) -> Vec<&fmt_swtor::cnv::Node> {
+        let Some(n) = self.node() else { return vec![] };
+        n.next
+            .iter()
+            .filter_map(|id| self.conversation.resolve(*id))
+            .collect()
+    }
+
+    /// Whether the player must pick among [`Walk::options`]: several of
+    /// them, or a single line of the player's own. A single silent player
+    /// node (no line) is just passed through with Space.
+    pub fn is_choice(&self) -> bool {
+        let o = self.options();
+        o.len() > 1 || o.iter().any(|n| n.speaker.is_none() && n.line.is_some())
+    }
+
+    /// Follow option `i` (0-based); the end of the conversation when there
+    /// is none. False if `i` is not an option.
+    pub fn pick(&mut self, i: usize) -> bool {
+        let options = self.options();
+        if options.is_empty() {
+            self.at = None;
+            return true;
+        }
+        match options.get(i) {
+            Some(n) => {
+                self.at = Some(n.id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn ended(&self) -> bool {
+        self.at.is_none()
+    }
+
+    /// What to show: the current node and its options, one line each.
+    /// `line` gives a node's text if it may be shown, else a stand-in is
+    /// shown (its line's number and length).
+    pub fn panel(
+        &self,
+        speaker: &dyn Fn(Option<u64>) -> String,
+        line: &dyn Fn(&fmt_swtor::cnv::Node) -> String,
+    ) -> Vec<String> {
+        let Some(n) = self.node() else {
+            return vec!["(the conversation has ended: Esc to close)".into()];
+        };
+        let mut out = vec![format!(
+            "[node {}] {}: {}",
+            n.id,
+            speaker(n.speaker),
+            line(n)
+        )];
+        let options = self.options();
+        if options.is_empty() {
+            out.push("  Space: end".into());
+        } else if self.is_choice() {
+            for (i, o) in options.iter().enumerate() {
+                out.push(format!("  {}: [node {}] {}", i + 1, o.id, line(o)));
+            }
+        } else {
+            out.push("  Space: continue".into());
+        }
+        out
+    }
+}
+
+/// Keys a second in a pan's clip.
+pub const PAN_KEYS_PER_SECOND: f32 = 30.0;
+
+/// A conversation's stage, placed in the area: its camera marks, their
+/// angles read the stage's own way, relative to `origin`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stage {
+    /// The stage object's name (`stg.…`).
+    pub name: String,
+    /// Where the stage stands in the area, in game space (metres, Z up).
+    pub origin: Transform,
+    /// How the stage's marks are read: its axes, angle signs and field of
+    /// view, settled from the stage's own data (`swtor_prep::conventions`).
+    pub conventions: Conventions,
+    /// The stage's camera marks, their angles as the stage's reading gives
+    /// them.
+    pub marks: Vec<FramedCamera>,
+}
+
+impl Stage {
+    /// Mark `index` as a camera in the area.
+    pub fn pose(&self, index: usize) -> CameraPose {
+        camera::camera_pose(&self.origin, &self.marks[index].mark, &self.conventions)
+    }
+
+    /// The mark a line's instruction names (`CAM2`), by name.
+    pub fn mark_named(&self, name: &str) -> Option<usize> {
+        self.marks
+            .iter()
+            .position(|m| m.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// One shot of a conversation: a cut to a mark, or a pan between two.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shot {
+    /// The camera cut to a mark and holds it.
+    Cut(CameraPose),
+    /// The camera pans to a mark over the clip's length.
+    Pan(CameraClip),
+}
+
+impl Shot {
+    /// Where the camera stands and looks `seconds` into the shot. A pan's
+    /// keys are blended as the clip the game plays; past its end it holds
+    /// its last key.
+    pub fn pose_at(&self, seconds: f32) -> CameraPose {
+        match self {
+            Shot::Cut(pose) => *pose,
+            Shot::Pan(clip) => {
+                let t = seconds.clamp(0.0, clip.length.max(0.0));
+                let (eye, rotation) = blend(&clip.positions, &clip.orientations, t);
+                CameraPose {
+                    eye,
+                    rotation,
+                    field_of_view: clip.field_of_view,
+                }
+            }
+        }
+    }
+}
+
+/// The eye and turn of a clip at `seconds`: the keys either side of it,
+/// blended in a straight line and the short way round.
+fn blend(
+    positions: &[(f32, [f32; 3])],
+    orientations: &[(f32, [f32; 4])],
+    seconds: f32,
+) -> (V3, Quat) {
+    if positions.is_empty() {
+        return (V3::ZERO, Quat::IDENTITY);
+    }
+    let key = |i: usize| {
+        let (at, position) = positions[i];
+        let rotation = orientations.get(i).map_or(Quat::IDENTITY, |(_, q)| Quat {
+            x: q[0],
+            y: q[1],
+            z: q[2],
+            w: q[3],
+        });
+        (at, V3::from_array(position), rotation)
+    };
+    let last = positions.len() - 1;
+    let i = positions
+        .iter()
+        .rposition(|(at, _)| *at <= seconds)
+        .unwrap_or(0)
+        .min(last);
+    if i == last {
+        let (_, eye, rotation) = key(last);
+        return (eye, rotation);
+    }
+    let (t0, a, qa) = key(i);
+    let (t1, b, qb) = key(i + 1);
+    let span = (t1 - t0).max(1e-6);
+    let f = ((seconds - t0) / span).clamp(0.0, 1.0);
+    (a.lerp(b, f), qa.slerp(qb, f))
+}
+
+/// Films a conversation from its stage: the mark the camera last cut or
+/// panned to, and how many pans it has made.
+#[derive(Debug, Clone)]
+pub struct Camera {
+    pub stage: Stage,
+    /// The mark the camera is on, an index into `stage.marks`.
+    pub mark: Option<usize>,
+    /// Pans made so far, which number the clips they make.
+    pub pans: usize,
+}
+
+impl Camera {
+    pub fn new(stage: Stage) -> Camera {
+        Camera {
+            stage,
+            mark: None,
+            pans: 0,
+        }
+    }
+
+    /// The shot a line's instructions give, from the mark the camera is on,
+    /// and what it did. A cut is immediate; a pan goes from the mark the
+    /// camera is on to the one named, over the instruction's seconds. A pan
+    /// with no earlier mark has nothing to start from, so it cuts to its own
+    /// mark instead: a conversation's first instruction can only be a cut.
+    pub fn shot_for(&mut self, actions: &[CameraAction]) -> Option<(Shot, String)> {
+        let mut out = None;
+        for action in actions {
+            let Some(index) = action.mark_name().and_then(|n| self.stage.mark_named(n)) else {
+                continue;
+            };
+            let name = self.stage.marks[index].name.clone();
+            if action.kind == CameraActionKind::Set {
+                self.mark = Some(index);
+                let pose = self.stage.pose(index);
+                out = Some((Shot::Cut(pose), format!("cut to {name}")));
+                continue;
+            }
+            let (Some(from), Some(seconds)) = (self.mark, action.seconds) else {
+                self.mark = Some(index);
+                let pose = self.stage.pose(index);
+                out = Some((
+                    Shot::Cut(pose),
+                    format!("cut to {name} (no mark to pan from)"),
+                ));
+                continue;
+            };
+            let clip = camera::move_between(
+                self.pans,
+                &self.stage.origin,
+                &self.stage.marks[from].mark,
+                &self.stage.marks[index].mark,
+                &self.stage.conventions,
+                seconds,
+                Easing::Smooth,
+                PAN_KEYS_PER_SECOND,
+            );
+            let from_name = self.stage.marks[from].name.clone();
+            self.mark = Some(index);
+            match clip {
+                Some(clip) => {
+                    self.pans += 1;
+                    out = Some((
+                        Shot::Pan(clip),
+                        format!("pan {from_name} -> {name} over {seconds:.2} s"),
+                    ));
+                }
+                None => {
+                    let pose = self.stage.pose(index);
+                    out = Some((
+                        Shot::Cut(pose),
+                        format!("cut to {name} (past the last clip number)"),
+                    ));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A conversation's stage, placed in the area by the player's own actor
+/// mark: the stage's actor mark for the player says where it stands, so
+/// undoing that from the player's place gives the stage's origin.
+pub fn stage(
+    catalog: &PrototypeCatalog,
+    install: &tor_vfs::Install,
+    conversation: &Conversation,
+    place: Placement,
+) -> Result<Stage, String> {
+    let want = conversation
+        .stage
+        .as_deref()
+        .ok_or("the conversation names no stage")?;
+    let (name, decoded) = catalog
+        .stage(install, want)
+        .ok_or_else(|| format!("no stage matching {want:?} (or no marks in one)"))?;
+    let (conventions, findings) = conventions::stage_conventions(&decoded)
+        .ok_or_else(|| format!("{name}: no camera framed an actor it has"))?;
+    let best = findings
+        .best()
+        .ok_or_else(|| format!("{name}: no reading of its cameras"))?;
+    let known = conventions::Stage::from_stage(&decoded);
+    let player = known
+        .actors
+        .iter()
+        .find(|(mark, _)| player_mark(mark))
+        .map(|(_, mark)| *mark);
+    let Some(player) = player else {
+        return Err(format!("{name}: no player mark (PC1) to place it by"));
+    };
+    let origin = camera::stage_origin(&place, &player, &conventions);
+    let marks = known
+        .cameras
+        .into_iter()
+        .map(|camera_mark| FramedCamera {
+            mark: conventions::reading_mark(&camera_mark.mark, best),
+            ..camera_mark
+        })
+        .collect();
+    Ok(Stage {
+        name,
+        origin,
+        conventions,
+        marks,
+    })
+}
+
+/// Whether an actor mark is the player's: SWTOR stages name it `PC1` (or
+/// `PLAYER`). [verify] against a stage whose shot is known.
+fn player_mark(name: &str) -> bool {
+    let name = name.trim().to_ascii_uppercase();
+    name == "PLAYER" || name.starts_with("PC")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{
+        CONVERSATION_NAME, ENCOUNTER_SPAWNERS, HYD_ACTION, HYD_ARGUMENT, HYD_EVENT_GROUPS,
+        HYD_EVENTS, HYD_GROUP_ACTIONS, HYD_GROUP_CONDITION, HYD_GUARDS, NPC_CONVERSATION,
+        PLACEABLE_CONVERSATION, PLACEABLE_PROGRAM, PrototypeSource, SPAWNED_FQN, SPAWNED_ID,
+        SPAWNER_ROWS, as_id, as_text, conversation_specs, object_field, rows, unguarded_actions,
+    };
+    use crate::spawners::{Spawner, SpawnerKind};
+    use fmt_swtor::cnv::{Node, QuestCondition};
+    use fmt_swtor::gom::fields::{Field, Fields, Value};
+    use fmt_swtor::qst::{Branch, Step, Task};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tor_vfs::{Install, hash, myp};
+
+    fn fields(values: Vec<(u64, Value)>) -> Fields {
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: values
+                .into_iter()
+                .map(|(id, value)| Field { id, kind: 0, value })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_short_name_finds_records_by_its_last_part() {
+        let mut catalog = PrototypeCatalog::default();
+        for (name, hash) in [
+            ("npc.companion.generic.c2n2", 1),
+            ("npp.companion.generic.c2n2", 2),
+            ("npc.companion.generic.c2n2_variant", 3),
+        ] {
+            catalog.index_name(name, hash);
+        }
+        assert_eq!(
+            catalog.names_ending_with("c2n2"),
+            ["npc.companion.generic.c2n2", "npp.companion.generic.c2n2"]
+        );
+        assert_eq!(catalog.names_ending_with(" C2N2 ").len(), 2);
+        assert!(
+            catalog.names_ending_with("c2").is_empty(),
+            "the last part is matched whole, not as a prefix"
+        );
+    }
+
+    #[test]
+    fn spawn_rows_read_object_and_map_entries() {
+        let object = Value::Object(vec![
+            Field {
+                id: SPAWNED_FQN,
+                kind: 0,
+                value: Value::Str("npc.crew".into()),
+            },
+            Field {
+                id: SPAWNED_ID,
+                kind: 0,
+                value: Value::Ref(0xe000_0000_0000_00aa),
+            },
+        ]);
+        let map = Value::Map(vec![(
+            Value::Int(SPAWNED_FQN as i64),
+            Value::Str("npc.other".into()),
+        )]);
+        assert_eq!(
+            object_field(&object, SPAWNED_FQN).and_then(as_text),
+            Some("npc.crew")
+        );
+        assert_eq!(
+            object_field(&object, SPAWNED_ID).and_then(as_id),
+            Some(0xe000_0000_0000_00aa)
+        );
+        assert_eq!(
+            object_field(&map, SPAWNED_FQN).and_then(as_text),
+            Some("npc.other")
+        );
+        assert_eq!(rows(&Value::List(vec![object, map])).len(), 2);
+    }
+
+    fn object(values: Vec<(u64, Value)>) -> Value {
+        Value::Object(
+            values
+                .into_iter()
+                .map(|(id, value)| Field { id, kind: 0, value })
+                .collect(),
+        )
+    }
+
+    struct FixtureSource {
+        by_name: HashMap<String, Fields>,
+        by_id: HashMap<u64, (String, Fields)>,
+    }
+
+    impl PrototypeSource for FixtureSource {
+        fn fields_by_name(&self, name: &str) -> Result<Fields, String> {
+            self.by_name
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("no fixture {name}"))
+        }
+
+        fn fields_and_name_by_id(&self, id: u64) -> Result<(String, Fields), String> {
+            self.by_id
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| format!("no fixture id {id:#x}"))
+        }
+    }
+
+    fn fixture_conversation() -> Fields {
+        fields(vec![
+            (
+                fmt_swtor::cnv::NODES,
+                Value::Map(vec![(
+                    Value::Int(1),
+                    Value::Object(vec![
+                        Field {
+                            id: fmt_swtor::cnv::NODE_ID,
+                            kind: 0,
+                            value: Value::Int(1),
+                        },
+                        Field {
+                            id: fmt_swtor::cnv::NEXT,
+                            kind: 0,
+                            value: Value::List(vec![]),
+                        },
+                    ]),
+                )]),
+            ),
+            (
+                fmt_swtor::cnv::ROOT,
+                Value::Object(vec![Field {
+                    id: fmt_swtor::cnv::NEXT,
+                    kind: 0,
+                    value: Value::List(vec![Value::Int(1)]),
+                }]),
+            ),
+        ])
+    }
+
+    fn spawner_row(record: &str, id: u64) -> Value {
+        object(vec![
+            (SPAWNED_FQN, Value::Str(record.into())),
+            (SPAWNED_ID, Value::Ref(id)),
+        ])
+    }
+
+    fn encounter_fields(slot: &str, spawner: &str) -> Fields {
+        fields(vec![(
+            ENCOUNTER_SPAWNERS,
+            Value::Map(vec![(Value::Str(slot.into()), Value::Str(spawner.into()))]),
+        )])
+    }
+
+    fn fixture() -> FixtureSource {
+        let conversation = fixture_conversation();
+        let npc_id = 0xe000_0000_0000_0101;
+        let conversation_id = 0xe000_0000_0000_0201;
+        let placeable_id = 0xe000_0000_0000_0102;
+        let direct_placeable_id = 0xe000_0000_0000_0103;
+        let program_id = 0xe000_0000_0000_0202;
+        let action = object(vec![
+            (HYD_ACTION, Value::Str("Play Conversation".into())),
+            (HYD_ARGUMENT, Value::Str("cnv.ship.placeable".into())),
+        ]);
+        let program = fields(vec![(
+            HYD_EVENTS,
+            Value::Map(vec![(
+                Value::Str("On Use".into()),
+                object(vec![(
+                    HYD_EVENT_GROUPS,
+                    Value::List(vec![object(vec![(
+                        HYD_GROUP_ACTIONS,
+                        Value::List(vec![action]),
+                    )])]),
+                )]),
+            )]),
+        )]);
+        let mut by_name = HashMap::new();
+        by_name.insert(
+            "enc.ship.crew".into(),
+            encounter_fields("CREW", "spn.ship.crew"),
+        );
+        by_name.insert(
+            "spn.ship.crew".into(),
+            fields(vec![(
+                SPAWNER_ROWS,
+                Value::List(vec![spawner_row("npc.ship.crew", npc_id)]),
+            )]),
+        );
+        by_name.insert(
+            "enc.ship.placeable".into(),
+            encounter_fields("SHOP", "spn.ship.placeable"),
+        );
+        by_name.insert(
+            "spn.ship.placeable".into(),
+            fields(vec![(
+                SPAWNER_ROWS,
+                Value::List(vec![spawner_row("plc.ship.placeable", placeable_id)]),
+            )]),
+        );
+        by_name.insert("cnv.ship.placeable".into(), conversation.clone());
+        by_name.insert(
+            "enc.ship.direct".into(),
+            encounter_fields("DIRECT", "spn.ship.direct"),
+        );
+        by_name.insert(
+            "spn.ship.direct".into(),
+            fields(vec![(
+                SPAWNER_ROWS,
+                Value::List(vec![spawner_row("plc.ship.direct", direct_placeable_id)]),
+            )]),
+        );
+        by_name.insert("cnv.ship.direct".into(), conversation.clone());
+        let mut by_id = HashMap::new();
+        by_id.insert(
+            npc_id,
+            (
+                "npc.ship.crew".into(),
+                fields(vec![(NPC_CONVERSATION, Value::Ref(conversation_id))]),
+            ),
+        );
+        by_id.insert(
+            conversation_id,
+            ("cnv.ship.crew".into(), conversation.clone()),
+        );
+        by_id.insert(
+            placeable_id,
+            (
+                "plc.ship.placeable".into(),
+                fields(vec![(PLACEABLE_PROGRAM, Value::Ref(program_id))]),
+            ),
+        );
+        by_id.insert(program_id, ("hyd.ship.placeable".into(), program));
+        by_id.insert(
+            direct_placeable_id,
+            (
+                "plc.ship.direct".into(),
+                fields(vec![(
+                    PLACEABLE_CONVERSATION,
+                    Value::Str("cnv.ship.direct".into()),
+                )]),
+            ),
+        );
+        FixtureSource { by_name, by_id }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_install(bucket: &[u8]) -> (TempDir, Install) {
+        let path = std::env::temp_dir().join(format!(
+            "openhero-talk-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(path.join("Assets")).unwrap();
+        let hash = hash::file_hash("/resources/test/bucket.pbuk");
+        std::fs::write(
+            path.join("Assets/test_1.tor"),
+            myp::build(&[(hash, bucket, false)]),
+        )
+        .unwrap();
+        let mut install = Install::open(&path).unwrap();
+        install.set_override_dir(None);
+        (TempDir(path), install)
+    }
+
+    /// A bucket's bytes around already-built records.
+    fn bucket_of(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut bucket = b"PBUK".to_vec();
+        bucket.extend(2u16.to_le_bytes());
+        bucket.extend(5u16.to_le_bytes());
+        bucket.extend(12u32.to_le_bytes());
+        bucket.extend(b"DBLB");
+        bucket.extend(2u32.to_le_bytes());
+        bucket.extend(0u32.to_le_bytes());
+        bucket.extend(0u32.to_le_bytes());
+        bucket.extend(b"DBLB");
+        bucket.extend(2u32.to_le_bytes());
+        for record in records {
+            bucket.extend(record);
+            // Aligned from where the records start (36), as in real buckets.
+            while !(bucket.len() - 36).is_multiple_of(8) {
+                bucket.push(0);
+            }
+        }
+        bucket.extend(0u32.to_le_bytes());
+        bucket
+    }
+
+    /// One bucket record: its id, its name at 40, and its fields as the game
+    /// stores them, from the record's data offset on.
+    fn bucket_record(id: u64, name: &str, fields: &Fields) -> Vec<u8> {
+        const NAME_AT: usize = 40;
+        let data_at = NAME_AT + name.len() + 1;
+        let mut record = vec![0; NAME_AT];
+        record[8..16].copy_from_slice(&id.to_le_bytes());
+        record[16..18].copy_from_slice(&15u16.to_le_bytes());
+        record[18..20].copy_from_slice(&(data_at as u16).to_le_bytes());
+        record[20..22].copy_from_slice(&(NAME_AT as u16).to_le_bytes());
+        record.extend(name.as_bytes());
+        record.push(0);
+        let stream = field_stream(fields, data_at);
+        record.extend(miniz_oxide::deflate::compress_to_vec_zlib(&stream, 6));
+        let len = record.len() as u32;
+        record[0..4].copy_from_slice(&len.to_le_bytes());
+        record
+    }
+
+    /// A bucket with an empty, valid field stream per record. The point is
+    /// the record's full name and id, not its decoded fields.
+    fn empty_bucket(records: &[(u64, &str)]) -> Vec<u8> {
+        let empty = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![],
+        };
+        let built: Vec<Vec<u8>> = records
+            .iter()
+            .map(|(id, name)| bucket_record(*id, name, &empty))
+            .collect();
+        bucket_of(&built)
+    }
+
+    /// A record's field stream as the game stores it: padding up to where the
+    /// stream sits in its record, its class, its field count, then the fields
+    /// with their ids as differences (none of these carry header ids).
+    fn field_stream(fields: &Fields, data_at: usize) -> Vec<u8> {
+        let mut out = vec![0; (8 - data_at % 8) % 8];
+        number(&mut out, fields.class);
+        stream_fields(&mut out, &fields.fields);
+        out
+    }
+
+    /// The field count, then each field's id (a difference from the last),
+    /// its type byte and its value. Ids go out in order, as the reader reads
+    /// them.
+    fn stream_fields(out: &mut Vec<u8>, fields: &[Field]) {
+        let mut ordered: Vec<&Field> = fields.iter().collect();
+        ordered.sort_by_key(|field| field.id);
+        number(out, ordered.len() as i64);
+        let mut previous = 0;
+        for field in ordered {
+            number(out, (field.id - previous) as i64);
+            previous = field.id;
+            out.push(kind_of(&field.value));
+            stream_value(out, &field.value);
+        }
+    }
+
+    /// The type byte the reader expects for a value.
+    fn kind_of(value: &Value) -> u8 {
+        match value {
+            Value::Ref(_) => 1,
+            Value::Int(_) => 2,
+            Value::Bool(_) => 3,
+            Value::Float(_) => 4,
+            Value::Enum(_) => 5,
+            Value::Str(_) => 6,
+            Value::List(_) => 7,
+            Value::Map(_) => 8,
+            Value::Object(_) => 9,
+            Value::Ref2(_) => 0x0f,
+            Value::Vec3(_) => 0x12,
+            Value::Time(_) => 0x14,
+        }
+    }
+
+    /// A number as the stream stores it: one byte below 0xc0, else a lead byte
+    /// and its big-endian magnitude.
+    fn number(out: &mut Vec<u8>, n: i64) {
+        let magnitude = n.unsigned_abs();
+        let len = (64 - magnitude.leading_zeros() as usize).div_ceil(8);
+        if n >= 0 && magnitude < 0xc0 {
+            out.push(magnitude as u8);
+            return;
+        }
+        out.push(if n < 0 { 0xbf + len } else { 0xc7 + len } as u8);
+        out.extend_from_slice(&magnitude.to_be_bytes()[8 - len..]);
+    }
+
+    /// A value's bytes after its type byte (for list and map elements, whose
+    /// type is written once for the whole shape).
+    fn stream_value(out: &mut Vec<u8>, value: &Value) {
+        match value {
+            Value::Ref(id) | Value::Ref2(id) => number(out, *id as i64),
+            Value::Int(i) | Value::Enum(i) | Value::Time(i) => number(out, *i),
+            Value::Bool(b) => out.push(*b as u8),
+            Value::Float(f) => out.extend_from_slice(&f.to_le_bytes()),
+            Value::Vec3(v) => {
+                for x in v {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            Value::Str(s) => {
+                number(out, s.len() as i64);
+                out.extend_from_slice(s.as_bytes());
+            }
+            Value::List(items) => {
+                out.push(items.first().map_or(2, kind_of));
+                number(out, items.len() as i64);
+                number(out, items.len() as i64);
+                for (i, item) in items.iter().enumerate() {
+                    number(out, i as i64);
+                    stream_value(out, item);
+                }
+            }
+            Value::Map(entries) => {
+                let (key, value) = match entries.first() {
+                    Some((key, value)) => (kind_of(key), kind_of(value)),
+                    None => (6, 2),
+                };
+                out.push(key);
+                out.push(value);
+                number(out, entries.len() as i64);
+                number(out, entries.len() as i64);
+                for (k, v) in entries {
+                    if key == 6 {
+                        out.push(0); // string keys carry a prefix byte
+                    }
+                    stream_value(out, k);
+                    stream_value(out, v);
+                }
+            }
+            Value::Object(fields) => {
+                out.push(0); // marker byte
+                stream_fields(out, fields);
+            }
+        }
+    }
+
+    #[test]
+    fn prototype_catalog_indexes_full_names_and_ids_in_buckets() {
+        let spn = "spn.location.ship.generic.c2n2";
+        let npc = "npc.alliance.c2n2";
+        let plc = "plc.generic.social.chair_rep_ship_01_sit_normal";
+        let enc = "enc.location.ship.jedi_knight.enc_c2n2";
+        let stg = "stg.location.ship.c2n2";
+        let bucket = empty_bucket(&[(10, spn), (11, npc), (12, plc), (13, enc), (14, stg)]);
+        let (_dir, install) = temp_install(&bucket);
+        let catalog = PrototypeCatalog::new(&install);
+        for name in [spn, npc, plc, enc, stg] {
+            assert!(
+                catalog.fields_by_name(&install, name).is_ok(),
+                "missing bucket object {name}"
+            );
+        }
+        assert_eq!(catalog.fields_and_name_by_id(&install, 11).unwrap().0, npc);
+    }
+
+    #[test]
+    fn the_catalog_resolves_a_conversation_s_quests_and_speakers() {
+        use fmt_swtor::cnv::{LINE, LINE_STRING, LINE_TABLE};
+        use fmt_swtor::qst::{BRANCH_NUMBER, BRANCHES, STEPS};
+        let quest_id = 21;
+        let speaker_id = 22;
+        let quest = fields(vec![(
+            BRANCHES,
+            Value::List(vec![object(vec![
+                (BRANCH_NUMBER, Value::Int(5)),
+                (STEPS, Value::List(vec![])),
+            ])]),
+        )]);
+        let speaker = fields(vec![(
+            LINE,
+            Value::Map(vec![(
+                Value::Str("npc".into()),
+                object(vec![
+                    (LINE_TABLE, Value::Str("str.npc".into())),
+                    (LINE_STRING, Value::Int(7)),
+                ]),
+            )]),
+        )]);
+        let bucket = bucket_of(&[
+            bucket_record(quest_id, "qst.location.ship.c2n2", &quest),
+            bucket_record(speaker_id, "npc.alliance.c2n2", &speaker),
+        ]);
+        let (_dir, install) = temp_install(&bucket);
+        let catalog = PrototypeCatalog::new(&install);
+        let objects = catalog.objects(&install, &[quest_id, speaker_id, 999]);
+        assert_eq!(objects.names[&quest_id], "qst.location.ship.c2n2");
+        assert_eq!(objects.names[&speaker_id], "npc.alliance.c2n2");
+        assert!(!objects.names.contains_key(&999), "an id no bucket holds");
+        assert_eq!(objects.display[&speaker_id], ("str.npc".to_string(), 7));
+        assert_eq!(objects.quests[&quest_id].branches.len(), 1);
+        assert_eq!(objects.quests[&quest_id].branches[0].number, 5);
+        assert_eq!(
+            catalog.name_by_id(&install, speaker_id).as_deref(),
+            Some("npc.alliance.c2n2")
+        );
+    }
+
+    #[test]
+    fn a_full_spawner_fqn_reaches_its_npc_conversation() {
+        let npc_id = 0xe000_0000_0000_0101;
+        let conversation_id = 0xe000_0000_0000_0201;
+        let mut by_name = HashMap::new();
+        by_name.insert(
+            "spn.location.ship.generic.c2n2".into(),
+            fields(vec![(
+                SPAWNER_ROWS,
+                Value::List(vec![spawner_row("npc.alliance.c2n2", npc_id)]),
+            )]),
+        );
+        by_name.insert(
+            "npc.alliance.c2n2".into(),
+            fields(vec![(NPC_CONVERSATION, Value::Ref(conversation_id))]),
+        );
+        let source = FixtureSource {
+            by_name,
+            by_id: HashMap::new(),
+        };
+        let spawner = Spawner {
+            name: "c2n2".into(),
+            path: "\\spn\\location\\ship\\generic\\c2n2.spn_c".into(),
+            fqn: "spn.location.ship.generic.c2n2".into(),
+            kind: SpawnerKind::Creature,
+            encounter: None,
+            position: [0.0; 3],
+            rotation: Quat::IDENTITY,
+        };
+        assert_eq!(
+            crate::catalog::conversation_spec_for_spawner_from(&source, &spawner).unwrap(),
+            format!("{conversation_id:016x}")
+        );
+    }
+
+    fn fixture_spawner(kind: SpawnerKind, encounter: &str, slot: &str) -> Spawner {
+        Spawner {
+            name: "fixture".into(),
+            path: "\\fixture.spn".into(),
+            fqn: encounter.into(),
+            kind,
+            encounter: Some(crate::spawners::EncounterSlot {
+                fqn: encounter.into(),
+                slot: slot.into(),
+            }),
+            position: [0.0; 3],
+            rotation: Quat::IDENTITY,
+        }
+    }
+
+    #[test]
+    fn encounter_slot_chain_reaches_the_npc_conversation() {
+        let source = fixture();
+        let spawner = fixture_spawner(SpawnerKind::Creature, "enc.ship.crew", "CREW");
+        let (name, conversation) =
+            crate::catalog::conversation_for_spawner_from(&source, &spawner).unwrap();
+        assert_eq!(name, "cnv.ship.crew");
+        assert_eq!(conversation.nodes.len(), 1);
+    }
+
+    #[test]
+    fn encounter_slot_chain_reaches_a_placeable_hydra_conversation() {
+        let source = fixture();
+        let spawner = fixture_spawner(SpawnerKind::Placeable, "enc.ship.placeable", "SHOP");
+        let (name, conversation) =
+            crate::catalog::conversation_for_spawner_from(&source, &spawner).unwrap();
+        assert_eq!(name, "cnv.ship.placeable");
+        assert_eq!(conversation.nodes.len(), 1);
+    }
+
+    #[test]
+    fn encounter_slot_chain_reaches_a_placeable_direct_conversation() {
+        let source = fixture();
+        let spawner = fixture_spawner(SpawnerKind::Placeable, "enc.ship.direct", "DIRECT");
+        let (name, conversation) =
+            crate::catalog::conversation_for_spawner_from(&source, &spawner).unwrap();
+        assert_eq!(name, "cnv.ship.direct");
+        assert_eq!(conversation.nodes.len(), 1);
+    }
+
+    #[test]
+    fn a_guarded_placeable_conversation_is_reported_as_dynamic() {
+        let placeable_id = 0xe000_0000_0000_0104;
+        let program_id = 0xe000_0000_0000_0204;
+        let guarded = |spec: &str| {
+            let action = object(vec![
+                (HYD_ACTION, Value::Str("Play Conversation".into())),
+                (HYD_ARGUMENT, Value::Str(spec.into())),
+            ]);
+            object(vec![
+                (
+                    HYD_GROUP_CONDITION,
+                    object(vec![(HYD_GUARDS[0], Value::List(vec![Value::Int(1)]))]),
+                ),
+                (HYD_GROUP_ACTIONS, Value::List(vec![action])),
+            ])
+        };
+        let on_use = object(vec![(
+            HYD_EVENT_GROUPS,
+            Value::List(vec![
+                guarded("cnv.ship.dynamic.a"),
+                guarded("cnv.ship.dynamic.b"),
+                guarded("cnv.ship.dynamic.a"),
+            ]),
+        )]);
+        let program = fields(vec![(
+            HYD_EVENTS,
+            Value::Map(vec![(Value::Str("On Use".into()), on_use)]),
+        )]);
+        let mut by_name = HashMap::new();
+        by_name.insert(
+            "spn.ship.dynamic".into(),
+            fields(vec![(
+                SPAWNER_ROWS,
+                Value::List(vec![spawner_row("plc.ship.dynamic", placeable_id)]),
+            )]),
+        );
+        let mut by_id = HashMap::new();
+        by_id.insert(
+            placeable_id,
+            (
+                "plc.ship.dynamic".into(),
+                fields(vec![(PLACEABLE_PROGRAM, Value::Ref(program_id))]),
+            ),
+        );
+        by_id.insert(program_id, ("hyd.ship.dynamic".into(), program));
+        let source = FixtureSource { by_name, by_id };
+        let spawner = Spawner {
+            name: "dynamic".into(),
+            path: "\\spn\\ship\\dynamic.spn_p".into(),
+            fqn: "spn.ship.dynamic".into(),
+            kind: SpawnerKind::Placeable,
+            encounter: None,
+            position: [0.0; 3],
+            rotation: Quat::IDENTITY,
+        };
+        let error = crate::catalog::conversation_for_spawner_from(&source, &spawner).unwrap_err();
+        assert!(
+            error.contains("dynamic conversation: 2 conditional Play Conversation choices"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("cnv.ship.dynamic.a, cnv.ship.dynamic.b"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("game-state selection required"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn an_encounter_slot_with_no_mapping_is_an_error() {
+        let source = fixture();
+        let spawner = fixture_spawner(SpawnerKind::Creature, "enc.ship.crew", "MISSING");
+        let error =
+            crate::catalog::conversation_spec_for_spawner_from(&source, &spawner).unwrap_err();
+        assert!(
+            error.contains("no spawner for slot MISSING"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn hydra_actions_find_a_conversation_and_skip_guarded_groups() {
+        let action = object(vec![
+            (HYD_ACTION, Value::Str("Play Conversation".into())),
+            (HYD_ARGUMENT, Value::Str("cnv.ship.crew".into())),
+        ]);
+        let group = object(vec![(HYD_GROUP_ACTIONS, Value::List(vec![action.clone()]))]);
+        let event = object(vec![(HYD_EVENT_GROUPS, Value::List(vec![group]))]);
+        let mut found = vec![];
+        unguarded_actions(&event, &mut found);
+        assert_eq!(found.len(), 1);
+
+        let guarded = object(vec![
+            (
+                HYD_GROUP_CONDITION,
+                object(vec![(HYD_GUARDS[0], Value::List(vec![Value::Int(1)]))]),
+            ),
+            (HYD_GROUP_ACTIONS, Value::List(vec![action])),
+        ]);
+        let event = object(vec![(HYD_EVENT_GROUPS, Value::List(vec![guarded]))]);
+        let mut found = vec![];
+        unguarded_actions(&event, &mut found);
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn a_conversation_link_wins_over_a_conversation_name() {
+        let npc = fields(vec![
+            (NPC_CONVERSATION, Value::Ref(0xe000_0000_0000_00bb)),
+            (CONVERSATION_NAME, Value::Str("cnv.other.name".into())),
+        ]);
+        assert_eq!(
+            conversation_specs(&npc),
+            ["e0000000000000bb".to_string(), "cnv.other.name".to_string()]
+        );
+        let named = fields(vec![(
+            CONVERSATION_NAME,
+            Value::Str("cnv.ship.crew".into()),
+        )]);
+        assert_eq!(conversation_specs(&named), ["cnv.ship.crew".to_string()]);
+    }
+
+    #[test]
+    fn the_log_picks_the_start() {
+        let quest_id = 0xe000_0000_0000_00aa;
+        let step = |number, state| Step {
+            number,
+            tasks: vec![Task {
+                id: None,
+                state: Some(state),
+            }],
+        };
+        let quest = Quest {
+            branches: vec![Branch {
+                number: 1,
+                steps: vec![step(1, 10), step(2, 20)],
+            }],
+        };
+        let conv = Conversation {
+            nodes: vec![
+                Node {
+                    id: 1,
+                    plain_start: true,
+                    ..Default::default()
+                },
+                Node {
+                    id: 2,
+                    quests: vec![QuestCondition {
+                        quest: quest_id,
+                        flag: None,
+                        steps: vec![20],
+                    }],
+                    ..Default::default()
+                },
+            ],
+            links: vec![],
+            root: vec![1, 2],
+            ..Default::default()
+        };
+        let quests = HashMap::from([(quest_id, quest)]);
+        let mut log = sim::quests::Log::default();
+        assert_eq!(quests_checked(&conv), [quest_id]);
+        assert_eq!(
+            start(&conv, &quests, &log),
+            Some(1),
+            "no quest: the plain start"
+        );
+        log.take(quest_id);
+        assert_eq!(
+            start(&conv, &quests, &log),
+            Some(1),
+            "step 1 is not the one"
+        );
+        log.set_step(quest_id, 2);
+        assert_eq!(
+            start(&conv, &quests, &log),
+            Some(2),
+            "step 2 opens the main node"
+        );
+    }
+
+    fn talk() -> Conversation {
+        let npc = Some(0xe000_0000_0000_0001);
+        let node = |id, next: &[i64], speaker| Node {
+            id,
+            next: next.to_vec(),
+            speaker,
+            ..Default::default()
+        };
+        Conversation {
+            // 1 (npc) -> choices 2, 3 (player); 2 -> 4 (npc); 3 -> link 9 -> 4.
+            nodes: vec![
+                node(1, &[2, 3], npc),
+                node(2, &[4], None),
+                node(3, &[9], None),
+                node(4, &[], npc),
+            ],
+            links: vec![(9, 4)],
+            root: vec![1],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn wheel_text_stays_short_and_whole_worded() {
+        assert_eq!(wheel_text("I should go."), "I should go.");
+        assert_eq!(
+            wheel_text("Welcome back, traveller. The engines are warm."),
+            "Welcome back, traveller. The…"
+        );
+        assert_eq!(wheel_text("one\n  two"), "one two");
+        assert!(wheel_text(&"word ".repeat(20)).ends_with('…'));
+    }
+
+    #[test]
+    fn walking_through_choices_and_links() {
+        let mut w = Walk::new(talk(), 1);
+        assert!(w.is_choice());
+        assert_eq!(w.options().iter().map(|n| n.id).collect::<Vec<_>>(), [2, 3]);
+        assert!(!w.pick(5), "no fifth option");
+        assert!(w.pick(1));
+        assert_eq!(w.at, Some(3));
+        // The player's line leads, through link 9, to node 4.
+        assert!(!w.is_choice());
+        assert!(w.pick(0));
+        assert_eq!(w.at, Some(4));
+        assert!(w.options().is_empty());
+        assert!(w.pick(0));
+        assert!(w.ended());
+    }
+
+    #[test]
+    fn the_panel_shows_nodes_and_choices() {
+        let w = Walk::new(talk(), 1);
+        let speaker = |s: Option<u64>| {
+            if s.is_some() {
+                "npc".into()
+            } else {
+                "you".into()
+            }
+        };
+        let line = |n: &Node| format!("line of node {}", n.id);
+        assert_eq!(
+            w.panel(&speaker, &line),
+            [
+                "[node 1] npc: line of node 1",
+                "  1: [node 2] line of node 2",
+                "  2: [node 3] line of node 3",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_silent_player_node_is_not_a_choice() {
+        let npc = Some(0xe000_0000_0000_0001);
+        let conv = Conversation {
+            nodes: vec![
+                Node {
+                    id: 1,
+                    next: vec![2],
+                    speaker: npc,
+                    ..Default::default()
+                },
+                // The player's turn, but nothing to say: no line.
+                Node {
+                    id: 2,
+                    next: vec![3],
+                    speaker: None,
+                    ..Default::default()
+                },
+                Node {
+                    id: 3,
+                    speaker: None,
+                    line: Some(("str.cnv.t".into(), 1)),
+                    ..Default::default()
+                },
+            ],
+            links: vec![],
+            root: vec![1],
+            ..Default::default()
+        };
+        let mut w = Walk::new(conv, 1);
+        assert!(!w.is_choice(), "one silent player node: Space continues");
+        assert!(w.pick(0));
+        assert!(
+            w.is_choice(),
+            "one spoken player line: still the player's to pick"
+        );
+    }
+
+    /// A stage with two camera marks, for filming without an install.
+    fn two_cameras() -> Stage {
+        use swtor_prep::camera::CameraMark;
+        let mark = |name: &str, position: [f32; 3], yaw: f32| FramedCamera {
+            name: name.into(),
+            mark: CameraMark {
+                position: V3::from_array(position),
+                angles: [0.0, yaw, 0.0],
+                field_of_view: 20.0,
+            },
+            frames: vec![],
+        };
+        Stage {
+            name: "stg.test".into(),
+            origin: Transform::IDENTITY,
+            conventions: Conventions::GUESS,
+            marks: vec![
+                mark("CAM1", [0.0, 0.0, 1.6], 0.0),
+                mark("CAM2", [2.0, 0.0, 1.6], 90.0),
+            ],
+        }
+    }
+
+    fn instruction(kind: CameraActionKind, mark: &str, seconds: Option<f32>) -> CameraAction {
+        CameraAction {
+            field: 1,
+            kind,
+            mark: Some(mark.into()),
+            mark_ref: None,
+            seconds,
+            numbers: vec![],
+        }
+    }
+
+    #[test]
+    fn a_line_cuts_to_its_mark_then_pans_from_it() {
+        let mut camera = Camera::new(two_cameras());
+        let (shot, what) = camera
+            .shot_for(&[instruction(CameraActionKind::Set, "CAM1", None)])
+            .expect("a cut");
+        assert!(matches!(shot, Shot::Cut(_)), "{what}");
+        assert_eq!(camera.mark, Some(0));
+        let (shot, what) = camera
+            .shot_for(&[instruction(CameraActionKind::Move, "CAM2", Some(2.0))])
+            .expect("a pan");
+        let Shot::Pan(_) = &shot else {
+            panic!("a move pans: {what}")
+        };
+        assert_eq!(camera.mark, Some(1));
+        assert_eq!(camera.pans, 1);
+        // Halfway through a smooth pan of two seconds, the eye is halfway
+        // between the two marks (smoothstep(0.5) is 0.5).
+        let from = camera.stage.pose(0);
+        let to = camera.stage.pose(1);
+        let mid = shot.pose_at(1.0);
+        let half = from.eye.lerp(to.eye, 0.5);
+        assert!(
+            swtor_prep::math::close_v3(mid.eye, half, 1e-3),
+            "{:?} vs {:?}",
+            mid.eye,
+            half
+        );
+        // Past its end the pan holds its last key.
+        let end = shot.pose_at(9.0);
+        assert!(swtor_prep::math::close_v3(end.eye, to.eye, 1e-3));
+    }
+
+    #[test]
+    fn a_pan_with_no_mark_to_start_from_cuts() {
+        let mut camera = Camera::new(two_cameras());
+        let (shot, what) = camera
+            .shot_for(&[instruction(CameraActionKind::Move, "CAM2", Some(1.0))])
+            .expect("a shot");
+        assert!(matches!(shot, Shot::Cut(_)), "{what}");
+        assert_eq!(camera.mark, Some(1));
+        assert_eq!(camera.pans, 0, "no clip was made");
+    }
+
+    #[test]
+    fn an_instruction_naming_no_mark_of_the_stage_has_no_shot() {
+        let mut camera = Camera::new(two_cameras());
+        assert!(
+            camera
+                .shot_for(&[instruction(CameraActionKind::Set, "CAM9", None)])
+                .is_none()
+        );
+        assert_eq!(camera.mark, None);
+    }
+
+    #[test]
+    fn the_player_mark_is_the_pc_one() {
+        assert!(player_mark("PC1"));
+        assert!(player_mark("player"));
+        assert!(!player_mark("NPC1"));
+        assert!(!player_mark("CAM1"));
+    }
+}

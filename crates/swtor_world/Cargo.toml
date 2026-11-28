@@ -1,6 +1,6 @@
 [package]
 name = "swtor_world"
-description = "The install's own objects read as world data: spawners, appearances and the catalog behind them. No window."
+description = "The install's own world read without a window: spawners, appearances, materials, areas and conversations. Shared by the viewer and the tor command."
 version = "0.1.1"
 edition.workspace = true
 license.workspace = true
@@ -9,3 +9,8 @@ publish.workspace = true
 [dependencies]
 tor_vfs.workspace = true
 fmt_swtor.workspace = true
+swtor_prep.workspace = true
+sim.workspace = true
+
+[dev-dependencies]
+miniz_oxide.workspace = true

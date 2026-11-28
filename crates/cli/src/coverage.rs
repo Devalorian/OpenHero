@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use fmt_swtor::{area, dds, gr2, mat};
 use swtor_world::appearance::{HEAD_MAX_SIDE, creature_heads, head_index, listed};
 use swtor_world::catalog::PrototypeCatalog;
+use swtor_world::materials::recolour_candidates;
 use swtor_world::spawners::{Spawner, spawners_in_room};
 use tor_vfs::Install;
 
@@ -144,10 +145,30 @@ fn read_material(install: &Install, path: &str) -> Read {
         return Read::Unreadable("the file is not text".into());
     };
     match mat::Material::read(text) {
-        Ok(material) => Read::Textures {
-            diffuse: material.diffuse().is_some(),
-            textures: decoded_textures(&material),
-        },
+        Ok(material) => {
+            let mut textures = decoded_textures(&material);
+            // A recolourable material's two palette maps are decoded too,
+            // so its diffuse can be shifted to its own hues. They sit
+            // beside the diffuse, which is where the `.mat`'s bare name
+            // leaves them.
+            if let (Some(settings), Some(diffuse)) =
+                (material.surface_maps().recolour, material.diffuse())
+            {
+                let diffuse_path = mat::full_path(diffuse);
+                for name in [&settings.palette_map, &settings.mask_map] {
+                    let found = recolour_candidates(&diffuse_path, name)
+                        .into_iter()
+                        .find(|path| install.read_prefix(path, 4).is_some());
+                    if let Some(path) = found {
+                        textures.insert(path);
+                    }
+                }
+            }
+            Read::Textures {
+                diffuse: material.diffuse().is_some(),
+                textures,
+            }
+        }
         Err(e) => Read::Unreadable(e.to_string()),
     }
 }
@@ -155,9 +176,10 @@ fn read_material(install: &Install, path: &str) -> Read {
 /// The maps the viewer decodes for a material, and only those: the diffuse
 /// as its colour, the gloss as roughness, and the rotation map, which is
 /// both the normal map of every material that names one and the opacity of
-/// a tested or blended one. A material names other maps (wrinkles and the
-/// like) that the viewer never reads, so counting them would overstate what
-/// a run loads.
+/// a tested or blended one. A recolourable material's palette maps are
+/// added by [`read_material`], which can look for them. A material names
+/// other maps (wrinkles and the like) that the viewer never reads, so
+/// counting them would overstate what a run loads.
 fn decoded_textures(material: &mat::Material) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     if let Some(diffuse) = material.diffuse() {

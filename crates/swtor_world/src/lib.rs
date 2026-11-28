@@ -7,4 +7,7 @@ pub mod appearance;
 pub mod areas;
 pub mod catalog;
 pub mod materials;
+pub mod models;
+pub mod palette;
 pub mod spawners;
+pub mod talk;

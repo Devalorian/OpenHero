@@ -272,10 +272,13 @@ opacity for tested and blended materials, two-sided faces and unlit
 `.gr2` really keeps, and that a gloss map is single-channel grey. Both
 fail as a named missing file in the run's log, never as a wrong texture.
 
-Also not done: normal maps (a packed normal needs a shader to rebuild its
-z), a material's palette hues (skin, hair and eye colours are
-applied by the game's shader, so a head shows its material's own diffuse),
-and index scanning is deliberately tolerant of element names and nesting
+Normal maps and palette hues are done in the viewer: the packed rotation
+map is unpacked to tangent-space RGB (`dds::unpacked_normal`), and a
+recolourable material's diffuse is shifted by its palette where its mask
+says (`swtor_world::palette`). Both are [verify] — the packed channels
+and the palette's offset semantics come from KJK's field names, not from a
+decoded shader — and neither has been looked at against real art yet.
+Index scanning is deliberately tolerant of element names and nesting
 because no real `index.xml` has been seen.
 
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),

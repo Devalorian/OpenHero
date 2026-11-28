@@ -4382,6 +4382,9 @@ name = "swtor_world"
 version = "0.1.1"
 dependencies = [
  "fmt_swtor",
+ "miniz_oxide 0.9.1",
+ "sim",
+ "swtor_prep",
  "tor_vfs",
 ]
 

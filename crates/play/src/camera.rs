@@ -76,6 +76,17 @@ impl Rig {
     }
 }
 
+/// Stick or keys (x right, y forward, relative to the camera) turned into
+/// sim-space directions by the camera's yaw.
+pub fn camera_relative(x: f32, y: f32, yaw: f32) -> (f32, f32) {
+    let (s, c) = yaw.sin_cos();
+    // yaw 0 looks along +y; positive yaw turns toward +x.
+    (x * c + y * s, -x * s + y * c)
+}
+
+/// Height of the point the camera orbits, above the character's feet.
+pub const EYE_HEIGHT: f32 = 1.6;
+
 #[cfg(test)]
 mod tests {
     use super::*;

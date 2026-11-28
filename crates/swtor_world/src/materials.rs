@@ -16,7 +16,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use fmt_swtor::dds::{self, Decoded};
-use fmt_swtor::mat::{self, Material};
+use fmt_swtor::mat::{self, Material, SurfaceRecolour};
+
+use crate::palette::{self, Recolour};
 
 /// The largest side a prop's texture is decoded at. The game's art goes up
 /// to 4096; 512 is still sharp on a plate a few metres across and is 64
@@ -38,12 +40,22 @@ pub const TEXEL_BUDGET: usize = 64 * 1024 * 1024;
 /// test's own map of paths to bytes.
 pub trait Files {
     fn read(&self, path: &str) -> Option<Result<Vec<u8>, String>>;
+
+    /// Whether the file is there, without its contents: the library asks
+    /// this of a recolouring's candidate paths before decoding any.
+    fn exists(&self, path: &str) -> bool {
+        self.read(path).is_some()
+    }
 }
 
 impl Files for tor_vfs::Install {
     fn read(&self, path: &str) -> Option<Result<Vec<u8>, String>> {
         tor_vfs::Install::read(self, path)
             .map(|bytes| bytes.map(|b| b.to_vec()).map_err(|e| e.to_string()))
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        tor_vfs::Install::read_prefix(self, path, 4).is_some()
     }
 }
 
@@ -75,8 +87,10 @@ pub struct Resolved {
     pub two_sided: bool,
     /// An `EmissiveOnly` material: drawn unlit at full brightness.
     pub unlit: bool,
-    /// A recolourable material. Its palette hues are parsed but not applied
-    /// yet, so its colours are the diffuse's own.
+    /// Its palette was applied to its diffuse (a head's skin, hair or eyes,
+    /// a garment's dye). A recolourable material whose palette maps are not
+    /// in the install keeps the diffuse's own colours and says so in the
+    /// report.
     pub recolour: bool,
 }
 
@@ -97,8 +111,11 @@ pub struct Library {
     pub shrunk: usize,
     /// The texels one run may decode.
     pub budget: usize,
-    /// Materials with a palette, whose hues are not applied yet.
-    pub palettes: BTreeSet<String>,
+    /// Diffuses recoloured from their material's palette.
+    pub recoloured: usize,
+    /// Recolourings that could not be applied because one of their maps is
+    /// not in the install, by map path.
+    pub palette_missing: BTreeSet<String>,
     /// Files the install does not have, by path.
     pub missing: BTreeSet<String>,
     /// Files it has that could not be read, with the reason.
@@ -115,7 +132,8 @@ impl Default for Library {
             texels: 0,
             shrunk: 0,
             budget: TEXEL_BUDGET,
-            palettes: BTreeSet::new(),
+            recoloured: 0,
+            palette_missing: BTreeSet::new(),
             missing: BTreeSet::new(),
             failed: BTreeSet::new(),
         }
@@ -195,7 +213,7 @@ impl Library {
             .or_else(|| material.texture("RotationMap"));
         let normal =
             rotation.and_then(|packed| self.normal(files, &mat::full_path(packed), max_side));
-        let diffuse = material.diffuse().and_then(|diffuse| {
+        let mut diffuse = material.diffuse().and_then(|diffuse| {
             let opacity = (look.cut.is_some() || look.blended)
                 .then(|| rotation.map(mat::full_path))
                 .flatten();
@@ -204,8 +222,24 @@ impl Library {
         let roughness = material
             .texture("GlossMap")
             .and_then(|gloss| self.roughness(files, &mat::full_path(gloss), max_side));
-        if material.palette().is_some() {
-            self.palettes.insert(path.to_string());
+        // A recolourable material shifts its own diffuse with its palette,
+        // so a head or a garment wears its hues rather than the flat colour
+        // the texture was painted in.
+        let recolour = material.surface_maps().recolour;
+        let mut recoloured = false;
+        // Read the palette against the diffuse before it is replaced, so a
+        // material whose maps are missing keeps the texture's own colours.
+        let palette = match (&diffuse, recolour.as_ref(), material.diffuse()) {
+            (Some(diffuse), Some(settings), Some(name)) => {
+                let diffuse = Arc::clone(diffuse);
+                let diffuse_path = mat::full_path(name);
+                self.recoloured(files, &diffuse, settings, &diffuse_path, max_side)
+            }
+            _ => None,
+        };
+        if palette.is_some() {
+            diffuse = palette;
+            recoloured = true;
         }
         Some(Arc::new(Resolved {
             path: path.to_string(),
@@ -220,7 +254,7 @@ impl Library {
             },
             two_sided: look.two_sided,
             unlit: look.glows,
-            recolour: look.recoloured,
+            recolour: recoloured,
         }))
     }
 
@@ -280,6 +314,62 @@ impl Library {
         let made = self
             .raw(files, path, max_side)
             .map(|packed| Arc::new(dds::unpacked_normal(&packed)));
+        self.textures.insert(key, made.clone());
+        made
+    }
+
+    /// The diffuse with its material's palette applied, or `None` when one
+    /// of the palette's maps is not in the install: a recolouring that
+    /// cannot be done is named, never approximated from a missing map.
+    fn recoloured(
+        &mut self,
+        files: &dyn Files,
+        diffuse: &Arc<Decoded>,
+        settings: &SurfaceRecolour,
+        diffuse_path: &str,
+        max_side: u32,
+    ) -> Option<Arc<Decoded>> {
+        let key = format!("recolour:{max_side}:{}", Arc::as_ptr(diffuse) as usize);
+        if let Some(cached) = self.textures.get(&key) {
+            return cached.clone();
+        }
+        let mut found = [None, None];
+        for (slot, name) in found
+            .iter_mut()
+            .zip([&settings.palette_map, &settings.mask_map])
+        {
+            let candidates = recolour_candidates(diffuse_path, name);
+            match candidates.iter().find(|path| files.exists(path)) {
+                Some(path) => *slot = Some(path.clone()),
+                None => {
+                    for path in candidates {
+                        self.palette_missing.insert(path);
+                    }
+                }
+            }
+        }
+        let [palette_map, mask] = found;
+        let (Some(palette_map), Some(mask)) = (palette_map, mask) else {
+            self.textures.insert(key, None);
+            return None;
+        };
+        let palette_map = self.raw(files, &palette_map, max_side);
+        let mask = self.raw(files, &mask, max_side);
+        let made = match (palette_map, mask) {
+            (palette_map, Some(mask)) => {
+                let recoloured = palette::recolour(
+                    diffuse,
+                    &Recolour {
+                        palettes: settings.palettes,
+                        palette_map: palette_map.as_deref(),
+                        mask: &mask,
+                    },
+                );
+                self.recoloured += 1;
+                Some(Arc::new(recoloured))
+            }
+            (_, None) => None,
+        };
         self.textures.insert(key, made.clone());
         made
     }
@@ -355,10 +445,17 @@ impl Library {
                 self.shrunk
             ));
         }
-        if !self.palettes.is_empty() {
+        if self.recoloured > 0 {
             out.push_str(&format!(
-                "; {} with a palette, whose hues are not applied yet",
-                self.palettes.len()
+                "; {} recoloured from their palette",
+                self.recoloured
+            ));
+        }
+        if !self.palette_missing.is_empty() {
+            out.push_str(&format!(
+                "; {} palette maps not in the install, so those colours are the texture's own{}",
+                self.palette_missing.len(),
+                listed(&self.palette_missing)
             ));
         }
         if !self.missing.is_empty() {
@@ -392,6 +489,28 @@ fn listed(items: &BTreeSet<String>) -> String {
     if items.len() > SHOWN {
         out.push_str(&format!(" and {} more", items.len() - SHOWN));
     }
+    out
+}
+
+/// Where a recolouring's maps can be, nearest first: SWTOR keeps a
+/// palette map beside the diffuse it recolours, and the `.mat` only names
+/// its last part. [verify] that the sibling is the right folder on real
+/// heads and garments.
+pub fn recolour_candidates(diffuse_path: &str, name: &str) -> Vec<String> {
+    let stem = name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    let stem = stem.strip_suffix(".dds").unwrap_or(&stem).to_string();
+    let mut out = vec![];
+    let folder = diffuse_path
+        .rsplit_once('/')
+        .map(|(folder, _)| folder)
+        .unwrap_or("resources");
+    out.push(format!("{folder}/{stem}.dds"));
+    out.push(format!("resources/{stem}.dds"));
+    out.dedup();
     out
 }
 
@@ -614,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn a_palette_is_noted_but_its_hues_are_not_applied() {
+    fn a_palette_recolours_the_diffuse_where_its_mask_says() {
         let garment = mat(
             "None",
             &[
@@ -623,18 +742,51 @@ mod tests {
                 ("PaletteMaskMap", r"\art\x_pm"),
             ],
         )
-        .replace("Uber", "Garment");
+        .replace("Uber", "Garment")
+        .replace("</Material>", "<input><semantic>palette1</semantic><type>vector4</type><value>0.5, 0, 0, 0</value></input></Material>");
         let files = Map::new()
             .file("resources/art/a.mat", garment)
-            .file("resources/art/x_d.dds", dds(2, 2, [1, 2, 3, 255]));
+            .file("resources/art/x_d.dds", dds(2, 2, [255, 0, 0, 255]))
+            .file("resources/art/x_pal.dds", dds(1, 1, [255, 0, 0, 255]))
+            .file("resources/art/x_pm.dds", dds(1, 1, [255, 0, 0, 255]));
         let mut library = Library::default();
         let material = library.named(&files, r"\art\a").unwrap();
-        assert!(material.recolour);
-        assert_eq!(library.textures_read, 1, "the palette maps are not decoded");
+        assert!(material.recolour, "the palette was applied");
+        let diffuse = material.diffuse.as_ref().unwrap();
+        // A half turn of hue takes the red texture to cyan, and the two
+        // palette maps are decoded too.
+        assert!(diffuse.rgba[0] < 10, "{:?}", &diffuse.rgba[..4]);
+        assert!(diffuse.rgba[1] > 245, "{:?}", &diffuse.rgba[..4]);
+        assert_eq!(library.textures_read, 3);
+        assert!(library.report().contains("1 recoloured from their palette"));
+    }
+
+    #[test]
+    fn a_palette_with_a_missing_map_is_named_and_left_alone() {
+        let garment = mat(
+            "None",
+            &[
+                ("DiffuseMap", r"\art\x_d"),
+                ("PaletteMap", r"\art\x_pal"),
+                ("PaletteMaskMap", r"\art\x_pm"),
+            ],
+        )
+        .replace("Uber", "Garment")
+        .replace("</Material>", "<input><semantic>palette1</semantic><type>vector4</type><value>0.5, 0, 0, 0</value></input></Material>");
+        let files = Map::new()
+            .file("resources/art/a.mat", garment)
+            .file("resources/art/x_d.dds", dds(2, 2, [255, 0, 0, 255]))
+            .file("resources/art/x_pal.dds", dds(1, 1, [255, 0, 0, 255]));
+        let mut library = Library::default();
+        let material = library.named(&files, r"\art\a").unwrap();
+        assert!(!material.recolour);
+        assert_eq!(
+            material.diffuse.as_ref().unwrap().rgba[0],
+            255,
+            "the texture's own red"
+        );
         assert!(
-            library
-                .report()
-                .contains("1 with a palette, whose hues are not applied yet"),
+            library.report().contains("palette maps not in the install"),
             "{}",
             library.report()
         );

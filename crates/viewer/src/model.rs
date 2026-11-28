@@ -7,34 +7,10 @@ use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 use fmt_swtor::gr2;
 
 pub use swtor_world::areas::{Placed, area_models};
+pub use swtor_world::models::{match_bones, winds_counter_clockwise};
 pub use swtor_world::spawners::{
     EncounterSlot, GR2_TO_METRES, Spawner, SpawnerKind, area_spawners,
 };
-
-/// Whether these triangles of a mesh wind the way its own normals say they
-/// face (counter-clockwise, as Bevy draws front faces). Decided by
-/// majority, so a few odd triangles don't flip a whole model.
-pub fn winds_counter_clockwise(m: &gr2::Mesh) -> bool {
-    winds(m, &m.indices)
-}
-
-fn winds(m: &gr2::Mesh, indices: &[u16]) -> bool {
-    let mut votes = 0i64;
-    for t in indices.as_chunks::<3>().0 {
-        let [a, b, c] = [t[0], t[1], t[2]].map(|i| m.vertices[i as usize].position);
-        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let face = [
-            e1[1] * e2[2] - e1[2] * e2[1],
-            e1[2] * e2[0] - e1[0] * e2[2],
-            e1[0] * e2[1] - e1[1] * e2[0],
-        ];
-        let n = m.vertices[t[0] as usize].normal;
-        let dot = face[0] * n[0] + face[1] * n[1] + face[2] * n[2];
-        votes += dot.signum() as i64;
-    }
-    votes >= 0
-}
 
 /// One Bevy mesh of a `.gr2` mesh's faces, in metres and wound for Bevy.
 fn bevy_mesh(m: &gr2::Mesh, indices: Vec<u16>, counter_clockwise: bool) -> Mesh {
@@ -91,7 +67,7 @@ pub fn submeshes(model: &gr2::Model) -> Vec<ModelMesh> {
             if part.indices.is_empty() {
                 continue;
             }
-            let counter_clockwise = winds(m, &part.indices);
+            let counter_clockwise = swtor_world::models::winds(m, &part.indices);
             out.push(ModelMesh {
                 name: if i == 0 {
                     m.name.clone()
@@ -135,19 +111,6 @@ pub fn checker(size: u32, cells: u32) -> Vec<u8> {
     out
 }
 
-/// For each skeleton bone, the clip bone of the same name, if any.
-pub fn match_bones(skeleton: &gr2::Model, clip: &fmt_swtor::jba::Jba) -> Vec<Option<usize>> {
-    skeleton
-        .skeleton
-        .iter()
-        .map(|b| {
-            clip.bones
-                .iter()
-                .position(|c| c.name.as_deref() == Some(b.name.as_str()))
-        })
-        .collect()
-}
-
 /// Every joint's place at `seconds` into the clip, in Bevy's space
 /// (metres, y up). The skeleton is y up already, in units of 10 m.
 pub fn mannequin_joints(
@@ -156,17 +119,9 @@ pub fn mannequin_joints(
     clip_bone: &[Option<usize>],
     seconds: f32,
 ) -> Vec<Vec3> {
-    let pose = clip.skeleton_pose_at(seconds);
-    let index: std::collections::HashMap<&str, usize> = skeleton
-        .skeleton
-        .iter()
-        .zip(clip_bone)
-        .filter_map(|(b, c)| Some((b.name.as_str(), (*c)?)))
-        .collect();
-    skeleton
-        .posed(&|name: &str| index.get(name).map(|&i| pose[i]))
-        .iter()
-        .map(|m| Vec3::new(m[3][0], m[3][1], m[3][2]) * 10.0)
+    swtor_world::models::mannequin_joints(skeleton, clip, clip_bone, seconds)
+        .into_iter()
+        .map(Vec3::from)
         .collect()
 }
 
@@ -205,13 +160,6 @@ mod tests {
             pieces: vec![],
             bones: vec![],
         }
-    }
-
-    #[test]
-    fn winding_follows_the_normals() {
-        // Facing +z: counter-clockwise seen from +z.
-        assert!(winds_counter_clockwise(&quad(vec![0, 1, 2, 0, 2, 3])));
-        assert!(!winds_counter_clockwise(&quad(vec![0, 2, 1, 0, 3, 2])));
     }
 
     #[test]
