@@ -200,6 +200,10 @@ fn decoded_textures(material: &mat::Material) -> BTreeSet<String> {
 /// What an area's material and texture coverage came to.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Coverage {
+    /// Every material the area places, by install path: its models' own and
+    /// the ones its creatures' heads use, readable or not. `tor palette
+    /// --area` probes these.
+    pub material_paths: BTreeSet<String>,
     pub area: String,
     pub rooms: usize,
     /// Rooms whose instances could not be read, with the reason.
@@ -476,6 +480,7 @@ pub fn collect(install: &Install, id: &str) -> Result<Coverage, String> {
     }
     out.props.price(install, &prop_textures, dds::MAX_SIDE);
     collect_heads(install, &spawners, &mut materials, &mut out);
+    out.material_paths = materials.keys().cloned().collect();
     Ok(out)
 }
 

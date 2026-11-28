@@ -95,6 +95,8 @@ fn shifted(pixel: [u8; 3], mask: [u8; 4], recolour: &Recolour) -> [u8; 3] {
 /// rests on can be checked against real art before anything is drawn.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Measured {
+    /// How many texels were measured.
+    pub texels: usize,
     /// Texels each palette touches: those whose mask weight for it is above
     /// zero.
     pub covered: [usize; 2],
@@ -134,6 +136,7 @@ pub struct Example {
 /// ones.
 pub fn measure(diffuse: &Decoded, recolour: &Recolour, examples: usize) -> Measured {
     let mut measured = Measured {
+        texels: 0,
         covered: [0; 2],
         mask: mask_channels(recolour.mask),
         before_degrees: 0.0,
@@ -142,6 +145,7 @@ pub fn measure(diffuse: &Decoded, recolour: &Recolour, examples: usize) -> Measu
     };
     let (width, height) = (diffuse.width, diffuse.height);
     let texels = (width as usize) * (height as usize);
+    measured.texels = texels;
     if width == 0 || height == 0 || diffuse.rgba.len() < texels * 4 {
         return measured;
     }
@@ -356,6 +360,72 @@ fn to_rgb(hue: f32, saturation: f32, value: f32) -> [f32; 3] {
     [r + m, g + m, b + m]
 }
 
+/// A reason to look at a recolouring by hand: one of the model's guesses
+/// showing through the numbers, named rather than smoothed over. `tor
+/// palette --area` lists the materials that have any, so a whole area can be
+/// judged at once instead of a file at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doubt {
+    /// The mask covers no texel, so no palette ever applies.
+    NothingCovered,
+    /// The mask covers every texel, so the palettes are never blended out:
+    /// either the material really recolours everything, or the channels read
+    /// are the wrong ones.
+    EverythingCovered,
+    /// The mask's green varies, and the model reads only red and blue: either
+    /// a third palette is being ignored or the channels are the wrong ones.
+    /// Green that is constant is just a channel nothing wrote, and says
+    /// nothing.
+    SpareChannels,
+    /// The palettes shift nothing and there is no palette map, so a
+    /// recolourable material changes none of its colours.
+    NoShift,
+}
+
+impl Doubt {
+    /// The doubt in a few words, for a report line.
+    pub fn text(self) -> &'static str {
+        match self {
+            Doubt::NothingCovered => "mask covers nothing",
+            Doubt::EverythingCovered => "mask covers every texel",
+            Doubt::SpareChannels => "mask's green varies and is not read",
+            Doubt::NoShift => "palettes shift nothing",
+        }
+    }
+}
+
+/// What looks wrong about a recolouring, if anything: a mask that applies
+/// nowhere or everywhere, mask channels the model does not read, or palettes
+/// that change nothing. `palette_map` says whether one is in hand, which is
+/// what makes zero numbers a shift rather than a coincidence.
+pub fn doubts(
+    measured: &Measured,
+    palettes: &[SurfacePalette; 2],
+    palette_map: bool,
+) -> Vec<Doubt> {
+    let mut doubts = Vec::new();
+    let covered = measured.covered[0] + measured.covered[1];
+    if measured.texels > 0 && covered == 0 {
+        doubts.push(Doubt::NothingCovered);
+    }
+    if measured.texels > 0 && covered >= measured.texels {
+        doubts.push(Doubt::EverythingCovered);
+    }
+    if measured.mask[1].min != measured.mask[1].max {
+        doubts.push(Doubt::SpareChannels);
+    }
+    let shifts_nothing = palettes.iter().all(|palette| {
+        palette.hue == 0.0
+            && palette.saturation == 0.0
+            && palette.brightness == 0.0
+            && palette.contrast == 0.0
+    });
+    if shifts_nothing && !palette_map {
+        doubts.push(Doubt::NoShift);
+    }
+    doubts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,5 +633,80 @@ mod tests {
         ]);
         assert_eq!(along_palette_map(&map, 0.0)[..3], [255, 0, 0]);
         assert_eq!(along_palette_map(&map, 0.99)[..3], [255, 255, 255]);
+    }
+
+    #[test]
+    fn doubts_name_a_mask_that_applies_nowhere_or_everywhere() {
+        let mut diffuse = blank(2, 1);
+        diffuse
+            .rgba
+            .copy_from_slice(&[200, 120, 90, 255, 200, 120, 90, 255]);
+        let mut empty = blank(2, 1);
+        empty.rgba.copy_from_slice(&[0, 0, 0, 255, 0, 0, 0, 255]);
+        let mut full = blank(2, 1);
+        full.rgba.copy_from_slice(&[255, 0, 0, 255, 255, 0, 0, 255]);
+        let palettes = [hue(0.5), zero()];
+        let measured = measure(
+            &diffuse,
+            &Recolour {
+                palettes,
+                palette_map: None,
+                mask: &empty,
+            },
+            0,
+        );
+        let found = doubts(&measured, &palettes, false);
+        assert!(found.contains(&Doubt::NothingCovered), "{found:?}");
+
+        let measured = measure(
+            &diffuse,
+            &Recolour {
+                palettes,
+                palette_map: None,
+                mask: &full,
+            },
+            0,
+        );
+        assert_eq!(
+            doubts(&measured, &palettes, true),
+            vec![Doubt::EverythingCovered]
+        );
+    }
+
+    #[test]
+    fn doubts_name_a_mask_in_channels_the_model_does_not_read() {
+        let mut diffuse = blank(2, 1);
+        diffuse
+            .rgba
+            .copy_from_slice(&[200, 120, 90, 255, 200, 120, 90, 255]);
+        let mut mask_map = blank(2, 1);
+        mask_map
+            .rgba
+            .copy_from_slice(&[255, 0, 0, 255, 255, 200, 0, 255]);
+        let recolour = Recolour {
+            palettes: [hue(0.5), zero()],
+            palette_map: None,
+            mask: &mask_map,
+        };
+        let measured = measure(&diffuse, &recolour, 0);
+        assert!(doubts(&measured, &recolour.palettes, true).contains(&Doubt::SpareChannels));
+    }
+
+    #[test]
+    fn doubts_name_palettes_that_change_nothing_without_a_map() {
+        let mut diffuse = blank(1, 1);
+        diffuse.rgba.copy_from_slice(&[200, 120, 90, 255]);
+        let mut mask_map = blank(1, 1);
+        mask_map.rgba.copy_from_slice(&[255, 0, 0, 255]);
+        let recolour = Recolour {
+            palettes: [zero(), zero()],
+            palette_map: None,
+            mask: &mask_map,
+        };
+        let measured = measure(&diffuse, &recolour, 0);
+        let found = doubts(&measured, &recolour.palettes, false);
+        assert!(found.contains(&Doubt::NoShift), "{found:?}");
+        // With a palette map the same zeros still take the map's hue.
+        assert!(!doubts(&measured, &recolour.palettes, true).contains(&Doubt::NoShift));
     }
 }

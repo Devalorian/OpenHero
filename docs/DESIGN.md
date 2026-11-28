@@ -500,7 +500,17 @@ Agreed next work, in order (what the first vertical slices need first):
    nothing; [verify] that, the mask's channels and the palette map's axis
    against a real head and a real garment. A palette whose maps are not in
    the install is named in the log and leaves the texture's own colours
-   rather than guessing a hue. A prop's textures are
+   rather than guessing a hue. `tor palette <mat>` prints all of that without
+   a window — both palettes' numbers, the mask's channel ranges and coverage,
+   the palette map's colours along its length, and the mean hue of the covered
+   texels before and after — so each part of the guess above can be checked
+   against a real head or garment before it is believed. `tor palette --area
+   <id>` runs the same probe over every recolourable material the area places
+   and repeats the ones that raise a doubt — a mask that covers no texel or
+   every texel, green in the mask the model does not read, palettes that shift
+   nothing with no palette map to lean on, a map missing from the install —
+   so a whole area's recolouring can be judged at once instead of a file at a
+   time. A prop's textures are
    capped at 512 px and a head's at 1024, and a run's decoding at a texel
    budget; past it the rest are decoded coarser rather than left grey. A
    prop is also drawn, and its maps decoded, only when the frame can
