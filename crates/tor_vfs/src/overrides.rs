@@ -12,6 +12,10 @@
 //!    name ends that way; otherwise it is reported and ignored. Flat
 //!    matching needs a loaded hash dictionary.
 //!
+//! A folder in there with a `mod.txt` is a package (`package`): only its
+//! `files/` holds replacements, and each package's files are folded into a
+//! number of their own, so co-op can name the mod that differs.
+//!
 //! The folder belongs to OpenHero, not to the game: `OPENHERO_OVERRIDE`,
 //! else the platform's data folder (`%APPDATA%\OpenHero\override`,
 //! `~/Library/Application Support/OpenHero/override`,
@@ -54,13 +58,21 @@ pub fn default_dir() -> Option<PathBuf> {
     base.map(|b| b.join("OpenHero").join("override"))
 }
 
-fn fnv32(bytes: &[u8]) -> u32 {
+pub(crate) fn fnv32(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0x811c_9dc5u32, |h, b| {
         (h ^ *b as u32).wrapping_mul(0x0100_0193)
     })
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Every file, with its path relative to the folder its names are measured
+/// from. A package (`package::is_package`) is walked for its `files/` only:
+/// the rest of it is mod data, not game files.
+fn walk(
+    dir: &Path,
+    base: &Path,
+    owner: Option<&Path>,
+    out: &mut Vec<(PathBuf, PathBuf, Option<PathBuf>)>,
+) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -74,9 +86,17 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             continue;
         }
         if p.is_dir() {
-            walk(&p, out)
+            if crate::package::is_package(&p) {
+                let files = p.join("files");
+                if files.is_dir() {
+                    walk(&files, &files, Some(&p), out)
+                }
+            } else {
+                walk(&p, base, owner, out)
+            }
         } else {
-            out.push(p)
+            let rel = p.strip_prefix(base).unwrap_or(p.as_path()).to_path_buf();
+            out.push((p, rel, owner.map(Path::to_path_buf)))
         }
     }
 }
@@ -88,11 +108,28 @@ fn hash_name(p: &Path) -> Option<u64> {
         .flatten()
 }
 
-/// Scans `dir`: what each file replaces, and anything to tell the player.
-/// A folder that doesn't exist is no mods, not an error.
-pub fn scan(dir: &Path, names: &HashMap<u64, String>) -> (HashMap<u64, Loose>, Vec<Notice>) {
+/// What a scan of the mod folder found.
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// Every file replaced or added, by the hash it replaces.
+    pub files: HashMap<u64, Loose>,
+    /// Each package's own `files/`: the rows it won, to fold with its
+    /// `records/` into one number, so co-op can name the mods that differ
+    /// instead of only saying the sets do. Sorted.
+    pub packages: Vec<(PathBuf, Vec<Row>)>,
+    /// The same for loose files directly in the folder: the anonymous edit
+    /// `docs/MODS.md` calls `_local`.
+    pub local: Option<u64>,
+    /// Anything to tell the player. Never fatal.
+    pub notices: Vec<Notice>,
+}
+
+/// Scans `dir`: what each file replaces, what each package changes, and
+/// anything to tell the player. A folder that doesn't exist is no mods,
+/// not an error.
+pub fn scan(dir: &Path, names: &HashMap<u64, String>) -> Scan {
     let mut files = vec![];
-    walk(dir, &mut files);
+    walk(dir, dir, None, &mut files);
     // Basename to every known full name, for flat files.
     let mut by_base: HashMap<String, Vec<&str>> = HashMap::new();
     for n in names.values() {
@@ -100,11 +137,10 @@ pub fn scan(dir: &Path, names: &HashMap<u64, String>) -> (HashMap<u64, Loose>, V
         by_base.entry(base).or_default().push(n);
     }
     let mut map = HashMap::new();
+    // Who won each hash: a package, or the folder's own loose files.
+    let mut winner: HashMap<u64, Option<PathBuf>> = HashMap::new();
     let mut notices = vec![];
-    for f in files {
-        let Ok(rel) = f.strip_prefix(dir) else {
-            continue;
-        };
+    for (f, rel, owner) in files {
         let flat = rel.components().count() == 1;
         let target = if let Some(h) = hash_name(&f) {
             Some(h)
@@ -150,14 +186,49 @@ pub fn scan(dir: &Path, names: &HashMap<u64, String>) -> (HashMap<u64, Loose>, V
                 checksum: fnv32(&bytes),
             },
         );
+        winner.insert(h, owner);
     }
-    (map, notices)
+    // Per owner, over the files it actually won: a flat file that lost to an
+    // exact one is not part of what its package changes.
+    let mut rows: std::collections::BTreeMap<Option<PathBuf>, Vec<Row>> = Default::default();
+    for (h, l) in &map {
+        rows.entry(winner.get(h).cloned().flatten())
+            .or_default()
+            .push((*h, l.size, l.checksum));
+    }
+    let mut packages = vec![];
+    let mut local = None;
+    for (owner, mut rows) in rows {
+        rows.sort();
+        match owner {
+            Some(dir) => packages.push((dir, rows)),
+            None => local = Some(fold(&rows)),
+        }
+    }
+    Scan {
+        files: map,
+        packages,
+        local,
+        notices,
+    }
 }
 
 /// One number for the whole mod set, for the manifest and co-op checks.
 pub fn fingerprint(map: &HashMap<u64, Loose>) -> u64 {
     let mut rows: Vec<_> = map.iter().map(|(h, l)| (*h, l.size, l.checksum)).collect();
     rows.sort();
+    fold(&rows)
+}
+
+/// One replaced file as a fingerprint sees it: the target's hash, its size,
+/// and its contents' checksum.
+pub type Row = (u64, u32, u32);
+
+/// Folds rows, sorted, into one number. The same
+/// construction as `hash::file_hash` and the archive fingerprints: stable
+/// across platforms and Rust versions. Shared with `overlay`, so a package's
+/// `records/` count the same way its `files/` do.
+pub(crate) fn fold(rows: &[(u64, u32, u32)]) -> u64 {
     rows.iter()
         .fold(0xcbf2_9ce4_8422_2325u64, |acc, (h, s, c)| {
             let mut x = acc;

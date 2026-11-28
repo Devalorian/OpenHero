@@ -18,7 +18,9 @@
 pub mod hash;
 pub mod known;
 pub mod myp;
+pub mod overlay;
 pub mod overrides;
+pub mod package;
 
 use memmap2::Mmap;
 use std::borrow::Cow;
@@ -91,6 +93,67 @@ pub enum Notice {
     OverrideUnmatched {
         file: PathBuf,
     },
+    /// A `mod.txt` this reader cannot make sense of: a bad line, or no `id`.
+    /// That package is left out, and the others still load.
+    PackageBroken {
+        dir: PathBuf,
+        /// 1-based line, or 0 when the whole file is at fault.
+        line: usize,
+        message: String,
+    },
+    /// Two packages claim one id. The first by folder name loads.
+    PackageDuplicateId {
+        id: String,
+        dirs: Vec<PathBuf>,
+    },
+    /// A package needs one that is not present. It is left out.
+    PackageMissingRequires {
+        id: String,
+        missing: Vec<String>,
+    },
+    /// `after` edges that go round in a circle. Those packages are then
+    /// ordered by id, so the same folder still plays the same.
+    PackageOrderCycle {
+        ids: Vec<String>,
+    },
+    /// A package calling itself cosmetic while carrying `records/` or
+    /// `data/`, which hold values the sim reads.
+    PackageCosmeticButSim {
+        id: String,
+    },
+    /// A package's `id` is not its folder's name. The id is the identity and
+    /// the package loads; the notice names both, so a renamed folder is
+    /// noticed rather than silently splitting one mod into two.
+    PackageIdMismatch {
+        dir: PathBuf,
+        id: String,
+        folder: String,
+    },
+    /// A `records/*.txt` line that cannot be read. The line is skipped, the
+    /// rest of the file still applies.
+    OverlayBroken {
+        file: PathBuf,
+        line: usize,
+        message: String,
+    },
+    /// An overlay with no `check` line: it follows a patch blindly. Worth
+    /// knowing, not worth failing over.
+    OverlayUnguarded {
+        file: PathBuf,
+    },
+}
+
+impl Notice {
+    /// Whether this is something to fix before playing. A folder renamed
+    /// away from its mod id, and an overlay that is honest about having no
+    /// guard, are said and not failed on: `tor check` prints them as notes
+    /// and exits 0.
+    pub fn is_warning(&self) -> bool {
+        !matches!(
+            self,
+            Notice::PackageIdMismatch { .. } | Notice::OverlayUnguarded { .. }
+        )
+    }
 }
 
 pub struct Archive {
@@ -111,6 +174,14 @@ pub struct Install {
     pub override_dir: Option<PathBuf>,
     overrides: HashMap<u64, overrides::Loose>,
     override_notices: Vec<Notice>,
+    /// Packages in the folder that hold a `mod.txt`, in load order.
+    packages: Vec<package::Package>,
+    /// What loose files at the folder's own root replace (`_local`): the
+    /// anonymous edit, fingerprinted like a package so co-op can name it.
+    local_overrides: Option<u64>,
+    /// `records/*.txt` layer files, in package load order. Read, not applied:
+    /// nothing here decodes the game's records (`docs/MODS.md` §4).
+    overlays: Vec<overlay::Layer>,
 }
 
 /// FNV-1a: stable across Rust versions and platforms, unlike std's hasher.
@@ -175,6 +246,9 @@ impl Install {
             override_dir: overrides::default_dir(),
             overrides: HashMap::new(),
             override_notices: vec![],
+            packages: vec![],
+            local_overrides: None,
+            overlays: vec![],
         };
         for p in paths {
             match Self::map(&p) {
@@ -217,14 +291,70 @@ impl Install {
         self.notices.retain(|n| {
             !matches!(
                 n,
-                Notice::OverrideAmbiguous { .. } | Notice::OverrideUnmatched { .. }
+                Notice::OverrideAmbiguous { .. }
+                    | Notice::OverrideUnmatched { .. }
+                    | Notice::PackageBroken { .. }
+                    | Notice::PackageDuplicateId { .. }
+                    | Notice::PackageMissingRequires { .. }
+                    | Notice::PackageOrderCycle { .. }
+                    | Notice::PackageCosmeticButSim { .. }
+                    | Notice::PackageIdMismatch { .. }
+                    | Notice::OverlayBroken { .. }
+                    | Notice::OverlayUnguarded { .. }
             )
         });
-        let (map, notices) = match &self.override_dir {
-            Some(d) => overrides::scan(d, &self.names),
-            None => (HashMap::new(), vec![]),
+        let (scanned, mut packages, package_notices) = match &self.override_dir {
+            Some(d) => {
+                let scanned = overrides::scan(d, &self.names);
+                let (packages, notices) = package::scan(d);
+                (scanned, packages, notices)
+            }
+            None => (overrides::Scan::default(), vec![], vec![]),
         };
-        self.overrides = map;
+        let overrides::Scan {
+            files,
+            local,
+            mut notices,
+            packages: file_rows,
+        } = scanned;
+        notices.extend(package_notices);
+        // Each package read once: its `files/` rows and its `records/*.txt`
+        // fold into the number co-op compares, and its overlays are what
+        // `tor check` reports. An overlay-only mod is a mod like any other.
+        let mut overlays = vec![];
+        for p in &mut packages {
+            let found = overlay::scan(&p.dir.join("records"));
+            for parsed in &found.files {
+                for problem in &parsed.problems {
+                    notices.push(Notice::OverlayBroken {
+                        file: parsed.file.clone(),
+                        line: problem.line,
+                        message: problem.message.clone(),
+                    });
+                }
+                if let Some(layer) = &parsed.layer
+                    && !layer.guarded()
+                {
+                    notices.push(Notice::OverlayUnguarded {
+                        file: layer.file.clone(),
+                    });
+                }
+            }
+            let mut rows = file_rows
+                .iter()
+                .find(|(dir, _)| dir == &p.dir)
+                .map_or_else(Vec::new, |(_, rows)| rows.clone());
+            rows.extend(found.rows);
+            if !rows.is_empty() {
+                rows.sort();
+                p.fingerprint = overrides::fold(&rows);
+            }
+            overlays.extend(found.files.into_iter().filter_map(|parsed| parsed.layer));
+        }
+        self.overrides = files;
+        self.local_overrides = local;
+        self.packages = packages;
+        self.overlays = overlays;
         self.override_notices = notices.clone();
         self.notices.extend(notices);
     }
@@ -232,6 +362,34 @@ impl Install {
     /// Every file the mod folder replaces or adds: (hash, the loose file).
     pub fn overridden(&self) -> impl Iterator<Item = (&u64, &overrides::Loose)> {
         self.overrides.iter()
+    }
+
+    /// The mod folder's packages, in load order (`package::scan`).
+    pub fn packages(&self) -> &[package::Package] {
+        &self.packages
+    }
+
+    /// The `records/*.txt` layers, in package load order. They are read but
+    /// not applied: no reader hands this crate a record's fields yet, and the
+    /// field names a path uses are the record reader's to resolve.
+    pub fn overlays(&self) -> &[overlay::Layer] {
+        &self.overlays
+    }
+
+    /// Each mod and what it changes: packages in load order, then `_local`
+    /// for loose files at the folder's own root. This is the comparison co-op
+    /// needs to name the mods that differ (`package::differing`) instead of
+    /// only saying the sets do.
+    pub fn mods(&self) -> Vec<(&str, u64)> {
+        let mut out: Vec<(&str, u64)> = self
+            .packages
+            .iter()
+            .map(|p| (p.id(), p.fingerprint))
+            .collect();
+        if let Some(fp) = self.local_overrides {
+            out.push(("_local", fp));
+        }
+        out
     }
 
     /// What a hash holds, from the mod folder if a mod replaces it. Key
@@ -360,6 +518,11 @@ impl Install {
                 "override\t{:016x}\n",
                 overrides::fingerprint(&self.overrides)
             );
+        }
+        // One line per mod, so a peer (or a saved run) can name what differs
+        // and an added or removed mod is a change like any other.
+        for (id, fp) in self.mods() {
+            out += &format!("mod.{id}\t{fp:016x}\n");
         }
         out
     }
@@ -599,6 +762,236 @@ pub(crate) mod tests {
             .unwrap();
         f.write_all(b"more").unwrap();
         assert_eq!(i.changed_on_disk().len(), 1);
+    }
+
+    #[test]
+    fn mod_packages_are_read_and_their_files_apply() {
+        let (d, mut i) = install(&[("/resources/art/a.dds", b"original", false)]);
+        let ov = d.0.join("override");
+        let files = ov.join("tuning/files/resources/art");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("a.dds"), b"modded").unwrap();
+        std::fs::write(
+            ov.join("tuning/mod.txt"),
+            b"id tuning\nname Tuning\naffects sim\n",
+        )
+        .unwrap();
+        // Not a game path and not an override file: neither may be reported.
+        std::fs::write(ov.join("tuning/mod.txt.bak"), b"id tuning\n").unwrap();
+        std::fs::create_dir_all(ov.join("tuning/looks")).unwrap();
+        std::fs::write(ov.join("tuning/looks/x.txt"), b"slot head 1 -\n").unwrap();
+        i.set_override_dir(Some(ov.clone()));
+        let read = |i: &Install, p: &str| i.read(p).unwrap().unwrap().into_owned();
+        assert_eq!(read(&i, "/resources/art/a.dds"), b"modded");
+        assert_eq!(i.packages().len(), 1);
+        assert_eq!(i.packages()[0].id(), "tuning");
+        assert!(i.notices.is_empty(), "{:?}", i.notices);
+        // A broken manifest is a notice, and fixing it clears it on rescan.
+        std::fs::write(ov.join("tuning/mod.txt"), b"id Tuning speed fast\n").unwrap();
+        i.rescan_overrides();
+        assert!(i.packages().is_empty());
+        assert!(
+            i.notices
+                .iter()
+                .any(|n| matches!(n, Notice::PackageBroken { message, .. } if message.contains("start with a lower-case"))),
+            "{:?}",
+            i.notices
+        );
+        std::fs::write(ov.join("tuning/mod.txt"), b"id tuning\n").unwrap();
+        i.rescan_overrides();
+        assert_eq!(i.packages().len(), 1);
+        assert!(i.notices.is_empty(), "{:?}", i.notices);
+    }
+
+    #[test]
+    fn each_mod_has_its_own_fingerprint() {
+        let (d, mut i) = install(&[
+            ("/resources/a.dds", b"original a", false),
+            ("/resources/b.dds", b"original b", false),
+            ("/resources/c.dds", b"original c", false),
+        ]);
+        let ov = d.0.join("override");
+        let package = |name: &str, file: &str, data: &[u8]| {
+            let dir = ov.join(name).join("files/resources");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), data).unwrap();
+            std::fs::write(ov.join(name).join("mod.txt"), format!("id {name}\n")).unwrap();
+        };
+        package("one", "a.dds", b"mod a");
+        package("two", "b.dds", b"mod b");
+        // A loose file at the folder's own root is the `_local` edit.
+        std::fs::write(
+            ov.join(format!("{:016x}.dds", hash::file_hash("/resources/c.dds"))),
+            b"mod c",
+        )
+        .unwrap();
+        i.set_override_dir(Some(ov.clone()));
+        let mods = i.mods();
+        let ids: Vec<&str> = mods.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            ["one", "two", "_local"],
+            "packages in load order, then the folder's own files"
+        );
+        let mut distinct: Vec<u64> = mods.iter().map(|(_, fp)| *fp).collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(
+            distinct.len(),
+            3,
+            "a mod's number covers its own files, not the whole folder's"
+        );
+        let before: Vec<(String, u64)> =
+            mods.iter().map(|(id, fp)| (id.to_string(), *fp)).collect();
+        assert!(
+            i.manifest()
+                .contains(&format!("mod.one\t{:016x}", i.packages()[0].fingerprint))
+        );
+        // Changing one mod changes that mod's number, and names it for co-op.
+        package("one", "a.dds", b"mod a, second take");
+        i.rescan_overrides();
+        let after: Vec<(String, u64)> = i
+            .mods()
+            .iter()
+            .map(|(id, fp)| (id.to_string(), *fp))
+            .collect();
+        fn borrow(list: &[(String, u64)]) -> Vec<(&str, u64)> {
+            list.iter().map(|(id, fp)| (id.as_str(), *fp)).collect()
+        }
+        assert_eq!(
+            package::differing(&borrow(&before), &borrow(&after)),
+            ["one"]
+        );
+        // The other mod still reads as its own file, untouched.
+        let read = |i: &Install, p: &str| i.read(p).unwrap().unwrap().into_owned();
+        assert_eq!(read(&i, "/resources/b.dds"), b"mod b");
+        assert_eq!(read(&i, "/resources/a.dds"), b"mod a, second take");
+    }
+
+    #[test]
+    fn an_overlay_only_mod_is_not_a_stock_game() {
+        let (d, mut i) = install(&[("/resources/a.dds", b"a", false)]);
+        let ov = d.0.join("override");
+        let p = ov.join("tuning");
+        std::fs::create_dir_all(p.join("records")).unwrap();
+        std::fs::write(p.join("mod.txt"), "id tuning\naffects sim\n").unwrap();
+        std::fs::write(
+            p.join("records/x.txt"),
+            "record abl.one\nset cooldown 12000\n",
+        )
+        .unwrap();
+        i.set_override_dir(Some(ov));
+        let mods = |i: &Install| -> Vec<(String, u64)> {
+            i.mods()
+                .iter()
+                .map(|(id, fp)| (id.to_string(), *fp))
+                .collect()
+        };
+        let before = mods(&i);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].0, "tuning");
+        assert_ne!(before[0].1, 0, "a record edit is a mod like any other");
+        // Editing the overlay is a different mod, and co-op names it.
+        std::fs::write(
+            p.join("records/x.txt"),
+            "record abl.one\nset cooldown 9000\n",
+        )
+        .unwrap();
+        i.rescan_overrides();
+        let after = mods(&i);
+        assert_ne!(after[0].1, before[0].1);
+        fn borrow(list: &[(String, u64)]) -> Vec<(&str, u64)> {
+            list.iter().map(|(id, fp)| (id.as_str(), *fp)).collect()
+        }
+        assert_eq!(
+            package::differing(&borrow(&before), &borrow(&after)),
+            ["tuning"],
+            "the overlay-only mod is named, not lost in the set"
+        );
+        // A package carrying neither is still no change at all.
+        std::fs::remove_dir_all(p.join("records")).unwrap();
+        i.rescan_overrides();
+        assert_eq!(i.mods()[0].1, 0);
+    }
+
+    #[test]
+    fn a_packages_record_overlays_are_read_and_reported() {
+        let (d, mut i) = install(&[("/resources/a.dds", b"a", false)]);
+        let ov = d.0.join("override");
+        let p = ov.join("tuning");
+        std::fs::create_dir_all(p.join("records")).unwrap();
+        std::fs::write(p.join("mod.txt"), "id tuning\n").unwrap();
+        // One broken line: the layer still exists, that line does not.
+        std::fs::write(
+            p.join("records/broken.txt"),
+            "record abl.one\nmake cooldown 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("records/guarded.txt"),
+            "record abl.two\ncheck cooldown 15000\nset cooldown 12000\n",
+        )
+        .unwrap();
+        std::fs::write(p.join("records/README.md"), "not an overlay\n").unwrap();
+        i.set_override_dir(Some(ov));
+        let records: Vec<&str> = i.overlays().iter().map(|l| l.record.as_str()).collect();
+        assert_eq!(records, ["abl.one", "abl.two"], "by file name; .md ignored");
+        assert_eq!(
+            i.overlays()[0].ops.len(),
+            0,
+            "the unreadable line is skipped"
+        );
+        assert!(i.notices.iter().any(|n| matches!(
+            n,
+            Notice::OverlayBroken { line: 2, message, .. }
+                if message.contains("not an overlay line") && n.is_warning()
+        )));
+        assert!(
+            i.notices
+                .iter()
+                .any(|n| matches!(n, Notice::OverlayUnguarded { file, .. }
+                    if file.ends_with("broken.txt") && !n.is_warning())),
+            "a guardless overlay is a note: {:?}",
+            i.notices
+        );
+        assert!(!i.notices.iter().any(
+            |n| matches!(n, Notice::OverlayUnguarded { file, .. } if file.ends_with("guarded.txt"))
+        ));
+    }
+
+    #[test]
+    fn a_renamed_folder_and_a_guardless_overlay_are_notes() {
+        let (d, mut i) = install(&[]);
+        let ov = d.0.join("override");
+        let p = ov.join("the-folder");
+        std::fs::create_dir_all(p.join("records")).unwrap();
+        // `affects sim`: a cosmetic package carrying `records/` is a real
+        // notice, which this test does not want mixed in.
+        std::fs::write(p.join("mod.txt"), "id other-name\naffects sim\n").unwrap();
+        std::fs::write(p.join("records/x.txt"), "record abl.one\nset cooldown 1\n").unwrap();
+        i.set_override_dir(Some(ov));
+        assert!(
+            i.notices
+                .iter()
+                .any(|n| matches!(n, Notice::PackageIdMismatch { .. })),
+            "{:?}",
+            i.notices
+        );
+        assert!(
+            !i.notices.iter().any(|n| n.is_warning()),
+            "neither is a failure: {:?}",
+            i.notices
+        );
+        // A broken package still is.
+        let bad = d.0.join("override/zz-bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("mod.txt"), "no such key 1\n").unwrap();
+        i.rescan_overrides();
+        assert!(
+            i.notices
+                .iter()
+                .any(|n| matches!(n, Notice::PackageBroken { .. }) && n.is_warning())
+        );
     }
 
     /// A temporary folder without a dependency.

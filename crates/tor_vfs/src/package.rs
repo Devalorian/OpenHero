@@ -1,0 +1,548 @@
+//! Mod packages: a folder of the override folder with a `mod.txt`
+//! (`docs/MODS.md`).
+//!
+//! The folder on its own only substitutes files (`overrides`). A manifest
+//! says what the mod is, so a half-written one is reported instead of
+//! silently half-applied, and two mods that touch one file have a stated
+//! order instead of whichever the file system hands over first.
+//!
+//! Reading follows the project's other text formats: one `key value` per
+//! line, `#` to the end of the line is a comment, blank lines ignored,
+//! unknown keys an error rather than something to guess at.
+//!
+//! Only the manifest is read here. `records/` overlays are read by `overlay`
+//! and folded into each package's fingerprint; `looks/` and `data/` are
+//! described in `docs/MODS.md` and nothing applies them yet.
+
+use crate::Notice;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// The file that makes a folder a package.
+pub const MANIFEST: &str = "mod.txt";
+
+/// Whether `dir` is a mod package.
+pub fn is_package(dir: &Path) -> bool {
+    dir.join(MANIFEST).is_file()
+}
+
+/// Whether a mod can make two players' simulations differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Affects {
+    /// Textures, meshes, sounds: never changes what the sim does.
+    #[default]
+    Cosmetic,
+    /// Edits values the sim reads, so co-op peers must be told.
+    Sim,
+}
+
+/// A package's `mod.txt`, read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub author: Option<String>,
+    pub description: Option<String>,
+    pub affects: Affects,
+    /// Ids that must also be present, or this package is left out.
+    pub requires: Vec<String>,
+    /// Ids this package loads after. Ordering only: not a requirement.
+    pub after: Vec<String>,
+}
+
+impl Manifest {
+    /// Whether the package carries anything that changes what the sim reads.
+    /// A package declaring itself cosmetic while holding these is reported.
+    pub fn carries_sim(&self, dir: &Path) -> bool {
+        dir.join("records").is_dir() || dir.join("data").is_dir()
+    }
+}
+
+/// Why a manifest could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestError {
+    /// 1-based line, or 0 when the whole file is at fault.
+    pub line: usize,
+    pub message: String,
+}
+
+impl std::fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.line == 0 {
+            write!(f, "{}", self.message)
+        } else {
+            write!(f, "line {}: {}", self.line, self.message)
+        }
+    }
+}
+
+impl std::error::Error for ManifestError {}
+
+/// Reads a `mod.txt`:
+///
+/// ```text
+/// # sith-tuning/mod.txt
+/// id sith-tuning
+/// name Sith Tuning
+/// version 0.3
+/// author nobody
+/// description Shortens Force Lightning and widens its zap.
+/// affects sim
+/// requires base-traits
+/// after core-hud
+/// ```
+///
+/// `id` is required; `name` falls back to it. Every other key is optional.
+pub fn parse(text: &str) -> Result<Manifest, ManifestError> {
+    let mut m = Manifest {
+        id: String::new(),
+        name: String::new(),
+        version: None,
+        author: None,
+        description: None,
+        affects: Affects::Cosmetic,
+        requires: vec![],
+        after: vec![],
+    };
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let n = n + 1;
+        let err = |message: String| ManifestError { line: n, message };
+        let (key, value) = line
+            .split_once(char::is_whitespace)
+            .map_or((line, ""), |(k, v)| (k, v.trim()));
+        if !seen.insert(key.to_string()) {
+            return Err(err(format!("`{key}` given twice")));
+        }
+        if value.is_empty() {
+            return Err(err(format!("`{key}` with no value")));
+        }
+        match key {
+            "id" => m.id = value.to_string(),
+            "name" => m.name = value.to_string(),
+            "version" => m.version = Some(value.to_string()),
+            "author" => m.author = Some(value.to_string()),
+            "description" => m.description = Some(value.to_string()),
+            "affects" => {
+                m.affects = match value {
+                    "sim" => Affects::Sim,
+                    "cosmetic" => Affects::Cosmetic,
+                    other => {
+                        return Err(err(format!(
+                            "`affects` is `sim` or `cosmetic`, not `{other}`"
+                        )));
+                    }
+                }
+            }
+            "requires" => m.requires = ids(value),
+            "after" => m.after = ids(value),
+            other => return Err(err(format!("unknown key `{other}`"))),
+        }
+    }
+    if m.id.is_empty() {
+        return Err(ManifestError {
+            line: 0,
+            message: "no `id` line".to_string(),
+        });
+    }
+    if let Some(problem) = id_problem(&m.id) {
+        return Err(ManifestError {
+            line: 0,
+            message: format!("`id {}`: {problem}", m.id),
+        });
+    }
+    if m.name.is_empty() {
+        m.name = m.id.clone();
+    }
+    Ok(m)
+}
+
+/// A list of ids: separated by commas, spaces or both, in the order written.
+fn ids(value: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for id in value.split(|c: char| c == ',' || c.is_whitespace()) {
+        if !id.is_empty() && !out.iter().any(|seen| seen == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+/// What is wrong with an id it cannot have, if anything: lower case, and
+/// `[a-z0-9._-]` after a leading letter or digit.
+fn id_problem(id: &str) -> Option<String> {
+    let mut chars = id.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return Some("must start with a lower-case letter or a digit".into());
+    }
+    for c in std::iter::once(first).chain(chars) {
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')) {
+            return Some("only lower-case letters, digits, `.`, `_` and `-`".into());
+        }
+    }
+    None
+}
+
+/// A package found in the mod folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Package {
+    pub dir: PathBuf,
+    pub manifest: Manifest,
+    /// What this package's own `files/` replace and `records/` say, folded
+    /// into one number, so a mod can be recognised on its own: co-op names
+    /// the ids that differ instead of only saying the sets do. 0 only when
+    /// the package changes nothing.
+    pub fingerprint: u64,
+}
+
+impl Package {
+    pub fn id(&self) -> &str {
+        &self.manifest.id
+    }
+}
+
+/// Which mods differ between two players: the ids whose fingerprint is not
+/// the same on both sides, including a mod only one of them has. Sorted, so
+/// both read the same list.
+pub fn differing(a: &[(&str, u64)], b: &[(&str, u64)]) -> Vec<String> {
+    let of = |list: &[(&str, u64)], id: &str| list.iter().find(|(i, _)| *i == id).map(|(_, f)| *f);
+    let ids: BTreeSet<&str> = a
+        .iter()
+        .map(|(id, _)| *id)
+        .chain(b.iter().map(|(id, _)| *id))
+        .collect();
+    ids.into_iter()
+        .filter(|id| of(a, id) != of(b, id))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Reads every package directly under `dir`, in load order, and what is
+/// wrong with them. A folder nested deeper is not a package: it is a loose
+/// file's path, as before (`overrides`). Problems are `Notice`s and a broken
+/// package is simply left out; the game still runs.
+pub fn scan(dir: &Path) -> (Vec<Package>, Vec<Notice>) {
+    let mut notices = vec![];
+    let mut found: Vec<Package> = vec![];
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (found, notices);
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort();
+    for path in entries {
+        if !path.is_dir() || !is_package(&path) {
+            continue;
+        }
+        let manifest = match std::fs::read_to_string(path.join(MANIFEST)) {
+            Ok(text) => match parse(&text) {
+                Ok(m) => m,
+                Err(e) => {
+                    notices.push(Notice::PackageBroken {
+                        dir: path.clone(),
+                        line: e.line,
+                        message: e.message,
+                    });
+                    continue;
+                }
+            },
+            Err(e) => {
+                notices.push(Notice::PackageBroken {
+                    dir: path.clone(),
+                    line: 0,
+                    message: format!("{MANIFEST}: {e}"),
+                });
+                continue;
+            }
+        };
+        // The folder may be renamed; the id is the identity, so a mismatch
+        // is worth saying and not worth breaking the mod over.
+        if let Some(folder) = path.file_name().map(|n| n.to_string_lossy().into_owned())
+            && folder != manifest.id
+        {
+            notices.push(Notice::PackageIdMismatch {
+                dir: path.clone(),
+                id: manifest.id.clone(),
+                folder,
+            });
+        }
+        found.push(Package {
+            dir: path,
+            manifest,
+            fingerprint: 0,
+        });
+    }
+    // One id, one package: the first by folder name is the one that loads.
+    let mut by_id: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for p in &found {
+        by_id
+            .entry(p.id().to_string())
+            .or_default()
+            .push(p.dir.clone());
+    }
+    for (id, dirs) in &by_id {
+        if dirs.len() > 1 {
+            notices.push(Notice::PackageDuplicateId {
+                id: id.clone(),
+                dirs: dirs.clone(),
+            });
+        }
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let kept: Vec<Package> = found
+        .into_iter()
+        .filter(|p| seen.insert(p.id().to_string()))
+        .collect();
+    // What is present, for `requires`. A package left out for a duplicate id
+    // still counts, so one mod's absence does not cascade by accident.
+    let present: BTreeSet<String> = by_id.keys().cloned().collect();
+    let mut enabled: Vec<Package> = vec![];
+    for p in kept {
+        let missing: Vec<String> = p
+            .manifest
+            .requires
+            .iter()
+            .filter(|r| !present.contains(*r))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            notices.push(Notice::PackageMissingRequires {
+                id: p.id().to_string(),
+                missing,
+            });
+            continue;
+        }
+        if p.manifest.affects == Affects::Cosmetic && p.manifest.carries_sim(&p.dir) {
+            notices.push(Notice::PackageCosmeticButSim {
+                id: p.id().to_string(),
+            });
+        }
+        enabled.push(p);
+    }
+    let ordered = order(enabled, &mut notices);
+    (ordered, notices)
+}
+
+/// The load order: `after` edges first, then what is unrelated by `id`
+/// ascending. A cycle is reported and its members ordered by `id`, so one
+/// folder always produces one game.
+fn order(mut packages: Vec<Package>, notices: &mut Vec<Notice>) -> Vec<Package> {
+    packages.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+    let rank: BTreeMap<String, usize> = packages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id().to_string(), i))
+        .collect();
+    // `before[i]`: packages that must load before package i.
+    let before: Vec<Vec<usize>> = packages
+        .iter()
+        .map(|p| {
+            p.manifest
+                .after
+                .iter()
+                .filter_map(|a| rank.get(a).copied())
+                .filter(|j| *j != rank[p.id()])
+                .collect()
+        })
+        .collect();
+    let mut placed = vec![false; packages.len()];
+    let mut out: Vec<Package> = vec![];
+    while let Some(i) =
+        (0..packages.len()).find(|i| !placed[*i] && before[*i].iter().all(|j| placed[*j]))
+    {
+        placed[i] = true;
+        out.push(packages[i].clone());
+    }
+    if out.len() < packages.len() {
+        let cycle: Vec<String> = packages
+            .iter()
+            .zip(&placed)
+            .filter(|(_, placed)| !**placed)
+            .map(|(p, _)| p.id().to_string())
+            .collect();
+        notices.push(Notice::PackageOrderCycle { ids: cycle });
+        for (p, placed) in packages.iter().zip(&placed) {
+            if !placed {
+                out.push(p.clone());
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TUNING: &str = "\
+# a mod, as a player would write one
+id sith-tuning
+name Sith Tuning
+version 0.3
+author nobody
+description Shortens Force Lightning.   # trailing comment
+affects sim
+requires base-traits, core
+after core-hud
+";
+
+    #[test]
+    fn reads_a_manifest() {
+        let m = parse(TUNING).expect("manifest");
+        assert_eq!(m.id, "sith-tuning");
+        assert_eq!(m.name, "Sith Tuning");
+        assert_eq!(m.version.as_deref(), Some("0.3"));
+        assert_eq!(m.affects, Affects::Sim);
+        assert_eq!(m.requires, ["base-traits", "core"]);
+        assert_eq!(m.after, ["core-hud"]);
+    }
+
+    #[test]
+    fn the_smallest_manifest_is_an_id() {
+        let m = parse("id x\n").expect("manifest");
+        assert_eq!(m.name, "x", "name falls back to the id");
+        assert_eq!(m.affects, Affects::Cosmetic, "cosmetic unless it says");
+        assert!(m.requires.is_empty() && m.after.is_empty());
+    }
+
+    #[test]
+    fn refuses_what_it_cannot_read() {
+        let bad = |text: &str| parse(text).expect_err(text).to_string();
+        assert!(bad("name A mod\n").contains("no `id`"));
+        assert!(bad("id\n").contains("no value"));
+        assert!(bad("id x\nspeed fast\n").contains("unknown key `speed`"));
+        assert!(bad("id x\nid y\n").contains("`id` given twice"));
+        assert!(bad("id X\n").contains("must start with a lower-case"));
+        assert!(bad("id a b\n").contains("id a"));
+        assert!(bad("id x\naffects both\n").contains("`sim` or `cosmetic`"));
+        // A line is reported where it is, so `check` can point at it.
+        assert!(parse("id x\nbogus\n").unwrap_err().line == 2);
+    }
+
+    fn folder(root: &Path, name: &str, text: &str) -> PathBuf {
+        let p = root.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join(MANIFEST), text).unwrap();
+        p
+    }
+
+    #[test]
+    fn orders_by_after_then_id() {
+        let d = crate::tests::tempdir::Dir::new();
+        folder(&d.0, "zzz", "id zzz\n");
+        folder(&d.0, "aaa", "id aaa\nafter zzz\n");
+        let (packages, notices) = scan(&d.0);
+        assert!(notices.is_empty(), "{notices:?}");
+        let ids: Vec<&str> = packages.iter().map(Package::id).collect();
+        assert_eq!(ids, ["zzz", "aaa"], "`after` beats id order");
+        // Unrelated packages follow their ids, whatever the folders are.
+        let d = crate::tests::tempdir::Dir::new();
+        folder(&d.0, "bbb", "id bbb\n");
+        folder(&d.0, "aaa", "id aaa\n");
+        let (packages, _) = scan(&d.0);
+        let ids: Vec<&str> = packages.iter().map(Package::id).collect();
+        assert_eq!(ids, ["aaa", "bbb"]);
+    }
+
+    #[test]
+    fn an_id_that_differs_from_its_folder_is_reported() {
+        let d = crate::tests::tempdir::Dir::new();
+        folder(&d.0, "the-folder", "id other-name\n");
+        let (packages, notices) = scan(&d.0);
+        assert_eq!(packages[0].id(), "other-name", "the id is the identity");
+        assert!(notices.iter().any(|n| matches!(
+            n,
+            Notice::PackageIdMismatch { id, folder, .. }
+                if id == "other-name" && folder == "the-folder"
+        )));
+        // The same folder under the id's name says nothing.
+        let d = crate::tests::tempdir::Dir::new();
+        folder(&d.0, "other-name", "id other-name\n");
+        assert!(scan(&d.0).1.is_empty());
+    }
+
+    #[test]
+    fn differing_names_the_mods() {
+        let a = [("aaa", 1u64), ("bbb", 2), ("_local", 3)];
+        let mut b = a;
+        b[1].1 = 9;
+        assert_eq!(differing(&a, &b), ["bbb"]);
+        assert_eq!(differing(&a, &[("aaa", 1)]), ["_local", "bbb"]);
+        assert!(differing(&a, &a).is_empty());
+    }
+
+    #[test]
+    fn a_cycle_is_reported_and_broken_by_id() {
+        let d = crate::tests::tempdir::Dir::new();
+        folder(&d.0, "one", "id one\nafter two\n");
+        folder(&d.0, "two", "id two\nafter one\n");
+        let (packages, notices) = scan(&d.0);
+        let ids: Vec<&str> = packages.iter().map(Package::id).collect();
+        assert_eq!(ids, ["one", "two"], "still deterministic");
+        assert!(
+            notices
+                .iter()
+                .any(|n| matches!(n, Notice::PackageOrderCycle { ids } if ids == &["one", "two"]))
+        );
+    }
+
+    #[test]
+    fn broken_duplicate_and_unmet_packages_are_left_out() {
+        let d = crate::tests::tempdir::Dir::new();
+        folder(&d.0, "broken", "id Broken\n");
+        folder(&d.0, "a-dup", "id dup\nname first\n");
+        folder(&d.0, "b-dup", "id dup\nname second\n");
+        folder(&d.0, "needy", "id needy\nrequires not-here\n");
+        folder(&d.0, "fine", "id fine\n");
+        let (packages, notices) = scan(&d.0);
+        let ids: Vec<&str> = packages.iter().map(Package::id).collect();
+        assert_eq!(
+            ids,
+            ["dup", "fine"],
+            "only the readable, satisfied ones load"
+        );
+        assert_eq!(
+            packages[0].manifest.name, "first",
+            "the first folder by name is the one that loads"
+        );
+        assert!(notices
+            .iter()
+            .any(|n| matches!(n, Notice::PackageBroken { line: 0, message, .. } if message.contains("must start"))));
+        assert!(notices.iter().any(|n| matches!(
+            n,
+            Notice::PackageDuplicateId { id, dirs } if id == "dup" && dirs.len() == 2
+        )));
+        assert!(notices.iter().any(|n| matches!(
+            n,
+            Notice::PackageMissingRequires { id, missing } if id == "needy" && missing == &["not-here"]
+        )));
+    }
+
+    #[test]
+    fn cosmetic_but_holding_records_is_reported() {
+        let d = crate::tests::tempdir::Dir::new();
+        let p = folder(&d.0, "sneaky", "id sneaky\n");
+        std::fs::create_dir_all(p.join("records")).unwrap();
+        std::fs::write(p.join("records/one.txt"), "record abl.x\n").unwrap();
+        let (packages, notices) = scan(&d.0);
+        assert_eq!(packages.len(), 1);
+        assert!(
+            notices
+                .iter()
+                .any(|n| matches!(n, Notice::PackageCosmeticButSim { id } if id == "sneaky"))
+        );
+        // Saying so is enough.
+        std::fs::write(p.join(MANIFEST), "id sneaky\naffects sim\n").unwrap();
+        let (_, notices) = scan(&d.0);
+        assert!(
+            !notices
+                .iter()
+                .any(|n| matches!(n, Notice::PackageCosmeticButSim { .. }))
+        );
+    }
+}

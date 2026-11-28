@@ -156,6 +156,36 @@ Loose files in OpenHero's own override folder win over every archive
 - `Install::rescan_overrides` reads the folder again, for an in-game mod
   list or reloading while modding.
 
+**The design rule: mods are packages; the folder is storage.** A directory
+in the override folder with a `mod.txt` is one mod. The manifest is read today
+(`tor_vfs::package`); record overlays are read and merged into a plan
+(`tor_vfs::overlay`) but nothing hands them a record yet; `data/` patches are
+still design. The whole format is in [`docs/MODS.md`](MODS.md):
+
+- **A package says what it is** (`id`, `version`, whether it can change the
+  sim, what it needs, what it loads after). Two mods that touch one file are
+  then reported with a winner and a loser, in a fixed order — never ordered
+  by the file system, which would make the same folder play differently
+  twice. A loose file at the folder's root stays an anonymous edit and wins
+  over every package, so a quick hand fix still needs no manifest.
+- **The folder alone cannot change behaviour, and cannot edit a record.**
+  It is a byte-for-byte substitution keyed by name hash (`overrides::scan`),
+  while the game's records sit in buckets of about 1,100 objects
+  (`swtor_main_global_1.tor`) and our `data/` is compiled in. So a package
+  may also carry **record overlays**: field edits to a record named the way
+  §2 looks things up (`abl.*`, `npp.*`), applied when that record is read
+  and guarded against the values the overlay was written for — a mismatch is
+  skipped and reported, not applied. A new record, or a new rule, is still
+  engine Rust; the mod supplies the values it is tuned with, and an extra is
+  switched on by an option (`sim::Rules`), as §7 does.
+- **Each package is fingerprinted on its own**, so co-op names the mod that
+  differs instead of only saying the sets differ, and a mod that declares it
+  can change the sim is called out before play.
+- **Extras are built this way first** (§0: anything beyond the original's
+  features). A feature added later ships as a package, so it is both a
+  feature and a worked example of the format, and its numbers are editable
+  without a rebuild. Packages carry no game content, only our own text.
+
 ## 7. The opt-in action style: free aim, block and stagger
 
 None of this is in SWTOR, so none of it is on by default (§0): the player
@@ -480,7 +510,9 @@ drawn in the viewer); the GOM reader (every object and field decoded).
 Recorded for later: telegraphs (§7), a KOTOR-style tactical mode (§8),
 enhanced character models (§9), importing SWTOR's interface layouts (§5),
 a shared world state across characters (§10), consolidated abilities in the
-action and KOTOR styles (§16), a Dragon Age-style companion screen (§18).
+action and KOTOR styles (§16), a Dragon Age-style companion screen (§18),
+the mod package layer — `mod.txt` manifests, record overlays and `data/`
+patches over the override folder (§6, `docs/MODS.md`).
 
 ## Vertical slices
 

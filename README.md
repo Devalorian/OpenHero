@@ -193,6 +193,17 @@ A file can say what it replaces in three ways:
 | Nested | `override/resources/art/.../x.dds` | The same path as in the game's archives. Always exact. A path the game doesn't have adds a new file. |
 | By hash | `override/0123456789abcdef.dds` | The file's name hash in 16 hex digits, for files with no known name. |
 
+A folder in there with a `mod.txt` is a mod package. Its `files/` hold
+replacements, named as above from the package's own root, and the manifest
+names the mod and says whether it can change the sim (`affects sim`), what it
+needs (`requires`) and what it loads after (`after`). `tor check` lists the
+packages in load order with each one's fingerprint, and reports a broken,
+duplicated, renamed, unmet or circular one. Field-level `records/` edits to
+the game's named records — one ability's cooldown without replacing the
+bucket it lives in — are parsed today and reported by `tor check` (a broken
+line, an overlay with no guard), but nothing applies them yet: the record
+side of [`docs/MODS.md`](docs/MODS.md) is still being built.
+
 Removing a file from the folder brings the original back. Co-op players are
 told when their mods differ.
 

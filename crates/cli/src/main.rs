@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
     );
     std::process::exit(2)
 }
@@ -150,7 +150,22 @@ fn main() {
         Some("check") => {
             let i = open(None);
             for n in &i.notices {
-                println!("notice: {n:?}");
+                let kind = if n.is_warning() { "notice" } else { "note" };
+                println!("{kind}: {n:?}");
+            }
+            if !i.mods().is_empty() {
+                let shown: Vec<String> = i
+                    .mods()
+                    .iter()
+                    .map(|(id, fp)| format!("{id} ({fp:016x})"))
+                    .collect();
+                println!("{} mods, in load order: {}", shown.len(), shown.join(", "));
+            }
+            if !i.overlays().is_empty() {
+                println!(
+                    "{} record overlays, read but not applied yet",
+                    i.overlays().len()
+                );
             }
             // The last run's manifest, beside the cache, says what a patch changed.
             let saved = std::path::Path::new("tor-artifacts/manifest.txt");
@@ -202,7 +217,7 @@ fn main() {
                 }
             }
             println!("{} archives, {} entries", i.archives.len(), i.len());
-            if !i.notices.is_empty() || warned {
+            if i.notices.iter().any(|n| n.is_warning()) || warned {
                 std::process::exit(1);
             }
         }
