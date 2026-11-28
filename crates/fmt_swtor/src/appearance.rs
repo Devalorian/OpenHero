@@ -66,12 +66,6 @@ pub trait Names {
     }
 }
 
-/// A lookup that knows no names: for records whose slots are embedded and
-/// whose slot types are written as names already.
-pub struct Unknown;
-
-impl Names for Unknown {}
-
 /// One appearance slot: what goes in it, and which variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slot {
@@ -177,7 +171,6 @@ pub fn slot_name(raw: &str) -> String {
     let lower = leaf.to_ascii_lowercase().replace('_', "");
     lower
         .strip_prefix("appslot")
-        .or_else(|| lower.strip_prefix("slot"))
         .filter(|name| !name.is_empty())
         .unwrap_or(&lower)
         .to_string()
@@ -239,8 +232,6 @@ fn u32_of(value: i64) -> Option<u32> {
 pub struct Head {
     /// The body type the appearance is built for (`bfn`, `bmaf`, …).
     pub body_type: String,
-    /// The head slot as the appearance gave it.
-    pub slot: Slot,
     /// The head's mesh, an install path.
     pub mesh: String,
     /// The head's material, an install path, when the index names one.
@@ -277,7 +268,6 @@ pub fn head_from(appearance: &Appearance, index: &Index) -> Result<Head, String>
         .collect();
     Ok(Head {
         body_type: appearance.body_type.clone(),
-        slot,
         mesh,
         material,
         attachments,

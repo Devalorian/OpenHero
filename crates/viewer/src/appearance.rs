@@ -36,15 +36,6 @@ pub fn appearance_for_record(
     appearance_of(install, catalog, &record)
 }
 
-/// A spawner's head.
-pub fn head_for_spawner(
-    install: &tor_vfs::Install,
-    catalog: &PrototypeCatalog,
-    spawner: &crate::model::Spawner,
-) -> Result<Head, String> {
-    head_of(install, &appearance_for_spawner(install, catalog, spawner)?)
-}
-
 /// A record's head, by name: `npc.…` or `npp.…`.
 pub fn head_for_record(
     install: &tor_vfs::Install,
