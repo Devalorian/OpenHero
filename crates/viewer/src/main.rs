@@ -2670,6 +2670,7 @@ fn step(mut game: ResMut<Game>, mut walk: ResMut<Walk>, time: Res<Time<Fixed>>) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync(
     mut game: ResMut<Game>,
     time: Res<Time>,

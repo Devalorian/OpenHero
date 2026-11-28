@@ -376,7 +376,7 @@ pub fn from_model(model: &gr2::Model) -> Vec<Triangle> {
                 .get(i as usize)
                 .map(|v| V3::from_array(v.position) * GR2_TO_METRES)
         };
-        for face in mesh.indices.chunks_exact(3) {
+        for face in mesh.indices.as_chunks::<3>().0 {
             let (Some(a), Some(b), Some(c)) = (vertex(face[0]), vertex(face[1]), vertex(face[2]))
             else {
                 continue;
