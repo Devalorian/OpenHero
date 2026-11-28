@@ -8,7 +8,7 @@
 //! | `stb` | string tables | text by id |
 //! | `gom` | GOM nodes and prototypes (`npc.*`, `cnv.*`, `stg.*`, `spn.*`) | typed records |
 //! | `cnv` | conversations, with camera and actor-mark actions | dialogue graph |
-//! | `stg` | stages: camera marks (pos, rot, fov, framed actors), actor marks | scene setups |
+//! | `stg` | stages: camera marks (pos, rot, fov, framed actors), actor marks | scene setups (marks' places as a vector or three floats) |
 //! | `gr2` | Granny models, skeletons, animations | engine-neutral mesh/skeleton/clip |
 //! | `mat` | XML materials | shader + texture bindings |
 //! | `appearance` | `npp.` appearance specs, `art/dynamic` indexes | slots, meshes, materials |
@@ -33,8 +33,5 @@ pub mod mat;
 pub mod math;
 pub mod qst;
 pub mod stb;
+pub mod stg;
 pub mod wwise;
-
-// To come: port from slices 1-4 on the owner's computer, or write anew.
-
-pub mod stg {}

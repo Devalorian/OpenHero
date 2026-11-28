@@ -195,6 +195,67 @@ impl R<'_> {
     }
 }
 
+/// A short sketch of a field tree, for a probe showing what a reader did not
+/// recognise: field ids, value shapes and small values, nested a few levels
+/// deep and cut off after a few fields a level.
+pub fn sketch(fields: &[Field]) -> String {
+    fn short(value: &Value) -> String {
+        match value {
+            Value::Str(s) if s.len() > 40 => format!("{:?}...", &s[..s.floor_char_boundary(40)]),
+            Value::List(items) => format!("list of {}", items.len()),
+            Value::Map(entries) => format!("map of {}", entries.len()),
+            Value::Ref(x) | Value::Ref2(x) => format!("ref {x:016x}"),
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn write(fields: &[Field], depth: usize, out: &mut String) {
+        if depth > 4 {
+            return;
+        }
+        let pad = "  ".repeat(depth);
+        for field in fields.iter().take(8) {
+            match &field.value {
+                Value::Object(inner) => {
+                    out.push_str(&format!(
+                        "{pad}{:016x} object ({} fields)\n",
+                        field.id,
+                        inner.len()
+                    ));
+                    write(inner, depth + 1, out);
+                }
+                Value::Map(entries) => {
+                    let shown: Vec<String> = entries
+                        .iter()
+                        .take(6)
+                        .map(|(key, value)| format!("{} -> {}", short(key), short(value)))
+                        .collect();
+                    out.push_str(&format!(
+                        "{pad}{:016x} map of {}: {}\n",
+                        field.id,
+                        entries.len(),
+                        shown.join(", ")
+                    ));
+                    if depth < 3 {
+                        for (_, value) in entries.iter().take(3) {
+                            if let Value::Object(inner) = value {
+                                write(inner, depth + 1, out);
+                            }
+                        }
+                    }
+                }
+                other => {
+                    out.push_str(&format!("{pad}{:016x} {}\n", field.id, short(other)));
+                }
+            }
+        }
+    }
+
+    let mut out = String::new();
+    write(fields, 0, &mut out);
+    out
+}
+
 /// Decodes a stream: `data_at` is where the stream's bytes sit in their
 /// record (for the padding), `header_ids` how many ids its header carries.
 pub fn decode(stream: &[u8], data_at: usize, header_ids: usize) -> Result<Fields, Error> {
@@ -219,4 +280,42 @@ pub fn decode(stream: &[u8], data_at: usize, header_ids: usize) -> Result<Fields
         class,
         fields,
     })
+}
+
+#[cfg(test)]
+mod sketch_tests {
+    use super::*;
+
+    #[test]
+    fn a_sketch_shows_ids_shapes_and_nesting() {
+        let fields = vec![
+            Field {
+                id: 0x10,
+                kind: 4,
+                value: Value::Float(1.5),
+            },
+            Field {
+                id: 0x11,
+                kind: 9,
+                value: Value::Object(vec![Field {
+                    id: 0x12,
+                    kind: 7,
+                    value: Value::List(vec![Value::Int(1)]),
+                }]),
+            },
+            Field {
+                id: 0x13,
+                kind: 8,
+                value: Value::Map(vec![(Value::Str("CAM1".into()), Value::Int(2))]),
+            },
+        ];
+        let text = sketch(&fields);
+        assert!(text.contains("0000000000000010 Float(1.5)"), "{text}");
+        assert!(
+            text.contains("0000000000000011 object (1 fields)"),
+            "{text}"
+        );
+        assert!(text.contains("0000000000000012 list of 1"), "{text}");
+        assert!(text.contains("Str(\"CAM1\") -> Int(2)"), "{text}");
+    }
 }

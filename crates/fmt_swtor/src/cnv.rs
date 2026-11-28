@@ -11,8 +11,22 @@
 //! (11 of its 13 there; the other two are link nodes, in a second map,
 //! that only jump to another node). Every
 //! conversation prototype decodes (17,081 of 17,081).
+//!
+//! A line's camera is part of the conversation too: which mark of the stage
+//! it cuts to ("Set Camera CAMn"), which it pans to and over how many
+//! seconds ("Move Camera To Mark CAMm"). Those field ids are not known
+//! either, so the instructions are found by shape ([`camera_action`]): an
+//! embedded object holding a mark-shaped name (`CAM1`, `AUTO3`, ...) is one,
+//! and so is one pairing a mark number or a reference with a duration of
+//! [`SECONDS_MIN`]–[`SECONDS_MAX`] seconds. A duration makes it a pan and
+//! its absence a cut. [verify] all of it: `tor cnv <name>` prints what a
+//! conversation's nodes carry.
+//!
+//! A conversation that names its stage (`stg.…`) says so in one of its
+//! strings; [`Conversation::stage`] takes the first. [verify] that too.
 
 use crate::gom::fields::{Field, Fields, Value};
+use crate::stg::looks_like_mark_name;
 
 /// The map of nodes, keyed by node number.
 pub const NODES: u64 = 0x4000_0007_6683_c66d;
@@ -48,6 +62,187 @@ pub const LINE: u64 = 0x4000_0013_a787_ee87;
 pub const LINE_STRING: u64 = 0x4000_0011_5ce8_7488;
 pub const LINE_TABLE: u64 = 0x4000_0011_5ce8_7489;
 
+/// The numbers taken as a camera mark's number, when an instruction gives a
+/// number instead of a name.
+pub const MARK_NUMBER_MIN: i64 = 1;
+pub const MARK_NUMBER_MAX: i64 = 128;
+/// The floats taken as a pan's seconds.
+pub const SECONDS_MIN: f32 = 0.05;
+pub const SECONDS_MAX: f32 = 60.0;
+
+/// What a camera instruction does with its mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraActionKind {
+    /// Cut to the mark.
+    Set,
+    /// Pan to the mark over [`CameraAction::seconds`].
+    Move,
+}
+
+/// A camera instruction a line carries: the mark it cuts or pans to, and how
+/// long a pan takes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraAction {
+    /// The id of the field the instruction was found under, for checking the
+    /// shape rule on a real conversation.
+    pub field: u64,
+    pub kind: CameraActionKind,
+    /// The mark, as named; a stored number becomes `CAM<n>` ([verify]
+    /// whether the game counts its marks from 1).
+    pub mark: Option<String>,
+    /// The mark by reference, when that is what the instruction holds.
+    pub mark_ref: Option<u64>,
+    /// A pan's length in seconds.
+    pub seconds: Option<f32>,
+    /// The instruction's other floats, in order.
+    pub numbers: Vec<f32>,
+}
+
+impl CameraAction {
+    /// The mark's name, if the instruction gives one (a number was turned
+    /// into `CAM<n>` when it was read).
+    pub fn mark_name(&self) -> Option<&str> {
+        self.mark.as_deref()
+    }
+}
+
+/// The camera instructions in an object's fields: one for each embedded
+/// object that has the shape of one ([`camera_action`]).
+pub fn camera_actions(fields: &[Field]) -> Vec<CameraAction> {
+    fields.iter().flat_map(actions_under).collect()
+}
+
+/// The camera instructions inside one of an object's fields.
+fn actions_under(field: &Field) -> Vec<CameraAction> {
+    let mut objects = vec![];
+    objects_in(&field.value, &mut objects);
+    objects
+        .into_iter()
+        .filter_map(|object| camera_action(object, field.id))
+        .collect()
+}
+
+/// Every embedded object in a value, nested ones included.
+fn objects_in<'a>(value: &'a Value, out: &mut Vec<&'a [Field]>) {
+    match value {
+        Value::Object(fields) => {
+            out.push(fields);
+            for field in fields {
+                objects_in(&field.value, out);
+            }
+        }
+        Value::List(items) => items.iter().for_each(|item| objects_in(item, out)),
+        Value::Map(entries) => entries.iter().for_each(|(_, value)| objects_in(value, out)),
+        _ => {}
+    }
+}
+
+/// A camera instruction, from the shape of the object that holds it, or
+/// `None` if it isn't one.
+fn camera_action(fields: &[Field], via: u64) -> Option<CameraAction> {
+    let mut name: Option<String> = None;
+    let mut number: Option<i64> = None;
+    let mut reference: Option<u64> = None;
+    let mut seconds: Option<f32> = None;
+    let mut numbers = vec![];
+    for field in fields {
+        camera_values(
+            &field.value,
+            &mut name,
+            &mut number,
+            &mut reference,
+            &mut seconds,
+            &mut numbers,
+        );
+    }
+    // A name is evidence on its own. A number or a reference only counts
+    // beside a duration, or every object with a small enum would be one.
+    let named = name.is_some();
+    let mark = name.or_else(|| number.map(|n| format!("CAM{n}")));
+    if !named && seconds.is_none() {
+        return None;
+    }
+    if mark.is_none() && reference.is_none() {
+        return None;
+    }
+    Some(CameraAction {
+        field: via,
+        kind: if seconds.is_some() {
+            CameraActionKind::Move
+        } else {
+            CameraActionKind::Set
+        },
+        mark,
+        mark_ref: reference,
+        seconds,
+        numbers,
+    })
+}
+
+fn camera_values(
+    value: &Value,
+    name: &mut Option<String>,
+    number: &mut Option<i64>,
+    reference: &mut Option<u64>,
+    seconds: &mut Option<f32>,
+    numbers: &mut Vec<f32>,
+) {
+    match value {
+        Value::Str(s) if looks_like_mark_name(s) => {
+            if name.is_none() {
+                *name = Some(s.trim().to_string());
+            }
+        }
+        Value::Int(x) | Value::Enum(x) if (MARK_NUMBER_MIN..=MARK_NUMBER_MAX).contains(x) => {
+            if number.is_none() {
+                *number = Some(*x);
+            }
+        }
+        Value::Ref(x) | Value::Ref2(x) => {
+            if reference.is_none() {
+                *reference = Some(*x);
+            }
+        }
+        Value::Float(x) if (SECONDS_MIN..=SECONDS_MAX).contains(x) => match seconds {
+            None => *seconds = Some(*x),
+            Some(_) => numbers.push(*x),
+        },
+        Value::Float(x) => numbers.push(*x),
+        Value::List(items) => items
+            .iter()
+            .for_each(|item| camera_values(item, name, number, reference, seconds, numbers)),
+        Value::Map(entries) => entries.iter().for_each(|(key, value)| {
+            camera_values(key, name, number, reference, seconds, numbers);
+            camera_values(value, name, number, reference, seconds, numbers);
+        }),
+        _ => {}
+    }
+}
+
+/// The stage a conversation films, from the first string naming one.
+fn stage_name(fields: &[Field]) -> Option<String> {
+    fn find(value: &Value) -> Option<&str> {
+        match value {
+            Value::Str(s) if is_stage_name(s) => Some(s.trim()),
+            Value::List(items) => items.iter().find_map(find),
+            Value::Map(entries) => entries
+                .iter()
+                .find_map(|(key, value)| find(key).or_else(|| find(value))),
+            Value::Object(inner) => inner.iter().find_map(|field| find(&field.value)),
+            _ => None,
+        }
+    }
+    fields
+        .iter()
+        .find_map(|field| find(&field.value))
+        .map(str::to_string)
+}
+
+fn is_stage_name(s: &str) -> bool {
+    let s = s.trim();
+    s.starts_with("stg.") || s.contains(".stg.")
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Node {
     pub id: i64,
@@ -57,6 +252,8 @@ pub struct Node {
     pub sound: Option<i64>,
     /// The string table (`str.cnv...`) and the string's id in it.
     pub line: Option<(String, u64)>,
+    /// The camera instructions this node's line carries.
+    pub camera: Vec<CameraAction>,
     /// Quest conditions: (quest, its flag, the step ids it must be at).
     pub quests: Vec<QuestCondition>,
     pub plain_start: bool,
@@ -83,6 +280,10 @@ pub struct Conversation {
     pub links: Vec<(i64, i64)>,
     /// The start nodes in the root's order (empty if it has no root).
     pub root: Vec<i64>,
+    /// The stage the conversation films, where it names one (`stg.…`).
+    pub stage: Option<String>,
+    /// Camera instructions outside the nodes.
+    pub camera: Vec<CameraAction>,
 }
 
 impl Conversation {
@@ -100,6 +301,17 @@ impl Conversation {
             id = self.links.iter().find(|(from, _)| *from == id)?.1;
         }
         None
+    }
+
+    /// Every camera instruction with the node it belongs to (`None` for one
+    /// outside the nodes), in node order.
+    pub fn camera_actions(&self) -> Vec<(Option<i64>, &CameraAction)> {
+        let mut out: Vec<(Option<i64>, &CameraAction)> = vec![];
+        for node in &self.nodes {
+            out.extend(node.camera.iter().map(|action| (Some(node.id), action)));
+        }
+        out.extend(self.camera.iter().map(|action| (None, action)));
+        out
     }
 
     /// Nodes no other node leads to. The game's own list is [`Self::root`]
@@ -255,6 +467,7 @@ fn node(fields: &[Field]) -> Option<Node> {
         }
     }
     Some(Node {
+        camera: camera_actions(fields),
         quests,
         special: None,
         plain_start: matches!(get(fields, PLAIN_START), Some(Value::Bool(true))),
@@ -295,6 +508,7 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
         .collect();
     // Other maps of node-shaped objects (a number and a follow-on list):
     // special nodes some conversations link to.
+    let mut node_maps = vec![NODES];
     for top in &fields.fields {
         if top.id == NODES || top.id == LINKS {
             continue;
@@ -302,6 +516,7 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
         let Value::Map(entries) = &top.value else {
             continue;
         };
+        let mut is_node_map = false;
         for (_, v) in entries {
             let Value::Object(f) = v else { continue };
             if get(f, NEXT).is_none() {
@@ -310,7 +525,11 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
             if let Some(mut n) = node(f) {
                 n.special = Some(top.id);
                 nodes.push(n);
+                is_node_map = true;
             }
+        }
+        if is_node_map {
+            node_maps.push(top.id);
         }
     }
     nodes.sort_by_key(|n| n.id);
@@ -332,7 +551,21 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
         Some(Value::Object(f)) => ints(get(f, NEXT)),
         _ => vec![],
     };
-    Some(Conversation { nodes, links, root })
+    // Camera instructions outside the node maps (a per-node camera map, say).
+    let mut camera = vec![];
+    for top in &fields.fields {
+        if node_maps.contains(&top.id) || top.id == LINKS || top.id == ROOT {
+            continue;
+        }
+        camera.extend(actions_under(top));
+    }
+    Some(Conversation {
+        nodes,
+        links,
+        root,
+        stage: stage_name(&fields.fields),
+        camera,
+    })
 }
 
 #[cfg(test)]
@@ -547,5 +780,95 @@ mod tests {
         let c = read(&fields).unwrap();
         assert_eq!(c.node(5).unwrap().special, Some(special));
         assert!(c.dangling().is_empty());
+    }
+
+    #[test]
+    fn reads_camera_instructions_by_shape() {
+        let instructions = Value::Map(vec![
+            (
+                Value::Int(1),
+                Value::Object(vec![
+                    f(0x40, Value::Str("CAM2".into())),
+                    f(0x41, Value::Float(2.5)),
+                ]),
+            ),
+            (
+                Value::Int(2),
+                Value::Object(vec![f(0x40, Value::Int(3)), f(0x41, Value::Float(1.0))]),
+            ),
+            (
+                Value::Int(3),
+                Value::Object(vec![f(0x40, Value::Str("CAM4".into()))]),
+            ),
+            // A small number on its own is not evidence: too many objects
+            // hold one.
+            (Value::Int(4), Value::Object(vec![f(0x40, Value::Int(7))])),
+        ]);
+        let Value::Object(mut node_fields) = node_value(1, &[], 100) else {
+            unreachable!()
+        };
+        node_fields.push(f(0x42, instructions));
+        let fields = Fields {
+            header_ids: vec![],
+            class: 25,
+            fields: vec![
+                f(
+                    NODES,
+                    Value::Map(vec![(Value::Int(1), Value::Object(node_fields))]),
+                ),
+                f(0x43, Value::Str("stg.test.intro".into())),
+            ],
+        };
+        let c = read(&fields).unwrap();
+        assert_eq!(c.stage.as_deref(), Some("stg.test.intro"));
+        let actions = &c.nodes[0].camera;
+        assert_eq!(actions.len(), 3);
+        assert_eq!(actions[0].kind, CameraActionKind::Move);
+        assert_eq!(actions[0].mark.as_deref(), Some("CAM2"));
+        assert_eq!(actions[0].seconds, Some(2.5));
+        // The field it was found under, so the rule can be checked.
+        assert_eq!(actions[0].field, 0x42);
+        // A number beside a duration is a mark's number.
+        assert_eq!(actions[1].kind, CameraActionKind::Move);
+        assert_eq!(actions[1].mark.as_deref(), Some("CAM3"));
+        // A name with no duration is a cut.
+        assert_eq!(actions[2].kind, CameraActionKind::Set);
+        assert_eq!(actions[2].seconds, None);
+        assert_eq!(c.camera_actions().len(), 3);
+        assert_eq!(c.camera_actions()[0].0, Some(1));
+    }
+
+    #[test]
+    fn camera_instructions_can_sit_outside_the_nodes() {
+        let fields = Fields {
+            header_ids: vec![],
+            class: 25,
+            fields: vec![
+                f(
+                    NODES,
+                    Value::Map(vec![(Value::Int(1), node_value(1, &[], 0))]),
+                ),
+                f(
+                    0x50,
+                    Value::Map(vec![(
+                        Value::Int(1),
+                        Value::Object(vec![
+                            f(0x51, Value::Ref(0xe000_0000_0000_00aa)),
+                            f(0x52, Value::Float(0.75)),
+                        ]),
+                    )]),
+                ),
+            ],
+        };
+        let c = read(&fields).unwrap();
+        assert_eq!(c.camera.len(), 1);
+        assert_eq!(c.camera[0].kind, CameraActionKind::Move);
+        assert_eq!(c.camera[0].mark_ref, Some(0xe000_0000_0000_00aa));
+        assert_eq!(c.camera[0].mark, None);
+        // The node maps are not read twice.
+        assert!(c.nodes[0].camera.is_empty());
+        assert_eq!(c.camera_actions().len(), 1);
+        assert_eq!(c.camera_actions()[0].0, None);
+        assert_eq!(c.stage, None);
     }
 }

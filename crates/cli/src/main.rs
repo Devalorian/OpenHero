@@ -6,7 +6,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes and links; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives."
     );
     std::process::exit(2)
 }
@@ -834,6 +834,28 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
              their quest has, {missing_state} one it lacks, {missing_quest} a quest not read",
             quests.len()
         );
+        let camera_nodes = all
+            .iter()
+            .flat_map(|(_, c)| &c.nodes)
+            .filter(|n| !n.camera.is_empty())
+            .count();
+        let actions: Vec<&fmt_swtor::cnv::CameraAction> = all
+            .iter()
+            .flat_map(|(_, c)| c.camera_actions())
+            .map(|(_, action)| action)
+            .collect();
+        let moves = actions
+            .iter()
+            .filter(|a| a.kind == fmt_swtor::cnv::CameraActionKind::Move)
+            .count();
+        let named = actions.iter().filter(|a| a.mark.is_some()).count();
+        let staged = all.iter().filter(|(_, c)| c.stage.is_some()).count();
+        println!(
+            "camera: {camera_nodes} nodes carry {} instructions ({moves} with a pan's seconds, \
+             {named} naming a mark); {staged} of {} conversations name a stage",
+            actions.len(),
+            all.len()
+        );
         println!(
             "{} conversations, {nodes} nodes and {link_nodes} link nodes, {links} links \
              ({dangling} reach no node, even through link nodes), {lines} nodes with a line, \
@@ -933,8 +955,27 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
         if n.plain_start {
             when += "  [plain start]";
         }
+        let mut camera = String::new();
+        for action in &n.camera {
+            camera += &format!(
+                "  [camera {} {}{}]",
+                match action.kind {
+                    fmt_swtor::cnv::CameraActionKind::Set => "set",
+                    fmt_swtor::cnv::CameraActionKind::Move => "move",
+                },
+                action.mark.as_deref().map_or_else(
+                    || action
+                        .mark_ref
+                        .map_or("-".to_string(), |r| format!("{r:016x}")),
+                    String::from
+                ),
+                action
+                    .seconds
+                    .map_or(String::new(), |s| format!(" over {s:.2}s"))
+            );
+        }
         println!(
-            "  {:>4} -> {:?}  speaker {}  {line}{when}",
+            "  {:>4} -> {:?}  speaker {}  {line}{when}{camera}",
             n.id,
             n.next,
             n.speaker

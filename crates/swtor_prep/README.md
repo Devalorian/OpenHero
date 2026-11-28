@@ -1,10 +1,11 @@
 # swtor_prep
 
 Pieces of KJK's SWTOR layer written ahead of time, in a cloud session
-without the SWTOR install or the local KJK tree. They read no SWTOR data:
-each takes plain numbers that the layer's own decoder supplies, and returns
-numbers in the shapes KJK reads. The crate has no dependencies and builds
-and tests on its own (`cargo test`: 106 tests).
+without the SWTOR install or the local KJK tree. Nearly all of them read no
+SWTOR data: each takes plain numbers that the layer's own decoder supplies,
+and returns numbers in the shapes KJK reads. The crate builds and tests on
+its own (`cargo test`); its one dev-dependency, `tor_vfs`, is for the probes,
+which read a stage straight from an install.
 
 It was written against upstream `kjk-engine/kjk` at `8a7830f`. The local
 tree has moved on from that, so check each "plugs into" line below against
@@ -72,7 +73,47 @@ room loader) and a roll's sign (check one rolled shot in the game).
 To use it, fill a `Stage` from the ship-intro stage: each `CAM` mark with
 its stored angles and field of view, the actor names it frames, and every
 actor mark. Run `find`, and copy the winner into `camera::Conventions`
-(`euler`, the angle slots, `fov`, `actor_forward`).
+(`euler`, the angle slots, `fov`, `actor_forward`). `Stage::from_stage` does
+the filling from a decoded stage (`fmt_swtor::stg`).
+
+### `stg` (in `fmt_swtor`): a stage's marks
+
+The reader that feeds the two above. No stage field id is known yet, so it
+finds marks by shape. An object has a place when it holds the format's own
+three-float value, or three plain floats in a row; which shape matched is
+reported in `Mark::place` (`Shape::Vector` or `Shape::Floats`). A second such
+value is its rotation, unless it reads as a scale; a mark whose place is
+plain floats takes a rotation only when six or more floats run together, so a
+place, a field of view and a duration are not read as a turn. A float of
+10–120° is a camera's field of view, and the key a mark sits under, or a
+name-shaped string inside it (`CAM1`, `NPC1`, `AUTO3`), names it. A camera's
+angle therefore arrives as stored, and `conventions` settles which float is
+pitch, yaw and roll.
+
+`Mark::numbers` keeps every other float on a mark, unread: the stage itself
+holds no movement. `cargo run -p swtor_prep --example stage_check -- [name
+part] [--move <s>]` reports a stage from the install: its marks and the shape
+each matched, what they settle about the conventions, the shot each camera
+gives, and with `--move` the pan keys between consecutive marks. When it finds
+no mark it prints the stage's fields instead, so the shapes can be corrected.
+
+### Conversation camera instructions (in `fmt_swtor::cnv`)
+
+Movement comes from the conversation, not the stage: a line says which mark it
+cuts to ("Set Camera CAMn") and which it pans to, over how many seconds ("Move
+Camera To Mark CAMm"). Those field ids are not known either, so `cnv` finds
+the instructions by shape: an embedded object holding a mark-shaped name, or
+one pairing a mark number or a reference with a duration of 0.05–60 s. A
+duration makes it a pan, its absence a cut. A conversation that names its
+stage (`stg.…`) reports it as `Conversation::stage`. `tor cnv <name>` prints
+the instructions on each node, and `tor cnv --check` counts them.
+
+`cargo run -p swtor_prep --example cnv_cameras -- [conversation part] [--stage
+<part>]` reads a conversation, finds the stage it films, resolves the marks
+against that stage's cameras, and plays each move as the clip it makes, with
+`camera::move_between`. A pan starts at the mark the conversation last cut to.
+When no instruction is found it prints the conversation's fields, so the shape
+rule can be corrected.
 
 ### `jba`: skeletal animations
 

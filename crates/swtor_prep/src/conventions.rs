@@ -21,7 +21,7 @@
 //! a camera rolled either way looks at the same spot and leans by the same
 //! amount, so check one rolled shot against the game.
 
-use crate::camera::{ActorMark, CameraMark, Euler, FovAxis, Order};
+use crate::camera::{ActorMark, CameraMark, Conventions, Euler, FovAxis, Order};
 use crate::math::V3;
 
 /// A camera mark and the actor marks it frames, by name.
@@ -43,6 +43,43 @@ pub struct Stage {
 impl Stage {
     fn actor(&self, name: &str) -> Option<&ActorMark> {
         self.actors.iter().find(|(n, _)| n == name).map(|(_, a)| a)
+    }
+
+    /// The marks of a decoded stage (`fmt_swtor::stg`), ready for [`find`].
+    ///
+    /// `AUTO` marks are presets, neither cameras nor bodies, so they are left
+    /// out. A mark with no stored rotation faces the zero angle, and a camera
+    /// with no stored field of view gets 0°, which settles no shot's framing:
+    /// both show up in [`Findings`] rather than being guessed at. The angles
+    /// stay as stored; [`find`] and [`Candidate::angles`] work out which
+    /// float is which.
+    pub fn from_stage(stage: &fmt_swtor::stg::Stage) -> Stage {
+        let angles = |m: &fmt_swtor::stg::Mark| m.angles.unwrap_or([0.0; 3]);
+        let cameras = stage
+            .cameras()
+            .map(|m| FramedCamera {
+                name: m.name.clone(),
+                mark: CameraMark {
+                    position: V3::from_array(m.position),
+                    angles: angles(m),
+                    field_of_view: m.field_of_view.unwrap_or(0.0),
+                },
+                frames: m.frames.clone(),
+            })
+            .collect();
+        let actors = stage
+            .actors()
+            .map(|m| {
+                (
+                    m.name.clone(),
+                    ActorMark {
+                        position: V3::from_array(m.position),
+                        angles: angles(m),
+                    },
+                )
+            })
+            .collect();
+        Stage { cameras, actors }
     }
 }
 
@@ -486,6 +523,35 @@ fn actor_spacing(stage: &Stage) -> Option<f32> {
     Some(d[d.len() / 2])
 }
 
+/// The conventions a decoded stage settles about itself, and what it found:
+/// the winning reading's turns and body facing, the field-of-view verdict,
+/// and [`Conventions::GUESS`]'s frame and field of view where the stage
+/// cannot settle them (a stage says nothing about the room mapping). `None`
+/// when no camera framed an actor the stage has.
+pub fn stage_conventions(stage: &fmt_swtor::stg::Stage) -> Option<(Conventions, Findings)> {
+    let known = Stage::from_stage(stage);
+    let findings = find(&known);
+    let best = findings.best()?;
+    let conventions = Conventions {
+        frame: Conventions::GUESS.frame,
+        euler: best.euler,
+        fov: findings.fov.verdict.unwrap_or(Conventions::GUESS.fov),
+        actor_forward: findings
+            .actor_forward
+            .map_or(best.euler.forward, |(forward, _)| forward),
+    };
+    Some((conventions, findings))
+}
+
+/// A camera mark as a reading takes it: its angles re-slotted into (pitch,
+/// yaw, roll), ready for [`crate::camera::camera_pose`].
+pub fn reading_mark(mark: &CameraMark, best: &Candidate) -> CameraMark {
+    CameraMark {
+        angles: best.angles(mark.angles),
+        ..*mark
+    }
+}
+
 /// Ranks every reading of the stage's marks and settles what else it can.
 pub fn find(stage: &Stage) -> Findings {
     let all = rank(stage);
@@ -800,6 +866,62 @@ mod tests {
         assert!(close(best.euler.up.dot(V3::Z), 1.0, 1e-4), "{}", f.report());
         let (facing, miss) = f.actor_forward.unwrap();
         assert!(miss < 1.0 && facing.dot(V3::X) > 0.99, "{}", f.report());
+    }
+
+    #[test]
+    fn a_decoded_stage_becomes_the_finders_input() {
+        let decoded = fmt_swtor::stg::Stage {
+            marks: vec![
+                fmt_swtor::stg::Mark {
+                    name: "CAM1".into(),
+                    kind: fmt_swtor::stg::Kind::Camera,
+                    place: fmt_swtor::stg::Shape::Vector,
+                    position: [0.0, -2.0, 1.7],
+                    angles: Some([-3.0, 12.0, 0.0]),
+                    angle_shape: Some(fmt_swtor::stg::Shape::Vector),
+                    field_of_view: Some(20.0),
+                    frames: vec!["NPC1".into()],
+                    frames_refs: vec![],
+                    numbers: vec![],
+                },
+                fmt_swtor::stg::Mark {
+                    name: "NPC1".into(),
+                    kind: fmt_swtor::stg::Kind::Actor,
+                    place: fmt_swtor::stg::Shape::Floats,
+                    position: [0.0, 0.0, 0.0],
+                    angles: None,
+                    angle_shape: None,
+                    field_of_view: None,
+                    frames: vec![],
+                    frames_refs: vec![],
+                    numbers: vec![],
+                },
+                fmt_swtor::stg::Mark {
+                    name: "AUTO1".into(),
+                    kind: fmt_swtor::stg::Kind::Auto,
+                    place: fmt_swtor::stg::Shape::Vector,
+                    position: [1.0, 1.0, 1.0],
+                    angles: None,
+                    angle_shape: None,
+                    field_of_view: None,
+                    frames: vec![],
+                    frames_refs: vec![],
+                    numbers: vec![],
+                },
+            ],
+            numbers: vec![1.5],
+        };
+        let stage = Stage::from_stage(&decoded);
+        assert_eq!(stage.cameras.len(), 1);
+        assert_eq!(stage.actors.len(), 1, "AUTO marks are presets, not bodies");
+        assert_eq!(stage.cameras[0].frames, ["NPC1"]);
+        assert_eq!(stage.cameras[0].mark.field_of_view, 20.0);
+        // The marks' angles stay in the record's own order.
+        assert_eq!(stage.cameras[0].mark.angles, [-3.0, 12.0, 0.0]);
+        assert_eq!(stage.actors[0].1.angles, [0.0; 3]);
+        // The finder runs on it, and this camera looks toward its actor.
+        let findings = find(&stage);
+        assert!(findings.best().is_some(), "{}", findings.report());
     }
 
     #[test]

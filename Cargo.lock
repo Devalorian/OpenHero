@@ -4373,6 +4373,7 @@ name = "swtor_prep"
 version = "0.1.1"
 dependencies = [
  "fmt_swtor",
+ "tor_vfs",
 ]
 
 [[package]]

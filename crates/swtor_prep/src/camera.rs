@@ -489,6 +489,25 @@ pub fn move_clip(
     })
 }
 
+/// A pan from one camera mark to the next, as a line's "Move Camera To
+/// Mark CAMm" plays it: both marks filmed in the area ([`camera_pose`]),
+/// then [`move_clip`]'s keys. `None` past the last clip number.
+#[allow(clippy::too_many_arguments)]
+pub fn move_between(
+    index: usize,
+    origin: &Transform,
+    from: &CameraMark,
+    to: &CameraMark,
+    conventions: &Conventions,
+    seconds: f32,
+    easing: Easing,
+    keys_per_second: f32,
+) -> Option<CameraClip> {
+    let a = camera_pose(origin, from, conventions);
+    let b = camera_pose(origin, to, conventions);
+    move_clip(index, &a, &b, seconds, easing, keys_per_second)
+}
+
 /// A still shot as a clip (one key, held), for a mark a placed camera
 /// cannot film because of its roll.
 pub fn hold_clip(index: usize, pose: &CameraPose) -> Option<CameraClip> {
@@ -745,6 +764,48 @@ mod tests {
         // Halfway through a smooth move is halfway along.
         let (_, mid) = clip.positions[45];
         assert!(close_v3(V3::from_array(mid), a.eye.lerp(b.eye, 0.5), EPS));
+        assert!(close(clip.field_of_view, 20.0, EPS));
+    }
+
+    #[test]
+    fn move_between_films_two_marks() {
+        let c = plain();
+        let from = CameraMark {
+            position: V3::new(0.0, 0.0, 1.6),
+            angles: [0.0; 3],
+            field_of_view: 20.0,
+        };
+        let to = CameraMark {
+            position: V3::new(0.0, 4.0, 1.8),
+            angles: [0.0, 30.0, 0.0],
+            field_of_view: 15.0,
+        };
+        let clip = move_between(
+            2,
+            &Transform::IDENTITY,
+            &from,
+            &to,
+            &c,
+            2.0,
+            Easing::Linear,
+            30.0,
+        )
+        .unwrap();
+        assert_eq!(clip.name, "cut003w");
+        assert_eq!(clip.camera_animation, 1202);
+        assert!(close(clip.length, 2.0, EPS));
+        assert_eq!(clip.positions.len(), 61);
+        assert!(close_v3(
+            V3::from_array(clip.positions[0].1),
+            from.position,
+            EPS
+        ));
+        assert!(close_v3(
+            V3::from_array(clip.positions[60].1),
+            to.position,
+            EPS
+        ));
+        // A pan keeps the first mark's field of view.
         assert!(close(clip.field_of_view, 20.0, EPS));
     }
 
