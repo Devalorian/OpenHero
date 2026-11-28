@@ -20,6 +20,9 @@ been checked against real game files. No game data is in this repository.
 | Source | Licence | Used for |
 |---|---|---|
 | [SWTOR-Slicers wiki](https://github.com/SWTOR-Slicers/WikiPedia/wiki) | none stated | format notes: `.gr2`, `.jba`, `.clo`, `.mat` |
+| [Slicers: Understanding In Game Head Slider Values (PCS Node Tree)](https://github.com/SWTOR-Slicers/WikiPedia/wiki/Understanding-In-Game-Head-Slider-Values-(PCS-Node-Tree)) | none stated | the appearance chain: a `pcs`/`npp` model id, `art/dynamic/<slot>/index.xml`, and the mesh and `.mat` it names |
+| [XentaxWiki: SWTOR Game Object Model](https://wiki.xentax.spektr.name/index.php/SWTOR:_Game_Object_Model) | none stated | the ids and meanings of the appearance fields (`nppBodyType`, `nppAppearanceSlotList`, `appAppearanceSlot*`) |
+| [Microsoft: DDS programming guide](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dx-graphics-dds-pguide) | n/a (documentation) | the DDS header, and the DXT1/DXT5 block layouts |
 | [SWTOR-Slicers/Granny2-Plug-In-Blender-2.8x](https://github.com/SWTOR-Slicers/Granny2-Plug-In-Blender-2.8x) | GPL-3.0 | how `.gr2` models are laid out (described, never copied) |
 | [UltimaKaosXIII/STE2](https://github.com/UltimaKaosXIII/STE2) | none | how areas, room `.dat` files and heightmaps fit together |
 | [ValkovAzranaeth/UE4_SWTOR_SHADERS.MATERIALS.MF](https://github.com/ValkovAzranaeth/UE4_SWTOR_SHADERS.MATERIALS.MF) | none | how SWTOR's shaders combine their texture maps |
@@ -234,6 +237,37 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   conversation the player's 3 lines are `jedi_knight_m` and `_f`. Its two
   starts are silent entry nodes. Astromech companions (T7) use a shared bank and a sound id
   instead, not mapped yet. The viewer voices each node as it is reached.
+
+## Appearance and textures: read, not yet checked on an install
+
+`fmt_swtor::appearance` reads an `npp.` appearance spec (a body type and
+its slots) and an `art/dynamic/<slot>/index.xml` (model ids to a mesh and
+materials); `fmt_swtor::dds` decodes a texture (DXT1, DXT5, with or without
+a DX10 header, and uncompressed 32-bit). Both are written from the sources
+above and tested on made-up files only. No real `npp.` record, index or
+texture has been read yet, so three assumptions stay open. Each one fails
+with its own message rather than silently, and
+`cargo run -p viewer --example appearance_probe -- <npc.…|npp.…>` prints
+what one record resolves to, which settles all three in a single run.
+
+- **The field ids.** `nppBodyType`, `nppAppearanceSlotList` and the four
+  `appAppearanceSlot*` ids are taken from the GOM's field dump, not read
+  off a real record. A wrong id shows as "appearance has no body type" or
+  "appearance has no slot list". The slot's own name is a reference to an
+  `appSlot…` object, resolved through the object database; an unnamed one
+  keeps its id as `slot<id>`.
+- **The `npc.` → `npp.` link.** An NPC's appearance is found by looking
+  for a `npp.` name or a reference to one among its fields, not by a field
+  id of its own. A miss shows as "record names no npp appearance".
+- **Where a head sits.** A resolved head is attached to the skeleton's
+  `Head` joint with no offset and no turn of its own. A head floating,
+  scaled wrong or facing backwards is that placement, in
+  `attach_animated_body`.
+
+Also not done: a material's palette hues (skin, hair and eye colours are
+applied by the game's shader, so a head shows its material's own diffuse),
+and index scanning is deliberately tolerant of element names and nesting
+because no real `index.xml` has been seen.
 
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),
 the 64-bit client's archives, and every other format.
