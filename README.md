@@ -47,14 +47,14 @@ is meant as a sign of how far along it is, not a measurement:
 
 | # | Milestone | Done | Where it stands |
 |---|---|---|---|
-| 1 | **Walk the Republic ship** | ~60% | Area and rooms read and checked on the Jedi Knight ship, placements turned as the files say, and the ship assembled in the viewer. Left: its textures through `.mat` (the reader is in, and already drawn for a face's material) and collision, so it can be walked. Terrain heightmaps belong with it later. |
+| 1 | **Walk the Republic ship** | ~65% | Area and rooms read and checked on the Jedi Knight ship, placements turned as the files say, and the ship assembled in the viewer with its parts' own materials: each piece's `.mat` gives its diffuse texture, gloss, cut-outs, two-sided faces and unlit glow, each file decoded once and never stored, and a material the install lacks is named in the log. Left: normal maps and a material's palette hues, and collision, so it can be walked. Terrain heightmaps belong with it later. |
 | 2 | **Meet the ship's droid** | ~75% | In part. The conversation is found by name, started from the quest log, played node to node with choices on the response wheel, and voiced from the install's own bank. The ship's NPCs stand at their spawner anchors and wear real heads resolved from their own records, textured from their materials. The camera films the scene from the conversation's own data: each line's instruction cuts to a mark of its stage or pans to one over its seconds, with the stage placed by the player's own actor mark. Left: FaceFX lip sync (reader and probe in place), and the droid's own body rather than a stand-in. |
 | 3 | **The player character** | ~40% | In part. An original mannequin on the game's own humanoid skeleton plays real `.jba` clips, and appearance records resolve a body type, slots, mesh and material from the install. Left: body and armour assembled from parts, and the head's palette hues. |
 | 4 | **One fight on the Esseles** | ~25% | Not started as a slice. The ground it needs is there: the deterministic sim, `sim::resolve` as SWTOR rolls attacks, and abilities' cooldowns, costs, range and direct damage from the game's data, with every class's abilities catalogued. Left: the rest of the combat numbers, abilities built from that data, an encounter and its arena. |
 | 5 | **The whole Esseles, then the Black Talon** | 0% | Not started; it sits on the four slices above. |
 
 Next up, in the order [`docs/DESIGN.md`](docs/DESIGN.md#queue) gives:
-the ship's materials and collision (§1 above), then the rest of the
+the ship's collision (§1 above), then the rest of the
 faithful combat model — which standard-damage table key an attacker
 uses, bonus damage from stats, healing, damage over time, resources,
 alacrity tiers and threat — before the sim's abilities are built from

@@ -484,9 +484,13 @@ Agreed next work, in order (what the first vertical slices need first):
    103 m. Placements' rotations are degrees, read as (pitch, yaw, roll):
    on the ship, upright furniture turns only by the second number
    (`model::placement_rotation`); the direction of positive yaw is still
-   to check by eye. Next: the ship's textures through `.mat`, collision so
-   it can be walked (both from the KJK work), and terrain heightmaps later
-   (the ship has none).
+   to check by eye. Props draw with their own materials: each part's
+   `.mat` gives its diffuse, its gloss as roughness, a tested or blended
+   material's cut-out from its rotation map's red, two-sided faces and an
+   `EmissiveOnly` glow, with every file decoded once per run and a missing
+   one named in the log rather than substituted. Next: normal maps and a
+   material's palette hues, then collision so it can be walked (from the
+   KJK work), and terrain heightmaps later (the ship has none).
 2. **Animations**: the `.jba` reader is checked against real clips (all
    read, named, smooth), and skeletons' rest poses and inverse bind
    matrices are decoded (`gr2::Model::world_transforms`, checked on every

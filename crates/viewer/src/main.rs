@@ -630,24 +630,32 @@ fn show_area(
                 perceptual_roughness: 0.8,
                 ..default()
             });
+            // One library for the whole area, so a texture shared by many
+            // placements is decoded once and a missing one is named once.
+            let mut library = viewer::materials::Library::default();
             let mut handles: std::collections::HashMap<
                 *const fmt_swtor::gr2::Model,
-                Vec<Handle<Mesh>>,
+                Vec<(Handle<Mesh>, Option<Handle<StandardMaterial>>)>,
             > = Default::default();
             let mut parts = 0;
             for p in &placed {
                 let key = std::rc::Rc::as_ptr(&p.model);
                 let hs = handles.entry(key).or_insert_with(|| {
-                    viewer::model::meshes(&p.model)
+                    viewer::model::submeshes(&p.model)
                         .into_iter()
-                        .map(|(_, m)| meshes.add(m))
+                        .map(|part| {
+                            let material = part.material.as_deref().and_then(|name| {
+                                library.named(&install, name, &mut materials, &mut images)
+                            });
+                            (meshes.add(part.mesh), material)
+                        })
                         .collect()
                 });
-                for h in hs.iter() {
+                for (mesh, material) in hs.iter() {
                     parts += 1;
                     commands.spawn((
-                        Mesh3d(h.clone()),
-                        MeshMaterial3d(grey.clone()),
+                        Mesh3d(mesh.clone()),
+                        MeshMaterial3d(material.clone().unwrap_or_else(|| grey.clone())),
                         Transform::from_translation(Vec3::from(p.position))
                             .with_rotation(viewer::model::placement_rotation(p.rotation))
                             .with_scale(Vec3::from(p.scale)),
@@ -717,6 +725,7 @@ fn show_area(
                                     match head_assets(
                                         &install,
                                         &head,
+                                        &mut library,
                                         &mut meshes,
                                         &mut materials,
                                         &mut images,
@@ -762,6 +771,7 @@ fn show_area(
                 }
                 Err(e) => game.log.push(format!("area {id}: spawners: {e}")),
             }
+            game.log.push(library.report());
             game.log.push(format!(
                 "area {}: {} rooms, {} models placed ({parts} meshes); {} not drawn",
                 area.name,
@@ -790,6 +800,7 @@ fn file_name(path: &str) -> &str {
 fn head_assets(
     install: &tor_vfs::Install,
     head: &viewer::appearance::Head,
+    library: &mut viewer::materials::Library,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
@@ -822,27 +833,23 @@ fn head_assets(
                 .map(|(_, mesh)| meshes.add(mesh)),
         );
     }
-    let mut material = StandardMaterial {
-        base_color: Color::srgb(0.62, 0.5, 0.44),
-        perceptual_roughness: 0.75,
-        ..default()
-    };
-    if let Some(path) = &head.material
-        && let Ok(bytes) = read(path)
-        && let Ok(text) = std::str::from_utf8(&bytes)
-        && let Ok(mat) = fmt_swtor::mat::Material::read(text)
-        && let Some(diffuse) = mat.diffuse()
-    {
-        let texture = fmt_swtor::mat::full_path(diffuse);
-        if let Ok(bytes) = read(&texture)
-            && let Ok(image) = viewer::dds::image(&bytes)
-        {
-            material.base_color_texture = Some(images.add(image));
-        }
-    }
+    // The head's own material, through the same library the area's props
+    // use, so its textures, gloss, cut-outs and two-sided faces come with
+    // it. A material the install does not have leaves the stand-in skin.
+    let material = head
+        .material
+        .as_deref()
+        .and_then(|path| library.at(install, path, materials, images))
+        .unwrap_or_else(|| {
+            materials.add(StandardMaterial {
+                base_color: Color::srgb(0.62, 0.5, 0.44),
+                perceptual_roughness: 0.75,
+                ..default()
+            })
+        });
     Ok(HeadAssets {
         meshes: pieces,
-        material: materials.add(material),
+        material,
     })
 }
 
@@ -1334,7 +1341,8 @@ fn spawn_dressed_standin(
             .map(file_name)
             .unwrap_or("no material")
     ));
-    match head_assets(&install, &head, meshes, materials, images) {
+    let mut library = viewer::materials::Library::default();
+    match head_assets(&install, &head, &mut library, meshes, materials, images) {
         Ok(assets) => {
             let body = commands
                 .spawn((
@@ -1640,7 +1648,9 @@ fn film(time: Res<Time>, mut game: ResMut<Game>) {
     } else {
         node.camera.clone()
     };
-    let Some(camera) = t.film.as_mut() else { return };
+    let Some(camera) = t.film.as_mut() else {
+        return;
+    };
     if let Some((shot, what)) = camera.shot_for(&actions) {
         t.shot = Some((shot, now));
         g.log.push(format!("camera: {what}"));

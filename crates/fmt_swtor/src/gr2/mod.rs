@@ -104,6 +104,51 @@ pub struct Mesh {
     pub bones: Vec<String>,
 }
 
+/// A mesh's faces that share one material, ready to be drawn on its own:
+/// SWTOR splits a model's parts by material, so a floor plate and its lit
+/// strip are two pieces of one mesh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Submesh {
+    /// Into `Model::materials`, where the face's piece names one.
+    pub material: Option<u32>,
+    /// Triangles: three vertex indices each.
+    pub indices: Vec<u16>,
+}
+
+impl Mesh {
+    /// The mesh's faces grouped by the material their piece names, in face
+    /// order: consecutive faces of one material become one [`Submesh`]. A
+    /// face no piece covers keeps no material, and pieces that are missing,
+    /// short or overlapping still draw every face once, in order, so a bad
+    /// file loses nothing and draws nothing twice.
+    pub fn submeshes(&self) -> Vec<Submesh> {
+        let faces = self.indices.len() / 3;
+        if faces == 0 {
+            return Vec::new();
+        }
+        let mut material: Vec<Option<u32>> = vec![None; faces];
+        for piece in &self.pieces {
+            let start = (piece.first_face as usize).min(faces);
+            let end = start.saturating_add(piece.faces as usize).min(faces);
+            for slot in &mut material[start..end] {
+                *slot = piece.material;
+            }
+        }
+        let mut out: Vec<Submesh> = Vec::new();
+        for (face, at) in material.into_iter().enumerate() {
+            let indices = &self.indices[face * 3..face * 3 + 3];
+            match out.last_mut() {
+                Some(last) if last.material == at => last.indices.extend_from_slice(indices),
+                _ => out.push(Submesh {
+                    material: at,
+                    indices: indices.to_vec(),
+                }),
+            }
+        }
+        out
+    }
+}
+
 /// A 4x4 matrix, row-major, for row vectors (`v * m`).
 pub type Mat4 = [[f32; 4]; 4];
 

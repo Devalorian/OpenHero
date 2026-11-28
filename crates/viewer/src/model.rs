@@ -10,12 +10,16 @@ use fmt_swtor::gr2;
 /// makes a unit 10 m. [verify] against a character's height.
 pub const GR2_TO_METRES: f32 = 10.0;
 
-/// Whether a mesh's triangles wind the way its own normals say they face
-/// (counter-clockwise, as Bevy draws front faces). Decided by majority, so
-/// a few odd triangles don't flip a whole model.
+/// Whether these triangles of a mesh wind the way its own normals say they
+/// face (counter-clockwise, as Bevy draws front faces). Decided by
+/// majority, so a few odd triangles don't flip a whole model.
 pub fn winds_counter_clockwise(m: &gr2::Mesh) -> bool {
+    winds(m, &m.indices)
+}
+
+fn winds(m: &gr2::Mesh, indices: &[u16]) -> bool {
     let mut votes = 0i64;
-    for t in m.indices.as_chunks::<3>().0 {
+    for t in indices.as_chunks::<3>().0 {
         let [a, b, c] = [t[0], t[1], t[2]].map(|i| m.vertices[i as usize].position);
         let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
@@ -31,42 +35,85 @@ pub fn winds_counter_clockwise(m: &gr2::Mesh) -> bool {
     votes >= 0
 }
 
-/// One Bevy mesh per `.gr2` mesh, in metres, wound for Bevy. Meshes with
-/// no triangles (collision proxies, say) are left out.
-pub fn meshes(model: &gr2::Model) -> Vec<(String, Mesh)> {
-    model
-        .meshes
+/// One Bevy mesh of a `.gr2` mesh's faces, in metres and wound for Bevy.
+fn bevy_mesh(m: &gr2::Mesh, indices: Vec<u16>, counter_clockwise: bool) -> Mesh {
+    let positions: Vec<[f32; 3]> = m
+        .vertices
         .iter()
-        .filter(|m| !m.indices.is_empty() && !m.vertices.is_empty())
-        .map(|m| {
-            let positions: Vec<[f32; 3]> = m
-                .vertices
-                .iter()
-                .map(|v| v.position.map(|x| x * GR2_TO_METRES))
-                .collect();
-            let normals: Vec<[f32; 3]> = m.vertices.iter().map(|v| v.normal).collect();
-            let uvs: Vec<[f32; 2]> = m.vertices.iter().map(|v| v.uv[0]).collect();
-            let mut indices = m.indices.clone();
-            if !winds_counter_clockwise(m) {
-                for t in indices.as_chunks_mut::<3>().0 {
-                    t.swap(1, 2);
-                }
+        .map(|v| v.position.map(|x| x * GR2_TO_METRES))
+        .collect();
+    let normals: Vec<[f32; 3]> = m.vertices.iter().map(|v| v.normal).collect();
+    let uvs: Vec<[f32; 2]> = m.vertices.iter().map(|v| v.uv[0]).collect();
+    let mut indices = indices;
+    if !counter_clockwise {
+        for t in indices.as_chunks_mut::<3>().0 {
+            t.swap(1, 2);
+        }
+    }
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    if m.vertex_size >= 24 {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    }
+    mesh.insert_indices(Indices::U16(indices));
+    if m.vertex_size < 24 {
+        mesh.compute_flat_normals();
+    }
+    mesh
+}
+
+/// One part of a model ready to draw: its name, the material the model
+/// names for it, and its mesh.
+pub struct ModelMesh {
+    pub name: String,
+    /// The material's name as the `.gr2` writes it; `None` where the mesh's
+    /// piece names no material.
+    pub material: Option<String>,
+    pub mesh: Mesh,
+}
+
+/// Every face of every mesh, split by the material its piece uses, in
+/// metres and wound for Bevy. A model whose parts use different materials
+/// is drawn as one mesh per material, which is how the game draws it.
+/// Meshes with no triangles (collision proxies, say) are left out.
+pub fn submeshes(model: &gr2::Model) -> Vec<ModelMesh> {
+    let mut out = Vec::new();
+    for m in &model.meshes {
+        if m.vertices.is_empty() {
+            continue;
+        }
+        for (i, part) in m.submeshes().into_iter().enumerate() {
+            if part.indices.is_empty() {
+                continue;
             }
-            let mut mesh = Mesh::new(
-                PrimitiveTopology::TriangleList,
-                RenderAssetUsages::default(),
-            );
-            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-            if m.vertex_size >= 24 {
-                mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-                mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-            }
-            mesh.insert_indices(Indices::U16(indices));
-            if m.vertex_size < 24 {
-                mesh.compute_flat_normals();
-            }
-            (m.name.clone(), mesh)
-        })
+            let counter_clockwise = winds(m, &part.indices);
+            out.push(ModelMesh {
+                name: if i == 0 {
+                    m.name.clone()
+                } else {
+                    format!("{}.{i}", m.name)
+                },
+                material: part
+                    .material
+                    .and_then(|at| model.materials.get(at as usize))
+                    .cloned(),
+                mesh: bevy_mesh(m, part.indices, counter_clockwise),
+            });
+        }
+    }
+    out
+}
+
+/// One Bevy mesh per material of a model, named, for callers that draw it
+/// with a stand-in material (the model stand, a resolved head).
+pub fn meshes(model: &gr2::Model) -> Vec<(String, Mesh)> {
+    submeshes(model)
+        .into_iter()
+        .map(|part| (part.name, part.mesh))
         .collect()
 }
 
@@ -405,7 +452,7 @@ pub fn placement_rotation(r: [f32; 3]) -> Quat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fmt_swtor::gr2::{Mesh as GMesh, Vertex};
+    use fmt_swtor::gr2::{Mesh as GMesh, Piece, Vertex};
 
     fn quad(indices: Vec<u16>) -> GMesh {
         let v = |x: f32, y: f32| Vertex {
@@ -453,6 +500,67 @@ mod tests {
             .as_float3()
             .unwrap();
         assert_eq!(pos[2], [10.0, 10.0, 0.0]);
+    }
+
+    #[test]
+    fn a_part_takes_the_material_its_piece_names() {
+        let mut mesh = quad(vec![0, 1, 2, 0, 2, 3]);
+        mesh.name = "prop".into();
+        mesh.pieces = vec![Piece {
+            first_face: 0,
+            faces: 2,
+            material: Some(1),
+            bounds: Default::default(),
+        }];
+        let model = gr2::Model {
+            kind: gr2::Kind::Model,
+            bounds: Default::default(),
+            meshes: vec![mesh],
+            materials: vec![
+                r"\art\shaders\materials\a".into(),
+                r"\art\shaders\materials\b".into(),
+            ],
+            skeleton: vec![],
+            attachments: vec![],
+        };
+        let parts = submeshes(&model);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].name, "prop");
+        assert_eq!(
+            parts[0].material.as_deref(),
+            Some(r"\art\shaders\materials\b")
+        );
+
+        // Two materials make two parts, the second numbered; a piece that
+        // names an index the model does not have keeps no material.
+        let mut split = quad(vec![0, 1, 2, 0, 2, 3]);
+        split.pieces = vec![
+            Piece {
+                first_face: 0,
+                faces: 1,
+                material: Some(0),
+                bounds: Default::default(),
+            },
+            Piece {
+                first_face: 1,
+                faces: 1,
+                material: Some(9),
+                bounds: Default::default(),
+            },
+        ];
+        let model = gr2::Model {
+            meshes: vec![split],
+            ..model
+        };
+        let parts = submeshes(&model);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].name, "quad");
+        assert_eq!(
+            parts[0].material.as_deref(),
+            Some(r"\art\shaders\materials\a")
+        );
+        assert_eq!(parts[1].name, "quad.1");
+        assert_eq!(parts[1].material, None, "no material at that index");
     }
 
     #[test]

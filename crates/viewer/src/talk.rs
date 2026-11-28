@@ -1994,11 +1994,7 @@ mod tests {
         }
     }
 
-    fn instruction(
-        kind: CameraActionKind,
-        mark: &str,
-        seconds: Option<f32>,
-    ) -> CameraAction {
+    fn instruction(kind: CameraActionKind, mark: &str, seconds: Option<f32>) -> CameraAction {
         CameraAction {
             field: 1,
             kind,

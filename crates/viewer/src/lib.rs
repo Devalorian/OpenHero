@@ -3,6 +3,7 @@
 
 pub mod appearance;
 pub mod dds;
+pub mod materials;
 pub mod model;
 pub mod options;
 pub mod talk;

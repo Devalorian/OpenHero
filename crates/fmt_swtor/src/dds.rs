@@ -74,6 +74,48 @@ pub fn read(bytes: &[u8]) -> Result<Decoded, String> {
     })
 }
 
+/// A gloss map as the metallic-roughness texture a renderer samples:
+/// roughness is the green channel and metallic the blue, so a SWTOR gloss
+/// (`GlossMap`, where white is polished) becomes `255 - gloss` in green
+/// with no metal in blue. The red channel keeps the gloss. [verify] that a
+/// real gloss map is single-channel grey.
+pub fn roughness_from_gloss(gloss: &Decoded) -> Decoded {
+    let mut rgba = Vec::with_capacity(gloss.rgba.len());
+    for pixel in gloss.rgba.as_chunks::<4>().0 {
+        let shine = pixel[0];
+        rgba.extend_from_slice(&[shine, 255 - shine, 0, 255]);
+    }
+    Decoded {
+        width: gloss.width,
+        height: gloss.height,
+        rgba,
+    }
+}
+
+/// `diffuse` with its alpha taken from `opacity`'s red channel, which is
+/// how a tested or blended SWTOR material reads it: red 0 is opaque and
+/// red 255 fully see-through. The other channels are the diffuse's own.
+/// `None` when the two are not the same size, rather than guessing a fit.
+pub fn with_opacity(diffuse: &Decoded, opacity: &Decoded) -> Option<Decoded> {
+    if (diffuse.width, diffuse.height) != (opacity.width, opacity.height) {
+        return None;
+    }
+    let mut rgba = diffuse.rgba.clone();
+    for (pixel, alpha) in rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(opacity.rgba.as_chunks::<4>().0)
+    {
+        pixel[3] = 255 - alpha[0];
+    }
+    Some(Decoded {
+        width: diffuse.width,
+        height: diffuse.height,
+        rgba,
+    })
+}
+
 enum Format {
     FourCC([u8; 4]),
     Dxgi(u32),
@@ -305,5 +347,44 @@ mod tests {
         file.extend_from_slice(&[0; 8]);
         assert!(read(&file).is_err());
         assert!(read(b"nope").is_err());
+    }
+
+    fn pixel(rgba: [u8; 4]) -> Decoded {
+        Decoded {
+            width: 1,
+            height: 1,
+            rgba: rgba.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_gloss_map_becomes_roughness() {
+        let matte = roughness_from_gloss(&pixel([0, 0, 0, 255]));
+        assert_eq!(matte.rgba, vec![0, 255, 0, 255], "no gloss is rough");
+        let polished = roughness_from_gloss(&pixel([255, 0, 0, 255]));
+        assert_eq!(polished.rgba, vec![255, 0, 0, 255], "full gloss is smooth");
+    }
+
+    #[test]
+    fn opacity_comes_from_the_rotation_maps_red() {
+        let diffuse = Decoded {
+            width: 2,
+            height: 1,
+            rgba: vec![10, 20, 30, 255, 40, 50, 60, 255],
+        };
+        let opacity = Decoded {
+            width: 2,
+            height: 1,
+            rgba: vec![0, 9, 9, 255, 255, 9, 9, 255],
+        };
+        let out = with_opacity(&diffuse, &opacity).unwrap();
+        assert_eq!(&out.rgba[..4], &[10, 20, 30, 255], "red 0 stays opaque");
+        assert_eq!(&out.rgba[4..], &[40, 50, 60, 0], "red 255 sees through");
+
+        let half = pixel([0, 0, 0, 255]);
+        assert!(
+            with_opacity(&diffuse, &half).is_none(),
+            "a size mismatch is refused, not fitted"
+        );
     }
 }

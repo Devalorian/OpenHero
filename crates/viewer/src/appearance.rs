@@ -112,7 +112,10 @@ fn npp_by_id(
     catalog: &PrototypeCatalog,
     id: u64,
 ) -> Option<(String, Fields)> {
-    if let Some(name) = catalog.name_by_id(install, id).filter(|n| n.starts_with("npp.")) {
+    if let Some(name) = catalog
+        .name_by_id(install, id)
+        .filter(|n| n.starts_with("npp."))
+    {
         return catalog
             .fields_by_name(install, &name)
             .ok()

@@ -264,7 +264,16 @@ prints what one record resolves to, which settles all three in a single run.
   scaled wrong or facing backwards is that placement, in
   `attach_animated_body`.
 
-Also not done: a material's palette hues (skin, hair and eye colours are
+Props are drawn with their materials too: `fmt_swtor::mat::install_path`
+turns a `.gr2` material name into the file to read, and the viewer gives
+that part its diffuse, its gloss (as roughness), the rotation map's red as
+opacity for tested and blended materials, two-sided faces and unlit
+`EmissiveOnly` glow. Two of those are [verify]: the shape of the names a
+`.gr2` really keeps, and that a gloss map is single-channel grey. Both
+fail as a named missing file in the run's log, never as a wrong texture.
+
+Also not done: normal maps (a packed normal needs a shader to rebuild its
+z), a material's palette hues (skin, hair and eye colours are
 applied by the game's shader, so a head shows its material's own diffuse),
 and index scanning is deliberately tolerant of element names and nesting
 because no real `index.xml` has been seen.
