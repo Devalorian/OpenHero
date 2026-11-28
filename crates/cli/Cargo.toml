@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 tor_vfs.workspace = true
 fmt_swtor.workspace = true
+# `settings_dir`, for the player's own motions file beside their profiles.
+input.workspace = true
 # The frame's defaults (eye height, field of view, aspect) are the player
 # camera's, so a report judges the frame the run draws; `tor ability` also
 # reads the motion vocabulary here.

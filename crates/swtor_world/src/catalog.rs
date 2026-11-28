@@ -295,6 +295,52 @@ impl PrototypeCatalog {
         record.name_in(&record.bucket_bytes(install).ok()?).ok()
     }
 
+    /// Every indexed record whose name starts with `prefix`, with its decoded
+    /// fields, sorted by name: a whole kind of record, for a walk that needs
+    /// all of them (`tor motions` reads every ability). Each bucket is read
+    /// once however many of its records are wanted, and prototypes one each.
+    pub fn fields_starting_with(
+        &self,
+        install: &tor_vfs::Install,
+        prefix: &str,
+    ) -> Vec<(String, Fields)> {
+        let prefix = prefix.to_ascii_lowercase();
+        let wanted = |name: &String| name.to_ascii_lowercase().starts_with(&prefix);
+        let mut out = Vec::new();
+        for (name, hash) in self.by_name.iter().filter(|(name, _)| wanted(name)) {
+            let Some(Ok(bytes)) = install.read_hash(*hash) else {
+                continue;
+            };
+            let Ok(node) = prototype::read(&bytes) else {
+                continue;
+            };
+            let Ok(fields) = node.decode() else {
+                continue;
+            };
+            out.push((name.clone(), fields));
+        }
+        let mut by_bucket: HashMap<u64, Vec<&BucketRecord>> = HashMap::new();
+        for (_, record) in self.bucket_names.iter().filter(|(name, _)| wanted(name)) {
+            by_bucket.entry(record.bucket).or_default().push(record);
+        }
+        let mut buckets: Vec<u64> = by_bucket.keys().copied().collect();
+        buckets.sort();
+        for bucket in buckets {
+            let Some(Ok(bytes)) = install.read_hash(bucket) else {
+                continue;
+            };
+            for record in &by_bucket[&bucket] {
+                let (Ok(name), Ok(fields)) = (record.name_in(&bytes), record.fields_in(&bytes))
+                else {
+                    continue;
+                };
+                out.push((name, fields));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     /// The records whose name starts with `prefix`, sorted and without
     /// duplicates: a whole kind of record, such as the companion roster
     /// (`npc.companion.`), from the catalog's one walk of the install.

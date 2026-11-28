@@ -457,8 +457,9 @@ a backdrop, the unlocked followers spaced out around them, each one clickable.
   the backdrop pans or pages rather than shrinking everyone.
 - **Selecting.** Click a companion and they are selected for use: they turn to
   face the camera, play the motion bound to their abilities
-  (`data/abilities/motions.txt`, keyed by the ids the install gives the
-  abilities, with the clip from the player's install), and speak their bark.
+  (`data/abilities/motions.txt`: a motion is bound once per animation the
+  install's ability records name, with the clip from the player's install, and
+  every ability that plays the animation follows), and speak their bark.
 - **The bark is the line they already speak when summoned**, taken from the
   player's install, so no audio is shipped and no new dialogue is written. It
   plays on selection, every time: that is the confirmation the click worked.

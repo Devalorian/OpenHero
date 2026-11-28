@@ -22,6 +22,7 @@ use crate::catalog::{PrototypeCatalog, PrototypeSource};
 use fmt_swtor::gom::fields::Fields;
 use fmt_swtor::gom::known::{self, Damage};
 use play::AbilityId;
+use std::collections::BTreeMap;
 
 /// One ability, as the install gives it.
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +101,78 @@ impl Catalog {
         self.abilities
             .iter()
             .find(|a| a.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// The abilities the install gives one animation. A motion is bound once per
+/// animation, and every ability that plays it follows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AnimationGroup {
+    /// The install's own name for the animation its ability records carry.
+    pub animation: String,
+    /// The id the install gives each ability, and its `abl.…` name, by name.
+    pub abilities: Vec<(AbilityId, String)>,
+}
+
+/// The install's animations, each with the abilities that play it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Animations {
+    /// By animation name, in name order.
+    pub groups: Vec<AnimationGroup>,
+    /// Abilities whose record names no animation.
+    pub unanimated: Vec<String>,
+}
+
+impl Animations {
+    /// Groups records already read (`(name, fields)`, from
+    /// [`PrototypeCatalog::fields_starting_with`] in a run or made up in a
+    /// test). Only the `animation` field is used, so a whole install's
+    /// abilities can be grouped without decoding their effects.
+    pub fn from_records(records: &[(String, Fields)]) -> Animations {
+        let mut grouped: BTreeMap<String, Vec<(AbilityId, String)>> = BTreeMap::new();
+        let mut unanimated = Vec::new();
+        for (name, fields) in records {
+            match known::Ability::from_fields(fields).animation {
+                Some(animation) if !animation.is_empty() => grouped
+                    .entry(animation)
+                    .or_default()
+                    .push((play::rotation::ability(name), name.clone())),
+                _ => unanimated.push(name.clone()),
+            }
+        }
+        let groups = grouped
+            .into_iter()
+            .map(|(animation, mut abilities)| {
+                abilities.sort_by(|a, b| a.1.cmp(&b.1));
+                abilities.dedup();
+                AnimationGroup {
+                    animation,
+                    abilities,
+                }
+            })
+            .collect();
+        unanimated.sort();
+        unanimated.dedup();
+        Animations { groups, unanimated }
+    }
+
+    /// The group one animation names.
+    pub fn get(&self, animation: &str) -> Option<&AnimationGroup> {
+        self.groups.iter().find(|g| g.animation == animation)
+    }
+
+    /// Fills every motion bound to an animation with the abilities that play
+    /// it, so one binding covers the whole group. Returns how many motions
+    /// were filled.
+    pub fn fill(&self, motions: &mut play::motion::Motions) -> usize {
+        self.groups
+            .iter()
+            .map(|group| {
+                let ids: Vec<AbilityId> = group.abilities.iter().map(|(id, _)| *id).collect();
+                motions.assign(&group.animation, &ids)
+            })
+            .filter(|filled| *filled > 0)
+            .count()
     }
 }
 
@@ -238,6 +311,86 @@ mod tests {
         assert_eq!(unread.len(), 1);
         assert_eq!(unread[0].0, "abl.missing");
         assert!(unread[0].1.contains("no fixture"));
+    }
+
+    #[test]
+    fn abilities_group_by_their_animation() {
+        let records = vec![
+            (
+                "abl.knight.sweep".to_string(),
+                record(vec![(ANIMATION, Value::Str("sweep_2h".into()))]),
+            ),
+            (
+                "abl.warrior.sweep".to_string(),
+                record(vec![(ANIMATION, Value::Str("sweep_2h".into()))]),
+            ),
+            (
+                "abl.knight.strike".to_string(),
+                record(vec![(ANIMATION, Value::Str("chop_2h".into()))]),
+            ),
+            ("abl.knight.passive".to_string(), record(vec![])),
+        ];
+        let animations = Animations::from_records(&records);
+        assert_eq!(animations.groups.len(), 2);
+        assert_eq!(animations.groups[0].animation, "chop_2h");
+        let sweep = animations.get("sweep_2h").unwrap();
+        assert_eq!(sweep.abilities.len(), 2);
+        assert_eq!(sweep.abilities[0].1, "abl.knight.sweep");
+        assert_eq!(sweep.abilities[1].1, "abl.warrior.sweep");
+        assert_eq!(
+            sweep.abilities[1].0,
+            play::rotation::ability("abl.warrior.sweep")
+        );
+        assert_eq!(animations.unanimated, vec!["abl.knight.passive"]);
+    }
+
+    #[test]
+    fn one_binding_covers_an_animations_abilities() {
+        let records = vec![
+            (
+                "abl.knight.sweep".to_string(),
+                record(vec![(ANIMATION, Value::Str("sweep_2h".into()))]),
+            ),
+            (
+                "abl.warrior.sweep".to_string(),
+                record(vec![(ANIMATION, Value::Str("sweep_2h".into()))]),
+            ),
+            (
+                "abl.knight.strike".to_string(),
+                record(vec![(ANIMATION, Value::Str("chop_2h".into()))]),
+            ),
+        ];
+        let animations = Animations::from_records(&records);
+        let mut motions = play::motion::Motions::parse(
+            "motion.melee.sweep | A wide horizontal arc | - | sweep_2h\n\
+             motion.melee.chop | One heavy cut | - | -\n",
+        )
+        .unwrap();
+        assert_eq!(animations.fill(&mut motions), 1);
+        assert_eq!(
+            motions.get("motion.melee.sweep").unwrap().abilities.len(),
+            2
+        );
+        assert_eq!(
+            motions
+                .of_ability(play::rotation::ability("abl.warrior.sweep"))
+                .unwrap()
+                .id,
+            "motion.melee.sweep"
+        );
+        assert!(
+            motions
+                .get("motion.melee.chop")
+                .unwrap()
+                .abilities
+                .is_empty()
+        );
+        // Filling again adds no id twice; the chop motion stays unbound.
+        assert_eq!(animations.fill(&mut motions), 1);
+        assert_eq!(
+            motions.get("motion.melee.sweep").unwrap().abilities.len(),
+            2
+        );
     }
 
     #[test]
