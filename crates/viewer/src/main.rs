@@ -1040,7 +1040,7 @@ fn open_conversation(game: &mut Game, spec: &str) {
     }
     let mut wanted = checked.clone();
     wanted.extend(c.nodes.iter().filter_map(|n| n.speaker));
-    let objects = viewer::talk::read_objects(&install, &wanted);
+    let objects = catalog.objects(&install, &wanted);
     let (quests, names) = (&objects.quests, &objects.names);
     let short = |id: u64| {
         names.get(&id).map_or_else(

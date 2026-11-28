@@ -112,11 +112,11 @@ fn npp_by_id(
     catalog: &PrototypeCatalog,
     id: u64,
 ) -> Option<(String, Fields)> {
-    if let Some(name) = catalog.name_by_id(id).filter(|n| n.starts_with("npp.")) {
+    if let Some(name) = catalog.name_by_id(install, id).filter(|n| n.starts_with("npp.")) {
         return catalog
-            .fields_by_name(install, name)
+            .fields_by_name(install, &name)
             .ok()
-            .map(|fields| (name.to_string(), fields));
+            .map(|fields| (name, fields));
     }
     let (name, fields) = catalog.fields_and_name_by_id(install, id).ok()?;
     name.starts_with("npp.").then_some((name, fields))
@@ -131,7 +131,7 @@ struct CatalogLookup<'a> {
 
 impl Names for CatalogLookup<'_> {
     fn name(&self, id: u64) -> Option<String> {
-        self.catalog.name_by_id(id).map(str::to_string)
+        self.catalog.name_by_id(self.install, id)
     }
 
     fn fields(&self, id: u64) -> Option<Vec<Field>> {

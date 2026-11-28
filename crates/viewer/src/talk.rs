@@ -8,6 +8,7 @@ use fmt_swtor::gom::fields::{Fields, Value};
 use fmt_swtor::gom::{bucket, prototype};
 use fmt_swtor::qst::Quest;
 use fmt_swtor::stg;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use swtor_prep::camera::{self, CameraClip, CameraPose, Conventions, Easing, Placement};
 use swtor_prep::conventions::{self, FramedCamera};
@@ -44,13 +45,15 @@ pub struct PrototypeCatalog {
     /// read again on lookup; keeping only its hash and the record's slice
     /// avoids copying all of `global` into the catalog.
     bucket_names: HashMap<String, BucketRecord>,
-    /// The full name of each indexed bucket object, by id.
-    bucket_ids: HashMap<u64, String>,
+    /// Every named bucket object by id, whatever its kind: a conversation's
+    /// speakers and the quests it checks are found here, in this same walk,
+    /// not by walking the install again when one opens.
+    objects_by_id: HashMap<u64, BucketRecord>,
 }
 
-/// Where one field record sits inside its bucket: the bucket entry hash and
-/// the record's compressed payload range. `data_at` is used for the field
-/// stream's padding; `header_ids` is the record's id count.
+/// Where one field record sits inside its bucket: the bucket entry hash, the
+/// record's compressed payload range, and its name. `data_at` is used for the
+/// field stream's padding; `header_ids` is the record's id count.
 #[derive(Clone, Copy)]
 struct BucketRecord {
     bucket: u64,
@@ -58,14 +61,31 @@ struct BucketRecord {
     raw_len: u32,
     data_at: u16,
     header_ids: u16,
+    name_at: u32,
+    /// Names are short (`npc.location.ship.generic.c2n2`); a `u16` holds one.
+    name_len: u16,
 }
 
 impl BucketRecord {
-    fn fields(self, install: &tor_vfs::Install) -> Result<Fields, String> {
-        let bytes = install
+    fn bucket_bytes(self, install: &tor_vfs::Install) -> Result<Cow<'_, [u8]>, String> {
+        install
             .read_hash(self.bucket)
             .ok_or_else(|| "bucket is not in the install".to_string())?
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    }
+
+    /// The record's name, from the bucket's own bytes.
+    fn name_in(self, bytes: &[u8]) -> Result<String, String> {
+        let start = self.name_at as usize;
+        let end = start + self.name_len as usize;
+        let name = bytes
+            .get(start..end)
+            .ok_or_else(|| "bucket record's name is outside its bucket".to_string())?;
+        Ok(String::from_utf8_lossy(name).into_owned())
+    }
+
+    /// The record's decoded fields, from the bucket's own bytes.
+    fn fields_in(self, bytes: &[u8]) -> Result<Fields, String> {
         let start = self.raw_at as usize;
         let end = start + self.raw_len as usize;
         let raw = bytes
@@ -79,6 +99,16 @@ impl BucketRecord {
             layout: Some((self.data_at as usize, self.header_ids as usize)),
         };
         node.decode().map_err(|e| e.to_string())
+    }
+
+    fn fields(self, install: &tor_vfs::Install) -> Result<Fields, String> {
+        self.fields_in(&self.bucket_bytes(install)?)
+    }
+
+    /// The record's name and decoded fields, from one read of its bucket.
+    fn object(self, install: &tor_vfs::Install) -> Result<(String, Fields), String> {
+        let bytes = self.bucket_bytes(install)?;
+        Ok((self.name_in(&bytes)?, self.fields_in(&bytes)?))
     }
 }
 
@@ -110,7 +140,7 @@ impl PrototypeCatalog {
     pub fn new(install: &tor_vfs::Install) -> Self {
         let mut by_name = HashMap::new();
         let mut bucket_names = HashMap::new();
-        let mut bucket_ids = HashMap::new();
+        let mut objects_by_id = HashMap::new();
         for (hash, _) in install.iter() {
             let Some(Ok(head)) = install.read_hash_prefix(*hash, 4) else {
                 continue;
@@ -136,17 +166,6 @@ impl PrototypeCatalog {
             };
             let base = bytes.as_ptr() as usize;
             for node in nodes {
-                // These are the records the spawner chain asks for. `hyd`
-                // supplies placeable programs and `cnv` is included because
-                // a few conversations are stored in buckets, not prototypes.
-                // `stg` is here so a conversation's stage is found in this
-                // same walk, not by reading the install a second time.
-                if !matches!(
-                    node.kind(),
-                    "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv" | "stg"
-                ) {
-                    continue;
-                }
                 let Some((data_at, header_ids)) = node.layout else {
                     continue;
                 };
@@ -156,23 +175,42 @@ impl PrototypeCatalog {
                 let Ok(raw_len) = u32::try_from(node.raw.len()) else {
                     continue;
                 };
+                // The name sits in the record's header, before its payload.
+                let Ok(name_at) = u32::try_from(node.name.as_ptr() as usize - base) else {
+                    continue;
+                };
+                let Ok(name_len) = u16::try_from(node.name.len()) else {
+                    continue;
+                };
                 let record = BucketRecord {
                     bucket: *hash,
                     raw_at,
                     raw_len,
                     data_at: data_at as u16,
                     header_ids: header_ids as u16,
+                    name_at,
+                    name_len,
                 };
+                // Every named object is here by id, whatever its kind, so a
+                // conversation's speakers and the quests it checks are a
+                // lookup rather than another walk of the install.
+                objects_by_id.entry(node.id).or_insert(record);
+                // These are the records asked for by name: the spawner chain,
+                // `hyd` placeable programs, `cnv` (some conversations are in
+                // buckets, not prototypes) and `stg` (a conversation's stage).
+                if !matches!(
+                    node.kind(),
+                    "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv" | "stg"
+                ) {
+                    continue;
+                }
                 bucket_names.entry(node.name.to_string()).or_insert(record);
-                bucket_ids
-                    .entry(node.id)
-                    .or_insert_with(|| node.name.to_string());
             }
         }
         Self {
             by_name,
             bucket_names,
-            bucket_ids,
+            objects_by_id,
         }
     }
 
@@ -201,9 +239,8 @@ impl PrototypeCatalog {
         install: &tor_vfs::Install,
         id: u64,
     ) -> Result<(String, Fields), String> {
-        if let Some(name) = self.bucket_ids.get(&id) {
-            let fields = self.fields_by_name(install, name)?;
-            return Ok((name.clone(), fields));
+        if let Some(record) = self.objects_by_id.get(&id) {
+            return record.object(install);
         }
         let path = format!("/resources/systemgenerated/prototypes/{id}.node");
         let bytes = install
@@ -230,8 +267,9 @@ impl PrototypeCatalog {
     }
 
     /// The name of an object the catalog indexed, by id.
-    pub fn name_by_id(&self, id: u64) -> Option<&str> {
-        self.bucket_ids.get(&id).map(String::as_str)
+    pub fn name_by_id(&self, install: &tor_vfs::Install, id: u64) -> Option<String> {
+        let record = *self.objects_by_id.get(&id)?;
+        record.name_in(&record.bucket_bytes(install).ok()?).ok()
     }
 
     /// The records whose last name part is `wanted`, sorted and without
@@ -291,6 +329,40 @@ impl PrototypeCatalog {
         };
         let stage = stg::read(&self.fields_by_name(install, name).ok()?);
         (!stage.is_empty()).then(|| (name.to_string(), stage))
+    }
+
+    /// The objects among `wanted` a conversation names: their names, the
+    /// string references their on-screen names come from, and the quests among
+    /// them. Every one was indexed by the catalog's own walk, so this reads the
+    /// buckets that hold them and nothing else.
+    pub fn objects(&self, install: &tor_vfs::Install, wanted: &[u64]) -> Objects {
+        let mut out = Objects::default();
+        // One read per bucket, however many of its objects are wanted.
+        let mut buckets: HashMap<u64, Option<Cow<'_, [u8]>>> = HashMap::new();
+        for id in wanted {
+            let Some(record) = self.objects_by_id.get(id) else {
+                continue;
+            };
+            let bytes = buckets
+                .entry(record.bucket)
+                .or_insert_with(|| install.read_hash(record.bucket).and_then(Result::ok));
+            let Some(bytes) = bytes.as_ref() else {
+                continue;
+            };
+            let (Ok(name), Ok(fields)) = (record.name_in(bytes), record.fields_in(bytes)) else {
+                continue;
+            };
+            if name.starts_with("qst.")
+                && let Some(quest) = fmt_swtor::qst::read(&fields)
+            {
+                out.quests.insert(*id, quest);
+            }
+            if let Some(display) = fmt_swtor::cnv::string_ref(&fields.fields) {
+                out.display.insert(*id, display);
+            }
+            out.names.insert(*id, name);
+        }
+        out
     }
 
     /// The conversation spec a spawner's data links to. Spawner rows name an
@@ -652,7 +724,8 @@ fn actions_below<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
     }
 }
 
-/// What [`read_objects`] finds for the objects asked about.
+/// What a conversation's objects resolve to: its speakers' names and the
+/// quests its nodes check, from [`PrototypeCatalog::objects`].
 #[derive(Debug, Default)]
 pub struct Objects {
     pub quests: HashMap<u64, Quest>,
@@ -660,40 +733,6 @@ pub struct Objects {
     pub names: HashMap<u64, String>,
     /// On-screen names, as string references (table, id).
     pub display: HashMap<u64, (String, u64)>,
-}
-
-/// The quests among `wanted`, and the names of every object among `wanted`,
-/// read from the install's buckets.
-pub fn read_objects(install: &tor_vfs::Install, wanted: &[u64]) -> Objects {
-    use fmt_swtor::gom::bucket;
-    let mut out = Objects::default();
-    for (h, _) in install.iter() {
-        let Some(Ok(head)) = install.read_hash_prefix(*h, 4) else {
-            continue;
-        };
-        if &head[..] != bucket::MAGIC {
-            continue;
-        }
-        let Some(Ok(bytes)) = install.read_hash(*h) else {
-            continue;
-        };
-        for n in bucket::read(&bytes).unwrap_or_default() {
-            if !wanted.contains(&n.id) {
-                continue;
-            }
-            out.names.insert(n.id, n.name.to_string());
-            let Ok(f) = n.decode() else { continue };
-            if let Some(r) = fmt_swtor::cnv::string_ref(&f.fields) {
-                out.display.insert(n.id, r);
-            }
-            if n.kind() == "qst"
-                && let Some(q) = fmt_swtor::qst::read(&f)
-            {
-                out.quests.insert(n.id, q);
-            }
-        }
-    }
-    out
 }
 
 /// Every quest a conversation's nodes check, without repeats.
@@ -1338,10 +1377,8 @@ mod tests {
         (TempDir(path), install)
     }
 
-    /// A bucket with an empty, valid field stream per record. The point is
-    /// the record's full name and id, not its decoded fields.
-    fn empty_bucket(records: &[(u64, &str)]) -> Vec<u8> {
-        const NAME_AT: u16 = 40;
+    /// A bucket's bytes around already-built records.
+    fn bucket_of(records: &[Vec<u8>]) -> Vec<u8> {
         let mut bucket = b"PBUK".to_vec();
         bucket.extend(2u16.to_le_bytes());
         bucket.extend(5u16.to_le_bytes());
@@ -1352,28 +1389,156 @@ mod tests {
         bucket.extend(0u32.to_le_bytes());
         bucket.extend(b"DBLB");
         bucket.extend(2u32.to_le_bytes());
-        for (id, name) in records {
-            let data_at = NAME_AT as usize + name.len() + 1;
-            let mut fields = vec![0; (8 - data_at % 8) % 8];
-            fields.push(0); // class
-            fields.push(0); // field count
-            let mut record = vec![0; NAME_AT as usize];
-            record[8..16].copy_from_slice(&id.to_le_bytes());
-            record[16..18].copy_from_slice(&15u16.to_le_bytes());
-            record[18..20].copy_from_slice(&(data_at as u16).to_le_bytes());
-            record[20..22].copy_from_slice(&NAME_AT.to_le_bytes());
-            record.extend(name.as_bytes());
-            record.push(0);
-            record.extend(miniz_oxide::deflate::compress_to_vec_zlib(&fields, 6));
-            let len = record.len() as u32;
-            record[0..4].copy_from_slice(&len.to_le_bytes());
+        for record in records {
             bucket.extend(record);
+            // Aligned from where the records start (36), as in real buckets.
             while !(bucket.len() - 36).is_multiple_of(8) {
                 bucket.push(0);
             }
         }
         bucket.extend(0u32.to_le_bytes());
         bucket
+    }
+
+    /// One bucket record: its id, its name at 40, and its fields as the game
+    /// stores them, from the record's data offset on.
+    fn bucket_record(id: u64, name: &str, fields: &Fields) -> Vec<u8> {
+        const NAME_AT: usize = 40;
+        let data_at = NAME_AT + name.len() + 1;
+        let mut record = vec![0; NAME_AT];
+        record[8..16].copy_from_slice(&id.to_le_bytes());
+        record[16..18].copy_from_slice(&15u16.to_le_bytes());
+        record[18..20].copy_from_slice(&(data_at as u16).to_le_bytes());
+        record[20..22].copy_from_slice(&(NAME_AT as u16).to_le_bytes());
+        record.extend(name.as_bytes());
+        record.push(0);
+        let stream = field_stream(fields, data_at);
+        record.extend(miniz_oxide::deflate::compress_to_vec_zlib(&stream, 6));
+        let len = record.len() as u32;
+        record[0..4].copy_from_slice(&len.to_le_bytes());
+        record
+    }
+
+    /// A bucket with an empty, valid field stream per record. The point is
+    /// the record's full name and id, not its decoded fields.
+    fn empty_bucket(records: &[(u64, &str)]) -> Vec<u8> {
+        let empty = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![],
+        };
+        let built: Vec<Vec<u8>> = records
+            .iter()
+            .map(|(id, name)| bucket_record(*id, name, &empty))
+            .collect();
+        bucket_of(&built)
+    }
+
+    /// A record's field stream as the game stores it: padding up to where the
+    /// stream sits in its record, its class, its field count, then the fields
+    /// with their ids as differences (none of these carry header ids).
+    fn field_stream(fields: &Fields, data_at: usize) -> Vec<u8> {
+        let mut out = vec![0; (8 - data_at % 8) % 8];
+        number(&mut out, fields.class);
+        stream_fields(&mut out, &fields.fields);
+        out
+    }
+
+    /// The field count, then each field's id (a difference from the last),
+    /// its type byte and its value. Ids go out in order, as the reader reads
+    /// them.
+    fn stream_fields(out: &mut Vec<u8>, fields: &[Field]) {
+        let mut ordered: Vec<&Field> = fields.iter().collect();
+        ordered.sort_by_key(|field| field.id);
+        number(out, ordered.len() as i64);
+        let mut previous = 0;
+        for field in ordered {
+            number(out, (field.id - previous) as i64);
+            previous = field.id;
+            out.push(kind_of(&field.value));
+            stream_value(out, &field.value);
+        }
+    }
+
+    /// The type byte the reader expects for a value.
+    fn kind_of(value: &Value) -> u8 {
+        match value {
+            Value::Ref(_) => 1,
+            Value::Int(_) => 2,
+            Value::Bool(_) => 3,
+            Value::Float(_) => 4,
+            Value::Enum(_) => 5,
+            Value::Str(_) => 6,
+            Value::List(_) => 7,
+            Value::Map(_) => 8,
+            Value::Object(_) => 9,
+            Value::Ref2(_) => 0x0f,
+            Value::Vec3(_) => 0x12,
+            Value::Time(_) => 0x14,
+        }
+    }
+
+    /// A number as the stream stores it: one byte below 0xc0, else a lead byte
+    /// and its big-endian magnitude.
+    fn number(out: &mut Vec<u8>, n: i64) {
+        let magnitude = n.unsigned_abs();
+        let len = (64 - magnitude.leading_zeros() as usize).div_ceil(8);
+        if n >= 0 && magnitude < 0xc0 {
+            out.push(magnitude as u8);
+            return;
+        }
+        out.push(if n < 0 { 0xbf + len } else { 0xc7 + len } as u8);
+        out.extend_from_slice(&magnitude.to_be_bytes()[8 - len..]);
+    }
+
+    /// A value's bytes after its type byte (for list and map elements, whose
+    /// type is written once for the whole shape).
+    fn stream_value(out: &mut Vec<u8>, value: &Value) {
+        match value {
+            Value::Ref(id) | Value::Ref2(id) => number(out, *id as i64),
+            Value::Int(i) | Value::Enum(i) | Value::Time(i) => number(out, *i),
+            Value::Bool(b) => out.push(*b as u8),
+            Value::Float(f) => out.extend_from_slice(&f.to_le_bytes()),
+            Value::Vec3(v) => {
+                for x in v {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            Value::Str(s) => {
+                number(out, s.len() as i64);
+                out.extend_from_slice(s.as_bytes());
+            }
+            Value::List(items) => {
+                out.push(items.first().map_or(2, kind_of));
+                number(out, items.len() as i64);
+                number(out, items.len() as i64);
+                for (i, item) in items.iter().enumerate() {
+                    number(out, i as i64);
+                    stream_value(out, item);
+                }
+            }
+            Value::Map(entries) => {
+                let (key, value) = match entries.first() {
+                    Some((key, value)) => (kind_of(key), kind_of(value)),
+                    None => (6, 2),
+                };
+                out.push(key);
+                out.push(value);
+                number(out, entries.len() as i64);
+                number(out, entries.len() as i64);
+                for (k, v) in entries {
+                    if key == 6 {
+                        out.push(0); // string keys carry a prefix byte
+                    }
+                    stream_value(out, k);
+                    stream_value(out, v);
+                }
+            }
+            Value::Object(fields) => {
+                out.push(0); // marker byte
+                stream_fields(out, fields);
+            }
+        }
     }
 
     #[test]
@@ -1393,6 +1558,48 @@ mod tests {
             );
         }
         assert_eq!(catalog.fields_and_name_by_id(&install, 11).unwrap().0, npc);
+    }
+
+    #[test]
+    fn the_catalog_resolves_a_conversation_s_quests_and_speakers() {
+        use fmt_swtor::cnv::{LINE, LINE_STRING, LINE_TABLE};
+        use fmt_swtor::qst::{BRANCH_NUMBER, BRANCHES, STEPS};
+        let quest_id = 21;
+        let speaker_id = 22;
+        let quest = fields(vec![(
+            BRANCHES,
+            Value::List(vec![object(vec![
+                (BRANCH_NUMBER, Value::Int(5)),
+                (STEPS, Value::List(vec![])),
+            ])]),
+        )]);
+        let speaker = fields(vec![(
+            LINE,
+            Value::Map(vec![(
+                Value::Str("npc".into()),
+                object(vec![
+                    (LINE_TABLE, Value::Str("str.npc".into())),
+                    (LINE_STRING, Value::Int(7)),
+                ]),
+            )]),
+        )]);
+        let bucket = bucket_of(&[
+            bucket_record(quest_id, "qst.location.ship.c2n2", &quest),
+            bucket_record(speaker_id, "npc.alliance.c2n2", &speaker),
+        ]);
+        let (_dir, install) = temp_install(&bucket);
+        let catalog = PrototypeCatalog::new(&install);
+        let objects = catalog.objects(&install, &[quest_id, speaker_id, 999]);
+        assert_eq!(objects.names[&quest_id], "qst.location.ship.c2n2");
+        assert_eq!(objects.names[&speaker_id], "npc.alliance.c2n2");
+        assert!(!objects.names.contains_key(&999), "an id no bucket holds");
+        assert_eq!(objects.display[&speaker_id], ("str.npc".to_string(), 7));
+        assert_eq!(objects.quests[&quest_id].branches.len(), 1);
+        assert_eq!(objects.quests[&quest_id].branches[0].number, 5);
+        assert_eq!(
+            catalog.name_by_id(&install, speaker_id).as_deref(),
+            Some("npc.alliance.c2n2")
+        );
     }
 
     #[test]
