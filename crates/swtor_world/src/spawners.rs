@@ -54,43 +54,53 @@ pub fn area_spawners(install: &tor_vfs::Install, area_id: &str) -> Result<Vec<Sp
         let Some(Ok(bytes)) = install.read(&format!("{base}/{room}.dat")) else {
             continue;
         };
-        let instances = match read_room(&bytes) {
-            Ok(i) => i,
-            Err(_) => continue,
+        let Ok(instances) = read_room(&bytes) else {
+            continue;
         };
-        let objects: std::collections::HashMap<u64, &fmt_swtor::area::Instance> =
-            instances.iter().map(|i| (i.id, i)).collect();
-        for inst in &instances {
-            let Some(path) = area.asset(inst.asset) else {
-                continue;
-            };
-            let Some(kind) = spawner_kind(path) else {
-                continue;
-            };
-            if kind == SpawnerKind::Placeable && inst.parent().is_some_and(|p| p != 0) {
-                continue;
-            }
-            let Some((at, turn)) = world_transform(&objects, inst.id) else {
-                continue;
-            };
-            let parent_path = inst
-                .parent()
-                .and_then(|id| objects.get(&id))
-                .and_then(|parent| area.asset(parent.asset));
-            let (name, fqn, encounter) = spawner_identity(path, parent_path);
-            out.push(Spawner {
-                name,
-                path: path.to_string(),
-                fqn,
-                kind,
-                encounter,
-                position: (at * GR2_TO_METRES).to_array(),
-                rotation: turn,
-            });
-        }
+        out.extend(spawners_in_room(&area, &instances));
     }
     out.sort_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
     Ok(out)
+}
+
+/// The spawners one room's instances place. A caller that already has the
+/// room read passes it here rather than reading the file again.
+pub fn spawners_in_room(
+    area: &fmt_swtor::area::Area,
+    instances: &[fmt_swtor::area::Instance],
+) -> Vec<Spawner> {
+    let objects: std::collections::HashMap<u64, &fmt_swtor::area::Instance> =
+        instances.iter().map(|i| (i.id, i)).collect();
+    let mut out = vec![];
+    for inst in instances {
+        let Some(path) = area.asset(inst.asset) else {
+            continue;
+        };
+        let Some(kind) = spawner_kind(path) else {
+            continue;
+        };
+        if kind == SpawnerKind::Placeable && inst.parent().is_some_and(|p| p != 0) {
+            continue;
+        }
+        let Some((at, turn)) = world_transform(&objects, inst.id) else {
+            continue;
+        };
+        let parent_path = inst
+            .parent()
+            .and_then(|id| objects.get(&id))
+            .and_then(|parent| area.asset(parent.asset));
+        let (name, fqn, encounter) = spawner_identity(path, parent_path);
+        out.push(Spawner {
+            name,
+            path: path.to_string(),
+            fqn,
+            kind,
+            encounter,
+            position: (at * GR2_TO_METRES).to_array(),
+            rotation: turn,
+        });
+    }
+    out
 }
 
 fn spawner_kind(path: &str) -> Option<SpawnerKind> {

@@ -164,9 +164,11 @@ the camera cuts and pans between the marks of the conversation's own stage. Line
 their number and length unless `OPENHERO_CNV_TEXT=1`, which shows the
 text and the speakers' names from your install. `tor cnv` shows a conversation's whole structure. `tor area <area id>` reads and checks an area's files, and `tor materials <area id>`
 walks the models it places, and the creature spawners it places, to report
-the materials and textures they name, which are missing or unreadable, and
-what the textures cost at the viewer's caps — props at 512 px, the NPCs'
-heads at 1024 px — all without opening a window or decoding a texture.
+the materials and the maps the viewer decodes (diffuse, gloss, and a
+tested or blended material's rotation map), which are missing or
+unreadable, and what those maps cost at the viewer's caps — props at
+512 px, the NPCs' heads at 1024 px — all without opening a window or
+decoding a texture.
 
 Creature spawners also get their own faces from your install: an NPC's
 record names an `npp.` appearance, whose head slot resolves through

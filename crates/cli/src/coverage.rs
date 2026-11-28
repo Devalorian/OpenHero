@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use fmt_swtor::{area, dds, gr2, mat};
 use swtor_world::appearance::{HEAD_MAX_SIDE, appearance_for_spawner, head_from, head_index};
 use swtor_world::catalog::PrototypeCatalog;
-use swtor_world::spawners::{SpawnerKind, area_spawners};
+use swtor_world::spawners::{Spawner, SpawnerKind, spawners_in_room};
 use tor_vfs::Install;
 
 /// What one group of textures costs at a cap: the texels as stored, the
@@ -138,14 +138,37 @@ fn read_material(install: &Install, path: &str) -> Read {
     match mat::Material::read(text) {
         Ok(material) => Read::Textures {
             diffuse: material.diffuse().is_some(),
-            textures: material
-                .textures()
-                .into_iter()
-                .map(|(_, texture)| mat::full_path(texture))
-                .collect(),
+            textures: decoded_textures(&material),
         },
         Err(e) => Read::Unreadable(e.to_string()),
     }
+}
+
+/// The maps the viewer decodes for a material, and only those: the diffuse
+/// as its colour, the gloss as roughness, and the rotation map's red as
+/// opacity when the material is tested or blended. A material names other
+/// maps (normals and the like) that the viewer never reads, so counting
+/// them would overstate what a run loads.
+fn decoded_textures(material: &mat::Material) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Some(diffuse) = material.diffuse() {
+        out.insert(mat::full_path(diffuse));
+    }
+    if let Some(gloss) = material.texture("GlossMap") {
+        out.insert(mat::full_path(gloss));
+    }
+    let look = material.look();
+    let opacity = (look.cut.is_some() || look.blended)
+        .then(|| {
+            material
+                .texture("RotationMap1")
+                .or_else(|| material.texture("RotationMap"))
+        })
+        .flatten();
+    if let Some(rotation) = opacity {
+        out.insert(mat::full_path(rotation));
+    }
+    out
 }
 
 /// What an area's material and texture coverage came to.
@@ -263,6 +286,9 @@ pub fn collect(install: &Install, id: &str) -> Result<Coverage, String> {
     };
     let mut material_names: BTreeSet<String> = BTreeSet::new();
     let mut models: BTreeSet<String> = BTreeSet::new();
+    // The rooms are read once: the spawners come out of the instances this
+    // walk already has, not a second pass over the same files.
+    let mut spawners: Vec<Spawner> = Vec::new();
     for room in &area.rooms {
         let instances = match install.read(&format!("{base}/{room}.dat")) {
             Some(Ok(bytes)) => match area::read_room(&bytes) {
@@ -281,6 +307,7 @@ pub fn collect(install: &Install, id: &str) -> Result<Coverage, String> {
                 continue;
             }
         };
+        spawners.extend(spawners_in_room(&area, &instances));
         for instance in instances {
             let Some(path) = area.asset(instance.asset) else {
                 continue;
@@ -343,7 +370,7 @@ pub fn collect(install: &Install, id: &str) -> Result<Coverage, String> {
         }
     }
     out.props.price(install, &prop_textures, dds::MAX_SIDE);
-    collect_heads(install, id, &mut materials, &mut out);
+    collect_heads(install, &spawners, &mut materials, &mut out);
     Ok(out)
 }
 
@@ -352,17 +379,10 @@ pub fn collect(install: &Install, id: &str) -> Result<Coverage, String> {
 /// named with the reason; nothing is stood in for silently.
 fn collect_heads(
     install: &Install,
-    id: &str,
+    spawners: &[Spawner],
     materials: &mut BTreeMap<String, Read>,
     out: &mut Coverage,
 ) {
-    let spawners = match area_spawners(install, id) {
-        Ok(spawners) => spawners,
-        Err(e) => {
-            out.heads_unresolved.insert(format!("spawners: {e}"));
-            return;
-        }
-    };
     let creatures: Vec<_> = spawners
         .iter()
         .filter(|spawner| spawner.kind == SpawnerKind::Creature)
@@ -569,6 +589,44 @@ mod tests {
         let lines = clean.lines();
         assert_eq!(lines.len(), 6, "{lines:?}");
         assert!(lines[2].starts_with("props at 512 px: 20 textures in the install, 0 missing"));
+    }
+
+    #[test]
+    fn only_the_maps_the_viewer_decodes_are_counted() {
+        let material = |alpha: &str| {
+            mat::Material::read(&format!(
+                r#"<Material><Derived>Uber</Derived><AlphaMode>{alpha}</AlphaMode>
+                <input><semantic>DiffuseMap</semantic><type>texture</type><value>\art\body_d</value></input>
+                <input><semantic>GlossMap</semantic><type>texture</type><value>\art\body_s</value></input>
+                <input><semantic>RotationMap1</semantic><type>texture</type><value>\art\body_r</value></input>
+                <input><semantic>BumpMap</semantic><type>texture</type><value>\art\body_n</value></input>
+                <input><semantic>AnimatedWrinkleMap</semantic><type>texture</type><value>\art\body_w</value></input>
+                </Material>"#
+            ))
+            .unwrap()
+        };
+        // Tested: the rotation map is the opacity, so it is decoded too.
+        let tested = decoded_textures(&material("Test"));
+        assert_eq!(tested.len(), 3, "{tested:?}");
+        assert!(tested.contains("resources/art/body_d.dds"), "{tested:?}");
+        assert!(tested.contains("resources/art/body_s.dds"), "{tested:?}");
+        assert!(tested.contains("resources/art/body_r.dds"), "{tested:?}");
+        // Opaque: the rotation map is never read, and neither are the maps
+        // the viewer has no use for.
+        let opaque = decoded_textures(&material("None"));
+        assert_eq!(opaque.len(), 2, "{opaque:?}");
+        assert!(
+            opaque.iter().all(|path| !path.contains("_r.dds")),
+            "{opaque:?}"
+        );
+        assert!(
+            opaque.iter().all(|path| !path.contains("_n.dds")),
+            "{opaque:?}"
+        );
+        assert!(
+            opaque.iter().all(|path| !path.contains("_w.dds")),
+            "{opaque:?}"
+        );
     }
 
     #[test]

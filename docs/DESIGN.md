@@ -494,10 +494,14 @@ Agreed next work, in order (what the first vertical slices need first):
    `tor materials <area id>` reports that same cost headlessly, texture by
    texture, before the viewer is opened at all: props at 512 and the heads
    each creature spawner resolves to at 1024, priced separately and summed,
-   with spawners that reach no head named rather than skipped. Both read
-   the chain through `swtor_world` (`catalog`, `spawners`, `appearance`),
-   the crate the viewer re-exports, so the report and the run agree on what
-   an area places and what a head costs. Next: normal maps and a
+   with spawners that reach no head named rather than skipped. It counts
+   only the maps the viewer decodes — diffuse, gloss, and the rotation map
+   when the material is tested or blended — not every map a material
+   names, and takes the spawners out of the room walk it already does
+   rather than reading each room a second time. Both read the chain
+   through `swtor_world` (`catalog`, `spawners`, `appearance`), the crate
+   the viewer re-exports, so the report and the run agree on what an area
+   places and what a head costs. Next: normal maps and a
    material's palette hues, then collision so it can be walked (from the
    KJK work), and terrain heightmaps later (the ship has none).
 2. **Animations**: the `.jba` reader is checked against real clips (all
