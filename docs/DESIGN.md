@@ -484,9 +484,16 @@ Agreed next work, in order (what the first vertical slices need first):
    103 m. Placements' rotations are degrees, read as (pitch, yaw, roll):
    on the ship, upright furniture turns only by the second number
    (`model::placement_rotation`); the direction of positive yaw is still
-   to check by eye. Next: the ship's textures through `.mat`, collision so
-   it can be walked (both from the KJK work), and terrain heightmaps later
-   (the ship has none).
+   to check by eye. It can be walked: `viewer::collision` reads every
+   placed model's triangles as the area's solid geometry, and moves the
+   player as a capsule that steps up 0.45 m, stands on slopes up to 45
+   degrees, slides along walls, falls with gravity, and jumps; the camera's
+   boom pulls in to the first wall behind the character and becomes first
+   person when there is no room. All of it is maths over triangles, tested
+   on synthetic ones; how it feels, and whether SWTOR's own collision
+   proxies differ from the drawn meshes, is [verify] against the game.
+   Next: the ship's textures through `.mat` (KJK work), and terrain
+   heightmaps later (the ship has none).
 2. **Animations**: the `.jba` reader is checked against real clips (all
    read, named, smooth), and skeletons' rest poses and inverse bind
    matrices are decoded (`gr2::Model::world_transforms`, checked on every

@@ -1,0 +1,662 @@
+//! Walking an area: what its models are solid with, a capsule that climbs
+//! their steps and slides along their walls, and the camera's boom.
+//!
+//! Everything here is plain maths over triangles in metres (Bevy's space: x
+//! right, y up, -z forward), so it is tested on synthetic triangles. Whether
+//! it *feels* like SWTOR's own movement is the owner's to judge.
+//!
+//! The numbers are a SWTOR character's, roughly: 0.35 m round, 1.8 m tall,
+//! steps up to 0.45 m, stands on anything up to 45 degrees, gravity
+//! 20 m/s². [verify] each against the game.
+//!
+//! Collision is read from the models an area places: every mesh with
+//! triangles, the same geometry the viewer draws ([`crate::model::collidable`]).
+//! SWTOR's own files may also carry dedicated collision proxies; that the
+//! drawn geometry is enough to walk on is [verify] on the ship.
+
+use bevy::math::{Quat, Vec2, Vec3};
+use fmt_swtor::gr2;
+
+use crate::model::{GR2_TO_METRES, collidable};
+
+/// A triangle in metres, Bevy's space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Triangle {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub c: Vec3,
+}
+
+impl Triangle {
+    pub fn new(a: Vec3, b: Vec3, c: Vec3) -> Self {
+        Triangle { a, b, c }
+    }
+
+    /// The way it faces, or zero when it has no area.
+    pub fn normal(&self) -> Vec3 {
+        (self.b - self.a).cross(self.c - self.a).normalize_or_zero()
+    }
+
+    /// The nearest point of the triangle to `p`.
+    pub fn closest(&self, p: Vec3) -> Vec3 {
+        closest_on_triangle(p, self.a, self.b, self.c)
+    }
+
+    /// The surface over or under `p`: its height, and how far `p` is from it
+    /// in the horizontal plane. `None` when the triangle is edge-on.
+    pub fn over(&self, p: Vec3) -> Option<(f32, f32)> {
+        let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
+        let (a, b, c) = (flat(self.a), flat(self.b), flat(self.c));
+        let q = closest_on_triangle(flat(p), a, b, c);
+        let [wa, wb, wc] = barycentric(q, a, b, c)?;
+        let y = wa * self.a.y + wb * self.b.y + wc * self.c.y;
+        Some((y, Vec2::new(q.x - p.x, q.z - p.z).length()))
+    }
+
+    /// Scaled, turned, then moved, as a placement puts a model.
+    pub fn placed(&self, at: Vec3, turn: Quat, scale: Vec3) -> Triangle {
+        let place = |v: Vec3| turn * (v * scale) + at;
+        Triangle::new(place(self.a), place(self.b), place(self.c))
+    }
+}
+
+/// A triangle with what the queries reject it by: its bounds and its facing.
+#[derive(Clone, Copy, Debug)]
+struct Solid {
+    tri: Triangle,
+    min: Vec3,
+    max: Vec3,
+    normal: Vec3,
+}
+
+impl Solid {
+    fn new(tri: Triangle) -> Option<Solid> {
+        let normal = tri.normal();
+        if normal == Vec3::ZERO {
+            return None;
+        }
+        Some(Solid {
+            tri,
+            min: tri.a.min(tri.b).min(tri.c),
+            max: tri.a.max(tri.b).max(tri.c),
+            normal,
+        })
+    }
+
+    /// Whether a sphere of radius `r` at `p` is anywhere near the bounds.
+    fn near(&self, p: Vec3, r: f32) -> bool {
+        p.x >= self.min.x - r
+            && p.x <= self.max.x + r
+            && p.y >= self.min.y - r
+            && p.y <= self.max.y + r
+            && p.z >= self.min.z - r
+            && p.z <= self.max.z + r
+    }
+
+    /// How much like ground it is: 1 flat, 0 a wall.
+    fn upright(&self) -> f32 {
+        self.normal.y.abs()
+    }
+
+    /// Low enough to step onto rather than be stopped by.
+    fn steppable(&self, feet: f32, step: f32) -> bool {
+        self.max.y <= feet + step
+    }
+}
+
+/// Everything solid in an area: the triangles of every model placed in it,
+/// in world metres.
+#[derive(Clone, Debug, Default)]
+pub struct Collision {
+    solids: Vec<Solid>,
+}
+
+impl Collision {
+    pub fn is_empty(&self) -> bool {
+        self.solids.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.solids.len()
+    }
+
+    pub fn from_triangles(triangles: impl IntoIterator<Item = Triangle>) -> Self {
+        let mut out = Collision::default();
+        out.add_triangles(triangles);
+        out
+    }
+
+    pub fn add_triangles(&mut self, triangles: impl IntoIterator<Item = Triangle>) {
+        self.solids
+            .extend(triangles.into_iter().filter_map(Solid::new));
+    }
+
+    /// Adds a model's own triangles as one placement puts them: scaled,
+    /// turned, then moved.
+    pub fn add_placed(&mut self, triangles: &[Triangle], at: Vec3, turn: Quat, scale: Vec3) {
+        self.add_triangles(triangles.iter().map(|t| t.placed(at, turn, scale)));
+    }
+
+    /// One tick for a standing capsule. `horizontal` is the step the body
+    /// wanted in the plane, in metres; walls push it back, low ledges lift
+    /// it, and gravity holds it to the floor (or drops it off an edge).
+    pub fn step(&self, body: &Body, motion: &mut Motion, horizontal: Vec3, dt: f32) {
+        let dt = dt.clamp(0.0, 0.1);
+        motion.feet.x += horizontal.x;
+        motion.feet.z += horizontal.z;
+        if self.solids.is_empty() {
+            motion.grounded = false;
+            return;
+        }
+        self.push_out(body, &mut motion.feet);
+        let floor = self.floor_under(motion.feet, body);
+        // Standing: stepping up, or following the floor down a step.
+        if motion.grounded
+            && let Some(y) = floor
+            && motion.feet.y - y <= body.step + LIP
+        {
+            motion.feet.y = y;
+            motion.velocity_y = 0.0;
+            return;
+        }
+        // In the air (or off an edge): gravity, then whatever it lands on.
+        motion.grounded = false;
+        motion.velocity_y = (motion.velocity_y - body.gravity * dt).max(-TERMINAL);
+        motion.feet.y += motion.velocity_y * dt;
+        if let Some(y) = floor
+            && motion.feet.y <= y + LIP
+        {
+            motion.feet.y = y;
+            motion.velocity_y = 0.0;
+            motion.grounded = true;
+        }
+    }
+
+    /// Where a camera looking along `forward` can stand: the boom from
+    /// `focus` backwards, pulled in to the first geometry in its way. With
+    /// no room left it stands in the character's head instead.
+    pub fn camera(&self, focus: Vec3, forward: Vec3, wanted: f32, radius: f32) -> Shot {
+        let back = -forward;
+        let stride = (radius * 0.5).max(0.05);
+        let mut free = wanted;
+        let mut t = 0.0;
+        while t <= wanted {
+            if self.blocked(focus + back * t, radius) {
+                free = (t - stride).max(0.0);
+                break;
+            }
+            t += stride;
+        }
+        if free < FIRST_PERSON {
+            Shot {
+                eye: focus,
+                look: focus + forward,
+                first_person: true,
+            }
+        } else {
+            let eye = focus + back * free;
+            Shot {
+                eye,
+                look: eye + forward,
+                first_person: false,
+            }
+        }
+    }
+
+    /// The highest floor under the capsule's footprint, as high as the feet
+    /// could step onto it.
+    fn floor_under(&self, feet: Vec3, body: &Body) -> Option<f32> {
+        let mut best: Option<f32> = None;
+        for solid in &self.solids {
+            if solid.upright() < body.stand {
+                continue;
+            }
+            let Some((y, across)) = solid.tri.over(feet) else {
+                continue;
+            };
+            if across > body.radius || y > feet.y + body.step + LIP {
+                continue;
+            }
+            if best.is_none_or(|b| y > b) {
+                best = Some(y);
+            }
+        }
+        best
+    }
+
+    /// Pushes the capsule out of every wall it overlaps, sideways: walls
+    /// that are ground underfoot, or low enough to step onto, are left to
+    /// [`Self::step`]'s floor.
+    fn push_out(&self, body: &Body, feet: &mut Vec3) {
+        let radius = body.radius.max(0.01);
+        let axis = (body.height - 2.0 * radius).max(0.0);
+        let spheres = ((axis / radius).ceil() as usize).max(1) + 1;
+        for _ in 0..PUSHES {
+            let mut moved = false;
+            let low = feet.y + radius;
+            for solid in &self.solids {
+                if solid.upright() >= body.stand || solid.steppable(feet.y, body.step) {
+                    continue;
+                }
+                // The sphere that is in deepest decides how far out to go.
+                let mut deepest: Option<(f32, Vec3)> = None;
+                for i in 0..spheres {
+                    let y = low + axis * i as f32 / (spheres - 1) as f32;
+                    let centre = Vec3::new(feet.x, y, feet.z);
+                    if !solid.near(centre, radius) {
+                        continue;
+                    }
+                    let away = centre - solid.tri.closest(centre);
+                    let d = away.length();
+                    if d >= radius || deepest.is_some_and(|(best, _)| d >= best) {
+                        continue;
+                    }
+                    let push = if d > 1e-4 {
+                        away * ((radius - d) / d)
+                    } else {
+                        solid.normal * radius
+                    };
+                    deepest = Some((d, push));
+                }
+                let Some((_, mut push)) = deepest else {
+                    continue;
+                };
+                // Only sideways: the floor decides the height.
+                push.y = 0.0;
+                if push.length_squared() < 1e-12 {
+                    continue;
+                }
+                feet.x += push.x;
+                feet.z += push.z;
+                moved = true;
+            }
+            if !moved {
+                return;
+            }
+        }
+    }
+
+    /// Whether a sphere of `radius` at `p` touches anything.
+    fn blocked(&self, p: Vec3, radius: f32) -> bool {
+        self.solids
+            .iter()
+            .any(|s| s.near(p, radius) && (s.tri.closest(p) - p).length() < radius)
+    }
+}
+
+/// A capsule: how wide, how tall, what it can step over and stand on.
+#[derive(Clone, Copy, Debug)]
+pub struct Body {
+    pub radius: f32,
+    /// Feet to the crown.
+    pub height: f32,
+    /// The highest ledge to step onto, and how far down the feet follow the
+    /// floor.
+    pub step: f32,
+    /// The steepest standable surface, as the cosine of its angle from level
+    /// (0.7 is about 45 degrees).
+    pub stand: f32,
+    pub gravity: f32,
+    /// Upward speed a jump leaves the feet with.
+    pub jump: f32,
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Body {
+            radius: 0.35,
+            height: 1.8,
+            step: 0.45,
+            stand: 0.7,
+            gravity: 20.0,
+            jump: 5.0,
+        }
+    }
+}
+
+/// Where a capsule is and how it is moving.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Motion {
+    /// The bottom of the capsule.
+    pub feet: Vec3,
+    /// Upward speed, in metres a second; negative falling.
+    pub velocity_y: f32,
+    pub grounded: bool,
+}
+
+/// Where the camera ended up, and whether it is first person.
+#[derive(Clone, Copy, Debug)]
+pub struct Shot {
+    pub eye: Vec3,
+    pub look: Vec3,
+    pub first_person: bool,
+}
+
+/// How close the camera has to be before it moves into the character's head.
+pub const FIRST_PERSON: f32 = 0.7;
+
+/// Clearance under the feet still counted as standing on the floor.
+const LIP: f32 = 0.01;
+
+/// The fastest the capsule falls, so a long drop can't pass through a floor.
+const TERMINAL: f32 = 40.0;
+
+/// How many times walls are pushed out of in one tick.
+const PUSHES: usize = 4;
+
+/// A model's own collision geometry in metres, in its own space: every mesh
+/// with triangles, whether or not it has normals (positions are all this
+/// needs).
+pub fn from_model(model: &gr2::Model) -> Vec<Triangle> {
+    let mut out = Vec::new();
+    for mesh in collidable(model) {
+        let vertex = |i: u16| {
+            mesh.vertices
+                .get(i as usize)
+                .map(|v| Vec3::from(v.position) * GR2_TO_METRES)
+        };
+        for face in mesh.indices.chunks_exact(3) {
+            let (Some(a), Some(b), Some(c)) = (vertex(face[0]), vertex(face[1]), vertex(face[2]))
+            else {
+                continue;
+            };
+            out.push(Triangle::new(a, b, c));
+        }
+    }
+    out
+}
+
+/// The nearest point to `p` on the triangle `a b c`.
+fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return a + ab * (d1 / (d1 - d3));
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return a + ac * (d2 / (d2 - d6));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+    let denom = 1.0 / (va + vb + vc);
+    a + ab * (vb * denom) + ac * (vc * denom)
+}
+
+/// A point's three weights in the triangle `a b c`, or `None` for a triangle
+/// with no area.
+fn barycentric(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<[f32; 3]> {
+    let (v0, v1, v2) = (b - a, c - a, p - a);
+    let d00 = v0.dot(v0);
+    let d01 = v0.dot(v1);
+    let d11 = v1.dot(v1);
+    let d20 = v2.dot(v0);
+    let d21 = v2.dot(v1);
+    let denom = d00 * d11 - d01 * d01;
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let v = (d11 * d20 - d01 * d21) / denom;
+    let w = (d00 * d21 - d01 * d20) / denom;
+    Some([1.0 - v - w, v, w])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A floor of two triangles at `y`, `half` metres each way.
+    fn floor(y: f32, half: f32) -> Vec<Triangle> {
+        let v = |x: f32, z: f32| Vec3::new(x, y, z);
+        vec![
+            Triangle::new(v(-half, -half), v(-half, half), v(half, half)),
+            Triangle::new(v(-half, -half), v(half, half), v(half, -half)),
+        ]
+    }
+
+    /// A wall across x at `z`, from `bottom` to `top`.
+    fn wall(z: f32, bottom: f32, top: f32, half: f32) -> Vec<Triangle> {
+        let v = |x: f32, y: f32| Vec3::new(x, y, z);
+        vec![
+            Triangle::new(v(-half, bottom), v(half, bottom), v(half, top)),
+            Triangle::new(v(-half, bottom), v(half, top), v(-half, top)),
+        ]
+    }
+
+    /// A raised block: its top at `top`, its near face at `front` and its
+    /// far side at `back` (both in z).
+    fn block(top: f32, front: f32, back: f32, half: f32) -> Vec<Triangle> {
+        let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        vec![
+            Triangle::new(
+                v(-half, top, back),
+                v(-half, top, front),
+                v(half, top, front),
+            ),
+            Triangle::new(v(-half, top, back), v(half, top, front), v(half, top, back)),
+            Triangle::new(
+                v(-half, 0.0, front),
+                v(half, 0.0, front),
+                v(half, top, front),
+            ),
+            Triangle::new(
+                v(-half, 0.0, front),
+                v(half, top, front),
+                v(-half, top, front),
+            ),
+        ]
+    }
+
+    /// A ramp rising towards -z, `rise` metres up for every metre forward.
+    fn ramp(rise: f32, back: f32, half: f32) -> Vec<Triangle> {
+        let v = |x: f32, z: f32| Vec3::new(x, -z * rise, z);
+        vec![
+            Triangle::new(v(-half, 0.0), v(-half, back), v(half, back)),
+            Triangle::new(v(-half, 0.0), v(half, back), v(half, 0.0)),
+        ]
+    }
+
+    fn walk(world: &Collision, motion: &mut Motion, step: Vec3, ticks: usize) {
+        for _ in 0..ticks {
+            world.step(&Body::default(), motion, step, 0.025);
+        }
+    }
+
+    #[test]
+    fn a_capsule_falls_and_lands() {
+        let world = Collision::from_triangles(floor(0.0, 8.0));
+        let mut m = Motion {
+            feet: Vec3::new(0.0, 3.0, 0.0),
+            ..Motion::default()
+        };
+        walk(&world, &mut m, Vec3::ZERO, 200);
+        assert!(m.grounded, "landed: {m:?}");
+        assert!(m.feet.y.abs() < 1e-3, "on the floor: {m:?}");
+    }
+
+    #[test]
+    fn a_wall_stops_you_and_you_slide_along_it() {
+        let mut triangles = floor(0.0, 8.0);
+        triangles.extend(wall(-1.0, 0.0, 2.0, 4.0));
+        let world = Collision::from_triangles(triangles);
+        let mut m = Motion::default();
+        // Straight at it: the capsule's own radius keeps it off the wall.
+        walk(&world, &mut m, Vec3::new(0.0, 0.0, -0.1), 60);
+        assert!(
+            (m.feet.z + 0.65).abs() < 0.02,
+            "stopped a radius short: {m:?}"
+        );
+        assert!(m.feet.x.abs() < 1e-3);
+        // At an angle: held back by the wall, free to slide along it.
+        let mut m = Motion::default();
+        walk(&world, &mut m, Vec3::new(0.05, 0.0, -0.1), 60);
+        assert!(m.feet.z > -0.7, "still off the wall: {m:?}");
+        assert!(m.feet.x > 1.5, "slid along it: {m:?}");
+    }
+
+    #[test]
+    fn a_low_step_is_walked_onto() {
+        let mut triangles = floor(0.0, 8.0);
+        triangles.extend(block(0.3, -0.5, -3.0, 4.0));
+        let world = Collision::from_triangles(triangles);
+        let mut m = Motion::default();
+        // Two metres: onto the step and along it, not yet off its far side.
+        walk(&world, &mut m, Vec3::new(0.0, 0.0, -0.1), 20);
+        assert!(m.grounded, "{m:?}");
+        assert!((m.feet.y - 0.3).abs() < 0.02, "on the step: {m:?}");
+        assert!(m.feet.z < -1.0, "walking on past it: {m:?}");
+        // And down off its far side, rather than floating.
+        walk(&world, &mut m, Vec3::new(0.0, 0.0, -0.1), 20);
+        assert!(m.feet.z < -3.0, "past it: {m:?}");
+        assert!(m.feet.y.abs() < 0.02, "back on the floor: {m:?}");
+    }
+
+    #[test]
+    fn a_tall_ledge_stops_you() {
+        let mut triangles = floor(0.0, 8.0);
+        triangles.extend(block(1.2, -0.5, -3.0, 4.0));
+        let world = Collision::from_triangles(triangles);
+        let mut m = Motion::default();
+        walk(&world, &mut m, Vec3::new(0.0, 0.0, -0.1), 60);
+        assert!(m.feet.y.abs() < 0.02, "still on the floor: {m:?}");
+        assert!((m.feet.z + 0.15).abs() < 0.05, "held off its face: {m:?}");
+    }
+
+    #[test]
+    fn a_gentle_slope_is_walked_up_and_a_steep_one_is_not_stood_on() {
+        // About 30 degrees: stood on, and the feet follow it up.
+        let world = Collision::from_triangles(ramp(0.577, -4.0, 4.0));
+        let mut m = Motion::default();
+        walk(&world, &mut m, Vec3::new(0.0, 0.0, -0.1), 10);
+        assert!(m.grounded, "{m:?}");
+        assert!((m.feet.y - 0.577).abs() < 0.1, "up the slope: {m:?}");
+
+        // About 60 degrees: too steep to stand on, so the capsule falls.
+        let world = Collision::from_triangles(ramp(1.732, -4.0, 4.0));
+        let mut m = Motion {
+            feet: Vec3::new(0.0, 1.0, 0.0),
+            ..Motion::default()
+        };
+        walk(&world, &mut m, Vec3::ZERO, 40);
+        assert!(!m.grounded, "{m:?}");
+        assert!(m.feet.y < -1.0, "slid off it: {m:?}");
+    }
+
+    #[test]
+    fn a_jump_leaves_the_floor_and_comes_back() {
+        let world = Collision::from_triangles(floor(0.0, 8.0));
+        let body = Body::default();
+        let mut m = Motion::default();
+        world.step(&body, &mut m, Vec3::ZERO, 0.025);
+        assert!(m.grounded);
+        m.velocity_y = body.jump;
+        m.grounded = false;
+        let mut top = 0.0f32;
+        for _ in 0..80 {
+            world.step(&body, &mut m, Vec3::ZERO, 0.025);
+            top = top.max(m.feet.y);
+        }
+        assert!(top > 0.4, "left the floor: {top}");
+        assert!(m.grounded, "came back: {m:?}");
+    }
+
+    #[test]
+    fn the_camera_pulls_in_to_the_first_wall_behind_the_character() {
+        let world = Collision::from_triangles(wall(1.0, 0.0, 4.0, 4.0));
+        let focus = Vec3::new(0.0, 1.6, 0.0);
+        let forward = Vec3::new(0.0, 0.0, -1.0);
+        let shot = world.camera(focus, forward, 6.5, 0.25);
+        assert!(!shot.first_person);
+        assert!(
+            (shot.eye.z - 0.75).abs() < 0.15,
+            "held a radius off the wall: {shot:?}"
+        );
+        assert!((shot.look - shot.eye - forward).length() < 1e-5);
+        // Open ground: the whole boom.
+        let open = Collision::default().camera(focus, forward, 6.5, 0.25);
+        assert!((open.eye.z - 6.5).abs() < 1e-5, "{open:?}");
+    }
+
+    #[test]
+    fn the_camera_stands_in_the_head_when_the_boom_has_no_room() {
+        let world = Collision::from_triangles(wall(0.4, 0.0, 4.0, 4.0));
+        let focus = Vec3::new(0.0, 1.6, 0.0);
+        let forward = Vec3::new(0.0, 0.0, -1.0);
+        let shot = world.camera(focus, forward, 6.5, 0.25);
+        assert!(shot.first_person, "{shot:?}");
+        assert!((shot.eye - focus).length() < 1e-5);
+    }
+
+    #[test]
+    fn a_placement_scales_turns_and_moves_a_models_triangles() {
+        use fmt_swtor::gr2::{Kind, Mesh as GMesh, Model, Vertex};
+        let v = |x: f32, z: f32| Vertex {
+            position: [x, 0.0, z],
+            ..Default::default()
+        };
+        let mesh = GMesh {
+            name: "floor".into(),
+            vertex_size: 12,
+            vertices: vec![v(0.0, 0.0), v(1.0, 0.0), v(0.0, -1.0)],
+            indices: vec![0, 1, 2],
+            pieces: vec![],
+            bones: vec![],
+        };
+        let model = Model {
+            kind: Kind::Model,
+            bounds: Default::default(),
+            meshes: vec![mesh],
+            materials: vec![],
+            skeleton: vec![],
+            attachments: vec![],
+        };
+        let triangles = from_model(&model);
+        assert_eq!(triangles.len(), 1);
+        // A .gr2 unit is 10 m.
+        assert!((triangles[0].b - Vec3::new(10.0, 0.0, 0.0)).length() < 1e-4);
+
+        let mut world = Collision::default();
+        world.add_placed(
+            &triangles,
+            Vec3::new(0.0, 5.0, 0.0),
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::splat(0.5),
+        );
+        let t = world.solids[0].tri;
+        // A half turn's worth: +x comes to -z, and -z to -x.
+        assert!((t.a - Vec3::new(0.0, 5.0, 0.0)).length() < 1e-4, "{t:?}");
+        assert!((t.b - Vec3::new(0.0, 5.0, -5.0)).length() < 1e-4, "{t:?}");
+        assert!((t.c - Vec3::new(-5.0, 5.0, 0.0)).length() < 1e-4, "{t:?}");
+    }
+
+    #[test]
+    fn geometry_with_no_area_is_not_walked_on() {
+        let line = Triangle::new(
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+        );
+        assert_eq!(Collision::from_triangles([line]).len(), 0);
+    }
+}

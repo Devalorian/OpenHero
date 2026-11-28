@@ -31,13 +31,22 @@ pub fn winds_counter_clockwise(m: &gr2::Mesh) -> bool {
     votes >= 0
 }
 
-/// One Bevy mesh per `.gr2` mesh, in metres, wound for Bevy. Meshes with
-/// no triangles (collision proxies, say) are left out.
-pub fn meshes(model: &gr2::Model) -> Vec<(String, Mesh)> {
+/// The meshes an area is walked on: every mesh with triangles, as read, in
+/// the model's own space. Drawing leaves the rest out, but collision only
+/// needs the triangles, so it keeps them ([`crate::collision`]).
+pub fn collidable(model: &gr2::Model) -> Vec<&gr2::Mesh> {
     model
         .meshes
         .iter()
         .filter(|m| !m.indices.is_empty() && !m.vertices.is_empty())
+        .collect()
+}
+
+/// One Bevy mesh per `.gr2` mesh, in metres, wound for Bevy. Meshes with
+/// no triangles are left out; [`collidable`] keeps them for walking.
+pub fn meshes(model: &gr2::Model) -> Vec<(String, Mesh)> {
+    collidable(model)
+        .into_iter()
         .map(|m| {
             let positions: Vec<[f32; 3]> = m
                 .vertices
@@ -453,6 +462,23 @@ mod tests {
             .as_float3()
             .unwrap();
         assert_eq!(pos[2], [10.0, 10.0, 0.0]);
+    }
+
+    #[test]
+    fn collision_keeps_geometry_without_normals() {
+        // A collision proxy stores positions only: no normals, no UVs.
+        let mut proxy = quad(vec![0, 1, 2]);
+        proxy.vertex_size = 12;
+        let model = gr2::Model {
+            kind: gr2::Kind::Model,
+            bounds: Default::default(),
+            meshes: vec![proxy, quad(vec![])],
+            materials: vec![],
+            skeleton: vec![],
+            attachments: vec![],
+        };
+        assert_eq!(collidable(&model).len(), 1, "the mesh with no triangles");
+        assert_eq!(meshes(&model).len(), 1);
     }
 
     #[test]

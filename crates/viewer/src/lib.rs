@@ -2,6 +2,7 @@
 //! into `input`'s, sim space into Bevy's, the camera's place, the demo arena.
 
 pub mod appearance;
+pub mod collision;
 pub mod dds;
 pub mod model;
 pub mod options;
@@ -76,13 +77,36 @@ pub fn camera_relative(x: f32, y: f32, yaw: f32) -> (f32, f32) {
 /// Height of the point the camera orbits, above the character's feet.
 pub const EYE_HEIGHT: f32 = 1.6;
 
-/// Where the camera stands and what it looks at, in Bevy space.
-pub fn camera_pose(rig: &Rig, feet: Vec3) -> (Vec3, Vec3) {
+/// How much room the camera keeps from walls, in metres.
+pub const CAMERA_RADIUS: f32 = 0.25;
+
+/// Where the camera's boom starts and the way it looks: above the feet, over
+/// the shoulder in the action camera.
+pub fn camera_focus(rig: &Rig, feet: Vec3) -> (Vec3, Vec3) {
     let forward = dir_to_bevy(rig.forward());
-    let focus = feet + Vec3::Y * EYE_HEIGHT;
     let right = forward.cross(Vec3::Y).normalize_or_zero();
-    let eye = focus - forward * rig.distance + right * rig.shoulder;
-    (eye, eye + forward)
+    (feet + Vec3::Y * EYE_HEIGHT + right * rig.shoulder, forward)
+}
+
+/// Where the camera stands and what it looks at, in Bevy space, and whether
+/// it is in the character's head. The boom pulls in to the first wall behind
+/// the character; with no room left it becomes a first-person view.
+pub fn camera_view(rig: &Rig, feet: Vec3, collision: &collision::Collision) -> (Vec3, Vec3, bool) {
+    let (focus, forward) = camera_focus(rig, feet);
+    let shot = collision.camera(focus, forward, rig.distance, CAMERA_RADIUS);
+    if shot.first_person {
+        let eye = feet + Vec3::Y * EYE_HEIGHT;
+        (eye, eye + forward, true)
+    } else {
+        (shot.eye, shot.look, false)
+    }
+}
+
+/// Where the camera stands and what it looks at, in Bevy space, with no
+/// geometry to pull the boom in.
+pub fn camera_pose(rig: &Rig, feet: Vec3) -> (Vec3, Vec3) {
+    let (eye, look, _) = camera_view(rig, feet, &collision::Collision::default());
+    (eye, look)
 }
 
 pub const PLAYER: EntityId = EntityId(1);
@@ -302,6 +326,33 @@ mod tests {
         let (eye, look) = camera_pose(&rig, Vec3::ZERO);
         assert!(eye.z > 0.0, "behind the character (Bevy's forward is -z)");
         assert!(look.z < eye.z);
+    }
+
+    #[test]
+    fn the_camera_pulls_in_and_becomes_first_person_at_a_wall() {
+        use collision::Triangle;
+        let wall = |z: f32| {
+            let v = |x: f32, y: f32| Vec3::new(x, y, z);
+            [
+                Triangle::new(v(-4.0, 0.0), v(4.0, 0.0), v(4.0, 3.0)),
+                Triangle::new(v(-4.0, 0.0), v(4.0, 3.0), v(-4.0, 3.0)),
+            ]
+        };
+        let rig = Rig::default();
+        let open = collision::Collision::default();
+        let (eye, _, head) = camera_view(&rig, Vec3::ZERO, &open);
+        assert!(!head);
+        assert!(eye.z > 3.0, "the whole boom behind: {eye:?}");
+        // A wall two metres behind: the boom stops short of it.
+        let near = collision::Collision::from_triangles(wall(2.0));
+        let (eye, _, head) = camera_view(&rig, Vec3::ZERO, &near);
+        assert!(!head);
+        assert!(eye.z < 2.0, "held off the wall: {eye:?}");
+        // Right behind: no room, so the camera is in the head.
+        let tight = collision::Collision::from_triangles(wall(0.4));
+        let (eye, _, head) = camera_view(&rig, Vec3::ZERO, &tight);
+        assert!(head, "{eye:?}");
+        assert!((eye.y - EYE_HEIGHT).abs() < 1e-5, "at the eyes: {eye:?}");
     }
 
     #[test]

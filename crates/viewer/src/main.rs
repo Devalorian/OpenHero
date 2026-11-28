@@ -69,6 +69,7 @@ fn main() {
     .insert_resource(Time::<Fixed>::from_hz(1000.0 / sim::TICK as f64))
     .insert_resource(ClearColor(Color::srgb(0.52, 0.62, 0.72)))
     .insert_resource(new_game(shot.is_some()))
+    .init_resource::<Walk>()
     .add_systems(Startup, (load_animations, load_area_play).before(setup))
     .add_systems(Startup, setup)
     .add_systems(
@@ -137,6 +138,45 @@ struct Game {
     interact: bool,
     /// The options screen (`viewer::options`).
     menu: Menu,
+}
+
+/// The area's collision, and the player's capsule in it. With no geometry
+/// (the practice arena, or an area that did not load) the sim's own place is
+/// where the player walks.
+#[derive(Resource, Default)]
+struct Walk {
+    collision: viewer::collision::Collision,
+    body: viewer::collision::Body,
+    motion: viewer::collision::Motion,
+}
+
+impl Walk {
+    /// The player's feet this frame: the capsule's, or the sim's where there
+    /// is nothing to stand on.
+    fn feet(&self, world: &World) -> Option<Vec3> {
+        if self.collision.is_empty() {
+            world.unit(PLAYER).map(|u| to_bevy(u.position))
+        } else {
+            Some(self.motion.feet)
+        }
+    }
+
+    /// One tick of walking: the step the sim took, made real by the area.
+    fn step(&mut self, delta: Vec3, dt: f32) {
+        let Walk {
+            collision,
+            body,
+            motion,
+        } = self;
+        collision.step(body, motion, delta, dt);
+    }
+
+    fn jump(&mut self) {
+        if self.motion.grounded {
+            self.motion.velocity_y = self.body.jump;
+            self.motion.grounded = false;
+        }
+    }
 }
 
 /// Where a combat style's control schemes are saved: keyboard first, pad
@@ -618,12 +658,31 @@ fn show_area(
     match viewer::model::area_models(&install, &id) {
         Err(e) => game.log.push(format!("area {id}: {e}")),
         Ok((area, placed, problems)) => {
+            // What the player walks on: every placed model's triangles, in the
+            // world. Each model is read once, however often it is placed.
+            let mut walk = Walk::default();
+            let mut geometry: std::collections::HashMap<
+                *const fmt_swtor::gr2::Model,
+                Vec<viewer::collision::Triangle>,
+            > = Default::default();
+            for p in &placed {
+                let triangles = geometry
+                    .entry(std::rc::Rc::as_ptr(&p.model))
+                    .or_insert_with(|| viewer::collision::from_model(&p.model));
+                walk.collision.add_placed(
+                    triangles.as_slice(),
+                    Vec3::from(p.position),
+                    viewer::model::placement_rotation(p.rotation),
+                    Vec3::from(p.scale),
+                );
+            }
             if let Some(point) = area_play.area.arrival().and_then(|p| p.points.first()) {
                 let at = Vec3::from(point.position) * viewer::model::GR2_TO_METRES;
                 let sim = viewer::from_bevy(at).map(|x| x.round() as i32);
                 if let Some(player) = game.world.units.iter_mut().find(|u| u.id == PLAYER) {
                     player.position = sim;
                 }
+                walk.motion.feet = at;
             }
             let grey = materials.add(StandardMaterial {
                 base_color: Color::srgb(0.7, 0.7, 0.72),
@@ -769,6 +828,12 @@ fn show_area(
                 placed.len(),
                 problems.len()
             ));
+            game.log.push(format!(
+                "area {}: walking on {} triangles, with a capsule",
+                area.name,
+                walk.collision.len()
+            ));
+            commands.insert_resource(walk);
         }
     }
 }
@@ -1640,7 +1705,9 @@ fn film(time: Res<Time>, mut game: ResMut<Game>) {
     } else {
         node.camera.clone()
     };
-    let Some(camera) = t.film.as_mut() else { return };
+    let Some(camera) = t.film.as_mut() else {
+        return;
+    };
     if let Some((shot, what)) = camera.shot_for(&actions) {
         t.shot = Some((shot, now));
         g.log.push(format!("camera: {what}"));
@@ -2154,16 +2221,13 @@ fn candidates(w: &World) -> Vec<Candidate> {
 }
 
 /// The action camera's reticle picks the target, every frame.
-fn aim(mut game: ResMut<Game>) {
+fn aim(mut game: ResMut<Game>, walk: Res<Walk>) {
     let g = &mut *game;
     if g.rig.mode != Mode::Action {
         return;
     }
-    let feet = g
-        .world
-        .unit(PLAYER)
-        .map_or(Vec3::ZERO, |u| to_bevy(u.position));
-    let (eye, _) = camera_pose(&g.rig, feet);
+    let feet = walk.feet(&g.world).unwrap_or(Vec3::ZERO);
+    let (eye, _, _) = camera_view(&g.rig, feet, &walk.collision);
     let before = g.soft.current;
     let now = g
         .soft
@@ -2174,9 +2238,11 @@ fn aim(mut game: ResMut<Game>) {
 }
 
 /// One sim tick: queued intents, movement, hold-to-attack, respawns.
-fn step(mut game: ResMut<Game>) {
+fn step(mut game: ResMut<Game>, mut walk: ResMut<Walk>, time: Res<Time<Fixed>>) {
     let g = &mut *game;
     let (now, busy) = (g.world.now, busy_until(&g.world));
+    // Where the sim has the player, to hand the area the step it takes.
+    let before = g.world.unit(PLAYER).map(|u| u.position);
     if let Some(p) = g.queue.ready(now, busy) {
         fire(g, p);
     }
@@ -2219,7 +2285,36 @@ fn step(mut game: ResMut<Game>) {
         let to = |p: [i32; 3]| p.map(|v| v as f32);
         g.facing = targeting::face_yaw(to(me.position), to(t.position));
     }
+    let jumping = intents.iter().any(|(_, i)| matches!(i, Intent::Jump));
     g.world.step(&intents);
+    // The sim moves the player in the plane; the area decides how much of
+    // that it allows, and where the floor is under the feet.
+    if let Some(at) = g.world.unit(PLAYER).map(|u| u.position) {
+        if walk.collision.is_empty() {
+            walk.motion.feet = to_bevy(at);
+        } else {
+            let from = before.unwrap_or(at);
+            let delta = Vec3::new((at[0] - from[0]) as f32, 0.0, -(at[1] - from[1]) as f32) * 0.01;
+            if delta.length() > 2.0 {
+                // A respawn or a teleport: the capsule goes with it.
+                walk.motion = viewer::collision::Motion {
+                    feet: to_bevy(at),
+                    ..Default::default()
+                };
+            } else {
+                if jumping {
+                    walk.jump();
+                }
+                walk.step(delta, time.delta_secs());
+            }
+            if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
+                // The sim stays a plane (distance and range are measured in
+                // it); the height lives in the capsule.
+                me.position[0] = (walk.motion.feet.x * 100.0).round() as i32;
+                me.position[1] = (-walk.motion.feet.z * 100.0).round() as i32;
+            }
+        }
+    }
     let now = g.world.now;
     for e in g.world.events.clone() {
         let line = match e {
@@ -2305,6 +2400,7 @@ fn step(mut game: ResMut<Game>) {
 fn sync(
     mut game: ResMut<Game>,
     time: Res<Time>,
+    walk: Res<Walk>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut bodies: Query<
         (
@@ -2330,14 +2426,29 @@ fn sync(
     } else if moving {
         g.facing = g.movement.0.atan2(g.movement.1);
     }
+    let feet = walk.feet(&g.world).unwrap_or(Vec3::ZERO);
+    // A conversation films itself from its stage's own marks, and the
+    // player's camera takes over again when it closes.
+    let filming = g.talk.as_ref().and_then(|t| {
+        let (shot, started) = t.shot.as_ref()?;
+        Some(shot.pose_at(time.elapsed_secs() - started))
+    });
+    let (eye, look, head) = camera_view(&g.rig, feet, &walk.collision);
+    let first_person = head && filming.is_none();
     for (body, tint, mut t, mut vis, animated) in &mut bodies {
         let Some(u) = g.world.unit(body.0) else {
             continue;
         };
         // A capsule is centred on the body; a skeleton root stands at the
-        // feet, where its joint blocks already carry the height.
+        // feet, where its joint blocks already carry the height. The player
+        // stands where the area's collision puts it.
         let lift = if animated.is_some() { 0.0 } else { 0.9 };
-        t.translation = to_bevy(u.position) + Vec3::Y * lift;
+        let at = if u.id == PLAYER {
+            feet
+        } else {
+            to_bevy(u.position)
+        };
+        t.translation = at + Vec3::Y * lift;
         if u.id == PLAYER {
             t.rotation = Quat::from_rotation_y(-g.facing);
         } else if let Some(goal) = u.target.and_then(|t| g.world.unit(t)) {
@@ -2357,22 +2468,13 @@ fn sync(
         {
             m.base_color = colour;
         }
-        *vis = if u.alive() {
+        // In first person the player's own body is in the camera's way.
+        *vis = if u.alive() && !(u.id == PLAYER && first_person) {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         };
     }
-    let feet = g
-        .world
-        .unit(PLAYER)
-        .map_or(Vec3::ZERO, |u| to_bevy(u.position));
-    // A conversation films itself from its stage's own marks, and the
-    // player's camera takes over again when it closes.
-    let filming = g.talk.as_ref().and_then(|t| {
-        let (shot, started) = t.shot.as_ref()?;
-        Some(shot.pose_at(time.elapsed_secs() - started))
-    });
     let mut fov = 0.0;
     match filming {
         Some(pose) => {
@@ -2383,7 +2485,6 @@ fn sync(
             fov = shot_fov;
         }
         None => {
-            let (eye, look) = camera_pose(&g.rig, feet);
             if let Ok(mut c) = camera.single_mut() {
                 *c = Transform::from_translation(eye).looking_at(look, Vec3::Y);
             }
