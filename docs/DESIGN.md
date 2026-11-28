@@ -539,10 +539,14 @@ Agreed next work, in order (what the first vertical slices need first):
    window. Its frame — the vertical view, the window's shape and the eye's
    height — is `play::camera`'s, which the viewer sets its camera from, so
    a report cannot describe a frame the run never draws. `--sweep` turns
-   the look about the point a step at a time and prints each heading's
-   count, the structure hiding most there and the structures hiding most
-   across the whole area, which is where a box too large for what it stands
-   for gives itself away. The test is conservative — one cell all round, and a hand's width of depth
+   the look about the point a heading at a time, level and up and down as
+   far as the camera can, and prints what each way hides, the worst frames
+   with the structure hiding most in them, the props hidden from every way,
+   and the pairs that look wrong: a structure under a third of the prop on
+   both of its smaller sides which still covered it, an eighth of its bulk,
+   which is the shape of a box standing in for something else. The counting
+   is a `Tally`, plain enough to hand made-up frames in a test, with no
+   install and no GPU. The test is conservative — one cell all round, and a hand's width of depth
    — so where it cannot be sure, the prop draws.
    `tor materials <area id>` reports that same cost headlessly, texture by
    texture, before the viewer is opened at all: props at 512 and the heads

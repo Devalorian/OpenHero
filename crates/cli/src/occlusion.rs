@@ -12,11 +12,12 @@
 //! reads each model once and no texture at all, so a whole ship's sweep
 //! takes a second or two.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use fmt_swtor::area::Area;
 use fmt_swtor::math::V3;
-use play::camera::{ASPECT, EYE_HEIGHT, FOV_Y};
+use play::camera::{ASPECT, EYE_HEIGHT, FOV_Y, PITCH_LIMIT};
 use swtor_world::areas::{Placed, PlacedPart, area_models, placed_parts};
 use swtor_world::occlusion::{Box3, COLUMNS, Occluder, Occlusion, Sight, View, occluders_in_frame};
 use swtor_world::spawners::{GR2_TO_METRES, placement_turn};
@@ -32,8 +33,24 @@ const NAMED: usize = 3;
 /// twenty-four ways round.
 const SWEEP_STEP: f32 = 15.0;
 
-/// How many structures a sweep's summary names.
+/// How many suspects and props a sweep's summary names.
 const TOP: usize = 5;
+
+/// How many frames of a sweep are named as the worst.
+const WORST: usize = 3;
+
+/// Degrees between a sweep's pitches: level, and up and down in these steps
+/// as far as the player's camera can look.
+const PITCH_STEP: f32 = 30.0;
+
+/// A structure is a suspect when its box is under this fraction of the
+/// prop's on both of its smaller sides — a small thing, or a sliver, hiding
+/// something much bigger.
+const NARROWER: f32 = 3.0;
+
+/// And when it is under this fraction of the prop's bulk: covering by
+/// being nearer is what makes a pair worth looking at.
+const BULKIER: f32 = 8.0;
 
 /// What the command line asked for.
 #[derive(Debug, Clone, Copy, Default)]
@@ -145,16 +162,47 @@ pub fn turned(forward: [f32; 3], degrees: f32) -> [f32; 3] {
     ]
 }
 
-/// The ways a sweep looks: how far each heading is turned, and the way it
-/// looks, a step at a time all the way round from `base`.
-pub fn headings(base: [f32; 3], step: f32) -> Vec<(f32, [f32; 3])> {
+/// A direction's heading: the same way, level. A look straight up or down
+/// has none, and is given the placements' +y.
+fn level(forward: [f32; 3]) -> [f32; 3] {
+    let length = (forward[0] * forward[0] + forward[1] * forward[1]).sqrt();
+    if length < 1e-6 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [forward[0] / length, forward[1] / length, 0.0]
+    }
+}
+
+/// The pitches a sweep looks at, from the level up and down: as far as the
+/// player's camera can reach, a step at a time.
+pub fn pitches() -> Vec<f32> {
+    let reach = (PITCH_LIMIT.to_degrees() / PITCH_STEP).floor() * PITCH_STEP;
+    let mut out = Vec::new();
+    let mut pitch = reach;
+    while pitch >= -reach - 1e-3 {
+        out.push(pitch);
+        pitch -= PITCH_STEP;
+    }
+    out
+}
+
+/// The ways a sweep looks: how far each heading is turned from `base`'s own,
+/// the pitch it looks at, and the way it looks — every heading a step at a
+/// time all the way round, the pitch going first. A pitch is an elevation
+/// from the level, in degrees.
+pub fn ways(base: [f32; 3], step: f32) -> Vec<(f32, f32, [f32; 3])> {
+    let heading = level(base);
     let count = (360.0 / step).floor().max(1.0) as usize;
-    (0..count)
-        .map(|at| {
+    let mut out = Vec::new();
+    for pitch in pitches() {
+        let (sin, cos) = pitch.to_radians().sin_cos();
+        for at in 0..count {
             let turn = at as f32 * step;
-            (turn, turned(base, turn))
-        })
-        .collect()
+            let turned = turned(heading, turn);
+            out.push((turn, pitch, [turned[0] * cos, turned[1] * cos, sin]));
+        }
+    }
+    out
 }
 
 /// `x,y,z` as a point or a direction.
@@ -414,82 +462,216 @@ fn single(scene: &Scene, pose: &Pose, as_json: bool) {
     }
 }
 
-/// The frame from every way round the point, a step at a time: where the
-/// pass hides most, which structures do it, and the props it never lets
-/// through.
+/// One frame of a sweep: the way it looked, and what it made of the area.
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    turn: f32,
+    pitch: f32,
+    hidden: usize,
+    in_view: usize,
+    away: usize,
+    pass: Duration,
+    /// The structure that hid the most props here, and how many.
+    most: Option<(usize, usize)>,
+}
+
+/// A pair that looks wrong: a structure much smaller than the prop it hid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Suspect {
+    prop: usize,
+    coverer: usize,
+    /// How many frames hid the prop through it.
+    frames: usize,
+}
+
+/// What a sweep counted, frame by frame: how many hid each part, and how
+/// many hid it through each structure. Plain counting, so a test can hand it
+/// made-up frames and read an answer with no install in sight.
+#[derive(Debug, Clone, Default)]
+struct Tally {
+    frames: usize,
+    hidden_from: Vec<usize>,
+    /// Each prop and the structure it was hidden by, and the frames it was.
+    pairs: BTreeMap<(usize, usize), usize>,
+}
+
+impl Tally {
+    fn new(parts: usize) -> Tally {
+        Tally {
+            frames: 0,
+            hidden_from: vec![0; parts],
+            pairs: BTreeMap::new(),
+        }
+    }
+
+    /// One frame's hiding: each prop, and the structures that covered it.
+    fn add(&mut self, hidden: &[(usize, Vec<usize>)]) {
+        self.frames += 1;
+        for (prop, coverers) in hidden {
+            self.hidden_from[*prop] += 1;
+            for coverer in coverers {
+                *self.pairs.entry((*prop, *coverer)).or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// The parts hidden from every frame, in part order.
+    fn everywhere(&self) -> Vec<usize> {
+        (0..self.hidden_from.len())
+            .filter(|at| self.frames > 0 && self.hidden_from[*at] == self.frames)
+            .collect()
+    }
+
+    /// The pairs that look wrong, worst first: those where the prop's box is
+    /// much the larger of the two.
+    fn suspects(&self, sizes: &[[f32; 3]]) -> Vec<Suspect> {
+        let mut out: Vec<(f32, Suspect)> = self
+            .pairs
+            .iter()
+            .filter(|((prop, coverer), _)| looks_wrong(sizes[*coverer], sizes[*prop]))
+            .map(|(&(prop, coverer), &frames)| {
+                (
+                    volume(sizes[prop]) / volume(sizes[coverer]).max(1e-6),
+                    Suspect {
+                        prop,
+                        coverer,
+                        frames,
+                    },
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| b.0.total_cmp(&a.0));
+        out.into_iter().map(|(_, suspect)| suspect).collect()
+    }
+}
+
+/// Whether a structure's box looks too small to have covered the prop it
+/// did: under a third of the prop on both of its smaller sides, and under an
+/// eighth of its bulk. A wall is long in two sides, so it never is — hiding
+/// what stands behind it is what it is for. A crate in front of a bulkhead,
+/// or a rod in front of a crate, is worth a look.
+fn looks_wrong(structure: [f32; 3], prop: [f32; 3]) -> bool {
+    let structure = extents(structure);
+    let prop = extents(prop);
+    structure[0] * NARROWER <= prop[0]
+        && structure[1] * NARROWER <= prop[1]
+        && volume(prop) >= BULKIER * volume(structure)
+}
+
+/// A box's sides, smallest first.
+fn extents(size: [f32; 3]) -> [f32; 3] {
+    let mut out = size;
+    out.sort_by(f32::total_cmp);
+    out
+}
+
+/// A box's bulk, in cubic metres.
+fn volume(size: [f32; 3]) -> f32 {
+    size[0].abs() * size[1].abs() * size[2].abs()
+}
+
+/// The structure that hid the most props in one frame, and how many.
+fn most_hiding(hidden: &[(usize, Vec<usize>)], parts: usize) -> Option<(usize, usize)> {
+    let mut by = vec![0usize; parts];
+    for (_, coverers) in hidden {
+        for coverer in coverers {
+            by[*coverer] += 1;
+        }
+    }
+    by.iter()
+        .enumerate()
+        .filter(|(_, count)| **count > 0)
+        .max_by_key(|(_, count)| **count)
+        .map(|(at, count)| (at, *count))
+}
+
+/// How far a point is from the eye, in metres.
+fn distance(eye: [f32; 3], at: [f32; 3]) -> f32 {
+    let d = [at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]];
+    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+}
+
+/// A pitch as a line reads it: level, or so many degrees up or down.
+fn pitch_text(pitch: f32) -> String {
+    if pitch.abs() < 0.5 {
+        "level".into()
+    } else if pitch > 0.0 {
+        format!("{pitch:.0} deg up")
+    } else {
+        format!("{:.0} deg down", -pitch)
+    }
+}
+
+/// The frame from every way round the point: where the pass hides most,
+/// which structures do it, and the coverings that look wrong.
 fn sweep(scene: &Scene, base: &Pose, step: f32, as_json: bool) {
-    let headings = headings(base.forward, step);
-    let mut hidden_from = vec![0usize; scene.parts.len()];
-    let mut hides = vec![0usize; scene.parts.len()];
-    let mut frames = Vec::with_capacity(headings.len());
+    let sizes: Vec<[f32; 3]> = (0..scene.parts.len()).map(|at| scene.size(at)).collect();
+    let mut tally = Tally::new(scene.parts.len());
+    let mut samples = Vec::new();
     let mut total = Duration::ZERO;
-    for (turn, forward) in headings {
+    for (turn, pitch, forward) in ways(base.forward, step) {
         let view = view(&Pose { forward, ..*base });
         let frame = frame(&view, scene.props);
         total += frame.pass;
-        // What each structure hid this heading, and each part's count.
-        let mut by = vec![0usize; scene.parts.len()];
-        for (part, covering) in &frame.hidden {
-            hidden_from[*part] += 1;
-            for chosen in covering {
-                by[frame.chosen[*chosen]] += 1;
-            }
-        }
-        for (at, count) in by.iter().enumerate() {
-            hides[at] += count;
-        }
-        let most = by
+        let hiding: Vec<(usize, Vec<usize>)> = frame
+            .hidden
             .iter()
-            .enumerate()
-            .filter(|(_, count)| **count > 0)
-            .max_by_key(|(_, count)| **count)
-            .map(|(at, count)| (at, *count));
-        frames.push((turn, view.forward, frame, most));
+            .map(|(part, covering)| (*part, covering.iter().map(|at| frame.chosen[*at]).collect()))
+            .collect();
+        tally.add(&hiding);
+        samples.push(Sample {
+            turn,
+            pitch,
+            hidden: frame.hidden.len(),
+            in_view: frame.in_view,
+            away: frame.away,
+            pass: frame.pass,
+            most: most_hiding(&hiding, scene.parts.len()),
+        });
     }
     let pass_ms = total.as_secs_f64() * 1000.0;
-    // The structures that hid the most parts over the whole sweep, biggest
-    // first: a box too large for what it stands for hides from every way.
-    let mut coverers: Vec<usize> = (0..scene.parts.len()).filter(|at| hides[*at] > 0).collect();
-    coverers.sort_by(|a, b| hides[*b].cmp(&hides[*a]));
-    let everywhere: Vec<usize> = (0..scene.parts.len())
-        .filter(|at| hidden_from[*at] == frames.len())
-        .collect();
+    let everywhere = tally.everywhere();
+    let suspects = tally.suspects(&sizes);
 
     if as_json {
-        let headings: Vec<String> = frames
+        let frames: Vec<String> = samples
             .iter()
-            .map(|(turn, forward, frame, most)| {
-                let most = match most {
+            .map(|sample| {
+                let most = match sample.most {
                     Some((at, count)) => format!(
                         ",\"most_by\":{},\"most_by_hides\":{count}",
-                        json::str(&scene.name(*at))
+                        json::str(&scene.name(at))
                     ),
                     None => String::new(),
                 };
                 format!(
-                    "{{\"turn\":{turn:.1},\"forward\":[{:.4},{:.4},{:.4}],\"hidden\":{},\"in_view\":{},\"off_frame\":{},\"pass_ms\":{:.3}{most}}}",
-                    forward[0],
-                    forward[1],
-                    forward[2],
-                    frame.hidden.len(),
-                    frame.in_view,
-                    frame.away,
-                    frame.pass.as_secs_f64() * 1000.0
+                    "{{\"turn\":{:.1},\"pitch\":{:.1},\"hidden\":{},\"in_view\":{},\"off_frame\":{},\"pass_ms\":{:.3}{most}}}",
+                    sample.turn,
+                    sample.pitch,
+                    sample.hidden,
+                    sample.in_view,
+                    sample.away,
+                    sample.pass.as_secs_f64() * 1000.0
                 )
             })
             .collect();
-        let coverers: Vec<String> = coverers
+        let suspects: Vec<String> = suspects
             .iter()
-            .take(TOP)
-            .map(|at| {
-                let size = scene.size(*at);
+            .map(|suspect| {
+                let coverer = scene.size(suspect.coverer);
+                let prop = scene.size(suspect.prop);
                 format!(
-                    "{{\"part\":{},\"hides\":{},\"size\":[{:.2},{:.2},{:.2}]}}",
-                    json::str(&scene.name(*at)),
-                    hides[*at],
-                    size[0],
-                    size[1],
-                    size[2]
+                    "{{\"prop\":{},\"coverer\":{},\"frames\":{},\"prop_size\":[{:.2},{:.2},{:.2}],\"coverer_size\":[{:.2},{:.2},{:.2}],\"bulk\":{:.1}}}",
+                    json::str(&scene.name(suspect.prop)),
+                    json::str(&scene.name(suspect.coverer)),
+                    suspect.frames,
+                    prop[0],
+                    prop[1],
+                    prop[2],
+                    coverer[0],
+                    coverer[1],
+                    coverer[2],
+                    volume(prop) / volume(coverer).max(1e-6)
                 )
             })
             .collect();
@@ -498,7 +680,7 @@ fn sweep(scene: &Scene, base: &Pose, step: f32, as_json: bool) {
             .map(|at| json::str(&scene.name(*at)))
             .collect();
         println!(
-            "{{\"area\":{},\"placements\":{},\"parts\":{},\"solid\":{},\"eye\":[{:.2},{:.2},{:.2}],\"fov_y\":{:.2},\"aspect\":{:.3},\"step\":{step:.1},\"headings\":[{}],\"pass_ms\":{pass_ms:.3},\"everywhere\":[{}],\"coverers\":[{}]}}",
+            "{{\"area\":{},\"placements\":{},\"parts\":{},\"solid\":{},\"eye\":[{:.2},{:.2},{:.2}],\"fov_y\":{:.2},\"aspect\":{:.3},\"step\":{step:.1},\"pitch_step\":{PITCH_STEP:.1},\"frames\":[{}],\"pass_ms\":{pass_ms:.3},\"everywhere\":[{}],\"suspects\":[{}]}}",
             json::str(scene.id),
             scene.placed.len(),
             scene.parts.len(),
@@ -508,9 +690,9 @@ fn sweep(scene: &Scene, base: &Pose, step: f32, as_json: bool) {
             base.eye[2],
             base.fov_y,
             ASPECT,
-            headings.join(","),
+            frames.join(","),
             everywhere.join(","),
-            coverers.join(",")
+            suspects.join(",")
         );
         return;
     }
@@ -528,78 +710,118 @@ fn sweep(scene: &Scene, base: &Pose, step: f32, as_json: bool) {
             String::new()
         },
     );
+    let pitches = pitches();
     println!(
-        "sweep: eye ({:.1}, {:.1}, {:.1}), {:.0} deg vertical, {:.3}:1, {} headings every {:.0} deg from {}",
+        "sweep: eye ({:.1}, {:.1}, {:.1}), {:.0} deg vertical, {:.3}:1, {} headings every {:.0} deg from {}, {} pitches every {:.0} deg, {:.0} up to {:.0} down",
         base.eye[0],
         base.eye[1],
         base.eye[2],
         base.fov_y,
         ASPECT,
-        frames.len(),
+        (360.0 / step).floor().max(1.0),
         step,
         if base.from_arrival {
             "the arrival's way"
         } else {
             "the way given"
-        }
+        },
+        pitches.len(),
+        PITCH_STEP,
+        pitches.first().copied().unwrap_or(0.0),
+        pitches.last().copied().unwrap_or(0.0)
     );
-    for (turn, _, frame, most) in &frames {
+    for pitch in &pitches {
+        let row: Vec<&Sample> = samples
+            .iter()
+            .filter(|sample| sample.pitch == *pitch)
+            .collect();
+        if row.is_empty() {
+            continue;
+        }
+        let counts: Vec<usize> = row.iter().map(|sample| sample.hidden).collect();
+        let average = counts.iter().sum::<usize>() as f32 / counts.len() as f32;
+        let most = row.iter().max_by_key(|sample| sample.hidden).copied();
         println!(
-            "  +{turn:>3.0} deg: {} hidden ({} in view, {} off frame), {:.2} ms{}",
-            frame.hidden.len(),
-            frame.in_view,
-            frame.away,
-            frame.pass.as_secs_f64() * 1000.0,
+            "  {:>9}: {} to {} hidden ({average:.0} on average){}",
+            pitch_text(*pitch),
+            counts.iter().min().copied().unwrap_or(0),
+            counts.iter().max().copied().unwrap_or(0),
             match most {
-                Some((at, count)) => format!(", most by {} ({count})", scene.name(*at)),
+                Some(sample) => format!(", most at +{:.0} deg", sample.turn),
                 None => String::new(),
             }
         );
     }
-    let counts: Vec<usize> = frames.iter().map(|(_, _, f, _)| f.hidden.len()).collect();
-    let average = counts.iter().sum::<usize>() as f32 / counts.len().max(1) as f32;
-    let least = counts
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, count)| **count)
-        .map(|(at, _)| frames[at].0);
-    let most = counts
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, count)| **count)
-        .map(|(at, _)| frames[at].0);
+    let average = samples.iter().map(|sample| sample.hidden).sum::<usize>() as f32
+        / samples.len().max(1) as f32;
+    let least = samples.iter().min_by_key(|sample| sample.hidden);
+    let most = samples.iter().max_by_key(|sample| sample.hidden);
     println!(
-        "summary: {} to {} of {} hidden per heading ({average:.0} on average), least at +{:.0} deg, most at +{:.0} deg",
-        counts.iter().min().copied().unwrap_or(0),
-        counts.iter().max().copied().unwrap_or(0),
+        "summary: {} to {} of {} hidden a frame ({average:.0} on average), least at +{:.0} deg {}, most at +{:.0} deg {}",
+        least.map_or(0, |sample| sample.hidden),
+        most.map_or(0, |sample| sample.hidden),
         scene.parts.len(),
-        least.unwrap_or(0.0),
-        most.unwrap_or(0.0)
+        least.map_or(0.0, |sample| sample.turn),
+        pitch_text(least.map_or(0.0, |sample| sample.pitch)),
+        most.map_or(0.0, |sample| sample.turn),
+        pitch_text(most.map_or(0.0, |sample| sample.pitch))
     );
+    let mut worst: Vec<&Sample> = samples.iter().collect();
+    worst.sort_by_key(|sample| std::cmp::Reverse(sample.hidden));
+    if worst.first().is_some_and(|sample| sample.hidden > 0) {
+        println!("worst:");
+        for sample in worst.iter().take(WORST) {
+            println!(
+                "  +{:.0} deg {}, {} of {} hidden ({} in view, {} off frame), {:.2} ms{}",
+                sample.turn,
+                pitch_text(sample.pitch),
+                sample.hidden,
+                scene.parts.len(),
+                sample.in_view,
+                sample.away,
+                sample.pass.as_secs_f64() * 1000.0,
+                match sample.most {
+                    Some((at, count)) => format!(", most by {} ({count})", scene.name(at)),
+                    None => String::new(),
+                }
+            );
+        }
+    }
     println!(
         "cost: {pass_ms:.1} ms for {} frames, {:.2} ms each",
-        frames.len(),
-        pass_ms / frames.len().max(1) as f64
+        samples.len(),
+        pass_ms / samples.len().max(1) as f64
     );
-    if coverers.is_empty() {
-        println!("coverers: nothing hid anything from any heading");
+    if suspects.is_empty() {
+        println!("suspects: none; nothing hid a prop much smaller than itself");
     } else {
-        let named: Vec<String> = coverers
-            .iter()
-            .take(TOP)
-            .map(|at| {
-                let size = scene.size(*at);
-                format!(
-                    "{} hid {} ({:.1} x {:.1} x {:.1} m)",
-                    scene.name(*at),
-                    hides[*at],
-                    size[0],
-                    size[1],
-                    size[2]
-                )
-            })
-            .collect();
-        println!("coverers: {}", named.join(", "));
+        println!(
+            "suspects: {} structure/prop pairs look wrong, worst first",
+            suspects.len()
+        );
+        for suspect in suspects.iter().take(TOP) {
+            let coverer = scene.size(suspect.coverer);
+            let prop = scene.size(suspect.prop);
+            println!(
+                "  {} ({:.1} x {:.1} x {:.1} m, {:.1} m away) hid {} ({:.1} x {:.1} x {:.1} m, {:.1} m away) in {} of {} frames, 1/{:.0} of its bulk",
+                scene.name(suspect.coverer),
+                coverer[0],
+                coverer[1],
+                coverer[2],
+                distance(base.eye, scene.parts[suspect.coverer].bounds.centre()),
+                scene.name(suspect.prop),
+                prop[0],
+                prop[1],
+                prop[2],
+                distance(base.eye, scene.parts[suspect.prop].bounds.centre()),
+                suspect.frames,
+                samples.len(),
+                volume(prop) / volume(coverer).max(1e-6)
+            );
+        }
+        if suspects.len() > TOP {
+            println!("  and {} more", suspects.len() - TOP);
+        }
     }
     if !everywhere.is_empty() {
         let more = everywhere.len().saturating_sub(TOP);
@@ -609,9 +831,9 @@ fn sweep(scene: &Scene, base: &Pose, step: f32, as_json: bool) {
             .map(|at| scene.name(*at))
             .collect();
         println!(
-            "everywhere: {} hidden from all {} headings{}",
+            "everywhere: {} hidden from all {} frames{}",
             named.join(", "),
-            frames.len(),
+            samples.len(),
             if more > 0 {
                 format!(", and {more} more")
             } else {
@@ -706,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sweep_turns_all_the_way_round_a_step_at_a_time() {
+    fn a_sweep_turns_all_the_way_round_and_looks_up_and_down() {
         // Looking along the placements' +y, a quarter turn to the left is
         // -x, another is -y.
         let base = [0.0, 1.0, 0.0];
@@ -718,15 +940,82 @@ mod tests {
         // A look with a rise keeps it.
         assert_eq!(turned([0.0, 1.0, 0.5], 90.0)[2], 0.5);
 
-        let ways = headings(base, 90.0);
-        assert_eq!(ways.len(), 4);
-        assert_eq!(ways[0].0, 0.0);
-        assert_eq!(ways[0].1, base);
-        assert!((ways[3].0 - 270.0).abs() < 1e-5);
-        assert_eq!(headings(base, 15.0).len(), 24);
+        let looking = pitches();
+        assert!(looking.len() > 2, "level and both ways: {looking:?}");
+        assert!(looking.contains(&0.0), "{looking:?}");
+        assert_eq!(looking[0], -looking[looking.len() - 1], "even either way");
+        // The player's camera cannot look further than its own limit.
+        for pitch in &looking {
+            assert!(pitch.abs() <= PITCH_LIMIT.to_degrees(), "{looking:?}");
+        }
+
+        let looked = ways(base, 90.0);
+        assert_eq!(looked.len(), 4 * looking.len());
+        // Each pitch goes all the way round, and the level start is the way
+        // the sweep was asked to look.
+        let straight = looked
+            .iter()
+            .find(|(turn, pitch, _)| *turn == 0.0 && *pitch == 0.0);
+        assert_eq!(straight.map(|(_, _, forward)| forward), Some(&base));
+        let up = looked
+            .iter()
+            .find(|(turn, pitch, _)| *turn == 0.0 && *pitch > 0.0)
+            .expect("a look up");
+        assert!(
+            (up.2[2] - up.1.to_radians().sin()).abs() < 1e-5,
+            "a look up is raised by its pitch: {up:?}"
+        );
+        assert!(up.2[2] > 0.5, "{up:?}");
+        assert!((looked[3].0 - 270.0).abs() < 1e-5);
+        assert_eq!(ways(base, 15.0).len(), 24 * looking.len());
         // A step that does not divide the circle stops before repeating it.
-        assert_eq!(headings(base, 7.0).len(), 51);
-        assert_eq!(headings(base, 360.0).len(), 1);
+        assert_eq!(ways(base, 7.0).len(), 51 * looking.len());
+        assert_eq!(ways(base, 360.0).len(), looking.len());
+    }
+
+    #[test]
+    fn a_wall_hiding_what_stands_behind_it_is_no_suspect() {
+        // Long in two sides: hiding a crate, or a bigger hull plate, is what
+        // a wall is for, so neither is named.
+        assert!(!looks_wrong([6.0, 4.0, 0.2], [1.0, 1.0, 1.0]));
+        assert!(!looks_wrong([6.0, 4.0, 0.2], [12.0, 8.0, 0.5]));
+        // A crate standing in for a bulkhead, or a rod for a crate, is.
+        assert!(looks_wrong([0.5, 0.4, 0.6], [2.0, 1.5, 3.0]));
+        assert!(looks_wrong([0.05, 0.05, 2.0], [1.5, 1.5, 1.5]));
+        // And a prop no bigger than the thing in front of it is no worry.
+        assert!(!looks_wrong([0.5, 0.4, 0.6], [0.6, 0.6, 0.7]));
+    }
+
+    #[test]
+    fn the_tally_counts_frames_and_names_the_pairs_that_look_wrong() {
+        // Three frames: the crate (1) hides the bulkhead (2) in all of them,
+        // and the wall (0) hides it in two.
+        let mut tally = Tally::new(3);
+        tally.add(&[(2, vec![1]), (1, vec![0])]);
+        tally.add(&[(2, vec![1])]);
+        tally.add(&[(2, vec![1]), (1, vec![0])]);
+        assert_eq!(tally.everywhere(), vec![2], "only the bulkhead, always");
+        let sizes = vec![
+            [6.0, 0.3, 4.0], // a wall, however it is turned
+            [0.2, 0.2, 0.2], // a crate
+            [2.0, 1.0, 3.0], // a bulkhead
+        ];
+        assert_eq!(
+            tally.suspects(&sizes),
+            vec![Suspect {
+                prop: 2,
+                coverer: 1,
+                frames: 3
+            }],
+            "the crate only, not the wall"
+        );
+    }
+
+    #[test]
+    fn a_frame_names_the_structure_that_hid_the_most() {
+        let hidden = vec![(0, vec![3]), (1, vec![3]), (2, vec![4, 3])];
+        assert_eq!(most_hiding(&hidden, 5), Some((3, 3)));
+        assert_eq!(most_hiding(&[], 5), None);
     }
 
     /// A wall across the view and a prop behind it: one frame's plumbing,
