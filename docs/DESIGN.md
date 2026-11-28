@@ -404,7 +404,9 @@ The edit is keyed by the NPC's (or its appearance's) id, written in our
 own small override format next to the game's files rather than inside
 them, and removed by deleting it. What an override holds is the same
 `Appearance` record the player character uses, so the two share one
-format. Ties into sections 14 (the editor's
+format: `fmt_swtor::appearance::Record`, text with a `body` line, a `slot`
+line per slot and `remove` lines, applied over a base so it names only what
+it changes. Ties into sections 14 (the editor's
 output is the override folder) and 15 (the same appearance and dye
 tools).
 

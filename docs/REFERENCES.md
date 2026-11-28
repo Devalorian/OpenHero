@@ -247,8 +247,8 @@ a DX10 header, and uncompressed 32-bit). Both are written from the sources
 above and tested on made-up files only. No real `npp.` record, index or
 texture has been read yet, so three assumptions stay open. Each one fails
 with its own message rather than silently, and
-`cargo run -p viewer --example appearance_probe -- <npc.…|npp.…>` prints
-what one record resolves to, which settles all three in a single run.
+`cargo run -p viewer --example appearance_probe -- <npc.…|npp.…|short name>`
+prints what one record resolves to, which settles all three in a single run.
 
 - **The field ids.** `nppBodyType`, `nppAppearanceSlotList` and the four
   `appAppearanceSlot*` ids are taken from the GOM's field dump, not read

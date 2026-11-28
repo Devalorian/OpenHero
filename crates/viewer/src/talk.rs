@@ -228,6 +228,33 @@ impl PrototypeCatalog {
         self.bucket_ids.get(&id).map(String::as_str)
     }
 
+    /// The records whose last name part is `wanted`, sorted and without
+    /// duplicates: for a short name on the command line, where the full
+    /// FQN is what the install keys on.
+    pub fn names_ending_with(&self, wanted: &str) -> Vec<String> {
+        let wanted = wanted.trim().to_ascii_lowercase();
+        if wanted.is_empty() {
+            return vec![];
+        }
+        let matches = |name: &&String| {
+            let lower = name.to_ascii_lowercase();
+            lower == wanted
+                || lower
+                    .strip_suffix(&wanted)
+                    .is_some_and(|head| head.ends_with('.'))
+        };
+        let mut out: Vec<String> = self
+            .by_name
+            .keys()
+            .chain(self.bucket_names.keys())
+            .filter(matches)
+            .cloned()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// A conversation by name (`cnv....`) or by 16-hex-digit id.
     pub fn find_conversation(
         &self,
@@ -801,6 +828,27 @@ mod tests {
                 .map(|(id, value)| Field { id, kind: 0, value })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_short_name_finds_records_by_its_last_part() {
+        let mut catalog = PrototypeCatalog::default();
+        for (name, hash) in [
+            ("npc.companion.generic.c2n2", 1),
+            ("npp.companion.generic.c2n2", 2),
+            ("npc.companion.generic.c2n2_variant", 3),
+        ] {
+            catalog.by_name.insert(name.into(), hash);
+        }
+        assert_eq!(
+            catalog.names_ending_with("c2n2"),
+            ["npc.companion.generic.c2n2", "npp.companion.generic.c2n2"]
+        );
+        assert_eq!(catalog.names_ending_with(" C2N2 ").len(), 2);
+        assert!(
+            catalog.names_ending_with("c2").is_empty(),
+            "the last part is matched whole, not as a prefix"
+        );
     }
 
     #[test]

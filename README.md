@@ -147,7 +147,9 @@ the real head goes on the body at the skeleton's head joint. Textures are
 decoded from the install and never stored. `OPENHERO_APPEARANCE=<npc. or
 npp. name>` dresses a stand-in beside the mannequin with any NPC's head, and
 `cargo run -p viewer --example appearance_probe -- <name>` prints what one
-resolves to: body type, every slot, and the head's files.
+resolves to: body type, every slot, and the head's files. `<name>` can be the
+last part of a record's name (`jaesadark`), which the probe resolves to the
+full name and lists the candidates when it names more than one.
 
 ## Mods: the override folder
 
@@ -169,6 +171,13 @@ A file can say what it replaces in three ways:
 
 Removing a file from the folder brings the original back. Co-op players are
 told when their mods differ.
+
+A saved look — the player's own face or a restyle for an NPC — is an appearance
+record: the shared `Appearance` (a body type and its slots) as text, where
+`slot head 1000970 1583915` names a slot's model and material index and
+`remove facepaint` drops one. Written over an NPC's appearance, a record changes
+only what it names. The format is read and tested
+(`fmt_swtor::appearance::Record`); nothing loads one from the folder yet.
 
 ## Layout
 

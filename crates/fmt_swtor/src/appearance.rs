@@ -226,6 +226,206 @@ fn u32_of(value: i64) -> Option<u32> {
     u32::try_from(value).ok()
 }
 
+/// Why a [`Record`] could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordError {
+    pub line: usize,
+    pub message: String,
+}
+
+impl std::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {}: {}", self.line, self.message)
+    }
+}
+
+impl std::error::Error for RecordError {}
+
+/// A saved look: a player's own face, or a restyle for an NPC. It is the
+/// shared [`Appearance`] in our own text, holding only what it changes, so
+/// a restyle written over an NPC's `npp.` appearance leaves everything it
+/// does not name alone. A player's record needs no base: it names its
+/// `body` and every slot.
+///
+/// ```text
+/// # What a saved face looks like. `#` starts a comment.
+/// key npc.companion.sith_warrior.jaesadark   # optional: what it belongs to
+/// body bfn                                   # the body type
+/// slot head 1000970 1583915                  # name, model id, material index
+/// slot hair 3053962 - 12,13                  # `-` for no material
+/// remove facepaint                           # a slot this look drops
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Record {
+    /// What the record belongs to, when it says (an NPC's name, a
+    /// character's), for a mod's filename or a save.
+    pub key: Option<String>,
+    /// The body type, when the record chooses one.
+    pub body: Option<String>,
+    pub slots: Vec<Slot>,
+    /// Slot names this look drops from its base.
+    pub removals: Vec<String>,
+}
+
+impl Record {
+    /// Applies the record over a base appearance: a named body type
+    /// replaces the base's, a slot replaces the base's slot of the same
+    /// name (or is added), and a removal always drops a slot.
+    pub fn apply(&self, base: &Appearance) -> Appearance {
+        let body_type = self.body.clone().unwrap_or_else(|| base.body_type.clone());
+        let mut slots: Vec<Slot> = base
+            .slots
+            .iter()
+            .filter(|slot| !self.removed(&slot.slot))
+            .cloned()
+            .collect();
+        for slot in &self.slots {
+            if self.removed(&slot.slot) {
+                continue;
+            }
+            match slots.iter_mut().find(|s| s.slot == slot.slot) {
+                Some(existing) => *existing = slot.clone(),
+                None => slots.push(slot.clone()),
+            }
+        }
+        Appearance { body_type, slots }
+    }
+
+    /// The appearance a record describes on its own: a player's face.
+    pub fn appearance(&self) -> Result<Appearance, String> {
+        let body_type = self
+            .body
+            .clone()
+            .ok_or("record has no `body` line and no base to take one from")?;
+        let slots = self
+            .slots
+            .iter()
+            .filter(|slot| !self.removed(&slot.slot))
+            .cloned()
+            .collect();
+        Ok(Appearance { body_type, slots })
+    }
+
+    /// The record as canonical text: the lines [`parse`] reads, in one
+    /// order, so a saved face reads the same every time.
+    pub fn write(&self) -> String {
+        let mut out = String::new();
+        if let Some(key) = &self.key {
+            out.push_str(&format!("key {key}\n"));
+        }
+        if let Some(body) = &self.body {
+            out.push_str(&format!("body {body}\n"));
+        }
+        for slot in &self.slots {
+            out.push_str(&format!("slot {} {}", slot.slot, slot.model));
+            if let Some(material) = slot.material {
+                out.push_str(&format!(" {material}"));
+            } else if !slot.attachments.is_empty() {
+                out.push_str(" -");
+            }
+            if !slot.attachments.is_empty() {
+                let list: Vec<String> = slot.attachments.iter().map(u32::to_string).collect();
+                out.push_str(&format!(" {}", list.join(",")));
+            }
+            out.push('\n');
+        }
+        for name in &self.removals {
+            out.push_str(&format!("remove {name}\n"));
+        }
+        out
+    }
+
+    fn removed(&self, name: &str) -> bool {
+        self.removals.iter().any(|removal| removal == name)
+    }
+}
+
+/// Reads a [`Record`]: `key`, `body`, `slot` and `remove` lines, `#` to a
+/// comment, blank lines ignored. Slot names lose their `appSlot` prefix as
+/// an `npp.` record's do, so `appSlotHairColor` and `haircolor` are the
+/// same slot.
+pub fn parse(text: &str) -> Result<Record, RecordError> {
+    let mut record = Record::default();
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let err = |message: &str| RecordError {
+            line: n + 1,
+            message: message.to_string(),
+        };
+        let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let rest = rest.trim();
+        let word =
+            |what: &str| one_word(rest).ok_or_else(|| err(&format!("`{verb}` needs {what}")));
+        match verb {
+            "key" => record.key = Some(word("one name")?),
+            "body" => record.body = Some(body_type_name(&word("one body type")?)),
+            "slot" => {
+                let slot = slot_line(rest).map_err(|e| err(&e))?;
+                record.slots.push(slot);
+            }
+            "remove" => record.removals.push(slot_name(&word("a slot name")?)),
+            other => {
+                return Err(err(&format!(
+                    "unknown `{other}`; use key, body, slot or remove"
+                )));
+            }
+        }
+    }
+    Ok(record)
+}
+
+fn one_word(rest: &str) -> Option<String> {
+    let mut parts = rest.split_whitespace();
+    let only = parts.next()?;
+    parts.next().is_none().then(|| only.to_string())
+}
+
+fn slot_line(rest: &str) -> Result<Slot, String> {
+    let mut parts = rest.split_whitespace();
+    let name = parts
+        .next()
+        .ok_or("`slot` needs a name, a model id and maybe a material")?;
+    let text = parts.next().ok_or("`slot` needs a model id")?;
+    let model = text
+        .parse::<u32>()
+        .map_err(|_| format!("model id `{text}` is not a number"))?;
+    if model == 0 {
+        return Err("model id 0 names nothing".into());
+    }
+    let material = match parts.next() {
+        None => None,
+        Some("-") => None,
+        Some(text) => Some(
+            text.parse::<u32>()
+                .map_err(|_| format!("material `{text}` is not a number"))?,
+        ),
+    };
+    let attachments = match parts.next() {
+        None => vec![],
+        Some(text) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                part.parse::<u32>()
+                    .map_err(|_| format!("attachment `{part}` is not a number"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    if parts.next().is_some() {
+        return Err("`slot` takes a name, a model id, a material and attachments".into());
+    }
+    Ok(Slot {
+        slot: slot_name(name),
+        model,
+        material,
+        attachments,
+    })
+}
+
 /// A resolved head: everything needed to put the game's own face on an
 /// NPC (or, later, the player). Shared like [`Appearance`] itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -662,6 +862,115 @@ mod tests {
         let index = Index::read("resources/art/dynamic/head", HEAD_INDEX).unwrap();
         let error = head_from(&a, &index).unwrap_err();
         assert!(error.contains("42"), "{error}");
+    }
+
+    const PLAYER: &str = "# my face\nbody bfn\nslot head 1000970 1583915\nslot hair 3053962 3053940\nslot skincolor 1001053\n";
+
+    const RESTYLE: &str = "key npc.companion.sith_warrior.jaesadark\nslot head 1000971 -\nslot hair 42 7 12,13\nremove facepaint\n";
+
+    #[test]
+    fn a_player_record_is_an_appearance_on_its_own() {
+        let record = parse(PLAYER).unwrap();
+        assert_eq!(record.key, None);
+        let a = record.appearance().unwrap();
+        assert_eq!(a.body_type, "bfn");
+        assert_eq!(a.slots.len(), 3);
+        assert_eq!(a.head().unwrap().model, 1_000_970);
+    }
+
+    #[test]
+    fn a_restyle_changes_only_what_it_names() {
+        let base = Appearance {
+            body_type: "bfn".into(),
+            slots: vec![
+                Slot {
+                    slot: "head".into(),
+                    model: 5,
+                    material: Some(6),
+                    attachments: vec![],
+                },
+                Slot {
+                    slot: "hair".into(),
+                    model: 7,
+                    material: None,
+                    attachments: vec![],
+                },
+                Slot {
+                    slot: "facepaint".into(),
+                    model: 8,
+                    material: None,
+                    attachments: vec![],
+                },
+            ],
+        };
+        let record = parse(RESTYLE).unwrap();
+        assert_eq!(
+            record.key.as_deref(),
+            Some("npc.companion.sith_warrior.jaesadark")
+        );
+        let a = record.apply(&base);
+        assert_eq!(a.body_type, "bfn", "no body line keeps the base's");
+        assert_eq!(a.slots.len(), 2, "facepaint is removed");
+        let head = a.slot("head").unwrap();
+        assert_eq!((head.model, head.material), (1_000_971, None));
+        assert_eq!(a.slot("hair").unwrap().attachments, [12, 13]);
+        assert!(a.slot("facepaint").is_none());
+    }
+
+    #[test]
+    fn a_record_can_change_the_body_type() {
+        let base = Appearance {
+            body_type: "bfn".into(),
+            slots: vec![],
+        };
+        let a = parse("body bmn\n").unwrap().apply(&base);
+        assert_eq!(a.body_type, "bmn");
+    }
+
+    #[test]
+    fn a_record_takes_a_slot_name_with_or_without_its_prefix() {
+        let record = parse("slot appSlotHairColor 5\nremove appSlotFacePaint\n").unwrap();
+        assert_eq!(record.slots[0].slot, "haircolor");
+        assert_eq!(record.removals, ["facepaint"]);
+    }
+
+    #[test]
+    fn a_written_record_reads_back_the_same() {
+        for text in [PLAYER, RESTYLE, "slot head 5 - 1,2\n"] {
+            let record = parse(text).unwrap();
+            assert_eq!(parse(&record.write()).unwrap(), record, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_bad_line_names_its_number() {
+        let error = parse("body bfn\nslot head\n").unwrap_err();
+        assert_eq!(error.line, 2);
+        assert!(error.to_string().contains("model id"), "{error}");
+        assert!(
+            parse("slot head x\n")
+                .unwrap_err()
+                .to_string()
+                .contains("not a number")
+        );
+        assert!(
+            parse("paint red\n")
+                .unwrap_err()
+                .to_string()
+                .contains("unknown `paint`")
+        );
+        assert!(
+            parse("slot head 5 6 7,eight\n")
+                .unwrap_err()
+                .to_string()
+                .contains("attachment")
+        );
+    }
+
+    #[test]
+    fn a_player_record_without_a_body_says_so() {
+        let error = parse("slot head 5\n").unwrap().appearance().unwrap_err();
+        assert!(error.contains("body"), "{error}");
     }
 
     #[test]
