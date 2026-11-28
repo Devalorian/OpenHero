@@ -33,6 +33,7 @@
 // Bevy's queries spell out their filters; that is how it is meant to read.
 #![allow(clippy::type_complexity)]
 
+use bevy::camera::{PerspectiveProjection, Projection};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
 use bevy::input::mouse::AccumulatedMouseMotion;
@@ -81,6 +82,7 @@ fn main() {
             read_input,
             interact,
             aim,
+            film,
             sync,
             talk_pointer,
             hud,
@@ -356,6 +358,13 @@ struct Talk {
     /// Per node: its line's text, shown only with `OPENHERO_CNV_TEXT=1`;
     /// otherwise a stand-in with the line's number and length.
     lines: std::collections::HashMap<i64, String>,
+    /// The conversation's stage and where its camera is: the marks its own
+    /// instructions cut and pan between.
+    film: Option<viewer::talk::Camera>,
+    /// The shot playing and the second it started.
+    shot: Option<(viewer::talk::Shot, f32)>,
+    /// The node whose camera instructions were last applied.
+    framed: Option<i64>,
 }
 
 impl Talk {
@@ -1004,7 +1013,9 @@ fn open_conversation(game: &mut Game, spec: &str) {
         Ok(i) => i,
         Err(e) => return game.log.push(format!("conversation: {e}")),
     };
-    let (name, c) = match viewer::talk::find_conversation(&install, spec) {
+    // One walk of the install finds the conversation and its stage's record.
+    let catalog = viewer::talk::PrototypeCatalog::new(&install);
+    let (name, c) = match catalog.find_conversation(&install, spec) {
         Ok(x) => x,
         Err(e) => return game.log.push(format!("conversation {spec}: {e}")),
     };
@@ -1104,6 +1115,20 @@ fn open_conversation(game: &mut Game, spec: &str) {
                     "not in the install"
                 }
             ));
+            let film = match viewer::talk::stage(&catalog, &install, &c, player_placement(game)) {
+                Ok(stage) => {
+                    game.log.push(format!(
+                        "  stage {}: {} camera marks",
+                        stage.name,
+                        stage.marks.len()
+                    ));
+                    Some(viewer::talk::Camera::new(stage))
+                }
+                Err(why) => {
+                    game.log.push(format!("  stage camera: {why}"));
+                    None
+                }
+            };
             game.talk = Some(Talk {
                 walk: viewer::talk::Walk::new(c.clone(), id),
                 selected: 0,
@@ -1112,9 +1137,26 @@ fn open_conversation(game: &mut Game, spec: &str) {
                 voiced: None,
                 speakers,
                 lines,
+                film,
+                shot: None,
+                framed: None,
             });
         }
         None => game.log.push("  no start node applies".into()),
+    }
+}
+
+/// Where the player stands, as a conversation's stage is placed by it: game
+/// space (metres, Z up), facing the way the character faces.
+fn player_placement(g: &Game) -> swtor_prep::camera::Placement {
+    let p = g.world.unit(PLAYER).map_or([0, 0, 0], |u| u.position);
+    swtor_prep::camera::Placement {
+        position: swtor_prep::math::V3::new(
+            p[0] as f32 / 100.0,
+            p[1] as f32 / 100.0,
+            p[2] as f32 / 100.0,
+        ),
+        facing: swtor_prep::math::V3::new(g.facing.sin(), g.facing.cos(), 0.0),
     }
 }
 
@@ -1572,6 +1614,36 @@ fn speak(mut commands: Commands, mut game: ResMut<Game>, mut sources: ResMut<Ass
             println!("{msg}");
             g.log.push(msg);
         }
+    }
+}
+
+/// Plays a conversation's own camera: as each line is reached, its
+/// instruction cuts to a mark of the stage the conversation films, or pans
+/// to one over its seconds from the mark the camera is already on. A line
+/// with no instruction of its own keeps the shot it had.
+fn film(time: Res<Time>, mut game: ResMut<Game>) {
+    let now = time.elapsed_secs();
+    let g = &mut *game;
+    let Some(t) = &mut g.talk else { return };
+    if t.framed == t.walk.at || t.film.is_none() {
+        return;
+    }
+    t.framed = t.walk.at;
+    let Some(node) = t.walk.node() else { return };
+    let actions = if node.camera.is_empty() {
+        if t.shot.is_some() {
+            return;
+        }
+        // Before any line has one, the conversation's own instructions open
+        // the scene.
+        t.walk.conversation.camera.clone()
+    } else {
+        node.camera.clone()
+    };
+    let Some(camera) = t.film.as_mut() else { return };
+    if let Some((shot, what)) = camera.shot_for(&actions) {
+        t.shot = Some((shot, now));
+        g.log.push(format!("camera: {what}"));
     }
 }
 
@@ -2232,6 +2304,7 @@ fn step(mut game: ResMut<Game>) {
 
 fn sync(
     mut game: ResMut<Game>,
+    time: Res<Time>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut bodies: Query<
         (
@@ -2244,6 +2317,7 @@ fn sync(
         Without<MainCamera>,
     >,
     mut camera: Query<&mut Transform, (With<MainCamera>, Without<Body>, Without<TargetMarker>)>,
+    mut projection: Query<&mut Projection, With<MainCamera>>,
     mut marker: Query<
         (&mut Transform, &mut Visibility),
         (With<TargetMarker>, Without<Body>, Without<MainCamera>),
@@ -2293,9 +2367,30 @@ fn sync(
         .world
         .unit(PLAYER)
         .map_or(Vec3::ZERO, |u| to_bevy(u.position));
-    let (eye, look) = camera_pose(&g.rig, feet);
-    if let Ok(mut c) = camera.single_mut() {
-        *c = Transform::from_translation(eye).looking_at(look, Vec3::Y);
+    // A conversation films itself from its stage's own marks, and the
+    // player's camera takes over again when it closes.
+    let filming = g.talk.as_ref().and_then(|t| {
+        let (shot, started) = t.shot.as_ref()?;
+        Some(shot.pose_at(time.elapsed_secs() - started))
+    });
+    let mut fov = 0.0;
+    match filming {
+        Some(pose) => {
+            let (eye, turn, shot_fov) = talk_camera(&pose);
+            if let Ok(mut c) = camera.single_mut() {
+                *c = Transform::from_translation(eye).with_rotation(turn);
+            }
+            fov = shot_fov;
+        }
+        None => {
+            let (eye, look) = camera_pose(&g.rig, feet);
+            if let Ok(mut c) = camera.single_mut() {
+                *c = Transform::from_translation(eye).looking_at(look, Vec3::Y);
+            }
+        }
+    }
+    if let Ok(mut p) = projection.single_mut() {
+        set_fov(&mut p, fov);
     }
     let target = g
         .world
@@ -2311,6 +2406,21 @@ fn sync(
             }
             None => *vis = Visibility::Hidden,
         }
+    }
+}
+
+/// A conversation shot's vertical field of view, in degrees (0 when the
+/// mark stored none, which keeps the viewer's own).
+fn set_fov(projection: &mut Projection, degrees: f32) {
+    let want = if degrees > 1.0 {
+        degrees.to_radians()
+    } else {
+        PerspectiveProjection::default().fov
+    };
+    if let Projection::Perspective(p) = projection
+        && (p.fov - want).abs() > 1e-4
+    {
+        p.fov = want;
     }
 }
 

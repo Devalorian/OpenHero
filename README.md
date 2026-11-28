@@ -48,7 +48,7 @@ is meant as a sign of how far along it is, not a measurement:
 | # | Milestone | Done | Where it stands |
 |---|---|---|---|
 | 1 | **Walk the Republic ship** | ~60% | Area and rooms read and checked on the Jedi Knight ship, placements turned as the files say, and the ship assembled in the viewer. Left: its textures through `.mat` (the reader is in, and already drawn for a face's material) and collision, so it can be walked. Terrain heightmaps belong with it later. |
-| 2 | **Meet the ship's droid** | ~60% | In part. The conversation is found by name, started from the quest log, played node to node with choices on the response wheel, and voiced from the install's own bank. The ship's NPCs stand at their spawner anchors and wear real heads resolved from their own records, textured from their materials. Left: SWTOR's own conversation cameras (their stage marks and instructions read, not yet shot in the viewer), FaceFX lip sync (reader and probe in place), and the droid's own body rather than a stand-in. |
+| 2 | **Meet the ship's droid** | ~75% | In part. The conversation is found by name, started from the quest log, played node to node with choices on the response wheel, and voiced from the install's own bank. The ship's NPCs stand at their spawner anchors and wear real heads resolved from their own records, textured from their materials. The camera films the scene from the conversation's own data: each line's instruction cuts to a mark of its stage or pans to one over its seconds, with the stage placed by the player's own actor mark. Left: FaceFX lip sync (reader and probe in place), and the droid's own body rather than a stand-in. |
 | 3 | **The player character** | ~40% | In part. An original mannequin on the game's own humanoid skeleton plays real `.jba` clips, and appearance records resolve a body type, slots, mesh and material from the install. Left: body and armour assembled from parts, and the head's palette hues. |
 | 4 | **One fight on the Esseles** | ~25% | Not started as a slice. The ground it needs is there: the deterministic sim, `sim::resolve` as SWTOR rolls attacks, and abilities' cooldowns, costs, range and direct damage from the game's data, with every class's abilities catalogued. Left: the rest of the combat numbers, abilities built from that data, an encounter and its arena. |
 | 5 | **The whole Esseles, then the Black Talon** | 0% | Not started; it sits on the four slices above. |
@@ -158,8 +158,9 @@ close enough. The prototype-name index is built once per area, not once per
 spawner. `OPENHERO_CNV=<conversation name or id>` reports
 where a conversation starts for your saved quest progress (`quests.txt` in the settings folder;
 `OPENHERO_QUEST_STEP=<n>` puts its quests at step n), then plays it:
-number keys pick a choice, Space continues, Esc closes, and each line is
-voiced from your install where its conversation has its own voice bank. Lines show as
+number keys pick a choice, Space continues, Esc closes, each line is
+voiced from your install where its conversation has its own voice bank, and
+the camera cuts and pans between the marks of the conversation's own stage. Lines show as
 their number and length unless `OPENHERO_CNV_TEXT=1`, which shows the
 text and the speakers' names from your install. `tor cnv` shows a conversation's whole structure. `tor area <area id>` reads and checks an area's files.
 

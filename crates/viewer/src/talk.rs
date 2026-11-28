@@ -3,11 +3,15 @@
 //! Reports node numbers and speakers; no dialogue text is shown yet.
 
 use crate::model::{Spawner, SpawnerKind};
-use fmt_swtor::cnv::Conversation;
+use fmt_swtor::cnv::{CameraAction, CameraActionKind, Conversation};
 use fmt_swtor::gom::fields::{Fields, Value};
 use fmt_swtor::gom::{bucket, prototype};
 use fmt_swtor::qst::Quest;
+use fmt_swtor::stg;
 use std::collections::HashMap;
+use swtor_prep::camera::{self, CameraClip, CameraPose, Conventions, Easing, Placement};
+use swtor_prep::conventions::{self, FramedCamera};
+use swtor_prep::math::{Quat, Transform, V3};
 
 /// Field ids in the spawner -> record -> conversation chain. These are
 /// data-model ids, not names or viewer-specific paths.
@@ -135,9 +139,11 @@ impl PrototypeCatalog {
                 // These are the records the spawner chain asks for. `hyd`
                 // supplies placeable programs and `cnv` is included because
                 // a few conversations are stored in buckets, not prototypes.
+                // `stg` is here so a conversation's stage is found in this
+                // same walk, not by reading the install a second time.
                 if !matches!(
                     node.kind(),
-                    "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv"
+                    "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv" | "stg"
                 ) {
                     continue;
                 }
@@ -266,6 +272,25 @@ impl PrototypeCatalog {
             install,
         };
         find_conversation_from(&source, spec)
+    }
+
+    /// A stage object (`stg.…`) by its name, or by the part of one, with its
+    /// marks read. The catalog already holds every stage's name from its one
+    /// walk of the install, so this reads that record alone.
+    pub fn stage(&self, install: &tor_vfs::Install, want: &str) -> Option<(String, stg::Stage)> {
+        let name = if self.by_name.contains_key(want) || self.bucket_names.contains_key(want) {
+            want
+        } else {
+            let found = self
+                .by_name
+                .keys()
+                .chain(self.bucket_names.keys())
+                .filter(|name| name.starts_with("stg.") && name.contains(want))
+                .min()?;
+            found.as_str()
+        };
+        let stage = stg::read(&self.fields_by_name(install, name).ok()?);
+        (!stage.is_empty()).then(|| (name.to_string(), stage))
     }
 
     /// The conversation spec a spawner's data links to. Spawner rows name an
@@ -809,6 +834,239 @@ impl Walk {
     }
 }
 
+/// Keys a second in a pan's clip.
+pub const PAN_KEYS_PER_SECOND: f32 = 30.0;
+
+/// A conversation's stage, placed in the area: its camera marks, their
+/// angles read the stage's own way, relative to `origin`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stage {
+    /// The stage object's name (`stg.…`).
+    pub name: String,
+    /// Where the stage stands in the area, in game space (metres, Z up).
+    pub origin: Transform,
+    /// How the stage's marks are read: its axes, angle signs and field of
+    /// view, settled from the stage's own data (`swtor_prep::conventions`).
+    pub conventions: Conventions,
+    /// The stage's camera marks, their angles as the stage's reading gives
+    /// them.
+    pub marks: Vec<FramedCamera>,
+}
+
+impl Stage {
+    /// Mark `index` as a camera in the area.
+    pub fn pose(&self, index: usize) -> CameraPose {
+        camera::camera_pose(&self.origin, &self.marks[index].mark, &self.conventions)
+    }
+
+    /// The mark a line's instruction names (`CAM2`), by name.
+    pub fn mark_named(&self, name: &str) -> Option<usize> {
+        self.marks
+            .iter()
+            .position(|m| m.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// One shot of a conversation: a cut to a mark, or a pan between two.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shot {
+    /// The camera cut to a mark and holds it.
+    Cut(CameraPose),
+    /// The camera pans to a mark over the clip's length.
+    Pan(CameraClip),
+}
+
+impl Shot {
+    /// Where the camera stands and looks `seconds` into the shot. A pan's
+    /// keys are blended as the clip the game plays; past its end it holds
+    /// its last key.
+    pub fn pose_at(&self, seconds: f32) -> CameraPose {
+        match self {
+            Shot::Cut(pose) => *pose,
+            Shot::Pan(clip) => {
+                let t = seconds.clamp(0.0, clip.length.max(0.0));
+                let (eye, rotation) = blend(&clip.positions, &clip.orientations, t);
+                CameraPose {
+                    eye,
+                    rotation,
+                    field_of_view: clip.field_of_view,
+                }
+            }
+        }
+    }
+}
+
+/// The eye and turn of a clip at `seconds`: the keys either side of it,
+/// blended in a straight line and the short way round.
+fn blend(
+    positions: &[(f32, [f32; 3])],
+    orientations: &[(f32, [f32; 4])],
+    seconds: f32,
+) -> (V3, Quat) {
+    if positions.is_empty() {
+        return (V3::ZERO, Quat::IDENTITY);
+    }
+    let key = |i: usize| {
+        let (at, position) = positions[i];
+        let rotation = orientations.get(i).map_or(Quat::IDENTITY, |(_, q)| Quat {
+            x: q[0],
+            y: q[1],
+            z: q[2],
+            w: q[3],
+        });
+        (at, V3::from_array(position), rotation)
+    };
+    let last = positions.len() - 1;
+    let i = positions
+        .iter()
+        .rposition(|(at, _)| *at <= seconds)
+        .unwrap_or(0)
+        .min(last);
+    if i == last {
+        let (_, eye, rotation) = key(last);
+        return (eye, rotation);
+    }
+    let (t0, a, qa) = key(i);
+    let (t1, b, qb) = key(i + 1);
+    let span = (t1 - t0).max(1e-6);
+    let f = ((seconds - t0) / span).clamp(0.0, 1.0);
+    (a.lerp(b, f), qa.slerp(qb, f))
+}
+
+/// Films a conversation from its stage: the mark the camera last cut or
+/// panned to, and how many pans it has made.
+#[derive(Debug, Clone)]
+pub struct Camera {
+    pub stage: Stage,
+    /// The mark the camera is on, an index into `stage.marks`.
+    pub mark: Option<usize>,
+    /// Pans made so far, which number the clips they make.
+    pub pans: usize,
+}
+
+impl Camera {
+    pub fn new(stage: Stage) -> Camera {
+        Camera {
+            stage,
+            mark: None,
+            pans: 0,
+        }
+    }
+
+    /// The shot a line's instructions give, from the mark the camera is on,
+    /// and what it did. A cut is immediate; a pan goes from the mark the
+    /// camera is on to the one named, over the instruction's seconds. A pan
+    /// with no earlier mark has nothing to start from, so it cuts to its own
+    /// mark instead: a conversation's first instruction can only be a cut.
+    pub fn shot_for(&mut self, actions: &[CameraAction]) -> Option<(Shot, String)> {
+        let mut out = None;
+        for action in actions {
+            let Some(index) = action.mark_name().and_then(|n| self.stage.mark_named(n)) else {
+                continue;
+            };
+            let name = self.stage.marks[index].name.clone();
+            if action.kind == CameraActionKind::Set {
+                self.mark = Some(index);
+                let pose = self.stage.pose(index);
+                out = Some((Shot::Cut(pose), format!("cut to {name}")));
+                continue;
+            }
+            let (Some(from), Some(seconds)) = (self.mark, action.seconds) else {
+                self.mark = Some(index);
+                let pose = self.stage.pose(index);
+                out = Some((
+                    Shot::Cut(pose),
+                    format!("cut to {name} (no mark to pan from)"),
+                ));
+                continue;
+            };
+            let clip = camera::move_between(
+                self.pans,
+                &self.stage.origin,
+                &self.stage.marks[from].mark,
+                &self.stage.marks[index].mark,
+                &self.stage.conventions,
+                seconds,
+                Easing::Smooth,
+                PAN_KEYS_PER_SECOND,
+            );
+            let from_name = self.stage.marks[from].name.clone();
+            self.mark = Some(index);
+            match clip {
+                Some(clip) => {
+                    self.pans += 1;
+                    out = Some((
+                        Shot::Pan(clip),
+                        format!("pan {from_name} -> {name} over {seconds:.2} s"),
+                    ));
+                }
+                None => {
+                    let pose = self.stage.pose(index);
+                    out = Some((
+                        Shot::Cut(pose),
+                        format!("cut to {name} (past the last clip number)"),
+                    ));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A conversation's stage, placed in the area by the player's own actor
+/// mark: the stage's actor mark for the player says where it stands, so
+/// undoing that from the player's place gives the stage's origin.
+pub fn stage(
+    catalog: &PrototypeCatalog,
+    install: &tor_vfs::Install,
+    conversation: &Conversation,
+    place: Placement,
+) -> Result<Stage, String> {
+    let want = conversation
+        .stage
+        .as_deref()
+        .ok_or("the conversation names no stage")?;
+    let (name, decoded) = catalog
+        .stage(install, want)
+        .ok_or_else(|| format!("no stage matching {want:?} (or no marks in one)"))?;
+    let (conventions, findings) = conventions::stage_conventions(&decoded)
+        .ok_or_else(|| format!("{name}: no camera framed an actor it has"))?;
+    let best = findings
+        .best()
+        .ok_or_else(|| format!("{name}: no reading of its cameras"))?;
+    let known = conventions::Stage::from_stage(&decoded);
+    let player = known
+        .actors
+        .iter()
+        .find(|(mark, _)| player_mark(mark))
+        .map(|(_, mark)| *mark);
+    let Some(player) = player else {
+        return Err(format!("{name}: no player mark (PC1) to place it by"));
+    };
+    let origin = camera::stage_origin(&place, &player, &conventions);
+    let marks = known
+        .cameras
+        .into_iter()
+        .map(|camera_mark| FramedCamera {
+            mark: conventions::reading_mark(&camera_mark.mark, best),
+            ..camera_mark
+        })
+        .collect();
+    Ok(Stage {
+        name,
+        origin,
+        conventions,
+        marks,
+    })
+}
+
+/// Whether an actor mark is the player's: SWTOR stages name it `PC1` (or
+/// `PLAYER`). [verify] against a stage whose shot is known.
+fn player_mark(name: &str) -> bool {
+    let name = name.trim().to_ascii_uppercase();
+    name == "PLAYER" || name.starts_with("PC")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1124,10 +1382,11 @@ mod tests {
         let npc = "npc.alliance.c2n2";
         let plc = "plc.generic.social.chair_rep_ship_01_sit_normal";
         let enc = "enc.location.ship.jedi_knight.enc_c2n2";
-        let bucket = empty_bucket(&[(10, spn), (11, npc), (12, plc), (13, enc)]);
+        let stg = "stg.location.ship.c2n2";
+        let bucket = empty_bucket(&[(10, spn), (11, npc), (12, plc), (13, enc), (14, stg)]);
         let (_dir, install) = temp_install(&bucket);
         let catalog = PrototypeCatalog::new(&install);
-        for name in [spn, npc, plc, enc] {
+        for name in [spn, npc, plc, enc, stg] {
             assert!(
                 catalog.fields_by_name(&install, name).is_ok(),
                 "missing bucket object {name}"
@@ -1372,6 +1631,7 @@ mod tests {
             ],
             links: vec![],
             root: vec![1, 2],
+            ..Default::default()
         };
         let quests = HashMap::from([(quest_id, quest)]);
         let mut log = sim::quests::Log::default();
@@ -1413,6 +1673,7 @@ mod tests {
             ],
             links: vec![(9, 4)],
             root: vec![1],
+            ..Default::default()
         }
     }
 
@@ -1492,6 +1753,7 @@ mod tests {
             ],
             links: vec![],
             root: vec![1],
+            ..Default::default()
         };
         let mut w = Walk::new(conv, 1);
         assert!(!w.is_choice(), "one silent player node: Space continues");
@@ -1500,5 +1762,106 @@ mod tests {
             w.is_choice(),
             "one spoken player line: still the player's to pick"
         );
+    }
+
+    /// A stage with two camera marks, for filming without an install.
+    fn two_cameras() -> Stage {
+        use swtor_prep::camera::CameraMark;
+        let mark = |name: &str, position: [f32; 3], yaw: f32| FramedCamera {
+            name: name.into(),
+            mark: CameraMark {
+                position: V3::from_array(position),
+                angles: [0.0, yaw, 0.0],
+                field_of_view: 20.0,
+            },
+            frames: vec![],
+        };
+        Stage {
+            name: "stg.test".into(),
+            origin: Transform::IDENTITY,
+            conventions: Conventions::GUESS,
+            marks: vec![
+                mark("CAM1", [0.0, 0.0, 1.6], 0.0),
+                mark("CAM2", [2.0, 0.0, 1.6], 90.0),
+            ],
+        }
+    }
+
+    fn instruction(
+        kind: CameraActionKind,
+        mark: &str,
+        seconds: Option<f32>,
+    ) -> CameraAction {
+        CameraAction {
+            field: 1,
+            kind,
+            mark: Some(mark.into()),
+            mark_ref: None,
+            seconds,
+            numbers: vec![],
+        }
+    }
+
+    #[test]
+    fn a_line_cuts_to_its_mark_then_pans_from_it() {
+        let mut camera = Camera::new(two_cameras());
+        let (shot, what) = camera
+            .shot_for(&[instruction(CameraActionKind::Set, "CAM1", None)])
+            .expect("a cut");
+        assert!(matches!(shot, Shot::Cut(_)), "{what}");
+        assert_eq!(camera.mark, Some(0));
+        let (shot, what) = camera
+            .shot_for(&[instruction(CameraActionKind::Move, "CAM2", Some(2.0))])
+            .expect("a pan");
+        let Shot::Pan(_) = &shot else {
+            panic!("a move pans: {what}")
+        };
+        assert_eq!(camera.mark, Some(1));
+        assert_eq!(camera.pans, 1);
+        // Halfway through a smooth pan of two seconds, the eye is halfway
+        // between the two marks (smoothstep(0.5) is 0.5).
+        let from = camera.stage.pose(0);
+        let to = camera.stage.pose(1);
+        let mid = shot.pose_at(1.0);
+        let half = from.eye.lerp(to.eye, 0.5);
+        assert!(
+            swtor_prep::math::close_v3(mid.eye, half, 1e-3),
+            "{:?} vs {:?}",
+            mid.eye,
+            half
+        );
+        // Past its end the pan holds its last key.
+        let end = shot.pose_at(9.0);
+        assert!(swtor_prep::math::close_v3(end.eye, to.eye, 1e-3));
+    }
+
+    #[test]
+    fn a_pan_with_no_mark_to_start_from_cuts() {
+        let mut camera = Camera::new(two_cameras());
+        let (shot, what) = camera
+            .shot_for(&[instruction(CameraActionKind::Move, "CAM2", Some(1.0))])
+            .expect("a shot");
+        assert!(matches!(shot, Shot::Cut(_)), "{what}");
+        assert_eq!(camera.mark, Some(1));
+        assert_eq!(camera.pans, 0, "no clip was made");
+    }
+
+    #[test]
+    fn an_instruction_naming_no_mark_of_the_stage_has_no_shot() {
+        let mut camera = Camera::new(two_cameras());
+        assert!(
+            camera
+                .shot_for(&[instruction(CameraActionKind::Set, "CAM9", None)])
+                .is_none()
+        );
+        assert_eq!(camera.mark, None);
+    }
+
+    #[test]
+    fn the_player_mark_is_the_pc_one() {
+        assert!(player_mark("PC1"));
+        assert!(player_mark("player"));
+        assert!(!player_mark("NPC1"));
+        assert!(!player_mark("CAM1"));
     }
 }
