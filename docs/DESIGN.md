@@ -526,9 +526,10 @@ Agreed next work, in order (what the first vertical slices need first):
    there and are tested without a GPU: the library takes a `Files` source,
    so its tests read a map of synthetic `.mat` and `.dds` bytes. The rest
    of what used to be viewer code that needed no window moved out the same
-   way — conversations, their camera and the walk (`swtor_world::talk`),
-   the options model (`input::options`), model and clip math
-   (`swtor_world::models`), camera-relative movement (`play::camera`) and
+   way — conversations, their camera, the walk and a shot's camera frame
+   (`swtor_world::talk`), the options model (`input::options`), model and
+   clip math (`swtor_world::models`), the orbit camera's pose and
+   camera-relative movement (`play::camera`) and
    the practice arena (`sim::demo`) — so all of it is tested by
    `cargo test` without a display or a GPU; only the Bevy conversions and
    the drawing stay in the viewer. Next: collision so the ship can be

@@ -385,6 +385,30 @@ fn player_mark(name: &str) -> bool {
     name == "PLAYER" || name.starts_with("PC")
 }
 
+/// A conversation camera as a renderer wants it: the eye in metres, the
+/// camera's turn, and its vertical field of view in degrees (0 when the mark
+/// stored none).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct View {
+    pub eye: [f32; 3],
+    pub turn: Quat,
+    pub field_of_view: f32,
+}
+
+/// The renderer's view of a conversation camera's pose. Game space is metres,
+/// Z up, forward +Y; a camera everywhere looks down its own −Z with +Y up, so
+/// game (x, y, z) is (x, z, −y) — a quarter turn about X — and the camera's
+/// own frame takes the same quarter turn. [verify] the axes against a shot
+/// once one can be drawn.
+pub fn view(pose: &CameraPose) -> View {
+    let frame = Quat::from_axis_degrees(V3::X, -90.0);
+    View {
+        eye: [pose.eye.x, pose.eye.z, -pose.eye.y],
+        turn: frame * pose.rotation,
+        field_of_view: pose.field_of_view,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1356,5 +1380,44 @@ mod tests {
         assert!(player_mark("player"));
         assert!(!player_mark("NPC1"));
         assert!(!player_mark("CAM1"));
+    }
+
+    #[test]
+    fn a_conversation_camera_becomes_the_renderers_own() {
+        use swtor_prep::camera::hook_rotation;
+        // Looking along the game's forward (+Y) with +Z up: in the renderer
+        // that is the camera's own frame, looking down -Z with +Y up.
+        let pose = CameraPose {
+            eye: V3::new(1.0, 2.0, 0.5),
+            rotation: hook_rotation(V3::Y, V3::Z),
+            field_of_view: 25.0,
+        };
+        let view = view(&pose);
+        assert_eq!(view.eye, [1.0, 0.5, -2.0]);
+        let forward = view.turn.rotate(V3::new(0.0, 0.0, -1.0));
+        assert!(forward.dot(V3::new(0.0, 0.0, -1.0)) > 0.999, "{forward:?}");
+        let up = view.turn.rotate(V3::Y);
+        assert!(up.dot(V3::Y) > 0.999, "{up:?}");
+        assert_eq!(view.field_of_view, 25.0);
+    }
+
+    #[test]
+    fn a_turned_conversation_camera_keeps_its_direction() {
+        use swtor_prep::camera::hook_rotation;
+        // A mark turned 90 degrees from forward: looking along -X.
+        let look = V3::new(-1.0, 0.0, 0.0);
+        let pose = CameraPose {
+            eye: V3::ZERO,
+            rotation: hook_rotation(look, V3::Z),
+            field_of_view: 0.0,
+        };
+        let view = view(&pose);
+        // Game -X is the renderer's -X, so the camera looks along -X.
+        let forward = view.turn.rotate(V3::new(0.0, 0.0, -1.0));
+        assert!(forward.dot(V3::new(-1.0, 0.0, 0.0)) > 0.999, "{forward:?}");
+        assert_eq!(
+            view.field_of_view, 0.0,
+            "a mark with no field of view says so"
+        );
     }
 }

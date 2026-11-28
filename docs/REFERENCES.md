@@ -277,7 +277,9 @@ map is unpacked to tangent-space RGB (`dds::unpacked_normal`), and a
 recolourable material's diffuse is shifted by its palette where its mask
 says (`swtor_world::palette`). Both are [verify] — the packed channels
 and the palette's offset semantics come from KJK's field names, not from a
-decoded shader — and neither has been looked at against real art yet.
+decoded shader — and neither has been looked at against real art yet:
+`tor palette <mat>` prints the numbers, the mask and the resulting hue so
+they can be, and says so itself.
 Index scanning is deliberately tolerant of element names and nesting
 because no real `index.xml` has been seen.
 

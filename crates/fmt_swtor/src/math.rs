@@ -370,4 +370,24 @@ mod tests {
         let half = a.slerp(b, 0.5);
         assert!(half.same_turn(Quat::from_axis_degrees(V3::Z, 180.0), 1e-5));
     }
+
+    #[test]
+    fn turns_compose_in_rotation_order() {
+        let half = Quat::from_axis_degrees(V3::Z, 90.0);
+        let full = half * half;
+        let x = full.rotate(V3::X);
+        assert!((x - -V3::X).length() < 1e-5, "two quarter turns: {x:?}");
+        // a * b turns by b, then by a.
+        let a = Quat::from_axis_degrees(V3::X, 30.0);
+        let b = Quat::from_axis_degrees(V3::Z, 60.0);
+        let by_product = (a * b).rotate(V3::Y);
+        let by_steps = a.rotate(b.rotate(V3::Y));
+        assert!(
+            (by_product - by_steps).length() < 1e-5,
+            "{by_product:?} vs {by_steps:?}"
+        );
+        // The identity changes nothing either way.
+        let same = (a * Quat::IDENTITY).rotate(V3::Y);
+        assert!((same - a.rotate(V3::Y)).length() < 1e-6);
+    }
 }

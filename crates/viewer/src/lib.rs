@@ -69,13 +69,21 @@ pub fn from_bevy(v: Vec3) -> [f32; 3] {
     [v.x * 100.0, -v.z * 100.0, v.y * 100.0]
 }
 
-/// Where the camera stands and what it looks at, in Bevy space.
+/// Bevy metres to `play`'s space (metres, x right, y forward, z up).
+fn metres_to_play(v: Vec3) -> [f32; 3] {
+    [v.x, -v.z, v.y]
+}
+
+/// `play`'s space back to Bevy metres.
+fn metres_to_bevy(p: [f32; 3]) -> Vec3 {
+    Vec3::new(p[0], p[2], -p[1])
+}
+
+/// Where the camera stands and what it looks at, in Bevy space. The maths is
+/// `play::camera::orbit`'s; this turns its answer into Bevy's axes.
 pub fn camera_pose(rig: &Rig, feet: Vec3) -> (Vec3, Vec3) {
-    let forward = dir_to_bevy(rig.forward());
-    let focus = feet + Vec3::Y * EYE_HEIGHT;
-    let right = forward.cross(Vec3::Y).normalize_or_zero();
-    let eye = focus - forward * rig.distance + right * rig.shoulder;
-    (eye, eye + forward)
+    let (eye, look) = play::camera::orbit(rig, metres_to_play(feet));
+    (metres_to_bevy(eye), metres_to_bevy(look))
 }
 
 /// A conversation camera's pose in Bevy space: the eye, the camera's turn,
@@ -86,11 +94,13 @@ pub fn camera_pose(rig: &Rig, feet: Vec3) -> (Vec3, Vec3) {
 /// with +Y up). Game (x, y, z) is Bevy (x, z, −y), a quarter turn about X,
 /// and the camera's own frame takes the same quarter turn.
 pub fn talk_camera(pose: &CameraPose) -> (Vec3, Quat, f32) {
-    let frame = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-    let eye = Vec3::new(pose.eye.x, pose.eye.z, -pose.eye.y);
-    let q = pose.rotation;
-    let turn = Quat::from_xyzw(q.x, q.y, q.z, q.w);
-    (eye, frame * turn, pose.field_of_view)
+    let view = swtor_world::talk::view(pose);
+    let turn = view.turn;
+    (
+        Vec3::from_array(view.eye),
+        Quat::from_xyzw(turn.x, turn.y, turn.z, turn.w),
+        view.field_of_view,
+    )
 }
 
 #[cfg(test)]
@@ -107,55 +117,6 @@ mod tests {
         // Turned a quarter right, forward becomes +x.
         let (x, y) = camera_relative(0.0, 1.0, std::f32::consts::FRAC_PI_2);
         assert!((x - 1.0).abs() < 1e-6 && y.abs() < 1e-6);
-    }
-
-    #[test]
-    fn a_conversation_camera_becomes_bevys_own() {
-        use swtor_prep::camera::{CameraPose, hook_rotation};
-        use swtor_prep::math::V3;
-        // Looking along the game's forward (+Y) with +Z up: in Bevy that is
-        // the camera's own frame, looking down -Z with +Y up.
-        let pose = CameraPose {
-            eye: V3::new(1.0, 2.0, 0.5),
-            rotation: hook_rotation(V3::Y, V3::Z),
-            field_of_view: 25.0,
-        };
-        let (eye, rotation, fov) = talk_camera(&pose);
-        assert!((eye - Vec3::new(1.0, 0.5, -2.0)).length() < 1e-5, "{eye:?}");
-        let forward = rotation * Vec3::NEG_Z;
-        assert!(forward.dot(Vec3::NEG_Z) > 0.999, "{forward:?}");
-        let up = rotation * Vec3::Y;
-        assert!(up.y > 0.999, "{up:?}");
-        assert!((fov - 25.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn a_turned_conversation_camera_keeps_its_direction() {
-        use swtor_prep::camera::{CameraPose, hook_rotation};
-        use swtor_prep::math::V3;
-        // A mark turned 90 degrees from forward: looking along -X.
-        let look = V3::new(-1.0, 0.0, 0.0);
-        let pose = CameraPose {
-            eye: V3::ZERO,
-            rotation: hook_rotation(look, V3::Z),
-            field_of_view: 0.0,
-        };
-        let (_, rotation, fov) = talk_camera(&pose);
-        // Game -X is Bevy -X, so the camera looks along Bevy's -X.
-        let forward = rotation * Vec3::NEG_Z;
-        assert!(forward.dot(Vec3::NEG_X) > 0.999, "{forward:?}");
-        assert_eq!(fov, 0.0, "a mark with no field of view says so");
-    }
-
-    #[test]
-    fn camera_stands_behind() {
-        let rig = Rig {
-            pitch: 0.0,
-            ..Rig::default()
-        };
-        let (eye, look) = camera_pose(&rig, Vec3::ZERO);
-        assert!(eye.z > 0.0, "behind the character (Bevy's forward is -z)");
-        assert!(look.z < eye.z);
     }
 
     #[test]

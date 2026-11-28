@@ -45,34 +45,231 @@ pub fn recolour(diffuse: &Decoded, recolour: &Recolour) -> Decoded {
             let along = (x as f32 + 0.5) / width as f32;
             let at = ((y * width + x) * 4) as usize;
             let mask = sample(recolour.mask, along, across);
-            let weights = [f32::from(mask[0]) / 255.0, f32::from(mask[2]) / 255.0];
-            if weights.iter().all(|weight| *weight == 0.0) {
-                continue;
-            }
-            let mut rgb = [
-                f32::from(diffuse.rgba[at]) / 255.0,
-                f32::from(diffuse.rgba[at + 1]) / 255.0,
-                f32::from(diffuse.rgba[at + 2]) / 255.0,
-            ];
-            for (i, weight) in weights.iter().enumerate() {
-                if *weight == 0.0 {
-                    continue;
-                }
-                let base = recolour.palette_map.map(|map| {
-                    let index = f32::from([mask[0], mask[2]][i]) / 255.0;
-                    hue_of(sample(map, index, 0.5))
-                });
-                let shifted = shift(rgb, &recolour.palettes[i], base);
-                for (channel, amount) in rgb.iter_mut().zip(shifted) {
-                    *channel += (amount - *channel) * weight;
-                }
-            }
-            for (channel, value) in rgb.iter().enumerate() {
-                out.rgba[at + channel] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
+            let pixel = [diffuse.rgba[at], diffuse.rgba[at + 1], diffuse.rgba[at + 2]];
+            out.rgba[at..at + 3].copy_from_slice(&shifted(pixel, mask, recolour));
         }
     }
     out
+}
+
+/// One texel with every palette applied: each shifts the colour towards its
+/// own and blends in by its mask weight. A texel the mask leaves at zero,
+/// and any texel when the palettes shift nothing and there is no palette
+/// map, comes back exactly as it went in.
+fn shifted(pixel: [u8; 3], mask: [u8; 4], recolour: &Recolour) -> [u8; 3] {
+    let weights = [f32::from(mask[0]) / 255.0, f32::from(mask[2]) / 255.0];
+    if weights.iter().all(|weight| *weight == 0.0) {
+        return pixel;
+    }
+    let mut rgb = [
+        f32::from(pixel[0]) / 255.0,
+        f32::from(pixel[1]) / 255.0,
+        f32::from(pixel[2]) / 255.0,
+    ];
+    for (i, weight) in weights.iter().enumerate() {
+        if *weight == 0.0 {
+            continue;
+        }
+        let base = recolour.palette_map.map(|map| {
+            let index = f32::from([mask[0], mask[2]][i]) / 255.0;
+            hue_of(sample(map, index, 0.5))
+        });
+        let mut target = shift(rgb, &recolour.palettes[i], base);
+        for channel in target.iter_mut() {
+            *channel = channel.clamp(0.0, 1.0);
+        }
+        for (channel, amount) in rgb.iter_mut().zip(target) {
+            *channel += (amount - *channel) * weight;
+        }
+    }
+    [
+        (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+/// What a recolouring does to a diffuse, measured instead of drawn: how much
+/// of it each palette covers, what its mask stores, and the hue it gives the
+/// covered texels. This is what `tor palette` prints, so the guess the model
+/// rests on can be checked against real art before anything is drawn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Measured {
+    /// Texels each palette touches: those whose mask weight for it is above
+    /// zero.
+    pub covered: [usize; 2],
+    /// Each mask channel over the whole mask: smallest, mean and largest.
+    pub mask: [Channel; 4],
+    /// The mean hue of the covered texels before and after, in degrees.
+    pub before_degrees: f32,
+    pub after_degrees: f32,
+    /// A few covered texels spread over the image, with their mask and their
+    /// colour before and after.
+    pub examples: Vec<Example>,
+}
+
+/// A mask channel's range over an image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Channel {
+    pub min: u8,
+    pub mean: u8,
+    pub max: u8,
+}
+
+/// One texel a palette covers: where it is, what the mask holds there, and
+/// its colour before and after the shift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Example {
+    pub at: (u32, u32),
+    pub mask: [u8; 4],
+    pub before: [u8; 3],
+    pub after: [u8; 3],
+}
+
+/// `diffuse` measured through `recolour`, sampling the mask exactly as
+/// [`recolour`] does and shifting through the same [`shifted`] texel, so the
+/// measurement is the shift that is drawn. Hue is circular, so it is averaged
+/// on the circle: two texels either side of red average to red, not to cyan.
+/// `examples` caps how many texels are reported, spread over the covered
+/// ones.
+pub fn measure(diffuse: &Decoded, recolour: &Recolour, examples: usize) -> Measured {
+    let mut measured = Measured {
+        covered: [0; 2],
+        mask: mask_channels(recolour.mask),
+        before_degrees: 0.0,
+        after_degrees: 0.0,
+        examples: Vec::new(),
+    };
+    let (width, height) = (diffuse.width, diffuse.height);
+    let texels = (width as usize) * (height as usize);
+    if width == 0 || height == 0 || diffuse.rgba.len() < texels * 4 {
+        return measured;
+    }
+    // Sums of sin and cos of the hue, before then after.
+    let mut sums = [0.0f64; 4];
+    let mut covered = 0usize;
+    for y in 0..height {
+        let across = (y as f32 + 0.5) / height as f32;
+        for x in 0..width {
+            let along = (x as f32 + 0.5) / width as f32;
+            let at = ((y * width + x) * 4) as usize;
+            let mask = sample(recolour.mask, along, across);
+            for (i, channel) in [0usize, 2].into_iter().enumerate() {
+                if mask[channel] > 0 {
+                    measured.covered[i] += 1;
+                }
+            }
+            if mask[0] == 0 && mask[2] == 0 {
+                continue;
+            }
+            covered += 1;
+            let before = [diffuse.rgba[at], diffuse.rgba[at + 1], diffuse.rgba[at + 2]];
+            let after = shifted(before, mask, recolour);
+            let angles = [turn_of(before), turn_of(after)];
+            for (pair, angle) in sums.chunks_mut(2).zip(angles) {
+                let (sin, cos) = (angle * std::f32::consts::TAU).sin_cos();
+                pair[0] += f64::from(sin);
+                pair[1] += f64::from(cos);
+            }
+        }
+    }
+    if covered > 0 {
+        measured.before_degrees = mean_degrees(sums[0], sums[1]);
+        measured.after_degrees = mean_degrees(sums[2], sums[3]);
+    }
+    if examples == 0 || covered == 0 {
+        return measured;
+    }
+    // Which covered texel each example is, evenly spaced through them.
+    let mut wanted: Vec<usize> = (0..examples)
+        .map(|k| ((k + 1) * covered) / (examples + 1))
+        .collect();
+    wanted.dedup();
+    let mut seen = 0usize;
+    'spread: for y in 0..height {
+        let across = (y as f32 + 0.5) / height as f32;
+        for x in 0..width {
+            let along = (x as f32 + 0.5) / width as f32;
+            let mask = sample(recolour.mask, along, across);
+            if mask[0] == 0 && mask[2] == 0 {
+                continue;
+            }
+            let at = ((y * width + x) * 4) as usize;
+            let before = [diffuse.rgba[at], diffuse.rgba[at + 1], diffuse.rgba[at + 2]];
+            if wanted.get(measured.examples.len()) == Some(&seen) {
+                measured.examples.push(Example {
+                    at: (x, y),
+                    mask,
+                    before,
+                    after: shifted(before, mask, recolour),
+                });
+                if measured.examples.len() == wanted.len() {
+                    break 'spread;
+                }
+            }
+            seen += 1;
+        }
+    }
+    measured
+}
+
+/// One mask channel's range over an image.
+fn mask_channels(mask: &Decoded) -> [Channel; 4] {
+    let texels = (mask.width as usize) * (mask.height as usize);
+    let mut channels = [Channel {
+        min: 255,
+        mean: 0,
+        max: 0,
+    }; 4];
+    if texels == 0 || mask.rgba.len() < texels * 4 {
+        return [Channel {
+            min: 0,
+            mean: 0,
+            max: 0,
+        }; 4];
+    }
+    let mut sums = [0u64; 4];
+    for texel in mask.rgba.as_chunks::<4>().0.iter().take(texels) {
+        for (channel, value) in texel.iter().enumerate() {
+            channels[channel].min = channels[channel].min.min(*value);
+            channels[channel].max = channels[channel].max.max(*value);
+            sums[channel] += u64::from(*value);
+        }
+    }
+    for (channel, sum) in channels.iter_mut().zip(sums) {
+        channel.mean = (sum as f64 / texels as f64).round() as u8;
+    }
+    channels
+}
+
+/// The hue of an 8-bit colour, in turns.
+fn turn_of(rgb: [u8; 3]) -> f32 {
+    to_hsv([
+        f32::from(rgb[0]) / 255.0,
+        f32::from(rgb[1]) / 255.0,
+        f32::from(rgb[2]) / 255.0,
+    ])
+    .0
+}
+
+/// The mean of hues summed as sin and cos, in degrees, 0 to 360.
+fn mean_degrees(sin: f64, cos: f64) -> f32 {
+    if sin == 0.0 && cos == 0.0 {
+        return 0.0;
+    }
+    (sin.atan2(cos).to_degrees().rem_euclid(360.0)) as f32
+}
+
+/// The hue of an 8-bit colour, in degrees, 0 to 360.
+pub fn hue_degrees(rgb: [u8; 3]) -> f32 {
+    turn_of(rgb) * 360.0
+}
+
+/// The colour a palette map holds `along` its length (0 to 1), sampled as the
+/// mask samples it: nearest neighbour, at its middle row. `tor palette`
+/// prints these so the map's axis can be checked against real art.
+pub fn along_palette_map(map: &Decoded, along: f32) -> [u8; 4] {
+    sample(map, along, 0.5)
 }
 
 /// One palette's shift: its hue, saturation, brightness and contrast
@@ -176,6 +373,14 @@ mod tests {
 
     fn hue(hue: f32) -> SurfacePalette {
         SurfacePalette { hue, ..zero() }
+    }
+
+    fn blank(width: u32, height: u32) -> Decoded {
+        Decoded {
+            width,
+            height,
+            rgba: vec![0; (width as usize) * (height as usize) * 4],
+        }
     }
 
     fn pixel(r: u8, g: u8, b: u8) -> Decoded {
@@ -290,5 +495,73 @@ mod tests {
         // Start from the map's blue and shift nothing: the texture takes the
         // palette's hue.
         assert_eq!(out.rgba[..4], [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn measuring_names_how_much_each_palette_covers_and_the_hue_it_gives() {
+        // Four texels: the left two covered by palette 1, the right two by
+        // palette 2, all of them a dull blue-grey.
+        let mut diffuse = blank(2, 2);
+        for texel in diffuse.rgba.as_chunks_mut::<4>().0.iter_mut() {
+            texel[..3].copy_from_slice(&[120, 120, 200]);
+            texel[3] = 255;
+        }
+        let mut mask_map = blank(2, 2);
+        mask_map.rgba.copy_from_slice(&[
+            255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+        ]);
+        let recolour = Recolour {
+            palettes: [hue(0.5), hue(0.0)],
+            palette_map: None,
+            mask: &mask_map,
+        };
+        let measured = measure(&diffuse, &recolour, 2);
+        assert_eq!(measured.covered, [2, 2]);
+        assert_eq!(measured.mask[0].max, 255);
+        assert_eq!(measured.mask[2].max, 255);
+        assert_eq!(measured.mask[0].mean, 128);
+        // Half the texels take a half turn, so the mean is somewhere between.
+        assert!(
+            (measured.before_degrees - measured.after_degrees).abs() > 20.0,
+            "{} -> {}",
+            measured.before_degrees,
+            measured.after_degrees
+        );
+        assert_eq!(measured.examples.len(), 2);
+        let one = measured.examples[0];
+        assert_ne!(one.before, one.after);
+        assert_eq!(one.mask[0], 255);
+        // The examples are the shifted texels themselves, mask and all.
+        for example in &measured.examples {
+            let at = ((example.at.1 * 2 + example.at.0) * 4) as usize;
+            assert_eq!(&diffuse.rgba[at..at + 3], &example.before);
+        }
+    }
+
+    #[test]
+    fn measuring_a_palette_that_shifts_nothing_finds_one_hue() {
+        let mut diffuse = blank(1, 1);
+        diffuse.rgba.copy_from_slice(&[200, 100, 50, 255]);
+        let mut mask_map = blank(1, 1);
+        mask_map.rgba.copy_from_slice(&[255, 0, 0, 255]);
+        let recolour = Recolour {
+            palettes: [zero(), zero()],
+            palette_map: None,
+            mask: &mask_map,
+        };
+        let measured = measure(&diffuse, &recolour, 0);
+        assert_eq!(measured.covered, [1, 0]);
+        assert_eq!(measured.before_degrees, measured.after_degrees);
+        assert!(measured.examples.is_empty());
+    }
+
+    #[test]
+    fn a_palette_map_is_read_along_its_length() {
+        let mut map = blank(4, 1);
+        map.rgba.copy_from_slice(&[
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ]);
+        assert_eq!(along_palette_map(&map, 0.0)[..3], [255, 0, 0]);
+        assert_eq!(along_palette_map(&map, 0.99)[..3], [255, 255, 255]);
     }
 }
