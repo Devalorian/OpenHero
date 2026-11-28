@@ -6,7 +6,10 @@
 //! module only knows how to find an NPC's in the object database and to
 //! read the index the install keeps.
 
+use std::collections::BTreeSet;
+
 use crate::catalog::PrototypeCatalog;
+use crate::spawners::{Spawner, SpawnerKind};
 use fmt_swtor::appearance::{self, Appearance, Index, Names};
 use fmt_swtor::gom::fields::{Field, Fields, Value};
 
@@ -48,6 +51,70 @@ pub fn head_for_record(
     name: &str,
 ) -> Result<Head, String> {
     head_of(install, &appearance_for_record(install, catalog, name)?)
+}
+
+/// The heads an area's creature spawners resolve to, each spawner name
+/// tried once, and the ones that do not resolve named with the reason. The
+/// viewer's log and `tor coverage` report the same list, so what a run
+/// cannot wear is named in both.
+pub struct Heads {
+    /// Creature spawners placed, including the ones that resolve to no head.
+    pub placed: usize,
+    /// Each resolved spawner's name and head.
+    pub resolved: Vec<(String, Head)>,
+    /// Spawners that resolved to nothing, and why.
+    pub unresolved: BTreeSet<String>,
+}
+
+/// Resolve every creature spawner's head, once per distinct spawner name.
+/// A head index the install does not have is the caller's to report: pass
+/// `None` and nothing resolves rather than guessing at a mesh.
+pub fn creature_heads(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    index: Option<&Index>,
+    spawners: &[Spawner],
+) -> Heads {
+    let creatures: Vec<&Spawner> = spawners
+        .iter()
+        .filter(|spawner| spawner.kind == SpawnerKind::Creature)
+        .collect();
+    let mut heads = Heads {
+        placed: creatures.len(),
+        resolved: vec![],
+        unresolved: BTreeSet::new(),
+    };
+    let Some(index) = index else {
+        return heads;
+    };
+    let mut tried: BTreeSet<&str> = BTreeSet::new();
+    for spawner in creatures {
+        if !tried.insert(spawner.name.as_str()) {
+            continue;
+        }
+        let head = appearance_for_spawner(install, catalog, spawner)
+            .and_then(|appearance| head_from(&appearance, index));
+        match head {
+            Ok(head) => heads.resolved.push((spawner.name.clone(), head)),
+            Err(e) => {
+                heads.unresolved.insert(format!("{}: {e}", spawner.name));
+            }
+        }
+    }
+    heads
+}
+
+/// The first few of `items`, and how many are left out, for a log or report
+/// line that names what could not be resolved instead of dropping it.
+pub fn listed(items: &BTreeSet<String>) -> String {
+    const SHOWN: usize = 5;
+    let shown: Vec<&str> = items.iter().take(SHOWN).map(String::as_str).collect();
+    let more = items.len().saturating_sub(shown.len());
+    if more == 0 {
+        shown.join(", ")
+    } else {
+        format!("{} ({more} more)", shown.join(", "))
+    }
 }
 
 /// The head index the install keeps: model ids to head meshes and their

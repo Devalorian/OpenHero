@@ -42,6 +42,15 @@ pub struct Spawner {
 /// authored transform. A spawner path can name a record directly or a slot
 /// inside an encounter; both are kept so the caller can follow the data link.
 pub fn area_spawners(install: &tor_vfs::Install, area_id: &str) -> Result<Vec<Spawner>, String> {
+    Ok(area_spawners_with_problems(install, area_id)?.1)
+}
+
+/// The same walk, with the rooms it could not read named rather than
+/// silently skipped.
+pub fn area_spawners_with_problems(
+    install: &tor_vfs::Install,
+    area_id: &str,
+) -> Result<(fmt_swtor::area::Area, Vec<Spawner>, Vec<String>), String> {
     use fmt_swtor::area::{read_area, read_room};
     let base = format!("/resources/world/areas/{area_id}");
     let bytes = install
@@ -49,18 +58,19 @@ pub fn area_spawners(install: &tor_vfs::Install, area_id: &str) -> Result<Vec<Sp
         .ok_or("area.dat is not in the install")?
         .map_err(|e| e.to_string())?;
     let area = read_area(&bytes).map_err(|e| e.to_string())?;
-    let mut out = vec![];
+    let (mut out, mut problems) = (vec![], vec![]);
     for room in &area.rooms {
-        let Some(Ok(bytes)) = install.read(&format!("{base}/{room}.dat")) else {
-            continue;
-        };
-        let Ok(instances) = read_room(&bytes) else {
-            continue;
-        };
-        out.extend(spawners_in_room(&area, &instances));
+        match install.read(&format!("{base}/{room}.dat")) {
+            Some(Ok(bytes)) => match read_room(&bytes) {
+                Ok(instances) => out.extend(spawners_in_room(&area, &instances)),
+                Err(e) => problems.push(format!("{room}: {e}")),
+            },
+            Some(Err(e)) => problems.push(format!("{room}: {e}")),
+            None => problems.push(format!("{room}: no .dat")),
+        }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
-    Ok(out)
+    Ok((area, out, problems))
 }
 
 /// The spawners one room's instances place. A caller that already has the

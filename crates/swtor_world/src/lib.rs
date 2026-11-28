@@ -4,5 +4,7 @@
 //! so a report and a running game agree on what the files say.
 
 pub mod appearance;
+pub mod areas;
 pub mod catalog;
+pub mod materials;
 pub mod spawners;

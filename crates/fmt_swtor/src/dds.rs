@@ -42,6 +42,39 @@ pub fn size(bytes: &[u8]) -> Result<(u32, u32), String> {
     Ok((width, height))
 }
 
+/// A `.dds` file's format in words, from its header's FourCC or DXGI
+/// number, for a report that names a texture the reader cannot decode
+/// instead of leaving a grey prop unexplained.
+pub fn format(bytes: &[u8]) -> Result<String, String> {
+    if bytes.get(..4) != Some(b"DDS ") {
+        return Err("not a DDS file".into());
+    }
+    if bytes.len() < 128 {
+        return Err("DDS header is short".into());
+    }
+    let u32_at = |at: usize| {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    let fourcc: [u8; 4] = bytes[84..88].try_into().unwrap();
+    let bits = u32_at(88).unwrap_or(0);
+    if fourcc == *b"DX10" {
+        let dxgi = u32_at(128).ok_or("DX10 header is short")?;
+        let kind = match dxgi {
+            71 | 72 => "BC1/DXT1",
+            77 | 78 => "BC3/DXT5",
+            87 | 88 | 91 | 93 => "uncompressed",
+            _ => "not read",
+        };
+        return Ok(format!("DXGI {dxgi} ({kind})"));
+    }
+    if fourcc == [0, 0, 0, 0] {
+        return Ok(format!("uncompressed {bits}-bit"));
+    }
+    Ok(String::from_utf8_lossy(&fourcc).to_string())
+}
+
 /// The size [`capped`] would give a `width` by `height` texture.
 pub fn capped_size(width: u32, height: u32, max: u32) -> (u32, u32) {
     let (mut width, mut height) = (width.max(1), height.max(1));
@@ -71,14 +104,23 @@ pub fn capped(decoded: &Decoded, max: u32) -> Decoded {
 /// budget is spent shows a coarser texture rather than no texture. A
 /// texture that already fits, or a lone texel, comes back unchanged.
 pub fn shrink_to_fit(decoded: &Decoded, used: usize, budget: usize) -> Decoded {
-    let mut out = decoded.clone();
-    while used.saturating_add(out.width as usize * out.height as usize) > budget
-        && (out.width > 1 || out.height > 1)
+    let (width, height) = fit_size(decoded.width, decoded.height, used, budget);
+    capped(decoded, width.max(height))
+}
+
+/// The size [`shrink_to_fit`] would give a `width` by `height` texture in
+/// `budget` texels alongside `used`: the same halving rule, on sizes alone,
+/// so a report can project a run's budget from header sizes without
+/// decoding anything.
+pub fn fit_size(width: u32, height: u32, used: usize, budget: usize) -> (u32, u32) {
+    let (mut width, mut height) = (width.max(1), height.max(1));
+    while used.saturating_add(width as usize * height as usize) > budget
+        && (width > 1 || height > 1)
     {
-        let side = (out.width.max(out.height) / 2).max(1);
-        out = capped(&out, side);
+        let side = (width.max(height) / 2).max(1);
+        (width, height) = capped_size(width, height, side);
     }
-    out
+    (width, height)
 }
 
 /// Half the size, each pixel the mean of its 2×2 block; a lone edge row or
@@ -176,6 +218,33 @@ pub fn roughness_from_gloss(gloss: &Decoded) -> Decoded {
     Decoded {
         width: gloss.width,
         height: gloss.height,
+        rgba,
+    }
+}
+
+/// A packed SWTOR normal map (the `RotationMap`) as the tangent-space RGB
+/// normal map a renderer samples. The game packs x in alpha and y in green,
+/// with blue for the glow and red for opacity, so x and y are unpacked,
+/// y is flipped from the game's green-down convention, and z is rebuilt
+/// from `x² + y² + z² = 1`. The result is linear data, not colour.
+/// [verify] the channel assignment, which comes from the `.mat` reader's
+/// notes on KJK's packed layout.
+pub fn unpacked_normal(packed: &Decoded) -> Decoded {
+    let mut rgba = Vec::with_capacity(packed.rgba.len());
+    for pixel in packed.rgba.as_chunks::<4>().0 {
+        let x = f32::from(pixel[3]) / 127.5 - 1.0;
+        let y = -(f32::from(pixel[1]) / 127.5 - 1.0);
+        let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+        rgba.extend_from_slice(&[
+            ((x * 0.5 + 0.5) * 255.0).round() as u8,
+            ((y * 0.5 + 0.5) * 255.0).round() as u8,
+            ((z * 0.5 + 0.5) * 255.0).round() as u8,
+            255,
+        ]);
+    }
+    Decoded {
+        width: packed.width,
+        height: packed.height,
         rgba,
     }
 }
@@ -542,5 +611,63 @@ mod tests {
             with_opacity(&diffuse, &half).is_none(),
             "a size mismatch is refused, not fitted"
         );
+    }
+
+    #[test]
+    fn a_format_is_named_without_decoding() {
+        let dxt1 = header(4, 4, b"DXT1", 0, [0; 4]);
+        assert_eq!(format(&dxt1).unwrap(), "DXT1");
+        let ati2 = header(4, 4, b"ATI2", 0, [0; 4]);
+        assert_eq!(format(&ati2).unwrap(), "ATI2");
+        let plain = header(1, 1, &[0; 4], 32, [0; 4]);
+        assert_eq!(format(&plain).unwrap(), "uncompressed 32-bit");
+        assert!(format(b"nope").is_err());
+
+        let mut dx10 = header(4, 4, b"DX10", 0, [0; 4]);
+        dx10.extend_from_slice(&71u32.to_le_bytes());
+        dx10.extend_from_slice(&[0; 20]);
+        assert_eq!(format(&dx10).unwrap(), "DXGI 71 (BC1/DXT1)");
+    }
+
+    #[test]
+    fn a_budget_on_sizes_matches_the_real_shrink() {
+        let texture = Decoded {
+            width: 8,
+            height: 4,
+            rgba: [10, 20, 30, 255].repeat(32),
+        };
+        for budget in [0usize, 1, 2, 4, 8, 16, 31, 32, 64] {
+            let fitted = shrink_to_fit(&texture, 0, budget);
+            assert_eq!(
+                fit_size(texture.width, texture.height, 0, budget),
+                (fitted.width, fitted.height),
+                "budget {budget}"
+            );
+        }
+        // A texture already inside the budget keeps its size, and no room
+        // at all still leaves one texel.
+        assert_eq!(fit_size(8, 4, 0, 32), (8, 4));
+        assert_eq!(fit_size(8, 4, 32, 32), (1, 1));
+    }
+
+    #[test]
+    fn a_packed_normal_map_becomes_tangent_space_rgb() {
+        // x in alpha, y in green (down), blue the glow, red the opacity.
+        let flat = unpacked_normal(&pixel([0, 128, 200, 128]));
+        assert!(
+            (i32::from(flat.rgba[0]) - 128).abs() <= 1
+                && (i32::from(flat.rgba[1]) - 128).abs() <= 1,
+            "no turn: {flat:?}"
+        );
+        assert_eq!(flat.rgba[2], 255, "a flat normal points straight out");
+
+        // Alpha full is x = 1, so z falls to zero and green stays flat.
+        let sideways = unpacked_normal(&pixel([0, 128, 0, 255]));
+        assert_eq!(sideways.rgba[0], 255);
+        assert_eq!(sideways.rgba[2], 128);
+
+        // Green 0 is the game's down, flipped to up for the renderer.
+        let up = unpacked_normal(&pixel([0, 0, 0, 128]));
+        assert_eq!(up.rgba[1], 255);
     }
 }

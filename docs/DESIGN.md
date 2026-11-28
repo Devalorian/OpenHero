@@ -485,23 +485,39 @@ Agreed next work, in order (what the first vertical slices need first):
    on the ship, upright furniture turns only by the second number
    (`model::placement_rotation`); the direction of positive yaw is still
    to check by eye. Props draw with their own materials: each part's
-   `.mat` gives its diffuse, its gloss as roughness, a tested or blended
-   material's cut-out from its rotation map's red, two-sided faces and an
-   `EmissiveOnly` glow, with every file decoded once per run and a missing
-   one named in the log rather than substituted. A prop's textures are
+   `.mat` gives its diffuse, its gloss as roughness, its rotation map
+   unpacked as a normal map (x in alpha and y in green, green-down flipped,
+   z rebuilt — [verify] the channel order, from KJK's packed layout), a
+   tested or blended material's cut-out from that same map's red,
+   two-sided faces and an `EmissiveOnly` glow, with every file decoded once
+   per run and a missing one named in the log rather than substituted. A
+   recolourable material's palette is parsed and counted, and its hues are
+   not applied yet: the shader's meaning is not settled, so nothing is
+   guessed at. A prop's textures are
    capped at 512 px and a head's at 1024, and a run's decoding at a texel
    budget; past it the rest are decoded coarser rather than left grey.
    `tor materials <area id>` reports that same cost headlessly, texture by
    texture, before the viewer is opened at all: props at 512 and the heads
    each creature spawner resolves to at 1024, priced separately and summed,
    with spawners that reach no head named rather than skipped. It counts
-   only the maps the viewer decodes — diffuse, gloss, and the rotation map
-   when the material is tested or blended — not every map a material
-   names, and takes the spawners out of the room walk it already does
-   rather than reading each room a second time. Both read the chain
-   through `swtor_world` (`catalog`, `spawners`, `appearance`), the crate
-   the viewer re-exports, so the report and the run agree on what an area
-   places and what a head costs. Next: normal maps and a
+   only the maps the viewer decodes — diffuse, gloss, and the rotation map,
+   which is the normal map of every material that names one and the opacity
+   of a tested or blended one — not every map a material names, and takes
+   the spawners out of the room walk it already does rather than reading
+   each room a second time. `--budget` projects what a run inside a texel
+   budget would hold and how many maps it would coarsen (`dds::fit_size` is
+   the same rule the decode uses, on header sizes alone; a run decodes in
+   draw order, so which maps shrink is an estimate), and `--json` prints
+   the numbers for a script or a patch diff. `tor spawners` and `tor
+   coverage` answer the same question for placements and for what a
+   spawner can do (head, conversation, voice). All of it reads the chain
+   through `swtor_world` (`catalog`, `spawners`, `appearance`, `materials`,
+   `areas`), the crate the viewer re-exports, so the reports and the run
+   agree on what an area places and what it costs, and one creature-head
+   walk names the same unresolved spawners in the viewer's log and in
+   `tor`'s. The material resolution, the caps and the texel budget live
+   there and are tested without a GPU: the library takes a `Files` source,
+   so its tests read a map of synthetic `.mat` and `.dds` bytes. Next: a
    material's palette hues, then collision so it can be walked (from the
    KJK work), and terrain heightmaps later (the ship has none).
 2. **Animations**: the `.jba` reader is checked against real clips (all

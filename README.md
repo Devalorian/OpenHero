@@ -47,7 +47,7 @@ is meant as a sign of how far along it is, not a measurement:
 
 | # | Milestone | Done | Where it stands |
 |---|---|---|---|
-| 1 | **Walk the Republic ship** | ~65% | Area and rooms read and checked on the Jedi Knight ship, placements turned as the files say, and the ship assembled in the viewer with its parts' own materials: each piece's `.mat` gives its diffuse texture, gloss, cut-outs, two-sided faces and unlit glow, each file decoded once and never stored, and a material the install lacks is named in the log. Left: normal maps and a material's palette hues, and collision, so it can be walked. Terrain heightmaps belong with it later. |
+| 1 | **Walk the Republic ship** | ~68% | Area and rooms read and checked on the Jedi Knight ship, placements turned as the files say, and the ship assembled in the viewer with its parts' own materials: each piece's `.mat` gives its diffuse texture, gloss, cut-outs, two-sided faces, unlit glow and its packed rotation map as a normal map, each file decoded once and never stored, and a material the install lacks is named in the log. Left: a material's palette hues (parsed, logged, not applied yet), and collision, so it can be walked. Terrain heightmaps belong with it later. |
 | 2 | **Meet the ship's droid** | ~75% | In part. The conversation is found by name, started from the quest log, played node to node with choices on the response wheel, and voiced from the install's own bank. The ship's NPCs stand at their spawner anchors and wear real heads resolved from their own records, textured from their materials. The camera films the scene from the conversation's own data: each line's instruction cuts to a mark of its stage or pans to one over its seconds, with the stage placed by the player's own actor mark. Left: FaceFX lip sync (reader and probe in place), and the droid's own body rather than a stand-in. |
 | 3 | **The player character** | ~40% | In part. An original mannequin on the game's own humanoid skeleton plays real `.jba` clips, and appearance records resolve a body type, slots, mesh and material from the install. Left: body and armour assembled from parts, and the head's palette hues. |
 | 4 | **One fight on the Esseles** | ~25% | Not started as a slice. The ground it needs is there: the deterministic sim, `sim::resolve` as SWTOR rolls attacks, and abilities' cooldowns, costs, range and direct damage from the game's data, with every class's abilities catalogued. Left: the rest of the combat numbers, abilities built from that data, an encounter and its arena. |
@@ -162,15 +162,23 @@ number keys pick a choice, Space continues, Esc closes, each line is
 voiced from your install where its conversation has its own voice bank, and
 the camera cuts and pans between the marks of the conversation's own stage. Lines show as
 their number and length unless `OPENHERO_CNV_TEXT=1`, which shows the
-text and the speakers' names from your install. `tor cnv` shows a conversation's whole structure. `tor area <area id>` reads and checks an area's files, and `tor materials <area id>`
-walks the models it places, and the creature spawners it places, to report
-the materials and the maps the viewer decodes (diffuse, gloss, and a
-tested or blended material's rotation map), which are missing or
-unreadable, and what those maps cost at the viewer's caps — props at
-512 px, the NPCs' heads at 1024 px — all without opening a window or
-decoding a texture.
+text and the speakers' names from your install. `tor cnv` shows a conversation's whole structure. `tor area <area id>` reads and checks an area's files, and `tor materials <area id> [--json]
+[--budget Mtexels]` walks the models it places, and the creature spawners
+it places, to report the materials and the maps the viewer decodes
+(diffuse, gloss, and the rotation map — the normal map, and a tested or
+blended material's opacity), which are missing or unreadable, and what
+those maps cost at the viewer's caps — props at 512 px, the NPCs' heads at
+1024 px — all without opening a window or decoding a texture. `--budget`
+projects what a run inside that many Mtexels would hold and how many maps
+it would coarsen; `--json` prints the same numbers for a script or a diff
+between two patches. `tor spawners <area id>` prints every spawner an area
+places with its record and anchor, `tor coverage <area id>` says which
+spawners wear a head, link to a conversation and are voiced, and `tor dds
+<path>` names a texture's format and whether the reader decodes it. The
+last three take `--json` as well.
 
-Creature spawners also get their own faces from your install: an NPC's
+Creature spawners also get their own faces from your install, and one that
+resolves to no head is named in the log rather than left as a stand-in: an NPC's
 record names an `npp.` appearance, whose head slot resolves through
 `resources/art/dynamic/head/index.xml` to the head's mesh and material, and
 the real head goes on the body at the skeleton's head joint. Textures are

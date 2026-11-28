@@ -1,16 +1,52 @@
 //! `tor`: the first tool. List, extract, hash. Grows a `view` command once
 //! the renderer exists.
 
+mod content;
 mod coverage;
+mod json;
+mod spawners;
 
 use std::path::PathBuf;
 use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor materials <area id>           (its models' materials and textures, checked against the install at the viewer's cap; no window)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
     );
     std::process::exit(2)
+}
+
+/// `tor dds <path>`: what a texture is, what each cap makes of it, and
+/// whether the reader can decode it at all, so a grey prop is explained
+/// before the viewer is opened.
+fn dds(install: &Install, path: &str) {
+    let Some(bytes) = install.read(path) else {
+        eprintln!("{path}: not in any archive");
+        std::process::exit(1);
+    };
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("{path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let format = fmt_swtor::dds::format(&bytes).unwrap_or_else(|e| format!("not a DDS file ({e})"));
+    match fmt_swtor::dds::size(&bytes) {
+        Err(e) => println!("{path}: {format}, and its size cannot be read: {e}"),
+        Ok((width, height)) => {
+            let (prop_width, prop_height) = fmt_swtor::dds::capped_size(width, height, 512);
+            let (head_width, head_height) = fmt_swtor::dds::capped_size(width, height, 1024);
+            let decoded = match fmt_swtor::dds::read(&bytes) {
+                Ok(decoded) => format!("decodes ({}x{})", decoded.width, decoded.height),
+                Err(e) => format!("the reader cannot decode it: {e}"),
+            };
+            println!(
+                "{path}: {format}, {width}x{height} ({} Mtexels as stored); props at 512 px: {prop_width}x{prop_height}, heads at 1024 px: {head_width}x{head_height}; {decoded}",
+                f64::from(width) * f64::from(height) / 1_000_000.0
+            );
+        }
+    }
 }
 
 fn open(names: Option<&str>) -> Install {
@@ -148,7 +184,31 @@ fn main() {
         }
         Some("materials") => {
             let id = args.get(1).unwrap_or_else(|| usage());
-            coverage::show(&open(flag("--names")), id);
+            let as_json = args.iter().any(|a| a == "--json");
+            let budget = flag("--budget")
+                .and_then(|v| v.parse::<f64>().ok())
+                .map(|mtexels| (mtexels * 1_000_000.0) as usize);
+            coverage::show(&open(flag("--names")), id, as_json, budget);
+        }
+        Some("spawners") => {
+            let id = args.get(1).unwrap_or_else(|| usage());
+            spawners::show(
+                &open(flag("--names")),
+                id,
+                args.iter().any(|a| a == "--json"),
+            );
+        }
+        Some("coverage") => {
+            let id = args.get(1).unwrap_or_else(|| usage());
+            content::show(
+                &open(flag("--names")),
+                id,
+                args.iter().any(|a| a == "--json"),
+            );
+        }
+        Some("dds") => {
+            let path = args.get(1).unwrap_or_else(|| usage());
+            dds(&open(flag("--names")), path);
         }
         Some("scan") => {
             scan(&open(flag("--names")));

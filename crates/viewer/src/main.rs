@@ -705,53 +705,70 @@ fn show_area(
                         .map(|set| std::sync::Arc::new((**set).clone()));
                     let mut heads = 0;
                     let head_index = viewer::appearance::head_index(&install);
+                    if let Err(e) = &head_index {
+                        game.log.push(format!("appearance: head index: {e}"));
+                    }
+                    // The same walk `tor coverage` reports: every creature
+                    // spawner tried once, and the ones that reach no head
+                    // named rather than quietly left as a stand-in.
+                    let resolved = viewer::appearance::creature_heads(
+                        &install,
+                        &catalog,
+                        head_index.as_ref().ok(),
+                        &spawners,
+                    );
+                    for problem in &resolved.unresolved {
+                        game.log.push(format!("appearance {problem}"));
+                    }
+                    if !resolved.unresolved.is_empty() {
+                        game.log.push(format!(
+                            "spawners with no head: {}",
+                            viewer::appearance::listed(&resolved.unresolved)
+                        ));
+                    }
+                    let by_name: std::collections::HashMap<&str, &viewer::appearance::Head> =
+                        resolved
+                            .resolved
+                            .iter()
+                            .map(|(name, head)| (name.as_str(), head))
+                            .collect();
                     for spawner in &spawners {
                         if spawner.kind != viewer::model::SpawnerKind::Creature {
                             continue;
                         }
-                        let head =
-                            viewer::appearance::appearance_for_spawner(&install, &catalog, spawner)
-                                .and_then(|appearance| match &head_index {
-                                    Ok(index) => {
-                                        fmt_swtor::appearance::head_from(&appearance, index)
+                        let head = by_name
+                            .get(spawner.name.as_str())
+                            .copied()
+                            .and_then(|head| {
+                                match head_assets(
+                                    &install,
+                                    head,
+                                    &mut library,
+                                    &mut meshes,
+                                    &mut materials,
+                                    &mut images,
+                                ) {
+                                    Ok(assets) => {
+                                        let material = head
+                                            .material
+                                            .as_deref()
+                                            .map(file_name)
+                                            .unwrap_or("no material");
+                                        game.log.push(format!(
+                                            "appearance {}: {} head {} ({material})",
+                                            spawner.name,
+                                            head.body_type,
+                                            file_name(&head.mesh)
+                                        ));
+                                        heads += 1;
+                                        Some(assets)
                                     }
-                                    Err(e) => Err(e.clone()),
-                                })
-                                .map_err(|e| {
-                                    game.log.push(format!("appearance {}: {e}", spawner.name));
-                                })
-                                .ok()
-                                .and_then(|head| {
-                                    match head_assets(
-                                        &install,
-                                        &head,
-                                        &mut library,
-                                        &mut meshes,
-                                        &mut materials,
-                                        &mut images,
-                                    ) {
-                                        Ok(assets) => {
-                                            let material = head
-                                                .material
-                                                .as_deref()
-                                                .map(file_name)
-                                                .unwrap_or("no material");
-                                            game.log.push(format!(
-                                                "appearance {}: {} head {} ({material})",
-                                                spawner.name,
-                                                head.body_type,
-                                                file_name(&head.mesh)
-                                            ));
-                                            heads += 1;
-                                            Some(assets)
-                                        }
-                                        Err(e) => {
-                                            game.log
-                                                .push(format!("appearance {}: {e}", spawner.name));
-                                            None
-                                        }
+                                    Err(e) => {
+                                        game.log.push(format!("appearance {}: {e}", spawner.name));
+                                        None
                                     }
-                                });
+                                }
+                            });
                         spawn_area_npc(
                             &mut commands,
                             &mut meshes,

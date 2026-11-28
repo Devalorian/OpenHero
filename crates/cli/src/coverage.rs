@@ -1,7 +1,9 @@
 //! `tor materials <area id>`: an area's models, materials and textures,
 //! counted and checked against the install without drawing anything. It
 //! reads each model and each material, and only the header of each
-//! texture, so a whole ship's coverage takes seconds and no GPU.
+//! texture, so a whole ship's coverage takes seconds and no GPU. With a
+//! texel budget it projects what a run inside that budget would hold, and
+//! with `--json` it prints the same numbers for a script or a patch diff.
 //!
 //! Two groups are priced at the caps the viewer decodes at: the props the
 //! area's models draw, at [`fmt_swtor::dds::MAX_SIDE`], and the heads of
@@ -16,10 +18,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fmt_swtor::{area, dds, gr2, mat};
-use swtor_world::appearance::{HEAD_MAX_SIDE, appearance_for_spawner, head_from, head_index};
+use swtor_world::appearance::{HEAD_MAX_SIDE, creature_heads, head_index, listed};
 use swtor_world::catalog::PrototypeCatalog;
-use swtor_world::spawners::{Spawner, SpawnerKind, spawners_in_room};
+use swtor_world::spawners::{Spawner, spawners_in_room};
 use tor_vfs::Install;
+
+use crate::json;
 
 /// What one group of textures costs at a cap: the texels as stored, the
 /// texels the viewer would decode, and what is not there to decode.
@@ -38,6 +42,9 @@ pub struct Cost {
     /// Texels as stored, and as the viewer would decode them.
     pub texels: u64,
     pub capped_texels: u64,
+    /// The size read from each texture's header, by path, for projecting a
+    /// run's budget without reading them again.
+    pub sizes: BTreeMap<String, (u32, u32)>,
 }
 
 impl Cost {
@@ -71,6 +78,7 @@ impl Cost {
                     self.texels += u64::from(width) * u64::from(height);
                     let (capped_width, capped_height) = dds::capped_size(width, height, cap);
                     self.capped_texels += u64::from(capped_width) * u64::from(capped_height);
+                    self.sizes.insert(path.clone(), (width, height));
                     if width.max(height) > cap {
                         self.over_cap += 1;
                     }
@@ -145,10 +153,11 @@ fn read_material(install: &Install, path: &str) -> Read {
 }
 
 /// The maps the viewer decodes for a material, and only those: the diffuse
-/// as its colour, the gloss as roughness, and the rotation map's red as
-/// opacity when the material is tested or blended. A material names other
-/// maps (normals and the like) that the viewer never reads, so counting
-/// them would overstate what a run loads.
+/// as its colour, the gloss as roughness, and the rotation map, which is
+/// both the normal map of every material that names one and the opacity of
+/// a tested or blended one. A material names other maps (wrinkles and the
+/// like) that the viewer never reads, so counting them would overstate what
+/// a run loads.
 fn decoded_textures(material: &mat::Material) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     if let Some(diffuse) = material.diffuse() {
@@ -157,15 +166,10 @@ fn decoded_textures(material: &mat::Material) -> BTreeSet<String> {
     if let Some(gloss) = material.texture("GlossMap") {
         out.insert(mat::full_path(gloss));
     }
-    let look = material.look();
-    let opacity = (look.cut.is_some() || look.blended)
-        .then(|| {
-            material
-                .texture("RotationMap1")
-                .or_else(|| material.texture("RotationMap"))
-        })
-        .flatten();
-    if let Some(rotation) = opacity {
+    if let Some(rotation) = material
+        .texture("RotationMap1")
+        .or_else(|| material.texture("RotationMap"))
+    {
         out.insert(mat::full_path(rotation));
     }
     out
@@ -256,6 +260,85 @@ impl Coverage {
             }
         }
         out
+    }
+}
+
+impl Coverage {
+    /// The texels a run with `budget` would hold, walking the props then the
+    /// heads in path order. A run decodes in draw order, so which maps lose
+    /// detail here is an estimate; the total is the cost either way.
+    pub fn under_budget(&self, budget: usize) -> Budget {
+        let mut out = Budget {
+            budget,
+            ..Budget::default()
+        };
+        for cost in [&self.props, &self.heads] {
+            for (width, height) in cost.sizes.values() {
+                let (capped_width, capped_height) = dds::capped_size(*width, *height, cost.cap);
+                let (width, height) =
+                    dds::fit_size(capped_width, capped_height, out.texels as usize, budget);
+                if (width, height) != (capped_width, capped_height) {
+                    out.shrunk += 1;
+                }
+                if (width, height) == (1, 1) {
+                    out.one_texel += 1;
+                }
+                out.texels += u64::from(width) * u64::from(height);
+            }
+        }
+        out
+    }
+
+    /// One line for a projected budget.
+    pub fn budget_line(&self, budget: &Budget) -> String {
+        format!(
+            "at a budget of {}: {} Mtexels would be decoded, {} textures shrunk, {} down to a single texel (props then heads in path order; the viewer decodes in draw order, so which ones shrink is an estimate)",
+            mtexels(budget.budget as u64),
+            mtexels(budget.texels),
+            budget.shrunk,
+            budget.one_texel
+        )
+    }
+
+    /// The same numbers as [`Coverage::lines`], for a script or a diff
+    /// between two game builds.
+    pub fn json(&self) -> String {
+        let (props, heads, total) = self.totals();
+        format!(
+            "{{\"area\":{},\"rooms\":{},\"models\":{},\"materials\":{{\"named\":{},\"found\":{},\"missing\":{},\"unreadable\":{},\"without_diffuse\":{}}},\"props\":{},\"heads\":{},\"spawners\":{{\"placed\":{},\"resolved\":{},\"materials\":{}}},\"totals\":{{\"props\":{props},\"heads\":{heads},\"total\":{total}}}}}",
+            json::str(&self.area),
+            self.rooms,
+            self.models,
+            self.materials_named,
+            self.materials_found,
+            json::list(&self.missing_materials),
+            json::list(&self.unreadable_materials),
+            json::list(&self.materials_without_diffuse),
+            self.props.json(),
+            self.heads.json(),
+            self.spawners_placed,
+            self.spawners_resolved,
+            self.head_materials
+        )
+    }
+}
+
+impl Cost {
+    /// This group's numbers as JSON.
+    pub fn json(&self) -> String {
+        format!(
+            "{{\"cap\":{},\"textures\":{},\"present\":{},\"missing\":{},\"unreadable\":{},\"largest\":[{},{}],\"over_cap\":{},\"texels\":{},\"capped_texels\":{}}}",
+            self.cap,
+            self.textures,
+            self.present(),
+            json::list(&self.missing),
+            json::list(&self.unreadable),
+            self.largest.0,
+            self.largest.1,
+            self.over_cap,
+            self.texels,
+            self.capped_texels
+        )
     }
 }
 
@@ -383,11 +466,6 @@ fn collect_heads(
     materials: &mut BTreeMap<String, Read>,
     out: &mut Coverage,
 ) {
-    let creatures: Vec<_> = spawners
-        .iter()
-        .filter(|spawner| spawner.kind == SpawnerKind::Creature)
-        .collect();
-    out.spawners_placed = creatures.len();
     let index = match head_index(install) {
         Ok(index) => Some(index),
         Err(e) => {
@@ -396,35 +474,16 @@ fn collect_heads(
         }
     };
     let catalog = PrototypeCatalog::new(install);
-    let mut tried: BTreeSet<String> = BTreeSet::new();
+    let heads = creature_heads(install, &catalog, index.as_ref(), spawners);
+    out.spawners_placed = heads.placed;
+    out.heads_unresolved
+        .extend(heads.unresolved.iter().cloned());
     let mut head_textures: BTreeSet<String> = BTreeSet::new();
     let mut head_materials: BTreeSet<String> = BTreeSet::new();
-    for spawner in creatures {
-        if !tried.insert(spawner.name.clone()) {
-            continue;
-        }
-        let appearance = match appearance_for_spawner(install, &catalog, spawner) {
-            Ok(appearance) => appearance,
-            Err(e) => {
-                out.heads_unresolved
-                    .insert(format!("{}: {e}", spawner.name));
-                continue;
-            }
-        };
-        let Some(index) = &index else {
-            continue;
-        };
-        let head = match head_from(&appearance, index) {
-            Ok(head) => head,
-            Err(e) => {
-                out.heads_unresolved
-                    .insert(format!("{}: {e}", spawner.name));
-                continue;
-            }
-        };
-        let Some(path) = head.material else {
+    for (name, head) in &heads.resolved {
+        let Some(path) = head.material.clone() else {
             out.heads_unresolved
-                .insert(format!("{}: the head names no material", spawner.name));
+                .insert(format!("{name}: the head names no material"));
             continue;
         };
         if !materials.contains_key(&path) {
@@ -438,11 +497,10 @@ fn collect_heads(
             }
             Read::Missing => {
                 out.heads_unresolved
-                    .insert(format!("{}: {path} is not in the install", spawner.name));
+                    .insert(format!("{name}: {path} is not in the install"));
             }
             Read::Unreadable(e) => {
-                out.heads_unresolved
-                    .insert(format!("{}: {path}: {e}", spawner.name));
+                out.heads_unresolved.insert(format!("{name}: {path}: {e}"));
             }
         }
     }
@@ -451,11 +509,19 @@ fn collect_heads(
 }
 
 /// The report, printed; exits non-zero when the area has no `area.dat`.
-pub fn show(install: &Install, id: &str) {
+/// `budget` is in texels; `json` prints the same numbers for a script.
+pub fn show(install: &Install, id: &str, json: bool, budget: Option<usize>) {
     match collect(install, id) {
         Ok(coverage) => {
+            if json {
+                println!("{}", coverage.json());
+                return;
+            }
             for line in coverage.lines() {
                 println!("{line}");
+            }
+            if let Some(budget) = budget {
+                println!("{}", coverage.budget_line(&coverage.under_budget(budget)));
             }
         }
         Err(e) => {
@@ -472,17 +538,24 @@ fn mtexels(texels: u64) -> String {
 
 /// `label` with the first few of `set`, and how many are left out.
 fn names(label: &str, set: &BTreeSet<String>) -> Option<String> {
-    const SHOWN: usize = 5;
     if set.is_empty() {
         return None;
     }
-    let shown: Vec<&str> = set.iter().take(SHOWN).map(String::as_str).collect();
-    let more = set.len() - shown.len();
-    Some(if more == 0 {
-        format!("  {label}: {}", shown.join(", "))
-    } else {
-        format!("  {label}: {} ({more} more)", shown.join(", "))
-    })
+    Some(format!("  {label}: {}", listed(set)))
+}
+
+/// What a run with a texel budget would hold: the viewer shrinks past the
+/// budget rather than dropping a map, so this is a projection of the cost,
+/// not of which texture loses detail.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Budget {
+    pub budget: usize,
+    /// The texels the run would hold at the end.
+    pub texels: u64,
+    /// Textures decoded smaller than their cap because of the budget.
+    pub shrunk: usize,
+    /// Textures that would come down to a single texel.
+    pub one_texel: usize,
 }
 
 #[cfg(test)]
@@ -611,12 +684,12 @@ mod tests {
         assert!(tested.contains("resources/art/body_d.dds"), "{tested:?}");
         assert!(tested.contains("resources/art/body_s.dds"), "{tested:?}");
         assert!(tested.contains("resources/art/body_r.dds"), "{tested:?}");
-        // Opaque: the rotation map is never read, and neither are the maps
-        // the viewer has no use for.
+        // Opaque: the rotation map is still the normal map, so it is read;
+        // the maps the viewer has no use for are not.
         let opaque = decoded_textures(&material("None"));
-        assert_eq!(opaque.len(), 2, "{opaque:?}");
+        assert_eq!(opaque.len(), 3, "{opaque:?}");
         assert!(
-            opaque.iter().all(|path| !path.contains("_r.dds")),
+            opaque.iter().any(|path| path.contains("_r.dds")),
             "{opaque:?}"
         );
         assert!(
@@ -626,6 +699,35 @@ mod tests {
         assert!(
             opaque.iter().all(|path| !path.contains("_w.dds")),
             "{opaque:?}"
+        );
+    }
+
+    #[test]
+    fn a_budget_projects_what_a_run_would_hold() {
+        let mut cov = coverage();
+        cov.props.sizes = BTreeMap::from([
+            ("props/a.dds".to_string(), (512u32, 512u32)),
+            ("props/b.dds".to_string(), (512, 512)),
+        ]);
+        cov.heads.sizes = BTreeMap::from([("heads/c.dds".to_string(), (1024, 1024))]);
+        let roomy = cov.under_budget(4_000_000);
+        assert_eq!(roomy.shrunk, 0, "{roomy:?}");
+        assert_eq!(roomy.texels, 2 * 512 * 512 + 1024 * 1024);
+
+        // A million texels cannot hold the head at its cap, so it halves.
+        let tight = cov.under_budget(1_000_000);
+        assert_eq!(tight.shrunk, 1, "{tight:?}");
+        assert!(tight.texels <= 1_000_000, "{tight:?}");
+
+        // No room at all leaves a texel each rather than nothing.
+        let none = cov.under_budget(0);
+        assert_eq!(none.texels, 3, "{none:?}");
+        assert_eq!(none.one_texel, 3, "{none:?}");
+        assert!(
+            cov.budget_line(&none)
+                .contains("3 textures shrunk, 3 down to a single texel"),
+            "{}",
+            cov.budget_line(&none)
         );
     }
 
