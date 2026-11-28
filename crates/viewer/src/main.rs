@@ -32,7 +32,8 @@
 //!
 //! `OPENHERO_OCCLUSION=0` turns the occlusion pass off: every placed prop
 //! draws and is decoded as the area is built, rather than as the frame comes
-//! to see it. The log counts what the pass hides while it runs, so a prop
+//! to see it. The log counts what the pass hides and times it — the pass's
+//! own cost each frame, and each look that decoded a prop's maps — so a prop
 //! that vanished, or a hitch when a room came into view, can be laid at the
 //! pass's door.
 
@@ -381,20 +382,12 @@ struct AreaMaterials {
     /// What the pass last made of the frame — hidden, in view, off frame —
     /// so its log line is only rewritten when the count changes.
     counts: (usize, usize, usize),
-}
-
-/// Whether the occlusion pass runs. A run keeps it; `OPENHERO_OCCLUSION=0`
-/// (or `off`) draws and decodes every prop as the area is built, which is how
-/// a prop the pass hid wrongly, or a hitch the first sight of a room caused,
-/// is told from everything else.
-fn occlusion_enabled() -> bool {
-    match std::env::var("OPENHERO_OCCLUSION") {
-        Ok(value) => !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        ),
-        Err(_) => true,
-    }
+    /// What the pass and the first-sight decoding have cost so far.
+    cost: viewer::PassCost,
+    /// When the log line was last written: a figure that changes every
+    /// frame is no easier to read than none, so it is rewritten twice a
+    /// second besides when something changes.
+    last_report: std::time::Instant,
 }
 
 /// How wide the occlusion grid is, in cells: 64 by 36 at 16:9, which is
@@ -700,7 +693,7 @@ fn show_area(
             let mut handles: std::collections::HashMap<*const fmt_swtor::gr2::Model, Vec<Part>> =
                 Default::default();
             let (mut parts, mut solids) = (0, 0);
-            let occlusion = occlusion_enabled();
+            let occlusion = viewer::occlusion_enabled();
             for p in &placed {
                 let key = std::rc::Rc::as_ptr(&p.model);
                 let hs = handles.entry(key).or_insert_with(|| {
@@ -918,6 +911,8 @@ fn show_area(
                 reported: 0,
                 enabled: occlusion,
                 counts: (0, 0, 0),
+                cost: viewer::PassCost::default(),
+                last_report: std::time::Instant::now(),
             });
         }
     }
@@ -956,6 +951,7 @@ fn occlude(
     camera: Query<(&Transform, &Projection), With<MainCamera>>,
     mut props: Query<(Entity, &AreaProp, &mut Visibility, Option<&Reveal>)>,
 ) {
+    let started = std::time::Instant::now();
     let (Ok((transform, projection)), Some(area)) = (camera.single(), area.as_mut()) else {
         return;
     };
@@ -994,9 +990,13 @@ fn occlude(
         library,
         reported,
         counts,
+        cost,
+        last_report,
         ..
     } = &mut **area;
     let mut decoded = false;
+    let mut decoding = std::time::Duration::ZERO;
+    let mut decoded_maps = 0;
     let (mut hidden, mut in_view, mut away) = (0, 0, 0);
     for (entity, prop, mut visibility, reveal) in &mut props {
         match grid.sight(&prop.bounds) {
@@ -1008,11 +1008,17 @@ fn occlude(
                 in_view += 1;
                 *visibility = Visibility::Inherited;
                 if let Some(Reveal(name)) = reveal {
+                    // What the look costs and what it decoded, so a hitch at
+                    // a room's first sight has a figure in the log.
+                    let before = library.textures_read();
+                    let look = std::time::Instant::now();
                     if let Some(material) =
                         library.named(install, name, &mut materials, &mut images)
                     {
                         commands.entity(entity).insert(MeshMaterial3d(material));
                     }
+                    decoding += look.elapsed();
+                    decoded_maps += library.textures_read() - before;
                     commands.entity(entity).remove::<Reveal>();
                     decoded = true;
                 }
@@ -1027,17 +1033,26 @@ fn occlude(
         *reported = library.textures_read();
         log_line(&mut game, "materials: ", library.report());
     }
+    // Everything the frame took but the decoding is the pass itself.
+    let pass = started.elapsed().saturating_sub(decoding);
+    cost.sample(pass.as_secs_f32() * 1000.0);
+    if decoded_maps > 0 {
+        cost.decoded(decoded_maps, decoding.as_secs_f64() * 1000.0);
+    }
+    // The line is rewritten when the counts change, when a look decoded
+    // something, and twice a second besides, so the cost can be read while
+    // playing without a new string every frame.
     let now = (hidden, in_view, away);
-    if now != *counts {
+    if now != *counts
+        || decoded_maps > 0
+        || started.duration_since(*last_report).as_secs_f32() >= 0.5
+    {
         *counts = now;
+        *last_report = started;
         log_line(
             &mut game,
             "occlusion: ",
-            format!(
-                "occlusion: {hidden} of {} placed props hidden ({in_view} in view, {away} off frame; {} structures in the grid); OPENHERO_OCCLUSION=0 draws and decodes them all",
-                hidden + in_view + away,
-                grid.occluders()
-            ),
+            cost.line(hidden, in_view, away, grid.occluders()),
         );
     }
 }

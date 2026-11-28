@@ -518,10 +518,11 @@ Agreed next work, in order (what the first vertical slices need first):
    (opaque, and not a hologram or a pane of glass) are rastered into a
    small depth grid each frame, and a prop the grid covers whole is hidden
    and costs nothing (`swtor_world::occlusion`, tested without a GPU). The
-   viewer's log counts what the pass hides, and `OPENHERO_OCCLUSION=0`
-   turns it off, decoding every prop as the area is built: the way to tell
-   a prop hidden wrongly, or a hitch the first sight of a room caused, from
-   anything else. The test is conservative — one cell all round, and a hand's width of depth
+   viewer's log counts what the pass hides and times it — the pass's own
+   cost each frame, smoothed, and every look that decoded a prop's maps —
+   and `OPENHERO_OCCLUSION=0` turns it off, decoding every prop as the area
+   is built: the way to tell a prop hidden wrongly, or a hitch the first
+   sight of a room caused, from anything else. The test is conservative — one cell all round, and a hand's width of depth
    — so where it cannot be sure, the prop draws.
    `tor materials <area id>` reports that same cost headlessly, texture by
    texture, before the viewer is opened at all: props at 512 and the heads

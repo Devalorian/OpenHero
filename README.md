@@ -177,11 +177,13 @@ into a small depth grid each frame, and a prop the grid covers whole is
 hidden, so it draws nothing and spends no texels — a room not yet walked
 into costs nothing at all. The test is conservative, so where it cannot be
 sure the prop draws, and a hologram or a pane of glass never hides
-anything. The log counts what the pass hides (`occlusion: 12 of 412 placed
-props hidden …`), and `OPENHERO_OCCLUSION=0` turns it off — every prop then
-draws and is decoded as the area is built — to tell a prop it hid wrongly,
-or a hitch when a room came into view, from everything else. `tor spawners
-<area id>` prints every spawner an area
+anything. The log counts what the pass hides and what it costs — its own
+time each frame and each look that decoded a prop's maps (`occlusion: 12 of
+412 placed props hidden …; pass 0.08 ms/frame smoothed; 118 maps decoded in
+3 looks, 214.5 ms in all (last 41.2 ms)`) — and `OPENHERO_OCCLUSION=0`
+turns it off, every prop then drawing and being decoded as the area is
+built, to tell a prop it hid wrongly, or a hitch when a room came into
+view, from everything else. `tor spawners <area id>` prints every spawner an area
 places with its record and anchor, `tor coverage <area id>` says which
 spawners wear a head, link to a conversation and are voiced, and `tor dds
 <path>` names a texture's format and whether the reader decodes it. The

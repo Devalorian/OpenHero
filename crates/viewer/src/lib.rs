@@ -103,6 +103,89 @@ pub fn talk_camera(pose: &CameraPose) -> (Vec3, Quat, f32) {
     )
 }
 
+/// Whether an `OPENHERO_OCCLUSION` value leaves the occlusion pass on: only
+/// an explicit `0`, `off`, `false` or `no` turns it off, and a value that is
+/// not set leaves it on. Switched off, every placed prop draws and is
+/// decoded as the area is built, which is how a prop the pass hid wrongly,
+/// or a hitch the first sight of a room caused, is told from everything
+/// else.
+pub fn occlusion_on(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+    }
+}
+
+/// The same, as the run's environment has it: `OPENHERO_OCCLUSION`.
+pub fn occlusion_enabled() -> bool {
+    occlusion_on(std::env::var("OPENHERO_OCCLUSION").ok().as_deref())
+}
+
+/// What the occlusion pass has cost this run, for its log line: what the
+/// pass itself takes each frame, and what decoding a prop's maps takes when
+/// the frame first comes to see it.
+#[derive(Debug, Default)]
+pub struct PassCost {
+    per_frame_ms: f32,
+    /// Maps decoded since the area was built, the looks that decoded them,
+    /// what they took in all, and what the last look took.
+    maps: usize,
+    looks: usize,
+    decoding_ms: f64,
+    last_ms: f64,
+}
+
+impl PassCost {
+    /// Takes one frame's cost, in milliseconds, into the smoothed figure: a
+    /// tenth of the new sample, so the number reads rather than jitters.
+    pub fn sample(&mut self, ms: f32) {
+        self.per_frame_ms = if self.per_frame_ms == 0.0 {
+            ms
+        } else {
+            self.per_frame_ms * 0.9 + ms * 0.1
+        };
+    }
+
+    /// Records one look that decoded `maps` maps in `ms` milliseconds.
+    pub fn decoded(&mut self, maps: usize, ms: f64) {
+        self.maps += maps;
+        self.looks += 1;
+        self.decoding_ms += ms;
+        self.last_ms = ms;
+    }
+
+    /// The pass's own cost each frame, smoothed, in milliseconds.
+    pub fn per_frame_ms(&self) -> f32 {
+        self.per_frame_ms
+    }
+
+    /// What the maps have cost, or that none has been decoded yet.
+    pub fn decoded_text(&self) -> String {
+        if self.maps == 0 {
+            "0 maps decoded yet".into()
+        } else {
+            format!(
+                "{} maps decoded in {} looks, {:.1} ms in all (last {:.1} ms)",
+                self.maps, self.looks, self.decoding_ms, self.last_ms
+            )
+        }
+    }
+
+    /// The occlusion log line: what the frame makes of the area's props, and
+    /// what that has cost.
+    pub fn line(&self, hidden: usize, in_view: usize, away: usize, structures: usize) -> String {
+        format!(
+            "occlusion: {hidden} of {} placed props hidden ({in_view} in view, {away} off frame; {structures} structures in the grid); pass {:.2} ms/frame smoothed, {}; OPENHERO_OCCLUSION=0 turns it off",
+            hidden + in_view + away,
+            self.per_frame_ms,
+            self.decoded_text()
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +211,58 @@ mod tests {
             Some(input::PadButton::LeftBumper)
         );
         assert_eq!(pad_button(GamepadButton::LeftTrigger2), None);
+    }
+
+    #[test]
+    fn the_occlusion_switch_is_off_only_when_said_so() {
+        for on in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("on"),
+            Some("true"),
+            Some(" yes "),
+        ] {
+            assert!(occlusion_on(on), "{on:?} leaves the pass on");
+        }
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert!(!occlusion_on(Some(off)), "{off} turns the pass off");
+        }
+    }
+
+    #[test]
+    fn the_pass_cost_averages_what_the_frames_took() {
+        let mut cost = PassCost::default();
+        cost.sample(1.0);
+        assert_eq!(cost.per_frame_ms(), 1.0, "the first frame is the figure");
+        cost.sample(2.0);
+        assert!(
+            (cost.per_frame_ms() - 1.1).abs() < 1e-6,
+            "{}",
+            cost.per_frame_ms()
+        );
+    }
+
+    #[test]
+    fn the_occlusion_line_counts_what_it_hid_and_what_it_cost() {
+        let mut cost = PassCost::default();
+        cost.sample(0.5);
+        let line = cost.line(3, 9, 4, 24);
+        assert!(
+            line.contains(
+                "3 of 16 placed props hidden (9 in view, 4 off frame; 24 structures in the grid)"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("pass 0.50 ms/frame smoothed"), "{line}");
+        assert!(line.contains("0 maps decoded yet"), "{line}");
+
+        cost.decoded(12, 30.4);
+        cost.decoded(3, 4.3);
+        let line = cost.line(3, 9, 4, 24);
+        assert!(
+            line.contains("15 maps decoded in 2 looks, 34.7 ms in all (last 4.3 ms)"),
+            "{line}"
+        );
     }
 }
