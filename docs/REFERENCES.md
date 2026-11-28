@@ -77,6 +77,12 @@ Against `swtor_main_systemgenerated_gom_1.tor` (whole) and samples of
   prototypes): 656,518 objects decode (131,100 abilities, 123,839 items,
   51,634 NPCs, 10,407 conversations, 8,767 quests...); 845 don't (mostly
   `pth` paths). 6,956,534 fields agree with the schema's type; none differ.
+- **The ability catalog** (`swtor_world::abilities`): an ability is keyed by
+  its own `abl.…` name and carries only what the fields above verify —
+  cooldown, Force or action-point cost, range, animation and its
+  direct-damage actions. Class, discipline, activation and tooltip text have
+  no identified field, so the catalog does not claim them. `tor ability`
+  prints one ability from a real install.
 - **Field meanings** (`fmt_swtor::gom::known`): four Jedi abilities' ids
   equal their Global IDs on Jedipedia's database; their tooltip cooldown,
   Force or Focus cost and range (looked up by hand) are each exactly one
@@ -264,9 +270,25 @@ prints what one record resolves to, which settles all three in a single run.
   scaled wrong or facing backwards is that placement, in
   `attach_animated_body`.
 
-Also not done: a material's palette hues (skin, hair and eye colours are
-applied by the game's shader, so a head shows its material's own diffuse),
-and index scanning is deliberately tolerant of element names and nesting
+Props are drawn with their materials too: `fmt_swtor::mat::install_path`
+turns a `.gr2` material name into the file to read, and the viewer gives
+that part its diffuse, its gloss (as roughness), the rotation map's red as
+opacity for tested and blended materials, two-sided faces and unlit
+`EmissiveOnly` glow. Two of those are [verify]: the shape of the names a
+`.gr2` really keeps, and that a gloss map is single-channel grey. Both
+fail as a named missing file in the run's log, never as a wrong texture.
+
+Normal maps and palette hues are done in the viewer: the packed rotation
+map is unpacked to tangent-space RGB (`dds::unpacked_normal`), and a
+recolourable material's diffuse is shifted by its palette where its mask
+says (`swtor_world::palette`). Both are [verify] — the packed channels
+and the palette's offset semantics come from KJK's field names, not from a
+decoded shader — and neither has been looked at against real art yet:
+`tor palette <mat>` prints the numbers, the mask and the resulting hue so
+they can be, and says so itself; `tor palette --area <id>` does it for every
+recolourable material an area places, and `tor palette --areas` for every area
+the install names, listing the ones that look wrong.
+Index scanning is deliberately tolerant of element names and nesting
 because no real `index.xml` has been seen.
 
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),

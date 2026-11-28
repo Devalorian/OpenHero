@@ -2,24 +2,30 @@
 //! into `input`'s, sim space into Bevy's, the camera's place, the demo arena.
 
 pub mod appearance;
-pub mod collision;
 pub mod dds;
+pub mod materials;
 pub mod model;
 pub mod options;
 pub mod talk;
 
+pub use swtor_world::collision;
+
 use bevy::input::gamepad::GamepadButton;
 use bevy::input::keyboard::KeyCode;
 use bevy::math::{Quat, Vec3};
-use fmt_swtor::area::Area;
-use play::EntityId;
+use fmt_swtor::math::V3;
 use play::camera::Rig;
-use play::rotation::{self, Priority, ability};
-use sim::ai::Brain;
-use sim::resolve::{Attack, DamageType};
-use sim::{AbilityDef, Defence, Unit, World};
 use swtor_prep::camera::CameraPose;
-use swtor_prep::combat::{Activation, Pool};
+
+/// The camera's walk around the character, the area play report and the
+/// practice arena are all in crates that need no window, so they are tested
+/// there; these are the names the viewer and its log use.
+pub use play::camera::{ASPECT, EYE_HEIGHT, FOV_Y, camera_relative};
+pub use sim::demo::{
+    BASIC_ATTACK, DEMO_ROTATION, DEMO_SLOTS, FOE_BOLT, FOE_HEAVY, FOE_SLASH, FOE_ZAP, PLAYER,
+    demo_world,
+};
+pub use swtor_world::areas::{area_in_play, area_play_report};
 
 /// A key as `input` names it: Bevy's own name (`KeyW`, `Digit1`, `Tab`).
 pub fn key_name(k: KeyCode) -> String {
@@ -66,50 +72,48 @@ pub fn from_bevy(v: Vec3) -> [f32; 3] {
     [v.x * 100.0, -v.z * 100.0, v.y * 100.0]
 }
 
-/// Stick or keys (x right, y forward, relative to the camera) turned into
-/// sim-space directions by the camera's yaw.
-pub fn camera_relative(x: f32, y: f32, yaw: f32) -> (f32, f32) {
-    let (s, c) = yaw.sin_cos();
-    // yaw 0 looks along +y; positive yaw turns toward +x.
-    (x * c + y * s, -x * s + y * c)
+/// Bevy metres to `play`'s space (metres, x right, y forward, z up).
+fn metres_to_play(v: Vec3) -> [f32; 3] {
+    [v.x, -v.z, v.y]
 }
 
-/// Height of the point the camera orbits, above the character's feet.
-pub const EYE_HEIGHT: f32 = 1.6;
+/// `play`'s space back to Bevy metres.
+fn metres_to_bevy(p: [f32; 3]) -> Vec3 {
+    Vec3::new(p[0], p[2], -p[1])
+}
+
+/// Where the camera stands and what it looks at, in Bevy space. The maths is
+/// `play::camera::orbit`'s; this turns its answer into Bevy's axes.
+pub fn camera_pose(rig: &Rig, feet: Vec3) -> (Vec3, Vec3) {
+    let (eye, look) = play::camera::orbit(rig, metres_to_play(feet));
+    (metres_to_bevy(eye), metres_to_bevy(look))
+}
 
 /// How much room the camera keeps from walls, in metres.
 pub const CAMERA_RADIUS: f32 = 0.25;
 
-/// Where the camera's boom starts and the way it looks: above the feet, over
-/// the shoulder in the action camera.
-pub fn camera_focus(rig: &Rig, feet: Vec3) -> (Vec3, Vec3) {
-    let forward = dir_to_bevy(rig.forward());
-    let right = forward.cross(Vec3::Y).normalize_or_zero();
-    (feet + Vec3::Y * EYE_HEIGHT + right * rig.shoulder, forward)
-}
-
 /// Where the camera stands and what it looks at, in Bevy space, and whether
 /// it is in the character's head. The boom pulls in to the first wall behind
-/// the character; with no room left it becomes a first-person view.
+/// the character; with no room left it becomes a first-person view
+/// ([`collision::Collision::camera`] does the work, and is tested there).
 pub fn camera_view(rig: &Rig, feet: Vec3, collision: &collision::Collision) -> (Vec3, Vec3, bool) {
-    let (focus, forward) = camera_focus(rig, feet);
-    let shot = collision.camera(focus, forward, rig.distance, CAMERA_RADIUS);
+    let forward = dir_to_bevy(rig.forward());
+    let right = forward.cross(Vec3::Y).normalize_or_zero();
+    let focus = feet + Vec3::Y * EYE_HEIGHT + right * rig.shoulder;
+    let shot = collision.camera(
+        V3::new(focus.x, focus.y, focus.z),
+        V3::new(forward.x, forward.y, forward.z),
+        rig.distance,
+        CAMERA_RADIUS,
+    );
     if shot.first_person {
         let eye = feet + Vec3::Y * EYE_HEIGHT;
         (eye, eye + forward, true)
     } else {
-        (shot.eye, shot.look, false)
+        let to = |v: V3| Vec3::new(v.x, v.y, v.z);
+        (to(shot.eye), to(shot.look), false)
     }
 }
-
-/// Where the camera stands and what it looks at, in Bevy space, with no
-/// geometry to pull the boom in.
-pub fn camera_pose(rig: &Rig, feet: Vec3) -> (Vec3, Vec3) {
-    let (eye, look, _) = camera_view(rig, feet, &collision::Collision::default());
-    (eye, look)
-}
-
-pub const PLAYER: EntityId = EntityId(1);
 
 /// A conversation camera's pose in Bevy space: the eye, the camera's turn,
 /// and its vertical field of view in degrees (0 when the mark stored none).
@@ -119,148 +123,96 @@ pub const PLAYER: EntityId = EntityId(1);
 /// with +Y up). Game (x, y, z) is Bevy (x, z, −y), a quarter turn about X,
 /// and the camera's own frame takes the same quarter turn.
 pub fn talk_camera(pose: &CameraPose) -> (Vec3, Quat, f32) {
-    let frame = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-    let eye = Vec3::new(pose.eye.x, pose.eye.z, -pose.eye.y);
-    let q = pose.rotation;
-    let turn = Quat::from_xyzw(q.x, q.y, q.z, q.w);
-    (eye, frame * turn, pose.field_of_view)
+    let view = swtor_world::talk::view(pose);
+    let turn = view.turn;
+    (
+        Vec3::from_array(view.eye),
+        Quat::from_xyzw(turn.x, turn.y, turn.z, turn.w),
+        view.field_of_view,
+    )
 }
 
-/// Whether an area can replace the practice arena: it needs a readable
-/// area and an arrival path with at least one point. Missing area data
-/// leaves the practice arena in place.
-pub fn area_in_play(area: Option<&Area>) -> bool {
-    area.is_some_and(|area| area.arrival().is_some())
-}
-
-/// What area play mode reports: the rooms read and the arrival path it
-/// chose. Kept separate from the viewer so the choice is testable.
-pub fn area_play_report(area: &Area) -> String {
-    let rooms = area.rooms.join(", ");
-    match area
-        .arrival()
-        .and_then(|p| p.points.first().map(|point| (p, point)))
-    {
-        Some((path, point)) => {
-            let [x, y, z] = point.position;
-            format!(
-                "area {}: {} rooms [{}]; spawn {} at ({x:.1}, {y:.1}, {z:.1}) heading {:.1} deg",
-                area.name,
-                area.rooms.len(),
-                rooms,
-                path.name,
-                point.rotation[1].to_degrees()
-            )
-        }
-        None => format!(
-            "area {}: {} rooms [{}]; no arrival path",
-            area.name,
-            area.rooms.len(),
-            rooms
+/// Whether an `OPENHERO_OCCLUSION` value leaves the occlusion pass on: only
+/// an explicit `0`, `off`, `false` or `no` turns it off, and a value that is
+/// not set leaves it on. Switched off, every placed prop draws and is
+/// decoded as the area is built, which is how a prop the pass hid wrongly,
+/// or a hitch the first sight of a room caused, is told from everything
+/// else.
+pub fn occlusion_on(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
         ),
     }
 }
 
-/// Placeholder abilities: the slot each sits in on bar 0, and its name.
-pub const DEMO_SLOTS: [&str; 6] = [
-    "demo.strike",
-    "demo.slam",
-    "demo.bleed",
-    "demo.charge",
-    "demo.blast",
-    "demo.kick",
-];
-pub const BASIC_ATTACK: &str = "demo.attack";
+/// The same, as the run's environment has it: `OPENHERO_OCCLUSION`.
+pub fn occlusion_enabled() -> bool {
+    occlusion_on(std::env::var("OPENHERO_OCCLUSION").ok().as_deref())
+}
 
-/// A demo rotation in the priority format players edit.
-pub const DEMO_ROTATION: &str = "discipline demo
-use demo.bleed  if ready, in_range, target_debuff_missing demo.bleeding
-use demo.charge if ready, in_range
-use demo.slam   if ready, in_range, resource_at_least 3
-use demo.strike if ready, in_range
-";
+/// What the occlusion pass has cost this run, for its log line: what the
+/// pass itself takes each frame, and what decoding a prop's maps takes when
+/// the frame first comes to see it.
+#[derive(Debug, Default)]
+pub struct PassCost {
+    per_frame_ms: f32,
+    /// Maps decoded since the area was built, the looks that decoded them,
+    /// what they took in all, and what the last look took.
+    maps: usize,
+    looks: usize,
+    decoding_ms: f64,
+    last_ms: f64,
+}
 
-/// The enemies' abilities, and what each teaches.
-pub const FOE_SLASH: &str = "foe.slash"; // blockable
-pub const FOE_HEAVY: &str = "foe.heavy"; // wound up: block it to stagger
-pub const FOE_BOLT: &str = "foe.bolt"; // blaster fire: blockable
-pub const FOE_ZAP: &str = "foe.zap"; // Force: unblockable, interrupt it
-
-/// The arena: the player, melee and ranged practice enemies that fight
-/// back, placeholder abilities.
-pub fn demo_world() -> (World, Priority) {
-    let mut w = World::default();
-    // Placeholder numbers until the faithful combat model (DESIGN.md, Queue).
-    let mut me = Unit::new(PLAYER, 300_000, [0, 0, 0], false);
-    me.resource = Pool::new(0, 1_000, 0, 0);
-    w.units.push(me);
-    let melee_foes = [(0, 900), (500, 1300), (-600, 1200), (1200, 400)];
-    let ranged_foes = [(-1100, 300), (200, -1000)];
-    for (i, (x, y)) in melee_foes.iter().chain(&ranged_foes).enumerate() {
-        let mut u = Unit::new(EntityId(10 + i as u32), 60_000, [*x, *y, 0], true);
-        u.speed = 12;
-        let ranged = i >= melee_foes.len();
-        u.brain = Some(if ranged {
-            Brain::new(
-                [*x, *y, 0],
-                vec![ability(FOE_ZAP), ability(FOE_BOLT)],
-                1_500,
-            )
+impl PassCost {
+    /// Takes one frame's cost, in milliseconds, into the smoothed figure: a
+    /// tenth of the new sample, so the number reads rather than jitters.
+    pub fn sample(&mut self, ms: f32) {
+        self.per_frame_ms = if self.per_frame_ms == 0.0 {
+            ms
         } else {
-            Brain::new(
-                [*x, *y, 0],
-                vec![ability(FOE_HEAVY), ability(FOE_SLASH)],
-                300,
-            )
-        });
-        w.units.push(u);
+            self.per_frame_ms * 0.9 + ms * 0.1
+        };
     }
-    let melee = 450;
-    let def =
-        |name: &str, damage: i64, range: i32| AbilityDef::instant(ability(name), damage, range);
-    let mut attack = def(BASIC_ATTACK, 600, melee);
-    attack.builds = 50;
-    let mut strike = def("demo.strike", 1_200, melee);
-    strike.builds = 100;
-    let mut slam = def("demo.slam", 4_000, melee);
-    slam.cost = 300;
-    let mut bleed = def("demo.bleed", 500, 1_000);
-    bleed.debuff = Some((ability("demo.bleeding"), 15_000));
-    bleed.attack = Attack::Ranged;
-    bleed.damage_type = DamageType::Internal;
-    let mut charge = def("demo.charge", 2_500, 3_000);
-    charge.cooldown = 15_000;
-    let mut blast = def("demo.blast", 5_000, 3_000);
-    blast.activation = Some(Activation::Cast { ms: 1_500 });
-    blast.attack = Attack::Force;
-    blast.damage_type = DamageType::Kinetic;
-    blast.interruptible = true;
-    let mut kick = def("demo.kick", 300, melee);
-    kick.on_gcd = false;
-    kick.cooldown = 10_000;
-    kick.interrupts = 4_000;
-    // Enemies.
-    let mut slash = def(FOE_SLASH, 900, 350);
-    slash.cooldown = 2_500;
-    let mut heavy = def(FOE_HEAVY, 4_500, 350);
-    heavy.activation = Some(Activation::Cast { ms: 1_400 });
-    heavy.defence = Defence::Staggers;
-    heavy.cooldown = 9_000;
-    let mut bolt = def(FOE_BOLT, 700, 2_000);
-    bolt.attack = Attack::Ranged;
-    bolt.damage_type = DamageType::Energy;
-    bolt.cooldown = 2_000;
-    let mut zap = def(FOE_ZAP, 3_500, 2_000);
-    zap.activation = Some(Activation::Cast { ms: 2_000 });
-    zap.defence = Defence::Unblockable;
-    zap.attack = Attack::Force;
-    zap.damage_type = DamageType::Internal;
-    zap.interruptible = true;
-    zap.cooldown = 12_000;
-    w.abilities = vec![
-        attack, strike, slam, bleed, charge, blast, kick, slash, heavy, bolt, zap,
-    ];
-    (w, rotation::parse(DEMO_ROTATION).expect("demo rotation"))
+
+    /// Records one look that decoded `maps` maps in `ms` milliseconds.
+    pub fn decoded(&mut self, maps: usize, ms: f64) {
+        self.maps += maps;
+        self.looks += 1;
+        self.decoding_ms += ms;
+        self.last_ms = ms;
+    }
+
+    /// The pass's own cost each frame, smoothed, in milliseconds.
+    pub fn per_frame_ms(&self) -> f32 {
+        self.per_frame_ms
+    }
+
+    /// What the maps have cost, or that none has been decoded yet.
+    pub fn decoded_text(&self) -> String {
+        if self.maps == 0 {
+            "0 maps decoded yet".into()
+        } else {
+            format!(
+                "{} maps decoded in {} looks, {:.1} ms in all (last {:.1} ms)",
+                self.maps, self.looks, self.decoding_ms, self.last_ms
+            )
+        }
+    }
+
+    /// The occlusion log line: what the frame makes of the area's props, and
+    /// what that has cost.
+    pub fn line(&self, hidden: usize, in_view: usize, away: usize, structures: usize) -> String {
+        format!(
+            "occlusion: {hidden} of {} placed props hidden ({in_view} in view, {away} off frame; {structures} structures in the grid); pass {:.2} ms/frame smoothed, {}; OPENHERO_OCCLUSION=0 turns it off",
+            hidden + in_view + away,
+            self.per_frame_ms,
+            self.decoded_text()
+        )
+    }
 }
 
 #[cfg(test)]
@@ -280,59 +232,10 @@ mod tests {
     }
 
     #[test]
-    fn a_conversation_camera_becomes_bevys_own() {
-        use swtor_prep::camera::{CameraPose, hook_rotation};
-        use swtor_prep::math::V3;
-        // Looking along the game's forward (+Y) with +Z up: in Bevy that is
-        // the camera's own frame, looking down -Z with +Y up.
-        let pose = CameraPose {
-            eye: V3::new(1.0, 2.0, 0.5),
-            rotation: hook_rotation(V3::Y, V3::Z),
-            field_of_view: 25.0,
-        };
-        let (eye, rotation, fov) = talk_camera(&pose);
-        assert!((eye - Vec3::new(1.0, 0.5, -2.0)).length() < 1e-5, "{eye:?}");
-        let forward = rotation * Vec3::NEG_Z;
-        assert!(forward.dot(Vec3::NEG_Z) > 0.999, "{forward:?}");
-        let up = rotation * Vec3::Y;
-        assert!(up.y > 0.999, "{up:?}");
-        assert!((fov - 25.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn a_turned_conversation_camera_keeps_its_direction() {
-        use swtor_prep::camera::{CameraPose, hook_rotation};
-        use swtor_prep::math::V3;
-        // A mark turned 90 degrees from forward: looking along -X.
-        let look = V3::new(-1.0, 0.0, 0.0);
-        let pose = CameraPose {
-            eye: V3::ZERO,
-            rotation: hook_rotation(look, V3::Z),
-            field_of_view: 0.0,
-        };
-        let (_, rotation, fov) = talk_camera(&pose);
-        // Game -X is Bevy -X, so the camera looks along Bevy's -X.
-        let forward = rotation * Vec3::NEG_Z;
-        assert!(forward.dot(Vec3::NEG_X) > 0.999, "{forward:?}");
-        assert_eq!(fov, 0.0, "a mark with no field of view says so");
-    }
-
-    #[test]
-    fn camera_stands_behind() {
-        let rig = Rig {
-            pitch: 0.0,
-            ..Rig::default()
-        };
-        let (eye, look) = camera_pose(&rig, Vec3::ZERO);
-        assert!(eye.z > 0.0, "behind the character (Bevy's forward is -z)");
-        assert!(look.z < eye.z);
-    }
-
-    #[test]
     fn the_camera_pulls_in_and_becomes_first_person_at_a_wall() {
         use collision::Triangle;
         let wall = |z: f32| {
-            let v = |x: f32, y: f32| Vec3::new(x, y, z);
+            let v = |x: f32, y: f32| V3::new(x, y, z);
             [
                 Triangle::new(v(-4.0, 0.0), v(4.0, 0.0), v(4.0, 3.0)),
                 Triangle::new(v(-4.0, 0.0), v(4.0, 3.0), v(-4.0, 3.0)),
@@ -367,66 +270,55 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_area_or_arrival_keeps_the_practice_arena() {
-        let mut area = Area {
-            rooms: vec!["cockpit".into()],
-            assets: vec![],
-            paths: vec![],
-            name: "ship".into(),
-            id: 5,
-        };
-        assert!(!area_in_play(None));
-        assert!(!area_in_play(Some(&area)), "no arrival path");
-        area.paths.push(fmt_swtor::area::Path {
-            id: 1,
-            name: "Arrival_Jedi_Knight".into(),
-            fqn: String::new(),
-            color: [1.0; 4],
-            circular: false,
-            smooth: false,
-            points: vec![fmt_swtor::area::PathPoint {
-                id: 2,
-                position: [0.0; 3],
-                rotation: [0.0; 3],
-            }],
-        });
-        assert!(area_in_play(Some(&area)));
-    }
-
-    #[test]
-    fn area_report_names_the_spawn_and_every_room() {
-        use fmt_swtor::area::{Path, PathPoint};
-        let area = Area {
-            rooms: vec!["cockpit".into(), "commons".into()],
-            assets: vec![],
-            paths: vec![Path {
-                id: 1,
-                name: "Arrival_Jedi_Knight".into(),
-                fqn: String::new(),
-                color: [1.0; 4],
-                circular: false,
-                smooth: false,
-                points: vec![PathPoint {
-                    id: 2,
-                    position: [12.0, 1.5, -3.0],
-                    rotation: [0.0, std::f32::consts::FRAC_PI_2, 0.0],
-                }],
-            }],
-            name: "ship".into(),
-            id: 5,
-        };
-        let report = area_play_report(&area);
-        assert!(report.contains("Arrival_Jedi_Knight"), "{report}");
-        assert!(report.contains("cockpit, commons"), "{report}");
-        assert!(report.contains("12.0, 1.5, -3.0"), "{report}");
-        assert!(report.contains("90.0 deg"), "{report}");
-    }
-
-    #[test]
-    fn demo_rotation_uses_known_abilities() {
-        let (w, p) = demo_world();
-        for r in &p.rules {
-            assert!(w.ability(r.ability).is_some());
+    fn the_occlusion_switch_is_off_only_when_said_so() {
+        for on in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("on"),
+            Some("true"),
+            Some(" yes "),
+        ] {
+            assert!(occlusion_on(on), "{on:?} leaves the pass on");
         }
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert!(!occlusion_on(Some(off)), "{off} turns the pass off");
+        }
+    }
+
+    #[test]
+    fn the_pass_cost_averages_what_the_frames_took() {
+        let mut cost = PassCost::default();
+        cost.sample(1.0);
+        assert_eq!(cost.per_frame_ms(), 1.0, "the first frame is the figure");
+        cost.sample(2.0);
+        assert!(
+            (cost.per_frame_ms() - 1.1).abs() < 1e-6,
+            "{}",
+            cost.per_frame_ms()
+        );
+    }
+
+    #[test]
+    fn the_occlusion_line_counts_what_it_hid_and_what_it_cost() {
+        let mut cost = PassCost::default();
+        cost.sample(0.5);
+        let line = cost.line(3, 9, 4, 24);
+        assert!(
+            line.contains(
+                "3 of 16 placed props hidden (9 in view, 4 off frame; 24 structures in the grid)"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("pass 0.50 ms/frame smoothed"), "{line}");
+        assert!(line.contains("0 maps decoded yet"), "{line}");
+
+        cost.decoded(12, 30.4);
+        cost.decoded(3, 4.3);
+        let line = cost.line(3, 9, 4, 24);
+        assert!(
+            line.contains("15 maps decoded in 2 looks, 34.7 ms in all (last 4.3 ms)"),
+            "{line}"
+        );
     }
 }

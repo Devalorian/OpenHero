@@ -10,6 +10,8 @@
 //! another bar (a "cross hotbar"), so 4 face buttons x (none, LT, RT, LT+RT)
 //! reach 16 abilities without a mouse.
 
+pub mod options;
+
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

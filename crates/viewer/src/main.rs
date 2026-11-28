@@ -29,6 +29,13 @@
 //!
 //! `OPENHERO_APPEARANCE=<npc.…|npp.…>` dresses a stand-in beside the
 //! mannequin with that NPC's own head, read from the install.
+//!
+//! `OPENHERO_OCCLUSION=0` turns the occlusion pass off: every placed prop
+//! draws and is decoded as the area is built, rather than as the frame comes
+//! to see it. The log counts what the pass hides and times it — the pass's
+//! own cost each frame, and each look that decoded a prop's maps — so a prop
+//! that vanished, or a hitch when a room came into view, can be laid at the
+//! pass's door.
 
 // Bevy's queries spell out their filters; that is how it is meant to read.
 #![allow(clippy::type_complexity)]
@@ -50,6 +57,7 @@ use play::targeting::{self, Candidate, Soft};
 use play::{AbilityId, Aim, EntityId, Intent};
 use sim::{Defence, Event, Refusal, World};
 use swtor_prep::combat::Refused;
+use swtor_world::occlusion::{Box3, Occluder, Occlusion, Sight, View};
 use viewer::options::{KEYBOARD, Menu, Nav, Outcome, PAD, SubtitleStyle, bound};
 use viewer::*;
 
@@ -61,7 +69,9 @@ fn main() {
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
             title: "OpenHero viewer".into(),
-            resolution: (1280, 720).into(),
+            // The shape the occlusion pass judges from as well: `ASPECT`
+            // says how wide over tall, so the window and the report agree.
+            resolution: (play::camera::WINDOW_WIDTH, play::camera::WINDOW_HEIGHT).into(),
             ..default()
         }),
         ..default()
@@ -85,6 +95,7 @@ fn main() {
             aim,
             film,
             sync,
+            occlude,
             talk_pointer,
             hud,
             cursor,
@@ -157,7 +168,7 @@ impl Walk {
         if self.collision.is_empty() {
             world.unit(PLAYER).map(|u| to_bevy(u.position))
         } else {
-            Some(self.motion.feet)
+            Some(area_to_bevy(self.motion.feet))
         }
     }
 
@@ -168,7 +179,7 @@ impl Walk {
             body,
             motion,
         } = self;
-        collision.step(body, motion, delta, dt);
+        collision.step(body, motion, bevy_to_area(delta), dt);
     }
 
     fn jump(&mut self) {
@@ -177,6 +188,16 @@ impl Walk {
             self.motion.grounded = false;
         }
     }
+}
+
+/// The area's axes are Bevy's own (metres, x right, y up, -z forward); the
+/// collision crate keeps them as its own vectors.
+fn area_to_bevy(p: fmt_swtor::math::V3) -> Vec3 {
+    Vec3::new(p.x, p.y, p.z)
+}
+
+fn bevy_to_area(v: Vec3) -> fmt_swtor::math::V3 {
+    fmt_swtor::math::V3::new(v.x, v.y, v.z)
 }
 
 /// Where a combat style's control schemes are saved: keyboard first, pad
@@ -384,6 +405,42 @@ struct Spin;
 struct Reticle;
 #[derive(Component)]
 struct TargetMarker;
+
+/// A placed prop the frame may hide, with the box it fills: the grid rasters
+/// it when it is solid enough to hide others, and tests it on itself.
+#[derive(Component)]
+struct AreaProp {
+    bounds: Box3,
+    occluder: Option<Occluder>,
+}
+
+/// The material a placed prop names, read and decoded the first time the
+/// prop comes into view. An area's props are not all decoded up front, so a
+/// room the player never enters costs no texels.
+#[derive(Component)]
+struct Reveal(String);
+
+/// An area's install and the materials decoded for it so far, for the props
+/// that come into view after it is assembled.
+#[derive(Resource)]
+struct AreaMaterials {
+    install: tor_vfs::Install,
+    library: viewer::materials::Library,
+    /// What the log line last said, so it is only rewritten when the library
+    /// has decoded something new.
+    reported: usize,
+    /// Whether the occlusion pass runs: `OPENHERO_OCCLUSION=0` turns it off.
+    enabled: bool,
+    /// What the pass last made of the frame — hidden, in view, off frame —
+    /// so its log line is only rewritten when the count changes.
+    counts: (usize, usize, usize),
+    /// What the pass and the first-sight decoding have cost so far.
+    cost: viewer::PassCost,
+    /// When the log line was last written: a figure that changes every
+    /// frame is no easier to read than none, so it is rewritten twice a
+    /// second besides when something changes.
+    last_report: std::time::Instant,
+}
 
 struct Talk {
     walk: viewer::talk::Walk,
@@ -665,15 +722,15 @@ fn show_area(
                 *const fmt_swtor::gr2::Model,
                 Vec<viewer::collision::Triangle>,
             > = Default::default();
-            for p in &placed {
+            for placement in &placed {
                 let triangles = geometry
-                    .entry(std::rc::Rc::as_ptr(&p.model))
-                    .or_insert_with(|| viewer::collision::from_model(&p.model));
+                    .entry(std::rc::Rc::as_ptr(&placement.model))
+                    .or_insert_with(|| viewer::collision::from_model(&placement.model));
                 walk.collision.add_placed(
                     triangles.as_slice(),
-                    Vec3::from(p.position),
-                    viewer::model::placement_rotation(p.rotation),
-                    Vec3::from(p.scale),
+                    fmt_swtor::math::V3::from_array(placement.position),
+                    swtor_world::spawners::placement_turn(placement.rotation),
+                    fmt_swtor::math::V3::from_array(placement.scale),
                 );
             }
             if let Some(point) = area_play.area.arrival().and_then(|p| p.points.first()) {
@@ -682,35 +739,66 @@ fn show_area(
                 if let Some(player) = game.world.units.iter_mut().find(|u| u.id == PLAYER) {
                     player.position = sim;
                 }
-                walk.motion.feet = at;
+                walk.motion.feet = bevy_to_area(at);
             }
             let grey = materials.add(StandardMaterial {
                 base_color: Color::srgb(0.7, 0.7, 0.72),
                 perceptual_roughness: 0.8,
                 ..default()
             });
+            // One library for the whole area, so a texture shared by many
+            // placements is decoded once and a missing one is named once.
+            let mut library = viewer::materials::Library::default();
+            // The parts of every placement, decided once in the shared crate:
+            // the viewer draws them, `tor occlusion` tests the same boxes, so
+            // the report and the run agree part for part.
+            let parts = viewer::model::placed_parts(&install, &placed);
+            let (total, mut solids) = (parts.len(), 0);
+            let occlusion = viewer::occlusion_enabled();
             let mut handles: std::collections::HashMap<
                 *const fmt_swtor::gr2::Model,
                 Vec<Handle<Mesh>>,
             > = Default::default();
-            let mut parts = 0;
-            for p in &placed {
-                let key = std::rc::Rc::as_ptr(&p.model);
-                let hs = handles.entry(key).or_insert_with(|| {
-                    viewer::model::meshes(&p.model)
-                        .into_iter()
-                        .map(|(_, m)| meshes.add(m))
-                        .collect()
-                });
-                for h in hs.iter() {
-                    parts += 1;
+            for part in &parts {
+                let placement = &placed[part.placement];
+                let hs = handles
+                    .entry(std::rc::Rc::as_ptr(&placement.model))
+                    .or_insert_with(|| {
+                        viewer::model::submeshes(&placement.model)
+                            .into_iter()
+                            .map(|drawn| meshes.add(drawn.mesh))
+                            .collect()
+                    });
+                solids += usize::from(part.occluder.is_some());
+                let transform = Transform::from_translation(Vec3::from(placement.position))
+                    .with_rotation(viewer::model::placement_rotation(placement.rotation))
+                    .with_scale(Vec3::from(placement.scale));
+                if !occlusion {
+                    // The pass off: drawn and decoded as the area is built,
+                    // exactly as it was before the pass existed.
+                    let material = part
+                        .material
+                        .as_deref()
+                        .and_then(|name| library.named(&install, name, &mut materials, &mut images))
+                        .unwrap_or_else(|| grey.clone());
                     commands.spawn((
-                        Mesh3d(h.clone()),
-                        MeshMaterial3d(grey.clone()),
-                        Transform::from_translation(Vec3::from(p.position))
-                            .with_rotation(viewer::model::placement_rotation(p.rotation))
-                            .with_scale(Vec3::from(p.scale)),
+                        Mesh3d(hs[part.index].clone()),
+                        MeshMaterial3d(material),
+                        transform,
                     ));
+                    continue;
+                }
+                let mut spawned = commands.spawn((
+                    Mesh3d(hs[part.index].clone()),
+                    MeshMaterial3d(grey.clone()),
+                    transform,
+                    AreaProp {
+                        bounds: part.bounds,
+                        occluder: part.occluder,
+                    },
+                ));
+                if let Some(name) = &part.material {
+                    spawned.insert(Reveal(name.clone()));
                 }
             }
             match viewer::model::area_spawners(&install, &id) {
@@ -756,52 +844,70 @@ fn show_area(
                         .map(|set| std::sync::Arc::new((**set).clone()));
                     let mut heads = 0;
                     let head_index = viewer::appearance::head_index(&install);
+                    if let Err(e) = &head_index {
+                        game.log.push(format!("appearance: head index: {e}"));
+                    }
+                    // The same walk `tor coverage` reports: every creature
+                    // spawner tried once, and the ones that reach no head
+                    // named rather than quietly left as a stand-in.
+                    let resolved = viewer::appearance::creature_heads(
+                        &install,
+                        &catalog,
+                        head_index.as_ref().ok(),
+                        &spawners,
+                    );
+                    for problem in &resolved.unresolved {
+                        game.log.push(format!("appearance {problem}"));
+                    }
+                    if !resolved.unresolved.is_empty() {
+                        game.log.push(format!(
+                            "spawners with no head: {}",
+                            viewer::appearance::listed(&resolved.unresolved)
+                        ));
+                    }
+                    let by_name: std::collections::HashMap<&str, &viewer::appearance::Head> =
+                        resolved
+                            .resolved
+                            .iter()
+                            .map(|(name, head)| (name.as_str(), head))
+                            .collect();
                     for spawner in &spawners {
                         if spawner.kind != viewer::model::SpawnerKind::Creature {
                             continue;
                         }
-                        let head =
-                            viewer::appearance::appearance_for_spawner(&install, &catalog, spawner)
-                                .and_then(|appearance| match &head_index {
-                                    Ok(index) => {
-                                        fmt_swtor::appearance::head_from(&appearance, index)
+                        let head = by_name
+                            .get(spawner.name.as_str())
+                            .copied()
+                            .and_then(|head| {
+                                match head_assets(
+                                    &install,
+                                    head,
+                                    &mut library,
+                                    &mut meshes,
+                                    &mut materials,
+                                    &mut images,
+                                ) {
+                                    Ok(assets) => {
+                                        let material = head
+                                            .material
+                                            .as_deref()
+                                            .map(file_name)
+                                            .unwrap_or("no material");
+                                        game.log.push(format!(
+                                            "appearance {}: {} head {} ({material})",
+                                            spawner.name,
+                                            head.body_type,
+                                            file_name(&head.mesh)
+                                        ));
+                                        heads += 1;
+                                        Some(assets)
                                     }
-                                    Err(e) => Err(e.clone()),
-                                })
-                                .map_err(|e| {
-                                    game.log.push(format!("appearance {}: {e}", spawner.name));
-                                })
-                                .ok()
-                                .and_then(|head| {
-                                    match head_assets(
-                                        &install,
-                                        &head,
-                                        &mut meshes,
-                                        &mut materials,
-                                        &mut images,
-                                    ) {
-                                        Ok(assets) => {
-                                            let material = head
-                                                .material
-                                                .as_deref()
-                                                .map(file_name)
-                                                .unwrap_or("no material");
-                                            game.log.push(format!(
-                                                "appearance {}: {} head {} ({material})",
-                                                spawner.name,
-                                                head.body_type,
-                                                file_name(&head.mesh)
-                                            ));
-                                            heads += 1;
-                                            Some(assets)
-                                        }
-                                        Err(e) => {
-                                            game.log
-                                                .push(format!("appearance {}: {e}", spawner.name));
-                                            None
-                                        }
+                                    Err(e) => {
+                                        game.log.push(format!("appearance {}: {e}", spawner.name));
+                                        None
                                     }
-                                });
+                                }
+                            });
                         spawn_area_npc(
                             &mut commands,
                             &mut meshes,
@@ -821,8 +927,24 @@ fn show_area(
                 }
                 Err(e) => game.log.push(format!("area {id}: spawners: {e}")),
             }
+            if occlusion {
+                game.log.push(format!(
+                    "materials: props decode as they come into view (props at {} px, heads at {} px); tor materials {id} prices the whole area",
+                    viewer::materials::PROP_MAX_SIDE,
+                    viewer::materials::HEAD_MAX_SIDE
+                ));
+                game.log.push(format!(
+                    "occlusion: on; {solids} of {total} placed parts are solid enough to hide what stands behind them; OPENHERO_OCCLUSION=0 turns the pass off"
+                ));
+            } else {
+                game.log.push(library.report());
+                game.log.push(
+                    "occlusion: off (OPENHERO_OCCLUSION=0); every placed prop draws and is decoded up front"
+                        .into(),
+                );
+            }
             game.log.push(format!(
-                "area {}: {} rooms, {} models placed ({parts} meshes); {} not drawn",
+                "area {}: {} rooms, {} models placed ({total} parts); {} not drawn",
                 area.name,
                 area.rooms.len(),
                 placed.len(),
@@ -834,7 +956,153 @@ fn show_area(
                 walk.collision.len()
             ));
             commands.insert_resource(walk);
+            commands.insert_resource(AreaMaterials {
+                install,
+                library,
+                reported: 0,
+                enabled: occlusion,
+                counts: (0, 0, 0),
+                cost: viewer::PassCost::default(),
+                last_report: std::time::Instant::now(),
+            });
         }
+    }
+}
+
+/// Hides the props the frame cannot see, and decodes the ones it can.
+///
+/// Bevy culls what is off screen and draws everything else, so without this
+/// the far side of every bulkhead and every room not yet walked into draws
+/// its props and decoded their textures. Here the frame's solid props are
+/// rastered into a small depth grid, and a prop the grid covers whole is set
+/// `Hidden`; a prop that comes into view for the first time has its material
+/// read and decoded then, never earlier.
+///
+/// The grid is rebuilt every frame because it pictures one view: testing
+/// next frame's props against last frame's grid would hide what that view
+/// could not have covered. The first sight of a prop reads and decodes its
+/// maps then, which is a hitch the other way round pays for every room in
+/// the area whether the player walks into it or not.
+fn occlude(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut area: Option<ResMut<AreaMaterials>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    camera: Query<(&Transform, &Projection), With<MainCamera>>,
+    mut props: Query<(Entity, &AreaProp, &mut Visibility, Option<&Reveal>)>,
+) {
+    let started = std::time::Instant::now();
+    let (Ok((transform, projection)), Some(area)) = (camera.single(), area.as_mut()) else {
+        return;
+    };
+    if !area.enabled {
+        return;
+    }
+    let Projection::Perspective(perspective) = projection else {
+        return;
+    };
+    let rotation = transform.rotation;
+    let view = View {
+        eye: transform.translation.to_array(),
+        right: (rotation * Vec3::X).to_array(),
+        up: (rotation * Vec3::Y).to_array(),
+        forward: (rotation * Vec3::NEG_Z).to_array(),
+        fov_y: perspective.fov.to_degrees(),
+        aspect: perspective.aspect_ratio,
+    };
+    let mut grid = Occlusion::new(view, swtor_world::occlusion::COLUMNS);
+    // Only a prop covering a good part of the frame can hide anything worth
+    // the work, and only the biggest of those are rastered. `tor occlusion`
+    // chooses with the same function, so it names the same structures.
+    let boxes: Vec<(Box3, Option<Occluder>)> = props
+        .iter()
+        .map(|(_, prop, _, _)| (prop.bounds, prop.occluder))
+        .collect();
+    for at in swtor_world::occlusion::occluders_in_frame(&view, &boxes) {
+        if let Some(occluder) = boxes[at].1 {
+            grid.add(&occluder);
+        }
+    }
+    let AreaMaterials {
+        install,
+        library,
+        reported,
+        counts,
+        cost,
+        last_report,
+        ..
+    } = &mut **area;
+    let mut decoded = false;
+    let mut decoding = std::time::Duration::ZERO;
+    let mut decoded_maps = 0;
+    let (mut hidden, mut in_view, mut away) = (0, 0, 0);
+    for (entity, prop, mut visibility, reveal) in &mut props {
+        match grid.sight(&prop.bounds) {
+            Sight::Hidden => {
+                hidden += 1;
+                *visibility = Visibility::Hidden;
+            }
+            Sight::Visible => {
+                in_view += 1;
+                *visibility = Visibility::Inherited;
+                if let Some(Reveal(name)) = reveal {
+                    // What the look costs and what it decoded, so a hitch at
+                    // a room's first sight has a figure in the log.
+                    let before = library.textures_read();
+                    let look = std::time::Instant::now();
+                    if let Some(material) =
+                        library.named(install, name, &mut materials, &mut images)
+                    {
+                        commands.entity(entity).insert(MeshMaterial3d(material));
+                    }
+                    decoding += look.elapsed();
+                    decoded_maps += library.textures_read() - before;
+                    commands.entity(entity).remove::<Reveal>();
+                    decoded = true;
+                }
+            }
+            Sight::OutOfFrame => {
+                away += 1;
+                *visibility = Visibility::Inherited;
+            }
+        }
+    }
+    if decoded && library.textures_read() != *reported {
+        *reported = library.textures_read();
+        log_line(&mut game, "materials: ", library.report());
+    }
+    // Everything the frame took but the decoding is the pass itself.
+    let pass = started.elapsed().saturating_sub(decoding);
+    cost.sample(pass.as_secs_f32() * 1000.0);
+    if decoded_maps > 0 {
+        cost.decoded(decoded_maps, decoding.as_secs_f64() * 1000.0);
+    }
+    // The line is rewritten when the counts change, when a look decoded
+    // something, and twice a second besides, so the cost can be read while
+    // playing without a new string every frame.
+    let now = (hidden, in_view, away);
+    if now != *counts
+        || decoded_maps > 0
+        || started.duration_since(*last_report).as_secs_f32() >= 0.5
+    {
+        *counts = now;
+        *last_report = started;
+        log_line(
+            &mut game,
+            "occlusion: ",
+            cost.line(hidden, in_view, away, grid.occluders()),
+        );
+    }
+}
+
+/// Writes `line` over the last log line starting with `prefix`, or adds it:
+/// a count that keeps changing is read where it stands rather than scrolling
+/// the log away.
+fn log_line(game: &mut Game, prefix: &str, line: String) {
+    match game.log.iter().rposition(|line| line.starts_with(prefix)) {
+        Some(at) => game.log[at] = line,
+        None => game.log.push(line),
     }
 }
 
@@ -855,6 +1123,7 @@ fn file_name(path: &str) -> &str {
 fn head_assets(
     install: &tor_vfs::Install,
     head: &viewer::appearance::Head,
+    library: &mut viewer::materials::Library,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
@@ -887,27 +1156,23 @@ fn head_assets(
                 .map(|(_, mesh)| meshes.add(mesh)),
         );
     }
-    let mut material = StandardMaterial {
-        base_color: Color::srgb(0.62, 0.5, 0.44),
-        perceptual_roughness: 0.75,
-        ..default()
-    };
-    if let Some(path) = &head.material
-        && let Ok(bytes) = read(path)
-        && let Ok(text) = std::str::from_utf8(&bytes)
-        && let Ok(mat) = fmt_swtor::mat::Material::read(text)
-        && let Some(diffuse) = mat.diffuse()
-    {
-        let texture = fmt_swtor::mat::full_path(diffuse);
-        if let Ok(bytes) = read(&texture)
-            && let Ok(image) = viewer::dds::image(&bytes)
-        {
-            material.base_color_texture = Some(images.add(image));
-        }
-    }
+    // The head's own material, through the same library the area's props
+    // use, so its textures, gloss, cut-outs and two-sided faces come with
+    // it. A material the install does not have leaves the stand-in skin.
+    let material = head
+        .material
+        .as_deref()
+        .and_then(|path| library.at(install, path, materials, images))
+        .unwrap_or_else(|| {
+            materials.add(StandardMaterial {
+                base_color: Color::srgb(0.62, 0.5, 0.44),
+                perceptual_roughness: 0.75,
+                ..default()
+            })
+        });
     Ok(HeadAssets {
         meshes: pieces,
-        material: materials.add(material),
+        material,
     })
 }
 
@@ -932,7 +1197,7 @@ fn spawn_area_npc(
         let root = commands
             .spawn((
                 Transform::from_translation(Vec3::from(spawner.position))
-                    .with_rotation(spawner.rotation),
+                    .with_rotation(viewer::model::bevy_turn(spawner.rotation)),
                 Visibility::Inherited,
                 AreaNpc,
             ))
@@ -952,7 +1217,7 @@ fn spawn_area_npc(
     commands
         .spawn((
             Transform::from_translation(Vec3::from(spawner.position))
-                .with_rotation(spawner.rotation),
+                .with_rotation(viewer::model::bevy_turn(spawner.rotation)),
             Visibility::Inherited,
             AreaNpc,
         ))
@@ -1021,7 +1286,7 @@ fn spawn_placeable_marker(
     commands
         .spawn((
             Transform::from_translation(Vec3::from(spawner.position))
-                .with_rotation(spawner.rotation),
+                .with_rotation(viewer::model::bevy_turn(spawner.rotation)),
             Visibility::Inherited,
         ))
         .with_children(|p| {
@@ -1399,7 +1664,8 @@ fn spawn_dressed_standin(
             .map(file_name)
             .unwrap_or("no material")
     ));
-    match head_assets(&install, &head, meshes, materials, images) {
+    let mut library = viewer::materials::Library::default();
+    match head_assets(&install, &head, &mut library, meshes, materials, images) {
         Ok(assets) => {
             let body = commands
                 .spawn((
@@ -1521,6 +1787,13 @@ fn setup(
     let area_mode = area_play.is_some();
     commands.spawn((
         Camera3d::default(),
+        // The pass judges props from `play`'s frame, and `tor occlusion`
+        // reads the same one: said out loud rather than left to Bevy's
+        // default, so the two cannot drift.
+        Projection::Perspective(PerspectiveProjection {
+            fov: FOV_Y.to_radians(),
+            ..default()
+        }),
         Tonemapping::Reinhard,
         Transform::from_xyz(0.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
         MainCamera,
@@ -2290,15 +2563,15 @@ fn step(mut game: ResMut<Game>, mut walk: ResMut<Walk>, time: Res<Time<Fixed>>) 
     // The sim moves the player in the plane; the area decides how much of
     // that it allows, and where the floor is under the feet.
     if let Some(at) = g.world.unit(PLAYER).map(|u| u.position) {
+        let here = to_bevy(at);
         if walk.collision.is_empty() {
-            walk.motion.feet = to_bevy(at);
+            walk.motion.feet = bevy_to_area(here);
         } else {
-            let from = before.unwrap_or(at);
-            let delta = Vec3::new((at[0] - from[0]) as f32, 0.0, -(at[1] - from[1]) as f32) * 0.01;
+            let delta = here - to_bevy(before.unwrap_or(at));
             if delta.length() > 2.0 {
                 // A respawn or a teleport: the capsule goes with it.
                 walk.motion = viewer::collision::Motion {
-                    feet: to_bevy(at),
+                    feet: bevy_to_area(here),
                     ..Default::default()
                 };
             } else {
@@ -2516,7 +2789,7 @@ fn set_fov(projection: &mut Projection, degrees: f32) {
     let want = if degrees > 1.0 {
         degrees.to_radians()
     } else {
-        PerspectiveProjection::default().fov
+        FOV_Y.to_radians()
     };
     if let Projection::Perspective(p) = projection
         && (p.fov - want).abs() > 1e-4

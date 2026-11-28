@@ -269,3 +269,76 @@ fn posing_with_rest_keys_gives_the_rest_pose_and_turns_carry_down() {
     let at = turned[1][3];
     assert!((at[0] + 2.0).abs() < 1e-5 && at[1].abs() < 1e-5, "{at:?}");
 }
+
+/// A mesh of three faces, with one vertex per index so a face's indices
+/// read back as its own numbers.
+fn three_faces(pieces: Vec<Piece>) -> Mesh {
+    Mesh {
+        name: "floor".into(),
+        vertex_size: 24,
+        vertices: (0..9)
+            .map(|i| Vertex {
+                position: [i as f32, 0.0, 0.0],
+                ..Default::default()
+            })
+            .collect(),
+        indices: (0..9).collect(),
+        pieces,
+        bones: vec![],
+    }
+}
+
+fn piece(first_face: u32, faces: u32, material: Option<u32>) -> Piece {
+    Piece {
+        first_face,
+        faces,
+        material,
+        bounds: Default::default(),
+    }
+}
+
+#[test]
+fn submeshes_group_faces_by_their_pieces_material() {
+    let mesh = three_faces(vec![piece(0, 2, Some(0)), piece(2, 1, Some(1))]);
+    let submeshes = mesh.submeshes();
+    assert_eq!(submeshes.len(), 2);
+    assert_eq!(submeshes[0].material, Some(0));
+    assert_eq!(submeshes[0].indices, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(submeshes[1].material, Some(1));
+    assert_eq!(submeshes[1].indices, vec![6, 7, 8]);
+
+    // Neighbouring pieces of one material are one group.
+    let joined = three_faces(vec![piece(0, 1, Some(2)), piece(1, 2, Some(2))]);
+    let submeshes = joined.submeshes();
+    assert_eq!(submeshes.len(), 1);
+    assert_eq!(submeshes[0].indices.len(), 9);
+
+    // A mesh with no pieces is one group with no material.
+    let bare = three_faces(vec![]).submeshes();
+    assert_eq!(bare.len(), 1);
+    assert_eq!(bare[0].material, None);
+    assert_eq!(bare[0].indices.len(), 9);
+}
+
+#[test]
+fn submeshes_keep_every_face_once_when_pieces_are_wrong() {
+    // The piece starts at face 1 and claims five faces of a three-face mesh.
+    let mesh = three_faces(vec![piece(1, 5, Some(0))]);
+    let submeshes = mesh.submeshes();
+    assert_eq!(submeshes.len(), 2);
+    assert_eq!(submeshes[0].material, None, "face 0 lies outside it");
+    assert_eq!(submeshes[0].indices, vec![0, 1, 2]);
+    assert_eq!(submeshes[1].material, Some(0));
+    assert_eq!(submeshes[1].indices, vec![3, 4, 5, 6, 7, 8]);
+
+    // Nothing to draw gives no groups.
+    assert!(three_faces(vec![]).with_no_faces().submeshes().is_empty());
+}
+
+impl Mesh {
+    /// The mesh with its faces removed, for checking the empty case.
+    fn with_no_faces(mut self) -> Mesh {
+        self.indices.clear();
+        self
+    }
+}

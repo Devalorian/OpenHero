@@ -1,0 +1,628 @@
+//! The options screen's model: rows, the cursor, adjusting values and
+//! rebinding by "press the new button". No drawing here, so it is tested
+//! without a window; the viewer draws `lines` and feeds `nav` and `capture`.
+//!
+//! Profiles: index 0 is keyboard and mouse, index 1 the gamepad.
+
+use crate::{Action, Modifiers, Profile, Source};
+
+pub const KEYBOARD: usize = 0;
+pub const PAD: usize = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Row {
+    /// SWTOR's own combat, or the opt-in action style.
+    Style,
+    MouseSpeed,
+    StickSpeed,
+    DeadZone,
+    InvertY,
+    /// Subtitles above the wheel (or at the bottom of the screen).
+    SubtitlesAbove,
+    /// Subtitle text size, 0.8 to 1.6 times.
+    SubtitleSize,
+    /// Opacity of the subtitle backing, 0 to 0.8.
+    SubtitleBackground,
+    /// One of [`SPEAKER_COLOURS`].
+    SpeakerColour,
+    /// A binding: the action on the keyboard, the action on the pad
+    /// (bars are numbered differently on each), and its label.
+    Bind(Action, Action, &'static str),
+    Reset,
+}
+
+pub const ROWS: &[Row] = &[
+    Row::Style,
+    Row::MouseSpeed,
+    Row::StickSpeed,
+    Row::DeadZone,
+    Row::InvertY,
+    Row::SubtitlesAbove,
+    Row::SubtitleSize,
+    Row::SubtitleBackground,
+    Row::SpeakerColour,
+    Row::Bind(Action::Attack, Action::Attack, "Attack (hold)"),
+    Row::Bind(Action::Block, Action::Block, "Block (hold)"),
+    Row::Bind(Action::Dodge, Action::Dodge, "Dodge"),
+    Row::Bind(Action::Rotation, Action::Rotation, "One-button rotation"),
+    Row::Bind(slot(0, 0), slot(0, 0), "Ability 1"),
+    Row::Bind(slot(0, 1), slot(0, 1), "Ability 2"),
+    Row::Bind(slot(0, 2), slot(0, 2), "Ability 3"),
+    Row::Bind(slot(0, 3), slot(0, 3), "Ability 4"),
+    // The keyboard's bar has 12 slots; the pad's bars 4 each.
+    Row::Bind(slot(0, 4), slot(1, 0), "Ability 5"),
+    Row::Bind(slot(0, 5), slot(1, 1), "Ability 6 (kick)"),
+    Row::Bind(Action::LockTarget, Action::LockTarget, "Lock target"),
+    Row::Bind(Action::TargetNext, Action::TargetNext, "Next target"),
+    Row::Bind(
+        Action::TargetPrevious,
+        Action::TargetPrevious,
+        "Previous target",
+    ),
+    Row::Bind(
+        Action::ToggleActionCamera,
+        Action::ToggleActionCamera,
+        "Action camera on/off",
+    ),
+    Row::Bind(Action::Sprint, Action::Sprint, "Sprint"),
+    Row::Bind(Action::Interact, Action::Interact, "Interact"),
+    Row::Reset,
+];
+
+const fn slot(bar: u8, slot: u8) -> Action {
+    Action::Slot { bar, slot }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nav {
+    Up,
+    Down,
+    Left,
+    Right,
+    Select,
+    Back,
+}
+
+/// Presets for the speaker's name; a colour picker would be a separate
+/// screen, and these cover the readable choices.
+pub const SPEAKER_COLOURS: [(&str, [f32; 3]); 4] = [
+    ("gold", [0.95, 0.80, 0.35]),
+    ("white", [0.93, 0.95, 0.98]),
+    ("cyan", [0.55, 0.85, 1.00]),
+    ("amber", [1.00, 0.62, 0.30]),
+];
+
+/// How conversation subtitles are drawn, saved beside the controls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubtitleStyle {
+    /// Above the reply wheel; false keeps them at the bottom.
+    pub above: bool,
+    /// Text size multiplier.
+    pub scale: f32,
+    /// Opacity of the dark backing behind the text.
+    pub background: f32,
+    /// Index into [`SPEAKER_COLOURS`].
+    pub speaker: usize,
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self {
+            above: true,
+            scale: 1.0,
+            background: 0.0,
+            speaker: 0,
+        }
+    }
+}
+
+impl SubtitleStyle {
+    pub fn speaker_name(self) -> &'static str {
+        SPEAKER_COLOURS[self.speaker.min(SPEAKER_COLOURS.len() - 1)].0
+    }
+
+    pub fn speaker_rgb(self) -> [f32; 3] {
+        SPEAKER_COLOURS[self.speaker.min(SPEAKER_COLOURS.len() - 1)].1
+    }
+
+    /// One line per setting, for the `subtitles.txt` file.
+    pub fn to_text(self) -> String {
+        format!(
+            "above {}\nscale {:.2}\nbackground {:.2}\nspeaker {}\n",
+            u8::from(self.above),
+            self.scale,
+            self.background,
+            self.speaker
+        )
+    }
+
+    /// Reads what [`SubtitleStyle::to_text`] writes; anything missing or
+    /// out of range keeps the default.
+    pub fn from_text(text: &str) -> Self {
+        let mut out = Self::default();
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let (Some(key), Some(value)) = (words.next(), words.next()) else {
+                continue;
+            };
+            match key {
+                "above" => out.above = value == "1" || value == "true",
+                "scale" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        out.scale = (v.clamp(0.8, 1.6) * 10.0).round() / 10.0;
+                    }
+                }
+                "background" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        out.background = (v.clamp(0.0, 0.8) * 100.0).round() / 100.0;
+                    }
+                }
+                "speaker" => {
+                    if let Ok(v) = value.parse::<usize>() {
+                        out.speaker = v.min(SPEAKER_COLOURS.len() - 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Menu {
+    pub open: bool,
+    pub cursor: usize,
+    /// Waiting for a key or button for the binding on this row.
+    pub awaiting: Option<usize>,
+    /// A line to show under the rows (what last changed, or a problem).
+    pub note: String,
+    /// Something changed since the menu opened: save on close.
+    pub dirty: bool,
+    /// The opt-in action style is on (the viewer keeps this in step).
+    pub action_style: bool,
+    /// Subtitle placement, size, backing and speaker colour.
+    pub subtitle: SubtitleStyle,
+}
+
+/// What a navigation did, for the viewer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Stay,
+    Closed,
+    /// The combat style was switched: the viewer swaps rules, camera and
+    /// controls (each style keeps its own saved controls).
+    StyleChanged,
+}
+
+fn step(v: &mut f32, by: f32, lo: f32, hi: f32) {
+    *v = ((*v + by).clamp(lo, hi) * 100.0).round() / 100.0;
+}
+
+impl Menu {
+    pub fn toggle(&mut self) {
+        self.open = !self.open;
+        self.awaiting = None;
+        self.note.clear();
+    }
+
+    pub fn nav(&mut self, n: Nav, profiles: &mut [Profile]) -> Outcome {
+        if self.awaiting.is_some() {
+            if n == Nav::Back {
+                self.awaiting = None;
+                self.note = "Rebinding cancelled.".into();
+            }
+            return Outcome::Stay;
+        }
+        let sign = match n {
+            Nav::Left => -1.0,
+            Nav::Right => 1.0,
+            _ => 0.0,
+        };
+        match n {
+            Nav::Up => self.cursor = (self.cursor + ROWS.len() - 1) % ROWS.len(),
+            Nav::Down => self.cursor = (self.cursor + 1) % ROWS.len(),
+            Nav::Back => {
+                self.open = false;
+                return Outcome::Closed;
+            }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::Style => {
+                self.action_style = !self.action_style;
+                self.note = if self.action_style {
+                    "Action style: action camera, aiming, block and stagger. Not in the original."
+                        .into()
+                } else {
+                    "SWTOR style: the original's combat.".into()
+                };
+                return Outcome::StyleChanged;
+            }
+            Nav::Left | Nav::Right => {
+                match ROWS[self.cursor] {
+                    Row::MouseSpeed => {
+                        step(&mut profiles[KEYBOARD].mouse_speed, 0.1 * sign, 0.1, 5.0)
+                    }
+                    Row::StickSpeed => step(&mut profiles[PAD].look_speed, 0.25 * sign, 0.5, 8.0),
+                    Row::DeadZone => step(&mut profiles[PAD].dead_zone, 0.01 * sign, 0.0, 0.5),
+                    Row::InvertY => {
+                        let v = !profiles[KEYBOARD].invert_y;
+                        profiles.iter_mut().for_each(|p| p.invert_y = v);
+                    }
+                    Row::SubtitlesAbove => self.subtitle.above = !self.subtitle.above,
+                    Row::SubtitleSize => {
+                        step(&mut self.subtitle.scale, 0.1 * sign, 0.8, 1.6);
+                    }
+                    Row::SubtitleBackground => {
+                        step(&mut self.subtitle.background, 0.05 * sign, 0.0, 0.8);
+                    }
+                    Row::SpeakerColour => {
+                        let n = SPEAKER_COLOURS.len();
+                        self.subtitle.speaker = (self.subtitle.speaker as isize + sign as isize)
+                            .rem_euclid(n as isize)
+                            as usize;
+                    }
+                    _ => return Outcome::Stay,
+                }
+                self.dirty = true;
+            }
+            Nav::Select => match ROWS[self.cursor] {
+                Row::Bind(_, _, label) => {
+                    self.awaiting = Some(self.cursor);
+                    self.note =
+                        format!("Press a key or pad button for {label} (Esc / Start cancels).");
+                }
+                Row::InvertY | Row::Style | Row::SubtitlesAbove | Row::SpeakerColour => {
+                    return self.nav(Nav::Right, profiles);
+                }
+                Row::Reset => {
+                    let (keys, pad) = defaults(self.action_style);
+                    profiles[KEYBOARD] = keys;
+                    profiles[PAD] = pad;
+                    self.dirty = true;
+                    self.note = "Controls reset to the defaults.".into();
+                }
+                _ => {}
+            },
+        }
+        Outcome::Stay
+    }
+
+    /// The key or button pressed while awaiting one. Keyboard and mouse
+    /// rebind the keyboard scheme, pad buttons the pad scheme (with any bar
+    /// modifier held). Returns true if it was taken.
+    pub fn capture(&mut self, source: Source, held: Modifiers, profiles: &mut [Profile]) -> bool {
+        let Some(row) = self.awaiting.take() else {
+            return false;
+        };
+        let Row::Bind(keys, pad, _) = ROWS[row] else {
+            return false;
+        };
+        let (i, when, action) = match source {
+            Source::Pad(_) => (PAD, held, pad),
+            _ => (KEYBOARD, Modifiers::default(), keys),
+        };
+        let replaced = profiles[i].rebind(action, source.clone(), when);
+        self.dirty = true;
+        self.note = match replaced {
+            Some(old) if old != action => format!(
+                "{} is now {}; it was {} (now unbound).",
+                source_name(&source),
+                action.to_text(),
+                old.to_text()
+            ),
+            _ => format!("{} is now {}.", source_name(&source), action.to_text()),
+        };
+        true
+    }
+
+    /// The screen as text lines, the cursor marked.
+    pub fn lines(&self, profiles: &[Profile]) -> Vec<String> {
+        let mut out = vec![
+            "OPTIONS   (arrows / D-pad move, left-right change, Enter / A rebind, Esc / B close)"
+                .into(),
+            String::new(),
+        ];
+        for (i, row) in ROWS.iter().enumerate() {
+            let mark = if i == self.cursor { ">" } else { " " };
+            let text = match row {
+                Row::Style => format!(
+                    "Combat style           < {} >",
+                    if self.action_style {
+                        "Action (opt-in)"
+                    } else {
+                        "SWTOR (original)"
+                    }
+                ),
+                Row::MouseSpeed => format!(
+                    "Mouse sensitivity      < {:.1} >",
+                    profiles[KEYBOARD].mouse_speed
+                ),
+                Row::StickSpeed => {
+                    format!("Stick look speed       < {:.2} >", profiles[PAD].look_speed)
+                }
+                Row::DeadZone => {
+                    format!("Stick dead zone        < {:.2} >", profiles[PAD].dead_zone)
+                }
+                Row::InvertY => format!(
+                    "Invert look up/down    < {} >",
+                    if profiles[KEYBOARD].invert_y {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ),
+                Row::SubtitlesAbove => format!(
+                    "Subtitles              < {} >",
+                    if self.subtitle.above {
+                        "above wheel"
+                    } else {
+                        "bottom"
+                    }
+                ),
+                Row::SubtitleSize => {
+                    format!("Subtitle size          < {:.1}x >", self.subtitle.scale)
+                }
+                Row::SubtitleBackground => format!(
+                    "Subtitle background    < {:.0}% >",
+                    self.subtitle.background * 100.0
+                ),
+                Row::SpeakerColour => format!(
+                    "Speaker colour         < {} >",
+                    self.subtitle.speaker_name()
+                ),
+                Row::Bind(keys, pad, label) => format!(
+                    "{label:<22} keys: {:<22} pad: {}",
+                    bound(&profiles[KEYBOARD], *keys),
+                    bound(&profiles[PAD], *pad)
+                ),
+                Row::Reset => "Reset controls to defaults".into(),
+            };
+            out.push(format!("{mark} {text}"));
+        }
+        out.push(String::new());
+        out.push(self.note.clone());
+        out
+    }
+}
+
+/// A style's default controls: (keyboard and mouse, pad).
+pub fn defaults(action_style: bool) -> (Profile, Profile) {
+    if action_style {
+        (Profile::keyboard_action(), Profile::gamepad_action())
+    } else {
+        (Profile::keyboard_mouse(), Profile::gamepad())
+    }
+}
+
+/// A key or button as a player would name it: `Q`, `1`, `Left Shift`,
+/// `Right mouse`, `LB`, `A`.
+pub fn source_name(s: &Source) -> String {
+    use crate::PadButton as P;
+    match s {
+        Source::Key(k) => {
+            if let Some(rest) = k.strip_prefix("Key").or_else(|| k.strip_prefix("Digit")) {
+                return rest.to_string();
+            }
+            for side in ["Left", "Right"] {
+                if let Some(base) = k.strip_suffix(side) {
+                    return format!("{side} {base}");
+                }
+            }
+            if let Some(rest) = k.strip_prefix("Arrow") {
+                return format!("{rest} arrow");
+            }
+            k.clone()
+        }
+        Source::Mouse(0) => "Left mouse".into(),
+        Source::Mouse(1) => "Right mouse".into(),
+        Source::Mouse(2) => "Middle mouse".into(),
+        Source::Mouse(n) => format!("Mouse {n}"),
+        // Xbox names; other pads' face buttons by the same positions.
+        Source::Pad(b) => match b {
+            P::South => "A",
+            P::East => "B",
+            P::West => "X",
+            P::North => "Y",
+            P::LeftBumper => "LB",
+            P::RightBumper => "RB",
+            P::LeftTrigger => "LT",
+            P::RightTrigger => "RT",
+            P::Select => "View",
+            P::Start => "Menu",
+            P::LeftStick => "L stick click",
+            P::RightStick => "R stick click",
+            P::DPadUp => "D-pad up",
+            P::DPadDown => "D-pad down",
+            P::DPadLeft => "D-pad left",
+            P::DPadRight => "D-pad right",
+        }
+        .into(),
+    }
+}
+
+/// What an action is bound to in a profile, short.
+pub fn bound(p: &Profile, a: Action) -> String {
+    let mut v: Vec<String> = p
+        .binds
+        .iter()
+        .filter(|(_, x)| **x == a)
+        .map(|(b, _)| {
+            let src = source_name(&b.source);
+            match (b.when.lt, b.when.rt) {
+                (false, false) => src,
+                (true, false) => format!("LT+{src}"),
+                (false, true) => format!("RT+{src}"),
+                (true, true) => format!("LT+RT+{src}"),
+            }
+        })
+        .collect();
+    v.sort();
+    if v.is_empty() {
+        "-".into()
+    } else {
+        v.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PadButton;
+
+    /// The action style's controls (block and the LT bar live there).
+    fn profiles() -> Vec<Profile> {
+        let (k, p) = defaults(true);
+        vec![k, p]
+    }
+
+    /// The row that rebinds `action` on the keyboard.
+    fn bind_row(action: Action) -> usize {
+        ROWS.iter()
+            .position(|r| matches!(r, Row::Bind(keys, _, _) if *keys == action))
+            .expect("an action row")
+    }
+
+    #[test]
+    fn adjusts_values_within_limits() {
+        let mut p = profiles();
+        let mut m = Menu {
+            open: true,
+            cursor: 1,
+            ..Default::default()
+        };
+        for _ in 0..100 {
+            m.nav(Nav::Right, &mut p);
+        }
+        assert_eq!(p[KEYBOARD].mouse_speed, 5.0);
+        m.nav(Nav::Down, &mut p);
+        m.nav(Nav::Down, &mut p);
+        m.nav(Nav::Left, &mut p);
+        assert!((p[PAD].dead_zone - 0.14).abs() < 1e-6);
+        m.nav(Nav::Down, &mut p);
+        m.nav(Nav::Select, &mut p);
+        assert!(p[KEYBOARD].invert_y && p[PAD].invert_y);
+        assert!(m.dirty);
+    }
+
+    #[test]
+    fn rebinds_by_pressing() {
+        let mut p = profiles();
+        let block = bind_row(Action::Block);
+        let mut m = Menu {
+            open: true,
+            cursor: block,
+            ..Default::default()
+        };
+        m.nav(Nav::Select, &mut p);
+        assert_eq!(m.awaiting, Some(block));
+        assert!(m.capture(Source::Key("KeyE".into()), Modifiers::default(), &mut p));
+        assert_eq!(bound(&p[KEYBOARD], Action::Block), "E");
+        // A pad button with the left trigger held binds the chord.
+        m.nav(Nav::Select, &mut p);
+        m.capture(
+            Source::Pad(PadButton::North),
+            Modifiers {
+                lt: true,
+                rt: false,
+            },
+            &mut p,
+        );
+        assert_eq!(bound(&p[PAD], Action::Block), "LT+Y");
+        // That chord was ability 8's (LT+Y): it is now unbound, and the note says so.
+        assert!(m.note.contains("unbound"));
+    }
+
+    #[test]
+    fn back_cancels_a_rebind_before_closing() {
+        let mut p = profiles();
+        let mut m = Menu {
+            open: true,
+            cursor: bind_row(Action::Attack),
+            ..Default::default()
+        };
+        m.nav(Nav::Select, &mut p);
+        assert_eq!(m.nav(Nav::Back, &mut p), Outcome::Stay);
+        assert_eq!(m.awaiting, None);
+        assert_eq!(m.nav(Nav::Back, &mut p), Outcome::Closed);
+    }
+
+    /// Ability 5 is bar 0 slot 4 on the keyboard but bar 1 slot 0 on the pad.
+    #[test]
+    fn rows_know_each_devices_action() {
+        let mut p = profiles();
+        let cursor = bind_row(Action::Slot { bar: 0, slot: 4 });
+        let mut m = Menu {
+            open: true,
+            cursor,
+            ..Default::default()
+        };
+        let line = m.lines(&p)[2 + cursor].clone();
+        assert!(
+            line.contains("keys: 5") && line.contains("pad: LT+A"),
+            "{line}"
+        );
+        m.nav(Nav::Select, &mut p);
+        m.capture(Source::Key("KeyZ".into()), Modifiers::default(), &mut p);
+        assert_eq!(bound(&p[KEYBOARD], Action::Slot { bar: 0, slot: 4 }), "Z");
+        assert_eq!(
+            bound(&p[PAD], Action::Slot { bar: 1, slot: 0 }),
+            "LT+A",
+            "the pad is untouched"
+        );
+    }
+
+    #[test]
+    fn subtitle_settings_round_trip_and_change() {
+        let style = SubtitleStyle {
+            above: false,
+            scale: 1.3,
+            background: 0.25,
+            speaker: 2,
+        };
+        assert_eq!(SubtitleStyle::from_text(&style.to_text()), style);
+        let repaired = SubtitleStyle::from_text("scale nope\nspeaker 99");
+        assert_eq!(repaired.scale, 1.0);
+        assert_eq!(repaired.speaker, SPEAKER_COLOURS.len() - 1);
+
+        let mut p = profiles();
+        let mut m = Menu {
+            cursor: ROWS.iter().position(|r| *r == Row::SubtitlesAbove).unwrap(),
+            ..Menu::default()
+        };
+        m.nav(Nav::Right, &mut p);
+        assert!(!m.subtitle.above);
+        m.nav(Nav::Down, &mut p);
+        m.nav(Nav::Right, &mut p);
+        assert!((m.subtitle.scale - 1.1).abs() < 1e-6);
+        assert!(m.dirty);
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(source_name(&Source::Key("ShiftLeft".into())), "Left Shift");
+        assert_eq!(source_name(&Source::Key("Digit1".into())), "1");
+        assert_eq!(source_name(&Source::Mouse(1)), "Right mouse");
+        assert_eq!(source_name(&Source::Pad(PadButton::LeftBumper)), "LB");
+    }
+
+    #[test]
+    fn style_switch_and_its_defaults() {
+        let mut p = profiles();
+        let mut m = Menu {
+            open: true,
+            ..Default::default()
+        };
+        assert_eq!(m.nav(Nav::Select, &mut p), Outcome::StyleChanged);
+        assert!(m.action_style);
+        let (keys, _) = defaults(false);
+        assert!(
+            !keys.binds.values().any(|a| *a == Action::Block),
+            "SWTOR has no block"
+        );
+    }
+
+    #[test]
+    fn every_row_draws() {
+        let m = Menu::default();
+        assert_eq!(m.lines(&profiles()).len(), ROWS.len() + 4);
+    }
+}

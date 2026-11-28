@@ -400,15 +400,17 @@ smaller bar where one button stands for a group of abilities that do the same
 thing for the player, while every ability still exists in the sim.
 
 - **One button, the best member.** Pressing an umbrella uses the
-  highest-priority ready ability in its group — the `group` field of
-  `data/abilities/catalog.txt` — with the same information the one-button
-  rotation uses (`play::rotation`), scoped to that group. Nothing is merged in
-  the sim: what fires is a real ability with its own id, cost, cooldown and
-  animation.
+  highest-priority ready ability in its group — the umbrella group the
+  install's own ability catalog (`swtor_world::abilities`) gives it — with the
+  same information the one-button rotation uses (`play::rotation`), scoped to
+  that group. Nothing is merged in the sim: what fires is a real ability with
+  its own id, cost, cooldown and animation.
 - **Groups are by player-facing output**, not by name: single-target damage,
   area damage, damage over time, execute, interrupt, control, defence, taunt,
   the kinds of healing, cleanse, mobility, stealth, cover, threat, resource,
-  group buff. The taxonomy in the catalog is a first pass, to tune in play.
+  group buff. The taxonomy is ours, a first pass to tune in play; a group is
+  filled in from the install's own fields once the fields that tell one kind
+  of effect from another are identified, never from a written list.
 - **The bar shows the representative.** An umbrella icon shows the ability that
   would fire and its cooldown, so the player still reads real state; with
   nothing in the group ready it greys out. The mode's own slot count is
@@ -419,9 +421,9 @@ thing for the player, while every ability still exists in the sim.
 - **Why it stays honest.** It is an input filter like the rotation: it chooses
   which ability to use and never changes what the ability does, so co-op peers
   on faithful bars get identical results.
-- Built on the catalog (`play::catalog`) and per-group priority lists, which can
-  reuse the rotation text format with a `group` header instead of a
-  `discipline`.
+- Built on the install's ability catalog (`swtor_world::abilities`) and
+  per-group priority lists, which can reuse the rotation text format with a
+  `group` header instead of a `discipline`.
 
 Not started; recorded now so ability data keeps the grouping it will need.
 
@@ -447,15 +449,16 @@ alternative is Dragon Age: Origins' camp: the player standing in the middle of
 a backdrop, the unlocked followers spaced out around them, each one clickable.
 
 - **Who appears.** Only the companions this character has unlocked, read from
-  `data/abilities/companions.txt` (`play::companions`). The same roster the
-  party and role code use, so the screen adds no state of its own.
+  the install's own `npc.companion.*` records (`swtor_world::companions`). The
+  same roster the party and role code use, so the screen adds no state of its
+  own.
 - **Placement.** Angles and distances are settings (§2), with a fallback ring
   that spaces however many there are. Past the count a ring comfortably holds,
   the backdrop pans or pages rather than shrinking everyone.
 - **Selecting.** Click a companion and they are selected for use: they turn to
-  face the camera, play the motion their role and weapon give them
-  (`data/abilities/motions.txt`, with the clip from the player's install), and
-  speak their bark.
+  face the camera, play the motion bound to their abilities
+  (`data/abilities/motions.txt`, keyed by the ids the install gives the
+  abilities, with the clip from the player's install), and speak their bark.
 - **The bark is the line they already speak when summoned**, taken from the
   player's install, so no audio is shipped and no new dialogue is written. It
   plays on selection, every time: that is the confirmation the click worked.
@@ -484,16 +487,106 @@ Agreed next work, in order (what the first vertical slices need first):
    103 m. Placements' rotations are degrees, read as (pitch, yaw, roll):
    on the ship, upright furniture turns only by the second number
    (`model::placement_rotation`); the direction of positive yaw is still
-   to check by eye. It can be walked: `viewer::collision` reads every
-   placed model's triangles as the area's solid geometry, and moves the
-   player as a capsule that steps up 0.45 m, stands on slopes up to 45
-   degrees, slides along walls, falls with gravity, and jumps; the camera's
-   boom pulls in to the first wall behind the character and becomes first
-   person when there is no room. All of it is maths over triangles, tested
-   on synthetic ones; how it feels, and whether SWTOR's own collision
-   proxies differ from the drawn meshes, is [verify] against the game.
-   Next: the ship's textures through `.mat` (KJK work), and terrain
-   heightmaps later (the ship has none).
+   to check by eye. Props draw with their own materials: each part's
+   `.mat` gives its diffuse, its gloss as roughness, its rotation map
+   unpacked as a normal map (x in alpha and y in green, green-down flipped,
+   z rebuilt — [verify] the channel order, from KJK's packed layout), a
+   tested or blended material's cut-out from that same map's red,
+   two-sided faces and an `EmissiveOnly` glow, with every file decoded once
+   per run and a missing one named in the log rather than substituted. A
+   recolourable material takes its own palette: its palette map, mask map
+   and two palettes are decoded, the mask says which pixels each palette
+   covers, and each shifts their hue, saturation, brightness and contrast
+   (`swtor_world::palette`), so skin, hair, eyes and dyed cloth are not the
+   flat colours the textures were painted in. The numbers are read as
+   offsets, because a material with none reads as zeros and must change
+   nothing; [verify] that, the mask's channels and the palette map's axis
+   against a real head and a real garment, which is not done: the recolouring
+   is checked on synthetic textures only, and no head or garment has been
+   compared with the game's own render. A palette whose maps are not in
+   the install is named in the log and leaves the texture's own colours
+   rather than guessing a hue. `tor palette <mat>` prints all of that without
+   a window — both palettes' numbers, the mask's channel ranges and coverage,
+   the palette map's colours along its length, and the mean hue of the covered
+   texels before and after — so each part of the guess above can be checked
+   against a real head or garment before it is believed. `tor palette --area
+   <id>` runs the same probe over every recolourable material the area places
+   and repeats the ones that raise a doubt — a mask that covers no texel or
+   every texel, green in the mask the model does not read, palettes that shift
+   nothing with no palette map to lean on, a map missing from the install —
+   so a whole area's recolouring can be judged at once instead of a file at a
+   time. `tor palette --areas` sweeps every area the install names in one pass
+   — areas are found by the names a hash dictionary gives, so without one it
+   says so rather than sweeping what it cannot see — lines each area up, and
+   lists the doubtful materials once with the areas they appear in, which is
+   how the guess gets checked against the whole game rather than one area. A
+   prop's textures are
+   capped at 512 px and a head's at 1024, and a run's decoding at a texel
+   budget; past it the rest are decoded coarser rather than left grey. A
+   prop is also drawn, and its maps decoded, only when the frame can
+   actually see it: the props solid enough to hide what stands behind them
+   (opaque, and not a hologram or a pane of glass) are rastered into a
+   small depth grid each frame, and a prop the grid covers whole is hidden
+   and costs nothing (`swtor_world::occlusion`, tested without a GPU). The
+   viewer's log counts what the pass hides and times it — the pass's own
+   cost each frame, smoothed, and every look that decoded a prop's maps —
+   and `OPENHERO_OCCLUSION=0` turns it off, decoding every prop as the area
+   is built: the way to tell a prop hidden wrongly, or a hitch the first
+   sight of a room caused, from anything else. `tor occlusion <area id>
+   [--eye x,y,z] [--look x,y,z]` runs the same grid and the same selection
+   headlessly and names every part the frame would hide and the structures
+   that cover it, with the pass's time, so the pass is checked without a
+   window. Its frame — the vertical view, the window's shape and the eye's
+   height — is `play::camera`'s, which the viewer sets its camera from, so
+   a report cannot describe a frame the run never draws. `--sweep` turns
+   the look about the point a heading at a time, level and up and down as
+   far as the camera can, and prints what each way hides, the worst frames
+   with the structure hiding most in them, the props hidden from every way,
+   and the pairs that look wrong: a structure under a third of the prop on
+   both of its smaller sides which still covered it, an eighth of its bulk,
+   which is the shape of a box standing in for something else. The counting
+   is a `Tally`, plain enough to hand made-up frames in a test, with no
+   install and no GPU. The test is conservative — one cell all round, and a hand's width of depth
+   — so where it cannot be sure, the prop draws.
+   `tor materials <area id>` reports that same cost headlessly, texture by
+   texture, before the viewer is opened at all: props at 512 and the heads
+   each creature spawner resolves to at 1024, priced separately and summed,
+   with spawners that reach no head named rather than skipped. It counts
+   only the maps the viewer decodes — diffuse, gloss, and the rotation map,
+   which is the normal map of every material that names one and the opacity
+   of a tested or blended one — not every map a material names, and takes
+   the spawners out of the room walk it already does rather than reading
+   each room a second time. `--budget` projects what a run inside a texel
+   budget would hold and how many maps it would coarsen (`dds::fit_size` is
+   the same rule the decode uses, on header sizes alone; a run decodes in
+   draw order, so which maps shrink is an estimate), and `--json` prints
+   the numbers for a script or a patch diff. `tor spawners` and `tor
+   coverage` answer the same question for placements and for what a
+   spawner can do (head, conversation, voice). All of it reads the chain
+   through `swtor_world` (`catalog`, `spawners`, `appearance`, `materials`,
+   `areas`), the crate the viewer re-exports, so the reports and the run
+   agree on what an area places and what it costs, and one creature-head
+   walk names the same unresolved spawners in the viewer's log and in
+   `tor`'s. The material resolution, the caps and the texel budget live
+   there and are tested without a GPU: the library takes a `Files` source,
+   so its tests read a map of synthetic `.mat` and `.dds` bytes. The rest
+   of what used to be viewer code that needed no window moved out the same
+   way — conversations, their camera, the walk and a shot's camera frame
+   (`swtor_world::talk`), the options model (`input::options`), model and
+   clip math (`swtor_world::models`), the orbit camera's pose and
+   camera-relative movement (`play::camera`) and
+   the practice arena (`sim::demo`) — so all of it is tested by
+   `cargo test` without a display or a GPU; only the Bevy conversions and
+   the drawing stay in the viewer. It can be walked: collision is
+   `swtor_world::collision` — every placed model's triangles as the area's
+   solid geometry, a capsule that steps up 0.45 m, stands on slopes up to
+   45 degrees, slides along walls, falls with gravity and jumps, and a
+   camera boom that pulls in to the first wall behind the character and
+   turns first person when there is no room. Like the rest, it is maths
+   over triangles tested without a window, on synthetic ones; how it feels,
+   and whether SWTOR's own collision proxies differ from the drawn meshes,
+   is [verify] against the game. Next: terrain heightmaps later (the ship
+   has none).
 2. **Animations**: the `.jba` reader is checked against real clips (all
    read, named, smooth), and skeletons' rest poses and inverse bind
    matrices are decoded (`gr2::Model::world_transforms`, checked on every
@@ -501,8 +594,10 @@ Agreed next work, in order (what the first vertical slices need first):
    102 of a humanoid clip's bones) and their translations are 1,000x the
    skeleton's unit. The clips' space is settled: a quarter turn about X
    from the skeleton's (`jba::SkeletonSpace`, `Jba::skeleton_pose_at`),
-   checked on real clips. Next: playback in the viewer, posing a model
-   from the install (a mannequin stand-in for the droid slice).
+   checked on real clips. The viewer already plays the install's idle and
+   walk clips on a mannequin on the game's own humanoid skeleton. Next:
+   playing any clip on any model from the install on demand, and the
+   droid's own body rather than a stand-in.
 3. **The faithful combat model, continued** (paused here): `sim::resolve`
    resolves attacks as SWTOR does with seeded rolls; the GOM reader gives
    each ability's cooldown, costs, range and direct-damage parameters, and

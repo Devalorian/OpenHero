@@ -1,0 +1,164 @@
+//! Materials from the player's install, ready to draw: the maps
+//! `swtor_world::materials` resolves become Bevy handles. Nothing from the
+//! game is stored or written.
+//!
+//! The resolution — which maps a `.mat` names, what they are decoded at, the
+//! opacity in the rotation map, the gloss as roughness, the packed normal
+//! unpacked, the run's texel budget — is the shared crate's, so `tor
+//! materials` prices exactly what this loads. This module only turns the
+//! pixels into images and the look into a [`StandardMaterial`].
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use bevy::asset::RenderAssetUsages;
+use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::material::AlphaMode;
+use bevy::pbr::StandardMaterial;
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use fmt_swtor::dds::Decoded;
+use tor_vfs::Install;
+
+/// The caps and the budget are the shared crate's, so the report and the
+/// run cannot drift apart.
+pub use swtor_world::materials::{HEAD_MAX_SIDE, PROP_MAX_SIDE, TEXEL_BUDGET, surface};
+
+/// The handles one run has made: each material and each image once, by the
+/// file and cap it came from.
+#[derive(Default)]
+pub struct Library {
+    inner: swtor_world::materials::Library,
+    materials: HashMap<String, Option<Handle<StandardMaterial>>>,
+    images: HashMap<(usize, bool), Handle<Image>>,
+}
+
+impl Library {
+    /// The material a model names, at a prop's cap.
+    pub fn named(
+        &mut self,
+        install: &Install,
+        name: &str,
+        materials: &mut Assets<StandardMaterial>,
+        images: &mut Assets<Image>,
+    ) -> Option<Handle<StandardMaterial>> {
+        let path = fmt_swtor::mat::install_path(name)?;
+        self.capped(install, &path, PROP_MAX_SIDE, materials, images)
+    }
+
+    /// The material at an install path, at a head's cap, which is how an
+    /// appearance's `index.xml` names a head's material.
+    pub fn at(
+        &mut self,
+        install: &Install,
+        path: &str,
+        materials: &mut Assets<StandardMaterial>,
+        images: &mut Assets<Image>,
+    ) -> Option<Handle<StandardMaterial>> {
+        self.capped(install, path, HEAD_MAX_SIDE, materials, images)
+    }
+
+    fn capped(
+        &mut self,
+        install: &Install,
+        path: &str,
+        max_side: u32,
+        materials: &mut Assets<StandardMaterial>,
+        images: &mut Assets<Image>,
+    ) -> Option<Handle<StandardMaterial>> {
+        let key = format!("{max_side}:{}", path.to_ascii_lowercase());
+        if let Some(cached) = self.materials.get(&key) {
+            return cached.clone();
+        }
+        let resolved = self.inner.capped(install, path, max_side);
+        let made = resolved.map(|resolved| {
+            let mut out = StandardMaterial {
+                // A base colour multiplies the diffuse texture, so it stays
+                // white where there is one; grey only stands in for a
+                // material that names no diffuse at all.
+                base_color: Color::WHITE,
+                perceptual_roughness: 0.8,
+                alpha_mode: match resolved.alpha {
+                    swtor_world::materials::Alpha::Opaque => AlphaMode::Opaque,
+                    swtor_world::materials::Alpha::Mask(cut) => AlphaMode::Mask(cut),
+                    swtor_world::materials::Alpha::Blend => AlphaMode::Blend,
+                },
+                double_sided: resolved.two_sided,
+                unlit: resolved.unlit,
+                ..default()
+            };
+            if let Some(diffuse) = &resolved.diffuse {
+                out.base_color_texture = Some(self.image(diffuse, images, false));
+            }
+            if out.base_color_texture.is_none() {
+                out.base_color = Color::srgb(0.7, 0.7, 0.72);
+            }
+            if let Some(roughness) = &resolved.roughness {
+                out.metallic_roughness_texture = Some(self.image(roughness, images, true));
+            }
+            if let Some(normal) = &resolved.normal {
+                out.normal_map_texture = Some(self.image(normal, images, true));
+            }
+            materials.add(out)
+        });
+        self.materials.insert(key, made.clone());
+        made
+    }
+
+    /// The image for `decoded`, made once: the library's maps are shared by
+    /// every material that names the same file, and so is the upload.
+    fn image(
+        &mut self,
+        decoded: &Arc<Decoded>,
+        images: &mut Assets<Image>,
+        linear: bool,
+    ) -> Handle<Image> {
+        let key = (Arc::as_ptr(decoded) as usize, linear);
+        if let Some(cached) = self.images.get(&key) {
+            return cached.clone();
+        }
+        let made = image(decoded, images, linear);
+        self.images.insert(key, made.clone());
+        made
+    }
+
+    /// What the library did, for the run's log.
+    pub fn report(&self) -> String {
+        self.inner.report()
+    }
+
+    /// The textures the run has decoded so far: an area decodes its props'
+    /// maps as they come into view, so this grows as the player looks
+    /// around.
+    pub fn textures_read(&self) -> usize {
+        self.inner.textures_read
+    }
+}
+
+/// Decoded pixels as an image. A diffuse is sRGB; the maps a shader reads
+/// as numbers (roughness, a normal) are linear. Textures repeat, because a
+/// prop's coordinates tile across its surface.
+fn image(decoded: &Decoded, images: &mut Assets<Image>, linear: bool) -> Handle<Image> {
+    let format = if linear {
+        TextureFormat::Rgba8Unorm
+    } else {
+        TextureFormat::Rgba8UnormSrgb
+    };
+    let mut image = Image::new(
+        Extent3d {
+            width: decoded.width,
+            height: decoded.height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        decoded.rgba.clone(),
+        format,
+        RenderAssetUsages::default(),
+    );
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        ..default()
+    });
+    images.add(image)
+}

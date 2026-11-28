@@ -43,19 +43,22 @@ The plan is five vertical slices, each a small piece of the real game
 working end to end ([`docs/DESIGN.md`](docs/DESIGN.md#vertical-slices)).
 Where each one stands. The percentage is a rough share of the slice's own
 scope — the parts a slice needs to be finished, not lines of code — and
-is meant as a sign of how far along it is, not a measurement:
+is meant as a sign of how far along it is, not a measurement. It counts
+what is built and tested, not what has been seen: the viewer's own binary
+needs a display, so anything that needs an eye — a palette's colours, a
+normal map, the direction of a placement's yaw — carries a `[verify]` note
+and is not counted as finished until someone has looked:
 
 | # | Milestone | Done | Where it stands |
 |---|---|---|---|
-| 1 | **Walk the Republic ship** | ~65% | Area and rooms read and checked on the Jedi Knight ship, placements turned as the files say, and the ship assembled in the viewer. Collision is in: the placed models' own triangles, walked with a capsule that climbs steps, slides along walls, stands on slopes and falls, with the camera pulling in to a wall and taking over as first person when there is no room. Left: its textures through `.mat` (the reader is in, and already drawn for a face's material), and the walk itself checked against the game. Terrain heightmaps belong with it later. |
-| 2 | **Meet the ship's droid** | ~75% | In part. The conversation is found by name, started from the quest log, played node to node with choices on the response wheel, and voiced from the install's own bank. The ship's NPCs stand at their spawner anchors and wear real heads resolved from their own records, textured from their materials. The camera films the scene from the conversation's own data: each line's instruction cuts to a mark of its stage or pans to one over its seconds, with the stage placed by the player's own actor mark. Left: FaceFX lip sync (reader and probe in place), and the droid's own body rather than a stand-in. |
-| 3 | **The player character** | ~40% | In part. An original mannequin on the game's own humanoid skeleton plays real `.jba` clips, and appearance records resolve a body type, slots, mesh and material from the install. Left: body and armour assembled from parts, and the head's palette hues. |
-| 4 | **One fight on the Esseles** | ~25% | Not started as a slice. The ground it needs is there: the deterministic sim, `sim::resolve` as SWTOR rolls attacks, and abilities' cooldowns, costs, range and direct damage from the game's data, with every class's abilities catalogued. Left: the rest of the combat numbers, abilities built from that data, an encounter and its arena. |
+| 1 | **Walk the Republic ship** | ~80% | Area and rooms read and checked on the Jedi Knight ship, placements turned as the files say, and the ship assembled in the viewer with its parts' own materials: each piece's `.mat` gives its diffuse texture, gloss, cut-outs, two-sided faces, unlit glow, its packed rotation map as a normal map and, where it recolours, its palette's hues over the mask the game stores ([verify]: applied, but not yet compared with the game's own art), each file decoded once and never stored, and a material the install lacks is named in the log. `tor palette` prints any recolourable material's numbers, mask and resulting hue headlessly; `--area` does the same for every recolourable material an area places and `--areas` for every area the install names, one line each and the doubtful ones named once at the end, so the palette model can be checked against real art across the whole game. It can be walked: `swtor_world::collision` reads every placed model's own triangles as the area's solid geometry, and moves the player as a capsule that steps up 0.45 m, stands on slopes up to 45 degrees, slides along walls, falls with gravity and jumps; the camera's boom pulls in to the first wall behind the character and becomes first person when there is no room. All of it is maths over triangles, tested on synthetic ones without a window. Left: the walk itself checked against the game — the capsule's numbers and whether SWTOR's own collision proxies differ from the drawn meshes are [verify]. Terrain heightmaps belong with it later. |
+| 2 | **Meet the ship's droid** | ~70% | In part. The conversation is found by name, started from the quest log, played node to node with choices on the response wheel, and voiced from the install's own bank. The ship's NPCs stand at their spawner anchors and wear real heads resolved from their own records, textured from their materials. The camera films the scene from the conversation's own data: each line's instruction cuts to a mark of its stage or pans to one over its seconds, with the stage placed by the player's own actor mark. Left: FaceFX lip sync (reader and probe in place, the face not yet posed), and the droid's own body rather than a stand-in. |
+| 3 | **The player character** | ~40% | In part. An original mannequin on the game's own humanoid skeleton plays the install's own idle and walk clips, and appearance records resolve a body type, slots, mesh and material from the install. A head's palette hues are applied when its material is decoded, the same way a prop's are ([verify] against real art). Left: body and armour assembled from parts. |
+| 4 | **One fight on the Esseles** | ~20% | Not started as a slice. The ground it needs is there: the deterministic sim, `sim::resolve` as SWTOR rolls attacks, and abilities' cooldowns, costs, range and direct damage read from the game's own objects as they are asked for (`swtor_world::abilities`, `tor ability`). Left: the rest of the combat numbers, abilities built from that data in the sim, an encounter and its arena. |
 | 5 | **The whole Esseles, then the Black Talon** | 0% | Not started; it sits on the four slices above. |
 
 Next up, in the order [`docs/DESIGN.md`](docs/DESIGN.md#queue) gives:
-the ship's materials (§1 above), then the rest of the
-faithful combat model — which standard-damage table key an attacker
+the rest of the faithful combat model — which standard-damage table key an attacker
 uses, bonus damage from stats, healing, damage over time, resources,
 alacrity tiers and threat — before the sim's abilities are built from
 that data.
@@ -162,9 +165,48 @@ number keys pick a choice, Space continues, Esc closes, each line is
 voiced from your install where its conversation has its own voice bank, and
 the camera cuts and pans between the marks of the conversation's own stage. Lines show as
 their number and length unless `OPENHERO_CNV_TEXT=1`, which shows the
-text and the speakers' names from your install. `tor cnv` shows a conversation's whole structure. `tor area <area id>` reads and checks an area's files.
+text and the speakers' names from your install. `tor cnv` shows a conversation's whole structure. `tor area <area id>` reads and checks an area's files, and `tor materials <area id> [--json]
+[--budget Mtexels]` walks the models it places, and the creature spawners
+it places, to report the materials and the maps the viewer decodes
+(diffuse, gloss, and the rotation map — the normal map, and a tested or
+blended material's opacity), which are missing or unreadable, and what
+those maps cost at the viewer's caps — props at 512 px, the NPCs' heads at
+1024 px — all without opening a window or decoding a texture. `--budget`
+projects what a run inside that many Mtexels would hold and how many maps
+it would coarsen; `--json` prints the same numbers for a script or a diff
+between two patches. A run decodes a prop's maps only as the frame comes to
+see it: the props solid enough to hide what stands behind them are rastered
+into a small depth grid each frame, and a prop the grid covers whole is
+hidden, so it draws nothing and spends no texels — a room not yet walked
+into costs nothing at all. The test is conservative, so where it cannot be
+sure the prop draws, and a hologram or a pane of glass never hides
+anything. The log counts what the pass hides and what it costs — its own
+time each frame and each look that decoded a prop's maps (`occlusion: 12 of
+412 placed props hidden …; pass 0.08 ms/frame smoothed; 118 maps decoded in
+3 looks, 214.5 ms in all (last 41.2 ms)`) — and `OPENHERO_OCCLUSION=0`
+turns it off, every prop then drawing and being decoded as the area is
+built, to tell a prop it hid wrongly, or a hitch when a room came into
+view, from everything else. `tor occlusion <area id> [--eye x,y,z] [--look
+x,y,z] [--fov deg]` checks a frame without opening the viewer: from the eye
+given, or the arrival path's own, it builds the same grid the pass builds,
+and prints each part it would hide with the structures that covered it, plus
+what the pass took in milliseconds. The frame's view, shape and eye height
+are the player camera's own (`play::camera`), so a report judges the frame
+the run draws; `--sweep` turns from that point all the way round, a heading
+every `--step` degrees (15 by default), and looks level and up and down as
+far as the camera can, saying what each way hides, the worst frames with the
+structure hiding most in them, the props hidden from every way, and the
+pairs that look wrong — a structure much smaller than the prop it hid, which
+is the shape of a box standing in for something else (`--json` for a
+script). `tor spawners
+<area id>` prints every spawner an area
+places with its record and anchor, `tor coverage <area id>` says which
+spawners wear a head, link to a conversation and are voiced, and `tor dds
+<path>` names a texture's format and whether the reader decodes it. The
+last three take `--json` as well.
 
-Creature spawners also get their own faces from your install: an NPC's
+Creature spawners also get their own faces from your install, and one that
+resolves to no head is named in the log rather than left as a stand-in: an NPC's
 record names an `npp.` appearance, whose head slot resolves through
 `resources/art/dynamic/head/index.xml` to the head's mesh and material, and
 the real head goes on the body at the skeleton's head joint. Textures are
@@ -223,8 +265,9 @@ only what it names. The format is read and tested
 | `input` | keyboard, mouse and gamepad to actions; gamepad bars by trigger chords; saved control schemes |
 | `play` | intents, classic and action cameras, tab and reticle targeting, hold-to-attack, one-button rotation |
 | `sim` | the deterministic world: abilities, global cooldown, casts, cooldowns, resources, buffs |
-| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract` |
-| `viewer` | the `openhero` window: placeholder arena running all of the above (Bevy) |
+| `swtor_world` | the install's own world without a window: spawners, appearances, materials and palettes, areas, conversations, model math — shared by `tor` and the viewer |
+| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `area`, `materials`, `spawners`, `coverage`, `palette`, `dds`, `cnv`, `str`, `ability`, `companions`, `scan` |
+| `viewer` | the `openhero` window: everything above, drawn (Bevy) |
 
 Some pieces are adapted from [kjk](https://github.com/kjk-engine/kjk) (MIT).
 

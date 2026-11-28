@@ -1,0 +1,885 @@
+//! What a `.mat` costs to draw, without a window: the maps the viewer
+//! decodes, read from the install at a prop's or a head's cap, under one
+//! run's texel budget, and once per file however many props share it.
+//!
+//! This is the half of the viewer's material library that needs no
+//! renderer: a `.mat` becomes a [`Resolved`] material — its diffuse with
+//! the opacity the game stores in the rotation map, a gloss as roughness,
+//! the rotation map as a normal map, and how the surface is drawn. The
+//! viewer turns each into Bevy handles; `tor materials` prices the same
+//! maps from the same rules, so a report and a run agree.
+//!
+//! Nothing is stored, and nothing is guessed: a file the install lacks, or
+//! one that cannot be read, is reported rather than stood in for.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use fmt_swtor::dds::{self, Decoded};
+use fmt_swtor::mat::{self, Material, SurfaceRecolour};
+
+use crate::palette::{self, Recolour};
+
+/// The largest side a prop's texture is decoded at. The game's art goes up
+/// to 4096; 512 is still sharp on a plate a few metres across and is 64
+/// times cheaper to decode, upload and keep.
+pub const PROP_MAX_SIDE: u32 = dds::MAX_SIDE;
+
+/// The largest side a head's texture is decoded at. A conversation camera
+/// fills the screen with one head, so its map is worth eight times a
+/// prop's. Shared with the `tor` command.
+pub const HEAD_MAX_SIDE: u32 = crate::appearance::HEAD_MAX_SIDE;
+
+/// The most texels one run decodes: 64 Mtexels, 256 MB at four bytes each.
+/// A whole ship's props would otherwise decode and upload every map they
+/// name. Past this the rest are decoded smaller rather than left out, so a
+/// prop still shows its own colours, just coarser.
+pub const TEXEL_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Where a material's files come from: the player's install in a run, or a
+/// test's own map of paths to bytes.
+pub trait Files {
+    fn read(&self, path: &str) -> Option<Result<Vec<u8>, String>>;
+
+    /// Whether the file is there, without its contents: the library asks
+    /// this of a recolouring's candidate paths before decoding any.
+    fn exists(&self, path: &str) -> bool {
+        self.read(path).is_some()
+    }
+}
+
+impl Files for tor_vfs::Install {
+    fn read(&self, path: &str) -> Option<Result<Vec<u8>, String>> {
+        tor_vfs::Install::read(self, path)
+            .map(|bytes| bytes.map(|b| b.to_vec()).map_err(|e| e.to_string()))
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        tor_vfs::Install::read_prefix(self, path, 4).is_some()
+    }
+}
+
+/// How a material draws its surface's opacity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Alpha {
+    Opaque,
+    /// Cut out below this opacity (the game's default is 0.5).
+    Mask(f32),
+    Blend,
+}
+
+/// How a material draws, read from its `.mat` without decoding a texture:
+/// what the viewer needs before it decides whether a prop hides what stands
+/// behind it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Surface {
+    pub alpha: Alpha,
+    pub two_sided: bool,
+    /// An `EmissiveOnly` material: holograms, signs, glass.
+    pub glows: bool,
+}
+
+impl Surface {
+    /// Whether a prop drawn this way hides what stands behind it. A
+    /// hologram or a pane of glass does not, and a tested or blended
+    /// material may have holes, so neither counts: occlusion only ever
+    /// hides a prop behind something the frame cannot see through.
+    pub fn solid(&self) -> bool {
+        self.alpha == Alpha::Opaque && !self.glows
+    }
+}
+
+/// A material the library resolved: the pixels the viewer would upload, and
+/// the look they are drawn with.
+#[derive(Debug)]
+pub struct Resolved {
+    /// The `.mat`'s install path.
+    pub path: String,
+    /// The cap its maps were decoded at.
+    pub cap: u32,
+    /// Its colour map, with the game's opacity already taken from the
+    /// rotation map when the material is tested or blended.
+    pub diffuse: Option<Arc<Decoded>>,
+    /// Its gloss, as the inverse a renderer reads as roughness.
+    pub roughness: Option<Arc<Decoded>>,
+    /// Its packed rotation map, unpacked to tangent-space RGB.
+    pub normal: Option<Arc<Decoded>>,
+    pub alpha: Alpha,
+    pub two_sided: bool,
+    /// An `EmissiveOnly` material: drawn unlit at full brightness.
+    pub unlit: bool,
+    /// Its palette was applied to its diffuse (a head's skin, hair or eyes,
+    /// a garment's dye). A recolourable material whose palette maps are not
+    /// in the install keeps the diffuse's own colours and says so in the
+    /// report.
+    pub recolour: bool,
+}
+
+/// One run's resolved materials and decoded textures, by file and cap, so a
+/// texture a hundred props share is decoded once.
+#[derive(Debug)]
+pub struct Library {
+    materials: HashMap<String, Option<Arc<Resolved>>>,
+    textures: HashMap<String, Option<Arc<Decoded>>>,
+    /// Materials read this run.
+    pub materials_read: usize,
+    /// Textures decoded this run.
+    pub textures_read: usize,
+    /// The texels they hold.
+    pub texels: usize,
+    /// Textures decoded smaller than their cap because the budget was
+    /// running out.
+    pub shrunk: usize,
+    /// The texels one run may decode.
+    pub budget: usize,
+    /// Diffuses recoloured from their material's palette.
+    pub recoloured: usize,
+    /// Recolourings that could not be applied because one of their maps is
+    /// not in the install, by map path.
+    pub palette_missing: BTreeSet<String>,
+    /// Files the install does not have, by path.
+    pub missing: BTreeSet<String>,
+    /// Files it has that could not be read, with the reason.
+    pub failed: BTreeSet<String>,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Library {
+            materials: HashMap::new(),
+            textures: HashMap::new(),
+            materials_read: 0,
+            textures_read: 0,
+            texels: 0,
+            shrunk: 0,
+            budget: TEXEL_BUDGET,
+            recoloured: 0,
+            palette_missing: BTreeSet::new(),
+            missing: BTreeSet::new(),
+            failed: BTreeSet::new(),
+        }
+    }
+}
+
+impl Library {
+    /// A library that may decode `budget` texels: a run keeps the default,
+    /// a report can project a smaller run.
+    pub fn with_budget(budget: usize) -> Self {
+        Library {
+            budget,
+            ..Library::default()
+        }
+    }
+
+    /// The material a model names, at a prop's cap. `None` when the name
+    /// does not resolve, is not in the install, or cannot be read; the
+    /// library keeps the reason for [`Library::report`].
+    pub fn named(&mut self, files: &dyn Files, name: &str) -> Option<Arc<Resolved>> {
+        let path = mat::install_path(name)?;
+        self.capped(files, &path, PROP_MAX_SIDE)
+    }
+
+    /// The material at an install path, at a head's cap, which is how an
+    /// appearance's `index.xml` names a head's material.
+    pub fn at(&mut self, files: &dyn Files, path: &str) -> Option<Arc<Resolved>> {
+        self.capped(files, path, HEAD_MAX_SIDE)
+    }
+
+    /// The material at `path`, with its maps capped at `max_side`.
+    pub fn capped(
+        &mut self,
+        files: &dyn Files,
+        path: &str,
+        max_side: u32,
+    ) -> Option<Arc<Resolved>> {
+        let key = format!("{max_side}:{}", path.to_ascii_lowercase());
+        if let Some(cached) = self.materials.get(&key) {
+            return cached.clone();
+        }
+        let made = self.read(files, path, max_side);
+        self.materials.insert(key, made.clone());
+        made
+    }
+
+    fn read(&mut self, files: &dyn Files, path: &str, max_side: u32) -> Option<Arc<Resolved>> {
+        let bytes = match files.read(path) {
+            None => {
+                self.missing.insert(path.to_string());
+                return None;
+            }
+            Some(Err(error)) => {
+                self.failed.insert(format!("{path}: {error}"));
+                return None;
+            }
+            Some(Ok(bytes)) => bytes,
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            self.failed.insert(format!("{path}: the file is not text"));
+            return None;
+        };
+        let material = match Material::read(text) {
+            Ok(material) => material,
+            Err(error) => {
+                self.failed.insert(format!("{path}: {error}"));
+                return None;
+            }
+        };
+        self.materials_read += 1;
+        let look = material.look();
+        // The rotation map is the opacity of a tested or blended material
+        // and the normal map of every material that names one, so it is
+        // decoded either way.
+        let rotation = material
+            .texture("RotationMap1")
+            .or_else(|| material.texture("RotationMap"));
+        let normal =
+            rotation.and_then(|packed| self.normal(files, &mat::full_path(packed), max_side));
+        let mut diffuse = material.diffuse().and_then(|diffuse| {
+            let opacity = (look.cut.is_some() || look.blended)
+                .then(|| rotation.map(mat::full_path))
+                .flatten();
+            self.diffuse(files, diffuse, opacity.as_deref(), max_side)
+        });
+        let roughness = material
+            .texture("GlossMap")
+            .and_then(|gloss| self.roughness(files, &mat::full_path(gloss), max_side));
+        // A recolourable material shifts its own diffuse with its palette,
+        // so a head or a garment wears its hues rather than the flat colour
+        // the texture was painted in.
+        let recolour = material.surface_maps().recolour;
+        let mut recoloured = false;
+        // Read the palette against the diffuse before it is replaced, so a
+        // material whose maps are missing keeps the texture's own colours.
+        let palette = match (&diffuse, recolour.as_ref(), material.diffuse()) {
+            (Some(diffuse), Some(settings), Some(name)) => {
+                let diffuse = Arc::clone(diffuse);
+                let diffuse_path = mat::full_path(name);
+                self.recoloured(files, &diffuse, settings, &diffuse_path, max_side)
+            }
+            _ => None,
+        };
+        if palette.is_some() {
+            diffuse = palette;
+            recoloured = true;
+        }
+        Some(Arc::new(Resolved {
+            path: path.to_string(),
+            cap: max_side,
+            diffuse,
+            roughness,
+            normal,
+            alpha: alpha(&look),
+            two_sided: look.two_sided,
+            unlit: look.glows,
+            recolour: recoloured,
+        }))
+    }
+
+    /// The diffuse's pixels, with the rotation map's red channel as its
+    /// opacity when the material is tested or blended.
+    fn diffuse(
+        &mut self,
+        files: &dyn Files,
+        diffuse: &str,
+        opacity: Option<&str>,
+        max_side: u32,
+    ) -> Option<Arc<Decoded>> {
+        let path = mat::full_path(diffuse);
+        let key = format!(
+            "diffuse:{max_side}:{path}:{}",
+            opacity.map(mat::full_path).unwrap_or_default()
+        );
+        if let Some(cached) = self.textures.get(&key) {
+            return cached.clone();
+        }
+        let made = self.raw(files, &path, max_side).and_then(|diffuse| {
+            let merged = match opacity {
+                Some(opacity) => {
+                    let opacity = self.raw(files, &mat::full_path(opacity), max_side)?;
+                    dds::with_opacity(&diffuse, &opacity)?
+                }
+                None => dds::Decoded {
+                    ..(*diffuse).clone()
+                },
+            };
+            Some(Arc::new(merged))
+        });
+        self.textures.insert(key, made.clone());
+        made
+    }
+
+    /// A gloss map as the roughness a renderer reads.
+    fn roughness(&mut self, files: &dyn Files, path: &str, max_side: u32) -> Option<Arc<Decoded>> {
+        let key = format!("gloss:{max_side}:{path}");
+        if let Some(cached) = self.textures.get(&key) {
+            return cached.clone();
+        }
+        let made = self
+            .raw(files, path, max_side)
+            .map(|gloss| Arc::new(dds::roughness_from_gloss(&gloss)));
+        self.textures.insert(key, made.clone());
+        made
+    }
+
+    /// A packed rotation map as the tangent-space normal map a renderer
+    /// samples.
+    fn normal(&mut self, files: &dyn Files, path: &str, max_side: u32) -> Option<Arc<Decoded>> {
+        let key = format!("normal:{max_side}:{path}");
+        if let Some(cached) = self.textures.get(&key) {
+            return cached.clone();
+        }
+        let made = self
+            .raw(files, path, max_side)
+            .map(|packed| Arc::new(dds::unpacked_normal(&packed)));
+        self.textures.insert(key, made.clone());
+        made
+    }
+
+    /// The diffuse with its material's palette applied, or `None` when one
+    /// of the palette's maps is not in the install: a recolouring that
+    /// cannot be done is named, never approximated from a missing map.
+    fn recoloured(
+        &mut self,
+        files: &dyn Files,
+        diffuse: &Arc<Decoded>,
+        settings: &SurfaceRecolour,
+        diffuse_path: &str,
+        max_side: u32,
+    ) -> Option<Arc<Decoded>> {
+        let key = format!("recolour:{max_side}:{}", Arc::as_ptr(diffuse) as usize);
+        if let Some(cached) = self.textures.get(&key) {
+            return cached.clone();
+        }
+        let mut found = [None, None];
+        for (slot, name) in found
+            .iter_mut()
+            .zip([&settings.palette_map, &settings.mask_map])
+        {
+            let candidates = recolour_candidates(diffuse_path, name);
+            match candidates.iter().find(|path| files.exists(path)) {
+                Some(path) => *slot = Some(path.clone()),
+                None => {
+                    for path in candidates {
+                        self.palette_missing.insert(path);
+                    }
+                }
+            }
+        }
+        let [palette_map, mask] = found;
+        let (Some(palette_map), Some(mask)) = (palette_map, mask) else {
+            self.textures.insert(key, None);
+            return None;
+        };
+        let palette_map = self.raw(files, &palette_map, max_side);
+        let mask = self.raw(files, &mask, max_side);
+        let made = match (palette_map, mask) {
+            (palette_map, Some(mask)) => {
+                let recoloured = palette::recolour(
+                    diffuse,
+                    &Recolour {
+                        palettes: settings.palettes,
+                        palette_map: palette_map.as_deref(),
+                        mask: &mask,
+                    },
+                );
+                self.recoloured += 1;
+                Some(Arc::new(recoloured))
+            }
+            (_, None) => None,
+        };
+        self.textures.insert(key, made.clone());
+        made
+    }
+
+    /// A `.dds` file's pixels, read from the install, capped, and shrunk if
+    /// the run's budget cannot hold them. One file is decoded once: the
+    /// opacity, the normal and the roughness are all made from these
+    /// pixels, so a tested material does not pay for its rotation map
+    /// twice.
+    fn raw(&mut self, files: &dyn Files, path: &str, max_side: u32) -> Option<Arc<Decoded>> {
+        let key = format!("raw:{max_side}:{path}");
+        if let Some(cached) = self.textures.get(&key) {
+            return cached.clone();
+        }
+        let made = self.decode(files, path, max_side).map(Arc::new);
+        self.textures.insert(key, made.clone());
+        made
+    }
+
+    fn decode(&mut self, files: &dyn Files, path: &str, max_side: u32) -> Option<Decoded> {
+        let bytes = match files.read(path) {
+            None => {
+                self.missing.insert(path.to_string());
+                return None;
+            }
+            Some(Err(error)) => {
+                self.failed.insert(format!("{path}: {error}"));
+                return None;
+            }
+            Some(Ok(bytes)) => bytes,
+        };
+        match dds::read(&bytes) {
+            Ok(decoded) => {
+                let decoded = dds::capped(&decoded, max_side);
+                let decoded = self.fit(decoded);
+                self.textures_read += 1;
+                Some(decoded)
+            }
+            Err(error) => {
+                self.failed.insert(format!("{path}: {error}"));
+                None
+            }
+        }
+    }
+
+    /// The texture, shrunk further while the run's budget cannot hold it: a
+    /// coarser map beats a grey prop, so the floor is a single texel rather
+    /// than a skip.
+    fn fit(&mut self, decoded: Decoded) -> Decoded {
+        let full = texels(&decoded);
+        let decoded = dds::shrink_to_fit(&decoded, self.texels, self.budget);
+        let fitted = texels(&decoded);
+        if fitted < full {
+            self.shrunk += 1;
+        }
+        self.texels += fitted;
+        decoded
+    }
+
+    /// What the library did, for the run's log: how many materials and
+    /// textures it read, what that cost, and what it could not read, so a
+    /// wrong path or a changed format is named rather than silently missing.
+    pub fn report(&self) -> String {
+        let mut out = format!(
+            "materials: {} read, {} textures decoded ({:.1} Mtexels; props at {PROP_MAX_SIDE} px, heads at {HEAD_MAX_SIDE} px)",
+            self.materials_read,
+            self.textures_read,
+            self.texels as f64 / 1_000_000.0
+        );
+        if self.shrunk > 0 {
+            out.push_str(&format!(
+                "; {} shrunk further to fit the texel budget",
+                self.shrunk
+            ));
+        }
+        if self.recoloured > 0 {
+            out.push_str(&format!(
+                "; {} recoloured from their palette",
+                self.recoloured
+            ));
+        }
+        if !self.palette_missing.is_empty() {
+            out.push_str(&format!(
+                "; {} palette maps not in the install, so those colours are the texture's own{}",
+                self.palette_missing.len(),
+                listed(&self.palette_missing)
+            ));
+        }
+        if !self.missing.is_empty() {
+            out.push_str(&format!(
+                "; {} not in the install{}",
+                self.missing.len(),
+                listed(&self.missing)
+            ));
+        }
+        if !self.failed.is_empty() {
+            out.push_str(&format!(
+                "; {} unreadable{}",
+                self.failed.len(),
+                listed(&self.failed)
+            ));
+        }
+        out
+    }
+}
+
+/// The opacity a `look` draws with.
+fn alpha(look: &mat::MaterialLook) -> Alpha {
+    match (look.blended, look.cut) {
+        (true, _) => Alpha::Blend,
+        (false, Some(cut)) => Alpha::Mask(cut),
+        (false, None) => Alpha::Opaque,
+    }
+}
+
+/// `name`'s surface as its `.mat` says, without decoding a texture. `None`
+/// when the name resolves to no install path, the file is not in the install
+/// or it cannot be read; nothing is guessed.
+pub fn surface(files: &dyn Files, name: &str) -> Option<Surface> {
+    surface_at(files, &mat::install_path(name)?)
+}
+
+/// The same, at an install path.
+pub fn surface_at(files: &dyn Files, path: &str) -> Option<Surface> {
+    let bytes = files.read(path)?.ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let material = Material::read(text).ok()?;
+    let look = material.look();
+    Some(Surface {
+        alpha: alpha(&look),
+        two_sided: look.two_sided,
+        glows: look.glows,
+    })
+}
+
+/// A decoded texture's texel count.
+fn texels(decoded: &Decoded) -> usize {
+    decoded.width as usize * decoded.height as usize
+}
+
+/// The first few of `items`, after a colon, and how many more there are.
+fn listed(items: &BTreeSet<String>) -> String {
+    const SHOWN: usize = 5;
+    let shown: Vec<&str> = items.iter().take(SHOWN).map(String::as_str).collect();
+    let mut out = format!(": {}", shown.join(", "));
+    if items.len() > SHOWN {
+        out.push_str(&format!(" and {} more", items.len() - SHOWN));
+    }
+    out
+}
+
+/// Where a recolouring's maps can be, nearest first: SWTOR keeps a
+/// palette map beside the diffuse it recolours, and the `.mat` only names
+/// its last part. [verify] that the sibling is the right folder on real
+/// heads and garments.
+pub fn recolour_candidates(diffuse_path: &str, name: &str) -> Vec<String> {
+    let stem = name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    let stem = stem.strip_suffix(".dds").unwrap_or(&stem).to_string();
+    let mut out = vec![];
+    let folder = diffuse_path
+        .rsplit_once('/')
+        .map(|(folder, _)| folder)
+        .unwrap_or("resources");
+    out.push(format!("{folder}/{stem}.dds"));
+    out.push(format!("resources/{stem}.dds"));
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An install made of the files a test writes.
+    struct Map(HashMap<String, Vec<u8>>);
+
+    impl Map {
+        fn new() -> Self {
+            Map(HashMap::new())
+        }
+
+        fn file(mut self, path: &str, bytes: impl Into<Vec<u8>>) -> Self {
+            self.0.insert(path.to_string(), bytes.into());
+            self
+        }
+    }
+
+    impl Files for Map {
+        fn read(&self, path: &str) -> Option<Result<Vec<u8>, String>> {
+            self.0.get(path).map(|bytes| Ok(bytes.clone()))
+        }
+    }
+
+    /// An uncompressed 32-bit `.dds` of one colour.
+    fn dds(width: u32, height: u32, colour: [u8; 4]) -> Vec<u8> {
+        let mut out = vec![0u8; 128];
+        out[0..4].copy_from_slice(b"DDS ");
+        out[4..8].copy_from_slice(&124u32.to_le_bytes());
+        out[12..16].copy_from_slice(&height.to_le_bytes());
+        out[16..20].copy_from_slice(&width.to_le_bytes());
+        out[76..80].copy_from_slice(&32u32.to_le_bytes());
+        out[88..92].copy_from_slice(&32u32.to_le_bytes());
+        for (i, mask) in [0x00ff_0000u32, 0x0000_ff00, 0x0000_00ff, 0xff00_0000]
+            .iter()
+            .enumerate()
+        {
+            out[92 + i * 4..96 + i * 4].copy_from_slice(&mask.to_le_bytes());
+        }
+        // Stored BGRA, its channels taken from the header's masks.
+        let bgra = [colour[2], colour[1], colour[0], colour[3]];
+        for _ in 0..width * height {
+            out.extend_from_slice(&bgra);
+        }
+        out
+    }
+
+    /// A `.mat` naming the texture inputs it is given.
+    fn mat(alpha: &str, textures: &[(&str, &str)]) -> String {
+        let mut text = format!("<Material><Derived>Uber</Derived><AlphaMode>{alpha}</AlphaMode>");
+        for (semantic, path) in textures {
+            text.push_str(&format!(
+                "<input><semantic>{semantic}</semantic><type>texture</type><value>{path}</value></input>"
+            ));
+        }
+        text.push_str("</Material>");
+        text
+    }
+
+    #[test]
+    fn a_texture_two_materials_share_is_decoded_once() {
+        let files = Map::new()
+            .file(
+                "resources/art/a.mat",
+                mat("None", &[("DiffuseMap", r"\art\x_d")]),
+            )
+            .file(
+                "resources/art/b.mat",
+                mat("None", &[("DiffuseMap", r"\art\x_d")]),
+            )
+            .file("resources/art/x_d.dds", dds(4, 4, [10, 20, 30, 255]));
+        let mut library = Library::default();
+        assert!(library.named(&files, r"\art\a").is_some());
+        assert!(library.named(&files, r"\art\b").is_some());
+        assert_eq!(library.materials_read, 2);
+        assert_eq!(library.textures_read, 1, "one file, decoded once");
+        assert_eq!(library.texels, 4 * 4);
+    }
+
+    #[test]
+    fn props_and_heads_are_priced_at_their_own_caps() {
+        let files = Map::new()
+            .file(
+                "resources/art/a.mat",
+                mat("None", &[("DiffuseMap", r"\art\x_d")]),
+            )
+            .file(
+                "resources/head.mat",
+                mat("None", &[("DiffuseMap", r"\art\x_d")]),
+            )
+            .file("resources/art/x_d.dds", dds(4, 4, [10, 20, 30, 255]));
+        let mut library = Library::default();
+        let prop = library.named(&files, r"\art\a").unwrap();
+        let head = library.at(&files, "resources/head.mat").unwrap();
+        assert_eq!((prop.cap, head.cap), (PROP_MAX_SIDE, HEAD_MAX_SIDE));
+        // A 4×4 file is under both caps, so the sizes are the same; the
+        // two caps still decode it separately, as the library documents.
+        assert_eq!(library.textures_read, 2);
+        assert_eq!(library.texels, 2 * 4 * 4);
+    }
+
+    #[test]
+    fn a_cap_shrinks_a_big_map_and_a_spent_budget_shrinks_it_further() {
+        let files = Map::new()
+            .file(
+                "resources/art/a.mat",
+                mat("None", &[("DiffuseMap", r"\art\big_d")]),
+            )
+            .file("resources/art/big_d.dds", dds(8, 8, [10, 20, 30, 255]));
+        let mut library = Library::with_budget(4);
+        let material = library.named(&files, r"\art\a").unwrap();
+        let diffuse = material.diffuse.as_ref().unwrap();
+        assert_eq!((diffuse.width, diffuse.height), (2, 2));
+        assert_eq!(library.shrunk, 1, "the budget cut it coarser");
+
+        // A fresh run with room to spare leaves the 8×8 map as it is.
+        let mut roomy = Library::default();
+        let material = roomy.named(&files, r"\art\a").unwrap();
+        assert_eq!(material.diffuse.as_ref().unwrap().width, 8);
+        assert_eq!(roomy.shrunk, 0);
+    }
+
+    #[test]
+    fn a_normal_map_is_the_rotation_map_unpacked() {
+        let files = Map::new()
+            .file(
+                "resources/art/a.mat",
+                mat(
+                    "None",
+                    &[("DiffuseMap", r"\art\x_d"), ("RotationMap1", r"\art\x_n")],
+                ),
+            )
+            .file("resources/art/x_d.dds", dds(4, 4, [200, 100, 50, 255]))
+            .file("resources/art/x_n.dds", dds(4, 4, [0, 128, 90, 128]));
+        let mut library = Library::default();
+        let material = library.named(&files, r"\art\a").unwrap();
+        let normal = material
+            .normal
+            .as_ref()
+            .expect("the rotation map is the normal map");
+        // The packed blue is the glow, so it does not come through.
+        assert_eq!(normal.rgba[2], 255, "a flat normal points out");
+        assert_eq!(normal.rgba[3], 255);
+        assert_eq!(library.textures_read, 2);
+        assert!(matches!(material.alpha, Alpha::Opaque));
+        // Opaque: the rotation map is not used as opacity, so the diffuse
+        // keeps its own alpha.
+        assert_eq!(material.diffuse.as_ref().unwrap().rgba[3], 255);
+    }
+
+    #[test]
+    fn a_tested_material_takes_its_opacity_from_the_rotation_map() {
+        let files = Map::new()
+            .file(
+                "resources/art/a.mat",
+                mat(
+                    "Test",
+                    &[("DiffuseMap", r"\art\x_d"), ("RotationMap1", r"\art\x_n")],
+                ),
+            )
+            .file("resources/art/x_d.dds", dds(2, 2, [200, 100, 50, 255]))
+            .file("resources/art/x_n.dds", dds(2, 2, [255, 128, 0, 128]));
+        let mut library = Library::default();
+        let material = library.named(&files, r"\art\a").unwrap();
+        assert_eq!(material.alpha, Alpha::Mask(0.5));
+        assert_eq!(
+            material.diffuse.as_ref().unwrap().rgba[3],
+            0,
+            "red 255 is fully see-through"
+        );
+        // Tested: the rotation map is decoded once for the normal map, and
+        // the same pixels give the opacity.
+        assert_eq!(library.textures_read, 2);
+    }
+
+    #[test]
+    fn a_missing_texture_is_named_and_the_material_still_resolves() {
+        let files = Map::new()
+            .file(
+                "resources/art/a.mat",
+                mat("None", &[("DiffuseMap", r"\art\gone_d")]),
+            )
+            .file(
+                "resources/art/b.mat",
+                mat("None", &[("DiffuseMap", r"\art\x_d")]),
+            )
+            .file("resources/art/x_d.dds", dds(2, 2, [1, 2, 3, 255]));
+        let mut library = Library::default();
+        let material = library.named(&files, r"\art\a").unwrap();
+        assert!(material.diffuse.is_none());
+        assert_eq!(library.missing.len(), 1);
+        assert!(library.report().contains("not in the install"));
+
+        // A material file that is not there is reported too, and resolves
+        // to nothing rather than to a guess.
+        assert!(library.named(&files, r"\art\nothing").is_none());
+        assert_eq!(library.missing.len(), 2);
+    }
+
+    #[test]
+    fn unreadable_files_are_reported_with_the_reason() {
+        let files = Map::new()
+            .file("resources/art/a.mat", b"<Material>".to_vec())
+            .file("resources/art/b.mat", b"\xff\xfe".to_vec())
+            .file(
+                "resources/art/c.mat",
+                mat("None", &[("DiffuseMap", r"\art\x_d")]),
+            )
+            .file("resources/art/x_d.dds", b"not a dds".to_vec());
+        let mut library = Library::default();
+        assert!(library.named(&files, r"\art\a").is_none());
+        assert!(library.named(&files, r"\art\b").is_none());
+        assert!(library.named(&files, r"\art\c").is_some());
+        assert_eq!(library.failed.len(), 3, "{:?}", library.failed);
+        let report = library.report();
+        assert!(report.contains("3 unreadable"), "{report}");
+    }
+
+    #[test]
+    fn a_palette_recolours_the_diffuse_where_its_mask_says() {
+        let garment = mat(
+            "None",
+            &[
+                ("DiffuseMap", r"\art\x_d"),
+                ("PaletteMap", r"\art\x_pal"),
+                ("PaletteMaskMap", r"\art\x_pm"),
+            ],
+        )
+        .replace("Uber", "Garment")
+        .replace("</Material>", "<input><semantic>palette1</semantic><type>vector4</type><value>0.5, 0, 0, 0</value></input></Material>");
+        let files = Map::new()
+            .file("resources/art/a.mat", garment)
+            .file("resources/art/x_d.dds", dds(2, 2, [255, 0, 0, 255]))
+            .file("resources/art/x_pal.dds", dds(1, 1, [255, 0, 0, 255]))
+            .file("resources/art/x_pm.dds", dds(1, 1, [255, 0, 0, 255]));
+        let mut library = Library::default();
+        let material = library.named(&files, r"\art\a").unwrap();
+        assert!(material.recolour, "the palette was applied");
+        let diffuse = material.diffuse.as_ref().unwrap();
+        // A half turn of hue takes the red texture to cyan, and the two
+        // palette maps are decoded too.
+        assert!(diffuse.rgba[0] < 10, "{:?}", &diffuse.rgba[..4]);
+        assert!(diffuse.rgba[1] > 245, "{:?}", &diffuse.rgba[..4]);
+        assert_eq!(library.textures_read, 3);
+        assert!(library.report().contains("1 recoloured from their palette"));
+    }
+
+    #[test]
+    fn a_palette_with_a_missing_map_is_named_and_left_alone() {
+        let garment = mat(
+            "None",
+            &[
+                ("DiffuseMap", r"\art\x_d"),
+                ("PaletteMap", r"\art\x_pal"),
+                ("PaletteMaskMap", r"\art\x_pm"),
+            ],
+        )
+        .replace("Uber", "Garment")
+        .replace("</Material>", "<input><semantic>palette1</semantic><type>vector4</type><value>0.5, 0, 0, 0</value></input></Material>");
+        let files = Map::new()
+            .file("resources/art/a.mat", garment)
+            .file("resources/art/x_d.dds", dds(2, 2, [255, 0, 0, 255]))
+            .file("resources/art/x_pal.dds", dds(1, 1, [255, 0, 0, 255]));
+        let mut library = Library::default();
+        let material = library.named(&files, r"\art\a").unwrap();
+        assert!(!material.recolour);
+        assert_eq!(
+            material.diffuse.as_ref().unwrap().rgba[0],
+            255,
+            "the texture's own red"
+        );
+        assert!(
+            library.report().contains("palette maps not in the install"),
+            "{}",
+            library.report()
+        );
+    }
+
+    #[test]
+    fn a_surface_says_whether_it_hides_what_is_behind_it() {
+        let files = Map::new()
+            .file(
+                "resources/art/solid.mat",
+                mat("None", &[("DiffuseMap", r"\art\x_d")]),
+            )
+            .file("resources/art/glass.mat", mat("Blend", &[]))
+            .file(
+                "resources/art/hologram.mat",
+                mat("None", &[]).replace("Uber", "EmissiveOnly"),
+            )
+            .file("resources/art/cut.mat", mat("Test", &[]));
+        let solid = surface(&files, r"\art\solid").expect("opaque");
+        assert_eq!(solid.alpha, Alpha::Opaque);
+        assert!(solid.solid());
+        assert!(!surface(&files, r"\art\glass").expect("blended").solid());
+        assert!(
+            !surface(&files, r"\art\hologram")
+                .expect("a hologram")
+                .solid()
+        );
+        assert!(!surface(&files, r"\art\cut").expect("tested").solid());
+        assert!(surface(&files, r"\art\missing").is_none());
+    }
+
+    #[test]
+    fn a_gloss_map_becomes_roughness() {
+        let files = Map::new()
+            .file(
+                "resources/art/a.mat",
+                mat(
+                    "None",
+                    &[("DiffuseMap", r"\art\x_d"), ("GlossMap", r"\art\x_s")],
+                ),
+            )
+            .file("resources/art/x_d.dds", dds(2, 2, [1, 2, 3, 255]))
+            .file("resources/art/x_s.dds", dds(2, 2, [0, 0, 0, 255]));
+        let mut library = Library::default();
+        let material = library.named(&files, r"\art\a").unwrap();
+        let rough = material.roughness.as_ref().expect("gloss is roughness");
+        assert_eq!(rough.rgba[1], 255, "no gloss is fully rough");
+        assert_eq!(library.textures_read, 2);
+    }
+}
