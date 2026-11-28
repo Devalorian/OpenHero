@@ -5,6 +5,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::math::{Quat, Vec3};
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 use fmt_swtor::gr2;
+use swtor_world::occlusion::Box3;
 
 pub use swtor_world::areas::{Placed, area_models};
 pub use swtor_world::models::{match_bones, winds_counter_clockwise};
@@ -50,7 +51,20 @@ pub struct ModelMesh {
     /// The material's name as the `.gr2` writes it; `None` where the mesh's
     /// piece names no material.
     pub material: Option<String>,
+    /// The part's own box in model space, in metres: what a placement's
+    /// occlusion test and its box as an occluder are built from.
+    pub bounds: Box3,
     pub mesh: Mesh,
+}
+
+/// The box a part's own faces fill, in metres.
+fn part_bounds(m: &gr2::Mesh, indices: &[u16]) -> Box3 {
+    Box3::of_points(
+        indices
+            .iter()
+            .map(|i| m.vertices[*i as usize].position.map(|x| x * GR2_TO_METRES)),
+    )
+    .unwrap_or(Box3::new([0.0; 3], [0.0; 3]))
 }
 
 /// Every face of every mesh, split by the material its piece uses, in
@@ -78,6 +92,7 @@ pub fn submeshes(model: &gr2::Model) -> Vec<ModelMesh> {
                     .material
                     .and_then(|at| model.materials.get(at as usize))
                     .cloned(),
+                bounds: part_bounds(m, &part.indices),
                 mesh: bevy_mesh(m, part.indices, counter_clockwise),
             });
         }
@@ -175,6 +190,9 @@ mod tests {
         let out = meshes(&model);
         assert_eq!(out.len(), 1, "the empty mesh is left out");
         let mesh = &out[0].1;
+        let bounds = super::submeshes(&model)[0].bounds;
+        assert_eq!(bounds.min, [0.0, 0.0, 0.0]);
+        assert_eq!(bounds.max, [10.0, 10.0, 0.0], "the part's box in metres");
         let Some(Indices::U16(i)) = mesh.indices() else {
             panic!()
         };

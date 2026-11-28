@@ -68,6 +68,27 @@ pub enum Alpha {
     Blend,
 }
 
+/// How a material draws, read from its `.mat` without decoding a texture:
+/// what the viewer needs before it decides whether a prop hides what stands
+/// behind it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Surface {
+    pub alpha: Alpha,
+    pub two_sided: bool,
+    /// An `EmissiveOnly` material: holograms, signs, glass.
+    pub glows: bool,
+}
+
+impl Surface {
+    /// Whether a prop drawn this way hides what stands behind it. A
+    /// hologram or a pane of glass does not, and a tested or blended
+    /// material may have holes, so neither counts: occlusion only ever
+    /// hides a prop behind something the frame cannot see through.
+    pub fn solid(&self) -> bool {
+        self.alpha == Alpha::Opaque && !self.glows
+    }
+}
+
 /// A material the library resolved: the pixels the viewer would upload, and
 /// the look they are drawn with.
 #[derive(Debug)]
@@ -247,11 +268,7 @@ impl Library {
             diffuse,
             roughness,
             normal,
-            alpha: match (look.blended, look.cut) {
-                (true, _) => Alpha::Blend,
-                (false, Some(cut)) => Alpha::Mask(cut),
-                (false, None) => Alpha::Opaque,
-            },
+            alpha: alpha(&look),
             two_sided: look.two_sided,
             unlit: look.glows,
             recolour: recoloured,
@@ -474,6 +491,35 @@ impl Library {
         }
         out
     }
+}
+
+/// The opacity a `look` draws with.
+fn alpha(look: &mat::MaterialLook) -> Alpha {
+    match (look.blended, look.cut) {
+        (true, _) => Alpha::Blend,
+        (false, Some(cut)) => Alpha::Mask(cut),
+        (false, None) => Alpha::Opaque,
+    }
+}
+
+/// `name`'s surface as its `.mat` says, without decoding a texture. `None`
+/// when the name resolves to no install path, the file is not in the install
+/// or it cannot be read; nothing is guessed.
+pub fn surface(files: &dyn Files, name: &str) -> Option<Surface> {
+    surface_at(files, &mat::install_path(name)?)
+}
+
+/// The same, at an install path.
+pub fn surface_at(files: &dyn Files, path: &str) -> Option<Surface> {
+    let bytes = files.read(path)?.ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let material = Material::read(text).ok()?;
+    let look = material.look();
+    Some(Surface {
+        alpha: alpha(&look),
+        two_sided: look.two_sided,
+        glows: look.glows,
+    })
 }
 
 /// A decoded texture's texel count.
@@ -790,6 +836,32 @@ mod tests {
             "{}",
             library.report()
         );
+    }
+
+    #[test]
+    fn a_surface_says_whether_it_hides_what_is_behind_it() {
+        let files = Map::new()
+            .file(
+                "resources/art/solid.mat",
+                mat("None", &[("DiffuseMap", r"\art\x_d")]),
+            )
+            .file("resources/art/glass.mat", mat("Blend", &[]))
+            .file(
+                "resources/art/hologram.mat",
+                mat("None", &[]).replace("Uber", "EmissiveOnly"),
+            )
+            .file("resources/art/cut.mat", mat("Test", &[]));
+        let solid = surface(&files, r"\art\solid").expect("opaque");
+        assert_eq!(solid.alpha, Alpha::Opaque);
+        assert!(solid.solid());
+        assert!(!surface(&files, r"\art\glass").expect("blended").solid());
+        assert!(
+            !surface(&files, r"\art\hologram")
+                .expect("a hologram")
+                .solid()
+        );
+        assert!(!surface(&files, r"\art\cut").expect("tested").solid());
+        assert!(surface(&files, r"\art\missing").is_none());
     }
 
     #[test]

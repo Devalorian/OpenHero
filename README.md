@@ -171,7 +171,17 @@ those maps cost at the viewer's caps — props at 512 px, the NPCs' heads at
 1024 px — all without opening a window or decoding a texture. `--budget`
 projects what a run inside that many Mtexels would hold and how many maps
 it would coarsen; `--json` prints the same numbers for a script or a diff
-between two patches. `tor spawners <area id>` prints every spawner an area
+between two patches. A run decodes a prop's maps only as the frame comes to
+see it: the props solid enough to hide what stands behind them are rastered
+into a small depth grid each frame, and a prop the grid covers whole is
+hidden, so it draws nothing and spends no texels — a room not yet walked
+into costs nothing at all. The test is conservative, so where it cannot be
+sure the prop draws, and a hologram or a pane of glass never hides
+anything. The log counts what the pass hides (`occlusion: 12 of 412 placed
+props hidden …`), and `OPENHERO_OCCLUSION=0` turns it off — every prop then
+draws and is decoded as the area is built — to tell a prop it hid wrongly,
+or a hitch when a room came into view, from everything else. `tor spawners
+<area id>` prints every spawner an area
 places with its record and anchor, `tor coverage <area id>` says which
 spawners wear a head, link to a conversation and are voiced, and `tor dds
 <path>` names a texture's format and whether the reader decodes it. The

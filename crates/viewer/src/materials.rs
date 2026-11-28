@@ -22,7 +22,7 @@ use tor_vfs::Install;
 
 /// The caps and the budget are the shared crate's, so the report and the
 /// run cannot drift apart.
-pub use swtor_world::materials::{HEAD_MAX_SIDE, PROP_MAX_SIDE, TEXEL_BUDGET};
+pub use swtor_world::materials::{HEAD_MAX_SIDE, PROP_MAX_SIDE, TEXEL_BUDGET, surface};
 
 /// The handles one run has made: each material and each image once, by the
 /// file and cap it came from.
@@ -125,6 +125,13 @@ impl Library {
     /// What the library did, for the run's log.
     pub fn report(&self) -> String {
         self.inner.report()
+    }
+
+    /// The textures the run has decoded so far: an area decodes its props'
+    /// maps as they come into view, so this grows as the player looks
+    /// around.
+    pub fn textures_read(&self) -> usize {
+        self.inner.textures_read
     }
 }
 

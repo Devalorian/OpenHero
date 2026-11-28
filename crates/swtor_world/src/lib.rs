@@ -8,6 +8,7 @@ pub mod areas;
 pub mod catalog;
 pub mod materials;
 pub mod models;
+pub mod occlusion;
 pub mod palette;
 pub mod spawners;
 pub mod talk;

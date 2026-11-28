@@ -29,6 +29,12 @@
 //!
 //! `OPENHERO_APPEARANCE=<npc.…|npp.…>` dresses a stand-in beside the
 //! mannequin with that NPC's own head, read from the install.
+//!
+//! `OPENHERO_OCCLUSION=0` turns the occlusion pass off: every placed prop
+//! draws and is decoded as the area is built, rather than as the frame comes
+//! to see it. The log counts what the pass hides while it runs, so a prop
+//! that vanished, or a hitch when a room came into view, can be laid at the
+//! pass's door.
 
 // Bevy's queries spell out their filters; that is how it is meant to read.
 #![allow(clippy::type_complexity)]
@@ -50,6 +56,7 @@ use play::targeting::{self, Candidate, Soft};
 use play::{AbilityId, Aim, EntityId, Intent};
 use sim::{Defence, Event, Refusal, World};
 use swtor_prep::combat::Refused;
+use swtor_world::occlusion::{Box3, Occluder, Occlusion, Sight, View};
 use viewer::options::{KEYBOARD, Menu, Nav, Outcome, PAD, SubtitleStyle, bound};
 use viewer::*;
 
@@ -84,6 +91,7 @@ fn main() {
             aim,
             film,
             sync,
+            occlude,
             talk_pointer,
             hud,
             cursor,
@@ -344,6 +352,62 @@ struct Spin;
 struct Reticle;
 #[derive(Component)]
 struct TargetMarker;
+
+/// A placed prop the frame may hide, with the box it fills: the grid rasters
+/// it when it is solid enough to hide others, and tests it on itself.
+#[derive(Component)]
+struct AreaProp {
+    bounds: Box3,
+    occluder: Option<Occluder>,
+}
+
+/// The material a placed prop names, read and decoded the first time the
+/// prop comes into view. An area's props are not all decoded up front, so a
+/// room the player never enters costs no texels.
+#[derive(Component)]
+struct Reveal(String);
+
+/// An area's install and the materials decoded for it so far, for the props
+/// that come into view after it is assembled.
+#[derive(Resource)]
+struct AreaMaterials {
+    install: tor_vfs::Install,
+    library: viewer::materials::Library,
+    /// What the log line last said, so it is only rewritten when the library
+    /// has decoded something new.
+    reported: usize,
+    /// Whether the occlusion pass runs: `OPENHERO_OCCLUSION=0` turns it off.
+    enabled: bool,
+    /// What the pass last made of the frame — hidden, in view, off frame —
+    /// so its log line is only rewritten when the count changes.
+    counts: (usize, usize, usize),
+}
+
+/// Whether the occlusion pass runs. A run keeps it; `OPENHERO_OCCLUSION=0`
+/// (or `off`) draws and decodes every prop as the area is built, which is how
+/// a prop the pass hid wrongly, or a hitch the first sight of a room caused,
+/// is told from everything else.
+fn occlusion_enabled() -> bool {
+    match std::env::var("OPENHERO_OCCLUSION") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// How wide the occlusion grid is, in cells: 64 by 36 at 16:9, which is
+/// detailed enough for boxes and cheap enough to fill every frame.
+const OCCLUSION_COLUMNS: u32 = 64;
+
+/// How much of the frame a prop must cover before it is worth rastering as
+/// something that hides others: a percent of it.
+const OCCLUDER_MIN_AREA: f32 = 0.01;
+
+/// The most structures rastered into one frame's grid, the biggest first, so
+/// the pass stays a few tenths of a millisecond.
+const MAX_OCCLUDERS: usize = 24;
 
 struct Talk {
     walk: viewer::talk::Walk,
@@ -633,33 +697,70 @@ fn show_area(
             // One library for the whole area, so a texture shared by many
             // placements is decoded once and a missing one is named once.
             let mut library = viewer::materials::Library::default();
-            let mut handles: std::collections::HashMap<
-                *const fmt_swtor::gr2::Model,
-                Vec<(Handle<Mesh>, Option<Handle<StandardMaterial>>)>,
-            > = Default::default();
-            let mut parts = 0;
+            let mut handles: std::collections::HashMap<*const fmt_swtor::gr2::Model, Vec<Part>> =
+                Default::default();
+            let (mut parts, mut solids) = (0, 0);
+            let occlusion = occlusion_enabled();
             for p in &placed {
                 let key = std::rc::Rc::as_ptr(&p.model);
                 let hs = handles.entry(key).or_insert_with(|| {
                     viewer::model::submeshes(&p.model)
                         .into_iter()
                         .map(|part| {
-                            let material = part.material.as_deref().and_then(|name| {
-                                library.named(&install, name, &mut materials, &mut images)
-                            });
-                            (meshes.add(part.mesh), material)
+                            // A part hides what stands behind it only when its
+                            // `.mat` is opaque and not a hologram, read from
+                            // the file without decoding a texture.
+                            let solid = occlusion
+                                && part.material.as_deref().is_some_and(|name| {
+                                    viewer::materials::surface(&install, name)
+                                        .is_some_and(|surface| surface.solid())
+                                });
+                            Part {
+                                mesh: meshes.add(part.mesh),
+                                material: part.material,
+                                bounds: part.bounds,
+                                solid,
+                            }
                         })
                         .collect()
                 });
-                for (mesh, material) in hs.iter() {
+                let turn = swtor_world::spawners::placement_turn(p.rotation);
+                for part in hs.iter() {
                     parts += 1;
-                    commands.spawn((
-                        Mesh3d(mesh.clone()),
-                        MeshMaterial3d(material.clone().unwrap_or_else(|| grey.clone())),
-                        Transform::from_translation(Vec3::from(p.position))
-                            .with_rotation(viewer::model::placement_rotation(p.rotation))
-                            .with_scale(Vec3::from(p.scale)),
+                    solids += usize::from(part.solid);
+                    let transform = Transform::from_translation(Vec3::from(p.position))
+                        .with_rotation(viewer::model::placement_rotation(p.rotation))
+                        .with_scale(Vec3::from(p.scale));
+                    if !occlusion {
+                        // The pass off: drawn and decoded as the area is
+                        // built, exactly as it was before the pass existed.
+                        let material = part
+                            .material
+                            .as_deref()
+                            .and_then(|name| {
+                                library.named(&install, name, &mut materials, &mut images)
+                            })
+                            .unwrap_or_else(|| grey.clone());
+                        commands.spawn((
+                            Mesh3d(part.mesh.clone()),
+                            MeshMaterial3d(material),
+                            transform,
+                        ));
+                        continue;
+                    }
+                    let bounds = Box3::placed(&part.bounds, p.position, turn, p.scale);
+                    let occluder = part
+                        .solid
+                        .then(|| Occluder::placed(&part.bounds, p.position, turn, p.scale));
+                    let mut spawned = commands.spawn((
+                        Mesh3d(part.mesh.clone()),
+                        MeshMaterial3d(grey.clone()),
+                        transform,
+                        AreaProp { bounds, occluder },
                     ));
+                    if let Some(name) = &part.material {
+                        spawned.insert(Reveal(name.clone()));
+                    }
                 }
             }
             match viewer::model::area_spawners(&install, &id) {
@@ -788,7 +889,22 @@ fn show_area(
                 }
                 Err(e) => game.log.push(format!("area {id}: spawners: {e}")),
             }
-            game.log.push(library.report());
+            if occlusion {
+                game.log.push(format!(
+                    "materials: props decode as they come into view (props at {} px, heads at {} px); tor materials {id} prices the whole area",
+                    viewer::materials::PROP_MAX_SIDE,
+                    viewer::materials::HEAD_MAX_SIDE
+                ));
+                game.log.push(format!(
+                    "occlusion: on; {solids} of {parts} placed meshes are solid enough to hide what stands behind them; OPENHERO_OCCLUSION=0 turns the pass off"
+                ));
+            } else {
+                game.log.push(library.report());
+                game.log.push(
+                    "occlusion: off (OPENHERO_OCCLUSION=0); every placed prop draws and is decoded up front"
+                        .into(),
+                );
+            }
             game.log.push(format!(
                 "area {}: {} rooms, {} models placed ({parts} meshes); {} not drawn",
                 area.name,
@@ -796,7 +912,143 @@ fn show_area(
                 placed.len(),
                 problems.len()
             ));
+            commands.insert_resource(AreaMaterials {
+                install,
+                library,
+                reported: 0,
+                enabled: occlusion,
+                counts: (0, 0, 0),
+            });
         }
+    }
+}
+
+/// One part of a placed model, ready to draw: the mesh, the material it
+/// names, its box in model space, and whether it is solid enough to hide
+/// what stands behind it.
+struct Part {
+    mesh: Handle<Mesh>,
+    material: Option<String>,
+    bounds: Box3,
+    solid: bool,
+}
+
+/// Hides the props the frame cannot see, and decodes the ones it can.
+///
+/// Bevy culls what is off screen and draws everything else, so without this
+/// the far side of every bulkhead and every room not yet walked into draws
+/// its props and decoded their textures. Here the frame's solid props are
+/// rastered into a small depth grid, and a prop the grid covers whole is set
+/// `Hidden`; a prop that comes into view for the first time has its material
+/// read and decoded then, never earlier.
+///
+/// The grid is rebuilt every frame because it pictures one view: testing
+/// next frame's props against last frame's grid would hide what that view
+/// could not have covered. The first sight of a prop reads and decodes its
+/// maps then, which is a hitch the other way round pays for every room in
+/// the area whether the player walks into it or not.
+fn occlude(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut area: Option<ResMut<AreaMaterials>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    camera: Query<(&Transform, &Projection), With<MainCamera>>,
+    mut props: Query<(Entity, &AreaProp, &mut Visibility, Option<&Reveal>)>,
+) {
+    let (Ok((transform, projection)), Some(area)) = (camera.single(), area.as_mut()) else {
+        return;
+    };
+    if !area.enabled {
+        return;
+    }
+    let Projection::Perspective(perspective) = projection else {
+        return;
+    };
+    let rotation = transform.rotation;
+    let view = View {
+        eye: transform.translation.to_array(),
+        right: (rotation * Vec3::X).to_array(),
+        up: (rotation * Vec3::Y).to_array(),
+        forward: (rotation * Vec3::NEG_Z).to_array(),
+        fov_y: perspective.fov.to_degrees(),
+        aspect: perspective.aspect_ratio,
+    };
+    let mut grid = Occlusion::new(view, OCCLUSION_COLUMNS);
+    // Only a prop covering a good part of the frame can hide anything worth
+    // the work, and only the biggest of those are rastered.
+    let mut occluders: Vec<(f32, Occluder)> = props
+        .iter()
+        .filter_map(|(_, prop, _, _)| {
+            prop.occluder
+                .map(|occluder| (view.frame_area(&prop.bounds), occluder))
+        })
+        .filter(|(area, _)| *area >= OCCLUDER_MIN_AREA)
+        .collect();
+    occluders.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, occluder) in occluders.iter().take(MAX_OCCLUDERS) {
+        grid.add(occluder);
+    }
+    let AreaMaterials {
+        install,
+        library,
+        reported,
+        counts,
+        ..
+    } = &mut **area;
+    let mut decoded = false;
+    let (mut hidden, mut in_view, mut away) = (0, 0, 0);
+    for (entity, prop, mut visibility, reveal) in &mut props {
+        match grid.sight(&prop.bounds) {
+            Sight::Hidden => {
+                hidden += 1;
+                *visibility = Visibility::Hidden;
+            }
+            Sight::Visible => {
+                in_view += 1;
+                *visibility = Visibility::Inherited;
+                if let Some(Reveal(name)) = reveal {
+                    if let Some(material) =
+                        library.named(install, name, &mut materials, &mut images)
+                    {
+                        commands.entity(entity).insert(MeshMaterial3d(material));
+                    }
+                    commands.entity(entity).remove::<Reveal>();
+                    decoded = true;
+                }
+            }
+            Sight::OutOfFrame => {
+                away += 1;
+                *visibility = Visibility::Inherited;
+            }
+        }
+    }
+    if decoded && library.textures_read() != *reported {
+        *reported = library.textures_read();
+        log_line(&mut game, "materials: ", library.report());
+    }
+    let now = (hidden, in_view, away);
+    if now != *counts {
+        *counts = now;
+        log_line(
+            &mut game,
+            "occlusion: ",
+            format!(
+                "occlusion: {hidden} of {} placed props hidden ({in_view} in view, {away} off frame; {} structures in the grid); OPENHERO_OCCLUSION=0 draws and decodes them all",
+                hidden + in_view + away,
+                grid.occluders()
+            ),
+        );
+    }
+}
+
+/// Writes `line` over the last log line starting with `prefix`, or adds it:
+/// a count that keeps changing is read where it stands rather than scrolling
+/// the log away.
+fn log_line(game: &mut Game, prefix: &str, line: String) {
+    match game.log.iter().rposition(|line| line.starts_with(prefix)) {
+        Some(at) => game.log[at] = line,
+        None => game.log.push(line),
     }
 }
 

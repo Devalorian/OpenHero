@@ -502,7 +502,17 @@ Agreed next work, in order (what the first vertical slices need first):
    the install is named in the log and leaves the texture's own colours
    rather than guessing a hue. A prop's textures are
    capped at 512 px and a head's at 1024, and a run's decoding at a texel
-   budget; past it the rest are decoded coarser rather than left grey.
+   budget; past it the rest are decoded coarser rather than left grey. A
+   prop is also drawn, and its maps decoded, only when the frame can
+   actually see it: the props solid enough to hide what stands behind them
+   (opaque, and not a hologram or a pane of glass) are rastered into a
+   small depth grid each frame, and a prop the grid covers whole is hidden
+   and costs nothing (`swtor_world::occlusion`, tested without a GPU). The
+   viewer's log counts what the pass hides, and `OPENHERO_OCCLUSION=0`
+   turns it off, decoding every prop as the area is built: the way to tell
+   a prop hidden wrongly, or a hitch the first sight of a room caused, from
+   anything else. The test is conservative — one cell all round, and a hand's width of depth
+   — so where it cannot be sure, the prop draws.
    `tor materials <area id>` reports that same cost headlessly, texture by
    texture, before the viewer is opened at all: props at 512 and the heads
    each creature spawner resolves to at 1024, priced separately and summed,
