@@ -586,8 +586,14 @@ Agreed next work, in order (what the first vertical slices need first):
    solid geometry, a capsule that steps up 0.45 m, stands on slopes up to
    45 degrees, slides along walls, falls with gravity and jumps, and a
    camera boom that pulls in to the first wall behind the character and
-   turns first person when there is no room. Like the rest, it is maths
-   over triangles tested without a window, on synthetic ones; how it feels,
+   turns first person when there is no room. `tor walk <area id> [--steps n]
+   [--heading deg] [--stride m]` walks that collision from the area's
+   arrival point without the viewer and prints where it ends up, so a floor
+   missing under the arrival point or a wall that lets you through shows up
+   as a number. The viewer's camera reads its frame back out of
+   `play::camera::orbit`'s own answer rather than recomputing it, and only
+   shortens the boom. Like the rest, it is maths over triangles tested
+   without a window, on synthetic ones; how it feels,
    and whether SWTOR's own collision proxies differ from the drawn meshes,
    is [verify] against the game. Next: terrain heightmaps later (the ship
    has none).

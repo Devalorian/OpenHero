@@ -93,25 +93,39 @@ pub fn camera_pose(rig: &Rig, feet: Vec3) -> (Vec3, Vec3) {
 pub const CAMERA_RADIUS: f32 = 0.25;
 
 /// Where the camera stands and what it looks at, in Bevy space, and whether
-/// it is in the character's head. The boom pulls in to the first wall behind
-/// the character; with no room left it becomes a first-person view
-/// ([`collision::Collision::camera`] does the work, and is tested there).
+/// it is in the character's head.
+///
+/// The frame is [`play::camera::orbit`]'s, not this function's: where the
+/// boom starts and which way it looks are read back out of `camera_pose`'s
+/// own answer, and only the boom is shortened (to the first wall behind the
+/// character, by [`collision::Collision::camera`]). With no room left it
+/// becomes a first-person view from the head. Uncollided, this is exactly
+/// `camera_pose`.
 pub fn camera_view(rig: &Rig, feet: Vec3, collision: &collision::Collision) -> (Vec3, Vec3, bool) {
-    let forward = dir_to_bevy(rig.forward());
-    let right = forward.cross(Vec3::Y).normalize_or_zero();
-    let focus = feet + Vec3::Y * EYE_HEIGHT + right * rig.shoulder;
-    let shot = collision.camera(
-        V3::new(focus.x, focus.y, focus.z),
-        V3::new(forward.x, forward.y, forward.z),
-        rig.distance,
-        CAMERA_RADIUS,
-    );
+    let (eye, look) = camera_pose(rig, feet);
+    let forward = (look - eye).normalize_or_zero();
+    // `orbit`'s own answer with the boom pulled all the way in is the line it
+    // hangs from; with the shoulder gone too, it is the head a first-person
+    // camera stands in.
+    let pulled = |shoulder: f32| {
+        camera_pose(
+            &Rig {
+                distance: 0.0,
+                shoulder,
+                ..*rig
+            },
+            feet,
+        )
+        .0
+    };
+    let (line, head) = (pulled(rig.shoulder), pulled(0.0));
+    let to = |v: Vec3| V3::new(v.x, v.y, v.z);
+    let shot = collision.camera(to(line), to(forward), rig.distance, CAMERA_RADIUS);
     if shot.first_person {
-        let eye = feet + Vec3::Y * EYE_HEIGHT;
-        (eye, eye + forward, true)
+        (head, head + forward, true)
     } else {
-        let to = |v: V3| Vec3::new(v.x, v.y, v.z);
-        (to(shot.eye), to(shot.look), false)
+        let at = |v: V3| Vec3::new(v.x, v.y, v.z);
+        (at(shot.eye), at(shot.look), false)
     }
 }
 
@@ -229,6 +243,27 @@ mod tests {
         // Turned a quarter right, forward becomes +x.
         let (x, y) = camera_relative(0.0, 1.0, std::f32::consts::FRAC_PI_2);
         assert!((x - 1.0).abs() < 1e-6 && y.abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_uncollided_view_is_exactly_the_orbit_camera() {
+        let mut rig = Rig::default();
+        rig.distance = 4.5;
+        rig.shoulder = 0.6;
+        // Off level, and to one side: the boom and its shoulder both matter.
+        rig.look(40.0, -20.0, false, true);
+        let feet = Vec3::new(3.0, 1.5, -7.0);
+        let (eye, look) = camera_pose(&rig, feet);
+        let (view_eye, view_look, head) = camera_view(&rig, feet, &collision::Collision::default());
+        assert!(!head, "nothing in the way, so the boom is whole");
+        assert!(
+            (view_eye - eye).length() < 1e-4,
+            "the eye is orbit's: {view_eye:?} vs {eye:?}"
+        );
+        assert!(
+            (view_look - look).length() < 1e-4,
+            "and it looks the same way: {view_look:?} vs {look:?}"
+        );
     }
 
     #[test]

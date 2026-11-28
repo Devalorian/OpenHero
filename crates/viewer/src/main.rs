@@ -715,24 +715,11 @@ fn show_area(
     match viewer::model::area_models(&install, &id) {
         Err(e) => game.log.push(format!("area {id}: {e}")),
         Ok((area, placed, problems)) => {
-            // What the player walks on: every placed model's triangles, in the
-            // world. Each model is read once, however often it is placed.
-            let mut walk = Walk::default();
-            let mut geometry: std::collections::HashMap<
-                *const fmt_swtor::gr2::Model,
-                Vec<viewer::collision::Triangle>,
-            > = Default::default();
-            for placement in &placed {
-                let triangles = geometry
-                    .entry(std::rc::Rc::as_ptr(&placement.model))
-                    .or_insert_with(|| viewer::collision::from_model(&placement.model));
-                walk.collision.add_placed(
-                    triangles.as_slice(),
-                    fmt_swtor::math::V3::from_array(placement.position),
-                    swtor_world::spawners::placement_turn(placement.rotation),
-                    fmt_swtor::math::V3::from_array(placement.scale),
-                );
-            }
+            // What the player walks on; `tor walk` walks the same geometry.
+            let mut walk = Walk {
+                collision: viewer::collision::Collision::from_placed(&placed),
+                ..Default::default()
+            };
             if let Some(point) = area_play.area.arrival().and_then(|p| p.points.first()) {
                 let at = Vec3::from(point.position) * viewer::model::GR2_TO_METRES;
                 let sim = viewer::from_bevy(at).map(|x| x.round() as i32);

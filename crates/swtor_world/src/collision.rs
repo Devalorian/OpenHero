@@ -16,10 +16,14 @@
 //! carry dedicated collision proxies; that the drawn geometry is enough to
 //! walk on is [verify] on the ship.
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use fmt_swtor::gr2;
 use fmt_swtor::math::{Quat, V3};
 
-use crate::spawners::GR2_TO_METRES;
+use crate::areas::Placed;
+use crate::spawners::{GR2_TO_METRES, placement_turn};
 
 /// A triangle in metres.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -153,6 +157,27 @@ impl Collision {
     /// turned, then moved.
     pub fn add_placed(&mut self, triangles: &[Triangle], at: V3, turn: Quat, scale: V3) {
         self.add_triangles(triangles.iter().map(|t| t.placed(at, turn, scale)));
+    }
+
+    /// An area's collision: every model it placed, read once however many
+    /// times it is placed, each instance where the area puts it (see
+    /// [`crate::areas::area_models`]). The viewer and `tor walk` both walk
+    /// this, so they walk the same world.
+    pub fn from_placed(placed: &[Placed]) -> Self {
+        let mut out = Collision::default();
+        let mut read: HashMap<*const gr2::Model, Vec<Triangle>> = HashMap::default();
+        for p in placed {
+            let triangles = read
+                .entry(Rc::as_ptr(&p.model))
+                .or_insert_with(|| from_model(&p.model));
+            out.add_placed(
+                triangles.as_slice(),
+                V3::from_array(p.position),
+                placement_turn(p.rotation),
+                V3::from_array(p.scale),
+            );
+        }
+        out
     }
 
     /// One tick for a standing capsule. `horizontal` is the step the body
@@ -501,6 +526,63 @@ mod tests {
     fn walk(world: &Collision, motion: &mut Motion, step: V3, ticks: usize) {
         for _ in 0..ticks {
             world.step(&Body::default(), motion, step, 0.025);
+        }
+    }
+
+    /// A 2 m square floor in a model's own units (1/10 m each).
+    fn floor_model() -> gr2::Model {
+        let corner = |x: f32, z: f32| gr2::Vertex {
+            position: [x, 0.0, z],
+            ..Default::default()
+        };
+        gr2::Model {
+            kind: gr2::Kind::Model,
+            bounds: Default::default(),
+            meshes: vec![gr2::Mesh {
+                name: "floor".into(),
+                vertex_size: 0,
+                vertices: vec![
+                    corner(-0.1, -0.1),
+                    corner(0.1, -0.1),
+                    corner(0.1, 0.1),
+                    corner(-0.1, 0.1),
+                ],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                pieces: vec![],
+                bones: vec![],
+            }],
+            materials: vec![],
+            skeleton: vec![],
+            attachments: vec![],
+        }
+    }
+
+    #[test]
+    fn an_areas_models_are_read_once_and_placed_where_the_area_puts_them() {
+        let model = Rc::new(floor_model());
+        let placed = |x: f32| Placed {
+            path: "floor.gr2".into(),
+            position: [x, 5.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation: [0.0, 0.0, 0.0],
+            model: model.clone(),
+        };
+        // One model, placed twice: two floors, not one read twice.
+        let collision = Collision::from_placed(&[placed(0.0), placed(20.0)]);
+        assert_eq!(collision.len(), 4);
+        for x in [0.0_f32, 20.0] {
+            let mut motion = Motion {
+                feet: V3::new(x, 9.0, 0.0),
+                ..Default::default()
+            };
+            for _ in 0..120 {
+                collision.step(&Body::default(), &mut motion, V3::ZERO, 0.025);
+            }
+            assert!(motion.grounded, "landed at x={x}: {motion:?}");
+            assert!(
+                (motion.feet.y - 5.0).abs() < 0.01,
+                "on its own floor at x={x}: {motion:?}"
+            );
         }
     }
 
