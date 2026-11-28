@@ -1,12 +1,14 @@
 //! `tor`: the first tool. List, extract, hash. Grows a `view` command once
 //! the renderer exists.
 
+mod coverage;
+
 use std::path::PathBuf;
 use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor materials <area id>           (its models' materials and textures, checked against the install at the viewer's cap; no window)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
     );
     std::process::exit(2)
 }
@@ -143,6 +145,10 @@ fn main() {
         Some("area") => {
             let id = args.get(1).unwrap_or_else(|| usage());
             area(&open(flag("--names")), id);
+        }
+        Some("materials") => {
+            let id = args.get(1).unwrap_or_else(|| usage());
+            coverage::show(&open(flag("--names")), id);
         }
         Some("scan") => {
             scan(&open(flag("--names")));

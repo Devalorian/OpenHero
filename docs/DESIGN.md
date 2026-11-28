@@ -488,7 +488,11 @@ Agreed next work, in order (what the first vertical slices need first):
    `.mat` gives its diffuse, its gloss as roughness, a tested or blended
    material's cut-out from its rotation map's red, two-sided faces and an
    `EmissiveOnly` glow, with every file decoded once per run and a missing
-   one named in the log rather than substituted. Next: normal maps and a
+   one named in the log rather than substituted. A prop's textures are
+   capped at 512 px and a head's at 1024, and a run's decoding at a texel
+   budget; past it the rest are decoded coarser rather than left grey.
+   `tor materials <area id>` reports that same cost headlessly, texture by
+   texture, before the viewer is opened at all. Next: normal maps and a
    material's palette hues, then collision so it can be walked (from the
    KJK work), and terrain heightmaps later (the ship has none).
 2. **Animations**: the `.jba` reader is checked against real clips (all

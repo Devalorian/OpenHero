@@ -376,6 +376,22 @@ impl Material {
         }
     }
 
+    /// Every texture the material names, as (semantic, path as written),
+    /// in file order and with empty paths left out. This is what the
+    /// viewer's library loads and what `tor materials` counts, so a
+    /// coverage report sees exactly the files a run would read.
+    pub fn textures(&self) -> Vec<(&str, &str)> {
+        self.inputs
+            .iter()
+            .filter_map(|input| match &input.value {
+                Value::Texture(path) if !path.is_empty() => {
+                    Some((input.semantic.as_str(), path.as_str()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The texture of the first of `semantics` that names one.
     fn first_texture(&self, semantics: &[&str]) -> Option<&str> {
         semantics.iter().find_map(|semantic| self.texture(semantic))
@@ -874,6 +890,20 @@ mod tests {
         assert_eq!(maps.gloss.as_deref(), Some("head_test_s"));
         assert_eq!(maps.bump, None);
         assert_eq!(maps.glow, None);
+    }
+
+    #[test]
+    fn every_named_texture_is_listed() {
+        let mat = Material::read(HEAD).unwrap();
+        let textures = mat.textures();
+        assert_eq!(textures.len(), 7, "{textures:?}");
+        assert_eq!(textures[0].0, "DiffuseMap");
+        assert_eq!(textures[0].1, r"\art\dynamic\head\texture\head_test_d");
+        assert!(
+            textures.iter().all(|(_, path)| !path.is_empty()),
+            "empty paths are left out"
+        );
+        assert!(Material::read("<Material/>").unwrap().textures().is_empty());
     }
 
     #[test]

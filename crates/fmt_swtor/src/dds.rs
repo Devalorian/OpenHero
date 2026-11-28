@@ -14,8 +14,15 @@ pub struct Decoded {
     pub rgba: Vec<u8>,
 }
 
-/// The pixels of a `.dds` file.
-pub fn read(bytes: &[u8]) -> Result<Decoded, String> {
+/// The largest side a texture is decoded at, in texels. The game's art goes
+/// up to 4096; a 512 texel map is still sharp on a prop a few metres across
+/// and is 64 times cheaper to decode, upload and keep.
+pub const MAX_SIDE: u32 = 512;
+
+/// A `.dds` file's size in texels, from its header: no pixels are decoded,
+/// so a coverage report can look at a whole area's textures without paying
+/// for them.
+pub fn size(bytes: &[u8]) -> Result<(u32, u32), String> {
     if bytes.get(..4) != Some(b"DDS ") {
         return Err("not a DDS file".into());
     }
@@ -32,6 +39,87 @@ pub fn read(bytes: &[u8]) -> Result<Decoded, String> {
     if width == 0 || height == 0 {
         return Err("DDS is empty".into());
     }
+    Ok((width, height))
+}
+
+/// The size [`capped`] would give a `width` by `height` texture.
+pub fn capped_size(width: u32, height: u32, max: u32) -> (u32, u32) {
+    let (mut width, mut height) = (width.max(1), height.max(1));
+    let max = max.max(1);
+    while width > max || height > max {
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
+    }
+    (width, height)
+}
+
+/// `decoded` halved until neither side is over `max`, each pixel the mean
+/// of the ones it covers. The readers take a texture's first mip only, so a
+/// cap here bounds what a whole area costs without loading mips nobody
+/// would see; a texture already within `max` comes back as it is.
+pub fn capped(decoded: &Decoded, max: u32) -> Decoded {
+    let (width, height) = capped_size(decoded.width, decoded.height, max);
+    let mut out = decoded.clone();
+    while (out.width, out.height) != (width, height) {
+        out = halve(&out);
+    }
+    out
+}
+
+/// `decoded` shrunk until it fits in `budget` texels alongside `used`:
+/// halved as often as it takes, and never below one texel, so a run whose
+/// budget is spent shows a coarser texture rather than no texture. A
+/// texture that already fits, or a lone texel, comes back unchanged.
+pub fn shrink_to_fit(decoded: &Decoded, used: usize, budget: usize) -> Decoded {
+    let mut out = decoded.clone();
+    while used.saturating_add(out.width as usize * out.height as usize) > budget
+        && (out.width > 1 || out.height > 1)
+    {
+        let side = (out.width.max(out.height) / 2).max(1);
+        out = capped(&out, side);
+    }
+    out
+}
+
+/// Half the size, each pixel the mean of its 2×2 block; a lone edge row or
+/// column is averaged from the pixels that exist.
+fn halve(src: &Decoded) -> Decoded {
+    let width = (src.width / 2).max(1);
+    let height = (src.height / 2).max(1);
+    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = [0u32; 4];
+            let mut count = 0u32;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let sx = (x * 2 + dx).min(src.width - 1);
+                    let sy = (y * 2 + dy).min(src.height - 1);
+                    let at = ((sy * src.width + sx) * 4) as usize;
+                    for (channel, total) in sum.iter_mut().enumerate() {
+                        *total += u32::from(src.rgba[at + channel]);
+                    }
+                    count += 1;
+                }
+            }
+            rgba.extend(sum.map(|total| (total / count) as u8));
+        }
+    }
+    Decoded {
+        width,
+        height,
+        rgba,
+    }
+}
+
+/// The pixels of a `.dds` file.
+pub fn read(bytes: &[u8]) -> Result<Decoded, String> {
+    let (width, height) = size(bytes)?;
+    let u32_at = |at: usize| {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
     let fourcc: [u8; 4] = bytes
         .get(84..88)
         .and_then(|b| b.try_into().ok())
@@ -347,6 +435,74 @@ mod tests {
         file.extend_from_slice(&[0; 8]);
         assert!(read(&file).is_err());
         assert!(read(b"nope").is_err());
+    }
+
+    #[test]
+    fn a_size_is_read_without_decoding() {
+        let mut file = header(64, 32, b"DXT1", 0, [0; 4]);
+        file.extend_from_slice(&[0; 8]);
+        assert_eq!(size(&file).unwrap(), (64, 32));
+        assert!(size(b"nope").is_err());
+        assert!(size(&header(0, 32, b"DXT1", 0, [0; 4])).is_err());
+    }
+
+    #[test]
+    fn a_cap_halves_until_each_side_fits() {
+        assert_eq!(capped_size(4096, 2048, 512), (512, 256));
+        assert_eq!(capped_size(300, 200, 512), (300, 200));
+        assert_eq!(capped_size(1024, 1, 512), (512, 1));
+        assert_eq!(capped_size(0, 0, 512), (1, 1));
+
+        // 4×4 of one value halves to 2×2 of the same value.
+        let flat = Decoded {
+            width: 4,
+            height: 4,
+            rgba: [40, 80, 120, 255].repeat(16),
+        };
+        let out = capped(&flat, 2);
+        assert_eq!((out.width, out.height), (2, 2));
+        assert_eq!(out.rgba, [40, 80, 120, 255].repeat(4));
+
+        // A mean: two dark and two bright pixels become their average.
+        let mixed = Decoded {
+            width: 2,
+            height: 2,
+            rgba: vec![0, 0, 0, 255, 100, 0, 0, 255, 0, 0, 0, 255, 200, 0, 0, 255],
+        };
+        let out = capped(&mixed, 1);
+        assert_eq!((out.width, out.height), (1, 1));
+        assert_eq!(out.rgba[0], 75);
+
+        // Within the cap is untouched.
+        assert_eq!(capped(&mixed, 2), mixed);
+        // A head keeps more detail than a prop.
+        assert_eq!(capped_size(4096, 4096, 1024), (1024, 1024));
+        assert_eq!(capped_size(4096, 4096, MAX_SIDE), (512, 512));
+    }
+
+    #[test]
+    fn a_spent_budget_shrinks_a_texture_rather_than_dropping_it() {
+        let texture = Decoded {
+            width: 4,
+            height: 4,
+            rgba: [10, 20, 30, 255].repeat(16),
+        };
+        // Room for four texels: one halving is enough.
+        let fitted = shrink_to_fit(&texture, 0, 4);
+        assert_eq!((fitted.width, fitted.height), (2, 2));
+        assert_eq!(fitted.rgba.len(), 16);
+
+        // Room for two: halve again.
+        let fitted = shrink_to_fit(&texture, 0, 2);
+        assert_eq!((fitted.width, fitted.height), (1, 1));
+
+        // No room at all leaves one texel, never nothing.
+        let fitted = shrink_to_fit(&texture, 64, 64);
+        assert_eq!((fitted.width, fitted.height), (1, 1));
+        assert_eq!(fitted.rgba.len(), 4);
+
+        // A budget with room for it changes nothing.
+        assert_eq!(shrink_to_fit(&texture, 0, 64), texture);
     }
 
     fn pixel(rgba: [u8; 4]) -> Decoded {
