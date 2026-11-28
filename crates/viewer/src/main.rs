@@ -589,7 +589,7 @@ fn load_area_play(mut commands: Commands, mut game: ResMut<Game>) {
     commands.insert_resource(AreaPlay { id, area });
 }
 
-/// and placed as the game places them (rotation not yet applied).
+/// and placed as the game places them, with each placement's rotation.
 fn show_area(
     mut commands: Commands,
     mut game: ResMut<Game>,
@@ -867,7 +867,7 @@ fn spawn_area_npc(
         let root = commands
             .spawn((
                 Transform::from_translation(Vec3::from(spawner.position))
-                    .with_rotation(Quat::from_rotation_y(spawner.heading)),
+                    .with_rotation(spawner.rotation),
                 Visibility::Inherited,
                 AreaNpc,
             ))
@@ -887,7 +887,7 @@ fn spawn_area_npc(
     commands
         .spawn((
             Transform::from_translation(Vec3::from(spawner.position))
-                .with_rotation(Quat::from_rotation_y(spawner.heading)),
+                .with_rotation(spawner.rotation),
             Visibility::Inherited,
             AreaNpc,
         ))
@@ -956,7 +956,7 @@ fn spawn_placeable_marker(
     commands
         .spawn((
             Transform::from_translation(Vec3::from(spawner.position))
-                .with_rotation(Quat::from_rotation_y(spawner.heading)),
+                .with_rotation(spawner.rotation),
             Visibility::Inherited,
         ))
         .with_children(|p| {

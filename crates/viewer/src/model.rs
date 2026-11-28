@@ -176,9 +176,11 @@ pub struct EncounterSlot {
     pub slot: String,
 }
 
-/// A spawner the area data places. `position` is in metres and `heading` is
-/// the spawner's forward direction about the vertical. `fqn` is the record
-/// the room names, or the encounter record when `encounter` is set.
+/// A spawner the area data places. `position` is in metres (the models'
+/// unit) and `rotation` is its placement turn: its own rotation composed
+/// with its parents', in the same convention as [`placement_rotation`].
+/// `fqn` is the record the room names, or the encounter record when
+/// `encounter` is set.
 pub struct Spawner {
     pub name: String,
     pub path: String,
@@ -186,7 +188,7 @@ pub struct Spawner {
     pub kind: SpawnerKind,
     pub encounter: Option<EncounterSlot>,
     pub position: [f32; 3],
-    pub heading: f32,
+    pub rotation: Quat,
 }
 
 /// Every creature and placeable spawner in an area's rooms, with its
@@ -229,7 +231,6 @@ pub fn area_spawners(install: &tor_vfs::Install, area_id: &str) -> Result<Vec<Sp
                 .and_then(|id| objects.get(&id))
                 .and_then(|parent| area.asset(parent.asset));
             let (name, fqn, encounter) = spawner_identity(path, parent_path);
-            let forward = turn * Vec3::Z;
             out.push(Spawner {
                 name,
                 path: path.to_string(),
@@ -237,7 +238,7 @@ pub fn area_spawners(install: &tor_vfs::Install, area_id: &str) -> Result<Vec<Sp
                 kind,
                 encounter,
                 position: (at * GR2_TO_METRES).to_array(),
-                heading: forward.x.atan2(forward.z),
+                rotation: turn,
             });
         }
     }
@@ -477,6 +478,34 @@ mod tests {
             spawner_identity("\\world\\areas\\ship\\enc.foo:SLOT.spn_c", None);
         assert_eq!(fqn, "world.areas.ship.enc.foo");
         assert_eq!(encounter.unwrap().slot, "SLOT");
+    }
+
+    #[test]
+    fn spawner_rotation_is_composed_with_its_parents() {
+        use fmt_swtor::area::{Instance, PARENT, POSITION, Prop, ROTATION};
+        let parent = Instance {
+            id: 1,
+            asset: 10,
+            props: vec![
+                (POSITION, Prop::Vec3([10.0, 0.0, 0.0])),
+                (ROTATION, Prop::Vec3([0.0, 90.0, 0.0])),
+            ],
+        };
+        let child = Instance {
+            id: 2,
+            asset: 11,
+            props: vec![
+                (POSITION, Prop::Vec3([0.0, 0.0, 2.0])),
+                (PARENT, Prop::Long(1)),
+            ],
+        };
+        let objects: std::collections::HashMap<u64, &Instance> =
+            [(1, &parent), (2, &child)].into_iter().collect();
+        let (at, turn) = super::world_transform(&objects, 2).unwrap();
+        // A quarter yaw on the parent takes the child's +z offset to +x.
+        assert!((at - Vec3::new(12.0, 0.0, 0.0)).length() < 1e-5, "{at}");
+        let forward = turn * Vec3::Z;
+        assert!((forward - Vec3::X).length() < 1e-5, "{forward}");
     }
 
     #[test]

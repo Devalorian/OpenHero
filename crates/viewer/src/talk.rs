@@ -1629,7 +1629,7 @@ mod tests {
             kind: SpawnerKind::Creature,
             encounter: None,
             position: [0.0; 3],
-            heading: 0.0,
+            rotation: bevy::math::Quat::IDENTITY,
         };
         assert_eq!(
             conversation_spec_for_spawner_from(&source, &spawner).unwrap(),
@@ -1648,7 +1648,7 @@ mod tests {
                 slot: slot.into(),
             }),
             position: [0.0; 3],
-            heading: 0.0,
+            rotation: bevy::math::Quat::IDENTITY,
         }
     }
 
@@ -1733,7 +1733,7 @@ mod tests {
             kind: SpawnerKind::Placeable,
             encounter: None,
             position: [0.0; 3],
-            heading: 0.0,
+            rotation: bevy::math::Quat::IDENTITY,
         };
         let error = conversation_for_spawner_from(&source, &spawner).unwrap_err();
         assert!(
