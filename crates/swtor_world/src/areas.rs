@@ -117,6 +117,20 @@ pub fn area_play_report(area: &Area) -> String {
     }
 }
 
+/// The area id an install path names, if it is one: an area is exactly
+/// `/resources/world/areas/<id>/area.dat`, and nothing deeper is an area of
+/// its own. Paths are matched folded to lower case, as the install hashes
+/// them, so a dictionary's capitals do not hide an area.
+pub fn area_id(path: &str) -> Option<String> {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let rest = lower.strip_prefix("/resources/world/areas/")?;
+    let (id, tail) = rest.split_once('/')?;
+    if id.is_empty() || tail != "area.dat" {
+        return None;
+    }
+    Some(id.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +189,23 @@ mod tests {
         assert!(report.contains("cockpit, commons"), "{report}");
         assert!(report.contains("12.0, 1.5, -3.0"), "{report}");
         assert!(report.contains("90.0 deg"), "{report}");
+    }
+
+    #[test]
+    fn an_area_is_the_dat_one_level_below_its_folder() {
+        assert_eq!(
+            area_id("/resources/world/areas/a010/area.dat").as_deref(),
+            Some("a010")
+        );
+        // A dictionary's backslashes and capitals name the same area.
+        assert_eq!(
+            area_id(r"\resources\world\areas\A010\area.dat").as_deref(),
+            Some("a010")
+        );
+        // A room is not an area, and neither is anything deeper.
+        assert_eq!(area_id("/resources/world/areas/a010/a010.dat"), None);
+        assert_eq!(area_id("/resources/world/areas/a010/sub/area.dat"), None);
+        assert_eq!(area_id("/resources/world/areas/area.dat"), None);
+        assert_eq!(area_id("/resources/art/a010/area.dat"), None);
     }
 }

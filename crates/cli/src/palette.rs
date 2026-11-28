@@ -9,8 +9,11 @@
 //! palettes, the palette map read left to right — because each is a guess read
 //! off KJK's field names. Nothing here needs a window or a GPU.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use fmt_swtor::dds;
 use fmt_swtor::mat::{self, SurfacePalette};
+use swtor_world::areas;
 use swtor_world::materials::recolour_candidates;
 use swtor_world::palette::{self, Recolour};
 use tor_vfs::Install;
@@ -42,52 +45,104 @@ pub fn show(install: &Install, name: &str) {
 /// raise a doubt are repeated at the end, so a whole area can be judged at
 /// once.
 pub fn area(install: &Install, id: &str, all: bool) {
-    let coverage = match coverage::collect(install, id) {
-        Ok(coverage) => coverage,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1)
+    let one = sweep(install, id);
+    if let Some(error) = &one.error {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+    print_area(&one, all);
+}
+
+/// Every area the install names, swept in one pass: `tor palette --areas`. Each
+/// area gets a line, and the materials that raise a doubt are listed once at
+/// the end with the areas they appear in, so recolouring can be checked across
+/// the whole game rather than one area at a time. Areas are found by name, so
+/// without a hash dictionary (`--names dict.txt`) there are none to sweep.
+pub fn areas(install: &Install, all: bool) {
+    let ids = area_ids(install);
+    let unnamed = install.unnamed().count();
+    if ids.is_empty() {
+        println!("no areas are named in the install, so none can be swept");
+        println!("a hash dictionary names them: tor palette --areas --names dict.txt");
+        if unnamed > 0 {
+            println!("{unnamed} entries stay unnamed without one");
         }
-    };
-    let mut recolourable = Vec::new();
-    let mut plain = 0;
-    let mut not_read = Vec::new();
-    for path in &coverage.material_paths {
-        match probe(install, path) {
-            Probe::Recoloured(one) => recolourable.push(*one),
-            Probe::Plain(_) => plain += 1,
-            Probe::Missing => not_read.push(format!("{path}: not in the install")),
-            Probe::Broken(why) => not_read.push(format!("{path}: {why}")),
-        }
+        return;
     }
     println!(
-        "{id}: {} materials placed, {} recolourable, {plain} not",
-        coverage.material_paths.len(),
-        recolourable.len()
-    );
-    for one in &recolourable {
-        if all {
-            one.dump();
-            println!();
+        "{} areas named in the install{}",
+        ids.len(),
+        if unnamed > 0 {
+            format!(
+                "; {unnamed} entries are unnamed, so areas among them are not swept (--names dict.txt)"
+            )
         } else {
-            println!("{}", one.line());
+            String::new()
+        }
+    );
+    let mut swept = 0;
+    let mut not_read = Vec::new();
+    let mut placed = 0;
+    let mut recolourable: BTreeSet<String> = BTreeSet::new();
+    let mut doubtful: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    for id in &ids {
+        let one = sweep(install, id);
+        if let Some(error) = &one.error {
+            not_read.push(format!("{id}: {error}"));
+            continue;
+        }
+        swept += 1;
+        placed += one.placed;
+        for material in &one.recolourable {
+            recolourable.insert(material.path.clone());
+        }
+        let found = one.doubtful();
+        for (material, doubts) in &found {
+            let entry = doubtful.entry(material.path.clone()).or_default();
+            entry.0.insert(id.clone());
+            entry.1.extend(doubts.iter().cloned());
+        }
+        println!(
+            "  {id}  {} materials, {} recolourable, {} to look at",
+            one.placed,
+            one.recolourable.len(),
+            found.len()
+        );
+        if all {
+            for material in &one.recolourable {
+                material.dump();
+                println!();
+            }
         }
     }
-    let doubtful: Vec<(&One, Vec<String>)> = recolourable
-        .iter()
-        .map(|one| (one, one.doubts()))
-        .filter(|(_, doubts)| !doubts.is_empty())
-        .collect();
+    println!();
+    println!(
+        "{swept} areas swept, {} not read; {placed} materials placed, {} recolourable",
+        not_read.len(),
+        recolourable.len()
+    );
     if doubtful.is_empty() {
         println!(
-            "none of the {} recolourable materials raise a doubt: each mask covers some texels and reads red and blue, and each palette either shifts or takes a palette map",
-            recolourable.len()
+            "no recolourable material raises a doubt: each mask covers some texels and reads red and blue, and each palette either shifts or takes a palette map"
         );
     } else {
         println!();
-        println!("{} to look at:", doubtful.len());
-        for (one, doubts) in &doubtful {
-            println!("  {}  {}", one.path, doubts.join("; "));
+        println!(
+            "{} recolourable materials to look at, in {} areas:",
+            doubtful.len(),
+            doubtful
+                .values()
+                .flat_map(|(where_, _)| where_.iter())
+                .collect::<BTreeSet<_>>()
+                .len()
+        );
+        for (path, (where_, doubts)) in &doubtful {
+            println!("  {path}");
+            println!(
+                "    {}; in {}",
+                doubts.iter().cloned().collect::<Vec<_>>().join("; "),
+                where_.iter().cloned().collect::<Vec<_>>().join(", ")
+            );
         }
     }
     if !not_read.is_empty() {
@@ -101,6 +156,116 @@ pub fn area(install: &Install, id: &str, all: bool) {
     println!(
         "[verify] the palette's numbers as offsets, the mask's red and blue, and the palette map's left-to-right order are read from KJK's field names, not from a decoded shader."
     );
+}
+
+/// One area's sweep, gathered before anything is printed.
+struct Sweep {
+    id: String,
+    /// Materials the area places, and how many of those recolour nothing.
+    placed: usize,
+    plain: usize,
+    recolourable: Vec<One>,
+    /// Materials that could not be read, with why.
+    not_read: Vec<String>,
+    /// Why the area itself could not be read.
+    error: Option<String>,
+}
+
+impl Sweep {
+    /// The recolourable materials that raise a doubt, with it.
+    fn doubtful(&self) -> Vec<(&One, Vec<String>)> {
+        self.recolourable
+            .iter()
+            .map(|one| (one, one.doubts()))
+            .filter(|(_, doubts)| !doubts.is_empty())
+            .collect()
+    }
+}
+
+fn sweep(install: &Install, id: &str) -> Sweep {
+    let mut out = Sweep {
+        id: id.to_string(),
+        placed: 0,
+        plain: 0,
+        recolourable: Vec::new(),
+        not_read: Vec::new(),
+        error: None,
+    };
+    let coverage = match coverage::collect(install, id) {
+        Ok(coverage) => coverage,
+        Err(e) => {
+            out.error = Some(e);
+            return out;
+        }
+    };
+    out.placed = coverage.material_paths.len();
+    for path in &coverage.material_paths {
+        match probe(install, path) {
+            Probe::Recoloured(one) => out.recolourable.push(*one),
+            Probe::Plain(_) => out.plain += 1,
+            Probe::Missing => out.not_read.push(format!("{path}: not in the install")),
+            Probe::Broken(why) => out.not_read.push(format!("{path}: {why}")),
+        }
+    }
+    out
+}
+
+fn print_area(one: &Sweep, all: bool) {
+    println!(
+        "{}: {} materials placed, {} recolourable, {} not",
+        one.id,
+        one.placed,
+        one.recolourable.len(),
+        one.plain
+    );
+    for material in &one.recolourable {
+        if all {
+            material.dump();
+            println!();
+        } else {
+            println!("{}", material.line());
+        }
+    }
+    let doubtful = one.doubtful();
+    if doubtful.is_empty() {
+        println!(
+            "none of the {} recolourable materials raise a doubt: each mask covers some texels and reads red and blue, and each palette either shifts or takes a palette map",
+            one.recolourable.len()
+        );
+    } else {
+        println!();
+        println!("{} to look at:", doubtful.len());
+        for (material, doubts) in &doubtful {
+            println!("  {}  {}", material.path, doubts.join("; "));
+        }
+    }
+    if !one.not_read.is_empty() {
+        println!();
+        println!("{} not read:", one.not_read.len());
+        for line in &one.not_read {
+            println!("  {line}");
+        }
+    }
+    println!();
+    println!(
+        "[verify] the palette's numbers as offsets, the mask's red and blue, and the palette map's left-to-right order are read from KJK's field names, not from a decoded shader."
+    );
+}
+
+/// Every area the install names, sorted: found by the names a hash dictionary
+/// gives, since an install only holds a path's hash.
+fn area_ids(install: &Install) -> Vec<String> {
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    for hash in install
+        .iter()
+        .map(|(hash, _)| *hash)
+        .chain(install.overridden().map(|(hash, _)| *hash))
+    {
+        if let Some(id) = install.name(hash).and_then(areas::area_id) {
+            ids.insert(id);
+        }
+    }
+    ids.into_iter().collect()
 }
 
 /// What reading a material found.

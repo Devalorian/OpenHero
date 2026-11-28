@@ -510,7 +510,12 @@ Agreed next work, in order (what the first vertical slices need first):
    every texel, green in the mask the model does not read, palettes that shift
    nothing with no palette map to lean on, a map missing from the install —
    so a whole area's recolouring can be judged at once instead of a file at a
-   time. A prop's textures are
+   time. `tor palette --areas` sweeps every area the install names in one pass
+   — areas are found by the names a hash dictionary gives, so without one it
+   says so rather than sweeping what it cannot see — lines each area up, and
+   lists the doubtful materials once with the areas they appear in, which is
+   how the guess gets checked against the whole game rather than one area. A
+   prop's textures are
    capped at 512 px and a head's at 1024, and a run's decoding at a texel
    budget; past it the rest are decoded coarser rather than left grey. A
    prop is also drawn, and its maps decoded, only when the frame can

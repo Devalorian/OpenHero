@@ -280,7 +280,8 @@ and the palette's offset semantics come from KJK's field names, not from a
 decoded shader — and neither has been looked at against real art yet:
 `tor palette <mat>` prints the numbers, the mask and the resulting hue so
 they can be, and says so itself; `tor palette --area <id>` does it for every
-recolourable material an area places and lists the ones that look wrong.
+recolourable material an area places, and `tor palette --areas` for every area
+the install names, listing the ones that look wrong.
 Index scanning is deliberately tolerant of element names and nesting
 because no real `index.xml` has been seen.
 
