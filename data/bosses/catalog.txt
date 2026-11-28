@@ -9,10 +9,22 @@
 #   tfb Terror From Beyond, sv Scum and Villainy, df Dread Fortress,
 #   dp Dread Palace, rav Ravagers, tos Temple of Sacrifice,
 #   gotm Gods from the Machine, nop Nature of Progress, r4 R-4 Anomaly.
-# - boss and operation: display names. An encounter with two or more bosses is
+#   Flashpoints: bt The Black Talon, ess The Esseles, hs Hammer Station,
+#   ath Athiss, mr Mandalorian Raiders, cad Cademimu, tv Taral V,
+#   mp Maelstrom Prison, bp Boarding Party, fnd The Foundry, d7 Directive 7,
+#   boi The Battle of Ilum, fe The False Emperor, kaon Kaon Under Siege,
+#   li Lost Island, czl Czerka Corporate Labs, czm Czerka Core Meltdown,
+#   ki Korriban Incursion, aot Assault on Tython, dom Depths of Manaan,
+#   lotr Legacy of the Rakata, bh Blood Hunt, bor Battle of Rishi,
+#   cou Crisis on Umbara, tatc A Traitor Among the Chiss,
+#   nc The Nathema Conspiracy, om Objective Meridian, ron Ruins of Nul,
+#   sos Shrine of Silence, sov Spirit of Vengeance, soe Secrets of the Enclave.
+# - boss and operation: display names. The operation column holds the instance,
+#   operation or flashpoint alike. An encounter with two or more bosses is
 #   named as the group names it ("Jarg & Sorno", "Dread Council").
 # - kind: one of tank (tank swap or tank debuff), cleave (frontal, face away),
-#   aoe (raid-wide, heal through), ground (marked area, move out), add (spawns
+#   aoe (raid-wide, heal through), burst (one heavy hit on one player), ground
+#   (marked area, move out), add (spawns
 #   and kill priority), interrupt, cleanse, soak (share or absorb a hit),
 #   stack, spread, knockback, pull, stun, debuff, dot, shield, reflect, enrage
 #   (hard or soft timer), phase, puzzle, positioning, chase (fixate or kite),
@@ -29,9 +41,10 @@
 # - answer: what the group does about it. One action, the one that matters.
 #
 # Numbers - health thresholds, timers, damage, stack counts - come from the
-# game's data and from the instance, not from this file. Story Mode encounters
-# these operations while leveling are often soloable and drop most mechanics;
-# treat the rows as the full-difficulty shape of the fight.
+# game's data and from the instance, not from this file. Story Mode versions of
+# these instances are often soloable and drop most mechanics; treat the rows as
+# the full-difficulty shape of the fight. Flashpoint bosses are listed at the
+# difficulty they appear at, with Master-only bonus bosses marked 'master'.
 #
 # Sourcing: boss order and mechanics are described from public community
 # guides - Merlyn's SWTOR Guides, Vulkk, Swtorista, Dulfy and the guild
@@ -470,3 +483,598 @@ r4.dominique.detonators | Lady Dominique | R-4 Anomaly | Grey Swarm Detonators |
 r4.dominique.attractors | Lady Dominique | R-4 Anomaly | Deploy Attractors | add | all | She spawns pairs of attractor machines and is immune while they live | Kill the first pairs quickly; the pair under twenty-five percent cannot be killed
 r4.dominique.energized_shot | Lady Dominique | R-4 Anomaly | Energized Shot | tank | all | Her ranged attack stacks a debuff that detonates after five seconds | Swap at the purple circle and take it away from the group
 r4.dominique.shadow_slash | Lady Dominique | R-4 Anomaly | Shadow Slash | tank | all | Her melee stacks a healing reduction that reaches zero healing | Swap as stacks fall off and favour mitigation over self-heals
+
+# --- The Black Talon ------------------------------------------------------
+
+bt.lieutenant.aimed_shot | Imperial Lieutenant | The Black Talon | Aimed Shot | interrupt | all | Charged shot on his target, the heavier of his two casts | Interrupt this one first
+bt.lieutenant.power_shot | Imperial Lieutenant | The Black Talon | Power Shot | burst | all | A second charged shot that lands hard on Master | Interrupt or heal through it
+bt.lieutenant.troopers | Imperial Lieutenant | The Black Talon | Imperial Troopers | add | all | Troopers join the fight and add steady damage | Kill the troopers, then the Lieutenant
+bt.gxr5.full_auto | GXR-5 Sabotage Droid | The Black Talon | Full Auto | interrupt | all | Channeled volley of blaster bolts at one target | Interrupt it; the tank must hold aggro on Master
+bt.gxr5.probe_droids | GXR-5 Sabotage Droid | The Black Talon | Sabotage Probe Droids (name unconfirmed) | chase | all | Probes drift at a random player and explode seconds later | Kite them slowly, or let the tank soak them
+bt.gxr5.door_breach | GXR-5 Sabotage Droid | The Black Talon | Door breach (name unconfirmed) | add | all | Sabotage droids break in through the side doors before the fight | Clear them before engaging the boss
+bt.ghulil.plasma_probes | Commander Ghulil | The Black Talon | Plasma Probes | ground | all | Red circles that damage and stack a burning debuff on anyone inside | Step out and keep the probes from spreading across the room
+bt.ghulil.medics | Commander Ghulil | The Black Talon | Medics | add | all | Two medics heal Ghulil from behind him | Kill both medics first
+bt.ghulil.knockback | Commander Ghulil | The Black Talon | Knockback | knockback | all | Throws the tank out of the fire; on Master he stops doing it | Use it to reset stacks in Story and Veteran, but never re-enter the fire
+bt.ghulil.burning | Commander Ghulil | The Black Talon | Burning | debuff | master | The burning debuff lingers after leaving the circle | Do not re-enter the fire once you are out
+bt.gxr7.power_blast | GXR-7 Command Droid | The Black Talon | Power Blast | tank | all | Repeated blasts at its primary target for several seconds | Tank soaks the whole channel
+bt.gxr7.power_punch | GXR-7 Command Droid | The Black Talon | Power Punch / Ignored | knockback | all | Stuns its target, knocks them back and drops them from the threat list | Tank backs into a corner so the knockback is short, then re-taunts
+bt.gxr7.threat_drop | GXR-7 Command Droid | The Black Talon | Aggro drop | taunt | all | Power Blast turns on a random player once the punch lands | Guard that player and taunt the moment the blast ends
+bt.yadira.cyclone_nova | Yadira Ban | The Black Talon | Cyclone Nova | pull | all | Pulls everyone in, slows them, then explodes and throws them into the air | Interrupt the cast, or run out during the slow
+bt.yadira.force_leap | Yadira Ban | The Black Talon | Force Leap | chase | all | Leaps to distant players, rooting and damaging them | Stay stacked so she does not scatter the group
+bt.yadira.interrupt_immunity | Yadira Ban | The Black Talon | Interrupt immunity | phase | master | On Master she cannot be interrupted at all | Run out of Cyclone Nova or use a defensive instead
+
+# --- The Esseles ----------------------------------------------------------
+
+ess.isric.hail_of_bolts | Lieutenant Isric | The Esseles | Hail of Bolts | cleave | all | A cone of blaster fire in front of him | Tank faces him away and everyone else stays out of the cone
+ess.isric.stock_strike | Lieutenant Isric | The Esseles | Stock Strike | knockback | all | Knocks his target backwards | Keep your back to a wall
+ess.isric.adds | Lieutenant Isric | The Esseles | Boarding party | add | all | Imperial adds join the fight | Cleave them down and finish Isric
+ess.ironfist.missile_salvo | Ironfist | The Esseles | Missile Salvo | aoe | all | A twelve-second channel of missiles on the whole group | Stack for area healing and use defensives
+ess.ironfist.charge | Ironfist | The Esseles | Charge (name unconfirmed) | knockback | all | Charges a player and pushes them back | Expect the displacement; stay away from edges
+ess.ironfist.flamethrower | Ironfist | The Esseles | Flamethrower Boarder | add | all | A boarder's flame attack stacks a damage-over-time | Stay out of the flame cone; kill the boarder first if the group is dying
+ess.iss7.punch | ISS-7 Guardian Battledroid | The Esseles | Punch knockback (name unconfirmed) | knockback | all | Melee punches that knock the target backwards towards the shaft | Tank puts their back to the central transformer so nobody is punted off
+ess.iss7.stun | ISS-7 Guardian Battledroid | The Esseles | Stun and threat reset | stun | all | Stuns its primary target and drops their threat | Taunt immediately after the stun
+ess.iss7.melee_only | ISS-7 Guardian Battledroid | The Esseles | Melee only | positioning | all | It has no ranged attacks at all | Once positioned it is a plain tank-and-spank
+ess.iss994.overcharged | ISS-994 Power Droid | The Esseles | Overcharged | taunt | all | It glows purple, ignores taunts and hits everyone nearby | Kite it until the buff ends
+ess.iss994.kiting | ISS-994 Power Droid | The Esseles | Kiting | chase | all | It has only melee, so running is the answer | Ranged players and the healer keep moving
+ess.iss994.consoles | ISS-994 Power Droid | The Esseles | Power console slice | resource | all | Bonus boss opened by slicing consoles; Veteran and Master need both at once | Two players slice the consoles together
+ess.vokk.lightning_storm | Vokk | The Esseles | Lightning Storm | ground | all | A purple ring on the floor, then lightning strikes it | Step out; on Master it takes about a third of your health
+ess.vokk.force_choke | Vokk | The Esseles | Force Choke | stun | all | Chokes and stuns his primary target | Healer covers the tank; save the CC break
+ess.vokk.force_push | Vokk | The Esseles | Force Push and saber throw | knockback | all | Pushes a player away, then throws his saber at them twice | Expect the knockback and stay clear of hazards
+
+# --- Hammer Station -------------------------------------------------------
+
+hs.dn314.laser | DN-314 Tunneler | Hammer Station | Laser beam | tank | all | A beam that applies a stacking debuff, increasing its own damage each tick | Negate it with a tech reflect or shroud; it counts as a tech attack
+hs.dn314.probes | DN-314 Tunneler | Hammer Station | Probe droids (name unconfirmed) | add | all | Probes wander out and explode with a red ring telegraph | Step out of the ring; tank area-taunts them into one spot
+hs.dn314.emergence | DN-314 Tunneler | Hammer Station | Tunnel emergence (name unconfirmed) | positioning | all | The Tunneler burrows and comes up elsewhere | Keep the group stacked where the tank can re-grab it
+hs.champions.torch | Riflor's Champions | Hammer Station | Torch's flamethrower (name unconfirmed) | cleave | all | A flame cone that hits several players at once | Kill Torch first, always
+hs.champions.sawbones | Riflor's Champions | Hammer Station | Sawbones Gjonfs | heal | all | The healer of the trio keeps the others up | Second kill, after Torch
+hs.champions.vorgan | Riflor's Champions | Hammer Station | Vorgan the Volcano | add | all | The bruiser detects stealth in Veteran and is killed last | Pull deliberately so stealthers do not body-pull
+hs.champions.shield_generator | Riflor's Champions | Hammer Station | Shield Generator | shield | master | Vorgan shields himself or an ally, making them immune to damage | Attack whoever is unshielded; the stacks run out
+hs.beast.rampage | Asteroid Beast | Hammer Station | Rampage (name unconfirmed) | stun | master | A wide ground smash that stuns everyone and flings the tank | Ranged stay far out; shroud or a physics immunity negates the stun
+hs.beast.telegraph | Asteroid Beast | Hammer Station | Charge-up telegraph | ground | master | It visibly casts before the rampage | Pre-position and use cooldowns before the cast ends
+hs.kreshan.gun_sweep | Battlelord Kreshan | Hammer Station | Gun sweep (name unconfirmed) | cleave | all | A cone of blaster fire in front of him that can one-shot | Tank faces him at the terminal; everyone else stays behind
+hs.kreshan.grenades | Battlelord Kreshan | Hammer Station | Grenades (name unconfirmed) | ground | all | Blue rings turn red and re-explode while anyone stands in them | Move out of red immediately and do not re-enter
+hs.kreshan.reinforcements | Battlelord Kreshan | Hammer Station | Reinforcements (name unconfirmed) | add | all | He channels Advozse Columnbreakers onto the group | Area-taunt them off the damage dealers
+hs.kreshan.push | Battlelord Kreshan | Hammer Station | Area push (name unconfirmed) | knockback | all | A knockback that can throw players off the ledge | Tank backs to the terminal so nobody is pushed off
+
+# --- Athiss ---------------------------------------------------------------
+
+ath.leyarsha.cone | Professor Ley'arsha | Athiss | Cone of bolts (name unconfirmed) | cleave | all | A frontal cone at her target | Tank faces her away
+ath.leyarsha.adds | Professor Ley'arsha | Athiss | Summoned researchers (name unconfirmed) | add | all | Corrupted researchers join the fight | Tank picks them up before they reach the healer
+ath.leyarsha.corrupted_ground | Professor Ley'arsha | Athiss | Purple ring and corrupted ground (name unconfirmed) | ground | all | A ring under a player leaves poison ground that stacks a damage-over-time | Run the ring away from the group and stay out of the goop
+ath.beast.fling | The Beast of Vodal Kressh | Athiss | Fling (name unconfirmed) | knockback | all | Launches its target into the air | Tank backs to the door so the fling is short
+ath.beast.adds | The Beast of Vodal Kressh | Athiss | Adds (name unconfirmed) | add | all | Adds spawn through the fight | Tank collects them, DPS clears them
+ath.beast.stun | The Beast of Vodal Kressh | Athiss | Stun (name unconfirmed) | stun | all | Stuns nearby players, letting the adds reach the healer | Hold a CC break or area taunt for it
+ath.abomination.knock_up | Ancient Abomination | Athiss | Knock-up (name unconfirmed) | knockback | master | Flings its target up, then a double clap | Tank eats it; everyone else stays behind the boss
+ath.abomination.cone | Ancient Abomination | Athiss | Double clap cone (name unconfirmed) | cleave | master | A heavy frontal cone right after the fling | Only the tank stands in front
+ath.prophet.living_fire | Prophet of Vodal Kressh | Athiss | Living Fire / Soul Rend | chase | all | He vanishes and four untouchable flames chase the marked player | The marked player kites them away from the group
+ath.prophet.rings | Prophet of Vodal Kressh | Athiss | Dark Side rings (name unconfirmed) | ground | master | Purple rings under his target radiate Dark Side energy | Tank drags him to the room edge
+ath.prophet.crushing_affliction | Prophet of Vodal Kressh | Athiss | Crushing Affliction | cleanse | master | A damage-over-time on a random player that bursts on expiry | Cleanse it; it cannot be ignored on Master
+ath.prophet.melee | Prophet of Vodal Kressh | Athiss | Saber strikes | cleave | all | Ordinary double-bladed melee between phases | Tank faces him away
+
+# --- Mandalorian Raiders --------------------------------------------------
+
+mr.braxx.inspire_loyalty | Braxx the Bloodhound | Mandalorian Raiders | Inspire Loyalty | aura | all | His aura makes the hounds inside it hit harder | Keep the hounds out of the circle
+mr.braxx.hounds | Braxx the Bloodhound | Mandalorian Raiders | Sanguine Salky Hounds | add | all | Two hounds that cannot be taunted and go for the healer | Kill the hounds first, then Braxx
+mr.braxx.carbonize | Braxx the Bloodhound | Mandalorian Raiders | Carbonize | stun | all | Stuns the area around him and resets his aggro | Save the single-target taunt and use it the moment the stun ends
+mr.party.kill_order | Boarding Party | Mandalorian Raiders | Leap and kill order | priority | all | The leaping member resets aggro; the medic and the rest have their own jobs | Kill the leaper first, in the left corner
+mr.party.empower | Boarding Party | Mandalorian Raiders | Empower on death (name unconfirmed) | enrage | master | Each member that dies buffs the survivors | Bring the survivors low and kill them together
+mr.party.corner | Boarding Party | Mandalorian Raiders | Corner positioning | positioning | all | Their pushes scatter a spread-out group | Fight them deep in the left corner so the pushes do not scatter you
+mr.gil.knock_up | Gil | Mandalorian Raiders | Knock-up (name unconfirmed) | knockback | master | Launches a player, sometimes off the platform | Back to a wall
+mr.gil.leap | Gil | Mandalorian Raiders | Leap and threat reset (name unconfirmed) | taunt | master | Leaps to a random player and drops aggro | Taunt immediately after every leap
+mr.gil.ring | Gil | Mandalorian Raiders | Red ring AoE (name unconfirmed) | ground | master | Heavy damage in a ring around him | Melee step out while the ring is up
+mr.varad.turrets | Mavrix Varad | Mandalorian Raiders | Supercharged Turrets | add | all | Every time he takes damage he jetpacks off and activates another pair of turrets | Kill the turrets immediately; skipping them wipes the group on Master
+mr.varad.flame_burst | Mavrix Varad | Mandalorian Raiders | Flame Burst | cleave | all | A wrist flame burst at his target that also burns anyone nearby | Tank points him away from the group
+mr.varad.missiles | Mavrix Varad | Mandalorian Raiders | Corner missiles (name unconfirmed) | ground | all | From his corner he drops small red circles on random players | Step out of the circles
+
+# --- Cademimu -------------------------------------------------------------
+
+cad.xander.trap | Officer Xander and EN-4C | Cademimu | Trap rings (name unconfirmed) | puzzle | all | Luring the droid over a trap ring cages it; a player who steps in is arrested | The droid's target leads it across a ring, everyone else avoids them
+cad.xander.carbonize | Officer Xander and EN-4C | Cademimu | Carbonize | stun | all | Stuns its target for a long time, with a damage-over-time on Master | Keep the droid away from the group and kite it into the trap
+cad.xander.electro_net | Officer Xander and EN-4C | Cademimu | Electro-net | debuff | all | A stacking slow that cannot be taunted off | Kite rather than tank it
+cad.xander.emergency_protocols | Officer Xander and EN-4C | Cademimu | Emergency Protocols | enrage | master | Once Xander dies the droid gains damage instead of self-destructing | Burn it in a race after Xander falls
+cad.grimyk.flamethrower | Captain Grimyk | Cademimu | Flamethrower (name unconfirmed) | cleave | all | A frontal flame; if it is on you it follows your movement | Stand still so the flame does not sweep the group
+cad.grimyk.ugnaughts | Captain Grimyk | Cademimu | Ugnaught crew | add | all | He summons four crew at a time, repeatedly | Tank gathers them on the boss so his explosion kills them
+cad.grimyk.self_destruct | Captain Grimyk | Cademimu | Self-destruct (name unconfirmed) | aoe | all | At low health he becomes immune, channels and explodes | Everyone but the tank leaves the blast; keep the crew inside it
+cad.garold.lightning | Garold the Dark One | Cademimu | Force Lightning | stun | master | Lightning that roots its target for a couple of seconds | Pre-empt the follow-up with a movement immunity or CC break
+cad.garold.storm | Garold the Dark One | Cademimu | Force Storm | pull | master | Pulls everyone onto him, then slows and hits the stack | Leave immediately with a dash or a movement-impair removal
+cad.ortol.engines | General Ortol | Cademimu | Rocket engines (name unconfirmed) | ground | all | Ceiling engines ignite in sequence, leaving one safe quarter | Watch for the steam and move to the safe quarter
+cad.ortol.push | General Ortol | Cademimu | Area push (name unconfirmed) | knockback | all | A self-centred knockback | Do not have your back to the flames; tank pulls him clear
+cad.ortol.shackles | General Ortol | Cademimu | Shackles | stun | master | Roots a party member in place | Walk over the shackled player, or use a CC break
+
+# --- Taral V --------------------------------------------------------------
+
+tv.shivanek.roar | Captain Shivanek and Ripper | Taral V | Terrifying Roar | stun | all | A fear cloud that incapacitates anyone within four metres | Melee step out of the purple smoke
+tv.shivanek.enrage | Captain Shivanek and Ripper | Taral V | Enrage on partner death (name unconfirmed) | enrage | all | The survivor gains damage when the other dies | Kill them together, or burn the survivor fast
+tv.shivanek.reload | Captain Shivanek and Ripper | Taral V | Reload | resource | all | Shivanek reloads to enable an explosive round | Minor; heal through it and stay spread
+tv.hasper.lightning | Lord Hasper | Taral V | Force Lightning | dot | all | A channel that damages and slows its target | Interrupt it
+tv.hasper.pull | Lord Hasper | Taral V | Pull-in (name unconfirmed) | pull | all | Yanks the whole group onto him | Pre-position out of line of sight so only the tank is pulled
+tv.hasper.storm | Lord Hasper | Taral V | Force Storm | aoe | all | A heavy uninterruptible area attack on the stack | Leave the area at once
+tv.pd44.bombardment | PD-44 | Taral V | Bombardment (legacy name) | ground | all | Orbital fire: the first hit lands, then red markers appear | Keep moving out of the markers
+tv.pd44.focus_fire | PD-44 | Taral V | Focus Fire (legacy name) | interrupt | all | A channeled heavy attack on the highest-threat player | Interrupt it
+tv.pd44.power_blast | PD-44 | Taral V | Power Blast (legacy name) | aoe | all | A group attack telegraphed by glowing red blasters | Interrupt, or spread before it lands
+tv.edikar.turrets | General Edikar | Taral V | Turrets | add | all | Two turrets in Story, four in Veteran and Master | Kill the turrets while the tank holds Edikar
+tv.edikar.reload | General Edikar | Taral V | Reload window | phase | all | He stops to reload and is a free target for about forty seconds | Burn him during the reload
+tv.edikar.grenade | General Edikar | Taral V | Grenade damage-over-time (legacy name) | cleanse | all | A random player gets a hard-ticking damage-over-time | Cleanse it immediately
+tv.edikar.hail | General Edikar | Taral V | Hail of Bolts (legacy name) | cleave | all | A cone that hits only the targets in its path | Sidestep out of the cone
+
+# --- Maelstrom Prison -----------------------------------------------------
+
+mp.x37.punch | X-37 Oppressor Droid | Maelstrom Prison | Power Punch | knockback | all | Launches its target away, then drops aggro onto the group | Re-taunt on landing; expect the threat reset
+mp.x37.grapple | X-37 Oppressor Droid | Maelstrom Prison | Grapple (name unconfirmed) | pull | all | Pulls everyone to its feet right after the tank is punted | Be ready to move the moment you are dragged in
+mp.x37.punishment | X-37 Oppressor Droid | Maelstrom Prison | Punishment | ground | all | An electric charge-up into an area explosion | Run out as soon as the grapple ends
+mp.x37.power_blast | X-37 Oppressor Droid | Maelstrom Prison | Power Blast | tank | all | Rapid cannon fire on one target | Tank defensive; heavily scaled on Master
+mp.daksh.wrist_laser | Colonel Daksh | Maelstrom Prison | Wrist Laser Burst | tank | all | A ranged burst on the tank | Healer keeps the tank up between laser phases
+mp.daksh.laser_eye | Colonel Daksh | Maelstrom Prison | Laser Eye | los | all | At two health thresholds he gains eye lasers that are effectively untankable | Kite him around the transformers and break line of sight until the buff ends
+mp.daksh.droids | Colonel Daksh | Maelstrom Prison | Combat droids | add | all | Two droids stand with him at the pull | Kill them before the boss
+mp.flayer.knock_up | Ancient Maelstrom Flayer | Maelstrom Prison | Knock-up (name unconfirmed) | knockback | all | Flings its target into the air | Do not tank it near the ledge
+mp.flayer.melee | Ancient Maelstrom Flayer | Maelstrom Prison | Heavy melee | tank | all | Nothing beyond a hard-hitting melee | Tank cooldowns and sustain
+mp.flayer.positioning | Ancient Maelstrom Flayer | Maelstrom Prison | Positioning | positioning | all | The fling is the only danger and it is positional | Fight it away from the edge
+mp.kilran.defense_screen | Grand Moff Kilran | Maelstrom Prison | Defense Screen Projector | shield | all | In cover he reduces all incoming ranged damage, Force and tech included | Close to melee range to strip the cover
+mp.kilran.reposition | Grand Moff Kilran | Maelstrom Prison | Flashbang reposition (name unconfirmed) | positioning | all | He vanishes and moves down the path, and again at fifty percent | Keep closing the distance after each move
+mp.kilran.sniper | Grand Moff Kilran | Maelstrom Prison | Sniper shots | debuff | all | Shots that slow, stun or knock back | Keep closing; do not let the slow hold you at range
+mp.kilran.adds | Grand Moff Kilran | Maelstrom Prison | Add waves | add | all | Adds arrive while he snipes | Clear them, then return to Kilran
+
+# --- Boarding Party -------------------------------------------------------
+
+bp.hxi54.drain | HXI-54 Juggernaut | Boarding Party | Generator Drain | ground | all | Drains the room's generators, electrifying the floor around it | Leave the electrified segments
+bp.hxi54.discharge | HXI-54 Juggernaut | Boarding Party | Electric Discharge | ground | all | Four arcs fire around it in an unpredictable orientation | Move immediately after the drain finishes
+bp.hxi54.grapple | HXI-54 Juggernaut | Boarding Party | Grapple (name unconfirmed) | pull | all | Pulls random players next to it, into the hazards | Reposition out of the arcs after every pull
+bp.hxi54.arcs | HXI-54 Juggernaut | Boarding Party | Player arcs | ground | veteran | Red circles spawn under players while it drains more generators | Spread so the arcs do not overlap
+bp.alvena.full_auto | Major Alvena | Boarding Party | Full Auto | cleave | all | A large yellow cone charged on her target | Tank faces the cone away from the group
+bp.alvena.droids | Major Alvena | Boarding Party | Battle droids | add | all | Two droids; killing one opens a door and releases adds | Kill one droid, clear the adds, then the second
+bp.sakan.healing_trance | Sakan Do'nair | Boarding Party | Healing Trance | interrupt | all | The two Jedi healers keep Sakan up | Save interrupts for the heals
+bp.sakan.disturbance | Sakan Do'nair | Boarding Party | Disturbance | aoe | all | The healers' damage cast adds steady pressure | Use cooldowns rather than interrupts on it
+bp.sakan.armor | Sakan Do'nair | Boarding Party | Stacking armour | tank | all | His melee stacks an armour buff on himself | Tank holds him while the healers die
+bp.menerus.flamethrower | Lieutenant Menerus | Boarding Party | Flamethrower | cleave | all | A long flame that stacks a damage-over-time on everyone hit | Tank faces it away and steps out of range himself
+bp.menerus.plasma | Lieutenant Menerus | Boarding Party | Plasma probes | ground | all | Small areas that also stack damage-over-times | Move out; the stacks are what kill on Master
+bp.kels.self_destruct | Chief Engineer Kels | Boarding Party | Self Destruct Kill Switch | enrage | all | His droids self-destruct after he dies, leaping at random players | Kill Kels last, or use cooldowns and wait it out
+bp.kels.reflective | Chief Engineer Kels | Boarding Party | Reflective Shield | reflect | veteran | A shield on a droid reflects damage back | Stop attacking that droid until it drops
+bp.kels.generators | Chief Engineer Kels | Boarding Party | Charged generators | ground | veteran | Generators charge and explode with knockback; three at once on Master | Move to the safe corner
+bp.veterans.restorative | Storm Squadron Veterans | Boarding Party | Restorative Scan | interrupt | all | The medical officer heals the squad | Kill Alon first and interrupt the heal
+bp.veterans.shield | Storm Squadron Veterans | Boarding Party | Shield | shield | all | Massey shields Jorland and reflects part of the damage | Kill Massey second to remove it
+bp.veterans.full_auto | Storm Squadron Veterans | Boarding Party | Full Auto | burst | all | Jorland's heavy burst | Kill him last and heal the target through it
+bp.veterans.aggro | Storm Squadron Veterans | Boarding Party | Aggro reset | taunt | master | Massey drops aggro on Master | Save taunts for the reset
+
+# --- The Foundry ----------------------------------------------------------
+
+fnd.guardian.molten_burst | The Foundry Guardian | The Foundry | Molten Burst | aoe | all | An eight-second uninterruptible channel that burns everyone within four metres | Back off past six metres and re-engage when it ends
+fnd.guardian.tell | The Foundry Guardian | The Foundry | Charge Up | ground | all | A visible charge-up before the burst | Watch the cast and be already moving
+fnd.guardian.positioning | The Foundry Guardian | The Foundry | Positioning | positioning | all | It does nothing but the burst and ordinary ranged attacks | Melee must disengage on Master; the burst is lethal even to the tank
+fnd.hk47.flamethrower | HK-47 | The Foundry | Flamethrower | cleave | all | A cone that leaves a damage-over-time | Tank faces HK away from the group
+fnd.hk47.snipe | HK-47 | The Foundry | Snipe | burst | all | Heavy shots at random players | Keep everyone above half health
+fnd.hk47.stealth | HK-47 | The Foundry | Stealth reposition | add | all | He cloaks, knocks back anyone close, then returns with Exterminator Droids | Area the droids, then re-focus him
+fnd.hk47.engage_core | HK-47 | The Foundry | Engage Core | ground | all | He returns to the core and drops pistons that kill anyone left in the middle | Leave the middle before the pistons fall
+fnd.hk47.generators | HK-47 | The Foundry | Generator panels | resource | all | Blue panels must be destroyed to reopen the core; two on Master instead of four | Break the panels; failure empowers him
+fnd.revan.power_of_the_force | Revan | The Foundry | Power of the Force | interrupt | all | A channel that doubles his damage | Interrupt it every time; mandatory on Master
+fnd.revan.master_strike | Revan | The Foundry | Master Strike | burst | all | A three-second channel that stuns, damages and knocks down one target | Pre-heal the target
+fnd.revan.lightning | Revan | The Foundry | Force Lightning | stun | all | A channel that roots its target in place | Heal through it; there is nothing to dodge
+fnd.revan.storm | Revan | The Foundry | Force Storm and asteroid rain | ground | all | Purple rings on the floor below fifty and twenty percent | Step out of the rings
+
+# --- Directive 7 ----------------------------------------------------------
+
+d7.detector.reconstruct | Detector | Directive 7 | Reconstruct | interrupt | all | A ten-second self-heal channel | Interrupt it or it heals itself
+d7.detector.shield | Detector | Directive 7 | Absorption shield (name unconfirmed) | shield | veteran | A shield that cuts incoming damage, much stronger on Master | Burn through it or wait it out
+d7.detector.turrets | Detector | Directive 7 | Backing turrets | add | all | Two turrets add damage from behind it | Kill the turrets first
+d7.assassins.reflection | Assassin Droids | Directive 7 | Reflection Shield | reflect | all | An orange shield reflects weapon attacks for no damage | Use Force or tech attacks, or switch targets
+d7.assassins.absorption | Assassin Droids | Directive 7 | Absorption Shield | shield | all | A blue shield makes that droid immune | Do not attack it; the shields rotate
+d7.assassins.enrage | Assassin Droids | Directive 7 | Enrage | enrage | all | Once one dies the survivors stop shielding and one enrages | Kill the enraged droid next
+d7.assassins.order | Assassin Droids | Directive 7 | Kill order | priority | all | Killing them in the wrong order can leave one permanently immune | Right, then left, then middle
+d7.interrogator.scan | Interrogator | Directive 7 | Scan | add | all | Scans each player and spawns a cyborg copy of their class | Kill the copies as they appear
+d7.interrogator.clones | Interrogator | Directive 7 | Cyborg clones | priority | all | Knights ramp damage, Consulars throw Force attacks, Troopers line-attack, Smugglers detonate | Identify the dangerous copy and kill it first
+d7.interrogator.shield | Interrogator | Directive 7 | Control Mode | shield | veteran | He shields himself after summoning; near-immunity on Master | Kill the clones, wait out the shield, then burn him
+d7.bulwark.smash | Bulwark | Directive 7 | Bulwark Smash | stun | all | A stun followed by a knockback | Healer covers the stunned player
+d7.bulwark.generators | Bulwark | Directive 7 | Shield generators | resource | all | Two flank generators switch his bolts to electricity; on Master they make him immune | Use the panels beneath them to destroy them
+d7.bulwark.repair | Bulwark | Directive 7 | Repair Droids | add | all | Droids arrive to repair the generators | Kill them fast; they cannot be interrupted
+d7.assembler.repair_mode | Assembler | Directive 7 | Repair Mode | interrupt | all | It repairs the two turbolasers | Kill the Assembler first, or interrupt the repair
+d7.assembler.super_charge | Assembler | Directive 7 | Super Charge | interrupt | all | The turbolasers charge a heavy shot | Interrupt it
+d7.replicator.replicate | Replicator | Directive 7 | Replicate | interrupt | all | It splits into copies as it takes damage | Interrupt the cast and kill copies one at a time
+d7.replicator.splits | Replicator | Directive 7 | Splits | add | all | Copies can overwhelm individual targets | Area them down without spawning more
+d7.mentor.cores | Mentor | Directive 7 | Repulsion Shield | resource | all | He is untouchable until the four Processor Cores are destroyed | Interact with each core, killing the turrets beside it
+d7.mentor.claw | Mentor | Directive 7 | Articulated Claw | chase | all | Hovers over a target and fires an energy beam | Kite it until it retracts, or taunt it
+d7.mentor.rockets | Mentor | Directive 7 | Rockets | ground | all | Green circles that turn red | Step out
+d7.mentor.turrets | Mentor | Directive 7 | Turbolasers and Core Guardian | add | all | Turrets and a guardian droid defend the cores | Clear the turrets, then the guardian
+
+# --- The Battle of Ilum ---------------------------------------------------
+
+boi.gark.cannon | Gark the Indomitable | The Battle of Ilum | Assault cannon | cleave | all | A hail of bolts into the area in front of him | Do not stand in front
+boi.gark.concussion | Gark the Indomitable | The Battle of Ilum | Concussion Rounds | stun | all | Incapacitates his target for eight seconds | Tank uses a cooldown before it lands
+boi.gark.adds | Gark the Indomitable | The Battle of Ilum | Gamorrean adds | add | all | Squishy adds whose damage stacks | Area them immediately, especially on Master
+boi.drinda.lightning | Drinda-Zel and Velasu Graege | The Battle of Ilum | Force Lightning | stun | all | Lightning that stuns its target for the duration | Interrupt it to free the player
+boi.drinda.push | Drinda-Zel and Velasu Graege | The Battle of Ilum | Pushback | knockback | all | Pushes melee away from the pair | Expect the displacement; keep the bosses together
+boi.drinda.turrets | Drinda-Zel and Velasu Graege | The Battle of Ilum | Turrets | add | all | Velasu summons four turrets at about half health | Kill the turrets, then finish him
+boi.drinda.leap | Drinda-Zel and Velasu Graege | The Battle of Ilum | Leap | taunt | master | She leaps and resets her aggro | Taunt immediately after each leap
+boi.cutter.beam | Crystal Cutter Droid | The Battle of Ilum | Mining beam | interrupt | all | A continuous beam that does most of its damage | Interrupt it to cut the damage sharply
+boi.cutter.targets | Crystal Cutter Droid | The Battle of Ilum | Target swap | taunt | master | It randomly swaps targets on Master | Tank ready to taunt
+boi.cutter.order | Crystal Cutter Droid | The Battle of Ilum | Kill order | priority | all | The Cutter has more health and is the bigger threat | Kill the Cutter before the Harvester
+boi.krel.shield_probe | Krel Thak | The Battle of Ilum | Shield Probe | shield | all | Immunity to melee weapon attacks, knocking melee back | Switch to Force or tech attacks
+boi.krel.defense_screen | Krel Thak | The Battle of Ilum | Defense Screen Projector | shield | all | Raises ranged defence and resistance, and with the probe makes him briefly immune | Wait it out
+boi.krel.flash | Krel Thak | The Battle of Ilum | Flash Grenade | stun | all | Incapacitates his target and calls in Weequay pirates | Kill the adds at once; they are the real threat on Master
+boi.krel.kick | Krel Thak | The Battle of Ilum | Low blow | stun | all | Stuns melee players | Expect it and do not burn a defensive on it
+boi.patriarch.knock_up | Guid Patriarch | The Battle of Ilum | Knock-up | knockback | all | Launches a player and resets aggro | Back to a wall and taunt on landing
+boi.patriarch.aoe | Guid Patriarch | The Battle of Ilum | Heavy area attacks | aoe | all | Wide hits that punish a stacked group | Ranged stay at maximum distance
+boi.folex.carbonize | Commander Folex | The Battle of Ilum | Carbonize | stun | all | Stuns a player | Kill his Marauder first so the stuns do not stack
+boi.folex.choke | Commander Folex | The Battle of Ilum | Force Choke | stun | all | The Marauder chokes a player | Interrupt or kill the Marauder early
+boi.severin.cloak | Darth Severin | The Battle of Ilum | Cloak and reset | taunt | all | He vanishes, reappears and stuns a random player | Taunt the instant he reappears
+boi.severin.explosion | Darth Severin | The Battle of Ilum | Force Explosion | interrupt | all | A cast that stuns the whole group if it completes | Interrupt every time
+boi.severin.crystals | Darth Severin | The Battle of Ilum | Adegan crystal throws | ground | all | Crystals land on random players | Stack so area healing covers everyone
+boi.severin.li | Darth Severin | The Battle of Ilum | Queneth Li | add | all | A Voss ally fights alongside him | Kill her first
+
+# --- The False Emperor ----------------------------------------------------
+
+fe.tregg.knock_up | Tregg the Destroyer | The False Emperor | Knock-up | knockback | all | Throws a player off the exposed bridge | Fight under the canopies, which catch you
+fe.tregg.ring | Tregg the Destroyer | The False Emperor | Red-ring slam | ground | all | A telegraphed ground slam | Step out but stay under the canopy
+fe.tregg.shred | Tregg the Destroyer | The False Emperor | Armour shred (name unconfirmed) | tank | all | His attacks shred armour, raising the damage he does | Tank cooldowns climb as the fight runs
+fe.jindo.target_lock | Jindo Krey | The False Emperor | Target Lock | debuff | all | Missile hits stack it; each stack doubles missile damage | Push the ship back to shed the stacks
+fe.jindo.turrets | Jindo Krey | The False Emperor | Ship missiles | resource | all | His ship keeps firing until pushed back from the outer turrets | Use the middle turret to drive it off
+fe.jindo.shield | Jindo Krey | The False Emperor | Absorption Shield | shield | all | When the ship retreats he shields himself for a limited pool | Burn the shield to bring the ship back
+fe.jindo.flame | Jindo Krey | The False Emperor | Flame Sweep | cleave | all | A charged flame attack, harsher on Master | Interrupt it or step out
+fe.prototypes.rotation | Prototypes A-14 and B-16 | The False Emperor | Rotating immunity | shield | all | One droid shields itself while the other attacks, and they swap | DPS the unshielded one; the tank holds both
+fe.prototypes.ranged | Prototypes A-14 and B-16 | The False Emperor | Shielded fire | positioning | all | The shielded droid can still shoot | Keep both on the tank so neither turns on the group
+fe.hk47.snipe | HK-47 | The False Emperor | Snipe | burst | all | Random-target shots | Use a defensive if you are the target
+fe.hk47.stab | HK-47 | The False Emperor | Stun and stealth | stun | all | At half health he stuns his target, vanishes and stabs a random player | Guard the stabbed player and heal them through it
+fe.hk47.rockets | HK-47 | The False Emperor | Rockets | ground | veteran | A blue ring on a random player that turns red | Run it out of the group; it hits hard on Master
+fe.hk47.turrets | HK-47 | The False Emperor | Turrets | add | master | Two turrets arrive at half health | Kill them immediately, then return to HK
+fe.berani.push | Condrus Berani | The False Emperor | Circular and rectangular pushes | knockback | all | A push around himself and a channeled push in front | Step out of both, or be thrown into the air
+fe.berani.circle | Condrus Berani | The False Emperor | Yellow circle | ground | all | A weapon attack that roots him in place for its duration | Walk out and use ranged attacks
+fe.entity.splits | Sith Entity | The False Emperor | Splits | add | all | It splits into a melee copy and several ranged copies | Tank the melee copy and burn the ranged ones
+fe.entity.heals | Sith Entity | The False Emperor | Force ghost heals | interrupt | all | The ranged copies can heal | Interrupt the heals; kill the lightning casters first on Master
+fe.malgus.knockback | Darth Malgus | The False Emperor | Knockback | knockback | all | The starting platform has holes to be thrown into | Tank him behind the throne by the window
+fe.malgus.doubt | Darth Malgus | The False Emperor | Doubt | duel | all | A challenged player cannot act for ten seconds, then fights Malgus alone while the group is choked | Survive the duel; the group waits it out
+fe.malgus.unlimited_power | Darth Malgus | The False Emperor | Unlimited Power | interrupt | all | A channeled lightning burst that takes a large share of health | Interrupt it; about forty percent of the tank on Master
+fe.malgus.enrage | Darth Malgus | The False Emperor | Enrage | enrage | all | Below ten percent he channels lightning continuously | Pure damage race
+
+# --- Kaon Under Siege -----------------------------------------------------
+
+kaon.event.charge | Delayed Charge Detonator Defense | Kaon Under Siege | Delayed Charge Detonator | resource | all | An explosive charge must be primed while infected waves attack | Right-click the charge, then survive until it blows
+kaon.event.turret | Delayed Charge Detonator Defense | Kaon Under Siege | Mounted turret | resource | all | One player can mount a turret that fires a line area and cannot be controlled | One DPS mans the turret, the rest fight on the floor
+kaon.event.plaguebearers | Delayed Charge Detonator Defense | Kaon Under Siege | Bloated Plaguebearers | ground | all | They explode on death and knock nearby players up | Kill them away from the group
+kaon.event.mercenaries | Delayed Charge Detonator Defense | Kaon Under Siege | Infected Mercenaries | stun | all | They hook and constrict a teammate for about thirty seconds | Interrupt or stun them and kill them first
+kaon.behemoth.absorb | Rakghoul Behemoth | Kaon Under Siege | Absorb Damage | shield | all | A damage-reduction buff that makes him slow to kill | Do not waste canisters; wait for the buff and then strip it
+kaon.behemoth.canisters | Rakghoul Behemoth | Kaon Under Siege | Explosive Fuel Canisters | resource | all | Four canisters in the corners strip his buff when fired next to him | Kite him to a canister and click it
+kaon.behemoth.fling | Rakghoul Behemoth | Kaon Under Siege | Fling (name unconfirmed) | knockback | all | Throws its target up and drops all aggro | Taunt immediately to re-establish
+kaon.behemoth.frenzy | Rakghoul Behemoth | Kaon Under Siege | Frenzy (name unconfirmed) | enrage | all | Its spikes glow and its damage climbs sharply | Kite him out of melee until it ends
+kaon.expulser.surge | KR-82 Expulser | Kaon Under Siege | Energy Surge | shield | all | A charge-up grants a temporary immunity while it keeps attacking | Stop damage, kill the probe droids, resume when the shield drops
+kaon.expulser.grapple | KR-82 Expulser | Kaon Under Siege | Grapple | pull | all | Pulls the group in and follows with an area tech attack | Move out of the area after the pull
+kaon.soldiers.taunt | Rakghoul Super Soldiers | Kaon Under Siege | Taunt immunity | taunt | all | While the Commander lives the other two ignore taunts | Kill Commander Lk'graagth first
+kaon.soldiers.order | Rakghoul Super Soldiers | Kaon Under Siege | Kill order | priority | all | The three must be killed in a specific order | Commander, then Chak'aghakh, then G'klarg
+kaon.soldiers.adds | Rakghoul Super Soldiers | Kaon Under Siege | Add wave | add | all | A swarm of infected attacks after each soldier dies | Clear the adds before pushing the next boss
+kaon.soldiers.empowerment | Rakghoul Super Soldiers | Kaon Under Siege | Empowerment | enrage | all | G'klarg grows and empowers at about a third health | Leave him last and burn through the empowered phase
+
+# --- Lost Island ----------------------------------------------------------
+
+li.shaclaw.circles | Putrid Shaclaw | Lost Island | Volcanic circles (name unconfirmed) | ground | all | Yellow circles erupt with little warning | Step out; they hit hard on Master
+li.shaclaw.clouds | Putrid Shaclaw | Lost Island | Stink clouds (name unconfirmed) | ground | all | Lingering green clouds after the eruption | Do not stand in them
+li.shaclaw.adds | Putrid Shaclaw | Lost Island | Vile Shaclaw adds | add | all | Three adds stand with it | Kill them first
+li.lr5.incinerate | LR-5 Sentinel Droid | Lost Island | Incinerate | interrupt | all | A three-second channel that stacks a fire damage-over-time | Interrupt it; nobody stands next to the tank
+li.lr5.sphere | LR-5 Sentinel Droid | Lost Island | Energy Sphere | ground | all | A circle follows a player, then drops an expanding lightning sphere | Run it clear of the group and drop it at the edge
+li.lr5.cannon | LR-5 Sentinel Droid | Lost Island | Experimental Cannon | tank | all | A six-second channel on the tank | Interrupt it, but Incinerate comes first
+li.lr5.grid | LR-5 Sentinel Droid | Lost Island | Fire from the Grid | ground | all | Floor grates erupt as the fight moves | Move him corner to corner and stay off the grates
+li.seven.horn_slam | Transgenic Sample Seven | Lost Island | Horn Slam | tank | all | A very heavy melee hit | Tank cooldowns
+li.seven.roar | Transgenic Sample Seven | Lost Island | Improved Roar | interrupt | all | An interruptible roar followed by an aggro drop | Interrupt the roar and taunt fast
+li.savrak.smash | Project Sav-Rak | Lost Island | Sav-Rak Smash | stack | all | A channel, then a leap that knocks back everyone not under him, into the lava | Everyone runs under the boss before the jump
+li.savrak.pillars | Project Sav-Rak | Lost Island | Pillars and terminals | resource | all | He jumps onto a pillar and must be forced down by igniting the pipes | Click and hold the terminals on the pillars
+li.savrak.acid | Project Sav-Rak | Lost Island | Acid damage-over-time (name unconfirmed) | cleanse | all | A cleansable acid that spreads between close players | Cleanse and spread to about five metres
+li.savrak.center | Project Sav-Rak | Lost Island | Centre positioning | positioning | all | If he is not centred the smash flings players into lava | Tank holds him in the exact centre
+li.eleven.icicle | Transgenic Sample Eleven | Lost Island | Icicle Smash | ground | all | Icicles fall while a stacking slow builds on the group | Keep moving and never stack
+li.eleven.slow | Transgenic Sample Eleven | Lost Island | Stacking slow | debuff | all | Stacks slow you until you freeze in place | Move before the red text appears
+li.eleven.melee | Transgenic Sample Eleven | Lost Island | Heavy melee | tank | all | Otherwise a straight tank-and-spank | Tank cooldowns
+li.lorrick.flurry | Doctor Lorrick | Lost Island | Flurry of Bolts | interrupt | all | A short cast on the tank, three times before the charge | Interrupt or heal through it
+li.lorrick.splat | Doctor Lorrick | Lost Island | Poison circles | ground | all | Circles track every player, then leave stacking poison clouds | Move out and cleanse; do not let the group stack
+li.lorrick.satchel | Doctor Lorrick | Lost Island | Satchel Charge | cleave | all | An uninterruptible frontal cone of three bomb waves | Tank steps around him so the cone misses the group
+li.lorrick.tanks | Doctor Lorrick | Lost Island | Kolto Tanks | priority | all | He vanishes and a kolto tank spawns; it must die before he returns | Burn the tank hard and rotate to the next
+li.lorrick.ravage | Doctor Lorrick | Lost Island | Ravage | interrupt | all | A channel that stuns a random player for its duration | Interrupt it
+li.lorrick.corrosive | Doctor Lorrick | Lost Island | Corrosive Smash | dot | all | In his rakghoul form an uncleansable damage-over-time stacks on everyone | Stack, get a wall at your back and burn him first
+
+# --- Czerka Corporate Labs ------------------------------------------------
+
+czl.cz8x.plating | CZ-8X Eradicator Droid | Czerka Corporate Labs | Charged Plating | ground | all | Shields itself and electrifies the water | Leave the water for the room edges as the cast starts
+czl.cz8x.grapple | CZ-8X Eradicator Droid | Czerka Corporate Labs | Grapple | pull | all | Pulls a random player in, often into the electrified water | Be ready to run out as soon as the water clears
+czl.cz8x.infiltrators | CZ-8X Eradicator Droid | Czerka Corporate Labs | CZ-2X Infiltrator Droids | add | all | Three snipers spawn at the water's edge and return every other plating | Kill them immediately, then refocus the boss
+czl.zokar.arsenal | Chief Zokar | Czerka Corporate Labs | Arsenal | resource | all | He jumps across the room, gaining a stack and a new weapon each time | Track the stacks to know what is coming
+czl.zokar.shotgun | Chief Zokar | Czerka Corporate Labs | Shotgun Blast | cleave | all | A long cone on his target that knocks back and interrupts casts | Step out of the cone and do not channel into it
+czl.zokar.plasma | Chief Zokar | Czerka Corporate Labs | Plasma Probe | ground | all | An orange circle that pulses plasma | Move off the circle
+czl.zokar.cryo | Chief Zokar | Czerka Corporate Labs | Cryo Grenade | stun | all | A blue circle that stuns anyone still inside when it lands | Move out; a stun sets you up for the rocket
+czl.zokar.wrist_laser | Chief Zokar | Czerka Corporate Labs | Wrist Laser | taunt | all | A brief taunt immunity while it is up | Save taunts until the buff fades
+czl.zokar.rocket | Chief Zokar | Czerka Corporate Labs | Rocket Launcher | ground | all | A red-circle area and his hardest hit | Always sidestep the red circle
+czl.zokar.adds | Chief Zokar | Czerka Corporate Labs | Containment Droids | add | all | Random droid spawns through the fight | Area them while keeping uptime on Zokar
+czl.projects.tanks | Projects EK-8 and TG-5 | Czerka Corporate Labs | Opposite tanks | puzzle | all | A freed project must be cancelled by releasing one of the opposite colour | Open the blue tank for a red project, the red tank for a blue one
+czl.blys.cloak | Rasmus Blys | Czerka Corporate Labs | Cloak | positioning | all | He stealths out and reappears elsewhere | Re-acquire and keep damage on him
+czl.blys.shield | Rasmus Blys | Czerka Corporate Labs | Low-health shield | shield | all | He shields himself at low health | Burn through it
+czl.blys.tanks | Rasmus Blys | Czerka Corporate Labs | Project releases | puzzle | all | Four times a project breaks free and must be cancelled by its opposite | One player handles tank duty while the group damages him
+czl.blys.dart | Rasmus Blys | Czerka Corporate Labs | Slowing dart | debuff | all | A light shot that slows | Minor; heal or cleanse it
+
+# --- Czerka Core Meltdown -------------------------------------------------
+
+czm.vrblther.climatized | Enhanced Vrblther | Czerka Core Meltdown | Climatized | shield | all | While the buff is up he takes reduced damage | Pull him beside a spore and have someone click it
+czm.vrblther.spore | Enhanced Vrblther | Czerka Core Meltdown | Poisonous Spore | resource | all | A mushroom poisons him when fired next to him; three respawn in the zone | Re-apply it when the buff returns
+czm.vrblther.fling | Enhanced Vrblther | Czerka Core Meltdown | Fling and leap-stun | stun | all | Throws his target away, leaps after them and stuns | Keep the group close so the stun does not strand anyone
+czm.vrblther.adds | Enhanced Vrblther | Czerka Core Meltdown | Bogwing adds | add | all | Adds spawn through the fight and add damage | Kill them quickly, especially on Master
+czm.duneclaw.sandstorm | Enhanced Duneclaw | Czerka Core Meltdown | Sandstorm | aoe | all | Habitat-wide damage to everyone but the Duneclaw | End it with the activator; it can wipe the group on Master
+czm.duneclaw.activators | Enhanced Duneclaw | Czerka Core Meltdown | Sandstorm Activators | resource | all | One of four devices glows during a storm | Face him at the glowing device and let his smash destroy it
+czm.duneclaw.smash | Enhanced Duneclaw | Czerka Core Meltdown | Smash (name unconfirmed) | cleave | all | A frontal knockdown | Damage dealers and healers stay behind him
+czm.duneclaw.charge | Enhanced Duneclaw | Czerka Core Meltdown | Charge-stun (name unconfirmed) | knockback | all | If the tank pulls too far ahead it charges and stuns them | Kite slowly, staying within melee reach
+czm.vigilant.integration | The Vigilant | Czerka Core Meltdown | Data Integration | puzzle | all | Seven stacks leave him immune and immobile until they are removed | Destroy the integration points; on Master every point removes only one
+czm.vigilant.berserkers | The Vigilant | Czerka Core Meltdown | Experimental Berserkers | add | all | Two spawn each time a point is destroyed, and mark players on Master | Kill them as they spawn
+czm.vigilant.ring | The Vigilant | Czerka Core Meltdown | Electric ring | ground | all | A blue ring on a random player turns red and leaves a hazard | Run it to the edge of the room
+czm.vigilant.cleave | The Vigilant | Czerka Core Meltdown | Cleave and sweep | cleave | all | A frontal cleave and a charged melee-range sweep | Stay behind him and leave melee during the wind-up
+czm.vigilant.protocols | The Vigilant | Czerka Core Meltdown | Emergency Protocols | enrage | all | At about a third health he glows red and hits harder | Burn him fast and use cooldowns
+
+# --- Korriban Incursion ---------------------------------------------------
+
+ki.renning.mind_crush | Lord Renning | Korriban Incursion | Mind Crush | dot | all | A group-wide damage-over-time channel | Self-cleanse; the healer carries it on Master
+ki.renning.storm | Lord Renning | Korriban Incursion | Force Storm | ground | all | A ground storm under the group | Move out of it
+ki.renning.cages | Lord Renning | Korriban Incursion | Cage break (name unconfirmed) | add | all | At three thresholds the holding cells break and tuk'atas attack | Kill the beasts, then return to the boss
+ki.renning.cells | Lord Renning | Korriban Incursion | Broken cells | ground | all | Sparking cages kill on contact | Do not back into them
+ki.renning.push | Lord Renning | Korriban Incursion | Force Push | knockback | master | A knockback on Master | Keep your back away from the cages
+ki.is5.acquiring | I5-T1 Fortification Droid | Korriban Incursion | Acquiring Target | taunt | all | It becomes taunt-immune and locks a random player | Non-targets spread out
+ki.is5.laser | I5-T1 Fortification Droid | Korriban Incursion | Laser Burst | cleave | all | A beam on the locked target that cleaves anyone in the line | Do not stand in the crossfire; re-taunt after it fires
+ki.is5.bombs | I5-T1 Fortification Droid | Korriban Incursion | Bombs Away | ground | veteran | A large area around the boss plus yellow mines across the arena | Tank detonates the mines with a cooldown; everyone else avoids them
+ki.is5.pheromones | I5-T1 Fortification Droid | Korriban Incursion | K'lor'slug Queen Pheromones | enrage | master | It summons slug adds and runs an extermination check | Area-taunt the adds and push damage; slow kills trigger homing rockets
+ki.soverus.ravage | Darth Soverus | Korriban Incursion | Ravage | stun | all | A channeled melee that immobilises its target | Tank holds aggro so the rest keep their mobility
+ki.soverus.mark | Darth Soverus | Korriban Incursion | Mark | stun | all | Lifts the whole group into the air, unable to act | Pre-heal and shield; nothing can be done during it
+ki.soverus.droids | Darth Soverus | Korriban Incursion | Interrogation Droids | add | all | Droids chase a player and self-destruct, or stun one player for fifteen seconds | Kill the droid to free the trapped player
+ki.soverus.reflect | Darth Soverus | Korriban Incursion | Saber Reflect | reflect | veteran | He reflects targeted damage for several seconds | Stop direct attacks and use damage over time
+
+# --- Assault on Tython ----------------------------------------------------
+
+aot.travik.mortar | Major Travik | Assault on Tython | Mortar Volley and Orbital Strike | ground | all | Targeted ground areas | Step out; where the strike lands is the whole Veteran mechanic
+aot.travik.pull | Major Travik | Assault on Tython | Grapple and push | pull | all | Pulls the group into an area and pushes them out | Run out immediately
+aot.travik.shields | Major Travik | Assault on Tython | Shielded adds | shield | veteran | The adds shield him and are themselves shielded | Stand next to the shielded adds so the strikes strip them
+aot.travik.operators | Major Travik | Assault on Tython | Operator adds | positioning | master | Four adds and shields; each player must stand on their own Operator | Pre-assign corners and let the boss's circle strip each shield
+aot.kreshin.stealth | Lieutenant Kreshin | Assault on Tython | Stealth-out | add | all | She vanishes and training droids spawn in rounds | Kill the droids while she is away and burn her when she shows
+aot.kreshin.strike | Lieutenant Kreshin | Assault on Tython | Telegraphed Strike | ground | all | A cone from the droids | Sidestep it
+aot.kreshin.self_destruct | Lieutenant Kreshin | Assault on Tython | Self-destruct | ground | all | A droid becomes immune and explodes on a player | Move out of the circle
+aot.kreshin.rockets | Lieutenant Kreshin | Assault on Tython | Mark VII Cluster Rockets | burst | master | A droid that fires the moment it spawns | Kill it on sight
+aot.goh.lightning | Lord Goh | Assault on Tython | Chain Lightning | aoe | all | Lightning that also knocks back and resets aggro on Master | Re-taunt instantly and spread out
+aot.goh.datacron | Lord Goh | Assault on Tython | Datacron leap | priority | all | At three thresholds he becomes immune and channels on a datacron | Target the datacron and destroy it in time
+aot.goh.barrier | Lord Goh | Assault on Tython | Force Barrier | shield | all | He shields himself while debris rains down | Keep moving without dragging circles through the group
+aot.goh.debris | Lord Goh | Assault on Tython | Debris throw | ground | all | Ranged filler that leaves purple circles | Move out of the circles
+
+# --- Depths of Manaan -----------------------------------------------------
+
+dom.sairisi.shields | Sairisi | Depths of Manaan | Shield rotation | shield | all | The riot droids shield him, and the shielded party is immune | Attack whichever target currently has no shield
+dom.sairisi.rounds | Sairisi | Depths of Manaan | High Explosive Rounds | knockback | all | Two shots that knock the tank back, four on Master | Tank braces; do not back onto the ledge
+dom.sairisi.grapple | Sairisi | Depths of Manaan | Droid grapple | ground | all | A blue line that pulls in and launches the first player hit | Stay out of the line; on Master aim it to stun Sairisi
+dom.sairisi.regen | Sairisi | Depths of Manaan | Shield regeneration | enrage | master | The droids regenerate while shielded | Split damage and kill both droids together
+dom.ortuno.pools | Ortuno | Depths of Manaan | Project | ground | all | Water pools under random players | Stack the pools in one spot and never stand in water
+dom.ortuno.flow | Ortuno | Depths of Manaan | Flow | shield | all | Doubles the pool size and shields him | Reposition out of the water and wait out the shield
+dom.ortuno.shock | Ortuno | Depths of Manaan | Shock | debuff | all | Lightning that does far more damage and stuns if you are standing in water | Stay out of the water at all times
+dom.ortuno.confluence | Ortuno | Depths of Manaan | Confluence | add | all | Summons two Shasa adherents | Kill the adds before returning to him
+dom.stivastin.timer | Stivastin | Depths of Manaan | Five-minute timer | enrage | all | The fight resets if the timer expires | Full offence, no wasted actions
+dom.stivastin.shield | Stivastin | Depths of Manaan | Biokinetic Deflection Shield | resource | all | A fifty percent reduction broken only by the fire vents | Kite him into the flames and hold him there until the shield drops
+dom.stivastin.kick | Stivastin | Depths of Manaan | Spin kick / Dizzy | threat | all | A knockback that leaves the tank unable to hold threat | Off-tank picks up until Dizzy expires
+dom.stivastin.bleeding | Stivastin | Depths of Manaan | Internal Bleeding | cleanse | master | Stacks that must be removed at the kolto stations, plus droid stuns | Rotate the kolto stations and clear the adds fast
+
+# --- Legacy of the Rakata -------------------------------------------------
+
+lotr.beast.swipes | Savage War Beast and War Chief Rehkta | Legacy of the Rakata | Left- and right-handed swipes | cleave | all | Two arcs, one around the beast and one around its target, both knocking back | Stay out of both arcs
+lotr.beast.slam | Savage War Beast and War Chief Rehkta | Legacy of the Rakata | Ground slam | knockback | all | A telegraphed slam that throws nearby players up | Back off during the pause
+lotr.beast.flip | Savage War Beast and War Chief Rehkta | Legacy of the Rakata | Flip | knockback | all | Flips the tank over its back into the open | Tank repositions to a wall at once
+lotr.beast.fire | Savage War Beast and War Chief Rehkta | Legacy of the Rakata | Fire areas | ground | all | Rehkta, who cannot be taunted, drops fire on random players | Step out and kill Rehkta first
+lotr.beast.trap | Savage War Beast and War Chief Rehkta | Legacy of the Rakata | Hunting Trap | stun | master | The fire also immobilises | Break the immobilise immediately or be burned in place
+lotr.rand.hover | Commander Rand | Legacy of the Rakata | Hover phase | phase | all | He starts airborne and immune with a squad of legionnaires | Clear the adds while he is untouchable
+lotr.rand.legionnaire | Commander Rand | Legacy of the Rakata | Buffed legionnaire | priority | all | One add grows, hits harder and moves slower | Identify and kill or kite it
+lotr.rand.missiles | Commander Rand | Legacy of the Rakata | Missile circles | ground | all | Red circles placed on players during the hover | Step out of them
+lotr.rand.kick | Commander Rand | Legacy of the Rakata | Kick | knockback | all | A knockback on his current target | Tank against terrain, not into the adds
+lotr.darok.taunt | Colonel Darok and Darth Arkous | Legacy of the Rakata | Taunt asymmetry | taunt | all | Darok cannot be taunted; Arkous can | Tank holds Arkous so Darok's damage is controlled
+lotr.darok.choke | Colonel Darok and Darth Arkous | Legacy of the Rakata | Empowered Force Choke | stun | all | Arkous chokes his target while Darok unloads, then a rocket knockback | Pre-heal the choked player and expect the knockback
+lotr.darok.impaled | Colonel Darok and Darth Arkous | Legacy of the Rakata | Impaled | spread | master | Darok's grapple leaves a blue circle that damages other impaled players | Spread while impaled and kill Darok first
+lotr.darok.enrage | Colonel Darok and Darth Arkous | Legacy of the Rakata | Enrage | enrage | all | The survivor hits harder | Keep both near equal health and finish Darok first
+lotr.prototype.barrier | Infinite Army Prototype | Legacy of the Rakata | Unstable Barrier | aoe | master | Ten seconds of tech damage to everything within thirty metres | Stack with cooldowns, or hide behind cover
+lotr.prototype.scavenger | Infinite Army Prototype | Legacy of the Rakata | Field Scavenger | add | master | Stepping on open ground summons womp rats | Stay on the safe ground
+
+# --- Blood Hunt -----------------------------------------------------------
+
+bh.hairball.boulders | Kyramla Gemas'rugam | Blood Hunt | Boulder hurl | ground | all | Rocks land in blue circles with knockdown | Avoid the blue
+bh.hairball.knockback | Kyramla Gemas'rugam | Blood Hunt | Knockback | knockback | all | Can throw you far enough to reset the fight | Keep your back to terrain
+bh.hairball.adds | Kyramla Gemas'rugam | Blood Hunt | Mandalorian Hunters | add | all | Hunters arrive in waves with flame cones | Kill them as they spawn
+bh.hairball.traps | Kyramla Gemas'rugam | Blood Hunt | Shock Traps | ground | veteran | Circular traps that enrage him if he is pulled through one | Avoid the traps and never kite him across them
+bh.hairball.net | Kyramla Gemas'rugam | Blood Hunt | Electro-net | debuff | master | A linear net that slows and punishes movement | Stand still while the net is on you
+bh.torch.knockback | Torch's Challenge | Blood Hunt | Knockback | knockback | all | Some of the six challenge bosses throw you a long way | Back to the stonework
+bh.torch.stun | Torch's Challenge | Blood Hunt | Stun | stun | all | Another of the six stuns heavily | Break it or heal through
+bh.torch.patrol | Torch's Challenge | Blood Hunt | Patrolling lurker | positioning | all | One lurker walks a fixed circle | Stay off its path
+bh.jos.execute | Jos and Valk Beroya | Blood Hunt | Execute | tank | all | Every hit on Jos's target stacks it; at ten it bursts and stuns | Swap or kite near ten stacks
+bh.jos.maul | Jos and Valk Beroya | Blood Hunt | Maul | tank | all | A fast flurry that stacks Execute and slows | Expect the burst and use a cooldown
+bh.jos.aerial | Jos and Valk Beroya | Blood Hunt | Aerial Strike | ground | all | A jetpack jump that leaves fire where he stood | Leave the fire
+bh.jos.phase | Jos and Valk Beroya | Blood Hunt | Phase swaps | phase | all | Jos hands over to Valk at fifty, then both fight with animals | Kill Jos first on Master
+bh.valk.circles | Jos and Valk Beroya | Blood Hunt | Tracking circles | spread | all | Red circles on several players that hit harder when they overlap | Spread away from the group
+bh.valk.knockback | Jos and Valk Beroya | Blood Hunt | Charge knockback | knockback | all | Can throw you off the arena edge | Fight in the centre
+bh.shae.flame | Shae Vizla | Blood Hunt | Flame Sweep | cleave | all | A close-range flame and a cone | Tank faces her away
+bh.shae.floor | Shae Vizla | Blood Hunt | Checkerboard lava | ground | all | Grated tiles burn | Stand only on solid tiles
+bh.shae.rockets | Shae Vizla | Blood Hunt | Hover barrage | ground | all | Rockets leave orange areas | Stay out of the orange
+bh.shae.vortex | Shae Vizla | Blood Hunt | Grapple Droid and fire vortex | pull | all | A droid pulls everyone to the centre while she circles with a fire vortex | Run to the arena edge and wait for it to explode
+
+# --- Battle of Rishi ------------------------------------------------------
+
+bor.rarrook.shockwave | Rarrook and Marko Ka | Battle of Rishi | Hindering Shockwave | ground | all | A wide blue circle around Rarrook that knocks back and damages | Leave the circle
+bor.rarrook.mines | Rarrook and Marko Ka | Battle of Rishi | Displacement Mines | spread | all | Red circles placed on random players | Move them away from the group
+bor.rarrook.channels | Rarrook and Marko Ka | Battle of Rishi | Death from Above and Full Auto | ground | all | Lesser line attacks from both bosses | Sidestep them
+bor.rarrook.droids | Rarrook and Marko Ka | Battle of Rishi | Support Droids | add | all | S4-E droids heal the boss with an uninterruptible channel | Kill them the moment they appear
+bor.obai.circles | Master Obai and Lord Vodd | Battle of Rishi | Paralyzing and Stunning Forcewave | ground | all | Large circles that stun anyone still inside | Move out
+bor.obai.balls | Master Obai and Lord Vodd | Battle of Rishi | Lightning balls | soak | all | Balls drift to the central pylon and hit everyone if they arrive | Body-soak them
+bor.obai.stacks | Master Obai and Lord Vodd | Battle of Rishi | Electrified | debuff | all | Each soak stacks it; five stacks kill and each doubles the next ball's damage | Rotate soakers so nobody reaches five
+bor.obai.enrage | Master Obai and Lord Vodd | Battle of Rishi | Enrage | enrage | all | The survivor enrages almost immediately | Kill both at the same time
+bor.shield.grapple | Shield Squadron Unit 1 | Battle of Rishi | Grapple and Electrical Megastorm | pull | all | On Master it pulls the group in and channels a storm | Run to the wall consoles and click them to stop it
+bor.shield.missiles | Shield Squadron Unit 1 | Battle of Rishi | Missile Blast | ground | all | A blue cross that widens later in the fight | Step off the cross
+bor.shield.multistrike | Shield Squadron Unit 1 | Battle of Rishi | Orbital Multistrike | ground | all | Blue circles placed around the walker | Stack so the circles do not carpet the melee
+bor.shield.adds | Shield Squadron Unit 1 | Battle of Rishi | Add waves | add | all | Adds arrive after each storm and hit hard | Use cooldowns, area damage or push them off the platform
+
+# --- Crisis on Umbara -----------------------------------------------------
+
+cou.ellivaa.slash | Shadow Assassin Elli-Vaa and Technician Canni | Crisis on Umbara | Sweeping Slash | knockback | all | A channel that follows its target and pushes hard | Run the channel away from the group, back to a wall
+cou.ellivaa.vanish | Shadow Assassin Elli-Vaa and Technician Canni | Crisis on Umbara | Vanish | taunt | all | She disappears and reappears, dropping aggro | Re-taunt at once
+cou.canni.turrets | Shadow Assassin Elli-Vaa and Technician Canni | Crisis on Umbara | Autoturret summons | add | all | Canni summons and buffs turrets while invulnerable | Ignore them in Veteran, kill them on Master
+cou.canni.grapple | Shadow Assassin Elli-Vaa and Technician Canni | Crisis on Umbara | Grapple | pull | all | Pulls a random player in; on Master a shotgun follows | Taunt back instantly after the pull
+cou.canni.snare | Shadow Assassin Elli-Vaa and Technician Canni | Crisis on Umbara | Power Snare | debuff | all | Turret channels slow the target | Kill the turret or move out
+cou.slybex.breath | Alpha Slybex | Crisis on Umbara | Poisonous Breath | cleave | all | A channeled cone marked just before it fires | Step out and cleanse the poison
+cou.slybex.pack | Alpha Slybex | Crisis on Umbara | Strength of the Pack | taunt | all | A channel, then an aggro reset onto another player | Taunt it back
+cou.slybex.adds | Alpha Slybex | Crisis on Umbara | Pack buff | enrage | all | Killing the small Slybex buffs the boss | Do not kill the adds first on Master
+cou.mauler.swipe | Vixian Mauler | Crisis on Umbara | Fierce Swipe | cleave | all | A frontal cone channel that silences on Master | Step out as the channel ends
+cou.mauler.pound | Vixian Mauler | Crisis on Umbara | Ground Pound | taunt | all | A channel on the tank, then an aggro reset to a random player | Re-taunt after every pound
+cou.mauler.fury | Vixian Mauler | Crisis on Umbara | Fury | enrage | all | Below twenty percent he pounds faster and harder | Save cooldowns for the last fifth
+cou.tank.burner | Umbaran Spider Tank | Crisis on Umbara | Proximity Burner | cleave | all | A marked rectangle in front of the tank | Point it away and stay out of the rectangle
+cou.tank.concussive | Umbaran Spider Tank | Crisis on Umbara | Concussive Blast | burst | all | A cast on a random player for very high damage | Spread immediately and use a defensive
+cou.tank.cannon | Umbaran Spider Tank | Crisis on Umbara | Turbo Cannon | tank | all | An uninterruptible channel at the tank from below fifty percent | Tank cooldowns; circles on random players keep moving
+cou.tank.adds | Umbaran Spider Tank | Crisis on Umbara | Add waves | add | all | Troopers and acolytes at three points, constant at the end | One damage dealer on adds; everyone burns at twenty percent
+
+# --- A Traitor Among the Chiss --------------------------------------------
+
+tatc.guardian.incinerate | Guardian Droid | A Traitor Among the Chiss | Incinerate | cleave | all | An eight-second frontal cone that leaves persistent fire | Step to the side as the channel starts
+tatc.guardian.heat_beam | Guardian Droid | A Traitor Among the Chiss | Heat Beam | tank | all | A five-second channel on the tank that cannot be interrupted | Tank takes it with a defensive
+tatc.guardian.cannon | Guardian Droid | A Traitor Among the Chiss | Armor-Piercing Cannon Burst | aoe | all | A short cast with area damage | Move out or heal through
+tatc.guardian.droids | Guardian Droid | A Traitor Among the Chiss | Tank Droids and Mortar Volley | add | all | Droids respawn with yellow circles while mortars drop under the tank | Avoid the circles and kite the mortars away
+tatc.zenta.snipe | Syndic Zenta | A Traitor Among the Chiss | High Powered Snipe | burst | all | A single-target shot with push-back | Do not fight near the ledge
+tatc.zenta.nano_boost | Syndic Zenta | A Traitor Among the Chiss | Nano Boost | add | all | Buffs her Silver Enforcers | Kill the Enforcers at the pull; switch off them while immune
+tatc.zenta.impulse | Syndic Zenta | A Traitor Among the Chiss | Impulse | ground | all | A yellow circle around her | Move out of it
+tatc.zenta.em_charge | Syndic Zenta | A Traitor Among the Chiss | Electro-Magnetic Charge | ground | all | A red circle and an expanding yellow one that detonate together | Run away from the group until it explodes
+tatc.zenta.phase3 | Syndic Zenta | A Traitor Among the Chiss | Phase 3 electricity (name unconfirmed) | ground | all | A huge ground area with mines across the floor | Grapple to the upper floor or leave the area
+tatc.strike.calibrating | Strike Team | A Traitor Among the Chiss | Calibrating Weapons System | interrupt | all | The immune support droid buffs the walker | Interrupt the channel with anything
+tatc.strike.rain | Strike Team | A Traitor Among the Chiss | Rain of Fire | ground | all | A large fire circle | Run out
+tatc.strike.shock | Strike Team | A Traitor Among the Chiss | Shock and Awe | ground | all | A stationary circle dropped on the tank | Tank moves out; it does not follow
+tatc.strike.laser | Strike Team | A Traitor Among the Chiss | Orbital Laser | ground | all | Three yellow circles on the tank | Leave the bombardment zone
+tatc.temple.rend | Temple Guardian | A Traitor Among the Chiss | Rend | interrupt | master | A heavy rend that must be interrupted on Master | Interrupt it, or put the guardian to sleep instead of fighting
+tatc.valss.mines | Valss | A Traitor Among the Chiss | Mine Volley | ground | all | Scatters mines that fade if untriggered | Do not walk into them; wait out the channel
+tatc.valss.shot | Valss | A Traitor Among the Chiss | Adegan Crystal Powered Shot | burst | all | A five-second cast on a random player | Defensive if targeted; stay spread
+tatc.valss.focused | Valss | A Traitor Among the Chiss | Focused Fire | cleave | all | A frontal cast that follows the tank | Point it away from the group
+tatc.valss.blizzard | Valss | A Traitor Among the Chiss | Blizzard Bust | phase | all | A knockback and phase change; out of melee he vanishes and cannot be damaged | Stay in melee and break the Master Stroke choke
+tatc.valss.suppressive | Valss | A Traitor Among the Chiss | Suppressive Fire | ground | all | Wide circles of area damage | Step out without chasing them away from the boss
+
+# --- The Nathema Conspiracy ----------------------------------------------
+
+nc.voreclaw.pylons | Voreclaw | The Nathema Conspiracy | Pylon stun (name unconfirmed) | puzzle | all | Three green circles with terminals that only work while he stands in them | Kite him into a circle and click the terminal
+nc.voreclaw.adds | Voreclaw | The Nathema Conspiracy | Add wave | add | all | Small adds that hit hard | Use the stun window to clear them
+nc.voreclaw.burrow | Voreclaw | The Nathema Conspiracy | Burrow | ground | all | He burrows with a huge red circle around him | Stay out; a pylon can force him up
+nc.voreclaw.rock | Voreclaw | The Nathema Conspiracy | Rock Throw | ground | all | A two-second channel at a ranged player, not interruptible | Sidestep the circle
+nc.hands.turbulence | Hands of Zildrog | The Nathema Conspiracy | Turbulence | aoe | all | A short channel with steady damage | Heal or mitigate through
+nc.hands.debris | Hands of Zildrog | The Nathema Conspiracy | Debris Storm | ground | all | A nine-second channel with a circle on one player | Move the circle off the group; this fight hits hard even in Story
+nc.guardian.probes | Ancient Guardian Droid | The Nathema Conspiracy | Hunter Probe auras | puzzle | all | Red probes buff him, blue ones weaken him; only blue lets you damage him | Damage a probe to about half so it turns blue, then fight inside it
+nc.guardian.decimation | Ancient Guardian Droid | The Nathema Conspiracy | Decimation Protocol | los | all | A long channel that ropes and stuns anyone in the open | Hide behind a Hunter Probe
+nc.guardian.rake | Ancient Guardian Droid | The Nathema Conspiracy | Rake | cleave | all | A fast frontal cone | Step out
+nc.guardian.stomp | Ancient Guardian Droid | The Nathema Conspiracy | Rocket Stomp | knockback | all | A frontal cone that knocks back | Step out and away from the platform edge
+nc.gemini.beam | GEMINI 16 | The Nathema Conspiracy | Integration Beam | cleave | all | A five-second beam; it follows in Veteran and above | Tank faces it away and takes it with a cooldown
+nc.gemini.troopers | GEMINI 16 | The Nathema Conspiracy | Skytroopers | add | all | Waves of four from the platform edge, going for the healer | Kill three and leave one so she does not summon more
+nc.gemini.crypt | GEMINI 16 | The Nathema Conspiracy | Crypt of Essence | priority | all | She splits into shielded clones channelled to pillars | Kill the linked crypt, then the clone it shielded
+nc.gemini.strike | GEMINI 16 | The Nathema Conspiracy | Orbital Strike | ground | all | Wide yellow areas in the last phase | Move out
+nc.gemini.obliteration | GEMINI 16 | The Nathema Conspiracy | Obliteration Protocol | enrage | master | A hard burn ends the fight on Master | Save cooldowns and kill her fast
+nc.vinn.blast | Vinn Atrius | The Nathema Conspiracy | Force Blast | knockback | all | A cast with a knockback that can throw you off | Do not stand near the edge
+nc.vinn.surging | Vinn Atrius | The Nathema Conspiracy | Surging Strike | knockback | all | A marked circle around a player with a knockback | Move so the knockback does not push anyone off
+nc.vinn.storm | Vinn Atrius | The Nathema Conspiracy | Lightning Storm | ground | all | Blue circles that tick damage | Keep moving and drop them away from allies
+nc.vinn.annex | Vinn Atrius | The Nathema Conspiracy | Annex of Zildrog | priority | all | A pylon that channels a max-health-reducing debuff | Switch and kill the Annex immediately
+nc.vinn.shackles | Vinn Atrius | The Nathema Conspiracy | Lifeforce Shackles | soak | all | Two players chained; too far apart turns the beam red and heals him | Run together and stay close until the beam fades
+nc.zildrog.harvest | Zildrog | The Nathema Conspiracy | Final Harvest | enrage | all | A minute-long channel with a stacking damage buff | Burn hard and step out of the circles under you
+
+# --- Objective Meridian ---------------------------------------------------
+
+om.vulture.rockets | Vulture Squad Armored Units 02 and 14 | Objective Meridian | Heat-seeking rockets (name unconfirmed) | ground | all | A rocket follows its target and leaves fire where it lands | Run to the map edge and drop the fire there
+om.vulture.beam | Vulture Squad Armored Units 02 and 14 | Objective Meridian | Charged Beam | positioning | all | A charged beam that stops if you close within eight metres | Close the gap to cancel it
+om.vulture.flame | Vulture Squad Armored Units 02 and 14 | Objective Meridian | Flamethrower | cleave | all | A cone that persists for a few seconds | Whoever is targeted points it away
+om.vulture.order | Vulture Squad Armored Units 02 and 14 | Objective Meridian | Kill order | priority | all | Killing one first enrages the other in a specific way | Kill Unit 14 first and leave a quadrant clear for melee
+om.r10.blue | R10-X6 | Objective Meridian | Blue area | ground | all | A blue circle on the boss's target, which follows on Veteran | The target carries it away from the group
+om.r10.troopers | R10-X6 | Objective Meridian | Republic Troopers | add | all | Troopers stand with it at the pull | Clear them, then focus the tank
+om.r10.mines | R10-X6 | Objective Meridian | Mine Droids | add | all | Droids explode and leave areas under the boss | Gather them away from the boss
+om.r10.generators | R10-X6 | Objective Meridian | Area Denial Generators | priority | all | Their power ramps up quickly | Kill them the moment they spawn
+om.yun.ritual | Darth Yun and Lord Feng | Objective Meridian | Dark Ritual | spread | all | A channel on one player with explosions around them, ending in a large one | That player stays away from allies; push to fifty percent to stop it
+om.yun.field | Darth Yun and Lord Feng | Objective Meridian | Death Field | ground | all | A large pale-blue area from fifty percent | Be out before the cast finishes
+om.yun.storm | Darth Yun and Lord Feng | Objective Meridian | Lightning Storm | aoe | all | Heavy area damage in the second half | Dodge it and kill Feng first
+om.rasha.gunfire | Commander Rasha | Objective Meridian | Sweeping Gunfire | cleave | all | A green cone channel | Point it away from allies
+om.rasha.artillery | Commander Rasha | Objective Meridian | Artillery barrage | ground | all | Three yellow circles that then shell the area | Leave through the sides, not lengthwise
+om.rasha.firepower | Commander Rasha | Objective Meridian | Coordinated Firepower | add | all | Buffs all her adds with stacking damage | Kill the adds before the stacks pile up
+om.rasha.rounds | Commander Rasha | Objective Meridian | Armor Piercing Rounds | debuff | veteran | A thin green line that shreds armour for a long time | Hide behind an add and let a taunting ally block it
+om.rasha.shield | Commander Rasha | Objective Meridian | Shield at thirty percent | shield | all | She shields and summons grenadiers and troopers | Kill the grenadiers first, then the troopers, then her
+om.aster.above | Commander Aster | Objective Meridian | Death from Above | ground | all | He hovers and drops red circles under his target | The target moves away from allies
+om.aster.flame | Commander Aster | Objective Meridian | Flame Sweep | cleave | all | A cone that also pushes melee | Tank faces it away
+om.aster.hover | Commander Aster | Objective Meridian | Hovering adds | phase | all | At low health he summons adds and hovers out of reach | Kill all the adds to bring him down
+om.aster.fusion | Commander Aster | Objective Meridian | Fusion Round | debuff | veteran | A line attack that hits much harder on a Hunter Probe target | Break the immobilise or the line of sight
+om.jakir.trance | Master Jakir Halcyon and Seldin | Objective Meridian | Healing Trance | interrupt | all | A heal channel that also absorbs damage, immunity on Veteran | Burst him to end it and push him to fifty percent
+om.jakir.augment | Master Jakir Halcyon and Seldin | Objective Meridian | Force Augment | shield | veteran | A bubble on Seldin granting absorption and alacrity | Damage the bubble to pop it
+om.jakir.weakness | Master Jakir Halcyon and Seldin | Objective Meridian | Weakness Exposed | cleanse | master | A debuff that raises damage taken from both bosses | Cleanse it by stepping into the glowing area
+om.jakir.barrage | Master Jakir Halcyon and Seldin | Objective Meridian | Force Barrage | aoe | master | Seldin roots the barrage target and shreds armour | Cleanse in the circle and re-taunt his drops
+om.malgus.barrage | Darth Malgus | Objective Meridian | Force Barrage | ground | all | Purple patches on the ground | Stay out of them
+om.malgus.lunge | Darth Malgus | Objective Meridian | Vicious Lunge | knockback | all | He leaps to a ringed player, knocking everyone else out of it | Everyone but the target clears the ring
+om.malgus.shockwave | Darth Malgus | Objective Meridian | Shockwave Strike | knockback | all | A large cone with a knockback | Do not fight near the platform edge
+om.malgus.test | Darth Malgus | Objective Meridian | Test of Resolve | add | all | He vanishes and Shades of Malgus spawn | Kill the shades to expose him again
+om.malgus.void | Darth Malgus | Objective Meridian | Void of Despair | ground | all | A ring at the centre that grows to cover the platform | Keep away from the edge so knockbacks land you inside
+om.tau.shield | Tau Idair | Objective Meridian | Shield circle | soak | all | A buff zone that negates damage in Veteran and Master | Drag her out of it so she can be damaged
+om.tau.breath | Tau Idair | Objective Meridian | Breath of Ossus | aoe | all | A huge blue ring that damages and heals her | Stand in the shield circle or at the very edge of the ring
+om.tau.reflect | Tau Idair | Objective Meridian | Saber Reflect | reflect | master | Reflects direct ranged attacks | Stop single-target ranged attacks until it ends
+om.tau.strike | Tau Idair | Objective Meridian | Master Strike | burst | master | A large hit on the tank | Tank defensive
+
+# --- Ruins of Nul ---------------------------------------------------------
+
+ron.ranphyx.savage | Apex Ranphyx | Ruins of Nul | Savage | stun | all | Stuns the primary target for a few seconds while damaging them | Tank takes the stun reduction or breaks it
+ron.ranphyx.rake | Apex Ranphyx | Ruins of Nul | Wild Rake | cleave | all | A frontal cleave | Tank faces it away; everyone else steps out
+ron.ranphyx.bellow | Apex Ranphyx | Ruins of Nul | Harrowing Bellow | cleave | all | A beam that follows its target and cannot be avoided | Point the boss away and use a cooldown
+ron.ranphyx.pounce | Apex Ranphyx | Ruins of Nul | Feral Pounce | spread | all | Leaps onto one or more players | Spread during the cast so it hits one
+ron.ranphyx.wounds | Apex Ranphyx | Ruins of Nul | Deep Wounds | dot | all | A stacking damage-over-time, amplified by Gouge on Master | Keep stacks down by tanking it correctly and cleanse where possible
+ron.regnant.monitor | Regnant | Ruins of Nul | Volatile Monitor | puzzle | all | A spawned add must be killed next to the unshielded Data Core to destroy it | Pull it into position, stack on the core, then kill it
+ron.regnant.cores | Regnant | Ruins of Nul | Data Core shields | priority | all | Shielded cores are invulnerable and he is immune until they are down; the red shield marks the next one | Rotate to the currently unshielded core
+ron.regnant.lines | Regnant | Ruins of Nul | Red lines | ground | all | Telegraph lines apply an uncleansable damage-taken debuff | Never stand in them
+ron.regnant.adds | Regnant | Ruins of Nul | Add waves | add | all | Sword adds apply cleansable debuffs and keep coming | Stack, cleanse on cooldown, then burn him
+ron.trio.puzzle | AG-99, PR-33 and ND-66 | Ruins of Nul | Cross-damage | puzzle | all | Each is armoured until hit by one specific other boss's attack | Kite each telegraph onto the boss it opens up
+ron.trio.arrow | AG-99, PR-33 and ND-66 | Ruins of Nul | Yellow arrow | priority | all | The boss currently vulnerable is marked | Burst the marked one
+ron.trio.even | AG-99, PR-33 and ND-66 | Ruins of Nul | Even health | enrage | all | Once one dies the others stop disabling each other | Keep all three even
+ron.malgus.assault | Darth Malgus (Untethered) | Ruins of Nul | Relentless Assault | positioning | all | Pulls the group to the centre and has been known to drop players through the floor | Break line of sight behind a pillar as the cast starts
+ron.malgus.cataclysm | Darth Malgus (Untethered) | Ruins of Nul | Cataclysm | aoe | all | He gains a stack each time a special attack lands; at twelve he casts a heavy raid-wide circle | Avoid avoidable damage to delay it; pre-shield
+ron.malgus.lightning | Darth Malgus (Untethered) | Ruins of Nul | Coalesced Lightning | cleave | all | A frontal cleave that stuns on each tick | Everyone but the tank stays behind him
+ron.malgus.barrage | Darth Malgus (Untethered) | Ruins of Nul | Telekinetic Barrage | ground | all | Red circles at players; they persist on Master | Drop them in a ring and rotate the group around it
+ron.malgus.pull | Darth Malgus (Untethered) | Ruins of Nul | Force Pull and barrier | knockback | all | He pulls a target out of melee and the white wall one-shots | Tank stays in melee and nobody is knocked into the wall
+
+# --- Shrine of Silence ----------------------------------------------------
+
+sos.vorantikus.cone | Corrupted Vorantikus | Shrine of Silence | Scream cone | cleave | all | A fixed red cone at a player | Step out; tank points it away
+sos.vorantikus.tantrum | Corrupted Vorantikus | Shrine of Silence | Tantrum rings | ground | all | Three expanding rings, each safe in a different place | Follow the pattern: outside, then under the boss, then the large white circle
+sos.vorantikus.hibernate | Corrupted Vorantikus | Shrine of Silence | Hibernate | soak | all | He sleeps for about ten seconds and one player gets a shared damage buff | Everyone stacks in the blue circle and burns cooldowns
+sos.vorantikus.master | Corrupted Vorantikus | Shrine of Silence | Longer tantrum | positioning | master | The ring pattern is longer and randomised | Read each ring as it expands
+sos.mystics.focus | Rada-Ki and Tem-Su | Shrine of Silence | Focus one down | priority | all | When one dies the survivor heals to full and gains both attack sets | Focus the same Mystic as a group
+sos.mystics.spirit | Rada-Ki and Tem-Su | Shrine of Silence | Corrupted Spirit | add | all | Adds that pulse group-wide damage until killed | Pull the bosses onto them and swap immediately
+sos.mystics.beam | Rada-Ki and Tem-Su | Shrine of Silence | Light Beam | ground | all | A rectangular ground telegraph | Step out
+sos.mystics.push | Rada-Ki and Tem-Su | Shrine of Silence | Force Push | knockback | all | A wide cone, sometimes from both at once | Stay mid-room; on Master it can throw you off the ledge
+sos.kirba.hatred | Kirba, the Forgotten | Shrine of Silence | Blast of Hatred | soak | all | A huge red outer ring plus an orange circle on him | One player soaks the orange, everyone else stands in the red
+sos.kirba.bellow | Kirba, the Forgotten | Shrine of Silence | Furious Bellow | knockback | all | A small circle around him with damage and knockback | Step out
+sos.kirba.commandos | Kirba, the Forgotten | Shrine of Silence | Cursed Commandos | add | all | A panel summons three elites that slow with their shots | Leave the panel alone, or line of sight them
+sos.kirba.thirst | Kirba, the Forgotten | Shrine of Silence | Thirst for Massacre | enrage | all | Below thirty percent his cooldowns halve and his damage taken rises | Save offensive cooldowns and burst him
+sos.curse.slam | The Curse | Shrine of Silence | Forceful Slam | cleave | all | A wide cone at a random player that stuns | Step out and spread so only one person moves
+sos.curse.strike | The Curse | Shrine of Silence | Spirit Strike | burst | all | A ranged spirit blast at a random player | Use a defensive if targeted
+sos.curse.adds | The Curse | Shrine of Silence | Summon the Corrupted | add | all | Add waves that go for the healer | Tank collects them and area damage clears them
+sos.curse.roots | The Curse | Shrine of Silence | Creeping Roots | add | all | Immune vine adds slam and knock back while the room shrinks | Avoid them; the arena gets smaller as they spread
+sos.curse.portal | The Curse | Shrine of Silence | Portal to the Spirit World | phase | all | The group is stunned and moved, gaining stacking damage taken | Treat the portal phase as a damage check and save cooldowns
+
+# --- Spirit of Vengeance --------------------------------------------------
+
+sov.gorga.bomb | Gorga Brak | Spirit of Vengeance | Fire Bomb | ground | all | A fire circle on the ground | Step out
+sov.gorga.full_auto | Gorga Brak | Spirit of Vengeance | Full Auto | tank | all | A root and a heavy channel; he threat-drops during it on Master | Interrupt or break the root and re-taunt
+sov.gorga.flame | Gorga Brak | Spirit of Vengeance | Flame Sweep | cleave | all | A frontal flame; interrupting it buffs him on Master | Face it away and interrupt only this one
+sov.gorga.grapple | Gorga Brak | Spirit of Vengeance | Grapple stun | stun | master | A stun that punishes breaking it with a damage buff | Do not break or cleanse that stun
+sov.goldie.slam | Goldie | Spirit of Vengeance | Slam | knockback | all | Damage plus knockback; each slam empowers the next on Master | Knockback immunity or a cooldown; tank faces her away
+sov.goldie.swipes | Goldie | Spirit of Vengeance | Left- and right-handed swipes | cleave | all | One stationary telegraph, one that follows its target | Step out of the stationary one; tank soaks the tracking one
+sov.bask.punch | Bask Sunn | Spirit of Vengeance | Rocket Punch | burst | all | Instant and extremely hard, always after his knockback on Master | Pre-emptive cooldown; tank back to a pillar
+sov.bask.tether | Bask Sunn | Spirit of Vengeance | Grapple tether | soak | all | Tethers the tank to another player | Line everyone up behind the boss to clothesline him
+sov.bask.medics | Bask Sunn | Spirit of Vengeance | Medics | add | all | His pack includes medics that heal the others | Kill the medics first
+sov.troya.volley | Troya Ajak | Spirit of Vengeance | Songbird Volley | phase | all | A long channel during which she takes extra damage | Save burst cooldowns for it and group for healing
+sov.troya.pick_off | Troya Ajak | Spirit of Vengeance | Pick Off | spread | all | A tracking attack with a tiny telegraph on one player | That player moves out, or everyone stacks to share it
+sov.heta.grenade | Field Marshal Heta Kol | Spirit of Vengeance | Sticky grenade | cleanse | all | Attaches, then detonates and knocks you down | Cleanse it or run it away from the group
+sov.heta.lockdown | Field Marshal Heta Kol | Spirit of Vengeance | Lockdown | interrupt | all | A fifteen-second channel that fills the floor with circles, then an execute | Interrupt it, or kite the circles out and use a cooldown
+sov.heta.flame | Field Marshal Heta Kol | Spirit of Vengeance | Flamethrower | cleave | all | A cone, interruptible | Tank aims it away and interrupts when possible
+sov.heta.adds | Field Marshal Heta Kol | Spirit of Vengeance | Adds and medics | add | all | Medics and snipers arrive while she flies up | Grab the back-room adds and kill the medics first
+
+# --- Secrets of the Enclave -----------------------------------------------
+
+soe.graul.quaking | Graul | Secrets of the Enclave | Quaking Blows | ground | all | A five-second channel spawning many expanding circles | Keep moving out of them
+soe.graul.cone | Graul | Secrets of the Enclave | Frontal cone (name unconfirmed) | cleave | all | A knockback whose real reach is longer than its telegraph | Move to the sides, not backwards
+soe.graul.swarmers | Graul | Secrets of the Enclave | Skar'kla Swarmers | add | all | Contact makes you run uncontrollably until they die | Area or root them before they touch anyone
+soe.squad.grenade | Captain Meinar's squad | Secrets of the Enclave | Grenade and force bomb | cleanse | all | A cleansable debuff that stuns below fifty percent if not removed | Cleanse it, helping the healer
+soe.squad.grapple | Captain Meinar's squad | Secrets of the Enclave | Grapple and Incendiary Cyclone | interrupt | all | Pulls players in, then a six-second damaging channel | Interrupt it or walk out
+soe.squad.napalm | Captain Meinar's squad | Secrets of the Enclave | Grenade Toss and napalm | ground | all | A ground-targeted grenade that leaves napalm | Interrupt it and leave the circle
+soe.squad.shields | Captain Meinar's squad | Secrets of the Enclave | Fifty-percent shields | shield | master | Below fifty percent they shield and become immune, and survivors gain a stack | Bring all three low before pushing any of them down
+soe.terentatek.leap | Monstrous Terentatek | Secrets of the Enclave | Crushing Leap | chase | all | Leaps to its target when the cast ends | Keep moving for the whole cast
+soe.terentatek.energies | Monstrous Terentatek | Secrets of the Enclave | Unnatural Energies | puzzle | all | A ten-second charge interrupted by clicking a lit pillar | Click a pillar; on Master stun the droids stopping the interrupt first
+soe.terentatek.throw | Monstrous Terentatek | Secrets of the Enclave | Random throw | knockback | all | An unavoidable knock-up | Heal through it
+soe.narezz.droid | Leeha Narezz | Secrets of the Enclave | Excavating Droid | priority | all | An uninterruptible beam that stacks damage taken | Kill it first, always
+soe.narezz.blasting | Leeha Narezz | Secrets of the Enclave | Remote Blasting Droids | ground | all | Untargetable droids chase a player and detonate | Let one reach you, then step out of the circle
+soe.narezz.cone | Leeha Narezz | Secrets of the Enclave | Quarter-room cone | cleave | all | She jumps to the centre and cones a quarter of the room with no cast bar | Watch the floor and move
+soe.narezz.devastation | Leeha Narezz | Secrets of the Enclave | Force Devastation | enrage | all | A fifteen-second burn channel below fifteen percent | Save offensive cooldowns and kill her during it
+
+tatc.temple.sleep | Temple Guardian | A Traitor Among the Chiss | Sleep | puzzle | all | The guardian can be put to sleep with a basket of fruit instead of fought | Use the item and walk past
+nc.zildrog.circles | Zildrog | The Nathema Conspiracy | Circles | ground | all | Red circles spawn under players during the harvest | Step out while burning
+czl.projects.escalation | Projects EK-8 and TG-5 | Czerka Corporate Labs | Escalation | add | all | An uncancelled project turns on the group while the opposite tank stands open | Free the opposite project before it reaches anyone

@@ -1,8 +1,9 @@
 //! The boss mechanic catalog: `data/bosses/catalog.txt`, read here.
 //!
-//! One line per mechanic, grouped by operation, with what it does and what the
-//! group does about it. It exists so the sim can run an encounter's mechanics
-//! and so a companion or a training view can explain a fight without a browser.
+//! One line per mechanic, grouped by instance - the operations and the
+//! flashpoints - with what it does and what the group does about it. It exists
+//! so the sim can run an encounter's mechanics and so a companion or a
+//! training view can explain a fight without a browser.
 //!
 //! What is here is the shape of a fight, not its numbers: health thresholds,
 //! timers, damage and stack counts come from the game and the instance. Names
@@ -86,6 +87,7 @@ pub const KINDS: &[&str] = &[
     "tank",
     "cleave",
     "aoe",
+    "burst",
     "ground",
     "add",
     "interrupt",
@@ -269,16 +271,16 @@ ev.xrr3.burn | Annihilation Droid XRR-3 | Eternity Vault | Burn phase | phase | 
             assert!(!m.effect.is_empty(), "{} has no effect", m.key);
             assert!(!m.name.is_empty(), "{} has no name", m.key);
         }
-        assert_eq!(b.operations().len(), 12, "{:?}", b.operations());
-        assert!(b.bosses().len() >= 60, "only {} bosses", b.bosses().len());
+        assert_eq!(b.operations().len(), 43, "{:?}", b.operations());
+        assert!(b.bosses().len() >= 190, "only {} bosses", b.bosses().len());
         for op in b.operations() {
             let n = b.of_operation(op).count();
-            assert!(n >= 15, "{op} has only {n} mechanics");
+            assert!(n >= 12, "{op} has only {n} mechanics");
         }
         // Each boss is covered by more than a single line.
         for boss in b.bosses() {
             let n = b.of_boss(boss).count();
-            assert!(n >= 4, "{boss} has only {n} mechanics");
+            assert!(n >= 2, "{boss} has only {n} mechanics");
         }
         // Every kind in the header is actually used, and none is invented.
         for kind in KINDS {
@@ -291,5 +293,10 @@ ev.xrr3.burn | Annihilation Droid XRR-3 | Eternity Vault | Burn phase | phase | 
         assert!(!m.answer.is_empty());
         assert!(b.get("sv.styrak.chained_manifestation").is_some());
         assert!(b.get("r4.dominique.devastation").is_some());
+        // Flashpoints sit in the same file, as instances of their own.
+        assert!(b.get("bt.yadira.cyclone_nova").is_some());
+        assert!(b.get("om.tau.breath").is_some());
+        assert!(b.of_operation("The Black Talon").count() >= 12);
+        assert!(b.of_operation("Depths of Manaan").count() >= 12);
     }
 }
