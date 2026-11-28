@@ -39,6 +39,19 @@ const MARGIN_CELLS: i32 = 1;
 /// prop counts as behind it: slack for the boxes standing in for meshes.
 const DEPTH_MARGIN: f32 = 0.1;
 
+/// How wide the grid is, in cells: 64 by 36 at 16:9, detailed enough for
+/// boxes and cheap enough to fill every frame. Shared, so `tor occlusion`
+/// rasters the grid the viewer rasters.
+pub const COLUMNS: u32 = 64;
+
+/// How much of the frame a prop must cover before it is worth rastering as
+/// something that hides others: a percent of it.
+pub const OCCLUDER_MIN_AREA: f32 = 0.01;
+
+/// The most structures rastered into one frame's grid, the biggest first, so
+/// the pass stays a few tenths of a millisecond.
+pub const MAX_OCCLUDERS: usize = 24;
+
 /// What the frame makes of a prop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sight {
@@ -120,17 +133,18 @@ impl Box3 {
     }
 
     /// `local` as a placement puts it: scaled, turned and moved, and the
-    /// axis-aligned box around the result. The box is never smaller than the
-    /// shape it holds, which is the safe way round for the test that reads
-    /// it.
+    /// axis-aligned box around the result. A part's box is in the model's
+    /// space, so it keeps its place in the model: the placement moves the
+    /// model's origin, not each part's middle. The box is never smaller than
+    /// the shape it holds, which is the safe way round for the test that
+    /// reads it.
     pub fn placed(local: &Box3, position: [f32; 3], turn: Quat, scale: [f32; 3]) -> Box3 {
-        let centre = local.centre();
         let at = V3::from_array(position);
         Box3::of_points(local.corners().map(|corner| {
             let p = V3::from_array([
-                (corner[0] - centre[0]) * scale[0],
-                (corner[1] - centre[1]) * scale[1],
-                (corner[2] - centre[2]) * scale[2],
+                corner[0] * scale[0],
+                corner[1] * scale[1],
+                corner[2] * scale[2],
             ]);
             (at + turn.rotate(p)).to_array()
         }))
@@ -340,6 +354,12 @@ pub struct Occlusion {
     columns: u32,
     rows: u32,
     depth: Vec<f32>,
+    /// Which structure set each cell's depth, as its add order plus one (0
+    /// where nothing covers it), so a hidden box can name what hid it.
+    owner: Vec<u32>,
+    /// Structures offered, in add order, and how many of those covered a
+    /// cell.
+    calls: usize,
     added: usize,
 }
 
@@ -355,6 +375,8 @@ impl Occlusion {
             columns,
             rows,
             depth: vec![0.0; (columns * rows) as usize],
+            owner: vec![0; (columns * rows) as usize],
+            calls: 0,
             added: 0,
         }
     }
@@ -382,9 +404,14 @@ impl Occlusion {
     }
 
     /// Rasters one structure: every cell its silhouette covers remembers
-    /// where the box starts along that cell's ray, when that is nearer than
-    /// what the cell already holds.
+    /// where the box starts along that cell's ray, and which structure it
+    /// was, when that is nearer than what the cell already holds.
+    ///
+    /// Structures are numbered in the order they are added, so
+    /// [`Occlusion::covering`] answers in the caller's own indices.
     pub fn add(&mut self, occluder: &Occluder) {
+        let id = self.calls as u32 + 1;
+        self.calls += 1;
         let Some(cells) = self.occluder_cells(occluder) else {
             return;
         };
@@ -410,9 +437,10 @@ impl Occlusion {
                 let Some(near) = occluder.hit(self.view.eye, dir.to_array()) else {
                     continue;
                 };
-                let cell = &mut self.depth[(row * self.columns as i32 + column) as usize];
-                if *cell == 0.0 || near < *cell {
-                    *cell = near;
+                let at = (row * self.columns as i32 + column) as usize;
+                if self.depth[at] == 0.0 || near < self.depth[at] {
+                    self.depth[at] = near;
+                    self.owner[at] = id;
                     added = true;
                 }
             }
@@ -470,6 +498,30 @@ impl Occlusion {
             }
         }
         Sight::Hidden
+    }
+
+    /// The structures that keep this box out of the frame, by the indices
+    /// their caller added them with: empty when any part of it can be seen.
+    pub fn covering(&self, b: &Box3) -> Vec<usize> {
+        let mut out = Vec::new();
+        if self.sight(b) != Sight::Hidden {
+            return out;
+        }
+        let Some(cells) = self.cells(b) else {
+            return out;
+        };
+        let need = cells.grown(MARGIN_CELLS);
+        for row in need.top..=need.bottom {
+            for column in need.first..=need.last {
+                let at = (row * self.columns as i32 + column) as usize;
+                let id = self.owner[at];
+                if id > 0 && !out.contains(&(id as usize - 1)) {
+                    out.push(id as usize - 1);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     /// The cells a box's projected corners cover, unclipped, or `None` when
@@ -536,6 +588,28 @@ impl Occlusion {
             bottom: (bottom * self.rows as f32).ceil() as i32,
         })
     }
+}
+
+/// The props a frame rasters as occluders, by index into `props`: those
+/// whose box covers [`OCCLUDER_MIN_AREA`] of the frame, the biggest first, up
+/// to [`MAX_OCCLUDERS`]. The viewer and `tor occlusion` both choose with
+/// this, so a report names the same structures the run rasters.
+pub fn occluders_in_frame(view: &View, props: &[(Box3, Option<Occluder>)]) -> Vec<usize> {
+    let mut chosen: Vec<(f32, usize)> = props
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (bounds, occluder))| {
+            occluder
+                .map(|_| (view.frame_area(bounds), at))
+                .filter(|(area, _)| *area >= OCCLUDER_MIN_AREA)
+        })
+        .collect();
+    chosen.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    chosen
+        .iter()
+        .take(MAX_OCCLUDERS)
+        .map(|(_, at)| *at)
+        .collect()
 }
 
 /// The box's edges, as pairs of corners.
@@ -640,6 +714,65 @@ mod tests {
             view.frame_area(&small)
         );
         assert_eq!(view.frame_area(&boxed([0.0, 0.0, 5.0], [1.0; 3])), 0.0);
+    }
+
+    #[test]
+    fn a_hidden_prop_names_the_structure_that_hid_it() {
+        let grid = behind_a_wall();
+        let behind = boxed([0.0, 0.0, -9.0], [0.5; 3]);
+        assert_eq!(grid.sight(&behind), Sight::Hidden);
+        assert_eq!(grid.covering(&behind), vec![0], "the wall, added first");
+
+        // Nothing to name when the prop can be seen.
+        let beside = boxed([6.0, 0.0, -9.0], [0.5; 3]);
+        assert!(grid.covering(&beside).is_empty());
+    }
+
+    #[test]
+    fn the_nearer_of_two_structures_is_named() {
+        let mut grid = Occlusion::new(looking(), 64);
+        let far = boxed([0.0, 0.0, -9.0], [6.0, 4.0, 0.25]);
+        let near = boxed([0.0, 0.0, -5.0], [6.0, 4.0, 0.25]);
+        for wall in [&far, &near] {
+            grid.add(&Occluder::placed(wall, [0.0; 3], Quat::IDENTITY, [1.0; 3]));
+        }
+        // The nearer wall sets every cell it covers, so it is what hides a
+        // prop behind both.
+        assert_eq!(grid.covering(&boxed([0.0, 0.0, -12.0], [0.5; 3])), vec![1]);
+    }
+
+    #[test]
+    fn only_the_biggest_solid_props_are_rastered() {
+        let view = looking();
+        let wall = boxed([0.0, 0.0, -3.0], [8.0, 8.0, 0.2]);
+        let speck = boxed([0.0, 0.0, -3.0], [0.05; 3]);
+        let unknown = boxed([0.0, 0.0, -3.0], [8.0, 8.0, 0.2]);
+        let props = [
+            (
+                wall,
+                Some(Occluder::placed(&wall, [0.0; 3], Quat::IDENTITY, [1.0; 3])),
+            ),
+            (
+                speck,
+                Some(Occluder::placed(&speck, [0.0; 3], Quat::IDENTITY, [1.0; 3])),
+            ),
+            (unknown, None),
+        ];
+        assert_eq!(occluders_in_frame(&view, &props), vec![0]);
+
+        // Of two big ones, the one covering more of the frame comes first.
+        let small = boxed([0.0, 0.0, -6.0], [1.0, 1.0, 0.2]);
+        let props = [
+            (
+                small,
+                Some(Occluder::placed(&small, [0.0; 3], Quat::IDENTITY, [1.0; 3])),
+            ),
+            (
+                wall,
+                Some(Occluder::placed(&wall, [0.0; 3], Quat::IDENTITY, [1.0; 3])),
+            ),
+        ];
+        assert_eq!(occluders_in_frame(&view, &props), vec![1, 0]);
     }
 
     #[test]
@@ -788,6 +921,21 @@ mod tests {
         let occluder = Occluder::placed(&local, [0.0; 3], turn, [1.0; 3]);
         assert!((occluder.half[0] - 3.0).abs() < 1e-4, "{occluder:?}");
         assert!((occluder.half[2] - 0.1).abs() < 1e-4, "{occluder:?}");
+    }
+
+    #[test]
+    fn a_placement_keeps_a_part_where_the_model_puts_it() {
+        // A part two metres out from its model's origin stays two metres out
+        // when the model is placed: the placement moves the origin, not the
+        // part's middle.
+        let local = Box3::new([2.0, 0.0, 0.0], [3.0, 1.0, 1.0]);
+        let world = Box3::placed(&local, [10.0, 0.0, 0.0], Quat::IDENTITY, [1.0; 3]);
+        assert_eq!(world.min, [12.0, 0.0, 0.0]);
+        assert_eq!(world.max, [13.0, 1.0, 1.0]);
+        // And its occluder agrees with it.
+        let occluder = Occluder::placed(&local, [10.0, 0.0, 0.0], Quat::IDENTITY, [1.0; 3]);
+        assert_eq!(occluder.centre, [12.5, 0.5, 0.5]);
+        assert_eq!(occluder.half, [0.5, 0.5, 0.5]);
     }
 
     #[test]

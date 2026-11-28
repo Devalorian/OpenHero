@@ -390,18 +390,6 @@ struct AreaMaterials {
     last_report: std::time::Instant,
 }
 
-/// How wide the occlusion grid is, in cells: 64 by 36 at 16:9, which is
-/// detailed enough for boxes and cheap enough to fill every frame.
-const OCCLUSION_COLUMNS: u32 = 64;
-
-/// How much of the frame a prop must cover before it is worth rastering as
-/// something that hides others: a percent of it.
-const OCCLUDER_MIN_AREA: f32 = 0.01;
-
-/// The most structures rastered into one frame's grid, the biggest first, so
-/// the pass stays a few tenths of a millisecond.
-const MAX_OCCLUDERS: usize = 24;
-
 struct Talk {
     walk: viewer::talk::Walk,
     /// The reply the wheel has focused.
@@ -690,70 +678,56 @@ fn show_area(
             // One library for the whole area, so a texture shared by many
             // placements is decoded once and a missing one is named once.
             let mut library = viewer::materials::Library::default();
-            let mut handles: std::collections::HashMap<*const fmt_swtor::gr2::Model, Vec<Part>> =
-                Default::default();
-            let (mut parts, mut solids) = (0, 0);
+            // The parts of every placement, decided once in the shared crate:
+            // the viewer draws them, `tor occlusion` tests the same boxes, so
+            // the report and the run agree part for part.
+            let parts = viewer::model::placed_parts(&install, &placed);
+            let (total, mut solids) = (parts.len(), 0);
             let occlusion = viewer::occlusion_enabled();
-            for p in &placed {
-                let key = std::rc::Rc::as_ptr(&p.model);
-                let hs = handles.entry(key).or_insert_with(|| {
-                    viewer::model::submeshes(&p.model)
-                        .into_iter()
-                        .map(|part| {
-                            // A part hides what stands behind it only when its
-                            // `.mat` is opaque and not a hologram, read from
-                            // the file without decoding a texture.
-                            let solid = occlusion
-                                && part.material.as_deref().is_some_and(|name| {
-                                    viewer::materials::surface(&install, name)
-                                        .is_some_and(|surface| surface.solid())
-                                });
-                            Part {
-                                mesh: meshes.add(part.mesh),
-                                material: part.material,
-                                bounds: part.bounds,
-                                solid,
-                            }
-                        })
-                        .collect()
-                });
-                let turn = swtor_world::spawners::placement_turn(p.rotation);
-                for part in hs.iter() {
-                    parts += 1;
-                    solids += usize::from(part.solid);
-                    let transform = Transform::from_translation(Vec3::from(p.position))
-                        .with_rotation(viewer::model::placement_rotation(p.rotation))
-                        .with_scale(Vec3::from(p.scale));
-                    if !occlusion {
-                        // The pass off: drawn and decoded as the area is
-                        // built, exactly as it was before the pass existed.
-                        let material = part
-                            .material
-                            .as_deref()
-                            .and_then(|name| {
-                                library.named(&install, name, &mut materials, &mut images)
-                            })
-                            .unwrap_or_else(|| grey.clone());
-                        commands.spawn((
-                            Mesh3d(part.mesh.clone()),
-                            MeshMaterial3d(material),
-                            transform,
-                        ));
-                        continue;
-                    }
-                    let bounds = Box3::placed(&part.bounds, p.position, turn, p.scale);
-                    let occluder = part
-                        .solid
-                        .then(|| Occluder::placed(&part.bounds, p.position, turn, p.scale));
-                    let mut spawned = commands.spawn((
-                        Mesh3d(part.mesh.clone()),
-                        MeshMaterial3d(grey.clone()),
+            let mut handles: std::collections::HashMap<
+                *const fmt_swtor::gr2::Model,
+                Vec<Handle<Mesh>>,
+            > = Default::default();
+            for part in &parts {
+                let placement = &placed[part.placement];
+                let hs = handles
+                    .entry(std::rc::Rc::as_ptr(&placement.model))
+                    .or_insert_with(|| {
+                        viewer::model::submeshes(&placement.model)
+                            .into_iter()
+                            .map(|drawn| meshes.add(drawn.mesh))
+                            .collect()
+                    });
+                solids += usize::from(part.occluder.is_some());
+                let transform = Transform::from_translation(Vec3::from(placement.position))
+                    .with_rotation(viewer::model::placement_rotation(placement.rotation))
+                    .with_scale(Vec3::from(placement.scale));
+                if !occlusion {
+                    // The pass off: drawn and decoded as the area is built,
+                    // exactly as it was before the pass existed.
+                    let material = part
+                        .material
+                        .as_deref()
+                        .and_then(|name| library.named(&install, name, &mut materials, &mut images))
+                        .unwrap_or_else(|| grey.clone());
+                    commands.spawn((
+                        Mesh3d(hs[part.index].clone()),
+                        MeshMaterial3d(material),
                         transform,
-                        AreaProp { bounds, occluder },
                     ));
-                    if let Some(name) = &part.material {
-                        spawned.insert(Reveal(name.clone()));
-                    }
+                    continue;
+                }
+                let mut spawned = commands.spawn((
+                    Mesh3d(hs[part.index].clone()),
+                    MeshMaterial3d(grey.clone()),
+                    transform,
+                    AreaProp {
+                        bounds: part.bounds,
+                        occluder: part.occluder,
+                    },
+                ));
+                if let Some(name) = &part.material {
+                    spawned.insert(Reveal(name.clone()));
                 }
             }
             match viewer::model::area_spawners(&install, &id) {
@@ -889,7 +863,7 @@ fn show_area(
                     viewer::materials::HEAD_MAX_SIDE
                 ));
                 game.log.push(format!(
-                    "occlusion: on; {solids} of {parts} placed meshes are solid enough to hide what stands behind them; OPENHERO_OCCLUSION=0 turns the pass off"
+                    "occlusion: on; {solids} of {total} placed parts are solid enough to hide what stands behind them; OPENHERO_OCCLUSION=0 turns the pass off"
                 ));
             } else {
                 game.log.push(library.report());
@@ -899,7 +873,7 @@ fn show_area(
                 );
             }
             game.log.push(format!(
-                "area {}: {} rooms, {} models placed ({parts} meshes); {} not drawn",
+                "area {}: {} rooms, {} models placed ({total} parts); {} not drawn",
                 area.name,
                 area.rooms.len(),
                 placed.len(),
@@ -916,16 +890,6 @@ fn show_area(
             });
         }
     }
-}
-
-/// One part of a placed model, ready to draw: the mesh, the material it
-/// names, its box in model space, and whether it is solid enough to hide
-/// what stands behind it.
-struct Part {
-    mesh: Handle<Mesh>,
-    material: Option<String>,
-    bounds: Box3,
-    solid: bool,
 }
 
 /// Hides the props the frame cannot see, and decodes the ones it can.
@@ -970,20 +934,18 @@ fn occlude(
         fov_y: perspective.fov.to_degrees(),
         aspect: perspective.aspect_ratio,
     };
-    let mut grid = Occlusion::new(view, OCCLUSION_COLUMNS);
+    let mut grid = Occlusion::new(view, swtor_world::occlusion::COLUMNS);
     // Only a prop covering a good part of the frame can hide anything worth
-    // the work, and only the biggest of those are rastered.
-    let mut occluders: Vec<(f32, Occluder)> = props
+    // the work, and only the biggest of those are rastered. `tor occlusion`
+    // chooses with the same function, so it names the same structures.
+    let boxes: Vec<(Box3, Option<Occluder>)> = props
         .iter()
-        .filter_map(|(_, prop, _, _)| {
-            prop.occluder
-                .map(|occluder| (view.frame_area(&prop.bounds), occluder))
-        })
-        .filter(|(area, _)| *area >= OCCLUDER_MIN_AREA)
+        .map(|(_, prop, _, _)| (prop.bounds, prop.occluder))
         .collect();
-    occluders.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (_, occluder) in occluders.iter().take(MAX_OCCLUDERS) {
-        grid.add(occluder);
+    for at in swtor_world::occlusion::occluders_in_frame(&view, &boxes) {
+        if let Some(occluder) = boxes[at].1 {
+            grid.add(&occluder);
+        }
     }
     let AreaMaterials {
         install,

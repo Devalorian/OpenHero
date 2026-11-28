@@ -7,7 +7,8 @@ use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 use fmt_swtor::gr2;
 use swtor_world::occlusion::Box3;
 
-pub use swtor_world::areas::{Placed, area_models};
+pub use swtor_world::areas::{Placed, PlacedPart, area_models, placed_parts};
+pub use swtor_world::models::part_bounds;
 pub use swtor_world::models::{match_bones, winds_counter_clockwise};
 pub use swtor_world::spawners::{
     EncounterSlot, GR2_TO_METRES, Spawner, SpawnerKind, area_spawners,
@@ -55,16 +56,6 @@ pub struct ModelMesh {
     /// occlusion test and its box as an occluder are built from.
     pub bounds: Box3,
     pub mesh: Mesh,
-}
-
-/// The box a part's own faces fill, in metres.
-fn part_bounds(m: &gr2::Mesh, indices: &[u16]) -> Box3 {
-    Box3::of_points(
-        indices
-            .iter()
-            .map(|i| m.vertices[*i as usize].position.map(|x| x * GR2_TO_METRES)),
-    )
-    .unwrap_or(Box3::new([0.0; 3], [0.0; 3]))
 }
 
 /// Every face of every mesh, split by the material its piece uses, in

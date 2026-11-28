@@ -2,12 +2,16 @@
 //! whose asset is a `.gr2` the install holds, each model read once. No
 //! window, so the viewer's assembly and a report share one walk.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use fmt_swtor::area::{self, Area};
 use fmt_swtor::gr2;
 
-use crate::spawners::GR2_TO_METRES;
+use crate::materials::{self, Files};
+use crate::models::part_bounds;
+use crate::occlusion::{Box3, Occluder};
+use crate::spawners::{GR2_TO_METRES, placement_turn};
 
 /// One model placed in an area: its path, where, how big, and the model.
 pub struct Placed {
@@ -82,6 +86,69 @@ pub fn area_models(
     Ok((area, placed, problems))
 }
 
+/// One drawable part of one placed model: where its box sits in the world,
+/// the material it names, and whether that material is solid enough to hide
+/// what stands behind it. The viewer draws these; `tor occlusion` tests
+/// them, so a report and a run agree part for part.
+pub struct PlacedPart {
+    /// Which of the area's placements ([`Placed`]) it belongs to.
+    pub placement: usize,
+    /// Its place among that model's parts, in the order a caller that draws
+    /// one mesh per part enumerates them.
+    pub index: usize,
+    /// The material's name as the `.gr2` writes it.
+    pub material: Option<String>,
+    /// The part's own box in the world, in metres, y up.
+    pub bounds: Box3,
+    /// The same box as an occluder, when its material is solid.
+    pub occluder: Option<Occluder>,
+}
+
+/// Every drawable part of every placement, in `placed` order and, within one
+/// placement, in the order the model's meshes and their material splits come.
+/// Each material's look is read once per name, and a part whose `.mat` is
+/// missing or unreadable does not hide anything.
+pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
+    let mut solid: HashMap<String, bool> = Default::default();
+    let mut out = Vec::new();
+    for (at, p) in placed.iter().enumerate() {
+        let turn = placement_turn(p.rotation);
+        let mut index = 0;
+        for mesh in &p.model.meshes {
+            if mesh.vertices.is_empty() {
+                continue;
+            }
+            for part in mesh.submeshes() {
+                if part.indices.is_empty() {
+                    continue;
+                }
+                let material = part
+                    .material
+                    .and_then(|named| p.model.materials.get(named as usize))
+                    .cloned();
+                // A part hides what stands behind it only when its `.mat` is
+                // opaque and not a hologram, read from the file without
+                // decoding a texture.
+                let holds = material.as_deref().is_some_and(|name| {
+                    *solid.entry(name.to_string()).or_insert_with(|| {
+                        materials::surface(files, name).is_some_and(|surface| surface.solid())
+                    })
+                });
+                let local = part_bounds(mesh, &part.indices);
+                out.push(PlacedPart {
+                    placement: at,
+                    index,
+                    material,
+                    bounds: Box3::placed(&local, p.position, turn, p.scale),
+                    occluder: holds.then(|| Occluder::placed(&local, p.position, turn, p.scale)),
+                });
+                index += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Whether an area can replace the practice arena: it needs a readable
 /// area and an arrival path with at least one point. Missing area data
 /// leaves the practice arena in place.
@@ -134,6 +201,106 @@ pub fn area_id(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An install made of the files a test writes.
+    struct Map(HashMap<String, Vec<u8>>);
+
+    impl Map {
+        fn new() -> Self {
+            Map(Default::default())
+        }
+
+        fn file(mut self, path: &str, bytes: impl Into<Vec<u8>>) -> Self {
+            self.0.insert(path.to_string(), bytes.into());
+            self
+        }
+    }
+
+    impl Files for Map {
+        fn read(&self, path: &str) -> Option<Result<Vec<u8>, String>> {
+            self.0.get(path).map(|bytes| Ok(bytes.clone()))
+        }
+    }
+
+    /// A model of one quad, split into one part naming `material`.
+    fn quad_model(material: &str) -> gr2::Model {
+        use fmt_swtor::gr2::{Mesh as GMesh, Piece, Vertex};
+        let v = |x: f32, y: f32| Vertex {
+            position: [x, y, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            ..Default::default()
+        };
+        gr2::Model {
+            kind: gr2::Kind::Model,
+            bounds: Default::default(),
+            meshes: vec![GMesh {
+                name: "prop".into(),
+                vertex_size: 24,
+                vertices: vec![v(0.0, 0.0), v(1.0, 0.0), v(1.0, 1.0), v(0.0, 1.0)],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                pieces: vec![Piece {
+                    first_face: 0,
+                    faces: 2,
+                    material: Some(0),
+                    bounds: Default::default(),
+                }],
+                bones: vec![],
+            }],
+            materials: vec![material.to_string()],
+            skeleton: vec![],
+            attachments: vec![],
+        }
+    }
+
+    /// A `.mat` drawn with `alpha`.
+    fn mat(alpha: &str) -> String {
+        format!("<Material><Derived>Uber</Derived><AlphaMode>{alpha}</AlphaMode></Material>")
+    }
+
+    fn placed_model(model: gr2::Model) -> Placed {
+        Placed {
+            path: r"\art\prop.gr2".into(),
+            position: [0.0; 3],
+            scale: [1.0; 3],
+            rotation: [0.0; 3],
+            model: Rc::new(model),
+        }
+    }
+
+    #[test]
+    fn a_placements_parts_carry_their_boxes_and_solids() {
+        let files = Map::new().file("resources/art/solid.mat", mat("None"));
+        let placed = vec![placed_model(quad_model(r"\art\solid"))];
+        let parts = placed_parts(&files, &placed);
+        assert_eq!(parts.len(), 1);
+        assert_eq!((parts[0].placement, parts[0].index), (0, 0));
+        assert_eq!(parts[0].bounds.min, [0.0, 0.0, 0.0]);
+        assert_eq!(parts[0].bounds.max, [10.0, 10.0, 0.0], "a unit is 10 m");
+        assert!(parts[0].occluder.is_some(), "an opaque material hides");
+        assert_eq!(parts[0].material.as_deref(), Some(r"\art\solid"));
+    }
+
+    #[test]
+    fn a_glass_or_missing_material_hides_nothing() {
+        let files = Map::new().file("resources/art/glass.mat", mat("Blend"));
+        let placed = vec![
+            placed_model(quad_model(r"\art\glass")),
+            placed_model(quad_model(r"\art\gone")),
+        ];
+        let parts = placed_parts(&files, &placed);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].placement, 0);
+        assert_eq!(parts[1].placement, 1);
+        assert!(
+            parts[0].occluder.is_none(),
+            "a blended material shows through"
+        );
+        assert!(parts[1].occluder.is_none(), "a missing one hides nothing");
+        assert!(
+            parts.iter().all(|p| !p.bounds.is_empty()),
+            "a part still has a box"
+        );
+    }
 
     #[test]
     fn a_missing_area_or_arrival_keeps_the_practice_arena() {

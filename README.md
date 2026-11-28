@@ -183,7 +183,12 @@ time each frame and each look that decoded a prop's maps (`occlusion: 12 of
 3 looks, 214.5 ms in all (last 41.2 ms)`) — and `OPENHERO_OCCLUSION=0`
 turns it off, every prop then drawing and being decoded as the area is
 built, to tell a prop it hid wrongly, or a hitch when a room came into
-view, from everything else. `tor spawners <area id>` prints every spawner an area
+view, from everything else. `tor occlusion <area id> [--eye x,y,z] [--look
+x,y,z] [--fov deg]` checks a frame without opening the viewer: from the eye
+given, or the arrival path's own, it builds the same grid the pass builds,
+and prints each part it would hide with the structures that covered it, plus
+what the pass took in milliseconds (`--json` for a script). `tor spawners
+<area id>` prints every spawner an area
 places with its record and anchor, `tor coverage <area id>` says which
 spawners wear a head, link to a conversation and are voiced, and `tor dds
 <path>` names a texture's format and whether the reader decodes it. The

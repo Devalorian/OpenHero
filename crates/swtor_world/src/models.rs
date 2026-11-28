@@ -6,6 +6,7 @@
 use fmt_swtor::gr2;
 use fmt_swtor::jba::Jba;
 
+use crate::occlusion::Box3;
 use crate::spawners::GR2_TO_METRES;
 
 /// Whether these triangles of a mesh wind the way its own normals say they
@@ -33,6 +34,18 @@ pub fn winds(m: &gr2::Mesh, indices: &[u16]) -> bool {
         votes += dot.signum() as i64;
     }
     votes >= 0
+}
+
+/// The box a part of a mesh fills, in metres. A mesh split by material draws
+/// one part at a time, and what a part hides, or is hidden by, goes by its
+/// own box rather than the whole model's.
+pub fn part_bounds(m: &gr2::Mesh, indices: &[u16]) -> Box3 {
+    Box3::of_points(
+        indices
+            .iter()
+            .map(|i| m.vertices[*i as usize].position.map(|x| x * GR2_TO_METRES)),
+    )
+    .unwrap_or(Box3::new([0.0; 3], [0.0; 3]))
 }
 
 /// For each skeleton bone, the clip bone of the same name, if any.
@@ -89,6 +102,17 @@ mod tests {
             pieces: vec![],
             bones: vec![],
         }
+    }
+
+    #[test]
+    fn a_part_box_is_in_metres_and_reads_only_the_vertices_it_names() {
+        let mesh = quad(vec![0, 1, 2, 0, 2, 3]);
+        let bounds = part_bounds(&mesh, &[0, 1, 2, 0, 2, 3]);
+        assert_eq!(bounds.min, [0.0, 0.0, 0.0]);
+        assert_eq!(bounds.max, [10.0, 10.0, 0.0], "a unit is 10 m");
+        // A part that names two corners keeps only those.
+        let bounds = part_bounds(&mesh, &[0, 1]);
+        assert_eq!(bounds.max, [10.0, 0.0, 0.0]);
     }
 
     #[test]
