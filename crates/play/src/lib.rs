@@ -11,6 +11,7 @@
 //! So the sim never knows which was used, co-op stays in step, and the
 //! rotation can do nothing a player couldn't.
 
+pub mod bosses;
 pub mod camera;
 pub mod catalog;
 pub mod queue;
