@@ -418,16 +418,16 @@ a backdrop, the unlocked followers spaced out around them, each one clickable.
 - **Placement.** Angles and distances are settings (§2), with a fallback ring
   that spaces however many there are. Past the count a ring comfortably holds,
   the backdrop pans or pages rather than shrinking everyone.
-- **Selecting.** Click a companion and they select: their body turns to the
-  player, plays the motion their role and weapon give them
+- **Selecting.** Click a companion and they are selected for use: they turn to
+  face the camera, play the motion their role and weapon give them
   (`data/abilities/motions.txt`, with the clip from the player's install), and
-  they speak a bark.
-- **Barks are the companion's own lines**, taken from their conversation in the
-  player's install, so no audio is shipped and no new dialogue is written.
-  Captions are always drawn: a bark may be missing, muted, or in a language the
-  player is not reading.
-- **Barks stay occasional.** Chosen by role and by how long it has been since
-  the last one, never on every click, and never two at once.
+  speak their bark.
+- **The bark is the line they already speak when summoned**, taken from the
+  player's install, so no audio is shipped and no new dialogue is written. It
+  plays on selection, every time: that is the confirmation the click worked.
+- **Captions for barks are optional and off by default** (a setting, §2).
+  Without them the bark is voice only, which is how the game already summons
+  them; with them, the line is drawn as a subtitle.
 - **Keyboard and pad walk the same ring.** Focus moves between companions in
   ring order, confirm selects, back leaves (§4: one path for every way of
   playing).

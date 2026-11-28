@@ -2,74 +2,140 @@
 #
 # One companion per line, `|` separated, in the order:
 #
-#   key | name | faction | class | weapon | legacy role | unlock
+#   key | name | faction | class | weapon | legacy role | kit | unlock
 #
-# - key: ours, stable, dotted: companion.<class>.<name>.
-# - faction: republic or empire.
-# - class: the class whose story unlocks them, or ship for the vessel droid.
-#   jedi_knight, jedi_consular, trooper, smuggler, sith_warrior,
-#   sith_inquisitor, bounty_hunter, imperial_agent, ship.
+# - key: ours, stable, dotted: companion.<group>.<name>.
+# - faction: republic, empire, or both for the companions any character can
+#   recruit whatever side they play.
+# - class: the class whose story unlocks them (jedi_knight, jedi_consular,
+#   trooper, smuggler, sith_warrior, sith_inquisitor, bounty_hunter,
+#   imperial_agent), ship for the vessel droid, alliance for the Knights of the
+#   Fallen Empire recruits and the special companions, seasonal for the
+#   Galactic Seasons rewards.
 # - weapon: the weapon they carry. blaster_pistol, blaster_rifle, sniper_rifle,
 #   assault_cannon, dual_blasters, single_lightsaber, double_bladed_lightsaber,
 #   dual_lightsabers, vibrosword, techblade, electrostaff, techstaff.
-# - legacy role: the fixed role each companion had before the 4.0 rework, and
+# - legacy role: the fixed role a companion had before the 4.0 rework, and
 #   still the role their weapon and animation set are built around: healer,
-#   tank or damage. Since 4.0 every companion can be set to any of the three,
-#   so this is the default a companion screen should open on, not a limit.
-# - unlock: where and when the class story hands them over. The chapter is the
-#   usual band, not an exact level.
+#   tank or damage. Companions added after the rework never had one and are
+#   `any`; like every companion they can be set to all three roles.
+# - kit: shared or unique. `shared` means the role kits in companion_kits.txt
+#   (the name and animation vary, the ability does not); `unique` means the
+#   companion has its own ability set that no kit slot describes. The unique
+#   ones are Z0-0M, Arcann, HK-51, Treek, B3-S1, and four seasonal companions:
+#   Shae Vizla, Paxton Rall, Altuur zok Adon and Amity. Everyone else uses a
+#   shared kit, sometimes with their own animation.
+# - unlock: where and when they are recruited. The chapter is the usual band,
+#   not an exact level.
 #
-# Stats, influence and presence scale a companion's output but change nothing
-# in this file: influence raises health, damage and healing, and gear is
-# cosmetic since 4.0.
+# Influence and presence scale a companion's output but change nothing in this
+# file: influence raises health, damage and healing, and gear is cosmetic.
+#
+# Left out: the Cartel Market menagerie (probe droids, warbots, beasts) has no
+# dialogue and no story, and is not a companion the screen would place.
 
-companion.knight.t7o1 | T7-O1 | republic | jedi_knight | blaster_rifle | tank | Tython, chapter 1
-companion.knight.kira_carsen | Kira Carsen | republic | jedi_knight | double_bladed_lightsaber | damage | Coruscant, chapter 1
-companion.knight.doc | Doc | republic | jedi_knight | blaster_pistol | healer | Balmorra, chapter 2
-companion.knight.rusk | Sgt. Fideltin Rusk | republic | jedi_knight | assault_cannon | damage | Hoth, chapter 2
-companion.knight.scourge | Lord Scourge | republic | jedi_knight | single_lightsaber | tank | Hoth, end of chapter 2
+# --- Jedi Knight ----------------------------------------------------------
 
-companion.consular.qyzen_fess | Qyzen Fess | republic | jedi_consular | techblade | tank | Tython, chapter 1
-companion.consular.tharan_cedrax | Tharan Cedrax | republic | jedi_consular | blaster_pistol | healer | Nar Shaddaa, chapter 1
-companion.consular.zenith | Zenith | republic | jedi_consular | sniper_rifle | damage | Balmorra, chapter 2
-companion.consular.iresso | Lt. Felix Iresso | republic | jedi_consular | blaster_rifle | tank | Hoth, chapter 2
-companion.consular.nadia_grell | Nadia Grell | republic | jedi_consular | double_bladed_lightsaber | damage | Belsavis, chapter 3
+companion.knight.t7o1 | T7-O1 | republic | jedi_knight | blaster_rifle | tank | shared | Tython, chapter 1
+companion.knight.kira_carsen | Kira Carsen | republic | jedi_knight | double_bladed_lightsaber | damage | shared | Coruscant, chapter 1
+companion.knight.doc | Doc | republic | jedi_knight | blaster_pistol | healer | shared | Balmorra, chapter 2
+companion.knight.rusk | Sgt. Fideltin Rusk | republic | jedi_knight | assault_cannon | damage | shared | Hoth, chapter 2
+companion.knight.scourge | Lord Scourge | republic | jedi_knight | single_lightsaber | tank | shared | Hoth, end of chapter 2
 
-companion.trooper.jorgan | Aric Jorgan | republic | trooper | sniper_rifle | damage | Ord Mantell, chapter 1
-companion.trooper.elara_dorne | Elara Dorne | republic | trooper | blaster_pistol | healer | Taris, chapter 1
-companion.trooper.m1_4x | M1-4X | republic | trooper | blaster_rifle | tank | Nar Shaddaa, chapter 1
-companion.trooper.tanno_vik | Tanno Vik | republic | trooper | techblade | tank | Balmorra, chapter 2
-companion.trooper.yuun | Sgt. Yuun | republic | trooper | techblade | damage | Hoth, chapter 2
+# --- Jedi Consular --------------------------------------------------------
 
-companion.smuggler.corso_riggs | Corso Riggs | republic | smuggler | blaster_pistol | tank | Ord Mantell, chapter 1
-companion.smuggler.bowdaar | Bowdaar | republic | smuggler | techblade | tank | Nar Shaddaa, chapter 1
-companion.smuggler.risha | Risha | republic | smuggler | sniper_rifle | damage | Alderaan, end of chapter 1
-companion.smuggler.akaavi_spar | Akaavi Spar | republic | smuggler | electrostaff | damage | Balmorra, chapter 2
-companion.smuggler.guss_tuno | Guss Tuno | republic | smuggler | blaster_pistol | healer | Hoth, chapter 2
+companion.consular.qyzen_fess | Qyzen Fess | republic | jedi_consular | techblade | tank | shared | Tython, chapter 1
+companion.consular.tharan_cedrax | Tharan Cedrax | republic | jedi_consular | blaster_pistol | healer | shared | Nar Shaddaa, chapter 1
+companion.consular.zenith | Zenith | republic | jedi_consular | sniper_rifle | damage | shared | Balmorra, chapter 2
+companion.consular.iresso | Lt. Felix Iresso | republic | jedi_consular | blaster_rifle | tank | shared | Hoth, chapter 2
+companion.consular.nadia_grell | Nadia Grell | republic | jedi_consular | double_bladed_lightsaber | damage | shared | Belsavis, chapter 3
 
-companion.warrior.vette | Vette | empire | sith_warrior | dual_blasters | damage | Korriban, chapter 1
-companion.warrior.quinn | Malavai Quinn | empire | sith_warrior | blaster_pistol | healer | Balmorra, chapter 1
-companion.warrior.jaesa | Jaesa Willsaam | empire | sith_warrior | double_bladed_lightsaber | damage | Hutta, end of chapter 1
-companion.warrior.pierce | Lt. Pierce | empire | sith_warrior | blaster_rifle | tank | Taris, chapter 2
-companion.warrior.broonmark | Broonmark | empire | sith_warrior | techblade | tank | Hoth, chapter 2
+# --- Trooper --------------------------------------------------------------
 
-companion.inquisitor.khem_val | Khem Val | empire | sith_inquisitor | vibrosword | tank | Korriban, chapter 1
-companion.inquisitor.andronikos | Andronikos Revel | empire | sith_inquisitor | dual_blasters | damage | Tatooine, chapter 1
-companion.inquisitor.ashara | Ashara Zavros | empire | sith_inquisitor | dual_lightsabers | damage | Taris, chapter 2
-companion.inquisitor.talos | Talos Drellik | empire | sith_inquisitor | blaster_pistol | healer | Hoth, chapter 2
-companion.inquisitor.xalek | Xalek | empire | sith_inquisitor | double_bladed_lightsaber | tank | Voss, chapter 3
+companion.trooper.jorgan | Aric Jorgan | republic | trooper | sniper_rifle | damage | shared | Ord Mantell, chapter 1
+companion.trooper.elara_dorne | Elara Dorne | republic | trooper | blaster_pistol | healer | shared | Taris, chapter 1
+companion.trooper.m1_4x | M1-4X | republic | trooper | blaster_rifle | tank | shared | Nar Shaddaa, chapter 1
+companion.trooper.tanno_vik | Tanno Vik | republic | trooper | techblade | tank | shared | Balmorra, chapter 2
+companion.trooper.yuun | Sgt. Yuun | republic | trooper | techblade | damage | shared | Hoth, chapter 2
 
-companion.hunter.mako | Mako | empire | bounty_hunter | blaster_pistol | healer | Hutta, chapter 1
-companion.hunter.gault | Gault Rennow | empire | bounty_hunter | sniper_rifle | damage | Tatooine, chapter 1
-companion.hunter.torian | Torian Cadera | empire | bounty_hunter | electrostaff | damage | Taris, chapter 2
-companion.hunter.blizz | Blizz | empire | bounty_hunter | blaster_pistol | tank | Hoth, chapter 2
-companion.hunter.skadge | Skadge | empire | bounty_hunter | techblade | tank | Belsavis, chapter 3
+# --- Smuggler -------------------------------------------------------------
 
-companion.agent.kaliyo | Kaliyo Djannis | empire | imperial_agent | blaster_rifle | tank | Hutta, chapter 1
-companion.agent.vector | Vector Hyllus | empire | imperial_agent | electrostaff | damage | Alderaan, end of chapter 1
-companion.agent.lokin | Dr. Eckard Lokin | empire | imperial_agent | blaster_pistol | healer | Taris, chapter 2
-companion.agent.temple | Raina Temple | empire | imperial_agent | dual_blasters | damage | Hoth, chapter 2
-companion.agent.scorpio | SCORPIO | empire | imperial_agent | electrostaff | tank | Belsavis, chapter 3
+companion.smuggler.corso_riggs | Corso Riggs | republic | smuggler | blaster_pistol | tank | shared | Ord Mantell, chapter 1
+companion.smuggler.bowdaar | Bowdaar | republic | smuggler | techblade | tank | shared | Nar Shaddaa, chapter 1
+companion.smuggler.risha | Risha | republic | smuggler | sniper_rifle | damage | shared | Alderaan, end of chapter 1
+companion.smuggler.akaavi_spar | Akaavi Spar | republic | smuggler | electrostaff | damage | shared | Balmorra, chapter 2
+companion.smuggler.guss_tuno | Guss Tuno | republic | smuggler | blaster_pistol | healer | shared | Hoth, chapter 2
 
-companion.ship.c2n2 | C2-N2 | republic | ship | blaster_pistol | healer | Your ship, after Coruscant
-companion.ship.2vr8 | 2V-R8 | empire | ship | blaster_pistol | healer | Your ship, after Dromund Kaas
+# --- Sith Warrior ---------------------------------------------------------
+
+companion.warrior.vette | Vette | empire | sith_warrior | dual_blasters | damage | shared | Korriban, chapter 1
+companion.warrior.quinn | Malavai Quinn | empire | sith_warrior | blaster_pistol | healer | shared | Balmorra, chapter 1
+companion.warrior.jaesa | Jaesa Willsaam | empire | sith_warrior | double_bladed_lightsaber | damage | shared | Hutta, end of chapter 1
+companion.warrior.pierce | Lt. Pierce | empire | sith_warrior | blaster_rifle | tank | shared | Taris, chapter 2
+companion.warrior.broonmark | Broonmark | empire | sith_warrior | techblade | tank | shared | Hoth, chapter 2
+
+# --- Sith Inquisitor ------------------------------------------------------
+
+companion.inquisitor.khem_val | Khem Val | empire | sith_inquisitor | vibrosword | tank | shared | Korriban, chapter 1
+companion.inquisitor.andronikos | Andronikos Revel | empire | sith_inquisitor | dual_blasters | damage | shared | Tatooine, chapter 1
+companion.inquisitor.ashara | Ashara Zavros | empire | sith_inquisitor | dual_lightsabers | damage | shared | Taris, chapter 2
+companion.inquisitor.talos | Talos Drellik | empire | sith_inquisitor | blaster_pistol | healer | shared | Hoth, chapter 2
+companion.inquisitor.xalek | Xalek | empire | sith_inquisitor | double_bladed_lightsaber | tank | shared | Voss, chapter 3
+
+# --- Bounty Hunter --------------------------------------------------------
+
+companion.hunter.mako | Mako | empire | bounty_hunter | blaster_pistol | healer | shared | Hutta, chapter 1
+companion.hunter.gault | Gault Rennow | empire | bounty_hunter | sniper_rifle | damage | shared | Tatooine, chapter 1
+companion.hunter.torian | Torian Cadera | empire | bounty_hunter | electrostaff | damage | shared | Taris, chapter 2
+companion.hunter.blizz | Blizz | empire | bounty_hunter | blaster_pistol | tank | shared | Hoth, chapter 2
+companion.hunter.skadge | Skadge | empire | bounty_hunter | techblade | tank | shared | Belsavis, chapter 3
+
+# --- Imperial Agent -------------------------------------------------------
+
+companion.agent.kaliyo | Kaliyo Djannis | empire | imperial_agent | blaster_rifle | tank | shared | Hutta, chapter 1
+companion.agent.vector | Vector Hyllus | empire | imperial_agent | electrostaff | damage | shared | Alderaan, end of chapter 1
+companion.agent.lokin | Dr. Eckard Lokin | empire | imperial_agent | blaster_pistol | healer | shared | Taris, chapter 2
+companion.agent.temple | Raina Temple | empire | imperial_agent | dual_blasters | damage | shared | Hoth, chapter 2
+companion.agent.scorpio | SCORPIO | empire | imperial_agent | electrostaff | tank | shared | Belsavis, chapter 3
+
+# --- Ship droids ----------------------------------------------------------
+
+companion.ship.c2n2 | C2-N2 | republic | ship | blaster_pistol | healer | shared | Your ship, after Coruscant
+companion.ship.2vr8 | 2V-R8 | empire | ship | blaster_pistol | healer | shared | Your ship, after Dromund Kaas
+
+# --- Knights of the Fallen Empire and the Alliance ------------------------
+
+companion.alliance.lana_beniko | Lana Beniko | both | alliance | single_lightsaber | any | shared | KotFE chapter 3, Outlander
+companion.alliance.koth_vortena | Koth Vortena | both | alliance | blaster_rifle | any | shared | KotFE chapter 3, Outlander
+companion.alliance.senya_tirall | Senya Tirall | both | alliance | single_lightsaber | any | shared | KotFE chapter 5, From the Grave
+companion.alliance.theron_shan | Theron Shan | both | alliance | dual_blasters | any | shared | KotFE chapter 9, The Alliance
+companion.alliance.arcann | Arcann | both | alliance | single_lightsaber | any | unique | KotET chapter 6, Dragon's Maw, or the Unmasked Regret alert
+companion.alliance.hk55 | HK-55 | both | alliance | sniper_rifle | any | shared | Arma Rasa alert, needs the Shroud of Memory chapter
+companion.alliance.z0_0m | Z0-0M | both | alliance | blaster_pistol | any | unique | Shroud of Memory chapter, through Arma Rasa
+companion.alliance.akghal_usar | Ak'ghal Usar | both | alliance | vibrosword | any | shared | Reclaimed Treasure alert
+companion.alliance.choza_raabat | Choza Raabat | both | alliance | single_lightsaber | any | shared | Alderaan Star Fortress
+companion.alliance.deadeye_leyta | Deadeye Leyta | both | alliance | blaster_pistol | any | shared | Tatooine Star Fortress
+companion.alliance.hemdil_tre | Hemdil Tre | both | alliance | dual_blasters | any | shared | Hoth Star Fortress
+companion.alliance.kkrohl | K'krohl | both | alliance | assault_cannon | any | shared | Belsavis Star Fortress
+companion.alliance.rokuss | Rokuss | both | alliance | blaster_rifle | any | shared | Voss Star Fortress
+companion.alliance.veerora_denz | Veeroa Denz | both | alliance | dual_lightsabers | any | shared | Nar Shaddaa Star Fortress
+companion.alliance.hk51 | HK-51 | both | alliance | sniper_rifle | any | unique | Section X quest chain
+companion.alliance.treek | Treek | both | alliance | blaster_rifle | any | unique | Cartel Market contract or legacy unlock
+companion.alliance.b3_s1 | B3-S1 Bessie | both | alliance | blaster_rifle | any | unique | Basilisk Prototype Ventures on Ruhnuk, level 80 subscriber
+companion.alliance.darth_hexid | Darth Hexid | both | alliance | double_bladed_lightsaber | any | shared | Forty Group Finder activities, then the Darkness Rising alert
+companion.alliance.gamorrean_guard | Gamorrean Guard | both | alliance | vibrosword | any | shared | Nar Shaddaa Nightlife, Kingpin slot machine
+companion.alliance.phrojo_nuray | Phrojo Nuray | both | alliance | assault_cannon | any | shared | Nar Shaddaa Nightlife, rare slot machine drop
+companion.alliance.quick_vrik | Quick Vrik | both | alliance | blaster_pistol | any | shared | Dantooine Pirate Incursion contract
+companion.alliance.h2_wf | H2-WF | both | alliance | blaster_rifle | any | shared | Drop in the Nathema Conspiracy flashpoint
+companion.alliance.lysslo | Lysslo | both | alliance | blaster_rifle | any | shared | Drop from the Hive of the Mountain Queen operation
+
+# --- Galactic Seasons -----------------------------------------------------
+
+companion.seasonal.shae_vizla | Shae Vizla | both | seasonal | dual_blasters | any | unique | Galactic Seasons vendor, five tokens
+companion.seasonal.nico_okarr | Nico Okarr | both | seasonal | dual_blasters | any | shared | Galactic Seasons vendor, five tokens
+companion.seasonal.paxton_rall | Paxton Rall | both | seasonal | blaster_pistol | any | unique | Galactic Seasons vendor, rotating stock
+companion.seasonal.dazh_ranos | Dazh Ranos | both | seasonal | dual_lightsabers | any | shared | Galactic Seasons vendor, six tokens
+companion.seasonal.altuur_zok_adon | Altuur zok Adon | both | seasonal | sniper_rifle | any | unique | Galactic Season 1, re-run in season 10; retired
+companion.seasonal.ph4_lnx | PH4-LNX | both | seasonal | blaster_pistol | any | shared | Galactic Season 3, re-run in season 10; retired
+companion.seasonal.amity | Amity | both | seasonal | electrostaff | any | unique | Galactic Season 11 free track
+companion.seasonal.fen_zeil | Fen Zeil | both | seasonal | dual_blasters | any | shared | Galactic Season 11 free track
