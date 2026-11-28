@@ -406,6 +406,39 @@ them, and removed by deleting it. Ties into sections 14 (the editor's
 output is the override folder) and 15 (the same appearance and dye
 tools).
 
+## 18. Later: a companion screen that is a place, not a list
+
+**Optional,** off by default (§0). The companion panel is a list today. The
+alternative is Dragon Age: Origins' camp: the player standing in the middle of
+a backdrop, the unlocked followers spaced out around them, each one clickable.
+
+- **Who appears.** Only the companions this character has unlocked, read from
+  `data/abilities/companions.txt` (`play::companions`). The same roster the
+  party and role code use, so the screen adds no state of its own.
+- **Placement.** Angles and distances are settings (§2), with a fallback ring
+  that spaces however many there are. Past the count a ring comfortably holds,
+  the backdrop pans or pages rather than shrinking everyone.
+- **Selecting.** Click a companion and they select: their body turns to the
+  player, plays the motion their role and weapon give them
+  (`data/abilities/motions.txt`, with the clip from the player's install), and
+  they speak a bark.
+- **Barks are the companion's own lines**, taken from their conversation in the
+  player's install, so no audio is shipped and no new dialogue is written.
+  Captions are always drawn: a bark may be missing, muted, or in a language the
+  player is not reading.
+- **Barks stay occasional.** Chosen by role and by how long it has been since
+  the last one, never on every click, and never two at once.
+- **Keyboard and pad walk the same ring.** Focus moves between companions in
+  ring order, confirm selects, back leaves (§4: one path for every way of
+  playing).
+- **What is shown:** name, role chip (the roster's legacy role, still
+  changeable), weapon, where they were unlocked, and whether they are hurt.
+- **The list stays underneath** as a plain view, for accessibility and for
+  players who would rather read than click faces.
+
+Presentation only: it selects through the same path the list does, so a fight
+cannot tell which screen the player used.
+
 ## Queue
 
 Agreed next work, in order (what the first vertical slices need first):
@@ -443,7 +476,7 @@ drawn in the viewer); the GOM reader (every object and field decoded).
 Recorded for later: telegraphs (§7), a KOTOR-style tactical mode (§8),
 enhanced character models (§9), importing SWTOR's interface layouts (§5),
 a shared world state across characters (§10), consolidated abilities in the
-action and KOTOR styles (§16).
+action and KOTOR styles (§16), a Dragon Age-style companion screen (§18).
 
 ## Vertical slices
 

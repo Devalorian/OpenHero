@@ -1,0 +1,75 @@
+# OpenHero companion roster.
+#
+# One companion per line, `|` separated, in the order:
+#
+#   key | name | faction | class | weapon | legacy role | unlock
+#
+# - key: ours, stable, dotted: companion.<class>.<name>.
+# - faction: republic or empire.
+# - class: the class whose story unlocks them, or ship for the vessel droid.
+#   jedi_knight, jedi_consular, trooper, smuggler, sith_warrior,
+#   sith_inquisitor, bounty_hunter, imperial_agent, ship.
+# - weapon: the weapon they carry. blaster_pistol, blaster_rifle, sniper_rifle,
+#   assault_cannon, dual_blasters, single_lightsaber, double_bladed_lightsaber,
+#   dual_lightsabers, vibrosword, techblade, electrostaff, techstaff.
+# - legacy role: the fixed role each companion had before the 4.0 rework, and
+#   still the role their weapon and animation set are built around: healer,
+#   tank or damage. Since 4.0 every companion can be set to any of the three,
+#   so this is the default a companion screen should open on, not a limit.
+# - unlock: where and when the class story hands them over. The chapter is the
+#   usual band, not an exact level.
+#
+# Stats, influence and presence scale a companion's output but change nothing
+# in this file: influence raises health, damage and healing, and gear is
+# cosmetic since 4.0.
+
+companion.knight.t7o1 | T7-O1 | republic | jedi_knight | blaster_rifle | tank | Tython, chapter 1
+companion.knight.kira_carsen | Kira Carsen | republic | jedi_knight | double_bladed_lightsaber | damage | Coruscant, chapter 1
+companion.knight.doc | Doc | republic | jedi_knight | blaster_pistol | healer | Balmorra, chapter 2
+companion.knight.rusk | Sgt. Fideltin Rusk | republic | jedi_knight | assault_cannon | damage | Hoth, chapter 2
+companion.knight.scourge | Lord Scourge | republic | jedi_knight | single_lightsaber | tank | Hoth, end of chapter 2
+
+companion.consular.qyzen_fess | Qyzen Fess | republic | jedi_consular | techblade | tank | Tython, chapter 1
+companion.consular.tharan_cedrax | Tharan Cedrax | republic | jedi_consular | blaster_pistol | healer | Nar Shaddaa, chapter 1
+companion.consular.zenith | Zenith | republic | jedi_consular | sniper_rifle | damage | Balmorra, chapter 2
+companion.consular.iresso | Lt. Felix Iresso | republic | jedi_consular | blaster_rifle | tank | Hoth, chapter 2
+companion.consular.nadia_grell | Nadia Grell | republic | jedi_consular | double_bladed_lightsaber | damage | Belsavis, chapter 3
+
+companion.trooper.jorgan | Aric Jorgan | republic | trooper | sniper_rifle | damage | Ord Mantell, chapter 1
+companion.trooper.elara_dorne | Elara Dorne | republic | trooper | blaster_pistol | healer | Taris, chapter 1
+companion.trooper.m1_4x | M1-4X | republic | trooper | blaster_rifle | tank | Nar Shaddaa, chapter 1
+companion.trooper.tanno_vik | Tanno Vik | republic | trooper | techblade | tank | Balmorra, chapter 2
+companion.trooper.yuun | Sgt. Yuun | republic | trooper | techblade | damage | Hoth, chapter 2
+
+companion.smuggler.corso_riggs | Corso Riggs | republic | smuggler | blaster_pistol | tank | Ord Mantell, chapter 1
+companion.smuggler.bowdaar | Bowdaar | republic | smuggler | techblade | tank | Nar Shaddaa, chapter 1
+companion.smuggler.risha | Risha | republic | smuggler | sniper_rifle | damage | Alderaan, end of chapter 1
+companion.smuggler.akaavi_spar | Akaavi Spar | republic | smuggler | electrostaff | damage | Balmorra, chapter 2
+companion.smuggler.guss_tuno | Guss Tuno | republic | smuggler | blaster_pistol | healer | Hoth, chapter 2
+
+companion.warrior.vette | Vette | empire | sith_warrior | dual_blasters | damage | Korriban, chapter 1
+companion.warrior.quinn | Malavai Quinn | empire | sith_warrior | blaster_pistol | healer | Balmorra, chapter 1
+companion.warrior.jaesa | Jaesa Willsaam | empire | sith_warrior | double_bladed_lightsaber | damage | Hutta, end of chapter 1
+companion.warrior.pierce | Lt. Pierce | empire | sith_warrior | blaster_rifle | tank | Taris, chapter 2
+companion.warrior.broonmark | Broonmark | empire | sith_warrior | techblade | tank | Hoth, chapter 2
+
+companion.inquisitor.khem_val | Khem Val | empire | sith_inquisitor | vibrosword | tank | Korriban, chapter 1
+companion.inquisitor.andronikos | Andronikos Revel | empire | sith_inquisitor | dual_blasters | damage | Tatooine, chapter 1
+companion.inquisitor.ashara | Ashara Zavros | empire | sith_inquisitor | dual_lightsabers | damage | Taris, chapter 2
+companion.inquisitor.talos | Talos Drellik | empire | sith_inquisitor | blaster_pistol | healer | Hoth, chapter 2
+companion.inquisitor.xalek | Xalek | empire | sith_inquisitor | double_bladed_lightsaber | tank | Voss, chapter 3
+
+companion.hunter.mako | Mako | empire | bounty_hunter | blaster_pistol | healer | Hutta, chapter 1
+companion.hunter.gault | Gault Rennow | empire | bounty_hunter | sniper_rifle | damage | Tatooine, chapter 1
+companion.hunter.torian | Torian Cadera | empire | bounty_hunter | electrostaff | damage | Taris, chapter 2
+companion.hunter.blizz | Blizz | empire | bounty_hunter | blaster_pistol | tank | Hoth, chapter 2
+companion.hunter.skadge | Skadge | empire | bounty_hunter | techblade | tank | Belsavis, chapter 3
+
+companion.agent.kaliyo | Kaliyo Djannis | empire | imperial_agent | blaster_rifle | tank | Hutta, chapter 1
+companion.agent.vector | Vector Hyllus | empire | imperial_agent | electrostaff | damage | Alderaan, end of chapter 1
+companion.agent.lokin | Dr. Eckard Lokin | empire | imperial_agent | blaster_pistol | healer | Taris, chapter 2
+companion.agent.temple | Raina Temple | empire | imperial_agent | dual_blasters | damage | Hoth, chapter 2
+companion.agent.scorpio | SCORPIO | empire | imperial_agent | electrostaff | tank | Belsavis, chapter 3
+
+companion.ship.c2n2 | C2-N2 | republic | ship | blaster_pistol | healer | Your ship, after Coruscant
+companion.ship.2vr8 | 2V-R8 | empire | ship | blaster_pistol | healer | Your ship, after Dromund Kaas

@@ -14,6 +14,7 @@
 pub mod bosses;
 pub mod camera;
 pub mod catalog;
+pub mod companions;
 pub mod queue;
 pub mod repeat;
 pub mod rotation;
