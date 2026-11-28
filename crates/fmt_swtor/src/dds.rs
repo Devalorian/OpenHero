@@ -142,18 +142,14 @@ fn colour_block(block: &[u8], out: &mut [u8; 64]) {
     let mut table = [[0u8; 4]; 4];
     table[0] = expand565(c0);
     table[1] = expand565(c1);
+    let [a, b] = [table[0], table[1]];
+    let third = |x: u8, y: u8| ((2 * x as u16 + y as u16) / 3) as u8;
+    let half = |x: u8, y: u8| ((x as u16 + y as u16) / 2) as u8;
     if c0 > c1 {
-        for c in 0..3 {
-            table[2][c] = ((2 * table[0][c] as u16 + table[1][c] as u16) / 3) as u8;
-            table[3][c] = ((table[0][c] as u16 + 2 * table[1][c] as u16) / 3) as u8;
-        }
-        table[2][3] = 255;
-        table[3][3] = 255;
+        table[2] = [third(a[0], b[0]), third(a[1], b[1]), third(a[2], b[2]), 255];
+        table[3] = [third(b[0], a[0]), third(b[1], a[1]), third(b[2], a[2]), 255];
     } else {
-        for c in 0..3 {
-            table[2][c] = ((table[0][c] as u16 + table[1][c] as u16) / 2) as u8;
-        }
-        table[2][3] = 255;
+        table[2] = [half(a[0], b[0]), half(a[1], b[1]), half(a[2], b[2]), 255];
         table[3] = [0, 0, 0, 0];
     }
     let bits = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
@@ -210,8 +206,9 @@ fn uncompressed(data: &[u8], width: u32, height: u32, masks: [u32; 4]) -> Result
         return Err("DDS holds less colour than its size says".into());
     }
     let mut out = Vec::with_capacity(count * 4);
-    for pixel in data.chunks_exact(4).take(count) {
-        let value = u32::from_le_bytes(pixel.try_into().unwrap());
+    let (pixels, _) = data.as_chunks::<4>();
+    for pixel in pixels.iter().take(count) {
+        let value = u32::from_le_bytes(*pixel);
         let mut rgba = [255u8; 4];
         for (c, mask) in masks.iter().enumerate() {
             if *mask == 0 {

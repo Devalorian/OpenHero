@@ -818,17 +818,17 @@ fn head_assets(
         perceptual_roughness: 0.75,
         ..default()
     };
-    if let Some(path) = &head.material {
-        let text = String::from_utf8_lossy(&read(path)?).into_owned();
-        if let Ok(mat) = fmt_swtor::mat::Material::read(&text) {
-            if let Some(diffuse) = mat.diffuse() {
-                let texture = fmt_swtor::mat::full_path(diffuse);
-                if let Ok(bytes) = read(&texture) {
-                    if let Ok(image) = viewer::dds::image(&bytes) {
-                        material.base_color_texture = Some(images.add(image));
-                    }
-                }
-            }
+    if let Some(path) = &head.material
+        && let Ok(bytes) = read(path)
+        && let Ok(text) = std::str::from_utf8(&bytes)
+        && let Ok(mat) = fmt_swtor::mat::Material::read(text)
+        && let Some(diffuse) = mat.diffuse()
+    {
+        let texture = fmt_swtor::mat::full_path(diffuse);
+        if let Ok(bytes) = read(&texture)
+            && let Ok(image) = viewer::dds::image(&bytes)
+        {
+            material.base_color_texture = Some(images.add(image));
         }
     }
     Ok(HeadAssets {

@@ -195,7 +195,7 @@ fn body_type(value: &Value, lookup: &dyn Names) -> Option<String> {
     }
 }
 
-fn field<'a>(fields: &'a [Field], id: u64) -> Option<&'a Value> {
+fn field(fields: &[Field], id: u64) -> Option<&Value> {
     fields.iter().find(|f| f.id == id).map(|f| &f.value)
 }
 
