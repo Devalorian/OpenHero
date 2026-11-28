@@ -498,7 +498,9 @@ Agreed next work, in order (what the first vertical slices need first):
    flat colours the textures were painted in. The numbers are read as
    offsets, because a material with none reads as zeros and must change
    nothing; [verify] that, the mask's channels and the palette map's axis
-   against a real head and a real garment. A palette whose maps are not in
+   against a real head and a real garment, which is not done: the recolouring
+   is checked on synthetic textures only, and no head or garment has been
+   compared with the game's own render. A palette whose maps are not in
    the install is named in the log and leaves the texture's own colours
    rather than guessing a hue. `tor palette <mat>` prints all of that without
    a window — both palettes' numbers, the mask's channel ranges and coverage,
@@ -572,8 +574,10 @@ Agreed next work, in order (what the first vertical slices need first):
    102 of a humanoid clip's bones) and their translations are 1,000x the
    skeleton's unit. The clips' space is settled: a quarter turn about X
    from the skeleton's (`jba::SkeletonSpace`, `Jba::skeleton_pose_at`),
-   checked on real clips. Next: playback in the viewer, posing a model
-   from the install (a mannequin stand-in for the droid slice).
+   checked on real clips. The viewer already plays the install's idle and
+   walk clips on a mannequin on the game's own humanoid skeleton. Next:
+   playing any clip on any model from the install on demand, and the
+   droid's own body rather than a stand-in.
 3. **The faithful combat model, continued** (paused here): `sim::resolve`
    resolves attacks as SWTOR does with seeded rolls; the GOM reader gives
    each ability's cooldown, costs, range and direct-damage parameters, and
