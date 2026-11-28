@@ -11,7 +11,7 @@
 #
 # One motion per line, `|` separated:
 #
-#   motion id | what the body does | clip | abilities
+#   motion id | what the body does | clip | animations
 #
 # - what the body does: our own plain words. It is a description to match
 #   clips against, not data.
@@ -20,13 +20,22 @@
 #   your install (path, or name hash) and the same motion plays for every
 #   ability bound to it. Bodies with a single blade and dual wields use the
 #   same clip; the off-hand motion is absent rather than different.
-# - abilities: empty (`-`) until it is bound, then the abilities that play this
-#   motion, named as your install names them (`abl.…`), comma separated. They
-#   are hashed on load exactly as a rotation hashes one, so a motion is keyed
-#   by the id your install gives the ability, never by a name typed from
-#   memory. An ability that reads like one of the motions below belongs to it;
-#   mirror abilities on the other faction share the motion, so bind one side or
-#   both.
+# - animations: empty (`-`) until it is bound, then the animations your
+#   install gives the abilities of this motion, comma separated. Each `abl.…`
+#   record carries the animation it plays, so binding one animation covers
+#   every ability that plays it, on both factions. `tor motions` groups your
+#   install's abilities by that field and prints the groups, so you choose an
+#   animation from what your files hold rather than type one from memory. The
+#   abilities themselves are then filled in from the install, keyed by the id
+#   it gives each one; they are never written here.
+#
+# You do not have to edit this file to bind a motion. Your own motions file is
+# read over this one, motion by motion: a motion it names replaces the entry
+# here whole (its clip and its animations), so a binding works without a
+# rebuild. Put it at `$OPENHERO_MOTIONS`, or at `motions.txt` in OpenHero's
+# settings folder ($OPENHERO_SETTINGS, else the platform's data folder). A
+# broken file is reported and this vocabulary is used for that run. `tor
+# motions` and `tor ability` both read your file this way.
 #
 # Casts, channels and instants are properties of an ability, not the motion:
 # most motions below can be used by any of the three, and the clip is what

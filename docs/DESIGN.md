@@ -457,8 +457,9 @@ a backdrop, the unlocked followers spaced out around them, each one clickable.
   the backdrop pans or pages rather than shrinking everyone.
 - **Selecting.** Click a companion and they are selected for use: they turn to
   face the camera, play the motion bound to their abilities
-  (`data/abilities/motions.txt`, keyed by the ids the install gives the
-  abilities, with the clip from the player's install), and speak their bark.
+  (`data/abilities/motions.txt`: a motion is bound once per animation the
+  install's ability records name, with the clip from the player's install, and
+  every ability that plays the animation follows), and speak their bark.
 - **The bark is the line they already speak when summoned**, taken from the
   player's install, so no audio is shipped and no new dialogue is written. It
   plays on selection, every time: that is the confirmation the click worked.
@@ -546,7 +547,10 @@ Agreed next work, in order (what the first vertical slices need first):
    both of its smaller sides which still covered it, an eighth of its bulk,
    which is the shape of a box standing in for something else. The counting
    is a `Tally`, plain enough to hand made-up frames in a test, with no
-   install and no GPU. The test is conservative — one cell all round, and a hand's width of depth
+   install and no GPU, and the words a sweep prints are `report`'s: given
+   the frames it took and the parts' names, boxes and distances, it returns
+   the rows, the summary, the worst list and the suspects, which a test
+   reads over made-up frames. The test is conservative — one cell all round, and a hand's width of depth
    — so where it cannot be sure, the prop draws.
    `tor materials <area id>` reports that same cost headlessly, texture by
    texture, before the viewer is opened at all: props at 512 and the heads

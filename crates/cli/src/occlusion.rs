@@ -602,10 +602,150 @@ fn pitch_text(pitch: f32) -> String {
     }
 }
 
+/// What a report says about the parts: what each is called, how big its box
+/// is in metres, and how far it is from the eye. Plain slices, so a test can
+/// write made-up parts and read the words a sweep would print.
+struct Parts {
+    names: Vec<String>,
+    sizes: Vec<[f32; 3]>,
+    distances: Vec<f32>,
+}
+
+/// The words a sweep prints, from the frames it took: each pitch's range, the
+/// summary, the worst frames, what it cost, the pairs that look wrong and the
+/// props hidden from every way. Nothing here needs an install or a GPU.
+fn report(
+    samples: &[Sample],
+    parts: &Parts,
+    suspects: &[Suspect],
+    everywhere: &[usize],
+    pass_ms: f64,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for pitch in pitches() {
+        let row: Vec<&Sample> = samples
+            .iter()
+            .filter(|sample| sample.pitch == pitch)
+            .collect();
+        if row.is_empty() {
+            continue;
+        }
+        let counts: Vec<usize> = row.iter().map(|sample| sample.hidden).collect();
+        let average = counts.iter().sum::<usize>() as f32 / counts.len() as f32;
+        let most = row.iter().max_by_key(|sample| sample.hidden).copied();
+        out.push(format!(
+            "  {:>9}: {} to {} hidden ({average:.0} on average){}",
+            pitch_text(pitch),
+            counts.iter().min().copied().unwrap_or(0),
+            counts.iter().max().copied().unwrap_or(0),
+            match most {
+                Some(sample) => format!(", most at +{:.0} deg", sample.turn),
+                None => String::new(),
+            }
+        ));
+    }
+    let average = samples.iter().map(|sample| sample.hidden).sum::<usize>() as f32
+        / samples.len().max(1) as f32;
+    let least = samples.iter().min_by_key(|sample| sample.hidden);
+    let most = samples.iter().max_by_key(|sample| sample.hidden);
+    out.push(format!(
+        "summary: {} to {} of {} hidden a frame ({average:.0} on average), least at +{:.0} deg {}, most at +{:.0} deg {}",
+        least.map_or(0, |sample| sample.hidden),
+        most.map_or(0, |sample| sample.hidden),
+        parts.sizes.len(),
+        least.map_or(0.0, |sample| sample.turn),
+        pitch_text(least.map_or(0.0, |sample| sample.pitch)),
+        most.map_or(0.0, |sample| sample.turn),
+        pitch_text(most.map_or(0.0, |sample| sample.pitch))
+    ));
+    let mut worst: Vec<&Sample> = samples.iter().collect();
+    worst.sort_by_key(|sample| std::cmp::Reverse(sample.hidden));
+    if worst.first().is_some_and(|sample| sample.hidden > 0) {
+        out.push("worst:".to_string());
+        for sample in worst.iter().take(WORST) {
+            out.push(format!(
+                "  +{:.0} deg {}, {} of {} hidden ({} in view, {} off frame), {:.2} ms{}",
+                sample.turn,
+                pitch_text(sample.pitch),
+                sample.hidden,
+                parts.sizes.len(),
+                sample.in_view,
+                sample.away,
+                sample.pass.as_secs_f64() * 1000.0,
+                match sample.most {
+                    Some((at, count)) => format!(", most by {} ({count})", parts.names[at]),
+                    None => String::new(),
+                }
+            ));
+        }
+    }
+    out.push(format!(
+        "cost: {pass_ms:.1} ms for {} frames, {:.2} ms each",
+        samples.len(),
+        pass_ms / samples.len().max(1) as f64
+    ));
+    if suspects.is_empty() {
+        out.push("suspects: none; nothing hid a prop much smaller than itself".to_string());
+    } else {
+        out.push(format!(
+            "suspects: {} structure/prop pairs look wrong, worst first",
+            suspects.len()
+        ));
+        for suspect in suspects.iter().take(TOP) {
+            let coverer = parts.sizes[suspect.coverer];
+            let prop = parts.sizes[suspect.prop];
+            out.push(format!(
+                "  {} ({:.1} x {:.1} x {:.1} m, {:.1} m away) hid {} ({:.1} x {:.1} x {:.1} m, {:.1} m away) in {} of {} frames, 1/{:.0} of its bulk",
+                parts.names[suspect.coverer],
+                coverer[0],
+                coverer[1],
+                coverer[2],
+                parts.distances[suspect.coverer],
+                parts.names[suspect.prop],
+                prop[0],
+                prop[1],
+                prop[2],
+                parts.distances[suspect.prop],
+                suspect.frames,
+                samples.len(),
+                volume(prop) / volume(coverer).max(1e-6)
+            ));
+        }
+        if suspects.len() > TOP {
+            out.push(format!("  and {} more", suspects.len() - TOP));
+        }
+    }
+    if !everywhere.is_empty() {
+        let more = everywhere.len().saturating_sub(TOP);
+        let named: Vec<&str> = everywhere
+            .iter()
+            .take(TOP)
+            .map(|at| parts.names[*at].as_str())
+            .collect();
+        out.push(format!(
+            "everywhere: {} hidden from all {} frames{}",
+            named.join(", "),
+            samples.len(),
+            if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    out
+}
+
 /// The frame from every way round the point: where the pass hides most,
 /// which structures do it, and the coverings that look wrong.
 fn sweep(scene: &Scene, base: &Pose, step: f32, as_json: bool) {
-    let sizes: Vec<[f32; 3]> = (0..scene.parts.len()).map(|at| scene.size(at)).collect();
+    let parts = Parts {
+        names: (0..scene.parts.len()).map(|at| scene.name(at)).collect(),
+        sizes: (0..scene.parts.len()).map(|at| scene.size(at)).collect(),
+        distances: (0..scene.parts.len())
+            .map(|at| distance(base.eye, scene.parts[at].bounds.centre()))
+            .collect(),
+    };
     let mut tally = Tally::new(scene.parts.len());
     let mut samples = Vec::new();
     let mut total = Duration::ZERO;
@@ -631,7 +771,7 @@ fn sweep(scene: &Scene, base: &Pose, step: f32, as_json: bool) {
     }
     let pass_ms = total.as_secs_f64() * 1000.0;
     let everywhere = tally.everywhere();
-    let suspects = tally.suspects(&sizes);
+    let suspects = tally.suspects(&parts.sizes);
 
     if as_json {
         let frames: Vec<String> = samples
@@ -730,116 +870,8 @@ fn sweep(scene: &Scene, base: &Pose, step: f32, as_json: bool) {
         pitches.first().copied().unwrap_or(0.0),
         pitches.last().copied().unwrap_or(0.0)
     );
-    for pitch in &pitches {
-        let row: Vec<&Sample> = samples
-            .iter()
-            .filter(|sample| sample.pitch == *pitch)
-            .collect();
-        if row.is_empty() {
-            continue;
-        }
-        let counts: Vec<usize> = row.iter().map(|sample| sample.hidden).collect();
-        let average = counts.iter().sum::<usize>() as f32 / counts.len() as f32;
-        let most = row.iter().max_by_key(|sample| sample.hidden).copied();
-        println!(
-            "  {:>9}: {} to {} hidden ({average:.0} on average){}",
-            pitch_text(*pitch),
-            counts.iter().min().copied().unwrap_or(0),
-            counts.iter().max().copied().unwrap_or(0),
-            match most {
-                Some(sample) => format!(", most at +{:.0} deg", sample.turn),
-                None => String::new(),
-            }
-        );
-    }
-    let average = samples.iter().map(|sample| sample.hidden).sum::<usize>() as f32
-        / samples.len().max(1) as f32;
-    let least = samples.iter().min_by_key(|sample| sample.hidden);
-    let most = samples.iter().max_by_key(|sample| sample.hidden);
-    println!(
-        "summary: {} to {} of {} hidden a frame ({average:.0} on average), least at +{:.0} deg {}, most at +{:.0} deg {}",
-        least.map_or(0, |sample| sample.hidden),
-        most.map_or(0, |sample| sample.hidden),
-        scene.parts.len(),
-        least.map_or(0.0, |sample| sample.turn),
-        pitch_text(least.map_or(0.0, |sample| sample.pitch)),
-        most.map_or(0.0, |sample| sample.turn),
-        pitch_text(most.map_or(0.0, |sample| sample.pitch))
-    );
-    let mut worst: Vec<&Sample> = samples.iter().collect();
-    worst.sort_by_key(|sample| std::cmp::Reverse(sample.hidden));
-    if worst.first().is_some_and(|sample| sample.hidden > 0) {
-        println!("worst:");
-        for sample in worst.iter().take(WORST) {
-            println!(
-                "  +{:.0} deg {}, {} of {} hidden ({} in view, {} off frame), {:.2} ms{}",
-                sample.turn,
-                pitch_text(sample.pitch),
-                sample.hidden,
-                scene.parts.len(),
-                sample.in_view,
-                sample.away,
-                sample.pass.as_secs_f64() * 1000.0,
-                match sample.most {
-                    Some((at, count)) => format!(", most by {} ({count})", scene.name(at)),
-                    None => String::new(),
-                }
-            );
-        }
-    }
-    println!(
-        "cost: {pass_ms:.1} ms for {} frames, {:.2} ms each",
-        samples.len(),
-        pass_ms / samples.len().max(1) as f64
-    );
-    if suspects.is_empty() {
-        println!("suspects: none; nothing hid a prop much smaller than itself");
-    } else {
-        println!(
-            "suspects: {} structure/prop pairs look wrong, worst first",
-            suspects.len()
-        );
-        for suspect in suspects.iter().take(TOP) {
-            let coverer = scene.size(suspect.coverer);
-            let prop = scene.size(suspect.prop);
-            println!(
-                "  {} ({:.1} x {:.1} x {:.1} m, {:.1} m away) hid {} ({:.1} x {:.1} x {:.1} m, {:.1} m away) in {} of {} frames, 1/{:.0} of its bulk",
-                scene.name(suspect.coverer),
-                coverer[0],
-                coverer[1],
-                coverer[2],
-                distance(base.eye, scene.parts[suspect.coverer].bounds.centre()),
-                scene.name(suspect.prop),
-                prop[0],
-                prop[1],
-                prop[2],
-                distance(base.eye, scene.parts[suspect.prop].bounds.centre()),
-                suspect.frames,
-                samples.len(),
-                volume(prop) / volume(coverer).max(1e-6)
-            );
-        }
-        if suspects.len() > TOP {
-            println!("  and {} more", suspects.len() - TOP);
-        }
-    }
-    if !everywhere.is_empty() {
-        let more = everywhere.len().saturating_sub(TOP);
-        let named: Vec<String> = everywhere
-            .iter()
-            .take(TOP)
-            .map(|at| scene.name(*at))
-            .collect();
-        println!(
-            "everywhere: {} hidden from all {} frames{}",
-            named.join(", "),
-            samples.len(),
-            if more > 0 {
-                format!(", and {more} more")
-            } else {
-                String::new()
-            }
-        );
+    for line in report(&samples, &parts, &suspects, &everywhere, pass_ms) {
+        println!("{line}");
     }
 }
 
@@ -1088,5 +1120,91 @@ mod tests {
         };
         assert_eq!(scene.name(0), "prop.gr2#2");
         assert_eq!(scene.size(0), [2.0, 4.0, 6.0]);
+    }
+
+    /// The words a sweep prints, from frames a test made up: no install, no
+    /// area, no GPU.
+    #[test]
+    fn a_sweep_reports_every_pitch_the_worst_frames_and_the_suspects() {
+        let frames = |pitch: f32, hidden: [usize; 3]| -> Vec<Sample> {
+            hidden
+                .iter()
+                .enumerate()
+                .map(|(at, count)| Sample {
+                    turn: at as f32 * 120.0,
+                    pitch,
+                    hidden: *count,
+                    in_view: 10,
+                    away: 2,
+                    pass: Duration::from_micros(300),
+                    most: Some((1, *count)),
+                })
+                .collect()
+        };
+        let mut samples = frames(60.0, [2, 4, 3]);
+        samples.extend(frames(0.0, [5, 9, 7]));
+        let parts = Parts {
+            names: vec![
+                "wall.gr2#0".into(),
+                "crate.gr2#1".into(),
+                "bulkhead.gr2#2".into(),
+            ],
+            sizes: vec![[6.0, 4.0, 0.3], [0.5, 0.4, 0.6], [2.0, 1.5, 3.0]],
+            distances: vec![1.0, 2.1, 7.8],
+        };
+        let lines = report(
+            &samples,
+            &parts,
+            &[Suspect {
+                prop: 2,
+                coverer: 1,
+                frames: 4,
+            }],
+            &[2],
+            0.36,
+        );
+        let text = lines.join("\n");
+        // A row for each pitch looked at, and none for the ones that were not.
+        assert!(
+            text.contains("60 deg up: 2 to 4 hidden (3 on average), most at +120 deg"),
+            "{text}"
+        );
+        assert!(
+            text.contains("level: 5 to 9 hidden (7 on average), most at +120 deg"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("30 deg"),
+            "only the pitches looked at: {text}"
+        );
+        assert!(
+            text.contains("summary: 2 to 9 of 3 hidden a frame"),
+            "{text}"
+        );
+        assert!(
+            text.contains("worst:\n  +120 deg level, 9 of 3 hidden"),
+            "{text}"
+        );
+        assert!(
+            text.contains("most by crate.gr2#1 (9)"),
+            "the worst frame names what hid it: {text}"
+        );
+        assert!(
+            text.contains("cost: 0.4 ms for 6 frames, 0.06 ms each"),
+            "{text}"
+        );
+        assert!(
+            text.contains("crate.gr2#1 (0.5 x 0.4 x 0.6 m, 2.1 m away) hid bulkhead.gr2#2 (2.0 x 1.5 x 3.0 m, 7.8 m away) in 4 of 6 frames, 1/75 of its bulk"),
+            "{text}"
+        );
+        assert!(
+            text.contains("everywhere: bulkhead.gr2#2 hidden from all 6 frames"),
+            "{text}"
+        );
+        // A sweep that found nothing wrong says so, and names no suspects.
+        let quiet = report(&samples, &parts, &[], &[], 0.36).join("\n");
+        assert!(quiet.contains("suspects: none"), "{quiet}");
+        assert!(!quiet.contains("everywhere:"), "{quiet}");
+        assert!(!quiet.contains("structure/prop pairs"), "{quiet}");
     }
 }

@@ -266,7 +266,7 @@ only what it names. The format is read and tested
 | `play` | intents, classic and action cameras, tab and reticle targeting, hold-to-attack, one-button rotation |
 | `sim` | the deterministic world: abilities, global cooldown, casts, cooldowns, resources, buffs |
 | `swtor_world` | the install's own world without a window: spawners, appearances, materials and palettes, areas, conversations, model math — shared by `tor` and the viewer |
-| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `area`, `materials`, `spawners`, `coverage`, `palette`, `dds`, `cnv`, `str`, `ability`, `companions`, `scan` |
+| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `area`, `materials`, `spawners`, `coverage`, `palette`, `dds`, `cnv`, `str`, `ability`, `companions`, `motions`, `scan` |
 | `viewer` | the `openhero` window: everything above, drawn (Bevy) |
 
 Some pieces are adapted from [kjk](https://github.com/kjk-engine/kjk) (MIT).

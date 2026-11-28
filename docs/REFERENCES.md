@@ -82,7 +82,9 @@ Against `swtor_main_systemgenerated_gom_1.tor` (whole) and samples of
   cooldown, Force or action-point cost, range, animation and its
   direct-damage actions. Class, discipline, activation and tooltip text have
   no identified field, so the catalog does not claim them. `tor ability`
-  prints one ability from a real install.
+  prints one ability from a real install, and `tor motions` groups every
+  ability by the `animation` field above, which is how a motion is bound once
+  per animation rather than once per ability.
 - **Field meanings** (`fmt_swtor::gom::known`): four Jedi abilities' ids
   equal their Global IDs on Jedipedia's database; their tooltip cooldown,
   Force or Focus cost and range (looked up by hand) are each exactly one

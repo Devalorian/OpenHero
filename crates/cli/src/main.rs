@@ -13,7 +13,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or a sweep round and up and down; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor ability <abl.…|short name|id> [--json] (one ability's cooldown, costs, range, animation and damage, from your install)\n  tor companions [--json] [--lang en-us] (the companion records your install names, with their on-screen names)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or a sweep round and up and down; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor ability <abl.…|short name|id> [--json] (one ability's cooldown, costs, range, animation and damage, from your install)\n  tor companions [--json] [--lang en-us] (the companion records your install names, with their on-screen names)\n  tor motions [--json] [--all] (every animation your install's abilities name, the abilities that play it and the motion bound to it)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
     );
     std::process::exit(2)
 }
@@ -65,8 +65,16 @@ fn ability(install: &Install, spec: &str, as_json: bool) {
             std::process::exit(1)
         }
     };
-    let motions = play::motion::Motions::parse(play::motion::MOTIONS_TEXT).unwrap_or_default();
-    let motion = motions.of_ability(a.id);
+    let vocabulary = vocabulary();
+    // A motion is bound to an animation, so that is what decides it: the
+    // install's groups are never read here, only the animation its own record
+    // carries.
+    let motion = a
+        .numbers
+        .animation
+        .as_deref()
+        .and_then(|animation| vocabulary.of_animation(animation))
+        .or_else(|| vocabulary.of_ability(a.id));
     let number = |v: Option<f32>| v.map_or_else(|| "null".to_string(), |x| format!("{x}"));
     if as_json {
         let damage: Vec<String> = a
@@ -124,12 +132,120 @@ fn ability(install: &Install, spec: &str, as_json: bool) {
         );
     }
     match motion {
-        Some(m) => println!("  motion {}: {}", m.id, m.about),
-        None => println!(
-            "  no motion bound: bind it in data/abilities/motions.txt as {}",
-            a.name
-        ),
+        Some(m) => match &m.clip {
+            Some(clip) => println!("  motion {}: {} (clip {clip})", m.id, m.about),
+            None => println!("  motion {}: {}", m.id, m.about),
+        },
+        None => match &a.numbers.animation {
+            Some(animation) => println!(
+                "  no motion bound: bind its animation {animation:?} in your motions file (tor motions groups them)"
+            ),
+            None => println!("  no motion: its record names no animation"),
+        },
     }
+}
+
+/// The motion vocabulary: the compiled one, with the player's own file laid
+/// over it motion by motion, so a binding works without a rebuild. That file
+/// is `$OPENHERO_MOTIONS` if set, else `motions.txt` in OpenHero's settings
+/// folder (`input::settings_dir`). A missing file leaves the compiled
+/// vocabulary alone; a broken one is reported and the compiled vocabulary is
+/// used for this run, as a broken settings file is elsewhere.
+fn vocabulary() -> play::motion::Motions {
+    let mut vocabulary =
+        play::motion::Motions::parse(play::motion::MOTIONS_TEXT).unwrap_or_default();
+    let explicit = std::env::var_os("OPENHERO_MOTIONS").map(std::path::PathBuf::from);
+    let path = explicit
+        .clone()
+        .or_else(|| input::settings_dir().map(|dir| dir.join("motions.txt")));
+    let Some(path) = path else {
+        return vocabulary;
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            if explicit.is_some() {
+                eprintln!("{}: {error}; using the compiled motions", path.display());
+            }
+            return vocabulary;
+        }
+    };
+    match play::motion::Motions::parse(&text) {
+        Ok(player) => {
+            vocabulary.overlay(player);
+            vocabulary
+        }
+        Err(e) => {
+            eprintln!(
+                "{}: line {}: {}; using the compiled motions",
+                path.display(),
+                e.line,
+                e.message
+            );
+            vocabulary
+        }
+    }
+}
+
+/// `tor motions`: every animation your install's ability records name, the
+/// abilities that play it, and the motion it is bound to. The grouping is
+/// what makes one binding per animation enough: every ability with that
+/// animation follows from the install, so the vocabulary's ability ids are
+/// never written by hand.
+fn motions(install: &Install, as_json: bool, all: bool) {
+    // Abilities are named here, so this is the walk that indexes them.
+    let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(install);
+    let records = catalog.fields_starting_with(install, "abl.");
+    let animations = swtor_world::abilities::Animations::from_records(&records);
+    let mut vocabulary = vocabulary();
+    animations.fill(&mut vocabulary);
+    let abilities: usize = animations.groups.iter().map(|g| g.abilities.len()).sum();
+    if as_json {
+        let rows: Vec<String> = animations
+            .groups
+            .iter()
+            .map(|g| {
+                let abilities: Vec<String> = g
+                    .abilities
+                    .iter()
+                    .map(|(id, name)| {
+                        format!("{{\"name\":{},\"id\":\"{:016x}\"}}", json::str(name), id.0)
+                    })
+                    .collect();
+                format!(
+                    "{{\"animation\":{},\"abilities\":[{}],\"motion\":{}}}",
+                    json::str(&g.animation),
+                    abilities.join(","),
+                    vocabulary
+                        .of_animation(&g.animation)
+                        .map_or_else(|| "null".to_string(), |m| json::str(&m.id)),
+                )
+            })
+            .collect();
+        println!("[{}]", rows.join(","));
+        return;
+    }
+    for group in &animations.groups {
+        let motion = vocabulary
+            .of_animation(&group.animation)
+            .map_or("-", |m| m.id.as_str());
+        println!("{} ({}): {motion}", group.animation, group.abilities.len());
+        if all {
+            for (_, name) in &group.abilities {
+                println!("  {name}");
+            }
+        }
+    }
+    let bound = vocabulary
+        .motions
+        .iter()
+        .filter(|m| !m.abilities.is_empty())
+        .count();
+    println!(
+        "{} animations over {abilities} abilities, {} with no animation, {bound} motions bound; --all lists each animation's abilities",
+        animations.groups.len(),
+        animations.unanimated.len(),
+    );
 }
 
 /// `tor companions`: the roster as the install names it, `npc.companion.*`,
@@ -367,6 +483,13 @@ fn main() {
                 &open(flag("--names")),
                 flag("--lang").unwrap_or("en-us"),
                 args.iter().any(|a| a == "--json"),
+            );
+        }
+        Some("motions") => {
+            motions(
+                &open(flag("--names")),
+                args.iter().any(|a| a == "--json"),
+                args.iter().any(|a| a == "--all"),
             );
         }
         Some("scan") => {

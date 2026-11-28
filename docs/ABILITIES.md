@@ -22,7 +22,8 @@ abilities in `fmt_swtor::gom::known` (`docs/REFERENCES.md`):
 | direct damage | its rank's damage actions (type 91): coefficient, standard-health share, amount modifier |
 
 `tor ability <abl.…|short name|id>` prints all of it for one ability, and
-`--json` prints the same numbers for a script or a diff between two patches.
+`--json` prints the same numbers for a script or a diff between two patches;
+its animation is the key a motion is bound by (see below).
 Nothing is copied into the repo, and no test holds game data: the reader's
 tests build their own records.
 
@@ -50,11 +51,24 @@ clip can be bound once and played by every ability that shares the motion.
 
 - **The motions and what the body does** are our own design and our own words.
 - **A motion's clip** comes from the player's install and is never shipped.
-- **A motion's abilities** are the ids the install gives them: `abl.…` names,
-  bound from your own files and hashed on load, so a motion is keyed by the id
-  the install gives an ability rather than by a name typed from memory. The
-  shipped file binds none. Mirror abilities on the other faction share the
-  motion, so bind one side or both.
+- **A motion is bound to an animation, once.** Each `abl.…` record carries the
+  animation it plays, and one binding covers every ability that plays it, on
+  both factions. `tor motions` groups your install's abilities by that field
+  and prints the groups — animation, how many abilities play it, and the
+  motion already bound to it — so the animation is chosen from what your files
+  hold rather than typed from memory (`--all` lists each group's abilities,
+  `--json` prints the same for a script).
+- **A motion's abilities are then filled in from the install**, keyed by the
+  id it gives each one, and are never written down. The shipped file binds no
+  animation at all.
+- **Your own motions file is read over the compiled one**, motion by motion: a
+  motion it names replaces the shipped entry whole (its clip and animations),
+  so a binding works without a rebuild. Put it at `$OPENHERO_MOTIONS`, or at
+  `motions.txt` in OpenHero's settings folder (`$OPENHERO_SETTINGS`, else the
+  platform's data folder). A broken file is reported and the compiled
+  vocabulary is used for that run. `tor motions` and `tor ability` both read
+  your file this way, so `tor ability` shows the motion an ability's animation
+  is bound to.
 
 Casts, channels and instants are properties of an ability, not the motion:
 most motions can be used by any of the three, and the clip is what decides how
