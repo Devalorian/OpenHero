@@ -12,6 +12,7 @@
 //! rotation can do nothing a player couldn't.
 
 pub mod camera;
+pub mod catalog;
 pub mod queue;
 pub mod repeat;
 pub mod rotation;

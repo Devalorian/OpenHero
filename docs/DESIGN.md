@@ -361,7 +361,41 @@ brightness and contrast; see the Slicers' notes on garment hues), so a
 picked colour becomes a custom palette stored with the character, not a
 change to game files. Optional and off by default.
 
-## 16. Later: restyle any NPC and save it as a mod
+## 16. Later: consolidated abilities for the action and KOTOR styles
+
+**Optional, off by default** (§0). Later levels hand a character twenty-odd
+buttons; the faithful style keeps every one. In the action camera and the
+KOTOR-style queue the player may instead switch on **umbrella abilities**: a
+smaller bar where one button stands for a group of abilities that do the same
+thing for the player, while every ability still exists in the sim.
+
+- **One button, the best member.** Pressing an umbrella uses the
+  highest-priority ready ability in its group — the `group` field of
+  `data/abilities/catalog.txt` — with the same information the one-button
+  rotation uses (`play::rotation`), scoped to that group. Nothing is merged in
+  the sim: what fires is a real ability with its own id, cost, cooldown and
+  animation.
+- **Groups are by player-facing output**, not by name: single-target damage,
+  area damage, damage over time, execute, interrupt, control, defence, taunt,
+  the kinds of healing, cleanse, mobility, stealth, cover, threat, resource,
+  group buff. The taxonomy in the catalog is a first pass, to tune in play.
+- **The bar shows the representative.** An umbrella icon shows the ability that
+  would fire and its cooldown, so the player still reads real state; with
+  nothing in the group ready it greys out. The mode's own slot count is
+  unchanged (eight in the action pad).
+- **KOTOR mode** queues an umbrella like any other action; expanding it into its
+  members is a second press (hold, or the target menu), for a player who wants a
+  specific tool.
+- **Why it stays honest.** It is an input filter like the rotation: it chooses
+  which ability to use and never changes what the ability does, so co-op peers
+  on faithful bars get identical results.
+- Built on the catalog (`play::catalog`) and per-group priority lists, which can
+  reuse the rotation text format with a `group` header instead of a
+  `discipline`.
+
+Not started; recorded now so ability data keeps the grouping it will need.
+
+## 17. Later: restyle any NPC and save it as a mod
 
 The owner's wish: select an NPC in the world, change its outfit and
 colours with the same interface as section 15, and save the result as an
@@ -408,7 +442,8 @@ drawn in the viewer); the GOM reader (every object and field decoded).
 
 Recorded for later: telegraphs (§7), a KOTOR-style tactical mode (§8),
 enhanced character models (§9), importing SWTOR's interface layouts (§5),
-a shared world state across characters (§10).
+a shared world state across characters (§10), consolidated abilities in the
+action and KOTOR styles (§16).
 
 ## Vertical slices
 
