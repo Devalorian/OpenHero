@@ -37,7 +37,7 @@ pub fn show(install: &Install, name: &str) {
             println!("  shader: {shader}");
             println!("  not recolourable: it names no palette map, mask map or palette numbers");
         }
-        Probe::Recoloured(one) => one.dump(),
+        Probe::Recoloured(one) => println!("{}", one.dump()),
     }
 }
 
@@ -114,7 +114,7 @@ pub fn areas(install: &Install, all: bool) {
         );
         if all {
             for material in &one.recolourable {
-                material.dump();
+                println!("{}", material.dump());
                 println!();
             }
         }
@@ -247,7 +247,7 @@ fn print_area(one: &Sweep, all: bool) {
     );
     for material in &one.recolourable {
         if all {
-            material.dump();
+            println!("{}", material.dump());
             println!();
         } else {
             println!("{}", material.line());
@@ -329,45 +329,48 @@ struct One {
 }
 
 impl One {
-    /// The full dump: everything the model reads and what it does.
-    fn dump(&self) {
-        println!("{}", self.path);
-        println!("  shader: {}", self.shader);
-        println!(
-            "  recolourable{}",
-            if self.skin {
-                ", with the skin saturation rule"
-            } else {
-                ""
-            }
-        );
+    /// The full dump: everything the model reads and what it does, as text so
+    /// it can be pinned by a test as well as printed.
+    fn dump(&self) -> String {
+        let mut lines = vec![
+            self.path.clone(),
+            format!("  shader: {}", self.shader),
+            format!(
+                "  recolourable{}",
+                if self.skin {
+                    ", with the skin saturation rule"
+                } else {
+                    ""
+                }
+            ),
+        ];
         for (i, palette) in self.palettes.iter().enumerate() {
-            println!(
+            lines.push(format!(
                 "  palette {}: hue {:+.4} turns, saturation {:+.4}, brightness {:+.4}, contrast {:+.4}",
                 i + 1,
                 palette.hue,
                 palette.saturation,
                 palette.brightness,
                 palette.contrast
-            );
-            println!(
+            ));
+            lines.push(format!(
                 "             specular {:?}, metallic specular {:?}",
                 palette.specular, palette.metallic_specular
-            );
+            ));
         }
-        println!("  diffuse: {}", self.diffuse_path);
-        self.map_line(
+        lines.push(format!("  diffuse: {}", self.diffuse_path));
+        lines.push(self.map_line(
             "palette map",
             &self.palette_path,
             &self.palette_candidates,
             self.palette_map_size,
-        );
-        self.map_line(
+        ));
+        lines.push(self.map_line(
             "mask map",
             &self.mask_path,
             &self.mask_candidates,
             self.mask_size,
-        );
+        ));
         if let Some((width, height)) = self.palette_map_size {
             let colours: Vec<String> = self
                 .palette_colours
@@ -379,51 +382,55 @@ impl One {
                     )
                 })
                 .collect();
-            println!(
+            lines.push(format!(
                 "  palette map {width}x{height}, left to right: {}",
                 colours.join(", ")
-            );
+            ));
         }
         let (Some((mask_width, mask_height)), Some(measured)) = (self.mask_size, &self.measured)
         else {
-            println!("  cannot measure the shift: the diffuse or the mask is not readable");
-            self.doubts_line();
-            return;
+            lines.push(
+                "  cannot measure the shift: the diffuse or the mask is not readable".to_string(),
+            );
+            lines.push(self.doubts_line());
+            return lines.join("\n");
         };
         let texels = measured.texels.max(1) as f64;
-        match self.diffuse_size {
+        lines.push(match self.diffuse_size {
             Some((width, height)) => {
-                println!("  diffuse {width}x{height}, mask {mask_width}x{mask_height}")
+                format!("  diffuse {width}x{height}, mask {mask_width}x{mask_height}")
             }
-            None => println!("  mask {mask_width}x{mask_height}"),
-        }
+            None => format!("  mask {mask_width}x{mask_height}"),
+        });
         let [r, g, b, a] = measured.mask;
-        println!(
+        lines.push(format!(
             "  mask channels, min/mean/max: r {}/{}/{}, g {}/{}/{}, b {}/{}/{}, a {}/{}/{}",
             r.min, r.mean, r.max, g.min, g.mean, g.max, b.min, b.mean, b.max, a.min, a.mean, a.max
-        );
+        ));
         for (i, covered) in measured.covered.iter().enumerate() {
-            println!(
+            lines.push(format!(
                 "  palette {} covers {covered} texels ({:.1}%)",
                 i + 1,
                 *covered as f64 * 100.0 / texels
-            );
+            ));
         }
-        println!(
+        lines.push(format!(
             "  mean hue of the covered texels: {:.0}° -> {:.0}°",
             measured.before_degrees, measured.after_degrees
-        );
+        ));
         for example in &measured.examples {
             let (x, y) = example.at;
-            println!(
+            lines.push(format!(
                 "    ({x},{y}) mask {:?} rgb {:?} -> {:?}",
                 example.mask, example.before, example.after
-            );
+            ));
         }
-        self.doubts_line();
-        println!(
+        lines.push(self.doubts_line());
+        lines.push(
             "  [verify] the palette's numbers as offsets, the mask's red and blue, and the palette map's left-to-right order are read from KJK's field names, not from a decoded shader."
+                .to_string(),
         );
+        lines.join("\n")
     }
 
     /// One line for the area sweep: what the mask covers and the hue it gives,
@@ -479,12 +486,12 @@ impl One {
         doubts
     }
 
-    fn doubts_line(&self) {
+    fn doubts_line(&self) -> String {
         let doubts = self.doubts();
         if doubts.is_empty() {
-            println!("  no doubt: the mask applies, reads red and blue, and the palettes shift");
+            "  no doubt: the mask applies, reads red and blue, and the palettes shift".to_string()
         } else {
-            println!("  to look at: {}", doubts.join("; "));
+            format!("  to look at: {}", doubts.join("; "))
         }
     }
 
@@ -494,11 +501,13 @@ impl One {
         path: &Option<String>,
         candidates: &[String],
         decoded: Option<(u32, u32)>,
-    ) {
+    ) -> String {
         match (path, decoded) {
-            (Some(path), Some((width, height))) => println!("  {what}: {path} ({width}x{height})"),
-            (Some(path), None) => println!("  {what}: {path} (not decodable)"),
-            (None, _) => println!(
+            (Some(path), Some((width, height))) => {
+                format!("  {what}: {path} ({width}x{height})")
+            }
+            (Some(path), None) => format!("  {what}: {path} (not decodable)"),
+            (None, _) => format!(
                 "  {what}: not in the install (looked for {})",
                 candidates.join(", ")
             ),
@@ -655,7 +664,8 @@ mod tests {
   <input><semantic>DiffuseMap</semantic><type>texture</type><value>\art\x_d</value></input>
   <input><semantic>PaletteMap</semantic><type>texture</type><value>\art\x_h</value></input>
   <input><semantic>PaletteMaskMap</semantic><type>texture</type><value>\art\x_m</value></input>
-  <input><semantic>palette1</semantic><type>vector4</type><value>0.5, 0, 0, 0</value></input>
+  <input><semantic>palette1</semantic><type>vector4</type><value>0, 0, 0, 0</value></input>
+  <input><semantic>palette2</semantic><type>vector4</type><value>0.5, 0, 0, 0</value></input>
 </Material>";
 
     fn installed() -> Map {
@@ -696,5 +706,71 @@ mod tests {
         };
         assert_eq!(one.line(), twice.line());
         assert_eq!(one.doubts(), twice.doubts());
+    }
+
+    /// The whole dump of `RECOLOURABLE` with its three textures installed,
+    /// exactly as `tor palette` prints it. A change to the wording, the order
+    /// or a number has to be made here too, deliberately: a sweep reuses one
+    /// probe per material, and this is what keeps that from changing what a
+    /// reader sees.
+    const DUMP: &str = "\
+resources/art/x.mat
+  shader: Garment
+  recolourable
+  palette 1: hue +0.0000 turns, saturation +0.0000, brightness +0.0000, contrast +0.0000
+             specular [1.0, 1.0, 1.0], metallic specular [1.0, 1.0, 1.0]
+  palette 2: hue +0.5000 turns, saturation +0.0000, brightness +0.0000, contrast +0.0000
+             specular [1.0, 1.0, 1.0], metallic specular [1.0, 1.0, 1.0]
+  diffuse: resources/art/x_d.dds
+  palette map: resources/art/x_h.dds (2x1)
+  mask map: resources/art/x_m.dds (1x1)
+  palette map 2x1, left to right: 0.00: rgb(255,0,0) hue 0°, 0.25: rgb(255,0,0) hue 0°, 0.50: rgb(255,0,0) hue 0°, 0.75: rgb(255,0,0) hue 0°, 1.00: rgb(255,0,0) hue 0°
+  diffuse 2x2, mask 1x1
+  mask channels, min/mean/max: r 0/0/0, g 0/0/0, b 255/255/255, a 255/255/255
+  palette 1 covers 0 texels (0.0%)
+  palette 2 covers 4 texels (100.0%)
+  mean hue of the covered texels: 0° -> 180°
+    (0,0) mask [0, 0, 255, 255] rgb [255, 0, 0] -> [0, 255, 255]
+    (1,0) mask [0, 0, 255, 255] rgb [255, 0, 0] -> [0, 255, 255]
+    (0,1) mask [0, 0, 255, 255] rgb [255, 0, 0] -> [0, 255, 255]
+    (1,1) mask [0, 0, 255, 255] rgb [255, 0, 0] -> [0, 255, 255]
+  to look at: mask covers every texel
+  [verify] the palette's numbers as offsets, the mask's red and blue, and the palette map's left-to-right order are read from KJK's field names, not from a decoded shader.";
+
+    #[test]
+    fn the_dump_of_a_recolourable_material_is_pinned() {
+        let files = installed();
+        let Probe::Recoloured(one) = probe(&files, "resources/art/x.mat") else {
+            panic!("a recolourable material");
+        };
+        assert_eq!(one.dump(), DUMP);
+    }
+
+    #[test]
+    fn the_dump_names_a_missing_mask_and_stops_before_the_verify_line() {
+        // The same material without its mask texture.
+        let files = Map::default()
+            .file("resources/art/x.mat", RECOLOURABLE)
+            .file("resources/art/x_d.dds", dds(2, 2, [255, 0, 0, 255]))
+            .file("resources/art/x_h.dds", dds(2, 1, [255, 0, 0, 255]));
+        let Probe::Recoloured(one) = probe(&files, "resources/art/x.mat") else {
+            panic!("a recolourable material");
+        };
+        let text = one.dump();
+        assert!(
+            text.contains(
+                "  mask map: not in the install (looked for resources/art/x_m.dds, resources/x_m.dds)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("  cannot measure the shift: the diffuse or the mask is not readable"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  to look at: mask map not in the install"),
+            "{text}"
+        );
+        assert!(!text.contains("[verify]"), "{text}");
     }
 }
