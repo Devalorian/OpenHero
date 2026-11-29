@@ -452,3 +452,285 @@ mod tests {
         assert_eq!(modifier(18), 4);
     }
 }
+
+// ---------------------------------------------------------------------
+// The character sheet's numbers
+// ---------------------------------------------------------------------
+
+/// A rating's conversion to a percentage: the share it approaches (`cap`,
+/// as a fraction of 1) and the divisor the level's rating is divided by
+/// ([`diminishing`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Curve {
+    pub cap: f32,
+    pub divisor: f32,
+}
+
+/// The curves and constants of one level cap.
+///
+/// Two caps are measured widely enough to use: 50, the original formulas,
+/// and 75, the 7.0 set. They hold at their own cap only; between caps the
+/// game mixes the two sets and the mix is not known here, so
+/// [`for_cap`](Curves::for_cap) takes the nearer set and a level in between
+/// is [verify]. A divisor is "rating per 1% at that level", as the
+/// community's formula lists put it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Curves {
+    pub accuracy: Curve,
+    pub crit: Curve,
+    pub crit_from_mastery: Curve,
+    pub surge: Curve,
+    pub alacrity: Curve,
+    pub defence: Curve,
+    pub shield: Curve,
+    pub absorb: Curve,
+    pub health_per_endurance: f32,
+    pub base_health: f32,
+    /// [`armour_reduction`]'s two constants at this cap.
+    pub armour_per_level: f32,
+    pub armour_constant: f32,
+}
+
+impl Curves {
+    /// The original formulas, valid at level 50.
+    pub fn level_50() -> Curves {
+        let c = |cap, divisor| Curve { cap, divisor };
+        Curves {
+            accuracy: c(0.3, 0.55),
+            crit: c(0.3, 0.45),
+            crit_from_mastery: c(0.3, 2.5),
+            surge: c(0.3, 0.11),
+            alacrity: c(0.3, 0.55),
+            defence: c(0.3, 0.55),
+            shield: c(0.5, 0.32),
+            absorb: c(0.5, 0.18),
+            health_per_endurance: 10.0,
+            base_health: 2_500.0,
+            armour_per_level: 240.0,
+            armour_constant: 800.0,
+        }
+    }
+
+    /// The 7.0 formulas, valid at level 75.
+    pub fn level_75() -> Curves {
+        let c = |cap, divisor| Curve { cap, divisor };
+        Curves {
+            accuracy: c(0.3, 2.015),
+            crit: c(0.3, 1.503),
+            crit_from_mastery: c(0.2, 8.43),
+            surge: c(0.3, 1.503),
+            alacrity: c(0.3, 2.015),
+            defence: c(0.3, 2.125),
+            shield: c(0.5, 1.279),
+            absorb: c(0.5, 1.066),
+            health_per_endurance: 14.0,
+            // 52,295 maximum health at 900 Endurance, less 900 x 14.
+            base_health: 39_695.0,
+            armour_per_level: 0.0,
+            armour_constant: 26_975.0,
+        }
+    }
+
+    /// The nearer measured set for a level cap: 50 up to 62, 75 above it.
+    /// The split is [verify]: the game mixes levels 51-74 in a way this does
+    /// not reproduce.
+    pub fn for_cap(cap: u8) -> Curves {
+        if cap <= 62 {
+            Curves::level_50()
+        } else {
+            Curves::level_75()
+        }
+    }
+
+    /// One rating's percentage at `level`, the base every character has
+    /// taken out (add it back where the sheet's base applies).
+    pub fn percent(&self, curve: Curve, rating: f32, level: u8) -> f32 {
+        diminishing(rating, level, curve.cap, curve.divisor, 20)
+    }
+}
+
+/// Damage each point of Mastery, of Power and of Force or tech power adds,
+/// and the same for healing: linear, with no diminishing returns.
+pub const DAMAGE_PER_MASTERY: f32 = 0.2;
+pub const DAMAGE_PER_POWER: f32 = 0.23;
+pub const HEALING_PER_MASTERY: f32 = 0.14;
+pub const HEALING_PER_POWER: f32 = 0.17;
+
+/// Bonus damage, as the character sheet shows it and an ability's
+/// coefficient multiplies.
+pub fn bonus_damage(mastery: f32, power: f32, force_power: f32) -> f32 {
+    mastery.max(0.0) * DAMAGE_PER_MASTERY
+        + power.max(0.0) * DAMAGE_PER_POWER
+        + force_power.max(0.0) * DAMAGE_PER_POWER
+}
+
+/// Bonus healing: the same shape with the healing coefficients (Mastery
+/// adds less to a heal than to a blow).
+pub fn bonus_healing(mastery: f32, power: f32, force_power: f32) -> f32 {
+    mastery.max(0.0) * HEALING_PER_MASTERY
+        + power.max(0.0) * HEALING_PER_POWER
+        + force_power.max(0.0) * HEALING_PER_POWER
+}
+
+/// A character's ratings, as gear and buffs give them.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Ratings {
+    pub level: u8,
+    pub mastery: f32,
+    pub power: f32,
+    /// Force or tech power, whichever the class's attacks read.
+    pub force_power: f32,
+    pub endurance: f32,
+    pub crit: f32,
+    pub surge: f32,
+    pub accuracy: f32,
+    pub alacrity: f32,
+    pub defence: f32,
+    pub shield: f32,
+    pub absorb: f32,
+    pub armour: f32,
+}
+
+/// The character sheet's derived numbers: everything its attacks' formula
+/// takes, so a blow need not know where any of it came from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sheet {
+    pub level: u8,
+    pub bonus_damage: f32,
+    pub bonus_healing: f32,
+    pub max_health: f32,
+    /// Chance to hit with an ability (Force and tech attacks start at 100%,
+    /// the free basic attack at 90%: this is the 100% one).
+    pub accuracy_percent: f32,
+    pub crit_percent: f32,
+    /// What a critical adds, percent (50 is half again).
+    pub surge_percent: f32,
+    pub alacrity_percent: f32,
+    pub defence_percent: f32,
+    pub shield_percent: f32,
+    pub absorb_percent: f32,
+    pub damage_reduction_percent: f32,
+    /// Alacrity as a pace in whole percent, for [`crate::combat::paced`].
+    pub pace_percent: u16,
+}
+
+/// The bases every character has before any rating: 100% on an ability, 5%
+/// critical chance, +50% critical, 5% defence. Shield and absorb start at
+/// nothing without a generator, which is the wearer's gear, not a curve.
+pub const BASE_ACCURACY: f32 = 100.0;
+pub const BASE_CRIT: f32 = 5.0;
+pub const BASE_SURGE: f32 = 50.0;
+pub const BASE_DEFENCE: f32 = 5.0;
+
+/// The sheet for `ratings` under `curves`.
+pub fn sheet(ratings: &Ratings, curves: &Curves) -> Sheet {
+    let level = ratings.level.max(1);
+    let alacrity = curves.percent(curves.alacrity, ratings.alacrity, level);
+    Sheet {
+        level,
+        bonus_damage: bonus_damage(ratings.mastery, ratings.power, ratings.force_power),
+        bonus_healing: bonus_healing(ratings.mastery, ratings.power, ratings.force_power),
+        max_health: curves.base_health + ratings.endurance.max(0.0) * curves.health_per_endurance,
+        accuracy_percent: BASE_ACCURACY + curves.percent(curves.accuracy, ratings.accuracy, level),
+        crit_percent: BASE_CRIT
+            + curves.percent(curves.crit, ratings.crit, level)
+            + curves.percent(curves.crit_from_mastery, ratings.mastery, level),
+        surge_percent: BASE_SURGE + curves.percent(curves.surge, ratings.surge, level),
+        alacrity_percent: alacrity,
+        defence_percent: BASE_DEFENCE + curves.percent(curves.defence, ratings.defence, level),
+        shield_percent: curves.percent(curves.shield, ratings.shield, level),
+        absorb_percent: curves.percent(curves.absorb, ratings.absorb, level),
+        damage_reduction_percent: armour_reduction(
+            ratings.armour,
+            level,
+            curves.armour_per_level,
+            curves.armour_constant,
+        ),
+        pace_percent: (100.0 + alacrity).round().clamp(1.0, 65_535.0) as u16,
+    }
+}
+
+#[cfg(test)]
+mod sheet_tests {
+    use super::*;
+
+    #[test]
+    fn the_level_75_alacrity_curve_reaches_the_published_tiers() {
+        // 1,214 rating is the first 1.4 s global cooldown; 3,206 the first
+        // 1.3 s. The curve is the one the community's stat equations give.
+        let c = Curves::level_75();
+        let at = |rating| c.percent(c.alacrity, rating, 75);
+        assert!((at(1_214.0) - 7.15).abs() < 0.05, "{}", at(1_214.0));
+        assert!((at(3_206.0) - 15.38).abs() < 0.05, "{}", at(3_206.0));
+        assert!(at(1_213.0) < 7.15);
+        assert!(at(0.0) == 0.0);
+    }
+
+    #[test]
+    fn bonus_damage_and_healing_are_linear() {
+        assert_eq!(bonus_damage(250.0, 60.0, 0.0), 63.8);
+        assert_eq!(bonus_damage(0.0, 0.0, 100.0), 23.0);
+        assert_eq!(bonus_healing(250.0, 60.0, 0.0), 45.2);
+        assert_eq!(bonus_healing(0.0, 0.0, 100.0), 17.0);
+        // Negative ratings (a debuff) never subtract damage.
+        assert_eq!(bonus_damage(-500.0, 0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn an_ungeared_level_fifty_has_the_bases() {
+        let c = Curves::level_50();
+        let s = sheet(
+            &Ratings {
+                level: 50,
+                endurance: 225.0,
+                ..Ratings::default()
+            },
+            &c,
+        );
+        assert_eq!(s.accuracy_percent, 100.0);
+        assert_eq!(s.crit_percent, 5.0);
+        assert_eq!(s.surge_percent, 50.0);
+        assert_eq!(s.defence_percent, 5.0);
+        assert_eq!(s.shield_percent, 0.0);
+        assert_eq!(s.alacrity_percent, 0.0);
+        assert_eq!(s.pace_percent, 100);
+        assert_eq!(s.max_health, 2_500.0 + 2_250.0);
+        assert_eq!(s.bonus_damage, 0.0);
+    }
+
+    #[test]
+    fn ratings_raise_the_sheet_without_passing_the_caps() {
+        let c = Curves::level_50();
+        let bare = sheet(&Ratings::default(), &c);
+        let geared = sheet(
+            &Ratings {
+                level: 50,
+                mastery: 1_000.0,
+                crit: 400.0,
+                surge: 200.0,
+                accuracy: 300.0,
+                alacrity: 400.0,
+                defence: 300.0,
+                shield: 400.0,
+                absorb: 300.0,
+                armour: 3_000.0,
+                ..Ratings::default()
+            },
+            &c,
+        );
+        for (low, high, cap) in [
+            (bare.crit_percent, geared.crit_percent, 5.0 + 30.0 + 30.0),
+            (bare.surge_percent, geared.surge_percent, 80.0),
+            (bare.accuracy_percent, geared.accuracy_percent, 130.0),
+            (bare.defence_percent, geared.defence_percent, 35.0),
+            (bare.shield_percent, geared.shield_percent, 50.0),
+            (bare.absorb_percent, geared.absorb_percent, 50.0),
+        ] {
+            assert!(high > low, "{high} > {low}");
+            assert!(high <= cap + 1e-3, "{high} within {cap}");
+        }
+        assert!(geared.damage_reduction_percent > 0.0);
+        assert!(geared.alacrity_percent > 0.0);
+        assert!(geared.pace_percent > 100);
+    }
+}

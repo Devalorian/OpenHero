@@ -54,14 +54,15 @@ and is not counted as finished until someone has looked:
 | 1 | **Walk the Republic ship** | ~80% | Area and rooms read and checked on the Jedi Knight ship, placements turned as the files say, and the ship assembled in the viewer with its parts' own materials: each piece's `.mat` gives its diffuse texture, gloss, cut-outs, two-sided faces, unlit glow, its packed rotation map as a normal map and, where it recolours, its palette's hues over the mask the game stores ([verify]: applied, but not yet compared with the game's own art), each file decoded once and never stored, and a material the install lacks is named in the log. `tor palette` prints any recolourable material's numbers, mask and resulting hue headlessly; `--area` does the same for every recolourable material an area places and `--areas` for every area the install names, one line each and the doubtful ones named once at the end, so the palette model can be checked against real art across the whole game. It can be walked: `swtor_world::collision` reads every placed model's own triangles as the area's solid geometry, and moves the player as a capsule that steps up 0.45 m, stands on slopes up to 45 degrees, slides along walls, falls with gravity and jumps; the camera's boom pulls in to the first wall behind the character and becomes first person when there is no room. All of it is maths over triangles, tested on synthetic ones without a window, and `tor walk` walks the same collision from the arrival point headlessly. Left: the walk itself checked against the game — the capsule's numbers and whether SWTOR's own collision proxies differ from the drawn meshes are [verify]. Terrain heightmaps belong with it later. |
 | 2 | **Meet the ship's droid** | ~70% | In part. The conversation is found by name, started from the quest log, played node to node with choices on the response wheel, and voiced from the install's own bank. The ship's NPCs stand at their spawner anchors and wear real heads resolved from their own records, textured from their materials. The camera films the scene from the conversation's own data: each line's instruction cuts to a mark of its stage or pans to one over its seconds, with the stage placed by the player's own actor mark. Left: FaceFX lip sync (reader and probe in place, the face not yet posed), and the droid's own body rather than a stand-in. |
 | 3 | **The player character** | ~40% | In part. An original mannequin on the game's own humanoid skeleton plays the install's own idle and walk clips, and appearance records resolve a body type, slots, mesh and material from the install. A head's palette hues are applied when its material is decoded, the same way a prop's are ([verify] against real art). Left: body and armour assembled from parts. |
-| 4 | **One fight on the Esseles** | ~20% | Not started as a slice. The ground it needs is there: the deterministic sim, `sim::resolve` as SWTOR rolls attacks, and abilities' cooldowns, costs, range and direct damage read from the game's own objects as they are asked for (`swtor_world::abilities`, `tor ability`). Left: the rest of the combat numbers, abilities built from that data in the sim, an encounter and its arena. |
+| 4 | **One fight on the Esseles** | ~30% | Not started as a slice. The ground it needs is there: the deterministic sim, `sim::resolve` as SWTOR rolls attacks, and abilities' cooldowns, costs, range and direct damage read from the game's own objects as they are asked for (`swtor_world::abilities`, `tor ability`). The rest of the numbers come from the install as well. The per-level standard damage and healing tables are read at the level an ability is trainable at — the `/<level>/<rank>` suffix of its own name, not the attacker's level — and the game's damage, healing, bonus-damage and bonus-healing formulas turn a character's ratings into the sheet they take (`swtor_prep::stats`); alacrity shortens the global cooldown in the tenth-of-a-second steps the published thresholds imply; an over-time total divides exactly across its ticks; and a healer's threat is half the healing, split over the fight (`swtor_prep::combat`). `tor combat` prints all of it from your install, every key of each table included, so the one guess left — which key an attacker uses — can be settled against a tooltip. Left: abilities built from that data in the sim, an encounter and its arena. |
 | 5 | **The whole Esseles, then the Black Talon** | 0% | Not started; it sits on the four slices above. |
 
 Next up, in the order [`docs/DESIGN.md`](docs/DESIGN.md#queue) gives:
-the rest of the faithful combat model — which standard-damage table key an attacker
-uses, bonus damage from stats, healing, damage over time, resources,
-alacrity tiers and threat — before the sim's abilities are built from
-that data.
+the sim's abilities built from the game's own numbers. The standard damage
+and healing tables, a character's bonus damage and healing, the alacrity
+tiers, damage over time and threat are read now; which standard-damage table
+key an attacker uses is left as a setting checked against your install, and
+then comes an encounter and its arena.
 
 | Classic camera, tab target | Action camera, reticle target |
 |---|---|
@@ -207,7 +208,15 @@ spawners wear a head, link to a conversation and are voiced, and `tor dds
 area's arrival point and prints where it ends up — its floor, how far it
 walked of what it planned and whether it fell — so collision is checked
 without the viewer. The
-last three take `--json` as well.
+last three take `--json` as well. `tor combat [<ability>]` prints the
+install's per-level standard damage and healing tables with every key, the
+key each kind of attacker reads (a `[verify]` setting in
+`data/combat/standard_keys.txt`, or `$OPENHERO_STANDARD_KEYS`) and where the
+alacrity tiers fall; with an ability named it prints the range that
+ability's own numbers come to at the level it is trained at. `tor ability
+--actions` prints every effect action a rank holds with its type and
+parameters, which is how a healing or over-time action is found on a real
+install.
 
 Creature spawners also get their own faces from your install, and one that
 resolves to no head is named in the log rather than left as a stand-in: an NPC's
@@ -270,7 +279,7 @@ only what it names. The format is read and tested
 | `play` | intents, classic and action cameras, tab and reticle targeting, hold-to-attack, one-button rotation |
 | `sim` | the deterministic world: abilities, global cooldown, casts, cooldowns, resources, buffs |
 | `swtor_world` | the install's own world without a window: spawners, appearances, materials and palettes, areas, conversations, model math — shared by `tor` and the viewer |
-| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `area`, `materials`, `spawners`, `coverage`, `palette`, `dds`, `cnv`, `str`, `ability`, `companions`, `motions`, `scan` |
+| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `area`, `materials`, `spawners`, `coverage`, `palette`, `dds`, `cnv`, `str`, `ability`, `combat`, `companions`, `motions`, `scan` |
 | `viewer` | the `openhero` window: everything above, drawn (Bevy) |
 
 Some pieces are adapted from [kjk](https://github.com/kjk-engine/kjk) (MIT).

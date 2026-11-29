@@ -20,10 +20,14 @@ abilities in `fmt_swtor::gom::known` (`docs/REFERENCES.md`):
 | maximum range, in units of 10 m | `max_range` |
 | the animation it plays | `animation` |
 | direct damage | its rank's damage actions (type 91): coefficient, standard-health share, amount modifier |
+| the standard-health amount it multiplies | the damage or healing table at the level the ability is trainable at (the `/<level>/<rank>` suffix), read by `swtor_world::combat` |
 
 `tor ability <abl.…|short name|id>` prints all of it for one ability, and
 `--json` prints the same numbers for a script or a diff between two patches;
-its animation is the key a motion is bound by (see below).
+its animation is the key a motion is bound by (see below). `tor combat
+<abl.…|short name|id>` goes one step further: it reads the standard-health
+table at the ability's trainable level and prints the range its numbers come
+to, with a character's bonus damage added in.
 Nothing is copied into the repo, and no test holds game data: the reader's
 tests build their own records.
 
@@ -35,8 +39,16 @@ numbers above were. The catalog does not guess them:
 - an ability's class and discipline;
 - whether it is instant, cast, channelled or passive;
 - its tooltip text, which is where an effect's shape is said in words;
-- which standard-damage table key an attacker uses (already on the queue in
-  `docs/DESIGN.md`).
+- a healing or damage-over-time action's type number. The reader keeps every
+  action a rank holds with all its parameters, and `tor ability <name>
+  --actions` prints them, so one that heals is found by reading an ability
+  that does, then named in `fmt_swtor::gom::known::ActionKinds`. Until then no
+  action is claimed as a heal rather than read as damage;
+- which standard-damage table key an attacker uses. The install's tables hold
+  ten keys and no record says whose they are, so this is a setting
+  (`data/combat/standard_keys.txt`, `$OPENHERO_STANDARD_KEYS`) instead of a
+  constant, and `tor combat` prints every key at the levels abilities train
+  at so one tooltip settles it.
 
 The umbrella groups of `docs/DESIGN.md` §16 are filled in from these once they
 are known, by our own classification of what the fields say — never by a

@@ -1111,3 +1111,166 @@ mod tests {
         assert!(a.finished());
     }
 }
+
+// ---------------------------------------------------------------------
+// Alacrity: the global cooldown's own steps
+// ---------------------------------------------------------------------
+
+/// The global cooldown before alacrity, in milliseconds.
+pub const BASE_GCD: Ms = 1_500;
+
+/// A time shortened by alacrity given as a percentage (`7.15` is 7.15%):
+/// `ms × 100 ÷ (100 + alacrity)`, to the nearest millisecond. SWTOR divides
+/// by the speed rather than subtracting a share, so 10% alacrity is 90.9% of
+/// the time, not 90%. Negative alacrity (a debuff) slows nothing here.
+pub fn paced_by(ms: Ms, alacrity_percent: f32) -> Ms {
+    if alacrity_percent <= 0.0 {
+        return ms;
+    }
+    let pace = 100.0 + f64::from(alacrity_percent);
+    (ms as f64 * 100.0 / pace).round() as Ms
+}
+
+/// A time rounded up to the next tenth of a second: the step the global
+/// cooldown moves in.
+pub fn tenths(ms: Ms) -> Ms {
+    ms.div_ceil(100) * 100
+}
+
+/// The global cooldown at an alacrity percentage, as the game shows it: the
+/// shortened 1.5 s, rounded up to the next tenth of a second.
+///
+/// [verify] that the global cooldown steps in tenths at all; it is what the
+/// published thresholds imply. 7.143% alacrity is the first that reaches
+/// 1.4 s, 15.385% the first that reaches 1.3 s, and 25% reaches 1.2 s.
+pub fn gcd_with_alacrity(alacrity_percent: f32) -> Ms {
+    let paced = BASE_GCD as f64 * 100.0 / (100.0 + f64::from(alacrity_percent.max(0.0)));
+    // A hair under, so a rating that lands exactly on a tier stays on it
+    // through the division's rounding.
+    (((paced - 1e-6) / 100.0).ceil() * 100.0) as Ms
+}
+
+/// The global cooldown at the sim's whole-percent pace (`100` is none): the
+/// same step, so a pace of 108 is the first that reaches 1.4 s.
+pub fn gcd_at_pace(pace_percent: u32) -> Ms {
+    gcd_with_alacrity(pace_percent as f32 - 100.0)
+}
+
+/// The alacrity percentage at which the global cooldown first falls to
+/// `gcd` (`1_400` is 1.4 s).
+pub fn alacrity_for_gcd(gcd: Ms) -> f32 {
+    if gcd == 0 {
+        return 0.0;
+    }
+    100.0 * (BASE_GCD as f32 / gcd as f32 - 1.0)
+}
+
+/// One tick's share of a total dealt over `ticks` ticks: the game divides an
+/// over-time effect's total evenly, so the parts are whole hundredths and
+/// [`spread`] gives the leftover to the last one.
+pub fn per_tick(total: Centi, ticks: u32) -> Centi {
+    if ticks == 0 {
+        return total;
+    }
+    total.div_euclid(i64::from(ticks))
+}
+
+/// `total` split into `ticks` ticks that add back up exactly: each gets
+/// [`per_tick`], and the last takes the remainder.
+pub fn spread(total: Centi, ticks: u32) -> Vec<Centi> {
+    if ticks == 0 {
+        return vec![total];
+    }
+    let each = per_tick(total, ticks);
+    let mut out = vec![each; ticks as usize];
+    if let Some(last) = out.last_mut() {
+        *last += total - each * i64::from(ticks);
+    }
+    out
+}
+
+impl Threat {
+    /// Threat for healing `healed` (hundredths), split evenly among the
+    /// `enemies` fighting the healed character: SWTOR gives a healer half
+    /// threat per point healed, divided over everyone in the fight [verify
+    /// the share and the division].
+    pub fn heal(
+        &mut self,
+        rules: &ThreatRules,
+        who: Id,
+        healed: Centi,
+        tank: bool,
+        enemies: usize,
+    ) {
+        let enemies = enemies.max(1) as i64;
+        let mut threat = healed * rules.per_heal / 100 / enemies;
+        if tank {
+            threat = threat * rules.tank_stance / 100;
+        }
+        self.add(who, threat);
+    }
+}
+
+#[cfg(test)]
+mod alacrity_tests {
+    use super::*;
+
+    #[test]
+    fn the_gcd_steps_in_tenths() {
+        // The published thresholds: each tier's first rating.
+        assert_eq!(gcd_with_alacrity(7.15), 1_400);
+        assert_eq!(gcd_with_alacrity(7.14), 1_500);
+        assert_eq!(gcd_with_alacrity(15.39), 1_300);
+        assert_eq!(gcd_with_alacrity(15.38), 1_400);
+        assert_eq!(gcd_with_alacrity(25.0), 1_200);
+        assert_eq!(gcd_with_alacrity(0.0), 1_500);
+        assert_eq!(gcd_with_alacrity(-5.0), 1_500, "a slow never slows the gcd");
+        // A whole-percent pace reaches 1.4 s at 108, the first whole
+        // percent past the 7.143% tier.
+        assert_eq!(gcd_at_pace(107), 1_500);
+        assert_eq!(gcd_at_pace(108), 1_400);
+        assert_eq!(gcd_at_pace(125), 1_200);
+    }
+
+    #[test]
+    fn the_tier_rating_comes_back_out() {
+        for gcd in [1_500, 1_400, 1_300, 1_200] {
+            let alacrity = alacrity_for_gcd(gcd);
+            // A hair past the boundary: the rating it reports is the step's
+            // exact edge, and a step is a discontinuity in floating point.
+            assert_eq!(gcd_with_alacrity(alacrity + 0.001), gcd, "{gcd}");
+            if gcd > 1_500 {
+                assert_eq!(gcd_with_alacrity(alacrity), gcd, "{gcd}");
+            }
+        }
+        assert!(alacrity_for_gcd(1_400) > 7.14 && alacrity_for_gcd(1_400) < 7.15);
+    }
+
+    #[test]
+    fn paced_times_divide_by_the_speed() {
+        assert_eq!(paced_by(1_500, 0.0), 1_500);
+        assert_eq!(paced_by(1_500, 10.0), 1_364, "90.9%, not 90%");
+        assert_eq!(paced_by(2_000, 25.0), 1_600);
+        assert_eq!(tenths(1_201), 1_300);
+        assert_eq!(tenths(1_200), 1_200);
+    }
+
+    #[test]
+    fn ticks_add_back_up() {
+        assert_eq!(per_tick(1_000, 4), 250);
+        assert_eq!(spread(1_000, 3), vec![333, 333, 334]);
+        assert_eq!(spread(999, 1), vec![999]);
+        assert_eq!(spread(500, 0), vec![500]);
+        assert_eq!(spread(1_000, 4).iter().sum::<i64>(), 1_000);
+    }
+
+    #[test]
+    fn healing_makes_half_threat_divided_over_the_fight() {
+        let rules = ThreatRules::default();
+        let mut t = Threat::default();
+        t.heal(&rules, 1, 1_000, false, 2);
+        assert_eq!(t.of(1), 250, "half of 1,000, split two ways");
+        t.heal(&rules, 2, 1_000, true, 1);
+        assert_eq!(t.of(2), 1_250, "a tank's stance multiplies its threat");
+    }
+}

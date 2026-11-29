@@ -139,6 +139,40 @@ pub fn ability_damage(
     (raw * 100.0).round() as Centi
 }
 
+/// An ability's healing before the roll, from its numbers in the game's
+/// data: coefficient x bonus healing + standard-health share x standard
+/// health. A heal has no amount modifier and no weapon, so the damage
+/// formula's other terms do not apply. `roll` picks between the share's
+/// minimum and maximum, 0..=1000. [verify] the formula against the game.
+pub fn ability_healing(
+    coefficient: f32,
+    standard_health_min: f32,
+    standard_health_max: f32,
+    bonus_healing: f32,
+    standard_health: f32,
+    roll: i32,
+) -> Centi {
+    let share = standard_health_min
+        + (standard_health_max - standard_health_min) * (roll.clamp(0, 1000) as f32 / 1000.0);
+    ((coefficient * bonus_healing + share * standard_health) * 100.0).round() as Centi
+}
+
+/// A character sheet ([`swtor_prep::stats::Sheet`]) as the percentages an
+/// attack's resolution reads, in per mille.
+pub fn stats_from_sheet(sheet: &swtor_prep::stats::Sheet) -> Stats {
+    let per_mille = |percent: f32| (percent * 10.0).round() as i32;
+    Stats {
+        accuracy: per_mille(sheet.accuracy_percent),
+        defence: per_mille(sheet.defence_percent),
+        resist: 0,
+        crit: per_mille(sheet.crit_percent),
+        surge: per_mille(sheet.surge_percent),
+        shield: per_mille(sheet.shield_percent),
+        absorb: per_mille(sheet.absorb_percent),
+        armour: per_mille(sheet.damage_reduction_percent),
+    }
+}
+
 /// A small, fast, seedable random number generator (SplitMix64). Its state
 /// is part of the world, so peers stay in step and replays repeat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -383,6 +417,34 @@ mod tests {
         let low = ability_damage(1.87, 0.167, 0.207, 0.01, 1000.0, 10000.0, 0);
         let high = ability_damage(1.87, 0.167, 0.207, 0.01, 1000.0, 10000.0, 1000);
         assert!(high > low);
+    }
+
+    #[test]
+    fn ability_healing_formula() {
+        // 1.8 x 500 bonus healing + 0.12..0.14 of 10,000 standard health.
+        let low = ability_healing(1.8, 0.12, 0.14, 500.0, 10_000.0, 0);
+        let high = ability_healing(1.8, 0.12, 0.14, 500.0, 10_000.0, 1000);
+        assert_eq!(low, 210_000);
+        assert_eq!(high, 230_000);
+        assert!(high > low);
+    }
+
+    #[test]
+    fn a_sheet_becomes_the_percentages_an_attack_reads() {
+        let sheet = swtor_prep::stats::sheet(
+            &swtor_prep::stats::Ratings {
+                level: 50,
+                crit: 400.0,
+                surge: 200.0,
+                ..swtor_prep::stats::Ratings::default()
+            },
+            &swtor_prep::stats::Curves::level_50(),
+        );
+        let stats = stats_from_sheet(&sheet);
+        assert_eq!(stats.accuracy, 1000);
+        assert_eq!(stats.defence, 50);
+        assert_eq!(stats.surge, (sheet.surge_percent * 10.0).round() as i32);
+        assert!(stats.crit > 50);
     }
 
     #[test]
