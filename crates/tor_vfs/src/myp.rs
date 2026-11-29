@@ -22,6 +22,10 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::fs::File;
+use std::path::Path;
+
+use memmap2::Mmap;
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"MYP\0");
 const ENTRY_LEN: usize = 34;
@@ -123,6 +127,26 @@ fn u32_at(b: &[u8], at: u64) -> Result<u32, Error> {
 }
 fn u64_at(b: &[u8], at: u64) -> Result<u64, Error> {
     Ok(u64::from_le_bytes(get(b, at)?))
+}
+
+/// A whole `.tor` mapped read-only, to read in place: a real archive is
+/// gigabytes, and opening one only needs its header and tables. `open`,
+/// `read` and `read_prefix` take the map as their `bytes`.
+pub fn map(path: &Path) -> std::io::Result<Mmap> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "empty file",
+        ));
+    }
+    // SAFETY: the map is read-only, and only read through. Another program
+    // changing the file while it is mapped is what could make a read fault:
+    // - Windows refuses to shrink or replace a mapped file, so the launcher's
+    //   patch fails rather than us (close OpenHero to patch).
+    // - Unix lets it; `Install::changed_on_disk` is how the game notices and
+    //   stops reading before it touches a shortened file.
+    unsafe { Mmap::map(&file) }
 }
 
 /// Every non-empty entry of an archive. Parses bytes only; `bytes` may be a
