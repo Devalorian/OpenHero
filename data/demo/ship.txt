@@ -1,0 +1,29 @@
+# The ship demo: milestones 1 and 2 in one command.
+#
+#   ./openhero --demo-ship
+#
+# from the repository root, or from the folder a release was unzipped into.
+#
+# Every line is `<key> <value>`; a `#` at the start comments a line out. A
+# variable already set in the environment wins over this file, so a one-off
+# change stays a prefix away:
+#
+#   OPENHERO_QUEST_STEP=1 ./openhero --demo-ship
+#
+# The area is the Jedi Knight's Republic ship, the conversation the ship's
+# droid's, started at the quest step where the droid has something to say.
+# The face is what `tor probe` asks about when it checks whether a drawn head
+# can be posed at all.
+area 4611686051284476033
+conversation cnv.location.companion_characters.multi.republic.c2n2.c2n2
+class jedi_knight
+quest_step 11
+face npc.companion.jedi_knight.t7
+
+# The two clips animate the player, the ship's NPCs and the droid's stand-in.
+# Their paths are hashed inside the install's archives, so only the install
+# can name them: add the two lines once, with a path or a 16-hex hash
+# (`tor ls <text> --names dict.txt` lists candidates), and they stay here.
+#
+# idle_clip <path or hash>
+# walk_clip <path or hash>

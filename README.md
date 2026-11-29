@@ -90,6 +90,26 @@ also animates the player, area NPCs and an original mannequin from real
 clips in your files: `OPENHERO_IDLE_CLIP=<path or hash>` and
 `OPENHERO_WALK_CLIP=<path or hash>`, or `OPENHERO_CLIP` for one clip used
 for both. Leave out `--demo` to play yourself.
+
+#### The ship demo: milestones 1 and 2 in one command
+
+`data/demo/ship.txt` keeps a demo's settings in one file, and
+
+```bash
+./openhero --demo-ship
+```
+
+plays the first two milestones: the Jedi Knight's Republic ship, the ship's
+droid's conversation opened at the quest step where the droid has something
+to say, and the Jedi Knight class. Each line is `<key> <value>`, and a
+variable already set in the environment wins over the file, so
+`OPENHERO_QUEST_STEP=1 ./openhero --demo-ship` steps back; `--preset <path>`
+reads another file. The one thing the file leaves for you is the two clips:
+their paths are hashed inside the install's archives, so only your install
+can name them. Add `idle_clip` and `walk_clip` once (a path or a 16-hex
+hash) and the player, the ship's NPCs and the droid's stand-in animate too;
+the viewer says so at startup until then.
+
 Bazzite and other immutable distributions need nothing installed: the
 build uses only the system's graphics, sound and input libraries.
 
@@ -229,7 +249,14 @@ bmaf`) names an actor rather than a head, and says so with the actor's own
 area's arrival point and prints where it ends up — its floor, how far it
 walked of what it planned and whether it fell — so collision is checked
 without the viewer. The
-last three take `--json` as well. `tor combat [<ability>]` prints the
+last three take `--json` as well. `tor probe [<area id>] [--preset
+data/demo/ship.txt] [--cnv <name>] [--out dir] [--names dict.txt]` runs a
+session's headless checks in one go — the area, its lighting and materials,
+an occlusion sweep, the walk, its spawners and coverage, its palette, and
+the preset's conversation and head — and writes each report to one folder
+(`tor-artifacts/demo` by default, `*.json` where the check takes `--json`)
+beside an `index.json` that names each file, its status and the demo's own
+command, so a session at the machine is short. `tor combat [<ability>]` prints the
 install's per-level standard damage and healing tables with every key, the
 key each kind of attacker reads (a `[verify]` setting in
 `data/combat/standard_keys.txt`, or `$OPENHERO_STANDARD_KEYS`) and where the
