@@ -220,10 +220,16 @@ impl PrototypeCatalog {
                 // `abl` names are indexed only when the ability reader asked
                 // for them: there are far more of them than of the rest, and
                 // the viewer and the area tools never look one up.
+                //
+                // Undotted names are the game's own tables —
+                // `cbtStandardDamageInfo`, `cbtArmorPerLevel` and the rest —
+                // which are asked for by their whole name, so they are kept
+                // whatever the bucket's kind prefix would say.
                 let wanted = matches!(
                     node.kind(),
                     "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv" | "stg"
-                ) || (abilities && node.kind() == "abl");
+                ) || (abilities && node.kind() == "abl")
+                    || !node.name.contains('.');
                 if !wanted {
                     continue;
                 }
