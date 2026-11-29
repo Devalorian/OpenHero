@@ -16,7 +16,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor lights <area id> [--json]     (what the area's files carry for lighting: its settings text, its rooms' properties, its models' texture coordinate sets and the material inputs not read yet)\n  tor lights --areas [--names dict.txt] [--json] (the same across every area the install names, each finding once with the areas it appears in; reads model material names only)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or a sweep round and up and down; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor walk <area id> [--steps n] [--heading deg] [--stride m] [--json] (the capsule walks from the arrival point; where it ends up; no window)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor ability <abl.…|short name|id> [--json] (one ability's cooldown, costs, range, animation and damage, from your install)\n  tor companions [--json] [--lang en-us] (the companion records your install names, with their on-screen names)\n  tor motions [--json] [--all] (every animation your install's abilities name, the abilities that play it and the motion bound to it)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor face <npc.… | head.gr2 | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path] [--json] (a head's fc_* bones and the actor's bones it lacks; loose files need no install)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor lights <area id> [--json]     (what the area's files carry for lighting: its settings text, its rooms' properties, its models' texture coordinate sets and the material inputs not read yet)\n  tor lights --areas [--names dict.txt] [--json] (the same across every area the install names, each finding once with the areas it appears in; reads model material names only)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or a sweep round and up and down; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor walk <area id> [--steps n] [--heading deg] [--stride m] [--json] (the capsule walks from the arrival point; where it ends up; no window)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor ability <abl.…|short name|id> [--json] [--actions] (one ability's cooldown, costs, range, animation and damage, from your install; --actions prints every effect action's type and parameters)\n  tor combat [<abl.…|short name|id>] [--level n] [--bonus n] [--json] (the install's standard damage and healing tables, the key each attacker reads and the alacrity tiers; with an ability, the range its numbers come to)\n  tor companions [--json] [--lang en-us] (the companion records your install names, with their on-screen names)\n  tor motions [--json] [--all] (every animation your install's abilities name, the abilities that play it and the motion bound to it)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor face <npc.… | head.gr2 | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path] [--json] (a head's fc_* bones and the actor's bones it lacks; loose files need no install)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
     );
     std::process::exit(2)
 }
@@ -58,7 +58,7 @@ fn dds(install: &Install, path: &str) {
 /// holds them, so the catalog behind the sim can be checked on a real game
 /// before anything is built on it. Nothing is printed from a table in the
 /// repo: every number here comes from the object it names.
-fn ability(install: &Install, spec: &str, as_json: bool) {
+fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool) {
     // The one walk that also indexes ability names; nothing else wants them.
     let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(install);
     let a = match swtor_world::abilities::find(install, &catalog, spec) {
@@ -146,6 +146,216 @@ fn ability(install: &Install, spec: &str, as_json: bool) {
             None => println!("  no motion: its record names no animation"),
         },
     }
+    if print_actions {
+        // Every action the rank holds, whatever it does, with its type and
+        // parameters: a healing or over-time action's type is found by
+        // reading an ability that does that, then named in `ActionKinds`.
+        match catalog.fields_by_name(install, &a.name) {
+            Ok(fields) => {
+                for (kind, count) in fmt_swtor::gom::known::action_types(&fields.fields) {
+                    println!("  action type {kind}: {count}");
+                }
+                for action in fmt_swtor::gom::known::actions(&fields.fields) {
+                    let params: Vec<String> = action
+                        .floats
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}"))
+                        .collect();
+                    println!("    type {}: {}", action.kind, params.join(" "));
+                }
+            }
+            Err(error) => eprintln!("{error}"),
+        }
+    }
+}
+
+/// The shipped [`Keys`](swtor_world::combat::Keys) setting, unless
+/// `$OPENHERO_STANDARD_KEYS` names another file: a broken one is reported and
+/// the shipped one used, as a broken settings file is elsewhere.
+fn standard_keys() -> swtor_world::combat::Keys {
+    const SHIPPED: &str = include_str!("../../../data/combat/standard_keys.txt");
+    let shipped = || swtor_world::combat::Keys::parse(SHIPPED).unwrap_or_default();
+    let Some(path) = std::env::var_os("OPENHERO_STANDARD_KEYS").map(std::path::PathBuf::from)
+    else {
+        return shipped();
+    };
+    swtor_world::combat::Keys::load(&path).unwrap_or_else(|error| {
+        eprintln!("{error}; using the shipped standard-damage keys");
+        shipped()
+    })
+}
+
+/// `tor combat [<ability>]`: the install's own standard damage and healing
+/// tables, the key each kind of attacker reads them with, and where the
+/// alacrity tiers fall; with an ability named, the range its own numbers come
+/// to at the level it is trainable at. Every number is the install's; the one
+/// setting that is ours says which key is whose, and the report prints every
+/// key so that can be settled by eye.
+fn combat(install: &Install, spec: Option<&str>, as_json: bool) {
+    use swtor_world::combat as numbers;
+    use swtor_world::combat::{Attacker, Kind};
+    let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(install);
+    let (tables, problems) = numbers::read_tables(install, &catalog);
+    for problem in &problems {
+        eprintln!("{problem}");
+    }
+    let keys = standard_keys();
+    let levels = tables.damage.levels();
+    let (first, last) = (
+        levels.first().copied().unwrap_or(0),
+        levels.last().copied().unwrap_or(0),
+    );
+    let value = |name: &str| {
+        std::env::args()
+            .skip_while(|a| a != name)
+            .nth(1)
+            .and_then(|v| v.parse::<f32>().ok())
+    };
+    let bonus = value("--bonus").unwrap_or(0.0);
+    let level = value("--level").unwrap_or(75.0).clamp(1.0, 100.0) as u8;
+    let ranks = [
+        swtor_prep::stats::NpcRank::Weak,
+        swtor_prep::stats::NpcRank::Standard,
+        swtor_prep::stats::NpcRank::Strong,
+        swtor_prep::stats::NpcRank::Elite,
+        swtor_prep::stats::NpcRank::Champion,
+        swtor_prep::stats::NpcRank::Boss,
+    ];
+
+    if let Some(spec) = spec {
+        let a = match swtor_world::abilities::find(install, &catalog, spec) {
+            Ok(a) => a,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1)
+            }
+        };
+        let damage = numbers::damage(&a, &tables, &keys, Attacker::Player, level, bonus);
+        let healing = numbers::healing(&a, &tables, &keys, Attacker::Player, level, bonus);
+        if as_json {
+            let row = |worked: &Result<numbers::Worked, String>| match worked {
+                Ok(w) => format!(
+                    "{{\"level\":{},\"key\":{},\"standard_health\":{},\"min\":{},\"max\":{}}}",
+                    w.level, w.key, w.standard_health, w.min, w.max
+                ),
+                Err(_) => "null".to_string(),
+            };
+            println!(
+                "{{\"name\":{},\"bonus\":{bonus},\"damage\":{},\"healing\":{}}}",
+                json::str(&a.name),
+                row(&damage),
+                row(&healing)
+            );
+            return;
+        }
+        println!(
+            "{}: trainable level {}",
+            a.name,
+            numbers::ability_level(&a.name).map_or_else(
+                || format!("unknown (reads the attacker's level {level})"),
+                |level| level.to_string()
+            )
+        );
+        for (what, worked) in [("damage", &damage), ("healing", &healing)] {
+            match worked {
+                Ok(w) => println!(
+                    "  {what}: key {} at level {} is {} standard health; with bonus {bonus}: {}..{} ({:.2}..{:.2} per tick over 4)",
+                    w.key,
+                    w.level,
+                    w.standard_health,
+                    w.min as f32 / 100.0,
+                    w.max as f32 / 100.0,
+                    w.per_tick(4).0 as f32 / 100.0,
+                    w.per_tick(4).1 as f32 / 100.0
+                ),
+                Err(error) => println!("  {what}: {error}"),
+            }
+        }
+        return;
+    }
+
+    if as_json {
+        let table = |kind: Kind| {
+            let rows: Vec<String> = tables
+                .keys()
+                .iter()
+                .map(|key| {
+                    let at = |level| tables.at(kind, *key, level);
+                    format!(
+                        "{{\"key\":{key},\"first\":{},\"mid\":{},\"last\":{}}}",
+                        at(first).map_or("null".into(), |v| v.to_string()),
+                        at((first + last) / 2).map_or("null".into(), |v| v.to_string()),
+                        at(last).map_or("null".into(), |v| v.to_string())
+                    )
+                })
+                .collect();
+            format!("[{}]", rows.join(","))
+        };
+        let by = |attacker: Attacker| keys.key(attacker);
+        println!(
+            "{{\"levels\":[{first},{last}],\"damage\":{},\"healing\":{},\"keys\":{{\"player\":{},\"weak\":{},\"standard\":{},\"strong\":{},\"elite\":{},\"champion\":{},\"boss\":{}}}}}",
+            table(Kind::Damage),
+            table(Kind::Healing),
+            by(Attacker::Player),
+            by(Attacker::Rank(ranks[0])),
+            by(Attacker::Rank(ranks[1])),
+            by(Attacker::Rank(ranks[2])),
+            by(Attacker::Rank(ranks[3])),
+            by(Attacker::Rank(ranks[4])),
+            by(Attacker::Rank(ranks[5]))
+        );
+        return;
+    }
+
+    for kind in [Kind::Damage, Kind::Healing] {
+        let what = if kind == Kind::Damage {
+            "standard damage"
+        } else {
+            "standard healing"
+        };
+        println!(
+            "{what} ({}): {} keys, levels {first}..{last}",
+            kind.object(),
+            tables.keys().len()
+        );
+        for key in tables.keys() {
+            let at = |level| tables.at(kind, key, level);
+            println!(
+                "  key {key}: level {first} = {}, {} = {}, {last} = {}",
+                at(first).map_or("-".into(), |v| v.to_string()),
+                (first + last) / 2,
+                at((first + last) / 2).map_or("-".into(), |v| v.to_string()),
+                at(last).map_or("-".into(), |v| v.to_string())
+            );
+        }
+    }
+    println!(
+        "attacker keys: player {}, {} (a [verify] setting: data/combat/standard_keys.txt, or $OPENHERO_STANDARD_KEYS)",
+        keys.key(Attacker::Player),
+        ranks
+            .iter()
+            .map(|rank| format!("{rank:?} {}", keys.key(Attacker::Rank(*rank))))
+            .collect::<Vec<String>>()
+            .join(", ")
+    );
+    println!(
+        "alacrity tiers: 1.5 s at 0%, 1.4 s at {:.3}%, 1.3 s at {:.3}%, 1.2 s at {:.3}%",
+        swtor_prep::combat::alacrity_for_gcd(1_400),
+        swtor_prep::combat::alacrity_for_gcd(1_300),
+        swtor_prep::combat::alacrity_for_gcd(1_200)
+    );
+    println!(
+        "bonus damage from a sheet: Mastery x {}, Power x {}, Force/tech power x {}; healing: x {}, x {}, x {}",
+        swtor_prep::stats::DAMAGE_PER_MASTERY,
+        swtor_prep::stats::DAMAGE_PER_POWER,
+        swtor_prep::stats::DAMAGE_PER_POWER,
+        swtor_prep::stats::HEALING_PER_MASTERY,
+        swtor_prep::stats::HEALING_PER_POWER,
+        swtor_prep::stats::HEALING_PER_POWER
+    );
+    println!(
+        "name an ability to see the range its own numbers come to: tor combat <abl.…|short name|id>"
+    );
 }
 
 /// The motion vocabulary: the compiled one, with the player's own file laid
@@ -525,6 +735,15 @@ fn main() {
             ability(
                 &open(flag("--names")),
                 spec,
+                args.iter().any(|a| a == "--json"),
+                args.iter().any(|a| a == "--actions"),
+            );
+        }
+        Some("combat") => {
+            let spec = args.get(1).filter(|a| !a.starts_with("--"));
+            combat(
+                &open(flag("--names")),
+                spec.map(String::as_str),
                 args.iter().any(|a| a == "--json"),
             );
         }

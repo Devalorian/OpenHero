@@ -158,46 +158,136 @@ fn field(fields: &[Field], id: u64) -> Option<&Value> {
     fields.iter().find(|f| f.id == id).map(|f| &f.value)
 }
 
-fn float_param(params: &[(Value, Value)], key: i64) -> Option<f32> {
-    params.iter().find_map(|(k, v)| match (k, v) {
-        (Value::Int(k) | Value::Enum(k), Value::Float(x)) if *k == key => Some(*x),
-        _ => None,
-    })
+/// One action in an ability's effect program: the type it runs as, the four
+/// numbers a damage or healing action carries, and every float parameter it
+/// has, by key.
+///
+/// The four are the same for healing as for damage (a heal has no amount
+/// modifier in the game's formula, so it is read and left unused). The rest
+/// are kept so a probe can show what a tick interval or a duration is
+/// called without the reader having to know yet.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Action {
+    pub kind: i64,
+    pub damage: Damage,
+    /// Every float parameter, by its key, in the order the record holds them.
+    pub floats: Vec<(i64, f32)>,
+}
+
+/// Which action types do what, as far as the install has shown. Only direct
+/// damage is identified so far; a healing or damage-over-time action's type
+/// number is `[verify]`, and `tor ability <name> --actions` prints every
+/// type one ability's rank holds, with its parameters, so it can be filled
+/// in here in a line. An empty list means the reader claims no action of
+/// that kind rather than guessing one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionKinds {
+    pub damage: &'static [i64],
+    pub heal: &'static [i64],
+}
+
+impl Default for ActionKinds {
+    fn default() -> Self {
+        ActionKinds {
+            damage: &[ACTION_DAMAGE],
+            heal: &[],
+        }
+    }
+}
+
+/// An ability rank's actions, split by what they do.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Effects {
+    pub damage: Vec<Damage>,
+    pub heal: Vec<Damage>,
+}
+
+/// Every action in a decoded object (an ability's rank), in order, whichever
+/// condition branch it is on.
+pub fn actions(fields: &[Field]) -> Vec<Action> {
+    let mut out = vec![];
+    collect_actions(fields, &mut out);
+    out
+}
+
+/// The actions of one ability's rank that deal damage or heal, by type.
+pub fn effects(fields: &[Field], kinds: &ActionKinds) -> Effects {
+    let mut out = Effects::default();
+    for action in actions(fields) {
+        if kinds.damage.contains(&action.kind) {
+            out.damage.push(action.damage);
+        } else if kinds.heal.contains(&action.kind) {
+            out.heal.push(action.damage);
+        }
+    }
+    out
+}
+
+/// Each action type a decoded object holds, with how many actions run as it,
+/// in type order: the shape `tor ability --actions` prints, so a type whose
+/// meaning is not known yet can be found by looking at an ability that does
+/// that thing.
+pub fn action_types(fields: &[Field]) -> Vec<(i64, usize)> {
+    let mut out: Vec<(i64, usize)> = vec![];
+    for action in actions(fields) {
+        match out.iter_mut().find(|(kind, _)| *kind == action.kind) {
+            Some((_, count)) => *count += 1,
+            None => out.push((action.kind, 1)),
+        }
+    }
+    out.sort_by_key(|(kind, _)| *kind);
+    out
 }
 
 /// Every direct-damage action in a decoded object (an ability's rank), in
 /// order, whichever condition branch it is on.
 pub fn damage_actions(fields: &[Field]) -> Vec<Damage> {
-    let mut out = vec![];
-    collect(fields, &mut out);
-    out
+    actions(fields)
+        .into_iter()
+        .filter(|action| action.kind == ACTION_DAMAGE)
+        .map(|action| action.damage)
+        .collect()
 }
 
-fn collect(fields: &[Field], out: &mut Vec<Damage>) {
-    if let Some(Value::Enum(t) | Value::Int(t)) = field(fields, ACTION_TYPE)
-        && *t == ACTION_DAMAGE
-    {
-        let params = match field(fields, FLOAT_PARAMS) {
-            Some(Value::Map(m)) => m.as_slice(),
-            _ => &[],
+fn collect_actions(fields: &[Field], out: &mut Vec<Action>) {
+    if let Some(Value::Enum(t) | Value::Int(t)) = field(fields, ACTION_TYPE) {
+        let floats: Vec<(i64, f32)> = match field(fields, FLOAT_PARAMS) {
+            Some(Value::Map(m)) => m
+                .iter()
+                .filter_map(|(k, v)| match (k, v) {
+                    (Value::Int(k) | Value::Enum(k), Value::Float(x)) => Some((*k, *x)),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
         };
-        out.push(Damage {
-            coefficient: float_param(params, PARAM_COEFFICIENT).unwrap_or(0.0),
-            standard_health_min: float_param(params, PARAM_STANDARD_HEALTH_MIN).unwrap_or(0.0),
-            standard_health_max: float_param(params, PARAM_STANDARD_HEALTH_MAX).unwrap_or(0.0),
-            amount_modifier: float_param(params, PARAM_AMOUNT_MODIFIER).unwrap_or(0.0),
+        let at = |key: i64| {
+            floats
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map_or(0.0, |(_, x)| *x)
+        };
+        out.push(Action {
+            kind: *t,
+            damage: Damage {
+                coefficient: at(PARAM_COEFFICIENT),
+                standard_health_min: at(PARAM_STANDARD_HEALTH_MIN),
+                standard_health_max: at(PARAM_STANDARD_HEALTH_MAX),
+                amount_modifier: at(PARAM_AMOUNT_MODIFIER),
+            },
+            floats,
         });
     }
     for f in fields {
-        walk(&f.value, out);
+        walk_actions(&f.value, out);
     }
 }
 
-fn walk(v: &Value, out: &mut Vec<Damage>) {
+fn walk_actions(v: &Value, out: &mut Vec<Action>) {
     match v {
-        Value::Object(inner) => collect(inner, out),
-        Value::List(items) => items.iter().for_each(|x| walk(x, out)),
-        Value::Map(entries) => entries.iter().for_each(|(_, x)| walk(x, out)),
+        Value::Object(inner) => collect_actions(inner, out),
+        Value::List(items) => items.iter().for_each(|x| walk_actions(x, out)),
+        Value::Map(entries) => entries.iter().for_each(|(_, x)| walk_actions(x, out)),
         _ => {}
     }
 }
@@ -247,6 +337,22 @@ mod effect_tests {
         )];
         let d = damage_actions(&rank);
         assert_eq!(d.len(), 2);
+        // The actions are all there, whatever they do, with their types.
+        let all = actions(&rank);
+        assert_eq!(all.len(), 3);
+        assert_eq!(action_types(&rank), vec![(5, 1), (ACTION_DAMAGE, 2)]);
+        assert_eq!(all[1].floats.len(), 4);
+        // A healing type is only claimed when one is named; nothing guesses.
+        let none = effects(&rank, &ActionKinds::default());
+        assert_eq!(none.damage.len(), 2);
+        assert!(none.heal.is_empty());
+        let named = ActionKinds {
+            heal: &[5],
+            ..ActionKinds::default()
+        };
+        let with_heal = effects(&rank, &named);
+        assert_eq!(with_heal.heal.len(), 1);
+        assert_eq!(with_heal.damage.len(), 2);
         assert_eq!(
             d[0],
             Damage {
@@ -264,11 +370,20 @@ mod effect_tests {
 //
 // Undotted objects hold the game's tables. `cbtStandardDamageInfo` and
 // `cbtStandardHealingInfo` each hold one field: a map from a small key (2
-// to 11 in the 32-bit client; meaning not yet known, perhaps an NPC rank or
+// to 11 in the 32-bit client; which is not known, perhaps an NPC rank or
 // tier [verify]) to a map from level to a whole number, rising with level.
 // These are the "standard" amounts an ability's standard-health share
-// multiplies (`Damage`). Other tables: `cbtArmorPerLevel`,
-// `cbtShieldPerLevel`, `cbtWeaponPerLevelPrototype`, `cbtStandardRatingInfo`.
+// multiplies (`Damage`).
+//
+// The level is not the attacker's: the published formula list says the
+// lookup table is read at the level the ability is trainable at, and that
+// skill-tree abilities use the character's level. The trainable level is
+// the second number of an ability's `/22/7` name suffix
+// (`swtor_world::combat::ability_level`). Which key an attacker uses is
+// still [verify] (`swtor_world::combat::Keys`).
+//
+// Other tables: `cbtArmorPerLevel`, `cbtShieldPerLevel`,
+// `cbtWeaponPerLevelPrototype`, `cbtStandardRatingInfo`.
 
 pub const STANDARD_DAMAGE: &str = "cbtStandardDamageInfo";
 pub const STANDARD_HEALING: &str = "cbtStandardHealingInfo";
@@ -311,6 +426,32 @@ impl StandardTable {
         let rows = &self.by_key.iter().find(|(k, _)| *k == key)?.1;
         rows.iter().find(|(l, _)| *l == level).map(|(_, x)| *x)
     }
+
+    /// The amount for `key` at `level`, or at the highest level the table
+    /// holds below it: content sits between table levels (a rank trainable
+    /// at 73 reads level 70's amount when the table ends at 70), and the
+    /// game reads the step below rather than nothing. `None` only when the
+    /// level comes before every row.
+    pub fn at(&self, key: i64, level: i64) -> Option<i64> {
+        let rows = &self.by_key.iter().find(|(k, _)| *k == key)?.1;
+        rows.iter()
+            .filter(|(l, _)| *l <= level)
+            .max_by_key(|(l, _)| *l)
+            .map(|(_, x)| *x)
+    }
+
+    /// The keys the table holds, in order.
+    pub fn keys(&self) -> Vec<i64> {
+        self.by_key.iter().map(|(k, _)| *k).collect()
+    }
+
+    /// The levels the table holds, from the lowest key's rows.
+    pub fn levels(&self) -> Vec<i64> {
+        self.by_key
+            .first()
+            .map(|(_, rows)| rows.iter().map(|(l, _)| *l).collect())
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -343,5 +484,32 @@ mod table_tests {
         assert_eq!(t.get(2, 3), Some(30));
         assert_eq!(t.get(3, 1), Some(100));
         assert_eq!(t.get(9, 1), None);
+        assert_eq!(t.keys(), vec![2, 3]);
+        assert_eq!(t.levels(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_level_between_rows_reads_the_one_below() {
+        let f = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: 1,
+                kind: 8,
+                value: Value::Map(vec![(
+                    Value::Int(4),
+                    Value::Map(vec![
+                        (Value::Int(10), Value::Int(500)),
+                        (Value::Int(20), Value::Int(900)),
+                    ]),
+                )]),
+            }],
+        };
+        let t = StandardTable::from_fields(&f);
+        assert_eq!(t.at(4, 20), Some(900));
+        assert_eq!(t.at(4, 27), Some(900), "past the last row, the last row");
+        assert_eq!(t.at(4, 15), Some(500));
+        assert_eq!(t.at(4, 9), None, "before the first row is nothing");
+        assert_eq!(t.at(5, 20), None, "an absent key is nothing");
     }
 }

@@ -608,13 +608,39 @@ Agreed next work, in order (what the first vertical slices need first):
    walk clips on a mannequin on the game's own humanoid skeleton. Next:
    playing any clip on any model from the install on demand, and the
    droid's own body rather than a stand-in.
-3. **The faithful combat model, continued** (paused here): `sim::resolve`
-   resolves attacks as SWTOR does with seeded rolls; the GOM reader gives
-   each ability's cooldown, costs, range and direct-damage parameters, and
-   the per-level standard damage and healing tables. Still to do: which
-   table key an attacker uses, bonus damage from stats, healing, damage
-   over time, resources, alacrity tiers, threat, then the sim's abilities
-   built from this data.
+3. **The faithful combat model** (the numbers are read; the sim's abilities
+   are next): `sim::resolve` resolves attacks as SWTOR does with seeded
+   rolls. The GOM reader gives each ability's cooldown, costs, range,
+   animation and its damage and healing actions. The numbers an attack is
+   made of are read from the install rather than written here.
+   `swtor_world::combat` reads `cbtStandardDamageInfo` and
+   `cbtStandardHealingInfo` and reads them at the level an ability is
+   trainable at — the second number of its `/22/7` name suffix, which the
+   published formula list says is the game's own index, the character's
+   level only for a skill-tree ability whose name carries no suffix.
+   `swtor_prep::stats` turns a character's ratings into the sheet the
+   formula takes: bonus damage is Mastery × 0.2 + Power × 0.23 + Force or
+   tech power × 0.23, bonus healing the same at 0.14 and 0.17, and the
+   curves of the 50 and 75 caps give accuracy, critical, surge, alacrity,
+   defence, shield, absorb, health and armour. `sim::resolve` has the
+   healing formula beside the damage one, and `swtor_prep::combat` has
+   alacrity shortening the global cooldown in tenth-of-a-second steps (the
+   published 7.143%, 15.385% and 25% are exactly what that step implies),
+   an over-time total split across its ticks so they add back up, and a
+   healer's threat at half the healing, divided over the fight.
+   One thing is a setting rather than a reading: which of a table's ten
+   keys an attacker uses, because no field names it yet
+   (`data/combat/standard_keys.txt`, `$OPENHERO_STANDARD_KEYS`). The probe
+   is the point: `tor combat` prints every key at the levels abilities
+   train at, so one ability's tooltip settles the guess by eye.
+   `tor ability --actions` prints every effect action a rank holds with its
+   type and parameters, which is how a healing or over-time action's type
+   is found and named in `fmt_swtor::gom::known::ActionKinds` (a type
+   nothing names is claimed by neither, rather than guessed). Resources
+   are pools that fill or drain over time and stack counters
+   (`swtor_prep::combat::Pool`, `Stacks`), spent from the ability's own
+   cost field. Next: the sim's abilities built from this data, then the
+   encounter's arena.
 
 Done: the `.gr2` reader (checked on real skeletons and weapon models and
 drawn in the viewer); the GOM reader (every object and field decoded).

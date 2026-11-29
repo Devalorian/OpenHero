@@ -102,7 +102,21 @@ Against `swtor_main_systemgenerated_gom_1.tor` (whole) and samples of
   `cbtStandardHealingInfo` hold, per small key (2 to 11), an amount for
   each of 80 levels, rising with level; armour, shield, weapon and rating
   tables sit beside them. What the keys mean (perhaps NPC rank or tier) and
-  which one player abilities use are not yet known.
+  which one abilities use are not yet known, so the key is a setting
+  (`data/combat/standard_keys.txt`) rather than a constant.
+- **Combat numbers** (`swtor_world::combat`, `swtor_prep::stats`,
+  `swtor_prep::combat`): the tables above are read at the level an ability
+  is trainable at — the published formula list's note that its lookup
+  table's level is the ability's, not the player's — and the damage,
+  healing, bonus damage and bonus healing coefficients (0.2, 0.23, 0.14,
+  0.17) are the ones it gives. The rating curves at caps 50 and 75
+  reproduce the published numbers: the level-75 alacrity curve reaches
+  7.15% at 1,214 rating and 15.38% at 3,206, the community's 1.4 s and
+  1.3 s global-cooldown thresholds, which is also what makes the global
+  cooldown's tenth-of-a-second step the likely rule. Healing is the same
+  formula without a weapon or an amount modifier, and a healer's threat is
+  half the healing over the fight. Nothing from these lists is copied:
+  only which number matches which term.
 - **Not yet known**: field and class names (not in the client files; the
   schema knows fields only by id and type), what each field means, the
   header ids, prototypes' field layout, and `pth` objects. Jedipedia's File

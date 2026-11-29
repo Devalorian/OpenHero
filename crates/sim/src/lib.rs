@@ -32,8 +32,9 @@ use swtor_prep::combat::{self, Activation, Buffs, CastEvent, Caster, Centi, Ms, 
 
 /// Milliseconds per tick (40 a second).
 pub const TICK: Ms = 25;
-/// The global cooldown, before alacrity.
-pub const GCD: Ms = 1500;
+/// The global cooldown, before alacrity: the base of the tiers
+/// `swtor_prep::combat::gcd_at_pace` steps down in (1.5 s, 1.4 s, ...).
+pub const GCD: Ms = combat::BASE_GCD;
 /// How long a stagger stops its victim.
 pub const STAGGER: Ms = 1_500;
 /// After a stagger, how long before the same unit can be staggered again
@@ -588,7 +589,9 @@ impl World {
         }
         u.resource.spend(def.cost);
         if def.on_gcd {
-            u.gcd_until = now + combat::paced(GCD, pace);
+            // Alacrity shortens the cooldown in tenths of a second, so a
+            // 7.15% gain is the first that reaches 1.4 s rather than 1.399 s.
+            u.gcd_until = now + combat::gcd_at_pace(pace);
         }
         if def.cooldown > 0 {
             u.caster.start_cooldown(idx, now, def.cooldown, pace);

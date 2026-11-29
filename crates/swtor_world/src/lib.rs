@@ -8,6 +8,7 @@ pub mod appearance;
 pub mod areas;
 pub mod catalog;
 pub mod collision;
+pub mod combat;
 pub mod companions;
 pub mod face;
 pub mod lights;

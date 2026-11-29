@@ -35,16 +35,28 @@ pub struct Ability {
     pub numbers: known::Ability,
     /// Its direct-damage actions, in the order its rank holds them.
     pub damage: Vec<Damage>,
+    /// Its healing actions, once an action type is known to heal
+    /// ([`known::ActionKinds`]): empty while none is, rather than guessed.
+    pub heal: Vec<Damage>,
 }
 
 impl Ability {
     /// An ability from its record's name and decoded fields.
     pub fn from_record(name: &str, fields: &Fields) -> Ability {
+        Ability::from_record_with(name, fields, &known::ActionKinds::default())
+    }
+
+    /// As [`from_record`](Self::from_record), with the action types that do
+    /// what (`tor ability --actions` is how a healing or over-time one is
+    /// found on a real install).
+    pub fn from_record_with(name: &str, fields: &Fields, kinds: &known::ActionKinds) -> Ability {
+        let effects = known::effects(&fields.fields, kinds);
         Ability {
             id: play::rotation::ability(name),
             name: name.to_string(),
             numbers: known::Ability::from_fields(fields),
-            damage: known::damage_actions(&fields.fields),
+            damage: effects.damage,
+            heal: effects.heal,
         }
     }
 
@@ -399,5 +411,56 @@ mod tests {
         assert_eq!(a.cost(), None);
         assert_eq!(a.cooldown_ms(), None);
         assert_eq!(a.damage.len(), 0);
+        assert_eq!(a.heal.len(), 0);
+    }
+
+    #[test]
+    fn a_healing_action_is_read_once_a_type_names_it() {
+        let effects = |kind: i64| {
+            let params = Value::Map(vec![
+                (Value::Int(known::PARAM_COEFFICIENT), Value::Float(1.8)),
+                (
+                    Value::Int(known::PARAM_STANDARD_HEALTH_MIN),
+                    Value::Float(0.12),
+                ),
+                (
+                    Value::Int(known::PARAM_STANDARD_HEALTH_MAX),
+                    Value::Float(0.14),
+                ),
+            ]);
+            let action = Value::Object(vec![
+                Field {
+                    id: known::ACTION_TYPE,
+                    kind: 0,
+                    value: Value::Enum(kind),
+                },
+                Field {
+                    id: known::FLOAT_PARAMS,
+                    kind: 0,
+                    value: params,
+                },
+            ]);
+            let effect = Value::Object(vec![Field {
+                id: known::ACTIONS,
+                kind: 0,
+                value: Value::List(vec![action]),
+            }]);
+            record(vec![(known::EFFECTS, Value::List(vec![effect]))])
+        };
+        let as_damage = Ability::from_record("abl.knight.hit", &effects(known::ACTION_DAMAGE));
+        assert_eq!(as_damage.damage.len(), 1);
+        assert!(as_damage.heal.is_empty());
+        // A type nothing names yet is claimed by neither.
+        let unnamed = Ability::from_record("abl.knight.odd", &effects(140));
+        assert!(unnamed.damage.is_empty() && unnamed.heal.is_empty());
+        // Named as the healing type, the same action reads as a heal.
+        let kinds = known::ActionKinds {
+            heal: &[140],
+            ..known::ActionKinds::default()
+        };
+        let as_heal = Ability::from_record_with("abl.knight.heal", &effects(140), &kinds);
+        assert_eq!(as_heal.heal.len(), 1);
+        assert_eq!(as_heal.heal[0].coefficient, 1.8);
+        assert!(as_heal.damage.is_empty());
     }
 }
