@@ -1667,6 +1667,7 @@ dependencies = [
  "fmt_swtor",
  "input",
  "play",
+ "sim",
  "swtor_prep",
  "swtor_world",
  "tor_vfs",

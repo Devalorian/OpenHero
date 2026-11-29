@@ -650,7 +650,36 @@ Agreed next work, in order (what the first vertical slices need first):
    share and standard health — with the cast shape, global cooldown and
    interruptibility a `Shape` because no field names them, and the delivery
    (weapon, Force or tech) and damage type left as the definition's own
-   defaults ([verify]). Next: the encounter's arena.
+   defaults ([verify]). `tor combat <ability> --definition` prints the built
+   `sim::AbilityDef` from a real record (`--json` too), field by field, so the
+   builder is checked against one tooltip before a run. The encounter's
+   arena is started: `swtor_world::encounter` places the player and the
+   encounter's combatants in a `sim::World` and builds every ability each one
+   fights with from its own records and the install's tables (`Arena`,
+   `Combatant`, `Choice`), with placement, hit points, stats and resource
+   pools as data, tested on synthetic records. An ability two combatants
+   build differently is refused rather than silently sharing one definition,
+   because the sim keeps one per ability id. The arena now posts its enemies
+   from an area's own spawners: `encounter::from_spawners` follows each
+   creature spawner's rows to the `npc.` record they name (an encounter path
+   through its slot first), stands the combatant at the spawner's anchor —
+   the files' metres with y up, turned into the sim's centimetres with z up
+   and +y forward, the same conversion the viewer makes — gives it an id and
+   a brain home there, and numbers enemies from `FIRST_ENEMY`. A placeable is
+   not a combatant; a spawner whose rows cannot be read, or whose record no
+   profile names, is reported rather than guessed. The profile (hit points,
+   stats, pool, abilities and their shapes) is still the encounter's plan,
+   because no field names those yet ([verify]). `tor arena <area id>
+   [--json]` prints the same postings headlessly — each spawner, its `npc.`
+   record, its anchor in the sim's space and every room or spawner that could
+   not be read — so the walk is checked against a real install before the
+   viewer. Both sides now come from the install: `encounter::from_area` puts
+   the player at the first point of the area's own arrival path (the files'
+   10 m units with y up, in the sim's centimetres with z up and +y forward,
+   the arrival's rotation still unused because units have no facing) and
+   posts the enemies from the area's spawners; an area with no arrival point
+   keeps the player where it was and says so. Next: the encounter's own plan
+   — an NPC's hit points, stats and ability list from its records.
 
 Done: the `.gr2` reader (checked on real skeletons and weapon models and
 drawn in the viewer); the GOM reader (every object and field decoded).
@@ -718,7 +747,8 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    (an entry over 64 MiB is skipped, and a `.tor` keeps hashes rather than
    names, so a scanned model is named by its hash) — are read from wherever
    they were handed over. A body type names an actor, not a head, so `tor face
-   bmaf` prints the actor's own `fc_*` bones and says what to pass for a head. Left: the head is
+   bmaf` prints the actor's own `fc_*` bones and says what to pass for a head,
+   and so does an `.fxa` handed over on its own. Left: the head is
    drawn as static meshes at the skeleton's head joint, so there are no
    bone transforms to move yet — it has to be drawn on its own skinned
    skeleton (if it has one: [verify] whether a SWTOR head carries FaceFX's

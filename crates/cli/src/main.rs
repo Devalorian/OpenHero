@@ -1,6 +1,7 @@
 //! `tor`: the first tool. List, extract, hash. Grows a `view` command once
 //! the renderer exists.
 
+mod arena;
 mod content;
 mod coverage;
 mod face;
@@ -8,6 +9,7 @@ mod json;
 mod lights;
 mod occlusion;
 mod palette;
+mod probe;
 mod spawners;
 mod walk;
 
@@ -16,7 +18,7 @@ use tor_vfs::{Install, hash};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor lights <area id> [--json]     (what the area's files carry for lighting: its settings text, its rooms' properties, its models' texture coordinate sets and the material inputs not read yet)\n  tor lights --areas [--names dict.txt] [--json] (the same across every area the install names, each finding once with the areas it appears in; reads model material names only)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or a sweep round and up and down; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor walk <area id> [--steps n] [--heading deg] [--stride m] [--json] (the capsule walks from the arrival point; where it ends up; no window)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor ability <abl.…|short name|id> [--json] [--actions] (one ability's cooldown, costs, range, animation and damage, from your install; --actions prints every effect action's type and parameters)\n  tor combat [<abl.…|short name|id>] [--level n] [--bonus n] [--json] (the install's standard damage and healing tables, the key each attacker reads and the alacrity tiers; with an ability, its range and every table key at the level it trains at, so a tooltip settles the key)\n  tor companions [--json] [--lang en-us] (the companion records your install names, with their on-screen names)\n  tor motions [--json] [--all] (every animation your install's abilities name, the abilities that play it and the motion bound to it)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor face <npc.… | head.gr2 | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path] [--json] (a head's fc_* bones and the actor's bones it lacks; loose files need no install)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
+        "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor lights <area id> [--json]     (what the area's files carry for lighting: its settings text, its rooms' properties, its models' texture coordinate sets and the material inputs not read yet)\n  tor lights --areas [--names dict.txt] [--json] (the same across every area the install names, each finding once with the areas it appears in; reads model material names only)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or a sweep round and up and down; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor arena <area id> [--json]      (the enemies its spawners post: each spawner, its npc record and anchor, with what could not be read)\n  tor walk <area id> [--steps n] [--heading deg] [--stride m] [--json] (the capsule walks from the arrival point; where it ends up; no window)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor ability <abl.…|short name|id> [--json] [--actions] (one ability's cooldown, costs, range, animation and damage, from your install; --actions prints every effect action's type and parameters)\n  tor combat [<abl.…|short name|id>] [--level n] [--bonus n] [--json] [--definition] (the install's standard damage and healing tables, the key each attacker reads and the alacrity tiers; with an ability, its range and every table key at the level it trains at, so a tooltip settles the key; --definition prints the sim::AbilityDef built from it)\n  tor companions [--json] [--lang en-us] (the companion records your install names, with their on-screen names)\n  tor motions [--json] [--all] (every animation your install's abilities name, the abilities that play it and the motion bound to it)\n  tor probe [<area id>] [--preset data/demo/ship.txt] [--cnv <name>] [--out dir] [--names dict.txt] (a session's headless checks in one go: the area, its lighting, materials, an occlusion sweep, the walk, its spawners and coverage, its palette, and the preset's conversation and head; each report written to <dir>, the demo's command in index.json; no window)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor face <npc.… | head.gr2 | actor.fxa | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path] [--json] (a head's fc_* bones and the actor's bones it lacks; loose files need no install)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
     );
     std::process::exit(2)
 }
@@ -185,13 +187,86 @@ fn standard_keys() -> swtor_world::combat::Keys {
     })
 }
 
+/// `tor combat <ability> --definition`: the `sim::AbilityDef`
+/// `swtor_world::combat::definition` makes of the record, so the builder is
+/// checked against a real ability before the sim runs it. Every number is the
+/// record's and the tables'; the shape (instant, on the GCD, not
+/// interruptible) is the builder's default, since no field names it yet
+/// ([verify]), and the delivery and damage type are the definition's.
+fn print_definition(name: &str, def: &sim::AbilityDef, as_json: bool) {
+    use swtor_prep::combat::Activation;
+    let (activation, activation_json) = match def.activation {
+        None => ("instant".to_string(), "null".to_string()),
+        Some(Activation::Cast { ms }) => (format!("cast {ms} ms"), format!("{{\"cast_ms\":{ms}}}")),
+        Some(Activation::Channel { interval, ticks }) => (
+            format!("channel every {interval} ms, {ticks} ticks"),
+            format!("{{\"channel_ms\":{interval},\"ticks\":{ticks}}}"),
+        ),
+    };
+    if as_json {
+        let heal = def.heal.map_or_else(
+            || "null".to_string(),
+            |h| {
+                format!(
+                    "{{\"coefficient\":{},\"standard_health\":{},\"share\":[{},{}]}}",
+                    h.coefficient, h.standard_health, h.share.0, h.share.1
+                )
+            },
+        );
+        println!(
+            "{{\"name\":{},\"id\":\"{:016x}\",\"cooldown_ms\":{},\"cost\":{},\"range_cm\":{},\"damage\":{},\"heal\":{heal},\"on_gcd\":{},\"activation\":{activation_json},\"interruptible\":{}}}",
+            json::str(name),
+            def.id.0,
+            def.cooldown,
+            def.cost,
+            def.range,
+            def.damage,
+            def.on_gcd,
+            def.interruptible
+        );
+        return;
+    }
+    println!("{} ({:#018x}): sim::AbilityDef", name, def.id.0);
+    println!(
+        "  cooldown {} ms, cost {} hundredths, range {} cm ({:.1} m)",
+        def.cooldown,
+        def.cost,
+        def.range,
+        def.range as f32 / 100.0
+    );
+    match def.heal {
+        Some(h) => println!(
+            "  heal: coefficient {}, standard health {}, share {}..{}",
+            h.coefficient, h.standard_health, h.share.0, h.share.1
+        ),
+        None => println!("  damage {} hundredths, before the roll", def.damage),
+    }
+    println!(
+        "  {activation}, {}, {}",
+        if def.on_gcd {
+            "on the GCD"
+        } else {
+            "off the GCD"
+        },
+        if def.interruptible {
+            "interruptible"
+        } else {
+            "not interruptible"
+        }
+    );
+    println!(
+        "  delivery, damage type, debuff and interrupt are the definition's defaults ([verify])"
+    );
+}
+
 /// `tor combat [<ability>]`: the install's own standard damage and healing
 /// tables, the key each kind of attacker reads them with, and where the
 /// alacrity tiers fall; with an ability named, the range its own numbers come
-/// to at the level it is trainable at. Every number is the install's; the one
-/// setting that is ours says which key is whose, and the report prints every
-/// key so that can be settled by eye.
-fn combat(install: &Install, spec: Option<&str>, as_json: bool) {
+/// to at the level it is trainable at. With `--definition`, the sim ability
+/// `swtor_world::combat::definition` builds from the record. Every number is
+/// the install's; the one setting that is ours says which key is whose, and
+/// the report prints every key so that can be settled by eye.
+fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: bool) {
     use swtor_world::combat as numbers;
     use swtor_world::combat::{Attacker, Kind};
     let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(install);
@@ -213,6 +288,10 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool) {
     };
     let bonus = value("--bonus").unwrap_or(0.0);
     let level = value("--level").unwrap_or(75.0).clamp(1.0, 100.0) as u8;
+    if as_definition && spec.is_none() {
+        eprintln!("name an ability to build its definition: tor combat <ability> --definition");
+        std::process::exit(2);
+    }
     let ranks = [
         swtor_prep::stats::NpcRank::Weak,
         swtor_prep::stats::NpcRank::Standard,
@@ -230,6 +309,21 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool) {
                 std::process::exit(1)
             }
         };
+        if as_definition {
+            let caster = numbers::Caster {
+                attacker: Attacker::Player,
+                level,
+                bonus_damage: bonus,
+            };
+            match numbers::definition(&a, &tables, &keys, caster, numbers::Shape::default()) {
+                Ok(def) => print_definition(&a.name, &def, as_json),
+                Err(error) => {
+                    eprintln!("{}: {error}", a.name);
+                    std::process::exit(1)
+                }
+            }
+            return;
+        }
         let damage = numbers::damage(&a, &tables, &keys, Attacker::Player, level, bonus);
         let healing = numbers::healing(&a, &tables, &keys, Attacker::Player, level, bonus);
         if as_json {
@@ -391,7 +485,7 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool) {
         swtor_prep::stats::HEALING_PER_POWER
     );
     println!(
-        "name an ability to see the range its own numbers come to: tor combat <abl.…|short name|id>"
+        "name an ability to see the range its own numbers come to: tor combat <abl.…|short name|id> (--definition prints the sim's own ability)"
     );
 }
 
@@ -721,6 +815,14 @@ fn main() {
                 args.iter().any(|a| a == "--json"),
             );
         }
+        Some("arena") => {
+            let id = args.get(1).unwrap_or_else(|| usage());
+            arena::show(
+                &open(flag("--names")),
+                id,
+                args.iter().any(|a| a == "--json"),
+            );
+        }
         Some("walk") => {
             let id = args.get(1).filter(|a| !a.starts_with("--"));
             let ask = walk::Ask {
@@ -739,6 +841,22 @@ fn main() {
                 id,
                 args.iter().any(|a| a == "--json"),
             );
+        }
+        Some("probe") => {
+            let preset = flag("--preset")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var("OPENHERO_PRESET").ok().map(PathBuf::from))
+                .unwrap_or_else(|| swtor_world::preset::path(swtor_world::preset::SHIP));
+            let code = probe::run(probe::Ask {
+                preset,
+                out: PathBuf::from(flag("--out").unwrap_or("tor-artifacts/demo")),
+                area: args.get(1).filter(|a| !a.starts_with("--")).cloned(),
+                conversation: flag("--cnv").map(str::to_string),
+                names: flag("--names").map(str::to_string),
+            });
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Some("face") => {
             let what = args.get(1).unwrap_or_else(|| usage());
@@ -782,6 +900,7 @@ fn main() {
                 &open(flag("--names")),
                 spec.map(String::as_str),
                 args.iter().any(|a| a == "--json"),
+                args.iter().any(|a| a == "--definition"),
             );
         }
         Some("companions") => {
@@ -898,6 +1017,7 @@ fn scan(i: &tor_vfs::Install) {
     let mut skeleton_shown = false;
     let mut gr2_suspect = 0;
     let (mut jba_ok, mut jba_odd, mut jba_shown) = (0, 0, 0);
+    let (mut fxa_ok, mut fxe_ok, mut face_odd, mut face_bad, mut face_shown) = (0, 0, 0, 0, 0);
     let mut hashes: Vec<u64> = i.iter().map(|(h, _)| *h).collect();
     hashes.sort_unstable();
     let name = |h: u64| {
@@ -1002,6 +1122,64 @@ fn scan(i: &tor_vfs::Install) {
                 }
             }
         }
+        // A FaceFX archive is an actor or a conversation's anim set, and the
+        // two layouts are told apart by which reader takes it.
+        if label == "FACE" {
+            let Some(Ok(bytes)) = i.read_hash(h) else {
+                continue;
+            };
+            let actor = fmt_swtor::facefx::read_actor(&bytes);
+            let set = fmt_swtor::facefx::read_anim_set(&bytes);
+            match (actor, set) {
+                (Ok(a), Err(_)) => {
+                    fxa_ok += 1;
+                    if a.bones.is_empty() {
+                        face_odd += 1;
+                    }
+                    if face_shown < 4 {
+                        face_shown += 1;
+                        println!(
+                            "  fxa {}: actor {:?}, {} bones, {} nodes, {} phonemes",
+                            name(h),
+                            a.name,
+                            a.bones.len(),
+                            a.nodes.len(),
+                            a.phonemes.len()
+                        );
+                    }
+                }
+                (Err(_), Ok(s)) => {
+                    fxe_ok += 1;
+                    let anims: Vec<_> = s.anims().collect();
+                    let curves: usize = anims.iter().map(|a| a.curves.len()).sum();
+                    if anims.is_empty() {
+                        face_odd += 1;
+                    }
+                    if face_shown < 4 {
+                        face_shown += 1;
+                        println!(
+                            "  fxe {}: set {:?}, {} animations, {curves} curves",
+                            name(h),
+                            s.name,
+                            anims.len()
+                        );
+                    }
+                }
+                (Ok(_), Ok(_)) => {
+                    face_odd += 1;
+                    println!("  face {}: reads as both an actor and an anim set", name(h));
+                }
+                (Err(actor_err), Err(set_err)) => {
+                    face_bad += 1;
+                    if face_bad <= 5 {
+                        println!(
+                            "  face {} NOT READ: actor: {actor_err}; anim set: {set_err}",
+                            name(h)
+                        );
+                    }
+                }
+            }
+        }
     }
     println!("kinds of file (by their first four bytes):");
     let mut by_count: Vec<_> = kinds.into_iter().collect();
@@ -1017,6 +1195,11 @@ fn scan(i: &tor_vfs::Install) {
     }
     if gr2_ok + gr2_bad > 0 {
         println!(".gr2: {gr2_ok} read ({gr2_suspect} with problems), {gr2_bad} not");
+    }
+    if fxa_ok + fxe_ok + face_bad > 0 {
+        println!(
+            ".face: {fxa_ok} actors and {fxe_ok} anim sets read ({face_odd} odd), {face_bad} not"
+        );
     }
 }
 

@@ -21,4 +21,6 @@ play.workspace = true
 # `tor combat` prints the standard tables' own numbers and the alacrity
 # tiers, which are the plain-number layer below the install's records.
 swtor_prep.workspace = true
+# `tor combat --definition` prints the built `sim::AbilityDef`.
+sim.workspace = true
 swtor_world.workspace = true
