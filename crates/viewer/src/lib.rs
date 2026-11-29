@@ -247,9 +247,11 @@ mod tests {
 
     #[test]
     fn the_uncollided_view_is_exactly_the_orbit_camera() {
-        let mut rig = Rig::default();
-        rig.distance = 4.5;
-        rig.shoulder = 0.6;
+        let mut rig = Rig {
+            distance: 4.5,
+            shoulder: 0.6,
+            ..Rig::default()
+        };
         // Off level, and to one side: the boom and its shoulder both matter.
         rig.look(40.0, -20.0, false, true);
         let feet = Vec3::new(3.0, 1.5, -7.0);

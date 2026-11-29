@@ -386,6 +386,35 @@ impl AnimSet {
     pub fn anims(&self) -> impl Iterator<Item = &Anim> {
         self.groups.iter().flat_map(|g| g.anims.iter())
     }
+
+    /// The animation a line uses: the first whose name holds the node's
+    /// number, the sound's own name, or one of the voice entries wanted
+    /// (`wanted` as [`crate::cnv::voice_entries`] gives them, which the sound
+    /// already is when the bank resolved). A set holding one animation is
+    /// unambiguous and needs no match. A sound that names no animation here
+    /// is reported by the caller, not guessed at: a line can have no face.
+    /// [verify] on a real conversation's `.fxe`.
+    pub fn line(&self, node: i64, sound: &str, wanted: &[String]) -> Option<&Anim> {
+        let mut anims = self.anims();
+        let first = anims.next()?;
+        if anims.next().is_none() {
+            return Some(first);
+        }
+        let mut keys = vec![node.to_string(), stem(sound).to_string()];
+        keys.extend(wanted.iter().map(|w| stem(w).to_string()));
+        self.anims().find(|a| {
+            keys.iter()
+                .any(|key| !key.is_empty() && a.name.contains(key.as_str()))
+        })
+    }
+}
+
+/// A sound's own name: its last path element without the `.wem` extension.
+fn stem(name: &str) -> &str {
+    name.rsplit('/')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(".wem")
 }
 
 /// The class versions whose layout this reader knows (Dragon Age's).
@@ -606,6 +635,15 @@ pub fn read_actor(file: &[u8]) -> Result<Actor, ReadError> {
     ended(&b)?;
     a.header = h;
     Ok(a)
+}
+
+/// A body type's FaceFX actor: `/resources/server/facefx/<body>_base.fxa`,
+/// one per body type (22 of them). Which body type a conversation's speaker
+/// wears comes from its appearance record; the game's own mapping from an
+/// actor name to a `.fxa` is by body type. [verify]: read from the install's
+/// folder, not yet on a speaker's own head.
+pub fn actor_path(body_type: &str) -> String {
+    format!("/resources/server/facefx/{body_type}_base.fxa")
 }
 
 /// The smallest step FaceFX counts as a change.
@@ -834,6 +872,24 @@ pub fn bake(actor: &Actor, anim: &Anim, fps: f32, space: FaceSpace) -> Vec<Track
         }
     }
     tracks
+}
+
+/// The tracks whose bone the head model has, and the face bones it does not
+/// have. A head drawn without FaceFX's own bones cannot be made to talk, so
+/// the caller is handed the missing names and can say so, rather than posing
+/// nothing in silence. [verify] on a real head: whether its skeleton carries
+/// FaceFX's `fc_*` bones at all, and in which space.
+pub fn into_bones(tracks: Vec<Track>, bones: &[String]) -> (Vec<Track>, Vec<String>) {
+    let mut played = Vec::new();
+    let mut missing = Vec::new();
+    for track in tracks {
+        if bones.contains(&track.node) {
+            played.push(track);
+        } else {
+            missing.push(track.node.clone());
+        }
+    }
+    (played, missing)
 }
 
 /// The values of the material target nodes (type 8: SWTOR's animated
@@ -1316,6 +1372,88 @@ mod tests {
         assert!(close(half[0].position[2], 9.0, 1e-6));
         let angle = 2.0 * half[0].rotation[0].clamp(-1.0, 1.0).acos().to_degrees();
         assert!(close(angle, 45.0, 1.0), "{angle}");
+    }
+
+    #[test]
+    fn a_body_type_names_its_actor() {
+        assert_eq!(actor_path("bmaf"), "/resources/server/facefx/bmaf_base.fxa");
+    }
+
+    /// A set with three lines: two named for their sounds, one named for a
+    /// node number.
+    fn two_line_set() -> AnimSet {
+        let anim = |name: &str| Anim {
+            name: name.into(),
+            ..Anim::default()
+        };
+        AnimSet {
+            groups: vec![Group {
+                name: "Default".into(),
+                anims: vec![anim("cnv_a_b_3_m"), anim("cnv_a_b_4_m"), anim("line_9")],
+            }],
+            ..AnimSet::default()
+        }
+    }
+
+    #[test]
+    fn a_line_finds_its_animation() {
+        let set = two_line_set();
+        // By the sound's own name, and by a voice entry that was not the one
+        // the bank resolved.
+        assert_eq!(
+            set.line(4, "cnv_a_b_4_m.wem", &[]).map(|a| a.name.as_str()),
+            Some("cnv_a_b_4_m")
+        );
+        assert_eq!(
+            set.line(3, "", &["cnv_a_b_3_f.wem".to_string()])
+                .map(|a| a.name.as_str()),
+            Some("cnv_a_b_3_m")
+        );
+        // By the node's number when the name carries it and the sound does not.
+        assert_eq!(
+            set.line(9, "elsewhere_9_m.wem", &[])
+                .map(|a| a.name.as_str()),
+            Some("line_9")
+        );
+        // Nothing matches: no face for this line, and it is not guessed at.
+        assert_eq!(
+            set.line(77, "nothing.wem", &[]).map(|a| a.name.as_str()),
+            None
+        );
+        // One animation is unambiguous, whatever the sound says.
+        let single = AnimSet {
+            groups: vec![Group {
+                name: "Default".into(),
+                anims: vec![Anim {
+                    name: "only".into(),
+                    ..Anim::default()
+                }],
+            }],
+            ..AnimSet::default()
+        };
+        assert_eq!(
+            single.line(5, "other.wem", &[]).map(|a| a.name.as_str()),
+            Some("only")
+        );
+        assert!(AnimSet::default().line(1, "", &[]).is_none());
+    }
+
+    #[test]
+    fn only_the_bones_a_head_has_are_posed() {
+        let track = |node: &str| Track {
+            node: node.into(),
+            positions: Vec::new(),
+            orientations: Vec::new(),
+        };
+        let (played, missing) = into_bones(
+            vec![track("fc_jaw"), track("fc_brow"), track("fc_eye")],
+            &["fc_jaw".to_string(), "fc_eye".to_string()],
+        );
+        assert_eq!(
+            played.iter().map(|t| t.node.as_str()).collect::<Vec<_>>(),
+            ["fc_jaw", "fc_eye"]
+        );
+        assert_eq!(missing, ["fc_brow"]);
     }
 
     #[test]

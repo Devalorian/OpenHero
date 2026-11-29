@@ -399,6 +399,22 @@ pub fn voice_entries(conversation: &str, node: i64, class: &str, female: bool) -
     out
 }
 
+/// A conversation's FaceFX animations: one `.fxe` per conversation,
+/// `cnv.a.b` -> `/resources/<language>/fxe/cnv/a/b.fxe`, and the alien-voice
+/// lines in a second tree. Both are offered, the localized one first, so the
+/// caller reads the first that exists and does not guess which. [verify] on a
+/// real conversation's own `.fxe`.
+pub fn face_anim_paths(language: &str, conversation: &str) -> Vec<String> {
+    let stem = conversation
+        .strip_prefix("cnv.")
+        .unwrap_or(conversation)
+        .replace('.', "/");
+    vec![
+        format!("/resources/{language}/fxe/cnv/{stem}.fxe"),
+        format!("/resources/alien/fxe/cnv/alien_vo/{stem}.fxe"),
+    ]
+}
+
 /// A localized string reference held in an object's fields (`...a787ee87`:
 /// a map of one object holding the table and the string's id). The same
 /// map gives a conversation node its line and an NPC its on-screen name
@@ -750,6 +766,17 @@ mod tests {
                 "cnv_a_b_29_trooper_m.wem",
                 "cnv_a_b_29_f.wem",
                 "cnv_a_b_29_m.wem"
+            ]
+        );
+    }
+
+    #[test]
+    fn face_animations_follow_the_conversation_name() {
+        assert_eq!(
+            face_anim_paths("en-us", "cnv.location.a.b"),
+            vec![
+                "/resources/en-us/fxe/cnv/location/a/b.fxe".to_string(),
+                "/resources/alien/fxe/cnv/alien_vo/location/a/b.fxe".to_string(),
             ]
         );
     }

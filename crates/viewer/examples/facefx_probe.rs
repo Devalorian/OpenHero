@@ -7,7 +7,7 @@
 //! `--fxe` when the conversation mapping is not known. Reports mapping
 //! failures instead of guessing. No drawing and no files are written.
 
-use fmt_swtor::facefx::{self, Actor, Anim, AnimSet, FaceSpace};
+use fmt_swtor::facefx::{self, Actor, AnimSet, FaceSpace};
 use tor_vfs::Install;
 
 /// A fully voiced Republic ship droid conversation, used when none is given.
@@ -159,7 +159,7 @@ fn run() -> Result<(), String> {
             if voice.is_none() {
                 println!("anim match: no voice sound available; matching by node only");
             }
-            match match_anim(set, node.id, sound, wanted) {
+            match set.line(node.id, sound, wanted) {
                 Some(anim) => {
                     println!(
                         "animation: {} ({:.3} s, {} curves)",
@@ -280,7 +280,7 @@ fn load_anim_set(
 ) -> Result<(String, AnimSet), String> {
     let paths = match &options.fxe {
         Some(path) => vec![path.clone()],
-        None => anim_set_paths(conversation),
+        None => fmt_swtor::cnv::face_anim_paths("en-us", conversation),
     };
     let mut tried = vec![];
     for path in &paths {
@@ -305,49 +305,11 @@ fn load_actor(install: &Install, options: &Options) -> Result<(String, Actor), S
     let path = if actor.contains('/') || actor.ends_with(".fxa") {
         actor.to_string()
     } else {
-        format!("/resources/server/facefx/{actor}_base.fxa")
+        fmt_swtor::facefx::actor_path(actor)
     };
     let bytes = read_install_or_file(install, &path)?;
     let actor = facefx::read_actor(&bytes).map_err(|e| format!("{path}: {e}"))?;
     Ok((path, actor))
-}
-
-/// `/resources/en-us/fxe/cnv/a/b.fxe` for `cnv.a.b`. Alien voice is a
-/// second location, and an explicit `--fxe` skips both.
-fn anim_set_paths(conversation: &str) -> Vec<String> {
-    let stem = conversation
-        .strip_prefix("cnv.")
-        .unwrap_or(conversation)
-        .replace('.', "/");
-    vec![
-        format!("/resources/en-us/fxe/cnv/{stem}.fxe"),
-        format!("/resources/alien/fxe/cnv/alien_vo/{stem}.fxe"),
-    ]
-}
-
-/// Matches a line's animation by node number or by the sound/voice-entry
-/// stem. A single-animation set is unambiguous and needs no name match.
-fn match_anim<'a>(set: &'a AnimSet, node: i64, sound: &str, wanted: &[String]) -> Option<&'a Anim> {
-    let mut keys = vec![node.to_string(), file_stem(sound).to_string()];
-    keys.extend(wanted.iter().map(|w| file_stem(w).to_string()));
-    let anims: Vec<&Anim> = set.anims().collect();
-    if anims.len() == 1 {
-        return anims.first().copied();
-    }
-    anims
-        .iter()
-        .find(|a| {
-            keys.iter()
-                .any(|key| !key.is_empty() && a.name.contains(key))
-        })
-        .copied()
-}
-
-fn file_stem(name: &str) -> &str {
-    name.rsplit('/')
-        .next()
-        .unwrap_or(name)
-        .trim_end_matches(".wem")
 }
 
 fn read_install(install: &Install, path: &str) -> Result<Vec<u8>, String> {
@@ -371,41 +333,6 @@ fn read_install_or_file(install: &Install, path: &str) -> Result<Vec<u8>, String
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn conversation_fqn_maps_to_fxe_tree() {
-        assert_eq!(
-            anim_set_paths("cnv.location.companion_characters.multi.republic.c2n2.c2n2"),
-            vec![
-                "/resources/en-us/fxe/cnv/location/companion_characters/multi/republic/c2n2/c2n2.fxe".to_string(),
-                "/resources/alien/fxe/cnv/alien_vo/location/companion_characters/multi/republic/c2n2/c2n2.fxe".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_sound_stem_is_not_the_wem_extension() {
-        assert_eq!(file_stem("cnv.a.b_3_m.wem"), "cnv.a.b_3_m");
-        assert_eq!(file_stem("cnv.a.b_3_m"), "cnv.a.b_3_m");
-    }
-
-    #[test]
-    fn an_animation_matches_its_sound_stem() {
-        let set = AnimSet {
-            groups: vec![facefx::Group {
-                name: "line".into(),
-                anims: vec![Anim {
-                    name: "cnv.a.b_3_m".into(),
-                    ..Default::default()
-                }],
-            }],
-            ..Default::default()
-        };
-        assert_eq!(
-            match_anim(&set, 3, "cnv.a.b_3_m.wem", &[]).map(|a| a.name.as_str()),
-            Some("cnv.a.b_3_m")
-        );
-    }
 
     #[test]
     fn a_fixture_loads_the_anim_set_and_actor() {
@@ -433,7 +360,7 @@ mod tests {
         let (path, set) = load_anim_set(&install, &options, "cnv.fixture").unwrap();
         assert_eq!(path, fxe.display().to_string());
         assert_eq!(set.name, "cnv.fixture.line");
-        let anim = match_anim(&set, 7, "cnv.fixture.line_7_m.wem", &[]).unwrap();
+        let anim = set.line(7, "cnv.fixture.line_7_m.wem", &[]).unwrap();
         assert_eq!(anim.name, "cnv.fixture.line_7_m");
         assert_eq!(anim.end(), 1.0);
 
@@ -452,6 +379,15 @@ mod tests {
         );
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].positions.len(), 31);
+
+        // The whole chain a lip sync needs: the line's animation baked into
+        // tracks, and only the face bones a head actually has. A head
+        // without the jaw is named, not silently still.
+        let (played, missing) =
+            facefx::into_bones(tracks, &["fc_jaw".to_string(), "fc_brow".to_string()]);
+        assert_eq!(played.len(), 1);
+        assert_eq!(played[0].node, "fc_jaw");
+        assert_eq!(missing, ["fc_brow"]);
 
         let no_actor = Options {
             actor: None,
