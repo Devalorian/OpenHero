@@ -117,6 +117,15 @@ pub fn checker(size: u32, cells: u32) -> Vec<u8> {
     out
 }
 
+/// Every joint's rest place, in Bevy's space (metres, y up): where a look
+/// assembled from parts is drawn until it is skinned.
+pub fn rest_joints(skeleton: &gr2::Model) -> Vec<Vec3> {
+    swtor_world::models::rest_joints(skeleton)
+        .into_iter()
+        .map(Vec3::from)
+        .collect()
+}
+
 /// Every joint's place at `seconds` into the clip, in Bevy's space
 /// (metres, y up). The skeleton is y up already, in units of 10 m.
 pub fn mannequin_joints(

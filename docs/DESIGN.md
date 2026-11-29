@@ -758,8 +758,10 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    over its seconds, and the stage is placed in the area by the player's
    own actor mark (`viewer::talk::stage`, `viewer::talk::Camera`).
    Placement comes from the KJK work.
-3. **The player character**: body, head and armour assembled from parts,
-   animated with real `.jba` clips.
+3. **The player character**: body, head and armour assembled from parts
+   (every slot through its own `art/dynamic` index, `tor outfit`;
+   `OPENHERO_APPEARANCE`'s stand-in wears the result in its rest pose),
+   animated with real `.jba` clips once the parts are skinned.
 4. **One fight on the Esseles**: the faithful combat model with
    early-level abilities from the game's data, against one encounter.
 5. **The whole Esseles**, then **the Black Talon** for the Empire side.

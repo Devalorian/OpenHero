@@ -1,9 +1,9 @@
 //! `tor probe`: every headless check a session at the machine needs, in one
 //! command and one folder, so the session is short.
 //!
-//! The area, the conversation and the head come from a preset
-//! (`data/demo/ship.txt` by default), so the one command that starts the demo
-//! checks the files behind it too. Each check runs `tor` itself, so its
+//! The area, the conversation, the head and the whole look come from a
+//! preset (`data/demo/ship.txt` by default), so the one command that starts
+//! the demo checks the files behind it too. Each check runs `tor` itself, so its
 //! report is exactly the one the same command prints by hand, and each report
 //! lands in `<out>/<check>.json` — or `.txt` for the reports that print lines
 //! — beside an `index.json` that names each file, its exit status and the
@@ -41,12 +41,14 @@ pub struct Probe {
 
 /// The checks, in the order a session wants them: the area's own files first,
 /// then its materials and what the frame hides, then its collision and the
-/// content on it, then the conversation and the head. `--names` is passed to
-/// every check that takes it, so the reports name what they find.
+/// content on it, then the conversation, the head and the whole look.
+/// `--names` is passed to every check that takes it, so the reports name what
+/// they find.
 pub fn plan(
     area: &str,
     conversation: Option<&str>,
     face: Option<&str>,
+    outfit: Option<&str>,
     names: Option<&str>,
     clips: &[(String, String)],
 ) -> Vec<Probe> {
@@ -100,6 +102,9 @@ pub fn plan(
             args: vec!["clip".into(), path.clone(), "--json".into()],
         });
     }
+    if let Some(outfit) = outfit {
+        probes.push(one("outfit", "outfit.json", &["outfit", outfit, "--json"]));
+    }
     probes
 }
 
@@ -143,6 +148,12 @@ pub fn run(ask: Ask) -> i32 {
         .or_else(|| preset.get("conversation").map(str::to_string));
     let face = preset.get("face").map(str::to_string);
     let (clips_json, clip_lines, clip_paths) = clip_index(&preset, ask.names.as_deref());
+    // The look the session assembles: its own preset key, else the record the
+    // face check already names.
+    let outfit = preset
+        .get("outfit")
+        .map(str::to_string)
+        .or_else(|| face.clone());
     if let Err(error) = std::fs::create_dir_all(&ask.out) {
         eprintln!("{}: {error}", ask.out.display());
         return 2;
@@ -158,6 +169,7 @@ pub fn run(ask: Ask) -> i32 {
         &area,
         conversation.as_deref(),
         face.as_deref(),
+        outfit.as_deref(),
         ask.names.as_deref(),
         &clip_paths,
     );
@@ -477,6 +489,7 @@ mod tests {
             "4611686051284476033",
             Some("cnv.droid.c2n2"),
             Some("npc.droid"),
+            Some("npc.droid"),
             None,
             &[],
         );
@@ -492,7 +505,8 @@ mod tests {
                 "coverage",
                 "palette",
                 "conversation",
-                "face"
+                "face",
+                "outfit"
             ]
         );
         let occlusion = &probes[3];
@@ -506,19 +520,32 @@ mod tests {
         assert_eq!(probes[7].file, "palette.txt");
         assert_eq!(probes[8].file, "conversation.txt");
         assert_eq!(probes[9].file, "face.json");
+        assert_eq!(probes[10].file, "outfit.json");
+        assert_eq!(probes[10].args, ["outfit", "npc.droid", "--json"]);
     }
 
     #[test]
-    fn without_a_conversation_or_face_those_checks_are_left_out() {
-        let probes = plan("1", None, None, None, &[]);
+    fn without_a_conversation_face_or_look_those_checks_are_left_out() {
+        let probes = plan("1", None, None, None, None, &[]);
         assert_eq!(probes.len(), 8);
         assert!(!names(&probes).contains(&"conversation"));
         assert!(!names(&probes).contains(&"face"));
+        assert!(!names(&probes).contains(&"outfit"));
+    }
+
+    #[test]
+    fn the_look_can_be_its_own_record_or_omitted_with_no_face() {
+        let probes = plan("1", None, None, Some("npp.look"), None, &[]);
+        assert_eq!(names(&probes).last(), Some(&"outfit"));
+        assert_eq!(
+            probes.last().unwrap().args,
+            ["outfit", "npp.look", "--json"]
+        );
     }
 
     #[test]
     fn a_names_dictionary_reaches_every_check() {
-        let probes = plan("1", None, None, Some("dict.txt"), &[]);
+        let probes = plan("1", None, None, Some("npp.look"), Some("dict.txt"), &[]);
         for probe in &probes {
             let tail = &probe.args[probe.args.len() - 2..];
             assert_eq!(tail, ["--names", "dict.txt"], "{:?}", probe.args);
@@ -528,7 +555,7 @@ mod tests {
     #[test]
     fn the_demo_s_clips_are_measured_after_the_area_s_own_checks() {
         let clips = [("idle".to_string(), "/anim/idle.jba".to_string())];
-        let probes = plan("1", None, None, None, &clips);
+        let probes = plan("1", None, None, None, None, &clips);
         let last = probes.last().expect("a clip check");
         assert_eq!(last.name, "idle-clip");
         assert_eq!(last.file, "idle-clip.json");

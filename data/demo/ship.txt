@@ -13,12 +13,14 @@
 # The area is the Jedi Knight's Republic ship, the conversation the ship's
 # droid's, started at the quest step where the droid has something to say.
 # The face is what `tor probe` asks about when it checks whether a drawn head
-# can be posed at all.
+# can be posed at all, and the look is what it assembles from parts. The look
+# defaults to the face's record; name another with an `outfit` line.
 area 4611686051284476033
 conversation cnv.location.companion_characters.multi.republic.c2n2.c2n2
 class jedi_knight
 quest_step 11
 face npc.companion.jedi_knight.t7
+# outfit <npc.…|npp.…>
 
 # The two clips animate the player, the ship's NPCs and the droid's stand-in.
 # A path inside the install's archives is only a hash until a dictionary

@@ -13,7 +13,7 @@ use crate::spawners::{Spawner, SpawnerKind};
 use fmt_swtor::appearance::{self, Appearance, Index, Names};
 use fmt_swtor::gom::fields::{Field, Fields, Value};
 
-pub use fmt_swtor::appearance::{Head, head_from};
+pub use fmt_swtor::appearance::{Head, Outfit, Part, head_from};
 
 /// The largest side a head's texture is decoded at. A conversation camera
 /// fills the screen with one head, and only one or two maps are on screen
@@ -133,6 +133,45 @@ pub fn head_index(install: &tor_vfs::Install) -> Result<Index, String> {
 /// The head an appearance's head slot names, read through the head index.
 pub fn head_of(install: &tor_vfs::Install, appearance: &Appearance) -> Result<Head, String> {
     appearance::head_from(appearance, &head_index(install)?)
+}
+
+/// One slot's index from the install (`resources/art/dynamic/<slot>/
+/// index.xml`), when the install has one. A colour slot has none: it shifts
+/// a texture rather than naming a mesh.
+pub fn slot_index(install: &tor_vfs::Install, slot: &str) -> Option<Index> {
+    let path = appearance::index_path(slot);
+    let xml = install.read(&path)?.ok()?;
+    let folder = format!("resources/art/dynamic/{slot}");
+    Index::read(&folder, &String::from_utf8_lossy(&xml)).ok()
+}
+
+/// A whole look assembled from every slot's own index, each index read once
+/// for the appearance. Slots with no index and models an index cannot name
+/// are reported in the outfit, never guessed at.
+pub fn outfit_for_appearance(install: &tor_vfs::Install, appearance: &Appearance) -> Outfit {
+    let mut indexes = Vec::new();
+    let mut seen = BTreeSet::new();
+    for slot in &appearance.slots {
+        if !seen.insert(slot.slot.as_str()) {
+            continue;
+        }
+        if let Some(index) = slot_index(install, &slot.slot) {
+            indexes.push(index);
+        }
+    }
+    appearance::outfit_from(appearance, &indexes)
+}
+
+/// A record's whole look, by name: `npc.…` or `npp.…`.
+pub fn outfit_for_record(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    name: &str,
+) -> Result<Outfit, String> {
+    Ok(outfit_for_appearance(
+        install,
+        &appearance_for_record(install, catalog, name)?,
+    ))
 }
 
 /// An `npc.` record's appearance: the `npp.` spec it names, read.

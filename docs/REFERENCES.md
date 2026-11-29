@@ -267,10 +267,15 @@ its slots) and an `art/dynamic/<slot>/index.xml` (model ids to a mesh and
 materials); `fmt_swtor::dds` decodes a texture (DXT1, DXT5, with or without
 a DX10 header, and uncompressed 32-bit). Both are written from the sources
 above and tested on made-up files only. No real `npp.` record, index or
-texture has been read yet, so three assumptions stay open. Each one fails
-with its own message rather than silently, and
+texture has been read yet, so four assumptions stay open. Each one fails
+with its own message rather than silently. The whole look is assembled now,
+not only the head: every slot is resolved through the index its own name
+points at (`outfit_from`, `outfit_for_record`), with the slots that resolve
+to nothing named rather than dropped, and `tor outfit <npc.…|npp.…>` prints
+it all headlessly. Both probes need
+only the install: `tor outfit` prints each slot's mesh and material, and
 `cargo run -p viewer --example appearance_probe -- <npc.…|npp.…|short name>`
-prints what one record resolves to, which settles all three in a single run.
+prints what one record's head resolves to.
 
 - **The field ids.** `nppBodyType`, `nppAppearanceSlotList` and the four
   `appAppearanceSlot*` ids are taken from the GOM's field dump, not read
@@ -284,7 +289,12 @@ prints what one record resolves to, which settles all three in a single run.
 - **Where a head sits.** A resolved head is attached to the skeleton's
   `Head` joint with no offset and no turn of its own. A head floating,
   scaled wrong or facing backwards is that placement, in
-  `attach_animated_body`.
+  `attach_animated_body`. An assembled look is drawn in its rest pose
+  instead: body and armour around the body's origin, the face and hair on
+  the rest head joint (`attach_outfit`), unskinned until item 2 of slice 3.
+- **The index folder.** A slot's index is looked for at
+  `resources/art/dynamic/<slot>/index.xml`, the slot's own name; only
+  `head` has been checked against a real install.
 
 Props are drawn with their materials too: `fmt_swtor::mat::install_path`
 turns a `.gr2` material name into the file to read, and the viewer gives

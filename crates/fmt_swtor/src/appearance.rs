@@ -474,6 +474,85 @@ pub fn head_from(appearance: &Appearance, index: &Index) -> Result<Head, String>
     })
 }
 
+/// One resolved appearance slot: the mesh its model id names in its own
+/// index, with the material and attachment meshes that index gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    /// Our name for the slot (`head`, `chest`, …).
+    pub slot: String,
+    /// The model id the slot names, which `mesh` was resolved from.
+    pub model: u32,
+    /// The slot's mesh, an install path.
+    pub mesh: String,
+    /// The slot's material, an install path, when its index names one.
+    pub material: Option<String>,
+    /// Attachment meshes, install paths.
+    pub attachments: Vec<String>,
+}
+
+/// A whole look assembled from its slots' indexes: what to draw for each
+/// slot that has a mesh, and what stopped the rest.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Outfit {
+    /// The body type the slots were built for (`bfn`, `bmaf`, …).
+    pub body_type: String,
+    /// One part per slot whose index names its model, in the record's own
+    /// slot order.
+    pub parts: Vec<Part>,
+    /// Slots the install has no index for: colours carry no mesh, and a
+    /// missing index for a gear slot is named here rather than drawn over.
+    pub no_index: Vec<String>,
+    /// Slots whose index exists but cannot name their model, and why.
+    pub unresolved: Vec<String>,
+}
+
+/// Where an install keeps a slot's index. [verify] the folder is the slot's
+/// own name for every slot an appearance names; only `head` is checked
+/// against a real install so far.
+pub fn index_path(slot: &str) -> String {
+    format!("resources/art/dynamic/{slot}/index.xml")
+}
+
+/// A look assembled from the indexes the install has: each slot resolved
+/// through the index whose folder is its own name. A slot with no index is
+/// kept in `no_index` (a colour slot has no mesh), and one whose model its
+/// index cannot name is kept in `unresolved` with the reason.
+pub fn outfit_from(appearance: &Appearance, indexes: &[Index]) -> Outfit {
+    let mut outfit = Outfit {
+        body_type: appearance.body_type.clone(),
+        ..Default::default()
+    };
+    for slot in &appearance.slots {
+        let Some(index) = indexes.iter().find(|index| index.slot() == slot.slot) else {
+            outfit.no_index.push(slot.slot.clone());
+            continue;
+        };
+        match part_from(slot, index) {
+            Ok(part) => outfit.parts.push(part),
+            Err(why) => outfit.unresolved.push(format!("{}: {why}", slot.slot)),
+        }
+    }
+    outfit
+}
+
+/// One slot through one index: its mesh, material and attachments.
+fn part_from(slot: &Slot, index: &Index) -> Result<Part, String> {
+    let mesh = index
+        .mesh(slot.model)
+        .ok_or_else(|| format!("model {} is not in its index", slot.model))?;
+    Ok(Part {
+        slot: slot.slot.clone(),
+        model: slot.model,
+        mesh,
+        material: index.material(slot.model, slot.material),
+        attachments: slot
+            .attachments
+            .iter()
+            .filter_map(|id| index.mesh(*id))
+            .collect(),
+    })
+}
+
 /// One model in an `art/dynamic` index: its mesh and the materials that
 /// variant can take.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,6 +593,11 @@ impl Index {
 
     pub fn entry(&self, model: u32) -> Option<&IndexEntry> {
         self.entries.iter().find(|entry| entry.model == model)
+    }
+
+    /// The slot this index is for: its folder's last part (`head`).
+    pub fn slot(&self) -> &str {
+        self.folder.rsplit('/').next().unwrap_or(&self.folder)
     }
 
     /// The install path of a model's mesh.
@@ -971,6 +1055,90 @@ mod tests {
     fn a_player_record_without_a_body_says_so() {
         let error = parse("slot head 5\n").unwrap().appearance().unwrap_err();
         assert!(error.contains("body"), "{error}");
+    }
+
+    #[test]
+    fn an_outfit_resolves_every_slot_through_its_own_index() {
+        let head = Index::read("resources/art/dynamic/head", HEAD_INDEX).unwrap();
+        let chest = Index::read(
+            "resources/art/dynamic/chest",
+            r#"<appModelIndexTemplate>
+  <appModelData>
+    <ModelID>4001</ModelID>
+    <BaseFile>chest_human_bfn_a01.gr2</BaseFile>
+    <Materials>
+      <Material>
+        <MaterialIndex>77</MaterialIndex>
+        <File>chest_human_bfn_a01.mat</File>
+      </Material>
+    </Materials>
+  </appModelData>
+</appModelIndexTemplate>"#,
+        )
+        .unwrap();
+        let appearance = Appearance {
+            body_type: "bfn".into(),
+            slots: vec![
+                Slot {
+                    slot: "head".into(),
+                    model: 1_000_970,
+                    material: Some(1_583_915),
+                    attachments: vec![3_053_962],
+                },
+                Slot {
+                    slot: "skincolor".into(),
+                    model: 7,
+                    material: None,
+                    attachments: vec![],
+                },
+                Slot {
+                    slot: "chest".into(),
+                    model: 4_001,
+                    material: Some(77),
+                    attachments: vec![],
+                },
+                Slot {
+                    slot: "legs".into(),
+                    model: 9,
+                    material: None,
+                    attachments: vec![],
+                },
+            ],
+        };
+        let legs = Index::read(
+            "resources/art/dynamic/legs",
+            r#"<appModelIndexTemplate>
+  <appModelData>
+    <ModelID>10</ModelID>
+    <BaseFile>legs_human_bfn_a01.gr2</BaseFile>
+  </appModelData>
+</appModelIndexTemplate>"#,
+        )
+        .unwrap();
+        assert_eq!(head.slot(), "head");
+        let outfit = outfit_from(&appearance, &[head, chest, legs]);
+        assert_eq!(outfit.body_type, "bfn");
+        // Parts keep the record's slot order; a colour slot has no index.
+        assert_eq!(
+            outfit
+                .parts
+                .iter()
+                .map(|p| p.slot.as_str())
+                .collect::<Vec<_>>(),
+            ["head", "chest"]
+        );
+        assert_eq!(
+            outfit.parts[0].mesh,
+            "resources/art/dynamic/head/head_human_bfn_asian_a02.gr2"
+        );
+        assert_eq!(
+            outfit.parts[1].material.as_deref(),
+            Some("resources/art/dynamic/chest/chest_human_bfn_a01.mat")
+        );
+        assert_eq!(outfit.no_index, ["skincolor"]);
+        // A slot with an index but no such model is named, not dropped.
+        assert_eq!(outfit.unresolved, ["legs: model 9 is not in its index"]);
+        assert_eq!(index_path("chest"), "resources/art/dynamic/chest/index.xml");
     }
 
     #[test]

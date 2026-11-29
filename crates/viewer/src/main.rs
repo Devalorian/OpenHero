@@ -39,7 +39,10 @@
 //! answers winning.
 //!
 //! `OPENHERO_APPEARANCE=<npc.…|npp.…>` dresses a stand-in beside the
-//! mannequin with that NPC's own head, read from the install.
+//! mannequin in that record's whole look — body, head, hair and armour,
+//! each slot resolved through its own `art/dynamic` index. The parts are in
+//! their rest pose; nothing is skinned yet (`tor outfit` prints the same
+//! look headlessly).
 //!
 //! `OPENHERO_OCCLUSION=0` turns the occlusion pass off: every placed prop
 //! draws and is decoded as the area is built, rather than as the frame comes
@@ -1163,6 +1166,146 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// One assembled slot ready to draw: its meshes and the material its index
+/// named.
+struct OutfitPart {
+    slot: String,
+    meshes: Vec<Handle<Mesh>>,
+    material: Handle<StandardMaterial>,
+}
+
+/// A whole look read from the install, and the slots that could not be
+/// read, named rather than dropped.
+struct OutfitAssets {
+    parts: Vec<OutfitPart>,
+    notes: Vec<String>,
+}
+
+/// Whether a slot's parts belong on the skeleton's head joint: the face and
+/// what sits on it. Everything else is authored around the body's origin.
+fn is_head_part(slot: &str) -> bool {
+    matches!(
+        slot,
+        "head" | "hair" | "eyes" | "eyecolor" | "facepaint" | "complexion"
+    )
+}
+
+/// Every part of `outfit` read from the player's install: each slot's own
+/// mesh and attachment models, with the material its index named (decoded
+/// here, never stored). A slot that cannot be read is named in `notes`
+/// rather than dropped.
+fn outfit_assets(
+    install: &tor_vfs::Install,
+    outfit: &viewer::appearance::Outfit,
+    library: &mut viewer::materials::Library,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> OutfitAssets {
+    let read = |path: &str| -> Result<Vec<u8>, String> {
+        install
+            .read(path)
+            .ok_or_else(|| format!("{} is not in the install", file_name(path)))?
+            .map(|bytes| bytes.to_vec())
+            .map_err(|e| e.to_string())
+    };
+    let untextured = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.62, 0.5, 0.44),
+        perceptual_roughness: 0.75,
+        ..default()
+    });
+    let mut assets = OutfitAssets {
+        parts: vec![],
+        notes: vec![],
+    };
+    for part in &outfit.parts {
+        let model = match read(&part.mesh)
+            .and_then(|bytes| fmt_swtor::gr2::read(&bytes).map_err(|e| e.to_string()))
+        {
+            Ok(model) => model,
+            Err(e) => {
+                assets.notes.push(format!("{}: {e}", part.slot));
+                continue;
+            }
+        };
+        let mut pieces: Vec<Handle<Mesh>> = viewer::model::meshes(&model)
+            .into_iter()
+            .map(|(_, mesh)| meshes.add(mesh))
+            .collect();
+        for attachment in &part.attachments {
+            let Ok(bytes) = read(attachment) else {
+                continue;
+            };
+            let Ok(model) = fmt_swtor::gr2::read(&bytes) else {
+                continue;
+            };
+            pieces.extend(
+                viewer::model::meshes(&model)
+                    .into_iter()
+                    .map(|(_, mesh)| meshes.add(mesh)),
+            );
+        }
+        if pieces.is_empty() {
+            assets.notes.push(format!(
+                "{}: {} has no meshes",
+                part.slot,
+                file_name(&part.mesh)
+            ));
+            continue;
+        }
+        let material = part
+            .material
+            .as_deref()
+            .and_then(|path| library.at(install, path, materials, images))
+            .unwrap_or_else(|| untextured.clone());
+        assets.parts.push(OutfitPart {
+            slot: part.slot.clone(),
+            meshes: pieces,
+            material,
+        });
+    }
+    assets
+}
+
+/// Draw an assembled look in its rest pose: body and armour around the
+/// body's origin, the face and hair on the skeleton's head joint. No part is
+/// skinned yet, so the look stands still; [`attach_animated_body`] is the
+/// animated stand-in until skinning lands.
+fn attach_outfit(
+    commands: &mut Commands,
+    set: &std::sync::Arc<AnimationSet>,
+    root: Entity,
+    outfit: OutfitAssets,
+) {
+    let rest = viewer::model::rest_joints(&set.skeleton);
+    let head = set
+        .skeleton
+        .skeleton
+        .iter()
+        .position(|bone| bone.name.eq_ignore_ascii_case("Head"));
+    let mut head_joint = None;
+    for (i, at) in rest.into_iter().enumerate() {
+        let joint = commands.spawn(Transform::from_translation(at)).id();
+        commands.entity(root).add_child(joint);
+        if Some(i) == head {
+            head_joint = Some(joint);
+        }
+    }
+    for part in outfit.parts {
+        let parent = if is_head_part(&part.slot) {
+            head_joint.unwrap_or(root)
+        } else {
+            root
+        };
+        for mesh in part.meshes {
+            let piece = commands
+                .spawn((Mesh3d(mesh), MeshMaterial3d(part.material.clone())))
+                .id();
+            commands.entity(parent).add_child(piece);
+        }
+    }
+}
+
 /// A head's meshes and material, read from the player's install: the head
 /// model, any attachment models, and the material the index names with its
 /// diffuse texture (decoded here, never stored).
@@ -1723,10 +1866,12 @@ fn resolve_clips(game: &mut Game, idle: &str, walk: &str) -> (String, String) {
     (idle, walk)
 }
 
-/// `OPENHERO_APPEARANCE=<npc.…|npp.…>`: a humanoid stand-in beside the
-/// mannequin wearing that NPC's own head, resolved from the install. It is
-/// the same shared appearance record an area NPC uses, so a humanoid whose
-/// area is not loaded can still be looked at.
+/// `OPENHERO_APPEARANCE=<npc.…|npp.…>`: a stand-in beside the mannequin
+/// wearing that record's whole look — body, head, hair and armour, each slot
+/// assembled through its own index — resolved from the install. It is the
+/// same shared appearance record an area NPC uses, so a humanoid whose area
+/// is not loaded can still be looked at, and `tor outfit <name>` prints the
+/// same parts without a window.
 fn spawn_dressed_standin(
     commands: &mut Commands,
     game: &mut Game,
@@ -1751,33 +1896,43 @@ fn spawn_dressed_standin(
         Err(e) => return game.log.push(format!("appearance: {e}")),
     };
     let catalog = viewer::talk::PrototypeCatalog::new(&install);
-    let head = match viewer::appearance::head_for_record(&install, &catalog, name) {
-        Ok(head) => head,
+    let outfit = match viewer::appearance::outfit_for_record(&install, &catalog, name) {
+        Ok(outfit) => outfit,
         Err(e) => return game.log.push(format!("appearance {name}: {e}")),
     };
     game.log.push(format!(
-        "appearance {name}: {} head {} ({})",
-        head.body_type,
-        file_name(&head.mesh),
-        head.material
-            .as_deref()
-            .map(file_name)
-            .unwrap_or("no material")
+        "appearance {name}: body {}, {} parts",
+        outfit.body_type,
+        outfit.parts.len()
     ));
-    let mut library = viewer::materials::Library::default();
-    match head_assets(&install, &head, &mut library, meshes, materials, images) {
-        Ok(assets) => {
-            let body = commands
-                .spawn((
-                    Transform::from_translation(to_bevy([250, 0, 0])),
-                    Visibility::Inherited,
-                ))
-                .id();
-            let skin = materials.add(Color::srgb(0.3, 0.34, 0.4));
-            attach_animated_body(commands, meshes, set.clone(), body, skin, Some(assets));
-        }
-        Err(e) => game.log.push(format!("appearance {name}: {e}")),
+    if !outfit.no_index.is_empty() {
+        game.log.push(format!(
+            "appearance {name}: slots with no mesh: {}",
+            outfit.no_index.join(", ")
+        ));
     }
+    for why in &outfit.unresolved {
+        game.log.push(format!("appearance {name}: {why}"));
+    }
+    let mut library = viewer::materials::Library::default();
+    let assets = outfit_assets(&install, &outfit, &mut library, meshes, materials, images);
+    for note in &assets.notes {
+        game.log.push(format!("appearance {name}: {note}"));
+    }
+    if assets.parts.is_empty() {
+        return game.log.push(format!("appearance {name}: nothing to draw"));
+    }
+    let drawn = assets.parts.len();
+    let body = commands
+        .spawn((
+            Transform::from_translation(to_bevy([250, 0, 0])),
+            Visibility::Inherited,
+        ))
+        .id();
+    attach_outfit(commands, set, body, assets);
+    game.log.push(format!(
+        "appearance {name}: {drawn} parts drawn in rest pose (not skinned yet)"
+    ));
 }
 
 /// Give one root a block per skeleton joint and the shared clip playback.

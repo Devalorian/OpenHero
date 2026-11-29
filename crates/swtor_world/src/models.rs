@@ -48,6 +48,17 @@ pub fn part_bounds(m: &gr2::Mesh, indices: &[u16]) -> Box3 {
     .unwrap_or(Box3::new([0.0; 3], [0.0; 3]))
 }
 
+/// Every joint's rest place, in metres, y up: the skeleton as its bones
+/// place each other, before any clip. A look assembled from parts is drawn
+/// here until it is skinned.
+pub fn rest_joints(skeleton: &gr2::Model) -> Vec<[f32; 3]> {
+    skeleton
+        .world_transforms()
+        .iter()
+        .map(|m| [m[3][0], m[3][1], m[3][2]].map(|x| x * GR2_TO_METRES))
+        .collect()
+}
+
 /// For each skeleton bone, the clip bone of the same name, if any.
 pub fn match_bones(skeleton: &gr2::Model, clip: &Jba) -> Vec<Option<usize>> {
     skeleton
@@ -113,6 +124,46 @@ mod tests {
         // A part that names two corners keeps only those.
         let bounds = part_bounds(&mesh, &[0, 1]);
         assert_eq!(bounds.max, [10.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn rest_joints_follow_the_bones_own_placement() {
+        let local = |at: [f32; 3]| {
+            let mut m = [[0.0f32; 4]; 4];
+            m[0][0] = 1.0;
+            m[1][1] = 1.0;
+            m[2][2] = 1.0;
+            m[3][3] = 1.0;
+            m[3][0] = at[0];
+            m[3][1] = at[1];
+            m[3][2] = at[2];
+            m
+        };
+        let skeleton = gr2::Model {
+            kind: gr2::Kind::Skeleton,
+            bounds: Default::default(),
+            meshes: vec![],
+            materials: vec![],
+            skeleton: vec![
+                gr2::Bone {
+                    name: "Root".into(),
+                    parent: None,
+                    local: local([1.0, 2.0, 3.0]),
+                    inverse_bind: local([0.0; 3]),
+                },
+                gr2::Bone {
+                    name: "Head".into(),
+                    parent: Some(0),
+                    local: local([0.0, 0.0, 1.0]),
+                    inverse_bind: local([0.0; 3]),
+                },
+            ],
+            attachments: vec![],
+        };
+        let joints = rest_joints(&skeleton);
+        let at = |v: [f32; 3]| v.map(|x| x * GR2_TO_METRES);
+        assert_eq!(joints[0], at([1.0, 2.0, 3.0]));
+        assert_eq!(joints[1], at([1.0, 2.0, 4.0]));
     }
 
     #[test]
