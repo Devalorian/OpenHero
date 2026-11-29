@@ -9,6 +9,12 @@
 //! `--demo` (or `OPENHERO_DEMO=1`) plays a captioned tour of every
 //! feature on its own, looping.
 //!
+//! `--demo-ship` (or `OPENHERO_DEMO_SHIP=1`) fills the run's settings from
+//! `data/demo/ship.txt`: the Republic ship's area, the droid's conversation,
+//! the Jedi Knight class and the quest step that conversation starts at, so
+//! the first two milestones are one command. A variable the environment
+//! already sets wins over the file, and `--preset <path>` reads another one.
+//!
 //! `OPENHERO_SHOT=out.png` runs a short scripted fight (action camera if
 //! `OPENHERO_SHOT_ACTION=1`, the options screen open at the end if
 //! `OPENHERO_SHOT_MENU=1`), saves a screenshot and exits: for checking the
@@ -64,6 +70,7 @@ use viewer::*;
 mod hud;
 
 fn main() {
+    ship_demo();
     let shot = std::env::var("OPENHERO_SHOT").ok();
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -117,6 +124,53 @@ fn main() {
             .add_systems(Update, demo.before(read_input));
     }
     app.run();
+}
+
+/// `--demo-ship` (or `OPENHERO_DEMO_SHIP=1`): fills the run's settings from
+/// `data/demo/ship.txt`, so milestones 1 and 2 are one command. Anything the
+/// environment already sets is left alone, so a one-off change is a prefix
+/// away. A preset that cannot be read stops the run rather than leaving the
+/// practice arena in its place, which would look like the demo and not be it.
+fn ship_demo() {
+    let asked = std::env::args().any(|arg| arg == "--demo-ship")
+        || std::env::var("OPENHERO_DEMO_SHIP").is_ok_and(|value| value == "1");
+    if !asked {
+        return;
+    }
+    let path = preset_path();
+    let preset = match swtor_world::preset::Preset::read(&path) {
+        Ok(preset) => preset,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
+    let count = preset.fillable(|_| false).len();
+    eprintln!(
+        "ship demo: {} ({count} setting{}, a variable already set wins)",
+        path.display(),
+        if count == 1 { "" } else { "s" }
+    );
+    for (var, value) in preset.fill_environment() {
+        eprintln!("  {var}={value}");
+    }
+    let clips = preset.get("idle_clip").is_some()
+        || std::env::var_os("OPENHERO_CLIP").is_some()
+        || std::env::var_os("OPENHERO_IDLE_CLIP").is_some();
+    if !clips {
+        eprintln!(
+            "ship demo: no idle/walk clip in {}; add `idle_clip` and `walk_clip` from your install to animate the player, the ship's NPCs and the droid's stand-in (`tor ls <text> --names dict.txt` lists candidates)",
+            path.display()
+        );
+    }
+}
+
+/// The preset to read: `--preset <path>`, else `OPENHERO_PRESET`, else the
+/// ship demo's own file beside the repository's `data/demo/`.
+fn preset_path() -> std::path::PathBuf {
+    let args: Vec<String> = std::env::args().collect();
+    let env = std::env::var("OPENHERO_PRESET").ok();
+    swtor_world::preset::chosen(&args, env.as_deref(), swtor_world::preset::SHIP)
 }
 
 #[derive(Resource)]
