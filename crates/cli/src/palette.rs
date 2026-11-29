@@ -10,11 +10,12 @@
 //! off KJK's field names. Nothing here needs a window or a GPU.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use fmt_swtor::dds;
 use fmt_swtor::mat::{self, SurfacePalette};
 use swtor_world::areas;
-use swtor_world::materials::recolour_candidates;
+use swtor_world::materials::{Files, recolour_candidates};
 use swtor_world::palette::{self, Recolour};
 use tor_vfs::Install;
 
@@ -45,7 +46,7 @@ pub fn show(install: &Install, name: &str) {
 /// raise a doubt are repeated at the end, so a whole area can be judged at
 /// once.
 pub fn area(install: &Install, id: &str, all: bool) {
-    let one = sweep(install, id);
+    let one = sweep(install, id, &mut Probes::default());
     if let Some(error) = &one.error {
         eprintln!("{error}");
         std::process::exit(1);
@@ -85,8 +86,11 @@ pub fn areas(install: &Install, all: bool) {
     let mut placed = 0;
     let mut recolourable: BTreeSet<String> = BTreeSet::new();
     let mut doubtful: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    // One sweep's worth of probes: a material placed in many areas is read
+    // and measured once, not once per area.
+    let mut probes = Probes::default();
     for id in &ids {
-        let one = sweep(install, id);
+        let one = sweep(install, id, &mut probes);
         if let Some(error) = &one.error {
             not_read.push(format!("{id}: {error}"));
             continue;
@@ -158,13 +162,35 @@ pub fn areas(install: &Install, all: bool) {
     );
 }
 
+/// What one sweep has probed, by material path: a material placed in many
+/// areas is read, decoded and measured once for the whole sweep. The pixels
+/// themselves are not kept (see [`One`]), so a game's worth of textures does
+/// not have to fit in memory at once.
+#[derive(Default)]
+struct Probes {
+    read: BTreeMap<String, Arc<Probe>>,
+}
+
+impl Probes {
+    fn probe(&mut self, files: &dyn Files, path: &str) -> Arc<Probe> {
+        if let Some(probe) = self.read.get(path) {
+            return Arc::clone(probe);
+        }
+        let made = Arc::new(probe(files, path));
+        self.read.insert(path.to_string(), Arc::clone(&made));
+        made
+    }
+}
+
 /// One area's sweep, gathered before anything is printed.
 struct Sweep {
     id: String,
     /// Materials the area places, and how many of those recolour nothing.
     placed: usize,
     plain: usize,
-    recolourable: Vec<One>,
+    /// Shared with the sweep's cache: the same material placed in another
+    /// area is this same entry, not a second read.
+    recolourable: Vec<Arc<One>>,
     /// Materials that could not be read, with why.
     not_read: Vec<String>,
     /// Why the area itself could not be read.
@@ -176,13 +202,13 @@ impl Sweep {
     fn doubtful(&self) -> Vec<(&One, Vec<String>)> {
         self.recolourable
             .iter()
-            .map(|one| (one, one.doubts()))
+            .map(|one| (one.as_ref(), one.doubts()))
             .filter(|(_, doubts)| !doubts.is_empty())
             .collect()
     }
 }
 
-fn sweep(install: &Install, id: &str) -> Sweep {
+fn sweep(install: &Install, id: &str, probes: &mut Probes) -> Sweep {
     let mut out = Sweep {
         id: id.to_string(),
         placed: 0,
@@ -200,8 +226,9 @@ fn sweep(install: &Install, id: &str) -> Sweep {
     };
     out.placed = coverage.material_paths.len();
     for path in &coverage.material_paths {
-        match probe(install, path) {
-            Probe::Recoloured(one) => out.recolourable.push(*one),
+        let probe = probes.probe(install, path);
+        match &*probe {
+            Probe::Recoloured(one) => out.recolourable.push(Arc::clone(one)),
             Probe::Plain(_) => out.plain += 1,
             Probe::Missing => out.not_read.push(format!("{path}: not in the install")),
             Probe::Broken(why) => out.not_read.push(format!("{path}: {why}")),
@@ -274,11 +301,13 @@ enum Probe {
     Broken(String),
     /// Read, but with nothing to recolour; the shader it uses.
     Plain(String),
-    Recoloured(Box<One>),
+    Recoloured(Arc<One>),
 }
 
-/// A recolourable material, read: the numbers, the maps it names, the ones the
-/// install has decoded, and what they do to the diffuse.
+/// A recolourable material, read: the numbers, the maps it names, the sizes of
+/// the ones the install has decoded, and what they do to the diffuse. The
+/// pixels are dropped once measured, because a sweep keeps one of these per
+/// material and a whole game's textures would not fit in memory.
 struct One {
     path: String,
     shader: String,
@@ -291,9 +320,11 @@ struct One {
     palette_candidates: Vec<String>,
     mask_path: Option<String>,
     mask_candidates: Vec<String>,
-    palette_map: Option<dds::Decoded>,
-    mask: Option<dds::Decoded>,
-    diffuse: Option<dds::Decoded>,
+    diffuse_size: Option<(u32, u32)>,
+    mask_size: Option<(u32, u32)>,
+    palette_map_size: Option<(u32, u32)>,
+    /// The palette map's colour at each fifth of its length: (along, rgb).
+    palette_colours: Vec<(f32, [u8; 3])>,
     measured: Option<palette::Measured>,
 }
 
@@ -329,44 +360,42 @@ impl One {
             "palette map",
             &self.palette_path,
             &self.palette_candidates,
-            self.palette_map.as_ref(),
+            self.palette_map_size,
         );
         self.map_line(
             "mask map",
             &self.mask_path,
             &self.mask_candidates,
-            self.mask.as_ref(),
+            self.mask_size,
         );
-        if let Some(map) = &self.palette_map {
-            let colours: Vec<String> = (0..=4)
-                .map(|step| {
-                    let along = step as f32 / 4.0;
-                    let [r, g, b, _] = palette::along_palette_map(map, along);
+        if let Some((width, height)) = self.palette_map_size {
+            let colours: Vec<String> = self
+                .palette_colours
+                .iter()
+                .map(|(along, [r, g, b])| {
                     format!(
                         "{along:.2}: rgb({r},{g},{b}) hue {:.0}°",
-                        palette::hue_degrees([r, g, b])
+                        palette::hue_degrees([*r, *g, *b])
                     )
                 })
                 .collect();
             println!(
-                "  palette map {}x{}, left to right: {}",
-                map.width,
-                map.height,
+                "  palette map {width}x{height}, left to right: {}",
                 colours.join(", ")
             );
         }
-        let (Some(mask), Some(measured)) = (&self.mask, &self.measured) else {
+        let (Some((mask_width, mask_height)), Some(measured)) = (self.mask_size, &self.measured)
+        else {
             println!("  cannot measure the shift: the diffuse or the mask is not readable");
             self.doubts_line();
             return;
         };
         let texels = measured.texels.max(1) as f64;
-        match &self.diffuse {
-            Some(diffuse) => println!(
-                "  diffuse {}x{}, mask {}x{}",
-                diffuse.width, diffuse.height, mask.width, mask.height
-            ),
-            None => println!("  mask {}x{}", mask.width, mask.height),
+        match self.diffuse_size {
+            Some((width, height)) => {
+                println!("  diffuse {width}x{height}, mask {mask_width}x{mask_height}")
+            }
+            None => println!("  mask {mask_width}x{mask_height}"),
         }
         let [r, g, b, a] = measured.mask;
         println!(
@@ -401,13 +430,11 @@ impl One {
     /// with any doubt after it.
     fn line(&self) -> String {
         let mut line = format!("{}  {}", self.path, self.shader);
-        match (&self.mask, &self.measured) {
-            (Some(mask), Some(measured)) => {
+        match (self.mask_size, &self.measured) {
+            (Some((width, height)), Some(measured)) => {
                 let texels = measured.texels.max(1) as f64;
                 line.push_str(&format!(
-                    "  mask {}x{}  covers {:.0}%/{:.0}%  hue {:.0}° -> {:.0}°",
-                    mask.width,
-                    mask.height,
+                    "  mask {width}x{height}  covers {:.0}%/{:.0}%  hue {:.0}° -> {:.0}°",
                     measured.covered[0] as f64 * 100.0 / texels,
                     measured.covered[1] as f64 * 100.0 / texels,
                     measured.before_degrees,
@@ -432,7 +459,7 @@ impl One {
         if self.mask_path.is_none() {
             doubts.push("mask map not in the install".to_string());
         }
-        match (&self.mask, &self.measured) {
+        match (self.mask_size, &self.measured) {
             (Some(_), Some(measured)) => {
                 let found = palette::doubts(
                     measured,
@@ -466,10 +493,10 @@ impl One {
         what: &str,
         path: &Option<String>,
         candidates: &[String],
-        decoded: Option<&dds::Decoded>,
+        decoded: Option<(u32, u32)>,
     ) {
         match (path, decoded) {
-            (Some(path), Some(map)) => println!("  {what}: {path} ({}x{})", map.width, map.height),
+            (Some(path), Some((width, height))) => println!("  {what}: {path} ({width}x{height})"),
             (Some(path), None) => println!("  {what}: {path} (not decodable)"),
             (None, _) => println!(
                 "  {what}: not in the install (looked for {})",
@@ -479,8 +506,8 @@ impl One {
     }
 }
 
-fn probe(install: &Install, path: &str) -> Probe {
-    let bytes = match install.read(path) {
+fn probe(files: &dyn Files, path: &str) -> Probe {
+    let bytes = match files.read(path) {
         None => return Probe::Missing,
         Some(Err(e)) => return Probe::Broken(format!("unreadable: {e}")),
         Some(Ok(bytes)) => bytes,
@@ -504,13 +531,11 @@ fn probe(install: &Install, path: &str) -> Probe {
         return Probe::Broken("no diffuse map, so there is nothing to shift".into());
     };
     let diffuse_path = mat::full_path(diffuse_name);
-    let (palette_path, palette_candidates) = found(install, &diffuse_path, &settings.palette_map);
-    let (mask_path, mask_candidates) = found(install, &diffuse_path, &settings.mask_map);
-    let mask = mask_path.as_deref().and_then(|path| decode(install, path));
-    let palette_map = palette_path
-        .as_deref()
-        .and_then(|path| decode(install, path));
-    let diffuse = decode(install, &diffuse_path);
+    let (palette_path, palette_candidates) = found(files, &diffuse_path, &settings.palette_map);
+    let (mask_path, mask_candidates) = found(files, &diffuse_path, &settings.mask_map);
+    let mask = mask_path.as_deref().and_then(|path| decode(files, path));
+    let palette_map = palette_path.as_deref().and_then(|path| decode(files, path));
+    let diffuse = decode(files, &diffuse_path);
     let measured = match (&diffuse, &mask) {
         (Some(diffuse), Some(mask)) => Some(palette::measure(
             diffuse,
@@ -523,7 +548,22 @@ fn probe(install: &Install, path: &str) -> Probe {
         )),
         _ => None,
     };
-    Probe::Recoloured(Box::new(One {
+    let palette_colours = palette_map
+        .as_ref()
+        .map(|map| {
+            (0..=4)
+                .map(|step| {
+                    let along = step as f32 / 4.0;
+                    let [r, g, b, _] = palette::along_palette_map(map, along);
+                    (along, [r, g, b])
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // The pixels were only needed to measure the shift; what the report prints
+    // is their sizes and the palette map's colours, so they are dropped here
+    // and a sweep can keep one of these per material.
+    Probe::Recoloured(Arc::new(One {
         path: path.to_string(),
         shader,
         skin: settings.skin,
@@ -533,27 +573,128 @@ fn probe(install: &Install, path: &str) -> Probe {
         palette_candidates,
         mask_path,
         mask_candidates,
-        palette_map,
-        mask,
-        diffuse,
+        diffuse_size: diffuse.as_ref().map(|map| (map.width, map.height)),
+        mask_size: mask.as_ref().map(|map| (map.width, map.height)),
+        palette_map_size: palette_map.as_ref().map(|map| (map.width, map.height)),
+        palette_colours,
         measured,
     }))
 }
 
 /// The first candidate of `name` that is in the install, with every candidate
 /// looked for so a missing one can be named.
-fn found(install: &Install, diffuse: &str, name: &str) -> (Option<String>, Vec<String>) {
+fn found(files: &dyn Files, diffuse: &str, name: &str) -> (Option<String>, Vec<String>) {
     let candidates = recolour_candidates(diffuse, name);
     for candidate in &candidates {
-        if install.read_prefix(candidate, 4).is_some() {
+        if files.exists(candidate) {
             return (Some(candidate.clone()), candidates);
         }
     }
     (None, candidates)
 }
 
-fn decode(install: &Install, path: &str) -> Option<dds::Decoded> {
-    let bytes = install.read(path)?;
+fn decode(files: &dyn Files, path: &str) -> Option<dds::Decoded> {
+    let bytes = files.read(path)?;
     let bytes = bytes.ok()?;
     dds::read(&bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// An install held in memory, counting the reads of each path.
+    #[derive(Default)]
+    struct Map {
+        files: BTreeMap<String, Vec<u8>>,
+        reads: RefCell<BTreeMap<String, usize>>,
+    }
+
+    impl Map {
+        fn file(mut self, path: &str, bytes: impl Into<Vec<u8>>) -> Self {
+            self.files.insert(path.to_string(), bytes.into());
+            self
+        }
+
+        fn reads(&self, path: &str) -> usize {
+            self.reads.borrow().get(path).copied().unwrap_or(0)
+        }
+    }
+
+    impl Files for Map {
+        fn read(&self, path: &str) -> Option<Result<Vec<u8>, String>> {
+            *self.reads.borrow_mut().entry(path.to_string()).or_default() += 1;
+            self.files.get(path).cloned().map(Ok)
+        }
+    }
+
+    /// An uncompressed BGRA texture, as the library's own tests build them.
+    fn dds(width: u32, height: u32, colour: [u8; 4]) -> Vec<u8> {
+        let mut out = vec![0u8; 128];
+        out[0..4].copy_from_slice(b"DDS ");
+        out[4..8].copy_from_slice(&124u32.to_le_bytes());
+        out[12..16].copy_from_slice(&height.to_le_bytes());
+        out[16..20].copy_from_slice(&width.to_le_bytes());
+        out[76..80].copy_from_slice(&32u32.to_le_bytes());
+        out[88..92].copy_from_slice(&32u32.to_le_bytes());
+        for (i, mask) in [0x00ff_0000u32, 0x0000_ff00, 0x0000_00ff, 0xff00_0000]
+            .iter()
+            .enumerate()
+        {
+            out[92 + i * 4..96 + i * 4].copy_from_slice(&mask.to_le_bytes());
+        }
+        let bgra = [colour[2], colour[1], colour[0], colour[3]];
+        for _ in 0..width * height {
+            out.extend_from_slice(&bgra);
+        }
+        out
+    }
+
+    const RECOLOURABLE: &str = r"<Material><Derived>Garment</Derived>
+  <input><semantic>DiffuseMap</semantic><type>texture</type><value>\art\x_d</value></input>
+  <input><semantic>PaletteMap</semantic><type>texture</type><value>\art\x_h</value></input>
+  <input><semantic>PaletteMaskMap</semantic><type>texture</type><value>\art\x_m</value></input>
+  <input><semantic>palette1</semantic><type>vector4</type><value>0.5, 0, 0, 0</value></input>
+</Material>";
+
+    fn installed() -> Map {
+        Map::default()
+            .file("resources/art/x.mat", RECOLOURABLE)
+            .file("resources/art/x_d.dds", dds(2, 2, [255, 0, 0, 255]))
+            .file("resources/art/x_h.dds", dds(2, 1, [255, 0, 0, 255]))
+            .file("resources/art/x_m.dds", dds(1, 1, [0, 0, 255, 255]))
+    }
+
+    #[test]
+    fn a_material_is_probed_once_and_reported_the_same_every_time() {
+        let files = installed();
+        let mut probes = Probes::default();
+        let first = probes.probe(&files, "resources/art/x.mat");
+        let again = probes.probe(&files, "resources/art/x.mat");
+        assert!(Arc::ptr_eq(&first, &again), "one probe, shared");
+        assert_eq!(files.reads("resources/art/x.mat"), 1);
+        assert_eq!(files.reads("resources/art/x_d.dds"), 1);
+        // A palette or mask map is looked for, then decoded: two reads of the
+        // same path within one probe, but the probe itself happens once.
+        assert_eq!(files.reads("resources/art/x_h.dds"), 2);
+
+        let Probe::Recoloured(one) = &*first else {
+            panic!("a recolourable material");
+        };
+        assert_eq!(one.palette_map_size, Some((2, 1)));
+        assert_eq!(one.mask_size, Some((1, 1)));
+        assert_eq!(one.diffuse_size, Some((2, 2)));
+        assert!(one.measured.is_some(), "{:?}", one.doubts());
+        // The pixels are dropped once measured; the palette map's colours are
+        // what the dump prints, so they are kept.
+        assert_eq!(one.palette_colours.len(), 5);
+
+        // A second area asking for the same material prints exactly the same.
+        let Probe::Recoloured(twice) = &*again else {
+            unreachable!("the cached probe of a recolourable material");
+        };
+        assert_eq!(one.line(), twice.line());
+        assert_eq!(one.doubts(), twice.doubts());
+    }
 }
