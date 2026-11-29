@@ -13,8 +13,10 @@
 //! A `.tor` keeps no names, only a hash of each path, so a bundle is named
 //! either by the path of the file inside it (`swtor_main_art_dynamic_1.tor:/resources/...gr2`)
 //! or whole, in which case every entry small enough to be a model is read and
-//! the ones with a skeleton are reported. Without a game install a loose
-//! `.gr2` and a loose `.fxa` are all a check needs.
+//! the ones with a skeleton are reported. The archive is mapped, not read into
+//! memory: an art bundle is gigabytes, and only a few entries are looked at.
+//! Without a game install a loose `.gr2` and a loose `.fxa` are all a check
+//! needs.
 
 use std::path::{Path, PathBuf};
 
@@ -36,6 +38,10 @@ const SCAN_LIMIT: u32 = 64 << 20;
 /// The four bytes every `.gr2` starts with (`GAWB`), and what `gr2::read`
 /// checks first.
 const GR2_MAGIC: &[u8; 4] = b"GAWB";
+
+/// What a body type is told instead of a head check.
+const NOT_A_HEAD: &str = "a body type names a FaceFX actor, not a head: pass a head to check its \
+                          own bones — `tor face <npc.… | head.gr2 | bundle.tor[:/path/inside.gr2]>`";
 
 /// What the command was asked.
 pub struct Ask {
@@ -111,6 +117,47 @@ struct Head {
     bones: Bones,
 }
 
+impl Head {
+    /// The head's lines, indented when a bundle holds several.
+    fn lines(&self, pad: &str) -> Vec<String> {
+        let bones = &self.bones;
+        let mut out = vec![
+            format!("{pad}bones: {}", bones.all.len()),
+            format!(
+                "{pad}face bones ({}*): {}",
+                face::FACE_PREFIX,
+                listed(&bones.face)
+            ),
+            format!(
+                "{pad}skinned vertices: {} of {}",
+                bones.skinned, bones.vertices
+            ),
+        ];
+        if !bones.actor.is_empty() {
+            out.push(format!(
+                "{pad}missing from the head: {}",
+                listed(&bones.missing)
+            ));
+        }
+        out.push(format!("{pad}verdict: {}", verdict(bones)));
+        out
+    }
+
+    fn json(&self) -> String {
+        let bones = &self.bones;
+        let fields = [
+            ("model", json::str(&self.label)),
+            ("bones", bones.all.len().to_string()),
+            ("face_bones", array(&bones.face)),
+            ("skinned", bones.skinned.to_string()),
+            ("vertices", bones.vertices.to_string()),
+            ("missing", array(&bones.missing)),
+            ("can_be_posed", bones.can_be_posed().to_string()),
+        ];
+        object(&fields)
+    }
+}
+
 /// One head, or every head a bundle holds, and the actor they were read with.
 #[derive(Debug)]
 struct Report {
@@ -136,13 +183,9 @@ fn run(install: Option<&Install>, ask: &Ask) -> Result<Report, String> {
             body_type: Some(body.clone()),
             scanned: None,
             heads: Vec::new(),
-            actor: count(actor),
+            actor: actor_bones(actor),
             actor_problem,
-            note: Some(
-                "a body type names a FaceFX actor, not a head: pass a head to check its own bones — \
-                 `tor face <npc.… | head.gr2 | bundle.tor[:/path/inside.gr2]>`"
-                    .into(),
-            ),
+            note: Some(NOT_A_HEAD.into()),
         });
     }
 
@@ -154,40 +197,39 @@ fn run(install: Option<&Install>, ask: &Ask) -> Result<Report, String> {
     };
     let body_type = loaded.as_ref().and_then(|l| l.body_type.clone());
     let (actor, actor_problem) = read_actor(ask.actor.as_deref(), install, body_type.as_deref());
+    let for_bones = actor.as_ref().map(|(_, read)| read);
 
-    match loaded {
-        Some(loaded) => {
-            let bones = face::bones(&loaded.model, actor.as_ref().map(|(_, a)| a));
-            Ok(Report {
-                source: loaded.label.clone(),
-                body_type,
-                scanned: None,
-                heads: vec![Head {
-                    label: loaded.label,
-                    bones,
-                }],
-                actor: count(actor),
-                actor_problem,
-                note: None,
-            })
-        }
+    let (source, scanned, heads) = match loaded {
+        Some(loaded) => (
+            loaded.label.clone(),
+            None,
+            vec![Head {
+                bones: face::bones(&loaded.model, for_bones),
+                label: loaded.label,
+            }],
+        ),
         None => {
             let Source::Bundle(bundle) = &source else {
                 unreachable!("only a bundle has no loaded model");
             };
             let mut heads = Vec::new();
-            let (entries, skipped) = scan(bundle, actor.as_ref().map(|(_, a)| a), &mut heads)?;
-            Ok(Report {
-                source: bundle.display().to_string(),
-                body_type: None,
-                scanned: Some((entries, skipped)),
+            let (entries, skipped) = scan(bundle, for_bones, &mut heads)?;
+            (
+                bundle.display().to_string(),
+                Some((entries, skipped)),
                 heads,
-                actor: count(actor),
-                actor_problem,
-                note: None,
-            })
+            )
         }
-    }
+    };
+    Ok(Report {
+        source,
+        body_type,
+        scanned,
+        heads,
+        actor: actor_bones(actor),
+        actor_problem,
+        note: None,
+    })
 }
 
 /// A model read from wherever the source names.
@@ -198,7 +240,7 @@ struct Loaded {
 }
 
 fn load(source: &Source, install: Option<&Install>) -> Result<Loaded, String> {
-    match source {
+    let (label, body_type, bytes) = match source {
         Source::Record(name) => {
             let install = install.ok_or_else(|| {
                 format!(
@@ -209,40 +251,31 @@ fn load(source: &Source, install: Option<&Install>) -> Result<Loaded, String> {
             let catalog = PrototypeCatalog::new(install);
             let head = swtor_world::appearance::head_for_record(install, &catalog, name)?;
             let bytes = read_install(install, &head.mesh)?;
-            Ok(Loaded {
-                label: head.mesh.clone(),
-                body_type: Some(head.body_type),
-                model: read_gr2(&head.mesh, &bytes)?,
-            })
+            (head.mesh, Some(head.body_type), bytes)
         }
         Source::File(path) => {
             let label = path.display().to_string();
             let bytes = std::fs::read(path).map_err(|e| format!("{label}: {e}"))?;
-            let model = read_gr2(&label, &bytes)?;
-            Ok(Loaded {
-                label,
-                body_type: None,
-                model,
-            })
+            (label, None, bytes)
         }
-        Source::Entry { bundle, path } => {
-            let label = format!("{}:{path}", bundle.display());
-            let bytes = read_entry(bundle, path)?;
-            let model = read_gr2(&label, &bytes)?;
-            Ok(Loaded {
-                label,
-                body_type: None,
-                model,
-            })
-        }
+        Source::Entry { bundle, path } => (
+            format!("{}:{path}", bundle.display()),
+            None,
+            read_entry(bundle, path)?,
+        ),
         Source::Bundle(_) | Source::Body(_) => {
-            Err("a bundle or a body type is not a single model".into())
+            return Err("a bundle or a body type is not a single model".into());
         }
-    }
+    };
+    Ok(Loaded {
+        model: read_gr2(&label, &bytes)?,
+        label,
+        body_type,
+    })
 }
 
 /// An actor's path and the bones it names.
-fn count(actor: Option<(String, Actor)>) -> Option<(String, Vec<String>)> {
+fn actor_bones(actor: Option<(String, Actor)>) -> Option<(String, Vec<String>)> {
     actor.map(|(path, read)| {
         (
             path,
@@ -266,7 +299,7 @@ fn scan(
     heads: &mut Vec<Head>,
 ) -> Result<(usize, usize), String> {
     let label = bundle.display().to_string();
-    let bytes = std::fs::read(bundle).map_err(|e| format!("{label}: {e}"))?;
+    let bytes = myp::map(bundle).map_err(|e| format!("{label}: {e}"))?;
     let (_, entries) = myp::open(&bytes).map_err(|e| format!("{label}: {e}"))?;
     let mut skipped = 0usize;
     for entry in &entries {
@@ -308,17 +341,7 @@ fn read_actor(
         (Some(name), _) => actor_bytes(name, install),
         // Nothing asked: a body type's own actor, an install path by
         // definition, so it is never looked for on disk.
-        (None, Some(body)) => {
-            let path = facefx::actor_path(body);
-            match install {
-                Some(install) => read_install(install, &path).map(|bytes| (path, bytes)),
-                None => Err(format!(
-                    "{body}: a body type whose actor is {path} in a game install, and there is \
-                     no game install here (set OPENHERO_GAME_DIR) — or pass the .fxa \
-                     (or bundle.tor:/path) by path"
-                )),
-            }
-        }
+        (None, Some(body)) => body_actor(body, install),
         (None, None) => Err("no body type to name one from; pass --actor body|.fxa".into()),
     };
     match read {
@@ -330,22 +353,25 @@ fn read_actor(
     }
 }
 
+/// A body type's own actor, which lives in a game install by definition.
+fn body_actor(body: &str, install: Option<&Install>) -> Result<(String, Vec<u8>), String> {
+    let path = facefx::actor_path(body);
+    let Some(install) = install else {
+        return Err(format!(
+            "{body}: a body type whose actor is {path} in a game install, and there is no game \
+             install here (set OPENHERO_GAME_DIR) — or pass the .fxa (or bundle.tor:/path) by \
+             path"
+        ));
+    };
+    read_install(install, &path).map(|bytes| (path, bytes))
+}
+
 /// An actor's bytes from wherever its name says: a body type, a file, or an
 /// entry in a copied `.tor`. A path that is not on disk is looked for in the
 /// install, so an install path can be pasted as it is.
 fn actor_bytes(name: &str, install: Option<&Install>) -> Result<(String, Vec<u8>), String> {
     match parse(name) {
-        Source::Body(body) => {
-            let path = facefx::actor_path(&body);
-            match install {
-                Some(install) => read_install(install, &path).map(|bytes| (path, bytes)),
-                None => Err(format!(
-                    "{body}: a body type whose actor is {path} in a game install, and there is \
-                     no game install here (set OPENHERO_GAME_DIR) — or pass the .fxa \
-                     (or bundle.tor:/path) by path"
-                )),
-            }
-        }
+        Source::Body(body) => body_actor(&body, install),
         Source::Entry { bundle, path } => {
             read_entry(&bundle, &path).map(|bytes| (format!("{}:{path}", bundle.display()), bytes))
         }
@@ -380,10 +406,11 @@ fn read_install(install: &Install, path: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-/// A file's bytes out of a copied `.tor`, by its path in the game.
+/// A file's bytes out of a copied `.tor`, by its path in the game. The archive
+/// is mapped, so only the one entry is ever touched.
 fn read_entry(bundle: &Path, path: &str) -> Result<Vec<u8>, String> {
     let label = bundle.display();
-    let bytes = std::fs::read(bundle).map_err(|e| format!("{label}: {e}"))?;
+    let bytes = myp::map(bundle).map_err(|e| format!("{label}: {e}"))?;
     let (_, entries) = myp::open(&bytes).map_err(|e| format!("{label}: {e}"))?;
     let wanted = hash::file_hash(path);
     let entry = entries.iter().find(|e| e.hash == wanted).ok_or_else(|| {
@@ -412,6 +439,54 @@ fn verdict(bones: &Bones) -> String {
     }
 }
 
+/// The `fc_*` bones an actor itself names.
+fn face_names(names: &[String]) -> Vec<&str> {
+    names
+        .iter()
+        .filter(|name| name.starts_with(face::FACE_PREFIX))
+        .map(String::as_str)
+        .collect()
+}
+
+/// `none`, or how many and which: one wording for a head's and an actor's.
+fn listed(names: &[String]) -> String {
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        format!("{} — {}", names.len(), names.join(", "))
+    }
+}
+
+/// A JSON array of strings, in order.
+fn array<S: AsRef<str>>(items: &[S]) -> String {
+    let parts: Vec<String> = items.iter().map(|item| json::str(item.as_ref())).collect();
+    values(&parts)
+}
+
+/// A JSON array of values already written.
+fn values(items: &[String]) -> String {
+    format!("[{}]", items.join(","))
+}
+
+/// A JSON object of `name: value` pairs, the values already JSON.
+fn object(fields: &[(&str, String)]) -> String {
+    let parts: Vec<String> = fields
+        .iter()
+        .map(|(name, value)| format!("{}:{value}", json::str(name)))
+        .collect();
+    format!("{{{}}}", parts.join(","))
+}
+
+/// A string when there is one, else JSON `null`.
+fn nullable(value: Option<&str>) -> String {
+    value.map_or_else(|| "null".to_string(), json::str)
+}
+
+/// `one` when the count is one, else `many`.
+fn plural(n: usize, one: &'static str, many: &'static str) -> &'static str {
+    if n == 1 { one } else { many }
+}
+
 impl Report {
     fn lines(&self) -> Vec<String> {
         let mut out = match &self.note {
@@ -422,79 +497,24 @@ impl Report {
             out.push(format!("body type: {body_type}"));
         }
         if let Some((entries, skipped)) = self.scanned {
-            let skipped = if skipped == 0 {
-                String::new()
-            } else {
-                format!(", {skipped} skipped")
+            let skipped = match skipped {
+                0 => String::new(),
+                n => format!(", {n} skipped"),
             };
             out.push(format!(
                 "bundle: {entries} {}; {} {} with a skeleton{skipped}",
-                if entries == 1 { "entry" } else { "entries" },
+                plural(entries, "entry", "entries"),
                 self.heads.len(),
-                if self.heads.len() == 1 {
-                    "model"
-                } else {
-                    "models"
-                },
+                plural(self.heads.len(), "model", "models"),
             ));
         }
-        match (&self.actor, &self.actor_problem) {
-            (Some((actor, bones)), _) => {
-                out.push(format!("actor: {actor} ({} bones)", bones.len()));
-                if self.note.is_some() {
-                    let face_bones: Vec<&str> = bones
-                        .iter()
-                        .filter(|name| name.starts_with(face::FACE_PREFIX))
-                        .map(String::as_str)
-                        .collect();
-                    out.push(format!(
-                        "actor face bones ({}*): {}",
-                        face::FACE_PREFIX,
-                        if face_bones.is_empty() {
-                            format!(
-                                "none — the actor itself names no {} bone",
-                                face::FACE_PREFIX
-                            )
-                        } else {
-                            format!("{} — {}", face_bones.len(), face_bones.join(", "))
-                        }
-                    ));
-                }
-            }
-            (None, Some(why)) => out.push(format!("actor: not read: {why}")),
-            (None, None) => {}
-        }
+        out.extend(self.actor_lines());
+        let several = self.heads.len() > 1;
         for head in &self.heads {
-            let bones = &head.bones;
-            if self.heads.len() > 1 || self.note.is_none() {
+            if several || self.note.is_none() {
                 out.push(format!("model: {}", head.label));
             }
-            let pad = if self.heads.len() > 1 { "  " } else { "" };
-            out.push(format!("{pad}bones: {}", bones.all.len()));
-            out.push(format!(
-                "{pad}face bones ({}*): {}",
-                face::FACE_PREFIX,
-                if bones.face.is_empty() {
-                    "none".to_string()
-                } else {
-                    format!("{} — {}", bones.face.len(), bones.face.join(", "))
-                }
-            ));
-            out.push(format!(
-                "{pad}skinned vertices: {} of {}",
-                bones.skinned, bones.vertices
-            ));
-            if !bones.actor.is_empty() {
-                out.push(format!(
-                    "{pad}missing from the head: {}",
-                    if bones.missing.is_empty() {
-                        "none".to_string()
-                    } else {
-                        bones.missing.join(", ")
-                    }
-                ));
-            }
-            out.push(format!("{pad}verdict: {}", verdict(bones)));
+            out.extend(head.lines(if several { "  " } else { "" }));
         }
         if self.heads.is_empty() && self.note.is_none() {
             out.push(
@@ -506,59 +526,59 @@ impl Report {
         out
     }
 
+    /// The actor's line, and the face bones it names when no head is here to
+    /// compare them with (a body type asks what the actor itself carries).
+    fn actor_lines(&self) -> Vec<String> {
+        match (&self.actor, &self.actor_problem) {
+            (Some((actor, names)), _) => {
+                let mut out = vec![format!("actor: {actor} ({} bones)", names.len())];
+                if self.note.is_some() {
+                    let face_bones = face_names(names);
+                    out.push(if face_bones.is_empty() {
+                        format!(
+                            "actor face bones ({}*): none — the actor itself names no {} bone",
+                            face::FACE_PREFIX,
+                            face::FACE_PREFIX
+                        )
+                    } else {
+                        format!(
+                            "actor face bones ({}*): {} — {}",
+                            face::FACE_PREFIX,
+                            face_bones.len(),
+                            face_bones.join(", ")
+                        )
+                    });
+                }
+                out
+            }
+            (None, Some(why)) => vec![format!("actor: not read: {why}")],
+            (None, None) => Vec::new(),
+        }
+    }
+
     fn json(&self) -> String {
-        let strings = |items: &[String]| -> String {
-            let parts: Vec<String> = items.iter().map(|s| json::str(s)).collect();
-            format!("[{}]", parts.join(","))
-        };
-        let heads: Vec<String> = self
-            .heads
-            .iter()
-            .map(|head| {
-                let bones = &head.bones;
-                format!(
-                    "{{\"model\":{},\"bones\":{},\"face_bones\":{},\"skinned\":{},\"vertices\":{},\"missing\":{},\"can_be_posed\":{}}}",
-                    json::str(&head.label),
-                    bones.all.len(),
-                    strings(&bones.face),
-                    bones.skinned,
-                    bones.vertices,
-                    strings(&bones.missing),
-                    bones.can_be_posed(),
-                )
-            })
-            .collect();
-        let models = format!("[{}]", heads.join(","));
-        let body_type = self
-            .body_type
-            .as_ref()
-            .map_or_else(|| "null".to_string(), |t| json::str(t));
-        let entries = self
-            .scanned
-            .map_or_else(|| "null".to_string(), |(entries, _)| entries.to_string());
-        let actor = self
+        let models: Vec<String> = self.heads.iter().map(Head::json).collect();
+        let actor_face = self
             .actor
             .as_ref()
-            .map_or_else(|| "null".to_string(), |(a, _)| json::str(a));
-        let face_bones = self.actor.as_ref().map_or_else(
-            || "[]".to_string(),
-            |(_, bones)| {
-                let face: Vec<String> = bones
-                    .iter()
-                    .filter(|name| name.starts_with(face::FACE_PREFIX))
-                    .cloned()
-                    .collect();
-                strings(&face)
-            },
-        );
-        let note = self
-            .note
-            .as_ref()
-            .map_or_else(|| "null".to_string(), |n| json::str(n));
-        format!(
-            "{{\"source\":{},\"body_type\":{body_type},\"entries\":{entries},\"models\":{models},\"actor\":{actor},\"actor_face_bones\":{face_bones},\"note\":{note}}}",
-            json::str(&self.source),
-        )
+            .map_or_else(Vec::new, |(_, names)| face_names(names));
+        let fields = [
+            ("source", json::str(&self.source)),
+            ("body_type", nullable(self.body_type.as_deref())),
+            (
+                "entries",
+                self.scanned
+                    .map_or_else(|| "null".to_string(), |(entries, _)| entries.to_string()),
+            ),
+            ("models", values(&models)),
+            (
+                "actor",
+                nullable(self.actor.as_ref().map(|(actor, _)| actor.as_str())),
+            ),
+            ("actor_face_bones", array(&actor_face)),
+            ("note", nullable(self.note.as_deref())),
+        ];
+        object(&fields)
     }
 }
 

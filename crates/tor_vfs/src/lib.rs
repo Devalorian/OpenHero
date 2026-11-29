@@ -25,7 +25,6 @@ pub mod package;
 use memmap2::Mmap;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// Where a hash lives.
@@ -407,16 +406,9 @@ impl Install {
 
     fn map(p: &Path) -> Result<(Archive, Vec<myp::Entry>), MapError> {
         let other = |e: &dyn std::fmt::Display| MapError::Other(e.to_string());
-        let file = File::open(p).map_err(|e| other(&e))?;
-        let meta = file.metadata().map_err(|e| other(&e))?;
-        // SAFETY: the map is read-only. Another program changing the file
-        // while it is mapped is what could make a read fault:
-        // - Windows refuses to shrink or replace a mapped file, so the
-        //   launcher's patch fails rather than us (close OpenHero to patch).
-        // - Unix lets it; `changed_on_disk` is how the game notices and
-        //   stops reading before it touches a shortened file.
+        let meta = std::fs::metadata(p).map_err(|e| other(&e))?;
+        let map = myp::map(p).map_err(|e| other(&e))?;
         // An archive cut short before we open it is caught below.
-        let map = unsafe { Mmap::map(&file) }.map_err(|e| other(&e))?;
         let (header, entries) = myp::open(&map).map_err(|e| other(&e))?;
         let end = entries
             .iter()
