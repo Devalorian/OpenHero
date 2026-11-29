@@ -433,8 +433,21 @@ impl Model {
     }
 }
 
-pub fn read(file: &[u8]) -> Result<Model, Error> {
-    let r = R(file);
+/// The parts of a `.gr2`'s header both readers need.
+struct Header {
+    kind: Kind,
+    meshes: usize,
+    materials: usize,
+    bones: usize,
+    attachments: usize,
+    bounds: Bounds,
+    mesh_at: usize,
+    material_at: usize,
+    bones_at: usize,
+    attach_at: usize,
+}
+
+fn header(r: &R) -> Result<Header, Error> {
     if r.bytes(0, 4)? != b"GAWB" {
         return Err(Error::BadMagic);
     }
@@ -442,34 +455,51 @@ pub fn read(file: &[u8]) -> Result<Model, Error> {
     if (major, minor) != (4, 3) {
         return Err(Error::Version(major, minor));
     }
-    let kind = match r.u32(0x14)? {
-        0 => Kind::Model,
-        1 => Kind::Cloth,
-        2 => Kind::Skeleton,
-        n => Kind::Other(n),
-    };
-    let n_meshes = r.u16(0x18)? as usize;
-    let n_materials = r.u16(0x1A)? as usize;
-    let n_bones = r.u16(0x1C)? as usize;
-    let n_attach = r.u16(0x1E)? as usize;
-    let bounds = r.bounds(0x30)?;
-    let mesh_at = r.u32(0x54)? as usize;
-    let material_at = r.u32(0x58)? as usize;
-    let bones_at = r.u32(0x5C)? as usize;
-    let attach_at = r.u32(0x60)? as usize;
+    Ok(Header {
+        kind: match r.u32(0x14)? {
+            0 => Kind::Model,
+            1 => Kind::Cloth,
+            2 => Kind::Skeleton,
+            n => Kind::Other(n),
+        },
+        meshes: r.u16(0x18)? as usize,
+        materials: r.u16(0x1A)? as usize,
+        bones: r.u16(0x1C)? as usize,
+        attachments: r.u16(0x1E)? as usize,
+        bounds: r.bounds(0x30)?,
+        mesh_at: r.u32(0x54)? as usize,
+        material_at: r.u32(0x58)? as usize,
+        bones_at: r.u32(0x5C)? as usize,
+        attach_at: r.u32(0x60)? as usize,
+    })
+}
 
-    let mut materials = Vec::with_capacity(n_materials);
-    for i in 0..n_materials {
-        if material_at == 0 {
+/// The material names a `.gr2` gives its meshes, read on their own: the
+/// count in the header and the name table it points at, and nothing else.
+/// A sweep over every area the game names needs these names, and reading
+/// [`read`]'s way to them would parse every vertex the areas place.
+pub fn materials(file: &[u8]) -> Result<Vec<String>, Error> {
+    let r = R(file);
+    let header = header(&r)?;
+    let mut names = Vec::with_capacity(header.materials.min(64));
+    for i in 0..header.materials {
+        if header.material_at == 0 {
             break;
         }
-        materials.push(r.string(r.u32(material_at + i * 4)? as usize)?);
+        names.push(r.string(r.u32(header.material_at + i * 4)? as usize)?);
     }
+    Ok(names)
+}
+
+pub fn read(file: &[u8]) -> Result<Model, Error> {
+    let r = R(file);
+    let header = header(&r)?;
+    let materials = materials(file)?;
 
     let mut skeleton = vec![];
-    if bones_at != 0 {
-        for i in 0..n_bones {
-            let at = bones_at + i * 136;
+    if header.bones_at != 0 {
+        for i in 0..header.bones {
+            let at = header.bones_at + i * 136;
             let parent = r.i32(at + 4)?;
             let matrix = |base: usize| -> Result<Mat4, Error> {
                 let mut m = [[0f32; 4]; 4];
@@ -488,9 +518,9 @@ pub fn read(file: &[u8]) -> Result<Model, Error> {
     }
 
     let mut attachments = vec![];
-    if attach_at != 0 {
-        for i in 0..n_attach {
-            let at = attach_at + i * 72;
+    if header.attach_at != 0 {
+        for i in 0..header.attachments {
+            let at = header.attach_at + i * 72;
             let mut matrix = [0f32; 16];
             for (k, v) in matrix.iter_mut().enumerate() {
                 *v = r.f32(at + 8 + k * 4)?;
@@ -503,15 +533,15 @@ pub fn read(file: &[u8]) -> Result<Model, Error> {
         }
     }
 
-    let mut meshes = Vec::with_capacity(n_meshes);
-    if mesh_at != 0 {
-        for m in 0..n_meshes {
-            meshes.push(read_mesh(&r, mesh_at + m * 40)?);
+    let mut meshes = Vec::with_capacity(header.meshes);
+    if header.mesh_at != 0 {
+        for m in 0..header.meshes {
+            meshes.push(read_mesh(&r, header.mesh_at + m * 40)?);
         }
     }
     Ok(Model {
-        kind,
-        bounds,
+        kind: header.kind,
+        bounds: header.bounds,
         meshes,
         materials,
         skeleton,

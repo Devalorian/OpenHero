@@ -254,7 +254,7 @@ fn print_area(one: &Sweep, all: bool) {
 
 /// Every area the install names, sorted: found by the names a hash dictionary
 /// gives, since an install only holds a path's hash.
-fn area_ids(install: &Install) -> Vec<String> {
+pub(crate) fn area_ids(install: &Install) -> Vec<String> {
     let mut ids: BTreeSet<String> = BTreeSet::new();
     for hash in install
         .iter()

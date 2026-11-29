@@ -141,6 +141,35 @@ fn skinned_triangle() -> Vec<u8> {
     w.0
 }
 
+/// A `.gr2` whose one material name is readable and whose mesh table
+/// points past the end of the file: enough for the names, not for a model.
+fn material_names_file(material: &str) -> Vec<u8> {
+    let mut f = vec![0u8; 0x70];
+    f[0..4].copy_from_slice(b"GAWB");
+    f[4..8].copy_from_slice(&4u32.to_le_bytes());
+    f[8..12].copy_from_slice(&3u32.to_le_bytes());
+    f[0x18..0x1a].copy_from_slice(&1u16.to_le_bytes()); // one mesh
+    f[0x1a..0x1c].copy_from_slice(&1u16.to_le_bytes()); // one material
+    f[0x54..0x58].copy_from_slice(&0x4000_0000u32.to_le_bytes()); // past the end
+    let table = f.len() as u32;
+    f[0x58..0x5c].copy_from_slice(&table.to_le_bytes());
+    f.extend((table + 4).to_le_bytes());
+    f.extend(material.as_bytes());
+    f.push(0);
+    f
+}
+
+#[test]
+fn material_names_read_without_the_meshes() {
+    let file = material_names_file(r"\art\room_a");
+    assert_eq!(materials(&file).unwrap(), [r"\art\room_a"]);
+    assert!(
+        read(&file).is_err(),
+        "the mesh table is past the end, so the model does not read"
+    );
+    assert!(materials(b"nope").is_err(), "a file that is not a model");
+}
+
 #[test]
 fn reads_a_skinned_mesh() {
     let model = read(&skinned_triangle()).unwrap();

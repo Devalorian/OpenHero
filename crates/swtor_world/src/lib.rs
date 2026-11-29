@@ -10,6 +10,8 @@ pub mod catalog;
 pub mod collision;
 pub mod combat;
 pub mod companions;
+pub mod face;
+pub mod lights;
 pub mod materials;
 pub mod models;
 pub mod occlusion;

@@ -70,6 +70,10 @@ pub enum Error {
         expected: usize,
         used: usize,
     },
+    /// A section number outside the nine `area.dat` holds.
+    Section {
+        index: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -173,6 +177,59 @@ pub struct PathPoint {
     pub position: [f32; 3],
     /// (pitch, yaw, roll) in radians.
     pub rotation: [f32; 3],
+}
+
+/// Section `index` of an `area.dat`, as stored: the nine offsets after the
+/// signature, with each section running to the next one's offset (the last,
+/// the area's id and name, to the end of the file). A section whose layout
+/// is not worked out yet is still reachable this way, so it can be looked
+/// at before its reader exists — section 3, per-room settings as text, is
+/// one.
+pub fn section(file: &[u8], index: usize) -> Result<&[u8], Error> {
+    if index >= 9 {
+        return Err(Error::Section { index });
+    }
+    let r = R { b: file };
+    let (sig, at) = r.string(0)?;
+    if sig != AREA_SIGNATURE {
+        return Err(Error::Signature(sig));
+    }
+    let start = r.u32(at + index * 4)? as usize;
+    let end = if index == 8 {
+        file.len()
+    } else {
+        r.u32(at + (index + 1) * 4)? as usize
+    };
+    if start > end || end > file.len() {
+        return Err(Error::Short { at: start });
+    }
+    Ok(&file[start..end])
+}
+
+/// The printable runs of `bytes`, each at least four characters long: how
+/// a section whose layout is not worked out yet is read, one string at a
+/// time. Anything outside printable ASCII (a length prefix, a zero) ends a
+/// run, so a section of text yields its strings and a binary section yields
+/// whatever happens to look like text.
+pub fn texts(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut run = String::new();
+    let mut keep = |run: &mut String| {
+        let trimmed = run.trim();
+        if trimmed.len() >= 4 {
+            out.push(trimmed.to_string());
+        }
+        run.clear();
+    };
+    for &byte in bytes {
+        if byte == b'\t' || (0x20..0x7f).contains(&byte) {
+            run.push(byte as char);
+        } else {
+            keep(&mut run);
+        }
+    }
+    keep(&mut run);
+    out
 }
 
 pub fn read_area(file: &[u8]) -> Result<Area, Error> {
@@ -283,6 +340,22 @@ pub enum Prop {
     Vec3([f32; 3]),
     Vec4([f32; 4]),
     Str(String),
+}
+
+impl Prop {
+    /// How the value is stored, named for a report.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Prop::Bool(_) => "bool",
+            Prop::Int(_) => "int",
+            Prop::Group(_) => "group",
+            Prop::Word(_) => "4 bytes",
+            Prop::Long(_) => "long",
+            Prop::Vec3(_) => "vec3",
+            Prop::Vec4(_) => "vec4",
+            Prop::Str(_) => "string",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -440,7 +513,7 @@ mod tests {
         path(&mut f, 1, "Arrival_Test", [12.0, 1.5, -3.0]);
         path(&mut f, 2, "patrol", [0.0, 0.0, 0.0]);
         offs[3] = f.len() as u32;
-        f.extend(0u32.to_le_bytes());
+        f.extend(b"ambient=0.5\0sun=up\0\x01\x02");
         for o in offs.iter_mut().take(8).skip(4) {
             *o = f.len() as u32;
         }
@@ -543,6 +616,24 @@ mod tests {
         assert_eq!(i.scale(), Some([1.0, 1.0, 1.0]));
         assert!(i.props.contains(&(0x9abc, Prop::Str("hi".into()))));
         assert!(i.props.contains(&(0x1234, Prop::Group(1))));
+    }
+
+    #[test]
+    fn a_section_is_reachable_before_its_reader_exists() {
+        let f = area_file();
+        // Section 3 is the per-room settings text; its layout is not worked
+        // out, so only its strings are read.
+        assert_eq!(texts(section(&f, 3).unwrap()), ["ambient=0.5", "sun=up"]);
+        // Section 0 is the room list: a count, then the names.
+        assert_eq!(section(&f, 0).unwrap()[..4], 2u32.to_le_bytes());
+        assert!(matches!(section(&f, 9), Err(Error::Section { index: 9 })));
+    }
+
+    #[test]
+    fn a_property_is_named_by_how_it_is_stored() {
+        assert_eq!(Prop::Vec3([0.0; 3]).kind(), "vec3");
+        assert_eq!(Prop::Str(String::new()).kind(), "string");
+        assert_eq!(Prop::Word([1, 2, 3, 4]).kind(), "4 bytes");
     }
 
     #[test]

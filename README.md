@@ -52,7 +52,7 @@ and is not counted as finished until someone has looked:
 | # | Milestone | Done | Where it stands |
 |---|---|---|---|
 | 1 | **Walk the Republic ship** | ~80% | Area and rooms read and checked on the Jedi Knight ship, placements turned as the files say, and the ship assembled in the viewer with its parts' own materials: each piece's `.mat` gives its diffuse texture, gloss, cut-outs, two-sided faces, unlit glow, its packed rotation map as a normal map and, where it recolours, its palette's hues over the mask the game stores ([verify]: applied, but not yet compared with the game's own art), each file decoded once and never stored, and a material the install lacks is named in the log. `tor palette` prints any recolourable material's numbers, mask and resulting hue headlessly; `--area` does the same for every recolourable material an area places and `--areas` for every area the install names, one line each and the doubtful ones named once at the end, so the palette model can be checked against real art across the whole game. It can be walked: `swtor_world::collision` reads every placed model's own triangles as the area's solid geometry, and moves the player as a capsule that steps up 0.45 m, stands on slopes up to 45 degrees, slides along walls, falls with gravity and jumps; the camera's boom pulls in to the first wall behind the character and becomes first person when there is no room. All of it is maths over triangles, tested on synthetic ones without a window, and `tor walk` walks the same collision from the arrival point headlessly. Left: the walk itself checked against the game — the capsule's numbers and whether SWTOR's own collision proxies differ from the drawn meshes are [verify]. Terrain heightmaps belong with it later. |
-| 2 | **Meet the ship's droid** | ~70% | In part. The conversation is found by name, started from the quest log, played node to node with choices on the response wheel, and voiced from the install's own bank. The ship's NPCs stand at their spawner anchors and wear real heads resolved from their own records, textured from their materials. The camera films the scene from the conversation's own data: each line's instruction cuts to a mark of its stage or pans to one over its seconds, with the stage placed by the player's own actor mark. Left: FaceFX lip sync (reader and probe in place, the face not yet posed), and the droid's own body rather than a stand-in. |
+| 2 | **Meet the ship's droid** | ~70% | In part. The conversation is found by name, started from the quest log, played node to node with choices on the response wheel, and voiced from the install's own bank. The ship's NPCs stand at their spawner anchors and wear real heads resolved from their own records, textured from their materials. The camera films the scene from the conversation's own data: each line's instruction cuts to a mark of its stage or pans to one over its seconds, with the stage placed by the player's own actor mark. FaceFX lip sync is read and baked without a window: a line finds its own `.fxe` by the conversation's name and its `.fxa` by the speaker's body type, its animation is chosen by the resolved sound's own name before any node number (which must be a whole field of the name, so node 3 never takes node 13's), a set where several still match is reported rather than picked from, and only the face bones a head has are kept, the rest named. `tor face` reads a head's skeleton from the install and prints its `fc_*` bones and the actor's bones it lacks, so whether a drawn head can be posed at all is settled on the game's own files ([verify]: the real files, and whether a head carries FaceFX's own bones — what `tor face` settles). Left: drawing the head on its own skinned skeleton so there is something to pose, and the droid's own body rather than a stand-in. |
 | 3 | **The player character** | ~40% | In part. An original mannequin on the game's own humanoid skeleton plays the install's own idle and walk clips, and appearance records resolve a body type, slots, mesh and material from the install. A head's palette hues are applied when its material is decoded, the same way a prop's are ([verify] against real art). Left: body and armour assembled from parts. |
 | 4 | **One fight on the Esseles** | ~30% | Not started as a slice. The ground it needs is there: the deterministic sim, `sim::resolve` as SWTOR rolls attacks, and abilities' cooldowns, costs, range and direct damage read from the game's own objects as they are asked for (`swtor_world::abilities`, `tor ability`). The rest of the numbers come from the install as well. The per-level standard damage and healing tables are read at the level an ability is trainable at — the `/<level>/<rank>` suffix of its own name, not the attacker's level — and the game's damage, healing, bonus-damage and bonus-healing formulas turn a character's ratings into the sheet they take (`swtor_prep::stats`); alacrity shortens the global cooldown in the tenth-of-a-second steps the published thresholds imply; an over-time total divides exactly across its ticks; and a healer's threat is half the healing, split over the fight (`swtor_prep::combat`). `tor combat` prints all of it from your install, every key of each table included, so the one guess left — which key an attacker uses — can be settled against a tooltip. Left: abilities built from that data in the sim, an encounter and its arena. |
 | 5 | **The whole Esseles, then the Black Talon** | 0% | Not started; it sits on the four slices above. |
@@ -166,7 +166,19 @@ number keys pick a choice, Space continues, Esc closes, each line is
 voiced from your install where its conversation has its own voice bank, and
 the camera cuts and pans between the marks of the conversation's own stage. Lines show as
 their number and length unless `OPENHERO_CNV_TEXT=1`, which shows the
-text and the speakers' names from your install. `tor cnv` shows a conversation's whole structure. `tor area <area id>` reads and checks an area's files, and `tor materials <area id> [--json]
+text and the speakers' names from your install. `tor cnv` shows a conversation's whole structure. `tor area <area id>` reads and checks an area's files; `tor lights <area id>`
+prints what they carry for lighting — the per-room settings text in
+`area.dat` (section 3, whose layout is not worked out), every property its
+rooms use beyond position, scale, rotation and parent, the texture
+coordinate sets its models carry, and the material inputs the reader does
+not use — so a lighting model is chosen from what the install says rather
+than guessed, and `tor lights --areas` sweeps every area the install names,
+listing each setting string, unknown property id and unread material input
+once with the areas it appears in (it needs a hash dictionary, `--names`,
+because areas are found by name; it reads only each model's material names,
+not its vertices, and reads each model and each `.mat` once for the whole
+sweep however many areas place them); either takes `--json` for a report a
+script can diff between two patches; and `tor materials <area id> [--json]
 [--budget Mtexels]` walks the models it places, and the creature spawners
 it places, to report the materials and the maps the viewer decodes
 (diffuse, gloss, and the rotation map — the normal map, and a tested or
@@ -203,7 +215,16 @@ script). `tor spawners
 <area id>` prints every spawner an area
 places with its record and anchor, `tor coverage <area id>` says which
 spawners wear a head, link to a conversation and are voiced, and `tor dds
-<path>` names a texture's format and whether the reader decodes it. `tor walk
+<path>` names a texture's format and whether the reader decodes it. `tor face
+<npc.… | head.gr2 | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path]`
+reads a head model's skeleton and prints its `fc_*` bones, how many of its
+vertices are weighted to one, and which of the actor's own bones it lacks —
+the fact that decides whether FaceFX can move a head drawn from the game's
+files at all. A loose `.gr2` and `.fxa`, or a copied `.tor` (a whole bundle is
+scanned for models, one entry is named by its path inside it), need no game
+install, so a couple of handed-over files settle it. A body type (`tor face
+bmaf`) names an actor rather than a head, and says so with the actor's own
+`fc_*` bones and what to pass instead. `tor walk
 <area id> [--steps n] [--heading deg] [--stride m]` walks the capsule from the
 area's arrival point and prints where it ends up — its floor, how far it
 walked of what it planned and whether it fell — so collision is checked
@@ -279,7 +300,7 @@ only what it names. The format is read and tested
 | `play` | intents, classic and action cameras, tab and reticle targeting, hold-to-attack, one-button rotation |
 | `sim` | the deterministic world: abilities, global cooldown, casts, cooldowns, resources, buffs |
 | `swtor_world` | the install's own world without a window: spawners, appearances, materials and palettes, areas, conversations, model math — shared by `tor` and the viewer |
-| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `area`, `materials`, `spawners`, `coverage`, `palette`, `dds`, `cnv`, `str`, `ability`, `combat`, `companions`, `motions`, `scan` |
+| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `area`, `lights`, `materials`, `spawners`, `coverage`, `palette`, `dds`, `cnv`, `str`, `ability`, `combat`, `companions`, `motions`, `scan` |
 | `viewer` | the `openhero` window: everything above, drawn (Bevy) |
 
 Some pieces are adapted from [kjk](https://github.com/kjk-engine/kjk) (MIT).

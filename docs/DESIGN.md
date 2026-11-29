@@ -689,7 +689,31 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    own bank, by the player's class (`OPENHERO_CLASS`). The ship droid is
    the protocol droid's conversation (`...republic.c2n2.c2n2`), fully
    voiced, the player's lines too (per class and gender, in the same
-   bank). The camera films the conversation from its own data: each line's
+   bank). Face lip sync is read, evaluated and baked without a window:
+   `fmt_swtor::facefx` reads the archives (an `.fxe` per conversation's
+   lines, an `.fxa` per body type), evaluates the face graph and bakes
+   each face bone's keys; a line now finds its own face (`face_anim_paths`
+   from the conversation name, `actor_path` from the speaker's body type,
+   and the animation by the resolved sound's name, the node's number or a
+   voice entry, never by guessing — a sound's own name first, then the node
+   as a whole field of the name, so node 3 cannot take node 13's, and a set
+   where several still match is reported with their names rather than picked
+   from), and `into_bones` keeps only the bones a head model actually has,
+   naming the ones it lacks. `tor face <npc.… | head.gr2 | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path]`
+   reads a head's skeleton and prints its `fc_*` bones, its weighted vertices
+   and the actor's bones it lacks, so whether a drawn head can be posed at all
+   is settled on the game's own files with no window. Only a record needs the
+   install: a loose `.gr2` and `.fxa`, or a copied `.tor` — one entry by its
+   path inside it, or the whole bundle scanned for the models its entries hold
+   (an entry over 64 MiB is skipped, and a `.tor` keeps hashes rather than
+   names, so a scanned model is named by its hash) — are read from wherever
+   they were handed over. A body type names an actor, not a head, so `tor face
+   bmaf` prints the actor's own `fc_*` bones and says what to pass for a head. Left: the head is
+   drawn as static meshes at the skeleton's head joint, so there are no
+   bone transforms to move yet — it has to be drawn on its own skinned
+   skeleton (if it has one: [verify] whether a SWTOR head carries FaceFX's
+   `fc_*` bones, and in which space, which the bake already takes as a
+   `fmt_swtor::facefx::FaceSpace`). The camera films the conversation from its own data: each line's
    instruction cuts to a mark of the conversation's stage or pans to one
    over its seconds, and the stage is placed in the area by the player's
    own actor mark (`viewer::talk::stage`, `viewer::talk::Camera`).
