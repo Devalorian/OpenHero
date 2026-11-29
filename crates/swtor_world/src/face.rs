@@ -1,0 +1,183 @@
+//! A head model's face bones, read from its `.gr2` without a window: what its
+//! skeleton offers the bones a FaceFX actor aims at, which is what decides
+//! whether the face can be posed at all.
+//!
+//! FaceFX's actors name the bones a face moves (an `.fxa`'s master bone list)
+//! and an animation gives each of those a transform. A head whose own skeleton
+//! has none of them has nothing to move: its jaw stays still whatever the
+//! `.fxe` says, so this is the fact to settle before drawing one. SWTOR's
+//! heads are expected to carry them, named `fc_*` after the face's controls,
+//! but that is [verify] until an install says so — which is what `tor face`
+//! is for. An actor is the authority: when one is read its own names are
+//! compared exactly, not by prefix.
+
+use fmt_swtor::facefx::Actor;
+use fmt_swtor::gr2;
+
+/// The prefix FaceFX's face bones are expected to carry in a head's skeleton
+/// (`fc_jaw`, `fc_brow`, …). [verify] on a SWTOR head; an actor's own bone
+/// list is what settles it.
+pub const FACE_PREFIX: &str = "fc_";
+
+/// What a head's skeleton carries for a face.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Bones {
+    /// Every bone the skeleton names, in file order.
+    pub all: Vec<String>,
+    /// The ones named with [`FACE_PREFIX`].
+    pub face: Vec<String>,
+    /// Vertices weighted to a bone, and the model's vertices in all: a head
+    /// not skinned to its own skeleton cannot be posed either.
+    pub skinned: usize,
+    pub vertices: usize,
+    /// The actor's face bones, and the ones of those the skeleton does not
+    /// have (both empty when no actor was read).
+    pub actor: Vec<String>,
+    pub missing: Vec<String>,
+}
+
+impl Bones {
+    /// Whether the head carries a face bone at all.
+    pub fn carries_face(&self) -> bool {
+        !self.face.is_empty()
+    }
+
+    /// Whether a face can be posed on this head: it has face bones and, when
+    /// an actor was read, every bone the actor aims at.
+    pub fn can_be_posed(&self) -> bool {
+        self.carries_face() && self.missing.is_empty()
+    }
+}
+
+/// Reads `model`'s skeleton, and what `actor` (when given) needs of it.
+pub fn bones(model: &gr2::Model, actor: Option<&Actor>) -> Bones {
+    let all: Vec<String> = model.skeleton.iter().map(|b| b.name.clone()).collect();
+    let face: Vec<String> = all
+        .iter()
+        .filter(|name| name.starts_with(FACE_PREFIX))
+        .cloned()
+        .collect();
+    let vertices: usize = model.meshes.iter().map(|m| m.vertices.len()).sum();
+    let skinned = model
+        .meshes
+        .iter()
+        .flat_map(|m| &m.vertices)
+        .filter(|v| v.weights.iter().any(|w| *w > 0.0))
+        .count();
+    let actor: Vec<String> = actor
+        .map(|a| a.bones.iter().map(|b| b.reference.name.clone()).collect())
+        .unwrap_or_default();
+    let missing = actor
+        .iter()
+        .filter(|name| !all.contains(name))
+        .cloned()
+        .collect();
+    Bones {
+        all,
+        face,
+        skinned,
+        vertices,
+        actor,
+        missing,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(skeleton: &[&str], skinned: usize, loose: usize) -> gr2::Model {
+        let vertex = |skinned: bool| gr2::Vertex {
+            weights: if skinned {
+                [1.0, 0.0, 0.0, 0.0]
+            } else {
+                [0.0; 4]
+            },
+            ..gr2::Vertex::default()
+        };
+        let mut vertices: Vec<gr2::Vertex> = (0..skinned).map(|_| vertex(true)).collect();
+        vertices.extend((0..loose).map(|_| vertex(false)));
+        gr2::Model {
+            kind: gr2::Kind::Model,
+            bounds: gr2::Bounds::default(),
+            meshes: vec![gr2::Mesh {
+                name: "head".into(),
+                vertex_size: 44,
+                vertices,
+                indices: Vec::new(),
+                pieces: Vec::new(),
+                bones: skeleton.iter().map(|name| (*name).to_string()).collect(),
+            }],
+            materials: Vec::new(),
+            skeleton: skeleton
+                .iter()
+                .map(|name| gr2::Bone {
+                    name: (*name).into(),
+                    parent: None,
+                    local: [[0.0; 4]; 4],
+                    inverse_bind: [[0.0; 4]; 4],
+                })
+                .collect(),
+            attachments: Vec::new(),
+        }
+    }
+
+    fn actor(bones: &[&str]) -> Actor {
+        Actor {
+            name: "test".into(),
+            bones: bones
+                .iter()
+                .map(|name| fmt_swtor::facefx::MasterBone {
+                    reference: fmt_swtor::facefx::Bone {
+                        name: (*name).into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+            ..Actor::default()
+        }
+    }
+
+    #[test]
+    fn a_head_with_face_bones_can_be_posed() {
+        let model = model(&["root", "fc_jaw", "fc_brow"], 3, 0);
+        let actor = actor(&["fc_jaw", "fc_brow"]);
+        let bones = bones(&model, Some(&actor));
+        assert_eq!(bones.all, ["root", "fc_jaw", "fc_brow"]);
+        assert_eq!(bones.face, ["fc_jaw", "fc_brow"]);
+        assert_eq!(bones.actor, ["fc_jaw", "fc_brow"]);
+        assert!(bones.missing.is_empty());
+        assert!(bones.carries_face());
+        assert!(bones.can_be_posed());
+        assert_eq!((bones.skinned, bones.vertices), (3, 3));
+    }
+
+    #[test]
+    fn a_head_without_them_is_named() {
+        let model = model(&["root", "jaw"], 2, 0);
+        let bones = bones(&model, None);
+        assert!(bones.face.is_empty());
+        assert!(!bones.carries_face());
+        assert!(!bones.can_be_posed(), "nothing for FaceFX to move");
+        assert!(bones.actor.is_empty());
+    }
+
+    #[test]
+    fn an_actor_bone_the_head_lacks_is_named() {
+        let model = model(&["fc_jaw"], 1, 0);
+        let actor = actor(&["fc_jaw", "fc_tongue"]);
+        let bones = bones(&model, Some(&actor));
+        assert_eq!(bones.missing, ["fc_tongue"]);
+        assert!(!bones.can_be_posed(), "one bone short");
+    }
+
+    #[test]
+    fn only_weighted_vertices_count_as_skinned() {
+        let model = model(&["fc_jaw"], 3, 2);
+        assert_eq!(
+            (bones(&model, None).skinned, bones(&model, None).vertices),
+            (3, 5)
+        );
+    }
+}

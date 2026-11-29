@@ -669,8 +669,14 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    each face bone's keys; a line now finds its own face (`face_anim_paths`
    from the conversation name, `actor_path` from the speaker's body type,
    and the animation by the resolved sound's name, the node's number or a
-   voice entry, never by guessing), and `into_bones` keeps only the bones a
-   head model actually has, naming the ones it lacks. Left: the head is
+   voice entry, never by guessing — a sound's own name first, then the node
+   as a whole field of the name, so node 3 cannot take node 13's, and a set
+   where several still match is reported with their names rather than picked
+   from), and `into_bones` keeps only the bones a head model actually has,
+   naming the ones it lacks. `tor face <npc.… | .gr2> [--actor body]` reads a
+   head's skeleton from the install and prints its `fc_*` bones, its weighted
+   vertices and the actor's bones it lacks, so whether a drawn head can be
+   posed at all is settled on the game's own files with no window. Left: the head is
    drawn as static meshes at the skeleton's head joint, so there are no
    bone transforms to move yet — it has to be drawn on its own skinned
    skeleton (if it has one: [verify] whether a SWTOR head carries FaceFX's

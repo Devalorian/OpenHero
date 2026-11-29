@@ -387,25 +387,69 @@ impl AnimSet {
         self.groups.iter().flat_map(|g| g.anims.iter())
     }
 
-    /// The animation a line uses: the first whose name holds the node's
-    /// number, the sound's own name, or one of the voice entries wanted
-    /// (`wanted` as [`crate::cnv::voice_entries`] gives them, which the sound
-    /// already is when the bank resolved). A set holding one animation is
-    /// unambiguous and needs no match. A sound that names no animation here
-    /// is reported by the caller, not guessed at: a line can have no face.
+    /// The animation a line uses, when the set can say which one it is. The
+    /// sound comes first: the game names a line's animation for its sound
+    /// (`cnv_a_b_7_m`), so a sound stem that names an animation wins over a
+    /// number that merely appears in one. Failing that, the node must be a
+    /// whole field of the name — its digits with a non-digit on either side,
+    /// so node 3 never takes node 13's animation. A set holding a single
+    /// animation is unambiguous and needs no name at all. When several still
+    /// match, [`Line::anim`] is `None` and [`Line::matched`] names them, so
+    /// the caller reports the ambiguity rather than picking one.
     /// [verify] on a real conversation's `.fxe`.
-    pub fn line(&self, node: i64, sound: &str, wanted: &[String]) -> Option<&Anim> {
+    pub fn line(&self, node: i64, sound: &str, wanted: &[String]) -> Line<'_> {
         let mut anims = self.anims();
-        let first = anims.next()?;
+        let Some(first) = anims.next() else {
+            return Line::default();
+        };
         if anims.next().is_none() {
-            return Some(first);
+            return Line {
+                anim: Some(first),
+                matched: vec![first.name.as_str()],
+            };
         }
-        let mut keys = vec![node.to_string(), stem(sound).to_string()];
-        keys.extend(wanted.iter().map(|w| stem(w).to_string()));
-        self.anims().find(|a| {
-            keys.iter()
-                .any(|key| !key.is_empty() && a.name.contains(key.as_str()))
-        })
+        let stems: Vec<&str> = std::iter::once(sound)
+            .chain(wanted.iter().map(String::as_str))
+            .map(stem)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let by_sound: Vec<&Anim> = self
+            .anims()
+            .filter(|a| stems.iter().any(|s| names(&a.name, s)))
+            .collect();
+        let matched = if by_sound.is_empty() {
+            self.anims().filter(|a| field(&a.name, node)).collect()
+        } else {
+            by_sound
+        };
+        if let [one] = matched.as_slice() {
+            return Line {
+                anim: Some(*one),
+                matched: vec![one.name.as_str()],
+            };
+        }
+        Line {
+            anim: None,
+            matched: matched.iter().map(|a| a.name.as_str()).collect(),
+        }
+    }
+}
+
+/// What a line's face matched: the animation when exactly one matched, and
+/// the names of every animation that did when the set cannot choose.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Line<'a> {
+    /// The animation, when one matched (or the set held only one).
+    pub anim: Option<&'a Anim>,
+    /// Every animation whose name matched, in set order.
+    pub matched: Vec<&'a str>,
+}
+
+impl Line<'_> {
+    /// Whether more than one animation matched: name them instead of picking
+    /// one.
+    pub fn ambiguous(&self) -> bool {
+        self.matched.len() > 1
     }
 }
 
@@ -415,6 +459,35 @@ fn stem(name: &str) -> &str {
         .next()
         .unwrap_or(name)
         .trim_end_matches(".wem")
+}
+
+/// Whether `name` is the animation a sound stem names: equal to it, or the
+/// stem and then a delimited suffix (`cnv_a_b_7_m_f`), never merely a longer
+/// word (`cnv_a_b_7_mm`).
+fn names(name: &str, stem: &str) -> bool {
+    name == stem
+        || name
+            .strip_prefix(stem)
+            .is_some_and(|rest| rest.starts_with('_'))
+}
+
+/// Whether `name` carries `node` as a whole field: its digits with a
+/// non-digit on either side or at the name's ends, so 3 does not take 13's.
+fn field(name: &str, node: i64) -> bool {
+    let digits = node.to_string();
+    let bytes = name.as_bytes();
+    let mut from = 0;
+    while let Some(at) = name[from..].find(&digits) {
+        let start = from + at;
+        let end = start + digits.len();
+        let whole = (start == 0 || !bytes[start - 1].is_ascii_digit())
+            && (end == bytes.len() || !bytes[end].is_ascii_digit());
+        if whole {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
 }
 
 /// The class versions whose layout this reader knows (Dragon Age's).
@@ -1379,17 +1452,18 @@ mod tests {
         assert_eq!(actor_path("bmaf"), "/resources/server/facefx/bmaf_base.fxa");
     }
 
-    /// A set with three lines: two named for their sounds, one named for a
-    /// node number.
-    fn two_line_set() -> AnimSet {
-        let anim = |name: &str| Anim {
-            name: name.into(),
-            ..Anim::default()
-        };
+    /// A set of animations, by name only.
+    fn named(names: &[&str]) -> AnimSet {
         AnimSet {
             groups: vec![Group {
                 name: "Default".into(),
-                anims: vec![anim("cnv_a_b_3_m"), anim("cnv_a_b_4_m"), anim("line_9")],
+                anims: names
+                    .iter()
+                    .map(|n| Anim {
+                        name: (*n).into(),
+                        ..Anim::default()
+                    })
+                    .collect(),
             }],
             ..AnimSet::default()
         }
@@ -1397,45 +1471,94 @@ mod tests {
 
     #[test]
     fn a_line_finds_its_animation() {
-        let set = two_line_set();
+        let set = named(&["cnv_a_b_3_m", "cnv_a_b_4_m", "line_9"]);
         // By the sound's own name, and by a voice entry that was not the one
         // the bank resolved.
         assert_eq!(
-            set.line(4, "cnv_a_b_4_m.wem", &[]).map(|a| a.name.as_str()),
+            set.line(4, "cnv_a_b_4_m.wem", &[])
+                .anim
+                .map(|a| a.name.as_str()),
             Some("cnv_a_b_4_m")
         );
         assert_eq!(
             set.line(3, "", &["cnv_a_b_3_f.wem".to_string()])
+                .anim
                 .map(|a| a.name.as_str()),
             Some("cnv_a_b_3_m")
         );
-        // By the node's number when the name carries it and the sound does not.
+        // By the node's number, when no sound names one.
         assert_eq!(
             set.line(9, "elsewhere_9_m.wem", &[])
+                .anim
                 .map(|a| a.name.as_str()),
             Some("line_9")
         );
         // Nothing matches: no face for this line, and it is not guessed at.
-        assert_eq!(
-            set.line(77, "nothing.wem", &[]).map(|a| a.name.as_str()),
-            None
-        );
+        let nothing = set.line(77, "nothing.wem", &[]);
+        assert!(nothing.anim.is_none());
+        assert!(!nothing.ambiguous());
         // One animation is unambiguous, whatever the sound says.
-        let single = AnimSet {
-            groups: vec![Group {
-                name: "Default".into(),
-                anims: vec![Anim {
-                    name: "only".into(),
-                    ..Anim::default()
-                }],
-            }],
-            ..AnimSet::default()
-        };
+        let one = named(&["only"]);
         assert_eq!(
-            single.line(5, "other.wem", &[]).map(|a| a.name.as_str()),
+            one.line(5, "other.wem", &[]).anim.map(|a| a.name.as_str()),
             Some("only")
         );
-        assert!(AnimSet::default().line(1, "", &[]).is_none());
+        assert!(AnimSet::default().line(1, "", &[]).anim.is_none());
+    }
+
+    #[test]
+    fn a_node_is_whole_field_of_a_name() {
+        let set = named(&["cnv_a_b_13_m", "cnv_a_b_3_m"]);
+        assert_eq!(
+            set.line(3, "", &[]).anim.map(|a| a.name.as_str()),
+            Some("cnv_a_b_3_m"),
+            "node 3 must not take node 13's animation"
+        );
+        assert_eq!(
+            set.line(13, "", &[]).anim.map(|a| a.name.as_str()),
+            Some("cnv_a_b_13_m")
+        );
+        let set = named(&["line_1", "line_10", "line_21"]);
+        for node in [1, 10, 21] {
+            assert_eq!(
+                set.line(node, "", &[]).anim.map(|a| a.name.as_str()),
+                Some(format!("line_{node}").as_str()),
+                "node {node}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sound_names_its_animation_before_a_number_does() {
+        // Node 3 alone matches both; the sound's own name settles it.
+        let set = named(&["other_3_m", "cnv_a_b_3_m"]);
+        let line = set.line(3, "cnv_a_b_3_m.wem", &[]);
+        assert_eq!(line.anim.map(|a| a.name.as_str()), Some("cnv_a_b_3_m"));
+        assert!(!line.ambiguous());
+        // A longer word is not the same name: `_3_mm` is not `_3_m`.
+        let set = named(&["cnv_a_b_3_mm", "cnv_a_b_3_m"]);
+        assert_eq!(
+            set.line(3, "cnv_a_b_3_m.wem", &[])
+                .anim
+                .map(|a| a.name.as_str()),
+            Some("cnv_a_b_3_m")
+        );
+    }
+
+    #[test]
+    fn several_matches_are_named_not_chosen() {
+        let set = named(&["cnv_a_b_3_m", "line_3"]);
+        let line = set.line(3, "", &[]);
+        assert!(line.anim.is_none());
+        assert!(line.ambiguous());
+        assert_eq!(line.matched, ["cnv_a_b_3_m", "line_3"]);
+        // A sound that names one of them resolves the set.
+        assert_eq!(
+            set.line(3, "cnv_a_b_3_m.wem", &[])
+                .anim
+                .map(|a| a.name.as_str()),
+            Some("cnv_a_b_3_m")
+        );
     }
 
     #[test]
