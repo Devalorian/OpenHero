@@ -16,7 +16,6 @@
 //! guessed at.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
 
 use fmt_swtor::{area, dds, gr2, mat};
 use swtor_world::appearance::{HEAD_MAX_SIDE, creature_heads, head_index, listed};
@@ -200,31 +199,29 @@ fn decoded_textures(material: &mat::Material) -> BTreeSet<String> {
 
 /// The models a sweep reads, by install path: a prop placed in several of an
 /// area's rooms, or shared between areas (a door, a crate, a ship), is read
-/// and parsed once instead of once per area. `tor materials` reads one area
-/// and builds its own; `tor palette --areas` shares one across the sweep.
-/// What could not be used is remembered too, so a missing or broken model is
-/// not looked for again in the next area.
+/// once instead of once per area. Only the material names it carries are
+/// kept, not its geometry, so a sweep's cache stays small however many areas
+/// it covers. `tor materials` reads one area and builds its own; `tor palette
+/// --areas` shares one across the sweep. What could not be used is remembered
+/// too, so a missing or broken model is not looked for again in the next area.
 #[derive(Default)]
 pub struct Models {
-    read: BTreeMap<String, Result<Rc<gr2::Model>, String>>,
+    read: BTreeMap<String, Result<Vec<String>, String>>,
 }
 
 impl Models {
-    /// `file`'s model, parsed the first time an area places it and reused
-    /// after. `read` is only called for a path this sweep has not seen yet;
-    /// it returns the file's bytes, why they could not be read, or `None`
+    /// `file`'s material names, read the first time an area places it and
+    /// reused after. `read` is only called for a path this sweep has not seen
+    /// yet; it returns the file's bytes, why they could not be read, or `None`
     /// when the install does not hold the file.
-    fn model(
+    fn materials(
         &mut self,
         file: &str,
         read: impl FnOnce() -> Option<Result<Vec<u8>, String>>,
-    ) -> &Result<Rc<gr2::Model>, String> {
+    ) -> &Result<Vec<String>, String> {
         if !self.read.contains_key(file) {
             let parsed = match read() {
-                Some(Ok(bytes)) => match gr2::read(&bytes) {
-                    Ok(model) => Ok(Rc::new(model)),
-                    Err(e) => Err(e.to_string()),
-                },
+                Some(Ok(bytes)) => gr2::materials(&bytes).map_err(|e| e.to_string()),
                 Some(Err(e)) => Err(e.to_string()),
                 None => Err("not in the install".to_string()),
             };
@@ -473,10 +470,10 @@ pub fn collect(install: &Install, id: &str, models: &mut Models) -> Result<Cover
                         .map_err(|e| e.to_string())
                 })
             };
-            match models.model(&file, read) {
-                Ok(model) => {
+            match models.materials(&file, read) {
+                Ok(names) => {
                     out.models += 1;
-                    material_names.extend(model.materials.iter().cloned());
+                    material_names.extend(names.iter().cloned());
                 }
                 Err(e) => {
                     out.unreadable_models.insert(format!("{file}: {e}"));
@@ -796,15 +793,15 @@ mod tests {
     }
 
     #[test]
-    fn a_model_shared_between_areas_is_read_and_parsed_once() {
+    fn a_model_shared_between_areas_is_read_once() {
         let mut models = Models::default();
         let mut reads = 0;
         let file = "resources/world/models/gate.gr2";
         // Bytes this reader does not know: what is checked is that the read
-        // and the parse happen once, and that every area after the first gets
-        // the same answer without touching the install again.
+        // and the material-name parse happen once, and that every area after
+        // the first gets the same answer without touching the install again.
         for _ in 0..2 {
-            let outcome = models.model(file, || {
+            let outcome = models.materials(file, || {
                 reads += 1;
                 Some(Ok(b"not a model".to_vec()))
             });
@@ -819,7 +816,7 @@ mod tests {
         let mut models = Models::default();
         let mut asks = 0;
         for _ in 0..2 {
-            let outcome = models.model("resources/world/models/gone.gr2", || {
+            let outcome = models.materials("resources/world/models/gone.gr2", || {
                 asks += 1;
                 None
             });
