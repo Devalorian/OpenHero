@@ -171,7 +171,10 @@ prints what they carry for lighting — the per-room settings text in
 rooms use beyond position, scale, rotation and parent, the texture
 coordinate sets its models carry, and the material inputs the reader does
 not use — so a lighting model is chosen from what the install says rather
-than guessed; and `tor materials <area id> [--json]
+than guessed, and `tor lights --areas` sweeps every area the install names,
+listing each setting string, unknown property id and unread material input
+once with the areas it appears in (it needs a hash dictionary, `--names`,
+because areas are found by name); and `tor materials <area id> [--json]
 [--budget Mtexels]` walks the models it places, and the creature spawners
 it places, to report the materials and the maps the viewer decodes
 (diffuse, gloss, and the rotation map — the normal map, and a tested or

@@ -4,7 +4,9 @@
 //! position, scale, rotation and parent, the texture coordinates its models
 //! carry (a baked lightmap rides on a second set), and the inputs its
 //! materials name that the reader does not use yet. `tor lights <area id>`
-//! prints it.
+//! prints one area's; `tor lights --areas` sweeps every area the install
+//! names and lists what each of those three turns up, once, with the areas
+//! it appears in.
 //!
 //! Nothing here guesses a light: the point is to see whether the install
 //! says where a room's light comes from — an ambient colour and a sun in
@@ -374,6 +376,219 @@ pub fn report(inventory: &Inventory) -> Vec<String> {
     out
 }
 
+/// One area's lighting interests, as a sweep finds them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Findings {
+    pub id: String,
+    /// The strings in its settings section.
+    pub settings: Vec<String>,
+    /// Property ids beyond the four the engine reads.
+    pub unknown: Vec<Property>,
+    /// Material inputs the reader does not use, by name.
+    pub unread: BTreeSet<String>,
+    /// Why the area could not be read.
+    pub error: Option<String>,
+}
+
+impl Findings {
+    /// Whether it carries nothing to look at.
+    pub fn empty(&self) -> bool {
+        self.settings.is_empty() && self.unknown.is_empty() && self.unread.is_empty()
+    }
+}
+
+/// One area, read for what a lighting model would want.
+pub fn findings(files: &dyn Files, id: &str) -> Findings {
+    match inventory(files, id) {
+        Ok(inventory) => Findings {
+            id: id.to_string(),
+            settings: inventory.settings,
+            unknown: inventory
+                .properties
+                .into_iter()
+                .filter(|property| property.known.is_none())
+                .collect(),
+            unread: inventory.unread.into_keys().collect(),
+            error: None,
+        },
+        Err(error) => Findings {
+            id: id.to_string(),
+            settings: Vec::new(),
+            unknown: Vec::new(),
+            unread: BTreeSet::new(),
+            error: Some(error),
+        },
+    }
+}
+
+/// Every area `ids` names, read once each: `tor lights --areas`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sweep {
+    pub areas: Vec<Findings>,
+}
+
+pub fn sweep(files: &dyn Files, ids: &[String]) -> Sweep {
+    Sweep {
+        areas: ids.iter().map(|id| findings(files, id)).collect(),
+    }
+}
+
+/// `n` and its noun, pluralised.
+fn count(n: usize, what: &str) -> String {
+    if n == 1 {
+        format!("1 {what}")
+    } else {
+        format!("{n} {what}s")
+    }
+}
+
+/// The areas in `areas`, the first few named and the rest counted, so a line
+/// stays readable however many areas share something.
+fn areas_text(areas: &BTreeSet<String>) -> String {
+    const SHOWN: usize = 6;
+    let mut text = areas
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if areas.len() > SHOWN {
+        text.push_str(&format!(" and {} more", areas.len() - SHOWN));
+    }
+    text
+}
+
+/// `sweep` as lines for a terminal: what every area carries, then each
+/// setting string, unknown property id and unread material input once, with
+/// the areas it appears in.
+pub fn sweep_report(sweep: &Sweep) -> Vec<String> {
+    let read: Vec<&Findings> = sweep.areas.iter().filter(|a| a.error.is_none()).collect();
+    let not_read: Vec<&Findings> = sweep.areas.iter().filter(|a| a.error.is_some()).collect();
+    let with_settings = read.iter().filter(|a| !a.settings.is_empty()).count();
+    let with_unknown = read.iter().filter(|a| !a.unknown.is_empty()).count();
+    let with_unread = read.iter().filter(|a| !a.unread.is_empty()).count();
+    let mut out = vec![format!(
+        "{} swept, {} not read; {with_settings} with settings text, {with_unknown} with property ids the engine does not read, {with_unread} with material inputs it does not read",
+        count(read.len(), "area"),
+        not_read.len()
+    )];
+
+    for area in &read {
+        if area.empty() {
+            continue;
+        }
+        out.push(format!(
+            "  {}  {}, {}, {}",
+            area.id,
+            count(area.settings.len(), "setting"),
+            count(area.unknown.len(), "unknown id"),
+            count(area.unread.len(), "unread input")
+        ));
+    }
+    if with_settings + with_unknown + with_unread == 0 {
+        out.push(
+            "no area carries anything for lighting: every property id its rooms use is read, every material input is read, and none has settings text"
+                .to_string(),
+        );
+    }
+
+    // Each setting string once, with the areas whose section 3 holds it: a
+    // lighting profile shared by many rooms shows as one line.
+    let mut settings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for area in &read {
+        for text in &area.settings {
+            settings
+                .entry(text.clone())
+                .or_default()
+                .insert(area.id.clone());
+        }
+    }
+    if !settings.is_empty() {
+        const SHOWN: usize = 25;
+        out.push(String::new());
+        out.push(format!(
+            "settings text: {}",
+            count(settings.len(), "distinct string")
+        ));
+        for (text, areas) in settings.iter().take(SHOWN) {
+            out.push(format!(
+                "  {text}  {}: {}",
+                count(areas.len(), "area"),
+                areas_text(areas)
+            ));
+        }
+        if settings.len() > SHOWN {
+            out.push(format!(
+                "  and {} more distinct strings (tor lights <area id> shows one area's)",
+                settings.len() - SHOWN
+            ));
+        }
+    }
+
+    // Each unknown property id once, with its first area's kind and example.
+    let mut unknown: BTreeMap<u32, (BTreeSet<String>, &'static str, String)> = BTreeMap::new();
+    for area in &read {
+        for property in &area.unknown {
+            let entry = unknown
+                .entry(property.id)
+                .or_insert_with(|| (BTreeSet::new(), property.kind, property.example.clone()));
+            entry.0.insert(area.id.clone());
+        }
+    }
+    if !unknown.is_empty() {
+        out.push(String::new());
+        out.push(format!(
+            "property ids the engine does not read: {}",
+            count(unknown.len(), "id")
+        ));
+        for (id, (areas, kind, example)) in &unknown {
+            out.push(format!(
+                "  id 0x{id:08x} ({kind}) e.g. {example}  {}: {}",
+                count(areas.len(), "area"),
+                areas_text(areas)
+            ));
+        }
+    }
+
+    // And each unread material input once.
+    let mut unread: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for area in &read {
+        for name in &area.unread {
+            unread
+                .entry(name.clone())
+                .or_default()
+                .insert(area.id.clone());
+        }
+    }
+    if !unread.is_empty() {
+        out.push(String::new());
+        out.push(format!(
+            "material inputs the engine does not read: {}",
+            count(unread.len(), "input")
+        ));
+        for (name, areas) in &unread {
+            out.push(format!(
+                "  {name}  {}: {}",
+                count(areas.len(), "area"),
+                areas_text(areas)
+            ));
+        }
+    }
+
+    if !not_read.is_empty() {
+        out.push(String::new());
+        out.push(format!("{} not read:", not_read.len()));
+        for area in not_read {
+            out.push(format!(
+                "  {}: {}",
+                area.id,
+                area.error.as_deref().unwrap_or("unknown error")
+            ));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,9 +809,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_inventory_reads_an_area_and_names_what_it_cannot_use() {
-        let files = Map(BTreeMap::from([
+    fn one_area_files() -> Map {
+        Map(BTreeMap::from([
             (
                 "/resources/world/areas/a1/area.dat".to_string(),
                 area_bytes(
@@ -614,7 +828,12 @@ mod tests {
                     ],
                 )]),
             ),
-        ]));
+        ]))
+    }
+
+    #[test]
+    fn an_inventory_reads_an_area_and_names_what_it_cannot_use() {
+        let files = one_area_files();
         let inventory = inventory(&files, "a1").expect("an inventory");
         assert_eq!(inventory.instances, 1);
         assert_eq!(inventory.other_assets, [r"\art\light_a.dds"]);
@@ -640,6 +859,98 @@ mod tests {
         assert!(lines.contains("sun=none"), "{lines}");
         assert!(lines.contains("id 0x12345678 (int)"), "{lines}");
         assert!(lines.contains("problems:"), "{lines}");
+    }
+
+    #[test]
+    fn findings_keep_one_areas_settings_and_unknowns() {
+        let files = one_area_files();
+        let found = findings(&files, "a1");
+        assert_eq!(found.id, "a1");
+        assert_eq!(found.settings, ["ambient=0.25", "sun=none"]);
+        assert_eq!(found.unknown.len(), 1);
+        assert_eq!(found.unknown[0].id, 0x1234_5678);
+        assert!(found.unread.is_empty(), "this map holds no material");
+        assert!(!found.empty());
+        assert!(found.error.is_none(), "{:?}", found.error);
+
+        let missing = findings(&files, "gone");
+        assert_eq!(
+            missing.error.as_deref(),
+            Some("/resources/world/areas/gone/area.dat is not in the install")
+        );
+        assert!(missing.empty());
+    }
+
+    #[test]
+    fn a_sweep_names_the_areas_that_carry_something() {
+        let unknown = Property {
+            id: 0x1234_5678,
+            known: None,
+            kind: "int",
+            instances: 2,
+            rooms: 1,
+            example: "3".into(),
+        };
+        let sweep = Sweep {
+            areas: vec![
+                Findings {
+                    id: "a1".into(),
+                    settings: vec!["sun=none".into()],
+                    unknown: vec![unknown],
+                    unread: BTreeSet::from(["LightmapMap".to_string()]),
+                    error: None,
+                },
+                Findings {
+                    id: "a2".into(),
+                    settings: Vec::new(),
+                    unknown: Vec::new(),
+                    unread: BTreeSet::new(),
+                    error: None,
+                },
+                Findings {
+                    id: "a3".into(),
+                    settings: Vec::new(),
+                    unknown: Vec::new(),
+                    unread: BTreeSet::new(),
+                    error: Some("area.dat is not in the install".into()),
+                },
+            ],
+        };
+        let lines = sweep_report(&sweep).join("\n");
+        assert!(lines.contains("2 areas swept, 1 not read"), "{lines}");
+        assert!(lines.contains("1 with settings text"), "{lines}");
+        assert!(
+            lines.contains("a1  1 setting, 1 unknown id, 1 unread input"),
+            "{lines}"
+        );
+        assert!(
+            !lines.contains("  a2"),
+            "an area with nothing is not listed: {lines}"
+        );
+        assert!(
+            lines.contains("settings text: 1 distinct string"),
+            "{lines}"
+        );
+        assert!(lines.contains("sun=none  1 area: a1"), "{lines}");
+        assert!(
+            lines.contains("id 0x12345678 (int) e.g. 3  1 area: a1"),
+            "{lines}"
+        );
+        assert!(lines.contains("LightmapMap  1 area: a1"), "{lines}");
+        assert!(
+            lines.contains("a3: area.dat is not in the install"),
+            "{lines}"
+        );
+    }
+
+    #[test]
+    fn a_sweep_with_nothing_to_show_says_so() {
+        let lines = sweep_report(&Sweep { areas: Vec::new() }).join("\n");
+        assert!(lines.contains("0 areas swept, 0 not read"), "{lines}");
+        assert!(
+            lines.contains("no area carries anything for lighting"),
+            "{lines}"
+        );
     }
 
     #[test]
