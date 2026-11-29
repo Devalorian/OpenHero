@@ -741,7 +741,8 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    (an entry over 64 MiB is skipped, and a `.tor` keeps hashes rather than
    names, so a scanned model is named by its hash) — are read from wherever
    they were handed over. A body type names an actor, not a head, so `tor face
-   bmaf` prints the actor's own `fc_*` bones and says what to pass for a head. Left: the head is
+   bmaf` prints the actor's own `fc_*` bones and says what to pass for a head,
+   and so does an `.fxa` handed over on its own. Left: the head is
    drawn as static meshes at the skeleton's head joint, so there are no
    bone transforms to move yet — it has to be drawn on its own skinned
    skeleton (if it has one: [verify] whether a SWTOR head carries FaceFX's

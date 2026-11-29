@@ -244,7 +244,8 @@ files at all. A loose `.gr2` and `.fxa`, or a copied `.tor` (a whole bundle is
 scanned for models, one entry is named by its path inside it), need no game
 install, so a couple of handed-over files settle it. A body type (`tor face
 bmaf`) names an actor rather than a head, and says so with the actor's own
-`fc_*` bones and what to pass instead. `tor walk
+`fc_*` bones and what to pass instead. An `.fxa` handed over on its own
+prints that actor's own bones the same way. `tor walk
 <area id> [--steps n] [--heading deg] [--stride m]` walks the capsule from the
 area's arrival point and prints where it ends up — its floor, how far it
 walked of what it planned and whether it fell — so collision is checked

@@ -43,6 +43,11 @@ const GR2_MAGIC: &[u8; 4] = b"GAWB";
 const NOT_A_HEAD: &str = "a body type names a FaceFX actor, not a head: pass a head to check its \
                           own bones — `tor face <npc.… | head.gr2 | bundle.tor[:/path/inside.gr2]>`";
 
+/// What an actor file is told instead of a head check.
+const AN_ACTOR_NOT_A_HEAD: &str = "an actor names the bones a head must have, not a head: pass a \
+                                   head to check its own bones — `tor face <npc.… | head.gr2 | \
+                                   bundle.tor[:/path/inside.gr2]>`";
+
 /// What the command was asked.
 pub struct Ask {
     /// An `npc.…`/`npp.…` record, a `.gr2`, a copied `.tor`, or a body type.
@@ -108,6 +113,21 @@ fn parse(what: &str) -> Source {
         return Source::Record(what.to_string());
     }
     Source::Body(what.to_string())
+}
+
+/// The actor a source names on its own, rather than a head: a loose `.fxa` or
+/// one inside a copied `.tor`.
+fn actor_named_by(source: &Source) -> Option<String> {
+    match source {
+        Source::File(path) => {
+            let name = path.display().to_string();
+            name.ends_with(".fxa").then_some(name)
+        }
+        Source::Entry { bundle, path } => path
+            .ends_with(".fxa")
+            .then(|| format!("{}:{path}", bundle.display())),
+        Source::Record(_) | Source::Bundle(_) | Source::Body(_) => None,
+    }
 }
 
 /// One head: where it came from and what its skeleton carries.
@@ -186,6 +206,21 @@ fn run(install: Option<&Install>, ask: &Ask) -> Result<Report, String> {
             actor: actor_bones(actor),
             actor_problem,
             note: Some(NOT_A_HEAD.into()),
+        });
+    }
+    // An `.fxa` is an actor, not a model: read it as one, the way a body type
+    // is, rather than handing it to the `.gr2` reader.
+    if let Some(actor) = actor_named_by(&source) {
+        let (read, actor_problem) =
+            read_actor(ask.actor.as_deref().or(Some(actor.as_str())), install, None);
+        return Ok(Report {
+            source: format!("{actor}: an actor, not a head model"),
+            body_type: None,
+            scanned: None,
+            heads: Vec::new(),
+            actor: actor_bones(read),
+            actor_problem,
+            note: Some(AN_ACTOR_NOT_A_HEAD.into()),
         });
     }
 
@@ -617,6 +652,22 @@ mod tests {
         assert_eq!(parse("bmaf"), Source::Body("bmaf".into()));
     }
 
+    #[test]
+    fn an_actor_source_is_recognised_by_its_path() {
+        assert_eq!(
+            actor_named_by(&parse("/tmp/actor.fxa")).as_deref(),
+            Some("/tmp/actor.fxa")
+        );
+        assert_eq!(
+            actor_named_by(&parse("bundle.tor:/resources/server/facefx/bmaf_base.fxa")).as_deref(),
+            Some("bundle.tor:/resources/server/facefx/bmaf_base.fxa")
+        );
+        // A head, a whole bundle and a body type are not actors.
+        assert_eq!(actor_named_by(&parse("/tmp/head.gr2")), None);
+        assert_eq!(actor_named_by(&parse("bundle.tor")), None);
+        assert_eq!(actor_named_by(&parse("bmaf")), None);
+    }
+
     fn bundle(files: &[(&str, &[u8])]) -> Vec<u8> {
         let built: Vec<(u64, &[u8], bool)> = files
             .iter()
@@ -883,6 +934,65 @@ mod tests {
                 ),
                 json::str(NOT_A_HEAD)
             )
+        );
+    }
+
+    #[test]
+    fn an_actor_file_prints_exactly_this() {
+        let report = Report {
+            source: "/tmp/actor.fxa: an actor, not a head model".into(),
+            body_type: None,
+            scanned: None,
+            heads: Vec::new(),
+            actor: Some((
+                "/tmp/actor.fxa".into(),
+                vec!["fc_jaw".into(), "fc_brow".into()],
+            )),
+            actor_problem: None,
+            note: Some(AN_ACTOR_NOT_A_HEAD.into()),
+        };
+        assert_eq!(
+            report.lines(),
+            [
+                "/tmp/actor.fxa: an actor, not a head model",
+                AN_ACTOR_NOT_A_HEAD,
+                "actor: /tmp/actor.fxa (2 bones)",
+                "actor face bones (fc_*): 2 — fc_jaw, fc_brow",
+            ]
+        );
+        assert_eq!(
+            report.json(),
+            concat!(
+                r#"{"source":"/tmp/actor.fxa: an actor, not a head model","body_type":null,"#,
+                r#""entries":null,"models":[],"actor":"/tmp/actor.fxa","#,
+                r#""actor_face_bones":["fc_jaw","fc_brow"],"#,
+                r#""note":"an actor names the bones a head must have, not a head: pass a head "#,
+                r#"to check its own bones — `tor face <npc.… | head.gr2 | "#,
+                r#"bundle.tor[:/path/inside.gr2]>`"}"#,
+            )
+        );
+    }
+
+    #[test]
+    fn an_actor_file_is_read_as_an_actor_not_a_model() {
+        let path = temp("actor.fxa", b"not an archive");
+        let report = run(
+            None,
+            &Ask {
+                what: path.display().to_string(),
+                actor: None,
+                json: false,
+            },
+        )
+        .unwrap();
+        let label = path.display().to_string();
+        assert!(report.heads.is_empty());
+        let lines = report.lines();
+        assert_eq!(lines[0], format!("{label}: an actor, not a head model"));
+        // The FaceFX reader's refusal, not the `.gr2` reader's.
+        assert_eq!(
+            lines[2],
+            format!("actor: not read: {label}: not a FaceFX archive")
         );
     }
 
