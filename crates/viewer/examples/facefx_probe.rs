@@ -159,7 +159,8 @@ fn run() -> Result<(), String> {
             if voice.is_none() {
                 println!("anim match: no voice sound available; matching by node only");
             }
-            match set.line(node.id, sound, wanted) {
+            let found = set.line(node.id, sound, wanted);
+            match found.anim {
                 Some(anim) => {
                     println!(
                         "animation: {} ({:.3} s, {} curves)",
@@ -168,6 +169,14 @@ fn run() -> Result<(), String> {
                         anim.curves.len()
                     );
                     Some(anim)
+                }
+                None if found.ambiguous() => {
+                    failures.push(format!(
+                        "several animations in {path} match node {}: {}; the set cannot say which is the line's",
+                        node.id,
+                        found.matched.join(", ")
+                    ));
+                    None
                 }
                 None => {
                     let names: Vec<&str> = set.anims().map(|a| a.name.as_str()).collect();
@@ -360,7 +369,7 @@ mod tests {
         let (path, set) = load_anim_set(&install, &options, "cnv.fixture").unwrap();
         assert_eq!(path, fxe.display().to_string());
         assert_eq!(set.name, "cnv.fixture.line");
-        let anim = set.line(7, "cnv.fixture.line_7_m.wem", &[]).unwrap();
+        let anim = set.line(7, "cnv.fixture.line_7_m.wem", &[]).anim.unwrap();
         assert_eq!(anim.name, "cnv.fixture.line_7_m");
         assert_eq!(anim.end(), 1.0);
 

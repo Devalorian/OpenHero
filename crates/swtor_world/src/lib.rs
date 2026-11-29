@@ -9,6 +9,7 @@ pub mod areas;
 pub mod catalog;
 pub mod collision;
 pub mod companions;
+pub mod face;
 pub mod lights;
 pub mod materials;
 pub mod models;
