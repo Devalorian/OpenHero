@@ -663,7 +663,19 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    own bank, by the player's class (`OPENHERO_CLASS`). The ship droid is
    the protocol droid's conversation (`...republic.c2n2.c2n2`), fully
    voiced, the player's lines too (per class and gender, in the same
-   bank). The camera films the conversation from its own data: each line's
+   bank). Face lip sync is read, evaluated and baked without a window:
+   `fmt_swtor::facefx` reads the archives (an `.fxe` per conversation's
+   lines, an `.fxa` per body type), evaluates the face graph and bakes
+   each face bone's keys; a line now finds its own face (`face_anim_paths`
+   from the conversation name, `actor_path` from the speaker's body type,
+   and the animation by the resolved sound's name, the node's number or a
+   voice entry, never by guessing), and `into_bones` keeps only the bones a
+   head model actually has, naming the ones it lacks. Left: the head is
+   drawn as static meshes at the skeleton's head joint, so there are no
+   bone transforms to move yet — it has to be drawn on its own skinned
+   skeleton (if it has one: [verify] whether a SWTOR head carries FaceFX's
+   `fc_*` bones, and in which space, which the bake already takes as a
+   `fmt_swtor::facefx::FaceSpace`). The camera films the conversation from its own data: each line's
    instruction cuts to a mark of the conversation's stage or pans to one
    over its seconds, and the stage is placed in the area by the player's
    own actor mark (`viewer::talk::stage`, `viewer::talk::Camera`).
