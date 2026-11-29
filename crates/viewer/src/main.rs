@@ -2595,6 +2595,19 @@ fn step(mut game: ResMut<Game>, mut walk: ResMut<Walk>, time: Res<Time<Fixed>>) 
                 if critical { " (critical)" } else { "" },
                 if shielded { " (shielded)" } else { "" }
             ),
+            Event::Healed {
+                on,
+                ability,
+                amount,
+                critical,
+                ..
+            } => format!(
+                "{} healed #{} for {}{}",
+                name_of(ability),
+                on.0,
+                amount / 100,
+                if critical { " (critical)" } else { "" }
+            ),
             Event::Defended { on, ability, .. } => {
                 format!("{} defended by #{}", name_of(ability), on.0)
             }

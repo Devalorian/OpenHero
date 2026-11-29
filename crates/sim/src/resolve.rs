@@ -54,7 +54,8 @@ impl DamageType {
     }
 }
 
-/// A unit's combat statistics, in per mille (1000 = 100%).
+/// A unit's combat statistics, in per mille (1000 = 100%), except the two
+/// bonuses, which are in hundredths of a point (`Centi`) as health is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
     pub accuracy: i32,
@@ -71,6 +72,10 @@ pub struct Stats {
     pub absorb: i32,
     /// Share of kinetic and energy damage removed by armour.
     pub armour: i32,
+    /// What abilities add on top of their standard-health share.
+    pub bonus_damage: Centi,
+    /// The same for heals.
+    pub bonus_healing: Centi,
 }
 
 impl Stats {
@@ -85,6 +90,8 @@ impl Stats {
         shield: 0,
         absorb: 0,
         armour: 0,
+        bonus_damage: 0,
+        bonus_healing: 0,
     };
 
     /// A standard enemy. [verify] 10% defence against weapon attacks (why
@@ -98,6 +105,8 @@ impl Stats {
         shield: 0,
         absorb: 0,
         armour: 0,
+        bonus_damage: 0,
+        bonus_healing: 0,
     };
 }
 
@@ -170,6 +179,38 @@ pub fn stats_from_sheet(sheet: &swtor_prep::stats::Sheet) -> Stats {
         shield: per_mille(sheet.shield_percent),
         absorb: per_mille(sheet.absorb_percent),
         armour: per_mille(sheet.damage_reduction_percent),
+        bonus_damage: (sheet.bonus_damage * 100.0).round() as Centi,
+        bonus_healing: (sheet.bonus_healing * 100.0).round() as Centi,
+    }
+}
+
+/// A heal as the world resolves it: the ability's own numbers through
+/// [`ability_healing`] with the caster's bonus healing, a roll inside the
+/// ability's range, and a critical when the caster's critical chance says
+/// so (a critical adds their surge). Heals never roll to hit, are never
+/// shielded and lose nothing to armour. [verify] that a heal can crit, and
+/// that nothing cuts it.
+pub fn heal(
+    coefficient: f32,
+    standard_health_min: f32,
+    standard_health_max: f32,
+    standard_health: f32,
+    stats: &Stats,
+    rng: &mut Rng,
+) -> (Centi, bool) {
+    let roll = (rng.next_u64() % 1001) as i32;
+    let base = ability_healing(
+        coefficient,
+        standard_health_min,
+        standard_health_max,
+        stats.bonus_healing as f32 / 100.0,
+        standard_health,
+        roll,
+    );
+    if rng.chance(stats.crit) {
+        (base * (1000 + i64::from(stats.surge)) / 1000, true)
+    } else {
+        (base, false)
     }
 }
 
