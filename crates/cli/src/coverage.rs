@@ -792,14 +792,53 @@ mod tests {
         );
     }
 
+    /// A `.gr2` whose one material name is readable and whose mesh table
+    /// points past the end of the file: enough for [`gr2::materials`], which
+    /// is all the cache reads, but not for a whole model. Laid out the way the
+    /// library's own `.gr2` tests lay it out.
+    fn material_names_file(material: &str) -> Vec<u8> {
+        let mut f = vec![0u8; 0x70];
+        f[0..4].copy_from_slice(b"GAWB");
+        f[4..8].copy_from_slice(&4u32.to_le_bytes());
+        f[8..12].copy_from_slice(&3u32.to_le_bytes());
+        f[0x18..0x1a].copy_from_slice(&1u16.to_le_bytes()); // one mesh
+        f[0x1a..0x1c].copy_from_slice(&1u16.to_le_bytes()); // one material
+        f[0x54..0x58].copy_from_slice(&0x4000_0000u32.to_le_bytes()); // past the end
+        let table = f.len() as u32;
+        f[0x58..0x5c].copy_from_slice(&table.to_le_bytes());
+        f.extend((table + 4).to_le_bytes());
+        f.extend(material.as_bytes());
+        f.push(0);
+        f
+    }
+
     #[test]
-    fn a_model_shared_between_areas_is_read_once() {
+    fn a_model_s_material_names_are_kept_and_read_once() {
+        let file = "resources/world/models/gate.gr2";
+        let bytes = material_names_file(r"\art\gate");
+        let mut models = Models::default();
+        let mut reads = 0;
+        // Two areas placing the same prop: the first reads the file, the
+        // second gets the names it already has.
+        for _ in 0..2 {
+            let names = models.materials(file, || {
+                reads += 1;
+                Some(Ok(bytes.clone()))
+            });
+            assert_eq!(names, &Ok(vec![r"\art\gate".to_string()]));
+        }
+        assert_eq!(reads, 1);
+        assert_eq!(models.read.len(), 1);
+    }
+
+    #[test]
+    fn a_model_that_does_not_parse_is_not_read_again() {
         let mut models = Models::default();
         let mut reads = 0;
         let file = "resources/world/models/gate.gr2";
-        // Bytes this reader does not know: what is checked is that the read
-        // and the material-name parse happen once, and that every area after
-        // the first gets the same answer without touching the install again.
+        // Bytes this reader does not know: the error is remembered with the
+        // read, so every area after the first gets the same answer without
+        // touching the install again.
         for _ in 0..2 {
             let outcome = models.materials(file, || {
                 reads += 1;
