@@ -120,9 +120,12 @@ pub trait PrototypeSource {
     }
 }
 
-struct InstallSource<'a> {
-    catalog: &'a PrototypeCatalog,
-    install: &'a tor_vfs::Install,
+/// The install's records through the catalog, for a reader that takes a
+/// [`PrototypeSource`]: spawner rows and the records they name are looked up
+/// the same way the viewer looks them up.
+pub struct InstallSource<'a> {
+    pub catalog: &'a PrototypeCatalog,
+    pub install: &'a tor_vfs::Install,
 }
 
 impl PrototypeSource for InstallSource<'_> {

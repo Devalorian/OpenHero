@@ -659,8 +659,18 @@ Agreed next work, in order (what the first vertical slices need first):
    `Combatant`, `Choice`), with placement, hit points, stats and resource
    pools as data, tested on synthetic records. An ability two combatants
    build differently is refused rather than silently sharing one definition,
-   because the sim keeps one per ability id. Next: an area's spawners give a
-   real encounter its positions and enemy records.
+   because the sim keeps one per ability id. The arena now posts its enemies
+   from an area's own spawners: `encounter::from_spawners` follows each
+   creature spawner's rows to the `npc.` record they name (an encounter path
+   through its slot first), stands the combatant at the spawner's anchor —
+   the files' metres with y up, turned into the sim's centimetres with z up
+   and +y forward, the same conversion the viewer makes — gives it an id and
+   a brain home there, and numbers enemies from `FIRST_ENEMY`. A placeable is
+   not a combatant; a spawner whose rows cannot be read, or whose record no
+   profile names, is reported rather than guessed. The profile (hit points,
+   stats, pool, abilities and their shapes) is still the encounter's plan,
+   because no field names those yet ([verify]). Next: the player's arrival
+   point, and the encounter's own plan.
 
 Done: the `.gr2` reader (checked on real skeletons and weapon models and
 drawn in the viewer); the GOM reader (every object and field decoded).

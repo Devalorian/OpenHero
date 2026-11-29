@@ -6,20 +6,32 @@
 //! `sim::World` one encounter runs in. The arena is data: a combatant's
 //! placement, the caster its numbers are read for (table key, level and bonus
 //! damage), its unit (hit points, stats, resource pool and brain) and the
-//! records it fights with. The positions of a real encounter come from an
-//! area's spawners later; here any record source builds the world, so tests
-//! run it on their own records.
+//! records it fights with. An area's own spawners post the enemies: their
+//! positions come from the spawner anchors and their `npc.` records from the
+//! spawner rows, so a real encounter sits where the install puts it. What no
+//! field names yet — an NPC's hit points, stats and ability list — is the
+//! encounter's plan (`[verify]`), and any record source builds the world, so
+//! tests run it on their own records.
 //!
-//! Nothing about a cast is invented: the caller gives each choice its
+//! Nothing about a cast is invented either: the caller gives each choice its
 //! [`Shape`] (GCD, activation, interruptibility), because no field names
-//! those yet (`[verify]`).
+//! those yet.
 
 use crate::abilities::Ability;
-use crate::catalog::PrototypeSource;
+use crate::catalog::{
+    PrototypeSource, SPAWNED_FQN, SPAWNER_ROWS, as_text, field, object_field, rows,
+    spawner_fields_from,
+};
 use crate::combat::{self, Caster, Keys, Shape, Tables};
+use crate::spawners::{Spawner, SpawnerKind};
 use fmt_swtor::gom::known;
 use play::{AbilityId, EntityId};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+
+/// The first id an enemy posted from a spawner takes; they run on from there
+/// in the order the spawners are given. The player's id is the caller's (the
+/// viewer's is 1, as the practice arena's).
+pub const FIRST_ENEMY: u32 = 10;
 
 /// One ability a combatant fights with: the install's `abl.…` name, and the
 /// shape the caller chose for it.
@@ -44,6 +56,8 @@ impl Choice {
 /// and the abilities it fights with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Combatant {
+    /// The record it stands for (`npc.…`), when a spawner posted it.
+    pub record: Option<String>,
     pub unit: sim::Unit,
     pub caster: Caster,
     pub abilities: Vec<Choice>,
@@ -71,6 +85,110 @@ pub struct Encounter {
     pub world: sim::World,
     pub player: EntityId,
     pub enemies: Vec<EntityId>,
+}
+
+/// A spawner's anchor in the sim's own space: the area files keep metres
+/// with y up (the models' unit), and the sim keeps centimetres with z up and
+/// +y forward. The viewer converts through its Bevy vectors the same way;
+/// this does it without a window.
+fn sim_position(metres: [f32; 3]) -> [i32; 3] {
+    let [x, y, z] = metres;
+    [
+        (x * 100.0).round() as i32,
+        (-z * 100.0).round() as i32,
+        (y * 100.0).round() as i32,
+    ]
+}
+
+/// The `npc.` record a creature spawner's own rows name, or why none is.
+/// An encounter path is followed through its slot first, by
+/// [`spawner_fields_from`], so this never matches a name by hand.
+fn posted_record(source: &dyn PrototypeSource, spawner: &Spawner) -> Result<String, String> {
+    let fields = spawner_fields_from(source, spawner)?;
+    let list =
+        field(&fields, SPAWNER_ROWS).ok_or_else(|| "its spawner record has no rows".to_string())?;
+    for row in rows(list) {
+        if let Some(record) = object_field(row, SPAWNED_FQN)
+            .and_then(as_text)
+            .filter(|record| record.starts_with("npc."))
+        {
+            return Ok(record.to_string());
+        }
+    }
+    Err("its spawner rows name no npc record".to_string())
+}
+
+/// Builds the enemies an area's spawners post, around the player given:
+/// every creature spawner becomes the combatant whose `record` its own
+/// spawner rows name, at the spawner's anchor (metres to the sim's own
+/// centimetres), with an id of its own and its brain's home there. A
+/// placeable is not a combatant; a creature whose rows cannot be read, or
+/// whose record no profile names, is named in the notes rather than guessed.
+///
+/// A profile is a [`Combatant`] used as a template: its `record` is the
+/// `npc.…` name, and its unit's hit points, stats, pool, pace, brain and
+/// abilities are kept; the unit's id, position and brain home come from the
+/// spawner, and enemies are numbered from [`FIRST_ENEMY`] in spawner order.
+/// No field names an NPC's hit points or ability list yet (`[verify]`), so
+/// those numbers are the encounter's plan, not the install's.
+pub fn from_spawners(
+    source: &dyn PrototypeSource,
+    spawners: &[Spawner],
+    player: Combatant,
+    profiles: &[Combatant],
+) -> (Arena, Vec<String>) {
+    let mut combatants = vec![player];
+    let mut notes = Vec::new();
+    let mut missing: BTreeSet<String> = BTreeSet::new();
+    let mut posted = 0;
+    for spawner in spawners {
+        if spawner.kind != SpawnerKind::Creature {
+            continue;
+        }
+        let record = match posted_record(source, spawner) {
+            Ok(record) => record,
+            Err(error) => {
+                notes.push(format!("{}: {error}", spawner.name));
+                continue;
+            }
+        };
+        let Some(profile) = profiles.iter().find(|profile| {
+            profile
+                .record
+                .as_deref()
+                .is_some_and(|named| named.eq_ignore_ascii_case(&record))
+        }) else {
+            missing.insert(record);
+            continue;
+        };
+        let position = sim_position(spawner.position);
+        let id = EntityId(FIRST_ENEMY + posted);
+        posted += 1;
+        let mut unit = profile.unit.clone();
+        unit.id = id;
+        unit.position = position;
+        unit.target = None;
+        // The activation state remembers which unit it belongs to.
+        unit.caster = swtor_prep::combat::Caster::new(id.0);
+        if let Some(brain) = &mut unit.brain {
+            brain.home = position;
+        }
+        combatants.push(Combatant {
+            record: Some(record),
+            unit,
+            caster: profile.caster,
+            abilities: profile.abilities.clone(),
+        });
+    }
+    for record in missing {
+        notes.push(format!(
+            "{record}: no profile names it; its spawners are left out"
+        ));
+    }
+    if profiles.iter().any(|profile| profile.record.is_none()) {
+        notes.push("a profile has no record; profiles are matched by it".to_string());
+    }
+    (Arena { combatants }, notes)
 }
 
 /// Builds an arena's world from records: each combatant's abilities are read
@@ -149,7 +267,10 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::{ENCOUNTER_SPAWNERS, SPAWNED_ID};
+    use crate::spawners::EncounterSlot;
     use fmt_swtor::gom::fields::{Field, Fields, Value};
+    use fmt_swtor::math::Quat;
     use std::collections::HashMap;
     use swtor_prep::combat::Pool;
     use swtor_prep::stats::NpcRank;
@@ -231,6 +352,33 @@ mod tests {
         }
     }
 
+    fn fields(entries: Vec<(u64, Value)>) -> Fields {
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: entries
+                .into_iter()
+                .map(|(id, value)| Field { id, kind: 0, value })
+                .collect(),
+        }
+    }
+
+    /// One spawner row, as the install keeps them: the record it posts.
+    fn spawner_row(record: &str) -> Value {
+        Value::Object(vec![
+            Field {
+                id: SPAWNED_FQN,
+                kind: 0,
+                value: Value::Str(record.into()),
+            },
+            Field {
+                id: SPAWNED_ID,
+                kind: 0,
+                value: Value::Ref(0xe000_0000_0000_0201),
+            },
+        ])
+    }
+
     struct Fixture(HashMap<String, Fields>);
 
     impl PrototypeSource for Fixture {
@@ -267,6 +415,34 @@ mod tests {
                 ),
             ),
             ("abl.fixture.mend/2/1".to_string(), record(HEALS, &[])),
+            (
+                "spn.fixture.guard".to_string(),
+                fields(vec![(
+                    SPAWNER_ROWS,
+                    Value::List(vec![spawner_row("npc.fixture.guard")]),
+                )]),
+            ),
+            (
+                "enc.fixture.crew".to_string(),
+                fields(vec![(
+                    ENCOUNTER_SPAWNERS,
+                    Value::Map(vec![(
+                        Value::Str("GUARD".into()),
+                        Value::Str("spn.fixture.guard".into()),
+                    )]),
+                )]),
+            ),
+            (
+                "spn.fixture.empty".to_string(),
+                fields(vec![(SPAWNER_ROWS, Value::List(vec![]))]),
+            ),
+            (
+                "spn.fixture.plain".to_string(),
+                fields(vec![(
+                    SPAWNER_ROWS,
+                    Value::List(vec![spawner_row("plc.fixture.door")]),
+                )]),
+            ),
         ]))
     }
 
@@ -293,18 +469,56 @@ mod tests {
         }
     }
 
+    fn me() -> Combatant {
+        Combatant {
+            record: None,
+            unit: sim::Unit::new(EntityId(1), 300_000, [0, 0, 0], false),
+            caster: player(),
+            abilities: vec![Choice::new("abl.fixture.hit/2/1")],
+        }
+    }
+
+    /// What the fixture's guard fights with. The hit points, pool, stats and
+    /// abilities are the plan's, as no field names an NPC's yet.
+    fn guard() -> Combatant {
+        let mut unit = sim::Unit::new(EntityId(0), 60_000, [0, 0, 0], true);
+        unit.resource = Pool::new(0, 1_000, 0, 0);
+        unit.brain = Some(sim::ai::Brain::new(
+            [0, 0, 0],
+            vec![play::rotation::ability("abl.fixture.hit/2/1")],
+            400,
+        ));
+        Combatant {
+            record: Some("npc.fixture.guard".into()),
+            unit,
+            caster: foe(),
+            abilities: vec![Choice::new("abl.fixture.hit/2/1")],
+        }
+    }
+
+    fn spawner(name: &str, fqn: &str, kind: SpawnerKind, position: [f32; 3]) -> Spawner {
+        Spawner {
+            name: name.into(),
+            path: format!("{name}.spn_c"),
+            fqn: fqn.into(),
+            kind,
+            encounter: None,
+            position,
+            rotation: Quat::IDENTITY,
+        }
+    }
+
     fn arena(player_ability: &str, enemy_ability: &str) -> Arena {
         let spell = play::rotation::ability(enemy_ability);
         let mut enemy = sim::Unit::new(EntityId(10), 60_000, [300, 400, 0], true);
         enemy.brain = Some(sim::ai::Brain::new([300, 400, 0], vec![spell], 400));
+        let mut player = me();
+        player.abilities = vec![Choice::new(player_ability)];
         Arena {
             combatants: vec![
+                player,
                 Combatant {
-                    unit: sim::Unit::new(EntityId(1), 300_000, [0, 0, 0], false),
-                    caster: player(),
-                    abilities: vec![Choice::new(player_ability)],
-                },
-                Combatant {
+                    record: None,
                     unit: enemy,
                     caster: foe(),
                     abilities: vec![Choice::new(enemy_ability)],
@@ -412,5 +626,117 @@ mod tests {
         assert_eq!(player.hp, 300_000);
         assert_eq!(player.resource.current, 800);
         assert_eq!(player.resource.max, 1_000);
+    }
+
+    #[test]
+    fn a_creature_spawner_posts_its_record_and_anchor() {
+        let spawners = vec![
+            spawner(
+                "guard",
+                "spn.fixture.guard",
+                SpawnerKind::Creature,
+                [1.5, 0.0, -2.0],
+            ),
+            spawner(
+                "door",
+                "spn.fixture.door",
+                SpawnerKind::Placeable,
+                [9.0, 9.0, 9.0],
+            ),
+        ];
+        let (arena, notes) = from_spawners(&fixture(), &spawners, me(), &[guard()]);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(arena.combatants.len(), 2, "a placeable is not a combatant");
+        assert_eq!(arena.combatants[0].record, None, "the player comes first");
+        let enemy = &arena.combatants[1];
+        assert_eq!(enemy.record.as_deref(), Some("npc.fixture.guard"));
+        assert_eq!(enemy.unit.id, EntityId(FIRST_ENEMY));
+        assert_eq!(
+            enemy.unit.position,
+            [150, 200, 0],
+            "1.5 m right, 2 m forward in the models' y-up space"
+        );
+        assert_eq!(enemy.unit.brain.as_ref().unwrap().home, [150, 200, 0]);
+        assert!(enemy.unit.hostile);
+        // The posted arena still builds its abilities from the records.
+        let encounter = build(&fixture(), &arena, &keyed(), &known::ActionKinds::default())
+            .expect("the posted arena builds");
+        assert_eq!(encounter.player, EntityId(1));
+        assert_eq!(encounter.enemies, vec![EntityId(FIRST_ENEMY)]);
+        assert_eq!(
+            encounter
+                .world
+                .unit(EntityId(FIRST_ENEMY))
+                .unwrap()
+                .position,
+            [150, 200, 0]
+        );
+    }
+
+    #[test]
+    fn spawners_no_profile_names_are_reported_not_guessed() {
+        let spawners = vec![
+            spawner(
+                "guard one",
+                "spn.fixture.guard",
+                SpawnerKind::Creature,
+                [0.0; 3],
+            ),
+            spawner(
+                "guard two",
+                "spn.fixture.guard",
+                SpawnerKind::Creature,
+                [1.0, 0.0, 0.0],
+            ),
+            spawner(
+                "empty",
+                "spn.fixture.empty",
+                SpawnerKind::Creature,
+                [2.0; 3],
+            ),
+            spawner(
+                "plain",
+                "spn.fixture.plain",
+                SpawnerKind::Creature,
+                [3.0; 3],
+            ),
+            spawner(
+                "unknown",
+                "spn.fixture.unknown",
+                SpawnerKind::Creature,
+                [4.0; 3],
+            ),
+        ];
+        let without: &[Combatant] = &[];
+        let (arena, notes) = from_spawners(&fixture(), &spawners, me(), without);
+        assert_eq!(arena.combatants.len(), 1, "only the player");
+        let joined = notes.join("\n");
+        assert_eq!(
+            joined.matches("npc.fixture.guard").count(),
+            1,
+            "one note for both spawners of one record: {joined}"
+        );
+        assert!(joined.contains("empty"), "{joined}");
+        assert!(joined.contains("plain"), "{joined}");
+        assert!(joined.contains("unknown"), "{joined}");
+    }
+
+    #[test]
+    fn an_encounter_slot_names_the_creature_its_record_posts() {
+        let mut crew = spawner(
+            "crew",
+            "enc.fixture.crew",
+            SpawnerKind::Creature,
+            [0.0, 0.0, 5.0],
+        );
+        crew.encounter = Some(EncounterSlot {
+            fqn: "enc.fixture.crew".into(),
+            slot: "GUARD".into(),
+        });
+        let (arena, notes) = from_spawners(&fixture(), &[crew], me(), &[guard()]);
+        assert!(notes.is_empty(), "{notes:?}");
+        let enemy = &arena.combatants[1];
+        assert_eq!(enemy.record.as_deref(), Some("npc.fixture.guard"));
+        assert_eq!(enemy.unit.position, [0, -500, 0], "5 m behind is -y");
     }
 }
