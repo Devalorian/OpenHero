@@ -193,17 +193,13 @@ fn standard_keys() -> swtor_world::combat::Keys {
 /// ([verify]), and the delivery and damage type are the definition's.
 fn print_definition(name: &str, def: &sim::AbilityDef, as_json: bool) {
     use swtor_prep::combat::Activation;
-    let activation = |json: bool| match def.activation {
-        None if json => "null".to_string(),
-        None => "instant".to_string(),
-        Some(Activation::Cast { ms }) if json => format!("{{\"cast_ms\":{ms}}}"),
-        Some(Activation::Cast { ms }) => format!("cast {ms} ms"),
-        Some(Activation::Channel { interval, ticks }) if json => {
-            format!("{{\"channel_ms\":{interval},\"ticks\":{ticks}}}")
-        }
-        Some(Activation::Channel { interval, ticks }) => {
-            format!("channel every {interval} ms, {ticks} ticks")
-        }
+    let (activation, activation_json) = match def.activation {
+        None => ("instant".to_string(), "null".to_string()),
+        Some(Activation::Cast { ms }) => (format!("cast {ms} ms"), format!("{{\"cast_ms\":{ms}}}")),
+        Some(Activation::Channel { interval, ticks }) => (
+            format!("channel every {interval} ms, {ticks} ticks"),
+            format!("{{\"channel_ms\":{interval},\"ticks\":{ticks}}}"),
+        ),
     };
     if as_json {
         let heal = def.heal.map_or_else(
@@ -216,7 +212,7 @@ fn print_definition(name: &str, def: &sim::AbilityDef, as_json: bool) {
             },
         );
         println!(
-            "{{\"name\":{},\"id\":\"{:016x}\",\"cooldown_ms\":{},\"cost\":{},\"range_cm\":{},\"damage\":{},\"heal\":{heal},\"on_gcd\":{},\"activation\":{},\"interruptible\":{}}}",
+            "{{\"name\":{},\"id\":\"{:016x}\",\"cooldown_ms\":{},\"cost\":{},\"range_cm\":{},\"damage\":{},\"heal\":{heal},\"on_gcd\":{},\"activation\":{activation_json},\"interruptible\":{}}}",
             json::str(name),
             def.id.0,
             def.cooldown,
@@ -224,13 +220,11 @@ fn print_definition(name: &str, def: &sim::AbilityDef, as_json: bool) {
             def.range,
             def.damage,
             def.on_gcd,
-            activation(true),
             def.interruptible
         );
         return;
     }
-    println!("{} (sim::AbilityDef)", name);
-    println!("  id {:#018x}", def.id.0);
+    println!("{} ({:#018x}): sim::AbilityDef", name, def.id.0);
     println!(
         "  cooldown {} ms, cost {} hundredths, range {} cm ({:.1} m)",
         def.cooldown,
@@ -246,8 +240,7 @@ fn print_definition(name: &str, def: &sim::AbilityDef, as_json: bool) {
         None => println!("  damage {} hundredths, before the roll", def.damage),
     }
     println!(
-        "  {}, {}, {}",
-        activation(false),
+        "  {activation}, {}, {}",
         if def.on_gcd {
             "on the GCD"
         } else {
@@ -268,9 +261,9 @@ fn print_definition(name: &str, def: &sim::AbilityDef, as_json: bool) {
 /// tables, the key each kind of attacker reads them with, and where the
 /// alacrity tiers fall; with an ability named, the range its own numbers come
 /// to at the level it is trainable at. With `--definition`, the sim ability
-/// `swtor_world::combat::definition` builds from the record. Every number is the install's; the one
-/// setting that is ours says which key is whose, and the report prints every
-/// key so that can be settled by eye.
+/// `swtor_world::combat::definition` builds from the record. Every number is
+/// the install's; the one setting that is ours says which key is whose, and
+/// the report prints every key so that can be settled by eye.
 fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: bool) {
     use swtor_world::combat as numbers;
     use swtor_world::combat::{Attacker, Kind};

@@ -63,19 +63,6 @@ impl Arena {
         let first = players.next()?;
         players.next().is_none().then_some(first)
     }
-
-    /// How far the arena reaches from the player, in centimetres: the
-    /// furthest combatant's distance, so there is no edge invented here.
-    pub fn radius(&self) -> i32 {
-        let Some(player) = self.player() else {
-            return 0;
-        };
-        self.combatants
-            .iter()
-            .map(|c| distance(player.unit.position, c.unit.position))
-            .max()
-            .unwrap_or(0)
-    }
 }
 
 /// The built encounter: the world it runs in, the player and every enemy.
@@ -84,17 +71,6 @@ pub struct Encounter {
     pub world: sim::World,
     pub player: EntityId,
     pub enemies: Vec<EntityId>,
-}
-
-/// Centimetres between two sim positions.
-fn distance(a: [i32; 3], b: [i32; 3]) -> i32 {
-    let d: i64 = (0..3)
-        .map(|i| {
-            let d = (a[i] - b[i]) as i64;
-            d * d
-        })
-        .sum();
-    sim::isqrt(d) as i32
 }
 
 /// Builds an arena's world from records: each combatant's abilities are read
@@ -116,6 +92,8 @@ pub fn build(
     if arena.player().is_none() {
         problems.push("an arena needs exactly one player (a unit that is not hostile)".to_string());
     }
+    // A table that could not be read needs no separate problem: an ability
+    // that needs its row fails below, naming the key and level.
     let (tables, _) = Tables::read(source);
     let mut defs: Vec<sim::AbilityDef> = Vec::new();
     let mut built: HashMap<AbilityId, (sim::AbilityDef, Caster)> = HashMap::new();
@@ -393,12 +371,6 @@ mod tests {
         let error = build(&fixture(), &arena, &keyed(), &known::ActionKinds::default())
             .expect_err("two players");
         assert!(error.iter().any(|p| p.contains("one player")), "{error:?}");
-    }
-
-    #[test]
-    fn the_radius_reaches_the_furthest_combatant() {
-        let arena = arena("abl.fixture.hit/2/1", "abl.fixture.hit/2/1");
-        assert_eq!(arena.radius(), 500, "300 by 400 cm from the player");
     }
 
     #[test]
