@@ -673,7 +673,13 @@ Agreed next work, in order (what the first vertical slices need first):
    [--json]` prints the same postings headlessly — each spawner, its `npc.`
    record, its anchor in the sim's space and every room or spawner that could
    not be read — so the walk is checked against a real install before the
-   viewer. Next: the player's arrival point, and the encounter's own plan.
+   viewer. Both sides now come from the install: `encounter::from_area` puts
+   the player at the first point of the area's own arrival path (the files'
+   10 m units with y up, in the sim's centimetres with z up and +y forward,
+   the arrival's rotation still unused because units have no facing) and
+   posts the enemies from the area's spawners; an area with no arrival point
+   keeps the player where it was and says so. Next: the encounter's own plan
+   — an NPC's hit points, stats and ability list from its records.
 
 Done: the `.gr2` reader (checked on real skeletons and weapon models and
 drawn in the viewer); the GOM reader (every object and field decoded).

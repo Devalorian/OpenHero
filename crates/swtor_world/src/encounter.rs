@@ -8,7 +8,9 @@
 //! damage), its unit (hit points, stats, resource pool and brain) and the
 //! records it fights with. An area's own spawners post the enemies: their
 //! positions come from the spawner anchors and their `npc.` records from the
-//! spawner rows, so a real encounter sits where the install puts it. What no
+//! spawner rows, and the player stands at the area's arrival point, so both
+//! sides of a real encounter sit where the install puts them (`from_area`).
+//! What no
 //! field names yet — an NPC's hit points, stats and ability list — is the
 //! encounter's plan (`[verify]`), and any record source builds the world, so
 //! tests run it on their own records.
@@ -23,7 +25,8 @@ use crate::catalog::{
     spawner_fields_from,
 };
 use crate::combat::{self, Caster, Keys, Shape, Tables};
-use crate::spawners::{Spawner, SpawnerKind};
+use crate::spawners::{GR2_TO_METRES, Spawner, SpawnerKind};
+use fmt_swtor::area::Area;
 use fmt_swtor::gom::known;
 use play::{AbilityId, EntityId};
 use std::collections::{BTreeSet, HashMap};
@@ -98,6 +101,18 @@ fn sim_position(metres: [f32; 3]) -> [i32; 3] {
         (-z * 100.0).round() as i32,
         (y * 100.0).round() as i32,
     ]
+}
+
+/// The area's arrival point in the sim's own space: the first point of the
+/// path the game enters the area by, in the files' 10 m units with y up,
+/// turned into centimetres with z up and +y forward (as a spawner's anchor
+/// is). The point's rotation is not used, because the sim's units have no
+/// facing yet.
+pub fn arrival_position(area: &Area) -> Option<[i32; 3]> {
+    let point = area.arrival()?.points.first()?;
+    Some(sim_position(
+        point.position.map(|axis| axis * GR2_TO_METRES),
+    ))
 }
 
 /// The `npc.` record a creature spawner's own rows name, or why none is.
@@ -214,6 +229,30 @@ pub fn from_spawners(
     (Arena { combatants }, notes)
 }
 
+/// One encounter's arena from an area: the player stands at the area's own
+/// arrival point ([`arrival_position`]), and the enemies are the ones its
+/// spawners post ([`from_spawners`]). An area with no arrival point keeps
+/// the player where it was and says so in the notes.
+pub fn from_area(
+    source: &dyn PrototypeSource,
+    area: &Area,
+    spawners: &[Spawner],
+    player: Combatant,
+    profiles: &[Combatant],
+) -> (Arena, Vec<String>) {
+    let mut player = player;
+    let mut notes = Vec::new();
+    match arrival_position(area) {
+        Some(at) => player.unit.position = at,
+        None => {
+            notes.push("the area has no arrival point; the player keeps its own place".to_string())
+        }
+    }
+    let (arena, spawner_notes) = from_spawners(source, spawners, player, profiles);
+    notes.extend(spawner_notes);
+    (arena, notes)
+}
+
 /// Builds an arena's world from records: each combatant's abilities are read
 /// and built by `combat::definition` (the record's cooldown, cost, range and
 /// damage or heal, at its caster's table key and level), the units are placed
@@ -292,6 +331,7 @@ mod tests {
     use super::*;
     use crate::catalog::{ENCOUNTER_SPAWNERS, SPAWNED_ID};
     use crate::spawners::EncounterSlot;
+    use fmt_swtor::area::{Area, Path, PathPoint};
     use fmt_swtor::gom::fields::{Field, Fields, Value};
     use fmt_swtor::math::Quat;
     use std::collections::HashMap;
@@ -516,6 +556,29 @@ mod tests {
             unit,
             caster: foe(),
             abilities: vec![Choice::new("abl.fixture.hit/2/1")],
+        }
+    }
+
+    /// An area with one arrival path, in the files' own units.
+    fn area(position: [f32; 3]) -> Area {
+        Area {
+            rooms: vec![],
+            assets: vec![],
+            paths: vec![Path {
+                id: 1,
+                name: "Arrival".into(),
+                fqn: String::new(),
+                color: [0.0; 4],
+                circular: false,
+                smooth: false,
+                points: vec![PathPoint {
+                    id: 1,
+                    position,
+                    rotation: [0.0; 3],
+                }],
+            }],
+            name: "Fixture".into(),
+            id: 1,
         }
     }
 
@@ -761,5 +824,54 @@ mod tests {
         let enemy = &arena.combatants[1];
         assert_eq!(enemy.record.as_deref(), Some("npc.fixture.guard"));
         assert_eq!(enemy.unit.position, [0, -500, 0], "5 m behind is -y");
+    }
+
+    #[test]
+    fn the_player_stands_at_the_areas_arrival_point() {
+        // The files keep the arrival in 10 m units with y up: 1 unit right
+        // and 2 units behind is 10 m right and 20 m back, which the sim
+        // keeps as centimetres with +y forward.
+        assert_eq!(
+            arrival_position(&area([1.0, 0.0, -2.0])),
+            Some([1_000, 2_000, 0])
+        );
+        let spawners = vec![spawner(
+            "guard",
+            "spn.fixture.guard",
+            SpawnerKind::Creature,
+            [1.5, 0.0, -2.0],
+        )];
+        let (arena, notes) = from_area(
+            &fixture(),
+            &area([1.0, 0.0, -2.0]),
+            &spawners,
+            me(),
+            &[guard()],
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        let player = &arena.combatants[0];
+        assert_eq!(player.unit.id, EntityId(1));
+        assert_eq!(player.record, None);
+        assert_eq!(player.unit.position, [1_000, 2_000, 0]);
+        assert_eq!(
+            arena.combatants[1].unit.position,
+            [150, 200, 0],
+            "the enemies still stand at their own anchors"
+        );
+    }
+
+    #[test]
+    fn an_area_with_no_arrival_point_keeps_the_players_place_and_says_so() {
+        let empty = Area {
+            paths: vec![],
+            ..area([0.0; 3])
+        };
+        assert_eq!(arrival_position(&empty), None);
+        let (arena, notes) = from_area(&fixture(), &empty, &[], me(), &[]);
+        assert_eq!(arena.combatants[0].unit.position, [0, 0, 0]);
+        assert!(
+            notes.iter().any(|note| note.contains("no arrival point")),
+            "{notes:?}"
+        );
     }
 }
