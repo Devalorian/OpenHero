@@ -118,6 +118,42 @@ fn posted_record(source: &dyn PrototypeSource, spawner: &Spawner) -> Result<Stri
     Err("its spawner rows name no npc record".to_string())
 }
 
+/// One enemy an area's spawners post, before a profile names its numbers:
+/// the spawner that placed it, the `npc.` record its rows name, and its
+/// anchor in the sim's centimetres.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Posting {
+    pub spawner: String,
+    pub record: String,
+    pub position: [i32; 3],
+}
+
+/// The enemies an area's spawners post, and what could not be read: every
+/// creature spawner's own rows are followed to the `npc.` record they name
+/// (an encounter path through its slot first), and its anchor is turned into
+/// the sim's space. A placeable is not an enemy; a creature whose rows cannot
+/// be read or name no npc is reported rather than guessed. This is the walk
+/// [`from_spawners`] takes, and `tor arena` prints it, so it can be checked
+/// on a real install without a viewer.
+pub fn postings(source: &dyn PrototypeSource, spawners: &[Spawner]) -> (Vec<Posting>, Vec<String>) {
+    let mut posted = Vec::new();
+    let mut problems = Vec::new();
+    for spawner in spawners {
+        if spawner.kind != SpawnerKind::Creature {
+            continue;
+        }
+        match posted_record(source, spawner) {
+            Ok(record) => posted.push(Posting {
+                spawner: spawner.name.clone(),
+                record,
+                position: sim_position(spawner.position),
+            }),
+            Err(error) => problems.push(format!("{}: {error}", spawner.name)),
+        }
+    }
+    (posted, problems)
+}
+
 /// Builds the enemies an area's spawners post, around the player given:
 /// every creature spawner becomes the combatant whose `record` its own
 /// spawner rows name, at the spawner's anchor (metres to the sim's own
@@ -137,44 +173,31 @@ pub fn from_spawners(
     player: Combatant,
     profiles: &[Combatant],
 ) -> (Arena, Vec<String>) {
+    let (posted, mut notes) = postings(source, spawners);
     let mut combatants = vec![player];
-    let mut notes = Vec::new();
     let mut missing: BTreeSet<String> = BTreeSet::new();
-    let mut posted = 0;
-    for spawner in spawners {
-        if spawner.kind != SpawnerKind::Creature {
-            continue;
-        }
-        let record = match posted_record(source, spawner) {
-            Ok(record) => record,
-            Err(error) => {
-                notes.push(format!("{}: {error}", spawner.name));
-                continue;
-            }
-        };
+    for enemy in posted {
         let Some(profile) = profiles.iter().find(|profile| {
             profile
                 .record
                 .as_deref()
-                .is_some_and(|named| named.eq_ignore_ascii_case(&record))
+                .is_some_and(|named| named.eq_ignore_ascii_case(&enemy.record))
         }) else {
-            missing.insert(record);
+            missing.insert(enemy.record);
             continue;
         };
-        let position = sim_position(spawner.position);
-        let id = EntityId(FIRST_ENEMY + posted);
-        posted += 1;
+        let id = EntityId(FIRST_ENEMY + (combatants.len() as u32 - 1));
         let mut unit = profile.unit.clone();
         unit.id = id;
-        unit.position = position;
+        unit.position = enemy.position;
         unit.target = None;
         // The activation state remembers which unit it belongs to.
         unit.caster = swtor_prep::combat::Caster::new(id.0);
         if let Some(brain) = &mut unit.brain {
-            brain.home = position;
+            brain.home = enemy.position;
         }
         combatants.push(Combatant {
-            record: Some(record),
+            record: Some(enemy.record),
             unit,
             caster: profile.caster,
             abilities: profile.abilities.clone(),

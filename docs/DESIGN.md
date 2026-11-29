@@ -669,8 +669,11 @@ Agreed next work, in order (what the first vertical slices need first):
    not a combatant; a spawner whose rows cannot be read, or whose record no
    profile names, is reported rather than guessed. The profile (hit points,
    stats, pool, abilities and their shapes) is still the encounter's plan,
-   because no field names those yet ([verify]). Next: the player's arrival
-   point, and the encounter's own plan.
+   because no field names those yet ([verify]). `tor arena <area id>
+   [--json]` prints the same postings headlessly — each spawner, its `npc.`
+   record, its anchor in the sim's space and every room or spawner that could
+   not be read — so the walk is checked against a real install before the
+   viewer. Next: the player's arrival point, and the encounter's own plan.
 
 Done: the `.gr2` reader (checked on real skeletons and weapon models and
 drawn in the viewer); the GOM reader (every object and field decoded).
