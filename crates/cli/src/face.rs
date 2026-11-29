@@ -674,19 +674,35 @@ mod tests {
         assert_eq!(skipped, 1, "the bad .gr2 is named, not passed over");
     }
 
-    fn head(label: &str, face: &[&str], missing: &[&str]) -> Head {
-        let mut all: Vec<String> = face.iter().map(|s| s.to_string()).collect();
-        all.extend(missing.iter().map(|s| format!("actor_{s}")));
+    /// A skeleton as [`face::bones`] reads one: the `fc_*` names in it are its
+    /// face bones, and an actor's names it does not have are what it lacks.
+    fn bones(
+        all: &[&str],
+        skinned: usize,
+        vertices: usize,
+        actor: &[&str],
+        missing: &[&str],
+    ) -> Bones {
+        let all: Vec<String> = all.iter().map(|b| (*b).to_string()).collect();
+        let face = all
+            .iter()
+            .filter(|b| b.starts_with(face::FACE_PREFIX))
+            .cloned()
+            .collect();
+        Bones {
+            all,
+            face,
+            skinned,
+            vertices,
+            actor: actor.iter().map(|b| (*b).to_string()).collect(),
+            missing: missing.iter().map(|b| (*b).to_string()).collect(),
+        }
+    }
+
+    fn head(label: &str, bones: Bones) -> Head {
         Head {
             label: label.into(),
-            bones: Bones {
-                all,
-                face: face.iter().map(|s| (*s).to_string()).collect(),
-                skinned: 12,
-                vertices: 12,
-                actor: face.iter().map(|s| (*s).to_string()).collect(),
-                missing: missing.iter().map(|s| (*s).to_string()).collect(),
-            },
+            bones,
         }
     }
 
@@ -706,40 +722,131 @@ mod tests {
         assert!(!err.contains("install"), "no install is asked for: {err}");
     }
 
+    // The text and JSON below are pinned line for line and field for field: a
+    // script that diffs two builds' `tor face` output relies on the shape
+    // staying put, so changing one of these strings is changing the report,
+    // not refactoring it. Every shape a run can print has a case here.
+
     #[test]
-    fn every_head_a_bundle_holds_is_printed() {
+    fn a_loose_head_prints_exactly_this() {
         let report = Report {
-            source: "a.tor".into(),
-            body_type: None,
-            scanned: Some((9, 1)),
-            heads: vec![
-                head("a.tor:aa", &["fc_jaw", "fc_brow"], &[]),
-                head("a.tor:bb", &[], &["fc_jaw"]),
-            ],
-            actor: Some(("bmaf_base.fxa".into(), vec!["fc_jaw".into()])),
+            source: "/tmp/head.gr2".into(),
+            body_type: Some("bmaf".into()),
+            scanned: None,
+            heads: vec![head(
+                "/tmp/head.gr2",
+                bones(
+                    &["root", "fc_jaw", "fc_brow"],
+                    5,
+                    6,
+                    &["fc_jaw", "fc_brow"],
+                    &[],
+                ),
+            )],
+            actor: Some((
+                "facefx/bmaf_base.fxa".into(),
+                vec!["fc_jaw".into(), "fc_brow".into()],
+            )),
             actor_problem: None,
             note: None,
         };
-        let text = report.lines().join("\n");
-        assert!(
-            text.contains("9 entries; 2 models with a skeleton, 1 skipped"),
-            "{text}"
+        assert_eq!(
+            report.lines().join("\n"),
+            [
+                "source: /tmp/head.gr2",
+                "body type: bmaf",
+                "actor: facefx/bmaf_base.fxa (2 bones)",
+                "model: /tmp/head.gr2",
+                "bones: 3",
+                "face bones (fc_*): 2 — fc_jaw, fc_brow",
+                "skinned vertices: 5 of 6",
+                "missing from the head: none",
+                "verdict: the head carries every bone its actor names: its face can be posed",
+            ]
+            .join("\n")
         );
-        assert!(text.contains("model: a.tor:aa"), "{text}");
-        assert!(text.contains("model: a.tor:bb"), "{text}");
-        assert!(text.contains("its face can be posed"), "{text}");
-        assert!(text.contains("carries no fc_* bone"), "{text}");
-        // One JSON object for the whole scan, its models in an array.
-        let json = report.json();
-        assert!(
-            json.contains("\"models\":[{\"model\":\"a.tor:aa\""),
-            "{json}"
+        assert_eq!(
+            report.json(),
+            concat!(
+                r#"{"source":"/tmp/head.gr2","body_type":"bmaf","entries":null,"#,
+                r#""models":[{"model":"/tmp/head.gr2","bones":3,"#,
+                r#""face_bones":["fc_jaw","fc_brow"],"skinned":5,"vertices":6,"#,
+                r#""missing":[],"can_be_posed":true}],"#,
+                r#""actor":"facefx/bmaf_base.fxa","actor_face_bones":["fc_jaw","fc_brow"],"#,
+                r#""note":null}"#,
+            )
         );
-        assert!(json.contains("\"actor_face_bones\":[\"fc_jaw\"]"), "{json}");
     }
 
     #[test]
-    fn a_bare_body_type_is_reported_as_an_actor_not_a_head() {
+    fn a_bundle_scan_prints_exactly_this() {
+        let report = Report {
+            source: "heads.tor".into(),
+            body_type: None,
+            scanned: Some((9, 1)),
+            heads: vec![
+                head(
+                    "heads.tor:aa",
+                    bones(
+                        &["root", "fc_jaw", "fc_brow"],
+                        5,
+                        6,
+                        &["fc_jaw", "fc_brow"],
+                        &[],
+                    ),
+                ),
+                head(
+                    "heads.tor:bb",
+                    bones(&["root", "jaw"], 0, 3, &["fc_jaw"], &["fc_jaw"]),
+                ),
+            ],
+            actor: Some((
+                "facefx/bmaf_base.fxa".into(),
+                vec!["fc_jaw".into(), "fc_brow".into()],
+            )),
+            actor_problem: None,
+            note: None,
+        };
+        assert_eq!(
+            report.lines().join("\n"),
+            [
+                "source: heads.tor",
+                "bundle: 9 entries; 2 models with a skeleton, 1 skipped",
+                "actor: facefx/bmaf_base.fxa (2 bones)",
+                "model: heads.tor:aa",
+                "  bones: 3",
+                "  face bones (fc_*): 2 — fc_jaw, fc_brow",
+                "  skinned vertices: 5 of 6",
+                "  missing from the head: none",
+                "  verdict: the head carries every bone its actor names: its face can be posed",
+                "model: heads.tor:bb",
+                "  bones: 2",
+                "  face bones (fc_*): none",
+                "  skinned vertices: 0 of 3",
+                "  missing from the head: 1 — fc_jaw",
+                "  verdict: the head carries no fc_* bone, so FaceFX has nothing to move: lip sync \
+                  needs another way in",
+            ]
+            .join("\n")
+        );
+        // One JSON object for the whole scan, its models in an array.
+        assert_eq!(
+            report.json(),
+            concat!(
+                r#"{"source":"heads.tor","body_type":null,"entries":9,"#,
+                r#""models":[{"model":"heads.tor:aa","bones":3,"#,
+                r#""face_bones":["fc_jaw","fc_brow"],"skinned":5,"vertices":6,"#,
+                r#""missing":[],"can_be_posed":true},"#,
+                r#"{"model":"heads.tor:bb","bones":2,"face_bones":[],"#,
+                r#""skinned":0,"vertices":3,"missing":["fc_jaw"],"can_be_posed":false}],"#,
+                r#""actor":"facefx/bmaf_base.fxa","actor_face_bones":["fc_jaw","fc_brow"],"#,
+                r#""note":null}"#,
+            )
+        );
+    }
+
+    #[test]
+    fn a_body_type_prints_exactly_this() {
         let report = run(
             None,
             &Ask {
@@ -749,12 +856,138 @@ mod tests {
             },
         )
         .unwrap();
-        let text = report.lines().join("\n");
-        assert!(text.contains("a body type, not a head model"), "{text}");
-        assert!(text.contains("no game install"), "{text}");
-        assert!(text.contains("facefx/bmaf_base.fxa"), "{text}");
-        assert!(text.contains("tor face <npc.…"), "{text}");
-        assert!(report.heads.is_empty());
+        assert_eq!(
+            report.lines().join("\n"),
+            format!(
+                "{}\n{NOT_A_HEAD}\nbody type: bmaf\nactor: not read: bmaf: a body type whose \
+                 actor is /resources/server/facefx/bmaf_base.fxa in a game install, and there is \
+                 no game install here (set OPENHERO_GAME_DIR) — or pass the .fxa (or \
+                 bundle.tor:/path) by path",
+                "bmaf: a body type, not a head model"
+            )
+        );
+        assert_eq!(
+            report.json(),
+            format!(
+                concat!(
+                    r#"{{"source":"bmaf: a body type, not a head model","body_type":"bmaf","#,
+                    r#""entries":null,"models":[],"actor":null,"actor_face_bones":[],"#,
+                    r#""note":{}}}"#,
+                ),
+                json::str(NOT_A_HEAD)
+            )
+        );
+    }
+
+    #[test]
+    fn an_actor_read_for_a_body_type_prints_exactly_this() {
+        let report = |names: &[&str]| Report {
+            source: "bmaf: a body type, not a head model".into(),
+            body_type: Some("bmaf".into()),
+            scanned: None,
+            heads: Vec::new(),
+            actor: Some((
+                "/resources/server/facefx/bmaf_base.fxa".into(),
+                names.iter().map(|name| (*name).to_string()).collect(),
+            )),
+            actor_problem: None,
+            note: Some(NOT_A_HEAD.into()),
+        };
+        assert_eq!(
+            report(&["root", "fc_jaw", "fc_brow"]).lines(),
+            [
+                "bmaf: a body type, not a head model",
+                NOT_A_HEAD,
+                "body type: bmaf",
+                "actor: /resources/server/facefx/bmaf_base.fxa (3 bones)",
+                "actor face bones (fc_*): 2 — fc_jaw, fc_brow",
+            ]
+        );
+        assert_eq!(
+            report(&["root", "jaw"]).lines(),
+            [
+                "bmaf: a body type, not a head model",
+                NOT_A_HEAD,
+                "body type: bmaf",
+                "actor: /resources/server/facefx/bmaf_base.fxa (2 bones)",
+                "actor face bones (fc_*): none — the actor itself names no fc_ bone",
+            ]
+        );
+        assert_eq!(
+            report(&["root", "fc_jaw", "fc_brow"]).json(),
+            concat!(
+                r#"{"source":"bmaf: a body type, not a head model","body_type":"bmaf","#,
+                r#""entries":null,"models":[],"#,
+                r#""actor":"/resources/server/facefx/bmaf_base.fxa","#,
+                r#""actor_face_bones":["fc_jaw","fc_brow"],"#,
+                r#""note":"a body type names a FaceFX actor, not a head: pass a head to check "#,
+                r#"its own bones — `tor face <npc.… | head.gr2 | bundle.tor[:/path/inside.gr2]>`"}"#,
+            )
+        );
+    }
+
+    #[test]
+    fn a_bundle_holding_no_head_prints_exactly_this() {
+        let path = temp("empty.tor", &bundle(&[("/resources/art/a.dds", b"DDS ")]));
+        let report = run(
+            None,
+            &Ask {
+                what: path.display().to_string(),
+                actor: None,
+                json: false,
+            },
+        )
+        .unwrap();
+        let label = path.display().to_string();
+        assert_eq!(
+            report.lines().join("\n"),
+            format!(
+                "source: {label}\nbundle: 1 entry; 0 models with a skeleton\nactor: not read: no \
+                 body type to name one from; pass --actor body|.fxa\nno model with a skeleton \
+                 in this bundle: pass one entry's path as bundle.tor:/path/inside.gr2 (a head \
+                 model ends .gr2)"
+            )
+        );
+        assert_eq!(
+            report.json(),
+            format!(
+                "{{\"source\":{},\"body_type\":null,\"entries\":1,\"models\":[],\"actor\":null,\"actor_face_bones\":[],\"note\":null}}",
+                json::str(&label)
+            )
+        );
+    }
+
+    #[test]
+    fn every_verdict_is_worded_exactly() {
+        let cases = [
+            (
+                bones(&["root", "jaw"], 3, 3, &[], &[]),
+                "the head carries no fc_* bone, so FaceFX has nothing to move: lip sync needs \
+                 another way in",
+            ),
+            (
+                bones(&["root", "fc_jaw"], 3, 3, &[], &[]),
+                "the head carries fc_* bones; pass --actor to compare them with an actor's own \
+                 names",
+            ),
+            (
+                bones(&["root", "fc_jaw"], 3, 3, &["fc_jaw"], &[]),
+                "the head carries every bone its actor names: its face can be posed",
+            ),
+            (
+                bones(
+                    &["root", "fc_jaw"],
+                    3,
+                    3,
+                    &["fc_jaw", "fc_tongue"],
+                    &["fc_tongue"],
+                ),
+                "the head carries face bones, but its actor names 1 it does not have",
+            ),
+        ];
+        for (bones, expected) in cases {
+            assert_eq!(verdict(&bones), expected);
+        }
     }
 
     #[test]
