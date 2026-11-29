@@ -63,11 +63,7 @@ pub fn areas(install: &Install, all: bool) {
     let ids = area_ids(install);
     let unnamed = install.unnamed().count();
     if ids.is_empty() {
-        println!("no areas are named in the install, so none can be swept");
-        println!("a hash dictionary names them: tor palette --areas --names dict.txt");
-        if unnamed > 0 {
-            println!("{unnamed} entries stay unnamed without one");
-        }
+        println!("{}", nothing_named(unnamed));
         return;
     }
     println!(
@@ -90,6 +86,20 @@ pub fn areas(install: &Install, all: bool) {
         .map(|id| sweep(install, id, &mut probes))
         .collect();
     println!("{}", sweep_report(&sweeps, ids.len(), unnamed, all));
+}
+
+/// What `tor palette --areas` says when a hash dictionary names no areas:
+/// there is nothing to sweep, how to name them, and how many entries stay
+/// unnamed without one.
+fn nothing_named(unnamed: usize) -> String {
+    let mut lines = vec![
+        "no areas are named in the install, so none can be swept".to_string(),
+        "a hash dictionary names them: tor palette --areas --names dict.txt".to_string(),
+    ];
+    if unnamed > 0 {
+        lines.push(format!("{unnamed} entries stay unnamed without one"));
+    }
+    lines.join("\n")
 }
 
 /// The whole `tor palette --areas` report as text: a line per area (with every
@@ -190,10 +200,12 @@ fn sweep_report(sweeps: &[Sweep], named: usize, unnamed: usize, all: bool) -> St
 /// What one sweep has probed, by material path: a material placed in many
 /// areas is read, decoded and measured once for the whole sweep. The pixels
 /// themselves are not kept (see [`One`]), so a game's worth of textures does
-/// not have to fit in memory at once.
+/// not have to fit in memory at once. The area's models are read through the
+/// same sweep too, so a prop shared between areas is parsed once.
 #[derive(Default)]
 struct Probes {
     read: BTreeMap<String, Arc<Probe>>,
+    models: coverage::Models,
 }
 
 impl Probes {
@@ -289,7 +301,7 @@ fn sweep(install: &Install, id: &str, probes: &mut Probes) -> Sweep {
         not_read: Vec::new(),
         error: None,
     };
-    let coverage = match coverage::collect(install, id) {
+    let coverage = match coverage::collect(install, id, &mut probes.models) {
         Ok(coverage) => coverage,
         Err(e) => {
             out.error = Some(e);
@@ -865,6 +877,25 @@ resources/art/x.mat  Garment  mask 1x1  covers 0%/100%  hue 0° -> 180°  [mask 
             "4611686051284476033: 1 materials placed, 1 recolourable, 2 not\n{DUMP}\n\n\n1 to look at:\n  resources/art/x.mat  mask covers every texel\n\n1 not read:\n  resources/art/gone.mat: not in the install\n\n[verify] the palette's numbers as offsets, the mask's red and blue, and the palette map's left-to-right order are read from KJK's field names, not from a decoded shader."
         );
         assert_eq!(one_area().report(true), expected);
+    }
+
+    /// `tor palette --areas` with no area names in the install.
+    const NOTHING_NAMED: &str = "\
+no areas are named in the install, so none can be swept
+a hash dictionary names them: tor palette --areas --names dict.txt
+3 entries stay unnamed without one";
+
+    #[test]
+    fn the_no_areas_message_is_pinned() {
+        assert_eq!(nothing_named(3), NOTHING_NAMED);
+        // With nothing unnamed there is no third line to print.
+        assert_eq!(
+            nothing_named(0),
+            concat!(
+                "no areas are named in the install, so none can be swept\n",
+                "a hash dictionary names them: tor palette --areas --names dict.txt"
+            )
+        );
     }
 
     #[test]

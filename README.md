@@ -104,11 +104,16 @@ droid's conversation opened at the quest step where the droid has something
 to say, and the Jedi Knight class. Each line is `<key> <value>`, and a
 variable already set in the environment wins over the file, so
 `OPENHERO_QUEST_STEP=1 ./openhero --demo-ship` steps back; `--preset <path>`
-reads another file. The one thing the file leaves for you is the two clips:
-their paths are hashed inside the install's archives, so only your install
-can name them. Add `idle_clip` and `walk_clip` once (a path or a 16-hex
-hash) and the player, the ship's NPCs and the droid's stand-in animate too;
-the viewer says so at startup until then.
+reads another file. The clips are named rather than hashed: a value that
+starts with `find:` is searched for among the install's own file names from
+a hash dictionary (the file `tor --names` takes), so
+`idle_clip find:cb_unarmed_idle find:ps_stand_reference` plays whichever of
+those the install has and a patch that renames one does not need a new
+preset. Point the run at a dictionary with `names <path>` in the file or
+`OPENHERO_NAMES`; `dict.txt` and `hashes.txt`, beside the viewer or in
+`tor-artifacts/`, are tried when neither names one. The viewer prints which
+clip it picked, and what to do if nothing matches. A path or 16-hex hash
+still works as it did.
 
 Bazzite and other immutable distributions need nothing installed: the
 build uses only the system's graphics, sound and input libraries.
@@ -256,8 +261,9 @@ session's headless checks in one go — the area, its lighting and materials,
 an occlusion sweep, the walk, its spawners and coverage, its palette, and
 the preset's conversation and head — and writes each report to one folder
 (`tor-artifacts/demo` by default, `*.json` where the check takes `--json`)
-beside an `index.json` that names each file, its status and the demo's own
-command, so a session at the machine is short. `tor combat [<ability>]` prints the
+beside an `index.json` that names each file, its status, the clip each of the
+demo's two clip names resolves to and the demo's own command, so a session at
+the machine is short. `tor combat [<ability>]` prints the
 install's per-level standard damage and healing tables with every key, the
 key each kind of attacker reads (a `[verify]` setting in
 `data/combat/standard_keys.txt`, or `$OPENHERO_STANDARD_KEYS`) and where the
