@@ -21,9 +21,16 @@ quest_step 11
 face npc.companion.jedi_knight.t7
 
 # The two clips animate the player, the ship's NPCs and the droid's stand-in.
-# Their paths are hashed inside the install's archives, so only the install
-# can name them: add the two lines once, with a path or a 16-hex hash
-# (`tor ls <text> --names dict.txt` lists candidates), and they stay here.
+# A path inside the install's archives is only a hash until a dictionary
+# names it, so the clips are named by search instead: `find:` says "the .jba
+# whose path holds this", and the first name the install answers wins, so a
+# patch that renames or moves an animation does not need a new preset.
 #
-# idle_clip <path or hash>
-# walk_clip <path or hash>
+# The search needs a hash dictionary — the file `tor --names` takes, one path
+# a line. Point at it with the `names` line below, or set OPENHERO_NAMES; with
+# neither, dict.txt and hashes.txt are tried here and in tor-artifacts/. The
+# viewer says which clip it picked, and what to do if nothing matches.
+#
+# names <path to dict.txt>
+idle_clip find:cb_unarmed_idle find:ps_stand_reference find:ps_stand_heroic
+walk_clip find:mv_walk_fwd find:mv_walk find:mv_run_fwd

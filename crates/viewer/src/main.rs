@@ -11,9 +11,10 @@
 //!
 //! `--demo-ship` (or `OPENHERO_DEMO_SHIP=1`) fills the run's settings from
 //! `data/demo/ship.txt`: the Republic ship's area, the droid's conversation,
-//! the Jedi Knight class and the quest step that conversation starts at, so
-//! the first two milestones are one command. A variable the environment
-//! already sets wins over the file, and `--preset <path>` reads another one.
+//! the Jedi Knight class, the quest step that conversation starts at and the
+//! two clips, found by name through a hash dictionary, so the first two
+//! milestones are one command. A variable the environment already sets wins
+//! over the file, and `--preset <path>` reads another one.
 //!
 //! `OPENHERO_SHOT=out.png` runs a short scripted fight (action camera if
 //! `OPENHERO_SHOT_ACTION=1`, the options screen open at the end if
@@ -31,7 +32,11 @@
 //! an original mannequin and on the player: a block at each joint of the
 //! game's humanoid skeleton (`OPENHERO_SKELETON` names another).
 //! `OPENHERO_IDLE_CLIP` and `OPENHERO_WALK_CLIP` supply separate idle and
-//! movement clips; without them, `OPENHERO_CLIP` is used for both.
+//! movement clips; without them, `OPENHERO_CLIP` is used for both. A value
+//! that starts with `find:` names an animation rather than a path: it is
+//! searched for among the install's file names from a hash dictionary
+//! (`OPENHERO_NAMES`, or the demo preset's `names`), with the first name it
+//! answers winning.
 //!
 //! `OPENHERO_APPEARANCE=<npc.…|npp.…>` dresses a stand-in beside the
 //! mannequin with that NPC's own head, read from the install.
@@ -159,7 +164,7 @@ fn ship_demo() {
         || std::env::var_os("OPENHERO_IDLE_CLIP").is_some();
     if !clips {
         eprintln!(
-            "ship demo: no idle/walk clip in {}; add `idle_clip` and `walk_clip` from your install to animate the player, the ship's NPCs and the droid's stand-in (`tor ls <text> --names dict.txt` lists candidates)",
+            "ship demo: no idle/walk clip in {}; add `idle_clip`/`walk_clip` (a `find:` animation name, a path or a 16-hex hash) to animate the player, the ship's NPCs and the droid's stand-in",
             path.display()
         );
     }
@@ -1595,6 +1600,7 @@ fn load_animations(
         return;
     };
     let walk_spec = walk_spec.unwrap_or_else(|| idle_spec.clone());
+    let (idle_spec, walk_spec) = resolve_clips(&mut game, &idle_spec, &walk_spec);
     let skel_spec =
         std::env::var("OPENHERO_SKELETON").unwrap_or_else(|_| MANNEQUIN_SKELETON.to_string());
     let skeleton = match load_model(&skel_spec) {
@@ -1662,6 +1668,59 @@ fn load_animations(
         &mut images,
         &set,
     );
+}
+
+/// The clips a run plays: a `find:` value is resolved through the install's
+/// own names, so the demo's preset can name an animation (`mv_walk_fwd`)
+/// rather than a hash. A value nothing answers is left as it is, so the clip
+/// loader's own line still names it, after this says what to do about it.
+fn resolve_clips(game: &mut Game, idle: &str, walk: &str) -> (String, String) {
+    use swtor_world::clips;
+    let values = [idle, walk];
+    if !values.iter().any(|value| clips::searches(value)) {
+        return (idle.to_string(), walk.to_string());
+    }
+    let say = |game: &mut Game, line: String| {
+        game.log.push(line.clone());
+        println!("{line}");
+    };
+    let Some(dictionary) = clips::dictionary(std::env::var("OPENHERO_NAMES").ok().as_deref())
+    else {
+        for value in values.iter().filter(|value| clips::searches(value)) {
+            say(
+                game,
+                format!("clips: {value}: no names dictionary found; {}", clips::HINT),
+            );
+        }
+        return (idle.to_string(), walk.to_string());
+    };
+    let names = match clips::Names::open(&dictionary) {
+        Ok(names) => names,
+        Err(error) => {
+            for value in values.iter().filter(|value| clips::searches(value)) {
+                say(game, format!("clips: {value}: {error}; {}", clips::HINT));
+            }
+            return (idle.to_string(), walk.to_string());
+        }
+    };
+    say(game, format!("clips: names from {}", dictionary.display()));
+    let mut resolved = [idle.to_string(), walk.to_string()];
+    for (i, answer) in clips::resolve(&values, |query| names.find(query))
+        .into_iter()
+        .enumerate()
+    {
+        match answer {
+            Ok(path) => {
+                if clips::searches(values[i]) {
+                    say(game, format!("clips: {} -> {path}", values[i]));
+                }
+                resolved[i] = path;
+            }
+            Err(error) => say(game, format!("clips: {}: {error}", values[i])),
+        }
+    }
+    let [idle, walk] = resolved;
+    (idle, walk)
 }
 
 /// `OPENHERO_APPEARANCE=<npc.…|npp.…>`: a humanoid stand-in beside the

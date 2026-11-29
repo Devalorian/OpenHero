@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use swtor_world::clips;
 use swtor_world::preset::{self, Preset};
 
 use crate::json;
@@ -131,6 +132,7 @@ pub fn run(ask: Ask) -> i32 {
         .clone()
         .or_else(|| preset.get("conversation").map(str::to_string));
     let face = preset.get("face").map(str::to_string);
+    let (clips_json, clip_lines) = clip_index(&preset, ask.names.as_deref());
     if let Err(error) = std::fs::create_dir_all(&ask.out) {
         eprintln!("{}: {error}", ask.out.display());
         return 2;
@@ -158,6 +160,7 @@ pub fn run(ask: Ask) -> i32 {
         &area,
         conversation.as_deref(),
         face.as_deref(),
+        &clips_json,
         &outcomes,
     );
     if let Err(error) = std::fs::write(&index_path, index) {
@@ -180,6 +183,12 @@ pub fn run(ask: Ask) -> i32 {
         if let Some(error) = &outcome.error {
             println!("        {error}");
         }
+    }
+    for line in &clip_lines {
+        println!("  {line}");
+    }
+    if let Some(hint) = names_hint(&preset, ask.names.as_deref(), &ask.preset) {
+        println!("  {hint}");
     }
     println!("  viewer: {}", viewer_command(&ask));
     if let Some(names) = &ask.names {
@@ -264,13 +273,139 @@ fn first_line(text: &str) -> String {
         .to_string()
 }
 
-/// The folder's index: the preset, what it named, the demo's one command, and
-/// every check with its file and status.
+/// The demo's clips, resolved the way `--demo-ship` resolves them, so the
+/// folder says which files the viewer will animate before it opens. Returns
+/// the index's JSON and the lines the terminal shows.
+fn clip_index(preset: &Preset, names: Option<&str>) -> (String, Vec<String>) {
+    let dictionary = clips::dictionary(names.or(preset.get("names")));
+    let values = [
+        (
+            "idle",
+            preset
+                .get("idle_clip")
+                .map(str::to_string)
+                .or_else(|| std::env::var("OPENHERO_IDLE_CLIP").ok()),
+        ),
+        (
+            "walk",
+            preset
+                .get("walk_clip")
+                .map(str::to_string)
+                .or_else(|| std::env::var("OPENHERO_WALK_CLIP").ok()),
+        ),
+    ];
+    let mut lines = Vec::new();
+    let searched = values
+        .iter()
+        .any(|(_, value)| value.as_deref().is_some_and(clips::searches));
+    let mut names_error: Option<String> = None;
+    let named = if searched {
+        match dictionary.as_deref() {
+            None => {
+                names_error = Some("no names dictionary found".to_string());
+                None
+            }
+            Some(path) => match clips::Names::open(path) {
+                Ok(named) => Some(named),
+                Err(error) => {
+                    names_error = Some(error);
+                    None
+                }
+            },
+        }
+    } else {
+        None
+    };
+    if let Some(path) = dictionary.as_deref().filter(|_| named.is_some()) {
+        lines.push(format!("clips: names from {}", path.display()));
+    }
+    let mut fields = vec![
+        format!(
+            "\"dictionary\":{}",
+            dictionary.as_ref().map_or_else(
+                || "null".to_string(),
+                |path| json::str(&path.display().to_string())
+            )
+        ),
+        format!(
+            "\"error\":{}",
+            names_error
+                .as_deref()
+                .map_or_else(|| "null".to_string(), json::str)
+        ),
+    ];
+    let mut found = 0;
+    for (name, value) in &values {
+        let Some(value) = value else { continue };
+        found += 1;
+        let answer = if let Some(named) = &named {
+            clips::resolve(&[value.as_str()], |query| named.find(query))
+                .pop()
+                .unwrap_or_else(|| Ok(value.clone()))
+        } else if clips::searches(value) {
+            Err(format!(
+                "{}; {}",
+                names_error
+                    .as_deref()
+                    .unwrap_or("no names dictionary found"),
+                clips::HINT
+            ))
+        } else {
+            Ok(value.clone())
+        };
+        match &answer {
+            Ok(path) if clips::searches(value) => {
+                lines.push(format!("clips: {name} {value} -> {path}"));
+            }
+            Ok(path) => lines.push(format!("clips: {name} {path}")),
+            Err(error) => lines.push(format!("clips: {name} {value}: {error}")),
+        }
+        fields.push(format!(
+            "\"{name}\":{{\"value\":{},\"path\":{},\"error\":{}}}",
+            json::str(value),
+            match &answer {
+                Ok(path) => json::str(path),
+                Err(_) => "null".to_string(),
+            },
+            match &answer {
+                Ok(_) => "null".to_string(),
+                Err(error) => json::str(error),
+            },
+        ));
+    }
+    if found == 0 {
+        fields.push("\"note\":\"the preset names no clips\"".to_string());
+    }
+    (format!("{{{}}}", fields.join(",")), lines)
+}
+
+/// What to add to the preset when only `--names` gave the checks a
+/// dictionary, so `--demo-ship` reads the same one: the probe's flag lives
+/// only as long as its run, the preset line does not.
+fn names_hint(preset: &Preset, names: Option<&str>, preset_path: &Path) -> Option<String> {
+    let names = names?;
+    if preset.get("names").is_some() {
+        return None;
+    }
+    let searched = ["idle_clip", "walk_clip"]
+        .iter()
+        .any(|key| preset.get(key).is_some_and(clips::searches));
+    searched.then(|| {
+        format!(
+            "clips: add `names {names}` to {} so --demo-ship reads this dictionary too",
+            preset_path.display()
+        )
+    })
+}
+
+/// The folder's index: the preset, what it named, the demo's clips and
+/// command, and every check with its file and status.
 fn index(
     ask: &Ask,
     area: &str,
     conversation: Option<&str>,
     face: Option<&str>,
+    clips: &str,
     outcomes: &[Outcome],
 ) -> String {
     let optional = |value: Option<&str>| value.map_or_else(|| "null".to_string(), json::str);
@@ -289,11 +424,12 @@ fn index(
         })
         .collect();
     format!(
-        "{{\"preset\":{},\"area\":{},\"conversation\":{},\"face\":{},\"viewer\":{},\"probes\":[{}]}}",
+        "{{\"preset\":{},\"area\":{},\"conversation\":{},\"face\":{},\"clips\":{},\"viewer\":{},\"probes\":[{}]}}",
         json::str(&ask.preset.display().to_string()),
         json::str(area),
         optional(conversation),
         optional(face),
+        clips,
         json::str(&viewer_command(ask)),
         rows.join(",")
     )
@@ -401,10 +537,11 @@ mod tests {
             "4611686051284476033",
             Some("cnv.droid.c2n2"),
             None,
+            r#"{"dictionary":null,"error":null}"#,
             &outcomes,
         );
         assert!(
-            index.starts_with(r#"{"preset":"data/demo/ship.txt","area":"4611686051284476033","conversation":"cnv.droid.c2n2","face":null,"viewer":"./openhero --demo-ship""#),
+            index.starts_with(r#"{"preset":"data/demo/ship.txt","area":"4611686051284476033","conversation":"cnv.droid.c2n2","face":null,"clips":{"dictionary":null,"error":null},"viewer":"./openhero --demo-ship""#),
             "{index}"
         );
         assert!(
@@ -415,6 +552,70 @@ mod tests {
             index.ends_with(r#"{"name":"walk","file":"walk.json","ok":false,"bytes":0,"error":"no game install found","stderr_file":"walk.err"}]}"#),
             "{index}"
         );
+    }
+
+    #[test]
+    fn the_index_says_which_clips_the_demo_will_play() {
+        // Literal clips, so the answer does not depend on an install being
+        // present: the shape is what this checks, not the search.
+        let preset =
+            Preset::parse("idle_clip /clips/idle.jba\nwalk_clip /clips/walk.jba\n").unwrap();
+        let (json, lines) = clip_index(&preset, Some("/nonexistent/dict.txt"));
+        assert!(
+            json.contains(r#""dictionary":"/nonexistent/dict.txt""#),
+            "{json}"
+        );
+        assert!(json.contains(r#""error":null"#), "{json}");
+        assert!(
+            json.contains(
+                r#""idle":{"value":"/clips/idle.jba","path":"/clips/idle.jba","error":null}"#
+            ),
+            "{json}"
+        );
+        assert!(
+            json.contains(
+                r#""walk":{"value":"/clips/walk.jba","path":"/clips/walk.jba","error":null}"#
+            ),
+            "{json}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("names <path>")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_preset_without_clips_says_so() {
+        let preset = Preset::parse("area 1\n").unwrap();
+        let (json, lines) = clip_index(&preset, None);
+        assert!(
+            json.contains(r#""note":"the preset names no clips""#),
+            "{json}"
+        );
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn a_dictionary_only_the_flag_named_is_offered_to_the_preset() {
+        let preset =
+            Preset::parse("idle_clip find:ps_stand_reference\nwalk_clip /clips/walk.jba\n")
+                .unwrap();
+        let hint = names_hint(&preset, Some("dict.txt"), Path::new("data/demo/ship.txt"))
+            .expect("the preset does not name one yet");
+        assert!(hint.contains("`names dict.txt`"), "{hint}");
+        assert!(hint.contains("data/demo/ship.txt"), "{hint}");
+        // Named already, or no search to resolve: nothing to add.
+        let named = Preset::parse("names hashes.txt\nidle_clip find:x\n").unwrap();
+        assert_eq!(
+            names_hint(&named, Some("dict.txt"), Path::new("ship.txt")),
+            None
+        );
+        let literal = Preset::parse("idle_clip /clips/idle.jba\n").unwrap();
+        assert_eq!(
+            names_hint(&literal, Some("dict.txt"), Path::new("ship.txt")),
+            None
+        );
+        assert_eq!(names_hint(&preset, None, Path::new("ship.txt")), None);
     }
 
     #[test]

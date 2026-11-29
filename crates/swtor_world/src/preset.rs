@@ -11,9 +11,10 @@
 //! The ship demo is [`SHIP`]: the Republic ship's area, the droid's
 //! conversation, the Jedi Knight class, and the quest step that starts that
 //! conversation where the droid has something to say — milestones 1 and 2
-//! together. Its clips are the one thing a preset cannot ship: their paths
-//! are hashed inside the install's archives, so only the install can name
-//! them.
+//! together. Its clips are named by search rather than by path, because a
+//! path inside the archives is only a hash until a dictionary names it:
+//! `swtor_world::clips` resolves `find:` values through the install's names,
+//! which the `names` key (or `OPENHERO_NAMES`) points a dictionary at.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,13 +23,14 @@ use std::path::{Path, PathBuf};
 pub const SHIP: &str = "ship";
 
 /// A preset key, and the viewer variable it fills.
-pub const VIEWER_KEYS: [(&str, &str); 9] = [
+pub const VIEWER_KEYS: [(&str, &str); 10] = [
     ("area", "OPENHERO_AREA"),
     ("conversation", "OPENHERO_CNV"),
     ("class", "OPENHERO_CLASS"),
     ("quest_step", "OPENHERO_QUEST_STEP"),
     ("idle_clip", "OPENHERO_IDLE_CLIP"),
     ("walk_clip", "OPENHERO_WALK_CLIP"),
+    ("names", "OPENHERO_NAMES"),
     ("appearance", "OPENHERO_APPEARANCE"),
     ("skeleton", "OPENHERO_SKELETON"),
     ("occlusion", "OPENHERO_OCCLUSION"),
@@ -221,6 +223,13 @@ mod tests {
         assert_eq!(preset.get("class"), Some("jedi_knight"));
         assert_eq!(preset.get("quest_step"), Some("11"));
         assert_eq!(preset.get("face"), Some("npc.companion.jedi_knight.t7"));
+        // Named, not hashed: the clips are found through the install's own
+        // names, with a second name in case a patch renames the first.
+        for key in ["idle_clip", "walk_clip"] {
+            let value = preset.get(key).unwrap_or_else(|| panic!("{key}"));
+            assert!(crate::clips::searches(value), "{key}: {value}");
+            assert!(crate::clips::queries(value).len() > 1, "{key}: {value}");
+        }
     }
 
     #[test]
