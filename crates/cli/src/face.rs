@@ -651,9 +651,16 @@ mod tests {
             ]),
         );
         assert_eq!(read_entry(&path, "/resources/art/head.gr2").unwrap(), head);
-        let err = read_entry(&path, "/resources/art/missing.gr2").unwrap_err();
-        assert!(err.contains("no entry"), "{err}");
-        assert!(err.contains("keeps hashes"), "{err}");
+        // A `.tor` keeps only a hash of each path, so a mistyped path is the
+        // one thing to check; the wording says so, exactly.
+        assert_eq!(
+            read_entry(&path, "/resources/art/missing.gr2").unwrap_err(),
+            format!(
+                "{}: no entry for /resources/art/missing.gr2 (a .tor keeps hashes, not names: \
+                 check the path's spelling)",
+                path.display()
+            )
+        );
     }
 
     #[test]
@@ -990,18 +997,60 @@ mod tests {
         }
     }
 
+    // The errors below are what `run` returns, and `show` writes one to stderr
+    // unchanged, so an exact comparison here pins stderr byte for byte. Only
+    // wording this command chose is pinned: a `.gr2` reader's own message is
+    // that reader's to word, and is not compared here.
+
     #[test]
-    fn a_missing_install_is_named_for_a_record() {
-        let err = run(
-            None,
-            &Ask {
-                what: "npc.ship.droid".into(),
-                actor: None,
-                json: false,
-            },
-        )
-        .unwrap_err();
-        assert!(err.contains("is resolved through a game install"), "{err}");
-        assert!(err.contains(".gr2"), "{err}");
+    fn a_record_without_an_install_prints_exactly_this() {
+        assert_eq!(
+            run(
+                None,
+                &Ask {
+                    what: "npc.ship.droid".into(),
+                    actor: None,
+                    json: false,
+                },
+            )
+            .unwrap_err(),
+            "npc.ship.droid: a record is resolved through a game install; set \
+             OPENHERO_GAME_DIR, or pass the head's .gr2 (or bundle.tor:/path/inside.gr2) instead"
+        );
+    }
+
+    #[test]
+    fn a_bundle_without_the_entry_prints_exactly_this() {
+        let path = temp(
+            "heads.tor",
+            &bundle(&[("/resources/art/head.gr2", b"GAWB")]),
+        );
+        assert_eq!(
+            run(
+                None,
+                &Ask {
+                    what: format!("{}:/resources/art/missing.gr2", path.display()),
+                    actor: None,
+                    json: false,
+                },
+            )
+            .unwrap_err(),
+            format!(
+                "{}: no entry for /resources/art/missing.gr2 (a .tor keeps hashes, not names: \
+                 check the path's spelling)",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_missing_actor_names_exactly_what_to_pass() {
+        let (actor, problem) = read_actor(None, None, None);
+        assert!(actor.is_none());
+        // The report prints this after `actor: not read: `.
+        assert_eq!(
+            problem.as_deref(),
+            Some("no body type to name one from; pass --actor body|.fxa")
+        );
     }
 }
