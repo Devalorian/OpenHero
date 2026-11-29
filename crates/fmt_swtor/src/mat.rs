@@ -586,6 +586,29 @@ pub fn install_path(name: &str) -> Option<String> {
     Some(format!("resources/{path}"))
 }
 
+/// Whether the engine reads a material input today: the diffuse, the packed
+/// rotation map as the normal map, the gloss, the wrinkle maps and their
+/// numbers, and a recolourable material's palette and masks. Everything else
+/// a `.mat` names — a lightmap, an environment map, a glow map, a specular
+/// colour — is kept in [`Material::inputs`] and listed by `tor lights`, so a
+/// map the files hold for lighting is named rather than silently dropped.
+pub fn reads_input(semantic: &str) -> bool {
+    let name = semantic.to_ascii_lowercase();
+    name.starts_with("palette")
+        || matches!(
+            name.as_str(),
+            "diffusemap"
+                | "rotationmap"
+                | "rotationmap1"
+                | "glossmap"
+                | "animatedwrinklemap"
+                | "animatedwrinklemask"
+                | "animatedwrinkleintensity"
+                | "animatedwrinklemult1"
+                | "animatedwrinklemult2"
+        )
+}
+
 /// How a normal map stores its normal (KJK's `NormalLayout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NormalLayout {

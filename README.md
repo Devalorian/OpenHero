@@ -165,7 +165,13 @@ number keys pick a choice, Space continues, Esc closes, each line is
 voiced from your install where its conversation has its own voice bank, and
 the camera cuts and pans between the marks of the conversation's own stage. Lines show as
 their number and length unless `OPENHERO_CNV_TEXT=1`, which shows the
-text and the speakers' names from your install. `tor cnv` shows a conversation's whole structure. `tor area <area id>` reads and checks an area's files, and `tor materials <area id> [--json]
+text and the speakers' names from your install. `tor cnv` shows a conversation's whole structure. `tor area <area id>` reads and checks an area's files; `tor lights <area id>`
+prints what they carry for lighting — the per-room settings text in
+`area.dat` (section 3, whose layout is not worked out), every property its
+rooms use beyond position, scale, rotation and parent, the texture
+coordinate sets its models carry, and the material inputs the reader does
+not use — so a lighting model is chosen from what the install says rather
+than guessed; and `tor materials <area id> [--json]
 [--budget Mtexels]` walks the models it places, and the creature spawners
 it places, to report the materials and the maps the viewer decodes
 (diffuse, gloss, and the rotation map — the normal map, and a tested or
@@ -270,7 +276,7 @@ only what it names. The format is read and tested
 | `play` | intents, classic and action cameras, tab and reticle targeting, hold-to-attack, one-button rotation |
 | `sim` | the deterministic world: abilities, global cooldown, casts, cooldowns, resources, buffs |
 | `swtor_world` | the install's own world without a window: spawners, appearances, materials and palettes, areas, conversations, model math — shared by `tor` and the viewer |
-| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `area`, `materials`, `spawners`, `coverage`, `palette`, `dds`, `cnv`, `str`, `ability`, `companions`, `motions`, `scan` |
+| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `area`, `lights`, `materials`, `spawners`, `coverage`, `palette`, `dds`, `cnv`, `str`, `ability`, `companions`, `motions`, `scan` |
 | `viewer` | the `openhero` window: everything above, drawn (Bevy) |
 
 Some pieces are adapted from [kjk](https://github.com/kjk-engine/kjk) (MIT).
