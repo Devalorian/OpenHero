@@ -650,7 +650,17 @@ Agreed next work, in order (what the first vertical slices need first):
    share and standard health — with the cast shape, global cooldown and
    interruptibility a `Shape` because no field names them, and the delivery
    (weapon, Force or tech) and damage type left as the definition's own
-   defaults ([verify]). Next: the encounter's arena.
+   defaults ([verify]). `tor combat <ability> --definition` prints the built
+   `sim::AbilityDef` from a real record (`--json` too), field by field, so the
+   builder is checked against one tooltip before a run. The encounter's
+   arena is started: `swtor_world::encounter` places the player and the
+   encounter's combatants in a `sim::World` and builds every ability each one
+   fights with from its own records and the install's tables (`Arena`,
+   `Combatant`, `Choice`), with placement, hit points, stats and resource
+   pools as data, tested on synthetic records. An ability two combatants
+   build differently is refused rather than silently sharing one definition,
+   because the sim keeps one per ability id. Next: an area's spawners give a
+   real encounter its positions and enemy records.
 
 Done: the `.gr2` reader (checked on real skeletons and weapon models and
 drawn in the viewer); the GOM reader (every object and field decoded).

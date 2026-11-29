@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod collision;
 pub mod combat;
 pub mod companions;
+pub mod encounter;
 pub mod face;
 pub mod lights;
 pub mod materials;
