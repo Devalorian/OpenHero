@@ -15,7 +15,6 @@
 //! be checked against the files it came from.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
 
 use fmt_swtor::area::{self, Area, Prop};
 use fmt_swtor::gr2;
@@ -211,9 +210,26 @@ pub fn read_materials(files: &dyn Files, names: &BTreeSet<String>) -> (Vec<Mater
     (materials, problems)
 }
 
-/// Read an area and everything in it this report needs, once each room,
-/// model and material.
-pub fn inventory(files: &dyn Files, area_id: &str) -> Result<Inventory, String> {
+/// One area's files as both reports read them: the area, its rooms'
+/// instances, its settings text and the models its rooms place.
+struct Walk {
+    area: Area,
+    settings: Vec<String>,
+    other_assets: Vec<String>,
+    rooms: Vec<Vec<area::Instance>>,
+    instances: usize,
+    /// The `.gr2` assets its rooms place, once each, by asset id.
+    models: BTreeMap<u64, String>,
+    problems: BTreeSet<String>,
+}
+
+/// The install path of a model an area places.
+fn model_path(path: &str) -> String {
+    format!("/resources{}", path.replace('\\', "/"))
+}
+
+/// Read an area's own files: each room once, and the models they place.
+fn walk(files: &dyn Files, area_id: &str) -> Result<Walk, String> {
     let base = format!("/resources/world/areas/{area_id}");
     let bytes = match files.read(&format!("{base}/area.dat")) {
         None => return Err(format!("{base}/area.dat is not in the install")),
@@ -235,8 +251,7 @@ pub fn inventory(files: &dyn Files, area_id: &str) -> Result<Inventory, String> 
     let mut problems: BTreeSet<String> = BTreeSet::new();
     let mut rooms: Vec<Vec<area::Instance>> = Vec::new();
     let mut instances = 0;
-    // Each asset's model once, however many rooms place it.
-    let mut models: BTreeMap<u64, Option<Rc<gr2::Model>>> = BTreeMap::new();
+    let mut models: BTreeMap<u64, String> = BTreeMap::new();
     for room in &area.rooms {
         let Some(Ok(room_bytes)) = files.read(&format!("{base}/{room}.dat")) else {
             problems.insert(format!("{room}: not in the install"));
@@ -254,46 +269,70 @@ pub fn inventory(files: &dyn Files, area_id: &str) -> Result<Inventory, String> 
             let Some(path) = area.asset(instance.asset) else {
                 continue;
             };
-            if !path.ends_with(".gr2") {
-                continue;
+            if path.ends_with(".gr2") {
+                models.insert(instance.asset, path.to_string());
             }
-            models.entry(instance.asset).or_insert_with(|| {
-                let file = format!("/resources{}", path.replace('\\', "/"));
-                match files.read(&file) {
-                    Some(Ok(bytes)) => gr2::read(&bytes).ok().map(Rc::new),
-                    Some(Err(error)) => {
-                        problems.insert(format!("{path}: {error}"));
-                        None
-                    }
-                    None => {
-                        problems.insert(format!("not in the install: {path}"));
-                        None
-                    }
-                }
-            });
         }
         rooms.push(read);
     }
+    Ok(Walk {
+        area,
+        settings,
+        other_assets,
+        rooms,
+        instances,
+        models,
+        problems,
+    })
+}
+
+/// Every model the area places, read whole: the single-area report needs
+/// each one's texture coordinates.
+fn models(files: &dyn Files, walk: &Walk, problems: &mut BTreeSet<String>) -> Vec<gr2::Model> {
+    let mut out = Vec::new();
+    for path in walk.models.values() {
+        match files.read(&model_path(path)) {
+            Some(Ok(bytes)) => match gr2::read(&bytes) {
+                Ok(model) => out.push(model),
+                Err(error) => {
+                    problems.insert(format!("{path}: {error}"));
+                }
+            },
+            Some(Err(error)) => {
+                problems.insert(format!("{path}: {error}"));
+            }
+            None => {
+                problems.insert(format!("not in the install: {path}"));
+            }
+        }
+    }
+    out
+}
+
+/// Read an area and everything in it the single-area report needs.
+pub fn inventory(files: &dyn Files, area_id: &str) -> Result<Inventory, String> {
+    let walk = walk(files, area_id)?;
+    let mut problems = walk.problems.clone();
+    let unique = models(files, &walk, &mut problems);
 
     // Each material once, by the name its models give it.
-    let names: BTreeSet<String> = models
-        .values()
-        .flatten()
+    let names: BTreeSet<String> = unique
+        .iter()
         .flat_map(|model| model.materials.iter().cloned())
         .collect();
     let (materials, unreadable) = read_materials(files, &names);
     problems.extend(unreadable);
 
-    let placed: Vec<&gr2::Model> = models.values().flatten().map(|m| &**m).collect();
+    let placed: Vec<&gr2::Model> = unique.iter().collect();
     let borrowed: Vec<&Material> = materials.iter().collect();
     Ok(Inventory {
         uvs: uv_sets(&placed),
         unread: unread_inputs(&borrowed),
-        properties: properties(&rooms.iter().map(Vec::as_slice).collect::<Vec<_>>()),
-        area,
-        instances,
-        settings,
-        other_assets,
+        properties: properties(&walk.rooms.iter().map(Vec::as_slice).collect::<Vec<_>>()),
+        area: walk.area,
+        instances: walk.instances,
+        settings: walk.settings,
+        other_assets: walk.other_assets,
         problems: problems.into_iter().collect(),
     })
 }
@@ -386,7 +425,9 @@ pub struct Findings {
     pub unknown: Vec<Property>,
     /// Material inputs the reader does not use, by name.
     pub unread: BTreeSet<String>,
-    /// Why the area could not be read.
+    /// Files the sweep could not use.
+    pub problems: Vec<String>,
+    /// Why the area itself could not be read.
     pub error: Option<String>,
 }
 
@@ -397,27 +438,55 @@ impl Findings {
     }
 }
 
-/// One area, read for what a lighting model would want.
-pub fn findings(files: &dyn Files, id: &str) -> Findings {
-    match inventory(files, id) {
-        Ok(inventory) => Findings {
-            id: id.to_string(),
-            settings: inventory.settings,
-            unknown: inventory
-                .properties
-                .into_iter()
-                .filter(|property| property.known.is_none())
-                .collect(),
-            unread: inventory.unread.into_keys().collect(),
-            error: None,
-        },
-        Err(error) => Findings {
-            id: id.to_string(),
-            settings: Vec::new(),
-            unknown: Vec::new(),
-            unread: BTreeSet::new(),
-            error: Some(error),
-        },
+/// One area, read for what a lighting model would want: only a model's
+/// material names are read, never its vertices or skeleton, because a sweep
+/// over every area the game names cannot pay for every vertex to find them.
+pub fn findings(files: &dyn Files, area_id: &str) -> Findings {
+    let mut problems: BTreeSet<String> = BTreeSet::new();
+    let walk = match walk(files, area_id) {
+        Ok(walk) => walk,
+        Err(error) => {
+            return Findings {
+                id: area_id.to_string(),
+                settings: Vec::new(),
+                unknown: Vec::new(),
+                unread: BTreeSet::new(),
+                problems: Vec::new(),
+                error: Some(error),
+            };
+        }
+    };
+    problems.extend(walk.problems.clone());
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for path in walk.models.values() {
+        match files.read(&model_path(path)) {
+            Some(Ok(bytes)) => match gr2::materials(&bytes) {
+                Ok(materials) => names.extend(materials),
+                Err(error) => {
+                    problems.insert(format!("{path}: {error}"));
+                }
+            },
+            Some(Err(error)) => {
+                problems.insert(format!("{path}: {error}"));
+            }
+            None => {
+                problems.insert(format!("not in the install: {path}"));
+            }
+        }
+    }
+    let (materials, unreadable) = read_materials(files, &names);
+    problems.extend(unreadable);
+    let borrowed: Vec<&Material> = materials.iter().collect();
+    Findings {
+        id: area_id.to_string(),
+        settings: walk.settings,
+        unknown: properties(&walk.rooms.iter().map(Vec::as_slice).collect::<Vec<_>>())
+            .into_iter()
+            .filter(|property| property.known.is_none())
+            .collect(),
+        unread: unread_inputs(&borrowed).into_keys().collect(),
+        problems: problems.into_iter().collect(),
+        error: None,
     }
 }
 
@@ -575,9 +644,26 @@ pub fn sweep_report(sweep: &Sweep) -> Vec<String> {
         }
     }
 
+    // Files a read area could not use: a model that would not parse, a
+    // material or a `.mat` the install lacks.
+    let files_not_read: Vec<String> = sweep
+        .areas
+        .iter()
+        .flat_map(|area| {
+            area.problems
+                .iter()
+                .map(move |problem| format!("{}: {problem}", area.id))
+        })
+        .collect();
+    if !files_not_read.is_empty() {
+        out.push(String::new());
+        out.push(format!("{} files not read:", files_not_read.len()));
+        out.extend(files_not_read.into_iter().map(|line| format!("  {line}")));
+    }
+
     if !not_read.is_empty() {
         out.push(String::new());
-        out.push(format!("{} not read:", not_read.len()));
+        out.push(format!("{} areas not read:", not_read.len()));
         for area in not_read {
             out.push(format!(
                 "  {}: {}",
@@ -872,6 +958,15 @@ mod tests {
         assert!(found.unread.is_empty(), "this map holds no material");
         assert!(!found.empty());
         assert!(found.error.is_none(), "{:?}", found.error);
+        // The model the map lacks is named, not skipped.
+        assert!(
+            found
+                .problems
+                .iter()
+                .any(|p| p.contains(r"not in the install: \art\room_a.gr2")),
+            "{:?}",
+            found.problems
+        );
 
         let missing = findings(&files, "gone");
         assert_eq!(
@@ -898,6 +993,7 @@ mod tests {
                     settings: vec!["sun=none".into()],
                     unknown: vec![unknown],
                     unread: BTreeSet::from(["LightmapMap".to_string()]),
+                    problems: vec!["\\art\\room_a.gr2: short at 0".into()],
                     error: None,
                 },
                 Findings {
@@ -905,6 +1001,7 @@ mod tests {
                     settings: Vec::new(),
                     unknown: Vec::new(),
                     unread: BTreeSet::new(),
+                    problems: Vec::new(),
                     error: None,
                 },
                 Findings {
@@ -912,6 +1009,7 @@ mod tests {
                     settings: Vec::new(),
                     unknown: Vec::new(),
                     unread: BTreeSet::new(),
+                    problems: Vec::new(),
                     error: Some("area.dat is not in the install".into()),
                 },
             ],
@@ -940,6 +1038,72 @@ mod tests {
         assert!(
             lines.contains("a3: area.dat is not in the install"),
             "{lines}"
+        );
+        assert!(lines.contains("1 files not read:"), "{lines}");
+        assert!(
+            lines.contains("a1: \\art\\room_a.gr2: short at 0"),
+            "{lines}"
+        );
+    }
+
+    /// A `.gr2` whose material name is readable and whose mesh table points
+    /// past the end of the file: enough for a sweep, not for a model.
+    fn model_names_only(material: &str) -> Vec<u8> {
+        let mut f = vec![0u8; 0x70];
+        f[0..4].copy_from_slice(b"GAWB");
+        f[4..8].copy_from_slice(&4u32.to_le_bytes());
+        f[8..12].copy_from_slice(&3u32.to_le_bytes());
+        f[0x18..0x1a].copy_from_slice(&1u16.to_le_bytes()); // one mesh
+        f[0x1a..0x1c].copy_from_slice(&1u16.to_le_bytes()); // one material
+        f[0x54..0x58].copy_from_slice(&0x4000_0000u32.to_le_bytes()); // past the end
+        let table = f.len() as u32;
+        f[0x58..0x5c].copy_from_slice(&table.to_le_bytes());
+        f.extend((table + 4).to_le_bytes());
+        f.extend(material.as_bytes());
+        f.push(0);
+        f
+    }
+
+    #[test]
+    fn the_sweep_reads_material_names_without_the_models() {
+        let files = Map(BTreeMap::from([
+            (
+                "/resources/world/areas/a1/area.dat".to_string(),
+                area_bytes(&[r"\art\room_a.gr2"], b""),
+            ),
+            (
+                "/resources/world/areas/a1/room_a.dat".to_string(),
+                room_bytes(&[(
+                    1,
+                    vec![(area::POSITION, Prop::Vec3([0.0, 0.0, 0.0]))],
+                )]),
+            ),
+            (
+                "/resources/art/room_a.gr2".to_string(),
+                model_names_only(r"\art\room_a"),
+            ),
+            (
+                "resources/art/room_a.mat".to_string(),
+                b"<Material><input><semantic>LightmapMap</semantic><type>texture</type><value>\\art\\room_a_lm</value></input></Material>"
+                    .to_vec(),
+            ),
+        ]));
+        // The material's name is all a sweep needs, and its model's vertices
+        // are never read: this file's mesh table cannot be parsed at all.
+        let found = findings(&files, "a1");
+        assert_eq!(found.unread, BTreeSet::from(["LightmapMap".to_string()]));
+        assert!(found.problems.is_empty(), "{:?}", found.problems);
+        // The single-area report does read the model, and says why it could
+        // not.
+        let inventory = inventory(&files, "a1").expect("the area reads");
+        assert_eq!(inventory.uvs.models, 0);
+        assert!(
+            inventory
+                .problems
+                .iter()
+                .any(|p| p.contains(r"\art\room_a.gr2")),
+            "{:?}",
+            inventory.problems
         );
     }
 
