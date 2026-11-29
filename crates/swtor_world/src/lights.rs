@@ -188,30 +188,6 @@ pub fn unread_inputs(materials: &[&Material]) -> BTreeMap<String, usize> {
     out
 }
 
-/// Each of `names` as a material, read once, with the files that could not
-/// be used (missing from the install, unreadable, or not a `.mat`).
-pub fn read_materials(files: &dyn Files, names: &BTreeSet<String>) -> (Vec<Material>, Vec<String>) {
-    let mut materials = Vec::new();
-    let mut problems = Vec::new();
-    for name in names {
-        let Some(path) = mat::install_path(name) else {
-            continue;
-        };
-        match files.read(&path) {
-            Some(Ok(bytes)) => match std::str::from_utf8(&bytes) {
-                Ok(text) => match Material::read(text) {
-                    Ok(material) => materials.push(material),
-                    Err(error) => problems.push(format!("{path}: {error}")),
-                },
-                Err(_) => problems.push(format!("{path}: the file is not text")),
-            },
-            Some(Err(error)) => problems.push(format!("{path}: {error}")),
-            None => problems.push(format!("not in the install: {path}")),
-        }
-    }
-    (materials, problems)
-}
-
 /// One area's files as both reports read them: the area, its rooms'
 /// instances, its settings text and the models its rooms place.
 struct Walk {
@@ -318,15 +294,15 @@ pub fn inventory(files: &dyn Files, area_id: &str) -> Result<Inventory, String> 
     let unique = models(files, &walk, &mut problems);
 
     // Each material once, by the name its models give it.
+    let mut cache = Cache::default();
     let names: BTreeSet<String> = unique
         .iter()
         .flat_map(|model| model.materials.iter().cloned())
         .collect();
-    let (materials, unreadable) = read_materials(files, &names);
-    problems.extend(unreadable);
+    let materials = materials_by_name(files, &mut cache, &names, &mut problems);
 
     let placed: Vec<&gr2::Model> = unique.iter().collect();
-    let borrowed: Vec<&Material> = materials.iter().collect();
+    let borrowed: Vec<&Material> = materials.iter().map(|material| material.as_ref()).collect();
     Ok(Inventory {
         uvs: uv_sets(&placed),
         unread: unread_inputs(&borrowed),
@@ -428,6 +404,32 @@ struct Cache {
     materials: BTreeMap<String, Result<Rc<Material>, String>>,
 }
 
+/// Each of `names` as a material, read through `cache` once per path, with
+/// a note in `problems` for every file that could not be used (missing from
+/// the install, unreadable, or not a `.mat`). A name that is not a material
+/// path is skipped. Both the single-area report and the sweep come through
+/// here, so the parsing and its words cannot drift apart.
+fn materials_by_name(
+    files: &dyn Files,
+    cache: &mut Cache,
+    names: &BTreeSet<String>,
+    problems: &mut BTreeSet<String>,
+) -> Vec<Rc<Material>> {
+    let mut materials = Vec::new();
+    for name in names {
+        let Some(path) = mat::install_path(name) else {
+            continue;
+        };
+        match cache.material(files, &path) {
+            Ok(material) => materials.push(material),
+            Err(problem) => {
+                problems.insert(problem);
+            }
+        }
+    }
+    materials
+}
+
 impl Cache {
     /// The material names a model gives, read once per path.
     fn model_names(&mut self, files: &dyn Files, path: &str) -> Result<Rc<Vec<String>>, String> {
@@ -522,18 +524,7 @@ fn findings_with(files: &dyn Files, cache: &mut Cache, area_id: &str) -> Finding
             }
         }
     }
-    let mut materials: Vec<Rc<Material>> = Vec::new();
-    for name in &names {
-        let Some(path) = mat::install_path(name) else {
-            continue;
-        };
-        match cache.material(files, &path) {
-            Ok(material) => materials.push(material),
-            Err(problem) => {
-                problems.insert(problem);
-            }
-        }
-    }
+    let materials = materials_by_name(files, cache, &names, &mut problems);
     let borrowed: Vec<&Material> = materials.iter().map(|material| material.as_ref()).collect();
     Findings {
         id: area_id.to_string(),
@@ -1257,26 +1248,29 @@ mod tests {
     }
 
     #[test]
-    fn materials_are_read_once_and_their_unread_inputs_named() {
+    fn a_material_is_parsed_once_and_a_missing_one_is_named() {
         let files = Map(BTreeMap::from([(
             "resources/art/room_a.mat".to_string(),
             b"<Material><input><semantic>DiffuseMap</semantic><type>texture</type><value>\\art\\room_a_d</value></input>\
               <input><semantic>LightmapMap</semantic><type>texture</type><value>\\art\\room_a_lm</value></input></Material>"
                 .to_vec(),
         )]));
+        let mut cache = Cache::default();
         let names = BTreeSet::from([r"\art\room_a".to_string(), r"\art\gone".to_string()]);
-        let (materials, problems) = read_materials(&files, &names);
+        let mut problems = BTreeSet::new();
+        let materials = materials_by_name(&files, &mut cache, &names, &mut problems);
         assert_eq!(materials.len(), 1);
+        let borrowed: Vec<&Material> = materials.iter().map(|m| m.as_ref()).collect();
+        assert_eq!(unread_inputs(&borrowed).get("LightmapMap"), Some(&1));
         assert_eq!(
-            unread_inputs(&materials.iter().collect::<Vec<_>>()).get("LightmapMap"),
-            Some(&1)
+            problems.into_iter().collect::<Vec<_>>(),
+            ["not in the install: resources/art/gone.mat"]
         );
-        assert!(
-            problems
-                .iter()
-                .any(|p| p.contains(r"not in the install: resources/art/gone.mat")),
-            "{problems:?}"
-        );
+        // The same path asked for again is the same parse, not a new one.
+        let again = cache
+            .material(&files, "resources/art/room_a.mat")
+            .expect("cached");
+        assert!(Rc::ptr_eq(&again, &materials[0]));
     }
 
     #[test]
