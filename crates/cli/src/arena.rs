@@ -1,20 +1,31 @@
-//! `tor arena <area id>`: the enemies an area's spawners post — each
-//! spawner, the `npc.` record its rows name, its anchor in the sim's own
-//! space — with every room or spawner that could not be read, as a table or
-//! as JSON. The same walk `swtor_world::encounter::from_spawners` takes, so
-//! the postings can be checked against an install without the viewer.
+//! `tor arena <area id>`: where the player enters the area, and the enemies
+//! its spawners post — each spawner, the `npc.` record its rows name, its
+//! anchor in the sim's own space — with every room or spawner that could not
+//! be read, as a table or as JSON. The same walk
+//! `swtor_world::encounter::from_area` takes, so both sides can be checked
+//! against an install without the viewer.
 
 use swtor_world::catalog::{InstallSource, PrototypeCatalog};
-use swtor_world::encounter::{Posting, postings};
+use swtor_world::encounter::{Posting, arrival_position, postings};
 use swtor_world::spawners::area_spawners_with_problems;
 use tor_vfs::Install;
 
 use crate::json;
 
-/// An area's name, the enemies its spawners post, and every note: a room
-/// that could not be read, or a spawner whose rows name no creature.
-pub fn collect(install: &Install, id: &str) -> Result<(String, Vec<Posting>, Vec<String>), String> {
+/// An area's own arena, as the probe reads it: its name, where the player
+/// enters (when it has an arrival point), the enemies its spawners post, and
+/// every note — a room that could not be read, or a spawner whose rows name
+/// no creature.
+pub struct Report {
+    pub area: String,
+    pub player: Option<[i32; 3]>,
+    pub enemies: Vec<Posting>,
+    pub notes: Vec<String>,
+}
+
+pub fn collect(install: &Install, id: &str) -> Result<Report, String> {
     let (area, spawners, room_problems) = area_spawners_with_problems(install, id)?;
+    let player = arrival_position(&area);
     let mut notes: Vec<String> = room_problems
         .into_iter()
         .map(|problem| format!("room not read: {problem}"))
@@ -26,15 +37,29 @@ pub fn collect(install: &Install, id: &str) -> Result<(String, Vec<Posting>, Vec
     };
     let (posted, spawner_notes) = postings(&source, &spawners);
     notes.extend(spawner_notes);
-    Ok((area.name, posted, notes))
+    Ok(Report {
+        area: area.name,
+        player,
+        enemies: posted,
+        notes,
+    })
 }
 
 /// The table, a line at a time.
-pub fn lines(area: &str, posted: &[Posting], notes: &[String]) -> Vec<String> {
+pub fn lines(
+    area: &str,
+    player: Option<[i32; 3]>,
+    posted: &[Posting],
+    notes: &[String],
+) -> Vec<String> {
     let mut out = vec![format!(
         "{area}: {} enemies posted by its spawners",
         posted.len()
     )];
+    out.push(match player {
+        Some([x, y, z]) => format!("  player at ({x}, {y}, {z}) cm"),
+        None => "  player has no arrival point".to_string(),
+    });
     for enemy in posted {
         out.push(format!(
             "  {} | {} | ({}, {}, {}) cm",
@@ -48,7 +73,8 @@ pub fn lines(area: &str, posted: &[Posting], notes: &[String]) -> Vec<String> {
 }
 
 /// The same postings as JSON, for a diff between two game builds.
-pub fn json(area: &str, posted: &[Posting], notes: &[String]) -> String {
+pub fn json(area: &str, player: Option<[i32; 3]>, posted: &[Posting], notes: &[String]) -> String {
+    let player = player.map_or_else(|| "null".to_string(), |[x, y, z]| format!("[{x},{y},{z}]"));
     let enemies: Vec<String> = posted
         .iter()
         .map(|enemy| {
@@ -64,7 +90,7 @@ pub fn json(area: &str, posted: &[Posting], notes: &[String]) -> String {
         .collect();
     let notes: Vec<String> = notes.iter().map(|note| json::str(note)).collect();
     format!(
-        "{{\"area\":{},\"enemies\":[{}],\"notes\":[{}]}}",
+        "{{\"area\":{},\"player_position\":{player},\"enemies\":[{}],\"notes\":[{}]}}",
         json::str(area),
         enemies.join(","),
         notes.join(",")
@@ -74,12 +100,15 @@ pub fn json(area: &str, posted: &[Posting], notes: &[String]) -> String {
 /// The table, printed; exits non-zero when the area has no `area.dat`.
 pub fn show(install: &Install, id: &str, as_json: bool) {
     match collect(install, id) {
-        Ok((area, posted, notes)) => {
+        Ok(report) => {
             if as_json {
-                println!("{}", json(&area, &posted, &notes));
+                println!(
+                    "{}",
+                    json(&report.area, report.player, &report.enemies, &report.notes)
+                );
                 return;
             }
-            for line in lines(&area, &posted, &notes) {
+            for line in lines(&report.area, report.player, &report.enemies, &report.notes) {
                 println!("{line}");
             }
         }
@@ -110,24 +139,33 @@ mod tests {
     }
 
     #[test]
-    fn the_table_names_the_spawner_record_and_anchor() {
+    fn the_table_names_the_player_spawner_record_and_anchor() {
         let lines = lines(
             "Ship",
+            Some([1_000, 2_000, 0]),
             &posted(),
             &["empty: its spawner rows name no npc record".into()],
         );
         assert!(lines[0].contains("2 enemies posted"), "{lines:?}");
-        assert!(lines[1].contains("guard"), "{lines:?}");
-        assert!(lines[1].contains("npc.ship.guard"), "{lines:?}");
-        assert!(lines[1].contains("(150, 200, 0) cm"), "{lines:?}");
-        assert!(lines[3].contains("note: empty"), "{lines:?}");
+        assert_eq!(lines[1], "  player at (1000, 2000, 0) cm", "{lines:?}");
+        assert!(lines[2].contains("guard"), "{lines:?}");
+        assert!(lines[2].contains("npc.ship.guard"), "{lines:?}");
+        assert!(lines[2].contains("(150, 200, 0) cm"), "{lines:?}");
+        assert!(lines[4].contains("note: empty"), "{lines:?}");
     }
 
     #[test]
-    fn json_carries_every_field() {
-        let out = json("Ship", &posted(), &["plain: no npc record".into()]);
+    fn json_carries_the_player_and_every_field() {
+        let out = json(
+            "Ship",
+            Some([1_000, 2_000, 0]),
+            &posted(),
+            &["plain: no npc record".into()],
+        );
         assert!(
-            out.starts_with(r#"{"area":"Ship","enemies":[{"spawner":"guard""#),
+            out.starts_with(
+                r#"{"area":"Ship","player_position":[1000,2000,0],"enemies":[{"spawner":"guard""#
+            ),
             "{out}"
         );
         assert!(
@@ -138,5 +176,13 @@ mod tests {
             out.ends_with(r#""notes":["plain: no npc record"]}"#),
             "{out}"
         );
+    }
+
+    #[test]
+    fn an_area_with_no_arrival_point_says_so() {
+        let lines = lines("Ship", None, &[], &[]);
+        assert_eq!(lines[1], "  player has no arrival point", "{lines:?}");
+        let out = json("Ship", None, &[], &[]);
+        assert!(out.contains(r#""player_position":null"#), "{out}");
     }
 }
