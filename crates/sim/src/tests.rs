@@ -588,3 +588,144 @@ fn quest_progress_is_part_of_the_world() {
     w.quests.set_step(0xe000_dde9_0a0f_682e, 11);
     assert_ne!(taken, w.hash());
 }
+
+#[test]
+fn a_self_heal_restores_health() {
+    let mut w = world();
+    w.abilities.push(AbilityDef::healing(
+        ability("t.mend"),
+        Heal {
+            coefficient: 0.0,
+            standard_health: 10.0,
+            share: (5.0, 5.0),
+        },
+        0,
+    ));
+    w.unit_mut(ME).unwrap().hp = 1_000;
+    let events = use_(&mut w, "t.mend");
+    // 5 x 10 points of standard health = 5,000 hundredths.
+    assert_eq!(w.unit(ME).unwrap().hp, 6_000);
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Event::Used { .. },
+            Event::Healed {
+                amount: 5_000,
+                critical: false,
+                ..
+            }
+        ]
+    ));
+}
+
+#[test]
+fn a_heal_crits_for_the_casters_surge() {
+    let mut w = world();
+    w.abilities.push(AbilityDef::healing(
+        ability("t.mend"),
+        Heal {
+            coefficient: 0.0,
+            standard_health: 10.0,
+            share: (5.0, 5.0),
+        },
+        0,
+    ));
+    let me = w.unit_mut(ME).unwrap();
+    me.hp = 1_000;
+    me.stats.crit = 1_000; // certain
+    me.stats.surge = 500; // half again
+    let events = use_(&mut w, "t.mend");
+    assert_eq!(w.unit(ME).unwrap().hp, 8_500);
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Event::Used { .. },
+            Event::Healed {
+                amount: 7_500,
+                critical: true,
+                ..
+            }
+        ]
+    ));
+}
+
+#[test]
+fn an_overheal_stops_at_full_health() {
+    let mut w = world();
+    w.abilities.push(AbilityDef::healing(
+        ability("t.mend"),
+        Heal {
+            coefficient: 0.0,
+            standard_health: 10.0,
+            share: (5.0, 5.0),
+        },
+        0,
+    ));
+    w.unit_mut(ME).unwrap().hp = 98_000;
+    let events = use_(&mut w, "t.mend");
+    assert_eq!(w.unit(ME).unwrap().hp, 100_000);
+    // The event says what went back in, not what the heal was worth.
+    assert!(matches!(
+        events.as_slice(),
+        [Event::Used { .. }, Event::Healed { amount: 2_000, .. }]
+    ));
+}
+
+#[test]
+fn the_sheets_bonus_healing_and_damage_reach_the_rolls() {
+    use crate::resolve::{Rng, heal, stats_from_sheet};
+    let sheet = swtor_prep::stats::Sheet {
+        level: 75,
+        bonus_damage: 1_000.0,
+        bonus_healing: 900.0,
+        max_health: 60_000.0,
+        accuracy_percent: 100.0,
+        crit_percent: 0.0,
+        surge_percent: 50.0,
+        alacrity_percent: 0.0,
+        defence_percent: 5.0,
+        shield_percent: 0.0,
+        absorb_percent: 0.0,
+        damage_reduction_percent: 20.0,
+        pace_percent: 100,
+    };
+    let stats = stats_from_sheet(&sheet);
+    assert_eq!((stats.bonus_damage, stats.bonus_healing), (100_000, 90_000));
+    // A heal with no share, from that caster: 0.14 x 900 = 126 points.
+    let mut rng = Rng(1);
+    assert_eq!(heal(0.14, 0.0, 0.0, 1.0, &stats, &mut rng).0, 12_600);
+}
+
+#[test]
+fn a_heal_reaches_an_ally_but_not_an_enemy() {
+    let mut w = world();
+    let ally = EntityId(3);
+    let mut unit = Unit::new(ally, 50_000, [0, 0, 0], false);
+    unit.hp = 40_000;
+    w.units.push(unit);
+    w.abilities.push(AbilityDef::healing(
+        ability("t.mend"),
+        Heal {
+            coefficient: 0.0,
+            standard_health: 10.0,
+            share: (5.0, 5.0),
+        },
+        3_000,
+    ));
+    let aim = |t| Intent::Use {
+        ability: ability("t.mend"),
+        aim: Aim::Target(t),
+    };
+    w.step(&[(ME, aim(ally))]);
+    assert_eq!(w.unit(ally).unwrap().hp, 45_000);
+    run(&mut w, GCD);
+    w.step(&[(ME, aim(FOE))]);
+    assert!(matches!(
+        w.events[0],
+        Event::Refused {
+            why: Refusal::NoTarget,
+            ..
+        }
+    ));
+    assert_eq!(w.unit(FOE).unwrap().hp, 50_000);
+}

@@ -70,6 +70,17 @@ pub enum Defence {
     Staggers,
 }
 
+/// What a heal needs from the game's own data: the coefficient on the
+/// caster's bonus healing, the standard health of the level the ability
+/// trains at, and the share of it the heal restores, minimum to maximum
+/// (`fmt_swtor::gom::known::Damage`, read by `swtor_world::combat`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Heal {
+    pub coefficient: f32,
+    pub standard_health: f32,
+    pub share: (f32, f32),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AbilityDef {
     pub id: AbilityId,
@@ -85,6 +96,9 @@ pub struct AbilityDef {
     pub interruptible: bool,
     /// Per hit (per tick for a channel).
     pub damage: Centi,
+    /// A heal it performs instead of striking (`Heal`); `None` for a
+    /// damage ability.
+    pub heal: Option<Heal>,
     /// Centimetres; 0 means self only.
     pub range: i32,
     /// A debuff it leaves on the target: (id, ms).
@@ -112,6 +126,7 @@ impl AbilityDef {
             activation: None,
             interruptible: false,
             damage,
+            heal: None,
             range,
             debuff: None,
             defence: Defence::Blockable,
@@ -120,6 +135,14 @@ impl AbilityDef {
             can_crit: true,
             interrupts: 0,
         }
+    }
+
+    /// An ability that heals instead of striking: no damage, and with no
+    /// reach it heals the caster.
+    pub fn healing(id: AbilityId, heal: Heal, range: i32) -> Self {
+        let mut def = AbilityDef::instant(id, 0, range);
+        def.heal = Some(heal);
+        def
     }
 }
 
@@ -222,6 +245,15 @@ pub enum Event {
         amount: Centi,
         critical: bool,
         shielded: bool,
+    },
+    /// Health restored: `amount` is what actually went back in, so an
+    /// over-heal is trimmed at full health.
+    Healed {
+        by: EntityId,
+        on: EntityId,
+        ability: AbilityId,
+        amount: Centi,
+        critical: bool,
     },
     /// A weapon attack the target defended against.
     Defended {
@@ -482,6 +514,20 @@ impl World {
         self.check_ready(who, ability)?;
         let u = self.unit(who).unwrap();
         let def = self.ability(ability).unwrap();
+        // A heal's target is the caster or an ally, never an enemy.
+        if def.heal.is_some() {
+            if def.range == 0 {
+                return Ok(());
+            }
+            let t = target
+                .and_then(|t| self.unit(t))
+                .filter(|t| t.alive() && !u.opposes(t))
+                .ok_or(Refusal::NoTarget)?;
+            if dist2(u.position, t.position) > (def.range as i64).pow(2) {
+                return Err(Refusal::OutOfRange);
+            }
+            return Ok(());
+        }
         if def.range > 0 {
             let t = target
                 .and_then(|t| self.unit(t))
@@ -503,6 +549,21 @@ impl World {
         ability: AbilityId,
         aim: Aim,
     ) -> Result<Option<EntityId>, Refusal> {
+        // A heal is never aimed: with no reach it goes to the caster, and
+        // otherwise to the target asked for (a friendly one: `check` says).
+        if self.ability(ability).is_some_and(|d| d.heal.is_some()) {
+            let def = self.ability(ability).unwrap();
+            if def.range == 0 {
+                self.check_ready(who, ability)?;
+                return Ok(Some(who));
+            }
+            let t = match aim {
+                Aim::Target(t) => Some(t),
+                _ => self.unit(who).and_then(|u| u.target),
+            };
+            let t = t.ok_or(Refusal::NoTarget)?;
+            return self.check(who, ability, Some(t)).map(|_| Some(t));
+        }
         // Aiming along a direction is the action style's; SWTOR always
         // needs a target, so without it a direction means the target.
         let aim = match aim {
@@ -638,6 +699,33 @@ impl World {
                 ability: id,
                 by,
             });
+        }
+        // A heal: the formula with the caster's bonus healing, then its own
+        // critical roll. It never misses and nothing cuts it.
+        if let Some(h) = def.heal {
+            let caster = self.unit(by).map_or(Stats::PLAYER, |u| u.stats);
+            let (amount, critical) = resolve::heal(
+                h.coefficient,
+                h.share.0,
+                h.share.1,
+                h.standard_health,
+                &caster,
+                &mut self.rng,
+            );
+            let (before, after) = {
+                let u = self.unit_mut(t).unwrap();
+                let before = u.hp;
+                u.hp = (u.hp + amount).min(u.max_hp);
+                (before, u.hp)
+            };
+            self.events.push(Event::Healed {
+                by,
+                on: t,
+                ability: def.id,
+                amount: after - before,
+                critical,
+            });
+            return;
         }
         // SWTOR's own resolution first: hit, critical, shield, armour.
         let strike = Strike {

@@ -248,6 +248,59 @@ fn read_level(a: &Ability, attacker_level: u8) -> i64 {
     ability_level(&a.name).unwrap_or(i64::from(attacker_level.max(1)))
 }
 
+/// An ability's numbers for one kind at an explicit key and level, not the
+/// settings' choice: what `tor combat <ability>` prints key by key, so one
+/// tooltip can say which key the game used.
+pub fn worked(
+    a: &Ability,
+    tables: &Tables,
+    kind: Kind,
+    key: i64,
+    level: i64,
+    bonus: f32,
+) -> Result<Worked, String> {
+    let (action, object) = match kind {
+        Kind::Damage => (a.damage.first(), known::STANDARD_DAMAGE),
+        Kind::Healing => (a.heal.first(), known::STANDARD_HEALING),
+    };
+    let action = *action.ok_or_else(|| match kind {
+        Kind::Damage => format!("{} has no direct-damage action", a.name),
+        Kind::Healing => format!("{} has no healing action known yet", a.name),
+    })?;
+    let standard_health = tables
+        .at(kind, key, level)
+        .ok_or_else(|| format!("{} has no key {key} at level {level}", object))?
+        as f32;
+    let at = |roll: i32| -> Centi {
+        match kind {
+            Kind::Damage => sim::resolve::ability_damage(
+                action.coefficient,
+                action.standard_health_min,
+                action.standard_health_max,
+                action.amount_modifier,
+                bonus,
+                standard_health,
+                roll,
+            ),
+            Kind::Healing => sim::resolve::ability_healing(
+                action.coefficient,
+                action.standard_health_min,
+                action.standard_health_max,
+                bonus,
+                standard_health,
+                roll,
+            ),
+        }
+    };
+    Ok(Worked {
+        level,
+        key,
+        standard_health: standard_health as i64,
+        min: at(0),
+        max: at(1000),
+    })
+}
+
 /// An ability's direct damage, before the attack roll.
 pub fn damage(
     a: &Ability,
@@ -257,36 +310,14 @@ pub fn damage(
     attacker_level: u8,
     bonus_damage: f32,
 ) -> Result<Worked, String> {
-    let action = *a
-        .damage
-        .first()
-        .ok_or_else(|| format!("{} has no direct-damage action", a.name))?;
-    let level = read_level(a, attacker_level);
-    let key = keys.key(attacker);
-    let standard_health = tables.at(Kind::Damage, key, level).ok_or_else(|| {
-        format!(
-            "{} has no key {key} at level {level}",
-            known::STANDARD_DAMAGE
-        )
-    })? as f32;
-    let at = |roll| {
-        sim::resolve::ability_damage(
-            action.coefficient,
-            action.standard_health_min,
-            action.standard_health_max,
-            action.amount_modifier,
-            bonus_damage,
-            standard_health,
-            roll,
-        )
-    };
-    Ok(Worked {
-        level,
-        key,
-        standard_health: standard_health as i64,
-        min: at(0),
-        max: at(1000),
-    })
+    worked(
+        a,
+        tables,
+        Kind::Damage,
+        keys.key(attacker),
+        read_level(a, attacker_level),
+        bonus_damage,
+    )
 }
 
 /// An ability's healing, before the roll: the same table read, the healing
@@ -299,35 +330,14 @@ pub fn healing(
     attacker_level: u8,
     bonus_healing: f32,
 ) -> Result<Worked, String> {
-    let action = *a
-        .heal
-        .first()
-        .ok_or_else(|| format!("{} has no healing action known yet", a.name))?;
-    let level = read_level(a, attacker_level);
-    let key = keys.key(attacker);
-    let standard_health = tables.at(Kind::Healing, key, level).ok_or_else(|| {
-        format!(
-            "{} has no key {key} at level {level}",
-            known::STANDARD_HEALING
-        )
-    })? as f32;
-    let at = |roll| {
-        sim::resolve::ability_healing(
-            action.coefficient,
-            action.standard_health_min,
-            action.standard_health_max,
-            bonus_healing,
-            standard_health,
-            roll,
-        )
-    };
-    Ok(Worked {
-        level,
-        key,
-        standard_health: standard_health as i64,
-        min: at(0),
-        max: at(1000),
-    })
+    worked(
+        a,
+        tables,
+        Kind::Healing,
+        keys.key(attacker),
+        read_level(a, attacker_level),
+        bonus_healing,
+    )
 }
 
 #[cfg(test)]

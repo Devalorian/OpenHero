@@ -623,7 +623,11 @@ Agreed next work, in order (what the first vertical slices need first):
    tech power × 0.23, bonus healing the same at 0.14 and 0.17, and the
    curves of the 50 and 75 caps give accuracy, critical, surge, alacrity,
    defence, shield, absorb, health and armour. `sim::resolve` has the
-   healing formula beside the damage one, and `swtor_prep::combat` has
+   healing formula beside the damage one, and the sim's heal path uses it
+   (`sim::Heal`): the ability's own numbers with the caster's bonus healing
+   from the sheet, a critical on their chance adding their surge, never a
+   miss or a shield, the caster healed when there is no reach and an ally
+   when there is, never an enemy. `swtor_prep::combat` has
    alacrity shortening the global cooldown in tenth-of-a-second steps (the
    published 7.143%, 15.385% and 25% are exactly what that step implies),
    an over-time total split across its ticks so they add back up, and a
@@ -631,8 +635,9 @@ Agreed next work, in order (what the first vertical slices need first):
    One thing is a setting rather than a reading: which of a table's ten
    keys an attacker uses, because no field names it yet
    (`data/combat/standard_keys.txt`, `$OPENHERO_STANDARD_KEYS`). The probe
-   is the point: `tor combat` prints every key at the levels abilities
-   train at, so one ability's tooltip settles the guess by eye.
+   is the point: `tor combat <ability>` prints every key's standard health
+   at the level that ability trains at and the range each key comes to, so
+   one tooltip settles the guess by eye.
    `tor ability --actions` prints every effect action a rank holds with its
    type and parameters, which is how a healing or over-time action's type
    is found and named in `fmt_swtor::gom::known::ActionKinds` (a type
