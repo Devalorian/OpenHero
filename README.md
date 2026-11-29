@@ -113,7 +113,11 @@ preset. Point the run at a dictionary with `names <path>` in the file or
 `OPENHERO_NAMES`; `dict.txt` and `hashes.txt`, beside the viewer or in
 `tor-artifacts/`, are tried when neither names one. The viewer prints which
 clip it picked, and what to do if nothing matches. A path or 16-hex hash
-still works as it did.
+still works as it did. To settle a guessed name without the viewer, `tor clip
+<find:name|path|hash>` measures the clip: its length and rate, how many of
+the humanoid skeleton's bones it drives by name, and whether its last frame
+comes back to its first (within 3 degrees and 3 cm, both reported). `tor
+probe` runs that on the demo's two clips and writes each to its own JSON.
 
 Bazzite and other immutable distributions need nothing installed: the
 build uses only the system's graphics, sound and input libraries.
@@ -258,12 +262,18 @@ without the viewer. The
 last three take `--json` as well. `tor probe [<area id>] [--preset
 data/demo/ship.txt] [--cnv <name>] [--out dir] [--names dict.txt]` runs a
 session's headless checks in one go — the area, its lighting and materials,
-an occlusion sweep, the walk, its spawners and coverage, its palette, and
-the preset's conversation and head — and writes each report to one folder
+an occlusion sweep, the walk, its spawners and coverage, its palette, the
+preset's conversation and head, and the demo's two clips — and writes each
+report to one folder
 (`tor-artifacts/demo` by default, `*.json` where the check takes `--json`)
 beside an `index.json` that names each file, its status, the clip each of the
 demo's two clip names resolves to and the demo's own command, so a session at
-the machine is short. `tor combat [<ability>]` prints the
+the machine is short. `tor clip <find:name|path|hash> [--skeleton
+<skeleton.gr2|hash>] [--json]` measures a clip against the humanoid skeleton —
+its length and rate, how many of the skeleton's bones it drives by name, and
+whether its last frame comes back to its first — so a guessed animation name
+is settled without the viewer, and the probe runs it on the demo's two.
+`tor combat [<ability>]` prints the
 install's per-level standard damage and healing tables with every key, the
 key each kind of attacker reads (a `[verify]` setting in
 `data/combat/standard_keys.txt`, or `$OPENHERO_STANDARD_KEYS`) and where the

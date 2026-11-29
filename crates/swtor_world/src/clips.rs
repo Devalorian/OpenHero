@@ -16,6 +16,9 @@
 
 use std::path::{Path, PathBuf};
 
+use fmt_swtor::gr2;
+use fmt_swtor::jba::{self, Jba};
+use fmt_swtor::math::Quat;
 use tor_vfs::Install;
 
 /// The prefix that makes a clip value a search rather than a path or hash.
@@ -29,6 +32,17 @@ pub const DICTIONARIES: [&str; 4] = [
     "tor-artifacts/dict.txt",
     "tor-artifacts/hashes.txt",
 ];
+
+/// The humanoid skeleton the viewer's bodies stand on unless another is
+/// named: the mannequin's own, and the one a clip's bones are checked
+/// against.
+pub const SKELETON: &str = "/resources/art/dynamic/spec/bmanew_skeleton.gr2";
+
+/// What counts as a loop: the clip's last frame within 3 degrees and 3 cm of
+/// its first. Both are reported whatever the verdict, so a near miss can be
+/// judged rather than trusted.
+pub const LOOP_TURN_DEGREES: f32 = 3.0;
+pub const LOOP_MOVE_UNITS: f32 = 30.0;
 
 /// What to do when a `find:` value cannot be answered, said the same way by
 /// the viewer and `tor probe`.
@@ -124,20 +138,177 @@ impl Names {
             .map_err(|error| format!("{}: {error}", dictionary.display()))?;
         let root = Install::find().ok_or("no game install found; set OPENHERO_GAME_DIR")?;
         let mut install = Install::open(&root).map_err(|error| error.to_string())?;
-        if install.load_names(&text) == 0 {
-            return Err(format!("{}: no file names", dictionary.display()));
-        }
+        load_text(&mut install, dictionary, &text)?;
         Ok(Self { install })
     }
 
     /// The best named `.jba` holding `query`.
     pub fn find(&self, query: &str) -> Option<String> {
-        let names = self
-            .install
-            .iter()
-            .filter_map(|(hash, _)| self.install.name(*hash));
-        choose(names, query).map(str::to_string)
+        find_named(&self.install, query)
     }
+}
+
+/// Loads a dictionary into an install that is already open, which is what a
+/// one-shot command does rather than opening the install twice.
+pub fn load(install: &mut Install, dictionary: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(dictionary)
+        .map_err(|error| format!("{}: {error}", dictionary.display()))?;
+    load_text(install, dictionary, &text)
+}
+
+/// [`load`] with the file already read.
+fn load_text(install: &mut Install, dictionary: &Path, text: &str) -> Result<(), String> {
+    if install.load_names(text) == 0 {
+        return Err(format!("{}: no file names", dictionary.display()));
+    }
+    Ok(())
+}
+
+/// The best named path for `query`, in an install whose names are loaded.
+pub fn find_named(install: &Install, query: &str) -> Option<String> {
+    let names = install.iter().filter_map(|(hash, _)| install.name(*hash));
+    choose(names, query).map(str::to_string)
+}
+
+/// A resolved clip, measured: its length and rate, how much of the humanoid
+/// skeleton it drives, and whether its last frame returns to its first. This
+/// is what settles a guessed animation name without opening the viewer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    /// The clip that was read: a path or a 16-hex hash.
+    pub clip: String,
+    pub skeleton: String,
+    pub length: f32,
+    pub fps: f32,
+    pub frames: usize,
+    /// Every bone the clip holds.
+    pub clip_bones: usize,
+    /// The skeleton's bones the clip drives by name.
+    pub keyed_bones: usize,
+    pub skeleton_bones: usize,
+    /// The largest turn and movement between the clip's first and last
+    /// frame, in degrees and clip units (a thousandth of the skeleton's
+    /// metre).
+    pub loop_turn_degrees: f32,
+    pub loop_move_units: f32,
+    pub loops: bool,
+}
+
+impl Check {
+    /// Whether the clip drives none of the skeleton's bones: then it is not a
+    /// humanoid clip, whatever its name says, and the bodies will not move.
+    pub fn drives_nothing(&self) -> bool {
+        self.keyed_bones == 0
+    }
+
+    /// The report's lines, for a terminal.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "{}: {:.2} s at {} fps, {} frames",
+            self.clip, self.length, self.fps, self.frames
+        )];
+        lines.push(format!(
+            "  bones: {} in the clip; {} of the humanoid skeleton's {} are driven by name",
+            self.clip_bones, self.keyed_bones, self.skeleton_bones
+        ));
+        if self.drives_nothing() {
+            lines.push(
+                "  on the skeleton: none of its bones is driven, so this clip does not \
+                 move the viewer's bodies (is it a humanoid clip?)"
+                    .to_string(),
+            );
+        }
+        lines.push(format!(
+            "  loop: last frame within {:.1} deg and {:.1} units of the first ({LOOP_TURN_DEGREES} deg and {LOOP_MOVE_UNITS} units count as a loop): {}",
+            self.loop_turn_degrees,
+            self.loop_move_units,
+            if self.loops { "loops" } else { "does not loop" }
+        ));
+        lines
+    }
+}
+
+/// Reads a clip and the skeleton it should play on, and measures it: the two
+/// numbers that say whether a name guessed for a demo is the clip that was
+/// meant.
+pub fn inspect(install: &Install, clip_spec: &str, skeleton_spec: &str) -> Result<Check, String> {
+    let bytes = read_spec(install, clip_spec)?;
+    let clip = jba::read(&bytes).map_err(|error| format!("{clip_spec}: {error}"))?;
+    let bytes = read_spec(install, skeleton_spec)?;
+    let skeleton = gr2::read(&bytes).map_err(|error| format!("{skeleton_spec}: {error}"))?;
+    let names: Vec<&str> = skeleton
+        .skeleton
+        .iter()
+        .map(|bone| bone.name.as_str())
+        .collect();
+    let (loop_turn_degrees, loop_move_units) = loop_gap(&clip);
+    Ok(Check {
+        clip: clip_spec.to_string(),
+        skeleton: skeleton_spec.to_string(),
+        length: clip.length,
+        fps: clip.fps,
+        frames: clip.frames,
+        clip_bones: clip.bones.len(),
+        keyed_bones: keyed(&clip, &names),
+        skeleton_bones: names.len(),
+        loop_turn_degrees,
+        loop_move_units,
+        loops: loops(loop_turn_degrees, loop_move_units),
+    })
+}
+
+/// A file from the install by path or 16-hex hash, as every `tor` command
+/// reads one.
+pub fn read_spec(install: &Install, spec: &str) -> Result<Vec<u8>, String> {
+    let hash = (spec.len() == 16)
+        .then(|| u64::from_str_radix(spec, 16).ok())
+        .flatten()
+        .unwrap_or_else(|| tor_vfs::hash::file_hash(spec));
+    match install.read_hash(hash) {
+        Some(Ok(bytes)) => Ok(bytes.to_vec()),
+        Some(Err(error)) => Err(format!("{spec}: {error}")),
+        None => Err(format!("{spec}: not in the install")),
+    }
+}
+
+/// How many of the skeleton's bones the clip drives, by name. A clip that
+/// does not name its bones (the 64-bit client's) takes them from the
+/// skeleton's order first, as the viewer does.
+pub fn keyed(clip: &Jba, skeleton: &[&str]) -> usize {
+    let named: Vec<&str> = clip
+        .bones
+        .iter()
+        .enumerate()
+        .filter_map(|(i, bone)| bone.name.as_deref().or_else(|| skeleton.get(i).copied()))
+        .collect();
+    skeleton.iter().filter(|bone| named.contains(bone)).count()
+}
+
+/// The largest turn and movement between a clip's first and last frame, in
+/// degrees and clip units: a loop ends where it started.
+pub fn loop_gap(clip: &Jba) -> (f32, f32) {
+    let first = clip.pose_at(0.0);
+    let last = clip.pose_at(clip.length);
+    first
+        .iter()
+        .zip(&last)
+        .fold((0.0f32, 0.0f32), |(turn, moved), ((a, at), (b, bt))| {
+            (
+                turn.max(turn_between(*a, *b)),
+                moved.max((*at - *bt).length()),
+            )
+        })
+}
+
+/// Whether a first-to-last-frame gap counts as a loop, by the thresholds
+/// above.
+pub fn loops(turn_degrees: f32, move_units: f32) -> bool {
+    turn_degrees <= LOOP_TURN_DEGREES && move_units <= LOOP_MOVE_UNITS
+}
+
+/// The angle between two turns, in degrees, whichever way each is written.
+fn turn_between(a: Quat, b: Quat) -> f32 {
+    (2.0 * a.dot(b).abs().min(1.0).acos()).to_degrees()
 }
 
 /// Picks the named path a search means: a `.jba` whose path holds `query`
@@ -172,6 +343,31 @@ fn holds(haystack: &str, needle: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fmt_swtor::jba::{BoneKeys, Decoding};
+    use fmt_swtor::math::V3;
+
+    /// A 31-frame clip at 30 fps whose last frame is `last` for every bone.
+    fn clip(bones: Vec<BoneKeys>) -> Jba {
+        Jba {
+            length: 1.0,
+            fps: 30.0,
+            frames: 31,
+            bones,
+            root_motion: Default::default(),
+        }
+    }
+
+    fn bone(name: Option<&str>, last: Quat) -> BoneKeys {
+        let mut rotations = vec![Quat::IDENTITY; 31];
+        rotations[30] = last;
+        BoneKeys {
+            name: name.map(str::to_string),
+            decoding: Decoding::default(),
+            rotations,
+            translations: vec![V3::new(0.0, 0.0, 0.0); 31],
+            moves: false,
+        }
+    }
 
     #[test]
     fn a_value_is_a_search_or_a_literal() {
@@ -234,6 +430,85 @@ mod tests {
     #[test]
     fn an_empty_search_finds_nothing() {
         assert_eq!(choose(["/a/idle.jba"].into_iter(), "  "), None);
+    }
+
+    #[test]
+    fn keyed_counts_the_skeleton_bones_a_clip_drives() {
+        let clip = clip(vec![
+            bone(Some("Bip01"), Quat::IDENTITY),
+            bone(Some("head"), Quat::IDENTITY),
+            // A 64-bit clip names no bones: the skeleton's order supplies them.
+            bone(None, Quat::IDENTITY),
+        ]);
+        assert_eq!(keyed(&clip, &["Bip01", "head", "hand"]), 3);
+        assert_eq!(keyed(&clip, &["Bip01", "tail"]), 1);
+        assert_eq!(keyed(&clip, &[]), 0);
+    }
+
+    #[test]
+    fn a_clip_that_ends_where_it_began_loops() {
+        let still = clip(vec![bone(None, Quat::IDENTITY)]);
+        assert_eq!(loop_gap(&still), (0.0, 0.0));
+        assert!(loops(0.0, 0.0));
+
+        let turned = clip(vec![bone(None, Quat::from_axis_degrees(V3::Z, 90.0))]);
+        let (turn, moved) = loop_gap(&turned);
+        assert!((turn - 90.0).abs() < 0.1, "{turn}");
+        assert_eq!(moved, 0.0);
+        assert!(!loops(turn, moved));
+    }
+
+    #[test]
+    fn a_clip_that_walks_away_does_not_loop_even_turning_none_of_its_bones() {
+        let mut away = bone(None, Quat::IDENTITY);
+        away.translations[30] = V3::new(50.0, 0.0, 0.0);
+        let (turn, moved) = loop_gap(&clip(vec![away]));
+        assert_eq!(turn, 0.0);
+        assert!((moved - 50.0).abs() < 1e-3, "{moved}");
+        assert!(!loops(turn, moved), "3 cm is the limit");
+        assert!(loops(turn, LOOP_MOVE_UNITS));
+    }
+
+    #[test]
+    fn the_check_says_what_a_clip_is() {
+        let check = Check {
+            clip: "/anim/mv_walk_fwd.jba".into(),
+            skeleton: SKELETON.into(),
+            length: 1.0,
+            fps: 30.0,
+            frames: 31,
+            clip_bones: 102,
+            keyed_bones: 102,
+            skeleton_bones: 137,
+            loop_turn_degrees: 0.4,
+            loop_move_units: 1.2,
+            loops: true,
+        };
+        let lines = check.lines();
+        assert!(
+            lines[0].contains("1.00 s at 30 fps, 31 frames"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("102 of the humanoid skeleton's 137 are driven"),
+            "{lines:?}"
+        );
+        assert!(lines[2].contains("loops"), "{lines:?}");
+        assert!(!check.drives_nothing());
+
+        let nothing = Check {
+            keyed_bones: 0,
+            ..check
+        };
+        assert!(nothing.drives_nothing());
+        assert!(
+            nothing
+                .lines()
+                .iter()
+                .any(|line| line.contains("does not move")),
+            "{:?}",
+            nothing.lines()
+        );
     }
 
     #[test]

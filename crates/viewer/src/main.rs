@@ -1557,7 +1557,7 @@ fn load_model(spec: &str) -> Result<fmt_swtor::gr2::Model, String> {
 
 /// The skeleton the mannequin stands on unless `OPENHERO_SKELETON` names
 /// another.
-const MANNEQUIN_SKELETON: &str = "/resources/art/dynamic/spec/bmanew_skeleton.gr2";
+const MANNEQUIN_SKELETON: &str = swtor_world::clips::SKELETON;
 
 /// The clips every stand-in body can play, matched to the game's skeleton
 /// once. Each body shares this set; nothing from the install is stored.

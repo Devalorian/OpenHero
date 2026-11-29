@@ -48,6 +48,7 @@ pub fn plan(
     conversation: Option<&str>,
     face: Option<&str>,
     names: Option<&str>,
+    clips: &[(String, String)],
 ) -> Vec<Probe> {
     let one = |name: &str, file: &str, args: &[&str]| Probe {
         name: name.into(),
@@ -89,6 +90,15 @@ pub fn plan(
     }
     if let Some(face) = face {
         probes.push(one("face", "face.json", &["face", face, "--json"]));
+    }
+    // The demo's clips, measured against the humanoid skeleton: what the
+    // viewer will play, and whether each is a humanoid clip that loops.
+    for (name, path) in clips {
+        probes.push(Probe {
+            name: format!("{name}-clip"),
+            file: format!("{name}-clip.json"),
+            args: vec!["clip".into(), path.clone(), "--json".into()],
+        });
     }
     probes
 }
@@ -132,7 +142,7 @@ pub fn run(ask: Ask) -> i32 {
         .clone()
         .or_else(|| preset.get("conversation").map(str::to_string));
     let face = preset.get("face").map(str::to_string);
-    let (clips_json, clip_lines) = clip_index(&preset, ask.names.as_deref());
+    let (clips_json, clip_lines, clip_paths) = clip_index(&preset, ask.names.as_deref());
     if let Err(error) = std::fs::create_dir_all(&ask.out) {
         eprintln!("{}: {error}", ask.out.display());
         return 2;
@@ -149,6 +159,7 @@ pub fn run(ask: Ask) -> i32 {
         conversation.as_deref(),
         face.as_deref(),
         ask.names.as_deref(),
+        &clip_paths,
     );
     let outcomes: Vec<Outcome> = probes
         .iter()
@@ -276,7 +287,10 @@ fn first_line(text: &str) -> String {
 /// The demo's clips, resolved the way `--demo-ship` resolves them, so the
 /// folder says which files the viewer will animate before it opens. Returns
 /// the index's JSON and the lines the terminal shows.
-fn clip_index(preset: &Preset, names: Option<&str>) -> (String, Vec<String>) {
+fn clip_index(
+    preset: &Preset,
+    names: Option<&str>,
+) -> (String, Vec<String>, Vec<(String, String)>) {
     let dictionary = clips::dictionary(names.or(preset.get("names")));
     let values = [
         (
@@ -335,6 +349,7 @@ fn clip_index(preset: &Preset, names: Option<&str>) -> (String, Vec<String>) {
         ),
     ];
     let mut found = 0;
+    let mut resolved_paths = Vec::new();
     for (name, value) in &values {
         let Some(value) = value else { continue };
         found += 1;
@@ -354,10 +369,14 @@ fn clip_index(preset: &Preset, names: Option<&str>) -> (String, Vec<String>) {
             Ok(value.clone())
         };
         match &answer {
-            Ok(path) if clips::searches(value) => {
-                lines.push(format!("clips: {name} {value} -> {path}"));
+            Ok(path) => {
+                if clips::searches(value) {
+                    lines.push(format!("clips: {name} {value} -> {path}"));
+                } else {
+                    lines.push(format!("clips: {name} {path}"));
+                }
+                resolved_paths.push(((*name).to_string(), path.clone()));
             }
-            Ok(path) => lines.push(format!("clips: {name} {path}")),
             Err(error) => lines.push(format!("clips: {name} {value}: {error}")),
         }
         fields.push(format!(
@@ -376,7 +395,7 @@ fn clip_index(preset: &Preset, names: Option<&str>) -> (String, Vec<String>) {
     if found == 0 {
         fields.push("\"note\":\"the preset names no clips\"".to_string());
     }
-    (format!("{{{}}}", fields.join(",")), lines)
+    (format!("{{{}}}", fields.join(",")), lines, resolved_paths)
 }
 
 /// What to add to the preset when only `--names` gave the checks a
@@ -459,6 +478,7 @@ mod tests {
             Some("cnv.droid.c2n2"),
             Some("npc.droid"),
             None,
+            &[],
         );
         assert_eq!(
             names(&probes),
@@ -490,7 +510,7 @@ mod tests {
 
     #[test]
     fn without_a_conversation_or_face_those_checks_are_left_out() {
-        let probes = plan("1", None, None, None);
+        let probes = plan("1", None, None, None, &[]);
         assert_eq!(probes.len(), 8);
         assert!(!names(&probes).contains(&"conversation"));
         assert!(!names(&probes).contains(&"face"));
@@ -498,11 +518,21 @@ mod tests {
 
     #[test]
     fn a_names_dictionary_reaches_every_check() {
-        let probes = plan("1", None, None, Some("dict.txt"));
+        let probes = plan("1", None, None, Some("dict.txt"), &[]);
         for probe in &probes {
             let tail = &probe.args[probe.args.len() - 2..];
             assert_eq!(tail, ["--names", "dict.txt"], "{:?}", probe.args);
         }
+    }
+
+    #[test]
+    fn the_demo_s_clips_are_measured_after_the_area_s_own_checks() {
+        let clips = [("idle".to_string(), "/anim/idle.jba".to_string())];
+        let probes = plan("1", None, None, None, &clips);
+        let last = probes.last().expect("a clip check");
+        assert_eq!(last.name, "idle-clip");
+        assert_eq!(last.file, "idle-clip.json");
+        assert_eq!(last.args, ["clip", "/anim/idle.jba", "--json"]);
     }
 
     #[test]
@@ -560,7 +590,7 @@ mod tests {
         // present: the shape is what this checks, not the search.
         let preset =
             Preset::parse("idle_clip /clips/idle.jba\nwalk_clip /clips/walk.jba\n").unwrap();
-        let (json, lines) = clip_index(&preset, Some("/nonexistent/dict.txt"));
+        let (json, lines, resolved) = clip_index(&preset, Some("/nonexistent/dict.txt"));
         assert!(
             json.contains(r#""dictionary":"/nonexistent/dict.txt""#),
             "{json}"
@@ -582,17 +612,26 @@ mod tests {
             lines.iter().all(|line| !line.contains("names <path>")),
             "{lines:?}"
         );
+        // Both literal clips are checked as they are.
+        assert_eq!(
+            resolved,
+            [
+                ("idle".to_string(), "/clips/idle.jba".to_string()),
+                ("walk".to_string(), "/clips/walk.jba".to_string()),
+            ]
+        );
     }
 
     #[test]
     fn a_preset_without_clips_says_so() {
         let preset = Preset::parse("area 1\n").unwrap();
-        let (json, lines) = clip_index(&preset, None);
+        let (json, lines, resolved) = clip_index(&preset, None);
         assert!(
             json.contains(r#""note":"the preset names no clips""#),
             "{json}"
         );
         assert!(lines.is_empty(), "{lines:?}");
+        assert!(resolved.is_empty(), "{resolved:?}");
     }
 
     #[test]
