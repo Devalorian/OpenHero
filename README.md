@@ -215,10 +215,15 @@ script). `tor spawners
 places with its record and anchor, `tor coverage <area id>` says which
 spawners wear a head, link to a conversation and are voiced, and `tor dds
 <path>` names a texture's format and whether the reader decodes it. `tor face
-<npc.… | .gr2> [--actor body|path]` reads a head model's skeleton from the
-install and prints its `fc_*` bones, how many of its vertices are weighted to
-one, and which of the actor's own bones it lacks — the fact that decides
-whether FaceFX can move a head drawn from the game's files at all. `tor walk
+<npc.… | head.gr2 | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path]`
+reads a head model's skeleton and prints its `fc_*` bones, how many of its
+vertices are weighted to one, and which of the actor's own bones it lacks —
+the fact that decides whether FaceFX can move a head drawn from the game's
+files at all. A loose `.gr2` and `.fxa`, or a copied `.tor` (a whole bundle is
+scanned for models, one entry is named by its path inside it), need no game
+install, so a couple of handed-over files settle it. A body type (`tor face
+bmaf`) names an actor rather than a head, and says so with the actor's own
+`fc_*` bones and what to pass instead. `tor walk
 <area id> [--steps n] [--heading deg] [--stride m]` walks the capsule from the
 area's arrival point and prints where it ends up — its floor, how far it
 walked of what it planned and whether it fell — so collision is checked

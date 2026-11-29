@@ -673,10 +673,16 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    as a whole field of the name, so node 3 cannot take node 13's, and a set
    where several still match is reported with their names rather than picked
    from), and `into_bones` keeps only the bones a head model actually has,
-   naming the ones it lacks. `tor face <npc.… | .gr2> [--actor body]` reads a
-   head's skeleton from the install and prints its `fc_*` bones, its weighted
-   vertices and the actor's bones it lacks, so whether a drawn head can be
-   posed at all is settled on the game's own files with no window. Left: the head is
+   naming the ones it lacks. `tor face <npc.… | head.gr2 | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path]`
+   reads a head's skeleton and prints its `fc_*` bones, its weighted vertices
+   and the actor's bones it lacks, so whether a drawn head can be posed at all
+   is settled on the game's own files with no window. Only a record needs the
+   install: a loose `.gr2` and `.fxa`, or a copied `.tor` — one entry by its
+   path inside it, or the whole bundle scanned for the models its entries hold
+   (an entry over 64 MiB is skipped, and a `.tor` keeps hashes rather than
+   names, so a scanned model is named by its hash) — are read from wherever
+   they were handed over. A body type names an actor, not a head, so `tor face
+   bmaf` prints the actor's own `fc_*` bones and says what to pass for a head. Left: the head is
    drawn as static meshes at the skeleton's head joint, so there are no
    bone transforms to move yet — it has to be drawn on its own skinned
    skeleton (if it has one: [verify] whether a SWTOR head carries FaceFX's
