@@ -174,9 +174,10 @@ not use — so a lighting model is chosen from what the install says rather
 than guessed, and `tor lights --areas` sweeps every area the install names,
 listing each setting string, unknown property id and unread material input
 once with the areas it appears in (it needs a hash dictionary, `--names`,
-because areas are found by name, and reads only each model's material
-names, not its vertices); either takes `--json` for a report a script can
-diff between two patches; and `tor materials <area id> [--json]
+because areas are found by name; it reads only each model's material names,
+not its vertices, and reads each model and each `.mat` once for the whole
+sweep however many areas place them); either takes `--json` for a report a
+script can diff between two patches; and `tor materials <area id> [--json]
 [--budget Mtexels]` walks the models it places, and the creature spawners
 it places, to report the materials and the maps the viewer decodes
 (diffuse, gloss, and the rotation map — the normal map, and a tested or

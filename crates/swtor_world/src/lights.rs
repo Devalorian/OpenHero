@@ -6,7 +6,8 @@
 //! materials name that the reader does not use yet. `tor lights <area id>`
 //! prints one area's; `tor lights --areas` sweeps every area the install
 //! names and lists what each of those three turns up, once, with the areas
-//! it appears in.
+//! it appears in. A sweep reads each model's material names and each `.mat`
+//! once, however many areas place them.
 //!
 //! Nothing here guesses a light: the point is to see whether the install
 //! says where a room's light comes from — an ambient colour and a sun in
@@ -15,6 +16,7 @@
 //! be checked against the files it came from.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use fmt_swtor::area::{self, Area, Prop};
 use fmt_swtor::gr2;
@@ -415,6 +417,54 @@ pub fn report(inventory: &Inventory) -> Vec<String> {
     out
 }
 
+/// What one sweep has read, by path: a prop placed in several areas and a
+/// `.mat` shared by several props are read once for the whole sweep, not
+/// once per area. A file that could not be used is kept too, so a missing
+/// one is not looked for again.
+#[derive(Default)]
+struct Cache {
+    /// Each model's material names, by install path.
+    models: BTreeMap<String, Result<Rc<Vec<String>>, String>>,
+    materials: BTreeMap<String, Result<Rc<Material>, String>>,
+}
+
+impl Cache {
+    /// The material names a model gives, read once per path.
+    fn model_names(&mut self, files: &dyn Files, path: &str) -> Result<Rc<Vec<String>>, String> {
+        if let Some(read) = self.models.get(path) {
+            return read.clone();
+        }
+        let read = match files.read(path) {
+            None => Err(format!("not in the install: {path}")),
+            Some(Err(error)) => Err(format!("{path}: {error}")),
+            Some(Ok(bytes)) => gr2::materials(&bytes)
+                .map(Rc::new)
+                .map_err(|error| format!("{path}: {error}")),
+        };
+        self.models.insert(path.to_string(), read.clone());
+        read
+    }
+
+    /// A `.mat` at its install path, read once per path.
+    fn material(&mut self, files: &dyn Files, path: &str) -> Result<Rc<Material>, String> {
+        if let Some(read) = self.materials.get(path) {
+            return read.clone();
+        }
+        let read = match files.read(path) {
+            None => Err(format!("not in the install: {path}")),
+            Some(Err(error)) => Err(format!("{path}: {error}")),
+            Some(Ok(bytes)) => match std::str::from_utf8(&bytes) {
+                Ok(text) => Material::read(text)
+                    .map(Rc::new)
+                    .map_err(|error| format!("{path}: {error}")),
+                Err(_) => Err(format!("{path}: the file is not text")),
+            },
+        };
+        self.materials.insert(path.to_string(), read.clone());
+        read
+    }
+}
+
 /// One area's lighting interests, as a sweep finds them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Findings {
@@ -442,6 +492,12 @@ impl Findings {
 /// material names are read, never its vertices or skeleton, because a sweep
 /// over every area the game names cannot pay for every vertex to find them.
 pub fn findings(files: &dyn Files, area_id: &str) -> Findings {
+    findings_with(files, &mut Cache::default(), area_id)
+}
+
+/// One area, with `cache` carrying what earlier areas of the same sweep
+/// already read.
+fn findings_with(files: &dyn Files, cache: &mut Cache, area_id: &str) -> Findings {
     let mut problems: BTreeSet<String> = BTreeSet::new();
     let walk = match walk(files, area_id) {
         Ok(walk) => walk,
@@ -459,24 +515,26 @@ pub fn findings(files: &dyn Files, area_id: &str) -> Findings {
     problems.extend(walk.problems.clone());
     let mut names: BTreeSet<String> = BTreeSet::new();
     for path in walk.models.values() {
-        match files.read(&model_path(path)) {
-            Some(Ok(bytes)) => match gr2::materials(&bytes) {
-                Ok(materials) => names.extend(materials),
-                Err(error) => {
-                    problems.insert(format!("{path}: {error}"));
-                }
-            },
-            Some(Err(error)) => {
-                problems.insert(format!("{path}: {error}"));
-            }
-            None => {
-                problems.insert(format!("not in the install: {path}"));
+        match cache.model_names(files, &model_path(path)) {
+            Ok(material_names) => names.extend(material_names.iter().cloned()),
+            Err(problem) => {
+                problems.insert(problem);
             }
         }
     }
-    let (materials, unreadable) = read_materials(files, &names);
-    problems.extend(unreadable);
-    let borrowed: Vec<&Material> = materials.iter().collect();
+    let mut materials: Vec<Rc<Material>> = Vec::new();
+    for name in &names {
+        let Some(path) = mat::install_path(name) else {
+            continue;
+        };
+        match cache.material(files, &path) {
+            Ok(material) => materials.push(material),
+            Err(problem) => {
+                problems.insert(problem);
+            }
+        }
+    }
+    let borrowed: Vec<&Material> = materials.iter().map(|material| material.as_ref()).collect();
     Findings {
         id: area_id.to_string(),
         settings: walk.settings,
@@ -496,9 +554,15 @@ pub struct Sweep {
     pub areas: Vec<Findings>,
 }
 
+/// Every area `ids` names, sharing one cache: a prop placed in many areas,
+/// and a `.mat` many props name, are read once for the whole sweep.
 pub fn sweep(files: &dyn Files, ids: &[String]) -> Sweep {
+    let mut cache = Cache::default();
     Sweep {
-        areas: ids.iter().map(|id| findings(files, id)).collect(),
+        areas: ids
+            .iter()
+            .map(|id| findings_with(files, &mut cache, id))
+            .collect(),
     }
 }
 
@@ -895,6 +959,81 @@ mod tests {
         }
     }
 
+    /// A map that counts each path's reads, so a test can say a file was read
+    /// once.
+    struct Counting {
+        files: BTreeMap<String, Vec<u8>>,
+        reads: std::cell::RefCell<BTreeMap<String, usize>>,
+    }
+
+    impl Counting {
+        fn new(files: BTreeMap<String, Vec<u8>>) -> Self {
+            Counting {
+                files,
+                reads: Default::default(),
+            }
+        }
+
+        fn reads(&self, path: &str) -> usize {
+            self.reads.borrow().get(path).copied().unwrap_or(0)
+        }
+    }
+
+    impl Files for Counting {
+        fn read(&self, path: &str) -> Option<Result<Vec<u8>, String>> {
+            *self.reads.borrow_mut().entry(path.to_string()).or_default() += 1;
+            self.files.get(path).map(|bytes| Ok(bytes.clone()))
+        }
+    }
+
+    #[test]
+    fn a_sweep_reads_each_model_and_material_once() {
+        let files = Counting::new(BTreeMap::from([
+            (
+                "/resources/world/areas/a1/area.dat".to_string(),
+                area_bytes(&[r"\art\room_a.gr2"], b""),
+            ),
+            (
+                "/resources/world/areas/a1/room_a.dat".to_string(),
+                room_bytes(&[(1, vec![(area::POSITION, Prop::Vec3([0.0; 3]))])]),
+            ),
+            (
+                "/resources/world/areas/a2/area.dat".to_string(),
+                area_bytes(&[r"\art\room_a.gr2"], b""),
+            ),
+            (
+                "/resources/world/areas/a2/room_a.dat".to_string(),
+                room_bytes(&[(1, vec![(area::POSITION, Prop::Vec3([0.0; 3]))])]),
+            ),
+            (
+                "/resources/art/room_a.gr2".to_string(),
+                model_names_only(r"\art\room_a"),
+            ),
+            (
+                "resources/art/room_a.mat".to_string(),
+                b"<Material><input><semantic>LightmapMap</semantic><type>texture</type><value>\\art\\room_a_lm</value></input></Material>"
+                    .to_vec(),
+            ),
+        ]));
+        let sweep = sweep(&files, &["a1".to_string(), "a2".to_string()]);
+        assert_eq!(sweep.areas.len(), 2);
+        // Both areas place the same model, which names the same material:
+        // each is read once for the whole sweep.
+        assert_eq!(
+            files.reads("/resources/art/room_a.gr2"),
+            1,
+            "the prop is read once however many areas place it"
+        );
+        assert_eq!(
+            files.reads("resources/art/room_a.mat"),
+            1,
+            "the material is read once however many props name it"
+        );
+        for area in &sweep.areas {
+            assert_eq!(area.unread, BTreeSet::from(["LightmapMap".to_string()]));
+        }
+    }
+
     fn one_area_files() -> Map {
         Map(BTreeMap::from([
             (
@@ -963,7 +1102,7 @@ mod tests {
             found
                 .problems
                 .iter()
-                .any(|p| p.contains(r"not in the install: \art\room_a.gr2")),
+                .any(|p| p.contains("not in the install: /resources/art/room_a.gr2")),
             "{:?}",
             found.problems
         );
