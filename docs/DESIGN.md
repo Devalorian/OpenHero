@@ -643,9 +643,14 @@ Agreed next work, in order (what the first vertical slices need first):
    is found and named in `fmt_swtor::gom::known::ActionKinds` (a type
    nothing names is claimed by neither, rather than guessed). Resources
    are pools that fill or drain over time and stack counters
-   (`swtor_prep::combat::Pool`, `Stacks`), spent from the ability's own
-   cost field. Next: the sim's abilities built from this data, then the
-   encounter's arena.
+   (`swtor_prep::combat::Pool`, `Stacks`),    spent from the ability's own
+   cost field. The sim's abilities are built from this data now:
+   `swtor_world::combat::definition` turns a record and its tables into a
+   `sim::AbilityDef` — cooldown, cost, range, and direct damage or a heal's
+   share and standard health — with the cast shape, global cooldown and
+   interruptibility a `Shape` because no field names them, and the delivery
+   (weapon, Force or tech) and damage type left as the definition's own
+   defaults ([verify]). Next: the encounter's arena.
 
 Done: the `.gr2` reader (checked on real skeletons and weapon models and
 drawn in the viewer); the GOM reader (every object and field decoded).

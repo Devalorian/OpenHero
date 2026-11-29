@@ -15,13 +15,15 @@
 //! `tor combat <ability>` joins the two with a character sheet's bonus damage
 //! (`swtor_prep::stats`) and prints the range `sim::resolve` would roll
 //! between, so the whole chain is checked on a real install before the sim's
-//! abilities are built from it.
+//! abilities are built from it. `definition` is that build: a record and its
+//! tables become a `sim::AbilityDef`, and only what no field names — the cast
+//! shape, the global cooldown, interruptibility — is the caller's setting.
 
 use crate::abilities::Ability;
 use crate::catalog::{PrototypeCatalog, PrototypeSource};
 use fmt_swtor::gom::known::{self, StandardTable};
 use std::path::Path;
-use swtor_prep::combat::Centi;
+use swtor_prep::combat::{Activation, Centi};
 use swtor_prep::stats::NpcRank;
 
 /// Which of the two per-level tables a number comes from.
@@ -340,6 +342,106 @@ pub fn healing(
     )
 }
 
+/// What the install does not say about an ability yet, so the caller chooses:
+/// whether it triggers the global cooldown, how it is activated, and whether
+/// that activation can be interrupted. No field has been identified for any of
+/// them ([verify]), so they are settings rather than readings, like `Keys`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    /// Most abilities do; off-GCD ones (interrupts, some cooldowns) don't.
+    pub on_gcd: bool,
+    /// `None` is instant.
+    pub activation: Option<Activation>,
+    /// Only a cast can be interrupted: an instant one is never.
+    pub interruptible: bool,
+}
+
+impl Default for Shape {
+    fn default() -> Shape {
+        Shape {
+            on_gcd: true,
+            activation: None,
+            interruptible: false,
+        }
+    }
+}
+
+/// The character an ability is read for: which table key its kind of attacker
+/// uses, the level to fall back on when its name carries no trainable one, and
+/// the bonus damage its damage formula adds. A heal's bonus healing is not
+/// here: it is applied when the heal lands, from the caster's own stats.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Caster {
+    pub attacker: Attacker,
+    pub level: u8,
+    pub bonus_damage: f32,
+}
+
+/// The sim's own definition of an ability (`sim::AbilityDef`), built from the
+/// install: its cooldown, cost, range and direct damage or heal are the
+/// record's and the tables' own numbers, and its cast time, GCD and
+/// interruptibility are the [`Shape`] the caller chose.
+///
+/// Damage is the middle of the range its numbers come to at the level it
+/// trains at: `sim::resolve` rolls the attack around it. A heal keeps the
+/// record's coefficient and share and the table's standard health, so it is
+/// resolved with the caster's bonus healing when it lands, not before. An
+/// ability that both strikes and heals plays as its heal, as `sim` does.
+///
+/// Left at the definition's own defaults, because no field has been identified
+/// for them yet ([verify]): the delivery and damage type (kinetic melee for
+/// now, so armour and defence apply as they would to a weapon), what it gives
+/// back, and its debuffs and interrupts.
+pub fn definition(
+    a: &Ability,
+    tables: &Tables,
+    keys: &Keys,
+    caster: Caster,
+    shape: Shape,
+) -> Result<sim::AbilityDef, String> {
+    let range = a
+        .numbers
+        .max_range_metres
+        .map_or(0, |metres| (metres * 100.0).round() as i32);
+    let mut def = sim::AbilityDef::instant(a.id, 0, range);
+    def.cooldown = u64::from(a.cooldown_ms().unwrap_or(0));
+    // Force and the class resource both live in the sim's one pool.
+    def.cost = a
+        .cost()
+        .map_or(0, |(_, amount)| (amount.max(0.0) * 100.0).round() as Centi);
+    def.on_gcd = shape.on_gcd;
+    def.activation = shape.activation;
+    def.interruptible = shape.interruptible && shape.activation.is_some();
+    if !a.damage.is_empty() {
+        let hit = damage(
+            a,
+            tables,
+            keys,
+            caster.attacker,
+            caster.level,
+            caster.bonus_damage,
+        )?;
+        def.damage = (hit.min + hit.max) / 2;
+    }
+    if !a.heal.is_empty() {
+        let level = read_level(a, caster.level);
+        let key = keys.key(caster.attacker);
+        let standard_health = tables.at(Kind::Healing, key, level).ok_or_else(|| {
+            format!(
+                "{} has no key {key} at level {level}",
+                known::STANDARD_HEALING
+            )
+        })? as f32;
+        let action = a.heal[0];
+        def.heal = Some(sim::Heal {
+            coefficient: action.coefficient,
+            standard_health,
+            share: (action.standard_health_min, action.standard_health_max),
+        });
+    }
+    Ok(def)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,5 +660,153 @@ mod tests {
         };
         let error = damage(&a, &tables, &keys, Attacker::Player, 50, 0.0).unwrap_err();
         assert!(error.contains("key 11"), "{error}");
+    }
+
+    // The fields an ability's record holds its numbers in
+    // (`fmt_swtor::gom::known`, checked on real abilities).
+    const COOLDOWN: u64 = 0x4000_0000_3d2e_41ff;
+    const FORCE_COST: u64 = 0x4000_0000_3d2e_421c;
+    const RANGE: u64 = 0x4000_0000_3d2e_4220;
+    /// An action type that heals, named only by this test: the reader claims
+    /// none until `tor ability --actions` finds the real one.
+    const HEALS: i64 = 92;
+
+    fn record(name: &str, kind: i64, numbers: &[(u64, Value)]) -> Ability {
+        let mut fields = vec![Field {
+            id: known::EFFECTS,
+            kind: 0,
+            value: action(kind, 1.0, 0.1, 0.2),
+        }];
+        fields.extend(numbers.iter().map(|(id, value)| Field {
+            id: *id,
+            kind: 0,
+            value: value.clone(),
+        }));
+        let fields = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields,
+        };
+        let kinds = known::ActionKinds {
+            damage: &[known::ACTION_DAMAGE],
+            heal: &[HEALS],
+        };
+        Ability::from_record_with(name, &fields, &kinds)
+    }
+
+    fn keyed() -> Keys {
+        Keys {
+            player: 3,
+            ..Keys::default()
+        }
+    }
+
+    fn player() -> Caster {
+        Caster {
+            attacker: Attacker::Player,
+            level: 50,
+            bonus_damage: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_record_becomes_the_sims_ability() {
+        let (tables, _) = Tables::read(&fixture());
+        let a = record(
+            "abl.fixture.hit/2/1",
+            known::ACTION_DAMAGE,
+            &[
+                (COOLDOWN, Value::Float(15.0)),
+                (FORCE_COST, Value::Float(20.0)),
+                (RANGE, Value::Float(3.0)),
+            ],
+        );
+        let def = definition(&a, &tables, &keyed(), player(), Shape::default()).unwrap();
+        assert_eq!(def.id, a.id);
+        assert_eq!(def.cooldown, 15_000);
+        assert_eq!(def.cost, 2_000, "20 Force in hundredths");
+        assert_eq!(def.range, 3_000, "3 units of 10 m is 30 m");
+        assert!(def.on_gcd);
+        assert_eq!(def.activation, None);
+        assert!(!def.interruptible);
+        // Level 2's row for key 3 is 200: 0.1..0.2 of it, the middle kept.
+        assert_eq!(def.damage, 3_000);
+        assert!(def.heal.is_none());
+    }
+
+    #[test]
+    fn a_heal_keeps_the_records_share_and_the_tables_standard_health() {
+        let (tables, _) = Tables::read(&fixture());
+        let a = record("abl.fixture.mend/2/1", HEALS, &[]);
+        let def = definition(&a, &tables, &keyed(), player(), Shape::default()).unwrap();
+        assert_eq!(def.damage, 0);
+        let heal = def.heal.expect("a heal");
+        assert_eq!(heal.coefficient, 1.0);
+        assert_eq!(heal.standard_health, 300.0, "level 2 for key 3: 150 x 2");
+        assert_eq!(heal.share, (0.1, 0.2));
+    }
+
+    #[test]
+    fn the_caster_sets_the_gcd_the_cast_and_whether_it_interrupts() {
+        let (tables, _) = Tables::read(&fixture());
+        let a = record("abl.fixture.cast/2/1", known::ACTION_DAMAGE, &[]);
+        let shape = Shape {
+            activation: Some(Activation::Cast { ms: 2_000 }),
+            interruptible: true,
+            ..Shape::default()
+        };
+        let def = definition(&a, &tables, &keyed(), player(), shape).unwrap();
+        assert_eq!(def.activation, Some(Activation::Cast { ms: 2_000 }));
+        assert!(def.interruptible);
+
+        let instant = Shape {
+            interruptible: true,
+            ..Shape::default()
+        };
+        let def = definition(&a, &tables, &keyed(), player(), instant).unwrap();
+        assert!(!def.interruptible, "an instant is never interrupted");
+
+        let off = Shape {
+            on_gcd: false,
+            ..Shape::default()
+        };
+        let def = definition(&a, &tables, &keyed(), player(), off).unwrap();
+        assert!(!def.on_gcd);
+    }
+
+    #[test]
+    fn the_casters_bonus_damage_is_in_the_definition() {
+        let (tables, _) = Tables::read(&fixture());
+        let a = record("abl.fixture.hit/2/1", known::ACTION_DAMAGE, &[]);
+        let caster = Caster {
+            bonus_damage: 100.0,
+            ..player()
+        };
+        let def = definition(&a, &tables, &keyed(), caster, Shape::default()).unwrap();
+        // (100 x 1.0 + 0.1 x 200) .. (100 x 1.0 + 0.2 x 200), middled.
+        assert_eq!(def.damage, 13_000);
+    }
+
+    #[test]
+    fn a_missing_row_is_named_when_building_the_definition() {
+        let (tables, _) = Tables::read(&fixture());
+        let a = record("abl.fixture.hit/2/1", known::ACTION_DAMAGE, &[]);
+        let error =
+            definition(&a, &tables, &Keys::default(), player(), Shape::default()).unwrap_err();
+        assert!(error.contains("key 10"), "{error}");
+
+        let mend = record("abl.fixture.mend/2/1", HEALS, &[]);
+        let error =
+            definition(&mend, &tables, &Keys::default(), player(), Shape::default()).unwrap_err();
+        assert!(error.contains(known::STANDARD_HEALING), "{error}");
+    }
+
+    #[test]
+    fn a_record_with_no_damage_or_heal_still_builds() {
+        let (tables, _) = Tables::read(&fixture());
+        let a = record("abl.fixture.buff/2/1", 5, &[(RANGE, Value::Float(0.0))]);
+        let def = definition(&a, &tables, &keyed(), player(), Shape::default()).unwrap();
+        assert_eq!((def.damage, def.heal), (0, None));
+        assert_eq!(def.range, 0);
     }
 }

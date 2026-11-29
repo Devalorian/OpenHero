@@ -9,8 +9,9 @@
 //!   them apart and checks them all the same way (`World::use_ability`).
 //! - **Mechanics from `swtor_prep::combat`:** casts, channels, cooldowns
 //!   with alacrity, resource pools, timed buffs and debuffs.
-//! - **Abilities are data** (`AbilityDef`), to be filled from the GOM's
-//!   `abl.*` nodes rather than written in code.
+//! - **Abilities are data** (`AbilityDef`), filled from the GOM's `abl.*`
+//!   nodes rather than written in code: `swtor_world::combat::definition`
+//!   builds one from a record and the install's own tables.
 //! - **Aimed or targeted.** An ability goes to a target, or (action camera)
 //!   along a direction, striking the first enemy in reach or nothing.
 //! - **Faithful first** (`Rules`): by default the world plays by SWTOR's
