@@ -16,6 +16,7 @@
 //! guessed at.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use fmt_swtor::{area, dds, gr2, mat};
 use swtor_world::appearance::{HEAD_MAX_SIDE, creature_heads, head_index, listed};
@@ -197,6 +198,42 @@ fn decoded_textures(material: &mat::Material) -> BTreeSet<String> {
     out
 }
 
+/// The models a sweep reads, by install path: a prop placed in several of an
+/// area's rooms, or shared between areas (a door, a crate, a ship), is read
+/// and parsed once instead of once per area. `tor materials` reads one area
+/// and builds its own; `tor palette --areas` shares one across the sweep.
+/// What could not be used is remembered too, so a missing or broken model is
+/// not looked for again in the next area.
+#[derive(Default)]
+pub struct Models {
+    read: BTreeMap<String, Result<Rc<gr2::Model>, String>>,
+}
+
+impl Models {
+    /// `file`'s model, parsed the first time an area places it and reused
+    /// after. `read` is only called for a path this sweep has not seen yet;
+    /// it returns the file's bytes, why they could not be read, or `None`
+    /// when the install does not hold the file.
+    fn model(
+        &mut self,
+        file: &str,
+        read: impl FnOnce() -> Option<Result<Vec<u8>, String>>,
+    ) -> &Result<Rc<gr2::Model>, String> {
+        if !self.read.contains_key(file) {
+            let parsed = match read() {
+                Some(Ok(bytes)) => match gr2::read(&bytes) {
+                    Ok(model) => Ok(Rc::new(model)),
+                    Err(e) => Err(e.to_string()),
+                },
+                Some(Err(e)) => Err(e.to_string()),
+                None => Err("not in the install".to_string()),
+            };
+            self.read.insert(file.to_string(), parsed);
+        }
+        &self.read[file]
+    }
+}
+
 /// What an area's material and texture coverage came to.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Coverage {
@@ -371,7 +408,7 @@ impl Cost {
 /// Every model an area places and the materials those models name, plus
 /// every creature it spawns and the head that spawner resolves to: the
 /// textures of both, priced at the caps the viewer decodes them at.
-pub fn collect(install: &Install, id: &str) -> Result<Coverage, String> {
+pub fn collect(install: &Install, id: &str, models: &mut Models) -> Result<Coverage, String> {
     let base = format!("/resources/world/areas/{id}");
     let bytes = install
         .read(&format!("{base}/area.dat"))
@@ -394,7 +431,7 @@ pub fn collect(install: &Install, id: &str) -> Result<Coverage, String> {
         ..Coverage::default()
     };
     let mut material_names: BTreeSet<String> = BTreeSet::new();
-    let mut models: BTreeSet<String> = BTreeSet::new();
+    let mut model_files: BTreeSet<String> = BTreeSet::new();
     // The rooms are read once: the spawners come out of the instances this
     // walk already has, not a second pass over the same files.
     let mut spawners: Vec<Spawner> = Vec::new();
@@ -425,25 +462,24 @@ pub fn collect(install: &Install, id: &str) -> Result<Coverage, String> {
                 continue;
             }
             let file = format!("/resources{}", path.replace('\\', "/"));
-            if !models.insert(file.to_ascii_lowercase()) {
+            // Already read for this area: the sweep's cache has it.
+            if !model_files.insert(file.to_ascii_lowercase()) {
                 continue;
             }
-            match install.read(&file) {
-                Some(Ok(bytes)) => match gr2::read(&bytes) {
-                    Ok(model) => {
-                        out.models += 1;
-                        material_names.extend(model.materials.iter().cloned());
-                    }
-                    Err(e) => {
-                        out.unreadable_models.insert(format!("{file}: {e}"));
-                    }
-                },
-                Some(Err(e)) => {
-                    out.unreadable_models.insert(format!("{file}: {e}"));
+            let read = || {
+                install.read(&file).map(|bytes| {
+                    bytes
+                        .map(|bytes| bytes.into_owned())
+                        .map_err(|e| e.to_string())
+                })
+            };
+            match models.model(&file, read) {
+                Ok(model) => {
+                    out.models += 1;
+                    material_names.extend(model.materials.iter().cloned());
                 }
-                None => {
-                    out.unreadable_models
-                        .insert(format!("{file}: not in the install"));
+                Err(e) => {
+                    out.unreadable_models.insert(format!("{file}: {e}"));
                 }
             }
         }
@@ -538,7 +574,8 @@ fn collect_heads(
 /// The report, printed; exits non-zero when the area has no `area.dat`.
 /// `budget` is in texels; `json` prints the same numbers for a script.
 pub fn show(install: &Install, id: &str, json: bool, budget: Option<usize>) {
-    match collect(install, id) {
+    let mut models = Models::default();
+    match collect(install, id, &mut models) {
         Ok(coverage) => {
             if json {
                 println!("{}", coverage.json());
@@ -756,6 +793,39 @@ mod tests {
             "{}",
             cov.budget_line(&none)
         );
+    }
+
+    #[test]
+    fn a_model_shared_between_areas_is_read_and_parsed_once() {
+        let mut models = Models::default();
+        let mut reads = 0;
+        let file = "resources/world/models/gate.gr2";
+        // Bytes this reader does not know: what is checked is that the read
+        // and the parse happen once, and that every area after the first gets
+        // the same answer without touching the install again.
+        for _ in 0..2 {
+            let outcome = models.model(file, || {
+                reads += 1;
+                Some(Ok(b"not a model".to_vec()))
+            });
+            assert!(outcome.is_err(), "{outcome:?}");
+        }
+        assert_eq!(reads, 1);
+        assert_eq!(models.read.len(), 1);
+    }
+
+    #[test]
+    fn a_model_the_install_lacks_is_not_looked_for_in_every_area() {
+        let mut models = Models::default();
+        let mut asks = 0;
+        for _ in 0..2 {
+            let outcome = models.model("resources/world/models/gone.gr2", || {
+                asks += 1;
+                None
+            });
+            assert_eq!(outcome, &Err("not in the install".to_string()));
+        }
+        assert_eq!(asks, 1);
     }
 
     #[test]
