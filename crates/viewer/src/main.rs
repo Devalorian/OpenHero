@@ -1832,17 +1832,17 @@ fn resolve_clips(game: &mut Game, idle: &str, walk: &str) -> (String, String) {
         game.log.push(line.clone());
         println!("{line}");
     };
-    let Some(dictionary) = clips::dictionary(std::env::var("OPENHERO_NAMES").ok().as_deref())
-    else {
-        for value in values.iter().filter(|value| clips::searches(value)) {
-            say(
-                game,
-                format!("clips: {value}: no names dictionary found; {}", clips::HINT),
-            );
-        }
-        return (idle.to_string(), walk.to_string());
+    // A dictionary file wins when one is named or found. Without one, the
+    // install's own animation lists name its clips.
+    let dictionary = clips::dictionary(std::env::var("OPENHERO_NAMES").ok().as_deref());
+    let (names, source) = match &dictionary {
+        Some(path) => (clips::Names::open(path), path.display().to_string()),
+        None => (
+            clips::Names::from_game(),
+            "the install's own animation lists".to_string(),
+        ),
     };
-    let names = match clips::Names::open(&dictionary) {
+    let names = match names {
         Ok(names) => names,
         Err(error) => {
             for value in values.iter().filter(|value| clips::searches(value)) {
@@ -1851,7 +1851,7 @@ fn resolve_clips(game: &mut Game, idle: &str, walk: &str) -> (String, String) {
             return (idle.to_string(), walk.to_string());
         }
     };
-    say(game, format!("clips: names from {}", dictionary.display()));
+    say(game, format!("clips: names from {source}"));
     let mut resolved = [idle.to_string(), walk.to_string()];
     for (i, answer) in clips::resolve(&values, |query| names.find(query))
         .into_iter()

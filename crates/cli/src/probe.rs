@@ -327,10 +327,15 @@ fn clip_index(
     let mut names_error: Option<String> = None;
     let named = if searched {
         match dictionary.as_deref() {
-            None => {
-                names_error = Some("no names dictionary found".to_string());
-                None
-            }
+            // Without a dictionary, the install's own animation lists name
+            // its clips.
+            None => match clips::Names::from_game() {
+                Ok(named) => Some(named),
+                Err(error) => {
+                    names_error = Some(error);
+                    None
+                }
+            },
             Some(path) => match clips::Names::open(path) {
                 Ok(named) => Some(named),
                 Err(error) => {
@@ -342,8 +347,11 @@ fn clip_index(
     } else {
         None
     };
-    if let Some(path) = dictionary.as_deref().filter(|_| named.is_some()) {
-        lines.push(format!("clips: names from {}", path.display()));
+    if named.is_some() {
+        lines.push(match dictionary.as_deref() {
+            Some(path) => format!("clips: names from {}", path.display()),
+            None => "clips: names from the install's own animation lists".to_string(),
+        });
     }
     let mut fields = vec![
         format!(

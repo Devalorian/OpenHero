@@ -22,6 +22,7 @@
 
 // Readers written: no game data needed to build or test.
 pub mod acb;
+pub mod amx;
 pub mod appearance;
 pub mod area;
 pub mod cnv;

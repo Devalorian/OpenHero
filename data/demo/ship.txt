@@ -27,16 +27,19 @@ face npc.companion.jedi_knight.kira_carsen
 # outfit <npc.…|npp.…>
 
 # The two clips animate the player, the ship's NPCs and the droid's stand-in.
-# A path inside the install's archives is only a hash until a dictionary
-# names it, so the clips are named by search instead: `find:` says "the .jba
-# whose path holds this", and the first name the install answers wins, so a
-# patch that renames or moves an animation does not need a new preset.
+# A path inside the install's archives is only a hash until something names
+# it, so the clips are named by search instead: `find:` says "the .jba whose
+# path holds this", and the first name the install answers wins, so a patch
+# that renames or moves an animation does not need a new preset.
 #
-# The search needs a hash dictionary — the file `tor ls --names` takes, one path
-# a line. Point at it with the `names` line below, or set OPENHERO_NAMES; with
-# neither, dict.txt and hashes.txt are tried here and in tor-artifacts/. The
-# viewer says which clip it picked, and what to do if nothing matches.
+# The names come from the install's own animation lists, so no outside file
+# is needed. A hash dictionary still works too: name one with the `names`
+# line below or OPENHERO_NAMES, and it is used instead.
+#
+# The clips are Kira Carsen's body type (`bfnnew`), so they are played on the
+# skeleton of that body type.
 #
 # names <path to dict.txt>
-idle_clip find:cb_unarmed_idle find:ps_stand_reference find:ps_stand_heroic
-walk_clip find:mv_walk_fwd find:mv_walk find:mv_run_fwd
+idle_clip find:bfnnew/cc_stand_idle_1 find:bfnnew/mv_walk_stop_wait_idle_01
+walk_clip find:bfnnew/mv_walk_forward find:bfnnew/mv_run_forward
+skeleton /resources/art/dynamic/spec/bfnnew_skeleton.gr2

@@ -123,12 +123,70 @@ pub fn resolve(
         .collect()
 }
 
+/// Every clip path the install's own animation lists name, one per line,
+/// keeping only the paths the install has. The game hashes a file's path
+/// and keeps only the hash, so a clip cannot be found by name without
+/// these lists or an outside dictionary (see [`fmt_swtor::amx`]). On a 2026
+/// install this names 18,635 clips.
+///
+/// Every file is asked for its first four bytes, which the install
+/// remembers between runs, and only the animation lists are read whole.
+pub fn game_clip_names(install: &Install) -> String {
+    let mut paths = std::collections::BTreeSet::new();
+    for hash in install.sweep_order() {
+        let is_list = matches!(
+            install.read_hash_prefix(hash, 4),
+            Some(Ok(magic)) if magic.as_ref() == fmt_swtor::amx::MAGIC
+        );
+        if !is_list {
+            continue;
+        }
+        let Some(Ok(bytes)) = install.read_hash(hash) else {
+            continue;
+        };
+        let Ok(list) = fmt_swtor::amx::clips(&bytes) else {
+            continue;
+        };
+        for clip in list {
+            let path = clip.path();
+            if install.locate(&path).is_some() {
+                paths.insert(path);
+            }
+        }
+    }
+    let mut out = String::new();
+    for path in paths {
+        out.push_str(&path);
+        out.push('\n');
+    }
+    out
+}
+
+/// Loads the install's own clip names ([`game_clip_names`]) and says how
+/// many it named. Used when no dictionary file is given or found.
+pub fn load_game_names(install: &mut Install) -> usize {
+    let text = game_clip_names(install);
+    install.load_names(&text)
+}
+
 /// An install with a dictionary's names loaded: what a search runs over.
 pub struct Names {
     install: Install,
 }
 
 impl Names {
+    /// The install with its own clip names loaded, for a run that names no
+    /// dictionary and finds none of the usual files. It is an error only
+    /// when the install's animation lists name no clip at all.
+    pub fn from_game() -> Result<Self, String> {
+        let root = Install::find().ok_or("no game install found; set OPENHERO_GAME_DIR")?;
+        let mut install = Install::open(&root).map_err(|error| error.to_string())?;
+        if load_game_names(&mut install) == 0 {
+            return Err("the install's animation lists name no clip".to_string());
+        }
+        Ok(Self { install })
+    }
+
     /// Reads `dictionary` and loads it into the install. The dictionary is
     /// read first, so a wrong `names` path is the error said, rather than the
     /// install it would have been searched in. An empty dictionary is an

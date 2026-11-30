@@ -75,20 +75,27 @@ fn version() -> ! {
 fn clip(install: &mut Install, what: &str, skeleton: &str, as_json: bool, names: Option<&str>) {
     let mut spec = what.to_string();
     if swtor_world::clips::searches(what) {
-        let Some(dictionary) = swtor_world::clips::dictionary(names) else {
-            eprintln!(
-                "{what}: no names dictionary found; {}",
-                swtor_world::clips::HINT
-            );
-            std::process::exit(1);
-        };
         // `open --names` has already loaded the one the flag named; a
-        // discovered one has not been read yet.
-        if names.is_none()
-            && let Err(error) = swtor_world::clips::load(install, &dictionary)
-        {
-            eprintln!("{error}");
-            std::process::exit(1);
+        // discovered one has not been read yet. Without either, the
+        // install's own animation lists name its clips.
+        match swtor_world::clips::dictionary(names) {
+            Some(dictionary) => {
+                if names.is_none()
+                    && let Err(error) = swtor_world::clips::load(install, &dictionary)
+                {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+            None => {
+                if swtor_world::clips::load_game_names(install) == 0 {
+                    eprintln!(
+                        "{what}: the install's animation lists name no clip; {}",
+                        swtor_world::clips::HINT
+                    );
+                    std::process::exit(1);
+                }
+            }
         }
         let answer = swtor_world::clips::resolve(&[what], |query| {
             swtor_world::clips::find_named(install, query)
