@@ -291,6 +291,7 @@ impl Check {
 /// meant.
 pub fn inspect(install: &Install, clip_spec: &str, skeleton_spec: &str) -> Result<Check, String> {
     let bytes = read_spec(install, clip_spec)?;
+    let bytes = readable_clip(bytes, clip_spec, clips_32bit_folder().as_deref())?;
     let clip = jba::read(&bytes).map_err(|error| format!("{clip_spec}: {error}"))?;
     let bytes = read_spec(install, skeleton_spec)?;
     let skeleton = gr2::read(&bytes).map_err(|error| format!("{skeleton_spec}: {error}"))?;
@@ -317,6 +318,109 @@ pub fn inspect(install: &Install, clip_spec: &str, skeleton_spec: &str) -> Resul
 
 /// A file from the install by path or 16-hex hash, as every `tor` command
 /// reads one.
+/// The variable naming a folder of the old 32-bit client's clips.
+///
+/// The live game's clips are in the 64-bit client's format (`JAWB`, since
+/// game update 7.2.1 in 2023), which the clip reader does not decode yet,
+/// and neither has anyone else. The SWTOR modding community keeps the old
+/// 32-bit clips, laid out as the game's own `anim` folder, and the reader
+/// does decode those. When this is set, a clip the install has only in the
+/// 64-bit format is read from that folder instead. The folder is kept apart
+/// from the game and from the mod folder: it stands in for a decoder that
+/// is still to be written, not for a mod.
+pub const CLIPS_32BIT_VAR: &str = "OPENHERO_CLIPS_32BIT";
+
+/// Whether a clip file is in the 64-bit client's format.
+pub fn is_64bit(clip: &[u8]) -> bool {
+    clip.starts_with(b"JAWB")
+}
+
+/// A clip's file in a folder of 32-bit clips, by its install path
+/// (`/resources/anim/humanoid/bfnnew/mv_walk_forward.jba`). The folder may
+/// hold the tree from `humanoid` down, from `anim` down, or from
+/// `resources` down, and names are matched without regard to case.
+pub fn path_in_32bit_folder(folder: &Path, install_path: &str) -> Option<PathBuf> {
+    let lower = install_path.replace('\\', "/").to_ascii_lowercase();
+    let below = lower.trim_start_matches('/');
+    let below = below.strip_prefix("resources/").unwrap_or(below);
+    let below = below.strip_prefix("anim/").unwrap_or(below);
+    let parts: Vec<&str> = below.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    for lead in [&[][..], &["anim"][..], &["resources", "anim"][..]] {
+        let mut at = folder.to_path_buf();
+        let mut found = true;
+        for part in lead.iter().chain(parts.iter()) {
+            match child_ignoring_case(&at, part) {
+                Some(next) => at = next,
+                None => {
+                    found = false;
+                    break;
+                }
+            }
+        }
+        if found && at.is_file() {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// `dir/name`, or the entry of `dir` whose name matches `name` apart from
+/// case.
+fn child_ignoring_case(dir: &Path, name: &str) -> Option<PathBuf> {
+    let exact = dir.join(name);
+    if exact.exists() {
+        return Some(exact);
+    }
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(name)
+        })
+        .map(|entry| entry.path())
+}
+
+/// A clip's bytes ready for the clip reader. A clip the install has in the
+/// 32-bit format is returned as it is. One it has only in the 64-bit format
+/// is read from the folder of 32-bit clips, when one is set
+/// ([`CLIPS_32BIT_VAR`]); otherwise the error says what to set.
+pub fn readable_clip(
+    install_bytes: Vec<u8>,
+    spec: &str,
+    folder: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    if !is_64bit(&install_bytes) {
+        return Ok(install_bytes);
+    }
+    let Some(folder) = folder else {
+        return Err(format!(
+            "{spec}: the install has this clip only in the 64-bit client's format, which is not \
+             decoded yet; set {CLIPS_32BIT_VAR} (or `clips_32bit` in a preset) to a folder of the \
+             old 32-bit clips"
+        ));
+    };
+    let file = path_in_32bit_folder(folder, spec).ok_or_else(|| {
+        format!(
+            "{spec}: the install has this clip only in the 64-bit format, and {} has no 32-bit copy",
+            folder.display()
+        )
+    })?;
+    std::fs::read(&file).map_err(|error| format!("{}: {error}", file.display()))
+}
+
+/// The folder of 32-bit clips the environment names, if any.
+pub fn clips_32bit_folder() -> Option<PathBuf> {
+    std::env::var_os(CLIPS_32BIT_VAR)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn read_spec(install: &Install, spec: &str) -> Result<Vec<u8>, String> {
     let hash = (spec.len() == 16)
         .then(|| u64::from_str_radix(spec, 16).ok())
@@ -624,5 +728,30 @@ mod tests {
             dictionary(Some("my-dict.txt")),
             Some(PathBuf::from("my-dict.txt"))
         );
+    }
+
+    #[test]
+    fn a_64bit_clip_is_read_from_the_32bit_folder() {
+        let dir = std::env::temp_dir().join(format!("openhero-clips32-{}", std::process::id()));
+        let at = dir.join("anim/Humanoid/bfnnew");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("mv_walk_forward.jba"), b"\0old").unwrap();
+        let spec = "/resources/anim/humanoid/bfnnew/mv_walk_forward.jba";
+        assert_eq!(
+            readable_clip(b"JAWB\x02".to_vec(), spec, Some(&dir)).unwrap(),
+            b"\0old"
+        );
+        // A 32-bit clip in the install is used as it is.
+        assert_eq!(
+            readable_clip(b"\0new".to_vec(), spec, Some(&dir)).unwrap(),
+            b"\0new"
+        );
+        // Without a folder, the error names the setting.
+        let error = readable_clip(b"JAWB\x02".to_vec(), spec, None).unwrap_err();
+        assert!(error.contains(CLIPS_32BIT_VAR), "{error}");
+        // A clip the folder lacks is named.
+        let missing = "/resources/anim/humanoid/bfnnew/no_such_clip.jba";
+        assert!(readable_clip(b"JAWB".to_vec(), missing, Some(&dir)).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

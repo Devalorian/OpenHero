@@ -1761,7 +1761,12 @@ fn load_animations(
     };
     let names: Vec<&str> = skeleton.skeleton.iter().map(|b| b.name.as_str()).collect();
     let load_clip = |spec: &str| {
-        let mut clip = fmt_swtor::jba::read(&read_install(spec)?).map_err(|e| e.to_string())?;
+        let bytes = swtor_world::clips::readable_clip(
+            read_install(spec)?,
+            spec,
+            swtor_world::clips::clips_32bit_folder().as_deref(),
+        )?;
+        let mut clip = fmt_swtor::jba::read(&bytes).map_err(|e| e.to_string())?;
         clip.name_bones(&names);
         Ok::<_, String>(clip)
     };

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 pub const SHIP: &str = "ship";
 
 /// A preset key, and the viewer variable it fills.
-pub const VIEWER_KEYS: [(&str, &str); 10] = [
+pub const VIEWER_KEYS: [(&str, &str); 11] = [
     ("area", "OPENHERO_AREA"),
     ("conversation", "OPENHERO_CNV"),
     ("class", "OPENHERO_CLASS"),
@@ -35,6 +35,7 @@ pub const VIEWER_KEYS: [(&str, &str); 10] = [
     ("appearance", "OPENHERO_APPEARANCE"),
     ("skeleton", "OPENHERO_SKELETON"),
     ("occlusion", "OPENHERO_OCCLUSION"),
+    ("clips_32bit", "OPENHERO_CLIPS_32BIT"),
 ];
 
 /// Keys only the headless probes read.
