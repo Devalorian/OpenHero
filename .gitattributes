@@ -1,0 +1,9 @@
+# Everything is LF, in the index and in the working tree: `rustfmt.toml` asks
+# for Unix newlines, and the text formats the game and the tools read (presets,
+# control schemes, rotations, mod manifests and overlays) are UTF-8 with LF, so
+# a Windows checkout must not add CR.
+* text=auto eol=lf
+
+# Never normalise or merge these.
+*.png binary
+*.jpg binary
