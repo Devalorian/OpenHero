@@ -34,6 +34,16 @@ pub struct Library {
 }
 
 impl Library {
+    /// A library that may decode `budget` texels, apart from any other
+    /// library's. The area's NPCs get one of their own, so that the props,
+    /// which are decoded first, cannot use up the textures their faces need.
+    pub fn with_budget(budget: usize) -> Self {
+        Library {
+            inner: swtor_world::materials::Library::with_budget(budget),
+            ..Library::default()
+        }
+    }
+
     /// The material a model names, at a prop's cap.
     pub fn named(
         &mut self,

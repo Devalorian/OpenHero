@@ -111,7 +111,7 @@ fn main() {
     .add_systems(Startup, setup)
     .add_systems(
         Startup,
-        (show_model, show_area, show_conversation).after(setup),
+        (show_model, show_area, show_conversation.after(show_area)).after(setup),
     )
     .add_systems(
         Update,
@@ -133,7 +133,10 @@ fn main() {
         )
             .chain(),
     )
-    .add_systems(Update, (watch_look_preview, bind_skins))
+    .add_systems(
+        Update,
+        (watch_look_preview, bind_skins, lip_sync.after(speak)),
+    )
     .add_systems(FixedUpdate, step);
     if let Some(path) = shot {
         let at = std::env::var("OPENHERO_SHOT_FRAME")
@@ -147,7 +150,8 @@ fn main() {
             started: None,
         })
         .add_systems(Update, scripted)
-        .add_systems(Update, shot_camera.after(film).after(sync));
+        .add_systems(Update, shot_camera.after(film).after(sync))
+        .add_systems(Update, shot_talk.before(speak));
     }
     if std::env::args().any(|a| a == "--demo")
         || std::env::var("OPENHERO_DEMO").is_ok_and(|v| v == "1")
@@ -553,6 +557,10 @@ struct Talk {
     shot: Option<(viewer::talk::Shot, f32)>,
     /// The node whose camera instructions were last applied.
     framed: Option<i64>,
+    /// The spawner the player talked to, whose body speaks its lines.
+    npc: Option<String>,
+    /// The node whose face was last started, so each line starts once.
+    faced: Option<i64>,
 }
 
 impl Talk {
@@ -955,6 +963,14 @@ fn show_area(
                     > = std::collections::HashMap::new();
                     let mut dressed = 0;
                     let mut clip_names: Option<String> = None;
+                    let mut placed_looks: Vec<(String, Vec3, String)> = Vec::new();
+                    let mut aliases: std::collections::HashMap<String, String> =
+                        std::collections::HashMap::new();
+                    // The NPCs' looks decode into a budget of their own, the
+                    // same size as the props' one. Sharing the props' left
+                    // the looks shrunk to a texel or two, drawn flat.
+                    let mut look_library =
+                        viewer::materials::Library::with_budget(viewer::materials::TEXEL_BUDGET);
                     let looks = !std::env::var("OPENHERO_NPC_LOOKS").is_ok_and(|v| v == "0");
                     for spawner in &spawners {
                         if spawner.kind != viewer::model::SpawnerKind::Creature {
@@ -973,7 +989,9 @@ fn show_area(
                                 spawner,
                                 &mut sets,
                                 &mut clip_names,
-                                &mut library,
+                                &mut placed_looks,
+                                &mut aliases,
+                                &mut look_library,
                                 &mut meshes,
                                 &mut materials,
                                 &mut images,
@@ -1029,8 +1047,11 @@ fn show_area(
                         "appearance: {heads} creature heads from the install, {dressed} of them wearing their whole look"
                     ));
                     println!(
-                        "appearance: {dressed} NPCs wear their whole look, skinned and playing their idle"
+                        "appearance: {} NPCs wear their whole look, skinned and playing their idle; {} more spawners placed one of them again",
+                        dressed - aliases.len(),
+                        aliases.len()
                     );
+                    commands.insert_resource(SpeakerAliases(aliases));
                     game.log.push(format!(
                         "area {}: {creatures} creature spawners placed, {placeables} conversational placeables, {linked} linked to conversations",
                         area.name
@@ -1369,6 +1390,7 @@ fn attach_outfit(
     root: Entity,
     outfit: OutfitAssets,
     speaks: bool,
+    who: (&str, Option<&str>),
 ) {
     // One entity a skeleton joint, under the root. The GPU skins every
     // piece of the body from these; [`animate_skinned_bodies`] poses them.
@@ -1421,6 +1443,8 @@ fn attach_outfit(
         joints,
         pieces: skinned,
         speaks,
+        body_type: who.0.to_string(),
+        spawner: who.1.map(str::to_string),
     });
 }
 
@@ -1437,6 +1461,8 @@ fn dress_area_npc(
     spawner: &viewer::model::Spawner,
     sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
     clip_names: &mut Option<String>,
+    placed: &mut Vec<(String, Vec3, String)>,
+    aliases: &mut std::collections::HashMap<String, String>,
     library: &mut viewer::materials::Library,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
@@ -1450,6 +1476,27 @@ fn dress_area_npc(
         }
     };
     let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
+    // An area often places one character twice, a spawner for each stage of
+    // the story (`kira_carsen` and `kira_carsen_ship`, 10 cm apart), and the
+    // game shows only one of them. Drawing both put a second face over the
+    // first. The same look within 1.5 m of one already drawn is not drawn
+    // again, and its name points at the one that was.
+    let look: String = std::iter::once(outfit.body_type.as_str())
+        .chain(outfit.parts.iter().map(|part| part.mesh.as_str()))
+        .collect::<Vec<_>>()
+        .join("|");
+    let at = Vec3::from(spawner.position);
+    if let Some((_, _, kept)) = placed
+        .iter()
+        .find(|(other, place, _)| *other == look && place.distance(at) < 1.5)
+    {
+        aliases.insert(spawner.name.clone(), kept.clone());
+        game.log.push(format!(
+            "look {}: the same as {kept}, drawn once",
+            spawner.name
+        ));
+        return true;
+    }
     if std::env::var("OPENHERO_LOOK_TRACE").is_ok() {
         println!(
             "look trace {}: body {}, parts {:?}, unresolved {:?}",
@@ -1489,6 +1536,7 @@ fn dress_area_npc(
             .push(format!("look {}: no part could be drawn", spawner.name));
         return false;
     }
+    placed.push((look, at, spawner.name.clone()));
     let root = commands
         .spawn((
             Transform::from_translation(Vec3::from(spawner.position))
@@ -1506,7 +1554,14 @@ fn dress_area_npc(
     );
     println!("{line}");
     game.log.push(line);
-    attach_outfit(commands, &set, root, assets, false);
+    attach_outfit(
+        commands,
+        &set,
+        root,
+        assets,
+        false,
+        (outfit.body_type.as_str(), Some(spawner.name.as_str())),
+    );
     true
 }
 
@@ -1710,6 +1765,28 @@ fn show_conversation(mut game: ResMut<Game>) {
 }
 
 fn report_conversation(game: &mut Game) {
+    // `OPENHERO_TALK_TO=<spawner>` talks to that NPC as the interact key
+    // would, wherever the player stands, so a run with no one at it can
+    // watch an NPC say its lines.
+    if let Ok(wanted) = std::env::var("OPENHERO_TALK_TO") {
+        let found = game
+            .npcs
+            .iter()
+            .find(|npc| npc.name == wanted.trim())
+            .map(|npc| (npc.name.clone(), npc.conversation.clone()));
+        match found {
+            Some((name, spec)) => open_npc_conversation(game, &name, spec.as_deref()),
+            None => {
+                let names: Vec<&str> = game.npcs.iter().map(|npc| npc.name.as_str()).collect();
+                let line = format!(
+                    "OPENHERO_TALK_TO: no spawner named {wanted} in the area; it has {}",
+                    names.join(", ")
+                );
+                game.log.push(line);
+            }
+        }
+        return;
+    }
     let Ok(spec) = std::env::var("OPENHERO_CNV") else {
         return;
     };
@@ -1725,6 +1802,9 @@ fn open_npc_conversation(game: &mut Game, npc: &str, spec: Option<&str>) {
             .push(format!("interact {npc}: no conversation link"));
     };
     open_conversation(game, spec);
+    if let Some(talk) = &mut game.talk {
+        talk.npc = Some(npc.to_string());
+    }
 }
 
 fn open_conversation(game: &mut Game, spec: &str) {
@@ -1863,6 +1943,8 @@ fn open_conversation(game: &mut Game, spec: &str) {
                 film,
                 shot: None,
                 framed: None,
+                npc: None,
+                faced: None,
             });
         }
         None => game.log.push("  no start node applies".into()),
@@ -1991,6 +2073,10 @@ struct SkinnedBody {
     pieces: Vec<Entity>,
     /// Whether `OPENHERO_FACE_LINE`'s face plays on it: only the stand-in's.
     speaks: bool,
+    /// The body type its face is read for (`bfn`, `bmn`, ...).
+    body_type: String,
+    /// The spawner it stands for, when it is an area NPC.
+    spawner: Option<String>,
 }
 
 /// Gives a new skinned body's pieces their joints and the skeleton's inverse
@@ -2031,6 +2117,76 @@ struct ClipClock {
 #[derive(Resource)]
 struct FaceLine {
     line: swtor_world::face::SpokenLine,
+    /// The body that speaks it: `None` for `OPENHERO_FACE_LINE`'s, which
+    /// plays on the stand-in.
+    body: Option<Entity>,
+    /// Whether it loops. A conversation's line plays once, with its voice.
+    looping: bool,
+}
+
+/// Spawners that were not drawn because another spawner already drew the
+/// same character there, each pointing at the one that was drawn.
+#[derive(Resource, Default)]
+struct SpeakerAliases(std::collections::HashMap<String, String>);
+
+/// Starts each conversation line's FaceFX face on the body of the NPC the
+/// player talked to, as the line is reached. A line voiced for the player's
+/// class (`_jedi_knight_m.wem`) is the player's own, and moves no NPC's
+/// face. The face plays once, beside the voice.
+fn lip_sync(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut clock: ResMut<ClipClock>,
+    area: Option<Res<AreaMaterials>>,
+    aliases: Option<Res<SpeakerAliases>>,
+    bodies: Query<(Entity, &SkinnedBody)>,
+) {
+    let g = &mut *game;
+    let Some(t) = &mut g.talk else { return };
+    if t.faced == t.walk.at {
+        return;
+    }
+    t.faced = t.walk.at;
+    let (Some(node), Some(npc), Some(area)) = (t.walk.at, t.npc.clone(), area) else {
+        return;
+    };
+    let npc = aliases
+        .as_deref()
+        .and_then(|a| a.0.get(&npc).cloned())
+        .unwrap_or(npc);
+    let Some((entity, body)) = bodies
+        .iter()
+        .find(|(_, body)| body.spawner.as_deref() == Some(npc.as_str()))
+    else {
+        return;
+    };
+    let class = std::env::var("OPENHERO_CLASS").unwrap_or_else(|_| "jedi_knight".into());
+    if let Some(bank) = &t.bank
+        && let Ok(sounds) = fmt_swtor::acb::read(bank)
+    {
+        let players = format!("_{node}_{class}_");
+        if sounds.iter().any(|s| s.name.contains(&players)) {
+            return;
+        }
+    }
+    match swtor_world::face::spoken_line(&area.install, &t.name, node, &body.body_type, &class) {
+        Ok(line) => {
+            let said = format!("face: {npc} says node {node} ({:.1} s)", line.length());
+            println!("{said}");
+            g.log.push(said);
+            clock.face = 0.0;
+            commands.insert_resource(FaceLine {
+                line,
+                body: Some(entity),
+                looping: false,
+            });
+        }
+        Err(e) => {
+            let said = format!("face: {npc}, node {node}: {e}");
+            println!("{said}");
+            g.log.push(said);
+        }
+    }
 }
 
 /// Reads the line `OPENHERO_FACE_LINE` names for a look of `body_type`, and
@@ -2075,7 +2231,11 @@ fn load_face_line(
             return;
         }
     };
-    commands.insert_resource(FaceLine { line });
+    commands.insert_resource(FaceLine {
+        line,
+        body: None,
+        looping: true,
+    });
 }
 
 /// Pose every skinned piece of a look at the clip clock's own time. The bones
@@ -2085,23 +2245,34 @@ fn animate_skinned_bodies(
     time: Res<Time>,
     mut clock: ResMut<ClipClock>,
     face: Option<Res<FaceLine>>,
-    bodies: Query<&SkinnedBody>,
+    bodies: Query<(Entity, &SkinnedBody)>,
     mut transforms: Query<&mut Transform, Without<SkinnedBody>>,
 ) {
     if bodies.is_empty() {
         return;
     }
     clock.phase += time.delta_secs();
-    let keys = face.as_deref().map(|face| {
+    let keys = face.as_deref().and_then(|face| {
         let line_length = face.line.length().max(0.001);
-        clock.face = (clock.face + time.delta_secs()) % line_length;
-        face.line.keys_at(clock.face)
+        clock.face += time.delta_secs();
+        if face.looping {
+            clock.face %= line_length;
+        } else if clock.face > line_length {
+            // A line that has been said leaves the face at rest.
+            return None;
+        }
+        Some(face.line.keys_at(clock.face))
     });
+    let speaker = face.as_deref().and_then(|face| face.body);
     // Each body type's skeleton is posed once a frame, and once more for the
     // body that speaks; every body of that type shares the pose.
     let mut posed: Vec<(*const AnimationSet, bool, Vec<Transform>)> = Vec::new();
-    for body in &bodies {
-        let speaks = body.speaks && keys.is_some();
+    for (entity, body) in &bodies {
+        let speaks = keys.is_some()
+            && match speaker {
+                Some(speaker) => speaker == entity,
+                None => body.speaks,
+            };
         let key = (std::sync::Arc::as_ptr(&body.set), speaks);
         let at = match posed.iter().position(|(s, f, _)| (*s, *f) == key) {
             Some(at) => at,
@@ -2448,7 +2619,14 @@ fn dressed_standin(
             Visibility::Inherited,
         ))
         .id();
-    attach_outfit(commands, set, body, assets, true);
+    attach_outfit(
+        commands,
+        set,
+        body,
+        assets,
+        true,
+        (outfit.body_type.as_str(), None),
+    );
     say(
         game,
         format!("appearance {name}: {drawn} parts drawn, {skinned} pieces skinned to the clip"),
@@ -4113,6 +4291,34 @@ fn cpu_seconds() -> Option<f32> {
     let system: f32 = fields.get(12)?.parse().ok()?;
     // Linux counts them in ticks of 1/100 s on every common configuration.
     Some((user + system) / 100.0)
+}
+
+/// `OPENHERO_TALK_PICKS=1,2,...`: a screenshot run moves an open
+/// conversation on by itself, once every 90 frames (1.5 s at 60 frames a
+/// second). Each step picks the next number's reply (1 is the first) at a
+/// choice, and continues a line that has no choice. When the numbers run
+/// out it keeps picking the first reply.
+fn shot_talk(mut game: ResMut<Game>, mut step: Local<(u32, usize)>) {
+    let Ok(text) = std::env::var("OPENHERO_TALK_PICKS") else {
+        return;
+    };
+    let Some(t) = &mut game.talk else { return };
+    step.0 += 1;
+    if !step.0.is_multiple_of(90) || t.walk.ended() {
+        return;
+    }
+    let picks: Vec<usize> = text
+        .split(',')
+        .filter_map(|n| n.trim().parse::<usize>().ok())
+        .collect();
+    if t.walk.is_choice() {
+        let pick = picks.get(step.1).copied().unwrap_or(1).saturating_sub(1);
+        step.1 += 1;
+        t.walk.pick(pick);
+    } else {
+        t.walk.pick(0);
+    }
+    t.selected = 0;
 }
 
 /// `OPENHERO_SHOT_CAMERA="x y z tx ty tz"`: a screenshot run films from the
