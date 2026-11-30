@@ -126,11 +126,21 @@ fn greatest(a: V3, b: V3) -> V3 {
     V3::new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z))
 }
 
+/// The side of one cell of [`Collision`]'s grid, in metres.
+const CELL: f32 = 2.0;
+
 /// Everything solid in an area: the triangles of every model placed in it,
 /// in world metres.
+///
+/// A grid of 2 m cells across the ground plane (x and z) lists the triangles
+/// whose bounds reach into each cell, so a query tests only the triangles
+/// near it. The Jedi Knight's ship has 141,774 triangles. Testing all of them
+/// for every query cost about 20 ms of processor time a frame, because the
+/// camera's boom alone asks about 40 times a check.
 #[derive(Clone, Debug, Default)]
 pub struct Collision {
     solids: Vec<Solid>,
+    cells: HashMap<(i32, i32), Vec<u32>>,
 }
 
 impl Collision {
@@ -149,8 +159,41 @@ impl Collision {
     }
 
     pub fn add_triangles(&mut self, triangles: impl IntoIterator<Item = Triangle>) {
-        self.solids
-            .extend(triangles.into_iter().filter_map(Solid::new));
+        for solid in triangles.into_iter().filter_map(Solid::new) {
+            let index = self.solids.len() as u32;
+            let (x0, z0) = cell_of(solid.min.x, solid.min.z);
+            let (x1, z1) = cell_of(solid.max.x, solid.max.z);
+            for x in x0..=x1 {
+                for z in z0..=z1 {
+                    self.cells.entry((x, z)).or_default().push(index);
+                }
+            }
+            self.solids.push(solid);
+        }
+    }
+
+    /// The triangles whose cells reach the box from `low` to `high` on the
+    /// ground plane, each once, in the order they were added. That order
+    /// keeps a query's answer the same as a test of every triangle.
+    fn near_box(&self, low: (f32, f32), high: (f32, f32)) -> Vec<&Solid> {
+        let (x0, z0) = cell_of(low.0, low.1);
+        let (x1, z1) = cell_of(high.0, high.1);
+        let mut found: Vec<u32> = Vec::new();
+        for x in x0..=x1 {
+            for z in z0..=z1 {
+                if let Some(list) = self.cells.get(&(x, z)) {
+                    found.extend_from_slice(list);
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found.iter().map(|&i| &self.solids[i as usize]).collect()
+    }
+
+    /// The triangles near a circle of `radius` round `p` on the ground plane.
+    fn near(&self, p: V3, radius: f32) -> Vec<&Solid> {
+        self.near_box((p.x - radius, p.z - radius), (p.x + radius, p.z + radius))
     }
 
     /// Adds a model's own triangles as one placement puts them: scaled,
@@ -222,9 +265,14 @@ impl Collision {
         let back = -forward;
         let stride = (radius * 0.5).max(0.05);
         let mut free = wanted;
+        let end = focus + back * wanted;
+        let nearby = self.near_box(
+            (focus.x.min(end.x) - radius, focus.z.min(end.z) - radius),
+            (focus.x.max(end.x) + radius, focus.z.max(end.z) + radius),
+        );
         let mut t = 0.0;
         while t <= wanted {
-            if self.blocked(focus + back * t, radius) {
+            if blocked(&nearby, focus + back * t, radius) {
                 free = (t - stride).max(0.0);
                 break;
             }
@@ -250,7 +298,7 @@ impl Collision {
     /// could step onto it.
     fn floor_under(&self, feet: V3, body: &Body) -> Option<f32> {
         let mut best: Option<f32> = None;
-        for solid in &self.solids {
+        for solid in self.near(feet, body.radius) {
             if solid.upright() < body.stand {
                 continue;
             }
@@ -277,7 +325,9 @@ impl Collision {
         for _ in 0..PUSHES {
             let mut moved = false;
             let low = feet.y + radius;
-            for solid in &self.solids {
+            // A push moves the feet at most a radius, so the triangles near
+            // the start of this pass cover every place it can reach.
+            for solid in self.near(*feet, radius * 2.0) {
                 if solid.upright() >= body.stand || solid.steppable(feet.y, body.step) {
                     continue;
                 }
@@ -318,13 +368,18 @@ impl Collision {
             }
         }
     }
+}
 
-    /// Whether a sphere of `radius` at `p` touches anything.
-    fn blocked(&self, p: V3, radius: f32) -> bool {
-        self.solids
-            .iter()
-            .any(|s| s.near(p, radius) && (s.tri.closest(p) - p).length() < radius)
-    }
+/// The grid cell a point on the ground plane falls in.
+fn cell_of(x: f32, z: f32) -> (i32, i32) {
+    ((x / CELL).floor() as i32, (z / CELL).floor() as i32)
+}
+
+/// Whether a sphere of `radius` at `p` touches any of `solids`.
+fn blocked(solids: &[&Solid], p: V3, radius: f32) -> bool {
+    solids
+        .iter()
+        .any(|s| s.near(p, radius) && (s.tri.closest(p) - p).length() < radius)
 }
 
 /// A capsule: how wide, how tall, what it can step over and stand on.
@@ -584,6 +639,45 @@ mod tests {
                 "on its own floor at x={x}: {motion:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_grid_finds_ground_in_far_cells_and_under_wide_triangles() {
+        // A wide floor reaches many cells, and a small one sits 101 m away,
+        // across the line between negative and positive cells.
+        let mut triangles = floor(0.0, 40.0);
+        triangles.extend(floor(3.0, 1.0).into_iter().map(|t| {
+            let shift = |p: V3| V3::new(p.x - 101.0, p.y, p.z + 55.0);
+            Triangle::new(shift(t.a), shift(t.b), shift(t.c))
+        }));
+        let world = Collision::from_triangles(triangles);
+        for (x, z, ground) in [
+            (0.0, 0.0, 0.0),
+            (19.0, -19.0, 0.0),
+            (-19.5, 19.5, 0.0),
+            (-101.0, 55.0, 3.0),
+        ] {
+            let mut m = Motion {
+                feet: V3::new(x, ground + 2.0, z),
+                ..Motion::default()
+            };
+            walk(&world, &mut m, V3::ZERO, 200);
+            assert!(m.grounded, "landed at ({x}, {z}): {m:?}");
+            assert!((m.feet.y - ground).abs() < 1e-3, "at ({x}, {z}): {m:?}");
+        }
+    }
+
+    #[test]
+    fn the_cameras_boom_meets_a_wall_several_cells_away() {
+        let mut triangles = floor(0.0, 20.0);
+        triangles.extend(wall(7.0, 0.0, 4.0, 4.0));
+        let world = Collision::from_triangles(triangles);
+        let focus = V3::new(0.0, 1.6, 0.0);
+        // Looking along -z, the boom runs back along +z and meets the wall
+        // at z = 7, three cells from the focus.
+        let shot = world.camera(focus, V3::new(0.0, 0.0, -1.0), 10.0, 0.2);
+        assert!(!shot.first_person);
+        assert!(shot.eye.z > 6.0 && shot.eye.z < 7.0, "{shot:?}");
     }
 
     #[test]
