@@ -19,7 +19,11 @@ area 4611686051284476033
 conversation cnv.location.companion_characters.multi.republic.c2n2.c2n2
 class jedi_knight
 quest_step 11
-face npc.companion.jedi_knight.t7
+# Kira Carsen is the Jedi Knight's companion and is placed on the ship. Her
+# record resolves to a real head and a whole body, so the face and look
+# checks have something to check. (T7, the earlier choice, is an astromech
+# droid: one whole-body model with no head.)
+face npc.companion.jedi_knight.kira_carsen
 # outfit <npc.…|npp.…>
 
 # The two clips animate the player, the ship's NPCs and the droid's stand-in.

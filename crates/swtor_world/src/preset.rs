@@ -250,7 +250,7 @@ mod tests {
         );
         assert_eq!(preset.get("class"), Some("jedi_knight"));
         assert_eq!(preset.get("quest_step"), Some("11"));
-        assert_eq!(preset.get("face"), Some("npc.companion.jedi_knight.t7"));
+        assert_eq!(preset.get("face"), Some("npc.companion.jedi_knight.kira_carsen"));
         // Named, not hashed: the clips are found through the install's own
         // names, with a second name in case a patch renames the first.
         for key in ["idle_clip", "walk_clip"] {
