@@ -43,6 +43,7 @@
 //! | 6 | three floats |
 //! | 7 | four floats |
 //! | 8 | string: u32 byte length, UTF-16 |
+//! | 9 | blob: u32 byte length, then a compressed stream (zlib or zstd); a terrain tile's heightmap is one ([`crate::hms`]) |
 //!
 //! Positions are in the same units as models (`.gr2`), 10 m each: in the
 //! ship, each room's shell model is placed at the origin, and nearly all of
@@ -340,6 +341,9 @@ pub enum Prop {
     Vec3([f32; 3]),
     Vec4([f32; 4]),
     Str(String),
+    /// A length-prefixed blob, kept as stored: its decompressed meaning is
+    /// the reader's to decide (`crate::hms` for a terrain tile).
+    Blob(Vec<u8>),
 }
 
 impl Prop {
@@ -354,6 +358,7 @@ impl Prop {
             Prop::Vec3(_) => "vec3",
             Prop::Vec4(_) => "vec4",
             Prop::Str(_) => "string",
+            Prop::Blob(_) => "blob",
         }
     }
 }
@@ -388,6 +393,13 @@ impl Instance {
     pub fn parent(&self) -> Option<u64> {
         self.props.iter().find_map(|(p, v)| match v {
             Prop::Long(id) if *p == PARENT => Some(*id),
+            _ => None,
+        })
+    }
+    /// The bytes of blob property `id`, as stored (compressed).
+    pub fn blob(&self, id: u32) -> Option<&[u8]> {
+        self.props.iter().find_map(|(p, v)| match v {
+            Prop::Blob(bytes) if *p == id => Some(bytes.as_slice()),
             _ => None,
         })
     }
@@ -430,6 +442,10 @@ pub fn read_room(file: &[u8]) -> Result<Vec<Instance>, Error> {
                     Prop::Vec4([r.f32(p)?, r.f32(p + 4)?, r.f32(p + 8)?, r.f32(p + 12)?]),
                     16,
                 ),
+                9 => {
+                    let l = r.u32(p)? as usize;
+                    (Prop::Blob(r.get(p + 4, l)?.to_vec()), 4 + l)
+                }
                 8 => {
                     let l = r.u32(p)? as usize;
                     let raw = r.get(p + 4, l)?;
@@ -559,7 +575,13 @@ mod tests {
             0x9abc,
             &[(text.len() as u32).to_le_bytes().to_vec(), text].concat(),
         );
-        f.extend(5i32.to_le_bytes());
+        let blob = b"tile bytes";
+        put(
+            9,
+            0xa3ab26ae,
+            &[(blob.len() as u32).to_le_bytes().to_vec(), blob.to_vec()].concat(),
+        );
+        f.extend(6i32.to_le_bytes());
         f.extend((props.len() as u32).to_le_bytes());
         f.extend(&props);
         let next = f.len() as u32;
@@ -616,6 +638,8 @@ mod tests {
         assert_eq!(i.scale(), Some([1.0, 1.0, 1.0]));
         assert!(i.props.contains(&(0x9abc, Prop::Str("hi".into()))));
         assert!(i.props.contains(&(0x1234, Prop::Group(1))));
+        assert_eq!(i.blob(0xa3ab26ae), Some(&b"tile bytes"[..]));
+        assert_eq!(i.blob(0x1234), None);
     }
 
     #[test]

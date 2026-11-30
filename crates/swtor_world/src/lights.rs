@@ -93,6 +93,7 @@ fn value_text(value: &Prop) -> String {
             let cut: String = text.chars().take(40).collect();
             format!("\"{cut}\"")
         }
+        Prop::Blob(bytes) => format!("a blob of {} bytes", bytes.len()),
     }
 }
 
@@ -907,6 +908,7 @@ mod tests {
                     Prop::Vec3(_) => 6,
                     Prop::Vec4(_) => 7,
                     Prop::Str(_) => 8,
+                    Prop::Blob(_) => 9,
                 });
                 body.extend(id.to_le_bytes());
                 match value {
@@ -930,6 +932,10 @@ mod tests {
                             text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
                         body.extend((units.len() as u32).to_le_bytes());
                         body.extend(units);
+                    }
+                    Prop::Blob(bytes) => {
+                        body.extend((bytes.len() as u32).to_le_bytes());
+                        body.extend(bytes);
                     }
                 }
             }

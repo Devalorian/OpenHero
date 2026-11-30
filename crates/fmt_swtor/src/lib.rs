@@ -13,7 +13,8 @@
 //! | `mat` | XML materials | shader + texture bindings |
 //! | `appearance` | `npp.` appearance specs, `art/dynamic` indexes | slots, meshes, materials |
 //! | `dds` | DDS textures (DXT1, DXT5, 32-bit) | RGBA pixels |
-//! | `area` | area and room `.dat`, terrain | placed rooms and objects |
+//! | `area` | area and room `.dat` | placed rooms and objects |
+//! | `hms` | terrain tiles, an instance's `.hms` blob | height grid and triangles |
 //! | `acb` | per-conversation voice containers (`bnk2/*.acb`) | named `.wem` slices |
 //! | `wwise` | Wwise containers (`.bnk`, `.wem`) | audio streams |
 //! | `jba` | skeletal animations | bone tracks |
@@ -28,6 +29,7 @@ pub mod dds;
 pub mod facefx;
 pub mod gom;
 pub mod gr2;
+pub mod hms;
 pub mod jba;
 pub mod mat;
 pub mod math;
