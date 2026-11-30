@@ -1121,8 +1121,7 @@ fn scan(i: &tor_vfs::Install) {
     let mut gr2_suspect = 0;
     let (mut jba_ok, mut jba_odd, mut jba_shown) = (0, 0, 0);
     let (mut fxa_ok, mut fxe_ok, mut face_odd, mut face_bad, mut face_shown) = (0, 0, 0, 0, 0);
-    let mut hashes: Vec<u64> = i.iter().map(|(h, _)| *h).collect();
-    hashes.sort_unstable();
+    let hashes = i.sweep_order();
     let name = |h: u64| {
         i.name(h)
             .map_or_else(|| format!("{h:016x}"), str::to_string)
@@ -1357,8 +1356,7 @@ fn gom(
     let (mut buckets, mut prototypes, mut listed) = (0, 0, 0);
     let (mut decoded, mut undecoded, mut agree, mut disagree, mut unknown) = (0, 0, 0, 0, 0);
     let mut first_failure: Option<String> = None;
-    let mut hashes: Vec<u64> = i.iter().map(|(h, _)| *h).collect();
-    hashes.sort_unstable();
+    let hashes = i.sweep_order();
     let mut tally = |kinds: &mut BTreeMap<String, usize>, n: &fmt_swtor::gom::Node| {
         *kinds.entry(n.kind().to_string()).or_default() += 1;
         if prefix.is_some_and(|p| n.name.starts_with(p)) {
@@ -1597,7 +1595,7 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
 fn object_names(i: &tor_vfs::Install) -> std::collections::HashMap<u64, String> {
     use fmt_swtor::gom::{bucket, prototype};
     let mut out = std::collections::HashMap::new();
-    for (h, _) in i.iter() {
+    for h in &i.sweep_order() {
         let Some(Ok(head)) = i.read_hash_prefix(*h, 4) else {
             continue;
         };
@@ -1622,7 +1620,7 @@ fn object_names(i: &tor_vfs::Install) -> std::collections::HashMap<u64, String> 
 fn quests(i: &tor_vfs::Install) -> std::collections::HashMap<u64, fmt_swtor::qst::Quest> {
     use fmt_swtor::gom::bucket;
     let mut out = std::collections::HashMap::new();
-    for (h, _) in i.iter() {
+    for h in &i.sweep_order() {
         let Some(Ok(head)) = i.read_hash_prefix(*h, 4) else {
             continue;
         };
@@ -1648,7 +1646,7 @@ fn quests(i: &tor_vfs::Install) -> std::collections::HashMap<u64, fmt_swtor::qst
 fn conversations(i: &tor_vfs::Install) -> Vec<(String, fmt_swtor::cnv::Conversation)> {
     use fmt_swtor::gom::prototype;
     let mut out = vec![];
-    for (h, _) in i.iter() {
+    for h in &i.sweep_order() {
         let Some(Ok(head)) = i.read_hash_prefix(*h, 4) else {
             continue;
         };
