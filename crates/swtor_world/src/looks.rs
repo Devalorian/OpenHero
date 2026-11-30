@@ -20,9 +20,9 @@ use tor_vfs::overlay::{LookFile, Plan, Problem};
 /// `packages` is each package's `looks/` under the folder it came from
 /// ([`tor_vfs::Install::looks`]): a `look` names a file in its *own* package,
 /// so two mods may each own a `face.txt`, and neither reads the other's. A
-/// file that is missing, or that does not parse, is reported at its `look`
-/// line and skipped; the rest still apply, the same rule a broken overlay line
-/// follows.
+/// file that is missing, cannot be read, or does not parse is reported at its
+/// `look` line and skipped; the rest still apply, the same rule a broken
+/// overlay line follows.
 pub fn apply(
     base: &Appearance,
     plan: &Plan,
@@ -45,7 +45,17 @@ pub fn apply(
             });
             continue;
         };
-        match appearance::parse(&file.text) {
+        let text = match &file.text {
+            Ok(text) => text,
+            Err(e) => {
+                problems.push(Problem {
+                    line: look.line,
+                    message: format!("look {}: {e}", look.file),
+                });
+                continue;
+            }
+        };
+        match appearance::parse(text) {
             Ok(record) => appearance = record.apply(&appearance),
             Err(e) => problems.push(Problem {
                 line: look.line,
@@ -93,7 +103,7 @@ mod tests {
         rows.iter()
             .map(|(name, text)| LookFile {
                 name: (*name).into(),
-                text: (*text).into(),
+                text: Ok((*text).into()),
             })
             .collect()
     }
@@ -251,6 +261,25 @@ mod tests {
         assert_eq!(problems[0].line, 3, "the `look` line in its own file");
         assert!(
             problems[0].message.contains("look bad.txt"),
+            "{}",
+            problems[0].message
+        );
+    }
+
+    #[test]
+    fn an_unreadable_look_is_reported_and_the_rest_still_apply() {
+        let plan = plan("record npp.one\nlook good.txt\nlook bad.txt\n");
+        let mut rows = files(&[("good.txt", "slot head 8 -\n")]);
+        rows.push(LookFile {
+            name: "bad.txt".into(),
+            text: Err("stream did not contain valid UTF-8".into()),
+        });
+        let (worn, problems) = apply(&base(), &plan, &[(PathBuf::new(), rows)]);
+        assert_eq!(worn.slot("head").unwrap().model, 8);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].line, 3);
+        assert!(
+            problems[0].message.contains("look bad.txt: stream did not"),
             "{}",
             problems[0].message
         );

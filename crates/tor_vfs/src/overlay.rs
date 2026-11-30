@@ -473,7 +473,10 @@ pub fn scan(dir: &Path) -> Scan {
 pub struct LookFile {
     /// The file's name inside `looks/`, which is what a `look` line names.
     pub name: String,
-    pub text: String,
+    /// The text, or why the file could not be read. A look that cannot be
+    /// read has no text at all: an empty one would be a restyle that
+    /// silently changes nothing.
+    pub text: Result<String, String>,
 }
 
 /// A package's `looks/`, read: each file's text, and the rows that fold into
@@ -487,17 +490,25 @@ pub struct LookScan {
 }
 
 /// Reads every look file in a package's `looks/`, by file name: `.txt` only,
-/// for the reason `records/` is.
+/// for the reason `records/` is. A file that is not readable text is kept
+/// with its error, so `tor check` can name it and nothing wears it as an
+/// empty restyle.
 pub fn looks(dir: &Path) -> LookScan {
     let mut out = LookScan::default();
     for file in txt_files(dir) {
-        let text = fs::read_to_string(&file).unwrap_or_default();
+        let text = fs::read_to_string(&file).map_err(|e| e.to_string());
         let name = file.file_name().unwrap_or(file.as_os_str());
         let name = name.to_string_lossy().into_owned();
+        // An unreadable look still says a file is there, with no contents to
+        // tell apart: the mod differs from one without the file at all.
+        let (len, checksum) = match &text {
+            Ok(text) => (text.len() as u32, crate::overrides::fnv32(text.as_bytes())),
+            Err(_) => (0, crate::overrides::fnv32(&[])),
+        };
         out.rows.push((
             crate::hash::file_hash(&format!("/looks/{name}")),
-            text.len() as u32,
-            crate::overrides::fnv32(text.as_bytes()),
+            len,
+            checksum,
         ));
         out.files.push(LookFile { name, text });
     }
@@ -1049,7 +1060,10 @@ set ablRange 0.4
         let found = looks(&dir);
         let names: Vec<&str> = found.files.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["a.txt", "b.txt"], "by file name, txt only");
-        assert_eq!(found.files[1].text, "body bfn\nslot head 1 -\n");
+        assert_eq!(
+            found.files[1].text.as_deref(),
+            Ok("body bfn\nslot head 1 -\n")
+        );
         // A look's text is what its package's number is keyed by.
         let one = crate::overrides::fold(&found.rows);
         std::fs::write(dir.join("b.txt"), "body bfn\nslot head 2 -\n").unwrap();
@@ -1059,5 +1073,10 @@ set ablRange 0.4
         std::fs::create_dir_all(&records).unwrap();
         std::fs::write(records.join("a.txt"), "record abl.a\n").unwrap();
         assert_ne!(scan(&records).rows, looks(&dir).rows);
+        // A file that is not text is named as unreadable, not read as empty.
+        std::fs::write(dir.join("c.txt"), [0xff, 0xfe]).unwrap();
+        let found = looks(&dir);
+        assert_eq!(found.files[2].name, "c.txt");
+        assert!(found.files[2].text.is_err(), "{:?}", found.files[2].text);
     }
 }

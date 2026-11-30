@@ -16,6 +16,10 @@
 //! `files/` holds replacements, and each package's files are folded into a
 //! number of their own, so co-op can name the mod that differs.
 //!
+//! A bare `records/` or `looks/` at the folder's own root is a package's
+//! business, not the game's: those folders are skipped there, so a mod
+//! missing its `mod.txt` does not add a made-up game file.
+//!
 //! The folder belongs to OpenHero, not to the game: `OPENHERO_OVERRIDE`,
 //! else the platform's data folder (`%APPDATA%\OpenHero\override`,
 //! `~/Library/Application Support/OpenHero/override`,
@@ -78,6 +82,9 @@ fn walk(
     };
     let mut entries: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
     entries.sort();
+    // The mod folder's own root, not a package's `files/`: the folders of a
+    // mod's own data live there and are never game paths.
+    let at_root = dir == base && owner.is_none();
     for p in entries {
         let hidden = p
             .file_name()
@@ -91,6 +98,14 @@ fn walk(
                 if files.is_dir() {
                     walk(&files, &files, Some(&p), out)
                 }
+            } else if at_root
+                && matches!(
+                    p.file_name().and_then(|n| n.to_str()),
+                    Some("records" | "looks")
+                )
+            {
+                // A mod's own folders, read by `overlay`, not files it
+                // replaces: only the game's tree is a replacement.
             } else {
                 walk(&p, base, owner, out)
             }
@@ -98,6 +113,53 @@ fn walk(
             let rel = p.strip_prefix(base).unwrap_or(p.as_path()).to_path_buf();
             out.push((p, rel, owner.map(Path::to_path_buf)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every file a walk of `root` finds, by its path relative to the folder
+    /// its name is measured from.
+    fn walked(root: &Path) -> Vec<String> {
+        let mut found = vec![];
+        walk(root, root, None, &mut found);
+        found
+            .iter()
+            .map(|(_, rel, _)| rel.to_string_lossy().replace('\\', "/"))
+            .collect()
+    }
+
+    #[test]
+    fn a_bare_records_or_looks_folder_is_not_a_game_file() {
+        let d = crate::tests::tempdir::Dir::new();
+        let root = d.0.join("override");
+        for dir in ["looks", "records", "resources/art/looks"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("looks/x.txt"), "body bfn\n").unwrap();
+        std::fs::write(root.join("records/y.txt"), "record abl.one\n").unwrap();
+        std::fs::write(root.join("resources/art/looks/z.dds"), b"dds").unwrap();
+        std::fs::write(root.join("loose.dds"), b"dds").unwrap();
+        assert_eq!(
+            walked(&root),
+            ["loose.dds", "resources/art/looks/z.dds"],
+            "the mod's own folders are skipped; a nested path is the game's"
+        );
+        // A package keeps its `files/` a game tree, and its `looks/` beside
+        // its `records/` is read by `overlay` rather than walked.
+        let pkg = root.join("restyle");
+        std::fs::create_dir_all(pkg.join("files")).unwrap();
+        std::fs::create_dir_all(pkg.join("looks")).unwrap();
+        std::fs::write(pkg.join("mod.txt"), "id restyle\n").unwrap();
+        std::fs::write(pkg.join("looks/a.txt"), "body bfn\n").unwrap();
+        std::fs::write(pkg.join("files/ui.dds"), b"dds").unwrap();
+        assert_eq!(
+            walked(&root),
+            ["loose.dds", "resources/art/looks/z.dds", "ui.dds"],
+            "a package's looks/ is not a file it replaces"
+        );
     }
 }
 

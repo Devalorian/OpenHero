@@ -150,6 +150,18 @@ pub enum Notice {
         /// The name the line gave.
         look: String,
     },
+    /// A `look` naming a file in `looks/` that cannot be read: not text, or
+    /// denied by its permissions. Nothing is worn, rather than an empty
+    /// restyle quietly changing nothing.
+    LookUnreadable {
+        file: PathBuf,
+        /// 1-based line of the `look`, in `file`.
+        line: usize,
+        /// The name the line gave.
+        look: String,
+        /// Why it could not be read.
+        message: String,
+    },
 }
 
 impl Notice {
@@ -367,6 +379,7 @@ impl Install {
                     | Notice::OverlayBroken { .. }
                     | Notice::OverlayUnguarded { .. }
                     | Notice::LookMissing { .. }
+                    | Notice::LookUnreadable { .. }
             )
         });
         let (scanned, mut packages, package_notices) = match &self.override_dir {
@@ -409,16 +422,26 @@ impl Install {
                     });
                 }
                 // A `look` that names nothing would silently change nothing,
-                // so the file it names is checked beside its own overlay.
+                // so the file it names, and whether it can be read, are
+                // checked beside its own overlay.
                 for look in &layer.looks {
-                    if looks.files.iter().any(|file| file.name == look.file) {
-                        continue;
+                    match looks.files.iter().find(|file| file.name == look.file) {
+                        None => notices.push(Notice::LookMissing {
+                            file: layer.file.clone(),
+                            line: look.line,
+                            look: look.file.clone(),
+                        }),
+                        Some(file) => {
+                            if let Err(message) = &file.text {
+                                notices.push(Notice::LookUnreadable {
+                                    file: layer.file.clone(),
+                                    line: look.line,
+                                    look: look.file.clone(),
+                                    message: message.clone(),
+                                });
+                            }
+                        }
                     }
-                    notices.push(Notice::LookMissing {
-                        file: layer.file.clone(),
-                        line: look.line,
-                        look: look.file.clone(),
-                    });
                 }
             }
             let mut rows = file_rows
@@ -1074,7 +1097,10 @@ pub(crate) mod tests {
         std::fs::write(p.join("looks/jaesadark.txt"), "body bfn\nslot head 2 -\n").unwrap();
         i.rescan_overrides();
         assert_ne!(i.mods()[0].1, before);
-        assert_eq!(i.looks()[0].1[0].text, "body bfn\nslot head 2 -\n");
+        assert_eq!(
+            i.looks()[0].1[0].text.as_deref(),
+            Ok("body bfn\nslot head 2 -\n")
+        );
     }
 
     #[test]
@@ -1115,6 +1141,42 @@ pub(crate) mod tests {
             "{:?}",
             i.notices
         );
+    }
+
+    #[test]
+    fn a_look_whose_file_cannot_be_read_is_a_warning() {
+        let (d, mut i) = install(&[]);
+        let ov = d.0.join("override");
+        let p = ov.join("restyle");
+        std::fs::create_dir_all(p.join("records")).unwrap();
+        std::fs::create_dir_all(p.join("looks")).unwrap();
+        std::fs::write(p.join("mod.txt"), "id restyle\n").unwrap();
+        std::fs::write(p.join("records/x.txt"), "record npp.one\nlook bad.txt\n").unwrap();
+        // Not text, so `read_to_string` refuses it instead of reading "".
+        std::fs::write(p.join("looks/bad.txt"), [0xff, 0xfe]).unwrap();
+        i.set_override_dir(Some(ov));
+        assert!(
+            i.notices.iter().any(|n| matches!(
+                n,
+                Notice::LookUnreadable { file, line: 2, look, message }
+                    if look.as_str() == "bad.txt" && file.ends_with("x.txt") && !message.is_empty()
+            )),
+            "{:?}",
+            i.notices
+        );
+        assert!(
+            !i.notices
+                .iter()
+                .any(|n| matches!(n, Notice::LookMissing { .. })),
+            "the file is there; it just cannot be read: {:?}",
+            i.notices
+        );
+        let found = i
+            .notices
+            .iter()
+            .find(|n| matches!(n, Notice::LookUnreadable { .. }))
+            .unwrap();
+        assert!(found.is_warning(), "an unreadable restyle is to be fixed");
     }
 
     #[test]

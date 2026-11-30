@@ -318,10 +318,11 @@ so a mod that only restyles a face is a mod like any other. `Plan::build`
 carries the record's looks in load order and skips a stale file whole, the way
 it does the field edits. `swtor_world::looks::apply` wears them over a base
 appearance: a `look` names a file in its **own** package, so two mods may each
-own a `face.txt`, and a file that is missing or does not parse is reported at
-its `look` line and skipped, the rest still applying. `tor check` names a
-`look` whose file is not there (`LookMissing`), so a typo is caught before a
-run silently keeps the record's own look. What still waits is the
+own a `face.txt`, and a file that is missing, unreadable or does not parse is
+reported at its `look` line and skipped, the rest still applying. `tor check`
+names a `look` whose file is not there (`LookMissing`) or cannot be read
+(`LookUnreadable` — not text, or denied by its permissions), so a typo or a
+half-copied file is caught before a run silently keeps the record's own look. What still waits is the
 record reader: nothing decodes an `npp.` record's fields at run time yet, so no
 run wears a look.
 
