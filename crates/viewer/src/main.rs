@@ -178,7 +178,12 @@ fn ship_demo() {
 fn preset_path() -> std::path::PathBuf {
     let args: Vec<String> = std::env::args().collect();
     let env = std::env::var("OPENHERO_PRESET").ok();
-    swtor_world::preset::chosen(&args, env.as_deref(), swtor_world::preset::SHIP)
+    // A release started from a shortcut finds its preset beside the program.
+    swtor_world::preset::beside_program(swtor_world::preset::chosen(
+        &args,
+        env.as_deref(),
+        swtor_world::preset::SHIP,
+    ))
 }
 
 #[derive(Resource)]

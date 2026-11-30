@@ -40,9 +40,27 @@ pub const VIEWER_KEYS: [(&str, &str); 10] = [
 /// Keys only the headless probes read.
 pub const PROBE_KEYS: [&str; 2] = ["face", "outfit"];
 
-/// Where a demo's preset lives, from the repository's root.
+/// Where a demo's preset lives, from the repository's root or from the
+/// folder a release was unzipped into. The path is written with forward
+/// slashes, which Windows also accepts, so it prints the same everywhere.
 pub fn path(name: &str) -> PathBuf {
-    Path::new("data/demo").join(format!("{name}.txt"))
+    PathBuf::from(format!("data/demo/{name}.txt"))
+}
+
+/// A relative path that is not found from the current folder is looked
+/// for beside the running program instead. A release is often started
+/// from a desktop shortcut or a file manager, whose current folder is not
+/// the one the release was unzipped into. The path is returned unchanged
+/// when neither place has it, so the error names what was asked for.
+pub fn beside_program(path: PathBuf) -> PathBuf {
+    if path.is_absolute() || path.exists() {
+        return path;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&path)))
+        .filter(|found| found.exists())
+        .unwrap_or(path)
 }
 
 /// The preset a run reads: `--preset <path>` from its arguments, else the
@@ -279,5 +297,13 @@ mod tests {
     fn a_missing_file_names_the_path() {
         let error = Preset::read(Path::new("data/demo/no-such-demo.txt")).unwrap_err();
         assert!(error.starts_with("data/demo/no-such-demo.txt:"), "{error}");
+    }
+
+    #[test]
+    fn a_path_found_nowhere_is_left_as_asked() {
+        let asked = PathBuf::from("data/demo/no-such-demo.txt");
+        assert_eq!(beside_program(asked.clone()), asked);
+        // The default is written the same way on every platform.
+        assert_eq!(path(SHIP).to_string_lossy(), "data/demo/ship.txt");
     }
 }

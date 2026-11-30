@@ -124,7 +124,7 @@ pub struct Outcome {
 /// zero when every check passed, one when any did not, two when the request
 /// itself cannot run (no preset, no area, no folder).
 pub fn run(ask: Ask) -> i32 {
-    let preset = match Preset::read(&ask.preset) {
+    let preset = match Preset::read(&preset::beside_program(ask.preset.clone())) {
         Ok(preset) => preset,
         Err(error) => {
             eprintln!("{error}");
