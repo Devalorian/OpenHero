@@ -506,8 +506,12 @@ impl Material {
                     ],
                 };
                 Some(SurfaceRecolour {
-                    palette_map: recolour.palette_map,
-                    mask_map: recolour.mask_map?,
+                    // The install needs the whole path, not the KJK name: a
+                    // head's mask sits in `…\___psd` while its diffuse sits
+                    // in `…\___psd\modernization`, and every material that
+                    // shares `art\defaultassets\black` names it that way.
+                    palette_map: full_path(self.texture("PaletteMap")?),
+                    mask_map: full_path(self.texture("PaletteMaskMap")?),
                     palettes: recolour.palettes.each_ref().map(palette),
                     skin: self.is(&["SkinB"]),
                 })
@@ -704,7 +708,9 @@ impl Default for SurfaceMaps {
 /// `asset_odyssey::model::Recolour` has it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceRecolour {
+    /// The palette map, as the install path the `.mat` names.
     pub palette_map: String,
+    /// The mask map, as the install path the `.mat` names.
     pub mask_map: String,
     pub palettes: [SurfacePalette; 2],
     /// Skin's saturation rule (a `SkinB` material).
@@ -727,8 +733,10 @@ pub struct SurfacePalette {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MaterialLook {
     /// A tested material's cut-off. Its opacity is the RotationMap's red
-    /// channel, where 0 is opaque and 1 is see-through, so a texel is kept
-    /// where `1 - red` passes the cut-off.
+    /// channel read the other way round, where 0 is opaque and 1 is
+    /// see-through, so a texel is kept where `1 - red` passes the cut-off.
+    /// That direction is what four real materials require; see
+    /// `dds::with_opacity`.
     pub cut: Option<f32>,
     /// It is see-through by that opacity.
     pub blended: bool,
@@ -1026,8 +1034,16 @@ mod tests {
             .surface_maps()
             .recolour
             .unwrap();
-        assert_eq!(recolour.palette_map, "head_test_h");
-        assert_eq!(recolour.mask_map, "head_test_m");
+        // The surface keeps the path the `.mat` names, because that is
+        // the folder the file is in.
+        assert_eq!(
+            recolour.palette_map,
+            "resources/art/dynamic/head/texture/head_test_h.dds"
+        );
+        assert_eq!(
+            recolour.mask_map,
+            "resources/art/dynamic/head/texture/head_test_m.dds"
+        );
         assert!(recolour.skin);
         assert_eq!(recolour.palettes[0].hue, 0.1);
         assert_eq!(recolour.palettes[0].contrast, 0.4);

@@ -1,0 +1,29 @@
+[package]
+name = "looktool"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "A window for picking an NPC's look and saving it as a SWTOR Mod Manager mod"
+
+[dependencies]
+tor_vfs.workspace = true
+fmt_swtor.workspace = true
+# The models, the material library and the skeleton, without a window.
+swtor_world.workspace = true
+# The settings folder OpenHero already uses, for the last save's folder.
+input.workspace = true
+eframe = { version = "0.37", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
+# The same GL layer eframe draws the window with, so the preview can draw
+# into it with a paint callback. The version matches eframe's own.
+egui_glow = "0.37"
+
+[[bin]]
+name = "openhero-look"
+path = "src/main.rs"

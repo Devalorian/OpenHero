@@ -59,6 +59,17 @@ impl Files for tor_vfs::Install {
     }
 }
 
+/// Which of a material's maps to read: all of them, or only the diffuse and
+/// its opacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Maps {
+    All,
+    /// The diffuse and, when the material cuts or blends, its opacity. The
+    /// normal, gloss and palette maps are left unread, which is what a small
+    /// picture wants.
+    Diffuse,
+}
+
 /// How a material draws its surface's opacity.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Alpha {
@@ -134,6 +145,10 @@ pub struct Library {
     pub budget: usize,
     /// Diffuses recoloured from their material's palette.
     pub recoloured: usize,
+    /// SkinB materials left with the skin their texture was painted with:
+    /// the game fills a head's palette numbers from the character's own
+    /// skin colour, which this reader does not have.
+    pub skin_kept: usize,
     /// Recolourings that could not be applied because one of their maps is
     /// not in the install, by map path.
     pub palette_missing: BTreeSet<String>,
@@ -154,6 +169,7 @@ impl Default for Library {
             shrunk: 0,
             budget: TEXEL_BUDGET,
             recoloured: 0,
+            skin_kept: 0,
             palette_missing: BTreeSet::new(),
             missing: BTreeSet::new(),
             failed: BTreeSet::new(),
@@ -192,16 +208,35 @@ impl Library {
         path: &str,
         max_side: u32,
     ) -> Option<Arc<Resolved>> {
-        let key = format!("{max_side}:{}", path.to_ascii_lowercase());
+        self.capped_maps(files, path, max_side, Maps::All)
+    }
+
+    /// The same, saying which of a material's maps the caller will use.
+    /// A small picture needs only the diffuse: a head's 2048-texel palette
+    /// map and its rotation map cost far more than 64 texels can show.
+    pub fn capped_maps(
+        &mut self,
+        files: &dyn Files,
+        path: &str,
+        max_side: u32,
+        maps: Maps,
+    ) -> Option<Arc<Resolved>> {
+        let key = format!("{:?}:{max_side}:{}", maps, path.to_ascii_lowercase());
         if let Some(cached) = self.materials.get(&key) {
             return cached.clone();
         }
-        let made = self.read(files, path, max_side);
+        let made = self.read(files, path, max_side, maps);
         self.materials.insert(key, made.clone());
         made
     }
 
-    fn read(&mut self, files: &dyn Files, path: &str, max_side: u32) -> Option<Arc<Resolved>> {
+    fn read(
+        &mut self,
+        files: &dyn Files,
+        path: &str,
+        max_side: u32,
+        maps: Maps,
+    ) -> Option<Arc<Resolved>> {
         let bytes = match files.read(path) {
             None => {
                 self.missing.insert(path.to_string());
@@ -232,21 +267,42 @@ impl Library {
         let rotation = material
             .texture("RotationMap1")
             .or_else(|| material.texture("RotationMap"));
-        let normal =
-            rotation.and_then(|packed| self.normal(files, &mat::full_path(packed), max_side));
+        let all = maps == Maps::All;
+        let normal = all
+            .then(|| rotation.and_then(|packed| self.normal(files, &mat::full_path(packed), max_side)))
+            .flatten();
         let mut diffuse = material.diffuse().and_then(|diffuse| {
             let opacity = (look.cut.is_some() || look.blended)
                 .then(|| rotation.map(mat::full_path))
                 .flatten();
             self.diffuse(files, diffuse, opacity.as_deref(), max_side)
         });
-        let roughness = material
-            .texture("GlossMap")
-            .and_then(|gloss| self.roughness(files, &mat::full_path(gloss), max_side));
+        let roughness = all
+            .then(|| {
+                material
+                    .texture("GlossMap")
+                    .and_then(|gloss| self.roughness(files, &mat::full_path(gloss), max_side))
+            })
+            .flatten();
         // A recolourable material shifts its own diffuse with its palette,
         // so a head or a garment wears its hues rather than the flat colour
         // the texture was painted in.
-        let recolour = material.surface_maps().recolour;
+        // A picture that never shows a recolour does not pay for its maps.
+        let recolour = all
+            .then(|| material.surface_maps().recolour)
+            .flatten()
+            // A `SkinB` head takes its palette numbers from the character's
+            // own skin colour at run time, and every material in the install
+            // ships the neutral set instead. Applying the palette map there
+            // would paint every face the map's one flat tone, which is not
+            // what the game shows, so the skin stays as it was painted until
+            // the character's colour slot is read.
+            .filter(|settings| {
+                if settings.skin {
+                    self.skin_kept += 1;
+                }
+                !settings.skin
+            });
         let mut recoloured = false;
         // Read the palette against the diffuse before it is replaced, so a
         // material whose maps are missing keeps the texture's own colours.
@@ -468,6 +524,13 @@ impl Library {
                 self.recoloured
             ));
         }
+        if self.skin_kept > 0 {
+            let plural = if self.skin_kept == 1 { "" } else { "s" };
+            out.push_str(&format!(
+                "; {} skin material{plural} kept their painted skin, because a character's own colour is not read",
+                self.skin_kept
+            ));
+        }
         if !self.palette_missing.is_empty() {
             out.push_str(&format!(
                 "; {} palette maps not in the install, so those colours are the texture's own{}",
@@ -538,18 +601,33 @@ fn listed(items: &BTreeSet<String>) -> String {
     out
 }
 
-/// Where a recolouring's maps can be, nearest first: SWTOR keeps a
-/// palette map beside the diffuse it recolours, and the `.mat` only names
-/// its last part. [verify] that the sibling is the right folder on real
-/// heads and garments.
+/// Where a recolouring's map can be, nearest first. The `.mat` usually
+/// names the whole path, and that path is where the file is: a head's
+/// mask sits in `art\dynamic\player_character\head\texture\___psd` while
+/// its diffuse sits in `…\___psd\modernization`, and every material that
+/// shares a plain `art\defaultassets\black` names it that way. A map named
+/// with only its file still falls back to the diffuse's folder and then to
+/// `resources`.
+///
+/// Checked on a real install 11-30: the human head's mask and the
+/// defaultassets black both exist, and only the folder was wrong before.
 pub fn recolour_candidates(diffuse_path: &str, name: &str) -> Vec<String> {
-    let stem = name
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(name)
-        .to_ascii_lowercase();
-    let stem = stem.strip_suffix(".dds").unwrap_or(&stem).to_string();
+    let path = name
+        .to_ascii_lowercase()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_string();
+    let path = path.strip_prefix("resources/").unwrap_or(&path).to_string();
+    let path = path.strip_suffix(".dds").unwrap_or(&path).to_string();
+    let mut parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let Some(last) = parts.pop() else {
+        return vec![];
+    };
+    let stem = last.to_string();
     let mut out = vec![];
+    if !parts.is_empty() {
+        out.push(format!("resources/{}/{stem}.dds", parts.join("/")));
+    }
     let folder = diffuse_path
         .rsplit_once('/')
         .map(|(folder, _)| folder)
@@ -789,7 +867,7 @@ mod tests {
             ],
         )
         .replace("Uber", "Garment")
-        .replace("</Material>", "<input><semantic>palette1</semantic><type>vector4</type><value>0.5, 0, 0, 0</value></input></Material>");
+        .replace("</Material>", "<input><semantic>palette1</semantic><type>vector4</type><value>0.5, 0.5, 0, 1</value></input></Material>");
         let files = Map::new()
             .file("resources/art/a.mat", garment)
             .file("resources/art/x_d.dds", dds(2, 2, [255, 0, 0, 255]))
@@ -808,6 +886,69 @@ mod tests {
     }
 
     #[test]
+    fn skin_keeps_the_colour_it_was_painted_with() {
+        // A `SkinB` head's palette numbers come from the character's own
+        // skin colour, so the neutral numbers in the file would paint every
+        // face one flat tone. The skin is left as painted instead.
+        let head = mat(
+            "None",
+            &[
+                ("DiffuseMap", r"\art\x_d"),
+                ("PaletteMap", r"\art\x_pal"),
+                ("PaletteMaskMap", r"\art\x_pm"),
+            ],
+        )
+        .replace("Uber", "SkinB");
+        let files = Map::new()
+            .file("resources/art/a.mat", head)
+            .file("resources/art/x_d.dds", dds(2, 2, [255, 0, 0, 255]))
+            .file("resources/art/x_pal.dds", dds(1, 1, [0, 255, 0, 255]))
+            .file("resources/art/x_pm.dds", dds(1, 1, [255, 0, 0, 255]));
+        let mut library = Library::default();
+        let material = library.named(&files, r"\art\a").unwrap();
+        assert!(!material.recolour, "the palette was not applied");
+        let diffuse = material.diffuse.as_ref().unwrap();
+        assert_eq!(&diffuse.rgba[..4], &[255, 0, 0, 255]);
+        // Only the diffuse was read: the palette maps were never asked for.
+        assert_eq!(library.textures_read, 1);
+        assert_eq!(library.skin_kept, 1);
+        assert!(
+            library.report().contains("1 skin material kept their painted skin"),
+            "{}",
+            library.report()
+        );
+    }
+
+    #[test]
+    fn a_map_is_looked_for_in_the_folder_it_names() {
+        // A `.mat` value that already is an install path is used as it
+        // stands.
+        assert_eq!(
+            recolour_candidates(
+                "resources/art/dynamic/player_character/head/texture/___psd/modernization/head_d.dds",
+                "resources/art/defaultassets/black.dds"
+            )[0],
+            "resources/art/defaultassets/black.dds"
+        );
+        let head = recolour_candidates(
+            "resources/art/dynamic/player_character/head/texture/___psd/modernization/head_d.dds",
+            r"\art\dynamic\player_character\head\texture\___psd\head_human_non_a01c01_u_m",
+        );
+        assert_eq!(
+            head[0],
+            "resources/art/dynamic/player_character/head/texture/___psd/head_human_non_a01c01_u_m.dds"
+        );
+        assert_eq!(
+            recolour_candidates("resources/art/x_d.dds", r"art\defaultassets\black")[0],
+            "resources/art/defaultassets/black.dds"
+        );
+        // A name with no folder still tries beside the diffuse, then
+        // `resources`.
+        let bare = recolour_candidates("resources/art/x_d.dds", "black");
+        assert_eq!(bare, ["resources/art/black.dds", "resources/black.dds"]);
+    }
+
+    #[test]
     fn a_palette_with_a_missing_map_is_named_and_left_alone() {
         let garment = mat(
             "None",
@@ -818,7 +959,7 @@ mod tests {
             ],
         )
         .replace("Uber", "Garment")
-        .replace("</Material>", "<input><semantic>palette1</semantic><type>vector4</type><value>0.5, 0, 0, 0</value></input></Material>");
+        .replace("</Material>", "<input><semantic>palette1</semantic><type>vector4</type><value>0.5, 0.5, 0, 1</value></input></Material>");
         let files = Map::new()
             .file("resources/art/a.mat", garment)
             .file("resources/art/x_d.dds", dds(2, 2, [255, 0, 0, 255]))

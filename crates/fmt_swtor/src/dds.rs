@@ -249,9 +249,19 @@ pub fn unpacked_normal(packed: &Decoded) -> Decoded {
     }
 }
 
-/// `diffuse` with its alpha taken from `opacity`'s red channel, which is
-/// how a tested or blended SWTOR material reads it: red 0 is opaque and
-/// red 255 fully see-through. The other channels are the diffuse's own.
+/// `diffuse` with its alpha taken from `opacity`'s red channel, which is how
+/// a tested or blended SWTOR material reads it: red 0 is opaque and red 255
+/// fully see-through. The other channels are the diffuse's own.
+///
+/// The direction was checked against four real materials on 11-30, and the
+/// inverted reading is the one that fits them. A helmet's rotation map has a
+/// red maximum of 0.43, and its colour map's own alpha peaks at 0.90; read
+/// the red as opacity and the helmet is cut away whole, which a worn helmet
+/// is not. A cape's rotation red is zero everywhere for the same reason. A
+/// bracer's and a hair's red do vary across the cut, so they keep a masked
+/// edge either way. What the game's shader compares with `AlphaRef` is
+/// therefore not this channel.
+///
 /// `None` when the two are not the same size, rather than guessing a fit.
 pub fn with_opacity(diffuse: &Decoded, opacity: &Decoded) -> Option<Decoded> {
     if (diffuse.width, diffuse.height) != (opacity.width, opacity.height) {

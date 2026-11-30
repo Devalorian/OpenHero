@@ -165,7 +165,9 @@ impl Appearance {
                 }
                 other => return Err(format!("appearance slot is {other:?}")),
             };
-            slots.push(slot);
+            if let Some(slot) = slot {
+                slots.push(slot);
+            }
         }
         Ok(Self { body_type, slots })
     }
@@ -198,7 +200,17 @@ fn slot_type_number(value: &Value) -> Option<String> {
 
 /// One slot entry. `key` is the slot map's key for it, used when the entry
 /// does not name its own slot type.
-fn read_slot(fields: &[Field], key: Option<&Value>, lookup: &dyn Names) -> Result<Slot, String> {
+///
+/// A slot with no model id is not a mesh slot: the game stores a colour
+/// slot (`age`, `skincolor`, `eyecolor`, `complexion`, `haircolor`) with a
+/// hue and nothing to draw, and a body type leaves some slots empty on
+/// purpose. Such an entry answers `None` rather than failing the record,
+/// because one empty slot must not cost the look every other slot it has.
+fn read_slot(
+    fields: &[Field],
+    key: Option<&Value>,
+    lookup: &dyn Names,
+) -> Result<Option<Slot>, String> {
     let stored = field(fields, SLOT_TYPE).or(key);
     let slot = match stored {
         Some(value) if slot_type_number(value).is_some() => slot_type_number(value).unwrap(),
@@ -211,10 +223,13 @@ fn read_slot(fields: &[Field], key: Option<&Value>, lookup: &dyn Names) -> Resul
         }
         None => return Err("slot has no type".to_string()),
     };
-    let model = field(fields, SLOT_MODEL)
-        .and_then(number)
-        .and_then(u32_of)
-        .ok_or_else(|| format!("slot {slot} has no model id"))?;
+    let Some(model) = field(fields, SLOT_MODEL).and_then(number).and_then(u32_of) else {
+        return Ok(None);
+    };
+    // Model 0 is the game's "nothing here", the same as no model at all.
+    if model == 0 {
+        return Ok(None);
+    }
     let material = field(fields, SLOT_MATERIAL)
         .and_then(number)
         .and_then(u32_of);
@@ -222,12 +237,12 @@ fn read_slot(fields: &[Field], key: Option<&Value>, lookup: &dyn Names) -> Resul
         .and_then(list)
         .map(|items| items.iter().filter_map(number).filter_map(u32_of).collect())
         .unwrap_or_default();
-    Ok(Slot {
+    Ok(Some(Slot {
         slot,
         model,
         material,
         attachments,
-    })
+    }))
 }
 
 /// A slot type's name without its `appSlot` prefix and separators, lower
@@ -531,7 +546,7 @@ pub fn head_from(appearance: &Appearance, index: &Index) -> Result<Head, String>
     let attachments = slot
         .attachments
         .iter()
-        .filter_map(|id| index.mesh(*id))
+        .filter_map(|id| index.extra(*id))
         .collect();
     Ok(Head {
         body_type: appearance.body_type.clone(),
@@ -553,6 +568,11 @@ pub struct Part {
     pub mesh: String,
     /// The slot's material, an install path, when its index names one.
     pub material: Option<String>,
+    /// Materials the model swaps in for its own, by the model's material
+    /// index, as install paths. A head keeps its eyes this way: the eyes
+    /// are a group of the head's own faces, and the head's material does
+    /// not draw them.
+    pub overrides: Vec<(i32, String)>,
     /// Attachment meshes, install paths.
     pub attachments: Vec<String>,
 }
@@ -613,10 +633,15 @@ fn part_from(slot: &Slot, index: &Index, body_type: &str) -> Result<Part, String
         model: slot.model,
         mesh: fill(mesh),
         material: index.material(slot.model, slot.material).map(fill),
+        overrides: index
+            .overrides(slot.model)
+            .into_iter()
+            .map(|(at, path)| (at, fill(path)))
+            .collect(),
         attachments: slot
             .attachments
             .iter()
-            .filter_map(|id| index.mesh(*id))
+            .filter_map(|id| index.extra(*id))
             .map(fill)
             .collect(),
     })
@@ -632,6 +657,9 @@ pub struct IndexEntry {
     /// Material index and file, relative to the index's folder. The file
     /// is empty when the entry names a material index but no `.mat`.
     pub materials: Vec<(u32, String)>,
+    /// Materials the model swaps in for one of its own, by the model's own
+    /// material index, as files relative to the index's folder.
+    pub overrides: Vec<(i32, String)>,
 }
 
 /// An `art/dynamic/<slot>/index.xml`: model ids to meshes and materials.
@@ -641,6 +669,12 @@ pub struct Index {
     /// (`resources/art/dynamic/head`).
     pub folder: String,
     pub entries: Vec<IndexEntry>,
+    /// The extra pieces an asset can wear, by the id an appearance's slot
+    /// names them with: a chest's hood, backpack and shoulder plates. They
+    /// are written as `<Attachment id="…" filename="…">` under the asset
+    /// they belong to, not as models of their own, which is why an index's
+    /// entries never answer for them.
+    pub attachments: Vec<(u32, String)>,
 }
 
 impl Index {
@@ -657,7 +691,34 @@ impl Index {
                 entries.push(entry);
             }
         }
-        Ok(Self { folder, entries })
+        let mut attachments = vec![];
+        attachment_attributes(&root, &mut attachments);
+        // An asset's attachment list is written under every asset that can
+        // take it, so the same id arrives more than once.
+        let mut seen = std::collections::HashSet::new();
+        attachments.retain(|(id, _)| seen.insert(*id));
+        Ok(Self {
+            folder,
+            entries,
+            attachments,
+        })
+    }
+
+    /// The install path of an attachment piece: what a slot's attachment id
+    /// names. `None` when the index has no such id.
+    pub fn attachment(&self, id: u32) -> Option<String> {
+        let file = self
+            .attachments
+            .iter()
+            .find(|(at, _)| *at == id)
+            .map(|(_, file)| file)?;
+        Some(path(&self.folder, file))
+    }
+
+    /// An attachment's install path, or a model's: older indexes keep their
+    /// extra pieces among the models, and an appearance does not say which.
+    pub fn extra(&self, id: u32) -> Option<String> {
+        self.attachment(id).or_else(|| self.mesh(id))
     }
 
     pub fn entry(&self, model: u32) -> Option<&IndexEntry> {
@@ -673,6 +734,19 @@ impl Index {
     pub fn mesh(&self, model: u32) -> Option<String> {
         let entry = self.entry(model)?;
         Some(path(&self.folder, &entry.mesh))
+    }
+
+    /// The materials a model swaps in for its own, by the model's material
+    /// index, as install paths.
+    pub fn overrides(&self, model: u32) -> Vec<(i32, String)> {
+        let Some(entry) = self.entry(model) else {
+            return vec![];
+        };
+        entry
+            .overrides
+            .iter()
+            .map(|(at, file)| (*at, path(&self.folder, file)))
+            .collect()
     }
 
     /// The install path of a model's material: the one with `index`, or the
@@ -726,10 +800,13 @@ fn collect<'a>(
             if materials.is_empty() {
                 materials_below(ancestor, &mut materials);
             }
+            let mut overrides = vec![];
+            material_overrides(ancestor, &mut overrides);
             out.push(IndexEntry {
                 model,
                 mesh: own.to_string(),
                 materials,
+                overrides,
             });
             return;
         }
@@ -742,9 +819,45 @@ fn collect<'a>(
     ancestors.pop();
 }
 
+/// Every `<Attachment id="…" filename="…">` below an element: a piece an
+/// asset can add, such as a chest's hood or its backpack. The id is what an
+/// appearance's slot names in its attachment list.
+fn attachment_attributes(element: &crate::mat::Element, out: &mut Vec<(u32, String)>) {
+    for child in &element.children {
+        if child.name.eq_ignore_ascii_case("Attachment")
+            && let (Some(id), Some(file)) =
+                (child.attribute("id"), child.attribute("filename"))
+            && let Ok(id) = id.trim().parse::<u32>()
+        {
+            out.push((id, file.trim().to_string()));
+        }
+        attachment_attributes(child, out);
+    }
+}
+
+/// Every `<MaterialOverride index="…" filename="…">` below an element:
+/// a material the model swaps in for one of its own. A head keeps its eyes
+/// this way, so without these the eye group is drawn with the skin. The
+/// index is a material index of the model, or -1 for the group the model
+/// calls `defaultMirror`: a head keeps its eyeballs there, and a creature a
+/// second skin. 2,481 of the head index's overrides use -1 and 1,464 name
+/// index 1, and the creature index uses -1 125 times.
+fn material_overrides(element: &crate::mat::Element, out: &mut Vec<(i32, String)>) {
+    for child in &element.children {
+        if child.name.eq_ignore_ascii_case("MaterialOverride")
+            && let (Some(index), Some(file)) =
+                (child.attribute("index"), child.attribute("filename"))
+            && let Ok(index) = index.trim().parse::<i32>()
+        {
+            out.push((index, file.trim().to_string()));
+        }
+        material_overrides(child, out);
+    }
+}
+
 /// Every `<Material id="…" filename="…">` below an element, in order. A
-/// material's `MaterialOverrides` (the eye material a head swaps in) are
-/// not materials of the model and are left out.
+/// material's `MaterialOverrides` are not materials of the model and are
+/// left out.
 fn material_attributes(element: &crate::mat::Element, out: &mut Vec<(u32, String)>) {
     for child in &element.children {
         if child.name.eq_ignore_ascii_case("MaterialOverrides") {
@@ -897,6 +1010,26 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_with_no_model_id_is_left_out_rather_than_failing_the_look() {
+        // The game stores skin colour as a slot with a hue and no mesh.
+        let colour = Value::Object(vec![
+            field(SLOT_TYPE, Value::Ref(7)),
+            field(0x4000_0009_0000_0001, Value::Int(3)),
+        ]);
+        let npp = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                field(BODY_TYPE, Value::Str("bfn".into())),
+                field(SLOT_LIST, Value::List(vec![colour, slot_entry()])),
+            ],
+        };
+        let a = Appearance::read(&npp, &Named).unwrap();
+        assert_eq!(a.slots.len(), 1, "{:?}", a.slots);
+        assert_eq!(a.head().unwrap().model, 1_000_970);
+    }
+
+    #[test]
     fn a_missing_material_index_is_no_material() {
         let entry = Value::Object(vec![
             field(SLOT_TYPE, Value::Ref(7)),
@@ -1040,6 +1173,62 @@ mod tests {
         assert_eq!(
             head.attachments,
             ["resources/art/dynamic/head/hair_human_bfn_a01.gr2"]
+        );
+    }
+
+    #[test]
+    fn an_index_keeps_the_attachment_pieces_a_slot_can_wear() {
+        // A chest index writes its hood as an attachment, not as a model of
+        // its own, and an appearance's slot names it by that id.
+        let index = Index::read(
+            "resources/art/dynamic/chest",
+            r#"<Assets><Asset>
+                 <ID>1</ID>
+                 <BaseFile>/art/dynamic/chest/model/chest_a_[bt].gr2</BaseFile>
+                 <Attachments>
+                   <Attachment id="7" filename="/art/dynamic/chest/model/chest_a_[bt]_hood.gr2" />
+                 </Attachments>
+               </Asset></Assets>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            index.attachment(7).as_deref(),
+            Some("resources/art/dynamic/chest/model/chest_a_[bt]_hood.gr2")
+        );
+        // The id is not a model, so the model lookup still knows nothing.
+        assert_eq!(index.mesh(7), None);
+        // But the one lookup an appearance makes finds it either way.
+        assert_eq!(index.extra(7), index.attachment(7));
+        assert_eq!(index.attachment(8), None);
+    }
+
+    #[test]
+    fn a_slot_draws_the_attachment_its_index_names() {
+        let index = Index::read(
+            "resources/art/dynamic/chest",
+            r#"<Assets><Asset>
+                 <ID>1</ID>
+                 <BaseFile>/art/dynamic/chest/model/chest_a_[bt].gr2</BaseFile>
+                 <Attachments>
+                   <Attachment id="7" filename="/art/dynamic/chest/model/chest_a_[bt]_hood.gr2" />
+                 </Attachments>
+               </Asset></Assets>"#,
+        )
+        .unwrap();
+        let a = Appearance {
+            body_type: "bmn".into(),
+            slots: vec![Slot {
+                slot: "chest".into(),
+                model: 1,
+                material: None,
+                attachments: vec![7],
+            }],
+        };
+        let outfit = outfit_from(&a, &[index]);
+        assert_eq!(outfit.unresolved, Vec::<String>::new());
+        assert_eq!(
+            outfit.parts[0].attachments,
+            ["resources/art/dynamic/chest/model/chest_a_bmn_hood.gr2"]
         );
     }
 
@@ -1325,6 +1514,29 @@ mod tests {
             Some("resources/art/shaders/materials/head_human_caucasian_a04c01_f.mat")
         );
         assert_eq!(index.entry(1024446).unwrap().materials.len(), 2);
+    }
+
+    #[test]
+    fn an_override_with_index_minus_one_is_kept() {
+        // The short form a head uses for its eyeballs: -1, not a material
+        // index. Nearly half the head index's overrides are written so.
+        let xml = r#"<Assets><Asset><ID>2661577</ID>
+            <BaseFile>/art/dynamic/head/model/head_bothan_bmn_a01.gr2</BaseFile>
+            <Materials>
+              <Material id="2661564" name="head bothan" filename="/art/shaders/materials/head_bothan_bmn_a01_v01.mat">
+                <MaterialOverrides>
+                  <MaterialOverride index="-1" filename="/art/shaders/materials/eye_chagrian_non_a01_c01.mat" />
+                </MaterialOverrides>
+              </Material>
+            </Materials></Asset></Assets>"#;
+        let index = Index::read("resources/art/dynamic/head", xml).unwrap();
+        assert_eq!(
+            index.overrides(2661577),
+            vec![(
+                -1,
+                "resources/art/shaders/materials/eye_chagrian_non_a01_c01.mat".to_string()
+            )]
+        );
     }
 
     /// The live game's `npp.` layout: a map from slot type numbers to lists

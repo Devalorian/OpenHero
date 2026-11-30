@@ -5,9 +5,10 @@
 //! Two ways in: one material by name or path, or `--area` for every
 //! recolourable material an area places, one line each, with the ones whose
 //! numbers look wrong named at the end. Both print each part of the model
-//! rather than a verdict — the numbers as offsets, red and blue for the two
-//! palettes, the palette map read left to right — because each is a guess read
-//! off KJK's field names. Nothing here needs a window or a GPU.
+//! rather than a verdict — the numbers as offsets, the mask's red and green for
+//! the amount and the palette, the palette map's colours across its width —
+//! because each is a step of the game's own `SkinB` pixel shader. Nothing here
+//! needs a window or a GPU.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -160,7 +161,7 @@ fn sweep_report(sweeps: &[Sweep], named: usize, unnamed: usize, all: bool) -> St
     ));
     if doubtful.is_empty() {
         lines.push(
-            "no recolourable material raises a doubt: each mask covers some texels and reads red and blue, and each palette either shifts or takes a palette map".to_string(),
+            "no recolourable material raises a doubt: each mask covers some texels and reads red and green, and each palette either shifts or takes a palette map".to_string(),
         );
     } else {
         lines.push(String::new());
@@ -191,7 +192,7 @@ fn sweep_report(sweeps: &[Sweep], named: usize, unnamed: usize, all: bool) -> St
     }
     lines.push(String::new());
     lines.push(
-        "[verify] the palette's numbers as offsets, the mask's red and blue, and the palette map's left-to-right order are read from KJK's field names, not from a decoded shader."
+        "[verify] the palette's neutral numbers are read from KJK's field names; the mask's red and green, the palette choice, and the palette map's uv and level of detail are read from the game's own SkinB pixel shader in shaders.bin."
             .to_string(),
     );
     lines.join("\n")
@@ -257,7 +258,7 @@ impl Sweep {
         let doubtful = self.doubtful();
         if doubtful.is_empty() {
             lines.push(format!(
-                "none of the {} recolourable materials raise a doubt: each mask covers some texels and reads red and blue, and each palette either shifts or takes a palette map",
+                "none of the {} recolourable materials raise a doubt: each mask covers some texels and reads red and green, and each palette either shifts or takes a palette map",
                 self.recolourable.len()
             ));
         } else {
@@ -276,7 +277,7 @@ impl Sweep {
         }
         lines.push(String::new());
         lines.push(
-            "[verify] the palette's numbers as offsets, the mask's red and blue, and the palette map's left-to-right order are read from KJK's field names, not from a decoded shader."
+            "[verify] the palette's neutral numbers are read from KJK's field names; the mask's red and green, the palette choice, and the palette map's uv and level of detail are read from the game's own SkinB pixel shader in shaders.bin."
                 .to_string(),
         );
         lines.join("\n")
@@ -425,7 +426,7 @@ impl One {
                 })
                 .collect();
             lines.push(format!(
-                "  palette map {width}x{height}, left to right: {}",
+                "  palette map {width}x{height}, across its width: {}",
                 colours.join(", ")
             ));
         }
@@ -469,7 +470,7 @@ impl One {
         }
         lines.push(self.doubts_line());
         lines.push(
-            "  [verify] the palette's numbers as offsets, the mask's red and blue, and the palette map's left-to-right order are read from KJK's field names, not from a decoded shader."
+            "  [verify] the palette's neutral numbers are read from KJK's field names; the mask's red and green, the palette choice, and the palette map's uv and level of detail are read from the game's own SkinB pixel shader in shaders.bin."
                 .to_string(),
         );
         lines.join("\n")
@@ -531,7 +532,7 @@ impl One {
     fn doubts_line(&self) -> String {
         let doubts = self.doubts();
         if doubts.is_empty() {
-            "  no doubt: the mask applies, reads red and blue, and the palettes shift".to_string()
+            "  no doubt: the mask applies, reads red and green, and the palettes shift".to_string()
         } else {
             format!("  to look at: {}", doubts.join("; "))
         }
@@ -706,8 +707,8 @@ mod tests {
   <input><semantic>DiffuseMap</semantic><type>texture</type><value>\art\x_d</value></input>
   <input><semantic>PaletteMap</semantic><type>texture</type><value>\art\x_h</value></input>
   <input><semantic>PaletteMaskMap</semantic><type>texture</type><value>\art\x_m</value></input>
-  <input><semantic>palette1</semantic><type>vector4</type><value>0, 0, 0, 0</value></input>
-  <input><semantic>palette2</semantic><type>vector4</type><value>0.5, 0, 0, 0</value></input>
+  <input><semantic>palette1</semantic><type>vector4</type><value>0, 0.5, 0, 1</value></input>
+  <input><semantic>palette2</semantic><type>vector4</type><value>0.5, 0.5, 0, 1</value></input>
 </Material>";
 
     fn installed() -> Map {
@@ -715,7 +716,9 @@ mod tests {
             .file("resources/art/x.mat", RECOLOURABLE)
             .file("resources/art/x_d.dds", dds(2, 2, [255, 0, 0, 255]))
             .file("resources/art/x_h.dds", dds(2, 1, [255, 0, 0, 255]))
-            .file("resources/art/x_m.dds", dds(1, 1, [0, 0, 255, 255]))
+            // The mask's green picks the second palette, whose hue is half a
+            // turn: the red texture comes out cyan.
+            .file("resources/art/x_m.dds", dds(1, 1, [0, 255, 0, 255]))
     }
 
     #[test]
@@ -759,25 +762,25 @@ mod tests {
 resources/art/x.mat
   shader: Garment
   recolourable
-  palette 1: hue +0.0000 turns, saturation +0.0000, brightness +0.0000, contrast +0.0000
+  palette 1: hue +0.0000 turns, saturation +0.5000, brightness +0.0000, contrast +1.0000
              specular [1.0, 1.0, 1.0], metallic specular [1.0, 1.0, 1.0]
-  palette 2: hue +0.5000 turns, saturation +0.0000, brightness +0.0000, contrast +0.0000
+  palette 2: hue +0.5000 turns, saturation +0.5000, brightness +0.0000, contrast +1.0000
              specular [1.0, 1.0, 1.0], metallic specular [1.0, 1.0, 1.0]
   diffuse: resources/art/x_d.dds
   palette map: resources/art/x_h.dds (2x1)
   mask map: resources/art/x_m.dds (1x1)
-  palette map 2x1, left to right: 0.00: rgb(255,0,0) hue 0°, 0.25: rgb(255,0,0) hue 0°, 0.50: rgb(255,0,0) hue 0°, 0.75: rgb(255,0,0) hue 0°, 1.00: rgb(255,0,0) hue 0°
+  palette map 2x1, across its width: 0.00: rgb(255,0,0) hue 0°, 0.25: rgb(255,0,0) hue 0°, 0.50: rgb(255,0,0) hue 0°, 0.75: rgb(255,0,0) hue 0°, 1.00: rgb(255,0,0) hue 0°
   diffuse 2x2, mask 1x1
-  mask channels, min/mean/max: r 0/0/0, g 0/0/0, b 255/255/255, a 255/255/255
+  mask channels, min/mean/max: r 0/0/0, g 255/255/255, b 0/0/0, a 255/255/255
   palette 1 covers 0 texels (0.0%)
   palette 2 covers 4 texels (100.0%)
   mean hue of the covered texels: 0° -> 180°
-    (0,0) mask [0, 0, 255, 255] rgb [255, 0, 0] -> [0, 255, 255]
-    (1,0) mask [0, 0, 255, 255] rgb [255, 0, 0] -> [0, 255, 255]
-    (0,1) mask [0, 0, 255, 255] rgb [255, 0, 0] -> [0, 255, 255]
-    (1,1) mask [0, 0, 255, 255] rgb [255, 0, 0] -> [0, 255, 255]
+    (0,0) mask [0, 255, 0, 255] rgb [255, 0, 0] -> [0, 255, 255]
+    (1,0) mask [0, 255, 0, 255] rgb [255, 0, 0] -> [0, 255, 255]
+    (0,1) mask [0, 255, 0, 255] rgb [255, 0, 0] -> [0, 255, 255]
+    (1,1) mask [0, 255, 0, 255] rgb [255, 0, 0] -> [0, 255, 255]
   to look at: mask covers every texel
-  [verify] the palette's numbers as offsets, the mask's red and blue, and the palette map's left-to-right order are read from KJK's field names, not from a decoded shader.";
+  [verify] the palette's neutral numbers are read from KJK's field names; the mask's red and green, the palette choice, and the palette map's uv and level of detail are read from the game's own SkinB pixel shader in shaders.bin.";
 
     #[test]
     fn the_dump_of_a_recolourable_material_is_pinned() {
@@ -845,7 +848,7 @@ resources/art/x.mat  Garment  mask 1x1  covers 0%/100%  hue 0° -> 180°  [mask 
 1 not read:
   resources/art/gone.mat: not in the install
 
-[verify] the palette's numbers as offsets, the mask's red and blue, and the palette map's left-to-right order are read from KJK's field names, not from a decoded shader.";
+[verify] the palette's neutral numbers are read from KJK's field names; the mask's red and green, the palette choice, and the palette map's uv and level of detail are read from the game's own SkinB pixel shader in shaders.bin.";
 
     /// `tor palette --areas` for one readable area (with the same material)
     /// and one area that could not be read.
@@ -862,7 +865,7 @@ resources/art/x.mat  Garment  mask 1x1  covers 0%/100%  hue 0° -> 180°  [mask 
 1 not read:
   4611686051284476034: no area.dat
 
-[verify] the palette's numbers as offsets, the mask's red and blue, and the palette map's left-to-right order are read from KJK's field names, not from a decoded shader.";
+[verify] the palette's neutral numbers are read from KJK's field names; the mask's red and green, the palette choice, and the palette map's uv and level of detail are read from the game's own SkinB pixel shader in shaders.bin.";
 
     #[test]
     fn the_area_report_is_pinned() {
@@ -874,7 +877,7 @@ resources/art/x.mat  Garment  mask 1x1  covers 0%/100%  hue 0° -> 180°  [mask 
         // The dump already ends with its verify line; an area printed with
         // `--all` leaves a blank line after it, then the doubts' own blank.
         let expected = format!(
-            "4611686051284476033: 1 materials placed, 1 recolourable, 2 not\n{DUMP}\n\n\n1 to look at:\n  resources/art/x.mat  mask covers every texel\n\n1 not read:\n  resources/art/gone.mat: not in the install\n\n[verify] the palette's numbers as offsets, the mask's red and blue, and the palette map's left-to-right order are read from KJK's field names, not from a decoded shader."
+            "4611686051284476033: 1 materials placed, 1 recolourable, 2 not\n{DUMP}\n\n\n1 to look at:\n  resources/art/x.mat  mask covers every texel\n\n1 not read:\n  resources/art/gone.mat: not in the install\n\n[verify] the palette's neutral numbers are read from KJK's field names; the mask's red and green, the palette choice, and the palette map's uv and level of detail are read from the game's own SkinB pixel shader in shaders.bin."
         );
         assert_eq!(one_area().report(true), expected);
     }
