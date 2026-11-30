@@ -366,7 +366,9 @@ hook, not with the parser. Every row that says **planned** is a shape the
 code is written to emit, not one it emits yet: those four, and
 `PackageConflict` (section 3). The reader's own archive notices
 (`UnknownArchiveVersion`, `Unreadable`, `Incomplete`) are about the install
-rather than a mod, so they are not repeated here.
+rather than a mod, and the loose files outside a package
+(`OverrideAmbiguous`, `OverrideUnmatched`) are about the override folder
+rather than a package, so neither is repeated here.
 
 | notice | when |
 |---|---|
