@@ -162,8 +162,9 @@ last.
 and dead zone, invert look, and rebinding: pick a row and press the new key
 or button (hold the left trigger first for a pad chord). Settings are saved
 as editable text files in OpenHero's settings folder (`OPENHERO_SETTINGS`,
-else `%APPDATA%\OpenHero\settings`, `~/Library/Application Support/OpenHero/settings`
-or `~/.local/share/OpenHero/settings`).
+else `%APPDATA%\OpenHero\settings`, `~/Library/Application Support/OpenHero/settings`,
+or `$XDG_DATA_HOME/OpenHero/settings` — or `~/.local/share/OpenHero/settings`
+without `XDG_DATA_HOME`).
 
 ![Options screen](docs/images/viewer-options.png)
 
@@ -350,7 +351,7 @@ own, as an `Override` folder does in older BioWare games. The folder is
 
 - Windows: `%APPDATA%\OpenHero\override`
 - macOS: `~/Library/Application Support/OpenHero/override`
-- Linux: `~/.local/share/OpenHero/override`
+- Linux: `$XDG_DATA_HOME/OpenHero/override`, else `~/.local/share/OpenHero/override`
 
 A file can say what it replaces in three ways:
 
