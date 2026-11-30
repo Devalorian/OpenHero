@@ -39,7 +39,8 @@ pub fn area_models(
         .ok_or("area.dat is not in the install")?
         .map_err(|e| e.to_string())?;
     let area = area::read_area(&bytes).map_err(|e| e.to_string())?;
-    let mut cache: std::collections::HashMap<u64, Option<Rc<gr2::Model>>> = Default::default();
+    let mut cache: std::collections::HashMap<u64, Result<Rc<gr2::Model>, String>> =
+        Default::default();
     let (mut placed, mut problems) = (vec![], vec![]);
     for room in &area.rooms {
         let Some(Ok(bytes)) = install.read(&format!("{base}/{room}.dat")) else {
@@ -59,17 +60,28 @@ pub fn area_models(
             if !path.ends_with(".gr2") {
                 continue;
             }
+            // A model that cannot be had keeps the reason why. A file
+            // missing from the install and a file the reader cannot parse
+            // are different problems, and only the second is ours to fix.
             let model = cache
                 .entry(inst.asset)
                 .or_insert_with(|| {
                     let file = format!("/resources{}", path.replace('\\', "/"));
-                    let bytes = install.read(&file)?.ok()?;
-                    gr2::read(&bytes).ok().map(Rc::new)
+                    match install.read(&file) {
+                        None => Err(format!("not in the install: {path}")),
+                        Some(Err(error)) => Err(format!("{path}: {error}")),
+                        Some(Ok(bytes)) => gr2::read(&bytes)
+                            .map(Rc::new)
+                            .map_err(|error| format!("{path}: could not be read ({error})")),
+                    }
                 })
                 .clone();
-            let Some(model) = model else {
-                problems.push(format!("not in the install: {path}"));
-                continue;
+            let model = match model {
+                Ok(model) => model,
+                Err(problem) => {
+                    problems.push(problem);
+                    continue;
+                }
             };
             let p = inst.position().unwrap_or([0.0; 3]);
             placed.push(Placed {

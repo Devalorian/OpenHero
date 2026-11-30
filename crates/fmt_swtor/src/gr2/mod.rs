@@ -1,7 +1,41 @@
 //! `.gr2` models and skeletons, SWTOR's own geometry container (magic
-//! `GAWB`: "BioWare Austin Geometry", version 4.3; not the Granny SDK's
-//! format of the same extension). Written from the SWTOR Slicers wiki's
-//! "GR2 File Structure" notes, in our own words.
+//! `GAWB`, "BioWare Austin Geometry"; not the Granny SDK's format of the
+//! same extension). Two versions are read.
+//!
+//! **Version 5.3** is what the live game ships: every one of the 133,111
+//! `.gr2` files in a 2026 install is 5.3. It is version 4.3 (below) with
+//! eight-byte offsets, and was worked out from real files:
+//!
+//! ```text
+//! 0x00 "GAWB" | u32 5 | u32 3 | u32 offset of the BNRY section
+//! 0x10 u32 cached offset count | u32 kind | u16 meshes | u16 materials
+//!      u16 bones | u16 attachments
+//! 0x20 bounding box minimum (4 floats) | 0x30 maximum (4 floats)
+//! 0x50 u64 offsets: cached offsets | meshes | material names | bones | attachments
+//! ```
+//!
+//! - **Mesh** (64 bytes): u64 name offset, a float, u16 pieces at 0x0C,
+//!   u16 used bones, u16 flags, u16 unknown, u16 vertex size, u32
+//!   vertices at 0x18, u32 indices, then u64 offsets of its vertices,
+//!   pieces, indices and bone list from 0x20.
+//! - **Vertex**: the mesh's flags say which parts it holds (see [`flags`]),
+//!   so two meshes with 32-byte vertices can be laid out differently: one
+//!   skinned, one static with three UV sets.
+//! - **Material names**, **bone-list rows** (32 bytes), **skeleton bones**
+//!   (144 bytes: name, parent, four bytes of padding, the two matrices) and
+//!   **attachments** (80 bytes) all hold u64 name offsets.
+//!
+//! Checked on real 5.3 files, sampled from every archive: props, collision
+//! meshes, creatures, armour, waving banners and skeletons. On skinned
+//! vertices the weights sum to 255 and the bone indices stay inside the
+//! mesh's bone list; normals are unit length; the bone matrices give back
+//! the stored inverse bind matrices. Where a mesh has both a second and a
+//! third UV set, the two hold the same values in the hundreds, so they are
+//! likely a projected coordinate rather than a texture UV ([verify]).
+//!
+//! **Version 4.3** is what the SWTOR Slicers wiki's "GR2 File Structure"
+//! notes describe, written here in our own words. No real file of it is
+//! left in the game, so it is kept for the tests and for older copies.
 //!
 //! All offsets are from the start of the file; strings are zero-terminated.
 //!
@@ -313,6 +347,17 @@ impl R<'_> {
     fn i32(&self, at: usize) -> Result<i32, Error> {
         Ok(self.u32(at)? as i32)
     }
+    fn u64(&self, at: usize) -> Result<u64, Error> {
+        Ok(u64::from_le_bytes(self.bytes(at, 8)?.try_into().unwrap()))
+    }
+    /// A file offset: four bytes in version 4.3, eight in version 5.3.
+    fn offset(&self, at: usize, wide: bool) -> Result<usize, Error> {
+        if wide {
+            usize::try_from(self.u64(at)?).map_err(|_| Error::Short { at })
+        } else {
+            Ok(self.u32(at)? as usize)
+        }
+    }
     fn f32(&self, at: usize) -> Result<f32, Error> {
         Ok(f32::from_bits(self.u32(at)?))
     }
@@ -435,6 +480,10 @@ impl Model {
 
 /// The parts of a `.gr2`'s header both readers need.
 struct Header {
+    /// Version 5.3: every offset in the file is eight bytes, and the
+    /// records that hold offsets are laid out for that (see the module
+    /// notes). Version 4.3 uses four-byte offsets.
+    wide: bool,
     kind: Kind,
     meshes: usize,
     materials: usize,
@@ -452,10 +501,20 @@ fn header(r: &R) -> Result<Header, Error> {
         return Err(Error::BadMagic);
     }
     let (major, minor) = (r.u32(4)?, r.u32(8)?);
-    if (major, minor) != (4, 3) {
-        return Err(Error::Version(major, minor));
-    }
+    let wide = match (major, minor) {
+        (4, 3) => false,
+        (5, 3) => true,
+        _ => return Err(Error::Version(major, minor)),
+    };
+    // Version 5.3 moved the bounding box up to 0x20 and made the five
+    // table offsets eight bytes each, starting at 0x50.
+    let (bounds_at, offsets_at, step) = if wide {
+        (0x20, 0x58, 8)
+    } else {
+        (0x30, 0x54, 4)
+    };
     Ok(Header {
+        wide,
         kind: match r.u32(0x14)? {
             0 => Kind::Model,
             1 => Kind::Cloth,
@@ -466,11 +525,11 @@ fn header(r: &R) -> Result<Header, Error> {
         materials: r.u16(0x1A)? as usize,
         bones: r.u16(0x1C)? as usize,
         attachments: r.u16(0x1E)? as usize,
-        bounds: r.bounds(0x30)?,
-        mesh_at: r.u32(0x54)? as usize,
-        material_at: r.u32(0x58)? as usize,
-        bones_at: r.u32(0x5C)? as usize,
-        attach_at: r.u32(0x60)? as usize,
+        bounds: r.bounds(bounds_at)?,
+        mesh_at: r.offset(offsets_at, wide)?,
+        material_at: r.offset(offsets_at + step, wide)?,
+        bones_at: r.offset(offsets_at + 2 * step, wide)?,
+        attach_at: r.offset(offsets_at + 3 * step, wide)?,
     })
 }
 
@@ -486,7 +545,8 @@ pub fn materials(file: &[u8]) -> Result<Vec<String>, Error> {
         if header.material_at == 0 {
             break;
         }
-        names.push(r.string(r.u32(header.material_at + i * 4)? as usize)?);
+        let step = if header.wide { 8 } else { 4 };
+        names.push(r.string(r.offset(header.material_at + i * step, header.wide)?)?);
     }
     Ok(names)
 }
@@ -496,11 +556,17 @@ pub fn read(file: &[u8]) -> Result<Model, Error> {
     let header = header(&r)?;
     let materials = materials(file)?;
 
+    let wide = header.wide;
     let mut skeleton = vec![];
     if header.bones_at != 0 {
+        // A bone record is 136 bytes in version 4.3 (a four-byte name
+        // offset, the parent, two matrices) and 144 in version 5.3 (an
+        // eight-byte name offset, the parent, four bytes of padding, the
+        // same two matrices).
+        let (size, parent_at, matrices_at) = if wide { (144, 8, 16) } else { (136, 4, 8) };
         for i in 0..header.bones {
-            let at = header.bones_at + i * 136;
-            let parent = r.i32(at + 4)?;
+            let at = header.bones_at + i * size;
+            let parent = r.i32(at + parent_at)?;
             let matrix = |base: usize| -> Result<Mat4, Error> {
                 let mut m = [[0f32; 4]; 4];
                 for (k, v) in m.iter_mut().flatten().enumerate() {
@@ -509,25 +575,28 @@ pub fn read(file: &[u8]) -> Result<Model, Error> {
                 Ok(m)
             };
             skeleton.push(Bone {
-                name: r.string(r.u32(at)? as usize)?,
+                name: r.string(r.offset(at, wide)?)?,
                 parent: (parent >= 0).then_some(parent as u32),
-                local: matrix(at + 8)?,
-                inverse_bind: matrix(at + 72)?,
+                local: matrix(at + matrices_at)?,
+                inverse_bind: matrix(at + matrices_at + 64)?,
             });
         }
     }
 
     let mut attachments = vec![];
     if header.attach_at != 0 {
+        // An attachment is two name offsets and a matrix: 72 bytes in
+        // version 4.3 and 80 in version 5.3.
+        let step = if wide { 8 } else { 4 };
         for i in 0..header.attachments {
-            let at = header.attach_at + i * 72;
+            let at = header.attach_at + i * (2 * step + 64);
             let mut matrix = [0f32; 16];
             for (k, v) in matrix.iter_mut().enumerate() {
-                *v = r.f32(at + 8 + k * 4)?;
+                *v = r.f32(at + 2 * step + k * 4)?;
             }
             attachments.push(Attachment {
-                name: r.string(r.u32(at)? as usize)?,
-                bone: r.string(r.u32(at + 4)? as usize)?,
+                name: r.string(r.offset(at, wide)?)?,
+                bone: r.string(r.offset(at + step, wide)?)?,
                 matrix,
             });
         }
@@ -536,7 +605,8 @@ pub fn read(file: &[u8]) -> Result<Model, Error> {
     let mut meshes = Vec::with_capacity(header.meshes);
     if header.mesh_at != 0 {
         for m in 0..header.meshes {
-            meshes.push(read_mesh(&r, header.mesh_at + m * 40)?);
+            let size = if wide { 0x40 } else { 40 };
+            meshes.push(read_mesh(&r, header.mesh_at + m * size, wide)?);
         }
     }
     Ok(Model {
@@ -549,62 +619,154 @@ pub fn read(file: &[u8]) -> Result<Model, Error> {
     })
 }
 
-fn read_mesh(r: &R, at: usize) -> Result<Mesh, Error> {
-    let name = r.string(r.u32(at)? as usize)?;
-    let n_pieces = r.u16(at + 8)? as usize;
-    let n_used_bones = r.u16(at + 10)? as usize;
-    let vertex_size = r.u16(at + 14)?;
-    let n_vertices = r.u32(at + 16)? as usize;
-    let n_indices = r.u32(at + 20)? as usize;
-    let vertices_at = r.u32(at + 24)? as usize;
-    let pieces_at = r.u32(at + 28)? as usize;
-    let indices_at = r.u32(at + 32)? as usize;
-    let bones_at = r.u32(at + 36)? as usize;
-    if ![12, 24, 32, 36, 40].contains(&vertex_size) {
-        return Err(Error::VertexSize(vertex_size));
+/// Where each part of a vertex sits, in bytes from the vertex's start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct VertexLayout {
+    /// Four weight bytes, then four bone index bytes.
+    skin: Option<usize>,
+    normal: Option<usize>,
+    tangent: Option<usize>,
+    /// Up to three UV sets, each two half floats.
+    uv: [Option<usize>; 3],
+    /// The bytes these parts add up to, position included.
+    size: usize,
+}
+
+/// Mesh flag bits in version 5.3. Each bit says the vertex carries one
+/// part, and the parts follow the position in this order: skin, normal,
+/// tangent, colour, first UV, second UV, third UV. Bit 0x8 is set with the
+/// normal and tangent and adds no bytes of its own. The colour is four
+/// bytes the reader skips; on waving banners it looks like a sway mask
+/// ([verify]).
+pub mod flags {
+    pub const POSITION: u16 = 0x1;
+    pub const NORMAL: u16 = 0x2;
+    pub const TANGENT: u16 = 0x4;
+    pub const COLOUR: u16 = 0x10;
+    pub const UV0: u16 = 0x20;
+    pub const UV1: u16 = 0x40;
+    pub const UV2: u16 = 0x80;
+    pub const SKIN: u16 = 0x100;
+}
+
+impl VertexLayout {
+    /// A version 5.3 vertex, from its mesh's flags. Checked against
+    /// 12,000 real meshes: the flags' parts always add up to the stored
+    /// vertex size, which is 12, 24, 28, 32, 36 or 40 bytes.
+    fn from_flags(bits: u16) -> VertexLayout {
+        let mut layout = VertexLayout::default();
+        let mut at = 12;
+        let mut take = |bit: u16, bytes: usize| {
+            (bits & bit != 0).then(|| {
+                let here = at;
+                at += bytes;
+                here
+            })
+        };
+        layout.skin = take(flags::SKIN, 8);
+        layout.normal = take(flags::NORMAL, 4);
+        layout.tangent = take(flags::TANGENT, 4);
+        take(flags::COLOUR, 4);
+        layout.uv = [
+            take(flags::UV0, 4),
+            take(flags::UV1, 4),
+            take(flags::UV2, 4),
+        ];
+        layout.size = at;
+        layout
     }
-    let mut vertices = Vec::with_capacity(n_vertices);
+
+    /// A version 4.3 vertex, from its size alone.
+    fn from_size(size: u16) -> Option<VertexLayout> {
+        let size_bytes = size as usize;
+        Some(match size {
+            12 => VertexLayout {
+                size: 12,
+                ..Default::default()
+            },
+            24 => VertexLayout {
+                normal: Some(12),
+                tangent: Some(16),
+                uv: [Some(20), None, None],
+                size: 24,
+                ..Default::default()
+            },
+            32 | 36 | 40 => {
+                let mut uv = [None; 3];
+                for (s, slot) in uv.iter_mut().enumerate().take((size_bytes - 28) / 4) {
+                    *slot = Some(28 + s * 4);
+                }
+                VertexLayout {
+                    skin: Some(12),
+                    normal: Some(20),
+                    tangent: Some(24),
+                    uv,
+                    size: size_bytes,
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+fn read_mesh(r: &R, at: usize, wide: bool) -> Result<Mesh, Error> {
+    // Version 4.3's mesh record is 40 bytes of four-byte offsets. Version
+    // 5.3's is 64 bytes: an eight-byte name offset, a float, the counts and
+    // flags from 0x0C, the vertex and index counts at 0x18, then four
+    // eight-byte offsets from 0x20.
+    let (counts_at, sizes_at, offsets_at, step) = if wide {
+        (0x0C, 0x18, 0x20, 8)
+    } else {
+        (8, 16, 24, 4)
+    };
+    let name = r.string(r.offset(at, wide)?)?;
+    let n_pieces = r.u16(at + counts_at)? as usize;
+    let n_used_bones = r.u16(at + counts_at + 2)? as usize;
+    let mesh_flags = r.u16(at + counts_at + 4)?;
+    let vertex_size = r.u16(at + counts_at + if wide { 8 } else { 6 })?;
+    let n_vertices = r.u32(at + sizes_at)? as usize;
+    let n_indices = r.u32(at + sizes_at + 4)? as usize;
+    let vertices_at = r.offset(at + offsets_at, wide)?;
+    let pieces_at = r.offset(at + offsets_at + step, wide)?;
+    let indices_at = r.offset(at + offsets_at + 2 * step, wide)?;
+    let bones_at = r.offset(at + offsets_at + 3 * step, wide)?;
+    let layout = if wide {
+        Some(VertexLayout::from_flags(mesh_flags)).filter(|l| l.size == vertex_size as usize)
+    } else {
+        VertexLayout::from_size(vertex_size)
+    };
+    let Some(layout) = layout else {
+        return Err(Error::VertexSize(vertex_size));
+    };
+    let mut vertices = Vec::with_capacity(n_vertices.min(1 << 20));
     for i in 0..n_vertices {
         let v = vertices_at + i * vertex_size as usize;
         let mut out = Vertex {
             position: [r.f32(v)?, r.f32(v + 4)?, r.f32(v + 8)?],
             ..Default::default()
         };
-        match vertex_size {
-            24 => {
-                let nt = r.bytes(v + 12, 8)?;
-                out.normal = [
-                    unorm_signed(nt[0]),
-                    unorm_signed(nt[1]),
-                    unorm_signed(nt[2]),
-                ];
-                out.tangent = [
-                    unorm_signed(nt[4]),
-                    unorm_signed(nt[5]),
-                    unorm_signed(nt[6]),
-                    unorm_signed(nt[7]),
-                ];
-                out.uv[0] = [r.f16(v + 20)?, r.f16(v + 22)?];
+        if let Some(s) = layout.skin {
+            let w = r.bytes(v + s, 4)?;
+            out.weights = [w[0], w[1], w[2], w[3]].map(|x| x as f32 / 255.0);
+            out.bones.copy_from_slice(r.bytes(v + s + 4, 4)?);
+        }
+        if let Some(n) = layout.normal {
+            let n = r.bytes(v + n, 4)?;
+            out.normal = [unorm_signed(n[0]), unorm_signed(n[1]), unorm_signed(n[2])];
+        }
+        if let Some(t) = layout.tangent {
+            let t = r.bytes(v + t, 4)?;
+            out.tangent = [
+                unorm_signed(t[0]),
+                unorm_signed(t[1]),
+                unorm_signed(t[2]),
+                unorm_signed(t[3]),
+            ];
+        }
+        for (set, uv_at) in layout.uv.iter().enumerate() {
+            if let Some(u) = uv_at {
+                out.uv[set] = [r.f16(v + u)?, r.f16(v + u + 2)?];
             }
-            32 | 36 | 40 => {
-                let w = r.bytes(v + 12, 4)?;
-                out.weights = [w[0], w[1], w[2], w[3]].map(|x| x as f32 / 255.0);
-                out.bones.copy_from_slice(r.bytes(v + 16, 4)?);
-                let n = r.bytes(v + 20, 4)?;
-                out.normal = [unorm_signed(n[0]), unorm_signed(n[1]), unorm_signed(n[2])];
-                let t = r.bytes(v + 24, 4)?;
-                out.tangent = [
-                    unorm_signed(t[0]),
-                    unorm_signed(t[1]),
-                    unorm_signed(t[2]),
-                    unorm_signed(t[3]),
-                ];
-                let sets = (vertex_size as usize - 28) / 4;
-                for s in 0..sets {
-                    out.uv[s] = [r.f16(v + 28 + s * 4)?, r.f16(v + 30 + s * 4)?];
-                }
-            }
-            _ => {}
         }
         vertices.push(out);
     }
@@ -623,10 +785,12 @@ fn read_mesh(r: &R, at: usize) -> Result<Mesh, Error> {
             bounds: r.bounds(at + 16)?,
         });
     }
+    // A bone-list row is a name offset and six floats: 28 bytes in
+    // version 4.3 and 32 in version 5.3.
     let mut bones = Vec::with_capacity(n_used_bones);
     if bones_at != 0 {
         for b in 0..n_used_bones {
-            bones.push(r.string(r.u32(bones_at + b * 28)? as usize)?);
+            bones.push(r.string(r.offset(bones_at + b * (step + 24), wide)?)?);
         }
     }
     Ok(Mesh {

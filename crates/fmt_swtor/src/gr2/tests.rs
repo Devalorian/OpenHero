@@ -371,3 +371,239 @@ impl Mesh {
         self
     }
 }
+
+/// A made-up version 5.3 file, laid out as the live game's files are:
+/// eight-byte offsets, the bounding box at 0x20, 64-byte mesh records and
+/// vertices laid out by each mesh's flags. It holds two meshes whose
+/// vertices are both 32 bytes: a skinned triangle (flags 0x12f) and a
+/// static triangle with three UV sets (flags 0xef). It also holds a
+/// two-bone skeleton and one attachment.
+fn version_5_file() -> Vec<u8> {
+    fn put(f: &mut [u8], at: usize, bytes: &[u8]) {
+        f[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    let mut f = vec![0u8; 0x80];
+    put(&mut f, 0, b"GAWB");
+    put(&mut f, 4, &5u32.to_le_bytes());
+    put(&mut f, 8, &3u32.to_le_bytes());
+    put(&mut f, 0x14, &0u32.to_le_bytes()); // a model
+    for (k, n) in [2u16, 1, 2, 1].iter().enumerate() {
+        put(&mut f, 0x18 + k * 2, &n.to_le_bytes());
+    }
+    for (k, v) in [-1.0f32, -2.0, -3.0, 1.0, 1.0, 2.0, 3.0, 1.0]
+        .iter()
+        .enumerate()
+    {
+        put(&mut f, 0x20 + k * 4, &v.to_le_bytes());
+    }
+    // Everything after the header is appended, and offsets are patched in.
+    let append = |f: &mut Vec<u8>, bytes: &[u8]| -> u64 {
+        while !f.len().is_multiple_of(16) {
+            f.push(0);
+        }
+        let at = f.len() as u64;
+        f.extend_from_slice(bytes);
+        at
+    };
+    let string = |f: &mut Vec<u8>, s: &str| -> u64 {
+        let at = f.len() as u64;
+        f.extend_from_slice(s.as_bytes());
+        f.push(0);
+        at
+    };
+    let meshes = append(&mut f, &[0u8; 2 * 0x40]);
+    // Skinned: position, weights, bone indices, normal, tangent, one UV.
+    let mut skinned = vec![];
+    for (i, p) in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        .iter()
+        .enumerate()
+    {
+        p.iter().for_each(|c| skinned.extend(c.to_le_bytes()));
+        skinned.extend([255, 0, 0, 0, i as u8 % 2, 0, 0, 0]);
+        skinned.extend([127, 127, 255, 255, 255, 127, 127, 255]);
+        skinned.extend(HALF_HALF.to_le_bytes());
+        skinned.extend(HALF_ONE.to_le_bytes());
+    }
+    // Static: position, normal, tangent, three UVs.
+    let mut plain = vec![];
+    for p in [[0.0f32, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]] {
+        p.iter().for_each(|c| plain.extend(c.to_le_bytes()));
+        plain.extend([127, 127, 255, 255, 255, 127, 127, 255]);
+        for uv in [
+            [HALF_HALF, HALF_ONE],
+            [HALF_ONE, HALF_HALF],
+            [HALF_ONE, HALF_ONE],
+        ] {
+            uv.iter().for_each(|h| plain.extend(h.to_le_bytes()));
+        }
+    }
+    let triangle: Vec<u8> = [0u16, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect();
+    let mut piece = vec![];
+    for v in [0u32, 1, 0, 0] {
+        piece.extend(v.to_le_bytes());
+    }
+    for v in [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0] {
+        piece.extend(v.to_le_bytes());
+    }
+    let mut records = vec![];
+    for (name, flags, vertices, bone_rows) in [
+        ("skinned", 0x12fu16, skinned, 2usize),
+        ("plain", 0xef, plain, 0),
+    ] {
+        let vertices_at = append(&mut f, &vertices);
+        let pieces_at = append(&mut f, &piece);
+        let indices_at = append(&mut f, &triangle);
+        let bones_at = if bone_rows > 0 {
+            append(&mut f, &vec![0u8; bone_rows * 32])
+        } else {
+            0
+        };
+        let name_at = string(&mut f, name);
+        records.push((
+            name_at,
+            flags,
+            vertices_at,
+            pieces_at,
+            indices_at,
+            bones_at,
+            bone_rows,
+        ));
+    }
+    let materials = append(&mut f, &[0u8; 8]);
+    let material = string(&mut f, "test_material");
+    put(&mut f, materials as usize, &material.to_le_bytes());
+    let skeleton = append(&mut f, &[0u8; 2 * 144]);
+    let attach = append(&mut f, &[0u8; 80]);
+    let root = string(&mut f, "Bip01");
+    let hand = string(&mut f, "Bip01_RHand");
+    let blaster = string(&mut f, "blaster");
+    for (m, (name, flags, vertices, pieces, indices, bones, rows)) in records.iter().enumerate() {
+        let at = meshes as usize + m * 0x40;
+        put(&mut f, at, &name.to_le_bytes());
+        put(&mut f, at + 0x0C, &1u16.to_le_bytes());
+        put(&mut f, at + 0x0E, &(*rows as u16).to_le_bytes());
+        put(&mut f, at + 0x10, &flags.to_le_bytes());
+        put(&mut f, at + 0x14, &32u16.to_le_bytes());
+        put(&mut f, at + 0x18, &3u32.to_le_bytes());
+        put(&mut f, at + 0x1C, &3u32.to_le_bytes());
+        for (k, o) in [vertices, pieces, indices, bones].iter().enumerate() {
+            put(&mut f, at + 0x20 + k * 8, &o.to_le_bytes());
+        }
+        if *bones != 0 {
+            put(&mut f, *bones as usize, &root.to_le_bytes());
+            put(&mut f, *bones as usize + 32, &hand.to_le_bytes());
+        }
+    }
+    // The skeleton: the root at the origin and the hand one unit up y.
+    let identity = |shift_y: f32| -> Vec<u8> {
+        let mut m = [[0.0f32; 4]; 4];
+        (0..4).for_each(|i| m[i][i] = 1.0);
+        m[3][1] = shift_y;
+        m.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
+    };
+    for (k, (name, parent, local)) in [(root, -1i32, 0.0f32), (hand, 0, 1.0)].iter().enumerate() {
+        let at = skeleton as usize + k * 144;
+        put(&mut f, at, &name.to_le_bytes());
+        put(&mut f, at + 8, &parent.to_le_bytes());
+        put(&mut f, at + 16, &identity(*local));
+        // Stored inverse bind: the inverse of (world x half turn about y).
+        let mut inverse = [[0.0f32; 4]; 4];
+        inverse[0][0] = -1.0;
+        inverse[1][1] = 1.0;
+        inverse[2][2] = -1.0;
+        inverse[3][3] = 1.0;
+        inverse[3][1] = -local * k as f32;
+        let bytes: Vec<u8> = inverse
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        put(&mut f, at + 80, &bytes);
+    }
+    put(&mut f, attach as usize, &blaster.to_le_bytes());
+    put(&mut f, attach as usize + 8, &hand.to_le_bytes());
+    put(&mut f, attach as usize + 16, &identity(0.5));
+    for (k, o) in [meshes, materials, skeleton, attach].iter().enumerate() {
+        put(&mut f, 0x58 + k * 8, &o.to_le_bytes());
+    }
+    f
+}
+
+#[test]
+fn reads_version_5_with_eight_byte_offsets() {
+    let m = read(&version_5_file()).unwrap();
+    assert_eq!(m.kind, Kind::Model);
+    assert_eq!(m.bounds.min, [-1.0, -2.0, -3.0]);
+    assert_eq!(m.bounds.max, [1.0, 2.0, 3.0]);
+    assert_eq!(m.materials, ["test_material"]);
+    assert_eq!(materials(&version_5_file()).unwrap(), ["test_material"]);
+    assert_eq!(m.meshes.len(), 2);
+    let skinned = &m.meshes[0];
+    assert_eq!(skinned.name, "skinned");
+    assert_eq!(skinned.bones, ["Bip01", "Bip01_RHand"]);
+    assert_eq!(skinned.indices, [0, 1, 2]);
+    assert_eq!(skinned.vertices[1].position, [1.0, 0.0, 0.0]);
+    assert_eq!(skinned.vertices[1].bones, [1, 0, 0, 0]);
+    assert_eq!(skinned.vertices[1].weights, [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(skinned.vertices[1].uv[0], [0.5, 1.0]);
+    assert!(skinned.vertices[1].normal[2] > 0.99);
+    assert_eq!(m.attachments[0].name, "blaster");
+    assert_eq!(m.attachments[0].bone, "Bip01_RHand");
+    assert_eq!(m.attachments[0].matrix[13], 0.5);
+    assert_eq!(m.skeleton.len(), 2);
+    assert_eq!(m.skeleton[1].name, "Bip01_RHand");
+    assert_eq!(m.skeleton[1].parent, Some(0));
+    assert!(m.skeleton_mismatch() < 1e-5, "{}", m.skeleton_mismatch());
+    assert!(m.problems().is_empty(), "{:?}", m.problems());
+}
+
+#[test]
+fn version_5_lays_out_a_vertex_by_its_mesh_flags_not_its_size() {
+    // Both meshes have 32-byte vertices. The static one's flags say three
+    // UV sets and no skin, so its bytes 12..20 are the normal and tangent,
+    // not weights and bone indices.
+    let m = read(&version_5_file()).unwrap();
+    let plain = &m.meshes[1];
+    assert_eq!(plain.name, "plain");
+    assert_eq!(plain.vertex_size, 32);
+    let v = plain.vertices[0];
+    assert_eq!(v.weights, [0.0; 4]);
+    assert_eq!(v.bones, [0; 4]);
+    assert!(v.normal[2] > 0.99, "{:?}", v.normal);
+    assert!(v.tangent[0] > 0.99, "{:?}", v.tangent);
+    assert_eq!(v.uv, [[0.5, 1.0], [1.0, 0.5], [1.0, 1.0]]);
+}
+
+#[test]
+fn version_5_flags_give_every_vertex_size_the_game_uses() {
+    // Each pair is a flag set seen in the live game and its stored size.
+    for (bits, size) in [
+        (0x1, 12),
+        (0x2f, 24),
+        (0x3f, 28),
+        (0x12f, 32),
+        (0xef, 32),
+        (0x13f, 36),
+        (0x16f, 36),
+        (0xff, 36),
+        (0x17f, 40),
+        (0x1ef, 40),
+    ] {
+        assert_eq!(VertexLayout::from_flags(bits).size, size, "flags {bits:#x}");
+    }
+    // A colour sits before the UVs, so a 40-byte vertex with skin, a
+    // colour and two UV sets keeps its UVs at bytes 32 and 36.
+    assert_eq!(
+        VertexLayout::from_flags(0x17f).uv,
+        [Some(32), Some(36), None]
+    );
+}
+
+#[test]
+fn version_5_rejects_flags_that_disagree_with_the_vertex_size() {
+    let mut f = version_5_file();
+    let meshes = u64::from_le_bytes(f[0x58..0x60].try_into().unwrap()) as usize;
+    // Skin and one UV make 32 bytes; say 0x2f (24 bytes) instead.
+    f[meshes + 0x10..meshes + 0x12].copy_from_slice(&0x2fu16.to_le_bytes());
+    assert_eq!(read(&f).unwrap_err(), Error::VertexSize(32));
+}
