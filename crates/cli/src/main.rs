@@ -27,7 +27,7 @@ use tor_vfs::{Install, hash};
 /// The commands and the shape of their arguments: `tor --help` prints it on
 /// stdout, a bad command line on stderr.
 fn usage_text() -> &'static str {
-    "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor lights <area id> [--json]     (what the area's files carry for lighting: its settings text, its rooms' properties, its models' texture coordinate sets and the material inputs not read yet)\n  tor lights --areas [--names dict.txt] [--json] (the same across every area the install names, each finding once with the areas it appears in; reads model material names only)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or a sweep round and up and down; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor arena <area id> [--json]      (where the player enters, and the enemies its spawners post: each spawner, its npc record and anchor, with what could not be read)\n  tor walk <area id> [--steps n] [--heading deg] [--stride m] [--json] (the capsule walks from the arrival point; where it ends up; no window)\n  tor terrain <area id> [--tiles] [--json] (the area's heightmap tiles decoded and placed: samples, triangles, heights and world box; no window)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor outfit <npc.…|npp.…> [--json] (the whole look a record assembles to: each slot's mesh and material from its own art/dynamic index; no window)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor ability <abl.…|short name|id> [--json] [--actions] (one ability's cooldown, costs, range, animation and damage, from your install; --actions prints every effect action's type and parameters)\n  tor combat [<abl.…|short name|id>] [--level n] [--bonus n] [--json] [--definition] (the install's standard damage and healing tables, the key each attacker reads and the alacrity tiers; with an ability, its range and every table key at the level it trains at, so a tooltip settles the key; --definition prints the sim::AbilityDef built from it)\n  tor companions [--json] [--lang en-us] (the companion records your install names, with their on-screen names)\n  tor motions [--json] [--all] (every animation your install's abilities name, the abilities that play it and the motion bound to it)\n  tor clip <clip.jba|hash|find:name> [--skeleton <skeleton.gr2|hash>] [--json] [--names dict.txt] (a clip's length and rate, how many of the humanoid skeleton's bones it drives, and whether its last frame comes back to its first; no window)\n  tor probe [<area id>] [--preset data/demo/ship.txt] [--cnv <name>] [--out dir] [--names dict.txt] (a session's headless checks in one go: the area, its lighting, materials, an occlusion sweep, the walk, its spawners and coverage, its palette, and the preset's conversation, head and whole look; each report written to <dir>, with the clips the demo will play and its command in index.json; no window)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor face <npc.… | head.gr2 | actor.fxa | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path] [--json] (a head's fc_* bones and the actor's bones it lacks; loose files need no install)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
+    "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor lights <area id> [--json]     (what the area's files carry for lighting: its settings text, its rooms' properties, its models' texture coordinate sets and the material inputs not read yet)\n  tor lights --areas [--names dict.txt] [--json] (the same across every area the install names, each finding once with the areas it appears in; reads model material names only)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or a sweep round and up and down; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor arena <area id> [--json]      (where the player enters, and the enemies its spawners post: each spawner, its npc record and anchor, with what could not be read)\n  tor walk <area id> [--steps n] [--heading deg] [--stride m] [--json] (the capsule walks from the arrival point; where it ends up; no window)\n  tor terrain <area id> [--tiles] [--json] (the area's heightmap tiles decoded and placed: samples, triangles, heights and world box; no window)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor outfit <npc.…|npp.…> [--json] (the whole look a record assembles to: each slot's mesh and material from its own art/dynamic index; no window)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor ability <abl.…|short name|id> [--json] [--actions] [--fields] (one ability's cooldown, costs, range, animation and damage, from your install; --actions prints every effect action's type and parameters, --fields the record's own fields, id by id)\n  tor combat [<abl.…|short name|id>] [--level n] [--bonus n] [--json] [--definition] (the install's standard damage and healing tables, the key each attacker reads and the alacrity tiers; with an ability, its range and every table key at the level it trains at, so a tooltip settles the key; --definition prints the sim::AbilityDef built from it)\n  tor companions [--json] [--lang en-us] (the companion records your install names, with their on-screen names)\n  tor motions [--json] [--all] (every animation your install's abilities name, the abilities that play it and the motion bound to it)\n  tor clip <clip.jba|hash|find:name> [--skeleton <skeleton.gr2|hash>] [--json] [--names dict.txt] (a clip's length and rate, how many of the humanoid skeleton's bones it drives, and whether its last frame comes back to its first; no window)\n  tor probe [<area id>] [--preset data/demo/ship.txt] [--cnv <name>] [--out dir] [--names dict.txt] (a session's headless checks in one go: the area, its lighting, materials, an occlusion sweep, the walk, its spawners and coverage, its palette, and the preset's conversation, head and whole look; each report written to <dir>, with the clips the demo will play and its command in index.json; no window)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor face <npc.… | head.gr2 | actor.fxa | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path] [--json] (a head's fc_* bones and the actor's bones it lacks; loose files need no install)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
 }
 
 /// The usage lines that describe one command, for `tor <command> --help`:
@@ -175,7 +175,7 @@ fn dds(install: &Install, path: &str) {
 /// holds them, so the catalog behind the sim can be checked on a real game
 /// before anything is built on it. Nothing is printed from a table in the
 /// repo: every number here comes from the object it names.
-fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool) {
+fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool, with_fields: bool) {
     // The one walk that also indexes ability names; nothing else wants them.
     let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(install);
     let a = match swtor_world::abilities::find(install, &catalog, spec) {
@@ -263,22 +263,33 @@ fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool) {
             None => println!("  no motion: its record names no animation"),
         },
     }
-    if print_actions {
-        // Every action the rank holds, whatever it does, with its type and
-        // parameters: a healing or over-time action's type is found by
-        // reading an ability that does that, then named in `ActionKinds`.
+    if print_actions || with_fields {
         match catalog.fields_by_name(install, &a.name) {
             Ok(fields) => {
-                for (kind, count) in fmt_swtor::gom::known::action_types(&fields.fields) {
-                    println!("  action type {kind}: {count}");
+                if with_fields {
+                    // The record as stored: every id beside its type and value,
+                    // so a guessed field is checked on one ability, not on a
+                    // walk of the whole GOM.
+                    for line in field_lines(&a.name, None, &fields) {
+                        println!("{line}");
+                    }
                 }
-                for action in fmt_swtor::gom::known::actions(&fields.fields) {
-                    let params: Vec<String> = action
-                        .floats
-                        .iter()
-                        .map(|(key, value)| format!("{key}={value}"))
-                        .collect();
-                    println!("    type {}: {}", action.kind, params.join(" "));
+                if print_actions {
+                    // Every action the rank holds, whatever it does, with its
+                    // type and parameters: a healing or over-time action's type
+                    // is found by reading an ability that does that, then named
+                    // in `ActionKinds`.
+                    for (kind, count) in fmt_swtor::gom::known::action_types(&fields.fields) {
+                        println!("  action type {kind}: {count}");
+                    }
+                    for action in fmt_swtor::gom::known::actions(&fields.fields) {
+                        let params: Vec<String> = action
+                            .floats
+                            .iter()
+                            .map(|(key, value)| format!("{key}={value}"))
+                            .collect();
+                        println!("    type {}: {}", action.kind, params.join(" "));
+                    }
                 }
             }
             Err(error) => eprintln!("{error}"),
@@ -1061,6 +1072,7 @@ fn main() {
                 spec,
                 args.iter().any(|a| a == "--json"),
                 args.iter().any(|a| a == "--actions"),
+                args.iter().any(|a| a == "--fields"),
             );
         }
         Some("combat") => {
@@ -1441,7 +1453,7 @@ fn gom(
                 }
             }
             if show_name(show, n.name, n.id) {
-                print_fields(n.name, n.id, &f);
+                print_fields(n.name, Some(n.id), &f);
             }
             if let Some(want) = find {
                 let mut path = vec![];
@@ -1553,7 +1565,11 @@ fn limit(var: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
+/// A record's fields, one line each: the header, then every field with its id,
+/// type and value, indented by depth. An id `known::name` has worked out gets
+/// its name beside it; one that has not prints bare, which is how a field is
+/// named in the first place.
+fn field_lines(name: &str, id: Option<u64>, f: &fmt_swtor::gom::fields::Fields) -> Vec<String> {
     use fmt_swtor::gom::fields::{Field, Value};
     fn line(v: &Value) -> String {
         match v {
@@ -1565,54 +1581,56 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
             other => format!("{other:?}"),
         }
     }
-    fn walk(fields: &[Field], depth: usize) {
+    fn walk(fields: &[Field], depth: usize, out: &mut Vec<String>) {
         for f in fields {
             let named =
                 fmt_swtor::gom::known::name(f.id).map_or(String::new(), |n| format!(" ({n})"));
-            println!(
+            out.push(format!(
                 "  {:indent$}{:016x}{named} type {:#04x}: {}",
                 "",
                 f.id,
                 f.kind,
                 line(&f.value),
                 indent = depth * 2
-            );
+            ));
             match &f.value {
-                Value::Object(inner) if depth < limit("GOM_DEPTH", 3) => walk(inner, depth + 1),
+                Value::Object(inner) if depth < limit("GOM_DEPTH", 3) => {
+                    walk(inner, depth + 1, out);
+                }
                 Value::List(items) if depth < limit("GOM_DEPTH", 3) => {
                     for item in items.iter().take(limit("GOM_ITEMS", 8)) {
                         match item {
-                            Value::Object(inner) => walk(inner, depth + 1),
-                            other => println!(
+                            Value::Object(inner) => walk(inner, depth + 1, out),
+                            other => out.push(format!(
                                 "  {:indent$}- {}",
                                 "",
                                 line(other),
                                 indent = depth * 2 + 2
-                            ),
+                            )),
                         }
                     }
                 }
                 Value::Map(entries) if depth < limit("GOM_DEPTH", 3) => {
                     for (k, v) in entries.iter().take(limit("GOM_ITEMS", 8)) {
-                        println!(
+                        out.push(format!(
                             "  {:indent$}{} =>  {}",
                             "",
                             line(k),
                             line(v),
                             indent = depth * 2 + 2
-                        );
+                        ));
                         match v {
-                            Value::Object(inner) => walk(inner, depth + 2),
+                            Value::Object(inner) => walk(inner, depth + 2, out),
                             Value::List(items) => {
                                 for item in items.iter().take(limit("GOM_ITEMS", 8)) {
                                     match item {
-                                        Value::Object(inner) => walk(inner, depth + 2),
-                                        other => println!(
+                                        Value::Object(inner) => walk(inner, depth + 2, out),
+                                        other => out.push(format!(
                                             "  {:indent$}- {}",
                                             "",
                                             line(other),
                                             indent = depth * 2 + 4
-                                        ),
+                                        )),
                                     }
                                 }
                             }
@@ -1624,7 +1642,19 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
             }
         }
     }
-    println!("{name} ({id:016x}), class value {}:", f.class);
+    let mut out = Vec::new();
+    let at = id.map_or(String::new(), |id| format!(" ({id:016x})"));
+    out.push(format!("{name}{at}, class value {}:", f.class));
+    walk(&f.fields, 0, &mut out);
+    out
+}
+
+/// `field_lines`, then what a whole record means to the readers: a standard
+/// table's levels, or an ability's numbers and damage actions.
+fn print_fields(name: &str, id: Option<u64>, f: &fmt_swtor::gom::fields::Fields) {
+    for line in field_lines(name, id, f) {
+        println!("{line}");
+    }
     if name == fmt_swtor::gom::known::STANDARD_DAMAGE
         || name == fmt_swtor::gom::known::STANDARD_HEALING
     {
@@ -1650,7 +1680,6 @@ fn print_fields(name: &str, id: u64, f: &fmt_swtor::gom::fields::Fields) {
             println!("  damage action: {d:?}");
         }
     }
-    walk(&f.fields, 0);
 }
 
 /// An area from the install: its rooms, assets and instances, read and
@@ -2128,6 +2157,71 @@ mod tests {
         assert!(
             super::command_usage("--help").is_empty(),
             "a flag is not a command"
+        );
+    }
+
+    #[test]
+    fn a_records_fields_print_with_their_ids_types_and_values() {
+        use fmt_swtor::gom::fields::{Field, Fields, Value};
+        fn field(id: u64, kind: u8, value: Value) -> Field {
+            Field { id, kind, value }
+        }
+        let fields = Fields {
+            header_ids: vec![],
+            class: 64,
+            fields: vec![
+                // The cast and channel ids a real install would be checked for,
+                // unnamed until one is confirmed.
+                field(0x4000_0000_3d2e_4219, 4, Value::Float(1.5)),
+                field(0x4000_0000_3d2e_421a, 4, Value::Float(3.0)),
+                // A per-effect GCD, nested one list deep.
+                field(
+                    0x4000_0004_e251_d1b2,
+                    7,
+                    Value::List(vec![Value::Object(vec![field(
+                        0x4000_0006_f87f_166a,
+                        2,
+                        Value::Int(1500),
+                    )])]),
+                ),
+                // One we have worked out: the name goes beside its id.
+                field(0x4000_0000_3d2e_41ff, 4, Value::Float(12.0)),
+            ],
+        };
+        let lines = super::field_lines("abl.test.cast", Some(0x4000_0000_0000_0001), &fields);
+        assert!(
+            lines[0].starts_with("abl.test.cast (4000000000000001), class value 64:"),
+            "{}",
+            lines[0]
+        );
+        let cast = lines
+            .iter()
+            .find(|l| l.contains("400000003d2e4219"))
+            .expect("the cast time prints");
+        assert!(cast.contains("type 0x04: Float(1.5)"), "{cast}");
+        assert!(
+            !cast.contains(" (cooldown)"),
+            "an unnamed id prints bare: {cast}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("400000003d2e421a") && l.contains("Float(3.0)")),
+            "the channel time prints too"
+        );
+        let named = lines
+            .iter()
+            .find(|l| l.contains("400000003d2e41ff"))
+            .expect("the cooldown prints");
+        assert!(named.contains(" (cooldown)"), "{named}");
+        let gcd = lines
+            .iter()
+            .find(|l| l.contains("40000006f87f166a"))
+            .expect("the nested GCD prints");
+        assert!(gcd.contains("type 0x02: Int(1500)"), "{gcd}");
+        assert!(
+            gcd.len() - gcd.trim_start().len() > 2,
+            "a field inside a list is indented past it: {gcd:?}"
         );
     }
 }

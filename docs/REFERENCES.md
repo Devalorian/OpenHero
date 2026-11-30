@@ -325,10 +325,13 @@ the name suffix and the effect's position in `ablEffectIDs`; then check the
 int param of a `CallEffect` action against the effect it names.
 
 Commands that settle the rest, with `tor` being `target/release/tor` after
-`cargo build --release -p cli`. `gom` decodes every node on each run, so each
-of these takes a while and prints only the record asked for. Types print as
-`type 0x04: Float(1.5)`, and ids we have named get a `(name)` beside them;
-the ones above print bare, which is the point.
+`cargo build --release -p cli`. `tor ability <name> --fields` prints one
+record's fields as stored, id, type and value, so an id is checked on the
+ability that should hold it rather than on a `tor gom` walk of the whole GOM.
+Types print as `type 0x04: Float(1.5)`, and an id we have named gets a
+`(name)` beside it; the ones above print bare, which is the point. Only the
+effect object at the end still needs `gom`, which `tor ability` does not
+reach.
 
 ```bash
 export OPENHERO_GAME_DIR="/path/to/Star Wars - The Old Republic"
@@ -340,30 +343,26 @@ tor ability force_lightning
 
 # A record's own fields. Expect 400000003d2e4219 … Float(1.5) on the cast and
 # 400000003d2e421a … Float(3.0) on the channel; 3d2e4219 absent or 0 there.
-cast=$(tor ability crushing_darkness | head -1 | sed 's/ (.*//')
-tor gom "$cast" --show "$cast" | grep -E '3d2e4219|3d2e421a|3d2e41fe|3d2e4226'
+tor ability crushing_darkness --fields | grep -E '3d2e4219|3d2e421a|3d2e41fe|3d2e4226'
+tor ability force_lightning --fields | grep -E '3d2e4219|3d2e421a|3d2e41fe|3d2e4226'
 
-chan=$(tor ability force_lightning | head -1 | sed 's/ (.*//')
-tor gom "$chan" --show "$chan" | grep -E '3d2e4219|3d2e421a|3d2e41fe|3d2e4226'
-
-# The GCD is on the effect objects: dump the refs under ablEffectIDs, then one
-# of them. Expect 40000006f87f166a … Int(1500) or nothing, and a tick interval
-# on the channel.
-GOM_DEPTH=6 GOM_ITEMS=32 tor gom "$chan" --show "$chan" | grep 4000000a1d6b4918
+# The GCD is on the effect objects: take the refs under ablEffectIDs from
+# those lines, then read one of them. Expect 40000006f87f166a … Int(1500) or
+# nothing, and a tick interval on the channel.
+tor ability force_lightning --fields | grep 4000000a1d6b4918
 tor gom --show <one of those refs> | grep -E '06f87f166a|2f5d7055|2f5d7053'
 
 # The target rule's values: an area ability against a single-target one.
 # Expect 400000003d2e4226 … 2 on the single-target one, 0/9/21 on the area.
 for n in lacerate mortar_volley; do
-    r=$(tor ability "$n" | head -1 | sed 's/ (.*//')
-    tor gom "$r" --show "$r" | grep 3d2e4226
+    tor ability "$n" --fields | grep 3d2e4226
 done
 ```
 
-`GOM_DEPTH` and `GOM_ITEMS` matter: effects are nested lists of actions, and
-the defaults (3 deep, 8 items) cut them off. `tor gom --find 1500` finds every
-object holding that integer, which corroborates the GCD in one pass but walks
-the whole install to do it.
+`GOM_DEPTH` and `GOM_ITEMS` matter for both readers: effects are nested lists
+of actions, and the defaults (3 deep, 8 items) cut them off. `tor gom --find
+1500` finds every object holding that integer, which corroborates the GCD in
+one pass but walks the whole install to do it.
 
 ## Appearance and textures: read, not yet checked on an install
 

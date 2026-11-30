@@ -28,6 +28,12 @@ its animation is the key a motion is bound by (see below). `tor combat
 <abl.…|short name|id>` goes one step further: it reads the standard-health
 table at the ability's trainable level and prints the range its numbers come
 to, with a character's bonus damage added in.
+`tor ability <abl.…|short name|id> --fields` prints the record itself: every
+field with its id, its type and its value, indented by depth. That is how a
+field id gets settled on one real ability instead of a walk of the whole GOM;
+the candidate ids for cast time, channel time, global cooldown and the target
+rule are in `docs/REFERENCES.md` with the commands, and an id
+`fmt_swtor::gom::known` has named shows its name beside the id.
 Nothing is copied into the repo, and no test holds game data: the reader's
 tests build their own records.
 
@@ -36,8 +42,10 @@ tests build their own records.
 These are `[verify]` work against a real install, looked up by hand the way the
 numbers above were. The catalog does not guess them:
 
-- an ability's class and discipline;
-- whether it is instant, cast, channelled or passive;
+- an ability's class and discipline (`chrAbilityPackage` and
+  `ablPackageAbilitiesList` are the candidates, `docs/REFERENCES.md`);
+- whether it is instant, cast, channelled or passive (`ablCastingTime`,
+  `ablChannelingTime` and `effGCD`, with `ablGlobalCooldownTime` beside them);
 - its tooltip text, which is where an effect's shape is said in words;
 - a healing or damage-over-time action's type number. The reader keeps every
   action a rank holds with all its parameters, and `tor ability <name>
