@@ -28,7 +28,7 @@ face npc.companion.jedi_knight.t7
 # whose path holds this", and the first name the install answers wins, so a
 # patch that renames or moves an animation does not need a new preset.
 #
-# The search needs a hash dictionary — the file `tor --names` takes, one path
+# The search needs a hash dictionary — the file `tor ls --names` takes, one path
 # a line. Point at it with the `names` line below, or set OPENHERO_NAMES; with
 # neither, dict.txt and hashes.txt are tried here and in tor-artifacts/. The
 # viewer says which clip it picked, and what to do if nothing matches.

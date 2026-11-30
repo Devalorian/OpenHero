@@ -106,7 +106,7 @@ variable already set in the environment wins over the file, so
 `OPENHERO_QUEST_STEP=1 ./openhero --demo-ship` steps back; `--preset <path>`
 reads another file. The clips are named rather than hashed: a value that
 starts with `find:` is searched for among the install's own file names from
-a hash dictionary (the file `tor --names` takes), so
+a hash dictionary (the file `tor ls --names` takes), so
 `idle_clip find:cb_unarmed_idle find:ps_stand_reference` plays whichever of
 those the install has and a patch that renames one does not need a new
 preset. Point the run at a dictionary with `names <path>` in the file or
@@ -334,7 +334,7 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_APPEARANCE` | An `npc.…` or `npp.…` record to dress a stand-in in, beside the mannequin. |
 | `OPENHERO_CLIP`, `OPENHERO_IDLE_CLIP`, `OPENHERO_WALK_CLIP` | A `.jba` clip, or a `find:` name to search for, to play on the mannequin and the player. Without the idle and walk ones, `OPENHERO_CLIP` is used for both. |
 | `OPENHERO_SKELETON` | The skeleton the clips are played on, instead of the built-in one. |
-| `OPENHERO_OCCLUSION=0` | Turns the occlusion pass off, so every prop draws and is decoded as the area is built. |
+| `OPENHERO_OCCLUSION=0` | Turns the occlusion pass off (`0`, `off`, `false` or `no`), so every prop draws and is decoded as the area is built. |
 | `OPENHERO_MODEL` | A `.gr2` model (a path or a 16-hex hash) to show on a stand, checker-textured. |
 | `OPENHERO_SHOT` | A PNG path: run a short scripted fight, save a screenshot and exit. `OPENHERO_SHOT_ACTION=1` uses the action style, and `OPENHERO_SHOT_MENU=1` leaves the options screen open at the end. |
 

@@ -9,7 +9,7 @@
 //! patch that moves it. A value may hold several searches, the first the
 //! install answers winning, so one preset covers the names a patch renames.
 //!
-//! The dictionary is the file `tor --names` takes: one path a line, or the
+//! The dictionary is the file `tor ls --names` takes: one path a line, or the
 //! community's `ph#sh#path#crc`. `OPENHERO_NAMES` or the preset's `names`
 //! key points at one; without either, the usual names a dictionary is saved
 //! under are tried ([`DICTIONARIES`]).
@@ -46,7 +46,7 @@ pub const LOOP_MOVE_UNITS: f32 = 30.0;
 
 /// What to do when a `find:` value cannot be answered, said the same way by
 /// the viewer and `tor probe`.
-pub const HINT: &str = "set `names <path>` in the demo's preset (or OPENHERO_NAMES) to the hash dictionary `tor --names` takes, or set the value to a clip's path or 16-hex hash (`tor ls <text> --names dict.txt` lists candidates)";
+pub const HINT: &str = "set `names <path>` in the demo's preset (or OPENHERO_NAMES) to the hash dictionary `--names` takes, or set the value to a clip's path or 16-hex hash (`tor ls <text> --names dict.txt` lists candidates)";
 
 /// The dictionary a run searches: the one it names, else the first of the
 /// usual files that exists.
