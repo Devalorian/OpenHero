@@ -271,6 +271,115 @@ pub fn save(root: &Path, records: &[Record]) {
     let _ = std::fs::rename(&tmp, &path);
 }
 
+/// What each file starts with, so a sweep can tell a bucket from a model
+/// without opening 800,000 files. A record is only used while the entry it
+/// names still has the same checksum and size, which the archive table
+/// already gives us, so a patched file is read again and the rest are not.
+pub struct Kinds {
+    path: Option<PathBuf>,
+    map: std::collections::HashMap<u64, (u32, u32, [u8; 4])>,
+    dirty: bool,
+    /// Entries added since the last save, so a sweep that is interrupted
+    /// keeps what it had already read.
+    since_save: usize,
+}
+
+const KINDS_MAGIC: &[u8; 8] = b"OHKIND01";
+
+impl Kinds {
+    pub fn load(root: &Path) -> Self {
+        let path = dir().map(|d| {
+            let key = crate::fnv(0xcbf2_9ce4_8422_2325, root.to_string_lossy().as_bytes());
+            d.join(format!("kinds-{key:016x}.bin"))
+        });
+        let mut map = std::collections::HashMap::new();
+        if std::env::var_os("OPENHERO_NO_CACHE").is_none()
+            && let Some(text) = path.as_ref().and_then(|p| std::fs::read(p).ok())
+            && text.starts_with(KINDS_MAGIC)
+        {
+            let mut r = Reader(&text[KINDS_MAGIC.len()..]);
+            let count = r.u32().unwrap_or(0) as usize;
+            let mut ok = true;
+            for _ in 0..count {
+                let (Some(h), Some(crc), Some(size), Some(m)) =
+                    (r.u64(), r.u32(), r.u32(), r.take(4))
+                else {
+                    ok = false;
+                    break;
+                };
+                map.insert(h, (crc, size, m.try_into().unwrap()));
+            }
+            if !ok {
+                map.clear();
+            }
+        }
+        Kinds {
+            path,
+            map,
+            dirty: false,
+            since_save: 0,
+        }
+    }
+
+    pub fn get(&self, h: u64, crc: u32, size: u32) -> Option<[u8; 4]> {
+        self.map
+            .get(&h)
+            .filter(|(c, s, _)| *c == crc && *s == size)
+            .map(|(_, _, m)| *m)
+    }
+
+    pub fn put(&mut self, h: u64, crc: u32, size: u32, magic: [u8; 4]) {
+        if self.map.get(&h) == Some(&(crc, size, magic)) {
+            return;
+        }
+        // A bad map cannot grow without bound; an install this large would be
+        // something else entirely.
+        if self.map.len() < 4_000_000 || self.map.contains_key(&h) {
+            self.map.insert(h, (crc, size, magic));
+            self.dirty = true;
+            self.since_save += 1;
+        }
+    }
+
+    /// Saves once enough new entries have been read. A sweep of a whole
+    /// install takes minutes on a slow drive, and a command the player
+    /// interrupts should not throw that away.
+    pub fn maybe_save(&mut self) {
+        if self.since_save >= 50_000 {
+            self.save();
+        }
+    }
+
+    /// Writes the map when anything was added or changed. Best effort, like
+    /// the index cache: a read-only folder only costs the next run's sweep.
+    pub fn save(&mut self) {
+        if !self.dirty || std::env::var_os("OPENHERO_NO_CACHE").is_some() {
+            return;
+        }
+        let Some(path) = &self.path else { return };
+        if let Some(dir) = path.parent()
+            && std::fs::create_dir_all(dir).is_err()
+        {
+            return;
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(16 + self.map.len() * 20);
+        out.extend_from_slice(KINDS_MAGIC);
+        put_u32(&mut out, self.map.len() as u32);
+        for (h, (crc, size, m)) in &self.map {
+            put_u64(&mut out, *h);
+            put_u32(&mut out, *crc);
+            put_u32(&mut out, *size);
+            out.extend_from_slice(m);
+        }
+        let tmp = path.with_extension(format!("bin.{}", std::process::id()));
+        if std::fs::write(&tmp, &out).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+        self.dirty = false;
+        self.since_save = 0;
+    }
+}
+
 fn put_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_le_bytes());
 }

@@ -182,6 +182,9 @@ pub struct Install {
     /// `records/*.txt` layer files, in package load order. Read, not applied:
     /// nothing here decodes the game's records (`docs/MODS.md` §4).
     overlays: Vec<overlay::Layer>,
+    /// What each file starts with, so a sweep over every entry does not
+    /// open them all. Saved when the install is dropped.
+    kinds: std::sync::Mutex<cache::Kinds>,
 }
 
 /// FNV-1a: stable across Rust versions and platforms, unlike std's hasher.
@@ -261,6 +264,7 @@ impl Install {
             packages: vec![],
             local_overrides: None,
             overlays: vec![],
+            kinds: std::sync::Mutex::new(cache::Kinds::load(root)),
         };
         for (p, record) in paths.iter().zip(records) {
             match record {
@@ -569,6 +573,23 @@ impl Install {
     pub fn iter(&self) -> impl Iterator<Item = (&u64, &Located)> {
         self.index.iter()
     }
+
+    /// Every file's hash, in the order the files sit in their archives.
+    ///
+    /// A sweep over the whole install reads each file's first bytes, and in
+    /// hash order that is a random jump for every one of 800,000 entries:
+    /// minutes on a slow drive, and a page fault per entry. Archive by
+    /// archive and offset by offset the same reads run forward through each
+    /// mapped file, where the kernel can read ahead.
+    pub fn sweep_order(&self) -> Vec<u64> {
+        let mut all: Vec<(usize, u64, u64)> = self
+            .index
+            .iter()
+            .map(|(h, l)| (l.archive, l.entry.offset, *h))
+            .collect();
+        all.sort_unstable();
+        all.into_iter().map(|(_, _, h)| h).collect()
+    }
     pub fn locate(&self, path: &str) -> Option<&Located> {
         self.index.get(&hash::file_hash(path))
     }
@@ -586,7 +607,37 @@ impl Install {
         self.read_hash(hash::file_hash(path))
     }
     /// The first `n` bytes of a file by hash (the mod folder's copy first).
+    ///
+    /// A sweep only wants to know what a file starts with. Those four bytes
+    /// are remembered, so the second sweep over 800,000 entries reads the
+    /// handful that match and none of the rest.
     pub fn read_hash_prefix(&self, h: u64, n: usize) -> Option<Result<Cow<'_, [u8]>, myp::Error>> {
+        if n <= 4
+            && let Some(l) = self.index.get(&h)
+            && !self.overrides.contains_key(&h)
+            && l.entry.size >= 4
+        {
+            let (crc, size) = (l.entry.crc, l.entry.size);
+            if let Ok(kinds) = self.kinds.lock()
+                && let Some(magic) = kinds.get(h, crc, size)
+            {
+                return Some(Ok(Cow::Owned(magic[..n].to_vec())));
+            }
+            let read = self.read_hash_prefix_raw(h, n);
+            if let Some(Ok(bytes)) = &read
+                && bytes.len() >= 4
+                && let Ok(mut kinds) = self.kinds.lock()
+            {
+                let magic: [u8; 4] = bytes[..4].try_into().unwrap();
+                kinds.put(h, crc, size, magic);
+                kinds.maybe_save();
+            }
+            return read;
+        }
+        self.read_hash_prefix_raw(h, n)
+    }
+
+    fn read_hash_prefix_raw(&self, h: u64, n: usize) -> Option<Result<Cow<'_, [u8]>, myp::Error>> {
         if let Some(o) = self.overrides.get(&h) {
             return Some(o.read().map(|mut v| {
                 v.truncate(n);
@@ -608,6 +659,14 @@ impl Install {
         }
         let l = self.index.get(&h)?;
         Some(myp::read_prefix(&self.archives[l.archive].map, &l.entry, n))
+    }
+}
+
+impl Drop for Install {
+    fn drop(&mut self) {
+        if let Ok(mut kinds) = self.kinds.lock() {
+            kinds.save();
+        }
     }
 }
 
