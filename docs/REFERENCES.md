@@ -196,9 +196,18 @@ and a six-block idle):
 - **The bone order is not the skeleton's.** The bones that match sit in a
   different order from the skeleton's (`RightHip` at the clip's 4th bone,
   `RootSpine` at the skeleton's), and 38 skeleton bones are left out. The
-  game keeps the order in each folder's `anim_library.mph`, which is not
-  read yet; until it is, names written from the skeleton's order are a
-  guess.
+  order comes from the folder's `anim_library.mph`, a `MAWB` version 2
+  network described in the same repository's `tools/native-rig.mjs`
+  (GPL-3.0).
+- **The network names every clip beside it.** Its chunks hold rigs, track
+  maps and clip records. The `bfnnew` file (`/resources/anim/humanoid/bfnnew/`)
+  reads as 4023 chunks, 4 rigs of 106, 91, 62 and 34 bones, and 6891 named
+  clips, with no byte left over. The walk's record names 102 tracks from a
+  106-bone rig, and its fourth name is `RightHip`, which is where the clip's
+  own offsets put that bone. Two ids at the head of the clip table are taken
+  from the chunk's start, not from the table, and the group's own record
+  pointer is taken from the group: reading both from the table lands on
+  aligned zeros and names nothing.
 
 - **String tables (`.stb`)**: a 7-byte header (`01 00 00`, u32 count),
   26-byte entries (u64 id, two bytes, a float, u32 length, u32 offset, the

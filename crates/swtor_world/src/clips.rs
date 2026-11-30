@@ -228,6 +228,18 @@ pub fn find_named(install: &Install, query: &str) -> Option<String> {
     choose(names, query).map(str::to_string)
 }
 
+/// Where a clip's bone names came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameSource {
+    /// The clip stores them itself; the 32-bit client's files do.
+    Stored,
+    /// An `.mph` animation network in the clip's folder names its tracks.
+    Network,
+    /// Neither does, so the skeleton's own order fills the slots and which
+    /// bone is which cannot be confirmed.
+    Skeleton,
+}
+
 /// A resolved clip, measured: its length and rate, how much of the humanoid
 /// skeleton it drives, and whether its last frame returns to its first. This
 /// is what settles a guessed animation name without opening the viewer.
@@ -241,10 +253,8 @@ pub struct Check {
     pub frames: usize,
     /// Every bone the clip holds.
     pub clip_bones: usize,
-    /// Whether the clip names its bones. The 64-bit client's do not, and the
-    /// names then come from the skeleton's order, which is a guess the file
-    /// cannot confirm.
-    pub named: bool,
+    /// Where the bones' names came from.
+    pub names: NameSource,
     /// The skeleton's bones the clip drives by name.
     pub keyed_bones: usize,
     pub skeleton_bones: usize,
@@ -273,13 +283,18 @@ impl Check {
             "  bones: {} in the clip; {} of the humanoid skeleton's {} are driven by name",
             self.clip_bones, self.keyed_bones, self.skeleton_bones
         ));
-        if !self.named {
-            lines.push(
-                "  the clip stores no bone names, so these are the skeleton's own order: \
-                 its bones match the clip's offsets, but which clip bone is which bone \
-                 has yet to be read from the .mph animation network"
+        match self.names {
+            NameSource::Stored => {}
+            NameSource::Network => lines.push(
+                "  the clip stores no bone names; its folder's anim_library.mph names its tracks"
                     .to_string(),
-            );
+            ),
+            NameSource::Skeleton => lines.push(
+                "  neither the clip nor a network in its folder names its bones, so these are \
+                 the skeleton's own order: its bones match the clip's offsets, but which clip \
+                 bone is which may be wrong"
+                    .to_string(),
+            ),
         }
         if self.drives_nothing() {
             lines.push(
@@ -304,14 +319,27 @@ impl Check {
 pub fn inspect(install: &Install, clip_spec: &str, skeleton_spec: &str) -> Result<Check, String> {
     let bytes = read_spec(install, clip_spec)?;
     let bytes = readable_clip(bytes, clip_spec, clips_32bit_folder().as_deref())?;
-    let clip = jba::read(&bytes).map_err(|error| format!("{clip_spec}: {error}"))?;
+    let mut clip = jba::read(&bytes).map_err(|error| format!("{clip_spec}: {error}"))?;
+    let mut source = if clip.bones.iter().all(|bone| bone.name.is_some()) {
+        NameSource::Stored
+    } else {
+        NameSource::Skeleton
+    };
     let bytes = read_spec(install, skeleton_spec)?;
     let skeleton = gr2::read(&bytes).map_err(|error| format!("{skeleton_spec}: {error}"))?;
-    let names: Vec<&str> = skeleton
+    let skeleton_names: Vec<String> = skeleton
         .skeleton
         .iter()
-        .map(|bone| bone.name.as_str())
+        .map(|bone| bone.name.clone())
         .collect();
+    // A 64-bit clip names none of its bones. Its folder's network does, and
+    // is preferred; the skeleton's own order is only the last resort.
+    if source != NameSource::Stored && let Some(network) = network_names(install, clip_spec) {
+        let borrowed: Vec<&str> = network.iter().map(String::as_str).collect();
+        clip.name_bones(&borrowed);
+        source = NameSource::Network;
+    }
+    let names: Vec<&str> = skeleton_names.iter().map(String::as_str).collect();
     let (loop_turn_degrees, loop_move_units) = loop_gap(&clip);
     Ok(Check {
         clip: clip_spec.to_string(),
@@ -320,7 +348,7 @@ pub fn inspect(install: &Install, clip_spec: &str, skeleton_spec: &str) -> Resul
         fps: clip.fps,
         frames: clip.frames,
         clip_bones: clip.bones.len(),
-        named: clip.bones.iter().any(|bone| bone.name.is_some()),
+        names: source,
         keyed_bones: keyed(&clip, &names),
         skeleton_bones: names.len(),
         loop_turn_degrees,
@@ -423,6 +451,37 @@ pub fn readable_clip(
         )
     })?;
     std::fs::read(&file).map_err(|error| format!("{}: {error}", file.display()))
+}
+
+/// The bone names a clip's own folder gives it, from that folder's
+/// animation network (`anim_library.mph`).
+///
+/// The 64-bit client's clips store no names: their keys are numbered tracks,
+/// and the network is where the game keeps the order the tracks are in. The
+/// path has to be the clip's own install path, because the network sits
+/// beside it; a hash has no folder to look in.
+pub fn network_names(install: &Install, clip_path: &str) -> Option<Vec<String>> {
+    let path = clip_path.trim();
+    let (folder, file) = path.rsplit_once('/')?;
+    if !path.starts_with('/') || file.is_empty() {
+        return None;
+    }
+    let bytes = match install.read(&format!("{folder}/anim_library.mph")) {
+        Some(Ok(bytes)) => bytes,
+        _ => return None,
+    };
+    fmt_swtor::mph::read(&bytes)
+        .ok()?
+        .bones_for(file)
+        .map(<[String]>::to_vec)
+}
+
+/// [`network_names`] for a caller that holds only a path: it finds and opens
+/// the install itself.
+pub fn network_names_for_spec(clip_path: &str) -> Option<Vec<String>> {
+    let root = Install::find()?;
+    let install = Install::open(&root).ok()?;
+    network_names(&install, clip_path)
 }
 
 /// The folder of 32-bit clips the environment names, if any.
@@ -651,7 +710,7 @@ mod tests {
             fps: 30.0,
             frames: 31,
             clip_bones: 102,
-            named: true,
+            names: NameSource::Stored,
             keyed_bones: 102,
             skeleton_bones: 137,
             loop_turn_degrees: 0.4,

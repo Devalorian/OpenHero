@@ -64,11 +64,12 @@ so the game can be preserved and played in the years to come.
   been checked against real files.
 - **Two clip formats.** Since game update 7.2.1 (64-bit client) a `.jba` is
   a `JAWB` version 2 file, a different layout from the old one;
-  `fmt_swtor::jba::read` reads both. It carries no bone names, so a clip's
-  bones are unnamed, and which bone is which has to come from the folder's
-  `.mph` animation network. Until that is read, `Jba::name_bones` writes the
-  skeleton's own order into the slots, which matches the clip's offsets but
-  not necessarily its bones; `tor clip` says so.
+  `fmt_swtor::jba::read` reads both. It carries no bone names, so which bone
+  is which comes from the folder's `.mph` animation network
+  (`fmt_swtor::mph`): a `MAWB` version 2 file of rigs, track maps and clip
+  records, one per animation folder, naming every clip stored beside it.
+  `Jba::name_bones` writes those names in, and the skeleton's own order is
+  only the fallback; `tor clip` says which of the three happened.
 - **Known files** (`tor_vfs::known`). `tor check` records a sample of a
   few files of each kind (by their first four bytes) on its first run. After
   a patch it compares them: a changed CRC with the same leading bytes is an

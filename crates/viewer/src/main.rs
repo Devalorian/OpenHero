@@ -1767,7 +1767,15 @@ fn load_animations(
             swtor_world::clips::clips_32bit_folder().as_deref(),
         )?;
         let mut clip = fmt_swtor::jba::read(&bytes).map_err(|e| e.to_string())?;
-        clip.name_bones(&names);
+        // A 64-bit clip stores no bone names. Its folder's network does, so
+        // that is preferred; the skeleton's own order is the last resort.
+        match swtor_world::clips::network_names_for_spec(spec) {
+            Some(network) => {
+                let network: Vec<&str> = network.iter().map(String::as_str).collect();
+                clip.name_bones(&network);
+            }
+            None => clip.name_bones(&names),
+        }
         Ok::<_, String>(clip)
     };
     let idle = match load_clip(&idle_spec) {
