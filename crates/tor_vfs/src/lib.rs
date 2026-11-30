@@ -141,6 +141,15 @@ pub enum Notice {
     OverlayUnguarded {
         file: PathBuf,
     },
+    /// A `look` line naming a file its package's `looks/` does not have: the
+    /// restyle is skipped, so the record keeps its own look.
+    LookMissing {
+        file: PathBuf,
+        /// 1-based line of the `look`, in `file`.
+        line: usize,
+        /// The name the line gave.
+        look: String,
+    },
 }
 
 impl Notice {
@@ -357,6 +366,7 @@ impl Install {
                     | Notice::PackageIdMismatch { .. }
                     | Notice::OverlayBroken { .. }
                     | Notice::OverlayUnguarded { .. }
+                    | Notice::LookMissing { .. }
             )
         });
         let (scanned, mut packages, package_notices) = match &self.override_dir {
@@ -390,11 +400,24 @@ impl Install {
                         message: problem.message.clone(),
                     });
                 }
-                if let Some(layer) = &parsed.layer
-                    && !layer.guarded()
-                {
+                let Some(layer) = &parsed.layer else {
+                    continue;
+                };
+                if !layer.guarded() {
                     notices.push(Notice::OverlayUnguarded {
                         file: layer.file.clone(),
+                    });
+                }
+                // A `look` that names nothing would silently change nothing,
+                // so the file it names is checked beside its own overlay.
+                for look in &layer.looks {
+                    if looks.files.iter().any(|file| file.name == look.file) {
+                        continue;
+                    }
+                    notices.push(Notice::LookMissing {
+                        file: layer.file.clone(),
+                        line: look.line,
+                        look: look.file.clone(),
                     });
                 }
             }
@@ -1052,6 +1075,46 @@ pub(crate) mod tests {
         i.rescan_overrides();
         assert_ne!(i.mods()[0].1, before);
         assert_eq!(i.looks()[0].1[0].text, "body bfn\nslot head 2 -\n");
+    }
+
+    #[test]
+    fn a_look_naming_a_missing_file_is_a_warning() {
+        let (d, mut i) = install(&[]);
+        let ov = d.0.join("override");
+        let p = ov.join("restyle");
+        std::fs::create_dir_all(p.join("records")).unwrap();
+        std::fs::write(p.join("mod.txt"), "id restyle\n").unwrap();
+        std::fs::write(p.join("records/x.txt"), "record npp.one\nlook gone.txt\n").unwrap();
+        i.set_override_dir(Some(ov));
+        assert!(
+            i.notices.iter().any(|n| matches!(
+                n,
+                Notice::LookMissing { file, line: 2, look }
+                    if look.as_str() == "gone.txt" && file.ends_with("x.txt")
+            )),
+            "{:?}",
+            i.notices
+        );
+        let found = i
+            .notices
+            .iter()
+            .find(|n| matches!(n, Notice::LookMissing { .. }))
+            .unwrap();
+        assert!(
+            found.is_warning(),
+            "a missing look is something to fix, not a note"
+        );
+        // Adding the file the line names settles it.
+        std::fs::create_dir_all(p.join("looks")).unwrap();
+        std::fs::write(p.join("looks/gone.txt"), "body bfn\n").unwrap();
+        i.rescan_overrides();
+        assert!(
+            !i.notices
+                .iter()
+                .any(|n| matches!(n, Notice::LookMissing { .. })),
+            "{:?}",
+            i.notices
+        );
     }
 
     #[test]
