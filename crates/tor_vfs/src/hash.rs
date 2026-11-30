@@ -86,6 +86,20 @@ pub fn hashlittle2(key: &[u8], pc: u32, pb: u32) -> (u32, u32) {
     (c, b)
 }
 
+/// A path in the form the game's archives hash it: a leading slash,
+/// forward slashes, lower case (`/resources/art/...`). The hash covers the
+/// whole string, so `resources/art/x.mat` and `\resources\art\x.mat` would
+/// otherwise miss a file the install has. A path already in that form is
+/// returned unchanged.
+pub fn game_path(path: &str) -> String {
+    let path = path.replace('\\', "/").to_ascii_lowercase();
+    if path.starts_with('/') {
+        path
+    } else {
+        format!("/{path}")
+    }
+}
+
 /// The 64-bit key an archive entry is filed under: primary in the high half.
 pub fn file_hash(path: &str) -> u64 {
     let lower = path.to_ascii_lowercase();
@@ -108,6 +122,17 @@ mod tests {
     /// A key read from a real archive's file table (the 32-bit client's
     /// `swtor_en-us_qtr_1.tor`), whose entry lists this conversation's
     /// voice lines.
+    #[test]
+    fn a_path_is_put_in_the_form_the_game_hashes() {
+        let game = "/resources/art/shaders/materials/x.mat";
+        assert_eq!(game_path(game), game);
+        assert_eq!(game_path("resources/art/shaders/materials/X.mat"), game);
+        assert_eq!(
+            game_path("\\resources\\art\\shaders\\materials\\x.mat"),
+            game
+        );
+    }
+
     #[test]
     fn matches_the_game() {
         assert_eq!(

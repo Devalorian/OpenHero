@@ -742,8 +742,10 @@ impl Install {
         all.sort_unstable();
         all.into_iter().map(|(_, _, h)| h).collect()
     }
+    /// Where a file sits. The path may be written with either slash and
+    /// with or without the leading one (see [`hash::game_path`]).
     pub fn locate(&self, path: &str) -> Option<&Located> {
-        self.index.get(&hash::file_hash(path))
+        self.index.get(&hash::file_hash(&hash::game_path(path)))
     }
 
     /// A file's contents: the mod folder's copy if there is one, else the
@@ -755,8 +757,10 @@ impl Install {
         let l = self.index.get(&h)?;
         Some(myp::read(&self.archives[l.archive].map, &l.entry))
     }
+    /// A file's contents by path. The path may be written with either
+    /// slash and with or without the leading one (see [`hash::game_path`]).
     pub fn read(&self, path: &str) -> Option<Result<Cow<'_, [u8]>, myp::Error>> {
-        self.read_hash(hash::file_hash(path))
+        self.read_hash(hash::file_hash(&hash::game_path(path)))
     }
     /// The first `n` bytes of a file by hash (the mod folder's copy first).
     ///
@@ -802,7 +806,7 @@ impl Install {
 
     /// The first `n` bytes only: for checking a file's magic and version.
     pub fn read_prefix(&self, path: &str, n: usize) -> Option<Result<Cow<'_, [u8]>, myp::Error>> {
-        let h = hash::file_hash(path);
+        let h = hash::file_hash(&hash::game_path(path));
         if let Some(o) = self.overrides.get(&h) {
             return Some(o.read().map(|mut v| {
                 v.truncate(n);
