@@ -359,7 +359,11 @@ impl Install {
             None => {
                 let made: Vec<cache::Record> =
                     paths.iter().map(|p| cache::parse(root, p)).collect();
-                cache::save(root, &made);
+                // A parse that lost an archive is used now but not kept: it
+                // would hide that archive's files from every later run.
+                if cache::worth_keeping(&made) {
+                    cache::save(root, &made);
+                }
                 made
             }
         };

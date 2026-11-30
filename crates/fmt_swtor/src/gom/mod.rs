@@ -143,9 +143,15 @@ impl Node<'_> {
     }
 
     /// The field values' bytes, decompressed. Buckets in the current
-    /// 64-bit client use zstd; older archives use zlib.
+    /// 64-bit client use zstd; older archives use zlib; and the newest
+    /// buckets set the compressed flag on records they leave as they are.
+    /// A zlib stream always starts with 0x78, so a record whose bytes start
+    /// with neither that nor a zstd frame is stored already.
     pub fn stream(&self) -> Result<Vec<u8>, Error> {
         if !self.compressed {
+            return Ok(self.raw.to_vec());
+        }
+        if !self.raw.starts_with(&[0x78]) && !self.raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
             return Ok(self.raw.to_vec());
         }
         if self.raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
@@ -158,8 +164,21 @@ impl Node<'_> {
                 .map_err(|e| Error::Inflate(format!("zstd: {e}")))?;
             return Ok(out);
         }
-        miniz_oxide::inflate::decompress_to_vec_zlib(self.raw)
-            .map_err(|e| Error::Inflate(format!("{e:?}")))
+        miniz_oxide::inflate::decompress_to_vec_zlib(self.raw).map_err(|e| {
+            // Naming the first bytes says which compressor the record uses
+            // when it is neither zlib nor zstd.
+            let head: Vec<String> = self
+                .raw
+                .iter()
+                .take(4)
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            Error::Inflate(format!(
+                "{e:?}, {} bytes starting {}",
+                self.raw.len(),
+                head.join(" ")
+            ))
+        })
     }
 }
 

@@ -173,6 +173,22 @@ pub fn parse(root: &Path, path: &Path) -> Record {
     }
 }
 
+/// Whether this parse is worth keeping for the next run.
+///
+/// An archive that could not be read leaves the install without every file
+/// that archive holds: a mesh reads as `not in the install` and its part is
+/// not drawn. A run that was short of memory fails to map the big archives
+/// without any of them being damaged, and caching that parse would keep the
+/// install short of those files until someone deleted the cache file by
+/// hand. A parse that lost an archive is therefore not saved; the next run
+/// reads the tables again, which costs seconds, and a damaged archive costs
+/// that every time rather than a quietly short install.
+pub fn worth_keeping(records: &[Record]) -> bool {
+    !records
+        .iter()
+        .any(|record| matches!(record, Record::Unreadable { .. }))
+}
+
 /// The cached records for these paths, or `None` when the cache is off,
 /// missing, unreadable, or made from different files.
 pub fn load(root: &Path, paths: &[PathBuf]) -> Option<Vec<Record>> {
@@ -467,5 +483,34 @@ impl<'a> Reader<'a> {
             }),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read() -> Record {
+        Record::Read {
+            rel: "Assets/a.tor".into(),
+            len: 1,
+            modified: 2,
+            version: 2,
+            bom: 0,
+            tables: 3,
+            entries: vec![],
+        }
+    }
+
+    #[test]
+    fn a_parse_that_lost_an_archive_is_not_cached() {
+        assert!(worth_keeping(&[read()]));
+        let lost = Record::Unreadable {
+            rel: "Assets/b.tor".into(),
+            len: 1,
+            modified: 2,
+            error: "Cannot allocate memory (os error 12)".into(),
+        };
+        assert!(!worth_keeping(&[read(), lost]));
     }
 }

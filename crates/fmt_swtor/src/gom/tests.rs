@@ -81,6 +81,17 @@ fn reads_a_zstd_bucket_record() {
 }
 
 #[test]
+fn reads_a_record_the_flag_calls_compressed_but_is_stored() {
+    // The newest buckets set bit 0 on records they leave as they are, and
+    // those records start with the stream's own zero padding, not 0x78.
+    let stored = b"\0\0\x0d\x05field values";
+    let file = bucket(&[bucket_record_raw(10, "npp.test.stored", stored)]);
+    let nodes = bucket::read(&file).unwrap();
+    assert!(nodes[0].compressed);
+    assert_eq!(nodes[0].stream().unwrap(), stored);
+}
+
+#[test]
 fn reads_a_prototype() {
     let mut f = b"PROT".to_vec();
     f.extend(2u16.to_le_bytes());

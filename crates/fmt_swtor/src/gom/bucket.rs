@@ -2,10 +2,16 @@
 //!
 //! ```text
 //! "PBUK" u16 2 u16 5 u32 12 | "DBLB" u32 2 u32 0 u32 length | "DBLB" u32 2 | records
-//! record: u32 length | u32 0 | u64 id | u16 | u16 data offset | u16 name offset | ...
+//! record: u32 length | u32 0 | u64 id | u16 flags | u16 data offset | u16 name offset | ...
 //!         | u16 at +36: how many ids the decoded fields' header carries
-//!         name (zero-terminated) | the fields, zlib, to the record's end
+//!         name (zero-terminated) | the fields to the record's end
 //! ```
+//!
+//! The flag's lowest bit says whether the fields are compressed; most are
+//! (zstd in the 64-bit client, zlib before it), and a few are stored as
+//! they are. Reading every record as compressed loses those: in the 2026
+//! install, 907 of the 15,134 `npp.` records are stored, and every one of
+//! them failed with an inflate error before this flag was read.
 //!
 //! Records are 8-byte aligned counting from where they start (36), not from
 //! the file's start. Offsets are from the record's start. In a real bucket of 1,294 records,
@@ -29,6 +35,7 @@ pub fn read(file: &[u8]) -> Result<Vec<Node<'_>>, Error> {
     let mut out = vec![];
     for r in records(file, RECORDS_AT)? {
         let (data, name) = (u16_at(r.bytes, 18)? as usize, u16_at(r.bytes, 20)? as usize);
+        let compressed = u16_at(r.bytes, 16)? & 1 != 0;
         if name == 0 || name >= r.bytes.len() || data > r.bytes.len() || data < name {
             continue;
         }
@@ -44,7 +51,7 @@ pub fn read(file: &[u8]) -> Result<Vec<Node<'_>>, Error> {
             id: u64_at(r.bytes, 8)?,
             name,
             raw: &r.bytes[data..],
-            compressed: true,
+            compressed,
             layout: Some((data, u16_at(r.bytes, 36)? as usize)),
         });
     }
