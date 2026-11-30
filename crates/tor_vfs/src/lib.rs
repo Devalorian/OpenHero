@@ -15,6 +15,7 @@
 //!
 //! Modelled on kjk's `vfs` crate: find the install, index archives, resolve.
 
+pub mod cache;
 pub mod hash;
 pub mod known;
 pub mod myp;
@@ -184,7 +185,7 @@ pub struct Install {
 }
 
 /// FNV-1a: stable across Rust versions and platforms, unlike std's hasher.
-fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
+pub(crate) fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
     for b in bytes {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100_0000_01b3);
@@ -236,6 +237,18 @@ impl Install {
             ));
         }
         paths.sort();
+        // The tables are the expensive part of opening an install, so they
+        // are cached and reused while every archive keeps its size and
+        // modification time. A miss parses them again and saves the result.
+        let records = match cache::load(root, &paths) {
+            Some(records) => records,
+            None => {
+                let made: Vec<cache::Record> =
+                    paths.iter().map(|p| cache::parse(root, p)).collect();
+                cache::save(root, &made);
+                made
+            }
+        };
         let mut me = Install {
             root: root.into(),
             archives: vec![],
@@ -249,27 +262,62 @@ impl Install {
             local_overrides: None,
             overlays: vec![],
         };
-        for p in paths {
-            match Self::map(&p) {
-                Ok((archive, entries)) => {
-                    if !myp::KNOWN_VERSIONS.contains(&archive.header.version) {
+        for (p, record) in paths.iter().zip(records) {
+            match record {
+                cache::Record::Read {
+                    len,
+                    modified,
+                    version,
+                    bom,
+                    tables,
+                    entries,
+                    ..
+                } => {
+                    let map = match myp::map(p) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            me.notices.push(Notice::Unreadable {
+                                archive: p.clone(),
+                                error: e.to_string(),
+                            });
+                            continue;
+                        }
+                    };
+                    if !myp::KNOWN_VERSIONS.contains(&version) {
                         me.notices.push(Notice::UnknownArchiveVersion {
                             archive: p.clone(),
-                            version: archive.header.version,
+                            version,
                         });
                     }
                     let i = me.archives.len();
                     for entry in entries {
                         me.index.insert(entry.hash, Located { archive: i, entry });
                     }
-                    me.archives.push(archive);
+                    me.archives.push(Archive {
+                        path: p.clone(),
+                        name: p
+                            .file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                        fingerprint: Fingerprint {
+                            len,
+                            modified,
+                            tables,
+                        },
+                        header: myp::Header { version, bom },
+                        map,
+                    });
                 }
-                Err(MapError::Incomplete(short_by)) => me.notices.push(Notice::Incomplete {
-                    archive: p,
-                    short_by,
-                }),
-                Err(MapError::Other(error)) => {
-                    me.notices.push(Notice::Unreadable { archive: p, error })
+                cache::Record::Incomplete { short_by, .. } => {
+                    me.notices.push(Notice::Incomplete {
+                        archive: p.clone(),
+                        short_by,
+                    });
+                }
+                cache::Record::Unreadable { error, .. } => {
+                    me.notices.push(Notice::Unreadable {
+                        archive: p.clone(),
+                        error,
+                    });
                 }
             }
         }
@@ -402,48 +450,6 @@ impl Install {
             });
         }
         self.index.get(&h).map(Located::content_key)
-    }
-
-    fn map(p: &Path) -> Result<(Archive, Vec<myp::Entry>), MapError> {
-        let other = |e: &dyn std::fmt::Display| MapError::Other(e.to_string());
-        let meta = std::fs::metadata(p).map_err(|e| other(&e))?;
-        let map = myp::map(p).map_err(|e| other(&e))?;
-        // An archive cut short before we open it is caught below.
-        let (header, entries) = myp::open(&map).map_err(|e| other(&e))?;
-        let end = entries
-            .iter()
-            .map(|e| e.offset + e.header_size as u64 + e.stored_size as u64)
-            .max()
-            .unwrap_or(0);
-        if end > map.len() as u64 {
-            return Err(MapError::Incomplete(end - map.len() as u64));
-        }
-        let mut tables = fnv(0xcbf2_9ce4_8422_2325, &map[..map.len().min(64)]);
-        for e in &entries {
-            tables = fnv(tables, &e.hash.to_le_bytes());
-            tables = fnv(tables, &e.crc.to_le_bytes());
-        }
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
-        let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        let fingerprint = Fingerprint {
-            len: meta.len(),
-            modified,
-            tables,
-        };
-        Ok((
-            Archive {
-                path: p.into(),
-                name,
-                fingerprint,
-                header,
-                map,
-            },
-            entries,
-        ))
     }
 
     /// Archives whose size or modification time changed since they were
@@ -603,11 +609,6 @@ impl Install {
         let l = self.index.get(&h)?;
         Some(myp::read_prefix(&self.archives[l.archive].map, &l.entry, n))
     }
-}
-
-enum MapError {
-    Incomplete(u64),
-    Other(String),
 }
 
 fn fingerprint_text(f: &Fingerprint) -> String {
