@@ -175,6 +175,10 @@ OPENHERO_GAME_DIR="/path/to/the/game" cargo run -p cli -- check
 OPENHERO_GAME_DIR="/path/to/the/game" cargo run -p cli -- ls .stb --names hashes.txt
 ```
 
+Before a push, `scripts/ci-local.sh` runs what CI runs — formatting, clippy
+with warnings denied, and every test — and leaves out the viewer's tests where
+the window and audio libraries are not installed, saying so.
+
 `check` reads every archive's file table and reports patches, unknown
 versions and mod problems. `ls` lists files (with names from a hash
 dictionary, if you have one). `extract` copies one file out, for looking at
