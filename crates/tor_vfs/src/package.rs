@@ -10,9 +10,9 @@
 //! line, `#` to the end of the line is a comment, blank lines ignored,
 //! unknown keys an error rather than something to guess at.
 //!
-//! Only the manifest is read here. `records/` overlays are read by `overlay`
-//! and folded into each package's fingerprint; `looks/` and `data/` are
-//! described in `docs/MODS.md` and nothing applies them yet.
+//! Only the manifest is read here. `records/` overlays and `looks/` appearance
+//! records are read by `overlay` and folded into each package's fingerprint;
+//! `data/` is described in `docs/MODS.md` and nothing applies it yet.
 
 use crate::Notice;
 use std::collections::{BTreeMap, BTreeSet};

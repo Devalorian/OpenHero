@@ -211,10 +211,11 @@ disable                                   # treat the record as absent instead
 | `add <path> <value>` | Append to the list at `path`. |
 | `remove <path> <value>` | Remove the list entry at `path` matching `value`. |
 | `unset <path>` | Cancel every earlier write of `path` in the plan — a lower-loading mod's as well as this one's — so the base record shows through. It does not restore another mod's value: a later package that disagrees with a value removes it for the whole set, which is the same rule as a later `set` winning. |
+| `look <file>` | Wear the appearance record at `looks/<file>` over the record's own slots (4.5). A bare name, never a path. |
 | `disable` | The engine treats the record as absent for this mod set. Overlay-level, so nothing in an archive moves. |
 
-`disable` and `set` in the same file is a `Notice`: a disabled record has no
-fields to set.
+`disable` with a `set` or a `look` in the same file is a `Notice`: a disabled
+record has no fields to set and no look to wear.
 
 ### 4.3 Paths and values
 
@@ -301,16 +302,30 @@ record npp.companion.sith_warrior.jaesadark
 look jaesadark.txt
 ```
 
-`look <file>` (proposed; nothing reads it yet) applies an
-`fmt_swtor::appearance::Record` — the format already read and tested in
+`look <file>` applies an
+`fmt_swtor::appearance::Record` — the format read and tested in
 `crates/fmt_swtor/src/appearance.rs`: `body`, `slot`, `remove` lines — over
 the record's own slots, from `looks/` in the package.
 It names only what it changes, which is exactly `Record::apply`. The same
 `Record` describes the player's own face, so §15's dye and transmog work and
 §17's NPC restyle share one format and one reader.
 
+The reading is implemented. `tor_vfs::overlay` parses the `look` line, which
+names one file — a bare name, never a path, so a mod cannot reach outside its
+own folder — and `overlay::looks` reads the package's `looks/*.txt`, folding
+each file into the package's fingerprint beside its `files/` and `records/`,
+so a mod that only restyles a face is a mod like any other. `Plan::build`
+carries the record's looks in load order and skips a stale file whole, the way
+it does the field edits. `swtor_world::looks::apply` wears them over a base
+appearance: a `look` names a file in its **own** package, so two mods may each
+own a `face.txt`, and a file that is missing or does not parse is reported at
+its `look` line and skipped, the rest still applying. What still waits is the
+record reader: nothing decodes an `npp.` record's fields at run time yet, so no
+run wears a look.
+
 `look` and `set` on the same slot in one file is a conflict: `look` is
-applied first and the explicit `set` wins, reported as a notice.
+applied first and the explicit `set` wins. That notice waits with the reader,
+because only the record reader knows which of its paths are slots.
 
 ## 5. Data patches
 

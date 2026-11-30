@@ -337,7 +337,11 @@ record: the shared `Appearance` (a body type and its slots) as text, where
 `slot head 1000970 1583915` names a slot's model and material index and
 `remove facepaint` drops one. Written over an NPC's appearance, a record changes
 only what it names. The format is read and tested
-(`fmt_swtor::appearance::Record`); nothing loads one from the folder yet.
+(`fmt_swtor::appearance::Record`); a package's `look <file>` names one from its
+own `looks/`, which `tor_vfs::overlay` reads and folds into the package's
+fingerprint, and `swtor_world::looks::apply` wears over a record's own
+appearance. The record reader that will wear it at run time is still to come
+([`docs/MODS.md`](docs/MODS.md#45-restyles-are-overlays)).
 
 ## Layout
 
@@ -349,7 +353,7 @@ only what it names. The format is read and tested
 | `play` | intents, classic and action cameras, tab and reticle targeting, hold-to-attack, one-button rotation |
 | `sim` | the deterministic world: abilities, global cooldown, casts, cooldowns, resources, buffs |
 | `swtor_world` | the install's own world without a window: spawners, appearances, materials and palettes, areas, conversations, model math — shared by `tor` and the viewer |
-| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `area`, `lights`, `materials`, `spawners`, `coverage`, `palette`, `dds`, `cnv`, `str`, `ability`, `combat`, `companions`, `motions`, `scan` |
+| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `gom`, `area`, `lights`, `materials`, `occlusion`, `spawners`, `arena`, `walk`, `terrain`, `coverage`, `outfit`, `palette`, `dds`, `ability`, `combat`, `companions`, `motions`, `clip`, `probe`, `cnv`, `face`, `str`, `scan` |
 | `viewer` | the `openhero` window: everything above, drawn (Bevy) |
 
 Some pieces are adapted from [kjk](https://github.com/kjk-engine/kjk) (MIT).

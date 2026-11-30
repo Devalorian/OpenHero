@@ -14,6 +14,7 @@ pub mod companions;
 pub mod encounter;
 pub mod face;
 pub mod lights;
+pub mod looks;
 pub mod materials;
 pub mod models;
 pub mod occlusion;

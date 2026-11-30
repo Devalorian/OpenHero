@@ -185,6 +185,10 @@ pub struct Install {
     /// What each file starts with, so a sweep over every entry does not
     /// open them all. Saved when the install is dropped.
     kinds: std::sync::Mutex<cache::Kinds>,
+    /// Each package's `looks/*.txt` and the folder they belong to, in load
+    /// order: the appearance records a `look` line names. Read, not parsed:
+    /// a slot is `fmt_swtor::appearance`'s business.
+    look_files: Vec<(PathBuf, Vec<overlay::LookFile>)>,
 }
 
 /// FNV-1a: stable across Rust versions and platforms, unlike std's hasher.
@@ -265,6 +269,7 @@ impl Install {
             local_overrides: None,
             overlays: vec![],
             kinds: std::sync::Mutex::new(cache::Kinds::load(root)),
+            look_files: vec![],
         };
         for (p, record) in paths.iter().zip(records) {
             match record {
@@ -373,8 +378,10 @@ impl Install {
         // fold into the number co-op compares, and its overlays are what
         // `tor check` reports. An overlay-only mod is a mod like any other.
         let mut overlays = vec![];
+        let mut look_files = vec![];
         for p in &mut packages {
             let found = overlay::scan(&p.dir.join("records"));
+            let looks = overlay::looks(&p.dir.join("looks"));
             for parsed in &found.files {
                 for problem in &parsed.problems {
                     notices.push(Notice::OverlayBroken {
@@ -396,9 +403,13 @@ impl Install {
                 .find(|(dir, _)| dir == &p.dir)
                 .map_or_else(Vec::new, |(_, rows)| rows.clone());
             rows.extend(found.rows);
+            rows.extend(looks.rows);
             if !rows.is_empty() {
                 rows.sort();
                 p.fingerprint = overrides::fold(&rows);
+            }
+            if !looks.files.is_empty() {
+                look_files.push((p.dir.clone(), looks.files));
             }
             overlays.extend(found.files.into_iter().filter_map(|parsed| parsed.layer));
         }
@@ -406,6 +417,7 @@ impl Install {
         self.local_overrides = local;
         self.packages = packages;
         self.overlays = overlays;
+        self.look_files = look_files;
         self.override_notices = notices.clone();
         self.notices.extend(notices);
     }
@@ -425,6 +437,14 @@ impl Install {
     /// field names a path uses are the record reader's to resolve.
     pub fn overlays(&self) -> &[overlay::Layer] {
         &self.overlays
+    }
+
+    /// Each package's `looks/*.txt` under the folder they were read from, in
+    /// package load order: what a `look` line names, for
+    /// `swtor_world::looks::apply` to wear over a record's appearance. A
+    /// package with no `looks/` is not listed.
+    pub fn looks(&self) -> &[(PathBuf, Vec<overlay::LookFile>)] {
+        &self.look_files
     }
 
     /// Each mod and what it changes: packages in load order, then `_local`
@@ -1009,6 +1029,29 @@ pub(crate) mod tests {
         assert!(!i.notices.iter().any(
             |n| matches!(n, Notice::OverlayUnguarded { file, .. } if file.ends_with("guarded.txt"))
         ));
+    }
+
+    #[test]
+    fn a_packages_looks_are_read_and_fingerprinted() {
+        let (d, mut i) = install(&[]);
+        let ov = d.0.join("override");
+        let p = ov.join("restyle");
+        std::fs::create_dir_all(p.join("looks")).unwrap();
+        std::fs::write(p.join("mod.txt"), "id restyle\n").unwrap();
+        std::fs::write(p.join("looks/jaesadark.txt"), "body bfn\nslot head 1 -\n").unwrap();
+        std::fs::write(p.join("looks/notes.md"), "not a look\n").unwrap();
+        i.set_override_dir(Some(ov));
+        let looks = i.looks();
+        assert_eq!(looks.len(), 1, "{looks:?}");
+        assert_eq!(looks[0].0, p, "by the folder its records/ is read from");
+        assert_eq!(looks[0].1[0].name, "jaesadark.txt", ".md is not a look");
+        let before = i.mods()[0].1;
+        assert_ne!(before, 0, "a look-only mod is a mod like any other");
+        // The look's text is what the package's number is keyed by.
+        std::fs::write(p.join("looks/jaesadark.txt"), "body bfn\nslot head 2 -\n").unwrap();
+        i.rescan_overrides();
+        assert_ne!(i.mods()[0].1, before);
+        assert_eq!(i.looks()[0].1[0].text, "body bfn\nslot head 2 -\n");
     }
 
     #[test]

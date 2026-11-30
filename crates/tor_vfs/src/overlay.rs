@@ -6,6 +6,12 @@
 //! implements [`Record`], so values land in its own field tree and a path is
 //! resolved where the field names are. That keeps the grammar and the layering
 //! testable without an install, and field typing with the fields.
+//!
+//! A `look` line names a file in its package's `looks/`: an appearance record
+//! (`docs/MODS.md` §4.5) whose text this crate reads and only
+//! `fmt_swtor::appearance` parses, because a slot is the format's business.
+//! Each look file also folds into its package's number, so a mod that only
+//! restyles a face is a mod like any other.
 
 use crate::overrides::Row;
 use std::fmt;
@@ -206,6 +212,19 @@ pub struct Stmt {
     pub op: Op,
 }
 
+/// A `look` line: an appearance record from the package's `looks/`, worn
+/// over the record's own appearance before its field edits (`docs/MODS.md`
+/// §4.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Look {
+    /// The package folder the line was read from: its `looks/` sits beside
+    /// that `records/`, and two mods may each own a file of the same name.
+    pub package: PathBuf,
+    pub line: usize,
+    /// The file's name inside `looks/`, never a path.
+    pub file: String,
+}
+
 /// One `records/*.txt` file: one record, its guards, its edits.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layer {
@@ -213,6 +232,8 @@ pub struct Layer {
     pub record: String,
     pub checks: Vec<Check>,
     pub ops: Vec<Stmt>,
+    /// `look` lines, in the order the file writes them.
+    pub looks: Vec<Look>,
     /// `disable`: the record is absent for this mod set.
     pub disabled: bool,
 }
@@ -268,8 +289,14 @@ pub fn parse(file: &Path, text: &str) -> Parsed {
     let mut record: Option<String> = None;
     let mut checks = vec![];
     let mut ops = vec![];
+    let mut looks = vec![];
     let mut disabled = false;
     let mut seen_any = false;
+    // `<package>/records/x.txt`: `looks/` is the package's, beside `records/`.
+    let package = file
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(PathBuf::new, Path::to_path_buf);
     for (i, raw) in text.lines().enumerate() {
         let line = i + 1;
         let text = strip_comment(raw).trim();
@@ -340,23 +367,36 @@ pub fn parse(file: &Path, text: &str) -> Parsed {
                 }),
                 Err(e) => problem(e),
             },
+            "look" if value.is_empty() => match look_file(arg) {
+                Ok(file) => looks.push(Look {
+                    package: package.clone(),
+                    line,
+                    file,
+                }),
+                Err(e) => problem(e),
+            },
+            "look" => problem("`look` takes one file name".into()),
             "disable" if arg.is_empty() => disabled = true,
             other => problem(format!("`{other}` is not an overlay line")),
         }
         seen_any = true;
     }
-    if disabled && !ops.is_empty() {
+    if disabled && !(ops.is_empty() && looks.is_empty()) {
         problems.push(Problem {
             line: 0,
-            message: "`disable` with edits: a disabled record has no fields to set".into(),
+            message: "`disable` with edits: a disabled record has no fields to set and no look to \
+                      wear"
+                .into(),
         });
         ops.clear();
+        looks.clear();
     }
     let layer = record.map(|record| Layer {
         file: file.to_path_buf(),
         record,
         checks,
         ops,
+        looks,
         disabled,
     });
     if layer.is_none() && problems.is_empty() {
@@ -370,6 +410,18 @@ pub fn parse(file: &Path, text: &str) -> Parsed {
         layer,
         problems,
     }
+}
+
+/// A `look` line names one file inside the package's own `looks/`: a bare
+/// name, not a path, so a mod cannot reach a file outside its own folder.
+fn look_file(name: &str) -> Result<String, String> {
+    if name.is_empty() {
+        return Err("`look` needs the name of a file in `looks/`".into());
+    }
+    if name.contains(['/', '\\']) || name == "." || name == ".." {
+        return Err(format!("`look {name}`: a name in `looks/`, not a path"));
+    }
+    Ok(name.to_string())
 }
 
 /// Every `.txt` directly in a package's `records/`, by file name. Other
@@ -414,6 +466,44 @@ pub fn scan(dir: &Path) -> Scan {
     out
 }
 
+/// One `looks/*.txt` file: the appearance record's text. This crate holds no
+/// schema, so nothing here parses it: `fmt_swtor::appearance::parse` does,
+/// where a slot is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookFile {
+    /// The file's name inside `looks/`, which is what a `look` line names.
+    pub name: String,
+    pub text: String,
+}
+
+/// A package's `looks/`, read: each file's text, and the rows that fold into
+/// its package's number beside its `files/` and `records/`.
+#[derive(Debug, Default)]
+pub struct LookScan {
+    pub files: Vec<LookFile>,
+    /// `(hash, size, checksum)` per look, keyed by `/looks/<name>` so a look
+    /// and a record overlay never claim one target. Sorted by name.
+    pub rows: Vec<Row>,
+}
+
+/// Reads every look file in a package's `looks/`, by file name: `.txt` only,
+/// for the reason `records/` is.
+pub fn looks(dir: &Path) -> LookScan {
+    let mut out = LookScan::default();
+    for file in txt_files(dir) {
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let name = file.file_name().unwrap_or(file.as_os_str());
+        let name = name.to_string_lossy().into_owned();
+        out.rows.push((
+            crate::hash::file_hash(&format!("/looks/{name}")),
+            text.len() as u32,
+            crate::overrides::fnv32(text.as_bytes()),
+        ));
+        out.files.push(LookFile { name, text });
+    }
+    out
+}
+
 /// Every layer for one record, merged in load order: what the record reader
 /// applies. A stale layer contributes nothing; a later `set` replaces an
 /// earlier one for the same path; `unset` drops every earlier write of the
@@ -422,6 +512,9 @@ pub fn scan(dir: &Path) -> Scan {
 pub struct Plan {
     pub record: String,
     pub ops: Vec<Stmt>,
+    /// The record's `look` lines, in load order: appearance edits, applied
+    /// before `ops`, so an explicit `set` still wins (`docs/MODS.md` §4.5).
+    pub looks: Vec<Look>,
     pub disabled: bool,
 }
 
@@ -430,6 +523,7 @@ impl Plan {
         let mut plan = Plan {
             record: record.to_string(),
             ops: vec![],
+            looks: vec![],
             disabled: false,
         };
         let mut problems = vec![];
@@ -442,6 +536,7 @@ impl Plan {
                 continue;
             }
             plan.disabled |= layer.disabled;
+            plan.looks.extend(layer.looks.iter().cloned());
             for stmt in &layer.ops {
                 let path = match &stmt.op {
                     Op::Set(p, _) | Op::Add(p, _) | Op::Remove(p, _) | Op::Unset(p) => p,
@@ -737,11 +832,18 @@ set ablRange 0.4
         );
         assert_eq!(
             parsed.problems[0].message,
-            "`disable` with edits: a disabled record has no fields to set"
+            "`disable` with edits: a disabled record has no fields to set and no look to wear"
         );
         let l = parsed.layer.unwrap();
         assert!(l.disabled);
         assert!(l.ops.is_empty());
+        // A look is an edit too: a disabled record wears nothing.
+        let parsed = parse(
+            Path::new("records/x.txt"),
+            "record npp.one\ndisable\nlook face.txt\n",
+        );
+        assert!(parsed.problems[0].message.contains("no look to wear"));
+        assert!(parsed.layer.unwrap().looks.is_empty());
     }
 
     #[test]
@@ -859,5 +961,103 @@ set ablRange 0.4
             .filter_map(|p| p.layer.as_ref().map(|l| l.record.as_str()))
             .collect();
         assert_eq!(records, ["abl.a", "abl.b"], "by file name, txt only");
+    }
+
+    #[test]
+    fn a_look_line_names_one_file_in_the_packages_looks() {
+        let l = layer("record npp.one\nlook jaesadark.txt\nlook hair.txt\n");
+        assert_eq!(
+            l.looks,
+            [
+                Look {
+                    package: PathBuf::new(),
+                    line: 2,
+                    file: "jaesadark.txt".into(),
+                },
+                Look {
+                    package: PathBuf::new(),
+                    line: 3,
+                    file: "hair.txt".into(),
+                },
+            ]
+        );
+        // The package is the folder the `records/` file was read from.
+        let parsed = parse(
+            Path::new("/mods/pkg/records/x.txt"),
+            "record npp.one\nlook face.txt\n",
+        );
+        assert_eq!(
+            parsed.layer.unwrap().looks[0].package,
+            PathBuf::from("/mods/pkg")
+        );
+        // A path would reach outside the package: only a name is a look.
+        for (text, want) in [
+            ("look ../outside.txt\n", "not a path"),
+            ("look looks/x.txt\n", "not a path"),
+            ("look\n", "needs the name"),
+            ("look a.txt b.txt\n", "one file name"),
+        ] {
+            let parsed = parse(
+                Path::new("records/x.txt"),
+                &format!("record npp.one\n{text}"),
+            );
+            assert_eq!(parsed.problems[0].line, 2, "{text}");
+            assert!(
+                parsed.problems[0].message.contains(want),
+                "{text}: {}",
+                parsed.problems[0].message
+            );
+            assert!(parsed.layer.unwrap().looks.is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn look_lines_merge_in_load_order_with_their_own_package() {
+        let base = Map::default();
+        let one = layer("record npp.one\nlook face.txt\n");
+        let two = parse(
+            Path::new("/mods/two/records/x.txt"),
+            "record npp.one\nlook hair.txt\n",
+        )
+        .layer
+        .unwrap();
+        let other = layer("record npp.two\nlook eyes.txt\n");
+        let (plan, problems) = Plan::build("npp.one", &[&one, &other, &two], &base);
+        assert_eq!(problems, []);
+        let looks: Vec<(&str, &str)> = plan
+            .looks
+            .iter()
+            .map(|l| (l.package.to_str().unwrap(), l.file.as_str()))
+            .collect();
+        assert_eq!(looks, [("", "face.txt"), ("/mods/two", "hair.txt")]);
+        // A guard that fails takes the file's looks with it.
+        let guarded = layer("record npp.one\ncheck cooldown 15000\nlook face.txt\n");
+        let (plan, problems) = Plan::build("npp.one", &[&guarded], &base);
+        assert_eq!(problems.len(), 1);
+        assert!(plan.looks.is_empty());
+    }
+
+    #[test]
+    fn a_packages_looks_are_scanned_for_txt_only() {
+        let d = crate::tests::tempdir::Dir::new();
+        let dir = d.0.join("looks");
+        assert!(looks(&dir).files.is_empty(), "no folder: no looks");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b.txt"), "body bfn\nslot head 1 -\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "body bfn\n").unwrap();
+        std::fs::write(dir.join("notes.md"), "not a look").unwrap();
+        let found = looks(&dir);
+        let names: Vec<&str> = found.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["a.txt", "b.txt"], "by file name, txt only");
+        assert_eq!(found.files[1].text, "body bfn\nslot head 1 -\n");
+        // A look's text is what its package's number is keyed by.
+        let one = crate::overrides::fold(&found.rows);
+        std::fs::write(dir.join("b.txt"), "body bfn\nslot head 2 -\n").unwrap();
+        assert_ne!(one, crate::overrides::fold(&looks(&dir).rows));
+        // A look never claims a record's row: the folders are named apart.
+        let records = d.0.join("records");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::write(records.join("a.txt"), "record abl.a\n").unwrap();
+        assert_ne!(scan(&records).rows, looks(&dir).rows);
     }
 }
