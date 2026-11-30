@@ -1,7 +1,7 @@
 //! SWTOR's formats, parsed from bytes (no files, no rendering), as kjk's
-//! `fmt_odyssey` does for KOTOR. Each module is a slot for a reader that
-//! already exists in the SWTOR-into-KJK work (slices 1-4, on the owner's
-//! computer): move it here, dropping its conversion to KOTOR formats.
+//! `fmt_odyssey` does for KOTOR. Each module is one format, read into plain
+//! data here rather than converted to KOTOR's; no game data is needed to
+//! build or test it, since every reader's tests build their own bytes.
 //!
 //! | module | format | becomes |
 //! |---|---|---|
