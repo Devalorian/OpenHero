@@ -300,6 +300,44 @@ resolves to: body type, every slot, and the head's files. `<name>` can be the
 last part of a record's name (`jaesadark`), which the probe resolves to the
 full name and lists the candidates when it names more than one.
 
+## Environment variables
+
+Every run-time setting has an environment variable, so a check or a demo is
+one command. The area, conversation, class, clips, names, appearance,
+skeleton and occlusion settings also have a key in a demo preset
+(`data/demo/*.txt`, above); a variable the environment already sets wins over
+the preset, so a one-off change stays a prefix away.
+
+**The install, and where OpenHero keeps things**
+
+| Variable | What it sets |
+|---|---|
+| `OPENHERO_GAME_DIR` | The install to read. Without it, the usual Steam folder is used. |
+| `OPENHERO_OVERRIDE` | The override folder ([Mods](#mods-the-override-folder)). |
+| `OPENHERO_SETTINGS` | OpenHero's settings folder: control schemes, `quests.txt`, a `motions.txt`. |
+| `OPENHERO_CACHE` | Where the archives' file tables are cached. Defaults to the platform's cache folder. |
+| `OPENHERO_NO_CACHE` | Set it (to any value) to skip that cache: every table is parsed and nothing is written. |
+| `OPENHERO_NAMES` | A hash dictionary (one path a line) for naming files the install's hashes do not name. |
+| `OPENHERO_STANDARD_KEYS` | The `[verify]` attacker-key setting `tor combat` reads, instead of `data/combat/standard_keys.txt`. |
+| `OPENHERO_MOTIONS` | The motion vocabulary file, instead of `motions.txt` in the settings folder. |
+
+**The viewer**
+
+| Variable | What it sets |
+|---|---|
+| `OPENHERO_DEMO=1` | The same as `--demo`. |
+| `OPENHERO_DEMO_SHIP=1` | The same as `--demo-ship`. |
+| `OPENHERO_PRESET` | The preset file to read, instead of the named demo's own. |
+| `OPENHERO_AREA` | An area id to assemble from the install. |
+| `OPENHERO_CNV` | A conversation to start. `OPENHERO_CNV_TEXT=1` shows its lines' text and speakers, and `OPENHERO_QUEST_STEP=<n>` puts the saved quests at step n first. |
+| `OPENHERO_CLASS` | The class an NPC's records are read for (a Jedi Knight by default). |
+| `OPENHERO_APPEARANCE` | An `npc.…` or `npp.…` record to dress a stand-in in, beside the mannequin. |
+| `OPENHERO_CLIP`, `OPENHERO_IDLE_CLIP`, `OPENHERO_WALK_CLIP` | A `.jba` clip, or a `find:` name to search for, to play on the mannequin and the player. Without the idle and walk ones, `OPENHERO_CLIP` is used for both. |
+| `OPENHERO_SKELETON` | The skeleton the clips are played on, instead of the built-in one. |
+| `OPENHERO_OCCLUSION=0` | Turns the occlusion pass off, so every prop draws and is decoded as the area is built. |
+| `OPENHERO_MODEL` | A `.gr2` model (a path or a 16-hex hash) to show on a stand, checker-textured. |
+| `OPENHERO_SHOT` | A PNG path: run a short scripted fight, save a screenshot and exit. `OPENHERO_SHOT_ACTION=1` uses the action style, and `OPENHERO_SHOT_MENU=1` leaves the options screen open at the end. |
+
 ## Mods: the override folder
 
 Put loose files in OpenHero's override folder and they replace the game's
