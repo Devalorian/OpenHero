@@ -19,9 +19,11 @@
 //! [verify] on SWTOR's own files.
 //!
 //! **The archive.** After the four-letter magic (`FACE`, or BioWare's
-//! `BIOE`): the archive version; the licensee and its project as strings
-//! (`Bioware Edmonton`); the licensee's version; a 16-bit word; the class
-//! versions (buckets, each a hash and a list of name and 16-bit version);
+//! `BIOE`): the archive version; the licensee, the studio and the project
+//! as strings (SWTOR writes three: an empty licensee, `Bioware Edmonton` and
+//! `Bioware Edmonton Project`; version 1710 writes two, as Dragon Age's files
+//! do); the licensee's version; a 16-bit word; the class versions (buckets,
+//! each a hash and a list of name and 16-bit version);
 //! and the name table (a list of strings). A string is a 32-bit length and
 //! its bytes. A name is a 32-bit index into the name table. Then comes the
 //! object itself, which must end where the file does.
@@ -142,6 +144,9 @@ pub struct Header {
     /// 1710 in Dragon Age's files, 1720 in SWTOR's.
     pub archive_version: u32,
     pub licensee: String,
+    /// The studio's name. SWTOR's archives (version 1720) write it as a
+    /// string of its own before the project; Dragon Age's (1710) have none.
+    pub studio: String,
     pub project: String,
     pub licensee_version: u32,
     pub word: u16,
@@ -168,8 +173,11 @@ fn read_header(b: &mut Bytes) -> Result<Header, ReadError> {
         ..Header::default()
     };
     h.archive_version = b.u32()?;
-    h.licensee = b.string()?;
-    h.project = b.string()?;
+    h.licensee = text(b)?;
+    if h.archive_version >= 1720 {
+        h.studio = text(b)?;
+    }
+    h.project = text(b)?;
     h.licensee_version = b.u32()?;
     h.word = b.u16()?;
     for _ in 0..b.count(8)? {
@@ -201,6 +209,16 @@ fn check(h: &Header, classes: &[(&str, u16)]) -> Result<(), ReadError> {
         }
     }
     Ok(())
+}
+
+/// A header string, without the terminator SWTOR's writer counts in the
+/// length (its project is 25 bytes for 24 letters and a null).
+fn text(b: &mut Bytes) -> Result<String, ReadError> {
+    let mut s = b.string()?;
+    if s.ends_with('\0') {
+        s.pop();
+    }
+    Ok(s)
 }
 
 fn name(b: &mut Bytes, h: &Header) -> Result<String, ReadError> {
@@ -1060,6 +1078,9 @@ mod tests {
             let mut h = Writer::default();
             h.out.extend(b"FACE");
             h.u32(version);
+            if version >= 1720 {
+                h.string("");
+            }
             h.string("Bioware Edmonton");
             h.string("swtor");
             h.u32(1);
@@ -1278,7 +1299,9 @@ mod tests {
     fn reads_an_anim_set() {
         let set = read_anim_set(&anim_set_file(1720, &ANIM_SET_CLASSES)).unwrap();
         assert_eq!(set.header.archive_version, 1720);
-        assert_eq!(set.header.licensee, "Bioware Edmonton");
+        assert_eq!(set.header.licensee, "");
+        assert_eq!(set.header.studio, "Bioware Edmonton");
+        assert_eq!(set.header.project, "swtor");
         assert_eq!(set.name, "100007_m");
         let anim = set.anims().next().unwrap();
         assert_eq!(

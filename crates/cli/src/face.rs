@@ -77,7 +77,7 @@ pub fn show(install: Option<&Install>, ask: &Ask) {
 
 /// What the first argument names.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Source {
+pub(crate) enum Source {
     /// An `npc.…`/`npp.…` record: the install resolves it to a head.
     Record(String),
     /// A model or actor file on disk.
@@ -90,7 +90,7 @@ enum Source {
     Body(String),
 }
 
-fn parse(what: &str) -> Source {
+pub(crate) fn parse(what: &str) -> Source {
     if let Some((bundle, inside)) = what.split_once(".tor:") {
         let path = if inside.starts_with('/') {
             inside.to_string()
@@ -141,18 +141,24 @@ impl Head {
     /// The head's lines, indented when a bundle holds several.
     fn lines(&self, pad: &str) -> Vec<String> {
         let bones = &self.bones;
-        let mut out = vec![
-            format!("{pad}bones: {}", bones.all.len()),
-            format!(
-                "{pad}face bones ({}*): {}",
-                face::FACE_PREFIX,
-                listed(&bones.face)
-            ),
-            format!(
-                "{pad}skinned vertices: {} of {}",
-                bones.skinned, bones.vertices
-            ),
-        ];
+        let mut out = if bones.skinned_to.is_empty() {
+            vec![format!("{pad}bones: {}", bones.all.len())]
+        } else {
+            vec![format!(
+                "{pad}bones: {} in its skeleton, {} its meshes are skinned to",
+                bones.all.len(),
+                bones.skinned_to.len()
+            )]
+        };
+        out.push(format!(
+            "{pad}face bones ({}*): {}",
+            face::FACE_PREFIX,
+            listed(&bones.face)
+        ));
+        out.push(format!(
+            "{pad}skinned vertices: {} of {}",
+            bones.skinned, bones.vertices
+        ));
         if !bones.actor.is_empty() {
             out.push(format!(
                 "{pad}missing from the head: {}",
@@ -268,13 +274,13 @@ fn run(install: Option<&Install>, ask: &Ask) -> Result<Report, String> {
 }
 
 /// A model read from wherever the source names.
-struct Loaded {
-    label: String,
-    body_type: Option<String>,
-    model: gr2::Model,
+pub(crate) struct Loaded {
+    pub(crate) label: String,
+    pub(crate) body_type: Option<String>,
+    pub(crate) model: gr2::Model,
 }
 
-fn load(source: &Source, install: Option<&Install>) -> Result<Loaded, String> {
+pub(crate) fn load(source: &Source, install: Option<&Install>) -> Result<Loaded, String> {
     let (label, body_type, bytes) = match source {
         Source::Record(name) => {
             let install = install.ok_or_else(|| {
@@ -433,7 +439,7 @@ fn actor_bytes(name: &str, install: Option<&Install>) -> Result<(String, Vec<u8>
     }
 }
 
-fn read_install(install: &Install, path: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_install(install: &Install, path: &str) -> Result<Vec<u8>, String> {
     match install.read(path) {
         Some(Ok(bytes)) => Ok(bytes.into_owned()),
         Some(Err(e)) => Err(format!("{path}: {e}")),
@@ -464,7 +470,8 @@ fn verdict(bones: &Bones) -> String {
             .into()
     } else if !bones.actor.is_empty() && !bones.missing.is_empty() {
         format!(
-            "the head carries face bones, but its actor names {} it does not have",
+            "{} of the actor's bones are not in the head's meshes; `tor skin` checks whether \
+             its body skeleton has them",
             bones.missing.len()
         )
     } else if bones.actor.is_empty() {
@@ -749,6 +756,7 @@ mod tests {
             .collect();
         Bones {
             all,
+            skinned_to: Vec::new(),
             face,
             skinned,
             vertices,
@@ -1099,7 +1107,8 @@ mod tests {
                     &["fc_jaw", "fc_tongue"],
                     &["fc_tongue"],
                 ),
-                "the head carries face bones, but its actor names 1 it does not have",
+                "1 of the actor's bones are not in the head's meshes; `tor skin` checks whether \
+                 its body skeleton has them",
             ),
         ];
         for (bones, expected) in cases {

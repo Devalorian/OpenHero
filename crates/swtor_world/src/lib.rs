@@ -20,6 +20,7 @@ pub mod models;
 pub mod occlusion;
 pub mod palette;
 pub mod preset;
+pub mod skin;
 pub mod spawners;
 pub mod talk;
 pub mod terrain;

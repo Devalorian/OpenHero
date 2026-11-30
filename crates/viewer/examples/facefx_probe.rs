@@ -484,6 +484,9 @@ mod tests {
             let mut h = Writer::default();
             h.out.extend(b"FACE");
             h.u32(version);
+            if version >= 1720 {
+                h.string("");
+            }
             h.string("Bioware Edmonton");
             h.string("swtor");
             h.u32(1);

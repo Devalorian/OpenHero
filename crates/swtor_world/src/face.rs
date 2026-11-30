@@ -24,7 +24,10 @@ pub const FACE_PREFIX: &str = "fc_";
 pub struct Bones {
     /// Every bone the skeleton names, in file order.
     pub all: Vec<String>,
-    /// The ones named with [`FACE_PREFIX`].
+    /// Every bone the model's meshes say they are skinned to, in file order.
+    /// A SWTOR head carries no skeleton at all: its bones are here.
+    pub skinned_to: Vec<String>,
+    /// The ones named with [`FACE_PREFIX`], from either list.
     pub face: Vec<String>,
     /// Vertices weighted to a bone, and the model's vertices in all: a head
     /// not skinned to its own skeleton cannot be posed either.
@@ -52,11 +55,20 @@ impl Bones {
 /// Reads `model`'s skeleton, and what `actor` (when given) needs of it.
 pub fn bones(model: &gr2::Model, actor: Option<&Actor>) -> Bones {
     let all: Vec<String> = model.skeleton.iter().map(|b| b.name.clone()).collect();
-    let face: Vec<String> = all
-        .iter()
-        .filter(|name| name.starts_with(FACE_PREFIX))
-        .cloned()
-        .collect();
+    let mut skinned_to: Vec<String> = Vec::new();
+    for mesh in &model.meshes {
+        for name in &mesh.bones {
+            if !skinned_to.contains(name) {
+                skinned_to.push(name.clone());
+            }
+        }
+    }
+    let mut face: Vec<String> = Vec::new();
+    for name in all.iter().chain(&skinned_to) {
+        if name.starts_with(FACE_PREFIX) && !face.contains(name) {
+            face.push(name.clone());
+        }
+    }
     let vertices: usize = model.meshes.iter().map(|m| m.vertices.len()).sum();
     let skinned = model
         .meshes
@@ -67,13 +79,16 @@ pub fn bones(model: &gr2::Model, actor: Option<&Actor>) -> Bones {
     let actor: Vec<String> = actor
         .map(|a| a.bones.iter().map(|b| b.reference.name.clone()).collect())
         .unwrap_or_default();
+    // A head's bones are in its meshes, not in a skeleton of its own, so both
+    // lists say what the actor's bones can be found in.
     let missing = actor
         .iter()
-        .filter(|name| !all.contains(name))
+        .filter(|name| !all.contains(name) && !skinned_to.contains(name))
         .cloned()
         .collect();
     Bones {
         all,
+        skinned_to,
         face,
         skinned,
         vertices,
@@ -170,6 +185,18 @@ mod tests {
         let bones = bones(&model, Some(&actor));
         assert_eq!(bones.missing, ["fc_tongue"]);
         assert!(!bones.can_be_posed(), "one bone short");
+    }
+
+    #[test]
+    fn a_head_with_no_skeleton_keeps_the_bones_its_meshes_name() {
+        let mut model = model(&[], 1, 0);
+        model.meshes[0].bones = vec!["Head".into(), "fc_jaw".into(), "fc_brow".into()];
+        let bones = bones(&model, None);
+        assert!(bones.all.is_empty(), "a head has no skeleton of its own");
+        assert_eq!(bones.skinned_to, ["Head", "fc_jaw", "fc_brow"]);
+        assert_eq!(bones.face, ["fc_jaw", "fc_brow"]);
+        assert!(bones.carries_face());
+        assert!(bones.can_be_posed());
     }
 
     #[test]
