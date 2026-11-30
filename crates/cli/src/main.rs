@@ -1,5 +1,9 @@
-//! `tor`: the first tool. List, extract, hash. Grows a `view` command once
-//! the renderer exists.
+//! `tor`: the install, read without a window. `hash`, `ls`, `extract` and
+//! `check` work on the archives themselves; then there is a report per
+//! reader — area, lighting, materials, occlusion, spawners, arena, walk,
+//! terrain, outfit, palette, ability, combat, conversation, face — so each
+//! guess is settled on the game's own files before the viewer draws it.
+//! The viewer is its own binary (`openhero`, crate `viewer`).
 
 mod arena;
 mod content;
