@@ -369,7 +369,9 @@ duplicated, renamed, unmet or circular one. Field-level `records/` edits to
 the game's named records — one ability's cooldown without replacing the
 bucket it lives in — are parsed today and reported by `tor check` (a broken
 line, an overlay with no guard), but nothing applies them yet: the record
-side of [`docs/MODS.md`](docs/MODS.md) is still being built.
+side of [`docs/MODS.md`](docs/MODS.md) is still being built. `tor check` also
+counts what it read — `N record overlays, M look files` — so a package's
+text files are known to have been found.
 
 Removing a file from the folder brings the original back. Co-op players are
 told when their mods differ.
