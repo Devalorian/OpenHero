@@ -529,7 +529,29 @@ impl Tool {
             .and_then(|slot| {
                 npcs::colours(install, "skincolor").and_then(|table| table.get(slot.model))
             });
-        let scene = looktool::scene::build_with_skin(install, &outfit, &mut self.library, skin);
+        // A garment's dye is two hue ids per slot, and each one names a
+        // colour in the garment hue table. A slot with both is painted in
+        // its primary and secondary colours; one with a single hue wears
+        // that colour twice.
+        let mut dyes: HashMap<String, swtor_world::materials::Dye> = HashMap::new();
+        if let Some(table) = npcs::colours(install, "garmenthue") {
+            for slot in record::slots(&payload) {
+                let colour = |id: Option<&u32>| id.and_then(|id| table.get(*id));
+                let primary = colour(slot.hues.first());
+                let secondary = colour(slot.hues.get(1)).or(primary);
+                if let (Some(primary), Some(secondary)) = (primary, secondary) {
+                    dyes.insert(record::slot_name(slot.number), (primary, secondary));
+                }
+            }
+        }
+        let dye_of = |slot: &str| dyes.get(slot).copied();
+        let scene = looktool::scene::build_with_skin(
+            install,
+            &outfit,
+            &mut self.library,
+            skin,
+            &dye_of,
+        );
         if let Some(detail) = self.detail.as_mut() {
             detail.body = appearance.body_type.clone();
         }

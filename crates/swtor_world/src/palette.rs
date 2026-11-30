@@ -373,6 +373,25 @@ pub fn hue_degrees(rgb: [u8; 3]) -> f32 {
 /// row. `tor palette` prints these so the map's contents can be checked by
 /// eye; the recolour itself samples the map at the diffuse's own uv, as the
 /// shader does.
+/// The palette numbers that turn a palette map's own colour into `target`:
+/// the hue in turns and the saturation a material's palette holds. The
+/// shader adds both to the map's colour, so a dye paints the garment in its
+/// own colour without this file needing to know how the shader works.
+/// Saturation is written the way a palette writes it, where one half is
+/// neutral.
+pub fn numbers_for(base: [u8; 3], target: [u8; 3]) -> (f32, f32) {
+    let as_float = |rgb: [u8; 3]| rgb.map(|channel| f32::from(channel) / 255.0);
+    let (base_hue, base_saturation, _) = to_hsv(as_float(base));
+    let (target_hue, target_saturation, _) = to_hsv(as_float(target));
+    // The shorter way round, so a red taken to a magenta-red goes backwards
+    // rather than three quarters of the way forwards.
+    let mut hue = (target_hue - base_hue).rem_euclid(1.0);
+    if hue > 0.5 {
+        hue -= 1.0;
+    }
+    (hue, target_saturation - base_saturation + 0.5)
+}
+
 pub fn along_palette_map(map: &Decoded, along: f32) -> [u8; 4] {
     sample(map, along, 0.5)
 }
@@ -605,6 +624,22 @@ mod tests {
         let out = recolour_one(&white, [hue(0.5), absent()], &red, &mask(255, 0));
         assert!(out[0] < 10, "{out:?}");
         assert!(out[1] > 245 && out[2] > 245, "red turned half way: {out:?}");
+    }
+
+    #[test]
+    fn a_dyes_colour_becomes_the_numbers_a_palette_holds() {
+        // The palette map's colour is grey here, and the dye is red: the
+        // hue half a turn round, and saturation full at the dye's own.
+        let (hue, saturation) = numbers_for([128, 128, 128], [200, 40, 40]);
+        assert!((hue - 0.0).abs() < 0.01, "hue {hue}");
+        assert!((saturation - 1.3).abs() < 0.02, "saturation {saturation}");
+        // A dye the same colour as the map asks for no change at all.
+        let (hue, saturation) = numbers_for([200, 40, 40], [200, 40, 40]);
+        assert!(hue.abs() < 0.01 && (saturation - 0.5).abs() < 0.01);
+        // A blue over a red map takes the shorter way round: a third of a
+        // turn forwards, not two thirds back.
+        let (hue, _) = numbers_for([200, 40, 40], [40, 40, 200]);
+        assert!((hue - 0.667).abs() < 0.02 || (hue + 0.333).abs() < 0.02, "hue {hue}");
     }
 
     #[test]

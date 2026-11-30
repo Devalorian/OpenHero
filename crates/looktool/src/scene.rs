@@ -17,7 +17,7 @@ use std::sync::Arc;
 use fmt_swtor::appearance::{Appearance, Index, Outfit};
 use fmt_swtor::dds::Decoded;
 use fmt_swtor::gr2;
-use swtor_world::materials::{Alpha, Library, Resolved};
+use swtor_world::materials::{Alpha, Dye, Library, Resolved};
 use swtor_world::spawners::GR2_TO_METRES;
 use tor_vfs::Install;
 
@@ -143,7 +143,7 @@ pub fn outfit(appearance: &Appearance, indexes: &HashMap<String, Option<Index>>)
 /// decoded materials and textures, so a look that is drawn again, or two
 /// slots that share a material, decode each map once.
 pub fn build(install: &Install, outfit: &Outfit, library: &mut Library) -> Scene {
-    build_with_skin(install, outfit, library, None)
+    build_with_skin(install, outfit, library, None, &|_| None)
 }
 
 /// The same, with the skin a character's own colour slot names painted over
@@ -153,6 +153,7 @@ pub fn build_with_skin(
     outfit: &Outfit,
     library: &mut Library,
     skin: Option<[u8; 3]>,
+    dye_of: &dyn Fn(&str) -> Option<Dye>,
 ) -> Scene {
     let mut scene = Scene::default();
     if outfit.parts.is_empty() && !outfit.no_index.is_empty() {
@@ -169,9 +170,12 @@ pub fn build_with_skin(
         // it answers for any group past the first.
         let overrides = &part.overrides;
         let default = part.material.as_deref();
+        // The dye a record wears names two colours for this slot, and a
+        // recolourable material takes them in place of its own palette.
+        let dye = dye_of(&part.slot);
         let mut look_for = |group: Option<u32>| -> Look {
             match chosen_material(group, overrides, default) {
-                Some(path) => look_of(install, library, path),
+                Some(path) => look_of_dyed(install, library, path, dye),
                 None => Look::default(),
             }
         };
@@ -328,6 +332,26 @@ const PREVIEW_MAX_SIDE: u32 = 512;
 /// than standing a texture in for it.
 pub fn look_of(install: &Install, library: &mut Library, path: &str) -> Look {
     look_of_at(install, library, path, PREVIEW_MAX_SIDE)
+}
+
+/// The same, with a dye over the material: a garment worn in the colours a
+/// record names rather than the ones its art ships with.
+pub fn look_of_dyed(
+    install: &Install,
+    library: &mut Library,
+    path: &str,
+    dye: Option<Dye>,
+) -> Look {
+    match library.capped_maps_dyed(
+        install,
+        path,
+        PREVIEW_MAX_SIDE,
+        swtor_world::materials::Maps::All,
+        dye,
+    ) {
+        Some(resolved) => look_from(&resolved),
+        None => Look::default(),
+    }
 }
 
 /// The same, reading only the diffuse map: what a small picture uses, and

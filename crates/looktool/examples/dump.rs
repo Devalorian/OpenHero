@@ -77,11 +77,12 @@ fn main() {
                     slots
                         .iter()
                         .map(|slot| format!(
-                            "{}={} m{:?} a{:?}",
+                            "{}={} m{:?} a{:?} h{:?}",
                             looktool::record::slot_name(slot.number),
                             slot.model,
                             slot.material,
-                            slot.attachments
+                            slot.attachments,
+                            slot.hues
                         ))
                         .collect::<Vec<_>>()
                 );

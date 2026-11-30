@@ -16,9 +16,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use fmt_swtor::dds::{self, Decoded};
-use fmt_swtor::mat::{self, Material, SurfaceRecolour};
+use fmt_swtor::mat::{self, Material, SurfacePalette, SurfaceRecolour};
 
 use crate::palette::{self, Recolour};
+
+/// A garment's two dye colours: the primary and the secondary a record names
+/// with its two hue ids, already turned into the colours the game paints.
+pub type Dye = ([u8; 3], [u8; 3]);
 
 /// The largest side a prop's texture is decoded at. The game's art goes up
 /// to 4096; 512 is still sharp on a plate a few metres across and is 64
@@ -221,13 +225,43 @@ impl Library {
         max_side: u32,
         maps: Maps,
     ) -> Option<Arc<Resolved>> {
-        let key = format!("{:?}:{max_side}:{}", maps, path.to_ascii_lowercase());
+        self.capped_maps_dyed(files, path, max_side, maps, None)
+    }
+
+    /// The same, with the two colours of the dye a record wears (its primary
+    /// and secondary hue). A recolourable material is then painted in the
+    /// dye's colours rather than in the ones its art ships with, which is
+    /// what the game does when a garment carries a colour scheme.
+    pub fn capped_maps_dyed(
+        &mut self,
+        files: &dyn Files,
+        path: &str,
+        max_side: u32,
+        maps: Maps,
+        dye: Option<Dye>,
+    ) -> Option<Arc<Resolved>> {
+        let key = format!(
+            "{:?}:{max_side}:{}:{:?}",
+            maps,
+            path.to_ascii_lowercase(),
+            dye
+        );
         if let Some(cached) = self.materials.get(&key) {
             return cached.clone();
         }
-        let made = self.read(files, path, max_side, maps);
+        let made = self.read(files, path, max_side, maps, dye);
         self.materials.insert(key, made.clone());
         made
+    }
+
+    /// The material at an install path, at a head's cap, with a dye over it.
+    pub fn at_dyed(
+        &mut self,
+        files: &dyn Files,
+        path: &str,
+        dye: Option<Dye>,
+    ) -> Option<Arc<Resolved>> {
+        self.capped_maps_dyed(files, path, HEAD_MAX_SIDE, Maps::All, dye)
     }
 
     fn read(
@@ -236,6 +270,7 @@ impl Library {
         path: &str,
         max_side: u32,
         maps: Maps,
+        dye: Option<Dye>,
     ) -> Option<Arc<Resolved>> {
         let bytes = match files.read(path) {
             None => {
@@ -310,7 +345,7 @@ impl Library {
             (Some(diffuse), Some(settings), Some(name)) => {
                 let diffuse = Arc::clone(diffuse);
                 let diffuse_path = mat::full_path(name);
-                self.recoloured(files, &diffuse, settings, &diffuse_path, max_side)
+                self.recoloured(files, &diffuse, settings, &diffuse_path, max_side, dye)
             }
             _ => None,
         };
@@ -401,8 +436,13 @@ impl Library {
         settings: &SurfaceRecolour,
         diffuse_path: &str,
         max_side: u32,
+        dye: Option<Dye>,
     ) -> Option<Arc<Decoded>> {
-        let key = format!("recolour:{max_side}:{}", Arc::as_ptr(diffuse) as usize);
+        let key = format!(
+            "recolour:{max_side}:{:?}:{}",
+            dye,
+            Arc::as_ptr(diffuse) as usize
+        );
         if let Some(cached) = self.textures.get(&key) {
             return cached.clone();
         }
@@ -430,10 +470,14 @@ impl Library {
         let mask = self.raw(files, &mask, max_side);
         let made = match (palette_map, mask) {
             (palette_map, Some(mask)) => {
+                let palettes = match (dye, palette_map.as_deref()) {
+                    (Some(dye), Some(map)) => Self::dyed_palettes(&settings.palettes, map, dye),
+                    _ => settings.palettes,
+                };
                 let recoloured = palette::recolour(
                     diffuse,
                     &Recolour {
-                        palettes: settings.palettes,
+                        palettes,
                         palette_map: palette_map.as_deref(),
                         mask: &mask,
                     },
@@ -445,6 +489,27 @@ impl Library {
         };
         self.textures.insert(key, made.clone());
         made
+    }
+
+    /// A material's palettes with a dye's two colours in place of the
+    /// numbers its art holds. The palette map's own colour is the colour the
+    /// art was painted in, so the numbers are the step from that colour to
+    /// the dye's: the map and the mask then place it exactly where the shader
+    /// places a garment's own colours.
+    fn dyed_palettes(settings: &[SurfacePalette; 2], map: &Decoded, dye: Dye) -> [SurfacePalette; 2] {
+        let base = palette::along_palette_map(map, 0.5);
+        let base = [base[0], base[1], base[2]];
+        let mut out = *settings;
+        for (palette, target) in out.iter_mut().zip([dye.0, dye.1]) {
+            let (hue, saturation) = palette::numbers_for(base, target);
+            palette.hue = hue;
+            palette.saturation = saturation;
+            palette.brightness = 0.0;
+            // One is neutral: zero would flatten every texel to half
+            // brightness.
+            palette.contrast = 1.0;
+        }
+        out
     }
 
     /// A `.dds` file's pixels, read from the install, capped, and shrunk if
