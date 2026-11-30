@@ -348,7 +348,7 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_AREA` | An area id to assemble from the install. |
 | `OPENHERO_CNV` | A conversation to start. `OPENHERO_CNV_TEXT=1` shows its lines' text and speakers, and `OPENHERO_QUEST_STEP=<n>` puts the saved quests at step n first. |
 | `OPENHERO_CLASS` | The class an NPC's records are read for (a Jedi Knight by default). |
-| `OPENHERO_APPEARANCE` | An `npc.…` or `npp.…` record to dress a stand-in in, beside the mannequin. |
+| `OPENHERO_APPEARANCE` | An `npc.…` or `npp.…` record whose look the stand-in beside the mannequin wears. |
 | `OPENHERO_CLIP`, `OPENHERO_IDLE_CLIP`, `OPENHERO_WALK_CLIP` | A `.jba` clip, or a `find:` name to search for, to play on the mannequin and the player. Without the idle and walk ones, `OPENHERO_CLIP` is used for both. |
 | `OPENHERO_SKELETON` | The skeleton the clips are played on, instead of the built-in one. |
 | `OPENHERO_OCCLUSION=0` | Turns the occlusion pass off (`0`, `off`, `false` or `no`), so every prop draws and is decoded as the area is built. |
