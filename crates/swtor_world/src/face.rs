@@ -208,3 +208,91 @@ mod tests {
         );
     }
 }
+
+/// One conversation line's face, ready to be played on a skinned head: the
+/// speaker's FaceFX actor and the line's animation from the conversation's
+/// `.fxe`.
+#[derive(Debug, Clone)]
+pub struct SpokenLine {
+    pub actor: Actor,
+    pub anim: fmt_swtor::facefx::Anim,
+    /// The `.fxe` the animation came from.
+    pub fxe: String,
+}
+
+impl SpokenLine {
+    /// The animation's length, in seconds.
+    pub fn length(&self) -> f32 {
+        self.anim.end()
+    }
+
+    /// Every face bone's place and turn at `seconds` into the line, in the
+    /// skeleton's own space (see [`fmt_swtor::facefx::skeleton_keys`]).
+    pub fn keys_at(&self, seconds: f32) -> Vec<fmt_swtor::facefx::SkeletonKey> {
+        let values = fmt_swtor::facefx::node_values(&self.actor, &self.anim, seconds);
+        fmt_swtor::facefx::skeleton_keys(&self.actor, &values)
+    }
+}
+
+/// Reads `node` of `conversation` as its speaker's face plays it. The actor
+/// is the body type's own (`bfn` reads `/resources/server/facefx/bfn_base.fxa`).
+/// The animation is found by the line's sound in the conversation's voice
+/// bank when the bank has one, and otherwise by the node's number. An error
+/// names what could not be found.
+pub fn spoken_line(
+    install: &tor_vfs::Install,
+    conversation: &str,
+    node: i64,
+    body_type: &str,
+    class: &str,
+) -> Result<SpokenLine, String> {
+    let read = |path: &str| match install.read(path) {
+        Some(Ok(bytes)) => Ok(bytes.into_owned()),
+        Some(Err(e)) => Err(format!("{path}: {e}")),
+        None => Err(format!("{path}: not in the install")),
+    };
+    let actor_path = fmt_swtor::facefx::actor_path(body_type);
+    let actor = fmt_swtor::facefx::read_actor(&read(&actor_path)?)
+        .map_err(|e| format!("{actor_path}: {e}"))?;
+    let mut tried = Vec::new();
+    let mut found = None;
+    for path in fmt_swtor::cnv::face_anim_paths("en-us", conversation) {
+        match read(&path) {
+            Ok(bytes) => {
+                let set =
+                    fmt_swtor::facefx::read_anim_set(&bytes).map_err(|e| format!("{path}: {e}"))?;
+                found = Some((path, set));
+                break;
+            }
+            Err(e) => tried.push(e),
+        }
+    }
+    let Some((fxe, set)) = found else {
+        return Err(format!("no .fxe for {conversation}: {}", tried.join("; ")));
+    };
+    let wanted = fmt_swtor::cnv::voice_entries(conversation, node, class, false);
+    let bank = fmt_swtor::cnv::voice_bank_path("en-us", conversation);
+    let sound = read(&bank).ok().and_then(|bytes| {
+        let sounds = fmt_swtor::acb::read(&bytes).ok()?;
+        wanted
+            .iter()
+            .find(|w| sounds.iter().any(|s| s.name == w.as_str()))
+            .cloned()
+    });
+    let line = set.line(node, sound.as_deref().unwrap_or(""), &wanted);
+    let Some(anim) = line.anim else {
+        return Err(if line.ambiguous() {
+            format!(
+                "{fxe}: several animations match node {node}: {}",
+                line.matched.join(", ")
+            )
+        } else {
+            format!("{fxe}: no animation matches node {node}")
+        });
+    };
+    Ok(SpokenLine {
+        actor,
+        anim: anim.clone(),
+        fxe,
+    })
+}

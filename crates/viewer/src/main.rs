@@ -1800,9 +1800,65 @@ struct SkinnedPiece {
 #[derive(Resource, Default)]
 struct ClipClock {
     phase: f32,
+    /// Seconds into the face's line, which loops on its own length.
+    face: f32,
     /// Whether the skinned pieces' own box has been reported yet, which
     /// `OPENHERO_SKIN_TRACE=1` asks for once.
     traced: bool,
+}
+
+/// `OPENHERO_FACE_LINE="<conversation> <node>"`: the line's FaceFX face,
+/// played over the look's idle clip and looped. The face is read for the
+/// look's own body type, so a look with a head speaks the line with its own
+/// jaw, lips, eyes and brows.
+#[derive(Resource)]
+struct FaceLine {
+    line: swtor_world::face::SpokenLine,
+}
+
+/// Reads the line `OPENHERO_FACE_LINE` names for a look of `body_type`, and
+/// says what happened in the log.
+fn load_face_line(
+    commands: &mut Commands,
+    game: &mut Game,
+    install: &tor_vfs::Install,
+    body_type: &str,
+) {
+    let Ok(text) = std::env::var("OPENHERO_FACE_LINE") else {
+        return;
+    };
+    let mut parts = text.split_whitespace();
+    let (Some(conversation), Some(node)) = (
+        parts.next(),
+        parts.next().and_then(|n| n.parse::<i64>().ok()),
+    ) else {
+        let line =
+            format!("face: OPENHERO_FACE_LINE wants \"<conversation> <node>\", not {text:?}");
+        println!("{line}");
+        game.log.push(line);
+        return;
+    };
+    let class = std::env::var("OPENHERO_CLASS").unwrap_or_else(|_| "jedi_knight".into());
+    let line = match swtor_world::face::spoken_line(install, conversation, node, body_type, &class)
+    {
+        Ok(line) => {
+            let said = format!(
+                "face: node {node} of {conversation}, {} ({:.1} s), on body {body_type}",
+                line.anim.name,
+                line.length()
+            );
+            println!("{said}");
+            game.log.push(said);
+            line
+        }
+        Err(e) => {
+            let said = format!("face: {e}");
+            println!("{said}");
+            game.log.push(said);
+            return;
+        }
+    };
+    commands.insert_resource(FaceLine { line });
 }
 
 /// Pose every skinned piece of a look at the clip clock's own time. The bones
@@ -1812,6 +1868,7 @@ fn animate_skins(
     time: Res<Time>,
     mut clock: ResMut<ClipClock>,
     set: Option<Res<AnimationSet>>,
+    face: Option<Res<FaceLine>>,
     pieces: Query<&SkinnedPiece>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
@@ -1821,7 +1878,21 @@ fn animate_skins(
     }
     let length = set.idle.length.max(0.001);
     clock.phase = (clock.phase + time.delta_secs()) % length;
-    let world = viewer::model::pose_world(&set.skeleton, &set.idle, &set.idle_bone, clock.phase);
+    let world = match face.as_deref() {
+        Some(face) => {
+            let line_length = face.line.length().max(0.001);
+            clock.face = (clock.face + time.delta_secs()) % line_length;
+            let keys = face.line.keys_at(clock.face);
+            viewer::model::pose_world_with_face(
+                &set.skeleton,
+                &set.idle,
+                &set.idle_bone,
+                clock.phase,
+                &keys,
+            )
+        }
+        None => viewer::model::pose_world(&set.skeleton, &set.idle, &set.idle_bone, clock.phase),
+    };
     // Collected first, because the mesh assets cannot be borrowed while the
     // query is being read.
     let posed: Vec<(Handle<Mesh>, Vec<[f32; 3]>, Vec<[f32; 3]>)> = pieces
@@ -2113,6 +2184,7 @@ fn dressed_standin(
         None => appearance,
     };
     let outfit = viewer::appearance::outfit_for_appearance(&install, &worn);
+    load_face_line(commands, game, &install, &outfit.body_type);
     let source = match look {
         Some(record) => format!(", {} slots from the look", record.slots.len()),
         None => String::new(),

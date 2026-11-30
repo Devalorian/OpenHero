@@ -965,6 +965,49 @@ pub fn bake(actor: &Actor, anim: &Anim, fps: f32, space: FaceSpace) -> Vec<Track
     tracks
 }
 
+/// A face bone's place and turn in the skeleton's own terms: relative to
+/// its parent, in the `.gr2` skeleton's units (10 m) and frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkeletonKey {
+    pub name: String,
+    pub turn: crate::math::Quat,
+    pub place: crate::math::V3,
+}
+
+/// How many FaceFX units make one unit of a SWTOR skeleton. A FaceFX unit is
+/// a centimetre, and a skeleton unit is ten metres. `fc_jaw` sits 5.156
+/// FaceFX units from the head and 0.005156 skeleton units, which is 5.2 cm
+/// either way.
+pub const SKELETON_UNITS: f32 = 1000.0;
+
+/// `values` (from [`node_values`]) as each face bone's place and turn in the
+/// skeleton's own space, ready to stand in for the clip's keys.
+///
+/// FaceFX's bone space is the skeleton's bone-local space with z mirrored
+/// and 1000 times larger. Checked on `bfn_base.fxa` against
+/// `bfnnew_skeleton.gr2`: all 35 bones below the actor's root match the
+/// skeleton's own local places and turns exactly, once z is flipped. A
+/// mirror of z turns a quaternion (w, x, y, z) into (w, −x, −y, z).
+///
+/// The actor's root bone (`Chest2` on a humanoid) is written in body space,
+/// not local, and is left out: the body's clip places it.
+pub fn skeleton_keys(actor: &Actor, values: &[f32]) -> Vec<SkeletonKey> {
+    let root = actor.bones.first().map(|m| m.reference.name.as_str());
+    bone_poses(actor, values)
+        .into_iter()
+        .filter(|pose| Some(pose.name.as_str()) != root)
+        .map(|pose| {
+            let [w, x, y, z] = pose.rotation;
+            let [px, py, pz] = pose.position;
+            SkeletonKey {
+                name: pose.name,
+                turn: crate::math::Quat { x: -x, y: -y, z, w }.normalized(),
+                place: crate::math::V3::new(px, py, -pz) * (1.0 / SKELETON_UNITS),
+            }
+        })
+        .collect()
+}
+
 /// The tracks whose bone the head model has, and the face bones it does not
 /// have. A head drawn without FaceFX's own bones cannot be made to talk, so
 /// the caller is handed the missing names and can say so, rather than posing
@@ -998,6 +1041,44 @@ pub fn material_values(actor: &Actor, anim: &Anim, time: f32) -> Vec<(String, f3
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skeleton_keys_mirror_z_and_scale_to_skeleton_units() {
+        // A root and fc_jaw as bfn_base.fxa writes them: the jaw 1.6631 up
+        // the head's axis and 5.156 along FaceFX's z, turned 7.8 degrees about
+        // y. The skeleton has the same jaw at z +0.005156 and turned the
+        // other way about y.
+        let bone = |name: &str, position: [f32; 3], rotation: [f32; 4]| MasterBone {
+            reference: Bone {
+                name: name.into(),
+                position,
+                rotation,
+                scale: [1.0; 3],
+            },
+            conjugate: [rotation[0], -rotation[1], -rotation[2], -rotation[3]],
+            ..MasterBone::default()
+        };
+        let actor = Actor {
+            bones: vec![
+                bone("Chest2", [0.0, 157.68, 5.78], [0.5, -0.5, -0.5, 0.5]),
+                bone(
+                    "fc_jaw",
+                    [1.6631, -0.0002, -5.156],
+                    [0.998, 0.0, -0.068, 0.0],
+                ),
+            ],
+            ..Actor::default()
+        };
+        let keys = skeleton_keys(&actor, &[]);
+        assert_eq!(keys.len(), 1, "the root is left to the body's clip");
+        let jaw = &keys[0];
+        assert_eq!(jaw.name, "fc_jaw");
+        assert!((jaw.place.x - 0.0016631).abs() < 1e-7);
+        assert!((jaw.place.z - 0.005156).abs() < 1e-7);
+        // The skeleton's jaw turns its x axis towards -z.
+        let x = jaw.turn.rotate(crate::math::V3::X);
+        assert!(x.z < -0.13 && x.z > -0.14, "{x:?}");
+    }
+
     use super::*;
     use crate::math::close;
 

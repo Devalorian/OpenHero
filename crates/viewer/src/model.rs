@@ -297,6 +297,41 @@ pub fn pose_world(
         .collect()
 }
 
+/// [`pose_world`] with a face laid over the clip: each `fc_*` bone the face
+/// names takes the face's place and turn instead of the clip's. The face's
+/// keys are in the skeleton's own space already
+/// ([`fmt_swtor::facefx::skeleton_keys`]). The head and neck keep the clip's
+/// motion, because the face's turns for them are whole turns that would
+/// undo it.
+pub fn pose_world_with_face(
+    skeleton: &gr2::Model,
+    clip: &Jba,
+    clip_bone: &[Option<usize>],
+    seconds: f32,
+    face: &[fmt_swtor::facefx::SkeletonKey],
+) -> Vec<gr2::Mat4> {
+    let pose = clip.skeleton_pose_at(seconds);
+    let index: HashMap<&str, usize> = skeleton
+        .skeleton
+        .iter()
+        .zip(clip_bone)
+        .filter_map(|(bone, clip)| Some((bone.name.as_str(), (*clip)?)))
+        .collect();
+    let faced: HashMap<&str, &fmt_swtor::facefx::SkeletonKey> = face
+        .iter()
+        .filter(|key| key.name.starts_with("fc_"))
+        .map(|key| (key.name.as_str(), key))
+        .collect();
+    skeleton
+        .posed(&|name: &str| match faced.get(name) {
+            Some(key) => Some((key.turn, key.place)),
+            None => index.get(name).map(|&i| pose[i]),
+        })
+        .into_iter()
+        .map(in_metres)
+        .collect()
+}
+
 /// Where a skin's vertices and normals go with `world`, one place a joint, in
 /// metres and y up: the weighted places, the way a renderer skins them.
 pub fn posed_from_world(skin: &Skin, world: &[gr2::Mat4]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
