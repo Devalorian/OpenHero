@@ -37,7 +37,10 @@ pub enum Error {
     BadMagic,
     Version(u32),
     /// It ended `needed` bytes short at `at`.
-    Short { at: usize, needed: usize },
+    Short {
+        at: usize,
+        needed: usize,
+    },
     /// A count or offset is not one a network can hold.
     Bad(String),
 }
@@ -148,10 +151,7 @@ fn float(data: &[u8], at: usize) -> Result<f32, Error> {
 
 /// A C string starting at `at`.
 fn text(data: &[u8], at: usize) -> Result<String, Error> {
-    let rest = data.get(at..).ok_or(Error::Short {
-        at,
-        needed: 1,
-    })?;
+    let rest = data.get(at..).ok_or(Error::Short { at, needed: 1 })?;
     let end = rest
         .iter()
         .position(|byte| *byte == 0)
@@ -216,7 +216,9 @@ pub fn read(file: &[u8]) -> Result<Network, Error> {
 
     let mut network = Network::default();
     for (kind, id, data) in &chunks {
-        if *kind == RIGS && let Ok(rig) = rig(data) {
+        if *kind == RIGS
+            && let Ok(rig) = rig(data)
+        {
             network.rigs.insert(*id, rig);
         }
     }
@@ -280,7 +282,9 @@ fn rig(data: &[u8]) -> Result<Rig, Error> {
             && rotation.z.is_finite()
             && rotation.w.is_finite())
         {
-            return Err(Error::Bad(format!("bone {i}'s bind transform is not a number")));
+            return Err(Error::Bad(format!(
+                "bone {i}'s bind transform is not a number"
+            )));
         }
         bones.push(Bone {
             name,
@@ -409,11 +413,11 @@ fn names(data: &[u8]) -> Result<BTreeMap<u32, String>, Error> {
 mod tests {
     use super::*;
 
-    fn put_u32(out: &mut Vec<u8>, at: usize, value: u32) {
+    fn put_u32(out: &mut [u8], at: usize, value: u32) {
         out[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn put_u64(out: &mut Vec<u8>, at: usize, value: u64) {
+    fn put_u64(out: &mut [u8], at: usize, value: u64) {
         out[at..at + 8].copy_from_slice(&value.to_le_bytes());
     }
 
@@ -429,7 +433,7 @@ mod tests {
         file.extend(id.to_le_bytes());
         file.extend((data.len() as u64).to_le_bytes());
         file.extend(data);
-        while (file.len() - 8) % 16 != 0 {
+        while !(file.len() - 8).is_multiple_of(16) {
             file.push(0);
         }
     }
@@ -526,7 +530,12 @@ mod tests {
         let mut file = Vec::new();
         file.extend(MAGIC);
         file.extend(VERSION.to_le_bytes());
-        chunk(&mut file, RIGS, 1, &rig_chunk(&["Bip01", "Root", "RightHip"]));
+        chunk(
+            &mut file,
+            RIGS,
+            1,
+            &rig_chunk(&["Bip01", "Root", "RightHip"]),
+        );
         chunk(&mut file, MAPS, 2, &map_chunk(3));
         // Real networks hold the clip's name without its extension.
         chunk(&mut file, CLIPS, 3, &clips_chunk("mv_walk_forward", 1, 2));
@@ -556,11 +565,21 @@ mod tests {
         let mut file = Vec::new();
         file.extend(MAGIC);
         file.extend(VERSION.to_le_bytes());
-        chunk(&mut file, RIGS, 1, &rig_chunk(&["Bip01", "Root", "RightHip"]));
+        chunk(
+            &mut file,
+            RIGS,
+            1,
+            &rig_chunk(&["Bip01", "Root", "RightHip"]),
+        );
         // Tracks 0 and 2 are placed and track 1 is missed, so the map cannot
         // be the whole of a clip: it is a lower detail's.
         chunk(&mut file, MAPS, 2, &map_pairs(&[(0, 0), (1, 2)]));
-        chunk(&mut file, CLIPS, 3, &clips_chunk("cc_stand_idle_1.jba", 1, 2));
+        chunk(
+            &mut file,
+            CLIPS,
+            3,
+            &clips_chunk("cc_stand_idle_1.jba", 1, 2),
+        );
         let network = read(&file).unwrap();
         assert!(network.clips.is_empty());
         assert!(network.bones_for("cc_stand_idle_1").is_none());

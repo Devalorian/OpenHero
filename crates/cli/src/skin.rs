@@ -168,8 +168,14 @@ mod tests {
     #[test]
     fn a_report_says_how_far_the_rest_pose_moves_a_vertex() {
         let lines = report(0.0, Vec::new()).lines();
-        assert_eq!(lines[2], "skeleton: /resources/art/dynamic/spec/bmanew_skeleton.gr2 (140 bones)");
-        assert_eq!(lines[3], "skin: 2 vertices on 2 of the skeleton's 140 bones");
+        assert_eq!(
+            lines[2],
+            "skeleton: /resources/art/dynamic/spec/bmanew_skeleton.gr2 (140 bones)"
+        );
+        assert_eq!(
+            lines[3],
+            "skin: 2 vertices on 2 of the skeleton's 140 bones"
+        );
         assert_eq!(lines[4], "joints used: Head, fc_jaw");
         assert_eq!(lines[5], "skin: 0 vertices name no bone");
         assert_eq!(
@@ -182,16 +188,16 @@ mod tests {
     #[test]
     fn a_bone_the_skeleton_lacks_is_named() {
         let lines = report(0.0, vec!["fc_wrinkle4".into()]).lines();
-        assert_eq!(
-            lines[6],
-            "skin: 1 bones the skeleton lacks: fc_wrinkle4"
-        );
+        assert_eq!(lines[6], "skin: 1 bones the skeleton lacks: fc_wrinkle4");
     }
 
     #[test]
     fn the_json_names_the_numbers() {
         let json = report(0.0004, vec!["gone".into()]).json();
-        assert!(json.contains(r#""joints_used":["Head","fc_jaw"]"#), "{json}");
+        assert!(
+            json.contains(r#""joints_used":["Head","fc_jaw"]"#),
+            "{json}"
+        );
         assert!(json.contains(r#""missing":["gone"]"#), "{json}");
         assert!(json.contains(r#""rest_error":0.000400"#), "{json}");
     }

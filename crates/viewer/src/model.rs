@@ -1,10 +1,13 @@
 //! Game models into Bevy meshes, read from the player's own install when
 //! the viewer runs. Nothing from the game is stored or shipped.
 
+use std::collections::HashMap;
+
 use bevy::asset::RenderAssetUsages;
 use bevy::math::{Quat, Vec3};
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 use fmt_swtor::gr2;
+use fmt_swtor::jba::Jba;
 use swtor_world::occlusion::Box3;
 
 pub use swtor_world::areas::{Placed, PlacedPart, area_models, placed_parts};
@@ -143,6 +146,210 @@ pub fn mannequin_joints(
         .collect()
 }
 
+/// One drawn mesh of a model weighted to a skeleton: the mesh Bevy draws and
+/// the weights that put each of its vertices where a clip says.
+pub struct SkinnedPart {
+    /// The mesh's own name, as the file writes it.
+    pub name: String,
+    pub mesh: Mesh,
+    pub skin: Skin,
+}
+
+/// A model's vertices weighted to a skeleton's joints, in metres, y up. At
+/// rest it skins to exactly the vertices the file stores, which is what
+/// [`posed_from_world`] is checked against.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skin {
+    /// Up to four skeleton joints a vertex hangs from, by skeleton index.
+    pub bones: Vec<[u16; 4]>,
+    /// Those joints' weights, summing to one for a vertex weighted at all.
+    pub weights: Vec<[f32; 4]>,
+    /// Where the file puts each vertex, in metres.
+    pub rest: Vec<[f32; 3]>,
+    /// The file's normals, turned with the joints when the skin is posed.
+    pub normals: Vec<[f32; 3]>,
+    /// Each joint's rest place's inverse, in metres.
+    inverse_bind: Vec<gr2::Mat4>,
+}
+
+impl Skin {
+    /// The vertices this skin poses.
+    pub fn vertices(&self) -> usize {
+        self.rest.len()
+    }
+}
+
+/// The identity place, for a joint whose rest place cannot be inverted.
+#[cfg(test)]
+const IDENTITY: gr2::Mat4 = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// Each joint's rest place under the skeleton's root, in metres, y up.
+#[cfg(test)]
+fn rest_places(skeleton: &gr2::Model) -> Vec<gr2::Mat4> {
+    skeleton
+        .world_transforms()
+        .into_iter()
+        .map(in_metres)
+        .collect()
+}
+
+/// A file place in metres.
+fn in_metres(mut m: gr2::Mat4) -> gr2::Mat4 {
+    for x in m[3].iter_mut().take(3) {
+        *x *= GR2_TO_METRES;
+    }
+    m
+}
+
+/// Every drawn mesh of `model` whose vertices hang from `skeleton`, weighted
+/// to it. A mesh no vertex of which is weighted is left out, so the caller
+/// draws it as the file has it.
+pub fn skinned(model: &gr2::Model, skeleton: &gr2::Model) -> Vec<SkinnedPart> {
+    let place: HashMap<&str, usize> = skeleton
+        .skeleton
+        .iter()
+        .enumerate()
+        .map(|(i, bone)| (bone.name.as_str(), i))
+        .collect();
+    // The model is stored half a turn from the skeleton, and the shared
+    // inverse bind matrices carry that turn (see `swtor_world::skin`).
+    let inverse_bind = swtor_world::skin::inverse_bind_rest(skeleton);
+    let mut out = Vec::new();
+    for m in &model.meshes {
+        if !swtor_world::models::drawn(m) || m.indices.is_empty() {
+            continue;
+        }
+        let mut skin = Skin {
+            bones: Vec::with_capacity(m.vertices.len()),
+            weights: Vec::with_capacity(m.vertices.len()),
+            rest: Vec::with_capacity(m.vertices.len()),
+            normals: Vec::with_capacity(m.vertices.len()),
+            inverse_bind: inverse_bind.clone(),
+        };
+        let mut weighted = false;
+        for v in &m.vertices {
+            let mut bones = [0u16; 4];
+            let mut weights = [0f32; 4];
+            for (slot, (bone, weight)) in v.bones.iter().zip(v.weights).enumerate() {
+                if weight <= 0.0 {
+                    continue;
+                }
+                let Some(name) = m.bones.get(*bone as usize) else {
+                    continue;
+                };
+                // A bone the skeleton does not have is dropped, and the
+                // vertex's other bones share the whole of it.
+                let Some(&at) = place.get(name.as_str()) else {
+                    continue;
+                };
+                bones[slot] = at as u16;
+                weights[slot] = weight;
+            }
+            let total: f32 = weights.iter().sum();
+            if total > 0.0 {
+                for w in &mut weights {
+                    *w /= total;
+                }
+                weighted = true;
+            }
+            skin.bones.push(bones);
+            skin.weights.push(weights);
+            skin.rest.push(v.position.map(|x| x * GR2_TO_METRES));
+            skin.normals.push(v.normal);
+        }
+        if !weighted {
+            continue;
+        }
+        let counter_clockwise = swtor_world::models::winds(m, &m.indices);
+        out.push(SkinnedPart {
+            name: m.name.clone(),
+            mesh: bevy_mesh(m, m.indices.clone(), counter_clockwise),
+            skin,
+        });
+    }
+    out
+}
+
+/// Each joint's place at `seconds` into `clip`, in metres, y up: what
+/// [`posed_from_world`] moves a skin's vertices by.
+pub fn pose_world(
+    skeleton: &gr2::Model,
+    clip: &Jba,
+    clip_bone: &[Option<usize>],
+    seconds: f32,
+) -> Vec<gr2::Mat4> {
+    let pose = clip.skeleton_pose_at(seconds);
+    let index: HashMap<&str, usize> = skeleton
+        .skeleton
+        .iter()
+        .zip(clip_bone)
+        .filter_map(|(bone, clip)| Some((bone.name.as_str(), (*clip)?)))
+        .collect();
+    skeleton
+        .posed(&|name: &str| index.get(name).map(|&i| pose[i]))
+        .into_iter()
+        .map(in_metres)
+        .collect()
+}
+
+/// Where a skin's vertices and normals go with `world`, one place a joint, in
+/// metres and y up: the weighted places, the way a renderer skins them.
+pub fn posed_from_world(skin: &Skin, world: &[gr2::Mat4]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+    let mut positions = Vec::with_capacity(skin.rest.len());
+    let mut normals = Vec::with_capacity(skin.rest.len());
+    for i in 0..skin.rest.len() {
+        let mut blended: gr2::Mat4 = [[0.0; 4]; 4];
+        let mut total = 0.0;
+        for (slot, weight) in skin.weights[i].iter().enumerate() {
+            if *weight <= 0.0 {
+                continue;
+            }
+            let joint = skin.bones[i][slot] as usize;
+            let (Some(place), Some(inverse)) = (world.get(joint), skin.inverse_bind.get(joint))
+            else {
+                continue;
+            };
+            let moved = swtor_world::skin::joint_matrix(inverse, place);
+            for (row, out) in blended.iter_mut().enumerate() {
+                for (cell, value) in out.iter_mut().enumerate() {
+                    *value += weight * moved[row][cell];
+                }
+            }
+            total += weight;
+        }
+        let rest = skin.rest[i];
+        if total <= 0.0 {
+            positions.push(rest);
+            normals.push(skin.normals[i]);
+            continue;
+        }
+        // The weights were made to sum to one over the joints that were
+        // found; the rest of the skeleton's own place leaves the vertex as
+        // the file has it.
+        let place = blended.map(|row| row.map(|x| x / total));
+        positions.push(moved_by(&place, [rest[0], rest[1], rest[2], 1.0]));
+        let n = skin.normals[i];
+        let turned = [0, 1, 2].map(|j| (0..3).map(|k| n[k] * place[k][j]).sum::<f32>());
+        let length = turned.iter().map(|x| x * x).sum::<f32>().sqrt();
+        normals.push(if length > 1e-6 {
+            turned.map(|x| x / length)
+        } else {
+            n
+        });
+    }
+    (positions, normals)
+}
+
+/// `v` through `m`, for row vectors.
+fn moved_by(m: &gr2::Mat4, v: [f32; 4]) -> [f32; 3] {
+    [0, 1, 2].map(|j| (0..4).map(|k| v[k] * m[k][j]).sum())
+}
+
 /// An instance's rotation property as a turn. The three numbers are
 /// degrees. On the Jedi Knight's ship, upright furniture turns only by the
 /// second (0, ±90, 180), so it is yaw about the vertical (y); the first is
@@ -267,6 +474,76 @@ mod tests {
         );
         assert_eq!(parts[1].name, "quad.1");
         assert_eq!(parts[1].material, None, "no material at that index");
+    }
+
+    /// A skeleton of one joint at the origin, and a quad weighted wholly to
+    /// it.
+    fn weighted_quad() -> (gr2::Model, gr2::Model) {
+        let mut mesh = quad(vec![0, 1, 2, 0, 2, 3]);
+        mesh.bones = vec!["Root".into()];
+        for v in &mut mesh.vertices {
+            v.bones = [0, 0, 0, 0];
+            v.weights = [1.0, 0.0, 0.0, 0.0];
+        }
+        let model = gr2::Model {
+            kind: gr2::Kind::Model,
+            bounds: Default::default(),
+            meshes: vec![mesh],
+            materials: vec![],
+            skeleton: vec![],
+            attachments: vec![],
+        };
+        let skeleton = gr2::Model {
+            kind: gr2::Kind::Skeleton,
+            bounds: Default::default(),
+            meshes: vec![],
+            materials: vec![],
+            skeleton: vec![gr2::Bone {
+                name: "Root".into(),
+                parent: None,
+                local: IDENTITY,
+                inverse_bind: IDENTITY,
+            }],
+            attachments: vec![],
+        };
+        (model, skeleton)
+    }
+
+    #[test]
+    fn a_skin_at_rest_keeps_the_files_vertices_and_goes_where_its_joint_goes() {
+        let (model, skeleton) = weighted_quad();
+        let parts = super::skinned(&model, &skeleton);
+        assert_eq!(parts.len(), 1, "a weighted mesh is one skinned part");
+        assert_eq!(parts[0].skin.vertices(), 4);
+        let rest = super::rest_places(&skeleton);
+        let (positions, normals) = super::posed_from_world(&parts[0].skin, &rest);
+        for (got, was) in positions.iter().zip(&parts[0].skin.rest) {
+            assert!((got[0] - was[0]).abs() < 1e-5, "{got:?} from {was:?}");
+            assert!((got[1] - was[1]).abs() < 1e-5, "{got:?} from {was:?}");
+        }
+        assert_eq!(normals[0], [0.0, 0.0, 1.0], "the normal is turned too");
+
+        // The joint moves two metres along the skeleton's x, so every vertex
+        // goes with it. The model is stored half a turn about y from the
+        // skeleton, so in the model's own frame that is two metres along −x.
+        let mut moved = rest.clone();
+        moved[0][3][0] += 2.0;
+        let (positions, _) = super::posed_from_world(&parts[0].skin, &moved);
+        for (got, was) in positions.iter().zip(&parts[0].skin.rest) {
+            assert!(
+                (got[0] - (was[0] - 2.0)).abs() < 1e-5,
+                "{got:?} from {was:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mesh_with_no_weights_is_left_to_the_file() {
+        let (mut model, skeleton) = weighted_quad();
+        for v in &mut model.meshes[0].vertices {
+            v.weights = [0.0; 4];
+        }
+        assert!(super::skinned(&model, &skeleton).is_empty());
     }
 
     #[test]

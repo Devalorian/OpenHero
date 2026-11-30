@@ -315,7 +315,12 @@ fn the_picker_can_draw_a_real_models_small_picture() {
     let mut drawn = 0;
     let mut textured = 0;
     let body = "bmn";
-    for entry in chest.entries.iter().filter(|entry| !entry.materials.is_empty()).take(12) {
+    for entry in chest
+        .entries
+        .iter()
+        .filter(|entry| !entry.materials.is_empty())
+        .take(12)
+    {
         let material = chest
             .material(entry.model, None)
             .map(|path| fmt_swtor::appearance::for_body_type(&path, body));
@@ -325,13 +330,20 @@ fn the_picker_can_draw_a_real_models_small_picture() {
             .into_iter()
             .map(|(at, path)| (at, fmt_swtor::appearance::for_body_type(&path, body)))
             .collect();
-        let Some(picture) =
-            looktool::thumbs::image(&install, &mesh, material.as_deref(), &overrides, &mut library)
-        else {
+        let Some(picture) = looktool::thumbs::image(
+            &install,
+            &mesh,
+            material.as_deref(),
+            &overrides,
+            &mut library,
+        ) else {
             eprintln!("{}: nothing to draw", entry.model,);
             continue;
         };
-        assert_eq!(picture.size, [looktool::thumbs::SIDE, looktool::thumbs::SIDE]);
+        assert_eq!(
+            picture.size,
+            [looktool::thumbs::SIDE, looktool::thumbs::SIDE]
+        );
         let background = picture.pixels[0];
         let covered = picture
             .pixels
@@ -361,7 +373,11 @@ fn a_head_that_uses_the_short_override_keeps_its_eye_material() {
     let head = npcs::slot_index(&install, "head").expect("the install has a head list");
     let mut short = 0;
     let mut eyes_named = 0;
-    for entry in head.entries.iter().filter(|entry| !entry.overrides.is_empty()) {
+    for entry in head
+        .entries
+        .iter()
+        .filter(|entry| !entry.overrides.is_empty())
+    {
         // The short form: `index="-1"`, which the reader used to drop. Nearly
         // half the head index is written this way, and every one of those
         // heads drew its eyeballs in skin before the fix.
@@ -394,7 +410,11 @@ fn a_head_draws_its_eyes_with_the_material_its_index_swaps_in() {
     let head = npcs::slot_index(&install, "head").expect("the install has a head list");
     let body = "bmn";
     let mut found = None;
-    for entry in head.entries.iter().filter(|entry| !entry.overrides.is_empty()) {
+    for entry in head
+        .entries
+        .iter()
+        .filter(|entry| !entry.overrides.is_empty())
+    {
         let eyes = head.overrides(entry.model);
         let Some(eye_path) = eyes
             .iter()

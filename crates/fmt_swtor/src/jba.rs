@@ -461,9 +461,7 @@ pub fn read_jawb(file: &[u8]) -> Result<Jba, ReadError> {
     for _ in 0..bone_count {
         let decoding = Decoding::read(&mut b)?;
         if !decoding.is_finite() {
-            return Err(ReadError::Bad(
-                "a bone's decoding is not a number".into(),
-            ));
+            return Err(ReadError::Bad("a bone's decoding is not a number".into()));
         }
         bones.push(BoneKeys {
             name: None,
@@ -1172,7 +1170,14 @@ mod tests {
             for bone in bones {
                 body.extend((n as u32).to_le_bytes());
                 body.extend([0u8; 12]);
-                body.extend((if bone.translations.is_some() { n as u32 } else { 0 }).to_le_bytes());
+                body.extend(
+                    (if bone.translations.is_some() {
+                        n as u32
+                    } else {
+                        0
+                    })
+                    .to_le_bytes(),
+                );
                 body.extend([0u8; 12]);
             }
             for bone in bones {
@@ -1239,7 +1244,14 @@ mod tests {
         out.extend(0u32.to_le_bytes());
         out.extend((frames as u32).to_le_bytes());
         out.extend([0u8; 12]);
-        out.extend((if root.translations.is_some() { frames as u32 } else { 0 }).to_le_bytes());
+        out.extend(
+            (if root.translations.is_some() {
+                frames as u32
+            } else {
+                0
+            })
+            .to_le_bytes(),
+        );
         out.extend([0u8; 12]);
         for raw in &root.rotations[..frames] {
             for part in raw {
@@ -1319,10 +1331,7 @@ mod tests {
         };
         let file = write_jawb(0.2, 15.0, &[0], &bones, &root);
         for cut in [8, 0x60, 0x200, file.len() - 8] {
-            assert!(
-                read(&file[..cut]).is_err(),
-                "{cut} bytes should not read"
-            );
+            assert!(read(&file[..cut]).is_err(), "{cut} bytes should not read");
         }
         // A version this reader has not seen is refused rather than guessed at.
         let mut newer = file.clone();

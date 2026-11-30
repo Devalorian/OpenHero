@@ -123,7 +123,10 @@ mod tests {
                     material: Some(
                         "resources/art/dynamic/head/head_human_asian_a02c01_f.mat".into(),
                     ),
-                    overrides: vec![(1, "resources/art/shaders/materials/eye_human_a01.mat".into())],
+                    overrides: vec![(
+                        1,
+                        "resources/art/shaders/materials/eye_human_a01.mat".into(),
+                    )],
                     attachments: vec!["resources/art/dynamic/head/hair_human_bfn_a01.gr2".into()],
                 },
                 Part {

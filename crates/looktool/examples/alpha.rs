@@ -59,14 +59,20 @@ fn main() {
             .and_then(|name| decode(&install, &mat::full_path(name)));
         match &diffuse {
             Some(diffuse) => {
-                println!("  diffuse {}x{}, per channel:", diffuse.width, diffuse.height);
+                println!(
+                    "  diffuse {}x{}, per channel:",
+                    diffuse.width, diffuse.height
+                );
                 channels(diffuse, cut);
             }
             None => println!("  the colour map cannot be decoded"),
         }
         match &rotation {
             Some(rotation) => {
-                println!("  rotation {}x{}, per channel:", rotation.width, rotation.height);
+                println!(
+                    "  rotation {}x{}, per channel:",
+                    rotation.width, rotation.height
+                );
                 channels(rotation, cut);
             }
             None => println!("  no rotation map"),

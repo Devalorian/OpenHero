@@ -14,7 +14,10 @@ fn main() {
     let install = Install::open(std::path::Path::new(&root)).expect("the install opens");
     let catalog = PrototypeCatalog::new(&install);
     let names: Vec<String> = std::env::args().skip(1).collect();
-    if names.first().is_some_and(|first| first.starts_with("find:")) {
+    if names
+        .first()
+        .is_some_and(|first| first.starts_with("find:"))
+    {
         let needle = names[0].trim_start_matches("find:").to_ascii_lowercase();
         for npc in npcs::index(&install).iter() {
             if npc.name.to_ascii_lowercase().contains(&needle) {
@@ -57,7 +60,11 @@ fn main() {
                 let slots = looktool::record::slots(&payload);
                 // The colours the record names, which no mesh index answers
                 // for: they are written as a colour table of their own.
-                for (slot, seen) in [("skincolor", "skin"), ("haircolor", "hair"), ("eyecolor", "eyes")] {
+                for (slot, seen) in [
+                    ("skincolor", "skin"),
+                    ("haircolor", "hair"),
+                    ("eyecolor", "eyes"),
+                ] {
                     let id = slots
                         .iter()
                         .find(|at| looktool::record::slot_name(at.number) == slot)
@@ -66,10 +73,7 @@ fn main() {
                         looktool::npcs::colours(&install, slot).and_then(|table| table.get(id))
                     });
                     if let Some(colour) = colour {
-                        eprintln!(
-                            "  {seen} [{}, {}, {}]",
-                            colour[0], colour[1], colour[2]
-                        );
+                        eprintln!("  {seen} [{}, {}, {}]", colour[0], colour[1], colour[2]);
                     }
                 }
                 eprintln!(
@@ -95,10 +99,7 @@ fn main() {
                         part.attachments
                     );
                     if let Ok(model) = scene::read_model(&install, &part.mesh) {
-                        eprintln!(
-                            "  {}: model materials {:?}",
-                            part.slot, model.materials
-                        );
+                        eprintln!("  {}: model materials {:?}", part.slot, model.materials);
                         for mesh in &model.meshes {
                             for sub in mesh.submeshes() {
                                 eprintln!(
@@ -116,7 +117,7 @@ fn main() {
                 for piece in &built.pieces {
                     let mut low = f32::INFINITY;
                     let mut high = f32::NEG_INFINITY;
-                    for y in piece.positions.chunks_exact(3).map(|v| v[1]) {
+                    for y in piece.positions.as_chunks::<3>().0.iter().map(|v| v[1]) {
                         low = low.min(y);
                         high = high.max(y);
                     }
@@ -139,7 +140,7 @@ fn main() {
                 let mut lows = [f32::INFINITY; 3];
                 let mut highs = [f32::NEG_INFINITY; 3];
                 for piece in &built.pieces {
-                    for vertex in piece.positions.chunks_exact(3) {
+                    for vertex in piece.positions.as_chunks::<3>().0 {
                         for axis in 0..3 {
                             lows[axis] = lows[axis].min(vertex[axis]);
                             highs[axis] = highs[axis].max(vertex[axis]);
@@ -162,7 +163,7 @@ fn npc_payload(install: &Install, name: &str) -> Vec<u8> {
     use looktool::npcs;
     npcs::index(install)
         .iter()
-        .find(|npc| &npc.name == name)
+        .find(|npc| npc.name == name)
         .and_then(|npc| npc.payload(install).ok())
         .unwrap_or_default()
 }

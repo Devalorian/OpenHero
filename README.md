@@ -246,10 +246,9 @@ sure the prop draws, and a hologram or a pane of glass never hides
 anything. The log counts what the pass hides and what it costs — its own
 time each frame and each look that decoded a prop's maps (`occlusion: 12 of
 412 placed props hidden …; pass 0.08 ms/frame smoothed; 118 maps decoded in
-3 looks, 214.5 ms in all (last 41.2 ms)`) — and `OPENHERO_OCCLUSION=0`
-turns it off, every prop then drawing and being decoded as the area is
-built, to tell a prop it hid wrongly, or a hitch when a room came into
-view, from everything else. `tor occlusion <area id> [--eye x,y,z] [--look
+3 looks, 214.5 ms in all (last 41.2 ms)`) — and it is off unless
+`OPENHERO_OCCLUSION=1` turns it on. While it is off, every prop draws and is
+decoded as the area is built. `tor occlusion <area id> [--eye x,y,z] [--look
 x,y,z] [--fov deg]` checks a frame without opening the viewer: from the eye
 given, or the arrival path's own, it builds the same grid the pass builds,
 and prints each part it would hide with the structures that covered it, plus
@@ -355,7 +354,7 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_APPEARANCE` | An `npc.…` or `npp.…` record whose look the stand-in beside the mannequin wears. |
 | `OPENHERO_CLIP`, `OPENHERO_IDLE_CLIP`, `OPENHERO_WALK_CLIP` | A `.jba` clip, or a `find:` name to search for, to play on the mannequin and the player. Without the idle and walk ones, `OPENHERO_CLIP` is used for both. |
 | `OPENHERO_SKELETON` | The skeleton the clips are played on, instead of the built-in one. |
-| `OPENHERO_OCCLUSION=0` | Turns the occlusion pass off (`0`, `off`, `false` or `no`), so every prop draws and is decoded as the area is built. |
+| `OPENHERO_OCCLUSION=1` | Turns the occlusion pass on (`1`, `on`, `true` or `yes`). It is off by default, and every prop then draws and is decoded as the area is built. |
 | `OPENHERO_MODEL` | A `.gr2` model (a path or a 16-hex hash) to show on a stand, checker-textured. |
 | `OPENHERO_SHOT` | A PNG path: run a short scripted fight, save a screenshot and exit. `OPENHERO_SHOT_ACTION=1` uses the action style, and `OPENHERO_SHOT_MENU=1` leaves the options screen open at the end. |
 

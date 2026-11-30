@@ -826,10 +826,7 @@ fn below<'a>(element: &'a crate::mat::Element, name: &str) -> Option<&'a str> {
     if let Some(value) = element.attribute(name) {
         return Some(value);
     }
-    element
-        .children
-        .iter()
-        .find_map(|child| below(child, name))
+    element.children.iter().find_map(|child| below(child, name))
 }
 
 /// Three floats in linear light, as sRGB bytes.
@@ -908,8 +905,7 @@ fn collect<'a>(
 fn attachment_attributes(element: &crate::mat::Element, out: &mut Vec<(u32, String)>) {
     for child in &element.children {
         if child.name.eq_ignore_ascii_case("Attachment")
-            && let (Some(id), Some(file)) =
-                (child.attribute("id"), child.attribute("filename"))
+            && let (Some(id), Some(file)) = (child.attribute("id"), child.attribute("filename"))
             && let Ok(id) = id.trim().parse::<u32>()
         {
             out.push((id, file.trim().to_string()));

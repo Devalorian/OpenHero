@@ -156,6 +156,10 @@ struct Picker {
     filter: String,
 }
 
+/// One thumbnail to draw: its cache key, the mesh, the material if any, and
+/// the record's material overrides by slot.
+type PictureJob = (String, String, Option<String>, Vec<(i32, String)>);
+
 impl Tool {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut tool = Self {
@@ -238,7 +242,7 @@ impl Tool {
         let Some(install) = &self.install else {
             return;
         };
-        let mut work: Vec<(String, String, Option<String>, Vec<(i32, String)>)> = Vec::new();
+        let mut work: Vec<PictureJob> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         // `bmn` and `bfn` are the two bodies whose paths carry `[bt]`; a path
         // without it gives the same picture once.
@@ -279,8 +283,7 @@ impl Tool {
             .unwrap_or(2)
             .clamp(1, 2)
             .min(total);
-        let mut queues: Vec<Vec<(String, String, Option<String>, Vec<(i32, String)>)>> =
-            (0..threads).map(|_| Vec::new()).collect();
+        let mut queues: Vec<Vec<PictureJob>> = (0..threads).map(|_| Vec::new()).collect();
         for (index, item) in work.into_iter().enumerate() {
             queues[index % threads].push(item);
         }
@@ -511,14 +514,14 @@ impl Tool {
         let Some(catalog) = self.catalog.as_ref() else {
             return;
         };
-        let appearance = match swtor_world::appearance::appearance_for_record(install, catalog, &name)
-        {
-            Ok(appearance) => with_edits(appearance, &payload),
-            Err(e) => {
-                self.status = format!("{name}: no preview: {e}");
-                return;
-            }
-        };
+        let appearance =
+            match swtor_world::appearance::appearance_for_record(install, catalog, &name) {
+                Ok(appearance) => with_edits(appearance, &payload),
+                Err(e) => {
+                    self.status = format!("{name}: no preview: {e}");
+                    return;
+                }
+            };
         let outfit = looktool::scene::outfit(&appearance, &self.indexes);
         // A head's colour map is painted in one neutral tone and the game
         // paints the character's own skin over it, so the record's skin
@@ -545,13 +548,8 @@ impl Tool {
             }
         }
         let dye_of = |slot: &str| dyes.get(slot).copied();
-        let scene = looktool::scene::build_with_skin(
-            install,
-            &outfit,
-            &mut self.library,
-            skin,
-            &dye_of,
-        );
+        let scene =
+            looktool::scene::build_with_skin(install, &outfit, &mut self.library, skin, &dye_of);
         if let Some(detail) = self.detail.as_mut() {
             detail.body = appearance.body_type.clone();
         }
@@ -633,18 +631,19 @@ impl Tool {
         }
         self.shot_asked = true;
         let path = std::path::PathBuf::from(path);
-        ui.ctx().request_screenshot(move |image: std::sync::Arc<egui::ColorImage>| {
-            let [width, height] = image.size;
-            let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
-            for pixel in &image.pixels {
-                let [red, green, blue, _] = pixel.to_array();
-                bytes.extend_from_slice(&[red, green, blue]);
-            }
-            match std::fs::write(&path, &bytes) {
-                Ok(()) => eprintln!("shot: {} ({width}x{height})", path.display()),
-                Err(e) => eprintln!("shot: {}: {e}", path.display()),
-            }
-        });
+        ui.ctx()
+            .request_screenshot(move |image: std::sync::Arc<egui::ColorImage>| {
+                let [width, height] = image.size;
+                let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
+                for pixel in &image.pixels {
+                    let [red, green, blue, _] = pixel.to_array();
+                    bytes.extend_from_slice(&[red, green, blue]);
+                }
+                match std::fs::write(&path, &bytes) {
+                    Ok(()) => eprintln!("shot: {} ({width}x{height})", path.display()),
+                    Err(e) => eprintln!("shot: {}: {e}", path.display()),
+                }
+            });
     }
 
     /// `OPENHERO_NPC=<npp.…>` opens that record as the window starts, which
@@ -1026,7 +1025,7 @@ impl Tool {
                                     ui,
                                     &body,
                                     entry.model,
-                                    &index,
+                                    index,
                                     install.as_ref(),
                                     library,
                                     thumbs,
@@ -1321,13 +1320,8 @@ fn thumbnail(
                 return;
             }
             *budget -= 1;
-            let image = looktool::thumbs::image(
-                install,
-                &mesh,
-                material.as_deref(),
-                &overrides,
-                library,
-            );
+            let image =
+                looktool::thumbs::image(install, &mesh, material.as_deref(), &overrides, library);
             if let Some(image) = &image {
                 looktool::thumbcache::write(&key, image);
             }
@@ -1335,11 +1329,8 @@ fn thumbnail(
         }
     };
     let made = image.map(|image| {
-        ui.ctx().load_texture(
-            format!("thumb {key}"),
-            image,
-            egui::TextureOptions::LINEAR,
-        )
+        ui.ctx()
+            .load_texture(format!("thumb {key}"), image, egui::TextureOptions::LINEAR)
     });
     thumbs.insert(key, made);
 }

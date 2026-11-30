@@ -334,7 +334,9 @@ pub fn inspect(install: &Install, clip_spec: &str, skeleton_spec: &str) -> Resul
         .collect();
     // A 64-bit clip names none of its bones. Its folder's network does, and
     // is preferred; the skeleton's own order is only the last resort.
-    if source != NameSource::Stored && let Some(network) = network_names(install, clip_spec) {
+    if source != NameSource::Stored
+        && let Some(network) = network_names(install, clip_spec)
+    {
         let borrowed: Vec<&str> = network.iter().map(String::as_str).collect();
         clip.name_bones(&borrowed);
         source = NameSource::Network;

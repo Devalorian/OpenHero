@@ -20,10 +20,7 @@ fn main() {
     };
     let mut hits = 0;
     for name in args {
-        let path = format!(
-            "{}/{name}/index.xml",
-            where_.trim_end_matches('/')
-        );
+        let path = format!("{}/{name}/index.xml", where_.trim_end_matches('/'));
         if install.read(&path).is_some_and(|read| read.is_ok()) {
             println!("{path}");
             hits += 1;

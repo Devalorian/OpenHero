@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use eframe::egui::{self, PaintCallbackInfo};
 use egui_glow::glow::HasContext as _;
-use egui_glow::{glow, CallbackFn, Painter};
+use egui_glow::{CallbackFn, Painter, glow};
 
 use crate::scene::Scene;
 
@@ -141,15 +141,19 @@ impl Preview {
         let inner = self.inner.clone();
         egui::PaintCallback {
             rect,
-            callback: Arc::new(CallbackFn::new(move |info: PaintCallbackInfo, painter: &Painter| {
-                lock(&inner).paint(painter, &info);
-            })),
+            callback: Arc::new(CallbackFn::new(
+                move |info: PaintCallbackInfo, painter: &Painter| {
+                    lock(&inner).paint(painter, &info);
+                },
+            )),
         }
     }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Draws a view of `preview` at `size`, and answers how the mouse used it:
@@ -194,12 +198,7 @@ impl Inner {
         let gl = painter.gl();
         let viewport = info.viewport_in_pixels();
         let (width, height) = (viewport.width_px, viewport.height_px);
-        let region = (
-            viewport.left_px,
-            viewport.from_bottom_px,
-            width,
-            height,
-        );
+        let region = (viewport.left_px, viewport.from_bottom_px, width, height);
         if width <= 0 || height <= 0 {
             return;
         }
@@ -221,10 +220,10 @@ impl Inner {
                     Err(e) => return self.fail(e),
                 }
             }
-            if let Some(scene) = self.pending.take() {
-                if let Err(e) = self.upload(gl, scene) {
-                    return self.fail(e);
-                }
+            if let Some(scene) = self.pending.take()
+                && let Err(e) = self.upload(gl, scene)
+            {
+                return self.fail(e);
             }
             if let Err(e) = self.frame(gl, width, height) {
                 return self.fail(e);
@@ -264,9 +263,10 @@ impl Inner {
 
     /// The offscreen buffer, made again when the window changes size.
     unsafe fn frame(&mut self, gl: &glow::Context, width: i32, height: i32) -> Result<(), String> {
-        let current = self.frame.as_ref().is_some_and(|frame| {
-            frame.width == width && frame.height == height
-        });
+        let current = self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.width == width && frame.height == height);
         if current {
             return Ok(());
         }
@@ -361,10 +361,7 @@ impl Inner {
                     }
                     gl.uniform_1_i32(has_texture.as_ref(), i32::from(part.texture.is_some()));
                     gl.uniform_1_i32(has_normal.as_ref(), i32::from(part.normal.is_some()));
-                    gl.uniform_1_i32(
-                        has_roughness.as_ref(),
-                        i32::from(part.roughness.is_some()),
-                    );
+                    gl.uniform_1_i32(has_roughness.as_ref(), i32::from(part.roughness.is_some()));
                     gl.uniform_1_i32(unlit.as_ref(), i32::from(part.unlit));
                     gl.uniform_1_f32(cut.as_ref(), part.cut.unwrap_or(0.0));
                     gl.bind_texture(glow::TEXTURE_2D, part.texture);
@@ -540,8 +537,16 @@ unsafe fn upload_texture(
             glow::UNSIGNED_BYTE,
             glow::PixelUnpackData::Slice(Some(&texture.rgba)),
         );
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::LINEAR as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::LINEAR as i32,
+        );
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
         Ok(handle)
@@ -575,10 +580,26 @@ impl Frame {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(None),
             );
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
             let depth = gl.create_renderbuffer().map_err(|e| e.to_string())?;
             gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth));
             gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, width, height);
@@ -602,7 +623,9 @@ impl Frame {
                 gl.delete_framebuffer(fbo);
                 gl.delete_texture(colour);
                 gl.delete_renderbuffer(depth);
-                return Err(format!("the preview's offscreen buffer is not complete ({status:#x})"));
+                return Err(format!(
+                    "the preview's offscreen buffer is not complete ({status:#x})"
+                ));
             }
             Ok(Frame {
                 fbo,

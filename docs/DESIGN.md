@@ -539,9 +539,8 @@ Agreed next work, in order (what the first vertical slices need first):
    and costs nothing (`swtor_world::occlusion`, tested without a GPU). The
    viewer's log counts what the pass hides and times it — the pass's own
    cost each frame, smoothed, and every look that decoded a prop's maps —
-   and `OPENHERO_OCCLUSION=0` turns it off, decoding every prop as the area
-   is built: the way to tell a prop hidden wrongly, or a hitch the first
-   sight of a room caused, from anything else. `tor occlusion <area id>
+   and it is off unless `OPENHERO_OCCLUSION=1` turns it on. While it is
+   off, every prop is decoded as the area is built. `tor occlusion <area id>
    [--eye x,y,z] [--look x,y,z]` runs the same grid and the same selection
    headlessly and names every part the frame would hide and the structures
    that cover it, with the pass's time, so the pass is checked without a

@@ -53,8 +53,7 @@ pub fn folder() -> Option<PathBuf> {
     let base = std::env::var_os("OPENHERO_CACHE")
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join(".cache").join("OpenHero"))
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache").join("OpenHero"))
         })?;
     Some(base.join("thumbs"))
 }
@@ -99,7 +98,10 @@ mod tests {
     use super::*;
 
     fn picture() -> ColorImage {
-        ColorImage::new([SIDE, SIDE], vec![eframe::egui::Color32::from_rgb(1, 2, 3); SIDE * SIDE])
+        ColorImage::new(
+            [SIDE, SIDE],
+            vec![eframe::egui::Color32::from_rgb(1, 2, 3); SIDE * SIDE],
+        )
     }
 
     #[test]

@@ -109,7 +109,11 @@ fn draw_at(pieces: &[Piece], side: usize) -> ColorImage {
                 let z = coordinate(&piece.positions, vertex * 3 + 2) - centre[2];
                 // Turned about the vertical, then fitted to the square with
                 // y pointing up the picture.
-                point[at] = [middle + (x * cos - z * sin) * scale, middle - y * scale, x * sin + z * cos];
+                point[at] = [
+                    middle + (x * cos - z * sin) * scale,
+                    middle - y * scale,
+                    x * sin + z * cos,
+                ];
                 uv[at] = [
                     coordinate(&piece.uvs, vertex * 2),
                     coordinate(&piece.uvs, vertex * 2 + 1),
@@ -161,7 +165,8 @@ fn draw_at(pieces: &[Piece], side: usize) -> ColorImage {
                         w0 * normal[0][1] + w1 * normal[1][1] + w2 * normal[2][1],
                         w0 * normal[0][2] + w1 * normal[1][2] + w2 * normal[2][2],
                     ]);
-                    let light = 0.42 + 0.70 * dot(mixed, key).max(0.0) + 0.20 * dot(mixed, fill).max(0.0);
+                    let light =
+                        0.42 + 0.70 * dot(mixed, key).max(0.0) + 0.20 * dot(mixed, fill).max(0.0);
                     depth[at] = z;
                     pixels[at] = Color32::from_rgb(
                         shade(texel[0], light),
@@ -287,7 +292,11 @@ mod tests {
     }
 
     fn covered(image: &ColorImage) -> usize {
-        image.pixels.iter().filter(|pixel| **pixel != BACKGROUND).count()
+        image
+            .pixels
+            .iter()
+            .filter(|pixel| **pixel != BACKGROUND)
+            .count()
     }
 
     #[test]

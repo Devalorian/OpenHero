@@ -61,9 +61,7 @@ pub fn recolour(diffuse: &Decoded, recolour: &Recolour) -> Decoded {
             let at = ((y * width + x) * 4) as usize;
             let mask = sample(recolour.mask, along, across);
             let pixel = [diffuse.rgba[at], diffuse.rgba[at + 1], diffuse.rgba[at + 2]];
-            out.rgba[at..at + 3].copy_from_slice(&shifted(
-                pixel, mask, along, across, recolour,
-            ));
+            out.rgba[at..at + 3].copy_from_slice(&shifted(pixel, mask, along, across, recolour));
         }
     }
     out
@@ -73,13 +71,7 @@ pub fn recolour(diffuse: &Decoded, recolour: &Recolour) -> Decoded {
 /// colour at the same uv, tinted by the palette red and green pick, blended
 /// into the diffuse by the amount they add up to. A texel whose mask is black,
 /// and every texel when no palette map is in hand, comes back as it went in.
-fn shifted(
-    pixel: [u8; 3],
-    mask: [u8; 4],
-    along: f32,
-    across: f32,
-    recolour: &Recolour,
-) -> [u8; 3] {
+fn shifted(pixel: [u8; 3], mask: [u8; 4], along: f32, across: f32, recolour: &Recolour) -> [u8; 3] {
     let Some((amount, palette)) = weights(mask) else {
         return pixel;
     };
@@ -614,7 +606,10 @@ mod tests {
         let red = pixel(255, 0, 0);
         let out = recolour_one(&green, [neutral_numbers(), absent()], &red, &mask(255, 0));
         assert!(out[0] > 120 && out[0] < 136, "{out:?}");
-        assert!(out[1] < 8 && out[2] < 8, "red at the texture's brightness: {out:?}");
+        assert!(
+            out[1] < 8 && out[2] < 8,
+            "red at the texture's brightness: {out:?}"
+        );
     }
 
     #[test]
@@ -639,7 +634,10 @@ mod tests {
         // A blue over a red map takes the shorter way round: a third of a
         // turn forwards, not two thirds back.
         let (hue, _) = numbers_for([200, 40, 40], [40, 40, 200]);
-        assert!((hue - 0.667).abs() < 0.02 || (hue + 0.333).abs() < 0.02, "hue {hue}");
+        assert!(
+            (hue - 0.667).abs() < 0.02 || (hue + 0.333).abs() < 0.02,
+            "hue {hue}"
+        );
     }
 
     #[test]
@@ -700,7 +698,7 @@ mod tests {
         };
         for texel in mask_map.rgba.as_chunks_mut::<4>().0.iter_mut() {
             texel[1] = 0;
-        };
+        }
         let out = recolour(
             &white,
             &Recolour {
@@ -728,7 +726,10 @@ mod tests {
             &pixel(255, 0, 0),
             &mask(255, 0),
         );
-        assert!(out[0] == out[1] && out[1] == out[2], "no saturation: {out:?}");
+        assert!(
+            out[0] == out[1] && out[1] == out[2],
+            "no saturation: {out:?}"
+        );
 
         // Contrast zero flattens the value to the middle.
         let flat = SurfacePalette {

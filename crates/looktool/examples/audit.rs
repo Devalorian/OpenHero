@@ -96,7 +96,10 @@ fn main() {
             };
         let outfit = scene::outfit(&appearance, &indexes);
         for slot in &outfit.no_index {
-            println!("{}: slot {slot} has no model index in the install", npc.name);
+            println!(
+                "{}: slot {slot} has no model index in the install",
+                npc.name
+            );
             problems += 1;
         }
         if deep {
@@ -166,12 +169,12 @@ fn invisible(piece: &scene::Piece) -> Option<String> {
         return Some("piece has no colour map, so its material did not resolve".to_string());
     }
     let opacity = f32::from(highest) / 255.0;
-    if let Some(cut) = piece.look.cut {
-        if opacity <= cut {
-            return Some(format!(
-                "piece is cut away: its material keeps opacity above {cut:.2} and none is above {opacity:.2}"
-            ));
-        }
+    if let Some(cut) = piece.look.cut
+        && opacity <= cut
+    {
+        return Some(format!(
+            "piece is cut away: its material keeps opacity above {cut:.2} and none is above {opacity:.2}"
+        ));
     }
     if piece.look.blended && highest == 0 {
         return Some("piece is fully transparent".to_string());

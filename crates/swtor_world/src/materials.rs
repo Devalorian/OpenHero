@@ -304,7 +304,9 @@ impl Library {
             .or_else(|| material.texture("RotationMap"));
         let all = maps == Maps::All;
         let normal = all
-            .then(|| rotation.and_then(|packed| self.normal(files, &mat::full_path(packed), max_side)))
+            .then(|| {
+                rotation.and_then(|packed| self.normal(files, &mat::full_path(packed), max_side))
+            })
             .flatten();
         let mut diffuse = material.diffuse().and_then(|diffuse| {
             let opacity = (look.cut.is_some() || look.blended)
@@ -496,7 +498,11 @@ impl Library {
     /// art was painted in, so the numbers are the step from that colour to
     /// the dye's: the map and the mask then place it exactly where the shader
     /// places a garment's own colours.
-    fn dyed_palettes(settings: &[SurfacePalette; 2], map: &Decoded, dye: Dye) -> [SurfacePalette; 2] {
+    fn dyed_palettes(
+        settings: &[SurfacePalette; 2],
+        map: &Decoded,
+        dye: Dye,
+    ) -> [SurfacePalette; 2] {
         let base = palette::along_palette_map(map, 0.5);
         let base = [base[0], base[1], base[2]];
         let mut out = *settings;
@@ -978,7 +984,9 @@ mod tests {
         assert_eq!(library.textures_read, 1);
         assert_eq!(library.skin_kept, 1);
         assert!(
-            library.report().contains("1 skin material kept their painted skin"),
+            library
+                .report()
+                .contains("1 skin material kept their painted skin"),
             "{}",
             library.report()
         );

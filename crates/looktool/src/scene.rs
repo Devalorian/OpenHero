@@ -157,10 +157,9 @@ pub fn build_with_skin(
 ) -> Scene {
     let mut scene = Scene::default();
     if outfit.parts.is_empty() && !outfit.no_index.is_empty() {
-        scene.notes.push(format!(
-            "no index for: {}",
-            outfit.no_index.join(", ")
-        ));
+        scene
+            .notes
+            .push(format!("no index for: {}", outfit.no_index.join(", ")));
     }
     for part in &outfit.parts {
         // A model can swap a material in for one of its own groups: a head
@@ -215,7 +214,10 @@ pub fn build_with_skin(
                             .as_ref()
                             .map(|texture| format!("{}x{}", texture.width, texture.height))
                             .unwrap_or_else(|| "none".into()),
-                        piece.look.cut.map_or("none".to_string(), |cut| format!("{cut:.2}")),
+                        piece
+                            .look
+                            .cut
+                            .map_or("none".to_string(), |cut| format!("{cut:.2}")),
                         piece.look.blended,
                         piece.look.two_sided,
                         piece.overlay
@@ -293,7 +295,7 @@ fn tinted(map: &Texture, colour: [u8; 3]) -> Texture {
         // The map's own average is the tone the file was painted in, so the
         // ratio to the chosen colour is the tint.
         let mut sum = [0u64; 3];
-        for pixel in map.rgba.chunks_exact(4).take(texels) {
+        for pixel in map.rgba.as_chunks::<4>().0.iter().take(texels) {
             for axis in 0..3 {
                 sum[axis] += pixel[axis] as u64;
             }
@@ -303,7 +305,7 @@ fn tinted(map: &Texture, colour: [u8; 3]) -> Texture {
             let mean = (sum[axis] as f32 / texels as f32).max(1.0);
             scale[axis] = (colour[axis] as f32 / mean).clamp(0.2, 5.0);
         }
-        for pixel in rgba.chunks_exact_mut(4).take(texels) {
+        for pixel in rgba.as_chunks_mut::<4>().0.iter_mut().take(texels) {
             for axis in 0..3 {
                 pixel[axis] = ((pixel[axis] as f32 * scale[axis]).round()).clamp(0.0, 255.0) as u8;
             }
@@ -357,12 +359,9 @@ pub fn look_of_dyed(
 /// The same, reading only the diffuse map: what a small picture uses, and
 /// much cheaper than a full material.
 pub fn look_of_thumb(install: &Install, library: &mut Library, path: &str, cap: u32) -> Look {
-    let Some(resolved) = library.capped_maps(
-        install,
-        path,
-        cap,
-        swtor_world::materials::Maps::Diffuse,
-    ) else {
+    let Some(resolved) =
+        library.capped_maps(install, path, cap, swtor_world::materials::Maps::Diffuse)
+    else {
         return Look::default();
     };
     look_from(&resolved)
@@ -477,7 +476,7 @@ fn piece_of(
         uvs,
         indices: faces,
         look: look.clone(),
-        overlay: OVERLAY_SLOTS.iter().any(|name| *name == slot),
+        overlay: OVERLAY_SLOTS.contains(&slot),
     })
 }
 
@@ -549,8 +548,8 @@ mod tests {
     fn a_quad_becomes_one_piece_in_metres() {
         // Counter-clockwise, as its +z normals say it faces.
         let mesh = quad(32);
-        let piece = piece_of(&mesh, &mesh.indices, "chest", &Look::default(), true)
-            .expect("a quad draws");
+        let piece =
+            piece_of(&mesh, &mesh.indices, "chest", &Look::default(), true).expect("a quad draws");
         assert_eq!(piece.indices, [0, 1, 2, 0, 2, 3]);
         // A gr2 unit is a tenth of a metre.
         assert_eq!(&piece.positions[..6], &[0.0, 0.0, 0.0, 10.0, 0.0, 0.0]);
@@ -564,15 +563,33 @@ mod tests {
     fn a_short_override_answers_for_the_mirror_group() {
         let overrides = vec![(-1, "eye.mat".to_string())];
         // The skin keeps its own material; the eyeballs take the short form.
-        assert_eq!(chosen_material(Some(0), &overrides, Some("skin.mat")), Some("skin.mat"));
-        assert_eq!(chosen_material(Some(1), &overrides, Some("skin.mat")), Some("eye.mat"));
+        assert_eq!(
+            chosen_material(Some(0), &overrides, Some("skin.mat")),
+            Some("skin.mat")
+        );
+        assert_eq!(
+            chosen_material(Some(1), &overrides, Some("skin.mat")),
+            Some("eye.mat")
+        );
         // A model with more groups keeps its own material on those.
-        assert_eq!(chosen_material(Some(2), &overrides, Some("skin.mat")), Some("skin.mat"));
+        assert_eq!(
+            chosen_material(Some(2), &overrides, Some("skin.mat")),
+            Some("skin.mat")
+        );
         // A named override still wins over the short form.
-        let both = vec![(-1, "eye.mat".to_string()), (1, "eye_named.mat".to_string())];
-        assert_eq!(chosen_material(Some(1), &both, Some("skin.mat")), Some("eye_named.mat"));
+        let both = vec![
+            (-1, "eye.mat".to_string()),
+            (1, "eye_named.mat".to_string()),
+        ];
+        assert_eq!(
+            chosen_material(Some(1), &both, Some("skin.mat")),
+            Some("eye_named.mat")
+        );
         // Without any override the part's own material is drawn.
-        assert_eq!(chosen_material(Some(1), &[], Some("skin.mat")), Some("skin.mat"));
+        assert_eq!(
+            chosen_material(Some(1), &[], Some("skin.mat")),
+            Some("skin.mat")
+        );
     }
 
     #[test]
@@ -589,8 +606,8 @@ mod tests {
     #[test]
     fn a_quad_that_winds_backwards_is_turned_round() {
         let mesh = quad(32);
-        let piece = piece_of(&mesh, &mesh.indices, "chest", &Look::default(), false)
-            .expect("a quad draws");
+        let piece =
+            piece_of(&mesh, &mesh.indices, "chest", &Look::default(), false).expect("a quad draws");
         assert_eq!(piece.indices, [0, 2, 1, 0, 3, 2]);
     }
 

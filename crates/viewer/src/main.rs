@@ -19,7 +19,9 @@
 //! `OPENHERO_SHOT=out.png` runs a short scripted fight (action camera if
 //! `OPENHERO_SHOT_ACTION=1`, the options screen open at the end if
 //! `OPENHERO_SHOT_MENU=1`), saves a screenshot and exits: for checking the
-//! viewer on a machine with no one at it.
+//! viewer on a machine with no one at it. `OPENHERO_SHOT_FRAME=n` takes the
+//! screenshot at frame n instead of the end of the fight, which is how a
+//! still of the opening view is taken.
 //!
 //! `OPENHERO_MODEL=<path or hash>` shows a `.gr2` model from the install
 //! (`OPENHERO_GAME_DIR`) on a stand, checker-textured.
@@ -44,9 +46,9 @@
 //! their rest pose; nothing is skinned yet (`tor outfit` prints the same
 //! look headlessly).
 //!
-//! `OPENHERO_OCCLUSION=0` turns the occlusion pass off: every placed prop
-//! draws and is decoded as the area is built, rather than as the frame comes
-//! to see it. The log counts what the pass hides and times it — the pass's
+//! The occlusion pass is off unless `OPENHERO_OCCLUSION=1` turns it on.
+//! While it is off, every placed prop draws and is decoded as the area is
+//! built, rather than as the frame comes to see it. The log counts what the pass hides and times it — the pass's
 //! own cost each frame, and each look that decoded a prop's maps — so a prop
 //! that vanished, or a hitch when a room came into view, can be laid at the
 //! pass's door.
@@ -87,6 +89,14 @@ fn main() {
             // The shape the occlusion pass judges from as well: `ASPECT`
             // says how wide over tall, so the window and the report agree.
             resolution: (play::camera::WINDOW_WIDTH, play::camera::WINDOW_HEIGHT).into(),
+            // `OPENHERO_NO_VSYNC=1` draws as fast as it can, so the frame time
+            // a screenshot run prints is the real cost rather than a multiple
+            // of the screen's refresh.
+            present_mode: if std::env::var("OPENHERO_NO_VSYNC").is_ok_and(|v| v == "1") {
+                bevy::window::PresentMode::AutoNoVsync
+            } else {
+                bevy::window::PresentMode::AutoVsync
+            },
             ..default()
         }),
         ..default()
@@ -94,7 +104,9 @@ fn main() {
     .insert_resource(Time::<Fixed>::from_hz(1000.0 / sim::TICK as f64))
     .insert_resource(ClearColor(Color::srgb(0.52, 0.62, 0.72)))
     .insert_resource(new_game(shot.is_some()))
+    .insert_resource(LookPreview::from_env())
     .init_resource::<Walk>()
+    .init_resource::<ClipClock>()
     .add_systems(Startup, (load_animations, load_area_play).before(setup))
     .add_systems(Startup, setup)
     .add_systems(
@@ -116,14 +128,26 @@ fn main() {
             cursor,
             spin,
             animate_bodies,
+            animate_skins,
             speak,
         )
             .chain(),
     )
+    .add_systems(Update, watch_look_preview)
     .add_systems(FixedUpdate, step);
     if let Some(path) = shot {
-        app.insert_resource(Shot { path, frame: 0 })
-            .add_systems(Update, scripted);
+        let at = std::env::var("OPENHERO_SHOT_FRAME")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(420);
+        app.insert_resource(Shot {
+            path,
+            frame: 0,
+            at,
+            started: None,
+        })
+        .add_systems(Update, scripted)
+        .add_systems(Update, shot_camera.after(film).after(sync));
     }
     if std::env::args().any(|a| a == "--demo")
         || std::env::var("OPENHERO_DEMO").is_ok_and(|v| v == "1")
@@ -496,7 +520,7 @@ struct AreaMaterials {
     /// What the log line last said, so it is only rewritten when the library
     /// has decoded something new.
     reported: usize,
-    /// Whether the occlusion pass runs: `OPENHERO_OCCLUSION=0` turns it off.
+    /// Whether the occlusion pass runs: only `OPENHERO_OCCLUSION=1` turns it on.
     enabled: bool,
     /// What the pass last made of the frame — hidden, in view, off frame —
     /// so its log line is only rewritten when the count changes.
@@ -988,12 +1012,12 @@ fn show_area(
                     viewer::materials::HEAD_MAX_SIDE
                 ));
                 game.log.push(format!(
-                    "occlusion: on; {solids} of {total} placed parts are solid enough to hide what stands behind them; OPENHERO_OCCLUSION=0 turns the pass off"
+                    "occlusion: on; {solids} of {total} placed parts are solid enough to hide what stands behind them"
                 ));
             } else {
                 game.log.push(library.report());
                 game.log.push(
-                    "occlusion: off (OPENHERO_OCCLUSION=0); every placed prop draws and is decoded up front"
+                    "occlusion: off (OPENHERO_OCCLUSION=1 turns it on); every placed prop draws and is decoded up front"
                         .into(),
                 );
             }
@@ -1175,8 +1199,17 @@ fn file_name(path: &str) -> &str {
 /// named.
 struct OutfitPart {
     slot: String,
-    meshes: Vec<Handle<Mesh>>,
+    pieces: Vec<OutfitPiece>,
     material: Handle<StandardMaterial>,
+}
+
+/// One mesh of a slot: the Bevy mesh and, where the model's vertices hang
+/// from the skeleton, the weights that pose it with a clip.
+struct OutfitPiece {
+    mesh: Handle<Mesh>,
+    /// `None` for a piece no vertex of which is weighted. It is drawn as the
+    /// file has it, on the joint its slot names.
+    skin: Option<viewer::model::Skin>,
 }
 
 /// A whole look read from the install, and the slots that could not be
@@ -1202,6 +1235,7 @@ fn is_head_part(slot: &str) -> bool {
 fn outfit_assets(
     install: &tor_vfs::Install,
     outfit: &viewer::appearance::Outfit,
+    set: &AnimationSet,
     library: &mut viewer::materials::Library,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
@@ -1233,10 +1267,7 @@ fn outfit_assets(
                 continue;
             }
         };
-        let mut pieces: Vec<Handle<Mesh>> = viewer::model::meshes(&model)
-            .into_iter()
-            .map(|(_, mesh)| meshes.add(mesh))
-            .collect();
+        let mut pieces = skinned_pieces(&model, set, meshes);
         for attachment in &part.attachments {
             let Ok(bytes) = read(attachment) else {
                 continue;
@@ -1244,11 +1275,7 @@ fn outfit_assets(
             let Ok(model) = fmt_swtor::gr2::read(&bytes) else {
                 continue;
             };
-            pieces.extend(
-                viewer::model::meshes(&model)
-                    .into_iter()
-                    .map(|(_, mesh)| meshes.add(mesh)),
-            );
+            pieces.extend(skinned_pieces(&model, set, meshes));
         }
         if pieces.is_empty() {
             assets.notes.push(format!(
@@ -1265,7 +1292,7 @@ fn outfit_assets(
             .unwrap_or_else(|| untextured.clone());
         assets.parts.push(OutfitPart {
             slot: part.slot.clone(),
-            meshes: pieces,
+            pieces,
             material,
         });
     }
@@ -1276,12 +1303,34 @@ fn outfit_assets(
 /// body's origin, the face and hair on the skeleton's head joint. No part is
 /// skinned yet, so the look stands still; [`attach_animated_body`] is the
 /// animated stand-in until skinning lands.
-fn attach_outfit(
-    commands: &mut Commands,
-    set: &std::sync::Arc<AnimationSet>,
-    root: Entity,
-    outfit: OutfitAssets,
-) {
+/// A model's pieces, skinned where its vertices hang from the skeleton and
+/// drawn as the file has them where they do not. A model whose meshes are all
+/// unweighted is drawn the way it always was.
+fn skinned_pieces(
+    model: &fmt_swtor::gr2::Model,
+    set: &AnimationSet,
+    meshes: &mut Assets<Mesh>,
+) -> Vec<OutfitPiece> {
+    let skinned = viewer::model::skinned(model, &set.skeleton);
+    if skinned.is_empty() {
+        return viewer::model::meshes(model)
+            .into_iter()
+            .map(|(_, mesh)| OutfitPiece {
+                mesh: meshes.add(mesh),
+                skin: None,
+            })
+            .collect();
+    }
+    skinned
+        .into_iter()
+        .map(|part| OutfitPiece {
+            mesh: meshes.add(part.mesh),
+            skin: Some(part.skin),
+        })
+        .collect()
+}
+
+fn attach_outfit(commands: &mut Commands, set: &AnimationSet, root: Entity, outfit: OutfitAssets) {
     let rest = viewer::model::rest_joints(&set.skeleton);
     let head = set
         .skeleton
@@ -1302,11 +1351,31 @@ fn attach_outfit(
         } else {
             root
         };
-        for mesh in part.meshes {
-            let piece = commands
-                .spawn((Mesh3d(mesh), MeshMaterial3d(part.material.clone())))
-                .id();
-            commands.entity(parent).add_child(piece);
+        for piece in part.pieces {
+            // A skinned piece's vertices are already placed on the whole
+            // body, head included, so it hangs off the root. Under the head
+            // joint it would be lifted a second time, 1.7 m over the body.
+            let owner = if piece.skin.is_some() { root } else { parent };
+            let drawn = match piece.skin {
+                // A skinned piece is posed every frame from the clip, so it
+                // hangs off the body's root rather than off a rest joint.
+                Some(skin) => commands
+                    .spawn((
+                        Mesh3d(piece.mesh.clone()),
+                        MeshMaterial3d(part.material.clone()),
+                        Transform::default(),
+                        Visibility::default(),
+                        SkinnedPiece {
+                            mesh: piece.mesh,
+                            skin,
+                        },
+                    ))
+                    .id(),
+                None => commands
+                    .spawn((Mesh3d(piece.mesh), MeshMaterial3d(part.material.clone())))
+                    .id(),
+            };
+            commands.entity(owner).add_child(drawn);
         }
     }
 }
@@ -1718,12 +1787,85 @@ struct AnimationSet {
     walk_bone: Vec<Option<usize>>,
 }
 
+/// One piece of a look posed by [`animate_skins`]: the mesh whose vertices
+/// are rewritten each frame and the weights that place them.
+#[derive(Component)]
+struct SkinnedPiece {
+    mesh: Handle<Mesh>,
+    skin: viewer::model::Skin,
+}
+
+/// The clip clock every skinned piece reads, so all the pieces of a look stay
+/// in step with each other.
+#[derive(Resource, Default)]
+struct ClipClock {
+    phase: f32,
+    /// Whether the skinned pieces' own box has been reported yet, which
+    /// `OPENHERO_SKIN_TRACE=1` asks for once.
+    traced: bool,
+}
+
+/// Pose every skinned piece of a look at the clip clock's own time. The bones
+/// are worked out once a frame and shared, because every piece of a body
+/// hangs from the same skeleton.
+fn animate_skins(
+    time: Res<Time>,
+    mut clock: ResMut<ClipClock>,
+    set: Option<Res<AnimationSet>>,
+    pieces: Query<&SkinnedPiece>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let Some(set) = set else { return };
+    if pieces.is_empty() {
+        return;
+    }
+    let length = set.idle.length.max(0.001);
+    clock.phase = (clock.phase + time.delta_secs()) % length;
+    let world = viewer::model::pose_world(&set.skeleton, &set.idle, &set.idle_bone, clock.phase);
+    // Collected first, because the mesh assets cannot be borrowed while the
+    // query is being read.
+    let posed: Vec<(Handle<Mesh>, Vec<[f32; 3]>, Vec<[f32; 3]>)> = pieces
+        .iter()
+        .map(|piece| {
+            let (positions, normals) = viewer::model::posed_from_world(&piece.skin, &world);
+            (piece.mesh.clone(), positions, normals)
+        })
+        .collect();
+    if !clock.traced && std::env::var("OPENHERO_SKIN_TRACE").is_ok_and(|v| v == "1") {
+        clock.traced = true;
+        let mut low = [f32::INFINITY; 3];
+        let mut high = [f32::NEG_INFINITY; 3];
+        let mut vertices = 0;
+        for (_, positions, _) in &posed {
+            vertices += positions.len();
+            for p in positions {
+                for k in 0..3 {
+                    low[k] = low[k].min(p[k]);
+                    high[k] = high[k].max(p[k]);
+                }
+            }
+        }
+        println!(
+            "skin: {} pieces, {vertices} vertices, box {low:?} to {high:?}",
+            posed.len()
+        );
+    }
+    for (mesh, positions, normals) in posed {
+        if let Some(mut posed) = meshes.get_mut(&mesh) {
+            posed.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+            posed.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+        }
+    }
+}
+
 /// A stand-in body posed by [`animate_bodies`]. The root carries the body's
 /// world transform; one child block per skeleton bone carries the pose.
 #[derive(Component)]
 struct AnimatedBody {
     set: std::sync::Arc<AnimationSet>,
-    bones: Vec<Entity>,
+    /// One entry a skeleton joint, `None` for a joint that gets no block
+    /// (see [`shows_a_block`]).
+    bones: Vec<Option<Entity>>,
     phase: f32,
     walking: bool,
 }
@@ -1769,12 +1911,23 @@ fn load_animations(
         let mut clip = fmt_swtor::jba::read(&bytes).map_err(|e| e.to_string())?;
         // A 64-bit clip stores no bone names. Its folder's network does, so
         // that is preferred; the skeleton's own order is the last resort.
+        // Which names a clip got is printed, because the skeleton's order
+        // is wrong for the 64-bit clips and scatters every joint.
+        let stored = clip.bones.iter().all(|bone| bone.name.is_some());
         match swtor_world::clips::network_names_for_spec(spec) {
-            Some(network) => {
+            Some(network) if !stored => {
                 let network: Vec<&str> = network.iter().map(String::as_str).collect();
                 clip.name_bones(&network);
+                println!("clips: {spec}: bone names from its folder's network");
             }
-            None => clip.name_bones(&names),
+            _ if stored => println!("clips: {spec}: bone names stored in the clip"),
+            _ => {
+                clip.name_bones(&names);
+                println!(
+                    "clips: {spec}: no network names its bones, so the skeleton's order is used \
+                     and the pose may be wrong"
+                );
+            }
         }
         Ok::<_, String>(clip)
     };
@@ -1811,17 +1964,10 @@ fn load_animations(
     });
     commands.insert_resource((*set).clone());
 
-    // The original demo mannequin beside the start, now using the same
-    // animated body as the player and NPCs.
-    let root = commands
-        .spawn((
-            Transform::from_translation(to_bevy([-250, 250, 0])),
-            Visibility::Inherited,
-        ))
-        .id();
-    let paint = materials.add(Color::srgb(0.85, 0.55, 0.2));
-    attach_animated_body(&mut commands, &mut meshes, set.clone(), root, paint, None);
-    spawn_dressed_standin(
+    // A look, when one is named, is the body the clips play on: a real body
+    // skinned to the skeleton, instead of a block at each joint. Without one
+    // there is no body mesh to draw, and the blocks are what shows the clip.
+    let stand_in = spawn_dressed_standin(
         &mut commands,
         &mut game,
         &mut meshes,
@@ -1829,6 +1975,16 @@ fn load_animations(
         &mut images,
         &set,
     );
+    if stand_in.is_none() {
+        let root = commands
+            .spawn((
+                Transform::from_translation(to_bevy([-250, 250, 0])),
+                Visibility::Inherited,
+            ))
+            .id();
+        let paint = materials.add(Color::srgb(0.85, 0.55, 0.2));
+        attach_animated_body(&mut commands, &mut meshes, set.clone(), root, paint, None);
+    }
 }
 
 /// The clips a run plays: a `find:` value is resolved through the install's
@@ -1890,67 +2046,246 @@ fn resolve_clips(game: &mut Game, idle: &str, walk: &str) -> (String, String) {
 /// same shared appearance record an area NPC uses, so a humanoid whose area
 /// is not loaded can still be looked at, and `tor outfit <name>` prints the
 /// same parts without a window.
+///
+/// `OPENHERO_LOOK=<file>` lays a saved look over that record, which is how
+/// the look tool's draft is watched as it is edited ([`watch_look_preview`]).
 fn spawn_dressed_standin(
     commands: &mut Commands,
     game: &mut Game,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-    set: &std::sync::Arc<AnimationSet>,
-) {
+    set: &AnimationSet,
+) -> Option<Entity> {
     let Ok(name) = std::env::var("OPENHERO_APPEARANCE") else {
-        return;
+        return None;
     };
-    let name = name.trim();
+    let name = name.trim().to_string();
     if name.is_empty() {
-        return;
+        return None;
     }
+    dressed_standin(commands, game, meshes, materials, images, set, &name, None)
+}
+
+/// One stand-in: the look `name` resolves to, with `look` worn over it when
+/// one is given, drawn in its rest pose beside the mannequin. Answers the
+/// root that was spawned, so a watcher can take it away and draw it again.
+#[allow(clippy::too_many_arguments)]
+fn dressed_standin(
+    commands: &mut Commands,
+    game: &mut Game,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    set: &AnimationSet,
+    name: &str,
+    look: Option<&fmt_swtor::appearance::Record>,
+) -> Option<Entity> {
+    // A headless run has no one to read the on-screen log, so every reason a
+    // look did not draw is printed as well.
+    let say = |game: &mut Game, line: String| {
+        println!("{line}");
+        game.log.push(line);
+    };
     let Some(root) = tor_vfs::Install::find() else {
-        game.log.push("appearance: no game install found".into());
-        return;
+        say(game, "appearance: no game install found".into());
+        return None;
     };
     let install = match tor_vfs::Install::open(&root) {
         Ok(i) => i,
-        Err(e) => return game.log.push(format!("appearance: {e}")),
+        Err(e) => {
+            say(game, format!("appearance: {e}"));
+            return None;
+        }
     };
     let catalog = viewer::talk::PrototypeCatalog::new(&install);
-    let outfit = match viewer::appearance::outfit_for_record(&install, &catalog, name) {
-        Ok(outfit) => outfit,
-        Err(e) => return game.log.push(format!("appearance {name}: {e}")),
+    let appearance = match viewer::appearance::appearance_for_record(&install, &catalog, name) {
+        Ok(appearance) => appearance,
+        Err(e) => {
+            say(game, format!("appearance {name}: {e}"));
+            return None;
+        }
     };
-    game.log.push(format!(
-        "appearance {name}: body {}, {} parts",
-        outfit.body_type,
-        outfit.parts.len()
-    ));
+    // A look names only what it changes, so it is worn over the record's own
+    // appearance rather than replacing it.
+    let worn = match look {
+        Some(record) => record.apply(&appearance),
+        None => appearance,
+    };
+    let outfit = viewer::appearance::outfit_for_appearance(&install, &worn);
+    let source = match look {
+        Some(record) => format!(", {} slots from the look", record.slots.len()),
+        None => String::new(),
+    };
+    say(
+        game,
+        format!(
+            "appearance {name}: body {}, {} parts{source}",
+            outfit.body_type,
+            outfit.parts.len()
+        ),
+    );
     if !outfit.no_index.is_empty() {
-        game.log.push(format!(
-            "appearance {name}: slots with no mesh: {}",
-            outfit.no_index.join(", ")
-        ));
+        say(
+            game,
+            format!(
+                "appearance {name}: slots with no mesh: {}",
+                outfit.no_index.join(", ")
+            ),
+        );
     }
-    for why in &outfit.unresolved {
-        game.log.push(format!("appearance {name}: {why}"));
+    for why in outfit.unresolved.clone() {
+        say(game, format!("appearance {name}: {why}"));
     }
     let mut library = viewer::materials::Library::default();
-    let assets = outfit_assets(&install, &outfit, &mut library, meshes, materials, images);
-    for note in &assets.notes {
-        game.log.push(format!("appearance {name}: {note}"));
+    let assets = outfit_assets(
+        &install,
+        &outfit,
+        set,
+        &mut library,
+        meshes,
+        materials,
+        images,
+    );
+    for note in assets.notes.clone() {
+        say(game, format!("appearance {name}: {note}"));
     }
     if assets.parts.is_empty() {
-        return game.log.push(format!("appearance {name}: nothing to draw"));
+        say(game, format!("appearance {name}: nothing to draw"));
+        return None;
     }
     let drawn = assets.parts.len();
+    let skinned: usize = assets
+        .parts
+        .iter()
+        .map(|part| {
+            part.pieces
+                .iter()
+                .filter(|piece| piece.skin.is_some())
+                .count()
+        })
+        .sum();
+    // Left of the player's start, where the joint mannequin used to stand, so
+    // a look and the player are in one frame.
     let body = commands
         .spawn((
-            Transform::from_translation(to_bevy([250, 0, 0])),
+            Transform::from_translation(to_bevy([-250, 250, 0])),
             Visibility::Inherited,
         ))
         .id();
     attach_outfit(commands, set, body, assets);
-    game.log.push(format!(
-        "appearance {name}: {drawn} parts drawn in rest pose (not skinned yet)"
-    ));
+    say(
+        game,
+        format!("appearance {name}: {drawn} parts drawn, {skinned} pieces skinned to the clip"),
+    );
+    Some(body)
+}
+
+/// `OPENHERO_LOOK=<file>`: the look tool's draft, worn over the record
+/// `OPENHERO_APPEARANCE` names. The file is read again whenever it changes,
+/// so the stand-in follows an edit as it is made.
+#[derive(Resource, Default)]
+struct LookPreview {
+    /// The file to follow, when `OPENHERO_LOOK` names one.
+    file: Option<std::path::PathBuf>,
+    /// Its length and modification time when it was last read.
+    stamp: Option<(u64, u128)>,
+    /// The stand-in drawn from it, taken away before the next one.
+    stand_in: Option<Entity>,
+}
+
+impl LookPreview {
+    fn from_env() -> Self {
+        let file = std::env::var("OPENHERO_LOOK")
+            .ok()
+            .map(|path| path.trim().to_string())
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from);
+        if let Some(path) = &file {
+            println!("look: following {}", path.display());
+        }
+        LookPreview { file, ..default() }
+    }
+}
+
+/// Draws a stand-in from the look file whenever the file changes. A file
+/// that cannot be read or parsed is named in the log, and the stand-in that
+/// is already there stays as it was.
+fn watch_look_preview(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    animations: Option<Res<AnimationSet>>,
+    mut preview: ResMut<LookPreview>,
+) {
+    let Some(path) = preview.file.clone() else {
+        return;
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return;
+    };
+    let stamp = (
+        meta.len(),
+        meta.modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| since.as_nanos())
+            .unwrap_or(0),
+    );
+    if preview.stamp == Some(stamp) {
+        return;
+    }
+    preview.stamp = Some(stamp);
+    let Some(set) = animations else {
+        return;
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) => {
+            game.log.push(format!("look {}: {e}", path.display()));
+            return;
+        }
+    };
+    let record = match fmt_swtor::appearance::parse(&text) {
+        Ok(record) => record,
+        Err(e) => {
+            game.log.push(format!("look {}: {e}", path.display()));
+            return;
+        }
+    };
+    // The look names the NPC it belongs to; the record it is worn over is
+    // the one `OPENHERO_APPEARANCE` names, so a draft is watched before it
+    // has been saved into a mod.
+    let name = record
+        .key
+        .clone()
+        .or_else(|| std::env::var("OPENHERO_APPEARANCE").ok())
+        .unwrap_or_default();
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        game.log.push(format!(
+            "look {}: it names no record, and OPENHERO_APPEARANCE is not set",
+            path.display()
+        ));
+        return;
+    }
+    if let Some(old) = preview.stand_in.take() {
+        commands.entity(old).despawn();
+    }
+    preview.stand_in = dressed_standin(
+        &mut commands,
+        &mut game,
+        &mut meshes,
+        &mut materials,
+        &mut images,
+        &set,
+        &name,
+        Some(&record),
+    );
+    game.log
+        .push(format!("look {}: drawn over {name}", path.display()));
 }
 
 /// Give one root a block per skeleton joint and the shared clip playback.
@@ -1963,16 +2298,19 @@ fn attach_animated_body(
     head: Option<HeadAssets>,
 ) {
     let block = meshes.add(Cuboid::new(0.05, 0.05, 0.05));
-    let bones: Vec<Entity> = set
+    let bones: Vec<Option<Entity>> = set
         .skeleton
         .skeleton
         .iter()
-        .map(|_| {
+        .map(|joint| {
+            if !shows_a_block(&joint.name) {
+                return None;
+            }
             let bone = commands
                 .spawn((Mesh3d(block.clone()), MeshMaterial3d(material.clone())))
                 .id();
             commands.entity(root).add_child(bone);
-            bone
+            Some(bone)
         })
         .collect();
     // A real head sits on the skeleton's head joint, so it moves with the
@@ -1983,7 +2321,9 @@ fn attach_animated_body(
             .skeleton
             .iter()
             .position(|bone| bone.name.eq_ignore_ascii_case("Head"));
-        let parent = joint.and_then(|i| bones.get(i).copied()).unwrap_or(root);
+        let parent = joint
+            .and_then(|i| bones.get(i).copied().flatten())
+            .unwrap_or(root);
         let at = if joint.is_some() {
             Transform::IDENTITY
         } else {
@@ -2019,6 +2359,10 @@ fn animate_bodies(
     mut transforms: Query<&mut Transform, Without<AnimatedBody>>,
 ) {
     let moving = game.movement != (0.0, 0.0);
+    // Bodies that play the same clip at the same moment share one pose. Every
+    // NPC starts its idle together, so on the ship about 40 bodies are posed
+    // once a frame instead of 40 times.
+    let mut posed: Vec<(*const fmt_swtor::jba::Jba, u32, Vec<Vec3>)> = Vec::new();
     for (mut body, sim) in &mut bodies {
         let walking = uses_walk_clip(moving, sim.map(|b| b.0));
         if walking != body.walking {
@@ -2033,13 +2377,44 @@ fn animate_bodies(
         };
         let length = clip.length.max(0.001);
         body.phase = (body.phase + time.delta_secs()) % length;
-        let joints = viewer::model::mannequin_joints(&set.skeleton, clip, clip_bone, body.phase);
-        for (entity, at) in body.bones.iter().zip(joints) {
-            if let Ok(mut transform) = transforms.get_mut(*entity) {
-                transform.translation = at;
+        let key = (std::sync::Arc::as_ptr(clip), body.phase.to_bits());
+        let at = match posed.iter().position(|(c, p, _)| (*c, *p) == key) {
+            Some(at) => at,
+            None => {
+                let joints =
+                    viewer::model::mannequin_joints(&set.skeleton, clip, clip_bone, body.phase);
+                posed.push((key.0, key.1, joints));
+                posed.len() - 1
+            }
+        };
+        for (entity, at) in body.bones.iter().zip(&posed[at].2) {
+            if let Some(entity) = entity
+                && let Ok(mut transform) = transforms.get_mut(*entity)
+            {
+                transform.translation = *at;
             }
         }
     }
+}
+
+/// Whether a joint of a stand-in body gets a block. The face's 29 `fc_*`
+/// joints, the 30 finger joints and the helper joints (camera, name plate,
+/// effects, weapon and twist joints) sit inside or on top of the bigger
+/// joints, where a 5 cm block shows nothing. Leaving them out takes a body
+/// from 140 moving entities to about 40, which is what kept a ship of 40
+/// animated NPCs from holding 60 frames a second.
+fn shows_a_block(joint: &str) -> bool {
+    let name = joint.to_ascii_lowercase();
+    !(name.starts_with("fc_")
+        || name.contains("finger")
+        || name.contains("twist")
+        || name.contains("blend")
+        || name.contains("weapon")
+        || name.contains("skirt")
+        || matches!(
+            name.as_str(),
+            "camera" | "nameplate" | "fxroot" | "god" | "master"
+        ))
 }
 
 fn spin(time: Res<Time>, mut shown: Query<&mut Transform, With<Spin>>) {
@@ -3443,6 +3818,46 @@ fn cursor(game: Res<Game>, mut windows: Query<&mut CursorOptions, With<PrimaryWi
 struct Shot {
     path: String,
     frame: u32,
+    /// The frame the screenshot is taken at. `OPENHERO_SHOT_FRAME` moves it,
+    /// which is how a still of the opening view is taken.
+    at: u32,
+    /// When frame 60 began, and the processor time used by then, for the
+    /// averages printed at the shot.
+    started: Option<(std::time::Instant, Option<f32>)>,
+}
+
+/// The processor time this process has used, in seconds, from Linux's
+/// `/proc/self/stat`. `None` elsewhere.
+fn cpu_seconds() -> Option<f32> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // The command name may hold spaces, so the fields are counted from the
+    // closing bracket after it; user and system time are fields 14 and 15.
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let user: f32 = fields.get(11)?.parse().ok()?;
+    let system: f32 = fields.get(12)?.parse().ok()?;
+    // Linux counts them in ticks of 1/100 s on every common configuration.
+    Some((user + system) / 100.0)
+}
+
+/// `OPENHERO_SHOT_CAMERA="x y z tx ty tz"`: a screenshot run films from the
+/// eye at (x, y, z) towards (tx, ty, tz), in Bevy's metres with y up,
+/// instead of from the camera the game moves. This is how a still of one
+/// part of a scene is taken, such as a skinned look's face, on a machine
+/// with no one at it.
+fn shot_camera(mut camera: Query<&mut Transform, With<MainCamera>>) {
+    let Ok(text) = std::env::var("OPENHERO_SHOT_CAMERA") else {
+        return;
+    };
+    let numbers: Vec<f32> = text
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    let [x, y, z, tx, ty, tz] = numbers[..] else {
+        return;
+    };
+    for mut transform in &mut camera {
+        *transform = Transform::from_xyz(x, y, z).looking_at(Vec3::new(tx, ty, tz), Vec3::Y);
+    }
 }
 
 /// In the action style, raise a block when a heavy blow is coming and
@@ -3606,12 +4021,37 @@ fn scripted(
             g.menu.nav(Nav::Down, &mut g.mapper.profiles);
         }
     }
-    if shot.frame == 420 {
+    // The frames' own times between frame 60 and the shot, printed with it,
+    // so a slower build shows as a number rather than a feeling.
+    // The processor time is printed too, because a window the desktop hides
+    // or leaves unfocused is drawn less often, which makes the wall-clock
+    // time say little about the viewer's own cost.
+    if shot.frame == 60 {
+        shot.started = Some((std::time::Instant::now(), cpu_seconds()));
+    }
+    if shot.frame == shot.at
+        && let Some((started, cpu)) = shot.started
+        && shot.at > 60
+    {
+        let frames = (shot.at - 60) as f32;
+        let processor = match (cpu, cpu_seconds()) {
+            (Some(then), Some(now)) => format!(
+                ", {:.2} ms of processor time a frame",
+                (now - then) * 1000.0 / frames
+            ),
+            _ => String::new(),
+        };
+        println!(
+            "frame time: {:.1} ms on average over {frames} frames{processor}",
+            started.elapsed().as_secs_f32() * 1000.0 / frames
+        );
+    }
+    if shot.frame == shot.at {
         commands
             .spawn(Screenshot::primary_window())
             .observe(save_to_disk(shot.path.clone()));
     }
-    if shot.frame == 460 {
+    if shot.frame == shot.at + 40 {
         exit.write(AppExit::Success);
     }
 }
