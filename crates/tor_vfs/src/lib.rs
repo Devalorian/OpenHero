@@ -175,6 +175,92 @@ impl Notice {
             Notice::PackageIdMismatch { .. } | Notice::OverlayUnguarded { .. }
         )
     }
+
+    /// The notice as one line of prose, for `tor check` to print. It is read
+    /// by a mod author, not by this crate's tests, so nothing here shows a
+    /// Rust field name: the file (and line) comes first, then what is wrong,
+    /// then what happens because of it.
+    pub fn describe(&self) -> String {
+        match self {
+            Notice::UnknownArchiveVersion { archive, version } => format!(
+                "{}: archive version {version}, which this reader has not been checked against",
+                archive.display()
+            ),
+            Notice::Unreadable { archive, error } => {
+                format!("{}: cannot be read ({error})", archive.display())
+            }
+            Notice::Incomplete { archive, short_by } => format!(
+                "{}: its file table points {short_by} bytes past the end; finish the patch with OpenHero closed",
+                archive.display()
+            ),
+            Notice::OverrideAmbiguous { file, candidates } => format!(
+                "{}: matches {} game files ({}); move it into the folder of the one it replaces",
+                file.display(),
+                candidates.len(),
+                candidates.join(", ")
+            ),
+            Notice::OverrideUnmatched { file } => format!(
+                "{}: matches no known game file, so it is ignored",
+                file.display()
+            ),
+            Notice::PackageBroken {
+                dir,
+                line: 0,
+                message,
+            } => format!("{}: mod.txt: {message}", dir.display()),
+            Notice::PackageBroken { dir, line, message } => {
+                format!("{}: mod.txt, line {line}: {message}", dir.display())
+            }
+            Notice::PackageDuplicateId { id, dirs } => {
+                let folders: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+                format!(
+                    "{id}: {} folders claim this id ({}); the first by folder name loads",
+                    dirs.len(),
+                    folders.join(", ")
+                )
+            }
+            Notice::PackageMissingRequires { id, missing } => format!(
+                "{id}: needs {}, which is not present; left out",
+                missing.join(", ")
+            ),
+            Notice::PackageOrderCycle { ids } => format!(
+                "{}: `after` edges form a circle, so these are ordered by id",
+                ids.join(", ")
+            ),
+            Notice::PackageCosmeticButSim { id } => {
+                format!("{id}: cosmetic, but carries records/ or data/ that the sim reads")
+            }
+            Notice::PackageIdMismatch { dir, id, folder } => format!(
+                "{}: mod id {id} does not match its folder name {folder}",
+                dir.display()
+            ),
+            Notice::OverlayBroken {
+                file,
+                line,
+                message,
+            } => format!(
+                "{}: line {line}: {message}; the line is skipped",
+                file.display()
+            ),
+            Notice::OverlayUnguarded { file } => format!(
+                "{}: no `check` line, so it follows a patch blindly",
+                file.display()
+            ),
+            Notice::LookMissing { file, line, look } => format!(
+                "{}: line {line}: looks/{look} is not in its package; the record keeps its own look",
+                file.display()
+            ),
+            Notice::LookUnreadable {
+                file,
+                line,
+                look,
+                message,
+            } => format!(
+                "{}: line {line}: looks/{look} cannot be read ({message}); nothing is worn",
+                file.display()
+            ),
+        }
+    }
 }
 
 pub struct Archive {
@@ -1212,6 +1298,137 @@ pub(crate) mod tests {
                 .iter()
                 .any(|n| matches!(n, Notice::PackageBroken { .. }) && n.is_warning())
         );
+    }
+
+    #[test]
+    fn every_notice_describes_itself_in_prose() {
+        let overlay = PathBuf::from("/mods/restyle/records/x.txt");
+        let dir = PathBuf::from("/mods/restyle");
+        let cases = [
+            (
+                Notice::UnknownArchiveVersion {
+                    archive: PathBuf::from("Assets/a.tor"),
+                    version: 9,
+                },
+                "Assets/a.tor: archive version 9, which this reader has not been checked against",
+            ),
+            (
+                Notice::Unreadable {
+                    archive: PathBuf::from("Assets/a.tor"),
+                    error: "bad header".to_string(),
+                },
+                "Assets/a.tor: cannot be read (bad header)",
+            ),
+            (
+                Notice::Incomplete {
+                    archive: PathBuf::from("Assets/a.tor"),
+                    short_by: 1024,
+                },
+                "Assets/a.tor: its file table points 1024 bytes past the end; finish the patch with OpenHero closed",
+            ),
+            (
+                Notice::OverrideAmbiguous {
+                    file: PathBuf::from("/mods/1234.dds"),
+                    candidates: vec!["/a/b.dds".to_string(), "/a/c.dds".to_string()],
+                },
+                "/mods/1234.dds: matches 2 game files (/a/b.dds, /a/c.dds); move it into the folder of the one it replaces",
+            ),
+            (
+                Notice::OverrideUnmatched {
+                    file: PathBuf::from("/mods/what.txt"),
+                },
+                "/mods/what.txt: matches no known game file, so it is ignored",
+            ),
+            (
+                Notice::PackageBroken {
+                    dir: dir.clone(),
+                    line: 0,
+                    message: "no `id` line".to_string(),
+                },
+                "/mods/restyle: mod.txt: no `id` line",
+            ),
+            (
+                Notice::PackageBroken {
+                    dir: dir.clone(),
+                    line: 3,
+                    message: "not a mod line".to_string(),
+                },
+                "/mods/restyle: mod.txt, line 3: not a mod line",
+            ),
+            (
+                Notice::PackageDuplicateId {
+                    id: "restyle".to_string(),
+                    dirs: vec![PathBuf::from("/mods/a"), PathBuf::from("/mods/b")],
+                },
+                "restyle: 2 folders claim this id (/mods/a, /mods/b); the first by folder name loads",
+            ),
+            (
+                Notice::PackageMissingRequires {
+                    id: "restyle".to_string(),
+                    missing: vec!["base".to_string(), "ui".to_string()],
+                },
+                "restyle: needs base, ui, which is not present; left out",
+            ),
+            (
+                Notice::PackageOrderCycle {
+                    ids: vec!["a".to_string(), "b".to_string()],
+                },
+                "a, b: `after` edges form a circle, so these are ordered by id",
+            ),
+            (
+                Notice::PackageCosmeticButSim {
+                    id: "restyle".to_string(),
+                },
+                "restyle: cosmetic, but carries records/ or data/ that the sim reads",
+            ),
+            (
+                Notice::PackageIdMismatch {
+                    dir: dir.clone(),
+                    id: "other".to_string(),
+                    folder: "restyle".to_string(),
+                },
+                "/mods/restyle: mod id other does not match its folder name restyle",
+            ),
+            (
+                Notice::OverlayBroken {
+                    file: overlay.clone(),
+                    line: 2,
+                    message: "not an overlay line".to_string(),
+                },
+                "/mods/restyle/records/x.txt: line 2: not an overlay line; the line is skipped",
+            ),
+            (
+                Notice::OverlayUnguarded {
+                    file: overlay.clone(),
+                },
+                "/mods/restyle/records/x.txt: no `check` line, so it follows a patch blindly",
+            ),
+            (
+                Notice::LookMissing {
+                    file: overlay.clone(),
+                    line: 2,
+                    look: "gone.txt".to_string(),
+                },
+                "/mods/restyle/records/x.txt: line 2: looks/gone.txt is not in its package; the record keeps its own look",
+            ),
+            (
+                Notice::LookUnreadable {
+                    file: overlay.clone(),
+                    line: 2,
+                    look: "bad.txt".to_string(),
+                    message: "stream did not contain valid UTF-8".to_string(),
+                },
+                "/mods/restyle/records/x.txt: line 2: looks/bad.txt cannot be read (stream did not contain valid UTF-8); nothing is worn",
+            ),
+        ];
+        for (notice, expected) in cases {
+            assert_eq!(notice.describe(), expected);
+            assert!(
+                !notice.describe().contains('{'),
+                "a mod author never sees a Rust field: {}",
+                notice.describe()
+            );
+        }
     }
 
     /// A temporary folder without a dependency.

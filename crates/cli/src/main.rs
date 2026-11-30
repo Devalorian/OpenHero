@@ -727,6 +727,15 @@ fn open(names: Option<&str>) -> Install {
     i
 }
 
+/// What `tor check` says the mods carry: how many record overlays and look
+/// files were read, or nothing at all when they carry neither.
+fn mod_files(overlays: usize, looks: usize) -> Option<String> {
+    if overlays == 0 && looks == 0 {
+        return None;
+    }
+    Some(format!("{overlays} record overlays, {looks} look files"))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |f: &str| {
@@ -1027,7 +1036,7 @@ fn main() {
             let i = open(None);
             for n in &i.notices {
                 let kind = if n.is_warning() { "notice" } else { "note" };
-                println!("{kind}: {n:?}");
+                println!("{kind}: {}", n.describe());
             }
             if !i.mods().is_empty() {
                 let shown: Vec<String> = i
@@ -1037,11 +1046,9 @@ fn main() {
                     .collect();
                 println!("{} mods, in load order: {}", shown.len(), shown.join(", "));
             }
-            if !i.overlays().is_empty() {
-                println!(
-                    "{} record overlays, read but not applied yet",
-                    i.overlays().len()
-                );
+            let look_files = i.looks().iter().map(|(_, files)| files.len()).sum();
+            if let Some(line) = mod_files(i.overlays().len(), look_files) {
+                println!("{line}");
             }
             // The last run's manifest, beside the cache, says what a patch changed.
             let saved = std::path::Path::new("tor-artifacts/manifest.txt");
@@ -2029,4 +2036,23 @@ fn area(i: &tor_vfs::Install, id: &str) {
     let mut by: Vec<_> = kinds.into_iter().collect();
     by.sort_by_key(|k| std::cmp::Reverse(k.1));
     println!("{total} instances; assets by kind {by:?}; {missing} not in the area's list");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mod_files;
+
+    #[test]
+    fn the_mod_summary_counts_look_files_and_is_quiet_when_there_are_none() {
+        assert_eq!(mod_files(0, 0), None);
+        assert_eq!(
+            mod_files(2, 0).as_deref(),
+            Some("2 record overlays, 0 look files")
+        );
+        assert_eq!(
+            mod_files(0, 3).as_deref(),
+            Some("0 record overlays, 3 look files"),
+            "a look-only mod is reported too"
+        );
+    }
 }
