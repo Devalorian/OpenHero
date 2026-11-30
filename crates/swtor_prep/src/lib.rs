@@ -7,11 +7,14 @@
 //!   dependencies, so the crate builds anywhere).
 //! - [`camera`]: a stage's origin from an actor mark, SWTOR camera marks as
 //!   KOTOR placed cameras, and the keys of a "Move Camera To Mark" clip.
+//! - [`conventions`]: SWTOR's mark conventions read off a stage's own marks.
 //! - [`stats`]: SWTOR stats as the fields of KJK's combat sheet.
 //! - [`mat`]: SWTOR's material files, and the texture maps they give a
 //!   KJK mesh.
 //! - [`wheel`]: where the dialogue wheel's slots stand, and which one the
 //!   pointer or stick picks.
+//! - [`combat`]: over-time effects, cast bars and channels, threat and
+//!   guard, resources, stacks and buffs.
 //!
 //! Every convention the public data leaves open (SWTOR's axes, units,
 //! angle signs, which way its field of view is measured, the stat curves)
