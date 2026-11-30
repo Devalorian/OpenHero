@@ -47,7 +47,7 @@ so the game can be preserved and played in the years to come.
   `ContentKey`, never archive offsets or archive names, so a patch that
   repacks archives changes nothing.
 - **Notice, don't guess.** Every reader checks the versions it knows
-  (`myp::KNOWN_VERSIONS`, FaceFX class versions in `swtor_prep::facefx`),
+  (`myp::KNOWN_VERSIONS`, FaceFX class versions in `fmt_swtor::facefx`),
   reads on when the layout is unchanged, and reports a `Notice` either way.
   `tor check` prints them and exits non-zero, and says which archives
   changed since the last run (`manifest.txt`).
@@ -63,7 +63,7 @@ so the game can be preserved and played in the years to come.
   switches codec or code still reads. See `docs/REFERENCES.md` for what has
   been checked against real files.
 - **Known breakage to plan for.** Since game update 7.2.1 (64-bit client),
-  `.jba` animations no longer carry bone names; `swtor_prep::jba` treats
+  `.jba` animations no longer carry bone names; `fmt_swtor::jba` treats
   names as optional.
 - **Known files** (`tor_vfs::known`). `tor check` records a sample of a
   few files of each kind (by their first four bytes) on its first run. After
