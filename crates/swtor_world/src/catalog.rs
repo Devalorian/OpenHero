@@ -298,6 +298,19 @@ impl PrototypeCatalog {
         spawner_fields_from(&source, spawner)
     }
 
+    /// The records a spawner spawns, by name (see [`spawned_records_from`]).
+    pub fn spawned_records(
+        &self,
+        install: &tor_vfs::Install,
+        spawner: &Spawner,
+    ) -> Result<Vec<(String, Fields)>, String> {
+        let source = InstallSource {
+            catalog: self,
+            install,
+        };
+        spawned_records_from(&source, spawner)
+    }
+
     /// The name of an object the catalog indexed, by id.
     pub fn name_by_id(&self, install: &tor_vfs::Install, id: u64) -> Option<String> {
         let record = *self.objects_by_id.get(&id)?;
@@ -551,6 +564,53 @@ pub fn spawner_fields_from(
         ));
     }
     fields_by_spawner_name(source, fqn)
+}
+
+/// The records a spawner's rows spawn, by name, in row order: `npc.`
+/// records for a creature spawner and `plc.` records for a placeable one.
+/// A spawner record itself holds no appearance or conversation; the record
+/// it spawns does. A row whose record cannot be read is reported in the
+/// error only when no row can be read at all.
+pub fn spawned_records_from(
+    source: &dyn PrototypeSource,
+    spawner: &Spawner,
+) -> Result<Vec<(String, Fields)>, String> {
+    let spawner_fields = spawner_fields_from(source, spawner)?;
+    let rows = field(&spawner_fields, SPAWNER_ROWS)
+        .map(rows)
+        .ok_or_else(|| "spawner has no spawn rows".to_string())?;
+    let prefix = match spawner.kind {
+        SpawnerKind::Creature => "npc.",
+        SpawnerKind::Placeable => "plc.",
+    };
+    let (mut out, mut problems) = (vec![], vec![]);
+    for row in rows {
+        let Some(record_name) = object_field(row, SPAWNED_FQN)
+            .and_then(as_text)
+            .filter(|name| name.starts_with(prefix))
+        else {
+            continue;
+        };
+        let record_id = object_field(row, SPAWNED_ID).and_then(as_id);
+        let record = match record_id {
+            Some(id) if id != 0 => source
+                .fields_by_id(id)
+                .or_else(|_| source.fields_by_name(record_name)),
+            _ => source.fields_by_name(record_name),
+        };
+        match record {
+            Ok(record) => out.push((record_name.to_string(), record)),
+            Err(problem) => problems.push(problem),
+        }
+    }
+    if out.is_empty() {
+        return Err(if problems.is_empty() {
+            format!("no {prefix} record in the spawner rows")
+        } else {
+            problems.join("; ")
+        });
+    }
+    Ok(out)
 }
 
 pub fn conversation_spec_for_spawner_from(

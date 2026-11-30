@@ -26,8 +26,18 @@ pub fn appearance_for_spawner(
     catalog: &PrototypeCatalog,
     spawner: &crate::spawners::Spawner,
 ) -> Result<Appearance, String> {
-    let record = catalog.spawner_record(install, spawner)?;
-    appearance_of(install, catalog, &record)
+    // The spawner's own record holds no appearance. The NPC record its rows
+    // spawn does, so each spawned record is tried in row order.
+    let mut first_problem = None;
+    for (name, record) in catalog.spawned_records(install, spawner)? {
+        match appearance_of(install, catalog, &record) {
+            Ok(appearance) => return Ok(appearance),
+            Err(problem) => {
+                first_problem.get_or_insert(format!("{name}: {problem}"));
+            }
+        }
+    }
+    Err(first_problem.unwrap_or_else(|| "spawner spawns no record".to_string()))
 }
 
 /// A record's appearance, by name: `npc.…` or `npp.…`.
@@ -213,7 +223,55 @@ fn npp_record(
             _ => {}
         }
     }
+    // Most NPC records keep the link one level down instead: a list of
+    // appearance entries, each an object holding the body type (`bfn`),
+    // a scale and a reference to the `npp.` record. Kira Carsen's record
+    // on the Jedi Knight's ship is one. Inside nested values only names
+    // and references are followed, never plain numbers, so the search
+    // does not look up every integer a record holds.
+    let mut nested = Vec::new();
+    for field in &record.fields {
+        nested_links(&field.value, 0, &mut nested);
+    }
+    for link in nested {
+        match link {
+            Value::Str(name) => {
+                let fields = catalog.fields_by_name(install, name)?;
+                return Ok((name.clone(), fields));
+            }
+            Value::Ref(id) | Value::Ref2(id) => {
+                if let Some(npp) = npp_by_id(install, catalog, *id) {
+                    return Ok(npp);
+                }
+            }
+            _ => {}
+        }
+    }
     Err("record names no npp appearance".into())
+}
+
+/// The `npp.` names and every reference found inside a field's lists,
+/// objects and maps, in the order they are stored. A top-level value is
+/// not itself collected, because [`npp_record`] has already checked it.
+/// The search goes at most four levels down.
+fn nested_links<'a>(value: &'a Value, depth: usize, out: &mut Vec<&'a Value>) {
+    if depth > 4 {
+        return;
+    }
+    let mut visit = |inner: &'a Value| {
+        match inner {
+            Value::Str(name) if name.starts_with("npp.") => out.push(inner),
+            Value::Ref(_) | Value::Ref2(_) => out.push(inner),
+            _ => {}
+        }
+        nested_links(inner, depth + 1, out);
+    };
+    match value {
+        Value::List(items) => items.iter().for_each(&mut visit),
+        Value::Object(fields) => fields.iter().for_each(|f| visit(&f.value)),
+        Value::Map(entries) => entries.iter().for_each(|(_, v)| visit(v)),
+        _ => {}
+    }
 }
 
 /// The `npp.` record an id names, from the catalog's index by id or, when

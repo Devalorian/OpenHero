@@ -42,6 +42,40 @@ use crate::mat::{MatError, read_xml};
 pub const BODY_TYPE: u64 = 4611686025952330048;
 /// `nppAppearanceSlotList`: one entry per appearance slot.
 pub const SLOT_LIST: u64 = 4611686031694070062;
+/// The slot map the live game's `npp.` records use instead of the list
+/// (field `0x4000000598bede70`). Each key is a slot type, as a number in
+/// [`SLOT_TYPES`], and each value is a list of slot entries. An entry may
+/// leave its own slot type out, because the key already gives it.
+pub const SLOT_MAP: u64 = 0x4000_0005_98be_de70;
+/// The game's slot types in the order of its `appSlot` enum in
+/// `client.gom`, by our names for them (see [`slot_name`]). A slot type
+/// stored as a number is a position in this list, counted from 1. That was
+/// checked on all 14 slots of Kira Carsen's appearance: every model id is
+/// found in the `art/dynamic` index of the slot this list names.
+pub const SLOT_TYPES: [&str; 22] = [
+    "age",
+    "boot",
+    "bracer",
+    "chest",
+    "complexion",
+    "creature",
+    "eyecolor",
+    "face",
+    "facehair",
+    "facepaint",
+    "hair",
+    "haircolor",
+    "hand",
+    "head",
+    "leg",
+    "skincolor",
+    "waist",
+    "unknown",
+    "garmenthue",
+    "colorscheme",
+    "mainhand",
+    "offhand",
+];
 /// `appAppearanceSlotType`: the slot a slot entry describes.
 const SLOT_TYPE: u64 = 4611686031694070054;
 /// `appAppearanceSlotModelID`: the model id in a slot.
@@ -99,18 +133,35 @@ impl Appearance {
             .ok_or_else(|| "appearance has no body type".to_string())?;
         let body_type = body_type(value, lookup)
             .ok_or_else(|| format!("appearance body type {value:?} is not a name"))?;
-        let value = field(&fields.fields, SLOT_LIST)
-            .ok_or_else(|| "appearance has no slot list".to_string())?;
-        let entries =
-            list(value).ok_or_else(|| "appearance slot list is not a list".to_string())?;
+        // A record holds either the slot list or the slot map. The list's
+        // entries name their own slot type; the map's keys do.
+        let mut entries: Vec<(Option<&Value>, &Value)> = vec![];
+        if let Some(value) = field(&fields.fields, SLOT_LIST) {
+            let items =
+                list(value).ok_or_else(|| "appearance slot list is not a list".to_string())?;
+            entries.extend(items.iter().map(|entry| (None, entry)));
+        } else if let Some(Value::Map(map)) = field(&fields.fields, SLOT_MAP) {
+            for (key, value) in map {
+                // The map also holds a few entries keyed by large numbers
+                // with empty text; they are not slots.
+                let Some(items) = list(value) else {
+                    continue;
+                };
+                entries.extend(items.iter().map(|entry| (Some(key), entry)));
+            }
+        } else {
+            return Err("appearance has no slot list".to_string());
+        }
         let mut slots = vec![];
-        for entry in entries {
+        for (key, entry) in entries {
             let slot = match entry {
-                Value::Object(fields) => read_slot(fields, lookup)?,
-                Value::Ref(id) | Value::Ref2(id) => read_slot(&referenced(lookup, *id)?, lookup)?,
+                Value::Object(fields) => read_slot(fields, key, lookup)?,
+                Value::Ref(id) | Value::Ref2(id) => {
+                    read_slot(&referenced(lookup, *id)?, key, lookup)?
+                }
                 Value::Int(id) | Value::Enum(id) => {
                     let id = u64::try_from(*id).map_err(|_| "negative slot reference")?;
-                    read_slot(&referenced(lookup, id)?, lookup)?
+                    read_slot(&referenced(lookup, id)?, key, lookup)?
                 }
                 other => return Err(format!("appearance slot is {other:?}")),
             };
@@ -136,14 +187,30 @@ fn referenced(lookup: &dyn Names, id: u64) -> Result<Vec<Field>, String> {
         .ok_or_else(|| format!("slot {id:#018x} is not readable"))
 }
 
-fn read_slot(fields: &[Field], lookup: &dyn Names) -> Result<Slot, String> {
-    let type_id = field(fields, SLOT_TYPE)
-        .and_then(id_of)
-        .ok_or_else(|| "slot has no type".to_string())?;
-    let slot = lookup
-        .name(type_id)
-        .map(|name| slot_name(&name))
-        .unwrap_or_else(|| format!("slot{type_id}"));
+/// A slot type stored as an enum number, by our name for it.
+fn slot_type_number(value: &Value) -> Option<String> {
+    let Value::Enum(n) = value else {
+        return None;
+    };
+    let index = usize::try_from(*n).ok()?.checked_sub(1)?;
+    SLOT_TYPES.get(index).map(|name| name.to_string())
+}
+
+/// One slot entry. `key` is the slot map's key for it, used when the entry
+/// does not name its own slot type.
+fn read_slot(fields: &[Field], key: Option<&Value>, lookup: &dyn Names) -> Result<Slot, String> {
+    let stored = field(fields, SLOT_TYPE).or(key);
+    let slot = match stored {
+        Some(value) if slot_type_number(value).is_some() => slot_type_number(value).unwrap(),
+        Some(value) => {
+            let type_id = id_of(value).ok_or_else(|| "slot has no type".to_string())?;
+            lookup
+                .name(type_id)
+                .map(|name| slot_name(&name))
+                .unwrap_or_else(|| format!("slot{type_id}"))
+        }
+        None => return Err("slot has no type".to_string()),
+    };
     let model = field(fields, SLOT_MODEL)
         .and_then(number)
         .and_then(u32_of)
@@ -527,7 +594,7 @@ pub fn outfit_from(appearance: &Appearance, indexes: &[Index]) -> Outfit {
             outfit.no_index.push(slot.slot.clone());
             continue;
         };
-        match part_from(slot, index) {
+        match part_from(slot, index, &appearance.body_type) {
             Ok(part) => outfit.parts.push(part),
             Err(why) => outfit.unresolved.push(format!("{}: {why}", slot.slot)),
         }
@@ -536,19 +603,21 @@ pub fn outfit_from(appearance: &Appearance, indexes: &[Index]) -> Outfit {
 }
 
 /// One slot through one index: its mesh, material and attachments.
-fn part_from(slot: &Slot, index: &Index) -> Result<Part, String> {
+fn part_from(slot: &Slot, index: &Index, body_type: &str) -> Result<Part, String> {
     let mesh = index
         .mesh(slot.model)
         .ok_or_else(|| format!("model {} is not in its index", slot.model))?;
+    let fill = |path: String| for_body_type(&path, body_type);
     Ok(Part {
         slot: slot.slot.clone(),
         model: slot.model,
-        mesh,
-        material: index.material(slot.model, slot.material),
+        mesh: fill(mesh),
+        material: index.material(slot.model, slot.material).map(fill),
         attachments: slot
             .attachments
             .iter()
             .filter_map(|id| index.mesh(*id))
+            .map(fill)
             .collect(),
     })
 }
@@ -649,8 +718,14 @@ fn collect<'a>(
             else {
                 continue;
             };
+            // The live game's indexes keep each material as attributes,
+            // `<Material id="…" filename="…">`, and the slot names the id.
+            // Older layouts keep the number and file as element text.
             let mut materials = vec![];
-            materials_below(ancestor, &mut materials);
+            material_attributes(ancestor, &mut materials);
+            if materials.is_empty() {
+                materials_below(ancestor, &mut materials);
+            }
             out.push(IndexEntry {
                 model,
                 mesh: own.to_string(),
@@ -665,6 +740,24 @@ fn collect<'a>(
         collect(child, ancestors, out);
     }
     ancestors.pop();
+}
+
+/// Every `<Material id="…" filename="…">` below an element, in order. A
+/// material's `MaterialOverrides` (the eye material a head swaps in) are
+/// not materials of the model and are left out.
+fn material_attributes(element: &crate::mat::Element, out: &mut Vec<(u32, String)>) {
+    for child in &element.children {
+        if child.name.eq_ignore_ascii_case("MaterialOverrides") {
+            continue;
+        }
+        if child.name.eq_ignore_ascii_case("Material")
+            && let (Some(id), Some(file)) = (child.attribute("id"), child.attribute("filename"))
+            && let Ok(id) = id.trim().parse::<u32>()
+        {
+            out.push((id, file.trim().to_string()));
+        }
+        material_attributes(child, out);
+    }
 }
 
 fn leaves<'a>(element: &'a crate::mat::Element, out: &mut Vec<&'a str>) {
@@ -719,15 +812,43 @@ fn materials_below(element: &crate::mat::Element, out: &mut Vec<(u32, String)>) 
     out.push((index, texts[at].trim().to_string()));
 }
 
-/// A file an index names, as an install path: relative to `folder` unless
-/// it already names a resources path.
+/// A file an index names, as an install path. The live game's indexes
+/// write paths from the resources root (`/art/dynamic/head/model/x.gr2`);
+/// a path that starts with a slash, `art/` or `resources/` is read that
+/// way. Any other path is relative to `folder`.
 pub fn path(folder: &str, file: &str) -> String {
     let file = file.replace('\\', "/");
+    let rooted = file.starts_with('/');
     let file = file.trim_start_matches('/').to_ascii_lowercase();
     if file.starts_with("resources/") {
         file
+    } else if rooted || file.starts_with("art/") {
+        format!("resources/{file}")
     } else {
         format!("{}/{}", folder.trim_end_matches('/'), file)
+    }
+}
+
+/// A dynamic-art path with its placeholders filled in. The game writes one
+/// file name for many characters. `[bt]` stands for the body type (`bfn`,
+/// `bmn`, …), as in `boot_naked_[bt]_archetype`. `[gen]` stands for the
+/// gender letter, `f` for the female body types (`bf…`) and `m` for the
+/// male ones (`bm…`), as in `hair_human_non_a07_v01_[gen]`. Both were
+/// checked on Kira Carsen's appearance: every filled path is in the
+/// install. A body type that is neither leaves `[gen]` as written.
+pub fn for_body_type(path: &str, body_type: &str) -> String {
+    let body_type = body_type.to_ascii_lowercase();
+    let path = path.replace("[bt]", &body_type);
+    let gender = if body_type.starts_with("bf") {
+        Some("f")
+    } else if body_type.starts_with("bm") {
+        Some("m")
+    } else {
+        None
+    };
+    match gender {
+        Some(letter) => path.replace("[gen]", letter),
+        None => path,
     }
 }
 
@@ -1151,5 +1272,94 @@ mod tests {
             path("resources/art/dynamic/head", "/resources/art/x.mat"),
             "resources/art/x.mat"
         );
+    }
+
+    #[test]
+    fn placeholders_take_the_body_type_and_its_gender() {
+        assert_eq!(
+            for_body_type(
+                "resources/art/dynamic/boot/model/boot_naked_[bt]_archetype.gr2",
+                "bfn"
+            ),
+            "resources/art/dynamic/boot/model/boot_naked_bfn_archetype.gr2"
+        );
+        assert_eq!(
+            for_body_type("hair_human_non_a07_v01_[gen].mat", "bmn"),
+            "hair_human_non_a07_v01_m.mat"
+        );
+        assert_eq!(for_body_type("x_[gen].mat", "creature"), "x_[gen].mat");
+    }
+
+    #[test]
+    fn index_paths_from_the_resources_root_stay_there() {
+        assert_eq!(
+            path(
+                "resources/art/dynamic/head",
+                "/art/dynamic/head/model/x.gr2"
+            ),
+            "resources/art/dynamic/head/model/x.gr2"
+        );
+    }
+
+    /// The live game's index layout: the material's id and file are
+    /// attributes, and a head's eye override is not one of its materials.
+    #[test]
+    fn index_reads_material_attributes_and_skips_overrides() {
+        let xml = r#"<Assets><Asset><ID>1024446</ID>
+            <BaseFile>/art/dynamic/head/model/head_human_bfn_caucasian_a04.gr2</BaseFile>
+            <Materials>
+              <Material id="1143211" name="DO NOT USE" filename="/art/shaders/materials/a.mat">
+                <MaterialOverrides>
+                  <MaterialOverride index="1" filename="/art/shaders/materials/eye.mat" />
+                </MaterialOverrides>
+              </Material>
+              <Material id="1583115" name="c" filename="/art/shaders/materials/head_human_caucasian_a04c01_f.mat" />
+            </Materials></Asset></Assets>"#;
+        let index = Index::read("resources/art/dynamic/head", xml).unwrap();
+        assert_eq!(
+            index.mesh(1024446).as_deref(),
+            Some("resources/art/dynamic/head/model/head_human_bfn_caucasian_a04.gr2")
+        );
+        assert_eq!(
+            index.material(1024446, Some(1583115)).as_deref(),
+            Some("resources/art/shaders/materials/head_human_caucasian_a04c01_f.mat")
+        );
+        assert_eq!(index.entry(1024446).unwrap().materials.len(), 2);
+    }
+
+    /// The live game's `npp.` layout: a map from slot type numbers to lists
+    /// of slot entries, where an entry may leave its own type out.
+    #[test]
+    fn reads_the_slot_map_with_numbered_slot_types() {
+        let entry = |model: i64, material: Option<i64>| {
+            let mut fields = vec![field(SLOT_MODEL, Value::Int(model))];
+            if let Some(m) = material {
+                fields.push(field(SLOT_MATERIAL, Value::Int(m)));
+            }
+            Value::List(vec![Value::Object(fields)])
+        };
+        let record = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                field(BODY_TYPE, Value::Str("bfn".into())),
+                field(
+                    SLOT_MAP,
+                    Value::Map(vec![
+                        (Value::Enum(2), entry(1000372, Some(1145605))),
+                        (Value::Enum(14), entry(1024446, Some(1583115))),
+                        (Value::Int(7006995385239018265), Value::Str(String::new())),
+                    ]),
+                ),
+            ],
+        };
+        struct NoNames;
+        impl Names for NoNames {}
+        let appearance = Appearance::read(&record, &NoNames).unwrap();
+        assert_eq!(appearance.body_type, "bfn");
+        let names: Vec<&str> = appearance.slots.iter().map(|s| s.slot.as_str()).collect();
+        assert_eq!(names, ["boot", "head"]);
+        assert_eq!(appearance.head().unwrap().model, 1024446);
+        assert_eq!(appearance.head().unwrap().material, Some(1583115));
     }
 }

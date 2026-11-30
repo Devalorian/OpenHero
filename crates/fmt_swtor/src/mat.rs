@@ -46,6 +46,8 @@ impl std::error::Error for MatError {}
 pub struct Element {
     pub name: String,
     pub text: String,
+    /// The tag's attributes, in the order written, values decoded.
+    pub attributes: Vec<(String, String)>,
     pub children: Vec<Element>,
 }
 
@@ -55,6 +57,14 @@ impl Element {
         self.children
             .iter()
             .find(|child| child.name.eq_ignore_ascii_case(name))
+    }
+
+    /// An attribute's value, matched without regard to case.
+    pub fn attribute(&self, name: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
     }
 
     /// The trimmed text of the first child named `name`.
@@ -124,8 +134,10 @@ pub fn read_xml(source: &str) -> Result<Element, MatError> {
             if name.is_empty() {
                 return Err(MatError("a tag has no name".into()));
             }
+            let attributes = attributes(&inside[name.len()..])?;
             let element = Element {
                 name,
+                attributes,
                 ..Element::default()
             };
             if empty {
@@ -148,6 +160,35 @@ pub fn read_xml(source: &str) -> Result<Element, MatError> {
         (Some(root), None) => Ok(root),
         (None, _) => Err(MatError("the document has no element".into())),
         (Some(_), Some(_)) => Err(MatError("the document has more than one root".into())),
+    }
+}
+
+/// A tag's attributes: `key="value"` or `key='value'` pairs, separated by
+/// white space. The `art/dynamic` indexes keep each material's id and file
+/// in attributes (`<Material id="1583115" filename="/art/...mat">`).
+fn attributes(mut rest: &str) -> Result<Vec<(String, String)>, MatError> {
+    let mut out = vec![];
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Ok(out);
+        }
+        let eq = rest
+            .find('=')
+            .ok_or_else(|| MatError(format!("attribute `{}` has no value", rest.trim())))?;
+        let key = rest[..eq].trim().to_string();
+        let after = rest[eq + 1..].trim_start();
+        let quote = after
+            .chars()
+            .next()
+            .filter(|c| *c == '"' || *c == '\'')
+            .ok_or_else(|| MatError(format!("attribute `{key}`'s value is not quoted")))?;
+        let body = &after[1..];
+        let end = body
+            .find(quote)
+            .ok_or_else(|| MatError(format!("attribute `{key}`'s value is not closed")))?;
+        out.push((key, decode_entities(&body[..end])?));
+        rest = &body[end + 1..];
     }
 }
 
