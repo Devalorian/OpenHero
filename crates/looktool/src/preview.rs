@@ -51,6 +51,7 @@ fn record(npc: &str, payload: &[u8]) -> fmt_swtor::appearance::Record {
                 model: slot.model,
                 material: slot.material,
                 attachments: slot.attachments,
+                hues: slot.hues,
             })
             .collect(),
         removals: vec![],

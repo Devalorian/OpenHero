@@ -6,14 +6,15 @@
 //! module only knows how to find an NPC's in the object database and to
 //! read the index the install keeps.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::catalog::PrototypeCatalog;
+use crate::materials::Dye;
 use crate::spawners::{Spawner, SpawnerKind};
 use fmt_swtor::appearance::{self, Appearance, Index, Names};
 use fmt_swtor::gom::fields::{Field, Fields, Value};
 
-pub use fmt_swtor::appearance::{Head, Outfit, Part, head_from};
+pub use fmt_swtor::appearance::{Colours, Head, Outfit, Part, head_from};
 
 /// The largest side a head's texture is decoded at. A conversation camera
 /// fills the screen with one head, and only one or two maps are on screen
@@ -184,7 +185,77 @@ pub fn outfit_for_record(
     ))
 }
 
-/// An `npc.` record's appearance: the `npp.` spec it names, read.
+/// A colour slot's table from the install (`resources/art/dynamic/<slot>/
+/// index.xml`): every colour the slot can name, with the colour each paints.
+/// A colour slot carries no mesh, which is why its index is not one.
+pub fn colour_table(install: &tor_vfs::Install, slot: &str) -> Option<Colours> {
+    let folder = format!("resources/art/dynamic/{slot}");
+    let xml = install.read(&format!("{folder}/index.xml"))?.ok()?;
+    Colours::read(&folder, &String::from_utf8_lossy(&xml)).ok()
+}
+
+/// The skin colour an appearance's `skincolor` slot names, as sRGB bytes. A
+/// head's colour map is painted in one neutral tone and the game paints the
+/// character's own skin over it, so this is the colour a face is drawn in.
+pub fn skin_colour(install: &tor_vfs::Install, appearance: &Appearance) -> Option<[u8; 3]> {
+    let id = appearance.slot("skincolor")?.model;
+    colour_table(install, "skincolor")?.get(id)
+}
+
+/// The dye a slot's two hue ids name: the primary's colour and then the
+/// secondary's, or the primary again when the slot names only one. `None`
+/// when neither hue is in the table.
+pub fn dye_of(table: &Colours, hues: &[u32]) -> Option<Dye> {
+    let primary = hues.first().and_then(|id| table.get(*id))?;
+    let secondary = hues.get(1).and_then(|id| table.get(*id)).unwrap_or(primary);
+    Some((primary, secondary))
+}
+
+/// The dyes an appearance's garment slots name, by our slot name (`chest`,
+/// `leg`, …). Each hue is an entry in the install's `garmenthue` table, and
+/// a garment with both is painted in its primary and secondary colours.
+pub fn garment_dyes(install: &tor_vfs::Install, appearance: &Appearance) -> HashMap<String, Dye> {
+    let mut dyes = HashMap::new();
+    let Some(table) = colour_table(install, "garmenthue") else {
+        return dyes;
+    };
+    for slot in &appearance.slots {
+        if let Some(dye) = dye_of(&table, &slot.hues) {
+            dyes.insert(slot.slot.clone(), dye);
+        }
+    }
+    dyes
+}
+
+/// The material one of a model's groups draws with: the override that names
+/// it, else the short `-1` override for the model's second group, else the
+/// part's own material. Every `.gr2` names its groups `default` and
+/// `defaultMirror`, and `-1` is the second of those: a head keeps its
+/// eyeballs there, and a creature its second skin. Both windows read the
+/// same rule, so a look is drawn with the same materials in each.
+pub fn chosen_material<'a>(
+    group: Option<u32>,
+    overrides: &'a [(i32, String)],
+    default: Option<&'a str>,
+) -> Option<&'a str> {
+    group
+        .and_then(|at| overrides.iter().find(|(index, _)| *index == at as i32))
+        .or_else(|| {
+            group
+                .filter(|at| *at == 1)
+                .and_then(|_| overrides.iter().find(|(index, _)| *index < 0))
+        })
+        .map(|(_, path)| path.as_str())
+        .or(default)
+}
+
+/// An `npc.` record's appearance: the `npp.` spec it names, read. When the
+/// record names a companion's gear-less base (`…naked` or `…_naked`), the
+/// same character's default dressed look is the sibling `npp.` without that
+/// suffix. The game dresses that base with the companion's equipped gear,
+/// which a record on its own does not carry, so the sibling is the closest
+/// look the viewer can draw without an inventory. A sibling of another body
+/// type, or one that does not read, leaves the base in place.
 fn appearance_of(
     install: &tor_vfs::Install,
     catalog: &PrototypeCatalog,
@@ -192,7 +263,25 @@ fn appearance_of(
 ) -> Result<Appearance, String> {
     let (name, npp) = npp_record(install, catalog, record)?;
     let lookup = CatalogLookup { install, catalog };
-    Appearance::read(&npp, &lookup).map_err(|e| format!("{name}: {e}"))
+    let base = Appearance::read(&npp, &lookup).map_err(|e| format!("{name}: {e}"))?;
+    if let Some(dressed) = dressed_name(&name)
+        && let Ok(fields) = catalog.fields_by_name(install, &dressed)
+        && let Ok(appearance) = Appearance::read(&fields, &lookup)
+        && appearance.body_type == base.body_type
+    {
+        return Ok(appearance);
+    }
+    Ok(base)
+}
+
+/// The default dressed look that stands in for a gear-less companion base:
+/// the `npp.` name with `naked` or `_naked` removed. `None` when the name
+/// does not end that way.
+fn dressed_name(name: &str) -> Option<String> {
+    let stem = name
+        .strip_suffix("_naked")
+        .or_else(|| name.strip_suffix("naked"))?;
+    (!stem.is_empty() && !stem.ends_with('.')).then(|| stem.to_string())
 }
 
 /// The `npp.` record an `npc.` record names, by name or by id.
@@ -311,5 +400,49 @@ impl Names for CatalogLookup<'_> {
             .fields_and_name_by_id(self.install, id)
             .ok()
             .map(|(_, fields)| fields.fields)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table() -> Colours {
+        Colours {
+            folder: "resources/art/dynamic/garmenthue".into(),
+            by_id: vec![(10, [200, 30, 40]), (11, [20, 40, 90])],
+        }
+    }
+
+    #[test]
+    fn only_a_gearless_name_has_a_dressed_sibling() {
+        assert_eq!(
+            dressed_name("npp.companion.jedi_knight.kira_carsen_naked").as_deref(),
+            Some("npp.companion.jedi_knight.kira_carsen")
+        );
+        assert_eq!(
+            dressed_name("npp.companion.jedi_knight.docnaked").as_deref(),
+            Some("npp.companion.jedi_knight.doc")
+        );
+        assert_eq!(dressed_name("npp.companion.jedi_knight.kira_carsen"), None);
+        assert_eq!(dressed_name("npp.naked"), None);
+    }
+
+    #[test]
+    fn a_slots_two_hues_are_its_primary_and_secondary_dye() {
+        assert_eq!(
+            dye_of(&table(), &[10, 11]),
+            Some(([200, 30, 40], [20, 40, 90]))
+        );
+        // One hue wears its colour twice.
+        assert_eq!(dye_of(&table(), &[11]), Some(([20, 40, 90], [20, 40, 90])));
+        // A missing secondary falls back to the primary, and no hue at all
+        // leaves the slot in its art's own colours.
+        assert_eq!(
+            dye_of(&table(), &[10, 99]),
+            Some(([200, 30, 40], [200, 30, 40]))
+        );
+        assert_eq!(dye_of(&table(), &[]), None);
+        assert_eq!(dye_of(&table(), &[99]), None);
     }
 }

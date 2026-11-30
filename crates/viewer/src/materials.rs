@@ -22,7 +22,7 @@ use tor_vfs::Install;
 
 /// The caps and the budget are the shared crate's, so the report and the
 /// run cannot drift apart.
-pub use swtor_world::materials::{HEAD_MAX_SIDE, PROP_MAX_SIDE, TEXEL_BUDGET, surface};
+pub use swtor_world::materials::{Dye, HEAD_MAX_SIDE, PROP_MAX_SIDE, TEXEL_BUDGET, surface};
 
 /// The handles one run has made: each material and each image once, by the
 /// file and cap it came from.
@@ -68,6 +68,22 @@ impl Library {
         self.capped(install, path, HEAD_MAX_SIDE, materials, images)
     }
 
+    /// The material at an install path with a garment's dye and, on a part
+    /// the game paints with it, a character's skin colour: how an NPC's slot
+    /// is drawn. Both are read from the record by `swtor_world::appearance`,
+    /// the same way the look tool reads them.
+    pub fn at_dressed(
+        &mut self,
+        install: &Install,
+        path: &str,
+        dye: Option<Dye>,
+        skin: Option<[u8; 3]>,
+        materials: &mut Assets<StandardMaterial>,
+        images: &mut Assets<Image>,
+    ) -> Option<Handle<StandardMaterial>> {
+        self.capped_dressed(install, path, HEAD_MAX_SIDE, dye, skin, materials, images)
+    }
+
     fn capped(
         &mut self,
         install: &Install,
@@ -76,11 +92,30 @@ impl Library {
         materials: &mut Assets<StandardMaterial>,
         images: &mut Assets<Image>,
     ) -> Option<Handle<StandardMaterial>> {
-        let key = format!("{max_side}:{}", path.to_ascii_lowercase());
+        self.capped_dressed(install, path, max_side, None, None, materials, images)
+    }
+
+    fn capped_dressed(
+        &mut self,
+        install: &Install,
+        path: &str,
+        max_side: u32,
+        dye: Option<Dye>,
+        skin: Option<[u8; 3]>,
+        materials: &mut Assets<StandardMaterial>,
+        images: &mut Assets<Image>,
+    ) -> Option<Handle<StandardMaterial>> {
+        let key = format!("{max_side}:{}:{dye:?}:{skin:?}", path.to_ascii_lowercase());
         if let Some(cached) = self.materials.get(&key) {
             return cached.clone();
         }
-        let resolved = self.inner.capped(install, path, max_side);
+        let resolved = self.inner.capped_maps_dyed(
+            install,
+            path,
+            max_side,
+            swtor_world::materials::Maps::All,
+            dye,
+        );
         let made = resolved.map(|resolved| {
             let mut out = StandardMaterial {
                 // A base colour multiplies the diffuse texture, so it stays
@@ -98,7 +133,16 @@ impl Library {
                 ..default()
             };
             if let Some(diffuse) = &resolved.diffuse {
-                out.base_color_texture = Some(self.image(diffuse, images, false));
+                let handle = match skin {
+                    // A head's colour map is painted in one neutral tone and
+                    // the game paints the character's skin over it.
+                    Some(colour) => {
+                        let tinted = swtor_world::materials::tinted_skin(diffuse, colour);
+                        image(&tinted, images, false)
+                    }
+                    None => self.image(diffuse, images, false),
+                };
+                out.base_color_texture = Some(handle);
             }
             if out.base_color_texture.is_none() {
                 out.base_color = Color::srgb(0.7, 0.7, 0.72);

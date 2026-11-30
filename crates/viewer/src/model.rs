@@ -152,6 +152,10 @@ pub fn mannequin_joints(
 pub struct SkinnedPart {
     /// The mesh's own name, as the file writes it.
     pub name: String,
+    /// The model's material group the faces belong to, where the mesh's
+    /// piece names one. A head's eyeballs are the `defaultMirror` group, and
+    /// drawing them with the skin's material paints them over.
+    pub group: Option<u32>,
     pub mesh: Mesh,
     pub skin: Skin,
 }
@@ -211,6 +215,18 @@ fn in_metres(mut m: gr2::Mat4) -> gr2::Mat4 {
 /// to it. A mesh no vertex of which is weighted is left out, so the caller
 /// draws it as the file has it.
 pub fn skinned(model: &gr2::Model, skeleton: &gr2::Model) -> Vec<SkinnedPart> {
+    skinned_with(model, skeleton, &HashMap::new())
+}
+
+/// [`skinned`], with cloth bones a `.clo` defines: `extra` maps a bone name
+/// to the joint it was given after the skeleton's own bones. A hair or skirt
+/// weighs its vertices to `newtonparticle*` bones the skeleton does not have,
+/// and `viewer::model::skinned` used to drop those weights.
+pub fn skinned_with(
+    model: &gr2::Model,
+    skeleton: &gr2::Model,
+    extra: &HashMap<String, usize>,
+) -> Vec<SkinnedPart> {
     let place: HashMap<&str, usize> = skeleton
         .skeleton
         .iter()
@@ -245,7 +261,10 @@ pub fn skinned(model: &gr2::Model, skeleton: &gr2::Model) -> Vec<SkinnedPart> {
                 };
                 // A bone the skeleton does not have is dropped, and the
                 // vertex's other bones share the whole of it.
-                let Some(&at) = place.get(name.as_str()) else {
+                let Some(&at) = place
+                    .get(name.as_str())
+                    .or_else(|| extra.get(name.as_str()))
+                else {
                     continue;
                 };
                 bones[slot] = at as u16;
@@ -266,7 +285,6 @@ pub fn skinned(model: &gr2::Model, skeleton: &gr2::Model) -> Vec<SkinnedPart> {
         if !weighted {
             continue;
         }
-        let counter_clockwise = swtor_world::models::winds(m, &m.indices);
         // The joints and weights go on the mesh too, so the GPU can skin it
         // with Bevy's own skinning. A vertex weighted to nothing hangs from
         // joint 0, the skeleton's root, which no clip moves away from rest.
@@ -281,17 +299,27 @@ pub fn skinned(model: &gr2::Model, skeleton: &gr2::Model) -> Vec<SkinnedPart> {
                 weights.push([1.0, 0.0, 0.0, 0.0]);
             }
         }
-        let mesh = bevy_mesh(m, m.indices.clone(), counter_clockwise)
-            .with_inserted_attribute(
-                Mesh::ATTRIBUTE_JOINT_INDEX,
-                bevy::mesh::VertexAttributeValues::Uint16x4(joints),
-            )
-            .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights);
-        out.push(SkinnedPart {
-            name: m.name.clone(),
-            mesh,
-            skin,
-        });
+        // A model's groups draw with different materials: a head's second
+        // group is its eyeballs. Each run of faces is its own mesh, so the
+        // caller can give each the material its index swaps in.
+        for sub in m.submeshes() {
+            if sub.indices.is_empty() {
+                continue;
+            }
+            let counter_clockwise = swtor_world::models::winds(m, &sub.indices);
+            let mesh = bevy_mesh(m, sub.indices, counter_clockwise)
+                .with_inserted_attribute(
+                    Mesh::ATTRIBUTE_JOINT_INDEX,
+                    bevy::mesh::VertexAttributeValues::Uint16x4(joints.clone()),
+                )
+                .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights.clone());
+            out.push(SkinnedPart {
+                name: m.name.clone(),
+                group: sub.material,
+                mesh,
+                skin: skin.clone(),
+            });
+        }
     }
     out
 }
@@ -322,10 +350,33 @@ pub fn pose_world(
 /// [`swtor_world::skin::inverse_bind_rest`] works out, half turn included,
 /// written for column vectors.
 pub fn inverse_bindposes(skeleton: &gr2::Model) -> Vec<bevy::math::Mat4> {
-    swtor_world::skin::inverse_bind_rest(skeleton)
+    inverse_bindposes_with(skeleton, &[])
+}
+
+/// [`inverse_bindposes`], then one place a cloth joint: the inverse of the
+/// particle's rest place, so that the joint matrix [`cloth_joint_transform`]
+/// gives moves a vertex by exactly the particle's own motion.
+pub fn inverse_bindposes_with(skeleton: &gr2::Model, cloth: &[[f32; 3]]) -> Vec<bevy::math::Mat4> {
+    let mut out: Vec<bevy::math::Mat4> = swtor_world::skin::inverse_bind_rest(skeleton)
         .iter()
         .map(bevy::math::Mat4::from_cols_array_2d)
-        .collect()
+        .collect();
+    for rest in cloth {
+        let mut place = gr2::Mat4::default();
+        for (i, row) in place.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        place[3] = [-rest[0], -rest[1], -rest[2], 1.0];
+        out.push(bevy::math::Mat4::from_cols_array_2d(&place));
+    }
+    out
+}
+
+/// A cloth joint's transform from [`swtor_world::cloth::Sim::joint_places`].
+/// Unlike a skeleton joint it carries no half turn: the place is already in
+/// the model's own frame, which is the frame the cloth's rest places are in.
+pub fn cloth_joint_transform(place: &gr2::Mat4) -> Transform {
+    Transform::from_matrix(bevy::math::Mat4::from_cols_array_2d(place))
 }
 
 /// Each joint's transform under the body's root for Bevy's skinning, from
@@ -641,6 +692,81 @@ mod tests {
                 assert!((gpu[k] - cpu[i][k]).abs() < 1e-4, "{gpu:?} vs {:?}", cpu[i]);
             }
         }
+    }
+
+    #[test]
+    fn a_cloth_bone_binds_after_the_skeleton_and_moves_with_its_particle() {
+        let (model, skeleton) = weighted_quad();
+        let mut mesh = model.meshes[0].clone();
+        mesh.bones = vec!["newtonparticle0".into()];
+        let model = gr2::Model {
+            meshes: vec![mesh],
+            ..model
+        };
+        let extra = HashMap::from([("newtonparticle0".to_string(), 1usize)]);
+        let parts = super::skinned_with(&model, &skeleton, &extra);
+        assert_eq!(parts.len(), 1);
+        let skin = &parts[0].skin;
+        assert_eq!(skin.vertices(), 4);
+        for bones in &skin.bones {
+            assert_eq!(bones[0], 1, "the particle takes the joint after Root");
+        }
+
+        // A skeleton of one joint and a particle that rests a metre up: the
+        // bind array is the skeleton's, then the inverse of that place.
+        let rest = [0.0, 1.0, 0.0];
+        let bind = super::inverse_bindposes_with(&skeleton, &[rest]);
+        assert_eq!(bind.len(), 2);
+        let mut at_rest = IDENTITY;
+        at_rest[3] = [rest[0], rest[1], rest[2], 1.0];
+        let joint = super::cloth_joint_transform(&at_rest).to_matrix();
+        for was in &skin.rest {
+            let gpu = (joint * bind[1]).transform_point3(bevy::math::Vec3::from(*was));
+            assert!((gpu.x - was[0]).abs() < 1e-5, "{gpu:?} from {was:?}");
+            assert!((gpu.y - was[1]).abs() < 1e-5, "{gpu:?} from {was:?}");
+        }
+
+        // A quarter turn about z at the particle, then half a metre up: a
+        // vertex two metres across from the particle turns to lie above it.
+        let mut moved = IDENTITY;
+        moved[0] = [0.0, 1.0, 0.0, 0.0];
+        moved[1] = [-1.0, 0.0, 0.0, 0.0];
+        moved[3] = [rest[0], rest[1] + 0.5, rest[2], 1.0];
+        let joint = super::cloth_joint_transform(&moved).to_matrix();
+        let two_across = bevy::math::Vec3::new(2.0, 1.0, 0.0);
+        let gpu = (joint * bind[1]).transform_point3(two_across);
+        let want = bevy::math::Vec3::new(0.0, 3.5, 0.0);
+        assert!((gpu - want).length() < 1e-5, "{gpu:?} wanted {want:?}");
+    }
+
+    #[test]
+    fn a_mesh_splits_by_material_group_so_each_draws_its_own() {
+        // A head's eyeballs are its second material group: the caller needs
+        // them as their own mesh to give them the eye material.
+        let (mut model, skeleton) = weighted_quad();
+        model.meshes[0].pieces = vec![
+            Piece {
+                first_face: 0,
+                faces: 1,
+                material: Some(0),
+                bounds: Default::default(),
+            },
+            Piece {
+                first_face: 1,
+                faces: 1,
+                material: Some(1),
+                bounds: Default::default(),
+            },
+        ];
+        let parts = super::skinned(&model, &skeleton);
+        assert_eq!(parts.len(), 2, "one piece a material group");
+        assert_eq!(parts[0].group, Some(0));
+        assert_eq!(parts[1].group, Some(1));
+        assert_eq!(parts[0].skin.vertices(), 4);
+        let Some(Indices::U16(first)) = parts[0].mesh.indices() else {
+            panic!()
+        };
+        assert_eq!(first.len(), 3, "each group keeps its own faces");
     }
 
     #[test]

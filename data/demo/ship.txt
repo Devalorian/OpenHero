@@ -25,6 +25,10 @@ quest_step 11
 # droid: one whole-body model with no head.)
 face npc.companion.jedi_knight.kira_carsen
 # outfit <npc.…|npp.…>
+# The player wears Kira's dressed body and her body type's own idle and walk
+# clips, until character creation exists. Without this line the player stays
+# the mannequin blocks (or a capsule when no clips are given).
+player npc.companion.jedi_knight.kira_carsen
 
 # The two clips animate the player, the ship's NPCs and the droid's stand-in.
 # A path inside the install's archives is only a hash until something names

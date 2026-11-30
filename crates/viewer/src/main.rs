@@ -46,6 +46,14 @@
 //! their rest pose; nothing is skinned yet (`tor outfit` prints the same
 //! look headlessly).
 //!
+//! `OPENHERO_PLAYER=<npc.…|npp.…>` does the same for the player: the body
+//! replaces the placeholder in an area, skinned to its own body type, and
+//! plays that body type's idle, walk, run and backward clips. The moving
+//! clip follows the movement's direction and the sprint toggle, and resets
+//! when the gait changes. SWTOR has no side-step clip, so a strafe is built
+//! from the walk and run clips by yawing the pelvis while the chest stays
+//! forward.
+//!
 //! The occlusion pass is off unless `OPENHERO_OCCLUSION=1` turns it on.
 //! While it is off, every placed prop draws and is decoded as the area is
 //! built, rather than as the frame comes to see it. The log counts what the pass hides and times it — the pass's
@@ -149,7 +157,7 @@ fn main() {
             at,
             started: None,
         })
-        .add_systems(Update, scripted)
+        .add_systems(Update, scripted.after(read_input).before(sync))
         .add_systems(Update, shot_camera.after(film).after(sync))
         .add_systems(Update, shot_talk.before(speak));
     }
@@ -229,6 +237,8 @@ struct Game {
     movement: (f32, f32),
     frame: Frame,
     facing: f32,
+    /// Whether the sprint toggle is on: the player runs instead of walking.
+    sprinting: bool,
     log: Vec<String>,
     /// The demo tour's caption for the part playing, shown under the title.
     caption: String,
@@ -439,6 +449,7 @@ fn new_game(scripted: bool) -> Game {
         movement: (0.0, 0.0),
         frame: Frame::default(),
         facing: 0.0,
+        sprinting: false,
         log,
         caption: String::new(),
         talk: None,
@@ -971,6 +982,18 @@ fn show_area(
                     // the looks shrunk to a texel or two, drawn flat.
                     let mut look_library =
                         viewer::materials::Library::with_budget(viewer::materials::TEXEL_BUDGET);
+                    dress_player(
+                        &mut commands,
+                        &mut game,
+                        &install,
+                        &catalog,
+                        &mut sets,
+                        &mut clip_names,
+                        &mut look_library,
+                        &mut meshes,
+                        &mut materials,
+                        &mut images,
+                    );
                     let looks = !std::env::var("OPENHERO_NPC_LOOKS").is_ok_and(|v| v == "0");
                     for spawner in &spawners {
                         if spawner.kind != viewer::model::SpawnerKind::Creature {
@@ -1249,28 +1272,115 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// One assembled slot ready to draw: its meshes and the material its index
-/// named.
+/// One assembled slot ready to draw: its meshes, each with the material
+/// its own group draws with.
 struct OutfitPart {
     slot: String,
     pieces: Vec<OutfitPiece>,
-    material: Handle<StandardMaterial>,
 }
 
-/// One mesh of a slot: the Bevy mesh and, where the model's vertices hang
-/// from the skeleton, the weights that pose it with a clip.
+/// One mesh of a slot before its material is chosen: the Bevy mesh, its
+/// skin, and the model's material group its faces belong to.
+struct PieceMesh {
+    mesh: Handle<Mesh>,
+    /// `None` for a piece no vertex of which is weighted. It is drawn as the
+    /// file has it, on the joint its slot names.
+    skin: Option<viewer::model::Skin>,
+    group: Option<u32>,
+}
+
+/// One mesh of a slot, ready to draw.
 struct OutfitPiece {
     mesh: Handle<Mesh>,
     /// `None` for a piece no vertex of which is weighted. It is drawn as the
     /// file has it, on the joint its slot names.
     skin: Option<viewer::model::Skin>,
+    material: Handle<StandardMaterial>,
 }
+
+/// The slots the game paints with a character's own skin colour. A head's
+/// colour map is painted in one neutral tone and the game puts the chosen
+/// skin over it; so are the bare hands.
+const SKIN_SLOTS: [&str; 2] = ["head", "hand"];
 
 /// A whole look read from the install, and the slots that could not be
 /// read, named rather than dropped.
 struct OutfitAssets {
     parts: Vec<OutfitPart>,
     notes: Vec<String>,
+    /// Each cloth model's particles, bound to the skeleton.
+    cloth: Vec<ClothPiece>,
+    /// The rest place of every cloth joint, appended after the skeleton's.
+    cloth_rests: Vec<[f32; 3]>,
+}
+
+/// A cloth model's particles and the joint each one was given in the body's
+/// joint list. A name two models share keeps one joint.
+struct ClothPiece {
+    joints: Vec<usize>,
+    cloth: swtor_world::cloth::Cloth,
+}
+
+/// Reads the `.clo` beside a cloth model and binds it to `skeleton`, adding
+/// its particles to the body's joint list. A model that is not cloth, or a
+/// file that cannot be read, leaves the look as it was and says why.
+fn take_cloth(
+    model: &fmt_swtor::gr2::Model,
+    path: &str,
+    read: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    skeleton: &fmt_swtor::gr2::Model,
+    joints_at: &mut std::collections::HashMap<String, usize>,
+    rests: &mut Vec<[f32; 3]>,
+    pieces: &mut Vec<ClothPiece>,
+    notes: &mut Vec<String>,
+) {
+    if model.kind != fmt_swtor::gr2::Kind::Cloth {
+        return;
+    }
+    let Some(clo_path) = path
+        .strip_suffix(".gr2")
+        .or_else(|| path.strip_suffix(".GR2"))
+        .map(|stem| format!("{stem}.clo"))
+    else {
+        notes.push(format!("{path}: a cloth model with no .clo path"));
+        return;
+    };
+    let bytes = match read(&clo_path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            notes.push(format!("{clo_path}: {e}"));
+            return;
+        }
+    };
+    let file = match fmt_swtor::clo::read(&bytes) {
+        Ok(file) => file,
+        Err(e) => {
+            notes.push(format!("{clo_path}: {e}"));
+            return;
+        }
+    };
+    let bound = match swtor_world::cloth::bind(&file, skeleton) {
+        Ok(bound) => bound,
+        Err(e) => {
+            notes.push(format!("{clo_path}: {e}"));
+            return;
+        }
+    };
+    let mut joints = Vec::with_capacity(bound.bones.len());
+    for bone in &bound.bones {
+        if let Some(&at) = joints_at.get(&bone.name) {
+            joints.push(at);
+            continue;
+        }
+        let at = skeleton.skeleton.len() + rests.len();
+        joints_at.insert(bone.name.clone(), at);
+        rests.push(bone.rest);
+        joints.push(at);
+    }
+    pieces.push(ClothPiece {
+        joints,
+        cloth: bound,
+    });
 }
 
 /// Whether a slot's parts belong on the skeleton's head joint: the face and
@@ -1290,6 +1400,8 @@ fn outfit_assets(
     install: &tor_vfs::Install,
     outfit: &viewer::appearance::Outfit,
     set: &AnimationSet,
+    skin: Option<[u8; 3]>,
+    dyes: &std::collections::HashMap<String, viewer::materials::Dye>,
     library: &mut viewer::materials::Library,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
@@ -1310,7 +1422,10 @@ fn outfit_assets(
     let mut assets = OutfitAssets {
         parts: vec![],
         notes: vec![],
+        cloth: vec![],
+        cloth_rests: vec![],
     };
+    let mut cloth_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for part in &outfit.parts {
         let model = match read(&part.mesh)
             .and_then(|bytes| fmt_swtor::gr2::read(&bytes).map_err(|e| e.to_string()))
@@ -1321,7 +1436,17 @@ fn outfit_assets(
                 continue;
             }
         };
-        let mut pieces = skinned_pieces(&model, set, meshes);
+        take_cloth(
+            &model,
+            &part.mesh,
+            &read,
+            &set.skeleton,
+            &mut cloth_at,
+            &mut assets.cloth_rests,
+            &mut assets.cloth,
+            &mut assets.notes,
+        );
+        let mut shapes = skinned_pieces(&model, set, meshes, &cloth_at);
         for attachment in &part.attachments {
             let Ok(bytes) = read(attachment) else {
                 continue;
@@ -1329,9 +1454,19 @@ fn outfit_assets(
             let Ok(model) = fmt_swtor::gr2::read(&bytes) else {
                 continue;
             };
-            pieces.extend(skinned_pieces(&model, set, meshes));
+            take_cloth(
+                &model,
+                attachment,
+                &read,
+                &set.skeleton,
+                &mut cloth_at,
+                &mut assets.cloth_rests,
+                &mut assets.cloth,
+                &mut assets.notes,
+            );
+            shapes.extend(skinned_pieces(&model, set, meshes, &cloth_at));
         }
-        if pieces.is_empty() {
+        if shapes.is_empty() {
             assets.notes.push(format!(
                 "{}: {} has no meshes",
                 part.slot,
@@ -1339,24 +1474,47 @@ fn outfit_assets(
             ));
             continue;
         }
-        let material = part
-            .material
-            .as_deref()
-            .and_then(|path| library.at(install, path, materials, images))
-            .unwrap_or_else(|| untextured.clone());
+        // A record's garment slot names two dye hues, and a head and bare
+        // hand take the character's own skin. Both are read the way the look
+        // tool reads them, so an NPC here wears the colours the look tool
+        // previews.
+        let dye = dyes.get(&part.slot).copied();
+        let part_skin = skin.filter(|_| SKIN_SLOTS.contains(&part.slot.as_str()));
+        let mut pieces = Vec::with_capacity(shapes.len());
+        for shape in shapes {
+            // A model's groups do not all draw alike: a head's eyeballs are
+            // its second group, and its index swaps the eye material in.
+            let path = viewer::appearance::chosen_material(
+                shape.group,
+                &part.overrides,
+                part.material.as_deref(),
+            );
+            // The skin paints the character's own skin map, not a material
+            // the index swaps in: a head's eyes keep their eye texture.
+            let skin_here = if path == part.material.as_deref() {
+                part_skin
+            } else {
+                None
+            };
+            let material = path
+                .and_then(|path| {
+                    library.at_dressed(install, path, dye, skin_here, materials, images)
+                })
+                .unwrap_or_else(|| untextured.clone());
+            pieces.push(OutfitPiece {
+                mesh: shape.mesh,
+                skin: shape.skin,
+                material,
+            });
+        }
         assets.parts.push(OutfitPart {
             slot: part.slot.clone(),
             pieces,
-            material,
         });
     }
     assets
 }
 
-/// Draw an assembled look in its rest pose: body and armour around the
-/// body's origin, the face and hair on the skeleton's head joint. No part is
-/// skinned yet, so the look stands still; [`attach_animated_body`] is the
-/// animated stand-in until skinning lands.
 /// A model's pieces, skinned where its vertices hang from the skeleton and
 /// drawn as the file has them where they do not. A model whose meshes are all
 /// unweighted is drawn the way it always was.
@@ -1364,22 +1522,25 @@ fn skinned_pieces(
     model: &fmt_swtor::gr2::Model,
     set: &AnimationSet,
     meshes: &mut Assets<Mesh>,
-) -> Vec<OutfitPiece> {
-    let skinned = viewer::model::skinned(model, &set.skeleton);
+    cloth_at: &std::collections::HashMap<String, usize>,
+) -> Vec<PieceMesh> {
+    let skinned = viewer::model::skinned_with(model, &set.skeleton, cloth_at);
     if skinned.is_empty() {
         return viewer::model::meshes(model)
             .into_iter()
-            .map(|(_, mesh)| OutfitPiece {
+            .map(|(_, mesh)| PieceMesh {
                 mesh: meshes.add(mesh),
                 skin: None,
+                group: None,
             })
             .collect();
     }
     skinned
         .into_iter()
-        .map(|part| OutfitPiece {
+        .map(|part| PieceMesh {
             mesh: meshes.add(part.mesh),
             skin: Some(part.skin),
+            group: part.group,
         })
         .collect()
 }
@@ -1392,6 +1553,12 @@ fn attach_outfit(
     speaks: bool,
     who: (&str, Option<&str>),
 ) {
+    let OutfitAssets {
+        parts,
+        notes: _,
+        cloth,
+        cloth_rests,
+    } = outfit;
     // One entity a skeleton joint, under the root. The GPU skins every
     // piece of the body from these; [`animate_skinned_bodies`] poses them.
     let rest = viewer::model::joint_transforms(&viewer::model::pose_world(
@@ -1400,12 +1567,42 @@ fn attach_outfit(
         &set.idle_bone,
         0.0,
     ));
-    let joints: Vec<Entity> = rest
+    let mut joints: Vec<Entity> = rest
         .into_iter()
         .map(|at| {
             let joint = commands.spawn((at, Visibility::Inherited)).id();
             commands.entity(root).add_child(joint);
             joint
+        })
+        .collect();
+    // A cloth joint follows the skeleton's own, one a particle, in the order
+    // `cloth_rests` was built. It starts at the particle's rest place with no
+    // turn, which is the same place the simulation starts from.
+    let skeleton_joints = joints.len();
+    let cloth_joints: Vec<Entity> = cloth_rests
+        .iter()
+        .map(|at| {
+            let joint = commands
+                .spawn((
+                    Transform::from_translation(Vec3::from(*at)),
+                    Visibility::Inherited,
+                ))
+                .id();
+            commands.entity(root).add_child(joint);
+            joint
+        })
+        .collect();
+    joints.extend(cloth_joints.iter().copied());
+    let inverse_bind = viewer::model::inverse_bindposes_with(&set.skeleton, &cloth_rests);
+    let cloth: Vec<ClothRun> = cloth
+        .into_iter()
+        .map(|piece| ClothRun {
+            joints: piece
+                .joints
+                .iter()
+                .map(|at| cloth_joints[at - skeleton_joints])
+                .collect(),
+            sim: swtor_world::cloth::Sim::new(piece.cloth),
         })
         .collect();
     let head = set
@@ -1414,10 +1611,10 @@ fn attach_outfit(
         .iter()
         .position(|bone| bone.name.eq_ignore_ascii_case("Head"));
     let mut skinned = Vec::new();
-    for part in outfit.parts {
+    for part in parts {
         for piece in part.pieces {
             let drawn = commands
-                .spawn((Mesh3d(piece.mesh), MeshMaterial3d(part.material.clone())))
+                .spawn((Mesh3d(piece.mesh), MeshMaterial3d(piece.material)))
                 .id();
             match piece.skin {
                 // A skinned piece's vertices are placed on the whole body,
@@ -1445,6 +1642,10 @@ fn attach_outfit(
         speaks,
         body_type: who.0.to_string(),
         spawner: who.1.map(str::to_string),
+        weights: idle_weights(),
+        phase: 0.0,
+        inverse_bind,
+        cloth,
     });
 }
 
@@ -1476,6 +1677,10 @@ fn dress_area_npc(
         }
     };
     let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
+    // The colours the record names: the character's own skin, and the dye
+    // its garment slots carry. A missing table leaves the art's own colours.
+    let skin = viewer::appearance::skin_colour(install, &appearance);
+    let dyes = viewer::appearance::garment_dyes(install, &appearance);
     // An area often places one character twice, a spawner for each stage of
     // the story (`kira_carsen` and `kira_carsen_ship`, 10 cm apart), and the
     // game shows only one of them. Drawing both put a second face over the
@@ -1510,27 +1715,12 @@ fn dress_area_npc(
             outfit.unresolved
         );
     }
-    let set = sets
-        .entry(outfit.body_type.clone())
-        .or_insert_with(|| {
-            // The clip names come from the install's own animation lists,
-            // read the first time a body type is needed.
-            let names =
-                clip_names.get_or_insert_with(|| swtor_world::clips::game_clip_names(install));
-            match body_type_set(install, names, &outfit.body_type) {
-                Ok(set) => Some(std::sync::Arc::new(set)),
-                Err(e) => {
-                    game.log
-                        .push(format!("look: body type {}: {e}", outfit.body_type));
-                    None
-                }
-            }
-        })
-        .clone();
-    let Some(set) = set else {
+    let Some(set) = body_set(install, game, sets, clip_names, &outfit.body_type) else {
         return false;
     };
-    let assets = outfit_assets(install, &outfit, &set, library, meshes, materials, images);
+    let assets = outfit_assets(
+        install, &outfit, &set, skin, &dyes, library, meshes, materials, images,
+    );
     if assets.parts.is_empty() {
         game.log
             .push(format!("look {}: no part could be drawn", spawner.name));
@@ -1554,6 +1744,24 @@ fn dress_area_npc(
     );
     println!("{line}");
     game.log.push(line);
+    if skin.is_some() || !dyes.is_empty() {
+        let line = format!(
+            "look {}: skin {skin:?}, {} dyed slot(s)",
+            spawner.name,
+            dyes.len()
+        );
+        println!("{line}");
+        game.log.push(line);
+    }
+    if !assets.cloth_rests.is_empty() {
+        let line = format!(
+            "look {}: {} cloth joints for its hair and skirts",
+            spawner.name,
+            assets.cloth_rests.len()
+        );
+        println!("{line}");
+        game.log.push(line);
+    }
     attach_outfit(
         commands,
         &set,
@@ -1562,6 +1770,135 @@ fn dress_area_npc(
         false,
         (outfit.body_type.as_str(), Some(spawner.name.as_str())),
     );
+    true
+}
+
+/// The skeleton and clips for a body type, read once a run. A body type
+/// whose clips cannot be read is remembered as a failure, so every NPC of
+/// that type costs one attempt rather than one each.
+fn body_set(
+    install: &tor_vfs::Install,
+    game: &mut Game,
+    sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: &mut Option<String>,
+    body_type: &str,
+) -> Option<std::sync::Arc<AnimationSet>> {
+    sets.entry(body_type.to_string())
+        .or_insert_with(|| {
+            // The clip names come from the install's own animation lists,
+            // read the first time a body type is needed.
+            let names =
+                clip_names.get_or_insert_with(|| swtor_world::clips::game_clip_names(install));
+            match body_type_set(install, names, body_type) {
+                Ok(set) => Some(std::sync::Arc::new(set)),
+                Err(e) => {
+                    game.log.push(format!("look: body type {body_type}: {e}"));
+                    None
+                }
+            }
+        })
+        .clone()
+}
+
+/// `OPENHERO_PLAYER=<npc.…|npp.…>`: the player wears that record's whole
+/// look, skinned to its body type and playing that body type's idle and walk
+/// clips. The player is only dressed in an area; without one the placeholder
+/// body stays. Answers whether it drew the player.
+#[allow(clippy::too_many_arguments)]
+fn dress_player(
+    commands: &mut Commands,
+    game: &mut Game,
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: &mut Option<String>,
+    library: &mut viewer::materials::Library,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> bool {
+    let Ok(name) = std::env::var("OPENHERO_PLAYER") else {
+        return false;
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let say = |game: &mut Game, line: String| {
+        println!("{line}");
+        game.log.push(line);
+    };
+    let appearance = match viewer::appearance::appearance_for_record(install, catalog, name) {
+        Ok(appearance) => appearance,
+        Err(e) => {
+            say(game, format!("player {name}: {e}"));
+            return false;
+        }
+    };
+    let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
+    let skin = viewer::appearance::skin_colour(install, &appearance);
+    let dyes = viewer::appearance::garment_dyes(install, &appearance);
+    let Some(set) = body_set(install, game, sets, clip_names, &outfit.body_type) else {
+        return false;
+    };
+    let assets = outfit_assets(
+        install, &outfit, &set, skin, &dyes, library, meshes, materials, images,
+    );
+    if assets.parts.is_empty() {
+        say(game, format!("player {name}: no part could be drawn"));
+        return false;
+    }
+    let parts = assets.parts.len();
+    // The root only carries the sim's body id and the state tint; its own
+    // material is never drawn, so a stagger does not recolour a garment.
+    let colour = Color::srgb(0.25, 0.45, 0.85);
+    let paint = materials.add(StandardMaterial {
+        base_color: colour,
+        ..default()
+    });
+    let root = commands
+        .spawn((
+            Transform::default(),
+            Visibility::Inherited,
+            Body(PLAYER),
+            Tint(paint, colour),
+        ))
+        .id();
+    if !assets.cloth_rests.is_empty() {
+        say(
+            game,
+            format!(
+                "player {name}: {} cloth joints for its hair and skirts",
+                assets.cloth_rests.len()
+            ),
+        );
+    }
+    attach_outfit(
+        commands,
+        &set,
+        root,
+        assets,
+        false,
+        (outfit.body_type.as_str(), None),
+    );
+    say(
+        game,
+        format!(
+            "player {name}: body {}, {parts} parts, idle {:.1} s, walk {:.1} s, run {:.1} s, back {:.1}/{:.1} s",
+            outfit.body_type,
+            set.idle.length,
+            set.walk.length,
+            set.run.length,
+            set.walk_back.length,
+            set.run_back.length
+        ),
+    );
+    if skin.is_some() || !dyes.is_empty() {
+        say(
+            game,
+            format!("player {name}: skin {skin:?}, {} dyed slot(s)", dyes.len()),
+        );
+    }
     true
 }
 
@@ -2018,37 +2355,164 @@ fn body_type_set(
         }
     }
     let skeleton = skeleton.ok_or_else(|| format!("no skeleton for body type {body_type}"))?;
-    let clip_path = ["cc_stand_idle_1", "idle"]
+    let clip_path = |name: &str| -> Option<String> {
+        swtor_world::clips::choose(clip_names.lines(), &format!("{folder}/{name}"))
+            .map(str::to_string)
+    };
+    let load = |path: &str| -> Result<fmt_swtor::jba::Jba, String> {
+        let mut clip =
+            fmt_swtor::jba::read(&read(path).ok_or_else(|| format!("{path}: not in the install"))?)
+                .map_err(|e| format!("{path}: {e}"))?;
+        if !clip.bones.iter().all(|bone| bone.name.is_some()) {
+            let names = swtor_world::clips::network_names(install, path)
+                .ok_or_else(|| format!("{path}: no network names its bones"))?;
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            clip.name_bones(&names);
+        }
+        Ok(clip)
+    };
+    let idle_path = ["cc_stand_idle_1", "idle"]
         .iter()
-        .find_map(|name| {
-            swtor_world::clips::choose(clip_names.lines(), &format!("{folder}/{name}"))
-        })
-        .map(str::to_string)
+        .find_map(|name| clip_path(name))
         .ok_or_else(|| format!("no idle clip under {folder}/"))?;
-    let mut idle = fmt_swtor::jba::read(
-        &read(&clip_path).ok_or_else(|| format!("{clip_path}: not in the install"))?,
-    )
-    .map_err(|e| format!("{clip_path}: {e}"))?;
-    if !idle.bones.iter().all(|bone| bone.name.is_some()) {
-        let names = swtor_world::clips::network_names(install, &clip_path)
-            .ok_or_else(|| format!("{clip_path}: no network names its bones"))?;
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        idle.name_bones(&names);
-    }
+    let idle = load(&idle_path)?;
+    // Each gait takes its own clip where the body type has one. A body type
+    // with no animation of its own keeps the nearest clip it has, so a look
+    // never loses its NPCs to a missing clip.
+    let pick = |names: &[&str], fallback: &fmt_swtor::jba::Jba| {
+        for name in names {
+            let Some(path) = clip_path(name) else {
+                continue;
+            };
+            match load(&path) {
+                Ok(clip) => return clip,
+                Err(e) => eprintln!("clips: {e}; {name} falls back"),
+            }
+        }
+        fallback.clone()
+    };
+    let walk = pick(&["mv_walk_forward", "walk"], &idle);
+    let run = pick(&["mv_run_forward", "run"], &walk);
+    let walk_back = pick(&["mv_walk_back", "walk_back"], &walk);
+    let run_back = pick(&["mv_run_back", "run_back"], &run);
+    let strafe_left = strafe_clip(&walk, 90.0, -12.0);
+    let strafe_right = strafe_clip(&walk, -90.0, 12.0);
+    let run_strafe_left = strafe_clip(&run, 90.0, -12.0);
+    let run_strafe_right = strafe_clip(&run, -90.0, 12.0);
     let idle_bone = viewer::model::match_bones(&skeleton, &idle);
-    let idle = std::sync::Arc::new(idle);
+    let walk_bone = viewer::model::match_bones(&skeleton, &walk);
+    let run_bone = viewer::model::match_bones(&skeleton, &run);
+    let walk_back_bone = viewer::model::match_bones(&skeleton, &walk_back);
+    let run_back_bone = viewer::model::match_bones(&skeleton, &run_back);
     Ok(AnimationSet {
         skeleton: std::sync::Arc::new(skeleton),
-        walk: idle.clone(),
-        walk_bone: idle_bone.clone(),
-        idle,
+        idle: std::sync::Arc::new(idle),
+        walk: std::sync::Arc::new(walk),
+        run: std::sync::Arc::new(run),
+        walk_back: std::sync::Arc::new(walk_back),
+        run_back: std::sync::Arc::new(run_back),
+        strafe_left: std::sync::Arc::new(strafe_left),
+        strafe_right: std::sync::Arc::new(strafe_right),
+        run_strafe_left: std::sync::Arc::new(run_strafe_left),
+        run_strafe_right: std::sync::Arc::new(run_strafe_right),
         idle_bone,
+        walk_bone: walk_bone.clone(),
+        run_bone: run_bone.clone(),
+        walk_back_bone,
+        run_back_bone,
+        strafe_left_bone: walk_bone.clone(),
+        strafe_right_bone: walk_bone.clone(),
+        run_strafe_left_bone: run_bone.clone(),
+        run_strafe_right_bone: run_bone,
     })
 }
 
 /// The skeleton the mannequin stands on unless `OPENHERO_SKELETON` names
 /// another.
 const MANNEQUIN_SKELETON: &str = swtor_world::clips::SKELETON;
+
+/// The clip a moving body plays. `StrafeLeft` and its three siblings are
+/// synthesized from the walk and run clips; the install has no side-step
+/// clip of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Gait {
+    #[default]
+    Idle,
+    Walk,
+    Run,
+    WalkBack,
+    RunBack,
+    StrafeLeft,
+    StrafeRight,
+    RunStrafeLeft,
+    RunStrafeRight,
+}
+
+/// The gaits in the order the locomotion weights use.
+const GAITS: [Gait; 9] = [
+    Gait::Idle,
+    Gait::Walk,
+    Gait::Run,
+    Gait::WalkBack,
+    Gait::RunBack,
+    Gait::StrafeLeft,
+    Gait::StrafeRight,
+    Gait::RunStrafeLeft,
+    Gait::RunStrafeRight,
+];
+
+impl Gait {
+    fn index(self) -> usize {
+        GAITS.iter().position(|g| *g == self).unwrap_or(0)
+    }
+}
+
+/// Only the idle has weight when nothing moves.
+fn idle_weights() -> [f32; 9] {
+    let mut weights = [0.0; 9];
+    weights[Gait::Idle.index()] = 1.0;
+    weights
+}
+
+fn normalize_weights(weights: &mut [f32; 9]) {
+    let sum: f32 = weights.iter().sum();
+    if sum > 1e-6 {
+        for weight in weights.iter_mut() {
+            *weight /= sum;
+        }
+    } else {
+        *weights = idle_weights();
+    }
+}
+
+/// A Morpheme-style 2D blend over the movement direction, with the sprint
+/// toggle blending the walk clips into the run clips. The four direction
+/// weights are the lobes of the angle, so a diagonal moves half forward and
+/// half sideways, and the pose turns half way with it.
+fn locomotion_weights(movement: (f32, f32), facing: f32, sprinting: bool) -> [f32; 9] {
+    use std::f32::consts::TAU;
+    let mut weights = [0.0; 9];
+    if movement == (0.0, 0.0) {
+        weights[Gait::Idle.index()] = 1.0;
+        return weights;
+    }
+    let off = (movement.0.atan2(movement.1) - facing).rem_euclid(TAU);
+    let (sin, cos) = off.sin_cos();
+    let (forward, back) = (cos.max(0.0), (-cos).max(0.0));
+    let (right, left) = (sin.max(0.0), (-sin).max(0.0));
+    let sum = (forward + back + left + right).max(1e-6);
+    let run = if sprinting { 1.0 } else { 0.0 };
+    let walk = 1.0 - run;
+    weights[Gait::Walk.index()] = forward / sum * walk;
+    weights[Gait::Run.index()] = forward / sum * run;
+    weights[Gait::WalkBack.index()] = back / sum * walk;
+    weights[Gait::RunBack.index()] = back / sum * run;
+    weights[Gait::StrafeLeft.index()] = left / sum * walk;
+    weights[Gait::StrafeRight.index()] = right / sum * walk;
+    weights[Gait::RunStrafeLeft.index()] = left / sum * run;
+    weights[Gait::RunStrafeRight.index()] = right / sum * run;
+    weights
+}
 
 /// The clips every stand-in body can play, matched to the game's skeleton
 /// once. Each body shares this set; nothing from the install is stored.
@@ -2057,8 +2521,38 @@ struct AnimationSet {
     skeleton: std::sync::Arc<fmt_swtor::gr2::Model>,
     idle: std::sync::Arc<fmt_swtor::jba::Jba>,
     walk: std::sync::Arc<fmt_swtor::jba::Jba>,
+    run: std::sync::Arc<fmt_swtor::jba::Jba>,
+    walk_back: std::sync::Arc<fmt_swtor::jba::Jba>,
+    run_back: std::sync::Arc<fmt_swtor::jba::Jba>,
+    strafe_left: std::sync::Arc<fmt_swtor::jba::Jba>,
+    strafe_right: std::sync::Arc<fmt_swtor::jba::Jba>,
+    run_strafe_left: std::sync::Arc<fmt_swtor::jba::Jba>,
+    run_strafe_right: std::sync::Arc<fmt_swtor::jba::Jba>,
     idle_bone: Vec<Option<usize>>,
     walk_bone: Vec<Option<usize>>,
+    run_bone: Vec<Option<usize>>,
+    walk_back_bone: Vec<Option<usize>>,
+    run_back_bone: Vec<Option<usize>>,
+    strafe_left_bone: Vec<Option<usize>>,
+    strafe_right_bone: Vec<Option<usize>>,
+    run_strafe_left_bone: Vec<Option<usize>>,
+    run_strafe_right_bone: Vec<Option<usize>>,
+}
+
+impl AnimationSet {
+    fn clip(&self, gait: Gait) -> (&fmt_swtor::jba::Jba, &[Option<usize>]) {
+        match gait {
+            Gait::Idle => (&self.idle, &self.idle_bone),
+            Gait::Walk => (&self.walk, &self.walk_bone),
+            Gait::Run => (&self.run, &self.run_bone),
+            Gait::WalkBack => (&self.walk_back, &self.walk_back_bone),
+            Gait::RunBack => (&self.run_back, &self.run_back_bone),
+            Gait::StrafeLeft => (&self.strafe_left, &self.strafe_left_bone),
+            Gait::StrafeRight => (&self.strafe_right, &self.strafe_right_bone),
+            Gait::RunStrafeLeft => (&self.run_strafe_left, &self.run_strafe_left_bone),
+            Gait::RunStrafeRight => (&self.run_strafe_right, &self.run_strafe_right_bone),
+        }
+    }
 }
 
 /// A look skinned by the GPU: its joint entities, which
@@ -2077,6 +2571,23 @@ struct SkinnedBody {
     body_type: String,
     /// The spawner it stands for, when it is an area NPC.
     spawner: Option<String>,
+    /// The blend weights, in [`GAITS`] order. NPCs hold the idle at 1.
+    weights: [f32; 9],
+    /// Progress through the blended cycle, 0 to 1. The clips are sampled at
+    /// this same fraction of their own length, so their feet stay in step
+    /// while their lengths differ.
+    phase: f32,
+    /// The inverse bind place of every joint: the skeleton's, then the cloth
+    /// particles'. One array serves every piece of the body.
+    inverse_bind: Vec<bevy::math::Mat4>,
+    /// The cloth models this body wears, stepped every frame.
+    cloth: Vec<ClothRun>,
+}
+
+/// One cloth model bound to a body: its simulation and one joint a particle.
+struct ClothRun {
+    sim: swtor_world::cloth::Sim,
+    joints: Vec<Entity>,
 }
 
 /// Gives a new skinned body's pieces their joints and the skeleton's inverse
@@ -2087,7 +2598,7 @@ fn bind_skins(
     mut bindposes: ResMut<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
 ) {
     for body in &bodies {
-        let handle = bindposes.add(viewer::model::inverse_bindposes(&body.set.skeleton));
+        let handle = bindposes.add(body.inverse_bind.clone());
         for piece in &body.pieces {
             commands
                 .entity(*piece)
@@ -2241,11 +2752,80 @@ fn load_face_line(
 /// Pose every skinned piece of a look at the clip clock's own time. The bones
 /// are worked out once a frame and shared, because every piece of a body
 /// hangs from the same skeleton.
+/// The clip-frame world matrices for a posed set of joint transforms.
+fn world_from_transforms(places: &[Transform]) -> Vec<fmt_swtor::gr2::Mat4> {
+    places
+        .iter()
+        .map(|place| {
+            fmt_swtor::gr2::mul(
+                &place.to_matrix().to_cols_array_2d(),
+                &fmt_swtor::gr2::HALF_TURN_Y,
+            )
+        })
+        .collect()
+}
+
+/// Pose a skeleton from a weighted set of clips. Every clip is sampled at the
+/// same fraction of its own length, so a walk and a run stay in step while
+/// their lengths differ. The first clip is the base and each further clip is
+/// blended in with its share of the total, which is the same result as a
+/// normalized weighted blend and keeps every quaternion on its short path.
+fn pose_blended(
+    set: &AnimationSet,
+    weights: &[f32; 9],
+    phase: f32,
+) -> (Vec<Transform>, Vec<fmt_swtor::gr2::Mat4>) {
+    let fallback = idle_weights();
+    let weights = if weights.iter().any(|weight| *weight > 1e-4) {
+        weights
+    } else {
+        &fallback
+    };
+    let mut active = GAITS
+        .iter()
+        .zip(weights)
+        .filter(|(_, weight)| **weight > 1e-4);
+    let Some((gait, _)) = active.next() else {
+        return pose_blended(set, &fallback, phase);
+    };
+    let (clip, bone) = set.clip(*gait);
+    let mut places = viewer::model::joint_transforms(&viewer::model::pose_world(
+        &set.skeleton,
+        clip,
+        bone,
+        phase * clip.length,
+    ));
+    let mut total = weights[gait.index()];
+    for (gait, _) in active {
+        let weight = weights[gait.index()];
+        if weight <= 1e-4 {
+            continue;
+        }
+        let (clip, bone) = set.clip(*gait);
+        let next = viewer::model::joint_transforms(&viewer::model::pose_world(
+            &set.skeleton,
+            clip,
+            bone,
+            phase * clip.length,
+        ));
+        let t = weight / (total + weight);
+        for (place, next) in places.iter_mut().zip(next) {
+            place.translation = place.translation.lerp(next.translation, t);
+            place.rotation = place.rotation.slerp(next.rotation, t);
+            place.scale = place.scale.lerp(next.scale, t);
+        }
+        total += weight;
+    }
+    let world = world_from_transforms(&places);
+    (places, world)
+}
+
 fn animate_skinned_bodies(
     time: Res<Time>,
+    game: Res<Game>,
     mut clock: ResMut<ClipClock>,
     face: Option<Res<FaceLine>>,
-    bodies: Query<(Entity, &SkinnedBody)>,
+    mut bodies: Query<(Entity, &mut SkinnedBody, Option<&Body>)>,
     mut transforms: Query<&mut Transform, Without<SkinnedBody>>,
 ) {
     if bodies.is_empty() {
@@ -2266,38 +2846,94 @@ fn animate_skinned_bodies(
     let speaker = face.as_deref().and_then(|face| face.body);
     // Each body type's skeleton is posed once a frame, and once more for the
     // body that speaks; every body of that type shares the pose.
-    let mut posed: Vec<(*const AnimationSet, bool, Vec<Transform>)> = Vec::new();
-    for (entity, body) in &bodies {
+    let mut posed: Vec<(
+        *const AnimationSet,
+        bool,
+        [u32; 9],
+        u32,
+        Vec<Transform>,
+        Vec<fmt_swtor::gr2::Mat4>,
+    )> = Vec::new();
+    for (entity, mut body, sim) in &mut bodies {
+        let player = sim.is_some_and(|body| body.0 == PLAYER);
+        let target = if player {
+            locomotion_weights(game.movement, game.facing, game.sprinting)
+        } else {
+            idle_weights()
+        };
+        // Morpheme transitions are timed blends; every weight here reaches
+        // its target with the same 0.18 s ease.
+        let k = 1.0 - (-time.delta_secs() / 0.18).exp();
+        for (weight, target) in body.weights.iter_mut().zip(target) {
+            *weight += (target - *weight) * k;
+        }
+        normalize_weights(&mut body.weights);
+        let set = body.set.clone();
+        let length: f32 = GAITS
+            .iter()
+            .zip(&body.weights)
+            .map(|(gait, weight)| weight * set.clip(*gait).0.length)
+            .sum::<f32>()
+            .max(0.001);
+        if player {
+            body.phase = (body.phase + time.delta_secs() / length) % 1.0;
+        } else {
+            body.phase = (clock.phase / length) % 1.0;
+        }
+        let weights = body.weights;
         let speaks = keys.is_some()
             && match speaker {
                 Some(speaker) => speaker == entity,
                 None => body.speaks,
             };
-        let key = (std::sync::Arc::as_ptr(&body.set), speaks);
-        let at = match posed.iter().position(|(s, f, _)| (*s, *f) == key) {
+        let key = (
+            std::sync::Arc::as_ptr(&set),
+            speaks,
+            weights.map(f32::to_bits),
+            body.phase.to_bits(),
+        );
+        let at = match posed
+            .iter()
+            .position(|(s, f, w, t, _, _)| (*s, *f, *w, *t) == key)
+        {
             Some(at) => at,
             None => {
-                let set = &body.set;
-                let seconds = clock.phase % set.idle.length.max(0.001);
-                let world = match (&keys, speaks) {
-                    (Some(keys), true) => viewer::model::pose_world_with_face(
+                let (places, world) = if let (Some(keys), true) =
+                    (&keys, speaks && weights[Gait::Idle.index()] > 0.99)
+                {
+                    let world = viewer::model::pose_world_with_face(
                         &set.skeleton,
                         &set.idle,
                         &set.idle_bone,
-                        seconds,
+                        body.phase * set.idle.length,
                         keys,
-                    ),
-                    _ => {
-                        viewer::model::pose_world(&set.skeleton, &set.idle, &set.idle_bone, seconds)
-                    }
+                    );
+                    (viewer::model::joint_transforms(&world), world)
+                } else {
+                    pose_blended(&set, &weights, body.phase)
                 };
-                posed.push((key.0, key.1, viewer::model::joint_transforms(&world)));
+                posed.push((key.0, key.1, key.2, key.3, places, world));
                 posed.len() - 1
             }
         };
-        for (joint, place) in body.joints.iter().zip(&posed[at].2) {
+        for (joint, place) in body.joints.iter().zip(&posed[at].4) {
             if let Ok(mut transform) = transforms.get_mut(*joint) {
                 *transform = *place;
+            }
+        }
+        // Hair and skirts hang from the same pose: each particle's joint is
+        // placed where its simulation put it, and turned as its parent bone
+        // turned.
+        if !body.cloth.is_empty() {
+            let world = &posed[at].5;
+            let dt = time.delta_secs();
+            for run in &mut body.cloth {
+                run.sim.step(world, dt);
+                for (joint, place) in run.joints.iter().zip(run.sim.joint_places(world)) {
+                    if let Ok(mut transform) = transforms.get_mut(*joint) {
+                        *transform = viewer::model::cloth_joint_transform(&place);
+                    }
+                }
             }
         }
     }
@@ -2403,9 +3039,25 @@ fn load_animations(
     let set = std::sync::Arc::new(AnimationSet {
         skeleton,
         idle,
-        walk,
+        // One clip named for the environment stands in for every gait,
+        // since the environment names only an idle and a walk.
+        walk: walk.clone(),
+        run: walk.clone(),
+        walk_back: walk.clone(),
+        run_back: walk.clone(),
+        strafe_left: walk.clone(),
+        strafe_right: walk.clone(),
+        run_strafe_left: walk.clone(),
+        run_strafe_right: walk,
         idle_bone,
-        walk_bone,
+        walk_bone: walk_bone.clone(),
+        run_bone: walk_bone.clone(),
+        walk_back_bone: walk_bone.clone(),
+        run_back_bone: walk_bone.clone(),
+        strafe_left_bone: walk_bone.clone(),
+        strafe_right_bone: walk_bone.clone(),
+        run_strafe_left_bone: walk_bone.clone(),
+        run_strafe_right_bone: walk_bone,
     });
     commands.insert_resource((*set).clone());
 
@@ -2558,6 +3210,8 @@ fn dressed_standin(
         None => appearance,
     };
     let outfit = viewer::appearance::outfit_for_appearance(&install, &worn);
+    let skin = viewer::appearance::skin_colour(&install, &worn);
+    let dyes = viewer::appearance::garment_dyes(&install, &worn);
     load_face_line(commands, game, &install, &outfit.body_type);
     let source = match look {
         Some(record) => format!(", {} slots from the look", record.slots.len()),
@@ -2588,6 +3242,8 @@ fn dressed_standin(
         &install,
         &outfit,
         set,
+        skin,
+        &dyes,
         &mut library,
         meshes,
         materials,
@@ -2631,6 +3287,15 @@ fn dressed_standin(
         game,
         format!("appearance {name}: {drawn} parts drawn, {skinned} pieces skinned to the clip"),
     );
+    if skin.is_some() || !dyes.is_empty() {
+        say(
+            game,
+            format!(
+                "appearance {name}: skin {skin:?}, {} dyed slot(s)",
+                dyes.len()
+            ),
+        );
+    }
     Some(body)
 }
 
@@ -2798,10 +3463,110 @@ fn attach_animated_body(
     });
 }
 
-/// Only the player uses the walk clip, and only while movement input is
+/// Only the player uses the moving clips, and only while movement input is
 /// active. Area NPCs and the demo mannequin stay idle.
 fn uses_walk_clip(moving: bool, id: Option<EntityId>) -> bool {
     moving && id == Some(PLAYER)
+}
+
+/// A side-step made from a forward clip: the pelvis is yawed a quarter turn
+/// so its leg swing runs across the body, while the torso (a sibling of the
+/// pelvis under `Root`) keeps facing forward. The root sways sideways over
+/// the cycle. `side` is the pelvis yaw in degrees; `sway` is the root's
+/// sideways travel in clip units, where a hundred is about a metre.
+fn strafe_clip(walk: &fmt_swtor::jba::Jba, side: f32, sway: f32) -> fmt_swtor::jba::Jba {
+    use fmt_swtor::math::{Quat, V3};
+    let mut clip = walk.clone();
+    let yaw = Quat::from_axis_degrees(V3::Z, side);
+    let pelvis = clip
+        .bones
+        .iter()
+        .position(|bone| bone.name.as_deref() == Some("Pelvis"));
+    let root = clip
+        .bones
+        .iter()
+        .position(|bone| bone.name.as_deref() == Some("Root"));
+    let Some(pelvis) = pelvis else {
+        return clip;
+    };
+    for frame in 0..clip.frames {
+        let turn = clip.bones[pelvis].rotations[frame];
+        clip.bones[pelvis].rotations[frame] = (yaw * turn).normalized();
+        if let Some(root) = root {
+            let phase = frame as f32 / clip.frames.max(1) as f32 * std::f32::consts::TAU;
+            clip.bones[root].translations[frame].x += sway * phase.sin();
+        }
+    }
+    clip
+}
+
+#[cfg(test)]
+mod gait_tests {
+    use super::*;
+
+    fn weight(weights: [f32; 9], gait: Gait) -> f32 {
+        weights[gait.index()]
+    }
+
+    #[test]
+    fn forward_and_back_weights() {
+        // Facing 0 is +y, so (0, 1) is straight ahead and (0, -1) behind.
+        let walk = locomotion_weights((0.0, 1.0), 0.0, false);
+        assert!((weight(walk, Gait::Walk) - 1.0).abs() < 1e-5);
+        let run = locomotion_weights((0.0, 1.0), 0.0, true);
+        assert!((weight(run, Gait::Run) - 1.0).abs() < 1e-5);
+        let back = locomotion_weights((0.0, -1.0), 0.0, false);
+        assert!((weight(back, Gait::WalkBack) - 1.0).abs() < 1e-5);
+        let run_back = locomotion_weights((0.0, -1.0), 0.0, true);
+        assert!((weight(run_back, Gait::RunBack) - 1.0).abs() < 1e-5);
+        let idle = locomotion_weights((0.0, 0.0), 0.0, true);
+        assert!((weight(idle, Gait::Idle) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sides_and_diagonals_blend() {
+        // Facing +y, moving +x is to the right, and -x is to the left.
+        let right = locomotion_weights((1.0, 0.0), 0.0, false);
+        assert!((weight(right, Gait::StrafeRight) - 1.0).abs() < 1e-5);
+        let left = locomotion_weights((-1.0, 0.0), 0.0, false);
+        assert!((weight(left, Gait::StrafeLeft) - 1.0).abs() < 1e-5);
+        // Facing +x, moving +y is to the player's left.
+        let left = locomotion_weights((0.0, 1.0), std::f32::consts::FRAC_PI_2, false);
+        assert!((weight(left, Gait::StrafeLeft) - 1.0).abs() < 1e-5);
+        // A diagonal is half forward and half sideways.
+        let diagonal = locomotion_weights((1.0, 1.0), 0.0, false);
+        assert!((weight(diagonal, Gait::Walk) - 0.5).abs() < 1e-5);
+        assert!((weight(diagonal, Gait::StrafeRight) - 0.5).abs() < 1e-5);
+        assert!((diagonal.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        let diagonal = locomotion_weights((1.0, 1.0), 0.0, true);
+        assert!((weight(diagonal, Gait::Run) - 0.5).abs() < 1e-5);
+        assert!((weight(diagonal, Gait::RunStrafeRight) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_strafe_yaws_the_lower_body_and_sways_the_root() {
+        use fmt_swtor::jba::{BoneKeys, Jba};
+        use fmt_swtor::math::{Quat, V3};
+        let bone = |name: &str| BoneKeys {
+            name: Some(name.into()),
+            decoding: Default::default(),
+            rotations: vec![Quat::IDENTITY; 3],
+            translations: vec![V3::ZERO; 3],
+            moves: false,
+        };
+        let walk = Jba {
+            length: 2.0 / 30.0,
+            fps: 30.0,
+            frames: 3,
+            bones: vec![bone("Root"), bone("Pelvis")],
+            root_motion: Default::default(),
+        };
+        let strafe = strafe_clip(&walk, 90.0, 12.0);
+        assert!(strafe.bones[1].rotations[0].same_turn(Quat::from_axis_degrees(V3::Z, 90.0), 1e-4));
+        assert_eq!(strafe.bones[0].translations[0].x, 0.0);
+        let expected = 12.0 * (std::f32::consts::TAU / 3.0).sin();
+        assert!((strafe.bones[0].translations[1].x - expected).abs() < 1e-3);
+    }
 }
 
 /// Pose every animated body. The player switches to the walk clip while the
@@ -2933,8 +3698,15 @@ fn setup(
     }
     let capsule = meshes.add(Capsule3d::new(0.35, 1.1));
     let nose = meshes.add(Cuboid::new(0.2, 0.2, 0.4));
+    // `show_area` builds the player's dressed body once the install is open;
+    // the placeholder would otherwise stand in the same place.
+    let dressed_player =
+        area_mode && std::env::var("OPENHERO_PLAYER").is_ok_and(|value| !value.trim().is_empty());
     for u in &game.world.units {
         if area_mode && u.id != PLAYER {
+            continue;
+        }
+        if u.id == PLAYER && dressed_player {
             continue;
         }
         let colour = if !u.hostile {
@@ -3497,6 +4269,17 @@ fn act(g: &mut Game, f: &Frame) {
                 g.queued.push(Intent::Dodge { x, y });
             }
             Action::Jump => g.queued.push(Intent::Jump),
+            Action::Sprint => {
+                g.sprinting = !g.sprinting;
+                g.log.push(
+                    if g.sprinting {
+                        "sprint on"
+                    } else {
+                        "sprint off"
+                    }
+                    .into(),
+                );
+            }
             // In the classic camera the right mouse button orbits; it only
             // blocks in the action camera (Q blocks in both).
             Action::Block if !(g.rig.mode == Mode::Classic && g.orbit) => {
@@ -3661,6 +4444,10 @@ fn step(mut game: ResMut<Game>, mut walk: ResMut<Walk>, time: Res<Time<Fixed>>) 
         g.facing = targeting::face_yaw(to(me.position), to(t.position));
     }
     let jumping = intents.iter().any(|(_, i)| matches!(i, Intent::Jump));
+    // Walking is half the sim's full speed; the sprint toggle uses all of it.
+    if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
+        me.speed = if g.sprinting { 18 } else { 9 };
+    }
     g.world.step(&intents);
     // The sim moves the player in the plane; the area decides how much of
     // that it allows, and where the floor is under the feet.
@@ -3798,6 +4585,7 @@ fn sync(
             &mut Transform,
             &mut Visibility,
             Option<&AnimatedBody>,
+            Option<&SkinnedBody>,
         ),
         Without<MainCamera>,
     >,
@@ -3824,14 +4612,18 @@ fn sync(
     });
     let (eye, look, head) = camera_view(&g.rig, feet, &walk.collision);
     let first_person = head && filming.is_none();
-    for (body, tint, mut t, mut vis, animated) in &mut bodies {
+    for (body, tint, mut t, mut vis, animated, skinned) in &mut bodies {
         let Some(u) = g.world.unit(body.0) else {
             continue;
         };
         // A capsule is centred on the body; a skeleton root stands at the
         // feet, where its joint blocks already carry the height. The player
         // stands where the area's collision puts it.
-        let lift = if animated.is_some() { 0.0 } else { 0.9 };
+        let lift = if animated.is_some() || skinned.is_some() {
+            0.0
+        } else {
+            0.9
+        };
         let at = if u.id == PLAYER {
             feet
         } else {
@@ -3839,7 +4631,9 @@ fn sync(
         };
         t.translation = at + Vec3::Y * lift;
         if u.id == PLAYER {
-            t.rotation = Quat::from_rotation_y(-g.facing);
+            // The character models face +Z in their rest pose, while the
+            // sim's facing and the camera measure forward as -Z.
+            t.rotation = Quat::from_rotation_y(-g.facing + std::f32::consts::PI);
         } else if let Some(goal) = u.target.and_then(|t| g.world.unit(t)) {
             let to = |p: [i32; 3]| p.map(|v| v as f32);
             t.rotation =
@@ -4495,6 +5289,44 @@ fn scripted(
             );
         }
         _ => {}
+    }
+    // `OPENHERO_SHOT_WALK=1`: hold movement away from the camera, so the shot
+    // shows the walk clip and the body stays in front of the boom.
+    if std::env::var("OPENHERO_SHOT_WALK").is_ok_and(|v| v == "1") && shot.frame > 4 {
+        g.movement = (0.0, 1.0);
+    }
+    // `OPENHERO_SHOT_RUN=1`: the same hold with the sprint toggle on, so a
+    // still shows the run clip.
+    if std::env::var("OPENHERO_SHOT_RUN").is_ok_and(|v| v == "1") && shot.frame > 4 {
+        g.sprinting = true;
+        g.movement = (0.0, 1.0);
+    }
+    // `OPENHERO_SHOT_BACK=1`: hold movement toward the camera, which is the
+    // backpedal in the action style. The boom may pull into the head at a
+    // wall, so use a short run.
+    if std::env::var("OPENHERO_SHOT_BACK").is_ok_and(|v| v == "1") && shot.frame > 4 {
+        g.movement = (0.0, -1.0);
+    }
+    // `OPENHERO_SHOT_STRAFE=1`: leave the doorway first, then move to the
+    // right of the camera, where there is room for the action camera's boom.
+    if std::env::var("OPENHERO_SHOT_STRAFE").is_ok_and(|v| v == "1") && shot.frame > 4 {
+        g.movement = if shot.frame < 45 {
+            (0.0, 1.0)
+        } else {
+            (1.0, 0.0)
+        };
+    }
+    // `OPENHERO_SHOT_DIAGONAL=1`: leave the doorway, then move forward and
+    // right at once, the direction only the blended clips can draw.
+    if std::env::var("OPENHERO_SHOT_DIAGONAL").is_ok_and(|v| v == "1") && shot.frame > 4 {
+        g.movement = if shot.frame < 45 {
+            (0.0, 1.0)
+        } else {
+            (
+                std::f32::consts::FRAC_1_SQRT_2,
+                std::f32::consts::FRAC_1_SQRT_2,
+            )
+        };
     }
     // `OPENHERO_SHOT_MENU=1`: show the options screen, cursor on a binding.
     if shot.frame == 410 && std::env::var("OPENHERO_SHOT_MENU").is_ok_and(|v| v == "1") {

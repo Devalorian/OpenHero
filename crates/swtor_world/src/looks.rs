@@ -82,18 +82,21 @@ mod tests {
                     model: 1,
                     material: Some(2),
                     attachments: vec![],
+                    hues: vec![],
                 },
                 Slot {
                     slot: "facepaint".into(),
                     model: 3,
                     material: None,
                     attachments: vec![],
+                    hues: vec![],
                 },
                 Slot {
                     slot: "hair".into(),
                     model: 4,
                     material: None,
                     attachments: vec![],
+                    hues: vec![],
                 },
             ],
         }

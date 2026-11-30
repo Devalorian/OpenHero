@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 pub const SHIP: &str = "ship";
 
 /// A preset key, and the viewer variable it fills.
-pub const VIEWER_KEYS: [(&str, &str); 11] = [
+pub const VIEWER_KEYS: [(&str, &str); 12] = [
     ("area", "OPENHERO_AREA"),
     ("conversation", "OPENHERO_CNV"),
     ("class", "OPENHERO_CLASS"),
@@ -33,6 +33,7 @@ pub const VIEWER_KEYS: [(&str, &str); 11] = [
     ("walk_clip", "OPENHERO_WALK_CLIP"),
     ("names", "OPENHERO_NAMES"),
     ("appearance", "OPENHERO_APPEARANCE"),
+    ("player", "OPENHERO_PLAYER"),
     ("skeleton", "OPENHERO_SKELETON"),
     ("occlusion", "OPENHERO_OCCLUSION"),
     ("clips_32bit", "OPENHERO_CLIPS_32BIT"),
@@ -253,6 +254,10 @@ mod tests {
         assert_eq!(preset.get("quest_step"), Some("11"));
         assert_eq!(
             preset.get("face"),
+            Some("npc.companion.jedi_knight.kira_carsen")
+        );
+        assert_eq!(
+            preset.get("player"),
             Some("npc.companion.jedi_knight.kira_carsen")
         );
         // Named, not hashed: the clips are found through the install's own

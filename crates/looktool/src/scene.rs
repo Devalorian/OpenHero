@@ -173,10 +173,23 @@ pub fn build_with_skin(
         // recolourable material takes them in place of its own palette.
         let dye = dye_of(&part.slot);
         let mut look_for = |group: Option<u32>| -> Look {
-            match chosen_material(group, overrides, default) {
+            let path = chosen_material(group, overrides, default);
+            let mut look = match path {
                 Some(path) => look_of_dyed(install, library, path, dye),
                 None => Look::default(),
+            };
+            // The skin paints the character's own skin map, not a material
+            // the index swaps in: a head's eyes keep their eye texture.
+            if let Some(colour) = skin
+                && SKIN_SLOTS.contains(&part.slot.as_str())
+                && path == default
+            {
+                look.texture = look
+                    .texture
+                    .as_ref()
+                    .map(|map| Arc::new(tinted(map, colour)));
             }
+            look
         };
         // `OPENHERO_PARTS=1` prints what each slot draws and with what, which
         // is the quickest way to see why a piece is missing from the window.
@@ -223,16 +236,6 @@ pub fn build_with_skin(
                         piece.overlay
                     );
                 }
-                let mut piece = piece;
-                if let Some(colour) = skin
-                    && SKIN_SLOTS.contains(&part.slot.as_str())
-                {
-                    piece.look.texture = piece
-                        .look
-                        .texture
-                        .as_ref()
-                        .map(|map| Arc::new(tinted(map, colour)));
-                }
                 scene.add(piece);
                 drawn += 1;
             }
@@ -248,26 +251,9 @@ pub fn build_with_skin(
     scene
 }
 
-/// The material one of a model's groups draws with: the override that names
-/// it, else the short `-1` override for the model's second group, else the
-/// part's own material. Every `.gr2` names its groups `default` and
-/// `defaultMirror`, and `-1` is the second of those: a head keeps its
-/// eyeballs there, and a creature its second skin.
-pub(crate) fn chosen_material<'a>(
-    group: Option<u32>,
-    overrides: &'a [(i32, String)],
-    default: Option<&'a str>,
-) -> Option<&'a str> {
-    group
-        .and_then(|at| overrides.iter().find(|(index, _)| *index == at as i32))
-        .or_else(|| {
-            group
-                .filter(|at| *at == 1)
-                .and_then(|_| overrides.iter().find(|(index, _)| *index < 0))
-        })
-        .map(|(_, path)| path.as_str())
-        .or(default)
-}
+/// The material one of a model's groups draws with. The rule is shared with
+/// the viewer, so both windows draw a look alike.
+pub(crate) use swtor_world::appearance::chosen_material;
 
 /// A model from the install, by path.
 pub fn read_model(install: &Install, path: &str) -> Result<gr2::Model, String> {
@@ -283,38 +269,20 @@ pub fn read_model(install: &Install, path: &str) -> Result<gr2::Model, String> {
 /// skin over it; so are the bare hands.
 const SKIN_SLOTS: [&str; 2] = ["head", "hand"];
 
-/// A colour map scaled so that its average becomes `colour`: the skin a
-/// record's colour slot names, over the neutral map the art ships. Scaling
-/// keeps the map's own work (shading, lips, eyes), which painting it flat
-/// would throw away. [verify] the game shifts hue and saturation rather
-/// than scaling, and how much of the map it counts as skin.
+/// The skin a record's colour slot names, over the neutral map the art
+/// ships. The scaling is [`swtor_world::materials::tinted_skin`]'s, so the
+/// preview and the viewer paint a character the same way.
 fn tinted(map: &Texture, colour: [u8; 3]) -> Texture {
-    let texels = (map.width as usize) * (map.height as usize);
-    let mut rgba = map.rgba.clone();
-    if texels > 0 && map.rgba.len() >= texels * 4 {
-        // The map's own average is the tone the file was painted in, so the
-        // ratio to the chosen colour is the tint.
-        let mut sum = [0u64; 3];
-        for pixel in map.rgba.as_chunks::<4>().0.iter().take(texels) {
-            for axis in 0..3 {
-                sum[axis] += pixel[axis] as u64;
-            }
-        }
-        let mut scale = [1.0f32; 3];
-        for axis in 0..3 {
-            let mean = (sum[axis] as f32 / texels as f32).max(1.0);
-            scale[axis] = (colour[axis] as f32 / mean).clamp(0.2, 5.0);
-        }
-        for pixel in rgba.as_chunks_mut::<4>().0.iter_mut().take(texels) {
-            for axis in 0..3 {
-                pixel[axis] = ((pixel[axis] as f32 * scale[axis]).round()).clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-    Texture {
+    let decoded = Decoded {
         width: map.width,
         height: map.height,
-        rgba,
+        rgba: map.rgba.clone(),
+    };
+    let tinted = swtor_world::materials::tinted_skin(&decoded, colour);
+    Texture {
+        width: tinted.width,
+        height: tinted.height,
+        rgba: tinted.rgba,
     }
 }
 

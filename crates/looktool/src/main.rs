@@ -578,6 +578,7 @@ fn with_edits(
             model: slot.model,
             material: slot.material,
             attachments: slot.attachments.clone(),
+            hues: slot.hues.clone(),
         };
         match appearance
             .slots

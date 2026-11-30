@@ -24,6 +24,41 @@ use crate::palette::{self, Recolour};
 /// with its two hue ids, already turned into the colours the game paints.
 pub type Dye = ([u8; 3], [u8; 3]);
 
+/// A colour map scaled so that its average becomes `colour`: the skin a
+/// record's colour slot names, over the neutral map the art ships. Scaling
+/// keeps the map's own work (shading, lips, eyes), which painting it flat
+/// would throw away. [verify] the game shifts hue and saturation rather than
+/// scaling, and how much of the map it counts as skin.
+pub fn tinted_skin(map: &Decoded, colour: [u8; 3]) -> Decoded {
+    let texels = (map.width as usize) * (map.height as usize);
+    let mut rgba = map.rgba.clone();
+    if texels > 0 && rgba.len() >= texels * 4 {
+        // The map's own average is the tone the file was painted in, so the
+        // ratio to the chosen colour is the tint.
+        let mut sum = [0u64; 3];
+        for pixel in rgba.as_chunks::<4>().0.iter().take(texels) {
+            for axis in 0..3 {
+                sum[axis] += pixel[axis] as u64;
+            }
+        }
+        let mut scale = [1.0f32; 3];
+        for axis in 0..3 {
+            let mean = (sum[axis] as f32 / texels as f32).max(1.0);
+            scale[axis] = (colour[axis] as f32 / mean).clamp(0.2, 5.0);
+        }
+        for pixel in rgba.as_chunks_mut::<4>().0.iter_mut().take(texels) {
+            for axis in 0..3 {
+                pixel[axis] = ((pixel[axis] as f32 * scale[axis]).round()).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Decoded {
+        width: map.width,
+        height: map.height,
+        rgba,
+    }
+}
+
 /// The largest side a prop's texture is decoded at. The game's art goes up
 /// to 4096; 512 is still sharp on a plate a few metres across and is 64
 /// times cheaper to decode, upload and keep.
@@ -1076,6 +1111,23 @@ mod tests {
         );
         assert!(!surface(&files, r"\art\cut").expect("tested").solid());
         assert!(surface(&files, r"\art\missing").is_none());
+    }
+
+    #[test]
+    fn a_skin_tint_paints_a_maps_average_the_chosen_colour() {
+        // A head's map painted in one neutral tone with a dark detail on it:
+        // the tint moves the tone and keeps the detail's contrast.
+        let map = Decoded {
+            width: 2,
+            height: 1,
+            rgba: vec![200, 160, 140, 255, 100, 80, 70, 255],
+        };
+        let tinted = tinted_skin(&map, [136, 115, 108]);
+        // The average was (150, 120, 105), so the scale is about 0.9 and the
+        // dark texel keeps its place below the light one.
+        assert_eq!(tinted.rgba[..4], [181, 153, 144, 255]);
+        assert_eq!(tinted.rgba[4..], [91, 77, 72, 255]);
+        assert_eq!((tinted.width, tinted.height), (2, 1));
     }
 
     #[test]

@@ -19,12 +19,14 @@
 //! | `wwise` | Wwise containers (`.bnk`, `.wem`) | audio streams |
 //! | `jba` | skeletal animations | bone tracks |
 //! | `facefx` | FaceFX lip sync and face graphs | face bone poses, wrinkle weights |
+//! | `clo` | cloth files (`OLCB`): the particle bones a hair or skirt moves on | rest places, parents, strands |
 
 // Readers written: no game data needed to build or test.
 pub mod acb;
 pub mod amx;
 pub mod appearance;
 pub mod area;
+pub mod clo;
 pub mod cnv;
 pub mod dds;
 pub mod facefx;

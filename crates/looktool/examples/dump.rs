@@ -76,6 +76,17 @@ fn main() {
                         eprintln!("  {seen} [{}, {}, {}]", colour[0], colour[1], colour[2]);
                     }
                 }
+                // What the viewer reads from the same record: the skin and
+                // the garment dyes, so a difference from the raw line above
+                // is the viewer's own reading and not the record's.
+                let skin = swtor_world::appearance::skin_colour(&install, &appearance);
+                let dyes = swtor_world::appearance::garment_dyes(&install, &appearance);
+                let mut named: Vec<String> = dyes
+                    .iter()
+                    .map(|(slot, (primary, secondary))| format!("{slot}={primary:?}/{secondary:?}"))
+                    .collect();
+                named.sort();
+                eprintln!("  viewer skin {skin:?}, dyes {named:?}");
                 eprintln!(
                     "  raw slots {:?}",
                     slots

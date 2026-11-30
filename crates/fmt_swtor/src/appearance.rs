@@ -19,8 +19,8 @@
 //! | `appAppearanceSlotModelID` | …1694070055 | model id |
 //! | `appAppearanceSlotMaterialIndex` | …1694070056 | material index, -1 for none |
 //! | `appAppearanceSlotAttachments` | …1694070057 | attachment indices |
-//! | `appAppearanceSlotHuePrimary` | …1694070058 | garment hue [not read yet] |
-//! | `appAppearanceSlotHueSecondary` | …1694070059 | garment hue [not read yet] |
+//! | `appAppearanceSlotHuePrimary` | …1694070058 | the first garment hue |
+//! | `appAppearanceSlotHueSecondary` | …1694070059 | the second garment hue |
 //!
 //! Slot entries may be embedded, or references to `appAppearanceSlot`
 //! objects, so reading takes a [`Names`] lookup: it names a slot type (a
@@ -84,6 +84,11 @@ const SLOT_MODEL: u64 = 4611686031694070055;
 const SLOT_MATERIAL: u64 = 4611686031694070056;
 /// `appAppearanceSlotAttachments`: the attachment indices in a slot.
 const SLOT_ATTACHMENTS: u64 = 4611686031694070057;
+/// `appAppearanceSlotHuePrimary`: the first garment hue in a slot. A hue is
+/// an id in `resources/art/dynamic/garmenthue/index.xml`, not a model.
+const SLOT_HUE_PRIMARY: u64 = 4611686031694070058;
+/// `appAppearanceSlotHueSecondary`: the second garment hue in a slot.
+const SLOT_HUE_SECONDARY: u64 = 4611686031694070059;
 
 /// What reading an appearance needs from the object database: the name of
 /// a referenced object (a slot type, a body type), and for slot entries
@@ -113,6 +118,10 @@ pub struct Slot {
     pub material: Option<u32>,
     /// Attachment indices, resolved through the same index.
     pub attachments: Vec<u32>,
+    /// Garment hue ids, the primary then the secondary. Each is a colour in
+    /// the install's `garmenthue` table, which is what dyes a garment; a
+    /// slot that names one wears that colour twice.
+    pub hues: Vec<u32>,
 }
 
 /// One character's or NPC's look: a body type and its slots. Shared by
@@ -237,11 +246,18 @@ fn read_slot(
         .and_then(list)
         .map(|items| items.iter().filter_map(number).filter_map(u32_of).collect())
         .unwrap_or_default();
+    // A garment keeps its two dye colours beside its attachments. They are
+    // plain numbers naming entries in the `garmenthue` table.
+    let hues = [SLOT_HUE_PRIMARY, SLOT_HUE_SECONDARY]
+        .iter()
+        .filter_map(|id| field(fields, *id).and_then(number).and_then(u32_of))
+        .collect();
     Ok(Some(Slot {
         slot,
         model,
         material,
         attachments,
+        hues,
     }))
 }
 
@@ -505,6 +521,9 @@ fn slot_line(rest: &str) -> Result<Slot, String> {
         model,
         material,
         attachments,
+        // A saved look names meshes, not hues; it wears the colours the
+        // NPC's own record gives the slot.
+        hues: vec![],
     })
 }
 
@@ -1066,6 +1085,8 @@ mod tests {
             field(SLOT_MODEL, Value::Int(1_000_970)),
             field(SLOT_MATERIAL, Value::Int(1_583_915)),
             field(SLOT_ATTACHMENTS, Value::List(vec![Value::Int(12)])),
+            field(SLOT_HUE_PRIMARY, Value::Int(1_000_696)),
+            field(SLOT_HUE_SECONDARY, Value::Int(1_000_701)),
         ])
     }
 
@@ -1086,6 +1107,7 @@ mod tests {
         assert_eq!(head.model, 1_000_970);
         assert_eq!(head.material, Some(1_583_915));
         assert_eq!(head.attachments, [12]);
+        assert_eq!(head.hues, [1_000_696, 1_000_701]);
     }
 
     #[test]
@@ -1232,6 +1254,7 @@ mod tests {
                 model: 1_000_970,
                 material: Some(1_583_915),
                 attachments: vec![3_053_962],
+                hues: vec![],
             }],
         }
     }
@@ -1325,6 +1348,7 @@ mod tests {
                 model: 1,
                 material: None,
                 attachments: vec![7],
+                hues: vec![],
             }],
         };
         let outfit = outfit_from(&a, &[index]);
@@ -1344,6 +1368,7 @@ mod tests {
                 model: 1,
                 material: None,
                 attachments: vec![],
+                hues: vec![],
             }],
         };
         let index = Index::read("resources/art/dynamic/head", HEAD_INDEX).unwrap();
@@ -1385,18 +1410,21 @@ mod tests {
                     model: 5,
                     material: Some(6),
                     attachments: vec![],
+                    hues: vec![],
                 },
                 Slot {
                     slot: "hair".into(),
                     model: 7,
                     material: None,
                     attachments: vec![],
+                    hues: vec![],
                 },
                 Slot {
                     slot: "facepaint".into(),
                     model: 8,
                     material: None,
                     attachments: vec![],
+                    hues: vec![],
                 },
             ],
         };
@@ -1497,24 +1525,28 @@ mod tests {
                     model: 1_000_970,
                     material: Some(1_583_915),
                     attachments: vec![3_053_962],
+                    hues: vec![],
                 },
                 Slot {
                     slot: "skincolor".into(),
                     model: 7,
                     material: None,
                     attachments: vec![],
+                    hues: vec![],
                 },
                 Slot {
                     slot: "chest".into(),
                     model: 4_001,
                     material: Some(77),
                     attachments: vec![],
+                    hues: vec![],
                 },
                 Slot {
                     slot: "legs".into(),
                     model: 9,
                     material: None,
                     attachments: vec![],
+                    hues: vec![],
                 },
             ],
         };

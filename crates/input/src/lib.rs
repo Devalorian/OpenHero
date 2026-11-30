@@ -184,8 +184,9 @@ impl Profile {
     }
 
     /// The classic keyboard and mouse scheme, as SWTOR plays: abilities on
-    /// the number keys, Tab to target. No block, dodge, held attack or
-    /// action camera: SWTOR has none of them (`keyboard_action` adds them).
+    /// the number keys, Tab to target, Shift to toggle running. No block,
+    /// dodge, held attack or action camera: SWTOR has none of them
+    /// (`keyboard_action` adds them).
     pub fn keyboard_mouse() -> Self {
         let mut p = Profile {
             dead_zone: 0.0,
@@ -215,7 +216,8 @@ impl Profile {
             .bind(Source::Key("Escape".into()), none, Action::Menu)
             .bind(Source::Key("KeyM".into()), none, Action::Map)
             .bind(Source::Key("KeyI".into()), none, Action::Inventory)
-            .bind(Source::Key("KeyR".into()), none, Action::Rotation);
+            .bind(Source::Key("KeyR".into()), none, Action::Rotation)
+            .bind(Source::Key("ShiftLeft".into()), none, Action::Sprint);
         p
     }
 
@@ -230,7 +232,9 @@ impl Profile {
             .bind(Source::Key("KeyQ".into()), none, Action::Block)
             .bind(Source::Key("KeyV".into()), none, Action::ToggleActionCamera)
             .bind(Source::Key("AltLeft".into()), none, Action::ShowCursor)
-            .bind(Source::Key("ShiftLeft".into()), none, Action::Dodge);
+            .bind(Source::Key("ShiftLeft".into()), none, Action::Dodge)
+            // Right Shift runs, because Shift is the dodge key here.
+            .bind(Source::Key("ShiftRight".into()), none, Action::Sprint);
         p
     }
 
