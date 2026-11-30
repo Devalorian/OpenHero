@@ -7,8 +7,9 @@
 //! Apply in this window redraws the viewer in front of you.
 //!
 //! A look record names slots and their model, material and attachment
-//! indices. It has no place for the slot's two garment hues, so a dye change
-//! shows in the game after the mod is imported, not here.
+//! indices. The tool's own window draws a garment in the colours the record
+//! names, but this file has room only for the slots, so a dye change shows
+//! in the game once the mod is imported, not in the viewer.
 
 use std::path::{Path, PathBuf};
 
