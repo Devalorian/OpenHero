@@ -26,6 +26,7 @@ been checked against real game files. No game data is in this repository.
 | [SWTOR-Slicers/Granny2-Plug-In-Blender-2.8x](https://github.com/SWTOR-Slicers/Granny2-Plug-In-Blender-2.8x) | GPL-3.0 | how `.gr2` models are laid out (described, never copied) |
 | [UltimaKaosXIII/STE2](https://github.com/UltimaKaosXIII/STE2) | none | how areas, room `.dat` files and heightmaps fit together |
 | [ValkovAzranaeth/UE4_SWTOR_SHADERS.MATERIALS.MF](https://github.com/ValkovAzranaeth/UE4_SWTOR_SHADERS.MATERIALS.MF) | none | how SWTOR's shaders combine their texture maps |
+| [lgdolman/swtor-dx12-emu](https://gitlab.com/lgdolman/swtor-dx12-emu) | none stated | ability and mission field ids, taken as hypotheses and checked on our own install before any is used |
 
 ## Checked against real files
 
@@ -260,6 +261,110 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   starts are silent entry nodes. Astromech companions (T7) use a shared bank and a sound id
   instead, not mapped yet. The viewer voices each node as it is reached.
 
+## Field ids from a co-op server, still to check
+
+[lgdolman/swtor-dx12-emu](https://gitlab.com/lgdolman/swtor-dx12-emu) is a
+Kotlin server for co-op play, written against a patched client, and it states
+no licence. So nothing from it is copied and none of its data is used: its
+field ids are read as hypotheses, and stay hypotheses until `tor gom` has
+shown each one on an install of our own. Its ability and effect ids are in
+`core/cache/fields/PopulationFields.kt`, which declares
+`package swtoremu.core.cache.prototype.fields`, so the directory and the
+package disagree and the file is easy to miss.
+
+The ids the `[verify]` work is short of:
+
+| its name | id | what it does with it |
+|---|---|---|
+| `ablCastingTime` | `0x4000_0000_3d2e_4219` | a cast's length in seconds, times 1000 for milliseconds |
+| `ablChannelingTime` | `0x4000_0000_3d2e_421a` | a channel's length; its channel rule ticks instead of casting |
+| `ablGlobalCooldownTime` | `0x4000_0000_3d2e_41fe` | named, and never read by it |
+| `effGCD` | `0x4000_0006_f87f_166a` | a per-effect GCD in milliseconds, 1500 when the effect names none |
+| `ablTargetRule` | `0x4000_0000_3d2e_4226` | 2 single target, 16 self, 0/9/21 untargeted, ground-targeted, caster-placed area |
+
+In the same two blocks it names `ablMinRange` (`…421f`), `ablCombatMode`
+(`…4227`), `ablCooldownTimerSpecs` (`0x4000_0009_ae2f_555d`), `ablEffectIDs`
+(`0x4000_000a_1d6b_4918`), `effDuration` (`0x4000_0000_2f5d_7053`),
+`effTickInterval` (`…7055`), `effSlotType` (`0x4000_0000_395b_948e`) and
+`effConditions` (`0x4000_0040_f104_0f75`), and two that would answer the
+"which class owns this ability" gap in `swtor_world::abilities`:
+`chrAbilityPackage` (`0x4000_000a_1d72_ea3a`) and `ablPackageAbilitiesList`
+(`0x4000_0009_f478_7f5b`).
+
+Where the two agree, which is most of what we had:
+
+| its name | id | our name in `gom::known` |
+|---|---|---|
+| `ablCooldownTime` | `0x4000_0000_3d2e_41ff` | `cooldown` |
+| `ablForceCost` | `0x4000_0000_3d2e_421c` | `force_cost` |
+| (one of its inline ids) | `0x4000_0000_3d2e_421e` | `action_point_cost` |
+| `ablMaxRange` | `0x4000_0000_3d2e_4220` | `max_range` |
+| `effSubEffects` | `0x4000_0004_e251_d1b2` | `EFFECTS` |
+| `effActions` | `0x4000_0004_e251_d1bb` | `ACTIONS` |
+| `effActionName` | `0x4000_0004_e251_d1cc` | `ACTION_TYPE` |
+| `effStringParams` | `0x4000_0004_e251_d1d4` | `STRING_PARAMS` |
+| `effIntParams` | `0x4000_0004_e251_d1d5` | `INT_PARAMS` |
+| `effFloatParams` | `0x4000_0004_e251_d1d6` | `FLOAT_PARAMS` |
+| its damage action kind | `91` | `ACTION_DAMAGE` |
+| its damage coefficient | `136` | `PARAM_COEFFICIENT` |
+
+Two neighbours agree as well: our `animation` (`…41fd`) sits immediately
+below its `ablGlobalCooldownTime`, and our `self` (`0x4000_0009_ae2f_555c`)
+immediately below its `ablCooldownTimerSpecs`. Ten ids landing in the same two
+runs, plus both neighbours, is the strongest sign the block really is the
+ability record.
+
+**One disagreement: `rank` or `effIndex`.** `0x4000_0000_2efd_c39f` is our
+`rank`, which matched the second number of a variant's name suffix (`/22/7`).
+It is its `effIndex`, an effect's position in its ability's effect list, the
+index a `CallEffect` action names in int param 15. Both readings were worked
+out on real files and only one can be right, unless the field means different
+things on ability and effect records. Settling it: dump an ability record and
+one of its effect records, and see which carries a small integer that matches
+the name suffix and the effect's position in `ablEffectIDs`; then check the
+int param of a `CallEffect` action against the effect it names.
+
+Commands that settle the rest, with `tor` being `target/release/tor` after
+`cargo build --release -p cli`. `gom` decodes every node on each run, so each
+of these takes a while and prints only the record asked for. Types print as
+`type 0x04: Float(1.5)`, and ids we have named get a `(name)` beside them;
+the ones above print bare, which is the point.
+
+```bash
+export OPENHERO_GAME_DIR="/path/to/Star Wars - The Old Republic"
+
+# The known cast and the known channel, by short name:
+#   abl.…/1/1 (id): cooldown …, 1 direct-damage action
+tor ability crushing_darkness
+tor ability force_lightning
+
+# A record's own fields. Expect 400000003d2e4219 … Float(1.5) on the cast and
+# 400000003d2e421a … Float(3.0) on the channel; 3d2e4219 absent or 0 there.
+cast=$(tor ability crushing_darkness | head -1 | sed 's/ (.*//')
+tor gom "$cast" --show "$cast" | grep -E '3d2e4219|3d2e421a|3d2e41fe|3d2e4226'
+
+chan=$(tor ability force_lightning | head -1 | sed 's/ (.*//')
+tor gom "$chan" --show "$chan" | grep -E '3d2e4219|3d2e421a|3d2e41fe|3d2e4226'
+
+# The GCD is on the effect objects: dump the refs under ablEffectIDs, then one
+# of them. Expect 40000006f87f166a … Int(1500) or nothing, and a tick interval
+# on the channel.
+GOM_DEPTH=6 GOM_ITEMS=32 tor gom "$chan" --show "$chan" | grep 4000000a1d6b4918
+tor gom --show <one of those refs> | grep -E '06f87f166a|2f5d7055|2f5d7053'
+
+# The target rule's values: an area ability against a single-target one.
+# Expect 400000003d2e4226 … 2 on the single-target one, 0/9/21 on the area.
+for n in lacerate mortar_volley; do
+    r=$(tor ability "$n" | head -1 | sed 's/ (.*//')
+    tor gom "$r" --show "$r" | grep 3d2e4226
+done
+```
+
+`GOM_DEPTH` and `GOM_ITEMS` matter: effects are nested lists of actions, and
+the defaults (3 deep, 8 items) cut them off. `tor gom --find 1500` finds every
+object holding that integer, which corroborates the GCD in one pass but walks
+the whole install to do it.
+
 ## Appearance and textures: read, not yet checked on an install
 
 `fmt_swtor::appearance` reads an `npp.` appearance spec (a body type and
@@ -319,3 +424,45 @@ because no real `index.xml` has been seen.
 
 Not yet checked: zstd entries (none seen yet; recognised by their first bytes),
 the 64-bit client's archives, and every other format.
+
+## A `tor qst` reader: what it would need
+
+Not in the queue; `docs/DESIGN.md` holds that, and this is only what the
+sources above would let the reader be. Nothing in OpenHero reads the mission
+graph yet: the viewer's quest log is our own `quests.txt`, and `tor cnv` plays
+a conversation without knowing which mission step a line advances.
+
+- **The reader itself is small.** `qst.` records are GOM prototypes like any
+  other, and `tor gom qst.` already dumps them raw through the catalog, so a
+  `qst` report is a typed view over records we decode today. The work is the
+  interpretation, not the container.
+- **The journal key is arithmetic.** A mission's journal key is its prototype
+  id shifted 16 bits, and authored mission-state references use that same
+  value, so an index from state id back to mission costs almost nothing and is
+  the join the rest hangs off.
+- **Prerequisites are a postfix expression** at `0x40000034bc126755` (the
+  conversation side's is `0x40000034bc126754`). Evaluating one needs a name for
+  each predicate; an unnamed predicate has to be reported, not guessed.
+- **Branches, steps and objectives** are nested lists at
+  `0x4000000505a2a6d3`, `…a6d1` and `…a6d0`, each keeping its authored id. A
+  step lists the spawners it enables and disables at `0x4000000a731cd8be`,
+  which joins to what `tor spawners` and phase visibility already read.
+- **Hooks are hashed names.** The hook id at `0x4000004164287098` selects
+  `0xf010b9232b059f92`, the FNV-1a 64 of `ON DEATH`; hashing candidate names
+  the same way would let a report print `ON DEATH` rather than a number, and
+  says how to name the rest.
+- **A line's objective is the other half of the join.** A conversation line's
+  `0x400000416428709a` maps mission ids to objective selectors, and the
+  objective exposes the same selector at `0x4000004164287098`, so `tor cnv`
+  could name the step a line completes. That is a `tor cnv` change as much as a
+  `qst` one.
+- **Output.** `tor qst <name|prefix> [--json]` printing the id, journal key,
+  story order, prerequisite, and branches to steps to objectives with their
+  selectors and spawner changes; `tor qst --check` walking every `qst.` record
+  and reporting what did not resolve, the way `tor cnv --check` does. The
+  reward records (`qstRewardsInfoPrototype`: items, quantities, class gates)
+  can wait, since the engine has no inventory.
+- **What it cannot do yet.** Step and objective text live in the string tables
+  and need the key mapping the other readers use, and none of the ids above has
+  been checked on our install, so the first version should print what it read
+  and refuse to interpret a field it has not seen.
