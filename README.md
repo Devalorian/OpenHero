@@ -83,6 +83,9 @@ run the viewer from its folder:
 ./openhero --demo
 ```
 
+The same zip is published for `windows-x64` (run `openhero.exe`) and
+`macos-arm64`, and each one carries the `tor` command beside `openhero`.
+
 `--demo` plays a captioned tour on its own, looping: SWTOR's own combat
 with the one-button rotation, the opt-in action style with block and
 stagger, and the options screen. With an install (`OPENHERO_GAME_DIR`) it
@@ -175,6 +178,9 @@ cargo test
 OPENHERO_GAME_DIR="/path/to/the/game" cargo run -p cli -- check
 OPENHERO_GAME_DIR="/path/to/the/game" cargo run -p cli -- ls .stb --names hashes.txt
 ```
+
+The toolchain is pinned by `rust-toolchain.toml` (1.98.1 with rustfmt and
+clippy); rustup installs it on the first build.
 
 Before a push, `scripts/ci-local.sh` runs what CI runs — formatting, clippy
 with warnings denied, and every test — and leaves out the viewer's tests where
