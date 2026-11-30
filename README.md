@@ -405,4 +405,5 @@ Some pieces are adapted from [kjk](https://github.com/kjk-engine/kjk) (MIT).
 
 ## Licence
 
-MIT.
+MIT. The third-party work inside a build is listed, with its licence, in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
