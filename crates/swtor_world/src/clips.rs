@@ -241,6 +241,10 @@ pub struct Check {
     pub frames: usize,
     /// Every bone the clip holds.
     pub clip_bones: usize,
+    /// Whether the clip names its bones. The 64-bit client's do not, and the
+    /// names then come from the skeleton's order, which is a guess the file
+    /// cannot confirm.
+    pub named: bool,
     /// The skeleton's bones the clip drives by name.
     pub keyed_bones: usize,
     pub skeleton_bones: usize,
@@ -269,6 +273,14 @@ impl Check {
             "  bones: {} in the clip; {} of the humanoid skeleton's {} are driven by name",
             self.clip_bones, self.keyed_bones, self.skeleton_bones
         ));
+        if !self.named {
+            lines.push(
+                "  the clip stores no bone names, so these are the skeleton's own order: \
+                 its bones match the clip's offsets, but which clip bone is which bone \
+                 has yet to be read from the .mph animation network"
+                    .to_string(),
+            );
+        }
         if self.drives_nothing() {
             lines.push(
                 "  on the skeleton: none of its bones is driven, so this clip does not \
@@ -308,6 +320,7 @@ pub fn inspect(install: &Install, clip_spec: &str, skeleton_spec: &str) -> Resul
         fps: clip.fps,
         frames: clip.frames,
         clip_bones: clip.bones.len(),
+        named: clip.bones.iter().any(|bone| bone.name.is_some()),
         keyed_bones: keyed(&clip, &names),
         skeleton_bones: names.len(),
         loop_turn_degrees,
@@ -321,18 +334,17 @@ pub fn inspect(install: &Install, clip_spec: &str, skeleton_spec: &str) -> Resul
 /// The variable naming a folder of the old 32-bit client's clips.
 ///
 /// The live game's clips are in the 64-bit client's format (`JAWB`, since
-/// game update 7.2.1 in 2023), which the clip reader does not decode yet,
-/// and neither has anyone else. The SWTOR modding community keeps the old
-/// 32-bit clips, laid out as the game's own `anim` folder, and the reader
-/// does decode those. When this is set, a clip the install has only in the
-/// 64-bit format is read from that folder instead. The folder is kept apart
-/// from the game and from the mod folder: it stands in for a decoder that
-/// is still to be written, not for a mod.
+/// game update 7.2.1 in 2023), which `fmt_swtor::jba::read_jawb` decodes. A
+/// file that reader cannot read is still answered from a folder of the old
+/// 32-bit clips, laid out as the game's own `anim` folder. When this is set,
+/// such a clip is read from that folder instead. The folder is kept apart
+/// from the game and from the mod folder, so it stands in for a file that
+/// does not read, not for a mod.
 pub const CLIPS_32BIT_VAR: &str = "OPENHERO_CLIPS_32BIT";
 
 /// Whether a clip file is in the 64-bit client's format.
 pub fn is_64bit(clip: &[u8]) -> bool {
-    clip.starts_with(b"JAWB")
+    fmt_swtor::jba::is_jawb(clip)
 }
 
 /// A clip's file in a folder of 32-bit clips, by its install path
@@ -386,28 +398,27 @@ fn child_ignoring_case(dir: &Path, name: &str) -> Option<PathBuf> {
         .map(|entry| entry.path())
 }
 
-/// A clip's bytes ready for the clip reader. A clip the install has in the
-/// 32-bit format is returned as it is. One it has only in the 64-bit format
-/// is read from the folder of 32-bit clips, when one is set
-/// ([`CLIPS_32BIT_VAR`]); otherwise the error says what to set.
+/// A clip's bytes ready for the clip reader. A clip the reader can read,
+/// in either client's format, is returned as it is. One it cannot read is
+/// read from the folder of 32-bit clips, when one is set ([`CLIPS_32BIT_VAR`]);
+/// otherwise the error says what to set.
 pub fn readable_clip(
     install_bytes: Vec<u8>,
     spec: &str,
     folder: Option<&Path>,
 ) -> Result<Vec<u8>, String> {
-    if !is_64bit(&install_bytes) {
+    if !is_64bit(&install_bytes) || jba::read(&install_bytes).is_ok() {
         return Ok(install_bytes);
     }
     let Some(folder) = folder else {
         return Err(format!(
-            "{spec}: the install has this clip only in the 64-bit client's format, which is not \
-             decoded yet; set {CLIPS_32BIT_VAR} (or `clips_32bit` in a preset) to a folder of the \
-             old 32-bit clips"
+            "{spec}: the install has this clip in a format the reader cannot read; set \
+             {CLIPS_32BIT_VAR} (or `clips_32bit` in a preset) to a folder of the old 32-bit clips"
         ));
     };
     let file = path_in_32bit_folder(folder, spec).ok_or_else(|| {
         format!(
-            "{spec}: the install has this clip only in the 64-bit format, and {} has no 32-bit copy",
+            "{spec}: the install's copy does not read, and {} has no 32-bit copy",
             folder.display()
         )
     })?;
@@ -640,6 +651,7 @@ mod tests {
             fps: 30.0,
             frames: 31,
             clip_bones: 102,
+            named: true,
             keyed_bones: 102,
             skeleton_bones: 137,
             loop_turn_degrees: 0.4,

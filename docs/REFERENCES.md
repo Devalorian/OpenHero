@@ -24,6 +24,7 @@ been checked against real game files. No game data is in this repository.
 | [XentaxWiki: SWTOR Game Object Model](https://wiki.xentax.spektr.name/index.php/SWTOR:_Game_Object_Model) | none stated | the ids and meanings of the appearance fields (`nppBodyType`, `nppAppearanceSlotList`, `appAppearanceSlot*`) |
 | [Microsoft: DDS programming guide](https://learn.microsoft.com/en-us/windows/win32/direct3ddds/dx-graphics-dds-pguide) | n/a (documentation) | the DDS header, and the DXT1/DXT5 block layouts |
 | [SWTOR-Slicers/Granny2-Plug-In-Blender-2.8x](https://github.com/SWTOR-Slicers/Granny2-Plug-In-Blender-2.8x) | GPL-3.0 | how `.gr2` models are laid out (described, never copied) |
+| [joystick1898/SWTOR-Model-Viewer](https://github.com/joystick1898/SWTOR-Model-Viewer) | GPL-3.0 | how the 64-bit client's `JAWB` clips are laid out (`tools/native-jba.mjs`), and that bone names come from `.mph` networks (described, never copied) |
 | [UltimaKaosXIII/STE2](https://github.com/UltimaKaosXIII/STE2) | none | how areas, room `.dat` files and heightmaps fit together |
 | [ValkovAzranaeth/UE4_SWTOR_SHADERS.MATERIALS.MF](https://github.com/ValkovAzranaeth/UE4_SWTOR_SHADERS.MATERIALS.MF) | none | how SWTOR's shaders combine their texture maps |
 | [lgdolman/swtor-dx12-emu](https://gitlab.com/lgdolman/swtor-dx12-emu) | none stated | ability and mission field ids, taken as hypotheses and checked on our own install before any is used |
@@ -171,6 +172,33 @@ Against 30 clips from `swtor_main_anim_humanoid_bmaf_1.tor`:
   don't fit this body. The root (`Bip01`) is a half turn off rest, as the
   importer notes: clips turn characters to face away from the camera.
   `examples/clip_fit` makes these comparisons.
+
+Against four clips from the live 2026 install (`bfnnew`/`bmanew`, walk, run
+and a six-block idle):
+
+- **The 64-bit clips** (`fmt_swtor::jba::read_jawb`, the layout from the
+  SWTOR-Model-Viewer source named above, written out in the module's own
+  words): every one reads to its last byte. The header's rate and frame
+  count, the block table, each block's 32-byte-a-bone counts, the keys and
+  the root's motion section all agree with each other: after the last key
+  of the root's motion there is nothing left, in all four, and the root
+  section's own rate and frame counts equal the header's.
+- **The keys decode to the same values as the old format's**: a 3×16-bit
+  turn about the same base and step, and a 32-bit move, so the decoding
+  table is the same 48 bytes a bone. 102 bones of the `bfnnew` idle give
+  unit quaternions on every frame, and the turn per frame is smooth
+  (median 0.01 degrees).
+- **The space and the unit are the old ones.** A clip bone's first-frame
+  offset, turned into the skeleton's space and divided by 1000, matches a
+  bone of the 140-bone `bfnnew` skeleton within 1 mm for 101 of the clip's
+  102 bones, so the quarter turn about X and the thousandth-of-a-metre unit
+  carry over unchanged.
+- **The bone order is not the skeleton's.** The bones that match sit in a
+  different order from the skeleton's (`RightHip` at the clip's 4th bone,
+  `RootSpine` at the skeleton's), and 38 skeleton bones are left out. The
+  game keeps the order in each folder's `anim_library.mph`, which is not
+  read yet; until it is, names written from the skeleton's order are a
+  guess.
 
 - **String tables (`.stb`)**: a 7-byte header (`01 00 00`, u32 count),
   26-byte entries (u64 id, two bytes, a float, u32 length, u32 offset, the

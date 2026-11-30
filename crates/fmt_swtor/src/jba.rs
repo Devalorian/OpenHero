@@ -36,13 +36,33 @@
 //! (x, y, z) becoming (x, −z, y): the opposite turn. [verify] which one
 //! KJK's body needs before baking for it.
 //!
-//! **The 64-bit client.** The Slicers report that since SWTOR went 64-bit
-//! (game update 7.2.1, March 2023) the files no longer label their bones.
-//! The rest of the layout may or may not have changed. The reader therefore
-//! takes the bone names as optional: when the file ends after the root's
-//! motion, the bones come out unnamed, and [`Jba::name_bones`] names them
-//! from the skeleton's own order. [verify] on a file from the current
-//! client: whether it reads to its end, and in which order its bones are.
+//! **The 64-bit client** (game update 7.2.1, March 2023, and later) writes a
+//! different file: magic `JAWB`, version 2. [`read`] reads both, choosing on
+//! the magic, and the two come out as the same [`Jba`]. The 64-bit file's
+//! layout, checked on real clips (see [`read_jawb`]):
+//!
+//! - A 128-byte header region: the magic and version, the length in seconds
+//!   at `0x10` and the rate at `0x14`, the block count at `0x18`, and the bone
+//!   count at `0x30`.
+//! - At `0x50`, a table of blocks: each block's first frame and a number the
+//!   32-bit client wrote there, which this reader does not need.
+//! - At the next multiple of 128 after that table (the table is counted as
+//!   16 bytes a block), the decodings: the same 48 bytes a bone as above.
+//! - At the next multiple of 128, the blocks. A block starts with sixteen
+//!   bytes, only the first of which is used (its bone count), then 32 bytes a
+//!   bone: how many rotation keys (always the block's frames) and, 16 bytes
+//!   later, how many translation keys (none, or all of them). Each bone's keys
+//!   follow its own entry's place in the file: its rotations, four-byte
+//!   aligned, then its translations.
+//! - After the last block, at the next multiple of 128, the root's motion
+//!   through the clip: its rate at `+8`, the 48 decoding bytes at `+12`, the
+//!   number of turns at `+64` and of moves at `+80`, then the keys.
+//!
+//! The blocks and the root section are aligned relative to a point eight bytes
+//! into the file, which is why every offset above is `8 +` a multiple of 128.
+//! The 64-bit client's files carry no bone names, so every bone comes out
+//! unnamed; [`Jba::name_bones`] names them from the skeleton's own order, which
+//! is the order the game writes them in.
 
 use crate::math::{Quat, V3};
 
@@ -119,6 +139,18 @@ pub struct Decoding {
 }
 
 impl Decoding {
+    /// Whether every number in it is one a decode can use.
+    fn is_finite(&self) -> bool {
+        [
+            self.translation_step,
+            self.translation_base,
+            self.rotation_step,
+            self.rotation_base,
+        ]
+        .iter()
+        .all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
+    }
+
     fn read(b: &mut Bytes) -> Result<Decoding, ReadError> {
         Ok(Decoding {
             translation_step: b.v3()?,
@@ -196,8 +228,26 @@ pub struct Jba {
 pub const FILE_ROOT: &str = "GOD";
 pub const ROOT: &str = "Bip01";
 
-/// Reads a `.jba`.
+/// The magic of the 64-bit client's clips.
+pub const JAWB_MAGIC: &[u8; 4] = b"JAWB";
+/// The version of that format this reader has seen.
+pub const JAWB_VERSION: u32 = 2;
+
+/// Whether a clip is in the 64-bit client's format.
+pub fn is_jawb(file: &[u8]) -> bool {
+    file.starts_with(JAWB_MAGIC)
+}
+
+/// `n` rounded up to a multiple of `to`.
+fn align_at(n: usize, to: usize) -> usize {
+    n.div_ceil(to) * to
+}
+
+/// Reads a `.jba`, in either client's format.
 pub fn read(file: &[u8]) -> Result<Jba, ReadError> {
+    if is_jawb(file) {
+        return read_jawb(file);
+    }
     let mut b = Bytes { data: file, at: 0 };
     if b.u32()? != 0 {
         return Err(ReadError::Bad(
@@ -350,6 +400,219 @@ pub fn read(file: &[u8]) -> Result<Jba, ReadError> {
         bones,
         root_motion: root,
     })
+}
+
+/// Reads the 64-bit client's clip (see the module's notes). Every bone comes
+/// out unnamed, in the order the skeleton holds its bones; the root's motion
+/// through the clip becomes [`Jba::root_motion`].
+pub fn read_jawb(file: &[u8]) -> Result<Jba, ReadError> {
+    let mut b = Bytes { data: file, at: 0 };
+    if b.take(4)? != JAWB_MAGIC {
+        return Err(ReadError::Bad("not a JAWB clip".into()));
+    }
+    let version = b.u32()?;
+    if version != JAWB_VERSION {
+        return Err(ReadError::Bad(format!(
+            "JAWB version {version}, which this reader has not seen"
+        )));
+    }
+    b.take(8)?;
+    let length = b.f32()?;
+    let fps = b.f32()?;
+    let block_count = b.u32()? as usize;
+    b.take(4 + 16)?;
+    let bone_count = b.u32()? as usize;
+    b.take(28)?;
+    if !(length.is_finite() && length >= 0.0 && fps.is_finite() && fps > 0.0 && fps <= 120.0) {
+        return Err(ReadError::Bad(format!(
+            "length {length} at {fps} frames a second"
+        )));
+    }
+    let frames = (length * fps).round() as usize + 1;
+    if block_count == 0 || block_count > 4096 || bone_count == 0 || bone_count > 4096 {
+        return Err(ReadError::Bad(format!(
+            "{block_count} blocks of {bone_count} bones"
+        )));
+    }
+    if frames.saturating_mul(bone_count) > 2_000_000 {
+        return Err(ReadError::Bad(format!(
+            "{frames} frames of {bone_count} bones is more than this reader decodes"
+        )));
+    }
+
+    let mut starts = Vec::with_capacity(block_count);
+    for _ in 0..block_count {
+        let start = b.u32()? as usize;
+        let _written = b.u32()?;
+        starts.push(start);
+    }
+    if starts[0] != 0
+        || starts.windows(2).any(|pair| pair[1] <= pair[0])
+        || starts.iter().any(|start| *start >= frames)
+    {
+        return Err(ReadError::Bad(format!(
+            "{block_count} blocks over {frames} frames do not start in order"
+        )));
+    }
+
+    // The table of decodings: the block table counts 16 bytes a block.
+    b.at = 8 + align_at(72 + 16 * block_count, 128);
+    let mut bones = Vec::with_capacity(bone_count);
+    for _ in 0..bone_count {
+        let decoding = Decoding::read(&mut b)?;
+        if !decoding.is_finite() {
+            return Err(ReadError::Bad(
+                "a bone's decoding is not a number".into(),
+            ));
+        }
+        bones.push(BoneKeys {
+            name: None,
+            decoding,
+            rotations: vec![Quat::IDENTITY; frames],
+            translations: vec![decoding.resting_translation(); frames],
+            moves: false,
+        });
+    }
+
+    let mut pos = 8 + align_at(b.at - 8, 128);
+    for (i, &start) in starts.iter().enumerate() {
+        // A block holds its first frame and every frame up to the next
+        // block's first; the last block stops one frame short of its end.
+        let samples = match starts.get(i + 1) {
+            Some(next) => next - start + 1,
+            None => frames - start,
+        };
+        let at = 8 + align_at(pos - 8, 128);
+        if at > file.len() {
+            return Err(ReadError::Short {
+                at: file.len(),
+                needed: at - file.len(),
+            });
+        }
+        if at > pos && file[pos..at].iter().any(|byte| *byte != 0) {
+            return Err(ReadError::Bad(format!(
+                "block {i} leaves {} bytes of something before it",
+                at - pos
+            )));
+        }
+        b.at = at;
+        let in_block = b.u32()? as usize;
+        if in_block != bone_count {
+            return Err(ReadError::Bad(format!(
+                "block {i} has {in_block} bones, the file {bone_count}"
+            )));
+        }
+        let spare = b.u32()?;
+        if spare != 0 {
+            return Err(ReadError::Bad(format!(
+                "block {i} starts with {spare:#x} rather than zeros"
+            )));
+        }
+        let table = at + 16;
+        for t in 0..bone_count {
+            let (rotations, translations) = descriptors(file, table, t)?;
+            if rotations as usize != samples {
+                return Err(ReadError::Bad(format!(
+                    "block {i} gives bone {t} {rotations} turns over its {samples} frames"
+                )));
+            }
+            if translations != 0 && translations as usize != samples {
+                return Err(ReadError::Bad(format!(
+                    "block {i} gives bone {t} {translations} moves over its {samples} frames"
+                )));
+            }
+        }
+        b.at = table + 32 * bone_count;
+        for (t, bone) in bones.iter_mut().enumerate() {
+            for k in 0..samples {
+                let raw = [b.u16()?, b.u16()?, b.u16()?];
+                bone.rotations[start + k] = bone.decoding.rotation(raw);
+            }
+            b.align(4);
+            let (_, translations) = descriptors(file, table, t)?;
+            if translations != 0 {
+                bone.moves = true;
+                for k in 0..samples {
+                    let raw = b.u32()?;
+                    bone.translations[start + k] = bone.decoding.translation(raw);
+                }
+            }
+        }
+        pos = b.at;
+    }
+
+    // The root's own motion through the clip.
+    let world = 8 + align_at(pos - 8, 128);
+    if world > file.len() {
+        return Err(ReadError::Short {
+            at: file.len(),
+            needed: world - file.len(),
+        });
+    }
+    if world > pos && file[pos..world].iter().any(|byte| *byte != 0) {
+        return Err(ReadError::Bad(
+            "something sits between the last block and the root's motion".into(),
+        ));
+    }
+    b.at = world;
+    b.take(8)?;
+    let root_fps = b.f32()?;
+    let decoding = Decoding::read(&mut b)?;
+    b.take(4)?;
+    let rotation_count = b.u32()? as usize;
+    b.take(12)?;
+    let translation_count = b.u32()? as usize;
+    b.take(12)?;
+    if rotation_count > frames * 4 || translation_count > frames * 4 {
+        return Err(ReadError::Bad(format!(
+            "root motion of {rotation_count} turns and {translation_count} moves"
+        )));
+    }
+    let mut root = RootMotion {
+        fps: root_fps,
+        rotations: Vec::with_capacity(rotation_count),
+        translations: Vec::with_capacity(translation_count),
+    };
+    for _ in 0..rotation_count {
+        root.rotations
+            .push(decoding.rotation([b.u16()?, b.u16()?, b.u16()?]));
+    }
+    b.align(4);
+    for _ in 0..translation_count {
+        root.translations.push(decoding.translation(b.u32()?));
+    }
+
+    Ok(Jba {
+        length,
+        fps,
+        frames,
+        bones,
+        root_motion: root,
+    })
+}
+
+/// A bone's two counts in a 64-bit block: its rotation keys at `+0` and its
+/// translation keys 16 bytes later.
+fn descriptors(file: &[u8], table: usize, bone: usize) -> Result<(u32, u32), ReadError> {
+    let at = table + 32 * bone;
+    let word = |at: usize| -> Result<u32, ReadError> {
+        match file.get(at..at + 4) {
+            Some(bytes) => Ok(u32::from_le_bytes(bytes.try_into().unwrap())),
+            None => Err(ReadError::Short {
+                at,
+                needed: at + 4 - file.len(),
+            }),
+        }
+    };
+    let rotations = word(at)?;
+    for spare in [4, 8, 12, 20, 24, 28] {
+        if word(at + spare)? != 0 {
+            return Err(ReadError::Bad(format!(
+                "bone {bone}'s counts are not laid out as this reader reads them"
+            )));
+        }
+    }
+    Ok((rotations, word(at + 16)?))
 }
 
 fn read_names(file: &[u8], start: usize) -> Result<Vec<String>, ReadError> {
@@ -885,5 +1148,185 @@ mod tests {
         let bones = sample_bones(4);
         let file = write(0.2, 15.0, &[0], &bones, Some(&["GOD", "fc_jaw"]));
         assert!(matches!(read(&file[..200]), Err(ReadError::Short { .. })));
+    }
+
+    /// The frames a block of a 64-bit clip holds: its first up to the next
+    /// block's first, both included, and the last one short of the clip's end.
+    fn block_frames(starts: &[usize], i: usize, frames: usize) -> usize {
+        match starts.get(i + 1) {
+            Some(next) => next - starts[i] + 1,
+            None => frames - starts[i],
+        }
+    }
+
+    /// A file in the 64-bit client's layout, the way [`read_jawb`] reads it.
+    fn write_jawb(length: f32, fps: f32, starts: &[usize], bones: &[Raw], root: &Raw) -> Vec<u8> {
+        let frames = (length * fps).round() as usize + 1;
+        let mut bodies = Vec::new();
+        for i in 0..starts.len() {
+            let n = block_frames(starts, i, frames);
+            let from = starts[i];
+            let mut body = Vec::new();
+            body.extend((bones.len() as u32).to_le_bytes());
+            body.extend([0u8; 12]);
+            for bone in bones {
+                body.extend((n as u32).to_le_bytes());
+                body.extend([0u8; 12]);
+                body.extend((if bone.translations.is_some() { n as u32 } else { 0 }).to_le_bytes());
+                body.extend([0u8; 12]);
+            }
+            for bone in bones {
+                for raw in &bone.rotations[from..from + n] {
+                    for part in raw {
+                        body.extend(part.to_le_bytes());
+                    }
+                }
+                pad(&mut body, 4);
+                if let Some(t) = &bone.translations {
+                    for raw in &t[from..from + n] {
+                        body.extend(raw.to_le_bytes());
+                    }
+                }
+            }
+            bodies.push(body);
+        }
+
+        let mut out = Vec::new();
+        out.extend(JAWB_MAGIC);
+        out.extend(JAWB_VERSION.to_le_bytes());
+        out.extend([0u8; 8]);
+        out.extend(length.to_le_bytes());
+        out.extend(fps.to_le_bytes());
+        out.extend((starts.len() as u32).to_le_bytes());
+        out.extend([0u8; 4 + 16]);
+        out.extend((bones.len() as u32).to_le_bytes());
+        out.extend([0u8; 28]);
+        assert_eq!(out.len(), 0x50);
+        for start in starts {
+            out.extend((*start as u32).to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+        }
+        let align = |out: &mut Vec<u8>| {
+            while out.len() < 8 + (out.len() - 8).div_ceil(128) * 128 {
+                out.push(0);
+            }
+        };
+        // The table counts 16 bytes a block, whether or not it uses them.
+        while out.len() < 8 + (72 + 16 * starts.len()).div_ceil(128) * 128 {
+            out.push(0);
+        }
+        for bone in bones {
+            let d = bone.decoding;
+            put_v3(&mut out, d.translation_step);
+            put_v3(&mut out, d.translation_base);
+            put_v3(&mut out, d.rotation_step);
+            put_v3(&mut out, d.rotation_base);
+        }
+        for body in &bodies {
+            align(&mut out);
+            out.extend(body);
+        }
+
+        // The root's motion: its own decoding and its keys, one a frame.
+        align(&mut out);
+        out.extend([0u8; 8]);
+        out.extend(fps.to_le_bytes());
+        let d = root.decoding;
+        put_v3(&mut out, d.translation_step);
+        put_v3(&mut out, d.translation_base);
+        put_v3(&mut out, d.rotation_step);
+        put_v3(&mut out, d.rotation_base);
+        out.extend(0u32.to_le_bytes());
+        out.extend((frames as u32).to_le_bytes());
+        out.extend([0u8; 12]);
+        out.extend((if root.translations.is_some() { frames as u32 } else { 0 }).to_le_bytes());
+        out.extend([0u8; 12]);
+        for raw in &root.rotations[..frames] {
+            for part in raw {
+                out.extend(part.to_le_bytes());
+            }
+        }
+        pad(&mut out, 4);
+        if let Some(t) = &root.translations {
+            for raw in &t[..frames] {
+                out.extend(raw.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn reads_a_64_bit_clip() {
+        // 0.4 s at 15 fps: 7 frames, in blocks from frames 0 and 3.
+        let bones = sample_bones(7);
+        let root = Raw {
+            decoding: decoding(),
+            rotations: bones[0].rotations.clone(),
+            translations: bones[0].translations.clone(),
+        };
+        let file = write_jawb(0.4, 15.0, &[0, 3], &bones, &root);
+        let clip = read(&file).unwrap();
+        assert_eq!(clip.frames, 7);
+        assert_eq!(clip.bones.len(), 2);
+        // The 64-bit client writes no names; the order is all there is.
+        assert!(clip.bones.iter().all(|bone| bone.name.is_none()));
+        for frame in 0..7 {
+            let want = Quat::from_axis_degrees(V3::Y, 10.0 * frame as f32);
+            assert!(
+                clip.bones[0].rotations[frame].same_turn(want, 1e-5),
+                "frame {frame}"
+            );
+            assert!(close_v3(
+                clip.bones[0].translations[frame],
+                V3::new(0.1 * frame as f32, 0.2, 0.0),
+                1e-4
+            ));
+        }
+        assert!(clip.bones[0].moves && !clip.bones[1].moves);
+        // A bone with no keys stands at base + max raw × step.
+        assert!(close_v3(
+            clip.bones[1].translations[4],
+            V3::new(19.47, 19.47, 9.23),
+            1e-3
+        ));
+        assert!(close(clip.root_motion.fps, 15.0, 1e-6));
+        assert_eq!(clip.root_motion.rotations.len(), 7);
+        assert!(close(clip.root_motion.translations[6].x, 0.6, 1e-5));
+    }
+
+    #[test]
+    fn a_64_bit_clip_names_its_bones_from_the_skeleton() {
+        let bones = sample_bones(4);
+        let root = Raw {
+            decoding: decoding(),
+            rotations: bones[0].rotations.clone(),
+            translations: None,
+        };
+        let file = write_jawb(0.2, 15.0, &[0], &bones, &root);
+        let mut clip = read(&file).unwrap();
+        assert!(clip.bones.iter().all(|bone| bone.name.is_none()));
+        clip.name_bones(&["Bip01", "fc_jaw"]);
+        assert_eq!(clip.bones[1].name.as_deref(), Some("fc_jaw"));
+    }
+
+    #[test]
+    fn a_64_bit_clip_that_is_cut_is_refused() {
+        let bones = sample_bones(4);
+        let root = Raw {
+            decoding: decoding(),
+            rotations: bones[0].rotations.clone(),
+            translations: None,
+        };
+        let file = write_jawb(0.2, 15.0, &[0], &bones, &root);
+        for cut in [8, 0x60, 0x200, file.len() - 8] {
+            assert!(
+                read(&file[..cut]).is_err(),
+                "{cut} bytes should not read"
+            );
+        }
+        // A version this reader has not seen is refused rather than guessed at.
+        let mut newer = file.clone();
+        newer[4..8].copy_from_slice(&3u32.to_le_bytes());
+        assert!(matches!(read(&newer), Err(ReadError::Bad(_))));
     }
 }

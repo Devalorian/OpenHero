@@ -21,9 +21,13 @@ fn main() {
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        let Ok(clip) = fmt_swtor::jba::read(&bytes) else {
+        let Ok(mut clip) = fmt_swtor::jba::read(&bytes) else {
             continue;
         };
+        // The 64-bit client's clips carry no bone names; the game writes them
+        // in the skeleton's own order, which is how the viewer names them.
+        let names: Vec<&str> = skel.skeleton.iter().map(|b| b.name.as_str()).collect();
+        clip.name_bones(&names);
         let pose = clip.pose_at(0.0);
         let near = near_rest(&skel, &clip);
         let (mut matched, mut unmatched, mut ratios) = (0, vec![], vec![]);
