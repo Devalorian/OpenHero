@@ -1,6 +1,6 @@
 # OpenHero
 
-An open-source engine in Rust for games built on **HeroEngine**. 
+An open-source engine in Rust for games built on **HeroEngine**.
 
 It reads straight from the game's files for everything it possibly can.  Edge cases may require limited extraction, but, like.. MMOs aren't small, and ideally nobody should have to double up on a hundred gigabyte game.
 
