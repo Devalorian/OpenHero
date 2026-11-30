@@ -119,9 +119,9 @@ Against `swtor_main_systemgenerated_gom_1.tor` (whole) and samples of
   only which number matches which term.
 - **Not yet known**: field and class names (not in the client files; the
   schema knows fields only by id and type), what each field means, the
-  header ids, prototypes' field layout, and `pth` objects. Jedipedia's File
-  Reader shows objects' fields with names, so it is the reference for
-  meanings, looked up by hand.
+  header ids, and `pth` objects. Jedipedia's File Reader shows objects'
+  fields with names, so it is the reference for meanings, looked up by
+  hand.
 
 Against the Jedi Knight ship (area 4611686051284476033, in
 `swtor_main_areadat_b_1.tor`), with STE2's reading of room files as a
