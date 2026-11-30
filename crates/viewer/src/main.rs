@@ -1644,6 +1644,7 @@ fn attach_outfit(
         spawner: who.1.map(str::to_string),
         weights: idle_weights(),
         phase: 0.0,
+        aim: 0.0,
         inverse_bind,
         cloth,
     });
@@ -2577,6 +2578,8 @@ struct SkinnedBody {
     /// this same fraction of their own length, so their feet stay in step
     /// while their lengths differ.
     phase: f32,
+    /// The chest's turn from the body's facing, in radians, eased over time.
+    aim: f32,
     /// The inverse bind place of every joint: the skeleton's, then the cloth
     /// particles'. One array serves every piece of the body.
     inverse_bind: Vec<bevy::math::Mat4>,
@@ -2752,6 +2755,103 @@ fn load_face_line(
 /// Pose every skinned piece of a look at the clip clock's own time. The bones
 /// are worked out once a frame and shared, because every piece of a body
 /// hangs from the same skeleton.
+/// How far the chest can turn from the body's facing, in radians.
+const AIM_LIMIT: f32 = std::f32::consts::PI / 3.0;
+
+/// The spine bones the aim twist is shared between, with each one's share of
+/// the turn. The pelvis and the legs are left alone, which is what lets the
+/// legs keep their locomotion while the chest faces a target.
+const AIM_CHAIN: [(&str, f32); 6] = [
+    ("LowerBack", 0.10),
+    ("Chest", 0.20),
+    ("Chest1", 0.20),
+    ("Chest2", 0.20),
+    ("Neck", 0.20),
+    ("Neck1", 0.10),
+];
+
+/// `OPENHERO_AIM=<degrees>`: forces the player's chest turn, so the layer can
+/// be seen without a hostile target. Positive turns the chest to the body's
+/// left in the viewer's axes.
+fn forced_aim() -> Option<f32> {
+    static AIM: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *AIM.get_or_init(|| {
+        std::env::var("OPENHERO_AIM")
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok())
+            .map(f32::to_radians)
+    })
+}
+
+/// The chest turn for a target at `want` when the body faces `facing`, both
+/// in sim yaw. The body root turns by `-facing`, so a chest turn toward the
+/// target is the negative of the target's offset. The turn is capped so a
+/// target behind the player does not spin the chest round.
+fn aim_offset(want: f32, facing: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let off = (want - facing + PI).rem_euclid(TAU) - PI;
+    -off.clamp(-AIM_LIMIT, AIM_LIMIT)
+}
+
+/// The yaw the player's chest wants, relative to the direction the body
+/// faces, as a Bevy turn about +Y. The action camera's soft target wins,
+/// then the classic camera's tab target, then the camera's own yaw.
+fn aim_twist(g: &Game) -> f32 {
+    let Some(me) = g.world.unit(PLAYER) else {
+        return 0.0;
+    };
+    let target = g.soft.current.or(me.target);
+    let want = match target.and_then(|t| g.world.unit(t)) {
+        Some(u) => targeting::face_yaw(me.position.map(|v| v as f32), u.position.map(|v| v as f32)),
+        None if g.rig.mode == Mode::Action => g.rig.yaw,
+        None => return 0.0,
+    };
+    aim_offset(want, g.facing)
+}
+
+fn is_descendant(skeleton: &fmt_swtor::gr2::Model, mut bone: usize, ancestor: usize) -> bool {
+    loop {
+        if bone == ancestor {
+            return true;
+        }
+        match skeleton.skeleton.get(bone).and_then(|b| b.parent) {
+            Some(parent) => bone = parent as usize,
+            None => return false,
+        }
+    }
+}
+
+/// Turns the spine chain about each bone's own joint, so the chest and head
+/// face `yaw` while the pelvis keeps the locomotion's facing. The joint
+/// transforms are flat under the body root, so turning a world transform and
+/// its descendants is the whole operation.
+fn aim_transforms(skeleton: &fmt_swtor::gr2::Model, places: &mut [Transform], yaw: f32) {
+    if yaw.abs() < 1e-5 {
+        return;
+    }
+    for (name, share) in AIM_CHAIN {
+        let Some(index) = skeleton
+            .skeleton
+            .iter()
+            .position(|bone| bone.name.eq_ignore_ascii_case(name))
+        else {
+            continue;
+        };
+        if index >= places.len() {
+            continue;
+        }
+        let pivot = places[index].translation;
+        let turn = Quat::from_rotation_y(yaw * share);
+        for (joint, place) in places.iter_mut().enumerate() {
+            if !is_descendant(skeleton, joint, index) {
+                continue;
+            }
+            place.translation = pivot + turn * (place.translation - pivot);
+            place.rotation = turn * place.rotation;
+        }
+    }
+}
+
 /// The clip-frame world matrices for a posed set of joint transforms.
 fn world_from_transforms(places: &[Transform]) -> Vec<fmt_swtor::gr2::Mat4> {
     places
@@ -2770,10 +2870,12 @@ fn world_from_transforms(places: &[Transform]) -> Vec<fmt_swtor::gr2::Mat4> {
 /// their lengths differ. The first clip is the base and each further clip is
 /// blended in with its share of the total, which is the same result as a
 /// normalized weighted blend and keeps every quaternion on its short path.
+/// `aim` turns the spine chain on top of the blend and never moves the legs.
 fn pose_blended(
     set: &AnimationSet,
     weights: &[f32; 9],
     phase: f32,
+    aim: f32,
 ) -> (Vec<Transform>, Vec<fmt_swtor::gr2::Mat4>) {
     let fallback = idle_weights();
     let weights = if weights.iter().any(|weight| *weight > 1e-4) {
@@ -2786,7 +2888,7 @@ fn pose_blended(
         .zip(weights)
         .filter(|(_, weight)| **weight > 1e-4);
     let Some((gait, _)) = active.next() else {
-        return pose_blended(set, &fallback, phase);
+        return pose_blended(set, &fallback, phase, aim);
     };
     let (clip, bone) = set.clip(*gait);
     let mut places = viewer::model::joint_transforms(&viewer::model::pose_world(
@@ -2816,6 +2918,7 @@ fn pose_blended(
         }
         total += weight;
     }
+    aim_transforms(&set.skeleton, &mut places, aim);
     let world = world_from_transforms(&places);
     (places, world)
 }
@@ -2851,6 +2954,7 @@ fn animate_skinned_bodies(
         bool,
         [u32; 9],
         u32,
+        u32,
         Vec<Transform>,
         Vec<fmt_swtor::gr2::Mat4>,
     )> = Vec::new();
@@ -2868,6 +2972,12 @@ fn animate_skinned_bodies(
             *weight += (target - *weight) * k;
         }
         normalize_weights(&mut body.weights);
+        let aim = if player {
+            forced_aim().unwrap_or_else(|| aim_twist(&game))
+        } else {
+            0.0
+        };
+        body.aim += (aim - body.aim) * (1.0 - (-time.delta_secs() / 0.12).exp());
         let set = body.set.clone();
         let length: f32 = GAITS
             .iter()
@@ -2891,10 +3001,11 @@ fn animate_skinned_bodies(
             speaks,
             weights.map(f32::to_bits),
             body.phase.to_bits(),
+            body.aim.to_bits(),
         );
         let at = match posed
             .iter()
-            .position(|(s, f, w, t, _, _)| (*s, *f, *w, *t) == key)
+            .position(|(s, f, w, t, a, _, _)| (*s, *f, *w, *t, *a) == key)
         {
             Some(at) => at,
             None => {
@@ -2908,15 +3019,18 @@ fn animate_skinned_bodies(
                         body.phase * set.idle.length,
                         keys,
                     );
-                    (viewer::model::joint_transforms(&world), world)
+                    let mut places = viewer::model::joint_transforms(&world);
+                    aim_transforms(&set.skeleton, &mut places, body.aim);
+                    let world = world_from_transforms(&places);
+                    (places, world)
                 } else {
-                    pose_blended(&set, &weights, body.phase)
+                    pose_blended(&set, &weights, body.phase, body.aim)
                 };
-                posed.push((key.0, key.1, key.2, key.3, places, world));
+                posed.push((key.0, key.1, key.2, key.3, key.4, places, world));
                 posed.len() - 1
             }
         };
-        for (joint, place) in body.joints.iter().zip(&posed[at].4) {
+        for (joint, place) in body.joints.iter().zip(&posed[at].5) {
             if let Ok(mut transform) = transforms.get_mut(*joint) {
                 *transform = *place;
             }
@@ -2925,7 +3039,7 @@ fn animate_skinned_bodies(
         // placed where its simulation put it, and turned as its parent bone
         // turned.
         if !body.cloth.is_empty() {
-            let world = &posed[at].5;
+            let world = &posed[at].6;
             let dt = time.delta_secs();
             for run in &mut body.cloth {
                 run.sim.step(world, dt);
@@ -2947,8 +3061,10 @@ struct AnimatedBody {
     /// One entry a skeleton joint, `None` for a joint that gets no block
     /// (see [`shows_a_block`]).
     bones: Vec<Option<Entity>>,
+    /// The idle and walk weights, in that order.
+    weights: [f32; 2],
+    /// Progress through the blended cycle, 0 to 1.
     phase: f32,
-    walking: bool,
 }
 
 /// `OPENHERO_CLIP` (or `OPENHERO_IDLE_CLIP` / `OPENHERO_WALK_CLIP`): loads
@@ -3458,8 +3574,8 @@ fn attach_animated_body(
     commands.entity(root).insert(AnimatedBody {
         set,
         bones,
+        weights: [1.0, 0.0],
         phase: 0.0,
-        walking: false,
     });
 }
 
@@ -3544,6 +3660,63 @@ mod gait_tests {
     }
 
     #[test]
+    fn aim_turns_toward_a_target_on_either_side() {
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_3};
+        // A target to the right is a negative chest turn, capped at 60 deg.
+        assert!((aim_offset(FRAC_PI_2, 0.0) + FRAC_PI_3).abs() < 1e-5);
+        // A target to the left is the positive mirror.
+        assert!((aim_offset(-FRAC_PI_2, 0.0) - FRAC_PI_3).abs() < 1e-5);
+        // A target behind is capped rather than turned all the way round;
+        // straight behind has no side, so either sign is a full cap.
+        assert!((aim_offset(std::f32::consts::PI, 0.0).abs() - FRAC_PI_3).abs() < 1e-5);
+        assert!((aim_offset(0.9 * std::f32::consts::PI, 0.0) + FRAC_PI_3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn aim_turns_the_spine_and_leaves_the_pelvis() {
+        use fmt_swtor::gr2::{Bone, Kind, Model};
+        let skeleton = Model {
+            kind: Kind::Skeleton,
+            bounds: Default::default(),
+            meshes: vec![],
+            materials: vec![],
+            skeleton: vec![
+                Bone {
+                    name: "LowerBack".into(),
+                    parent: None,
+                    local: Default::default(),
+                    inverse_bind: Default::default(),
+                },
+                Bone {
+                    name: "Head".into(),
+                    parent: Some(0),
+                    local: Default::default(),
+                    inverse_bind: Default::default(),
+                },
+                Bone {
+                    name: "Pelvis".into(),
+                    parent: None,
+                    local: Default::default(),
+                    inverse_bind: Default::default(),
+                },
+            ],
+            attachments: vec![],
+        };
+        let mut places = vec![
+            Transform::from_xyz(0.0, 0.0, 0.0),
+            Transform::from_xyz(0.0, 0.0, 2.0),
+            Transform::from_xyz(0.0, 0.0, 1.0),
+        ];
+        aim_transforms(&skeleton, &mut places, std::f32::consts::FRAC_PI_2);
+        // LowerBack keeps 0.10 of the turn and Head hangs under it.
+        let turn = std::f32::consts::FRAC_PI_2 * 0.10;
+        assert!((places[1].translation.x - 2.0 * turn.sin()).abs() < 1e-4);
+        assert!(places[1].translation.z > 1.9);
+        // The pelvis is not in the chain, so it does not move.
+        assert_eq!(places[2].translation, Vec3::new(0.0, 0.0, 1.0));
+    }
+
+    #[test]
     fn a_strafe_yaws_the_lower_body_and_sways_the_root() {
         use fmt_swtor::jba::{BoneKeys, Jba};
         use fmt_swtor::math::{Quat, V3};
@@ -3571,42 +3744,77 @@ mod gait_tests {
 
 /// Pose every animated body. The player switches to the walk clip while the
 /// sim is moving; the demo mannequin and area NPCs stay idle.
+fn posed_mannequin(
+    posed: &mut Vec<(*const fmt_swtor::jba::Jba, u32, Vec<Vec3>)>,
+    skeleton: &fmt_swtor::gr2::Model,
+    clip: &fmt_swtor::jba::Jba,
+    clip_bone: &[Option<usize>],
+    seconds: f32,
+) -> usize {
+    let key = (clip as *const fmt_swtor::jba::Jba, seconds.to_bits());
+    if let Some(at) = posed.iter().position(|(c, p, _)| (*c, *p) == key) {
+        return at;
+    }
+    let joints = viewer::model::mannequin_joints(skeleton, clip, clip_bone, seconds);
+    posed.push((key.0, key.1, joints));
+    posed.len() - 1
+}
+
 fn animate_bodies(
     time: Res<Time>,
     game: Res<Game>,
     mut bodies: Query<(&mut AnimatedBody, Option<&Body>)>,
     mut transforms: Query<&mut Transform, Without<AnimatedBody>>,
 ) {
+    let dt = time.delta_secs();
     let moving = game.movement != (0.0, 0.0);
-    // Bodies that play the same clip at the same moment share one pose. Every
-    // NPC starts its idle together, so on the ship about 40 bodies are posed
-    // once a frame instead of 40 times.
+    // Bodies that play the same clip at the same moment share one pose, so
+    // the mannequin and a placeholder player do not pose the same clip twice.
     let mut posed: Vec<(*const fmt_swtor::jba::Jba, u32, Vec<Vec3>)> = Vec::new();
     for (mut body, sim) in &mut bodies {
-        let walking = uses_walk_clip(moving, sim.map(|b| b.0));
-        if walking != body.walking {
-            body.walking = walking;
-            body.phase = 0.0;
-        }
-        let set = body.set.clone();
-        let (clip, clip_bone) = if body.walking {
-            (&set.walk, &set.walk_bone)
+        let target = if uses_walk_clip(moving, sim.map(|b| b.0)) {
+            1.0
         } else {
-            (&set.idle, &set.idle_bone)
+            0.0
         };
-        let length = clip.length.max(0.001);
-        body.phase = (body.phase + time.delta_secs()) % length;
-        let key = (std::sync::Arc::as_ptr(clip), body.phase.to_bits());
-        let at = match posed.iter().position(|(c, p, _)| (*c, *p) == key) {
-            Some(at) => at,
-            None => {
-                let joints =
-                    viewer::model::mannequin_joints(&set.skeleton, clip, clip_bone, body.phase);
-                posed.push((key.0, key.1, joints));
-                posed.len() - 1
-            }
+        // The same 0.18 s ease and normalized phase the skinned bodies use.
+        let k = 1.0 - (-dt / 0.18).exp();
+        body.weights[0] += (1.0 - target - body.weights[0]) * k;
+        body.weights[1] += (target - body.weights[1]) * k;
+        let sum = body.weights[0] + body.weights[1];
+        if sum > 1e-6 {
+            body.weights = [body.weights[0] / sum, body.weights[1] / sum];
+        } else {
+            body.weights = if target > 0.5 { [0.0, 1.0] } else { [1.0, 0.0] };
+        }
+        let weights = body.weights;
+        let set = body.set.clone();
+        let length = (weights[0] * set.idle.length + weights[1] * set.walk.length).max(0.001);
+        body.phase = (body.phase + dt / length) % 1.0;
+        let idle_at = posed_mannequin(
+            &mut posed,
+            &set.skeleton,
+            &set.idle,
+            &set.idle_bone,
+            body.phase * set.idle.length,
+        );
+        let walk_at = (weights[1] > 1e-4).then(|| {
+            posed_mannequin(
+                &mut posed,
+                &set.skeleton,
+                &set.walk,
+                &set.walk_bone,
+                body.phase * set.walk.length,
+            )
+        });
+        let joints: Vec<Vec3> = if let Some(walk_at) = walk_at {
+            (0..set.skeleton.skeleton.len())
+                .map(|i| posed[idle_at].2[i].lerp(posed[walk_at].2[i], weights[1]))
+                .collect()
+        } else {
+            posed[idle_at].2.clone()
         };
-        for (entity, at) in body.bones.iter().zip(&posed[at].2) {
+        for (entity, at) in body.bones.iter().zip(&joints) {
             if let Some(entity) = entity
                 && let Ok(mut transform) = transforms.get_mut(*entity)
             {

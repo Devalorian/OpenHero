@@ -172,6 +172,13 @@ seconds. In the classic camera the character turns to face the way it moves,
 so only the action camera strafes. Backward movement in the action camera
 plays the backward clip.
 
+The chest turns on top of the movement. It aims at the action camera's soft
+target, or at the classic camera's tab target, and otherwise follows the
+camera's yaw. The turn is shared down the spine and stops at 60 degrees, so
+the legs can keep strafing while the shoulders face the target. The mannequin
+and the placeholder player use the same idle and walk blend, and the area
+NPCs share the skinned blend path.
+
 A settings file saved before the Sprint row existed keeps its old bindings.
 Open Options and bind Sprint once if Shift does nothing.
 
@@ -376,7 +383,7 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_SKELETON` | The skeleton the clips are played on, instead of the built-in one. |
 | `OPENHERO_OCCLUSION=1` | Turns the occlusion pass on (`1`, `on`, `true` or `yes`). It is off by default, and every prop then draws and is decoded as the area is built. |
 | `OPENHERO_MODEL` | A `.gr2` model (a path or a 16-hex hash) to show on a stand, checker-textured. |
-| `OPENHERO_SHOT` | A PNG path: run a short scripted fight, save a screenshot and exit. `OPENHERO_SHOT_ACTION=1` uses the action style, `OPENHERO_SHOT_MENU=1` leaves the options screen open at the end, `OPENHERO_SHOT_WALK=1` holds the player walking away from the camera, `OPENHERO_SHOT_RUN=1` does the same with the sprint toggle on, `OPENHERO_SHOT_BACK=1` holds the player moving toward the camera for the backward clip, `OPENHERO_SHOT_STRAFE=1` walks out of the doorway and then strafes right, and `OPENHERO_SHOT_DIAGONAL=1` walks out and then moves forward and right at once. |
+| `OPENHERO_SHOT` | A PNG path: run a short scripted fight, save a screenshot and exit. `OPENHERO_SHOT_ACTION=1` uses the action style, `OPENHERO_SHOT_MENU=1` leaves the options screen open at the end, `OPENHERO_SHOT_WALK=1` holds the player walking away from the camera, `OPENHERO_SHOT_RUN=1` does the same with the sprint toggle on, `OPENHERO_SHOT_BACK=1` holds the player moving toward the camera for the backward clip, `OPENHERO_SHOT_STRAFE=1` walks out of the doorway and then strafes right, and `OPENHERO_SHOT_DIAGONAL=1` walks out and then moves forward and right at once. `OPENHERO_AIM=<degrees>` forces the player's chest turn, for seeing the aim layer without a hostile target. |
 
 ## Mods: the override folder
 
