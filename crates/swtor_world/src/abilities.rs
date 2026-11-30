@@ -463,4 +463,98 @@ mod tests {
         assert_eq!(as_heal.heal[0].coefficient, 1.8);
         assert!(as_heal.damage.is_empty());
     }
+
+    /// A `.node` file: the prototype header `prototype::read` expects, then a
+    /// field stream. Built here, so the test needs no game data.
+    fn node_file(id: u64, name: &str, stream: &[u8]) -> Vec<u8> {
+        let mut out = b"PROT\x02\x00\x05\x00".to_vec();
+        out.extend_from_slice(&id.to_le_bytes());
+        let name = format!("{name}\0");
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&[0u8; fmt_swtor::gom::prototype::FIELDS_AFTER_NAME]);
+        out.extend_from_slice(stream);
+        out
+    }
+
+    /// A stored number: the lead byte saying how many bytes follow, then the
+    /// magnitude big-endian (`gom::fields`' own encoding).
+    fn stored(value: u64) -> Vec<u8> {
+        let bytes = value.to_be_bytes();
+        let first = bytes.iter().position(|b| *b != 0).unwrap_or(7);
+        let body = &bytes[first..];
+        let mut out = vec![0xc8 + (body.len() as u8 - 1)];
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Class 64, then each `(id, type, value bytes)` field in id order, with
+    /// the ids stored as the gaps between them.
+    fn stream(fields: &[(u64, u8, Vec<u8>)]) -> Vec<u8> {
+        let mut out = vec![0x40, fields.len() as u8];
+        let mut last = 0u64;
+        for (id, kind, value) in fields {
+            out.extend(stored(id - last));
+            out.push(*kind);
+            out.extend(value.iter().copied());
+            last = *id;
+        }
+        out
+    }
+
+    #[test]
+    fn an_object_id_reads_the_record_it_names_whatever_its_kind() {
+        // The GCD id, on a record that is not an ability: the shape
+        // `tor ability <effect id> --fields` is pointed at.
+        let gcd = 0x4000_0006_f87f_166a;
+        let record = node_file(
+            gcd,
+            "eff.test.gcd",
+            &stream(&[
+                (COOLDOWN, 4, 12.0f32.to_le_bytes().to_vec()),
+                (gcd, 2, stored(1500)),
+            ]),
+        );
+        // Where `fields_and_name_by_id` looks when the id is not a bucket's.
+        let path = format!("/resources/systemgenerated/prototypes/{gcd}.node");
+        let dir = std::env::temp_dir().join(format!("openhero-by-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Assets")).unwrap();
+        std::fs::write(
+            dir.join("Assets/main_test_1.tor"),
+            tor_vfs::myp::build(&[(tor_vfs::hash::file_hash(&path), &record, false)]),
+        )
+        .unwrap();
+        let mut install = tor_vfs::Install::open(&dir).unwrap();
+        install.set_override_dir(None);
+        let catalog = PrototypeCatalog::with_abilities(&install);
+
+        // A 16-hex spec is an id, and any record the install names answers to
+        // one: this is the path the reader takes for an effect id.
+        let found = find(&install, &catalog, &format!("{gcd:016x}")).unwrap();
+        assert_eq!(found.name, "eff.test.gcd");
+        // Its fields were decoded, not just its name: the id we know reaches
+        // the ability numbers, and the one we do not is there for `--fields`.
+        assert_eq!(found.numbers.cooldown_seconds, Some(12.0));
+        let (_, fields) = catalog.fields_and_name_by_id(&install, gcd).unwrap();
+        assert!(
+            fields
+                .fields
+                .iter()
+                .any(|f| f.id == gcd && f.value == Value::Int(1500)),
+            "{fields:?}"
+        );
+        // `--fields` then reads the record by the name the id gave it, which
+        // the catalog's walk of the install indexed.
+        let by_name = catalog.fields_by_name(&install, "eff.test.gcd").unwrap();
+        assert!(
+            by_name
+                .fields
+                .iter()
+                .any(|f| f.id == gcd && f.value == Value::Int(1500)),
+            "{by_name:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

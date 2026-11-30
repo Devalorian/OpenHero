@@ -224,6 +224,15 @@ fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool, wi
         );
         return;
     }
+    if !a.name.starts_with("abl.") {
+        // An id names any record kind: an `eff.` row, a table, a spawner. Say
+        // what it is instead of reporting the ability facts it cannot have.
+        println!("{}: not an ability record", a.name);
+        if print_actions || with_fields {
+            record_fields(install, &catalog, &a.name, print_actions, with_fields);
+        }
+        return;
+    }
     let mut facts: Vec<String> = Vec::new();
     match a.cooldown_ms() {
         Some(ms) => facts.push(format!("cooldown {} s", ms as f32 / 1000.0)),
@@ -264,36 +273,7 @@ fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool, wi
         },
     }
     if print_actions || with_fields {
-        match catalog.fields_by_name(install, &a.name) {
-            Ok(fields) => {
-                if with_fields {
-                    // The record as stored: every id beside its type and value,
-                    // so a guessed field is checked on one ability, not on a
-                    // walk of the whole GOM.
-                    for line in field_lines(&a.name, None, &fields) {
-                        println!("{line}");
-                    }
-                }
-                if print_actions {
-                    // Every action the rank holds, whatever it does, with its
-                    // type and parameters: a healing or over-time action's type
-                    // is found by reading an ability that does that, then named
-                    // in `ActionKinds`.
-                    for (kind, count) in fmt_swtor::gom::known::action_types(&fields.fields) {
-                        println!("  action type {kind}: {count}");
-                    }
-                    for action in fmt_swtor::gom::known::actions(&fields.fields) {
-                        let params: Vec<String> = action
-                            .floats
-                            .iter()
-                            .map(|(key, value)| format!("{key}={value}"))
-                            .collect();
-                        println!("    type {}: {}", action.kind, params.join(" "));
-                    }
-                }
-            }
-            Err(error) => eprintln!("{error}"),
-        }
+        record_fields(install, &catalog, &a.name, print_actions, with_fields);
     }
 }
 
@@ -1565,6 +1545,47 @@ fn limit(var: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// A record's own fields and actions, by name: what `--fields` and `--actions`
+/// print, for an ability or for any other record an id named.
+fn record_fields(
+    install: &Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    name: &str,
+    print_actions: bool,
+    with_fields: bool,
+) {
+    match catalog.fields_by_name(install, name) {
+        Ok(fields) => {
+            if with_fields {
+                // The record as stored: every id beside its type and value, so
+                // a guessed field is checked on one record, not on a walk of
+                // the whole GOM.
+                for line in field_lines(name, None, &fields) {
+                    println!("{line}");
+                }
+            }
+            if print_actions {
+                // Every action the rank holds, whatever it does, with its type
+                // and parameters: a healing or over-time action's type is found
+                // by reading an ability that does that, then named in
+                // `ActionKinds`.
+                for (kind, count) in fmt_swtor::gom::known::action_types(&fields.fields) {
+                    println!("  action type {kind}: {count}");
+                }
+                for action in fmt_swtor::gom::known::actions(&fields.fields) {
+                    let params: Vec<String> = action
+                        .floats
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}"))
+                        .collect();
+                    println!("    type {}: {}", action.kind, params.join(" "));
+                }
+            }
+        }
+        Err(error) => eprintln!("{error}"),
+    }
+}
+
 /// A record's fields, one line each: the header, then every field with its id,
 /// type and value, indented by depth. An id `known::name` has worked out gets
 /// its name beside it; one that has not prints bare, which is how a field is
@@ -2139,6 +2160,29 @@ mod tests {
             mod_files(0, 3).as_deref(),
             Some("0 record overlays, 3 look files"),
             "a look-only mod is reported too"
+        );
+    }
+
+    #[test]
+    fn a_non_ability_record_prints_its_fields_too() {
+        use fmt_swtor::gom::fields::{Field, Fields, Value};
+        // An effect record read by its id: `--fields` prints it the same way,
+        // with no ability summary invented for it.
+        let fields = Fields {
+            header_ids: vec![],
+            class: 64,
+            fields: vec![Field {
+                id: 0x4000_0006_f87f_166a,
+                kind: 2,
+                value: Value::Int(1500),
+            }],
+        };
+        let lines = super::field_lines("eff.test.gcd", None, &fields);
+        assert_eq!(lines[0], "eff.test.gcd, class value 64:");
+        assert!(
+            lines[1].contains("40000006f87f166a type 0x02: Int(1500)"),
+            "{}",
+            lines[1]
         );
     }
 

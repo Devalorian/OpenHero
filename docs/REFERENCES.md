@@ -329,9 +329,12 @@ Commands that settle the rest, with `tor` being `target/release/tor` after
 record's fields as stored, id, type and value, so an id is checked on the
 ability that should hold it rather than on a `tor gom` walk of the whole GOM.
 Types print as `type 0x04: Float(1.5)`, and an id we have named gets a
-`(name)` beside it; the ones above print bare, which is the point. Only the
-effect object at the end still needs `gom`, which `tor ability` does not
-reach.
+`(name)` beside it; the ones above print bare, which is the point.
+
+The id can be any record's, not only an ability's: the catalog keeps every
+named object by id, whatever its kind, so an effect record is read the same
+way. `tor ability` says `not an ability record` for one rather than report
+ability numbers it cannot have, and prints its fields all the same.
 
 ```bash
 export OPENHERO_GAME_DIR="/path/to/Star Wars - The Old Republic"
@@ -347,10 +350,10 @@ tor ability crushing_darkness --fields | grep -E '3d2e4219|3d2e421a|3d2e41fe|3d2
 tor ability force_lightning --fields | grep -E '3d2e4219|3d2e421a|3d2e41fe|3d2e4226'
 
 # The GCD is on the effect objects: take the refs under ablEffectIDs from
-# those lines, then read one of them. Expect 40000006f87f166a … Int(1500) or
-# nothing, and a tick interval on the channel.
+# those lines, then read one of them by that same 16-hex id. Expect
+# 40000006f87f166a … Int(1500) or nothing, and a tick interval on the channel.
 tor ability force_lightning --fields | grep 4000000a1d6b4918
-tor gom --show <one of those refs> | grep -E '06f87f166a|2f5d7055|2f5d7053'
+tor ability <one of those refs> --fields | grep -E '06f87f166a|2f5d7055|2f5d7053'
 
 # The target rule's values: an area ability against a single-target one.
 # Expect 400000003d2e4226 … 2 on the single-target one, 0/9/21 on the area.
@@ -362,7 +365,8 @@ done
 `GOM_DEPTH` and `GOM_ITEMS` matter for both readers: effects are nested lists
 of actions, and the defaults (3 deep, 8 items) cut them off. `tor gom --find
 1500` finds every object holding that integer, which corroborates the GCD in
-one pass but walks the whole install to do it.
+one pass but walks the whole install to do it; an effect read by id is the
+cheap check, `gom` the cross-check.
 
 ## Appearance and textures: read, not yet checked on an install
 
