@@ -6,7 +6,8 @@
 //! the viewer understands fill its own `OPENHERO_*` variables, and a variable
 //! the run already sets wins over the file, so a one-off change stays a
 //! prefix away. The other keys are the headless probes' (`tor probe`): `face`
-//! names the head to ask `tor face` about.
+//! names the head to ask `tor face` about, and `outfit` the record whose whole
+//! look it assembles (the face's, when it is not set).
 //!
 //! The ship demo is [`SHIP`]: the Republic ship's area, the droid's
 //! conversation, the Jedi Knight class, and the quest step that starts that
@@ -37,7 +38,7 @@ pub const VIEWER_KEYS: [(&str, &str); 10] = [
 ];
 
 /// Keys only the headless probes read.
-pub const PROBE_KEYS: [&str; 1] = ["face"];
+pub const PROBE_KEYS: [&str; 2] = ["face", "outfit"];
 
 /// Where a demo's preset lives, from the repository's root.
 pub fn path(name: &str) -> PathBuf {
@@ -192,6 +193,15 @@ mod tests {
             errors[2].contains("line 4") && errors[2].contains("`area` is set twice"),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn the_probe_keys_are_accepted() {
+        // `data/demo/ship.txt` tells a reader to name one with an `outfit`
+        // line, so the parser has to know the key.
+        let preset = Preset::parse("face npc.droid\noutfit npc.droid\n").unwrap();
+        assert_eq!(preset.get("face"), Some("npc.droid"));
+        assert_eq!(preset.get("outfit"), Some("npc.droid"));
     }
 
     #[test]
