@@ -439,8 +439,11 @@ them, and removed by deleting it. What an override holds is the same
 format: `fmt_swtor::appearance::Record`, text with a `body` line, a `slot`
 line per slot and `remove` lines, applied over a base so it names only what
 it changes. Ties into sections 14 (the editor's
-output is the override folder) and 15 (the same appearance and dye
-tools).
+output is the override folder) and 15 (the same appearance and dye tools).
+The record format itself, and the `look` line that names one in a package,
+are read today (`docs/MODS.md` §4.5, `swtor_world::looks::apply`); what
+waits is the editor above, and the record reader that wears a look at run
+time.
 
 ## 18. Later: a companion screen that is a place, not a list
 
