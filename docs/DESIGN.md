@@ -691,8 +691,9 @@ Recorded for later: telegraphs (§7), a KOTOR-style tactical mode (§8),
 enhanced character models (§9), importing SWTOR's interface layouts (§5),
 a shared world state across characters (§10), consolidated abilities in the
 action and KOTOR styles (§16), a Dragon Age-style companion screen (§18),
-the mod package layer — `mod.txt` manifests, record overlays and `data/`
-patches over the override folder (§6, `docs/MODS.md`).
+the mod layer's unfinished half — applying record overlays and `data/`
+patches over the override folder (§6, `docs/MODS.md`), whose manifests, load
+order, fingerprints and look files are read already.
 
 ## Vertical slices
 

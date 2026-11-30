@@ -57,12 +57,13 @@ and is not counted as finished until someone has looked:
 | 4 | **One fight on the Esseles** | ~30% | Not started as a slice. The ground it needs is there: the deterministic sim, `sim::resolve` as SWTOR rolls attacks, and abilities' cooldowns, costs, range and direct damage read from the game's own objects as they are asked for (`swtor_world::abilities`, `tor ability`). The rest of the numbers come from the install as well. The per-level standard damage and healing tables are read at the level an ability is trainable at — the `/<level>/<rank>` suffix of its own name, not the attacker's level — and the game's damage, healing, bonus-damage and bonus-healing formulas turn a character's ratings into the sheet they take (`swtor_prep::stats`), which the sim's own heal path reads: a heal comes from that formula and the sheet's bonus healing, crits on the caster's chance with their surge, never misses and is never shielded, and can be cast on the caster with no reach or on an ally but not an enemy (`sim::Heal`); alacrity shortens the global cooldown in the tenth-of-a-second steps the published thresholds imply; an over-time total divides exactly across its ticks; and a healer's threat is half the healing, split over the fight (`swtor_prep::combat`). `tor combat` prints all of it from your install, every key of each table included, and with an ability named it prints each key's numbers at the level that ability trains at, so the one guess left — which key an attacker uses — can be settled against one tooltip. The sim's abilities are built from that data now (`swtor_world::combat::definition`): a record's cooldown, cost and range, its damage at the level it trains at, and its heal's share and standard health, with the cast time, global cooldown and interruptibility still settings because no field names them. `tor combat <ability> --definition` prints the built `sim::AbilityDef` from your install, and the encounter's arena is started: `swtor_world::encounter` places the player and the encounter's combatants in a `sim::World`, every ability built from the records each one fights with. An area's own spawners now post its enemies (`swtor_world::encounter::from_spawners`): each creature spawner's rows give its `npc.` record, and its anchor becomes the combatant's position in the sim's own space; `tor arena <area id> [--json]` prints those postings from your install — and where the player enters — with whatever could not be read. Both sides now come from the install: `encounter::from_area` puts the player at the area's own arrival point, in the sim's space. Left: the encounter's own plan — hit points, stats and ability lists are still the plan, as no field names them yet ([verify]). |
 | 5 | **The whole Esseles, then the Black Talon** | 0% | Not started; it sits on the four slices above. |
 
-Next up, in the order [`docs/DESIGN.md`](docs/DESIGN.md#queue) gives:
-an encounter and its arena on the sim's abilities, which are now built from
-the game's own numbers. The standard damage and healing tables, a
-character's bonus damage and healing, the alacrity tiers, damage over time
-and threat are read; which standard-damage table key an attacker uses is
-left as a setting checked against your install.
+Next up, in the order [`docs/DESIGN.md`](docs/DESIGN.md#queue) gives: the
+encounter's own plan — an NPC's hit points, stats and ability list from its
+records — on top of an arena that already posts a fight's combatants from an
+area's own spawners. The standard damage and healing tables, a character's
+bonus damage and healing, the alacrity tiers, damage over time and threat
+are read; which standard-damage table key an attacker uses is left as a
+setting checked against your install.
 
 | Classic camera, tab target | Action camera, reticle target |
 |---|---|
