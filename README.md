@@ -165,8 +165,11 @@ Both devices work at once; the on-screen help follows whichever you touched
 last.
 
 **Options** (Esc, or Menu on the pad): combat style, mouse sensitivity, stick look speed
-and dead zone, invert look, and rebinding: pick a row and press the new key
-or button (hold the left trigger first for a pad chord). Settings are saved
+and dead zone, invert look, how conversation subtitles are drawn (above the
+reply wheel or at the bottom, their size, the backing's opacity and the
+speaker's colour), rebinding: pick a row and press the new key or button
+(hold the left trigger first for a pad chord), and one row that puts the
+controls back to their defaults. Settings are saved
 as editable text files in OpenHero's settings folder (`OPENHERO_SETTINGS`,
 else `%APPDATA%\OpenHero\settings`, `~/Library/Application Support/OpenHero/settings`,
 or `$XDG_DATA_HOME/OpenHero/settings` — or `~/.local/share/OpenHero/settings`
