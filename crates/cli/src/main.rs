@@ -3,6 +3,8 @@
 //! reader — area, lighting, materials, occlusion, spawners, arena, walk,
 //! terrain, outfit, palette, ability, combat, conversation, face — so each
 //! guess is settled on the game's own files before the viewer draws it.
+//! `tor --help` lists every command, and `tor <command> --help` prints that
+//! command's line alone.
 //! The viewer is its own binary (`openhero`, crate `viewer`).
 
 mod arena;
@@ -28,6 +30,20 @@ fn usage_text() -> &'static str {
     "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor lights <area id> [--json]     (what the area's files carry for lighting: its settings text, its rooms' properties, its models' texture coordinate sets and the material inputs not read yet)\n  tor lights --areas [--names dict.txt] [--json] (the same across every area the install names, each finding once with the areas it appears in; reads model material names only)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or a sweep round and up and down; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor arena <area id> [--json]      (where the player enters, and the enemies its spawners post: each spawner, its npc record and anchor, with what could not be read)\n  tor walk <area id> [--steps n] [--heading deg] [--stride m] [--json] (the capsule walks from the arrival point; where it ends up; no window)\n  tor terrain <area id> [--tiles] [--json] (the area's heightmap tiles decoded and placed: samples, triangles, heights and world box; no window)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor outfit <npc.…|npp.…> [--json] (the whole look a record assembles to: each slot's mesh and material from its own art/dynamic index; no window)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor ability <abl.…|short name|id> [--json] [--actions] (one ability's cooldown, costs, range, animation and damage, from your install; --actions prints every effect action's type and parameters)\n  tor combat [<abl.…|short name|id>] [--level n] [--bonus n] [--json] [--definition] (the install's standard damage and healing tables, the key each attacker reads and the alacrity tiers; with an ability, its range and every table key at the level it trains at, so a tooltip settles the key; --definition prints the sim::AbilityDef built from it)\n  tor companions [--json] [--lang en-us] (the companion records your install names, with their on-screen names)\n  tor motions [--json] [--all] (every animation your install's abilities name, the abilities that play it and the motion bound to it)\n  tor clip <clip.jba|hash|find:name> [--skeleton <skeleton.gr2|hash>] [--json] [--names dict.txt] (a clip's length and rate, how many of the humanoid skeleton's bones it drives, and whether its last frame comes back to its first; no window)\n  tor probe [<area id>] [--preset data/demo/ship.txt] [--cnv <name>] [--out dir] [--names dict.txt] (a session's headless checks in one go: the area, its lighting, materials, an occlusion sweep, the walk, its spawners and coverage, its palette, and the preset's conversation, head and whole look; each report written to <dir>, with the clips the demo will play and its command in index.json; no window)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor face <npc.… | head.gr2 | actor.fxa | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path] [--json] (a head's fc_* bones and the actor's bones it lacks; loose files need no install)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
 }
 
+/// The usage lines that describe one command, for `tor <command> --help`:
+/// `lights` and `palette` have more than one shape, so a command may take
+/// several lines.
+fn command_usage(command: &str) -> Vec<&'static str> {
+    usage_text()
+        .lines()
+        .filter(|line| {
+            line.strip_prefix("  tor ")
+                .is_some_and(|rest| rest.split(' ').next() == Some(command))
+        })
+        .map(|line| line.trim_start())
+        .collect()
+}
+
 /// Print the usage after a bad command line, on stderr, and exit 2.
 fn usage() -> ! {
     eprintln!("{}", usage_text());
@@ -38,7 +54,10 @@ fn usage() -> ! {
 /// flags beside the commands it prints.
 fn help() -> ! {
     println!("{}", usage_text());
-    println!("\ntor --help or -h prints this; tor --version or -V prints the version.");
+    println!(
+        "\ntor --help or -h prints this; tor <command> --help prints that command's line;\n\
+         tor --version or -V prints the version."
+    );
     std::process::exit(0)
 }
 
@@ -761,6 +780,19 @@ fn mod_files(overlays: usize, looks: usize) -> Option<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `tor <command> --help`: that command's own line, rather than reading the
+    // flag as the id the command takes.
+    if let Some(command) = args.first()
+        && args.iter().skip(1).any(|a| a == "--help" || a == "-h")
+    {
+        let lines = command_usage(command);
+        if !lines.is_empty() {
+            for line in &lines {
+                println!("{line}");
+            }
+            std::process::exit(0);
+        }
+    }
     let flag = |f: &str| {
         args.iter()
             .position(|a| a == f)
@@ -2078,6 +2110,24 @@ mod tests {
             mod_files(0, 3).as_deref(),
             Some("0 record overlays, 3 look files"),
             "a look-only mod is reported too"
+        );
+    }
+
+    #[test]
+    fn a_command_shows_its_own_usage_lines() {
+        // `palette` is the one command with three shapes.
+        let palette = super::command_usage("palette");
+        assert_eq!(palette.len(), 3, "{palette:?}");
+        assert!(
+            palette.iter().all(|line| line.starts_with("tor palette ")),
+            "{palette:?}"
+        );
+        let single = super::command_usage("str");
+        assert_eq!(single.len(), 1, "{single:?}");
+        assert!(single[0].contains("str.table#id"), "{}", single[0]);
+        assert!(
+            super::command_usage("--help").is_empty(),
+            "a flag is not a command"
         );
     }
 }

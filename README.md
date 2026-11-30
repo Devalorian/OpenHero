@@ -196,9 +196,10 @@ the window and audio libraries are not installed, saying so.
 versions and mod problems. `ls` lists files (with names from a hash
 dictionary, if you have one). `extract` copies one file out, for looking at
 by hand only. `tor --help` prints every command with the shape of its
-arguments on stdout, and `tor --version` the version the binary was built
-from; a command line it does not understand prints the same list on stderr
-and exits 2.
+arguments on stdout, `tor <command> --help` just that command's line (both
+anywhere after the command, and `-h` for either), and `tor --version` the
+version the binary was built from; a command line it does not understand
+prints the same list on stderr and exits 2.
 
 An area from your install can be assembled in the viewer by its id:
 `OPENHERO_AREA=<area id>`: models placed and turned, the player starting at
