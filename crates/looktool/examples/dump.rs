@@ -53,9 +53,28 @@ fn main() {
                 // The record's own slot bytes, before any index resolves
                 // them: an attachment the record does not carry cannot be
                 // drawn, whatever the index says.
+                let payload = npc_payload(&install, &name);
+                let slots = looktool::record::slots(&payload);
+                // The colours the record names, which no mesh index answers
+                // for: they are written as a colour table of their own.
+                for (slot, seen) in [("skincolor", "skin"), ("haircolor", "hair"), ("eyecolor", "eyes")] {
+                    let id = slots
+                        .iter()
+                        .find(|at| looktool::record::slot_name(at.number) == slot)
+                        .map(|at| at.model);
+                    let colour = id.and_then(|id| {
+                        looktool::npcs::colours(&install, slot).and_then(|table| table.get(id))
+                    });
+                    if let Some(colour) = colour {
+                        eprintln!(
+                            "  {seen} [{}, {}, {}]",
+                            colour[0], colour[1], colour[2]
+                        );
+                    }
+                }
                 eprintln!(
                     "  raw slots {:?}",
-                    looktool::record::slots(&npc_payload(&install, &name))
+                    slots
                         .iter()
                         .map(|slot| format!(
                             "{}={} m{:?} a{:?}",

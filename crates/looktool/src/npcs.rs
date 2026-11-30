@@ -14,7 +14,7 @@
 
 use std::collections::HashSet;
 
-use fmt_swtor::appearance::Index;
+use fmt_swtor::appearance::{Colours, Index};
 use fmt_swtor::gom::{self, Node};
 use tor_vfs::{Install, hash};
 
@@ -194,6 +194,16 @@ pub fn slot_index(install: &Install, slot: &str) -> Option<Index> {
     let folder = format!("resources/art/dynamic/{slot}");
     let xml = install.read(&format!("{folder}/index.xml"))?.ok()?;
     Index::read(&folder, &String::from_utf8_lossy(&xml)).ok()
+}
+
+/// A colour slot's table, such as `resources/art/dynamic/skincolor`: the
+/// colours a record's colour slot can name, with the colour each paints.
+/// The table sits beside the mesh indexes and looks the same, but its assets
+/// have no model, so the index reader keeps nothing from them.
+pub fn colours(install: &Install, slot: &str) -> Option<Colours> {
+    let folder = format!("resources/art/dynamic/{slot}");
+    let xml = install.read(&format!("{folder}/index.xml"))?.ok()?;
+    Colours::read(&folder, &String::from_utf8_lossy(&xml)).ok()
 }
 
 #[cfg(test)]

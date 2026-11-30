@@ -770,6 +770,89 @@ impl Index {
     }
 }
 
+/// A colour slot's table, such as `resources/art/dynamic/skincolor/index.xml`:
+/// every colour the game offers for that slot, with the colour it paints on
+/// the character that wears it. A colour slot carries no mesh, which is why
+/// the model indexes never mention it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Colours {
+    /// The folder the table sits in, as an install path
+    /// (`resources/art/dynamic/skincolor`).
+    pub folder: String,
+    /// Each colour's id and the colour it paints, as sRGB bytes.
+    pub by_id: Vec<(u32, [u8; 3])>,
+}
+
+impl Colours {
+    /// Reads a colour table's XML. `folder` is where it sits.
+    pub fn read(folder: &str, xml: &str) -> Result<Self, MatError> {
+        let root = read_xml(xml)?;
+        let folder = folder.trim_end_matches('/').to_ascii_lowercase();
+        let mut by_id = vec![];
+        colour_entries(&root, &mut by_id);
+        Ok(Self { folder, by_id })
+    }
+
+    /// The colour a slot's id names, as sRGB bytes.
+    pub fn get(&self, id: u32) -> Option<[u8; 3]> {
+        self.by_id
+            .iter()
+            .find(|(at, _)| *at == id)
+            .map(|(_, rgb)| *rgb)
+    }
+}
+
+/// Every asset in a colour table that has both an id and a colour.
+fn colour_entries(element: &crate::mat::Element, out: &mut Vec<(u32, [u8; 3])>) {
+    if element.name.eq_ignore_ascii_case("Asset") {
+        let id = element
+            .child_text("ID")
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        let colour = below(element, "RepresentativeColor").and_then(linear_colour);
+        if let (Some(id), Some(rgb)) = (id, colour) {
+            out.push((id, rgb));
+        }
+        return;
+    }
+    for child in &element.children {
+        colour_entries(child, out);
+    }
+}
+
+/// An attribute anywhere below an element: a colour sits inside
+/// `<CustomData><Data RepresentativeColor="…" Precedence="…" />` under its
+/// own asset, and one asset's `Data` is not another's.
+fn below<'a>(element: &'a crate::mat::Element, name: &str) -> Option<&'a str> {
+    if let Some(value) = element.attribute(name) {
+        return Some(value);
+    }
+    element
+        .children
+        .iter()
+        .find_map(|child| below(child, name))
+}
+
+/// Three floats in linear light, as sRGB bytes.
+fn linear_colour(value: &str) -> Option<[u8; 3]> {
+    let mut out = [0u8; 3];
+    let mut parts = value.split(',');
+    for slot in out.iter_mut() {
+        let linear: f32 = parts.next()?.trim().parse().ok()?;
+        *slot = srgb_byte(linear.clamp(0.0, 1.0));
+    }
+    Some(out)
+}
+
+/// One channel of linear light as an sRGB byte.
+fn srgb_byte(linear: f32) -> u8 {
+    let encoded = if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
 /// Every model record in the document: for each `.gr2` text, the nearest
 /// ancestor that has a model id before it.
 fn collect<'a>(
@@ -1174,6 +1257,30 @@ mod tests {
             head.attachments,
             ["resources/art/dynamic/head/hair_human_bfn_a01.gr2"]
         );
+    }
+
+    #[test]
+    fn a_colour_table_gives_the_colour_each_id_paints() {
+        // A colour slot has no mesh: its table writes the colour itself, in
+        // linear light, and the record names the colour by id.
+        let table = Colours::read(
+            "resources/art/dynamic/skincolor",
+            r#"<Assets><Asset>
+                 <ID>7</ID>
+                 <ArtName>skincolor_sith_non_h06_p</ArtName>
+                 <CustomData>
+                   <Data RepresentativeColor="0.24751955486251478,0.17063224412236433,0.14901691862696684" Precedence="006" ColorSortOrder="000" />
+                 </CustomData>
+               </Asset><Asset>
+                 <ID>8</ID>
+                 <ArtName>skincolor_nautolan_pc_h01_p</ArtName>
+               </Asset></Assets>"#,
+        )
+        .unwrap();
+        assert_eq!(table.get(7), Some([136, 115, 108]));
+        // An asset with no colour, and an id the table does not have.
+        assert_eq!(table.get(8), None);
+        assert_eq!(table.get(9), None);
     }
 
     #[test]

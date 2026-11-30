@@ -520,7 +520,16 @@ impl Tool {
             }
         };
         let outfit = looktool::scene::outfit(&appearance, &self.indexes);
-        let scene = looktool::scene::build(install, &outfit, &mut self.library);
+        // A head's colour map is painted in one neutral tone and the game
+        // paints the character's own skin over it, so the record's skin
+        // colour slot is read and drawn with the head.
+        let skin = record::slots(&payload)
+            .iter()
+            .find(|slot| record::slot_name(slot.number) == "skincolor")
+            .and_then(|slot| {
+                npcs::colours(install, "skincolor").and_then(|table| table.get(slot.model))
+            });
+        let scene = looktool::scene::build_with_skin(install, &outfit, &mut self.library, skin);
         if let Some(detail) = self.detail.as_mut() {
             detail.body = appearance.body_type.clone();
         }
@@ -619,7 +628,10 @@ impl Tool {
     /// `OPENHERO_NPC=<npp.…>` opens that record as the window starts, which
     /// is how a look can be looked at without clicking through the list.
     fn open_named_npc(&mut self) {
-        if self.detail.is_some() {
+        // The list is sorted once its last bucket is read, so a name found
+        // in a part-read list would be opened from an index that names a
+        // different NPC a moment later. Wait for the whole list.
+        if self.detail.is_some() || self.walking.is_some() {
             return;
         }
         let Ok(name) = std::env::var("OPENHERO_NPC") else {

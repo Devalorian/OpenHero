@@ -143,6 +143,17 @@ pub fn outfit(appearance: &Appearance, indexes: &HashMap<String, Option<Index>>)
 /// decoded materials and textures, so a look that is drawn again, or two
 /// slots that share a material, decode each map once.
 pub fn build(install: &Install, outfit: &Outfit, library: &mut Library) -> Scene {
+    build_with_skin(install, outfit, library, None)
+}
+
+/// The same, with the skin a character's own colour slot names painted over
+/// the parts the game paints it on.
+pub fn build_with_skin(
+    install: &Install,
+    outfit: &Outfit,
+    library: &mut Library,
+    skin: Option<[u8; 3]>,
+) -> Scene {
     let mut scene = Scene::default();
     if outfit.parts.is_empty() && !outfit.no_index.is_empty() {
         scene.notes.push(format!(
@@ -206,6 +217,16 @@ pub fn build(install: &Install, outfit: &Outfit, library: &mut Library) -> Scene
                         piece.overlay
                     );
                 }
+                let mut piece = piece;
+                if let Some(colour) = skin
+                    && SKIN_SLOTS.contains(&part.slot.as_str())
+                {
+                    piece.look.texture = piece
+                        .look
+                        .texture
+                        .as_ref()
+                        .map(|map| Arc::new(tinted(map, colour)));
+                }
                 scene.add(piece);
                 drawn += 1;
             }
@@ -249,6 +270,46 @@ pub fn read_model(install: &Install, path: &str) -> Result<gr2::Model, String> {
         .ok_or_else(|| format!("{} is not in the install", name_of(path)))?
         .map_err(|e| e.to_string())?;
     gr2::read(&bytes).map_err(|e| e.to_string())
+}
+
+/// The slots the game paints with the character's own skin colour. A head's
+/// colour map is painted in one neutral tone and the game puts the chosen
+/// skin over it; so are the bare hands.
+const SKIN_SLOTS: [&str; 2] = ["head", "hand"];
+
+/// A colour map scaled so that its average becomes `colour`: the skin a
+/// record's colour slot names, over the neutral map the art ships. Scaling
+/// keeps the map's own work (shading, lips, eyes), which painting it flat
+/// would throw away. [verify] the game shifts hue and saturation rather
+/// than scaling, and how much of the map it counts as skin.
+fn tinted(map: &Texture, colour: [u8; 3]) -> Texture {
+    let texels = (map.width as usize) * (map.height as usize);
+    let mut rgba = map.rgba.clone();
+    if texels > 0 && map.rgba.len() >= texels * 4 {
+        // The map's own average is the tone the file was painted in, so the
+        // ratio to the chosen colour is the tint.
+        let mut sum = [0u64; 3];
+        for pixel in map.rgba.chunks_exact(4).take(texels) {
+            for axis in 0..3 {
+                sum[axis] += pixel[axis] as u64;
+            }
+        }
+        let mut scale = [1.0f32; 3];
+        for axis in 0..3 {
+            let mean = (sum[axis] as f32 / texels as f32).max(1.0);
+            scale[axis] = (colour[axis] as f32 / mean).clamp(0.2, 5.0);
+        }
+        for pixel in rgba.chunks_exact_mut(4).take(texels) {
+            for axis in 0..3 {
+                pixel[axis] = ((pixel[axis] as f32 * scale[axis]).round()).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Texture {
+        width: map.width,
+        height: map.height,
+        rgba,
+    }
 }
 
 /// The slots whose pieces lie on another piece's surface: a face, its hair
@@ -403,6 +464,35 @@ pub fn name_of(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_skin_tint_paints_the_maps_average_the_chosen_colour() {
+        use super::*;
+        // A head's map, painted in one neutral tone with a dark detail on
+        // it: the tint moves the tone and keeps the detail's contrast.
+        let map = Texture {
+            width: 2,
+            height: 1,
+            rgba: vec![200, 160, 140, 255, 100, 80, 70, 255],
+        };
+        let tinted = tinted(&map, [136, 115, 108]);
+        // The average was (150, 120, 105), so the scale is about 0.9 and
+        // the dark texel keeps its place below the light one.
+        assert_eq!(tinted.rgba[..4], [181, 153, 144, 255]);
+        assert_eq!(tinted.rgba[4..], [91, 77, 72, 255]);
+        assert_eq!((tinted.width, tinted.height), (2, 1));
+    }
+
+    #[test]
+    fn a_map_with_no_texels_is_left_as_it_is() {
+        use super::*;
+        let map = Texture {
+            width: 0,
+            height: 0,
+            rgba: vec![],
+        };
+        assert_eq!(tinted(&map, [136, 115, 108]).rgba, Vec::<u8>::new());
+    }
+
     use super::*;
     use fmt_swtor::gr2::{Mesh, Vertex};
 
