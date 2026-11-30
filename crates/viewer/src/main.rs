@@ -128,12 +128,12 @@ fn main() {
             cursor,
             spin,
             animate_bodies,
-            animate_skins,
+            animate_skinned_bodies,
             speak,
         )
             .chain(),
     )
-    .add_systems(Update, watch_look_preview)
+    .add_systems(Update, (watch_look_preview, bind_skins))
     .add_systems(FixedUpdate, step);
     if let Some(path) = shot {
         let at = std::env::var("OPENHERO_SHOT_FRAME")
@@ -949,8 +949,38 @@ fn show_area(
                             .iter()
                             .map(|(name, head)| (name.as_str(), head))
                             .collect();
+                    let mut sets: std::collections::HashMap<
+                        String,
+                        Option<std::sync::Arc<AnimationSet>>,
+                    > = std::collections::HashMap::new();
+                    let mut dressed = 0;
+                    let mut clip_names: Option<String> = None;
+                    let looks = !std::env::var("OPENHERO_NPC_LOOKS").is_ok_and(|v| v == "0");
                     for spawner in &spawners {
                         if spawner.kind != viewer::model::SpawnerKind::Creature {
+                            continue;
+                        }
+                        // A humanoid whose head resolves wears its whole
+                        // look, skinned to its own body type and playing its
+                        // idle. Anything that cannot be dressed falls back to
+                        // the stand-in below.
+                        if looks
+                            && dress_area_npc(
+                                &mut commands,
+                                &mut game,
+                                &install,
+                                &catalog,
+                                spawner,
+                                &mut sets,
+                                &mut clip_names,
+                                &mut library,
+                                &mut meshes,
+                                &mut materials,
+                                &mut images,
+                            )
+                        {
+                            dressed += 1;
+                            heads += 1;
                             continue;
                         }
                         let head = by_name
@@ -996,8 +1026,11 @@ fn show_area(
                         );
                     }
                     game.log.push(format!(
-                        "appearance: {heads} creature heads from the install"
+                        "appearance: {heads} creature heads from the install, {dressed} of them wearing their whole look"
                     ));
+                    println!(
+                        "appearance: {dressed} NPCs wear their whole look, skinned and playing their idle"
+                    );
                     game.log.push(format!(
                         "area {}: {creatures} creature spawners placed, {placeables} conversational placeables, {linked} linked to conversations",
                         area.name
@@ -1330,54 +1363,151 @@ fn skinned_pieces(
         .collect()
 }
 
-fn attach_outfit(commands: &mut Commands, set: &AnimationSet, root: Entity, outfit: OutfitAssets) {
-    let rest = viewer::model::rest_joints(&set.skeleton);
+fn attach_outfit(
+    commands: &mut Commands,
+    set: &std::sync::Arc<AnimationSet>,
+    root: Entity,
+    outfit: OutfitAssets,
+    speaks: bool,
+) {
+    // One entity a skeleton joint, under the root. The GPU skins every
+    // piece of the body from these; [`animate_skinned_bodies`] poses them.
+    let rest = viewer::model::joint_transforms(&viewer::model::pose_world(
+        &set.skeleton,
+        &set.idle,
+        &set.idle_bone,
+        0.0,
+    ));
+    let joints: Vec<Entity> = rest
+        .into_iter()
+        .map(|at| {
+            let joint = commands.spawn((at, Visibility::Inherited)).id();
+            commands.entity(root).add_child(joint);
+            joint
+        })
+        .collect();
     let head = set
         .skeleton
         .skeleton
         .iter()
         .position(|bone| bone.name.eq_ignore_ascii_case("Head"));
-    let mut head_joint = None;
-    for (i, at) in rest.into_iter().enumerate() {
-        let joint = commands.spawn(Transform::from_translation(at)).id();
-        commands.entity(root).add_child(joint);
-        if Some(i) == head {
-            head_joint = Some(joint);
-        }
-    }
+    let mut skinned = Vec::new();
     for part in outfit.parts {
-        let parent = if is_head_part(&part.slot) {
-            head_joint.unwrap_or(root)
-        } else {
-            root
-        };
         for piece in part.pieces {
-            // A skinned piece's vertices are already placed on the whole
-            // body, head included, so it hangs off the root. Under the head
-            // joint it would be lifted a second time, 1.7 m over the body.
-            let owner = if piece.skin.is_some() { root } else { parent };
-            let drawn = match piece.skin {
-                // A skinned piece is posed every frame from the clip, so it
-                // hangs off the body's root rather than off a rest joint.
-                Some(skin) => commands
-                    .spawn((
-                        Mesh3d(piece.mesh.clone()),
-                        MeshMaterial3d(part.material.clone()),
-                        Transform::default(),
-                        Visibility::default(),
-                        SkinnedPiece {
-                            mesh: piece.mesh,
-                            skin,
-                        },
-                    ))
-                    .id(),
-                None => commands
-                    .spawn((Mesh3d(piece.mesh), MeshMaterial3d(part.material.clone())))
-                    .id(),
-            };
-            commands.entity(owner).add_child(drawn);
+            let drawn = commands
+                .spawn((Mesh3d(piece.mesh), MeshMaterial3d(part.material.clone())))
+                .id();
+            match piece.skin {
+                // A skinned piece's vertices are placed on the whole body,
+                // so it hangs off the root; the joints move it.
+                Some(_) => {
+                    commands.entity(root).add_child(drawn);
+                    skinned.push(drawn);
+                }
+                // A piece with no weights is drawn as the file has it, on the
+                // head joint for a head part and on the root otherwise.
+                None => {
+                    let parent = match head {
+                        Some(i) if is_head_part(&part.slot) => joints[i],
+                        _ => root,
+                    };
+                    commands.entity(parent).add_child(drawn);
+                }
+            }
         }
     }
+    commands.entity(root).insert(SkinnedBody {
+        set: set.clone(),
+        joints,
+        pieces: skinned,
+        speaks,
+    });
+}
+
+/// Dresses one area NPC in its whole look: the spawner's record's
+/// appearance, every slot's mesh and material, skinned to the skeleton of
+/// its own body type and playing that body type's idle. Answers whether it
+/// drew anything; a reason it did not is put in the log.
+#[allow(clippy::too_many_arguments)]
+fn dress_area_npc(
+    commands: &mut Commands,
+    game: &mut Game,
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    spawner: &viewer::model::Spawner,
+    sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: &mut Option<String>,
+    library: &mut viewer::materials::Library,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> bool {
+    let appearance = match viewer::appearance::appearance_for_spawner(install, catalog, spawner) {
+        Ok(appearance) => appearance,
+        Err(e) => {
+            game.log.push(format!("look {}: {e}", spawner.name));
+            return false;
+        }
+    };
+    let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
+    if std::env::var("OPENHERO_LOOK_TRACE").is_ok() {
+        println!(
+            "look trace {}: body {}, parts {:?}, unresolved {:?}",
+            spawner.name,
+            outfit.body_type,
+            outfit
+                .parts
+                .iter()
+                .map(|p| format!("{} {}", p.slot, p.mesh))
+                .collect::<Vec<_>>(),
+            outfit.unresolved
+        );
+    }
+    let set = sets
+        .entry(outfit.body_type.clone())
+        .or_insert_with(|| {
+            // The clip names come from the install's own animation lists,
+            // read the first time a body type is needed.
+            let names =
+                clip_names.get_or_insert_with(|| swtor_world::clips::game_clip_names(install));
+            match body_type_set(install, names, &outfit.body_type) {
+                Ok(set) => Some(std::sync::Arc::new(set)),
+                Err(e) => {
+                    game.log
+                        .push(format!("look: body type {}: {e}", outfit.body_type));
+                    None
+                }
+            }
+        })
+        .clone();
+    let Some(set) = set else {
+        return false;
+    };
+    let assets = outfit_assets(install, &outfit, &set, library, meshes, materials, images);
+    if assets.parts.is_empty() {
+        game.log
+            .push(format!("look {}: no part could be drawn", spawner.name));
+        return false;
+    }
+    let root = commands
+        .spawn((
+            Transform::from_translation(Vec3::from(spawner.position))
+                .with_rotation(viewer::model::bevy_turn(spawner.rotation)),
+            Visibility::Inherited,
+            AreaNpc,
+        ))
+        .id();
+    let line = format!(
+        "look {}: body {}, {} parts, at {:.1?}",
+        spawner.name,
+        outfit.body_type,
+        assets.parts.len(),
+        spawner.position
+    );
+    println!("{line}");
+    game.log.push(line);
+    attach_outfit(commands, &set, root, assets, false);
+    true
 }
 
 /// A head's meshes and material, read from the player's install: the head
@@ -1772,6 +1902,68 @@ fn load_model(spec: &str) -> Result<fmt_swtor::gr2::Model, String> {
     fmt_swtor::gr2::read(&read_install(spec)?).map_err(|e| e.to_string())
 }
 
+/// The skeleton and idle clip of one body type, read from `install`.
+///
+/// A humanoid body type (`bmn`, `bfn`, `bma`, ...) has its skeleton at
+/// `/resources/art/dynamic/spec/<type>new_skeleton.gr2` and its clips under
+/// `/resources/anim/humanoid/<type>new/`. A creature's (`protocol`,
+/// `astromech`, `assassin`, ...) drops the `new`: C2-N2's skeleton is
+/// `spec/protocol_skeleton.gr2` and his clips are under
+/// `/resources/anim/droid/protocol/`. The clip's folder is found through the
+/// install's own animation lists, so a creature's category (`droid`,
+/// `creature`, ...) does not have to be known. The idle is
+/// `cc_stand_idle_1` where the body type has one, and otherwise the first
+/// clip whose name holds `idle`.
+fn body_type_set(
+    install: &tor_vfs::Install,
+    clip_names: &str,
+    body_type: &str,
+) -> Result<AnimationSet, String> {
+    let read = |path: &str| -> Option<Vec<u8>> {
+        match install.read(path) {
+            Some(Ok(bytes)) => Some(bytes.into_owned()),
+            _ => None,
+        }
+    };
+    let mut skeleton = None;
+    let mut folder = body_type.to_string();
+    for stem in [format!("{body_type}new"), body_type.to_string()] {
+        let path = format!("/resources/art/dynamic/spec/{stem}_skeleton.gr2");
+        if let Some(bytes) = read(&path) {
+            skeleton = Some(fmt_swtor::gr2::read(&bytes).map_err(|e| format!("{path}: {e}"))?);
+            folder = stem;
+            break;
+        }
+    }
+    let skeleton = skeleton.ok_or_else(|| format!("no skeleton for body type {body_type}"))?;
+    let clip_path = ["cc_stand_idle_1", "idle"]
+        .iter()
+        .find_map(|name| {
+            swtor_world::clips::choose(clip_names.lines(), &format!("{folder}/{name}"))
+        })
+        .map(str::to_string)
+        .ok_or_else(|| format!("no idle clip under {folder}/"))?;
+    let mut idle = fmt_swtor::jba::read(
+        &read(&clip_path).ok_or_else(|| format!("{clip_path}: not in the install"))?,
+    )
+    .map_err(|e| format!("{clip_path}: {e}"))?;
+    if !idle.bones.iter().all(|bone| bone.name.is_some()) {
+        let names = swtor_world::clips::network_names(install, &clip_path)
+            .ok_or_else(|| format!("{clip_path}: no network names its bones"))?;
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        idle.name_bones(&names);
+    }
+    let idle_bone = viewer::model::match_bones(&skeleton, &idle);
+    let idle = std::sync::Arc::new(idle);
+    Ok(AnimationSet {
+        skeleton: std::sync::Arc::new(skeleton),
+        walk: idle.clone(),
+        walk_bone: idle_bone.clone(),
+        idle,
+        idle_bone,
+    })
+}
+
 /// The skeleton the mannequin stands on unless `OPENHERO_SKELETON` names
 /// another.
 const MANNEQUIN_SKELETON: &str = swtor_world::clips::SKELETON;
@@ -1787,24 +1979,49 @@ struct AnimationSet {
     walk_bone: Vec<Option<usize>>,
 }
 
-/// One piece of a look posed by [`animate_skins`]: the mesh whose vertices
-/// are rewritten each frame and the weights that place them.
+/// A look skinned by the GPU: its joint entities, which
+/// [`animate_skinned_bodies`] poses each frame, and the pieces they skin.
 #[derive(Component)]
-struct SkinnedPiece {
-    mesh: Handle<Mesh>,
-    skin: viewer::model::Skin,
+struct SkinnedBody {
+    /// The skeleton and clip of the body type it is made for.
+    set: std::sync::Arc<AnimationSet>,
+    /// One entity a skeleton joint, in the skeleton's order.
+    joints: Vec<Entity>,
+    /// The skinned pieces, which [`bind_skins`] gives their joints.
+    pieces: Vec<Entity>,
+    /// Whether `OPENHERO_FACE_LINE`'s face plays on it: only the stand-in's.
+    speaks: bool,
+}
+
+/// Gives a new skinned body's pieces their joints and the skeleton's inverse
+/// bind matrices, which is what turns on Bevy's skinning for them.
+fn bind_skins(
+    mut commands: Commands,
+    bodies: Query<&SkinnedBody, Added<SkinnedBody>>,
+    mut bindposes: ResMut<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
+) {
+    for body in &bodies {
+        let handle = bindposes.add(viewer::model::inverse_bindposes(&body.set.skeleton));
+        for piece in &body.pieces {
+            commands
+                .entity(*piece)
+                .insert(bevy::mesh::skinning::SkinnedMesh {
+                    inverse_bindposes: handle.clone(),
+                    joints: body.joints.clone(),
+                });
+        }
+    }
 }
 
 /// The clip clock every skinned piece reads, so all the pieces of a look stay
 /// in step with each other.
 #[derive(Resource, Default)]
 struct ClipClock {
+    /// Seconds since the first skinned piece was posed. Each body type's
+    /// idle takes this modulo its own length.
     phase: f32,
     /// Seconds into the face's line, which loops on its own length.
     face: f32,
-    /// Whether the skinned pieces' own box has been reported yet, which
-    /// `OPENHERO_SKIN_TRACE=1` asks for once.
-    traced: bool,
 }
 
 /// `OPENHERO_FACE_LINE="<conversation> <node>"`: the line's FaceFX face,
@@ -1864,67 +2081,53 @@ fn load_face_line(
 /// Pose every skinned piece of a look at the clip clock's own time. The bones
 /// are worked out once a frame and shared, because every piece of a body
 /// hangs from the same skeleton.
-fn animate_skins(
+fn animate_skinned_bodies(
     time: Res<Time>,
     mut clock: ResMut<ClipClock>,
-    set: Option<Res<AnimationSet>>,
     face: Option<Res<FaceLine>>,
-    pieces: Query<&SkinnedPiece>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    bodies: Query<&SkinnedBody>,
+    mut transforms: Query<&mut Transform, Without<SkinnedBody>>,
 ) {
-    let Some(set) = set else { return };
-    if pieces.is_empty() {
+    if bodies.is_empty() {
         return;
     }
-    let length = set.idle.length.max(0.001);
-    clock.phase = (clock.phase + time.delta_secs()) % length;
-    let world = match face.as_deref() {
-        Some(face) => {
-            let line_length = face.line.length().max(0.001);
-            clock.face = (clock.face + time.delta_secs()) % line_length;
-            let keys = face.line.keys_at(clock.face);
-            viewer::model::pose_world_with_face(
-                &set.skeleton,
-                &set.idle,
-                &set.idle_bone,
-                clock.phase,
-                &keys,
-            )
-        }
-        None => viewer::model::pose_world(&set.skeleton, &set.idle, &set.idle_bone, clock.phase),
-    };
-    // Collected first, because the mesh assets cannot be borrowed while the
-    // query is being read.
-    let posed: Vec<(Handle<Mesh>, Vec<[f32; 3]>, Vec<[f32; 3]>)> = pieces
-        .iter()
-        .map(|piece| {
-            let (positions, normals) = viewer::model::posed_from_world(&piece.skin, &world);
-            (piece.mesh.clone(), positions, normals)
-        })
-        .collect();
-    if !clock.traced && std::env::var("OPENHERO_SKIN_TRACE").is_ok_and(|v| v == "1") {
-        clock.traced = true;
-        let mut low = [f32::INFINITY; 3];
-        let mut high = [f32::NEG_INFINITY; 3];
-        let mut vertices = 0;
-        for (_, positions, _) in &posed {
-            vertices += positions.len();
-            for p in positions {
-                for k in 0..3 {
-                    low[k] = low[k].min(p[k]);
-                    high[k] = high[k].max(p[k]);
-                }
+    clock.phase += time.delta_secs();
+    let keys = face.as_deref().map(|face| {
+        let line_length = face.line.length().max(0.001);
+        clock.face = (clock.face + time.delta_secs()) % line_length;
+        face.line.keys_at(clock.face)
+    });
+    // Each body type's skeleton is posed once a frame, and once more for the
+    // body that speaks; every body of that type shares the pose.
+    let mut posed: Vec<(*const AnimationSet, bool, Vec<Transform>)> = Vec::new();
+    for body in &bodies {
+        let speaks = body.speaks && keys.is_some();
+        let key = (std::sync::Arc::as_ptr(&body.set), speaks);
+        let at = match posed.iter().position(|(s, f, _)| (*s, *f) == key) {
+            Some(at) => at,
+            None => {
+                let set = &body.set;
+                let seconds = clock.phase % set.idle.length.max(0.001);
+                let world = match (&keys, speaks) {
+                    (Some(keys), true) => viewer::model::pose_world_with_face(
+                        &set.skeleton,
+                        &set.idle,
+                        &set.idle_bone,
+                        seconds,
+                        keys,
+                    ),
+                    _ => {
+                        viewer::model::pose_world(&set.skeleton, &set.idle, &set.idle_bone, seconds)
+                    }
+                };
+                posed.push((key.0, key.1, viewer::model::joint_transforms(&world)));
+                posed.len() - 1
             }
-        }
-        println!(
-            "skin: {} pieces, {vertices} vertices, box {low:?} to {high:?}",
-            posed.len()
-        );
-    }
-    for (mesh, positions, normals) in posed {
-        if let Some(mut posed) = meshes.get_mut(&mesh) {
-            posed.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-            posed.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+        };
+        for (joint, place) in body.joints.iter().zip(&posed[at].2) {
+            if let Ok(mut transform) = transforms.get_mut(*joint) {
+                *transform = *place;
+            }
         }
     }
 }
@@ -2126,7 +2329,7 @@ fn spawn_dressed_standin(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-    set: &AnimationSet,
+    set: &std::sync::Arc<AnimationSet>,
 ) -> Option<Entity> {
     let Ok(name) = std::env::var("OPENHERO_APPEARANCE") else {
         return None;
@@ -2148,7 +2351,7 @@ fn dressed_standin(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-    set: &AnimationSet,
+    set: &std::sync::Arc<AnimationSet>,
     name: &str,
     look: Option<&fmt_swtor::appearance::Record>,
 ) -> Option<Entity> {
@@ -2245,7 +2448,7 @@ fn dressed_standin(
             Visibility::Inherited,
         ))
         .id();
-    attach_outfit(commands, set, body, assets);
+    attach_outfit(commands, set, body, assets, true);
     say(
         game,
         format!("appearance {name}: {drawn} parts drawn, {skinned} pieces skinned to the clip"),
@@ -2346,6 +2549,7 @@ fn watch_look_preview(
     if let Some(old) = preview.stand_in.take() {
         commands.entity(old).despawn();
     }
+    let set = std::sync::Arc::new((*set).clone());
     preview.stand_in = dressed_standin(
         &mut commands,
         &mut game,

@@ -138,6 +138,11 @@ pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
                     .material
                     .and_then(|named| p.model.materials.get(named as usize))
                     .cloned();
+                if material.as_deref().is_some_and(hidden_material) {
+                    // Counted, so the next part keeps its own index.
+                    index += 1;
+                    continue;
+                }
                 // A part hides what stands behind it only when its `.mat` is
                 // opaque and not a hologram, read from the file without
                 // decoding a texture.
@@ -159,6 +164,19 @@ pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
         }
     }
     out
+}
+
+/// Whether a material marks a helper the game never draws. The game's
+/// collision proxies and design blockouts name materials such as
+/// `util_collision_hidden` and `util_red_hidden`, and their textures are a
+/// placeholder that reads "Converting". On the Jedi Knight's ship, two of
+/// them covered the bridge's back wall. Their triangles still count for
+/// walking, because the collision reads every placed triangle.
+pub fn hidden_material(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    let stem = name.rsplit(['/', '\\']).next().unwrap_or(&name);
+    let stem = stem.strip_suffix(".mat").unwrap_or(stem);
+    stem.ends_with("_hidden")
 }
 
 /// Whether an area can replace the practice arena: it needs a readable
@@ -212,6 +230,17 @@ pub fn area_id(path: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn helper_materials_are_not_drawn() {
+        assert!(hidden_material("util_collision_hidden"));
+        assert!(hidden_material("util_red_hidden"));
+        assert!(hidden_material(
+            "/art/shaders/materials/util_red_hidden.mat"
+        ));
+        assert!(!hidden_material("spc_ps_jedi_int_floor_a01"));
+        assert!(!hidden_material("hidden_room_wall"));
+    }
+
     use super::*;
 
     /// An install made of the files a test writes.

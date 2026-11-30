@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use bevy::asset::RenderAssetUsages;
 use bevy::math::{Quat, Vec3};
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
+use bevy::transform::components::Transform;
 use fmt_swtor::gr2;
 use fmt_swtor::jba::Jba;
 use swtor_world::occlusion::Box3;
@@ -266,9 +267,29 @@ pub fn skinned(model: &gr2::Model, skeleton: &gr2::Model) -> Vec<SkinnedPart> {
             continue;
         }
         let counter_clockwise = swtor_world::models::winds(m, &m.indices);
+        // The joints and weights go on the mesh too, so the GPU can skin it
+        // with Bevy's own skinning. A vertex weighted to nothing hangs from
+        // joint 0, the skeleton's root, which no clip moves away from rest.
+        let mut joints: Vec<[u16; 4]> = Vec::with_capacity(skin.bones.len());
+        let mut weights: Vec<[f32; 4]> = Vec::with_capacity(skin.weights.len());
+        for (bones, w) in skin.bones.iter().zip(&skin.weights) {
+            if w.iter().sum::<f32>() > 0.0 {
+                joints.push(*bones);
+                weights.push(*w);
+            } else {
+                joints.push([0; 4]);
+                weights.push([1.0, 0.0, 0.0, 0.0]);
+            }
+        }
+        let mesh = bevy_mesh(m, m.indices.clone(), counter_clockwise)
+            .with_inserted_attribute(
+                Mesh::ATTRIBUTE_JOINT_INDEX,
+                bevy::mesh::VertexAttributeValues::Uint16x4(joints),
+            )
+            .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights);
         out.push(SkinnedPart {
             name: m.name.clone(),
-            mesh: bevy_mesh(m, m.indices.clone(), counter_clockwise),
+            mesh,
             skin,
         });
     }
@@ -294,6 +315,31 @@ pub fn pose_world(
         .posed(&|name: &str| index.get(name).map(|&i| pose[i]))
         .into_iter()
         .map(in_metres)
+        .collect()
+}
+
+/// Each joint's inverse bind matrix for Bevy's skinning: the same matrices
+/// [`swtor_world::skin::inverse_bind_rest`] works out, half turn included,
+/// written for column vectors.
+pub fn inverse_bindposes(skeleton: &gr2::Model) -> Vec<bevy::math::Mat4> {
+    swtor_world::skin::inverse_bind_rest(skeleton)
+        .iter()
+        .map(bevy::math::Mat4::from_cols_array_2d)
+        .collect()
+}
+
+/// Each joint's transform under the body's root for Bevy's skinning, from
+/// [`pose_world`]'s places. A joint carries its posed place followed by the
+/// half turn back into the model's own frame, so that with
+/// [`inverse_bindposes`] a vertex moves exactly as
+/// [`swtor_world::skin::joint_matrix`] moves it.
+pub fn joint_transforms(world: &[gr2::Mat4]) -> Vec<Transform> {
+    world
+        .iter()
+        .map(|place| {
+            let turned = gr2::mul(place, &gr2::HALF_TURN_Y);
+            Transform::from_matrix(bevy::math::Mat4::from_cols_array_2d(&turned))
+        })
         .collect()
 }
 
@@ -569,6 +615,31 @@ mod tests {
                 (got[0] - (was[0] - 2.0)).abs() < 1e-5,
                 "{got:?} from {was:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_gpu_skinning_matrices_move_a_vertex_as_the_cpu_skin_does() {
+        let (model, skeleton) = weighted_quad();
+        let parts = super::skinned(&model, &skeleton);
+        let skin = &parts[0].skin;
+        // A posed joint: turned a quarter about z and moved, so neither the
+        // order of the matrices nor the half turn can hide.
+        let mut posed = super::rest_places(&skeleton);
+        posed[0] = [
+            [0.0, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.3, 0.5, -0.2, 1.0],
+        ];
+        let (cpu, _) = super::posed_from_world(skin, &posed);
+        let joint = super::joint_transforms(&posed)[0].to_matrix();
+        let bind = super::inverse_bindposes(&skeleton)[0];
+        for (i, rest) in skin.rest.iter().enumerate() {
+            let gpu = (joint * bind).transform_point3(bevy::math::Vec3::from(*rest));
+            for k in 0..3 {
+                assert!((gpu[k] - cpu[i][k]).abs() < 1e-4, "{gpu:?} vs {:?}", cpu[i]);
+            }
         }
     }
 

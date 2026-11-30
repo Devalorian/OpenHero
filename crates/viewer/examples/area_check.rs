@@ -46,6 +46,29 @@ fn main() {
             );
         }
     }
+    // AREA_NEAR="x y z r" lists every placement whose origin is within r
+    // metres of (x, y, z), with its model and the materials it names, to
+    // find what draws a given spot of a screenshot.
+    if let Ok(near) = std::env::var("AREA_NEAR") {
+        let n: Vec<f32> = near
+            .split_whitespace()
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        if let [x, y, z, r] = n[..] {
+            for p in &placed {
+                let d = ((p.position[0] - x).powi(2)
+                    + (p.position[1] - y).powi(2)
+                    + (p.position[2] - z).powi(2))
+                .sqrt();
+                if d <= r {
+                    println!(
+                        "NEAR {d:5.1} m at {:.1?} {} materials {:?}",
+                        p.position, p.path, p.model.materials
+                    );
+                }
+            }
+        }
+    }
     if std::env::var("AREA_SPAWNERS").is_ok() {
         let spawners = viewer::model::area_spawners(&install, &id).expect("spawners");
         let catalog = viewer::talk::PrototypeCatalog::new(&install);
