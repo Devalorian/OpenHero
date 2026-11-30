@@ -362,7 +362,11 @@ Following `tor_vfs::Notice`, reported by `tor check`, never fatal:
 
 `OverlayStale`, `OverlayRecordMissing`, `OverlayFieldMissing` and
 `OverlayBadValue` need a record to judge, so they arrive with the record-side
-hook, not with the parser.
+hook, not with the parser. Every row that says **planned** is a shape the
+code is written to emit, not one it emits yet: those four, and
+`PackageConflict` (section 3). The reader's own archive notices
+(`UnknownArchiveVersion`, `Unreadable`, `Incomplete`) are about the install
+rather than a mod, so they are not repeated here.
 
 | notice | when |
 |---|---|
@@ -370,15 +374,15 @@ hook, not with the parser.
 | `PackageDuplicateId { id, dirs }` | two packages claim one `id`; the first by path loads and the second is disabled |
 | `PackageMissingRequires { id, missing }` | a `requires` id is absent; the package is disabled |
 | `PackageOrderCycle { ids }` | `after` cycles; members are ordered by `id` and play continues |
-| `PackageConflict { target, winner, loser }` | two packages write one file hash or one record path |
+| `PackageConflict { target, winner, loser }` (**planned**) | two packages write one file hash or one record path |
 | `PackageCosmeticButSim { id }` | declares `affects cosmetic` but carries `records/` or `data/` |
 | `PackageIdMismatch { dir, id, folder }` | the `id` is not the folder's name; the id is the identity and the package still loads. Informational: `tor check` exits 0 |
 | `OverlayBroken { file, line, message }` | a `records/` line that cannot be read; that line is skipped |
-| `OverlayRecordMissing { file, record }` | the named record is not in the base game (renamed or removed by a patch) |
-| `OverlayFieldMissing { file, path }` | the path names no field |
-| `OverlayStale { file, path, expected, found }` | a `check` failed; the file is skipped |
+| `OverlayRecordMissing { file, record }` (**planned**) | the named record is not in the base game (renamed or removed by a patch) |
+| `OverlayFieldMissing { file, path }` (**planned**) | the path names no field |
+| `OverlayStale { file, path, expected, found }` (**planned**) | a `check` failed; the file is skipped |
 | `OverlayUnguarded { file }` | an overlay with no `check` line, listed so it is known. Informational: `tor check` exits 0 |
-| `OverlayBadValue { file, path, message }` | wrong type, unknown enum member, unresolvable `ref`; that line is skipped |
+| `OverlayBadValue { file, path, message }` (**planned**) | wrong type, unknown enum member, unresolvable `ref`; that line is skipped |
 
 ## 7. A worked package
 
