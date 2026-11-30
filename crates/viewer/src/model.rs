@@ -40,6 +40,8 @@ fn bevy_mesh(m: &gr2::Mesh, indices: Vec<u16>, counter_clockwise: bool) -> Mesh 
     }
     mesh.insert_indices(Indices::U16(indices));
     if m.vertex_size < 24 {
+        // Bevy computes flat normals only on unshared vertices.
+        mesh.duplicate_vertices();
         mesh.compute_flat_normals();
     }
     mesh
@@ -61,11 +63,12 @@ pub struct ModelMesh {
 /// Every face of every mesh, split by the material its piece uses, in
 /// metres and wound for Bevy. A model whose parts use different materials
 /// is drawn as one mesh per material, which is how the game draws it.
-/// Meshes with no triangles (collision proxies, say) are left out.
+/// Meshes with no triangles, and the invisible collision shells, are left
+/// out (see `swtor_world::models::drawn`, which `placed_parts` asks too).
 pub fn submeshes(model: &gr2::Model) -> Vec<ModelMesh> {
     let mut out = Vec::new();
     for m in &model.meshes {
-        if m.vertices.is_empty() {
+        if !swtor_world::models::drawn(m) {
             continue;
         }
         for (i, part) in m.submeshes().into_iter().enumerate() {

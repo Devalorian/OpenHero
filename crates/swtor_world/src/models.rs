@@ -39,6 +39,17 @@ pub fn winds(m: &gr2::Mesh, indices: &[u16]) -> bool {
 /// The box a part of a mesh fills, in metres. A mesh split by material draws
 /// one part at a time, and what a part hides, or is hidden by, goes by its
 /// own box rather than the whole model's.
+/// Whether a mesh is drawn. A mesh with no vertices is not. Nor is a
+/// position-only mesh (12-byte vertices, which the game names
+/// `generated_collision`): it is the invisible shell the game collides
+/// with, and has no normals or texture coordinates to draw with. Walking
+/// still uses it, because `collision` reads every placed triangle apart
+/// from what is drawn. The viewer and `tor occlusion` both ask this, so
+/// they agree part for part.
+pub fn drawn(m: &gr2::Mesh) -> bool {
+    !m.vertices.is_empty() && m.vertex_size >= 24
+}
+
 pub fn part_bounds(m: &gr2::Mesh, indices: &[u16]) -> Box3 {
     Box3::of_points(
         indices

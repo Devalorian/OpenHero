@@ -127,7 +127,7 @@ pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
         let turn = placement_turn(p.rotation);
         let mut index = 0;
         for mesh in &p.model.meshes {
-            if mesh.vertices.is_empty() {
+            if !crate::models::drawn(mesh) {
                 continue;
             }
             for part in mesh.submeshes() {
