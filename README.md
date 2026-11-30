@@ -332,7 +332,7 @@ the preset, so a one-off change stays a prefix away.
 |---|---|
 | `OPENHERO_DEMO=1` | The same as `--demo`. |
 | `OPENHERO_DEMO_SHIP=1` | The same as `--demo-ship`. |
-| `OPENHERO_PRESET` | The preset file to read, instead of the named demo's own. |
+| `OPENHERO_PRESET` | The preset file to read, instead of the named demo's own. `tor probe` reads it too. |
 | `OPENHERO_AREA` | An area id to assemble from the install. |
 | `OPENHERO_CNV` | A conversation to start. `OPENHERO_CNV_TEXT=1` shows its lines' text and speakers, and `OPENHERO_QUEST_STEP=<n>` puts the saved quests at step n first. |
 | `OPENHERO_CLASS` | The class an NPC's records are read for (a Jedi Knight by default). |
