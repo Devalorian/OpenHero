@@ -23,6 +23,13 @@ swtor_prep.workspace = true
 tor_vfs.workspace = true
 fmt_swtor.workspace = true
 swtor_world.workspace = true
+flash_hud = { path = "../flash_hud", optional = true }
+
+[features]
+# SWTOR's own HUD, run in Ruffle. Built by default; shown when
+# OPENHERO_FLASH_HUD is set.
+default = ["flash_hud"]
+flash_hud = ["dep:flash_hud"]
 
 [dev-dependencies]
 miniz_oxide.workspace = true

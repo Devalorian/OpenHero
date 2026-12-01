@@ -62,3 +62,27 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Ruffle (folder `third_party/ruffle`), used to run SWTOR's own interface movies
+
+OpenHero carries a trimmed copy of Ruffle, the open-source Flash Player
+emulator, with a few changes of its own. `third_party/ruffle/README.md` names
+the upstream commit and lists each change. Ruffle is available under either
+the MIT licence or the Apache License 2.0, at the user's choice; OpenHero uses
+it under the MIT licence. The full text of both is in
+`third_party/ruffle/LICENSE.md`.
+
+```
+Copyright (c) 2018-2022 Ruffle LLC <ruffle@ruffle.rs> and Ruffle contributors
+(https://github.com/ruffle-rs/ruffle/graphs/contributors)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+```

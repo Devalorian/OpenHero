@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Ruffle is its own small workspace; see third_party/ruffle/README.md.
+exclude = ["third_party"]
 
 [workspace.package]
 edition = "2024"

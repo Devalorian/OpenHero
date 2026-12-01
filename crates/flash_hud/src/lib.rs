@@ -1,0 +1,421 @@
+//! SWTOR's own HUD, run in Ruffle and fed by OpenHero.
+//!
+//! The game's interface is a Scaleform program, `ui_hud`, written in
+//! ActionScript 2. It loads 42 smaller movies (the menu bar, unit frames,
+//! action bars and the rest), lays them out from a GUI profile and draws
+//! whatever the game tells it. This crate plays the game's side:
+//!
+//! - it serves every movie straight from the install, converted to plain SWF
+//!   with its texture cuts as bitmaps ([`convert`]);
+//! - it answers the HUD's calls to the game (`getsGUIColorTable`,
+//!   `cmdLocalizedString` and the number formats) and translates the
+//!   `loc:<id>:<table>` keys in its text;
+//! - once the movies are in, it replays the default GUI profile, which places
+//!   every window, and then passes on the events the host sends
+//!   ([`FlashHud::invoke`]), such as a unit's name, level and health.
+//!
+//! Ruffle draws on its own wgpu device into a texture. [`FlashHud::render`]
+//! reads that texture back as RGBA for the host to show over its own frame.
+
+pub mod convert;
+pub mod game;
+pub mod thread;
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ruffle_core::backend::log::LogBackend;
+use ruffle_core::backend::navigator::{NullExecutor, NullNavigatorBackend};
+use ruffle_core::context::UpdateContext;
+use ruffle_core::external::{ExternalInterfaceProvider, FsCommandProvider};
+use ruffle_core::{
+    FloatDuration, Player, PlayerBuilder, StageAlign, StageScaleMode, ViewportDimensions,
+};
+use ruffle_render_wgpu::backend::{
+    WgpuRenderBackend, create_wgpu_instance, request_adapter_and_device,
+};
+use ruffle_render_wgpu::descriptors::Descriptors;
+use ruffle_render_wgpu::target::TextureTarget;
+use ruffle_render_wgpu::wgpu;
+
+pub use game::{GameData, OptionValue, ProfileOption};
+pub use ruffle_core::external::Value;
+pub use thread::{Frame, HudThread, Status};
+
+/// Where the HUD's code keeps the profile manager whose
+/// `handleGUIOptionChange` the game calls once per saved option.
+const PROFILE_MANAGER: &str = "as.UI.Managers.GUIProfileManager.GUIProfileManager";
+/// The HUD's event hub: `dispatchInvokeEvent(name, [args])`.
+const INVOKES: &str = "api.invokes";
+/// Frames to wait after the last component loads before the profile is
+/// replayed. The HUD builds its window layouts in the frame after the load
+/// completes.
+const SETTLE_FRAMES: u32 = 5;
+
+/// What the HUD has done so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Its movies are still loading.
+    Loading,
+    /// All movies are in; waiting a few frames for the layouts.
+    Settling(u32),
+    /// The profile is applied and events go straight through.
+    Ready,
+}
+
+/// The game's side of the HUD's calls, shared with the external interface.
+struct Bridge {
+    game: Arc<GameData>,
+    colours: Option<Vec<String>>,
+    to_load: Option<u32>,
+    loaded: u32,
+}
+
+impl Bridge {
+    fn answer(&mut self, name: &str, args: &[Value]) -> Value {
+        let number = |i: usize| match args.get(i) {
+            Some(Value::Number(n)) => Some(*n),
+            _ => None,
+        };
+        match name {
+            "getsGUIColorTable" => {
+                let colours = self.colours.get_or_insert_with(|| self.game.colour_table());
+                Value::List(colours.iter().cloned().map(Value::String).collect())
+            }
+            "cmdGuiNumberOfComponentsToLoad" => {
+                self.to_load = number(0).map(|n| n as u32);
+                Value::Undefined
+            }
+            "cmdGuiNumberOfComponentsLoaded" => {
+                self.loaded += 1;
+                Value::Undefined
+            }
+            "cmdLocalizedString" => match (args.first(), number(1)) {
+                (Some(Value::String(table)), Some(id)) => self
+                    .game
+                    .string(table, id as u32)
+                    .map_or(Value::Undefined, Value::String),
+                _ => Value::Undefined,
+            },
+            "cmdLocalizedFormatFloat" => match number(0) {
+                Some(n) if n.is_finite() => {
+                    let places = number(1).unwrap_or(2.0).clamp(0.0, 6.0) as usize;
+                    Value::String(format!("{n:.places$}"))
+                }
+                _ => Value::Undefined,
+            },
+            "cmdLocalizedFormatIntegerWithPlacement" => match number(0) {
+                Some(n) if n.is_finite() => Value::String(group_thousands(n)),
+                _ => Value::Undefined,
+            },
+            _ => Value::Undefined,
+        }
+    }
+
+    fn all_loaded(&self) -> bool {
+        self.to_load.is_some_and(|n| self.loaded >= n)
+    }
+}
+
+/// 1610 as "1,610", the way the game shows counts.
+fn group_thousands(n: f64) -> String {
+    let digits = format!("{}", n.trunc().abs() as u64);
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0.0 { format!("-{out}") } else { out }
+}
+
+struct Game(Rc<RefCell<Bridge>>);
+
+impl ExternalInterfaceProvider for Game {
+    fn call_method(&self, _context: &mut UpdateContext<'_>, name: &str, args: &[Value]) -> Value {
+        self.0.borrow_mut().answer(name, args)
+    }
+
+    fn on_callback_available(&self, _name: &str) {}
+
+    fn get_id(&self) -> Option<String> {
+        None
+    }
+}
+
+struct NoCommands;
+
+impl FsCommandProvider for NoCommands {
+    fn on_fs_command(&self, _command: &str, _args: &str) -> bool {
+        true
+    }
+}
+
+/// ActionScript `trace` output and warnings go to the log only when
+/// OPENHERO_FLASH_TRACE is set; the HUD traces a lot.
+struct Log(bool);
+
+impl LogBackend for Log {
+    fn avm_trace(&self, message: &str) {
+        if self.0 {
+            eprintln!("flash hud trace: {message}");
+        }
+    }
+
+    fn avm_warning(&self, message: &str) {
+        if self.0 {
+            eprintln!("flash hud warning: {message}");
+        }
+    }
+}
+
+/// SWTOR's HUD, playing.
+pub struct FlashHud {
+    player: Arc<Mutex<Player>>,
+    executor: NullExecutor,
+    bridge: Rc<RefCell<Bridge>>,
+    game: Arc<GameData>,
+    stage: Stage,
+    queued: VecDeque<(String, Vec<Value>)>,
+    width: u32,
+    height: u32,
+}
+
+impl FlashHud {
+    /// Start the HUD on its own GPU device, `width` by `height` pixels.
+    pub fn new(install: tor_vfs::Install, width: u32, height: u32) -> Result<Self, String> {
+        let game = GameData::new(install);
+        install_hooks(&game)?;
+
+        let instance = create_wgpu_instance(
+            wgpu::Backends::PRIMARY,
+            wgpu::BackendOptions::default(),
+            None,
+        );
+        let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
+            wgpu::Backends::PRIMARY,
+            &instance,
+            None,
+            wgpu::PowerPreference::HighPerformance,
+        ))
+        .map_err(|e| format!("no GPU device for the HUD: {e}"))?;
+        let descriptors = Arc::new(Descriptors::new(instance, adapter, device, queue));
+        let (width, height) = (width.max(1), height.max(1));
+        let target =
+            TextureTarget::new(&descriptors.device, (width, height)).map_err(|e| e.to_string())?;
+        let renderer = WgpuRenderBackend::new(descriptors, target).map_err(|e| e.to_string())?;
+
+        let base = movie_folder()?;
+        let executor = NullExecutor::new();
+        let navigator =
+            NullNavigatorBackend::with_base_path(&base, &executor).map_err(|e| e.to_string())?;
+        let root = game.movie("ui_hud").ok_or("ui_hud is not in the install")?;
+        let url = format!("file://{}/ui_hud.swf", base.display());
+        let movie = ruffle_core::tag_utils::SwfMovieData::from_data(&root, url, None, None)
+            .map_err(|e| format!("ui_hud did not read: {e}"))?;
+
+        let bridge = Rc::new(RefCell::new(Bridge {
+            game: game.clone(),
+            colours: None,
+            to_load: None,
+            loaded: 0,
+        }));
+        let player = PlayerBuilder::new()
+            .with_renderer(renderer)
+            .with_navigator(navigator)
+            .with_log(Log(std::env::var_os("OPENHERO_FLASH_TRACE").is_some()))
+            .with_external_interface(Box::new(Game(bridge.clone())))
+            .with_fs_commands(Box::new(NoCommands))
+            .with_movie(movie)
+            .with_viewport_dimensions(width, height, 1.0)
+            .with_scale_mode(StageScaleMode::NoScale, true)
+            .with_align(StageAlign::TOP | StageAlign::LEFT, true)
+            .with_autoplay(true)
+            .build();
+        player
+            .lock()
+            .map_err(|_| "the HUD player is poisoned")?
+            .set_window_mode("transparent");
+
+        Ok(Self {
+            player,
+            executor,
+            bridge,
+            game,
+            stage: Stage::Loading,
+            queued: VecDeque::new(),
+            width,
+            height,
+        })
+    }
+
+    pub fn stage(&self) -> Stage {
+        self.stage
+    }
+
+    pub fn game(&self) -> &Arc<GameData> {
+        &self.game
+    }
+
+    /// Run the HUD forward by `dt`.
+    pub fn tick(&mut self, dt: Duration) {
+        self.executor.run();
+        if let Ok(mut player) = self.player.lock() {
+            player.tick(FloatDuration::from_std(dt));
+        }
+        self.executor.run();
+        self.advance();
+    }
+
+    fn advance(&mut self) {
+        self.stage = match self.stage {
+            Stage::Loading if self.bridge.borrow().all_loaded() => Stage::Settling(0),
+            Stage::Settling(n) if n >= SETTLE_FRAMES * 4 => {
+                self.apply_profile("default");
+                while let Some((name, args)) = self.queued.pop_front() {
+                    self.dispatch(&name, args);
+                }
+                Stage::Ready
+            }
+            Stage::Settling(n) => Stage::Settling(n + 1),
+            other => other,
+        };
+    }
+
+    /// Replay a GUI profile, as the game's `loadGUIProfile` does.
+    pub fn apply_profile(&mut self, name: &str) {
+        for option in self.game.profile(name) {
+            let value = match option.value {
+                OptionValue::Bool(b) => Value::Bool(b),
+                OptionValue::Number(n) => Value::Number(n),
+                OptionValue::Text(t) => Value::String(t),
+            };
+            self.call(
+                PROFILE_MANAGER,
+                "handleGUIOptionChange",
+                vec![
+                    Value::String(option.bucket),
+                    Value::String(option.option),
+                    value,
+                    Value::Bool(false),
+                ],
+            );
+        }
+    }
+
+    /// Send the HUD one game event, such as `setCharacterHealth` with a unit
+    /// id and a number. Events sent before the HUD is ready wait for it.
+    pub fn invoke(&mut self, name: &str, args: Vec<Value>) {
+        if self.stage == Stage::Ready {
+            self.dispatch(name, args);
+        } else {
+            self.queued.push_back((name.to_string(), args));
+        }
+    }
+
+    fn dispatch(&mut self, name: &str, args: Vec<Value>) {
+        self.call(
+            INVOKES,
+            "dispatchInvokeEvent",
+            vec![Value::String(name.into()), Value::List(args)],
+        );
+    }
+
+    /// Call `method` on the ActionScript object at `path`.
+    pub fn call(&mut self, path: &str, method: &str, args: Vec<Value>) -> Option<Value> {
+        let mut player = self.player.lock().ok()?;
+        player.mutate_with_update_context(|ctx| {
+            ruffle_core::external::call_avm1_path(ctx, path, method, args)
+        })
+    }
+
+    /// Set a variable the HUD watches, such as one of `api.vars`.
+    pub fn set(&mut self, path: &str, name: &str, value: Value) -> bool {
+        let Ok(mut player) = self.player.lock() else {
+            return false;
+        };
+        player.mutate_with_update_context(|ctx| {
+            ruffle_core::external::set_avm1_path(ctx, path, name, value)
+        })
+    }
+
+    /// How long until the movie's next frame is due.
+    pub fn time_til_next_frame(&self) -> Duration {
+        self.player
+            .lock()
+            .map(|p| p.time_til_next_frame())
+            .unwrap_or(Duration::from_millis(16))
+    }
+
+    /// Change the size the HUD lays itself out for.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let (width, height) = (width.max(1), height.max(1));
+        if (width, height) == (self.width, self.height) {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        if let Ok(mut player) = self.player.lock() {
+            player.set_viewport_dimensions(ViewportDimensions {
+                width,
+                height,
+                scale_factor: 1.0,
+            });
+        }
+    }
+
+    /// Draw the HUD and read it back: width, height and straight RGBA rows.
+    pub fn render(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        let mut player = self.player.lock().ok()?;
+        player.render();
+        let renderer = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(
+            player.renderer_mut(),
+        )?;
+        let image = renderer.capture_frame()?;
+        let (w, h) = (image.width(), image.height());
+        Some((w, h, image.into_raw()))
+    }
+}
+
+/// The folder local movie URLs resolve in. Nothing is read from it: the
+/// file hook serves every movie from the install by its file name. It must
+/// exist, because Ruffle resolves the base path on disk.
+fn movie_folder() -> Result<std::path::PathBuf, String> {
+    let dir = std::env::temp_dir().join("openhero-flash-hud");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    dir.canonicalize().map_err(|e| e.to_string())
+}
+
+/// Ruffle's two process-wide hooks: movies served from the install, and the
+/// `loc:` text translator. They can be set once per process.
+fn install_hooks(game: &Arc<GameData>) -> Result<(), String> {
+    ruffle_core::loader::SCALEFORM_LOAD_ORDER.store(true, std::sync::atomic::Ordering::Relaxed);
+    let files = game.clone();
+    let translator = game.clone();
+    let served = ruffle_core::backend::navigator::LOCAL_FILES.set(Box::new(move |path| {
+        let name = path.file_name()?.to_str()?;
+        files.movie(name).map(|bytes| bytes.as_ref().clone())
+    }));
+    let translated = ruffle_core::external::TEXT_TRANSLATOR
+        .set(Box::new(move |text| translator.translate(text)));
+    if served.is_err() || translated.is_err() {
+        return Err("a flash HUD already runs in this process".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_are_grouped_by_thousands() {
+        assert_eq!(group_thousands(1610.0), "1,610");
+        assert_eq!(group_thousands(999.0), "999");
+        assert_eq!(group_thousands(-1234567.0), "-1,234,567");
+    }
+}

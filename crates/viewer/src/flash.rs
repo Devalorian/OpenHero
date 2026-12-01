@@ -1,0 +1,289 @@
+//! SWTOR's own HUD over the viewer, drawn by the `flash_hud` crate.
+//!
+//! The HUD runs on a thread of its own. Each frame the viewer fills a [`Feed`]
+//! with the player and the target, and this module sends the HUD only what
+//! changed, as the game's own events. The newest frame the HUD drew is copied
+//! into an image that covers the window, behind the viewer's own panels.
+//!
+//! The HUD is off unless `OPENHERO_FLASH_HUD` is set. While it is on and
+//! ready, the viewer's own combat panels are hidden, so the two do not draw
+//! over each other. Conversations, menus and the area picker stay the
+//! viewer's own.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::window::PrimaryWindow;
+use flash_hud::{HudThread, Value};
+
+use crate::hud;
+
+/// The HUD's id for the player. Any number works, as long as it stays put.
+const PLAYER_ID: f64 = 1.0;
+/// Targets are numbered from here, by their sim id.
+const TARGET_BASE: f64 = 1000.0;
+
+/// One character as the HUD shows it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Unit {
+    pub sim_id: u64,
+    pub name: String,
+    pub level: u32,
+    pub hp: f64,
+    pub max_hp: f64,
+    pub resource: f64,
+    pub max_resource: f64,
+    pub npc: bool,
+    /// The line under the name: a class, or a kind of enemy.
+    pub class: String,
+    /// Metres from the player; only a target has one.
+    pub distance: Option<f64>,
+}
+
+/// What the viewer wants the HUD to show this frame.
+#[derive(Resource, Debug, Clone, PartialEq, Default)]
+pub struct Feed {
+    pub player: Option<Unit>,
+    pub target: Option<Unit>,
+}
+
+/// Orders the HUD's systems after the viewer fills the feed.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FlashSet;
+
+#[derive(Resource)]
+struct Overlay {
+    thread: HudThread,
+    image: Handle<Image>,
+    size: (u32, u32),
+    sent: Feed,
+    shown: bool,
+    reported: bool,
+    /// When the HUD's cost was last written to the log.
+    logged: Option<std::time::Instant>,
+}
+
+#[derive(Component)]
+struct OverlayNode;
+
+pub struct FlashHudPlugin;
+
+impl Plugin for FlashHudPlugin {
+    fn build(&self, app: &mut App) {
+        if std::env::var_os("OPENHERO_FLASH_HUD").is_none() {
+            return;
+        }
+        app.init_resource::<Feed>()
+            .add_systems(Startup, start)
+            .add_systems(
+                Update,
+                (resize, send, show, hide_own_combat_panels)
+                    .chain()
+                    .in_set(FlashSet),
+            );
+    }
+}
+
+fn window_size(windows: &Query<&Window, With<PrimaryWindow>>) -> (u32, u32) {
+    windows
+        .single()
+        .map(|w| (w.physical_width().max(1), w.physical_height().max(1)))
+        .unwrap_or((1920, 1080))
+}
+
+fn start(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+) {
+    let size = window_size(&windows);
+    let thread = HudThread::start(
+        || {
+            let root = tor_vfs::Install::find().ok_or("no SWTOR install found")?;
+            tor_vfs::Install::open(&root).map_err(|e| e.to_string())
+        },
+        size.0,
+        size.1,
+    );
+    let image = images.add(blank(1, 1));
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+        ImageNode::new(image.clone()),
+        // Behind the viewer's own panels, which stay on top.
+        GlobalZIndex(-1),
+        Visibility::Hidden,
+        OverlayNode,
+    ));
+    commands.insert_resource(Overlay {
+        thread,
+        image,
+        size,
+        sent: Feed::default(),
+        shown: false,
+        reported: false,
+        logged: None,
+    });
+}
+
+fn blank(width: u32, height: u32) -> Image {
+    Image::new(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        vec![0; (width * height * 4) as usize],
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    )
+}
+
+fn resize(mut overlay: ResMut<Overlay>, windows: Query<&Window, With<PrimaryWindow>>) {
+    let size = window_size(&windows);
+    if size != overlay.size {
+        overlay.size = size;
+        overlay.thread.resize(size.0, size.1);
+    }
+}
+
+/// Send the HUD what changed since the last frame.
+fn send(mut overlay: ResMut<Overlay>, feed: Res<Feed>) {
+    if *feed == overlay.sent {
+        return;
+    }
+    let before = overlay.sent.clone();
+    let thread = &overlay.thread;
+    if let Some(player) = &feed.player {
+        if before.player.is_none() {
+            thread.invoke("setPlayerId", vec![Value::Number(PLAYER_ID)]);
+            thread.invoke("onChangedPlayerEnergyStyle", vec![Value::Number(2.0)]);
+            thread.invoke(
+                "setCharacterResourceStyle",
+                vec![Value::Number(PLAYER_ID), Value::Number(2.0)],
+            );
+        }
+        send_unit(thread, PLAYER_ID, player, before.player.as_ref());
+    }
+    let target_id = |u: &Unit| TARGET_BASE + u.sim_id as f64;
+    match (&feed.target, &before.target) {
+        (Some(target), old) => {
+            let changed_target = old.as_ref().is_none_or(|o| o.sim_id != target.sim_id);
+            if changed_target {
+                thread.invoke("onChangedTargetId", vec![Value::Number(target_id(target))]);
+            }
+            let old = old.as_ref().filter(|_| !changed_target);
+            send_unit(thread, target_id(target), target, old);
+            if let Some(d) = target.distance
+                && old
+                    .and_then(|o| o.distance)
+                    .is_none_or(|o| (o - d).abs() >= 0.01)
+            {
+                thread.invoke("onChangedTargetRange", vec![Value::Number(d)]);
+            }
+        }
+        (None, Some(_)) => thread.invoke("onChangedTargetId", vec![Value::Number(0.0)]),
+        (None, None) => {}
+    }
+    overlay.sent = feed.clone();
+}
+
+/// One unit's fields, each sent only when it differs from `old`.
+fn send_unit(thread: &HudThread, id: f64, unit: &Unit, old: Option<&Unit>) {
+    let n = Value::Number;
+    let differs = |f: &dyn Fn(&Unit) -> f64| old.is_none_or(|o| f(o) != f(unit));
+    if old.is_none_or(|o| o.name != unit.name) {
+        thread.invoke(
+            "setCharacterName",
+            vec![n(id), Value::String(unit.name.clone())],
+        );
+    }
+    if old.is_none_or(|o| o.class != unit.class) {
+        thread.invoke(
+            "setCharacterClass",
+            vec![n(id), Value::String(unit.class.clone())],
+        );
+    }
+    if old.is_none_or(|o| o.npc != unit.npc) {
+        thread.invoke("setCharacterIsNPC", vec![n(id), Value::Bool(unit.npc)]);
+    }
+    for (event, get) in [
+        (
+            "setCharacterLevel",
+            (&|u: &Unit| f64::from(u.level)) as &dyn Fn(&Unit) -> f64,
+        ),
+        ("setCharacterMaxHealth", &|u: &Unit| u.max_hp),
+        ("setCharacterHealth", &|u: &Unit| u.hp),
+        ("setCharacterMaxResource", &|u: &Unit| u.max_resource),
+        ("setCharacterResource", &|u: &Unit| u.resource),
+    ] {
+        if differs(get) {
+            thread.invoke(event, vec![n(id), n(get(unit))]);
+        }
+    }
+}
+
+/// Copy the newest drawn frame into the overlay image.
+fn show(
+    mut overlay: ResMut<Overlay>,
+    mut images: ResMut<Assets<Image>>,
+    mut node: Query<&mut Visibility, With<OverlayNode>>,
+) {
+    let status = overlay.thread.status();
+    if let Some(error) = status.failed.as_ref()
+        && !overlay.reported
+    {
+        warn!("SWTOR HUD did not start: {error}");
+        overlay.reported = true;
+    }
+    // The HUD's cost, once a minute, so a slow HUD shows in the log.
+    if overlay.shown && overlay.logged.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+        info!(
+            "SWTOR HUD costs {:.1} ms a step and {:.1} ms a drawn frame, on its own thread",
+            status.tick_ms, status.render_ms
+        );
+        overlay.logged = Some(std::time::Instant::now());
+    }
+    let Some(frame) = overlay.thread.take_frame() else {
+        return;
+    };
+    let handle = overlay.image.clone();
+    let fits = images
+        .get(&handle)
+        .is_some_and(|i| i.width() == frame.width && i.height() == frame.height);
+    if fits {
+        if let Some(mut image) = images.get_mut(&handle) {
+            image.data = Some(frame.rgba);
+        }
+    } else {
+        let mut image = blank(frame.width, frame.height);
+        image.data = Some(frame.rgba);
+        let _ = images.insert(&handle, image);
+    }
+    if !overlay.shown {
+        overlay.shown = true;
+        info!("SWTOR HUD is drawing ({} by {})", frame.width, frame.height);
+        for mut v in &mut node {
+            *v = Visibility::Visible;
+        }
+    }
+}
+
+/// While the SWTOR HUD draws, the viewer's own combat panels stay hidden.
+fn hide_own_combat_panels(overlay: Res<Overlay>, mut parts: Query<(&hud::Part, &mut Visibility)>) {
+    if !overlay.shown {
+        return;
+    }
+    for (part, mut v) in &mut parts {
+        if part.0 == hud::Kind::Combat {
+            *v = Visibility::Hidden;
+        }
+    }
+}

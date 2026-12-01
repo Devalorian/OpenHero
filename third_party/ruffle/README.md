@@ -1,0 +1,22 @@
+# Ruffle, trimmed for OpenHero
+
+This folder is a copy of part of [Ruffle](https://github.com/ruffle-rs/ruffle), the open-source Flash Player emulator. OpenHero uses it to run SWTOR's own interface movies, which are Scaleform (Flash) movies written in ActionScript 2.
+
+Ruffle is dual-licensed under the MIT licence and the Apache 2.0 licence. `LICENSE.md` holds the licence text. Ruffle's copyright belongs to the Ruffle LLC and its contributors.
+
+## Upstream
+
+The copy was taken from Ruffle's `master` branch at commit `7c5551fc`, dated 1 December 2026. Only the crates the player core and its wgpu renderer need are kept. These are `core`, `core/common`, `core/macros`, `swf`, `flv`, `wstr`, `render`, `render/naga-agal`, `render/naga-pixelbender`, `render/pixel_bender`, `render/wgpu` and `video`. Tests, benchmarks, the desktop and web players and the tools were left out.
+
+## OpenHero's changes
+
+Each change is marked "OpenHero patch" in the code.
+
+- **Local imports load at once.** A movie that imports symbols from a local movie loads that movie immediately and preloads it to the end (`core/src/display_object/movie_clip.rs`). Flash Player and Scaleform behave this way for movies on disk. SWTOR's interface attaches imported symbols in `onLoadInit`, so they must exist by then.
+- **Scaleform load order.** When `loader::SCALEFORM_LOAD_ORDER` is set, a movie loaded into an ActionScript 2 clip builds its first frame before `onLoadComplete` is broadcast (`core/src/loader.rs`). SWTOR's windows look up their child clips by name in that handler.
+- **Text translator.** `external::TEXT_TRANSLATOR` lets the host replace text when a text field is set, as Scaleform's Translator does (`core/src/display_object/edit_text.rs`). SWTOR writes keys such as `loc:5:targetbar` this way.
+- **Host-served files.** `backend::navigator::LOCAL_FILES` lets the host supply the bytes of a local file, so movies come straight from the game's archives.
+- **Host calls into ActionScript.** `external::call_avm1_path`, `set_avm1_path`, `get_avm1_path` and `dump_display_tree` let the host call a movie's functions and set its variables, as Scaleform's Invoke and SetVariable do.
+- **Stable Rust.** `swf/src/read.rs` carries a small stand-in for `std::mem::DropGuard`, so the crates build on Rust 1.98.
+- **No Java.** `core/build.rs` copies the ActionScript library from `core/prebuilt/` instead of compiling it, because compiling it needs Java. The files were built from this copy's own sources.
+- **Logging.** Library errors name the movie they happened in, and local fetches log their URL under the `fetch` target.
