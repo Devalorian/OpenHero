@@ -66,10 +66,11 @@ pub fn report(lamps: &[Lamp]) -> Vec<String> {
         ));
         for lamp in &here {
             out.push(format!(
-                "    ({:.1}, {:.1}, {:.1}) colour {} strength {:.2} ramp {} falloff {}",
+                "    ({:.1}, {:.1}, {:.1}) reach {:.1} m colour {} strength {:.2} ramp {} falloff {}",
                 lamp.position[0],
                 lamp.position[1],
                 lamp.position[2],
+                lamp.range,
                 colour_text(lamp.colour),
                 lamp.intensity,
                 named(lamp.profile.as_deref()),
@@ -151,7 +152,7 @@ mod tests {
         );
         assert!(
             lines.iter().any(|line| line
-                == "    (0.0, 0.0, 2.2) colour 1.00,0.80,0.70 strength 1.50 ramp art/lights/fill_235_210_207 falloff art/lights/falloff_exponential"),
+                == "    (0.0, 0.0, 2.2) reach 12.0 m colour 1.00,0.80,0.70 strength 1.50 ramp art/lights/fill_235_210_207 falloff art/lights/falloff_exponential"),
             "{lines:?}"
         );
     }

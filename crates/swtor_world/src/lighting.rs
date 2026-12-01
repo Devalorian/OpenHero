@@ -119,6 +119,63 @@ pub fn named<'a>(profiles: &'a [Profile], name: &str) -> Option<&'a Profile> {
         .find(|profile| profile.name.eq_ignore_ascii_case(name.trim()))
 }
 
+/// Which profile each room is lit by, one entry per room, in order.
+///
+/// A room named exactly like a profile takes it. A room with no profile of its
+/// own takes the profile no other room claimed that its name shares the
+/// longest start with, which is how the Jedi Knight's ship lights its eleven
+/// interior rooms: the cockpit and the exterior have profiles of their own,
+/// and every other room takes `spc_ps_jedi_int_blue`, the area's remaining
+/// interior profile, because `spc_ps_jedi_int_` is what their names share with
+/// it. A room that shares nothing with any unclaimed profile answers `None`
+/// and leaves the choice to the caller.
+///
+/// [verify] that SWTOR resolves a room's lighting this way. The area's settings
+/// text names profiles, but no room in the ship's file points at one, so the
+/// exact-then-nearest rule is inferred from the names. Without it the ship's
+/// eleven interior rooms had no light of their own and fell back to the area's
+/// exterior profile, which is outdoors and ungraded.
+pub fn rooms_to_profiles(profiles: &[Profile], rooms: &[String]) -> Vec<Option<usize>> {
+    let mut taken = vec![false; profiles.len()];
+    let mut out = vec![None; rooms.len()];
+    for (index, room) in rooms.iter().enumerate() {
+        if let Some(profile) = profiles
+            .iter()
+            .position(|profile| profile.name.eq_ignore_ascii_case(room.trim()))
+        {
+            taken[profile] = true;
+            out[index] = Some(profile);
+        }
+    }
+    for (index, room) in rooms.iter().enumerate() {
+        if out[index].is_some() {
+            continue;
+        }
+        let room = room.to_ascii_lowercase();
+        let mut best: Option<(usize, usize)> = None;
+        for (slot, profile) in profiles.iter().enumerate() {
+            if taken[slot] {
+                continue;
+            }
+            let shared = room
+                .chars()
+                .zip(profile.name.to_ascii_lowercase().chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            // A shared start has to mean something: one letter in common says
+            // nothing about which light a room is under.
+            if shared < 8 {
+                continue;
+            }
+            if best.is_none_or(|(shortest, _)| shared > shortest) {
+                best = Some((shared, slot));
+            }
+        }
+        out[index] = best.map(|(_, slot)| slot);
+    }
+    out
+}
+
 /// What one room's profile says lights it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lighting {
@@ -149,8 +206,13 @@ pub struct Lighting {
     pub color_lookup_table: Option<String>,
     /// The room holding this profile's skybox / space scene, when named.
     pub skyscene_room: Option<String>,
-    /// Distance fog settings from the room profile. `fog_start` and `fog_ramp`
-    /// are stored in 10-metre game units; `fog_max` caps opacity (0 disables).
+    /// Distance fog settings from the room profile. `fog_start` is where the
+    /// haze begins and `fog_ramp` is how far it takes to reach `fog_max`, which
+    /// caps its opacity (0 disables the fog). [verify] the unit: the ship's
+    /// interiors give 9 and 12 at 0.52, which reads as one room's own depth in
+    /// metres and as scenery in 10-metre game units. The viewer still scales
+    /// them as game units, because metres wash an interior out white and the
+    /// game's own footage shows no such haze.
     pub fog_start: f32,
     pub fog_ramp: f32,
     pub fog_max: f32,
@@ -453,9 +515,10 @@ pub fn room_zones(install: &Install, area_id: &str) -> Result<Vec<RoomZone>, Str
         .map_err(|error| error.to_string())?;
     let area = area::read_area(&bytes).map_err(|error| error.to_string())?;
     let profiles = profiles_of(&bytes)?;
+    let mapped = rooms_to_profiles(&profiles, &area.rooms);
     let mut zones = Vec::new();
-    for room in &area.rooms {
-        let Some(profile) = named(&profiles, room) else {
+    for (room, slot) in area.rooms.iter().zip(&mapped) {
+        let Some(profile) = slot.and_then(|slot| profiles.get(slot)) else {
             continue;
         };
         let Some(Ok(rbytes)) = install.read(&format!("{base}/{room}.dat")) else {
@@ -478,28 +541,26 @@ pub fn room_zones(install: &Install, area_id: &str) -> Result<Vec<RoomZone>, Str
 }
 
 /// Picks the best room zone for a player standing at `point` (metres, game
-/// axes). Prefers rooms that contain `point` (breaking ties toward the smaller
-/// room so an interior beats an exterior hull), otherwise the nearest room.
+/// axes).
+///
+/// The nearest room wins, and among rooms the point is in or equally near, an
+/// indoor room wins over an outdoor one, then the smaller room wins. That
+/// order matters on a ship: the exterior room's props box encloses the whole
+/// hull, so it is as near as the room the player stands in, and only the
+/// indoor-first rule keeps an interior from being lit by the space outside it.
 pub fn zone_at(zones: &[RoomZone], point: [f32; 3]) -> Option<usize> {
-    let mut best: Option<(usize, f32, f32)> = None;
-    for (index, zone) in zones.iter().enumerate() {
-        let dist = zone.distance(point);
-        let vol = zone.volume();
-        let better = match best {
-            None => true,
-            Some((_, bdist, bvol)) => {
-                if (dist - bdist).abs() < 0.05 {
-                    vol < bvol
-                } else {
-                    dist < bdist
-                }
-            }
-        };
-        if better {
-            best = Some((index, dist, vol));
-        }
-    }
-    best.map(|(index, _, _)| index)
+    let rank = |zone: &RoomZone| {
+        (
+            (zone.distance(point) * 20.0).round() as i32,
+            zone.lighting.outdoor,
+            (zone.volume() * 100.0) as i64,
+        )
+    };
+    zones
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, zone)| rank(zone))
+        .map(|(index, _)| index)
 }
 
 /// The camera anchor of a skyscene room in metres (game axes): the position of
@@ -570,9 +631,10 @@ fn room_profile<'a>(
         .arrival()
         .and_then(|path| path.points.first())
         .map(|path| path.position);
+    let mapped = rooms_to_profiles(profiles, &area.rooms);
     let mut best: Option<(f32, &'a Profile)> = None;
-    for room in &area.rooms {
-        let Some(profile) = named(profiles, room) else {
+    for (room, slot) in area.rooms.iter().zip(&mapped) {
+        let Some(profile) = slot.and_then(|slot| profiles.get(slot)) else {
             continue;
         };
         let Some(Ok(bytes)) = install.read(&format!("{base}/{room}.dat")) else {
@@ -921,6 +983,56 @@ mod tests {
     }
 
     #[test]
+    fn a_room_with_no_profile_of_its_own_takes_the_nearest_unclaimed_one() {
+        let names = [
+            "Area",
+            "spc_ps_jedi_ext",
+            "spc_ps_jedi_int_blue",
+            "spc_ps_jedi_int_cockpit",
+        ];
+        let profiles: Vec<Profile> = names
+            .iter()
+            .map(|name| Profile::read(name, SHIP).unwrap())
+            .collect();
+        let rooms: Vec<String> = [
+            "_everywhere_",
+            "spc_ps_jedi_int_cockpit",
+            "spc_ps_jedi_int_commons",
+            "spc_ps_jedi_int_lounge",
+            "spc_ps_jedi_ext",
+            "Default",
+        ]
+        .iter()
+        .map(|room| room.to_string())
+        .collect();
+        let mapped = rooms_to_profiles(&profiles, &rooms);
+        let by_room = |room: &str| {
+            let at = rooms.iter().position(|r| r == room).unwrap();
+            mapped[at].map(|slot| profiles[slot].name.as_str())
+        };
+        // A room named like a profile takes that one, not the interior it also
+        // shares a start with.
+        assert_eq!(
+            by_room("spc_ps_jedi_int_cockpit"),
+            Some("spc_ps_jedi_int_cockpit")
+        );
+        assert_eq!(by_room("spc_ps_jedi_ext"), Some("spc_ps_jedi_ext"));
+        // The other interior rooms take the interior profile.
+        assert_eq!(
+            by_room("spc_ps_jedi_int_commons"),
+            Some("spc_ps_jedi_int_blue")
+        );
+        assert_eq!(
+            by_room("spc_ps_jedi_int_lounge"),
+            Some("spc_ps_jedi_int_blue")
+        );
+        // A name that shares nothing with an unclaimed profile takes none, and
+        // the caller's fallback stands.
+        assert_eq!(by_room("_everywhere_"), None);
+        assert_eq!(by_room("Default"), None);
+    }
+
+    #[test]
     fn a_room_is_found_by_name_and_a_point_by_its_box() {
         let profiles = [
             Profile::read("cine_space", SHIP).unwrap(),
@@ -934,23 +1046,42 @@ mod tests {
         assert!((distance_to([13.0, 14.0, 1.0], bounds) - 5.0).abs() < 1e-5);
 
         // Nested zones prefer the smaller enclosed room over an outer hull.
-        let lighting = Lighting::of(&profiles[0]);
-        let zones = [
-            RoomZone {
-                room: "outer".into(),
-                min: [-50.0, -50.0, -50.0],
-                max: [50.0, 50.0, 50.0],
-                lighting: lighting.clone(),
-            },
-            RoomZone {
-                room: "inner".into(),
-                min: [-5.0, -5.0, -5.0],
-                max: [5.0, 5.0, 5.0],
-                lighting,
-            },
-        ];
+        let mut lighting = Lighting::of(&profiles[0]);
+        let outside = RoomZone {
+            room: "outer".into(),
+            min: [-50.0, -50.0, -50.0],
+            max: [50.0, 50.0, 50.0],
+            lighting: lighting.clone(),
+        };
+        let inner = RoomZone {
+            room: "inner".into(),
+            min: [-5.0, -5.0, -5.0],
+            max: [5.0, 5.0, 5.0],
+            lighting: lighting.clone(),
+        };
+        let zones = [outside, inner];
         assert_eq!(zone_at(&zones, [0.0, 0.0, 0.0]), Some(1));
         assert_eq!(zone_at(&zones, [20.0, 0.0, 0.0]), Some(0));
+
+        // A ship's exterior boxes the whole hull, so it is as near as the room
+        // the player stands in; the indoor room wins that tie even though the
+        // exterior's box is smaller.
+        lighting.outdoor = true;
+        let shell = RoomZone {
+            room: "spc_ps_jedi_ext".into(),
+            min: [-3.0, 0.0, -71.0],
+            max: [3.6, 43.0, 0.0],
+            lighting: lighting.clone(),
+        };
+        lighting.outdoor = false;
+        let deck = RoomZone {
+            room: "spc_ps_jedi_int_commons".into(),
+            min: [-15.0, 0.0, -40.0],
+            max: [15.5, 20.0, 2.9],
+            lighting,
+        };
+        let ship = [shell, deck];
+        assert_eq!(zone_at(&ship, [0.0, 8.6, -28.6]), Some(1));
     }
 
     /// An `area.dat` with the given strings in section 3 and nothing else a
