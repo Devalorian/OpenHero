@@ -9,7 +9,8 @@
 use std::collections::HashMap;
 
 use fmt_swtor::cnv::{
-    ACTOR_LISTENER, ACTOR_PLAYER, ACTOR_SPEAKER, Conversation, Node, TimelineAction,
+    ACTOR_LISTENER, ACTOR_PLAYER, ACTOR_PLAYER_2, ACTOR_PLAYER_3, ACTOR_PLAYER_4, ACTOR_SPEAKER,
+    Conversation, Node, TimelineAction,
 };
 use fmt_swtor::math::{Quat, V3};
 use fmt_swtor::stg;
@@ -450,6 +451,9 @@ pub enum ActorTarget {
     Player,
     PrimaryNpc,
     CastNpc(String),
+    /// Another member of the player's group (`PLAYER 2` to `PLAYER 4`), which
+    /// the viewer does not draw yet.
+    Party(u8),
 }
 
 /// Where a cutscene actor should turn its head and neck.
@@ -459,6 +463,67 @@ pub enum LookAtTarget {
     Off,
     /// Look at another actor in the scene.
     Actor(ActorTarget),
+}
+
+/// A posture named by a `Set Posture` or `Snap To Posture` action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Posture {
+    /// Stand the actor up into its body's own pose, which `Normal` names.
+    Normal,
+    /// Hold the named `.jba` clip, such as `po_arms_crossed`.
+    Clip(String),
+}
+
+/// Reads a `Set Posture` argument. `Normal` has no clip of its own, so it asks
+/// for a reset instead of a clip lookup that would fail and leave the actor in
+/// the previous posture.
+pub fn posture_action(action: &str) -> Posture {
+    let name = action.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case("normal") {
+        Posture::Normal
+    } else {
+        Posture::Clip(name.to_string())
+    }
+}
+
+/// A weapon a `Equip Weapon` action asks the actor to hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Weapon {
+    /// Empty hands (`NONE`, `false`): the actor's weapon goes away.
+    None,
+    /// The actor draws the weapon it already carries. The action names the
+    /// slot (`PRIMARY MELEE`, `SECONDARY RANGED`, `RIGHT HAND`) or the weapon
+    /// kind (`cbtType_lightsaber`) when it carries a name, and `None` when it
+    /// only says `true`.
+    Drawn(Option<String>),
+}
+
+/// Reads an `Equip Weapon` argument. The install's actions name a slot, a
+/// `cbtType_*` kind, `NONE`, or a plain `true`/`false` flag. Anything that is
+/// not a way to empty the hands draws a weapon.
+pub fn equip_weapon_action(action: &str) -> Weapon {
+    let name = action.trim();
+    if name.is_empty()
+        || name.eq_ignore_ascii_case("none")
+        || name.eq_ignore_ascii_case("false")
+        || name == "0"
+    {
+        Weapon::None
+    } else if name.eq_ignore_ascii_case("true") || name == "1" {
+        Weapon::Drawn(None)
+    } else {
+        Weapon::Drawn(Some(name.to_string()))
+    }
+}
+
+/// Reads a `true`/`false` action argument, falling back to `default` when the
+/// game leaves it out or stores something else.
+fn action_bool(arg: &str, default: bool) -> bool {
+    match arg.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => true,
+        "false" | "0" => false,
+        _ => default,
+    }
 }
 
 /// One event produced by [`Director`] as a cutscene timeline runs.
@@ -481,7 +546,17 @@ pub enum CutsceneEvent {
     },
     SetPosture {
         target: ActorTarget,
-        action: String,
+        posture: Posture,
+        /// `Snap To Posture` applies the pose without a crossfade.
+        snap: bool,
+    },
+    EquipWeapon {
+        target: ActorTarget,
+        weapon: Weapon,
+    },
+    HideHelmet {
+        target: ActorTarget,
+        hidden: bool,
     },
     LookAt {
         target: ActorTarget,
@@ -584,6 +659,23 @@ impl Director {
             && !wanted.iter().any(|x| x.eq_ignore_ascii_case(s))
         {
             wanted.push(s.clone());
+        }
+        // A camera instruction can name a stage the conversation's own lists
+        // leave out (1,370 instructions in the install), so those loads too.
+        let named: Vec<String> = conversation
+            .nodes
+            .iter()
+            .flat_map(|node| node.timelines.iter())
+            .flat_map(|track| track.keyframes.iter())
+            .flat_map(|keyframe| keyframe.actions.iter())
+            .filter_map(|action| action.arg.split_once(':'))
+            .map(|(stage, _)| stage.trim().to_string())
+            .filter(|stage| stage.to_ascii_lowercase().starts_with("stg."))
+            .collect();
+        for stage in named {
+            if !wanted.iter().any(|x| x.eq_ignore_ascii_case(&stage)) {
+                wanted.push(stage);
+            }
         }
         for sg in &conversation.stage_groups {
             if let Some(p) = &sg.player
@@ -803,7 +895,8 @@ impl Director {
                             seconds: 0.0,
                         });
                     }
-                    "Set Mark" | "Hide Actor" | "Set Look At" | "Set Posture" => {
+                    "Set Mark" | "Hide Actor" | "Set Look At" | "Set Posture"
+                    | "Snap To Posture" | "Equip Weapon" | "Hide Helmet" => {
                         if let Some(ev) = self.apply_action(action) {
                             events.push(ev);
                         }
@@ -834,6 +927,15 @@ impl Director {
     fn resolve_target(&self, actor_id: i64) -> ActorTarget {
         if actor_id == ACTOR_PLAYER {
             return ActorTarget::Player;
+        }
+        if actor_id == ACTOR_PLAYER_2 {
+            return ActorTarget::Party(2);
+        }
+        if actor_id == ACTOR_PLAYER_3 {
+            return ActorTarget::Party(3);
+        }
+        if actor_id == ACTOR_PLAYER_4 {
+            return ActorTarget::Party(4);
         }
         if actor_id == ACTOR_SPEAKER {
             return if self.speaker_is_player {
@@ -884,26 +986,41 @@ impl Director {
 
     fn apply_action(&mut self, action: &TimelineAction) -> Option<CutsceneEvent> {
         match action.kind.as_str() {
-            "Set Camera" | "Move Camera" | "Pan Camera" | "Blend Camera" => {
-                let pan_seconds = action
+            "Set Camera"
+            | "Move Camera"
+            | "Pan Camera"
+            | "Blend Camera"
+            | "Move Camera To Mark" => {
+                // The install has no `Move Camera` action; its pans are named
+                // `Move Camera To Mark`, and a `Set Camera` can carry a move
+                // of its own (`move=True;cameramoveduration=5.0;`).
+                let explicit = action
                     .param_f32("duration")
                     .or_else(|| action.param_f32("pan"))
                     .or_else(|| action.param_f32("blend"))
-                    .or_else(|| action.param_f32("time"))
-                    .unwrap_or_else(|| {
-                        if action.kind == "Set Camera" {
-                            0.0
-                        } else {
-                            1.5
-                        }
-                    });
+                    .or_else(|| action.param_f32("time"));
+                let carries_move = if action.kind == "Set Camera" {
+                    action.param_bool("move") == Some(true)
+                } else {
+                    true
+                };
+                let pan_seconds = explicit.unwrap_or_else(|| {
+                    if carries_move {
+                        action
+                            .param_f32("cameramoveduration")
+                            .or_else(|| action.param_f32("camerarotateduration"))
+                            .unwrap_or(1.5)
+                    } else {
+                        0.0
+                    }
+                });
                 if action.arg.starts_with("auto.") {
                     let target = self.resolve_target(action.actor);
                     let (subject, partner, rev) = match target {
                         ActorTarget::Player => (self.player_pose, self.npc_pose, true),
-                        ActorTarget::PrimaryNpc | ActorTarget::CastNpc(_) => {
-                            (self.npc_pose, self.player_pose, false)
-                        }
+                        ActorTarget::PrimaryNpc
+                        | ActorTarget::CastNpc(_)
+                        | ActorTarget::Party(_) => (self.npc_pose, self.player_pose, false),
                     };
                     let shot = auto_camera_shot(&action.arg, subject, partner, rev);
                     self.apply_camera(shot, pan_seconds);
@@ -945,7 +1062,7 @@ impl Director {
                         self.npc_pose = pose;
                         self.mark_overridden = true;
                     }
-                    ActorTarget::CastNpc(_) => {}
+                    ActorTarget::CastNpc(_) | ActorTarget::Party(_) => {}
                 }
                 self.active_stage = Some(stage_name.to_string());
                 Some(CutsceneEvent::PlaceActor { target, pose })
@@ -963,11 +1080,26 @@ impl Director {
                     queued,
                 })
             }
-            "Set Posture" => {
+            "Set Posture" | "Snap To Posture" => {
                 let target = self.resolve_target(action.actor);
                 Some(CutsceneEvent::SetPosture {
                     target,
-                    action: action.arg.clone(),
+                    posture: posture_action(&action.arg),
+                    snap: action.kind == "Snap To Posture",
+                })
+            }
+            "Equip Weapon" => {
+                let target = self.resolve_target(action.actor);
+                Some(CutsceneEvent::EquipWeapon {
+                    target,
+                    weapon: equip_weapon_action(&action.arg),
+                })
+            }
+            "Hide Helmet" => {
+                let target = self.resolve_target(action.actor);
+                Some(CutsceneEvent::HideHelmet {
+                    target,
+                    hidden: action_bool(&action.arg, true),
                 })
             }
             "Set Look At" => {
@@ -976,9 +1108,11 @@ impl Director {
                 let look_at = if arg.is_empty()
                     || arg.eq_ignore_ascii_case("OFF")
                     || arg.eq_ignore_ascii_case("NONE")
+                    || arg.eq_ignore_ascii_case("DEFAULT")
                 {
                     LookAtTarget::Off
                 } else if arg.eq_ignore_ascii_case("PLAYER")
+                    || arg.eq_ignore_ascii_case("PLAYER 1")
                     || arg.eq_ignore_ascii_case("PC")
                     || arg.eq_ignore_ascii_case("PC1")
                 {
@@ -1536,5 +1670,237 @@ mod tests {
         let end = dir.shot.unwrap();
         assert!((end.eye[0] - 10.0).abs() < 1e-3);
         assert!((end.fov_degrees - 40.0).abs() < 1e-3);
+    }
+
+    /// `Equip Weapon` names the weapon to draw, or empties the hands, and
+    /// `Hide Helmet` carries a flag the viewer applies to the actor.
+    #[test]
+    fn equip_weapon_and_hide_helmet_reach_the_viewer() {
+        assert_eq!(equip_weapon_action("NONE"), Weapon::None);
+        assert_eq!(equip_weapon_action("false"), Weapon::None);
+        assert_eq!(equip_weapon_action(" "), Weapon::None);
+        assert_eq!(
+            equip_weapon_action("PRIMARY MELEE"),
+            Weapon::Drawn(Some("PRIMARY MELEE".into()))
+        );
+        assert_eq!(
+            equip_weapon_action("cbtType_lightsaber"),
+            Weapon::Drawn(Some("cbtType_lightsaber".into()))
+        );
+        assert_eq!(equip_weapon_action("true"), Weapon::Drawn(None));
+
+        let node = Node {
+            id: 1,
+            speaker: Some(10),
+            timelines: vec![Timeline {
+                logic: "and".into(),
+                conditions: vec![],
+                keyframes: vec![Keyframe {
+                    time: 0.0,
+                    actions: vec![
+                        TimelineAction {
+                            kind: "Equip Weapon".into(),
+                            arg: "PRIMARY RANGED".into(),
+                            actor: ACTOR_SPEAKER,
+                            params: String::new(),
+                            flag: Some(true),
+                        },
+                        TimelineAction {
+                            kind: "Hide Helmet".into(),
+                            arg: "true".into(),
+                            actor: ACTOR_PLAYER,
+                            params: String::new(),
+                            flag: None,
+                        },
+                    ],
+                }],
+            }],
+            ..Default::default()
+        };
+        let mut dir = Director::new(
+            HashMap::new(),
+            vec![],
+            ActorPose {
+                position: [0.0; 3],
+                facing: [0.0, 0.0, 1.0],
+            },
+            ActorPose {
+                position: [0.0, 0.0, 2.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+            None,
+        );
+        let events = dir.enter_node(&Conversation::default(), &node, "jedi_knight", false);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CutsceneEvent::EquipWeapon {
+                target: ActorTarget::PrimaryNpc,
+                weapon: Weapon::Drawn(Some(name)),
+            } if name == "PRIMARY RANGED"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CutsceneEvent::HideHelmet {
+                target: ActorTarget::Player,
+                hidden: true,
+            }
+        )));
+    }
+
+    /// `Normal` is the most common posture and has no clip, and `Snap To
+    /// Posture` names the same kind of pose as `Set Posture`.
+    #[test]
+    fn normal_posture_asks_for_a_reset_and_snap_to_posture_reaches_the_viewer() {
+        let node = Node {
+            id: 1,
+            speaker: Some(10),
+            timelines: vec![Timeline {
+                logic: "and".into(),
+                conditions: vec![],
+                keyframes: vec![Keyframe {
+                    time: 0.0,
+                    actions: vec![
+                        TimelineAction {
+                            kind: "Set Posture".into(),
+                            arg: "Normal".into(),
+                            actor: ACTOR_SPEAKER,
+                            params: String::new(),
+                            flag: None,
+                        },
+                        TimelineAction {
+                            kind: "Snap To Posture".into(),
+                            arg: "po_kneel".into(),
+                            actor: ACTOR_PLAYER,
+                            params: "blendTime=0.2;".into(),
+                            flag: None,
+                        },
+                    ],
+                }],
+            }],
+            ..Default::default()
+        };
+        let mut dir = Director::new(
+            HashMap::new(),
+            vec![],
+            ActorPose {
+                position: [0.0; 3],
+                facing: [0.0, 0.0, 1.0],
+            },
+            ActorPose {
+                position: [0.0, 0.0, 2.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+            None,
+        );
+        let events = dir.enter_node(&Conversation::default(), &node, "jedi_knight", false);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CutsceneEvent::SetPosture {
+                target: ActorTarget::PrimaryNpc,
+                posture: Posture::Normal,
+                snap: false,
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CutsceneEvent::SetPosture {
+                target: ActorTarget::Player,
+                posture: Posture::Clip(name),
+                snap: true,
+            } if name.as_str() == "po_kneel"
+        )));
+    }
+
+    /// The install names its pans `Move Camera To Mark` and gives them a
+    /// `cameramoveduration`, not a `duration`.
+    #[test]
+    fn move_camera_to_mark_pans_over_its_move_duration() {
+        let stage = Stage {
+            marks: vec![
+                mark(
+                    "CAM1",
+                    Kind::Camera,
+                    [0.0, 0.0, 0.0],
+                    Some([0.0, 0.0, 0.0]),
+                    Some(25.0),
+                ),
+                mark(
+                    "CAM2",
+                    Kind::Camera,
+                    [1.0, 0.0, 0.0],
+                    Some([0.0, 0.0, 0.0]),
+                    Some(25.0),
+                ),
+            ],
+            auto_cameras: vec![],
+            numbers: vec![],
+        };
+        let mut stages = HashMap::new();
+        stages.insert(
+            "stg.pan".into(),
+            WorldStage {
+                fqn: "stg.pan".into(),
+                origin: [0.0; 3],
+                rotation: Quat::IDENTITY,
+                stage,
+            },
+        );
+        let node = Node {
+            id: 1,
+            timelines: vec![Timeline {
+                logic: "and".into(),
+                conditions: vec![],
+                keyframes: vec![
+                    Keyframe {
+                        time: 0.0,
+                        actions: vec![TimelineAction {
+                            kind: "Set Camera".into(),
+                            arg: "stg.pan:CAM1".into(),
+                            actor: ACTOR_SPEAKER,
+                            params: String::new(),
+                            flag: None,
+                        }],
+                    },
+                    Keyframe {
+                        time: 1.0,
+                        actions: vec![TimelineAction {
+                            kind: "Move Camera To Mark".into(),
+                            arg: "stg.pan:CAM2".into(),
+                            actor: ACTOR_PLAYER,
+                            params: "cameramoveduration=2.0;".into(),
+                            flag: None,
+                        }],
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let mut dir = Director::new(
+            stages,
+            vec![],
+            ActorPose {
+                position: [0.0; 3],
+                facing: [0.0, 0.0, 1.0],
+            },
+            ActorPose {
+                position: [0.0, 0.0, 2.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+            None,
+        );
+        let conversation = Conversation::default();
+        dir.enter_node(&conversation, &node, "jedi_knight", false);
+        assert!((dir.shot.unwrap().eye[0]).abs() < 1e-4, "the cut to CAM1");
+
+        let start = dir.advance(1.0);
+        assert!(
+            start
+                .iter()
+                .any(|e| matches!(e, CutsceneEvent::Camera { .. })),
+            "the pan starts at its keyframe"
+        );
+        dir.advance(1.0);
+        let half = dir.shot.unwrap();
+        assert!((half.eye[0] - 5.0).abs() < 1e-2, "got {}", half.eye[0]);
     }
 }
