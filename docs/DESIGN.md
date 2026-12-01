@@ -685,8 +685,22 @@ Agreed next work, in order (what the first vertical slices need first):
    10 m units with y up, in the sim's centimetres with z up and +y forward,
    the arrival's rotation still unused because units have no facing) and
    posts the enemies from the area's spawners; an area with no arrival point
-   keeps the player where it was and says so. Next: the encounter's own plan
-   — an NPC's hit points, stats and ability list from its records.
+   keeps the player where it was and says so. Next comes the interface
+   (item 4), then this encounter's own plan — an NPC's hit points, stats
+   and ability list from its records.
+
+4. **The interface** (`viewer::hud`, `input::options`): one model built
+   from the game each frame and one screen that draws it, so every later
+   slice has somewhere to be read and clicked. The bars, the options
+   screen, the dialogue wheel, the subtitles and the area picker are
+   built. What the slice still needs is the player's and the target's
+   frames, the cast bar with its interrupt window, buffs and debuffs with
+   their time left, floating numbers and the log, the character sheet, the
+   inventory, the journal and the map. Element positions are data (anchor,
+   offset, scale), never code, so importing a SWTOR interface layout stays
+   a file (§5). Formatting and the model stay out of the drawing, as
+   `hud::Model` already is, so the screen is tested without a window and
+   only the widgets themselves need a display.
 
 Done: the `.gr2` reader (checked on real skeletons and weapon models and
 drawn in the viewer); the GOM reader (every object and field decoded).
@@ -771,8 +785,70 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    `OPENHERO_APPEARANCE`'s stand-in wears the result in its rest pose),
    animated with real `.jba` clips once the parts are skinned.
 4. **One fight on the Esseles**: the faithful combat model with
-   early-level abilities from the game's data, against one encounter.
-5. **The whole Esseles**, then **the Black Talon** for the Empire side.
+   early-level abilities from the game's data, against one encounter. The
+   exchange is this slice; the outcome is slice 6, so the two never count
+   the same work.
+5. **The interface**: every frame, bar and screen the player reads, drawn
+   from the game's own state and tested without a window
+   (`viewer::hud::Model`). It covers the player's and the target's health,
+   the ability bars, a cast bar with its interrupt window, buffs and
+   debuffs with their time left, the character sheet, the inventory, the
+   journal and the map. Positions are data, so an imported SWTOR layout
+   (§5) is a file. The bars, the options screen, the wheel, the subtitles
+   and the area picker exist already; the slice is here because everything
+   after it needs somewhere to be seen and clicked.
+6. **One fight that ends**: the rest of slice 4's scope. Each combatant's
+   hit points, stats and ability list come from its own records instead of
+   the encounter's plan, the standard-damage key is settled against one
+   tooltip (`tor combat <ability>`), and the fight can be lost, with death
+   and a way back. A fight you cannot lose has not been proved.
+7. **A mission that advances**: the mission graph (`fmt_swtor::qst`, whose
+   branches, steps and tasks are read) joined to the rest of the world. A
+   conversation takes a mission, a kill completes a step through the hook
+   its `ON DEATH` hash names, the next conversation starts at the node the
+   mission's state asks for, and the journal shows the step. The viewer's
+   log is our own `quests.txt` today, and this slice replaces it with the
+   game's own records.
+8. **Gear and the character sheet**: items read from the install and worn
+   in slots, their ratings through `swtor_prep::stats` into the numbers a
+   fight uses, and the sheet showing the result. Credits and one vendor
+   follow, because a starting planet has both. The player's look then comes
+   from what is worn rather than from a record forced by `OPENHERO_PLAYER`.
+9. **The class's own abilities**: `chrAbilityPackage` and
+   `ablPackageAbilitiesList` (the candidates in `docs/REFERENCES.md`)
+   identified, so a character's abilities and the levels they train at come
+   from its own records. Experience and level follow from them, and the
+   bars fill from the character instead of the six abilities the practice
+   arena hardcodes.
+10. **Two areas and the way between them**: the ship, a door, the Esseles,
+    and the way back. An area changes without leaving the program, a
+    mission step shows and hides spawners as the game does, and the save
+    survives the trip. It is small on purpose, and it is the first time the
+    game is a sequence of places rather than one area with a preset.
+11. **The whole Esseles**, then **the Black Talon** for the Empire side:
+    the first complete piece of authored content, played with a character
+    that has its own level, gear and abilities.
+12. **The starting planet**: one outdoor zone from its landing point
+    through the first chain of class missions. Terrain tiles are read and
+    placed (`swtor_world::terrain`, `fmt_swtor::hms`), but no outdoor area
+    has been drawn, so this slice sets the draw distance and the prop
+    budget. Carrick's 24,000 placements and 20 ms frame are the floor it
+    has to beat.
+13. **The content pipeline**: the breadth that separates one planet from
+    the game. `tor qst --check` sweeps every mission and names what does
+    not resolve, a per-planet report says which missions, conversations,
+    spawners and voice lines are complete, and the reports diff between
+    game patches. After this slice a planet is data and checking, not
+    invention.
+14. **Companions and groups**: a companion that follows, fights and wears
+    gear, and the group side of combat the sim's threat and group-buff code
+    already assumes. Companions are read from the install's own records and
+    wear their dressed base look; what is missing is the follower and the
+    party.
+15. **The rest of the game**: eight class stories across the planets, with
+    the mod layer's unfinished half applied (§6, `docs/MODS.md`) so the
+    community can carry content after the month runs out, and the co-op the
+    deterministic sim was built for.
 
 ### Where each slice stands
 
@@ -829,14 +905,66 @@ Open: the skin and dye colours need a `[verify]` pass against real art,
 and the player's own appearance choices (§9) are still to come.
 
 **One fight on the Esseles.** The numbers, the formulas and the arena are
-recorded above under the combat item. What remains is the encounter's own
-plan, which is each NPC's hit points, stats and ability list from its
-records. The one open guess is which of a table's ten standard-damage keys
-an attacker reads, and that setting lives in
-`data/combat/standard_keys.txt`.
+recorded above under the combat item, and a fight resolves between the
+player and an area's own spawners. What the exchange still lacks is its
+outcome, which is slice 6 below.
 
-**The whole Esseles, then the Black Talon.** Nothing is built for it yet.
-It sits on the four slices above.
+**The interface.** `hud::Model` is built from the game each frame and the
+screen draws it, so the bars, the casting enemy's name and the refusal
+messages are tested without a window. The options screen reads and writes
+profiles as text, the dialogue wheel has six bearings and a compact form,
+and the subtitles have their own style settings. Open: the player's and the
+target's frames, the cast bar's interrupt window, buffs with their time
+left, the character sheet, the inventory, the journal and the map, and the
+element positions as data.
+
+**One fight that ends.** The standard damage and healing tables, a
+character's bonus damage and healing, the alacrity tiers, damage over time,
+threat and the healing formula are read and tested, and the arena posts an
+area's spawners as combatants. Open: the encounter's plan from each NPC's
+records, the standard-damage key, and defeat and a way back.
+
+**A mission that advances.** `fmt_swtor::qst` reads a mission's branches,
+steps and tasks, and `sim::quests` keeps a log in the world's own hash, so a
+save carries it as text. The ship droid's quest is worked out: its main
+conversation node waits for step 11. Open: the kill hook, the step changes
+to spawners, the journal's text from the string tables, and a line's own
+objective selector.
+
+**Gear and the character sheet.** `swtor_prep::stats` turns ratings into the
+sheet the damage and healing formulas take. Open: item records, equip
+slots, credits, vendors, and the worn look replacing the forced one.
+
+**The class's own abilities.** One ability is read from its own record with
+its cooldown, cost, range, animation and damage actions, and
+`swtor_world::combat::definition` builds a `sim::AbilityDef` from it. Open:
+the class package, cast against channel, the global cooldown field, and
+experience and level.
+
+**Two areas and the way between them.** Nothing is built. The area reader
+assembles any area by id, and the viewer leaves and starts itself again
+when a map is picked, which is not a transition a player can play through.
+
+**The whole Esseles, then the Black Talon.** Nothing is built. It sits on
+the ten slices above.
+
+**The starting planet.** Terrain tiles are read, decoded and placed.
+`fmt_swtor::hms` reads Tython's 310 tiles and both codecs, and `tor terrain`
+prints what an area places. Open: the tile draw, the sky, the outdoor prop
+budget and the frame cost at draw distance.
+
+**The content pipeline.** `tor check` sweeps an install for patches,
+unknown versions and mod problems, and `tor probe` writes a session's
+headless checks to one folder with a status each. Open: a mission sweep, a
+per-planet coverage report, and the diff between two patches.
+
+**Companions and groups.** `swtor_world::companions` lists the install's own
+companion records with their class and name, and each wears its dressed
+base look in the viewer. `sim::ai` already gives an enemy an aggro range, a
+leash and an ability list. Open: a follower's brain, companion gear, and
+the party.
+
+**The rest of the game.** Nothing is built.
 
 Development checks use generic props and numbers; screenshots of game
 content are never committed.

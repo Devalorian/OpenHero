@@ -41,7 +41,7 @@ models, areas and animation clips from your own install.
 
 ### Milestones
 
-The plan is five vertical slices. Each one is a small piece of the real game
+The plan is fifteen vertical slices. Each one is a small piece of the real game
 working end to end, and [`docs/DESIGN.md`](docs/DESIGN.md#vertical-slices)
 gives the order they come in. That document keeps the detail behind each bar
 ([where each slice stands](docs/DESIGN.md#where-each-slice-stands)).
@@ -54,19 +54,29 @@ eye, such as a palette's colours or the direction a placement is turned,
 carries a `[verify]` note and stays out of the count until someone has
 looked at it.
 
-Together the five slices come to 54%.
+Together the fifteen slices come to 21%.
 
-`███████████░░░░░░░░░`
+`████░░░░░░░░░░░░░░░░`
 
 | # | Milestone | Progress | Where it stands |
 |---|---|---|---|
 | 1 | **Walk the Republic ship** | `██████████████████░░` 90% | The ship loads from your install and you can walk it, with every prop in its own material and every model read in the game's current format. Still to do: `[verify]` the colours and the capsule's numbers against the game, a sky outside the windows, and terrain later. |
 | 2 | **Meet the ship's droid** | `███████████████████░` 95% | C2-N2's introduction plays with the game's own stage cameras, dialogue wheel, voice and lip sync, and `--demo-ship` runs it. Still to do: blending one gesture into the next, head look-at, camera pans across rooms, and companion gear. |
 | 3 | **The player character** | `███████████░░░░░░░░░` 55% | A dressed player wears a record's whole look from your install and plays its body type's idle and walk clips, blended as it moves. Still to do: `[verify]` the skin and dye colours, and the player's own appearance choices. |
-| 4 | **One fight on the Esseles** | `██████░░░░░░░░░░░░░░` 30% | Not started as a slice, but the numbers are read from your install and an area's own spawners already post its enemies into the sim. Still to do: each NPC's hit points, stats and abilities, and one open guess about which damage table an attack reads. |
-| 5 | **The whole Esseles, then the Black Talon** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. It sits on the four slices above. |
+| 4 | **One fight on the Esseles** | `██████░░░░░░░░░░░░░░` 30% | A fight resolves. The damage and healing tables, a character's bonus damage, the alacrity tiers, damage over time and threat are read, and the arena posts an area's own spawners as combatants. The fight's outcome is slice 6, so the two slices never count the same work. |
+| 5 | **The interface** | `████░░░░░░░░░░░░░░░░` 20% | The bars, the options screen, the dialogue wheel, the subtitles and the area picker are in. Still to do: the player's and target's frames, the cast bar and its interrupt window, timed buffs, the character sheet, the inventory, the journal and the map, with every element's place kept as data. |
+| 6 | **One fight that ends** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. It is the rest of slice 4's scope: each combatant's hit points, stats and abilities from its own records, the standard-damage key settled against one tooltip, and a fight that can be lost. |
+| 7 | **A mission that advances** | `██░░░░░░░░░░░░░░░░░░` 10% | The mission reader holds branches, steps and tasks, worked out on the ship droid's quest. Still to do: a mission read into the journal, a kill that completes a step, and a conversation's start node following the mission's state. |
+| 8 | **Gear and the character sheet** | `██░░░░░░░░░░░░░░░░░░` 10% | The stat sheet turns ratings into bonus damage, healing and the level 50 and 75 curves. Still to do: items read from the install, equip slots, credits, a vendor, and worn gear feeding the sheet. |
+| 9 | **The class's own abilities** | `█░░░░░░░░░░░░░░░░░░░` 5% | One ability is read from its own record, with its cooldown, cost, range and damage. Still to do: the class's ability package, experience and level, training, and bars filled from the character's own abilities. |
+| 10 | **Two areas and the way between them** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. Place-to-place play waits on a load between areas, a mission step showing and hiding spawners, and a save that survives the trip. |
+| 11 | **The whole Esseles, then the Black Talon** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. It sits on the ten slices above. |
+| 12 | **The starting planet** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. Terrain tiles are read and placed, but no outdoor area has been drawn, so the draw distance and the prop count are unmeasured. |
+| 13 | **The content pipeline** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. `tor check` and `tor probe` are the shape its reports would take. |
+| 14 | **Companions and groups** | `█░░░░░░░░░░░░░░░░░░░` 5% | Companion records are read from the install and each wears its dressed base look. Still to do: a companion that follows, fights and wears gear, and the group side of combat. |
+| 15 | **The rest of the game** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. |
 
-The next piece, in the order [`docs/DESIGN.md`](docs/DESIGN.md#queue) gives, is the encounter's own plan, which is an NPC's hit points, stats and ability list read from its records. The arena already posts a fight's combatants from an area's own spawners. The standard damage and healing tables, a character's bonus damage and healing, the alacrity tiers, damage over time and threat are all read. The one open guess is which standard-damage key an attacker uses, and that is a setting to check against a single tooltip.
+The next piece is slice 5, the interface, because a fight and a gear screen both need somewhere to be read and clicked. After it comes slice 6, the encounter's own plan, which is an NPC's hit points, stats and ability list read from its records. The arena already posts a fight's combatants from an area's own spawners. The standard damage and healing tables, a character's bonus damage and healing, the alacrity tiers, damage over time and threat are all read. The one open guess is which standard-damage key an attacker uses, and that is a setting to check against a single tooltip.
 
 | Classic camera, tab target | Action camera, reticle target |
 |---|---|
