@@ -267,10 +267,18 @@ holstered. `Equip Weapon` chooses between them by the name it carries:
 `cbtType_lightsaber` and the blade names show the melee weapon. A bare `true`
 shows the melee weapon when the record gives one, and the gun otherwise. An
 `itm.npc.unarmed` placeholder names no model, so an unarmed entry draws
-nothing. The models do not share a long axis: the rifle and blaster lie along
-their local Y, and the saber and electrostaff along their local Z, so at least
-one kind needs a turn on the `RightWeapon` bone. That turn is not in the code
-yet.
+nothing.
+
+The models do not share a long axis. The rifle and blaster lie along their
+local Y, and the saber and electrostaff along their local Z. The viewer
+measures a melee model's span and turns a Z-long one a quarter turn about X,
+so its blade points the way a gun's barrel does. A lightsaber's blade is built
+by the game, not stored in the hilt. The viewer grows a one-metre emissive
+cylinder from every `fx_saber` emitter in the hilt, so a dualsaber gets two
+blades. The colour comes from the item's colour id in field
+`0x400003d313ce5520`: red is 2, blue 3, orange 4, yellow 5, green 6 and purple
+7. No named item in this install uses id 1, so it is taken as cyan. Revan's
+saber is id 7, so its blade is purple.
 
 The `face` slot is the helmet or mask a look wears. Its index holds 723
 entries, with models named `face_gehelmet23…`, `face_bhhelmet38…`,
