@@ -93,28 +93,91 @@ use viewer::*;
 mod hud;
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--setup") {
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "OpenHero setup".into(),
+                resolution: (760, 420).into(),
+                resize_constraints: viewer::display::window_limits(),
+                ..default()
+            }),
+            ..default()
+        }))
+        .add_plugins(viewer::setup::SetupPlugin)
+        .run();
+        if viewer::setup::finished() {
+            let error = viewer::setup::restart();
+            eprintln!("could not restart OpenHero: {error}");
+        }
+        return;
+    }
+
+    viewer::setup::apply_saved_game_dir();
     ship_demo();
     let shot = std::env::var("OPENHERO_SHOT").ok();
+    let cmds = console_commands();
+    let player_run = viewer::crash::PlayerRun::of(shot.is_some() || cmds.is_some());
+    viewer::crash::dialog_on_lost_device(player_run);
+    let run_folder = viewer::crash::make_run_folder();
+    if let Some(folder) = &run_folder {
+        viewer::crash::install_hook(folder.clone(), viewer::crash::facts());
+        if player_run.0 {
+            viewer::crash::mark(folder, viewer::crash::PLAYER);
+            if let Some(runs) = viewer::crash::runs_dir() {
+                if let Some(previous) = viewer::crash::unexpected_end(&runs, folder) {
+                    viewer::crash::mark(&previous, viewer::crash::SEEN);
+                    if viewer::crash::lost_device_in(&previous) {
+                        eprintln!(
+                            "note: previous run ended after a graphics driver reset ({})",
+                            previous.display()
+                        );
+                    } else {
+                        eprintln!(
+                            "note: previous run ended unexpectedly ({})",
+                            previous.display()
+                        );
+                    }
+                }
+                viewer::crash::prune(&runs, 10);
+            }
+        }
+    }
+
+    let reset_display = std::env::args().any(|arg| arg == "--reset-display");
+    let (mut display_cfg, display_reset) = viewer::display::Display::load(reset_display);
+    if std::env::var("OPENHERO_NO_VSYNC").is_ok_and(|v| v == "1") {
+        display_cfg.vsync = false;
+    }
+    if let Some(reset) = &display_reset {
+        eprintln!("note: {}", reset.notice());
+    }
+    let window_resolution = display_cfg.size.map_or(
+        (play::camera::WINDOW_WIDTH, play::camera::WINDOW_HEIGHT),
+        |s| (s.x, s.y),
+    );
+
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
             title: "OpenHero viewer".into(),
             // The shape the occlusion pass judges from as well: `ASPECT`
             // says how wide over tall, so the window and the report agree.
-            resolution: (play::camera::WINDOW_WIDTH, play::camera::WINDOW_HEIGHT).into(),
-            // `OPENHERO_NO_VSYNC=1` draws as fast as it can, so the frame time
-            // a screenshot run prints is the real cost rather than a multiple
-            // of the screen's refresh.
-            present_mode: if std::env::var("OPENHERO_NO_VSYNC").is_ok_and(|v| v == "1") {
-                bevy::window::PresentMode::AutoNoVsync
-            } else {
-                bevy::window::PresentMode::AutoVsync
-            },
+            resolution: window_resolution.into(),
+            mode: display_cfg.window_mode(),
+            present_mode: display_cfg.present_mode(),
+            resize_constraints: viewer::display::window_limits(),
             ..default()
         }),
         ..default()
     }))
+    .insert_resource(player_run)
+    .insert_resource(display_cfg)
+    .add_plugins(viewer::crash::DeviceLostPlugin)
+    .add_plugins(viewer::display::DisplayPlugin)
     .add_plugins(viewer::colorcube::ColorCubePlugin)
+    .add_systems(Startup, viewer::crash::refuse_software_adapter)
+    .add_systems(Update, update_crash_breadcrumbs)
     .insert_resource(Time::<Fixed>::from_hz(1000.0 / sim::TICK as f64))
     .insert_resource(ClearColor(Color::srgb(0.52, 0.62, 0.72)))
     .insert_resource(new_game(shot.is_some()))
@@ -187,7 +250,27 @@ fn main() {
         app.init_resource::<Demo>()
             .add_systems(Update, demo.before(read_input));
     }
+    if let Some(commands) = cmds {
+        app.insert_resource(console::RunFolder(console_run_folder()))
+            .insert_resource(console::CaptureTarget::PrimaryWindow)
+            .init_resource::<ConsoleCamera>()
+            .add_plugins(console::ConsolePlugin { commands })
+            .add_systems(Update, sync_console_state.before(console::ConsoleQueue))
+            .add_systems(
+                Update,
+                apply_console_requests
+                    .after(film)
+                    .after(sync)
+                    .after(console::ConsoleQueue),
+            );
+    }
+    if let Some(reset) = display_reset {
+        app.insert_resource(reset);
+    }
     app.run();
+    if let Some(folder) = &run_folder {
+        viewer::crash::mark(folder, viewer::crash::ENDED);
+    }
 }
 
 /// `--demo-ship` (or `OPENHERO_DEMO_SHIP=1`): fills the run's settings from
@@ -7864,6 +7947,119 @@ fn shot_camera(mut camera: Query<&mut Transform, With<MainCamera>>) {
     for mut transform in &mut camera {
         *transform = Transform::from_xyz(x, y, z).looking_at(Vec3::new(tx, ty, tz), Vec3::Y);
     }
+}
+
+/// Active camera override set by a `console` `camera` command, held until
+/// another `camera` command replaces it.
+#[derive(Resource, Default)]
+struct ConsoleCamera(Option<console::CameraPose>);
+
+/// Reads `--cmds <script>` from the command line, or `OPENHERO_CMDS` from the
+/// environment, and parses it into console commands.
+fn console_commands() -> Option<Vec<console::Command>> {
+    let args: Vec<String> = std::env::args().collect();
+    let script = args
+        .windows(2)
+        .find(|w| w[0] == "--cmds")
+        .map(|w| w[1].clone())
+        .or_else(|| std::env::var("OPENHERO_CMDS").ok())?;
+    match console::parse(&script) {
+        Ok(commands) => Some(commands),
+        Err(error) => {
+            eprintln!("invalid --cmds script: {error}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Where `--cmds` writes screenshots and dumps: `--run-dir <path>`, else
+/// `OPENHERO_RUN_DIR`, else the current directory.
+fn console_run_folder() -> std::path::PathBuf {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2)
+        .find(|w| w[0] == "--run-dir")
+        .map(|w| std::path::PathBuf::from(&w[1]))
+        .or_else(|| std::env::var("OPENHERO_RUN_DIR").ok().map(Into::into))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// Publishes world readiness, simulation clock, and dump facts for `console`.
+fn sync_console_state(
+    g: Res<Game>,
+    mut states: ResMut<console::States>,
+    mut world_tick: ResMut<console::WorldTick>,
+    mut game_clock: ResMut<console::GameClock>,
+    mut facts: ResMut<console::DumpFacts>,
+) {
+    states.0.insert("world".into(), true);
+    let tick = (g.world.now / sim::TICK) as u64;
+    world_tick.0 = Some(tick);
+    game_clock.0 = Some(g.world.now as f64);
+    if facts.wanted() {
+        facts.0.insert("tick".into(), serde_json::json!(tick));
+        facts
+            .0
+            .insert("now_ms".into(), serde_json::json!(g.world.now));
+        facts
+            .0
+            .insert("world_hash".into(), serde_json::json!(g.world.hash()));
+        facts.0.insert(
+            "camera_mode".into(),
+            serde_json::json!(match g.rig.mode {
+                Mode::Classic => "classic",
+                Mode::Action => "action",
+            }),
+        );
+    }
+}
+
+/// Applies camera and animation-time overrides requested by `console`.
+fn apply_console_requests(
+    mut request: ResMut<console::CameraRequest>,
+    mut active: ResMut<ConsoleCamera>,
+    anim_time: Res<console::AnimationTime>,
+    mut clock: ResMut<ClipClock>,
+    mut camera: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
+) {
+    if let Some(pose) = request.0.take() {
+        active.0 = Some(pose);
+    }
+    if let Some(pose) = active.0 {
+        let [x, y, z] = pose.position;
+        let rotation = Quat::from_euler(
+            EulerRot::YXZ,
+            pose.yaw.to_radians(),
+            pose.pitch.to_radians(),
+            0.0,
+        );
+        for (mut transform, mut projection) in &mut camera {
+            transform.translation = Vec3::new(x, y, z);
+            transform.rotation = rotation;
+            if let Some(fov) = pose.fov
+                && let Projection::Perspective(ref mut perspective) = *projection
+            {
+                perspective.fov = fov.to_radians();
+            }
+        }
+    }
+    if let Some(seconds) = anim_time.0 {
+        clock.phase = seconds;
+        clock.face = seconds;
+    }
+}
+
+/// Keeps crash breadcrumbs current with the simulation tick and active screen.
+fn update_crash_breadcrumbs(g: Res<Game>) {
+    let tick = (g.world.now / sim::TICK) as u64;
+    let screen = if g.menu.open {
+        Some("options".to_string())
+    } else {
+        None
+    };
+    viewer::crash::note(|crumbs| {
+        crumbs.tick = tick;
+        crumbs.screen = screen;
+    });
 }
 
 /// In the action style, raise a block when a heavy blow is coming and

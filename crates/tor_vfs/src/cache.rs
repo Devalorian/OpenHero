@@ -69,25 +69,10 @@ impl Record {
     }
 }
 
-/// Where the cache lives. `OPENHERO_CACHE` wins, then the platform's cache
-/// folder, and `None` when there is no home to put it in.
+/// Where the cache lives. `OPENHERO_STORE` and `OPENHERO_CACHE` win, then the
+/// platform's cache folder, and `None` when there is no home to put it in.
 pub fn dir() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("OPENHERO_CACHE") {
-        return Some(PathBuf::from(p));
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .or_else(|| home.clone())
-    } else if cfg!(target_os = "macos") {
-        home.map(|h| h.join("Library/Caches"))
-    } else {
-        std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home.map(|h| h.join(".cache")))
-    }?;
-    Some(base.join("OpenHero"))
+    store::Store::root_from(|name| std::env::var(name).ok())
 }
 
 fn file(root: &Path) -> Option<PathBuf> {
@@ -232,10 +217,6 @@ pub fn save(root: &Path, records: &[Record]) {
         return;
     }
     let Some(path) = file(root) else { return };
-    let Some(dir) = path.parent() else { return };
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
     let mut out: Vec<u8> = Vec::with_capacity(64 + records.len() * 4096);
     out.extend_from_slice(MAGIC);
     put_text(&mut out, &root.to_string_lossy());
@@ -278,13 +259,9 @@ pub fn save(root: &Path, records: &[Record]) {
             }
         }
     }
-    // Written beside the real file and renamed, so a command killed
-    // mid-write leaves the old cache intact.
-    let tmp = path.with_extension(format!("bin.{}", std::process::id()));
-    if std::fs::write(&tmp, &out).is_err() {
-        return;
-    }
-    let _ = std::fs::rename(&tmp, &path);
+    // Written beside the real file and renamed atomically, so a killed command
+    // or a concurrent thread leaves the old cache intact.
+    let _ = store::write_atomically(&path, &out);
 }
 
 /// What each file starts with, so a sweep can tell a bucket from a model
@@ -373,11 +350,6 @@ impl Kinds {
             return;
         }
         let Some(path) = &self.path else { return };
-        if let Some(dir) = path.parent()
-            && std::fs::create_dir_all(dir).is_err()
-        {
-            return;
-        }
         let mut out: Vec<u8> = Vec::with_capacity(16 + self.map.len() * 20);
         out.extend_from_slice(KINDS_MAGIC);
         put_u32(&mut out, self.map.len() as u32);
@@ -387,10 +359,7 @@ impl Kinds {
             put_u32(&mut out, *size);
             out.extend_from_slice(m);
         }
-        let tmp = path.with_extension(format!("bin.{}", std::process::id()));
-        if std::fs::write(&tmp, &out).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+        let _ = store::write_atomically(path, &out);
         self.dirty = false;
         self.since_save = 0;
     }

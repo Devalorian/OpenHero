@@ -10,3 +10,4 @@ publish.workspace = true
 miniz_oxide.workspace = true
 memmap2.workspace = true
 ruzstd.workspace = true
+store.workspace = true

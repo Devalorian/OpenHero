@@ -50,11 +50,7 @@ pub fn folder() -> Option<PathBuf> {
     if std::env::var_os("OPENHERO_NO_CACHE").is_some() {
         return None;
     }
-    let base = std::env::var_os("OPENHERO_CACHE")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache").join("OpenHero"))
-        })?;
+    let base = store::Store::root_from(|name| std::env::var(name).ok())?;
     Some(base.join("thumbs"))
 }
 
@@ -83,14 +79,11 @@ pub fn write(key: &str, image: &ColorImage) {
     let Some(folder) = folder() else {
         return;
     };
-    if std::fs::create_dir_all(&folder).is_err() {
-        return;
-    }
     let mut bytes = Vec::with_capacity(image.pixels.len() * 4);
     for pixel in &image.pixels {
         bytes.extend_from_slice(&pixel.to_array());
     }
-    let _ = std::fs::write(folder.join(format!("{key}.rgba")), bytes);
+    let _ = store::write_atomically(&folder.join(format!("{key}.rgba")), &bytes);
 }
 
 #[cfg(test)]

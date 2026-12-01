@@ -4,10 +4,13 @@
 pub mod appearance;
 pub mod chooser;
 pub mod colorcube;
+pub mod crash;
 pub mod dds;
+pub mod display;
 pub mod materials;
 pub mod model;
 pub mod options;
+pub mod setup;
 pub mod talk;
 
 pub use swtor_world::collision;

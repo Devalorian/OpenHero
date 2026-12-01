@@ -16,6 +16,17 @@ swtor_world = { path = "crates/swtor_world" }
 input = { path = "crates/input" }
 play = { path = "crates/play" }
 sim = { path = "crates/sim" }
+store = { path = "crates/store" }
+movie = { path = "crates/movie" }
+console = { path = "crates/console" }
+ragdoll = { path = "crates/ragdoll" }
+blake3 = "1"
+glam = "0.32.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga"] }
+libc = "0.2"
+rapier3d = "0.36"
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+serde_json = "1"
 # The viewer's engine, at kjk's version and with its feature set trimmed to
 # what a window, 3D shapes, text and gamepads need.
 bevy = { version = "0.19.1", default-features = false, features = [
