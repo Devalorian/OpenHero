@@ -266,9 +266,12 @@ impl Library {
                     out.emissive_texture = Some(tex);
                 }
             } else if is_eye {
-                // Keep eyeballs opaque without clearcoat, which reflects the
-                // room's blue lighting across the whole eye and hides the iris.
+                // Eyeballs are dielectric, never metallic; `UsesReflection` on
+                // an `Eye` `.mat` is for corneal reflection, not metal, and
+                // setting `metallic = 1.0` turns the white sclera black.
                 out.alpha_mode = AlphaMode::Opaque;
+                out.metallic = 0.0;
+                out.perceptual_roughness = 0.25;
             }
             if let Some(roughness) = &resolved.roughness {
                 out.metallic_roughness_texture = Some(self.image(roughness, images, true));
