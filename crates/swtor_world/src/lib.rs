@@ -10,6 +10,7 @@ pub mod arealist;
 pub mod areas;
 pub mod catalog;
 pub mod clips;
+pub mod clipset;
 pub mod cloth;
 pub mod collision;
 pub mod combat;

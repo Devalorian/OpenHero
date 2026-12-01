@@ -718,6 +718,40 @@ Agreed next work, in order (what the first vertical slices need first):
    prints. The result is a table of which clip plays for each state, kept
    beside the motions file.
 
+   What the survey found (12-01). `tor clips` is built
+   (`swtor_world::clipset`). It finds a clip for every movement role in
+   the plain stance and in every weapon's ready and combat stances on the
+   male humanoid body type. The only gaps are parries for the four gun
+   stances, and guns do not parry. The install also has humanoid side
+   steps for running (`mv_run_left`, `mv_run_right`), 25 death clips and a
+   pose for lying dead on the back or the front.
+
+   The ability record's `animation` field is not how an ability picks its
+   clip. No value of that field matches an action name. The real chain has
+   three links, and `tor plays <ability>` prints it from the install:
+
+   - The ability record names its effect scripts (`epp.…` records) by
+     their full names.
+   - Each effect script plays named actions. The caster's action sits in
+     the first step, and the target's reaction sits in a step that one of
+     the script's triggers starts. Only trigger 0 (the start) is
+     understood. The other trigger numbers are the script's own and are
+     not the clip event ids.
+   - The humanoid action table (`/resources/anim/humanoid/am_humanoid.xml`,
+     read by `fmt_swtor::aam`) turns an action name into a clip. It also
+     gives the action's blend times and whether it is full body, locks
+     movement or loops. About 6,100 of its 6,600 actions name their clip
+     outright. The rest name a state in an animation network, or send an
+     overlay request with an input (`OverlayActionType` = `Crit`), and the
+     networks are not read yet.
+
+   Each body type has a character spec, a small text file that starts
+   `! Character Specification for <skeleton>`. It names the action table,
+   the animation folder and four movement speeds (fast 0.84, medium 0.6,
+   slow 0.15 and back 0.36 for humanoids, in units not yet known). The
+   table's event list names event 12 `right_weapon_hit`, the moment a
+   strike lands, but where a clip stores its events is not known yet.
+
    **Part 1: a character animation driver.** Character animation moves out
    of the viewer into one state machine in `swtor_world`, so it is tested
    without a window. The driver has four layers. The movement layer plays
