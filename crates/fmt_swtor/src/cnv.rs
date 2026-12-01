@@ -62,10 +62,17 @@ pub const ACTION_ACTOR: u64 = 0x4000_001c_ed10_e6a4;
 pub const ACTION_PARAMS: u64 = 0x4000_0002_9014_4511;
 pub const ACTION_FLAG: u64 = 0x4000_0003_b970_d7ce;
 /// Special actor slot ids used inside cinematic actions across live
-/// conversations (`c2n2`, `kira_carsen`, and others).
+/// conversations (`c2n2`, `kira_carsen`, and others). The ids are FNV-1a
+/// 64-bit hashes of the slot's name: `PLAYER 1`, `speaker` and `listener`.
 pub const ACTOR_SPEAKER: i64 = -1_933_245_424_770_544_766;
 pub const ACTOR_LISTENER: i64 = -2_509_535_007_270_242_735;
 pub const ACTOR_PLAYER: i64 = -4_446_954_125_917_094_877;
+/// The other party members in a group conversation, `PLAYER 2` to `PLAYER 4`.
+/// The viewer draws none of them yet, but naming them keeps them out of the
+/// `unknown:` pile.
+pub const ACTOR_PLAYER_2: i64 = -4_446_953_026_405_466_666;
+pub const ACTOR_PLAYER_3: i64 = -4_446_951_926_893_838_455;
+pub const ACTOR_PLAYER_4: i64 = -4_446_950_827_382_210_244;
 /// Conversation-level stage list, cast map, and stage-group default actor marks.
 pub const STAGES: u64 = 0x4000_0002_c61a_e9a5;
 pub const CAST: u64 = 0x4000_001c_ed10_e6a0;
@@ -81,12 +88,20 @@ pub const LISTENER: u64 = 0x4000_000b_ada8_873f;
 /// Compiled node condition stream (holds class predicate references among others).
 pub const CONDITION_STREAM: u64 = 0x4000_0034_bc12_6753;
 
-/// Verified class-predicate reference ids seen in `CONDITION_STREAM` on
-/// multi-class Republic ship conversations (`c2n2`).
+/// Class predicate reference ids seen in `CONDITION_STREAM`. All four
+/// Republic ids and all four Empire ids are named by pairing a node's own
+/// `Is Class` track condition with the one class reference its stream holds
+/// (`crates/swtor_world/examples/cnv_audit.rs`): 6,014 nodes agree, and no
+/// class names two ids. `jedi_wizard` is the Consular and `spy` the Imperial
+/// Agent, as the game names them.
 pub const CLASS_REF_JEDI_KNIGHT: u64 = 0x9267_32e5_5b40_0065;
 pub const CLASS_REF_JEDI_WIZARD: u64 = 0x9267_32e5_5b40_0066;
 pub const CLASS_REF_TROOPER: u64 = 0x9267_32e5_5b40_0067;
 pub const CLASS_REF_SMUGGLER: u64 = 0x9267_32e5_5b40_0068;
+pub const CLASS_REF_SITH_WARRIOR: u64 = 0x9267_32e5_5b40_0069;
+pub const CLASS_REF_SITH_SORCERER: u64 = 0x9267_32e5_5b40_006a;
+pub const CLASS_REF_BOUNTY_HUNTER: u64 = 0x9267_32e5_5b40_006b;
+pub const CLASS_REF_SPY: u64 = 0x9267_32e5_5b40_006c;
 
 /// Link nodes: a second map whose entries only jump to another node.
 pub const LINKS: u64 = 0x4000_0007_6683_c66e;
@@ -279,7 +294,7 @@ fn stage_name(fields: &[Field]) -> Option<String> {
     fields
         .iter()
         .find_map(|field| find(&field.value))
-        .map(str::to_string)
+        .map(stage_reference)
 }
 
 fn is_stage_name(s: &str) -> bool {
@@ -315,6 +330,23 @@ impl TimelineAction {
             };
             if k.trim().eq_ignore_ascii_case(key) {
                 return v.trim().parse().ok();
+            }
+        }
+        None
+    }
+
+    /// Reads a flag parameter such as `move=True` from `params`.
+    pub fn param_bool(&self, key: &str) -> Option<bool> {
+        for part in self.params.split(';') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case(key) {
+                return match v.trim().to_ascii_lowercase().as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                };
             }
         }
         None
@@ -772,6 +804,10 @@ fn parse_classes(value: Option<&Value>) -> Vec<String> {
             CLASS_REF_JEDI_WIZARD => "jedi_wizard",
             CLASS_REF_TROOPER => "trooper",
             CLASS_REF_SMUGGLER => "smuggler",
+            CLASS_REF_SITH_WARRIOR => "sith_warrior",
+            CLASS_REF_SITH_SORCERER => "sith_sorcerer",
+            CLASS_REF_BOUNTY_HUNTER => "bounty_hunter",
+            CLASS_REF_SPY => "spy",
             _ => continue,
         };
         if !out.iter().any(|c| c == name) {
@@ -779,6 +815,13 @@ fn parse_classes(value: Option<&Value>) -> Vec<String> {
         }
     }
     out
+}
+
+/// A stage reference without a `:mark` suffix. Some records write the mark
+/// into the stage field (`stg.alliance.old_wounds.scene_030_malgus:NPC62`),
+/// and the stage it names is the part before the colon.
+fn stage_reference(s: &str) -> String {
+    s.split(':').next().unwrap_or(s).trim().to_string()
 }
 
 fn parse_stage_mark_ref(value: &Value) -> Option<StageMarkRef> {
@@ -795,7 +838,7 @@ fn parse_stage_mark_ref(value: &Value) -> Option<StageMarkRef> {
         return None;
     };
     Some(StageMarkRef {
-        stage: stage.trim().to_string(),
+        stage: stage_reference(stage),
         mark: mark.trim().to_string(),
     })
 }
@@ -960,7 +1003,7 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
         Some(Value::List(items)) => items
             .iter()
             .filter_map(|v| match v {
-                Value::Str(s) => Some(s.trim().to_string()),
+                Value::Str(s) => Some(stage_reference(s)),
                 _ => None,
             })
             .collect(),
@@ -1090,6 +1133,29 @@ mod tests {
             fields: vec![],
         };
         assert!(read(&fields).is_none());
+    }
+
+    #[test]
+    fn every_class_reference_has_a_name() {
+        for (id, name) in [
+            (CLASS_REF_JEDI_KNIGHT, "jedi_knight"),
+            (CLASS_REF_JEDI_WIZARD, "jedi_wizard"),
+            (CLASS_REF_TROOPER, "trooper"),
+            (CLASS_REF_SMUGGLER, "smuggler"),
+            (CLASS_REF_SITH_WARRIOR, "sith_warrior"),
+            (CLASS_REF_SITH_SORCERER, "sith_sorcerer"),
+            (CLASS_REF_BOUNTY_HUNTER, "bounty_hunter"),
+            (CLASS_REF_SPY, "spy"),
+        ] {
+            let stream = Value::List(vec![Value::Ref(id)]);
+            assert_eq!(parse_classes(Some(&stream)), [name.to_string()]);
+        }
+    }
+
+    #[test]
+    fn a_stage_reference_drops_a_mark_suffix() {
+        assert_eq!(stage_reference(" stg.a.b:NPC62 "), "stg.a.b");
+        assert_eq!(stage_reference("stg.a.b"), "stg.a.b");
     }
 
     #[test]

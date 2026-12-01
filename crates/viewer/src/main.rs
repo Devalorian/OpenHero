@@ -797,6 +797,20 @@ struct CutsceneState {
 #[derive(Component)]
 struct VoiceLineAudio;
 
+/// What the voice player knows about the line being played.
+#[derive(Debug, Clone, Copy, Default)]
+struct VoiceState {
+    /// The node whose line was last prepared.
+    node: Option<i64>,
+    /// Whether its audio is still playing.
+    playing: bool,
+    /// The node whose audio has finished since the last check.
+    finished: Option<i64>,
+}
+
+/// How long a line with no audio is given before the conversation moves on.
+const UNVOICED_LINE_SECONDS: f32 = 2.0;
+
 struct Talk {
     walk: viewer::talk::Walk,
     /// The reply the wheel has focused.
@@ -806,6 +820,11 @@ struct Talk {
     bank: Option<Vec<u8>>,
     /// The node last voiced, so each is spoken once.
     voiced: Option<i64>,
+    /// What the voice player knows about the current line, so a line with no
+    /// timeline can move the conversation on when its audio ends.
+    voice: VoiceState,
+    /// Seconds the current line has waited with no audio to play.
+    unvoiced: f32,
     /// Set when the player skips ahead to the dialogue wheel on a choice node
     /// so the current voice line and lip sync stop immediately.
     stop_voice: bool,
@@ -2219,6 +2238,9 @@ struct OutfitPiece {
 /// skin over it; so are the bare hands.
 const SKIN_SLOTS: [&str; 2] = ["head", "hand"];
 
+/// The slots a look draws a held weapon from, when its record names one.
+const WEAPON_SLOTS: [&str; 2] = ["mainhand", "offhand"];
+
 /// A whole look read from the install, and the slots that could not be
 /// read, named rather than dropped.
 struct OutfitAssets {
@@ -2299,12 +2321,13 @@ fn take_cloth(
     });
 }
 
-/// Whether a slot's parts belong on the skeleton's head joint: the face and
-/// what sits on it. Everything else is authored around the body's origin.
+/// Whether a slot's parts belong on the skeleton's head joint: the head, the
+/// helmet or mask over it, the hair, and the paint on it. Everything else is
+/// authored around the body's origin.
 fn is_head_part(slot: &str) -> bool {
     matches!(
         slot,
-        "head" | "hair" | "eyes" | "eyecolor" | "facepaint" | "complexion"
+        "head" | "face" | "facehair" | "hair" | "eyes" | "eyecolor" | "facepaint" | "complexion"
     )
 }
 
@@ -2450,6 +2473,59 @@ fn outfit_assets(
     assets
 }
 
+/// Whether an `Equip Weapon` name asks for a melee weapon. The viewer draws
+/// only the ranged weapon an equipment list names, so a melee name leaves it
+/// sheathed.
+fn weapon_names_melee(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["melee", "saber", "blade", "sword"]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+
+/// The pieces of a held weapon, read from the model its equipment item names.
+/// The model's own material gives it the weapon's textures; a material the
+/// install lacks leaves a plain dark metal.
+fn weapon_assets(
+    install: &tor_vfs::Install,
+    path: &str,
+    library: &mut viewer::materials::Library,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> Option<OutfitPart> {
+    let bytes = install.read(path)?.ok()?;
+    let model = fmt_swtor::gr2::read(&bytes).ok()?;
+    let material = model
+        .materials
+        .first()
+        .and_then(|name| fmt_swtor::mat::install_path(name))
+        .and_then(|path| library.at(install, &path, materials, images))
+        .unwrap_or_else(|| {
+            materials.add(StandardMaterial {
+                base_color: Color::srgb(0.16, 0.16, 0.18),
+                metallic: 0.7,
+                perceptual_roughness: 0.4,
+                ..default()
+            })
+        });
+    let pieces: Vec<OutfitPiece> = viewer::model::meshes(&model)
+        .into_iter()
+        .map(|(_, mesh)| OutfitPiece {
+            mesh: meshes.add(mesh),
+            skin: None,
+            material: material.clone(),
+        })
+        .collect();
+    if pieces.is_empty() {
+        return None;
+    }
+    Some(OutfitPart {
+        slot: "mainhand".into(),
+        pieces,
+    })
+}
+
 /// A model's pieces, skinned where its vertices hang from the skeleton and
 /// drawn as the file has them where they do not. A model whose meshes are all
 /// unweighted is drawn the way it always was.
@@ -2545,12 +2621,44 @@ fn attach_outfit(
         .skeleton
         .iter()
         .position(|bone| bone.name.eq_ignore_ascii_case("Head"));
+    // A held weapon hangs from the skeleton's own weapon bones: `RightWeapon`
+    // for a main hand and `LeftWeapon` for an off hand. Both are on the body
+    // type's skeleton (`bmanew_skeleton.gr2`), beside the back sockets the
+    // game uses for a stowed weapon.
+    let right_weapon = set
+        .skeleton
+        .skeleton
+        .iter()
+        .position(|bone| bone.name.eq_ignore_ascii_case("RightWeapon"));
+    let left_weapon = set
+        .skeleton
+        .skeleton
+        .iter()
+        .position(|bone| bone.name.eq_ignore_ascii_case("LeftWeapon"));
     let mut skinned = Vec::new();
+    let mut weapon_pieces = Vec::new();
+    let mut head_pieces = Vec::new();
+    let mut helmet_pieces = Vec::new();
     for part in parts {
+        let weapon = WEAPON_SLOTS.contains(&part.slot.as_str());
+        // The `face` slot is the helmet or mask a look wears: its models are
+        // named `face_gehelmet…`, `face_bhhelmet…` and the like, while the
+        // `head` slot is the face underneath.
+        let is_helmet = part.slot == "face";
+        let is_head = part.slot == "head";
         for piece in part.pieces {
             let drawn = commands
                 .spawn((Mesh3d(piece.mesh), MeshMaterial3d(piece.material)))
                 .id();
+            if weapon {
+                weapon_pieces.push(drawn);
+            }
+            if is_helmet {
+                helmet_pieces.push(drawn);
+            }
+            if is_head {
+                head_pieces.push(drawn);
+            }
             match piece.skin {
                 // A skinned piece's vertices are placed on the whole body,
                 // so it hangs off the root; the joints move it.
@@ -2558,13 +2666,17 @@ fn attach_outfit(
                     commands.entity(root).add_child(drawn);
                     skinned.push(drawn);
                 }
-                // A piece with no weights is drawn as the file has it, on the
-                // head joint for a head part and on the root otherwise.
+                // A piece with no weights is drawn as the file has it: on the
+                // weapon bone for a hand slot, on the head joint for a head
+                // part, and on the root otherwise.
                 None => {
-                    let parent = match head {
-                        Some(i) if is_head_part(&part.slot) => joints[i],
-                        _ => root,
-                    };
+                    let parent = match part.slot.as_str() {
+                        "mainhand" => right_weapon.map(|i| joints[i]),
+                        "offhand" => left_weapon.map(|i| joints[i]),
+                        slot if is_head_part(slot) => head.map(|i| joints[i]),
+                        _ => None,
+                    }
+                    .unwrap_or(root);
                     commands.entity(parent).add_child(drawn);
                 }
             }
@@ -2581,6 +2693,11 @@ fn attach_outfit(
         phase: 0.0,
         aim: 0.0,
         cutscene_anim: CutsceneAnim::default(),
+        weapon_pieces,
+        weapon_drawn: true,
+        head_pieces,
+        helmet_pieces,
+        helmet_hidden: false,
         look_at_target: None,
         look_at_yaw: 0.0,
         look_at_pitch: 0.0,
@@ -2659,9 +2776,21 @@ fn dress_area_npc(
     let Some(set) = body_set(install, game, sets, clip_names, &outfit.body_type) else {
         return false;
     };
-    let assets = outfit_assets(
+    let mut assets = outfit_assets(
         install, &outfit, &set, skin, &dyes, &face, library, meshes, materials, images,
     );
+    if let Some(path) =
+        viewer::appearance::weapon_mesh_for_spawner(install, catalog, spawner, &outfit.body_type)
+    {
+        if let Some(part) = weapon_assets(install, &path, library, meshes, materials, images) {
+            game.log.push(format!(
+                "look {}: weapon {}",
+                spawner.name,
+                file_name(&path)
+            ));
+            assets.parts.push(part);
+        }
+    }
     if assets.parts.is_empty() {
         game.log
             .push(format!("look {}: no part could be drawn", spawner.name));
@@ -2776,9 +2905,21 @@ fn dress_player(
     let Some(set) = body_set(install, game, sets, clip_names, &outfit.body_type) else {
         return None;
     };
-    let assets = outfit_assets(
+    let mut assets = outfit_assets(
         install, &outfit, &set, skin, &dyes, &face, library, meshes, materials, images,
     );
+    let weapon = catalog
+        .fields_by_name(install, name)
+        .ok()
+        .and_then(|record| {
+            viewer::appearance::weapon_mesh_for_record(install, catalog, &record, &outfit.body_type)
+        });
+    if let Some(path) = weapon {
+        if let Some(part) = weapon_assets(install, &path, library, meshes, materials, images) {
+            say(game, format!("player {name}: weapon {}", file_name(&path)));
+            assets.parts.push(part);
+        }
+    }
     if assets.parts.is_empty() {
         say(game, format!("player {name}: no part could be drawn"));
         return None;
@@ -3316,6 +3457,8 @@ fn open_conversation(game: &mut Game, spec: &str) {
                 name: name.clone(),
                 bank,
                 voiced: None,
+                voice: VoiceState::default(),
+                unvoiced: 0.0,
                 stop_voice: false,
                 speakers,
                 speaker_fqns,
@@ -3688,11 +3831,24 @@ impl CutsceneAnim {
         &mut self,
         clip: std::sync::Arc<fmt_swtor::jba::Jba>,
         bone_map: Vec<Option<usize>>,
+        snap: bool,
     ) {
-        if self.posture.is_some() {
+        if !snap && self.posture.is_some() {
             self.capture = true;
         }
-        self.posture = Some(ActiveGesture::new(clip, bone_map, 0.0, true));
+        let mut next = ActiveGesture::new(clip, bone_map, 0.0, true);
+        if snap {
+            next.weight = 1.0;
+        }
+        self.posture = Some(next);
+    }
+
+    /// Returns the body to its own standing pose, fading the held posture out
+    /// over the snapshot so the actor does not pop upright.
+    fn clear_posture(&mut self) {
+        if self.posture.take().is_some() {
+            self.capture = true;
+        }
     }
 
     /// Moves the active gesture into `outgoing`. If a crossfade is already
@@ -3837,6 +3993,17 @@ struct SkinnedBody {
     aim: f32,
     /// Active cutscene posture, crossfading gestures, and queued clips.
     cutscene_anim: CutsceneAnim,
+    /// The pieces the look draws for a held weapon (`mainhand`, `offhand`).
+    weapon_pieces: Vec<Entity>,
+    /// Whether a cutscene asks for those pieces to be shown.
+    weapon_drawn: bool,
+    /// The pieces the look draws for its head (the `head` slot).
+    head_pieces: Vec<Entity>,
+    /// The pieces the look draws for its helmet or mask (the `face` slot).
+    helmet_pieces: Vec<Entity>,
+    /// Whether a cutscene hid those helmet pieces. A look with no head part
+    /// keeps its helmet, because hiding it would leave nothing there.
+    helmet_hidden: bool,
     /// Explicit cutscene `Set Look At` override: `None` uses default
     /// speaker/listener tracking, `Some(None)` disables it (`OFF`), and
     /// `Some(Some(e))` tracks `e`.
@@ -6473,6 +6640,12 @@ fn speak(
         stop_all(&mut commands);
         commands.remove_resource::<FaceLine>();
     }
+    // The line's player despawns itself when the audio ends, so an empty
+    // voice list means the line has finished.
+    if t.voice.playing && voice_lines.is_empty() {
+        t.voice.playing = false;
+        t.voice.finished = t.voice.node;
+    }
     if t.voiced == t.walk.at {
         return;
     }
@@ -6482,6 +6655,11 @@ fn speak(
     let (Some(node_id), Some(node)) = (t.walk.at, t.walk.node()) else {
         return;
     };
+    t.voice = VoiceState {
+        node: Some(node_id),
+        ..VoiceState::default()
+    };
+    t.unvoiced = 0.0;
     if node.line.is_none() {
         return;
     }
@@ -6509,6 +6687,7 @@ fn speak(
             println!("{msg}");
             g.log.push(msg);
             let source = sources.add(AudioSource { bytes: ogg.into() });
+            t.voice.playing = true;
             commands.spawn((
                 AudioPlayer(source),
                 PlaybackSettings::DESPAWN,
@@ -6754,6 +6933,14 @@ fn restore_cutscene(
     for (_, mut body, _, _, _) in actors.iter_mut() {
         body.cutscene_anim.clear();
         body.look_at_target = None;
+        body.weapon_drawn = true;
+        body.helmet_hidden = false;
+        for piece in &body.weapon_pieces {
+            commands.entity(*piece).insert(Visibility::Inherited);
+        }
+        for piece in &body.helmet_pieces {
+            commands.entity(*piece).insert(Visibility::Inherited);
+        }
     }
     if music.in_cutscene_cue {
         music.in_cutscene_cue = false;
@@ -6955,11 +7142,25 @@ fn film(
                 events.extend(director.advance(dt));
                 // Automatically advance non-choice nodes (including silent
                 // intro beats and spoken responses) when their timeline ends.
+                // A line with no timeline has nothing to time it, so it is
+                // done when its voice ends, or after a short reading pause
+                // when the install has no audio for it.
+                let mut line_done = director.node_finished();
+                if director.node_duration <= 0.0 && node.line.is_some() {
+                    if t.voice.finished == Some(node.id) {
+                        line_done = true;
+                    } else if !t.voice.playing {
+                        t.unvoiced += dt;
+                        line_done = t.unvoiced >= UNVOICED_LINE_SECONDS;
+                    }
+                }
                 if !t.walk.is_choice_for(&t.class)
-                    && director.node_finished()
+                    && line_done
                     && !t.walk.options_for(&t.class).is_empty()
                     && t.walk.pick_for(&t.class, 0)
                 {
+                    t.voice.finished = None;
+                    t.unvoiced = 0.0;
                     t.walk.skip_silent_routing(&t.class, t.female);
                     t.selected = 0;
                     if let Some(next_node) = t.walk.node().cloned() {
@@ -7017,6 +7218,9 @@ fn film(
                 })
                 .map(|(e, _, _, _, _)| e),
             swtor_world::cutscene::ActorTarget::PrimaryNpc => primary,
+            // A group member the area does not place; there is nothing to
+            // move yet.
+            swtor_world::cutscene::ActorTarget::Party(_) => None,
             swtor_world::cutscene::ActorTarget::CastNpc(fqn) => {
                 let norm = |s: &str| -> String {
                     s.chars()
@@ -7129,7 +7333,11 @@ fn film(
                     }
                 }
             }
-            swtor_world::cutscene::CutsceneEvent::SetPosture { target, action } => {
+            swtor_world::cutscene::CutsceneEvent::SetPosture {
+                target,
+                posture,
+                snap,
+            } => {
                 let Some(area) = area.as_deref() else {
                     continue;
                 };
@@ -7137,6 +7345,17 @@ fn film(
                     continue;
                 };
                 if let Ok((_, mut body, _, _, _)) = actors.get_mut(entity) {
+                    let who = body.spawner.clone().unwrap_or_else(|| "player".into());
+                    let action = match posture {
+                        swtor_world::cutscene::Posture::Normal => {
+                            body.cutscene_anim.clear_posture();
+                            let msg = format!("cutscene posture: {who} -> normal");
+                            println!("{msg}");
+                            g.log.push(msg);
+                            continue;
+                        }
+                        swtor_world::cutscene::Posture::Clip(name) => name,
+                    };
                     let folder = body.set.folder.clone();
                     let skeleton = body.set.skeleton.clone();
                     let mut local_names = None;
@@ -7152,15 +7371,92 @@ fn film(
                         &skeleton,
                         &action,
                     ) {
-                        let who = body.spawner.as_deref().unwrap_or("player");
                         let msg = format!(
-                            "cutscene posture: {who} ({folder}) -> {action} ({:.1} s)",
-                            clip.length
+                            "cutscene posture: {who} ({folder}) -> {action} ({:.1} s{})",
+                            clip.length,
+                            if snap { ", snapped" } else { "" }
                         );
                         println!("{msg}");
                         g.log.push(msg);
-                        body.cutscene_anim.set_posture(clip, bone_map);
+                        body.cutscene_anim.set_posture(clip, bone_map, snap);
                     }
+                }
+            }
+            swtor_world::cutscene::CutsceneEvent::EquipWeapon { target, weapon } => {
+                let Some(entity) = find_target(&target, cutscene.primary_npc, &actors) else {
+                    continue;
+                };
+                if let Ok((_, mut body, _, _, _)) = actors.get_mut(entity) {
+                    let who = body.spawner.clone().unwrap_or_else(|| "player".into());
+                    let (drawn, name) = match &weapon {
+                        swtor_world::cutscene::Weapon::None => (false, "none".to_string()),
+                        swtor_world::cutscene::Weapon::Drawn(Some(name)) => (true, name.clone()),
+                        swtor_world::cutscene::Weapon::Drawn(None) => {
+                            (true, "its weapon".to_string())
+                        }
+                    };
+                    // The viewer draws the ranged weapon a record names, so
+                    // a melee name leaves that gun in its holster.
+                    let drawn = drawn && !weapon_names_melee(&name);
+                    let changed = body.weapon_drawn != drawn;
+                    body.weapon_drawn = drawn;
+                    for piece in &body.weapon_pieces {
+                        commands.entity(*piece).insert(if drawn {
+                            Visibility::Inherited
+                        } else {
+                            Visibility::Hidden
+                        });
+                    }
+                    let msg = format!(
+                        "cutscene weapon: {who} -> {name} ({} piece{}{})",
+                        body.weapon_pieces.len(),
+                        if body.weapon_pieces.len() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        },
+                        if changed { "" } else { ", already so" }
+                    );
+                    println!("{msg}");
+                    g.log.push(msg);
+                }
+            }
+            swtor_world::cutscene::CutsceneEvent::HideHelmet { target, hidden } => {
+                let Some(entity) = find_target(&target, cutscene.primary_npc, &actors) else {
+                    continue;
+                };
+                if let Ok((_, mut body, _, _, _)) = actors.get_mut(entity) {
+                    let who = body.spawner.clone().unwrap_or_else(|| "player".into());
+                    // A look with no head part has only the helmet where a head
+                    // would be, so hiding it would leave a hole.
+                    let hide = hidden && !body.head_pieces.is_empty();
+                    let changed = body.helmet_hidden != hide;
+                    body.helmet_hidden = hide;
+                    for piece in &body.helmet_pieces {
+                        commands.entity(*piece).insert(if hide {
+                            Visibility::Hidden
+                        } else {
+                            Visibility::Inherited
+                        });
+                    }
+                    let msg = format!(
+                        "cutscene helmet: {who} -> {} ({} piece{}{}{})",
+                        if hide { "hidden" } else { "shown" },
+                        body.helmet_pieces.len(),
+                        if body.helmet_pieces.len() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        },
+                        if changed { "" } else { ", already so" },
+                        if hidden && body.head_pieces.is_empty() {
+                            ", no bare head, kept"
+                        } else {
+                            ""
+                        }
+                    );
+                    println!("{msg}");
+                    g.log.push(msg);
                 }
             }
             swtor_world::cutscene::CutsceneEvent::LookAt { target, look_at } => {

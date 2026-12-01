@@ -64,6 +64,161 @@ pub fn head_for_record(
     head_of(install, &appearance_for_record(install, catalog, name)?)
 }
 
+/// The equipment fields an `npc.` record carries: one entry per body type,
+/// and each entry names a melee item and a ranged item.
+const NPC_EQUIPMENT: u64 = 0x4000_0008_2de6_de61;
+const EQUIP_BODY: u64 = 0x4000_0008_2de6_de58;
+const EQUIP_RANGED: u64 = 0x4000_0009_f512_9c79;
+
+/// The mesh path of the ranged weapon a spawner's record gives `body_type`,
+/// read from the item its equipment entry names.
+pub fn weapon_mesh_for_spawner(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    spawner: &Spawner,
+    body_type: &str,
+) -> Option<String> {
+    let records = catalog.spawned_records(install, spawner).ok()?;
+    records
+        .iter()
+        .find_map(|(_, record)| weapon_mesh_for_record(install, catalog, record, body_type))
+}
+
+/// The mesh path of the ranged weapon `body_type` wears in `record`. The
+/// record keeps one equipment entry per body type; an entry that names no
+/// matching body type still counts when nothing else names one.
+pub fn weapon_mesh_for_record(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    record: &Fields,
+    body_type: &str,
+) -> Option<String> {
+    let list = record
+        .fields
+        .iter()
+        .find(|field| field.id == NPC_EQUIPMENT)?;
+    let Value::List(entries) = &list.value else {
+        return None;
+    };
+    let mut first = None;
+    for entry in entries {
+        let Value::Object(inner) = entry else {
+            continue;
+        };
+        let Some(item) = item_ref(inner, EQUIP_RANGED) else {
+            continue;
+        };
+        let body = inner
+            .iter()
+            .find(|field| field.id == EQUIP_BODY)
+            .and_then(|field| match &field.value {
+                Value::Str(name) => Some(name.as_str()),
+                _ => None,
+            });
+        if body.is_some_and(|name| name.eq_ignore_ascii_case(body_type)) {
+            return weapon_mesh_from_item(install, catalog, item);
+        }
+        first.get_or_insert(item);
+    }
+    first.and_then(|item| weapon_mesh_from_item(install, catalog, item))
+}
+
+/// The ranged item's id in an equipment entry.
+fn item_ref(fields: &[Field], id: u64) -> Option<u64> {
+    fields
+        .iter()
+        .find(|field| field.id == id)
+        .and_then(|field| match &field.value {
+            Value::Ref(id) | Value::Ref2(id) => Some(*id),
+            _ => None,
+        })
+}
+
+/// The mesh path an item names, if the install has it. An item's strings are
+/// its material and model names; the model ones are tried as mesh file names
+/// under the weapon model folder, and the first that exists wins.
+pub fn weapon_mesh_from_item(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    item: u64,
+) -> Option<String> {
+    let (_, fields) = catalog.fields_and_name_by_id(install, item).ok()?;
+    let mut strings = Vec::new();
+    for field in &fields.fields {
+        collect_strings(&field.value, &mut strings);
+    }
+    for name in strings {
+        for stem in mesh_stems(&name) {
+            let path = format!("/resources/art/dynamic/weapon/model/{stem}.gr2");
+            if install.read(&path).is_some() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Every string a value holds, at any depth.
+fn collect_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Str(text) => out.push(text.clone()),
+        Value::List(items) => items.iter().for_each(|item| collect_strings(item, out)),
+        Value::Map(items) => items.iter().for_each(|(key, value)| {
+            collect_strings(key, out);
+            collect_strings(value, out);
+        }),
+        Value::Object(fields) => fields
+            .iter()
+            .for_each(|field| collect_strings(&field.value, out)),
+        _ => {}
+    }
+}
+
+/// The mesh file stems an item's name could mean. A model name may carry the
+/// `mtx_weapon_` prefix the material names use, dots instead of underscores,
+/// and a version written without its underscore (`a01v02`). The stem is the
+/// name the model file has.
+fn mesh_stems(name: &str) -> Vec<String> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains('/') || lower.contains(' ') {
+        return Vec::new();
+    }
+    let mut bases = vec![lower.clone()];
+    if let Some(rest) = lower.strip_prefix("mtx_weapon_") {
+        bases.push(rest.to_string());
+    }
+    if let Some(rest) = lower.strip_prefix("mtx_") {
+        bases.push(rest.to_string());
+    }
+    let mut stems = Vec::new();
+    for base in bases {
+        let dotted = base.replace('.', "_");
+        for stem in [base, dotted] {
+            for stem in [Some(stem.clone()), version_underscore(&stem)]
+                .into_iter()
+                .flatten()
+            {
+                if !stems.contains(&stem) {
+                    stems.push(stem);
+                }
+            }
+        }
+    }
+    stems
+}
+
+/// `rifle_mtx22_a01v02` -> `rifle_mtx22_a01_v02`, when the version has no
+/// underscore of its own.
+fn version_underscore(stem: &str) -> Option<String> {
+    let bytes = stem.as_bytes();
+    for at in (1..bytes.len().saturating_sub(2)).rev() {
+        if bytes[at] == b'v' && bytes[at - 1].is_ascii_digit() && bytes[at + 1].is_ascii_digit() {
+            return Some(format!("{}_v{}", &stem[..at], &stem[at + 1..]));
+        }
+    }
+    None
+}
+
 /// The heads an area's creature spawners resolve to, each spawner name
 /// tried once, and the ones that do not resolve named with the reason. The
 /// viewer's log and `tor coverage` report the same list, so what a run
@@ -269,7 +424,11 @@ impl FaceLayers {
 /// The texture a face slot (`complexion`, `facepaint`, `age`) names. Those
 /// slots carry no mesh. Their `index.xml` lists each id with one
 /// `<BaseFile>`, the texture the game paints onto the head.
-pub fn face_layer(install: &tor_vfs::Install, appearance: &Appearance, slot: &str) -> Option<String> {
+pub fn face_layer(
+    install: &tor_vfs::Install,
+    appearance: &Appearance,
+    slot: &str,
+) -> Option<String> {
     let id = appearance.slot(slot)?.model;
     let xml = install
         .read(&format!("resources/art/dynamic/{slot}/index.xml"))?
@@ -491,6 +650,18 @@ mod tests {
             folder: "resources/art/dynamic/garmenthue".into(),
             by_id: vec![(10, [200, 30, 40]), (11, [20, 40, 90])],
         }
+    }
+
+    #[test]
+    fn an_items_name_names_its_mesh() {
+        let stems = mesh_stems("mtx_weapon_rifle_mtx22_a01v02");
+        assert!(stems.contains(&"rifle_mtx22_a01_v02".to_string()));
+        let stems = mesh_stems("blaster.low01.a01_v01");
+        assert!(stems.contains(&"blaster_low01_a01_v01".to_string()));
+        let stems = mesh_stems("saber.high02.a01_v01");
+        assert!(stems.contains(&"saber_high02_a01_v01".to_string()));
+        let stems = mesh_stems("weapon.ranged.blaster.normal01");
+        assert!(stems.contains(&"weapon_ranged_blaster_normal01".to_string()));
     }
 
     #[test]
