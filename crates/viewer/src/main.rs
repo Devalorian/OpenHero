@@ -4499,14 +4499,15 @@ fn setup(
             color: room.ambient,
             // A room with an environment map lights itself from that, so the
             // flat fill stays low and preserves shadow contrast.
-            brightness: if lighting
-                .as_ref()
-                .is_some_and(|lighting| lighting.environment.is_some())
-            {
-                room.brightness * ENVIRONMENT_AMBIENT
-            } else {
-                room.brightness
-            },
+            brightness: ambient_light()
+                * if lighting
+                    .as_ref()
+                    .is_some_and(|lighting| lighting.environment.is_some())
+                {
+                    room.brightness * ENVIRONMENT_AMBIENT
+                } else {
+                    room.brightness
+                },
             ..default()
         },
         None => AmbientLight {
@@ -4563,6 +4564,13 @@ fn setup(
         && area_light.lighting.fog_ramp > 0.0
     {
         let c = area_light.lighting.fog_colour;
+        // [verify] the fog's unit. The ship's interiors give a start of 9 and a
+        // ramp of 12 at a 52% maximum; read as 10-metre game units that is a
+        // haze from 90 m, which never shows inside a room, and read as metres
+        // it is a white wash over a 15 m room that the game's own footage does
+        // not show. Until the unit and the colour are settled with a reference
+        // frame, the game units stay, so an interior is left unfogged rather
+        // than greyed out.
         let start = (area_light.lighting.fog_start * 10.0).max(0.0);
         let end = start + (area_light.lighting.fog_ramp * 10.0).max(1.0);
         commands.entity(camera).insert(DistanceFog {
@@ -4832,10 +4840,23 @@ const ENVIRONMENT_LIGHT: f32 = 300.0;
 /// recessed corners grounded while the cubemap and SSAO provide depth.
 const ENVIRONMENT_AMBIENT: f32 = 0.45;
 
-/// `OPENHERO_LAMP_LIGHT`, `OPENHERO_ENV_LIGHT`, `OPENHERO_BLOOM`, and
-/// `OPENHERO_LUT`: multipliers for tuning visuals without rebuilding.
+/// `OPENHERO_LAMP_LIGHT`, `OPENHERO_ENV_LIGHT`, `OPENHERO_BLOOM`,
+/// `OPENHERO_LUT`, `OPENHERO_RAMP_LIGHT` and `OPENHERO_AMBIENT_LIGHT`:
+/// multipliers for tuning visuals without rebuilding.
 fn lamp_light() -> f32 {
     multiplier("OPENHERO_LAMP_LIGHT")
+}
+
+/// A multiplier on the two directional lights a `textured` room's ramp makes,
+/// so how much a room is carried by that light is checked against the game
+/// without a build.
+fn ramp_light() -> f32 {
+    multiplier("OPENHERO_RAMP_LIGHT")
+}
+
+/// A multiplier on the flat fill a room's profile makes.
+fn ambient_light() -> f32 {
+    multiplier("OPENHERO_AMBIENT_LIGHT")
 }
 
 fn environment_light() -> f32 {
@@ -4947,28 +4968,11 @@ fn update_room_lighting(
         return;
     };
     let pos = viewer::to_bevy(player.position);
-    let raw_zones: Vec<&swtor_world::lighting::RoomZone> =
-        area_lighting.zones.iter().map(|z| &z.zone).collect();
-    // Pick the best room zone containing or nearest to the player.
-    let mut best: Option<(usize, f32, f32)> = None;
-    for (idx, zone) in raw_zones.iter().enumerate() {
-        let dist = zone.distance(pos.into());
-        let vol = zone.volume();
-        let better = match best {
-            None => true,
-            Some((_, bd, bv)) => {
-                if (dist - bd).abs() < 0.05 {
-                    vol < bv
-                } else {
-                    dist < bd
-                }
-            }
-        };
-        if better {
-            best = Some((idx, dist, vol));
-        }
-    }
-    let Some((target_idx, _, _)) = best else {
+    let raw_zones: Vec<swtor_world::lighting::RoomZone> =
+        area_lighting.zones.iter().map(|z| z.zone.clone()).collect();
+    // Pick the best room zone containing or nearest to the player, by the same
+    // rule the lighting tests pin down.
+    let Some(target_idx) = swtor_world::lighting::zone_at(&raw_zones, pos.to_array()) else {
         return;
     };
     let dt = time.delta_secs().min(0.1);
@@ -5021,11 +5025,12 @@ fn update_room_lighting(
     }
 
     // Smoothly blend ambient fill.
-    let target_ambient_brightness = if target.environment.is_some() {
-        target.room.brightness * ENVIRONMENT_AMBIENT
-    } else {
-        target.room.brightness
-    };
+    let target_ambient_brightness = ambient_light()
+        * if target.environment.is_some() {
+            target.room.brightness * ENVIRONMENT_AMBIENT
+        } else {
+            target.room.brightness
+        };
     ambient.brightness += (target_ambient_brightness - ambient.brightness) * alpha;
     let a_cur = ambient.color.to_srgba();
     let a_tgt = target.room.ambient.to_srgba();
@@ -5230,13 +5235,13 @@ fn room_light(lighting: &swtor_world::lighting::Lighting, ramp: Option<&[[f32; 3
         let (low, high) = ramp_ends(ramp, lighting.front);
         lights.push(OneLight {
             colour: colour(high),
-            illuminance: RAMP_HIGH_LIGHT * lighting.intensity,
+            illuminance: RAMP_HIGH_LIGHT * lighting.intensity * ramp_light(),
             toward: Vec3::new(0.25, 0.94, 0.22).normalize(),
             shadows: false,
         });
         lights.push(OneLight {
             colour: colour(low),
-            illuminance: RAMP_LOW_LIGHT * lighting.intensity,
+            illuminance: RAMP_LOW_LIGHT * lighting.intensity * ramp_light(),
             toward: Vec3::new(-0.25, -0.94, -0.22).normalize(),
             shadows: false,
         });
