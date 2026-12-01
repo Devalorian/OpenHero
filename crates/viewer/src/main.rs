@@ -70,7 +70,7 @@ use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::input::{ButtonState, keyboard::KeyboardInput};
-use bevy::light::cluster::GlobalClusterSettings;
+use bevy::light::cluster::{ClusterConfig, ClusterFarZMode, ClusterZConfig, GlobalClusterSettings};
 use bevy::pbr::{DistanceFog, FogFalloff, ScreenSpaceAmbientOcclusion};
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
@@ -4793,6 +4793,21 @@ fn setup(
             Msaa::Off,
             Fxaa::default(),
             ScreenSpaceAmbientOcclusion::default(),
+            // Bevy builds the light cluster grid from the previous frame's
+            // contents unless it is told otherwise: the far plane follows the
+            // farthest light seen and `dynamic_resizing` follows the index
+            // count. A ship with 121 lamps gives those two rules something to
+            // oscillate over, and the room strobes between two brightnesses a
+            // frame apart. A fixed grid answers the same way every frame.
+            ClusterConfig::FixedZ {
+                total: 4096,
+                z_slices: 24,
+                z_config: ClusterZConfig {
+                    first_slice_depth: 1.0,
+                    far_z_mode: ClusterFarZMode::Constant(CLUSTER_FAR),
+                },
+                dynamic_resizing: false,
+            },
             ambient,
             Transform::from_xyz(0.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
             MainCamera,
@@ -5096,6 +5111,11 @@ const CHARACTER_RIM_LIGHT: f32 = 160.0;
 const ARENA_SUN: f32 = 2_400.0;
 const ARENA_AMBIENT: f32 = 260.0;
 
+/// How far the camera's light clusters reach, in metres. The ship is about 100
+/// metres long and its lamps reach at most 45, so this holds every lamp that
+/// can be seen from inside an area without reaching the 10 km view distance.
+const CLUSTER_FAR: f32 = 250.0;
+
 /// How many lumens one unit of a standard room lamp's strength gives at an
 /// 8-metre reference reach. The figure is large next to a real light bulb
 /// because the room's other fill is generous too: at a few thousand lumens a
@@ -5270,6 +5290,17 @@ fn update_room_lighting(
         return;
     };
 
+    // `OPENHERO_LIGHT_LOG=1` prints the room the lights are easing toward and
+    // the numbers they ease to, every frame. A flicker shows here as a value
+    // that jumps up and down from one line to the next.
+    if std::env::var_os("OPENHERO_LIGHT_LOG").is_some() {
+        let illums: Vec<f32> = target.room.lights.iter().map(|l| l.illuminance).collect();
+        eprintln!(
+            "light {} amb {:.1} dirs {:?}",
+            target.zone.room, target.room.brightness, illums
+        );
+    }
+
     // Detect room change for discrete resources (cubemap, LUT crossfade, sky).
     let room_changed = transition.active_zone != Some(target_idx);
     let alpha = if snap_cutscene_cut && room_changed {
@@ -5278,6 +5309,15 @@ fn update_room_lighting(
         1.0 - (-dt * 2.5).exp()
     };
     if room_changed {
+        // `OPENHERO_ROOM_LOG=1` prints every room change with the position it
+        // was judged from, so a room that keeps changing back and forth shows
+        // as a run of alternating lines rather than a feeling of flicker.
+        if std::env::var_os("OPENHERO_ROOM_LOG").is_some() {
+            eprintln!(
+                "room {} from ({:.2}, {:.2}, {:.2})",
+                target.zone.room, pos.x, pos.y, pos.z
+            );
+        }
         transition.active_zone = Some(target_idx);
         transition.active_sky = target
             .zone
@@ -7663,6 +7703,15 @@ struct Shot {
     started: Option<(std::time::Instant, Option<f32>)>,
 }
 
+/// `frame_007.png` for a numbered frame of a sequence, keeping the extension.
+fn numbered(path: &str, index: u32) -> String {
+    let (stem, extension) = match path.rsplit_once('.') {
+        Some((stem, extension)) => (stem, format!(".{extension}")),
+        None => (path, String::new()),
+    };
+    format!("{stem}_{index:03}{extension}")
+}
+
 /// The processor time this process has used, in seconds, from Linux's
 /// `/proc/self/stat`. `None` elsewhere.
 fn cpu_seconds() -> Option<f32> {
@@ -7951,12 +8000,26 @@ fn scripted(
             started.elapsed().as_secs_f32() * 1000.0 / frames
         );
     }
-    if shot.frame == shot.at {
+    // `OPENHERO_SHOT_SEQ=n` saves n frames in a row from `OPENHERO_SHOT_FRAME`
+    // on, numbered from `path`, instead of the one still. Comparing them is how
+    // a flicker is measured rather than guessed at: a still camera in a still
+    // scene gives the same picture twice unless something is moving.
+    let sequence: u32 = std::env::var("OPENHERO_SHOT_SEQ")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    if shot.frame >= shot.at && (sequence == 0 || shot.frame < shot.at + sequence) {
+        let path = if sequence == 0 {
+            shot.path.clone()
+        } else {
+            numbered(&shot.path, shot.frame - shot.at)
+        };
         commands
             .spawn(Screenshot::primary_window())
-            .observe(save_to_disk(shot.path.clone()));
+            .observe(save_to_disk(path));
     }
-    if shot.frame == shot.at + 40 {
+    let last = if sequence == 0 { 40 } else { sequence + 2 };
+    if shot.frame == shot.at + last {
         exit.write(AppExit::Success);
     }
 }
@@ -7983,6 +8046,12 @@ mod animation_tests {
         assert_eq!(warm, Some(([1.0, 0.5, 0.0], 2.0)));
         let mixed = lamp_fill(&[lamp([0.0, 0.0, 1.0], 1.0), lamp([1.0, 1.0, 1.0], 1.0)]);
         assert_eq!(mixed.map(|(colour, _)| colour), Some([0.5, 0.5, 1.0]));
+    }
+
+    #[test]
+    fn a_sequence_frame_keeps_its_folder_and_extension() {
+        assert_eq!(numbered("/tmp/shot.png", 7), "/tmp/shot_007.png");
+        assert_eq!(numbered("shot", 12), "shot_012");
     }
 
     #[test]
