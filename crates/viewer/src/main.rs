@@ -64,11 +64,15 @@
 // Bevy's queries spell out their filters; that is how it is meant to read.
 #![allow(clippy::type_complexity)]
 
+use bevy::anti_alias::fxaa::Fxaa;
 use bevy::camera::{PerspectiveProjection, Projection};
-use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::input::{ButtonState, keyboard::KeyboardInput};
+use bevy::light::cluster::GlobalClusterSettings;
+use bevy::pbr::{DistanceFog, FogFalloff, ScreenSpaceAmbientOcclusion};
+use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::ui::{RelativeCursorPosition, UiScale};
@@ -110,6 +114,7 @@ fn main() {
         }),
         ..default()
     }))
+    .add_plugins(viewer::colorcube::ColorCubePlugin)
     .insert_resource(Time::<Fixed>::from_hz(1000.0 / sim::TICK as f64))
     .insert_resource(ClearColor(Color::srgb(0.52, 0.62, 0.72)))
     .insert_resource(new_game(shot.is_some()))
@@ -145,7 +150,15 @@ fn main() {
     )
     .add_systems(
         Update,
-        (watch_look_preview, bind_skins, lip_sync.after(speak)),
+        (
+            watch_look_preview,
+            bind_skins,
+            lip_sync.after(speak),
+            animate_materials,
+            sync_skyscene.after(sync),
+            update_room_lighting.after(sync),
+            update_character_rim.after(sync),
+        ),
     )
     .add_systems(Update, report_environment)
     .add_systems(FixedUpdate, step);
@@ -876,39 +889,156 @@ fn load_area_play(
             vec![]
         }
     };
-    let ramp = lighting
-        .as_ref()
-        .and_then(|lighting| lighting.illumination_map.as_deref())
-        .and_then(|name| match swtor_world::lighting::ramp(&install, name) {
-            Ok(ramp) => Some(ramp),
-            Err(error) => {
-                game.log.push(format!("ramp: {error}"));
-                None
-            }
-        });
-    let environment = lighting
-        .as_ref()
-        .and_then(|lighting| lighting.environment_map.as_deref())
-        .and_then(|name| {
-            match swtor_world::lighting::environment_faces(&install, name) {
-                Ok((size, faces)) => {
-                    // The game's cubemaps hold radiance, and this interior's is
-                    // a dim room: the probe's strength is set from the map's
-                    // own average, so its light lands at the level the room was
-                    // calibrated to.
-                    let mean = mean_radiance(size, &faces);
+    // Preload room zones, colour cubes, cubemaps, ramps and sky anchors so
+    // walking between rooms transitions lighting smoothly without hitching.
+    let mut env_cache: std::collections::HashMap<String, Option<(Handle<Image>, f32)>> =
+        Default::default();
+    let mut lut_cache: std::collections::HashMap<String, Option<Handle<Image>>> =
+        Default::default();
+    let mut ramp_cache: std::collections::HashMap<String, Option<Vec<[f32; 3]>>> =
+        Default::default();
+    let mut load_env = |name: &str,
+                        images: &mut Assets<Image>,
+                        game: &mut Game,
+                        announce: bool|
+     -> Option<(Handle<Image>, f32)> {
+        let key = name.to_ascii_lowercase();
+        if let Some(cached) = env_cache.get(&key) {
+            return cached.clone();
+        }
+        let loaded = match swtor_world::lighting::environment_faces(&install, name) {
+            Ok((size, faces)) => {
+                let mean = mean_radiance(size, &faces);
+                if announce {
                     let line =
                         format!("environment map: {size} texels a side, mean radiance {mean:.4}");
                     println!("{line}");
                     game.log.push(line);
-                    Some((images.add(cube_image(size, faces)), mean))
                 }
-                Err(error) => {
-                    game.log.push(format!("environment map: {error}"));
-                    None
-                }
+                Some((images.add(cube_image(size, faces)), mean))
             }
+            Err(error) => {
+                if announce {
+                    game.log.push(format!("environment map: {error}"));
+                }
+                None
+            }
+        };
+        env_cache.insert(key, loaded.clone());
+        loaded
+    };
+    let mut load_lut = |name: &str,
+                        images: &mut Assets<Image>,
+                        game: &mut Game,
+                        announce: bool|
+     -> Option<Handle<Image>> {
+        let key = name.to_ascii_lowercase();
+        if let Some(cached) = lut_cache.get(&key) {
+            return cached.clone();
+        }
+        let loaded = match swtor_world::lighting::color_cube(&install, name) {
+            Ok((size, rgba)) => {
+                if announce {
+                    let line = format!("color cube: {name} ({size}x{size}x{size})");
+                    println!("{line}");
+                    game.log.push(line);
+                }
+                Some(images.add(viewer::colorcube::cube_image(size, rgba)))
+            }
+            Err(error) => {
+                if announce {
+                    game.log.push(format!("color cube: {error}"));
+                }
+                None
+            }
+        };
+        lut_cache.insert(key, loaded.clone());
+        loaded
+    };
+    let mut load_ramp = |name: &str, game: &mut Game, announce: bool| -> Option<Vec<[f32; 3]>> {
+        let key = name.to_ascii_lowercase();
+        if let Some(cached) = ramp_cache.get(&key) {
+            return cached.clone();
+        }
+        let loaded = match swtor_world::lighting::ramp(&install, name) {
+            Ok(ramp) => Some(ramp),
+            Err(error) => {
+                if announce {
+                    game.log.push(format!("ramp: {error}"));
+                }
+                None
+            }
+        };
+        ramp_cache.insert(key, loaded.clone());
+        loaded
+    };
+
+    let ramp = lighting
+        .as_ref()
+        .and_then(|l| l.illumination_map.as_deref())
+        .and_then(|name| load_ramp(name, &mut game, true));
+    let environment = lighting
+        .as_ref()
+        .and_then(|l| l.environment_map.as_deref())
+        .and_then(|name| load_env(name, &mut images, &mut game, true));
+    let color_cube = lighting
+        .as_ref()
+        .and_then(|l| l.color_lookup_table.as_deref())
+        .and_then(|name| load_lut(name, &mut images, &mut game, true));
+    let identity_lut = images.add(viewer::colorcube::identity_cube());
+
+    // Build per-room lighting zones when no single profile was forced by env.
+    let raw_zones = if profile.is_some() {
+        vec![]
+    } else {
+        swtor_world::lighting::room_zones(&install, &id).unwrap_or_default()
+    };
+    let mut sky_anchors: std::collections::HashMap<String, Vec3> = Default::default();
+    let mut register_sky = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        if sky_anchors.contains_key(&lower) {
+            return;
+        }
+        if let Some(anchor) = swtor_world::lighting::sky_anchor(&install, &id, name) {
+            sky_anchors.insert(lower, Vec3::from(anchor));
+        }
+    };
+    if let Some(sky) = lighting.as_ref().and_then(|l| l.skyscene_room.as_deref()) {
+        register_sky(sky);
+    }
+    for room in &area.rooms {
+        if room.to_ascii_lowercase().contains("sky") {
+            register_sky(room);
+        }
+    }
+    let mut zones = Vec::with_capacity(raw_zones.len());
+    for zone in raw_zones {
+        if let Some(sky) = zone.lighting.skyscene_room.as_deref() {
+            register_sky(sky);
+        }
+        let z_ramp = zone
+            .lighting
+            .illumination_map
+            .as_deref()
+            .and_then(|n| load_ramp(n, &mut game, false));
+        let z_env = zone
+            .lighting
+            .environment_map
+            .as_deref()
+            .and_then(|n| load_env(n, &mut images, &mut game, false));
+        let z_lut = zone
+            .lighting
+            .color_lookup_table
+            .as_deref()
+            .and_then(|n| load_lut(n, &mut images, &mut game, false));
+        let built = room_light(&zone.lighting, z_ramp.as_deref());
+        zones.push(LoadedZone {
+            zone,
+            room: built,
+            environment: z_env,
+            color_cube: z_lut,
         });
+    }
     if !lamps.is_empty() {
         let rooms: std::collections::BTreeSet<&str> =
             lamps.iter().map(|lamp| lamp.room.as_str()).collect();
@@ -943,6 +1073,10 @@ fn load_area_play(
             lamps,
             ramp,
             environment,
+            color_cube,
+            identity_lut,
+            zones,
+            sky_anchors,
         });
     }
 }
@@ -1017,10 +1151,18 @@ fn cube_image(size: u32, faces: Vec<u8>) -> Image {
     image
 }
 
+/// Preloaded lighting assets for one room zone in an area.
+struct LoadedZone {
+    zone: swtor_world::lighting::RoomZone,
+    room: RoomLight,
+    environment: Option<(Handle<Image>, f32)>,
+    color_cube: Option<Handle<Image>>,
+}
+
 /// The area's own lighting, read from its files before the scene is built:
 /// each room's settings, the lights its rooms place, the ramp the chosen
-/// room is shaded by and the cubemap it reflects. `setup` turns them into
-/// Bevy's lights.
+/// room is shaded by, the cubemap it reflects, its 3D colour cube, per-room
+/// lighting zones, and skyscene anchors.
 #[derive(Resource)]
 struct AreaLighting {
     lighting: swtor_world::lighting::Lighting,
@@ -1028,6 +1170,41 @@ struct AreaLighting {
     ramp: Option<Vec<[f32; 3]>>,
     /// The room's cubemap, with the average radiance its texels hold.
     environment: Option<(Handle<Image>, f32)>,
+    /// The arrival room's 3D colour grading LUT, when named.
+    color_cube: Option<Handle<Image>>,
+    /// Identity 3D LUT fallback when a room names no colour cube.
+    identity_lut: Handle<Image>,
+    /// All room zones with matched profiles for dynamic room transitions.
+    zones: Vec<LoadedZone>,
+    /// Camera anchor (Bevy metres) for each skyscene room, keyed by lowercase name.
+    sky_anchors: std::collections::HashMap<String, Vec3>,
+}
+
+/// Tags one of the active room's directional lights so `update_room_lighting`
+/// can smoothly blend its colour, strength and direction across room transitions.
+#[derive(Component)]
+struct RoomLightSlot(usize);
+
+/// Subtle camera-relative rim light driven by the active room's
+/// `rimlight_intensity`, separating characters from darker alcoves.
+#[derive(Component)]
+struct CharacterRimLight;
+
+/// A placed skybox / space-scene mesh kept centred on the main camera.
+#[derive(Component)]
+struct SkyPart {
+    room: String,
+    local_offset: Vec3,
+}
+
+/// Live room-transition state: tracks which room zone the player occupies,
+/// crossfades the 3D colour cube, and selects the active skyscene room.
+#[derive(Resource)]
+struct RoomTransition {
+    active_zone: Option<usize>,
+    active_sky: Option<String>,
+    lut_blend: f32,
+    active_rim: f32,
 }
 
 /// What a room's profile says, for the run's log: which profile was read,
@@ -1101,6 +1278,7 @@ fn show_area(
     mut commands: Commands,
     mut game: ResMut<Game>,
     area_play: Option<Res<AreaPlay>>,
+    area_lighting: Option<Res<AreaLighting>>,
     animation: Option<Res<AnimationSet>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -1125,9 +1303,33 @@ fn show_area(
     match viewer::model::area_models(&install, &id) {
         Err(e) => game.log.push(format!("area {id}: {e}")),
         Ok((area, placed, problems)) => {
+            let sky_anchors = area_lighting
+                .as_ref()
+                .map(|l| l.sky_anchors.clone())
+                .unwrap_or_default();
+            let active_sky = area_lighting
+                .as_ref()
+                .and_then(|l| l.lighting.skyscene_room.as_deref())
+                .map(str::to_ascii_lowercase);
+            // Exclude skybox rooms from walkable collision geometry.
+            let walkable: Vec<&viewer::model::Placed> = placed
+                .iter()
+                .filter(|p| !sky_anchors.contains_key(&p.room.to_ascii_lowercase()))
+                .collect();
             // What the player walks on; `tor walk` walks the same geometry.
+            let walkable_owned: Vec<viewer::model::Placed> = walkable
+                .into_iter()
+                .map(|p| viewer::model::Placed {
+                    room: p.room.clone(),
+                    path: p.path.clone(),
+                    position: p.position,
+                    scale: p.scale,
+                    rotation: p.rotation,
+                    model: p.model.clone(),
+                })
+                .collect();
             let mut walk = Walk {
-                collision: viewer::collision::Collision::from_placed(&placed),
+                collision: viewer::collision::Collision::from_placed(&walkable_owned),
                 ..Default::default()
             };
             if let Some(point) = area_play.area.arrival().and_then(|p| p.points.first()) {
@@ -1166,6 +1368,35 @@ fn show_area(
                             .map(|drawn| meshes.add(drawn.mesh))
                             .collect()
                     });
+                let room_lower = placement.room.to_ascii_lowercase();
+                if let Some(&anchor) = sky_anchors.get(&room_lower) {
+                    let material = part
+                        .material
+                        .as_deref()
+                        .and_then(|name| library.named(&install, name, &mut materials, &mut images))
+                        .unwrap_or_else(|| grey.clone());
+                    let local_offset = Vec3::from(placement.position) - anchor;
+                    let visible = active_sky.as_deref() == Some(room_lower.as_str());
+                    commands.spawn((
+                        Mesh3d(hs[part.index].clone()),
+                        MeshMaterial3d(material),
+                        Transform::from_translation(local_offset)
+                            .with_rotation(viewer::model::placement_rotation(placement.rotation))
+                            .with_scale(Vec3::from(placement.scale)),
+                        if visible {
+                            Visibility::Inherited
+                        } else {
+                            Visibility::Hidden
+                        },
+                        SkyPart {
+                            room: room_lower,
+                            local_offset,
+                        },
+                        bevy::light::NotShadowCaster,
+                        bevy::light::NotShadowReceiver,
+                    ));
+                    continue;
+                }
                 solids += usize::from(part.occluder.is_some());
                 let transform = Transform::from_translation(Vec3::from(placement.position))
                     .with_rotation(viewer::model::placement_rotation(placement.rotation))
@@ -4237,11 +4468,28 @@ fn setup(
     area_play: Option<Res<AreaPlay>>,
     lighting: Option<Res<AreaLighting>>,
     animation: Option<Res<AnimationSet>>,
+    mut clear_color: ResMut<ClearColor>,
+    mut cluster_settings: Option<ResMut<GlobalClusterSettings>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
+    // Areas like player ships and stations place 100+ point lights, which can
+    // overflow the default 1024 Z-slice cluster capacity on the first frames.
+    if let Some(settings) = cluster_settings.as_deref_mut()
+        && let Some(gpu) = settings.gpu_clustering.as_mut()
+    {
+        gpu.initial_z_slice_list_capacity = gpu.initial_z_slice_list_capacity.max(4096);
+    }
     let area_mode = area_play.is_some();
+    if let Some(area_light) = &lighting
+        && (!area_light.lighting.outdoor
+            || (!area_light.lighting.three_point() && area_light.lighting.polar > 90.0))
+    {
+        // Indoor rooms and space-facing interiors sit in dark space rather
+        // than a bright daytime sky.
+        clear_color.0 = Color::srgb(0.02, 0.03, 0.05);
+    }
     // A room lights itself from its profile; the practice arena keeps a sun.
     let room = lighting
         .as_ref()
@@ -4250,7 +4498,7 @@ fn setup(
         Some(room) => AmbientLight {
             color: room.ambient,
             // A room with an environment map lights itself from that, so the
-            // flat fill only has to soften what the map cannot see.
+            // flat fill stays low and preserves shadow contrast.
             brightness: if lighting
                 .as_ref()
                 .is_some_and(|lighting| lighting.environment.is_some())
@@ -4263,10 +4511,14 @@ fn setup(
         },
         None => AmbientLight {
             color: Color::srgb(0.92, 0.95, 1.0),
-            brightness: ARENA_AMBIENT * ROOM_LIGHT * light_scale(),
+            brightness: ARENA_AMBIENT * light_scale(),
             ..default()
         },
     };
+    let bloom_scale = lighting
+        .as_ref()
+        .map_or(1.0, |l| l.lighting.bloom_intensity)
+        * bloom_light();
     let camera = commands
         .spawn((
             Camera3d::default(),
@@ -4275,18 +4527,55 @@ fn setup(
             // default, so the two cannot drift.
             Projection::Perspective(PerspectiveProjection {
                 fov: FOV_Y.to_radians(),
+                far: 10_000.0,
                 ..default()
             }),
-            // The game has no film curve of its own: its colours come out of the
-            // shader and onto the screen, while Reinhard pulled every midtone
-            // down and greyed it. So the viewer keeps the curve off and lets the
-            // room's own colours decide the tone.
-            Tonemapping::None,
+            // Khronos PBR Neutral keeps colours faithful below 0.8 (unlike
+            // Reinhard, which greyed midtones) and smoothly compresses HDR
+            // highlights and emissive strips into bloom instead of clipping.
+            Tonemapping::KhronosPbrNeutral,
+            DebandDither::Enabled,
+            // SSAO requires MSAA off; FXAA keeps edges smooth at low cost.
+            Msaa::Off,
+            Fxaa::default(),
+            ScreenSpaceAmbientOcclusion::default(),
             ambient,
             Transform::from_xyz(0.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
             MainCamera,
         ))
         .id();
+    if bloom_scale > 0.01 {
+        commands.entity(camera).insert(Bloom {
+            intensity: (0.14 * bloom_scale).clamp(0.0, 0.45),
+            low_frequency_boost: 0.65,
+            low_frequency_boost_curvature: 0.9,
+            high_pass_frequency: 1.0,
+            prefilter: BloomPrefilter {
+                threshold: 1.05,
+                threshold_softness: 0.35,
+            },
+            composite_mode: BloomCompositeMode::Additive,
+            ..default()
+        });
+    }
+    if let Some(area_light) = &lighting
+        && area_light.lighting.fog_max > 0.01
+        && area_light.lighting.fog_ramp > 0.0
+    {
+        let c = area_light.lighting.fog_colour;
+        let start = (area_light.lighting.fog_start * 10.0).max(0.0);
+        let end = start + (area_light.lighting.fog_ramp * 10.0).max(1.0);
+        commands.entity(camera).insert(DistanceFog {
+            color: Color::srgba(
+                c[0],
+                c[1],
+                c[2],
+                area_light.lighting.fog_max.clamp(0.0, 1.0),
+            ),
+            falloff: FogFalloff::Linear { start, end },
+            ..default()
+        });
+    }
     // The room's own cubemap, filtered on the GPU into its diffuse and
     // specular light by Bevy's probe pass.
     if let Some((environment, mean)) = lighting.as_ref().and_then(|lighting| {
@@ -4303,24 +4592,77 @@ fn setup(
                 ..default()
             });
     }
+    if let Some(area_light) = &lighting {
+        let active_lut = area_light
+            .color_cube
+            .clone()
+            .unwrap_or_else(|| area_light.identity_lut.clone());
+        let lut_strength = if area_light.color_cube.is_some() {
+            lut_light().clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        commands.entity(camera).insert((
+            viewer::colorcube::ColorCube {
+                lut_a: active_lut.clone(),
+                lut_b: active_lut,
+            },
+            viewer::colorcube::ColorCubeParams::new(0.0, lut_strength),
+        ));
+        let active_zone = area_light.zones.iter().position(|z| {
+            z.zone
+                .lighting
+                .profile
+                .eq_ignore_ascii_case(&area_light.lighting.profile)
+        });
+        commands.insert_resource(RoomTransition {
+            active_zone,
+            active_sky: area_light
+                .lighting
+                .skyscene_room
+                .as_deref()
+                .map(str::to_ascii_lowercase),
+            lut_blend: 1.0,
+            active_rim: area_light.lighting.rim,
+        });
+    }
     match &room {
         Some(room) => {
-            for light in &room.lights {
+            for (slot, light) in room.lights.iter().enumerate() {
                 commands.spawn((
                     DirectionalLight {
                         color: light.colour,
                         illuminance: light.illuminance,
-                        shadow_maps_enabled: light.shadows,
+                        // Cast soft shadows from the primary upper light so the
+                        // player and companions ground cleanly on the deck.
+                        shadow_maps_enabled: light.shadows || slot == 0,
                         ..default()
                     },
                     light_transform(light.toward),
+                    RoomLightSlot(slot),
                 ));
             }
+            // Subtle camera-relative character rim light driven by the room's
+            // `rimlight_intensity` so characters read cleanly in dark alcoves.
+            let rim_strength = lighting
+                .as_ref()
+                .map_or(1.0, |l| l.lighting.rim)
+                .clamp(0.0, 3.0);
+            commands.spawn((
+                DirectionalLight {
+                    color: Color::srgb(0.85, 0.92, 1.0),
+                    illuminance: CHARACTER_RIM_LIGHT * rim_strength * light_scale(),
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                light_transform(Vec3::new(0.0, 0.35, -1.0)),
+                CharacterRimLight,
+            ));
         }
         None => {
             commands.spawn((
                 DirectionalLight {
-                    illuminance: ARENA_SUN * ROOM_LIGHT * light_scale(),
+                    illuminance: ARENA_SUN * light_scale(),
                     shadow_maps_enabled: true,
                     ..default()
                 },
@@ -4328,22 +4670,23 @@ fn setup(
             ));
         }
     }
-    // The lights the rooms place. They are the light a `textured` room
-    // actually has in the game, and the room's own colours above stand in
-    // for them only where the files place none.
+    // The lights the rooms place. Instance positions in `*.dat` are already in
+    // Y-up Bevy metres (same space as placed props). Each lamp's range comes
+    // from its instance scale (10-metre game units).
     if let Some(lighting) = &lighting {
         for lamp in &lighting.lamps {
+            let reach_scale = (lamp.range / 8.0).clamp(0.35, 1.6);
             commands.spawn((
                 PointLight {
                     color: Color::srgb(lamp.colour[0], lamp.colour[1], lamp.colour[2]),
-                    intensity: LAMP_LUMENS * lamp.intensity * lamp_light(),
-                    range: LAMP_RANGE,
+                    intensity: LAMP_LUMENS * lamp.intensity * reach_scale * lamp_light(),
+                    range: lamp.range,
                     // A room's lamps are many and close; shadows from each
                     // would cost more than they show.
                     shadow_maps_enabled: false,
                     ..default()
                 },
-                Transform::from_translation(viewer::dir_to_bevy(lamp.position)),
+                Transform::from_translation(Vec3::from(lamp.position)),
             ));
         }
     }
@@ -4456,59 +4799,292 @@ fn setup(
     ));
 }
 
-/// How much light a room's profile gives, in the units a plain gamma picture
-/// wants. The game draws without a tone curve, so the viewer does too, and
-/// Bevy divides a directional light's illuminance by π: these are the numbers
-/// a surface multiplies its own colour by, not lux.
-const KEY_LIGHT: f32 = 2.2;
-const FILL_LIGHT: f32 = 0.8;
-const RIM_LIGHT: f32 = 0.5;
-/// A `textured` room has no sun, because the game shades it from a baked
-/// ramp. Light from above keeps its geometry readable until that ramp is
-/// drawn.
-const CEILING_LIGHT: f32 = 1.0;
-/// The scale on the ambient fill the room's own colours make. The game's
-/// interiors are lit mostly by this rather than by a sun.
-const AMBIENT_FILL: f32 = 1.3;
+/// Physical light levels calibrated for Bevy's default camera exposure
+/// (`EV100 = 9.7`, where 1,000 lux on a white perpendicular surface produces
+/// roughly 0.32 linear brightness).
+const KEY_LIGHT: f32 = 1_800.0;
+const FILL_LIGHT: f32 = 550.0;
+const RIM_LIGHT: f32 = 350.0;
+/// A `textured` room has no sun, because the game shades it from its baked
+/// illumination ramp and placed lamps. Gentle upper and lower ramp lights keep
+/// geometry readable without blowing out horizontal floors or drowning out the
+/// room's placed lamps.
+const RAMP_HIGH_LIGHT: f32 = 360.0;
+const RAMP_LOW_LIGHT: f32 = 160.0;
+/// Base flat ambient fill (cd/m²) when a room has no environment cubemap.
+const AMBIENT_FILL: f32 = 220.0;
+/// Subtle camera-relative rim light (lux) multiplied by `rimlight_intensity`.
+const CHARACTER_RIM_LIGHT: f32 = 160.0;
 /// The practice arena has no profile of its own, so it keeps a sun.
-const ARENA_SUN: f32 = 2.4;
-const ARENA_AMBIENT: f32 = 0.9;
+const ARENA_SUN: f32 = 2_400.0;
+const ARENA_AMBIENT: f32 = 260.0;
 
-/// The profile's numbers are the game's shader multipliers, not light in
-/// radiance: a `textured` room is carried mostly by its baked light ramp and
-/// the lamps placed in it, and this reads neither yet, so the plain product
-/// lands far below the picture the game draws. Measured on the Jedi Knight's
-/// ship against the game's own look, the room reads right at about this many
-/// times the product. `OPENHERO_LIGHT_SCALE` moves it for a run.
-const ROOM_LIGHT: f32 = 60.0;
+/// How many lumens one unit of a standard room lamp's strength gives at an
+/// 8-metre reference reach. Now that lamps sit inside each room at their
+/// actual ceiling coordinates, 22,000 lumens gives authentic warm and cool
+/// pools without washing out the deck.
+const LAMP_LUMENS: f32 = 22_000.0;
+/// Diffuse and specular strength of the room's environment cubemap in Bevy
+/// exposure units. Normalized by the cubemap's mean linear radiance so dim
+/// interior cubemaps still deliver authentic reflections and fill.
+const ENVIRONMENT_LIGHT: f32 = 300.0;
+/// Share of flat ambient kept when a room has an environment cubemap: keeps
+/// recessed corners grounded while the cubemap and SSAO provide depth.
+const ENVIRONMENT_AMBIENT: f32 = 0.45;
 
-/// How many lumens one unit of a lamp's strength gives. A room's lamps are
-/// the light it actually has in the game, so this is calibrated against the
-/// same ship still as `ROOM_LIGHT`.
-const LAMP_LUMENS: f32 = 30_000.0;
-/// How far a lamp reaches, in metres: the ship's cabins are about ten metres
-/// across, so a lamp lights the room it hangs in and not the next one.
-const LAMP_RANGE: f32 = 14.0;
-/// What the environment map's diffuse light should add to a surface, in the
-/// same units as `ROOM_LIGHT`. The probe's own strength is worked out from
-/// the cubemap's average radiance, because the game's cubemaps hold radiance
-/// and this interior's average is a small fraction of a unit.
-const ENVIRONMENT_LIGHT: f32 = 22.0;
-/// How much of the flat fill is kept when a room has an environment map: the
-/// map adds its own light, so the flat fill comes down rather than doubling
-/// it, but it still supplies most of the room, because the game's cubemaps
-/// are dim rooms seen from the inside.
-const ENVIRONMENT_AMBIENT: f32 = 0.5;
-
-/// `OPENHERO_LAMP_LIGHT` and `OPENHERO_ENV_LIGHT`: multipliers on the lamps a
-/// room places and on its environment map, so each one's share of the light
-/// can be tried without a build.
+/// `OPENHERO_LAMP_LIGHT`, `OPENHERO_ENV_LIGHT`, `OPENHERO_BLOOM`, and
+/// `OPENHERO_LUT`: multipliers for tuning visuals without rebuilding.
 fn lamp_light() -> f32 {
     multiplier("OPENHERO_LAMP_LIGHT")
 }
 
 fn environment_light() -> f32 {
     multiplier("OPENHERO_ENV_LIGHT")
+}
+
+fn bloom_light() -> f32 {
+    multiplier("OPENHERO_BLOOM")
+}
+
+fn lut_light() -> f32 {
+    multiplier("OPENHERO_LUT")
+}
+
+/// Scrolls `uv_transform` on all `AnimatedUV` displays and holograms.
+fn animate_materials(
+    time: Res<Time>,
+    area: Option<Res<AreaMaterials>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let Some(area) = area else { return };
+    if area.library.animated.is_empty() {
+        return;
+    }
+    let elapsed = time.elapsed_secs();
+    for (handle, speed) in &area.library.animated {
+        if let Some(mut mat) = materials.get_mut(handle) {
+            let offset = Vec2::new((speed.x * elapsed).fract(), (speed.y * elapsed).fract());
+            mat.uv_transform = bevy::math::Affine2::from_translation(offset);
+        }
+    }
+}
+
+/// Keeps the active `skyscene` room's skyboxes and starfields centred on the
+/// main camera so cockpit windows and outdoor skies always show the sky scene.
+fn sync_skyscene(
+    transition: Option<Res<RoomTransition>>,
+    camera: Query<&Transform, (With<MainCamera>, Without<SkyPart>)>,
+    mut skies: Query<(&SkyPart, &mut Transform, &mut Visibility)>,
+) {
+    let Ok(cam) = camera.single() else { return };
+    let active = transition.as_ref().and_then(|t| t.active_sky.as_deref());
+    for (sky, mut transform, mut vis) in &mut skies {
+        let show = active.is_none_or(|name| name == sky.room);
+        *vis = if show {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if show {
+            transform.translation = cam.translation + sky.local_offset;
+        }
+    }
+}
+
+/// Keeps the subtle character rim light oriented opposite the camera's forward
+/// direction so characters in darker rooms retain crisp rim separation.
+fn update_character_rim(
+    transition: Option<Res<RoomTransition>>,
+    camera: Query<&Transform, (With<MainCamera>, Without<CharacterRimLight>)>,
+    mut rim: Query<(&mut Transform, &mut DirectionalLight), With<CharacterRimLight>>,
+) {
+    let Ok(cam) = camera.single() else { return };
+    let Ok((mut transform, mut light)) = rim.single_mut() else {
+        return;
+    };
+    let mut back = cam.forward().as_vec3();
+    back.y = 0.0;
+    let back = back.normalize_or(Vec3::NEG_Z);
+    let toward = (back * 0.85 + Vec3::Y * 0.45).normalize();
+    *transform = light_transform(toward);
+    let rim_mult = transition
+        .as_ref()
+        .map_or(1.0, |t| t.active_rim)
+        .clamp(0.0, 3.0);
+    light.illuminance = CHARACTER_RIM_LIGHT * rim_mult * light_scale();
+}
+
+/// Tracks which room zone the player stands in and smoothly blends ambient
+/// fill, directional lights, bloom, fog, environment cubemap, 3D colour cube,
+/// and active skyscene room as the player walks between rooms.
+fn update_room_lighting(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<Game>,
+    area_lighting: Option<Res<AreaLighting>>,
+    transition: Option<ResMut<RoomTransition>>,
+    mut clear_color: ResMut<ClearColor>,
+    mut camera: Query<
+        (
+            Entity,
+            &mut AmbientLight,
+            Option<&mut Bloom>,
+            Option<&mut DistanceFog>,
+            Option<&mut viewer::colorcube::ColorCube>,
+            Option<&mut viewer::colorcube::ColorCubeParams>,
+        ),
+        With<MainCamera>,
+    >,
+    mut dir_lights: Query<(&RoomLightSlot, &mut DirectionalLight, &mut Transform)>,
+) {
+    let (Some(area_lighting), Some(mut transition)) = (area_lighting, transition) else {
+        return;
+    };
+    if area_lighting.zones.is_empty() {
+        return;
+    }
+    let Some(player) = game.world.units.iter().find(|u| u.id == PLAYER) else {
+        return;
+    };
+    let pos = viewer::to_bevy(player.position);
+    let raw_zones: Vec<&swtor_world::lighting::RoomZone> =
+        area_lighting.zones.iter().map(|z| &z.zone).collect();
+    // Pick the best room zone containing or nearest to the player.
+    let mut best: Option<(usize, f32, f32)> = None;
+    for (idx, zone) in raw_zones.iter().enumerate() {
+        let dist = zone.distance(pos.into());
+        let vol = zone.volume();
+        let better = match best {
+            None => true,
+            Some((_, bd, bv)) => {
+                if (dist - bd).abs() < 0.05 {
+                    vol < bv
+                } else {
+                    dist < bd
+                }
+            }
+        };
+        if better {
+            best = Some((idx, dist, vol));
+        }
+    }
+    let Some((target_idx, _, _)) = best else {
+        return;
+    };
+    let dt = time.delta_secs().min(0.1);
+    let alpha = 1.0 - (-dt * 2.5).exp();
+    let target = &area_lighting.zones[target_idx];
+    let Ok((cam_entity, mut ambient, bloom, fog, cube, cube_params)) = camera.single_mut() else {
+        return;
+    };
+
+    // Detect room change for discrete resources (cubemap, LUT crossfade, sky).
+    if transition.active_zone != Some(target_idx) {
+        transition.active_zone = Some(target_idx);
+        transition.active_sky = target
+            .zone
+            .lighting
+            .skyscene_room
+            .as_deref()
+            .map(str::to_ascii_lowercase);
+        if let Some((env, mean)) = &target.environment {
+            commands
+                .entity(cam_entity)
+                .insert(bevy::light::GeneratedEnvironmentMapLight {
+                    environment_map: env.clone(),
+                    intensity: ENVIRONMENT_LIGHT * environment_light() / mean.max(0.0001),
+                    ..default()
+                });
+        }
+        if let Some(mut cc) = cube {
+            let next_lut = target
+                .color_cube
+                .clone()
+                .unwrap_or_else(|| area_lighting.identity_lut.clone());
+            cc.lut_a = cc.lut_b.clone();
+            cc.lut_b = next_lut;
+            transition.lut_blend = 0.0;
+        }
+    }
+
+    // Smoothly advance 3D colour cube crossfade.
+    transition.lut_blend = (transition.lut_blend + dt * 1.4).min(1.0);
+    transition.active_rim += (target.zone.lighting.rim - transition.active_rim) * alpha;
+    if let Some(mut params) = cube_params {
+        params.blend = transition.lut_blend;
+        let target_strength = if target.color_cube.is_some() {
+            lut_light().clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        params.strength += (target_strength - params.strength) * alpha;
+    }
+
+    // Smoothly blend ambient fill.
+    let target_ambient_brightness = if target.environment.is_some() {
+        target.room.brightness * ENVIRONMENT_AMBIENT
+    } else {
+        target.room.brightness
+    };
+    ambient.brightness += (target_ambient_brightness - ambient.brightness) * alpha;
+    let a_cur = ambient.color.to_srgba();
+    let a_tgt = target.room.ambient.to_srgba();
+    ambient.color = Color::srgb(
+        a_cur.red + (a_tgt.red - a_cur.red) * alpha,
+        a_cur.green + (a_tgt.green - a_cur.green) * alpha,
+        a_cur.blue + (a_tgt.blue - a_cur.blue) * alpha,
+    );
+
+    // Smoothly blend directional room lights.
+    for (slot, mut light, mut transform) in &mut dir_lights {
+        if let Some(tgt) = target.room.lights.get(slot.0) {
+            light.illuminance += (tgt.illuminance - light.illuminance) * alpha;
+            let c_cur = light.color.to_srgba();
+            let c_tgt = tgt.colour.to_srgba();
+            light.color = Color::srgb(
+                c_cur.red + (c_tgt.red - c_cur.red) * alpha,
+                c_cur.green + (c_tgt.green - c_cur.green) * alpha,
+                c_cur.blue + (c_tgt.blue - c_cur.blue) * alpha,
+            );
+            let target_rot = light_transform(tgt.toward).rotation;
+            transform.rotation = transform.rotation.slerp(target_rot, alpha);
+        } else {
+            light.illuminance *= 1.0 - alpha;
+        }
+    }
+
+    // Smoothly blend bloom and fog.
+    if let Some(mut bloom) = bloom {
+        let target_bloom =
+            (0.14 * target.zone.lighting.bloom_intensity * bloom_light()).clamp(0.0, 0.45);
+        bloom.intensity += (target_bloom - bloom.intensity) * alpha;
+    }
+    if let Some(mut fog) = fog {
+        let c = target.zone.lighting.fog_colour;
+        let f_cur = fog.color.to_srgba();
+        let tgt_a = target.zone.lighting.fog_max.clamp(0.0, 1.0);
+        fog.color = Color::srgba(
+            f_cur.red + (c[0] - f_cur.red) * alpha,
+            f_cur.green + (c[1] - f_cur.green) * alpha,
+            f_cur.blue + (c[2] - f_cur.blue) * alpha,
+            f_cur.alpha + (tgt_a - f_cur.alpha) * alpha,
+        );
+    }
+
+    // Smoothly adjust clear colour between indoor space and outdoor sky.
+    let dark_sky = !target.zone.lighting.outdoor
+        || (!target.zone.lighting.three_point() && target.zone.lighting.polar > 90.0);
+    let tgt_clear = if dark_sky {
+        [0.02, 0.03, 0.05]
+    } else {
+        [0.52, 0.62, 0.72]
+    };
+    let cc = clear_color.0.to_srgba();
+    clear_color.0 = Color::srgb(
+        cc.red + (tgt_clear[0] - cc.red) * alpha,
+        cc.green + (tgt_clear[1] - cc.green) * alpha,
+        cc.blue + (tgt_clear[2] - cc.blue) * alpha,
+    );
 }
 
 fn multiplier(name: &str) -> f32 {
@@ -4615,7 +5191,7 @@ fn room_light(lighting: &swtor_world::lighting::Lighting, ramp: Option<&[[f32; 3
         fill[1] / brightest,
         fill[2] / brightest,
     ];
-    let scale = ROOM_LIGHT * light_scale();
+    let scale = light_scale();
     let mut lights = Vec::new();
     let toward = viewer::dir_to_bevy(lighting.toward());
     if lighting.three_point() {
@@ -4647,22 +5223,21 @@ fn room_light(lighting: &swtor_world::lighting::Lighting, ramp: Option<&[[f32; 3
             });
         }
     } else {
-        // The room's ramp runs from its darkest end to its brightest, and the
-        // game shades each normal by where it falls on that ramp. Two lights,
-        // one from above and one from below, are this viewer's stand-in for
-        // it until the ramp is sampled per normal; the ramp's own colours set
-        // their hue.
+        // The room's ramp runs from its darkest end to its brightest. Two
+        // slightly angled opposing directional lights approximate that ramp
+        // across both horizontal floors and vertical walls without blowing out
+        // flat decks or overpowering the room's placed lamps.
         let (low, high) = ramp_ends(ramp, lighting.front);
         lights.push(OneLight {
             colour: colour(high),
-            illuminance: CEILING_LIGHT * lighting.intensity * scale,
-            toward: Vec3::Y,
+            illuminance: RAMP_HIGH_LIGHT * lighting.intensity,
+            toward: Vec3::new(0.25, 0.94, 0.22).normalize(),
             shadows: false,
         });
         lights.push(OneLight {
             colour: colour(low),
-            illuminance: 0.45 * CEILING_LIGHT * lighting.intensity * scale,
-            toward: Vec3::NEG_Y,
+            illuminance: RAMP_LOW_LIGHT * lighting.intensity,
+            toward: Vec3::new(-0.25, -0.94, -0.22).normalize(),
             shadows: false,
         });
     }

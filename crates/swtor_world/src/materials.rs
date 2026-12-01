@@ -116,6 +116,8 @@ pub enum Alpha {
     /// Cut out below this opacity (the game's default is 0.5).
     Mask(f32),
     Blend,
+    /// Additive glow (cockpit glass, holograms, animated displays).
+    Add,
 }
 
 /// How a material draws, read from its `.mat` without decoding a texture:
@@ -150,14 +152,30 @@ pub struct Resolved {
     /// Its colour map, with the game's opacity already taken from the
     /// rotation map when the material is tested or blended.
     pub diffuse: Option<Arc<Decoded>>,
-    /// Its gloss, as the inverse a renderer reads as roughness.
+    /// Its gloss, as the inverse a renderer reads as roughness (green) and
+    /// reflection-driven metallic strength (blue).
     pub roughness: Option<Arc<Decoded>>,
     /// Its packed rotation map, unpacked to tangent-space RGB.
     pub normal: Option<Arc<Decoded>>,
+    /// Self-illuminating colour map (from `EmissiveMap` or `DiffuseMap` masked
+    /// by `RotationMap1.b` when `UsesEmissive` is set).
+    pub emissive: Option<Arc<Decoded>>,
+    /// Whether `roughness` carries metallic reflectivity in its blue channel.
+    pub metallic: bool,
+    /// Colour tint applied to `base_color` (from `animTexTint0` on `AnimatedUV`
+    /// displays, white otherwise).
+    pub tint: [f32; 4],
+    /// UV scroll speed in cycles per second for `AnimatedUV` materials.
+    pub uv_scroll: Option<[f32; 2]>,
+    /// HDR brightness multiplier for unlit glowing displays and holograms.
+    pub hdr_gain: f32,
     pub alpha: Alpha,
     pub two_sided: bool,
-    /// An `EmissiveOnly` material: drawn unlit at full brightness.
+    /// An `EmissiveOnly`, `Skydome`, or `AnimatedUV` material: drawn unlit.
     pub unlit: bool,
+    /// A `Skydome` material: exempt from room distance fog so space starfields
+    /// and distant skies stay crisp.
+    pub skydome: bool,
     /// Its palette was applied to its diffuse (a head's skin, hair or eyes,
     /// a garment's dye). A recolourable material whose palette maps are not
     /// in the install keeps the diffuse's own colours and says so in the
@@ -349,11 +367,19 @@ impl Library {
                 .flatten();
             self.diffuse(files, diffuse, opacity.as_deref(), max_side)
         });
+        let uses_reflection = material.uses_reflection();
+        let reflection_intensity = material.reflection_intensity();
         let roughness = all
             .then(|| {
-                material
-                    .texture("GlossMap")
-                    .and_then(|gloss| self.roughness(files, &mat::full_path(gloss), max_side))
+                material.texture("GlossMap").and_then(|gloss| {
+                    self.roughness(
+                        files,
+                        &mat::full_path(gloss),
+                        max_side,
+                        uses_reflection,
+                        reflection_intensity,
+                    )
+                })
             })
             .flatten();
         // A recolourable material shifts its own diffuse with its palette,
@@ -390,15 +416,55 @@ impl Library {
             diffuse = palette;
             recoloured = true;
         }
+        let emissive = if all {
+            if let Some(map) = material.emissive_map() {
+                self.raw(files, &mat::full_path(map), max_side)
+            } else if material.uses_emissive() {
+                match (&diffuse, rotation) {
+                    (Some(diffuse), Some(packed)) => {
+                        self.emissive_masked(files, diffuse, &mat::full_path(packed), max_side)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let anim = material.anim_uv();
+        let tint = anim.map_or([1.0; 4], |a| a.tint);
+        let uv_scroll = anim
+            .map(|a| a.scroll)
+            .filter(|s| s[0].abs() > 1e-5 || s[1].abs() > 1e-5);
+        let is_skydome = material.is(&["Skydome"]);
+        let hdr_gain = if let Some(a) = anim {
+            (a.bloom_gain * 1.6).clamp(1.0, 3.0)
+        } else if look.glows && !is_skydome {
+            1.4
+        } else {
+            1.0
+        };
+        let alpha_mode = if material.additive() {
+            Alpha::Add
+        } else {
+            alpha(&look)
+        };
         Some(Arc::new(Resolved {
             path: path.to_string(),
             cap: max_side,
             diffuse,
             roughness,
             normal,
-            alpha: alpha(&look),
+            emissive,
+            metallic: uses_reflection,
+            tint,
+            uv_scroll,
+            hdr_gain,
+            alpha: alpha_mode,
             two_sided: look.two_sided,
             unlit: look.glows,
+            skydome: is_skydome,
             recolour: recoloured,
         }))
     }
@@ -436,15 +502,55 @@ impl Library {
         made
     }
 
-    /// A gloss map as the roughness a renderer reads.
-    fn roughness(&mut self, files: &dyn Files, path: &str, max_side: u32) -> Option<Arc<Decoded>> {
-        let key = format!("gloss:{max_side}:{path}");
+    /// A gloss map as the metallic-roughness texture a renderer reads.
+    fn roughness(
+        &mut self,
+        files: &dyn Files,
+        path: &str,
+        max_side: u32,
+        uses_reflection: bool,
+        reflection_intensity: f32,
+    ) -> Option<Arc<Decoded>> {
+        let refl_key = if uses_reflection {
+            (reflection_intensity.clamp(0.0, 10.0) * 100.0).round() as u32
+        } else {
+            0
+        };
+        let key = format!("gloss:{max_side}:{uses_reflection}:{refl_key}:{path}");
+        if let Some(cached) = self.textures.get(&key) {
+            return cached.clone();
+        }
+        let made = self.raw(files, path, max_side).map(|gloss| {
+            Arc::new(dds::metallic_roughness_from_gloss(
+                &gloss,
+                uses_reflection,
+                reflection_intensity,
+            ))
+        });
+        self.textures.insert(key, made.clone());
+        made
+    }
+
+    /// Builds an emissive texture from `diffuse` masked by the blue channel of
+    /// the packed rotation map at `rotation_path`.
+    fn emissive_masked(
+        &mut self,
+        files: &dyn Files,
+        diffuse: &Arc<Decoded>,
+        rotation_path: &str,
+        max_side: u32,
+    ) -> Option<Arc<Decoded>> {
+        let key = format!(
+            "emissive:{max_side}:{}:{rotation_path}",
+            Arc::as_ptr(diffuse) as usize
+        );
         if let Some(cached) = self.textures.get(&key) {
             return cached.clone();
         }
         let made = self
-            .raw(files, path, max_side)
-            .map(|gloss| Arc::new(dds::roughness_from_gloss(&gloss)));
+            .raw(files, rotation_path, max_side)
+            .and_then(|packed| dds::emissive_from_mask(diffuse, &packed))
+            .map(Arc::new);
         self.textures.insert(key, made.clone());
         made
     }
@@ -685,7 +791,11 @@ pub fn surface_at(files: &dyn Files, path: &str) -> Option<Surface> {
     let material = Material::read(text).ok()?;
     let look = material.look();
     Some(Surface {
-        alpha: alpha(&look),
+        alpha: if material.additive() {
+            Alpha::Add
+        } else {
+            alpha(&look)
+        },
         two_sided: look.two_sided,
         glows: look.glows,
     })

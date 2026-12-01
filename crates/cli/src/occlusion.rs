@@ -1088,6 +1088,7 @@ mod tests {
     #[test]
     fn a_part_is_named_by_its_model_and_number() {
         let placed = vec![Placed {
+            room: "main".into(),
             path: r"\world\areas\ship\prop.gr2".into(),
             position: [0.0; 3],
             scale: [1.0; 3],

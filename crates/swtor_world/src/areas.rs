@@ -13,8 +13,9 @@ use crate::models::part_bounds;
 use crate::occlusion::{Box3, Occluder};
 use crate::spawners::{GR2_TO_METRES, placement_turn};
 
-/// One model placed in an area: its path, where, how big, and the model.
+/// One model placed in an area: its room, path, where, how big, and the model.
 pub struct Placed {
+    pub room: String,
     pub path: String,
     /// In metres, Bevy space (the game's 10 m units times 10; both are
     /// y-up, so no axes change).
@@ -85,6 +86,7 @@ pub fn area_models(
             };
             let p = inst.position().unwrap_or([0.0; 3]);
             placed.push(Placed {
+                room: room.clone(),
                 path: path.to_string(),
                 position: p.map(|x| x * GR2_TO_METRES),
                 scale: inst.scale().unwrap_or([1.0; 3]),
@@ -300,6 +302,7 @@ mod tests {
 
     fn placed_model(model: gr2::Model) -> Placed {
         Placed {
+            room: "main".into(),
             path: r"\art\prop.gr2".into(),
             position: [0.0; 3],
             scale: [1.0; 3],

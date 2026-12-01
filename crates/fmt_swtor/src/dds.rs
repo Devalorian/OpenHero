@@ -173,6 +173,51 @@ pub fn faces(bytes: &[u8]) -> Result<u32, String> {
     )
 }
 
+/// A decoded 3D volume texture (such as SWTOR's 32×32×32 colour grading cubes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedVolume {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    /// `width * height * depth * 4` bytes of RGBA8 voxels, laid out with X
+    /// fastest, then Y, then Z (`((z * height + y) * width + x) * 4`).
+    pub rgba: Vec<u8>,
+}
+
+/// Reads the first mip of a 3D volume `.dds` file (`DDSCAPS2_VOLUME`).
+///
+/// Checked against real SWTOR `/art/colorcubes/` files (`spc_ps_jedi_int_blue`
+/// and `spc_ps_jedi_int_cockpit`): uncompressed 32×32×32 32-bit BGRA volumes
+/// (131,200 bytes) with X = Red, Y = Green, Z = Blue.
+pub fn read_volume(bytes: &[u8]) -> Result<DecodedVolume, String> {
+    let (width, height) = size(bytes)?;
+    let depth = u32_at(bytes, 24).unwrap_or(0);
+    let caps2 = u32_at(bytes, 112).unwrap_or(0);
+    // DDSCAPS2_VOLUME = 0x200000.
+    if depth == 0 || (caps2 & 0x20_0000) == 0 {
+        return Err("DDS is not a 3D volume texture".into());
+    }
+    let layout = Layout::read(bytes)?;
+    let slice_bytes = layout.level_bytes(width, height);
+    let total_bytes = slice_bytes
+        .checked_mul(depth as usize)
+        .ok_or("DDS volume size overflow")?;
+    let data = bytes
+        .get(layout.data_at..layout.data_at + total_bytes)
+        .ok_or("DDS volume pixel data is truncated")?;
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * depth as usize * 4);
+    for z in 0..depth as usize {
+        let slice = &data[z * slice_bytes..(z + 1) * slice_bytes];
+        rgba.extend_from_slice(&layout.decode(slice, width, height)?);
+    }
+    Ok(DecodedVolume {
+        width,
+        height,
+        depth,
+        rgba,
+    })
+}
+
 /// The pixels of one face of a `.dds` file, its first mip.
 ///
 /// A cubemap stores its six faces one after another, and each face keeps its
@@ -279,8 +324,7 @@ impl Layout {
 /// A gloss map as the metallic-roughness texture a renderer samples:
 /// roughness is the green channel and metallic the blue, so a SWTOR gloss
 /// (`GlossMap`, where white is polished) becomes `255 - gloss` in green
-/// with no metal in blue. The red channel keeps the gloss. [verify] that a
-/// real gloss map is single-channel grey.
+/// with no metal in blue. The red channel keeps the gloss.
 pub fn roughness_from_gloss(gloss: &Decoded) -> Decoded {
     let mut rgba = Vec::with_capacity(gloss.rgba.len());
     for pixel in gloss.rgba.as_chunks::<4>().0 {
@@ -292,6 +336,109 @@ pub fn roughness_from_gloss(gloss: &Decoded) -> Decoded {
         height: gloss.height,
         rgba,
     }
+}
+
+/// Converts a SWTOR `GlossMap` (`_s.dds`) into a glTF/Bevy metallic-roughness
+/// texture using the channel layout read from the game's `Uber` pixel shader:
+/// RGB holds specular reflectivity and alpha holds glossiness (`specPower =
+/// a * 64 + 1`). When the map carries a constant alpha of 255 (such as an
+/// opaque DXT1 gloss map), red is used as the glossiness fallback.
+///
+/// Green stores perceptual roughness and blue stores metallic reflectivity
+/// when `uses_reflection` is true.
+pub fn metallic_roughness_from_gloss(
+    gloss: &Decoded,
+    uses_reflection: bool,
+    reflection_intensity: f32,
+) -> Decoded {
+    let pixels = gloss.rgba.as_chunks::<4>().0;
+    let has_alpha_gloss = pixels.iter().any(|p| p[3] < 255);
+    let refl_scale = reflection_intensity.clamp(0.25, 1.5);
+    let mut rgba = Vec::with_capacity(gloss.rgba.len());
+    for pixel in pixels {
+        let spec_luma = (0.299 * f32::from(pixel[0])
+            + 0.587 * f32::from(pixel[1])
+            + 0.114 * f32::from(pixel[2]))
+            / 255.0;
+        let gloss_val = if has_alpha_gloss {
+            f32::from(pixel[3]) / 255.0
+        } else {
+            spec_luma
+        };
+        // Map SWTOR gloss (0..1) into Bevy's perceptual roughness range so
+        // zero gloss is fully rough (1.0) and polished metal catches crisp
+        // highlights without turning matte trims into wet mirrors.
+        let roughness = (1.0 - gloss_val * 0.85).clamp(0.15, 1.0);
+        let metallic = if uses_reflection {
+            // Only the shinier specular regions of reflective materials act as
+            // brushed/polished metal; dark seams stay dielectric.
+            ((spec_luma - 0.08).max(0.0) * 1.45 * refl_scale).clamp(0.0, 0.88)
+        } else {
+            0.0
+        };
+        rgba.extend_from_slice(&[
+            pixel[0],
+            (roughness * 255.0).round() as u8,
+            (metallic * 255.0).round() as u8,
+            255,
+        ]);
+    }
+    Decoded {
+        width: gloss.width,
+        height: gloss.height,
+        rgba,
+    }
+}
+
+/// Builds an sRGB emissive colour map by masking `diffuse` with the blue
+/// channel of `rotation` (`RotationMap1.b`), which SWTOR's `Uber` shader uses
+/// as the self-illumination mask when `UsesEmissive` is true. Returns `None`
+/// when no texel in `rotation` has a non-zero blue mask.
+pub fn emissive_from_mask(diffuse: &Decoded, rotation: &Decoded) -> Option<Decoded> {
+    if diffuse.width == 0 || diffuse.height == 0 || rotation.width == 0 || rotation.height == 0 {
+        return None;
+    }
+    let rot_pixels = rotation.rgba.as_chunks::<4>().0;
+    if !rot_pixels.iter().any(|p| p[2] > 0) {
+        return None;
+    }
+    let diff_pixels = diffuse.rgba.as_chunks::<4>().0;
+    let mut rgba = Vec::with_capacity(diffuse.rgba.len());
+    let mut any_lit = false;
+    let same_size = diffuse.width == rotation.width && diffuse.height == rotation.height;
+    for y in 0..diffuse.height {
+        let ry = if same_size {
+            y
+        } else {
+            (u64::from(y) * u64::from(rotation.height) / u64::from(diffuse.height)) as u32
+        };
+        for x in 0..diffuse.width {
+            let rx = if same_size {
+                x
+            } else {
+                (u64::from(x) * u64::from(rotation.width) / u64::from(diffuse.width)) as u32
+            };
+            let dp = diff_pixels[(y * diffuse.width + x) as usize];
+            let mask = rot_pixels[(ry * rotation.width + rx) as usize][2];
+            if mask == 0 {
+                rgba.extend_from_slice(&[0, 0, 0, 255]);
+            } else {
+                let m = f32::from(mask) / 255.0;
+                let r = (f32::from(dp[0]) * m).round() as u8;
+                let g = (f32::from(dp[1]) * m).round() as u8;
+                let b = (f32::from(dp[2]) * m).round() as u8;
+                if r > 0 || g > 0 || b > 0 {
+                    any_lit = true;
+                }
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+    }
+    any_lit.then_some(Decoded {
+        width: diffuse.width,
+        height: diffuse.height,
+        rgba,
+    })
 }
 
 /// A packed SWTOR normal map (the `RotationMap`) as the tangent-space RGB
@@ -789,5 +936,81 @@ mod tests {
         // Green 0 is the game's down, flipped to up for the renderer.
         let up = unpacked_normal(&pixel([0, 0, 0, 128]));
         assert_eq!(up.rgba[1], 255);
+    }
+
+    #[test]
+    fn metallic_roughness_uses_alpha_gloss_and_reflection_metal() {
+        let map = Decoded {
+            width: 2,
+            height: 1,
+            // Pixel 0: bright specular + high alpha gloss; pixel 1: dark matte.
+            rgba: vec![200, 200, 200, 240, 10, 10, 10, 10],
+        };
+        let reflective = metallic_roughness_from_gloss(&map, true, 1.0);
+        // Glossy pixel has lower roughness (G) and higher metallic (B) than matte pixel.
+        assert!(reflective.rgba[1] < reflective.rgba[5], "{reflective:?}");
+        assert!(reflective.rgba[2] > 150, "{reflective:?}");
+        assert_eq!(reflective.rgba[6], 0);
+
+        let dielectric = metallic_roughness_from_gloss(&map, false, 1.0);
+        assert_eq!(dielectric.rgba[2], 0);
+        assert_eq!(dielectric.rgba[6], 0);
+    }
+
+    #[test]
+    fn emissive_mask_reads_rotation_blue_channel() {
+        let diffuse = Decoded {
+            width: 2,
+            height: 1,
+            rgba: vec![100, 200, 255, 255, 100, 200, 255, 255],
+        };
+        let dark = Decoded {
+            width: 2,
+            height: 1,
+            rgba: vec![0, 128, 0, 128, 0, 128, 0, 128],
+        };
+        assert!(emissive_from_mask(&diffuse, &dark).is_none());
+
+        let masked = Decoded {
+            width: 2,
+            height: 1,
+            rgba: vec![0, 128, 255, 128, 0, 128, 0, 128],
+        };
+        let out = emissive_from_mask(&diffuse, &masked).unwrap();
+        assert_eq!(&out.rgba[0..4], &[100, 200, 255, 255]);
+        assert_eq!(&out.rgba[4..8], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn volume_dds_reads_cubic_3d_lut_voxels() {
+        let mut bytes = vec![0u8; 128];
+        bytes[0..4].copy_from_slice(b"DDS ");
+        bytes[4..8].copy_from_slice(&124u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&2u32.to_le_bytes()); // height
+        bytes[16..20].copy_from_slice(&2u32.to_le_bytes()); // width
+        bytes[24..28].copy_from_slice(&2u32.to_le_bytes()); // depth
+        bytes[76..80].copy_from_slice(&32u32.to_le_bytes());
+        bytes[88..92].copy_from_slice(&32u32.to_le_bytes());
+        for (i, mask) in [0x00ff_0000u32, 0x0000_ff00, 0x0000_00ff, 0xff00_0000]
+            .iter()
+            .enumerate()
+        {
+            bytes[92 + i * 4..96 + i * 4].copy_from_slice(&mask.to_le_bytes());
+        }
+        bytes[112..116].copy_from_slice(&0x20_0000u32.to_le_bytes()); // DDSCAPS2_VOLUME
+        // 8 voxels stored BGRA: (x, y, z) -> R=x*255, G=y*255, B=z*255.
+        for z in 0..2u8 {
+            for y in 0..2u8 {
+                for x in 0..2u8 {
+                    bytes.extend_from_slice(&[z * 255, y * 255, x * 255, 255]);
+                }
+            }
+        }
+        let vol = read_volume(&bytes).unwrap();
+        assert_eq!((vol.width, vol.height, vol.depth), (2, 2, 2));
+        assert_eq!(&vol.rgba[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&vol.rgba[4..8], &[255, 0, 0, 255]); // (1,0,0) -> Red
+        assert_eq!(&vol.rgba[16..20], &[0, 0, 255, 255]); // (0,0,1) -> Blue
+        assert_eq!(&vol.rgba[28..32], &[255, 255, 255, 255]); // (1,1,1) -> White
     }
 }

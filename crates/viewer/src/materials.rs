@@ -31,6 +31,8 @@ pub struct Library {
     inner: swtor_world::materials::Library,
     materials: HashMap<String, Option<Handle<StandardMaterial>>>,
     images: HashMap<(usize, bool), Handle<Image>>,
+    /// Materials with `AnimatedUV` scroll speeds, updated each frame.
+    pub animated: Vec<(Handle<StandardMaterial>, Vec2)>,
 }
 
 impl Library {
@@ -117,19 +119,41 @@ impl Library {
             dye,
         );
         let made = resolved.map(|resolved| {
+            let [tr, tg, tb, ta] = resolved.tint;
+            let gain = if resolved.unlit {
+                resolved.hdr_gain
+            } else {
+                1.0
+            };
+            let base_color = if gain > 1.01 {
+                Color::LinearRgba(LinearRgba::new(tr * gain, tg * gain, tb * gain, ta))
+            } else {
+                Color::srgba(tr, tg, tb, ta)
+            };
             let mut out = StandardMaterial {
                 // A base colour multiplies the diffuse texture, so it stays
-                // white where there is one; grey only stands in for a
-                // material that names no diffuse at all.
-                base_color: Color::WHITE,
-                perceptual_roughness: 0.8,
+                // white where there is one; tinted/HDR on `AnimatedUV`
+                // displays and grey only where a material names no diffuse.
+                base_color,
+                perceptual_roughness: if resolved.roughness.is_some() {
+                    1.0
+                } else {
+                    0.8
+                },
+                metallic: if resolved.metallic && resolved.roughness.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
                 alpha_mode: match resolved.alpha {
                     swtor_world::materials::Alpha::Opaque => AlphaMode::Opaque,
                     swtor_world::materials::Alpha::Mask(cut) => AlphaMode::Mask(cut),
                     swtor_world::materials::Alpha::Blend => AlphaMode::Blend,
+                    swtor_world::materials::Alpha::Add => AlphaMode::Add,
                 },
                 double_sided: resolved.two_sided,
                 unlit: resolved.unlit,
+                fog_enabled: !resolved.skydome,
                 ..default()
             };
             if let Some(diffuse) = &resolved.diffuse {
@@ -153,7 +177,19 @@ impl Library {
             if let Some(normal) = &resolved.normal {
                 out.normal_map_texture = Some(self.image(normal, images, true));
             }
-            materials.add(out)
+            if let Some(emissive) = &resolved.emissive {
+                // Emissive strips, ceiling light panels and consoles glow into
+                // the HDR bloom pass regardless of camera exposure.
+                out.emissive = LinearRgba::rgb(3.2, 3.2, 3.2);
+                out.emissive_exposure_weight = 0.0;
+                out.emissive_texture = Some(self.image(emissive, images, false));
+            }
+            let handle = materials.add(out);
+            if let Some(scroll) = resolved.uv_scroll {
+                self.animated
+                    .push((handle.clone(), Vec2::new(scroll[0], scroll[1])));
+            }
+            handle
         });
         self.materials.insert(key, made.clone());
         made

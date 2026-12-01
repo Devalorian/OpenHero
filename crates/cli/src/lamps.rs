@@ -109,6 +109,7 @@ mod tests {
         Lamp {
             room: room.into(),
             position: at,
+            range: lighting::DEFAULT_LAMP_RANGE,
             colour: [1.0, 0.8, 0.7],
             intensity: strength,
             profile: Some(ramp.into()),

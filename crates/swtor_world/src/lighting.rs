@@ -141,10 +141,24 @@ pub struct Lighting {
     pub shadows: bool,
     pub outdoor: bool,
     /// The baked ramp a `textured` room is shaded by, as the profile names
-    /// it. Not read yet.
+    /// it.
     pub illumination_map: Option<String>,
-    /// The cubemap the room reflects, as the profile names it. Not read yet.
+    /// The cubemap the room reflects, as the profile names it.
     pub environment_map: Option<String>,
+    /// The 3D colour grading LUT the room names, when present.
+    pub color_lookup_table: Option<String>,
+    /// The room holding this profile's skybox / space scene, when named.
+    pub skyscene_room: Option<String>,
+    /// Distance fog settings from the room profile. `fog_start` and `fog_ramp`
+    /// are stored in 10-metre game units; `fog_max` caps opacity (0 disables).
+    pub fog_start: f32,
+    pub fog_ramp: f32,
+    pub fog_max: f32,
+    pub fog_colour: [f32; 3],
+    /// Bloom intensities from the room profile.
+    pub bloom_intensity: f32,
+    pub emissive_bloom: f32,
+    pub specular_bloom: f32,
 }
 
 impl Lighting {
@@ -169,6 +183,15 @@ impl Lighting {
             outdoor: profile.flag("is_outdoor").unwrap_or(false),
             illumination_map: non_empty(profile.text("illumination_map")),
             environment_map: non_empty(profile.text("environment_map")),
+            color_lookup_table: non_empty(profile.text("color_lookup_table")),
+            skyscene_room: non_empty(profile.text("skyscene_room")),
+            fog_start: profile.number("static_fog_start").unwrap_or(10.0),
+            fog_ramp: profile.number("static_fog_ramp").unwrap_or(30.0),
+            fog_max: profile.number("static_fog_max").unwrap_or(0.0),
+            fog_colour: profile.colour("static_fog_colors").unwrap_or([1.0; 3]),
+            bloom_intensity: profile.number("bloom_intensity").unwrap_or(1.0),
+            emissive_bloom: profile.number("emissive_bloom_intensity").unwrap_or(1.0),
+            specular_bloom: profile.number("specular_bloom_intensity").unwrap_or(1.0),
         }
     }
 
@@ -211,6 +234,9 @@ pub struct Lamp {
     /// Metres, in the game's axes (x right, y forward, z up): the same scale
     /// the placed models use.
     pub position: [f32; 3],
+    /// Reach of the light volume in metres, taken from the instance's scale
+    /// (in 10-metre game units) when present.
+    pub range: f32,
     /// The instance's own colour, or white when it names none.
     pub colour: [f32; 3],
     /// The lamp's strength, a plain multiplier written as text.
@@ -223,6 +249,9 @@ pub struct Lamp {
     pub lens: Option<String>,
 }
 
+/// Default reach of a lamp in metres when its instance carries no scale.
+pub const DEFAULT_LAMP_RANGE: f32 = 12.0;
+
 impl Lamp {
     /// The lamp one instance places, or `None` when the instance does not
     /// place a light at all.
@@ -231,9 +260,16 @@ impl Lamp {
             return None;
         }
         let position = instance.position()?.map(|value| value * GR2_TO_METRES);
+        let range = instance
+            .scale()
+            .map(|s| s[0].abs().max(s[1].abs()).max(s[2].abs()) * GR2_TO_METRES)
+            .filter(|r| r.is_finite() && *r > 0.01)
+            .map(|r| r.clamp(2.0, 45.0))
+            .unwrap_or(DEFAULT_LAMP_RANGE);
         Some(Lamp {
             room: room.to_string(),
             position,
+            range,
             colour: match prop(instance, LAMP_COLOUR) {
                 Some(area::Prop::Vec4(colour)) => [colour[0], colour[1], colour[2]],
                 Some(area::Prop::Vec3(colour)) => *colour,
@@ -360,6 +396,136 @@ pub fn environment_faces(files: &dyn Files, name: &str) -> Result<(u32, Vec<u8>)
         out.extend_from_slice(&image.rgba);
     }
     Ok((size, out))
+}
+
+/// Reads a cubic 3D colour-grading LUT (`color_lookup_table`) as `(size, rgba)`
+/// for a `size × size × size` RGBA8 3D texture.
+pub fn color_cube(files: &dyn Files, name: &str) -> Result<(u32, Vec<u8>), String> {
+    let path = art_texture(name);
+    let bytes = files
+        .read(&path)
+        .ok_or_else(|| format!("{path}: not in the install"))?
+        .map_err(|error| error)?;
+    let vol = fmt_swtor::dds::read_volume(&bytes)?;
+    if vol.width != vol.height || vol.width != vol.depth {
+        return Err(format!(
+            "{path}: expected a cubic LUT, got {}x{}x{}",
+            vol.width, vol.height, vol.depth
+        ));
+    }
+    Ok((vol.width, vol.rgba))
+}
+
+/// One room's spatial bounds (in metres, game axes x right, y forward, z up)
+/// and the lighting profile it uses when the player stands inside it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomZone {
+    pub room: String,
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub lighting: Lighting,
+}
+
+impl RoomZone {
+    /// Distance in metres from `point` (game axes) to this room's bounds;
+    /// zero when inside.
+    pub fn distance(&self, point: [f32; 3]) -> f32 {
+        distance_to(point, (self.min, self.max))
+    }
+
+    /// Rough volume of the room's bounding box, used to prefer a smaller
+    /// enclosed room over an outer hull when bounding boxes overlap.
+    pub fn volume(&self) -> f32 {
+        let dx = (self.max[0] - self.min[0]).max(0.1);
+        let dy = (self.max[1] - self.min[1]).max(0.1);
+        let dz = (self.max[2] - self.min[2]).max(0.1);
+        dx * dy * dz
+    }
+}
+
+/// Every room in `area_id` that carries a matched lighting profile and placed
+/// geometry, in file order, for dynamic per-room lighting transitions.
+pub fn room_zones(install: &Install, area_id: &str) -> Result<Vec<RoomZone>, String> {
+    let base = format!("/resources/world/areas/{area_id}");
+    let bytes = install
+        .read(&format!("{base}/area.dat"))
+        .ok_or("area.dat is not in the install")?
+        .map_err(|error| error.to_string())?;
+    let area = area::read_area(&bytes).map_err(|error| error.to_string())?;
+    let profiles = profiles_of(&bytes)?;
+    let mut zones = Vec::new();
+    for room in &area.rooms {
+        let Some(profile) = named(&profiles, room) else {
+            continue;
+        };
+        let Some(Ok(rbytes)) = install.read(&format!("{base}/{room}.dat")) else {
+            continue;
+        };
+        let Ok(instances) = area::read_room(&rbytes) else {
+            continue;
+        };
+        let Some((min, max)) = props_box(&instances) else {
+            continue;
+        };
+        zones.push(RoomZone {
+            room: room.clone(),
+            min: min.map(|v| v * GR2_TO_METRES),
+            max: max.map(|v| v * GR2_TO_METRES),
+            lighting: Lighting::of(profile),
+        });
+    }
+    Ok(zones)
+}
+
+/// Picks the best room zone for a player standing at `point` (metres, game
+/// axes). Prefers rooms that contain `point` (breaking ties toward the smaller
+/// room so an interior beats an exterior hull), otherwise the nearest room.
+pub fn zone_at(zones: &[RoomZone], point: [f32; 3]) -> Option<usize> {
+    let mut best: Option<(usize, f32, f32)> = None;
+    for (index, zone) in zones.iter().enumerate() {
+        let dist = zone.distance(point);
+        let vol = zone.volume();
+        let better = match best {
+            None => true,
+            Some((_, bdist, bvol)) => {
+                if (dist - bdist).abs() < 0.05 {
+                    vol < bvol
+                } else {
+                    dist < bdist
+                }
+            }
+        };
+        if better {
+            best = Some((index, dist, vol));
+        }
+    }
+    best.map(|(index, _, _)| index)
+}
+
+/// The camera anchor of a skyscene room in metres (game axes): the position of
+/// its `\engine\placeablecamera.cam` instance when present, or the centre of
+/// its placed geometry. Skyscene models are shifted by `camera - anchor` so
+/// stars, planets and skies surround the player from any room.
+pub fn sky_anchor(install: &Install, area_id: &str, room: &str) -> Option<[f32; 3]> {
+    let base = format!("/resources/world/areas/{area_id}");
+    let bytes = install.read(&format!("{base}/area.dat"))?.ok()?;
+    let area = area::read_area(&bytes).ok()?;
+    let rbytes = install.read(&format!("{base}/{room}.dat"))?.ok()?;
+    let instances = area::read_room(&rbytes).ok()?;
+    for inst in &instances {
+        if let Some(asset) = area.asset(inst.asset)
+            && asset.to_ascii_lowercase().ends_with(".cam")
+            && let Some(pos) = inst.position()
+        {
+            return Some(pos.map(|v| v * GR2_TO_METRES));
+        }
+    }
+    let (min, max) = props_box(&instances)?;
+    Some([
+        (min[0] + max[0]) * 0.5 * GR2_TO_METRES,
+        (min[1] + max[1]) * 0.5 * GR2_TO_METRES,
+        (min[2] + max[2]) * 0.5 * GR2_TO_METRES,
+    ])
 }
 
 fn non_empty(text: Option<&str>) -> Option<String> {
@@ -627,6 +793,7 @@ mod tests {
             asset: 2,
             props: vec![
                 (area::POSITION, area::Prop::Vec3([10.0, 20.0, 30.0])),
+                (area::SCALE, area::Prop::Vec3([0.5, 0.8, 0.4])),
                 (LAMP_COLOUR, area::Prop::Vec4([0.18, 0.66, 0.82, 1.0])),
                 (LAMP_INTENSITY, area::Prop::Str("1.5".into())),
                 (
@@ -642,6 +809,11 @@ mod tests {
         let lamp = Lamp::of("commons", LIGHT_ASSET, &instance).unwrap();
         assert_eq!(lamp.room, "commons");
         assert_eq!(lamp.position, [100.0, 200.0, 300.0], "a game unit is 10 m");
+        assert!(
+            (lamp.range - 8.0).abs() < 1e-5,
+            "scale 0.8 -> 8 m: {}",
+            lamp.range
+        );
         assert_eq!(lamp.colour, [0.18, 0.66, 0.82]);
         assert_eq!(lamp.intensity, 1.5);
         assert_eq!(lamp.profile.as_deref(), Some("art/lights/fill_235_210_207"));
@@ -760,6 +932,25 @@ mod tests {
         assert_eq!(distance_to([0.0, 0.0, 1.0], bounds), 0.0);
         assert_eq!(distance_to([13.0, 0.0, 1.0], bounds), 3.0);
         assert!((distance_to([13.0, 14.0, 1.0], bounds) - 5.0).abs() < 1e-5);
+
+        // Nested zones prefer the smaller enclosed room over an outer hull.
+        let lighting = Lighting::of(&profiles[0]);
+        let zones = [
+            RoomZone {
+                room: "outer".into(),
+                min: [-50.0, -50.0, -50.0],
+                max: [50.0, 50.0, 50.0],
+                lighting: lighting.clone(),
+            },
+            RoomZone {
+                room: "inner".into(),
+                min: [-5.0, -5.0, -5.0],
+                max: [5.0, 5.0, 5.0],
+                lighting,
+            },
+        ];
+        assert_eq!(zone_at(&zones, [0.0, 0.0, 0.0]), Some(1));
+        assert_eq!(zone_at(&zones, [20.0, 0.0, 0.0]), Some(0));
     }
 
     /// An `area.dat` with the given strings in section 3 and nothing else a

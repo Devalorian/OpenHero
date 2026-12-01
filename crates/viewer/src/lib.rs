@@ -3,6 +3,7 @@
 
 pub mod appearance;
 pub mod chooser;
+pub mod colorcube;
 pub mod dds;
 pub mod materials;
 pub mod model;

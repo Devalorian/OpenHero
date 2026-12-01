@@ -454,6 +454,92 @@ impl Material {
         self.vector::<1>(semantic, 0.0).map(|[x]| x)
     }
 
+    /// The boolean value of the input named `semantic`.
+    pub fn flag(&self, semantic: &str) -> Option<bool> {
+        match &self.input(semantic)?.value {
+            Value::Bool(value) => Some(*value),
+            Value::Text(text) => boolean(text),
+            _ => None,
+        }
+    }
+
+    /// Whether the material marks self-illuminating texels (either through
+    /// `EmissiveMap` or through the blue channel of `RotationMap1`).
+    pub fn uses_emissive(&self) -> bool {
+        self.flag("UsesEmissive").unwrap_or(false)
+    }
+
+    /// The explicit emissive texture when the material names a real one
+    /// (ignoring the default all-black placeholder).
+    pub fn emissive_map(&self) -> Option<&str> {
+        let path = self.texture("EmissiveMap")?;
+        let lower = path.replace('\\', "/").to_ascii_lowercase();
+        if lower.ends_with("/defaultassets/black") || lower == "art/defaultassets/black" {
+            return None;
+        }
+        Some(path)
+    }
+
+    /// Whether the material reflects the room's environment cubemap.
+    pub fn uses_reflection(&self) -> bool {
+        self.flag("UsesReflection").unwrap_or(false)
+    }
+
+    /// Strength of the material's environment reflection (`ReflectionIntensity`).
+    pub fn reflection_intensity(&self) -> f32 {
+        self.float("ReflectionIntensity").unwrap_or(0.0).max(0.0)
+    }
+
+    /// Whether the material blends additively (`AlphaMode = Add`), used for
+    /// cockpit glass, glowing holograms and animated terminal screens.
+    pub fn additive(&self) -> bool {
+        matches!(&self.alpha_mode, AlphaMode::Other(kind) if kind.eq_ignore_ascii_case("add"))
+    }
+
+    /// Animated-screen settings for `AnimatedUV` materials: tint colour, UV
+    /// scroll velocity (cycles per second), and bloom gain.
+    pub fn anim_uv(&self) -> Option<AnimUv> {
+        if !self.is(&["AnimatedUV"]) {
+            return None;
+        }
+        let tint = self.vector::<4>("animTexTint0", 1.0).unwrap_or([1.0; 4]);
+        let scroll = [
+            "animTexUVScrollSpeed0",
+            "animTexUVScrollSpeed1",
+            "animTexUVScrollSpeed2",
+        ]
+        .iter()
+        .find_map(|sem| {
+            let v = self.uv_pair(sem)?;
+            (v[0].abs() > 1e-5 || v[1].abs() > 1e-5).then_some(v)
+        })
+        .unwrap_or([0.0, 0.0]);
+        let bloom_gain = self
+            .vector::<4>("BloomMaterialParams", 0.0)
+            .map(|p| p[0].max(0.5))
+            .unwrap_or(1.1);
+        Some(AnimUv {
+            tint,
+            scroll,
+            bloom_gain,
+        })
+    }
+
+    /// Parses a comma-separated 2D vector such as `"0.02,0"` from a uvscale
+    /// or vector input.
+    fn uv_pair(&self, semantic: &str) -> Option<[f32; 2]> {
+        match &self.input(semantic)?.value {
+            Value::Vector(nums) if nums.len() >= 2 => Some([nums[0], nums[1]]),
+            Value::Text(text) => {
+                let mut parts = text.split([',', ' ']).filter(|s| !s.is_empty());
+                let x = parts.next()?.trim().parse().ok()?;
+                let y = parts.next()?.trim().parse().ok()?;
+                Some([x, y])
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the shader is one of `names`, matched without regard to
     /// case.
     pub fn is(&self, names: &[&str]) -> bool {
@@ -529,7 +615,7 @@ impl Material {
             },
             blended: self.alpha_mode == AlphaMode::Blend,
             two_sided: self.two_sided,
-            glows: self.is(&["EmissiveOnly"]),
+            glows: self.is(&["EmissiveOnly", "Skydome", "AnimatedUV"]),
             recoloured: self.is(&["Garment", "SkinB", "Eye", "HairC"]),
         }
     }
@@ -646,6 +732,10 @@ pub fn reads_input(semantic: &str) -> bool {
                 | "rotationmap"
                 | "rotationmap1"
                 | "glossmap"
+                | "emissivemap"
+                | "usesemissive"
+                | "usesreflection"
+                | "reflectionintensity"
                 | "animatedwrinklemap"
                 | "animatedwrinklemask"
                 | "animatedwrinkleintensity"
@@ -727,6 +817,14 @@ pub struct SurfacePalette {
     pub contrast: f32,
     pub specular: [f32; 3],
     pub metallic_specular: [f32; 3],
+}
+
+/// Settings for an `AnimatedUV` screen or hologram material.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnimUv {
+    pub tint: [f32; 4],
+    pub scroll: [f32; 2],
+    pub bloom_gain: f32,
 }
 
 /// What a material asks of a mesh's look, beyond its texture maps.

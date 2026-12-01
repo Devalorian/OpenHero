@@ -616,6 +616,7 @@ mod tests {
     fn an_areas_models_are_read_once_and_placed_where_the_area_puts_them() {
         let model = Rc::new(floor_model());
         let placed = |x: f32| Placed {
+            room: "main".into(),
             path: "floor.gr2".into(),
             position: [x, 5.0, 0.0],
             scale: [1.0, 1.0, 1.0],

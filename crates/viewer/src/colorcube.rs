@@ -1,0 +1,300 @@
+//! Post-process 3D colour-grading LUT pass for SWTOR's per-room
+//! `color_lookup_table` (`/art/colorcubes/...`) 32×32×32 volume textures.
+//!
+//! Runs right after Bevy's tonemapping pass on the linear HDR `ViewTarget`:
+//! converts linear `[0..1]` into sRGB, samples the active room's LUT (and
+//! optionally blends toward a target room's LUT during a transition), and
+//! converts back to linear for swapchain output.
+
+use bevy::asset::{RenderAssetUsages, embedded_asset, load_embedded_asset};
+use bevy::core_pipeline::FullscreenShader;
+use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
+use bevy::core_pipeline::tonemapping::tonemapping;
+use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::prelude::*;
+use bevy::render::extract_component::{
+    ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin,
+    UniformComponentPlugin,
+};
+use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_resource::binding_types::{
+    sampler, texture_2d, texture_3d, uniform_buffer,
+};
+use bevy::render::render_resource::{
+    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId,
+    ColorTargetState, ColorWrites, Extent3d, FilterMode, FragmentState, LoadOp, Operations,
+    PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor,
+    Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType,
+    SpecializedRenderPipeline, SpecializedRenderPipelines, StoreOp, TextureDimension,
+    TextureFormat, TextureSampleType, TextureUsages,
+};
+use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
+use bevy::render::texture::{FallbackImage, GpuImage};
+use bevy::render::view::{ExtractedView, ViewTarget};
+use bevy::render::{Render, RenderApp, RenderStartup, RenderSystems};
+use bevy::shader::Shader;
+
+/// Active 3D LUT handles attached to a `Camera3d`.
+#[derive(Component, Clone, Debug, ExtractComponent)]
+pub struct ColorCube {
+    pub lut_a: Handle<Image>,
+    pub lut_b: Handle<Image>,
+}
+
+/// Uniform parameters for blending and strength, attached beside [`ColorCube`].
+#[derive(Component, Clone, Copy, Debug, Default, ShaderType, ExtractComponent)]
+pub struct ColorCubeParams {
+    pub blend: f32,
+    pub strength: f32,
+    pub _pad0: f32,
+    pub _pad1: f32,
+}
+
+impl ColorCubeParams {
+    pub fn new(blend: f32, strength: f32) -> Self {
+        Self {
+            blend,
+            strength,
+            _pad0: 0.0,
+            _pad1: 0.0,
+        }
+    }
+}
+
+/// Builds a Bevy 3D texture image from a cubic `size × size × size` RGBA8 LUT.
+pub fn cube_image(size: u32, rgba: Vec<u8>) -> Image {
+    let mut image = Image::new(
+        Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: size,
+        },
+        TextureDimension::D3,
+        rgba,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::default(),
+    );
+    image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        address_mode_w: ImageAddressMode::ClampToEdge,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        ..default()
+    });
+    image
+}
+
+/// A 2×2×2 identity 3D LUT used as a no-op fallback when a room names no
+/// `color_lookup_table`.
+pub fn identity_cube() -> Image {
+    let mut rgba = Vec::with_capacity(2 * 2 * 2 * 4);
+    for z in 0..2u8 {
+        for y in 0..2u8 {
+            for x in 0..2u8 {
+                rgba.extend_from_slice(&[x * 255, y * 255, z * 255, 255]);
+            }
+        }
+    }
+    cube_image(2, rgba)
+}
+
+/// Registers the post-tonemapping 3D LUT pass on the Bevy render app.
+pub struct ColorCubePlugin;
+
+impl Plugin for ColorCubePlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "colorcube.wgsl");
+        app.add_plugins((
+            ExtractComponentPlugin::<ColorCube>::default(),
+            ExtractComponentPlugin::<ColorCubeParams>::default(),
+            UniformComponentPlugin::<ColorCubeParams>::default(),
+        ));
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        render_app
+            .init_resource::<SpecializedRenderPipelines<ColorCubePipeline>>()
+            .add_systems(RenderStartup, init_colorcube_pipeline)
+            .add_systems(
+                Render,
+                prepare_colorcube_pipelines.in_set(RenderSystems::Prepare),
+            )
+            .add_systems(
+                Core3d,
+                apply_colorcube
+                    .in_set(Core3dSystems::PostProcess)
+                    .after(tonemapping),
+            );
+    }
+}
+
+#[derive(Resource)]
+struct ColorCubePipeline {
+    layout: BindGroupLayoutDescriptor,
+    screen_sampler: Sampler,
+    lut_sampler: Sampler,
+    fullscreen_shader: FullscreenShader,
+    fragment_shader: Handle<Shader>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ColorCubePipelineKey {
+    target_format: TextureFormat,
+}
+
+impl SpecializedRenderPipeline for ColorCubePipeline {
+    type Key = ColorCubePipelineKey;
+
+    fn specialize(&self, key: Self::Key) -> RenderPipelineDescriptor {
+        RenderPipelineDescriptor {
+            label: Some("openhero_colorcube_pipeline".into()),
+            layout: vec![self.layout.clone()],
+            vertex: self.fullscreen_shader.to_vertex_state(),
+            fragment: Some(FragmentState {
+                shader: self.fragment_shader.clone(),
+                targets: vec![Some(ColorTargetState {
+                    format: key.target_format,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+                ..default()
+            }),
+            ..default()
+        }
+    }
+}
+
+#[derive(Component)]
+struct ViewColorCubePipeline(CachedRenderPipelineId);
+
+fn init_colorcube_pipeline(
+    mut commands: Commands,
+    render_device: Res<RenderDevice>,
+    fullscreen_shader: Res<FullscreenShader>,
+    asset_server: Res<AssetServer>,
+) {
+    let layout = BindGroupLayoutDescriptor::new(
+        "openhero_colorcube_bind_group_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
+                texture_3d(TextureSampleType::Float { filterable: true }),
+                texture_3d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
+                uniform_buffer::<ColorCubeParams>(true),
+            ),
+        ),
+    );
+    let screen_sampler = render_device.create_sampler(&SamplerDescriptor {
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        ..default()
+    });
+    let lut_sampler = render_device.create_sampler(&SamplerDescriptor {
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        ..default()
+    });
+    commands.insert_resource(ColorCubePipeline {
+        layout,
+        screen_sampler,
+        lut_sampler,
+        fullscreen_shader: fullscreen_shader.clone(),
+        fragment_shader: load_embedded_asset!(asset_server.as_ref(), "colorcube.wgsl"),
+    });
+}
+
+fn prepare_colorcube_pipelines(
+    mut commands: Commands,
+    pipeline_cache: Res<PipelineCache>,
+    mut pipelines: ResMut<SpecializedRenderPipelines<ColorCubePipeline>>,
+    cc_pipeline: Res<ColorCubePipeline>,
+    views: Query<(Entity, &ExtractedView, Option<&ColorCube>), With<ViewTarget>>,
+) {
+    for (entity, view, cube) in &views {
+        if cube.is_none() {
+            commands.entity(entity).remove::<ViewColorCubePipeline>();
+            continue;
+        }
+        let id = pipelines.specialize(
+            &pipeline_cache,
+            &cc_pipeline,
+            ColorCubePipelineKey {
+                target_format: view.target_format,
+            },
+        );
+        commands.entity(entity).insert(ViewColorCubePipeline(id));
+    }
+}
+
+fn apply_colorcube(
+    view: ViewQuery<(
+        &ViewTarget,
+        &ViewColorCubePipeline,
+        &ColorCube,
+        &ColorCubeParams,
+        &DynamicUniformIndex<ColorCubeParams>,
+    )>,
+    pipeline_cache: Res<PipelineCache>,
+    cc_pipeline: Res<ColorCubePipeline>,
+    gpu_images: Res<RenderAssets<GpuImage>>,
+    fallback: Res<FallbackImage>,
+    uniforms: Res<ComponentUniforms<ColorCubeParams>>,
+    mut ctx: RenderContext,
+) {
+    let (target, view_pipeline, cube, params, uniform_index) = view.into_inner();
+    if params.strength <= 0.001 {
+        return;
+    }
+    let Some(pipeline) = pipeline_cache.get_render_pipeline(view_pipeline.0) else {
+        return;
+    };
+    let Some(uniform_binding) = uniforms.uniforms().binding() else {
+        return;
+    };
+    let lut_a = gpu_images
+        .get(&cube.lut_a)
+        .map_or(&fallback.d3.texture_view, |img| &img.texture_view);
+    let lut_b = gpu_images
+        .get(&cube.lut_b)
+        .map_or(&fallback.d3.texture_view, |img| &img.texture_view);
+    let post = target.post_process_write();
+    let bind_group = ctx.render_device().create_bind_group(
+        "openhero_colorcube_bind_group",
+        &pipeline_cache.get_bind_group_layout(&cc_pipeline.layout),
+        &BindGroupEntries::sequential((
+            post.source,
+            &cc_pipeline.screen_sampler,
+            lut_a,
+            lut_b,
+            &cc_pipeline.lut_sampler,
+            uniform_binding,
+        )),
+    );
+    let mut pass = ctx
+        .command_encoder()
+        .begin_render_pass(&RenderPassDescriptor {
+            label: Some("openhero_colorcube"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: post.destination,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Default::default()),
+                    store: StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &bind_group, &[uniform_index.index()]);
+    pass.draw(0..3, 0..1);
+}

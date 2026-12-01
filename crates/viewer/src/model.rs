@@ -47,6 +47,10 @@ fn bevy_mesh(m: &gr2::Mesh, indices: Vec<u16>, counter_clockwise: bool) -> Mesh 
         // Bevy computes flat normals only on unshared vertices.
         mesh.duplicate_vertices();
         mesh.compute_flat_normals();
+    } else {
+        // Generate MikkTSpace tangents so Bevy's PBR shader samples normal
+        // maps on every prop and character mesh.
+        let _ = mesh.generate_tangents();
     }
     mesh
 }
