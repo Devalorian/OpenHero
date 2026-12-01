@@ -25,9 +25,13 @@ use tor_vfs::Install;
 pub use swtor_world::appearance::FaceLayers;
 pub use swtor_world::materials::{Dye, HEAD_MAX_SIDE, PROP_MAX_SIDE, TEXEL_BUDGET, surface};
 
-/// How much of a skin's own colour is added as light, in the units of
-/// `StandardMaterial::emissive` (nits at exposure 1).
-const SKIN_GLOW: f32 = 0.1;
+/// The light a skin adds to itself, standing in for what real flesh
+/// scatters: the game's `SkinB` shader has a `FleshBrightness` term and a
+/// `FlushTone`, and without one a face in a blue-lit room reads as grey
+/// plastic. The colour is warm because light scattered through flesh comes
+/// back red, and the amount is small enough to leave the room's own light
+/// in charge.
+const SKIN_SCATTER: LinearRgba = LinearRgba::new(0.09, 0.045, 0.037, 1.0);
 
 /// The handles one run has made: each material and each image once, by the
 /// file and cap it came from.
@@ -89,7 +93,16 @@ impl Library {
         materials: &mut Assets<StandardMaterial>,
         images: &mut Assets<Image>,
     ) -> Option<Handle<StandardMaterial>> {
-        self.capped_dressed(install, path, HEAD_MAX_SIDE, dye, skin, face, materials, images)
+        self.capped_dressed(
+            install,
+            path,
+            HEAD_MAX_SIDE,
+            dye,
+            skin,
+            face,
+            materials,
+            images,
+        )
     }
 
     fn capped(
@@ -194,12 +207,12 @@ impl Library {
                         }
                         // The game's skin shader scatters light through the
                         // flesh, so a face in a coloured room still reads as
-                        // skin. A little of the painted skin is added as
+                        // skin. A little of the painted skin is added as warm
                         // emission to stand in for that, as the scene's teal
                         // lamps would otherwise turn it green. The glow uses
                         // the painted map, so brows and makeup stay dark.
                         let handle = image(&tinted, images, false);
-                        out.emissive = LinearRgba::new(SKIN_GLOW, SKIN_GLOW, SKIN_GLOW, 1.0);
+                        out.emissive = SKIN_SCATTER;
                         out.emissive_texture = Some(handle.clone());
                         handle
                     }
@@ -209,6 +222,15 @@ impl Library {
             }
             if out.base_color_texture.is_none() {
                 out.base_color = Color::srgb(0.7, 0.7, 0.72);
+            }
+            // Hair catches a sheen along its strands that a plain diffuse
+            // surface does not, and the game's `HairC` shader carries a rim
+            // and a specular for it (`RimWidth`, `RimStrength`). A little
+            // clearcoat stands in for both, brightening the grazing edges of
+            // a lock the way the reference art does.
+            if path.to_ascii_lowercase().contains("/hair_") {
+                out.clearcoat = 0.4;
+                out.clearcoat_perceptual_roughness = 0.5;
             }
             if let Some(roughness) = &resolved.roughness {
                 out.metallic_roughness_texture = Some(self.image(roughness, images, true));

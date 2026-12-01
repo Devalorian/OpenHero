@@ -24,31 +24,57 @@ use crate::palette::{self, Recolour};
 /// with its two hue ids, already turned into the colours the game paints.
 pub type Dye = ([u8; 3], [u8; 3]);
 
+/// One sRGB byte as linear light, 0 to 1. The game's shaders work in linear
+/// light, and so must every blend that is meant to match them: a multiply
+/// done on sRGB bytes leaves mid-tones far too light, which is what made a
+/// face's eyebrows and eye shading nearly vanish.
+fn to_linear(byte: u8) -> f32 {
+    let v = byte as f32 / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linear light, 0 to 1, back to an sRGB byte.
+fn to_srgb(linear: f32) -> u8 {
+    let v = linear.clamp(0.0, 1.0);
+    let srgb = if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0).round() as u8
+}
+
 /// A colour map scaled so that its average becomes `colour`: the skin a
 /// record's colour slot names, over the neutral map the art ships. Scaling
 /// keeps the map's own work (shading, lips, eyes), which painting it flat
-/// would throw away. [verify] the game shifts hue and saturation rather than
-/// scaling, and how much of the map it counts as skin.
+/// would throw away. The average and the scaling are in linear light, so the
+/// map's own contrast survives the way it does in the game. [verify] the game
+/// shifts hue and saturation rather than scaling, and how much of the map it
+/// counts as skin.
 pub fn tinted_skin(map: &Decoded, colour: [u8; 3]) -> Decoded {
     let texels = (map.width as usize) * (map.height as usize);
     let mut rgba = map.rgba.clone();
     if texels > 0 && rgba.len() >= texels * 4 {
         // The map's own average is the tone the file was painted in, so the
         // ratio to the chosen colour is the tint.
-        let mut sum = [0u64; 3];
+        let mut sum = [0.0f64; 3];
         for pixel in rgba.as_chunks::<4>().0.iter().take(texels) {
             for axis in 0..3 {
-                sum[axis] += pixel[axis] as u64;
+                sum[axis] += to_linear(pixel[axis]) as f64;
             }
         }
         let mut scale = [1.0f32; 3];
         for axis in 0..3 {
-            let mean = (sum[axis] as f32 / texels as f32).max(1.0);
-            scale[axis] = (colour[axis] as f32 / mean).clamp(0.2, 5.0);
+            let mean = (sum[axis] as f32 / texels as f32).max(0.0001);
+            scale[axis] = (to_linear(colour[axis]) / mean).clamp(0.05, 20.0);
         }
         for pixel in rgba.as_chunks_mut::<4>().0.iter_mut().take(texels) {
             for axis in 0..3 {
-                pixel[axis] = ((pixel[axis] as f32 * scale[axis]).round()).clamp(0.0, 255.0) as u8;
+                pixel[axis] = to_srgb(to_linear(pixel[axis]) * scale[axis]);
             }
         }
     }
@@ -69,9 +95,16 @@ pub fn tinted_skin(map: &Decoded, colour: [u8; 3]) -> Decoded {
 /// - The facepaint map is makeup. Its colour replaces the skin by its alpha,
 ///   which is 0 where there is no makeup.
 ///
+/// Both blends are in linear light, the way the game's shader works. Doing
+/// them on sRGB bytes left the eyebrows and the makeup almost invisible.
+///
 /// [verify] The order (complexion first, then makeup) and the blends are
 /// read from how the maps are painted, not yet from the game's own shader.
-pub fn painted_face(skin: &Decoded, complexion: Option<&Decoded>, facepaint: Option<&Decoded>) -> Decoded {
+pub fn painted_face(
+    skin: &Decoded,
+    complexion: Option<&Decoded>,
+    facepaint: Option<&Decoded>,
+) -> Decoded {
     let (width, height) = (skin.width, skin.height);
     let texels = (width as usize) * (height as usize);
     let mut rgba = skin.rgba.clone();
@@ -84,9 +117,9 @@ pub fn painted_face(skin: &Decoded, complexion: Option<&Decoded>, facepaint: Opt
             let u = (x as f32 + 0.5) / width as f32;
             let at = ((y * width + x) * 4) as usize;
             let mut colour = [
-                rgba[at] as f32 / 255.0,
-                rgba[at + 1] as f32 / 255.0,
-                rgba[at + 2] as f32 / 255.0,
+                to_linear(rgba[at]),
+                to_linear(rgba[at + 1]),
+                to_linear(rgba[at + 2]),
             ];
             if let Some(map) = complexion {
                 let c = bilinear(map, u, v);
@@ -101,16 +134,20 @@ pub fn painted_face(skin: &Decoded, complexion: Option<&Decoded>, facepaint: Opt
                 }
             }
             for axis in 0..3 {
-                rgba[at + axis] = (colour[axis] * 255.0).round().clamp(0.0, 255.0) as u8;
+                rgba[at + axis] = to_srgb(colour[axis]);
             }
         }
     }
-    Decoded { width, height, rgba }
+    Decoded {
+        width,
+        height,
+        rgba,
+    }
 }
 
-/// A map's colour and alpha at `u`/`v` (0 to 1), blended from the four
-/// nearest texels, each channel 0 to 1. A map with no texels reads as
-/// white with no alpha, which changes nothing.
+/// A map's colour (in linear light) and alpha at `u`/`v` (0 to 1), blended
+/// from the four nearest texels. A map with no texels reads as white with no
+/// alpha, which changes nothing.
 fn bilinear(map: &Decoded, u: f32, v: f32) -> [f32; 4] {
     let (w, h) = (map.width as usize, map.height as usize);
     if w == 0 || h == 0 || map.rgba.len() < w * h * 4 {
@@ -121,7 +158,16 @@ fn bilinear(map: &Decoded, u: f32, v: f32) -> [f32; 4] {
     let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
     let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
     let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-    let texel = |x: usize, y: usize, c: usize| map.rgba[(y * w + x) * 4 + c] as f32 / 255.0;
+    // Alpha is not a colour, so it is blended as it is; the channels are
+    // turned into linear light first.
+    let texel = |x: usize, y: usize, c: usize| {
+        let byte = map.rgba[(y * w + x) * 4 + c];
+        if c == 3 {
+            byte as f32 / 255.0
+        } else {
+            to_linear(byte)
+        }
+    };
     let mut out = [0.0; 4];
     for (c, slot) in out.iter_mut().enumerate() {
         let top = texel(x0, y0, c) * (1.0 - tx) + texel(x1, y0, c) * tx;
@@ -145,7 +191,14 @@ pub fn tinted_hair(map: &Decoded, colour: [u8; 3]) -> Decoded {
     let texels = (map.width as usize) * (map.height as usize);
     let mut rgba = map.rgba.clone();
     if texels > 0 && rgba.len() >= texels * 4 {
-        let luma = |p: &[u8]| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+        // Rec. 709 weights, in linear light, as the shader works.
+        let luma = |p: &[u8]| {
+            0.2126 * to_linear(p[0]) + 0.7152 * to_linear(p[1]) + 0.0722 * to_linear(p[2])
+        };
+        // A hair map is usually cut out by its rotation map instead of its
+        // own alpha, so its alpha is zero everywhere. Counting only opaque
+        // texels then finds none and every strand would come out one flat
+        // colour, so a map with no opaque texel averages all of them.
         let mut sum = 0.0f64;
         let mut count = 0u64;
         for pixel in rgba.as_chunks::<4>().0.iter().take(texels) {
@@ -154,11 +207,18 @@ pub fn tinted_hair(map: &Decoded, colour: [u8; 3]) -> Decoded {
                 count += 1;
             }
         }
-        let mean = ((sum / count.max(1) as f64) as f32).max(1.0);
+        if count == 0 {
+            for pixel in rgba.as_chunks::<4>().0.iter().take(texels) {
+                sum += luma(pixel) as f64;
+                count += 1;
+            }
+        }
+        let mean = ((sum / count.max(1) as f64) as f32).max(0.0001);
+        let tint = colour.map(to_linear);
         for pixel in rgba.as_chunks_mut::<4>().0.iter_mut().take(texels) {
             let gain = (luma(pixel) / mean).clamp(0.25, 1.4) * HAIR_BODY;
             for axis in 0..3 {
-                pixel[axis] = (colour[axis] as f32 * gain).round().clamp(0.0, 255.0) as u8;
+                pixel[axis] = to_srgb(tint[axis] * gain);
             }
         }
     }
@@ -776,7 +836,12 @@ impl Library {
     /// twice.
     /// A texture's pixels by its install path, capped at `max_side`, decoded
     /// once per run. This is how a face's paint layers are read.
-    pub fn texture(&mut self, files: &dyn Files, path: &str, max_side: u32) -> Option<Arc<Decoded>> {
+    pub fn texture(
+        &mut self,
+        files: &dyn Files,
+        path: &str,
+        max_side: u32,
+    ) -> Option<Arc<Decoded>> {
         self.raw(files, path, max_side)
     }
 
@@ -975,17 +1040,43 @@ mod tests {
 
     #[test]
     fn a_face_takes_its_complexion_and_then_its_makeup() {
-        let one = |rgba: [u8; 4]| Decoded { width: 1, height: 1, rgba: rgba.to_vec() };
+        let one = |rgba: [u8; 4]| Decoded {
+            width: 1,
+            height: 1,
+            rgba: rgba.to_vec(),
+        };
         let skin = one([200, 160, 140, 255]);
-        // A complexion texel at half grey halves the skin.
+        // A complexion texel at half grey halves the skin's linear light, not
+        // its sRGB byte. sRGB would leave it at (100, 80, 70), far too light,
+        // and that is what made a face's brows and eye shading disappear.
         let brow = one([128, 128, 128, 255]);
         let out = painted_face(&skin, Some(&brow), None);
-        assert_eq!(&out.rgba[..3], &[100, 80, 70]);
+        assert_eq!(&out.rgba[..3], &[99, 78, 67]);
         // Makeup at alpha 0 changes nothing, and at full alpha replaces it.
         let none = one([10, 20, 30, 0]);
         assert_eq!(painted_face(&skin, None, Some(&none)).rgba, skin.rgba);
         let full = one([10, 20, 30, 255]);
-        assert_eq!(&painted_face(&skin, None, Some(&full)).rgba[..3], &[10, 20, 30]);
+        assert_eq!(
+            &painted_face(&skin, None, Some(&full)).rgba[..3],
+            &[10, 20, 30]
+        );
+    }
+
+    #[test]
+    fn hair_keeps_its_strands_when_its_map_has_no_alpha() {
+        // A hair map is cut out by its rotation map, so its own alpha is zero.
+        // The strands must still differ, and the map's mean must land on the
+        // colour at the body value.
+        let pixels = Decoded {
+            width: 2,
+            height: 1,
+            rgba: vec![8, 8, 8, 0, 40, 40, 40, 0],
+        };
+        let out = tinted_hair(&pixels, [230, 123, 54]);
+        let (dark, light) = (out.rgba[0], out.rgba[4]);
+        assert!(light > dark * 2, "strands {dark} and {light} are too alike");
+        // Every texel is the hair colour times its own share of the mean.
+        assert!(out.rgba[1] < out.rgba[0] && out.rgba[2] < out.rgba[1]);
     }
 
     use super::*;
@@ -1365,10 +1456,11 @@ mod tests {
             rgba: vec![200, 160, 140, 255, 100, 80, 70, 255],
         };
         let tinted = tinted_skin(&map, [136, 115, 108]);
-        // The average was (150, 120, 105), so the scale is about 0.9 and the
-        // dark texel keeps its place below the light one.
-        assert_eq!(tinted.rgba[..4], [181, 153, 144, 255]);
-        assert_eq!(tinted.rgba[4..], [91, 77, 72, 255]);
+        // The average was (150, 120, 105), so the tint is a little darker; it
+        // is measured and applied in linear light, and the dark texel keeps
+        // its place below the light one.
+        assert_eq!(tinted.rgba[..4], [170, 144, 135, 255]);
+        assert_eq!(tinted.rgba[4..], [84, 71, 67, 255]);
         assert_eq!((tinted.width, tinted.height), (2, 1));
     }
 
