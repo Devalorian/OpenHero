@@ -2231,6 +2231,9 @@ struct OutfitPiece {
     /// file has it, on the joint its slot names.
     skin: Option<viewer::model::Skin>,
     material: Handle<StandardMaterial>,
+    /// Where the piece sits under its joint. A weapon turns onto the body's
+    /// barrel axis; a blade sits at the hilt's emitter.
+    transform: Transform,
 }
 
 /// The slots the game paints with a character's own skin colour. A head's
@@ -2465,6 +2468,7 @@ fn outfit_assets(
                 mesh: shape.mesh,
                 skin: shape.skin,
                 material,
+                transform: Transform::default(),
             });
         }
         assets.parts.push(OutfitPart {
@@ -2508,6 +2512,7 @@ fn weapon_assets(
     install: &tor_vfs::Install,
     path: &str,
     slot: &str,
+    blade: Option<[f32; 3]>,
     library: &mut viewer::materials::Library,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
@@ -2528,14 +2533,69 @@ fn weapon_assets(
                 ..default()
             })
         });
-    let pieces: Vec<OutfitPiece> = viewer::model::meshes(&model)
+    // The models do not share a long axis. A gun lies along its local Y, and
+    // a saber or staff along its local Z. A Z-long weapon turns a quarter turn
+    // so its barrel or blade points the way a gun's does.
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for mesh in &model.meshes {
+        for vertex in &mesh.vertices {
+            let at = Vec3::from(vertex.position);
+            min = min.min(at);
+            max = max.max(at);
+        }
+    }
+    let span = max - min;
+    let turn = if slot == "mainhand" && span.z > span.x.max(span.y) {
+        Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)
+    } else {
+        Quat::IDENTITY
+    };
+    let mut pieces: Vec<OutfitPiece> = viewer::model::meshes(&model)
         .into_iter()
         .map(|(_, mesh)| OutfitPiece {
             mesh: meshes.add(mesh),
             skin: None,
             material: material.clone(),
+            transform: Transform::from_rotation(turn),
         })
         .collect();
+    // A lightsaber's blade is built by the game, not stored in the hilt. It
+    // grows from each `fx_saber` emitter along the emitter's local -Y.
+    if let Some(colour) = blade {
+        let glow = materials.add(StandardMaterial {
+            base_color: Color::srgb(colour[0], colour[1], colour[2]),
+            emissive: LinearRgba::rgb(colour[0] * 4.0, colour[1] * 4.0, colour[2] * 4.0),
+            unlit: true,
+            ..default()
+        });
+        let blade_mesh = meshes.add(Mesh::from(Cylinder::new(0.012, 1.0)));
+        for attachment in &model.attachments {
+            if attachment.name != "fx_saber" && !attachment.name.starts_with("fx_saber_") {
+                continue;
+            }
+            // The attachment matrix is flat and row-major. Column 1 is the
+            // emitter's local Y, and the blade grows the other way.
+            let matrix = attachment.matrix;
+            let axis = -Vec3::new(matrix[1], matrix[5], matrix[9]);
+            let at = Vec3::new(matrix[12], matrix[13], matrix[14]) * viewer::model::GR2_TO_METRES;
+            let axis = (turn * axis).normalize_or_zero();
+            if axis.length_squared() < 0.5 {
+                continue;
+            }
+            let at = turn * at;
+            pieces.push(OutfitPiece {
+                mesh: blade_mesh.clone(),
+                skin: None,
+                material: glow.clone(),
+                transform: Transform {
+                    translation: at + axis * 0.5,
+                    rotation: Quat::from_rotation_arc(Vec3::Y, axis),
+                    scale: Vec3::ONE,
+                },
+            });
+        }
+    }
     if pieces.is_empty() {
         return None;
     }
@@ -2669,7 +2729,11 @@ fn attach_outfit(
         let is_head = part.slot == "head";
         for piece in part.pieces {
             let drawn = commands
-                .spawn((Mesh3d(piece.mesh), MeshMaterial3d(piece.material)))
+                .spawn((
+                    Mesh3d(piece.mesh),
+                    MeshMaterial3d(piece.material),
+                    piece.transform,
+                ))
                 .id();
             if weapon {
                 if ranged_weapon {
@@ -2815,12 +2879,16 @@ fn dress_area_npc(
     );
     let weapons =
         viewer::appearance::weapon_meshes_for_spawner(install, catalog, spawner, &outfit.body_type);
-    for (slot, path) in [("mainhand", weapons.melee), ("ranged", weapons.ranged)] {
+    for (slot, path, blade) in [
+        ("mainhand", weapons.melee, weapons.blade),
+        ("ranged", weapons.ranged, None),
+    ] {
         let Some(path) = path else {
             continue;
         };
-        if let Some(part) = weapon_assets(install, &path, slot, library, meshes, materials, images)
-        {
+        if let Some(part) = weapon_assets(
+            install, &path, slot, blade, library, meshes, materials, images,
+        ) {
             game.log.push(format!(
                 "look {}: {slot} weapon {}",
                 spawner.name,
@@ -2958,12 +3026,16 @@ fn dress_player(
             )
         })
         .unwrap_or_default();
-    for (slot, path) in [("mainhand", weapons.melee), ("ranged", weapons.ranged)] {
+    for (slot, path, blade) in [
+        ("mainhand", weapons.melee, weapons.blade),
+        ("ranged", weapons.ranged, None),
+    ] {
         let Some(path) = path else {
             continue;
         };
-        if let Some(part) = weapon_assets(install, &path, slot, library, meshes, materials, images)
-        {
+        if let Some(part) = weapon_assets(
+            install, &path, slot, blade, library, meshes, materials, images,
+        ) {
             say(
                 game,
                 format!("player {name}: {slot} weapon {}", file_name(&path)),

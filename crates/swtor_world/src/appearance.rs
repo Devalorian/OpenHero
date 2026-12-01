@@ -73,11 +73,16 @@ const EQUIP_RANGED: u64 = 0x4000_0009_f512_9c79;
 
 /// The weapon meshes an equipment entry names. A record usually gives one
 /// real item and an `itm.npc.unarmed` placeholder in the other field.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct WeaponMeshes {
     pub melee: Option<String>,
     pub ranged: Option<String>,
+    /// The blade colour a lightsaber item names. `None` for any other weapon.
+    pub blade: Option<[f32; 3]>,
 }
+
+/// The field a lightsaber item keeps its crystal colour in.
+const ITEM_COLOUR: u64 = 0x4000_03d3_13ce_5520;
 
 /// The weapon meshes a spawner's record gives `body_type`, read from the
 /// items its equipment entry names.
@@ -149,12 +154,54 @@ pub fn weapon_meshes_for_record(
     let Some(inner) = matched.or(fallback) else {
         return WeaponMeshes::default();
     };
+    let melee_item = item_ref(inner, EQUIP_MELEE);
+    let melee = melee_item.and_then(|item| weapon_mesh_from_item(install, catalog, item));
+    let blade = melee
+        .as_deref()
+        .is_some_and(|path| path.contains("saber"))
+        .then(|| melee_item.and_then(|item| saber_blade_colour(install, catalog, item)))
+        .flatten();
     WeaponMeshes {
-        melee: item_ref(inner, EQUIP_MELEE)
-            .and_then(|item| weapon_mesh_from_item(install, catalog, item)),
+        melee,
         ranged: item_ref(inner, EQUIP_RANGED)
             .and_then(|item| weapon_mesh_from_item(install, catalog, item)),
+        blade,
     }
+}
+
+/// The blade colour a lightsaber item names.
+fn saber_blade_colour(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    item: u64,
+) -> Option<[f32; 3]> {
+    let (_, fields) = catalog.fields_and_name_by_id(install, item).ok()?;
+    let id = fields
+        .fields
+        .iter()
+        .find(|field| field.id == ITEM_COLOUR)
+        .and_then(|field| match field.value {
+            Value::Int(value) => Some(value),
+            Value::Enum(value) => Some(value as i64),
+            _ => None,
+        })?;
+    saber_colour(id)
+}
+
+/// The game's saber colour for a colour id. The ids for red, blue, orange,
+/// yellow, green and purple come from items whose names state the colour.
+/// No named item in this install uses id 1, so it is taken as cyan.
+fn saber_colour(id: i64) -> Option<[f32; 3]> {
+    Some(match id {
+        1 => [0.25, 0.85, 1.0],
+        2 => [1.0, 0.15, 0.12],
+        3 => [0.25, 0.45, 1.0],
+        4 => [1.0, 0.5, 0.12],
+        5 => [1.0, 0.85, 0.2],
+        6 => [0.2, 0.9, 0.3],
+        7 => [0.65, 0.3, 1.0],
+        _ => return None,
+    })
 }
 
 /// The mesh path of the ranged weapon `body_type` wears in `record`.
@@ -694,6 +741,14 @@ mod tests {
             folder: "resources/art/dynamic/garmenthue".into(),
             by_id: vec![(10, [200, 30, 40]), (11, [20, 40, 90])],
         }
+    }
+
+    #[test]
+    fn a_sabers_colour_id_maps_to_a_blade_colour() {
+        assert_eq!(saber_colour(2), Some([1.0, 0.15, 0.12]));
+        assert_eq!(saber_colour(6), Some([0.2, 0.9, 0.3]));
+        assert_eq!(saber_colour(0), None);
+        assert_eq!(saber_colour(8), None);
     }
 
     #[test]
