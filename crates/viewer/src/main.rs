@@ -160,6 +160,7 @@ fn main() {
             animate_materials,
             sync_skyscene.after(sync),
             update_room_lighting.after(sync),
+            shadow_near_lamps.after(sync),
             update_character_rim.after(sync),
         ),
     )
@@ -4969,12 +4970,16 @@ fn setup(
                     inner_angle: LAMP_INNER_ANGLE,
                     outer_angle: LAMP_OUTER_ANGLE,
                     radius: 0.15,
-                    // A room's lamps are many and close; shadows from each
-                    // would cost more than they show.
+                    // A lamp without shadows shines through the bulkhead behind
+                    // it and lights the next room, which the game's baked
+                    // lighting never does. Only the lamps nearest the camera
+                    // turn theirs on, because each one is a shadow map redrawn
+                    // every frame.
                     shadow_maps_enabled: false,
                     ..default()
                 },
                 Transform::from_translation(Vec3::from(lamp.position)).with_rotation(turn),
+                RoomLamp,
             ));
         }
     }
@@ -5111,6 +5116,21 @@ const CHARACTER_RIM_LIGHT: f32 = 160.0;
 const ARENA_SUN: f32 = 2_400.0;
 const ARENA_AMBIENT: f32 = 260.0;
 
+/// A placed lamp, so the viewer can decide which ones cast shadows.
+#[derive(Component)]
+struct RoomLamp;
+
+/// How many placed lamps near the camera cast shadows. Each one is a shadow map
+/// redrawn every frame. With vsync off, the lounge takes 6.9 ms a frame with no
+/// lamp shadows, 9.0 ms with 24 and 12.4 ms with all 33 of its lamps, so the cap
+/// keeps the biggest rooms inside a 60-fps budget. Twenty-four is every lamp in
+/// ten of this ship's eleven rooms.
+const LAMP_SHADOWS_NEAR: usize = 24;
+
+/// How near a lamp must be to the camera to be considered for shadows, in
+/// metres. A lamp further off lights its own room, which the player is not in.
+const LAMP_SHADOW_REACH: f32 = 30.0;
+
 /// How far the camera's light clusters reach, in metres. The ship is about 100
 /// metres long and its lamps reach at most 45, so this holds every lamp that
 /// can be seen from inside an area without reaching the 10 km view distance.
@@ -5229,6 +5249,55 @@ fn update_character_rim(
         .map_or(1.0, |t| t.active_rim)
         .clamp(0.0, 3.0);
     light.illuminance = CHARACTER_RIM_LIGHT * rim_mult * light_scale();
+}
+
+/// The nearest `count` lamps that are near enough to cast a shadow.
+fn lamps_to_shadow(mut lamps: Vec<(f32, Entity)>, count: usize) -> Vec<Entity> {
+    lamps.retain(|(distance, _)| *distance <= LAMP_SHADOW_REACH);
+    lamps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    lamps
+        .into_iter()
+        .take(count)
+        .map(|(_, lamp)| lamp)
+        .collect()
+}
+
+/// How many lamps are allowed shadows this frame. `OPENHERO_LAMP_SHADOWS` sets
+/// the count, which is how the leak is measured: the same room with and without
+/// shows what a lamp was lighting through a bulkhead.
+fn lamp_shadow_count() -> usize {
+    std::env::var("OPENHERO_LAMP_SHADOWS")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(LAMP_SHADOWS_NEAR)
+}
+
+/// Turns shadows on for the lamps nearest the camera and off for the rest.
+///
+/// A placed lamp lights in a wide cone, so one in the next room shines through
+/// the bulkhead between them and the room the player stands in picks up light
+/// from rooms they cannot see. A shadow map fixes that, and only the nearest
+/// handful are worth one each.
+fn shadow_near_lamps(
+    camera: Query<&GlobalTransform, With<MainCamera>>,
+    lamps: Query<(Entity, &GlobalTransform), With<RoomLamp>>,
+    mut lights: Query<(Entity, &mut SpotLight), With<RoomLamp>>,
+) {
+    let Ok(camera) = camera.single() else {
+        return;
+    };
+    let eye = camera.translation();
+    let mut distances: Vec<(f32, Entity)> = Vec::with_capacity(lamps.iter().len());
+    for (entity, transform) in &lamps {
+        distances.push((transform.translation().distance(eye), entity));
+    }
+    let casters = lamps_to_shadow(distances, lamp_shadow_count());
+    for (entity, mut light) in &mut lights {
+        let wanted = casters.contains(&entity);
+        if light.shadow_maps_enabled != wanted {
+            light.shadow_maps_enabled = wanted;
+        }
+    }
 }
 
 /// Tracks which room zone the player stands in and smoothly blends ambient
@@ -8046,6 +8115,28 @@ mod animation_tests {
         assert_eq!(warm, Some(([1.0, 0.5, 0.0], 2.0)));
         let mixed = lamp_fill(&[lamp([0.0, 0.0, 1.0], 1.0), lamp([1.0, 1.0, 1.0], 1.0)]);
         assert_eq!(mixed.map(|(colour, _)| colour), Some([0.5, 0.5, 1.0]));
+    }
+
+    #[test]
+    fn only_the_nearest_lamps_inside_reach_cast_shadows() {
+        let lamp = Entity::from_bits;
+        // A lamp every metre along a corridor, so more of them sit inside the
+        // 30 m reach than the cap allows and the cap is what decides.
+        let mut asked: Vec<(f32, Entity)> =
+            (0..40).map(|i| (i as f32, lamp(100 + i as u64))).collect();
+        // One lamp far beyond any room the player could be in.
+        asked.push((LAMP_SHADOW_REACH + 1.0, lamp(999)));
+        let chosen = lamps_to_shadow(asked, LAMP_SHADOWS_NEAR);
+        assert_eq!(chosen.len(), LAMP_SHADOWS_NEAR);
+        assert_eq!(chosen[0], lamp(100), "the nearest lamp comes first");
+        assert!(
+            !chosen.contains(&lamp(999)),
+            "a lamp out of reach is left dark"
+        );
+        assert!(
+            !chosen.contains(&lamp(100 + LAMP_SHADOWS_NEAR as u64)),
+            "one lamp past the cap is left without a shadow"
+        );
     }
 
     #[test]
