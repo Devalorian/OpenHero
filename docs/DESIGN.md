@@ -774,5 +774,69 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    early-level abilities from the game's data, against one encounter.
 5. **The whole Esseles**, then **the Black Talon** for the Empire side.
 
+### Where each slice stands
+
+The README gives each slice one short line. What those lines leave out is
+below, grouped by slice. The numbered work list above and
+`docs/REFERENCES.md` hold the longer arguments.
+
+**Walk the Republic ship.** Every `.gr2` model in a current install is
+version 5.3, and `fmt_swtor::gr2` reads all 133,111 of them. Before the
+reader handled 5.3, a current install loaded no geometry, no collision and
+no heads at all. Version 4.3 is still read for the tests, and `tor scan`
+runs the reader over every model. The collision keeps its triangles in a
+grid of 2 m cells, so a query tests only the triangles near it, which took
+the ship from 20.7 ms a frame to 2.4 ms. Parts whose material name ends in
+`_hidden` are the game's collision proxies and design blockouts. They are
+walked on but never drawn. Their placeholder texture reads "Converting",
+and it covered the bridge's back wall while they were drawn.
+
+**Meet the ship's droid.** On the Jedi Knight's ship, 9 of the 40 NPCs
+resolve to a real head. The ship demo's `face` check asks about Kira Carsen
+rather than T7, who is a droid and has no head slot. C2-N2 resolves to his
+own protocol-droid body. Most of the rest are droids, whose whole body is
+one creature model with no head slot at all. The area places 55 stages,
+among them all 9 Republic ship tour stages and 6 `pc_npccc_i_frame` stages.
+`./openhero --demo-ship` plays the introduction, and its camera framings
+were compared with a capture of the live game. The opening archway beat is
+`ship_droid_intro:CAM2` at 17.6 degrees, C2-N2's medium shot on the stairs
+is `CAM3` at 19.2 degrees, the over-the-shoulder player reaction is 21.0
+degrees with the compact Jedi Knight wheel, the conference room tour cut is
+`intercom_tour:CAM3` at 26.7 degrees, and Kira Carsen stands in the cockpit.
+Auto-framed shots (`OVER_THE_SHOULDER`, `CLOSE_UP`, `MEDIUM` and `TWO_SHOT`)
+follow BioWare's `cam.auto.2-0.over_the_shoulder` geometry. A line without a
+choice advances on its own, and a silent cinematic beat advances the same
+way. The compact dialogue wheel stays hidden until the last 0.85 seconds of
+a choice line, and Space skips ahead to the reaction shot and the wheel. The
+wheel shows the string table's own short paraphrases. `Fade to Black` and
+`Fade from Black` run where the timeline asks for them. Room lighting and
+the room's colour cubes follow the active cutscene camera, and they snap
+rather than blend across a hard room cut in a multi-room tour. Timed
+gestures come from each body type's own `.jba` clip folder, with 607
+protocol-droid dialogue clips for C2-N2 and the humanoid folders for
+everyone else. When the conversation closes, the actors return to where they
+stood. Open: blending so consecutive gestures crossfade instead of snapping
+back through the idle and layer over a standing posture, head look-at,
+camera pans across rooms inside one node, letterbox framing for unvoiced
+lines, the eye material's own shader settings ([verify] on screen), and
+companion gear beyond the base dressed record.
+
+**The player character.** The player wears a record's whole look in an
+area, skinned to its body type, and moves with that body type's idle,
+walk, run and backward clips. The README's viewer section describes the
+blend between those clips and the side steps built from the forward walk.
+Open: the skin and dye colours need a `[verify]` pass against real art,
+and the player's own appearance choices (§9) are still to come.
+
+**One fight on the Esseles.** The numbers, the formulas and the arena are
+recorded above under the combat item. What remains is the encounter's own
+plan, which is each NPC's hit points, stats and ability list from its
+records. The one open guess is which of a table's ten standard-damage keys
+an attacker reads, and that setting lives in
+`data/combat/standard_keys.txt`.
+
+**The whole Esseles, then the Black Talon.** Nothing is built for it yet.
+It sits on the four slices above.
+
 Development checks use generic props and numbers; screenshots of game
 content are never committed.
