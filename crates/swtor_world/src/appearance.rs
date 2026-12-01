@@ -490,7 +490,9 @@ pub fn look_dyes(install: &tor_vfs::Install, appearance: &Appearance) -> HashMap
         dyes.insert("hair".to_string(), dye);
     }
     if let Some(dye) = colour_dye(install, appearance, "eyecolor") {
-        dyes.insert("eyes".to_string(), dye);
+        // Palette 1 is the iris and palette 2 is the sclera. Passing the iris
+        // colour for both painted the whites of the eyes the iris colour.
+        dyes.insert("eyes".to_string(), (dye.0, [235, 232, 228]));
     }
     dyes
 }
