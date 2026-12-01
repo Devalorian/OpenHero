@@ -36,8 +36,9 @@ conversation prototypes; this install holds 10,537, so that figure is stale.
   without a crossfade.
 - `Equip Weapon` and `Hide Helmet` reach the viewer. The weapon pieces a look
   names in its `mainhand` and `offhand` slots follow the action. An `npc.`
-  record's equipment list also names a ranged item for each body type, and the
-  viewer draws that item's mesh in the right hand. The `face` slot is the
+  record's equipment list also names a melee item and a ranged item for each
+  body type, and the viewer draws the mesh each one names in the right hand.
+  The `face` slot is the
   helmet or mask, and the viewer puts those pieces on the head joint and hides
   them when a cutscene says so. A look with no `head` part keeps its helmet,
   because there is nothing underneath to show.
@@ -252,10 +253,24 @@ The rifle item `itm.npc.rifle.mtx22.a01_v02` names
 `mtx_weapon_rifle_mtx22_a01v02`, which finds
 `rifle_mtx22_a01_v02.gr2`. The blaster item `itm.npc.blaster.low01.a01_v01`
 names `blaster.low01.a01_v01`, which finds `blaster_low01_a01_v01.gr2`. The
-mesh hangs from `RightWeapon`, and its own material gives it its textures. A
-look whose entry has no ranged item, such as Revan's, draws no gun, and an
-`Equip Weapon` name that says melee leaves the gun sheathed. Melee items are
-not drawn yet.
+mesh hangs from `RightWeapon`, and its own material gives it its textures.
+The other field, `0x40000009f5129c77`, is the melee item, and the viewer reads
+it the same way. Revan's `itm.npc.quest.revan.revans_lightsaber` names
+`saber.high02.a01_v01`, which finds `saber_high02_a01_v01.gr2`, so a saber
+user now holds the hilt. The game draws a saber's blade itself, and the viewer
+does not draw the blade yet. No `_blade` model sits beside the hilt in the
+install.
+
+A record that names both weapons keeps the melee one in hand and the gun
+holstered. `Equip Weapon` chooses between them by the name it carries:
+`PRIMARY RANGED` and `cbtType_rifle` show the gun, and `PRIMARY MELEE`,
+`cbtType_lightsaber` and the blade names show the melee weapon. A bare `true`
+shows the melee weapon when the record gives one, and the gun otherwise. An
+`itm.npc.unarmed` placeholder names no model, so an unarmed entry draws
+nothing. The models do not share a long axis: the rifle and blaster lie along
+their local Y, and the saber and electrostaff along their local Z, so at least
+one kind needs a turn on the `RightWeapon` bone. That turn is not in the code
+yet.
 
 The `face` slot is the helmet or mask a look wears. Its index holds 723
 entries, with models named `face_gehelmet23…`, `face_bhhelmet38…`,
