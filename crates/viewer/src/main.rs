@@ -234,7 +234,6 @@ fn main() {
         Update,
         (
             watch_look_preview,
-            bind_skins,
             lip_sync.after(speak),
             animate_materials,
             sync_skyscene.after(sync),
@@ -243,6 +242,15 @@ fn main() {
             update_character_rim.after(sync),
         ),
     )
+    // A body's pieces carry joint attributes from the moment they are spawned,
+    // so the pipeline that draws them is the skinned one. Until [`bind_skins`]
+    // gives a piece its joints, the mesh instance has no skin and is handed
+    // the model-only bind group, which the skinned pipeline rejects: wgpu
+    // reports a validation error and Bevy ends the app. A body built in
+    // `Update` (the options screen's player model, an area's NPCs) must
+    // therefore be bound before that same frame is drawn. PostUpdate runs
+    // after every spawn in Update and before the render world extracts.
+    .add_systems(PostUpdate, bind_skins)
     .add_systems(Update, report_environment)
     .add_systems(FixedUpdate, step);
     if let Some(path) = shot {
