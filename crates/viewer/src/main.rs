@@ -70,6 +70,7 @@ use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::input::{ButtonState, keyboard::KeyboardInput};
+use bevy::light::NotShadowCaster;
 use bevy::light::cluster::{ClusterConfig, ClusterFarZMode, ClusterZConfig, GlobalClusterSettings};
 use bevy::pbr::{DistanceFog, FogFalloff, ScreenSpaceAmbientOcclusion};
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
@@ -2548,8 +2549,17 @@ fn attach_outfit(
     let mut skinned = Vec::new();
     for part in parts {
         for piece in part.pieces {
+            // A character does not cast a lamp's shadow. A lamp's shadow map
+            // covers a whole room, so on a face a centimetre of skin is a few
+            // texels and the hair's own shadow lands on the cheek as blotches.
+            // The game's characters are lit by its baked light, with no
+            // dynamic shadow of their own, so they look closer this way too.
             let drawn = commands
-                .spawn((Mesh3d(piece.mesh), MeshMaterial3d(piece.material)))
+                .spawn((
+                    Mesh3d(piece.mesh),
+                    MeshMaterial3d(piece.material),
+                    NotShadowCaster,
+                ))
                 .id();
             match piece.skin {
                 // A skinned piece's vertices are placed on the whole body,
