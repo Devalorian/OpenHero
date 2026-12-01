@@ -90,6 +90,8 @@ use swtor_world::occlusion::{Box3, Occluder, Occlusion, Sight, View};
 use viewer::options::{KEYBOARD, Menu, Nav, Outcome, PAD, SubtitleStyle, bound};
 use viewer::*;
 
+#[cfg(feature = "flash_hud")]
+mod flash;
 mod hud;
 
 fn main() {
@@ -245,6 +247,9 @@ fn main() {
     )
     .add_systems(Update, report_environment)
     .add_systems(FixedUpdate, step);
+    #[cfg(feature = "flash_hud")]
+    app.add_plugins(flash::FlashHudPlugin)
+        .configure_sets(Update, flash::FlashSet.after(hud));
     if let Some(path) = shot {
         let at = std::env::var("OPENHERO_SHOT_FRAME")
             .ok()
@@ -3598,7 +3603,14 @@ impl ActiveGesture {
         time: f32,
         looping: bool,
     ) -> Self {
-        Self { clip, bone_map, time, weight: 0.0, looping, held: 0.0 }
+        Self {
+            clip,
+            bone_map,
+            time,
+            weight: 0.0,
+            looping,
+            held: 0.0,
+        }
     }
 }
 
@@ -5203,7 +5215,10 @@ mod gait_tests {
             anim.step(0.05);
         }
         let g = anim.gesture.as_ref().unwrap();
-        assert!((g.weight - 1.0).abs() < 1e-4, "held gesture must keep full weight");
+        assert!(
+            (g.weight - 1.0).abs() < 1e-4,
+            "held gesture must keep full weight"
+        );
         for _ in 0..((GESTURE_HOLD_SECS + GESTURE_RELEASE_SECS) / 0.05) as usize + 2 {
             anim.step(0.05);
         }
@@ -8426,6 +8441,42 @@ fn short_name(name: &str) -> String {
         .to_string()
 }
 
+/// The player and the target, as SWTOR's own HUD shows them.
+#[cfg(feature = "flash_hud")]
+fn flash_feed(g: &Game) -> flash::Feed {
+    let w = &g.world;
+    let Some(me) = w.unit(PLAYER) else {
+        return flash::Feed::default();
+    };
+    let unit = |u: &sim::Unit, distance: Option<f64>| flash::Unit {
+        sim_id: u.id.0 as u64,
+        name: unit_name(u),
+        level: 1,
+        hp: (u.hp as f64 / 100.0).round(),
+        max_hp: (u.max_hp as f64 / 100.0).round(),
+        resource: (u.resource.current as f64 / 100.0).round(),
+        max_resource: (u.resource.max as f64 / 100.0).round(),
+        npc: u.id != PLAYER,
+        // An empty string reaches the HUD as null, which it prints; a space
+        // leaves the line blank until the viewer knows the class.
+        class: if u.hostile {
+            "Enemy".into()
+        } else {
+            " ".into()
+        },
+        distance,
+    };
+    let target = me
+        .target
+        .and_then(|t| w.unit(t))
+        .filter(|t| t.alive())
+        .map(|t| unit(t, Some(f64::from(hud::distance(me.position, t.position)))));
+    flash::Feed {
+        player: Some(unit(me, None)),
+        target,
+    }
+}
+
 fn unit_name(u: &sim::Unit) -> String {
     if u.id == PLAYER {
         "You".into()
@@ -8679,8 +8730,16 @@ fn hud(
     mut colour: Query<(&hud::Part, &mut TextColor)>,
     mut fonts: Query<(&hud::Part, &mut TextFont)>,
     mut reticle: Query<&mut Visibility, (With<Reticle>, Without<hud::Part>)>,
+    #[cfg(feature = "flash_hud")] feed: Option<ResMut<flash::Feed>>,
 ) {
     let g = &*game;
+    #[cfg(feature = "flash_hud")]
+    if let Some(mut feed) = feed {
+        let next = flash_feed(g);
+        if *feed != next {
+            *feed = next;
+        }
+    }
     hud::apply(
         &build_hud(g, picker.as_deref()),
         &mut text,

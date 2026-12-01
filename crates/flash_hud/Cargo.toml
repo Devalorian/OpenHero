@@ -1,0 +1,18 @@
+[package]
+name = "flash_hud"
+description = "SWTOR's own interface movies, run in Ruffle and fed by the game."
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+fmt_swtor.workspace = true
+tor_vfs.workspace = true
+miniz_oxide.workspace = true
+futures = "0.3"
+ruffle_core = { path = "../../third_party/ruffle/core", features = ["default_font"] }
+ruffle_render_wgpu = { path = "../../third_party/ruffle/render/wgpu" }
+
+[dev-dependencies]
+image.workspace = true

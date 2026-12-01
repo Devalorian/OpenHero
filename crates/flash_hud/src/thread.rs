@@ -1,0 +1,180 @@
+//! The HUD on a thread of its own.
+//!
+//! The HUD's ActionScript costs about 20 ms a movie frame, and drawing it and
+//! reading it back costs 15 to 45 ms at 1920 by 1080. Neither may hold up the
+//! game's frame, so the HUD runs here at its own pace. The host sends it
+//! events and window sizes, and takes the newest finished frame whenever it
+//! draws. A frame the host never took is simply replaced by the next one.
+
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::{FlashHud, Stage, Value};
+
+/// One drawn HUD frame: straight RGBA rows.
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    /// Counts up by one for each frame drawn.
+    pub number: u64,
+}
+
+enum Command {
+    Invoke(String, Vec<Value>),
+    Resize(u32, u32),
+    Stop,
+}
+
+/// What the host keeps: a way to send, and the slot the newest frame lands in.
+pub struct HudThread {
+    commands: Sender<Command>,
+    latest: Arc<Mutex<Option<Frame>>>,
+    status: Arc<Mutex<Status>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// How the HUD thread is doing, for the host's log and debug text.
+#[derive(Debug, Clone, Default)]
+pub struct Status {
+    pub ready: bool,
+    pub failed: Option<String>,
+    /// The mean cost of the last second of work, in milliseconds.
+    pub tick_ms: f32,
+    pub render_ms: f32,
+}
+
+/// The longest wait between two drawn frames when nothing asks for more:
+/// about 30 frames a second.
+const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+
+impl HudThread {
+    /// Start the HUD. `open` runs on the new thread and opens the install
+    /// there, because the HUD's player cannot move between threads.
+    pub fn start(
+        open: impl FnOnce() -> Result<tor_vfs::Install, String> + Send + 'static,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let (commands, receiver) = channel();
+        let latest = Arc::new(Mutex::new(None));
+        let status = Arc::new(Mutex::new(Status::default()));
+        let (slot, report) = (latest.clone(), status.clone());
+        let handle = std::thread::Builder::new()
+            .name("flash hud".into())
+            .spawn(move || {
+                let hud = open().and_then(|install| FlashHud::new(install, width, height));
+                match hud {
+                    Ok(hud) => run(hud, receiver, slot, report),
+                    Err(error) => {
+                        eprintln!("flash hud: {error}");
+                        if let Ok(mut s) = report.lock() {
+                            s.failed = Some(error);
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            commands,
+            latest,
+            status,
+            handle,
+        }
+    }
+
+    /// Send one game event, such as `setCharacterHealth`.
+    pub fn invoke(&self, name: &str, args: Vec<Value>) {
+        let _ = self.commands.send(Command::Invoke(name.to_string(), args));
+    }
+
+    /// Lay the HUD out for a new window size.
+    pub fn resize(&self, width: u32, height: u32) {
+        let _ = self.commands.send(Command::Resize(width, height));
+    }
+
+    /// The newest frame, if one was drawn since the last call.
+    pub fn take_frame(&self) -> Option<Frame> {
+        self.latest.lock().ok()?.take()
+    }
+
+    pub fn status(&self) -> Status {
+        self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for HudThread {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Stop);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run(
+    mut hud: FlashHud,
+    commands: Receiver<Command>,
+    latest: Arc<Mutex<Option<Frame>>>,
+    status: Arc<Mutex<Status>>,
+) {
+    let mut last_tick = Instant::now();
+    let mut last_frame = Instant::now() - FRAME_INTERVAL;
+    let mut number = 0u64;
+    let (mut tick_total, mut render_total, mut ticks, mut renders) =
+        (Duration::ZERO, Duration::ZERO, 0u32, 0u32);
+    let mut window_start = Instant::now();
+    loop {
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Invoke(name, args)) => hud.invoke(&name, args),
+                Ok(Command::Resize(w, h)) => hud.resize(w, h),
+                Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+
+        let now = Instant::now();
+        // A long stall, such as a debugger pause, is not replayed in full.
+        let dt = (now - last_tick).min(Duration::from_millis(250));
+        last_tick = now;
+        hud.tick(dt);
+        tick_total += now.elapsed();
+        ticks += 1;
+
+        if hud.stage() == Stage::Ready && last_frame.elapsed() >= FRAME_INTERVAL {
+            let started = Instant::now();
+            if let Some((width, height, rgba)) = hud.render() {
+                number += 1;
+                if let Ok(mut slot) = latest.lock() {
+                    *slot = Some(Frame {
+                        width,
+                        height,
+                        rgba,
+                        number,
+                    });
+                }
+            }
+            render_total += started.elapsed();
+            renders += 1;
+            last_frame = Instant::now();
+        }
+
+        if window_start.elapsed() >= Duration::from_secs(1) {
+            if let Ok(mut s) = status.lock() {
+                s.ready = hud.stage() == Stage::Ready;
+                s.tick_ms = tick_total.as_secs_f32() * 1000.0 / ticks.max(1) as f32;
+                s.render_ms = render_total.as_secs_f32() * 1000.0 / renders.max(1) as f32;
+            }
+            (tick_total, render_total, ticks, renders) = (Duration::ZERO, Duration::ZERO, 0, 0);
+            window_start = Instant::now();
+        }
+
+        // Sleep until the next movie frame is due, at most a frame interval.
+        let wait = hud.time_til_next_frame().min(FRAME_INTERVAL);
+        if wait > Duration::from_millis(1) {
+            std::thread::sleep(wait);
+        }
+    }
+}
