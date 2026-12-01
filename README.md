@@ -34,10 +34,17 @@ where an ability's facts come from, and which of them are ours, in
 ## Status
 
 Early. The archive reader, input, cameras, targeting, the rotation helper and
-a deterministic combat simulation are in place and tested, along with
-readers for the game's models, skeletons, animation clips, areas and game
-data. A viewer runs them all on placeholder shapes, and can also show
-models, areas and animation clips from your own install.
+a deterministic combat simulation are in place and tested. Readers for the
+game's models, skeletons, animation clips, areas and game data are in as
+well. The viewer plays them. The Republic ship is lit by its own room
+profiles, and the lamps placed in it light their rooms. Characters wear
+their records' looks, and cloth moves on their hair and skirts. A
+conversation plays on the game's stage cameras with voice, lip sync and
+gestures that crossfade, and the area's music comes from the install's own
+sound banks. Set `OPENHERO_FLASH_HUD` and the game's own HUD program runs
+over the view as well, in Ruffle, with every window where the game's GUI
+profile puts it. A model, an area or a clip from your install can still be
+shown on its own.
 
 ### Milestones
 
@@ -54,17 +61,17 @@ eye, such as a palette's colours or the direction a placement is turned,
 carries a `[verify]` note and stays out of the count until someone has
 looked at it.
 
-Together the fifteen slices come to 21%.
+Together the fifteen slices come to 23%.
 
-`████░░░░░░░░░░░░░░░░`
+`█████░░░░░░░░░░░░░░░`
 
 | # | Milestone | Progress | Where it stands |
 |---|---|---|---|
-| 1 | **Walk the Republic ship** | `██████████████████░░` 90% | The ship loads from your install and you can walk it, with every prop in its own material and every model read in the game's current format. Still to do: `[verify]` the colours and the capsule's numbers against the game, a sky outside the windows, and terrain later. |
-| 2 | **Meet the ship's droid** | `███████████████████░` 95% | C2-N2's introduction plays with the game's own stage cameras, dialogue wheel, voice and lip sync, and `--demo-ship` runs it. Still to do: blending one gesture into the next, head look-at, camera pans across rooms, and companion gear. |
-| 3 | **The player character** | `███████████░░░░░░░░░` 55% | A dressed player wears a record's whole look from your install and plays its body type's idle and walk clips, blended as it moves. Still to do: `[verify]` the skin and dye colours, and the player's own appearance choices. |
+| 1 | **Walk the Republic ship** | `██████████████████░░` 92% | The ship loads from your install and you can walk it, with every prop in its own material, every model read in the game's current format, and each room lit by its own profile. The placed lamps light their rooms and the nearest of them throw shadows. Still to do: `[verify]` the colours, the lighting and the capsule's numbers against the game, a sky outside the windows, and terrain later. |
+| 2 | **Meet the ship's droid** | `███████████████████░` 97% | C2-N2's introduction plays with the game's own stage cameras, dialogue wheel, voice and lip sync, and `--demo-ship` runs it. Consecutive gestures crossfade, the head follows whoever speaks, and a camera pan eases across a room. Still to do: letterbox framing for unvoiced lines and companion gear. |
+| 3 | **The player character** | `████████████░░░░░░░░` 58% | A dressed player wears a record's whole look from your install, with its skin, hair and eye colours, and plays its body type's idle, walk, run and backward clips, blended as it moves. Cloth moves on its hair and skirt. Still to do: `[verify]` the skin, dye, hair and eye colours, and the player's own appearance choices. |
 | 4 | **One fight on the Esseles** | `██████░░░░░░░░░░░░░░` 30% | A fight resolves. The damage and healing tables, a character's bonus damage, the alacrity tiers, damage over time and threat are read, and the arena posts an area's own spawners as combatants. The fight's outcome is slice 6, so the two slices never count the same work. |
-| 5 | **The interface** | `████░░░░░░░░░░░░░░░░` 20% | The bars, the options screen, the dialogue wheel, the subtitles and the area picker are in. Still to do: the player's and target's frames, the cast bar and its interrupt window, timed buffs, the character sheet, the inventory, the journal and the map, with every element's place kept as data. |
+| 5 | **The interface** | `█████████░░░░░░░░░░░` 45% | The bars, the options screen, the dialogue wheel, the subtitles and the area picker are in. Set `OPENHERO_FLASH_HUD` and the game's own HUD program runs in place of the viewer's combat panels, drawing the player and target frames where the game's GUI profile puts them. Still to do: portraits and ability icons, the game's own font, the class line and levels, and the data behind casts, buffs, the character sheet, the inventory, the journal and the map. |
 | 6 | **One fight that ends** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. It is the rest of slice 4's scope: each combatant's hit points, stats and abilities from its own records, the standard-damage key settled against one tooltip, and a fight that can be lost. |
 | 7 | **A mission that advances** | `██░░░░░░░░░░░░░░░░░░` 10% | The mission reader holds branches, steps and tasks, worked out on the ship droid's quest. Still to do: a mission read into the journal, a kill that completes a step, and a conversation's start node following the mission's state. |
 | 8 | **Gear and the character sheet** | `██░░░░░░░░░░░░░░░░░░` 10% | The stat sheet turns ratings into bonus damage, healing and the level 50 and 75 curves. Still to do: items read from the install, equip slots, credits, a vendor, and worn gear feeding the sheet. |
@@ -76,7 +83,7 @@ Together the fifteen slices come to 21%.
 | 14 | **Companions and groups** | `█░░░░░░░░░░░░░░░░░░░` 5% | Companion records are read from the install and each wears its dressed base look. Still to do: a companion that follows, fights and wears gear, and the group side of combat. |
 | 15 | **The rest of the game** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. |
 
-The next piece is slice 5, the interface, because a fight and a gear screen both need somewhere to be read and clicked. After it comes slice 6, the encounter's own plan, which is an NPC's hit points, stats and ability list read from its records. The arena already posts a fight's combatants from an area's own spawners. The standard damage and healing tables, a character's bonus damage and healing, the alacrity tiers, damage over time and threat are all read. The one open guess is which standard-damage key an attacker uses, and that is a setting to check against a single tooltip.
+The piece in hand is slice 5, the interface, because a fight and a gear screen both need somewhere to be read and clicked. Its first half runs the game's own HUD program, and the rest is the data behind its windows and the art inside them. After it comes slice 6, the encounter's own plan, which is an NPC's hit points, stats and ability list read from its records. The arena already posts a fight's combatants from an area's own spawners. The standard damage and healing tables, a character's bonus damage and healing, the alacrity tiers, damage over time and threat are all read. The one open guess is which standard-damage key an attacker uses, and that is a setting to check against a single tooltip.
 
 | Classic camera, tab target | Action camera, reticle target |
 |---|---|
@@ -431,6 +438,7 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_DEMO_SHIP=1` | The same as `--demo-ship`. |
 | `OPENHERO_PRESET` | The preset file to read, instead of the named demo's own. `tor probe` reads it too. |
 | `OPENHERO_AREA` | An area id to assemble from the install. Without it the viewer opens on the area picker ([Choosing a map](#choosing-a-map)). |
+| `OPENHERO_FLASH_HUD` | Set it (to any value) and the game's own HUD program runs over the view in place of the viewer's combat panels, with its movies and texture sheets read from the install. |
 | `OPENHERO_CNV` | A conversation to start. `OPENHERO_CNV_TEXT=1` shows its lines' text and speakers, and `OPENHERO_QUEST_STEP=<n>` puts the saved quests at step n first. |
 | `OPENHERO_CLASS` | The class an NPC's records are read for (a Jedi Knight by default). |
 | `OPENHERO_APPEARANCE` | An `npc.…` or `npp.…` record whose look the stand-in beside the mannequin wears. |

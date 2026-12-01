@@ -865,7 +865,10 @@ grid of 2 m cells, so a query tests only the triangles near it, which took
 the ship from 20.7 ms a frame to 2.4 ms. Parts whose material name ends in
 `_hidden` are the game's collision proxies and design blockouts. They are
 walked on but never drawn. Their placeholder texture reads "Converting",
-and it covered the bridge's back wall while they were drawn.
+and it covered the bridge's back wall while they were drawn. Each room takes
+the light profile and colour cube its area names, the ship's exposure is
+matched to a capture of the game, and the lamps placed in it light their
+rooms from their own fixtures, the nearest ones throwing shadows.
 
 **Meet the ship's droid.** On the Jedi Knight's ship, 9 of the 40 NPCs
 resolve to a real head. The ship demo's `face` check asks about Kira Carsen
@@ -891,9 +894,10 @@ rather than blend across a hard room cut in a multi-room tour. Timed
 gestures come from each body type's own `.jba` clip folder, with 607
 protocol-droid dialogue clips for C2-N2 and the humanoid folders for
 everyone else. When the conversation closes, the actors return to where they
-stood. Open: blending so consecutive gestures crossfade instead of snapping
-back through the idle and layer over a standing posture, head look-at,
-camera pans across rooms inside one node, letterbox framing for unvoiced
+stood. Consecutive gestures crossfade instead of snapping back through the
+idle, a queued clip waits for the active one to finish, a posture can layer
+under a gesture, and the head turns smoothly to the speaker or the listener.
+A camera pan eases within one node. Open: letterbox framing for unvoiced
 lines, the eye material's own shader settings ([verify] on screen), and
 companion gear beyond the base dressed record.
 
@@ -901,8 +905,10 @@ companion gear beyond the base dressed record.
 area, skinned to its body type, and moves with that body type's idle,
 walk, run and backward clips. The README's viewer section describes the
 blend between those clips and the side steps built from the forward walk.
-Open: the skin and dye colours need a `[verify]` pass against real art,
-and the player's own appearance choices (§9) are still to come.
+The record's skin, hair and eye colours are read from the colour tables
+beside the art indexes, and the hair and skirt are simulated as cloth.
+Open: the skin, dye, hair and eye colours need a `[verify]` pass against
+real art, and the player's own appearance choices (§9) are still to come.
 
 **One fight on the Esseles.** The numbers, the formulas and the arena are
 recorded above under the combat item, and a fight resolves between the
@@ -913,10 +919,24 @@ outcome, which is slice 6 below.
 screen draws it, so the bars, the casting enemy's name and the refusal
 messages are tested without a window. The options screen reads and writes
 profiles as text, the dialogue wheel has six bearings and a compact form,
-and the subtitles have their own style settings. Open: the player's and the
-target's frames, the cast bar's interrupt window, buffs with their time
-left, the character sheet, the inventory, the journal and the map, and the
-element positions as data.
+and the subtitles have their own style settings.
+
+The game's own HUD now runs over the view when `OPENHERO_FLASH_HUD` is set.
+Its Scaleform program is called `ui_hud` and it loads 42 smaller movies.
+`flash_hud` serves each movie from `/resources/gfx/gfx_production/`, cuts
+the regions it uses out of its `bwa_uitexture_<n>.dds` sheets and converts
+it to a plain Flash file, answers the program's calls for the 164 interface
+colours, the `str/gui` strings and the number formats, then replays the
+default GUI profile, which places every window. Ruffle, trimmed in
+`third_party/ruffle`, plays it on a thread of its own, about 13 ms a step
+and 13 ms a drawn frame at 2240 by 1260. The viewer sends the player and the
+target as the game's own events, and only when they change. When the HUD
+runs, the viewer's own combat panels hide; conversations, menus and the
+area picker stay the viewer's own.
+
+Open: portraits and ability icons, SWTOR's own font in place of Ruffle's
+fallback, the class line (it reads `null`) and levels, and the data behind
+casts, buffs, the character sheet, the inventory, the journal and the map.
 
 **One fight that ends.** The standard damage and healing tables, a
 character's bonus damage and healing, the alacrity tiers, damage over time,
