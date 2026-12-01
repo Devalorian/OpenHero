@@ -702,6 +702,67 @@ Agreed next work, in order (what the first vertical slices need first):
    `hud::Model` already is, so the screen is tested without a window and
    only the widgets themselves need a display.
 
+5. **Movement, animation and combat you can see.** A fight has no body
+   behind it yet. When the player uses an ability, lands a hit or kills an
+   enemy, the viewer writes a line to its log, and no attack, hit reaction
+   or death plays. This item gives the sim's events a body. It comes in
+   four parts, and the first part is groundwork for the other three.
+
+   **Part 0: a survey of the install's clips.** Every later part depends on
+   which clips the game has, so no clip is chosen from memory. `tor clips`
+   sorts a body type's clips by kind. The kinds are movement, combat
+   stance, weapon draw and sheathe, jump, turn in place, hit reaction,
+   knockdown and get-up, death, and ability clips. The report also names
+   each kind it found no clip for. `tor motions` is run on a real install,
+   and the first motions in the motions file are bound from what it
+   prints. The result is a table of which clip plays for each state, kept
+   beside the motions file.
+
+   **Part 1: a character animation driver.** Character animation moves out
+   of the viewer into one state machine in `swtor_world`, so it is tested
+   without a window. The driver has four layers. The movement layer plays
+   idle, walking, running, jumping, falling and turning. The full-body
+   action layer plays an ability, a hit reaction, a knockdown or a death,
+   and it replaces the movement layer while it plays. The upper-body layer
+   plays an instant ability over the legs while the character moves. The
+   pose layer holds the weapon stance, with one set of clips for an empty
+   hand and one set for each kind of weapon. The sim's events (used, hit,
+   staggered and died) become requests to the driver, and the viewer only
+   applies the pose the driver returns. The sim keeps owning a character's
+   position. A clip that moves its root, such as a charge or a leap, has
+   that movement taken out, and the sim moves the character instead, so
+   the sim stays deterministic.
+
+   **Part 2: movement.** The game's jump start, air and landing clips
+   follow the capsule's state, and a walk off a ledge plays the falling
+   clip. A character plays start and stop clips. It turns in place when
+   the classic camera turns it while it stands still. Each walk and run
+   clip's stride is measured, and the character's speed matches it so the
+   feet do not slide, unless a game record gives the speed. While a weapon
+   is drawn, the character uses the combat idle, walk and run clips.
+   Drawing and sheathing the weapon play their own clips, and a lightsaber
+   ignites as it is drawn. Enemies that the sim's brain moves use the same
+   capsule collision and the same blend. A straight-line approach is enough
+   for the first fights. A navigation mesh waits until an enemy is seen to
+   get stuck. Foot placement on slopes and stairs comes last.
+
+   **Part 3: visible combat.** Each ability plays the animation its own
+   record names, through the motions file. A cast loops its clip while the
+   cast bar fills, and a channel loops its clip for as long as it lasts.
+   Damage lands on the clip's strike rather than on the button press. The
+   game's own timing is looked for in the ability record before any number
+   is chosen ([verify]). The target flinches on a hit, and it plays a parry
+   or a dodge when it defends. A dying character plays the game's own death
+   clip. The ragdoll crate is not used for deaths for now. A ranged attack
+   fires a visible bolt from the weapon's muzzle point.
+
+   Each part is checked without a window where it can be, through the
+   driver's tests and `tor clips`. Where a part needs an eye, it is checked
+   with headless screenshots and short clip captures. A fight that can be
+   lost is slice 6, and it is not part of this item. The block pose, the
+   stagger clip and the dodge roll of the action style (§7) come after
+   slice 6.
+
 Done: the `.gr2` reader (checked on real skeletons and weapon models and
 drawn in the viewer); the GOM reader (every object and field decoded).
 
