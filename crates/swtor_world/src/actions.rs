@@ -1,0 +1,161 @@
+//! What an ability plays on the bodies involved, read from the install.
+//!
+//! The chain has three links, and each one is the game's own data:
+//!
+//! 1. The ability record names its effect scripts (`epp.…`,
+//!    [`fmt_swtor::gom::epp::ability_scripts`]).
+//! 2. Each script asks the caster to play an action, and asks the target to
+//!    play a reaction on one of the script's triggers
+//!    ([`fmt_swtor::gom::epp`]).
+//! 3. The body type's action table turns each action name into a clip and
+//!    its flags ([`fmt_swtor::aam`]). Humanoids share one table,
+//!    [`HUMANOID_ACTIONS`].
+//!
+//! An action whose table entry names a network state but no clip is
+//! reported with its state, because the networks are not read yet.
+
+use fmt_swtor::aam::{self, Action, ActionTable};
+use fmt_swtor::gom::epp::{self, Who};
+
+use crate::catalog::PrototypeCatalog;
+
+/// The action table every humanoid body type uses. Each body type's
+/// character spec names it (`AnimMetadataFqn=anim\humanoid\am_humanoid.xml`).
+pub const HUMANOID_ACTIONS: &str = "/resources/anim/humanoid/am_humanoid.xml";
+
+/// Reads an action table from the install.
+pub fn table(install: &tor_vfs::Install, path: &str) -> Result<ActionTable, String> {
+    let bytes = match install.read(path) {
+        Some(Ok(bytes)) => bytes,
+        Some(Err(e)) => return Err(format!("{path}: {e}")),
+        None => return Err(format!("{path}: not in the install")),
+    };
+    aam::read(&bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+/// One action an ability's script plays, joined to the table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Played {
+    /// The action's name, as the script writes it.
+    pub action: String,
+    pub who: Who,
+    /// True for an overlay reaction such as damage.
+    pub overlay: bool,
+    /// The script trigger that starts it, or `None` at the start.
+    pub trigger: Option<u32>,
+    /// The table's entry, when the table has one.
+    pub entry: Option<Action>,
+}
+
+impl Played {
+    /// The clip the action plays, when the table names one.
+    pub fn clip(&self) -> Option<&str> {
+        self.entry.as_ref().and_then(|e| e.clip.as_deref())
+    }
+}
+
+/// One script and what it plays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptPlays {
+    pub script: String,
+    /// What went wrong reading the script, if anything.
+    pub error: Option<String>,
+    pub played: Vec<Played>,
+}
+
+/// What each of `scripts` plays, resolved through `table`. `weapon` picks
+/// between copies of an action that differ by weapon (`Saber`, `Pistol`).
+pub fn plays(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    scripts: &[String],
+    table: &ActionTable,
+    weapon: Option<&str>,
+) -> Vec<ScriptPlays> {
+    scripts
+        .iter()
+        .map(|name| match catalog.fields_by_name(install, name) {
+            Ok(fields) => ScriptPlays {
+                script: name.clone(),
+                error: None,
+                played: join(&epp::read(&fields.fields), table, weapon),
+            },
+            Err(e) => ScriptPlays {
+                script: name.clone(),
+                error: Some(e),
+                played: vec![],
+            },
+        })
+        .collect()
+}
+
+/// Joins a script's actions to the table's entries.
+pub fn join(script: &epp::Script, table: &ActionTable, weapon: Option<&str>) -> Vec<Played> {
+    script
+        .actions
+        .iter()
+        .map(|a| Played {
+            action: a.action.clone(),
+            who: a.who,
+            overlay: a.overlay,
+            trigger: a.trigger,
+            entry: table.find(&a.action, weapon).cloned(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fmt_swtor::gom::epp::PlayAction;
+
+    #[test]
+    fn joins_a_scripts_actions_to_their_clips() {
+        let table = aam::read(
+            b"<?xml version=\"1.0\"?><aam><actions>
+                <action name=\"swing\" animName=\"test_swing\" fullBody=\"\" />
+                <action name=\"Hurt\" ><sa path=\"Damage|Normal\" /></action>
+              </actions></aam>",
+        )
+        .unwrap();
+        let script = epp::Script {
+            actions: vec![
+                PlayAction {
+                    action: "swing".into(),
+                    overlay: false,
+                    who: Who::Caster,
+                    step: 1,
+                    trigger: None,
+                    float_87: None,
+                },
+                PlayAction {
+                    action: "hurt".into(),
+                    overlay: true,
+                    who: Who::Target,
+                    step: 3,
+                    trigger: Some(12),
+                    float_87: None,
+                },
+                PlayAction {
+                    action: "missing".into(),
+                    overlay: false,
+                    who: Who::Caster,
+                    step: 2,
+                    trigger: None,
+                    float_87: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let played = join(&script, &table, None);
+        assert_eq!(played[0].clip(), Some("test_swing"));
+        assert!(played[0].entry.as_ref().unwrap().full_body);
+        assert_eq!(played[1].clip(), None);
+        assert_eq!(
+            played[1].entry.as_ref().unwrap().state.as_deref(),
+            Some("Damage|Normal")
+        );
+        assert_eq!(played[1].trigger, Some(12));
+        assert!(played[2].entry.is_none());
+    }
+}

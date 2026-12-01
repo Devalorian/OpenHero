@@ -38,6 +38,9 @@ pub struct Ability {
     /// Its healing actions, once an action type is known to heal
     /// ([`known::ActionKinds`]): empty while none is, rather than guessed.
     pub heal: Vec<Damage>,
+    /// The effect scripts (`epp.…`) it runs, in the order its record lists
+    /// them. [`crate::actions`] reads what each one plays.
+    pub scripts: Vec<String>,
 }
 
 impl Ability {
@@ -57,6 +60,7 @@ impl Ability {
             numbers: known::Ability::from_fields(fields),
             damage: effects.damage,
             heal: effects.heal,
+            scripts: fmt_swtor::gom::epp::ability_scripts(&fields.fields),
         }
     }
 

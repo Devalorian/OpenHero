@@ -1,0 +1,324 @@
+//! Effect scripts (`epp.…` records): what an ability does to the bodies
+//! involved, step by step.
+//!
+//! An ability record names the effect scripts it runs by their full names
+//! (`epp.jedi_knight.leg_slash.leg_slash_real`). A script is a list of
+//! steps. Each step holds commands, and one kind of command asks a body to
+//! play an action from the action table (`crate::aam`). The other kinds
+//! start particle effects, sounds and so on, which this reader keeps only
+//! as their kind and strings.
+//!
+//! Step 1 runs when the script starts. The script's trigger map then says
+//! which later steps run on which trigger. Trigger 0 starts steps at once.
+//! The other trigger numbers are not known yet. They are not the action
+//! table's clip event ids: Leg Slash starts its damage reaction on trigger
+//! 17, which is a footstep sound in the table's event list, and Precision
+//! Slash starts its reactions on trigger 12. The ids were read from those
+//! two Jedi Knight scripts:
+//!
+//! - The steps are the list in field `0x4000_0000_e9ae_6b7a`. Each step's
+//!   commands are the list in `0x4000_0006_efa6_aed2`.
+//! - The trigger map is `0x4000_0000_e9ae_6b74`. Its keys are trigger
+//!   numbers and its values are lists of step numbers, counted from 1.
+//! - A command's kind is the enum in `0x4000_0006_efa6_aecb`. Kind 5 plays
+//!   an action. Its string map (`…aeda`) holds the action name under key 11
+//!   or under key 12. Key 12 names an overlay reaction, such as
+//!   `overlayCritDamage`. Its int map (`…aed8`) holds 1 under key 13 when
+//!   the caster plays it and 0 when the target does ([verify] on more
+//!   scripts). Its float map (`…aed7`) holds a number under key 87 whose
+//!   meaning is not known yet (0.57 and 0.17 in the two scripts read).
+
+use super::fields::{Field, Value};
+
+/// The field holding a script's steps.
+pub const STEPS: u64 = 0x4000_0000_e9ae_6b7a;
+/// The field holding a script's trigger map (event id to step numbers).
+pub const TRIGGERS: u64 = 0x4000_0000_e9ae_6b74;
+/// A step's command list.
+pub const COMMANDS: u64 = 0x4000_0006_efa6_aed2;
+/// A command's kind.
+pub const COMMAND_KIND: u64 = 0x4000_0006_efa6_aecb;
+/// A command's float, int, string and bool maps.
+pub const COMMAND_FLOATS: u64 = 0x4000_0006_efa6_aed7;
+pub const COMMAND_INTS: u64 = 0x4000_0006_efa6_aed8;
+pub const COMMAND_STRINGS: u64 = 0x4000_0006_efa6_aeda;
+
+/// The command kind that plays an action.
+pub const PLAY_ACTION: i64 = 5;
+/// The string key of an action a body plays outright.
+pub const KEY_ACTION: i64 = 11;
+/// The string key of an overlay reaction (damage, critical damage).
+pub const KEY_OVERLAY: i64 = 12;
+/// The int key that says who plays the action.
+pub const KEY_WHO: i64 = 13;
+
+/// An ability record's field that lists the effect scripts it runs. It is a
+/// map of small numbers to objects, and each object holds the script's
+/// name in [`SCRIPT_NAME`].
+pub const ABILITY_SCRIPTS: u64 = 0x4000_0002_f5e6_dc5c;
+pub const SCRIPT_NAME: u64 = 0x4000_0002_f5e6_dc5a;
+
+/// Who plays an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Who {
+    Caster,
+    Target,
+}
+
+/// One action a script asks a body to play.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayAction {
+    /// The action's name in the action table.
+    pub action: String,
+    /// True for an overlay reaction (string key 12), false for an action
+    /// played outright (string key 11).
+    pub overlay: bool,
+    pub who: Who,
+    /// The step it sits in, counted from 1.
+    pub step: usize,
+    /// The trigger number that starts its step, or `None` for step 1,
+    /// which runs at the start. Only trigger 0 is known: it also means at
+    /// the start.
+    pub trigger: Option<u32>,
+    /// The number under float key 87, when the command has one.
+    pub float_87: Option<f32>,
+}
+
+/// What an effect script plays, in step order.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Script {
+    pub actions: Vec<PlayAction>,
+    /// The trigger map: trigger number and the step numbers it starts.
+    pub triggers: Vec<(u32, Vec<usize>)>,
+    /// How many steps the script has.
+    pub steps: usize,
+}
+
+impl Script {
+    /// The actions the caster plays.
+    pub fn caster_actions(&self) -> impl Iterator<Item = &PlayAction> {
+        self.actions.iter().filter(|a| a.who == Who::Caster)
+    }
+
+    /// The actions the target plays.
+    pub fn target_actions(&self) -> impl Iterator<Item = &PlayAction> {
+        self.actions.iter().filter(|a| a.who == Who::Target)
+    }
+
+    /// The trigger that starts step `step`, if any.
+    pub fn trigger_of(&self, step: usize) -> Option<u32> {
+        self.triggers
+            .iter()
+            .find(|(_, steps)| steps.contains(&step))
+            .map(|(event, _)| *event)
+    }
+}
+
+fn field(fields: &[Field], id: u64) -> Option<&Value> {
+    fields.iter().find(|f| f.id == id).map(|f| &f.value)
+}
+
+fn key(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(k) | Value::Enum(k) => Some(*k),
+        _ => None,
+    }
+}
+
+fn map_get<'a>(fields: &'a [Field], id: u64, k: i64) -> Option<&'a Value> {
+    match field(fields, id) {
+        Some(Value::Map(entries)) => entries
+            .iter()
+            .find(|(mk, _)| key(mk) == Some(k))
+            .map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+/// Reads a script's fields.
+pub fn read(fields: &[Field]) -> Script {
+    let mut script = Script::default();
+    if let Some(Value::Map(entries)) = field(fields, TRIGGERS) {
+        for (k, v) in entries {
+            let (Some(trigger), Value::List(steps)) = (key(k), v) else {
+                continue;
+            };
+            let steps: Vec<usize> = steps
+                .iter()
+                .filter_map(key)
+                .filter_map(|s| usize::try_from(s).ok())
+                .collect();
+            if let Ok(trigger) = u32::try_from(trigger) {
+                script.triggers.push((trigger, steps));
+            }
+        }
+    }
+    let Some(Value::List(steps)) = field(fields, STEPS) else {
+        return script;
+    };
+    script.steps = steps.len();
+    for (at, step) in steps.iter().enumerate() {
+        let number = at + 1;
+        let Value::Object(step_fields) = step else {
+            continue;
+        };
+        let Some(Value::List(commands)) = field(step_fields, COMMANDS) else {
+            continue;
+        };
+        for command in commands {
+            let Value::Object(c) = command else {
+                continue;
+            };
+            if field(c, COMMAND_KIND).and_then(key) != Some(PLAY_ACTION) {
+                continue;
+            }
+            let text = |k| match map_get(c, COMMAND_STRINGS, k) {
+                Some(Value::Str(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                _ => None,
+            };
+            let (action, overlay) = match (text(KEY_ACTION), text(KEY_OVERLAY)) {
+                (Some(a), _) => (a, false),
+                (None, Some(o)) => (o, true),
+                (None, None) => continue,
+            };
+            let who = match map_get(c, COMMAND_INTS, KEY_WHO).and_then(key) {
+                Some(0) => Who::Target,
+                _ => Who::Caster,
+            };
+            let float_87 = match map_get(c, COMMAND_FLOATS, 87) {
+                Some(Value::Float(x)) => Some(*x),
+                _ => None,
+            };
+            script.actions.push(PlayAction {
+                action,
+                overlay,
+                who,
+                step: number,
+                trigger: None,
+                float_87,
+            });
+        }
+    }
+    let triggers = script.triggers.clone();
+    for action in &mut script.actions {
+        action.trigger = triggers
+            .iter()
+            .find(|(_, steps)| steps.contains(&action.step))
+            .map(|(trigger, _)| *trigger);
+    }
+    script
+}
+
+/// The effect scripts an ability record names, in the order of their keys.
+/// The same name can also appear in the ability's actions; it is listed once.
+pub fn ability_scripts(fields: &[Field]) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(Value::Map(entries)) = field(fields, ABILITY_SCRIPTS) {
+        let mut entries: Vec<&(Value, Value)> = entries.iter().collect();
+        entries.sort_by_key(|(k, _)| key(k).unwrap_or(i64::MAX));
+        for (_, v) in entries {
+            if let Value::Object(inner) = v
+                && let Some(Value::Str(name)) = field(inner, SCRIPT_NAME)
+                && !name.is_empty()
+                && !out.contains(name)
+            {
+                out.push(name.clone());
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(id: u64, value: Value) -> Field {
+        Field { id, kind: 0, value }
+    }
+
+    fn command(kind: i64, strings: Vec<(i64, &str)>, who: Option<i64>, f87: Option<f32>) -> Value {
+        let mut fields = vec![
+            f(COMMAND_KIND, Value::Enum(kind)),
+            f(
+                COMMAND_STRINGS,
+                Value::Map(
+                    strings
+                        .into_iter()
+                        .map(|(k, s)| (Value::Enum(k), Value::Str(s.into())))
+                        .collect(),
+                ),
+            ),
+        ];
+        if let Some(who) = who {
+            fields.push(f(
+                COMMAND_INTS,
+                Value::Map(vec![(Value::Enum(KEY_WHO), Value::Int(who))]),
+            ));
+        }
+        if let Some(x) = f87 {
+            fields.push(f(
+                COMMAND_FLOATS,
+                Value::Map(vec![(Value::Enum(87), Value::Float(x))]),
+            ));
+        }
+        Value::Object(fields)
+    }
+
+    fn step(commands: Vec<Value>) -> Value {
+        Value::Object(vec![f(COMMANDS, Value::List(commands))])
+    }
+
+    #[test]
+    fn reads_who_plays_what_and_on_which_trigger() {
+        let fields = vec![
+            f(
+                TRIGGERS,
+                Value::Map(vec![
+                    (Value::Int(0), Value::List(vec![Value::Int(2)])),
+                    (Value::Int(12), Value::List(vec![Value::Int(3)])),
+                ]),
+            ),
+            f(
+                STEPS,
+                Value::List(vec![
+                    step(vec![
+                        command(10, vec![], None, None),
+                        command(5, vec![(11, "swing_one"), (12, "")], Some(1), Some(0.5)),
+                    ]),
+                    step(vec![command(6, vec![(21, "a_sound")], None, None)]),
+                    step(vec![command(5, vec![(12, "hurtOverlay")], Some(0), None)]),
+                ]),
+            ),
+        ];
+        let s = read(&fields);
+        assert_eq!(s.steps, 3);
+        assert_eq!(s.actions.len(), 2);
+        let swing = &s.actions[0];
+        assert_eq!(
+            (swing.action.as_str(), swing.overlay, swing.who, swing.step),
+            ("swing_one", false, Who::Caster, 1)
+        );
+        assert_eq!(swing.trigger, None);
+        assert_eq!(swing.float_87, Some(0.5));
+        let hurt = s.target_actions().next().unwrap();
+        assert_eq!(hurt.action, "hurtOverlay");
+        assert!(hurt.overlay);
+        assert_eq!(hurt.trigger, Some(12));
+        assert_eq!(s.trigger_of(2), Some(0));
+    }
+
+    #[test]
+    fn lists_an_abilitys_scripts_once_in_key_order() {
+        let script = |name: &str| Value::Object(vec![f(SCRIPT_NAME, Value::Str(name.into()))]);
+        let fields = vec![f(
+            ABILITY_SCRIPTS,
+            Value::Map(vec![
+                (Value::Int(2), script("epp.b")),
+                (Value::Int(1), script("epp.a")),
+                (Value::Int(3), script("epp.a")),
+            ]),
+        )];
+        assert_eq!(ability_scripts(&fields), vec!["epp.a", "epp.b"]);
+    }
+}

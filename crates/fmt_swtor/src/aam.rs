@@ -1,0 +1,422 @@
+//! The action table (`.aam`): the names an effect script asks a body to
+//! play, and what each name plays.
+//!
+//! An ability's effect script (`epp.…`) never names a clip. It asks the
+//! character to play an action, such as `SaberSpecial1Attack1` or
+//! `cb_consular_saber_strike_3`, and asks the target to play a reaction such
+//! as `OverlayDamage`. The action table turns each name into something the
+//! animation system can play. It is an XML file whose root element is
+//! `<aam>`, and the humanoid table holds about 6,600 actions.
+//!
+//! - Most actions name their clip outright in `animName`. The table's own
+//!   comment calls these "AutoGen" actions, and their state path starts
+//!   with `AutoGen|`.
+//! - The rest name a state in one of the animation networks
+//!   (`CombatSaber|Action|Special|Attack|Sp1`), sometimes with an input the
+//!   network reads (`ActionType` 1 to 8). The networks are binary and are
+//!   not read yet, so those actions have a state path but no clip.
+//! - An action can appear more than once under the same name, each time
+//!   with conditions on the character's inputs (`Weapon` is `Saber`,
+//!   `Posture` is `Posture_Upright`). The table keeps every copy.
+//! - The flags come from the table's own comment. `fullBody` plays the
+//!   action over the whole body instead of only the upper body. `locked`
+//!   stops the character from moving while it plays. `ambient` loops it.
+//!
+//! The `<events>` section names the event ids that clips fire while they
+//! play. Id 12 is `right_weapon_hit`, which is the moment a melee strike
+//! lands. Where a clip keeps its events is not known yet.
+//!
+//! Some actions name neither a clip nor a state. They send a request
+//! instead (`<rq request="OverlayAction" />`) with an input that picks the
+//! reaction (`OverlayActionType` = `Crit`). Damage reactions work this way.
+
+use crate::mat::{Element, MatError, read_xml};
+
+/// The table's defaults, from its `<header>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Header {
+    /// Seconds an action takes to blend in when it names no time itself.
+    pub blend_in: f32,
+    /// Seconds an action takes to blend out when it names no time itself.
+    pub blend_out: f32,
+    /// The bone mask an action plays on unless it is full body (`upperbody`).
+    pub default_mask: String,
+}
+
+impl Default for Header {
+    fn default() -> Self {
+        Header {
+            blend_in: 0.2,
+            blend_out: 0.4,
+            default_mask: "upperbody".into(),
+        }
+    }
+}
+
+/// One condition on a character's inputs, as the table writes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Condition {
+    /// The input's name (`Weapon`, `Posture`, `BrainState`).
+    pub input: String,
+    /// The value the input must have (`Saber`, `Posture_Upright`).
+    pub value: String,
+    /// True when the condition sits inside a `<not>`.
+    pub negated: bool,
+}
+
+/// One action the table defines.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Action {
+    /// The name an effect script asks for.
+    pub name: String,
+    /// The clip the action plays, when the table names it.
+    pub clip: Option<String>,
+    /// The network state the action activates (`AutoGen|animation4`,
+    /// `CombatSaber|Action|Special|Attack|Sp1`).
+    pub state: Option<String>,
+    /// Which part of the animation system plays it (`actionProvider`).
+    pub provider: String,
+    /// Plays over the whole body instead of the upper body alone.
+    pub full_body: bool,
+    /// The character cannot move while it plays.
+    pub locked: bool,
+    /// The action loops until something else replaces it.
+    pub ambient: bool,
+    /// Ends any looping action that is already playing.
+    pub ends_ambient: bool,
+    /// Seconds to blend in, when the action names its own time.
+    pub blend_in: Option<f32>,
+    /// Seconds to blend out, when the action names its own time.
+    pub blend_out: Option<f32>,
+    /// The request the action sends instead of naming a state
+    /// (`OverlayAction`), when it sends one.
+    pub request: Option<String>,
+    /// A named bone mask, when the action names one.
+    pub mask: Option<String>,
+    /// The inputs the action sets on the network while it plays
+    /// (`ActionType` = `3`).
+    pub inputs: Vec<(String, String)>,
+    /// Every input condition written under the action, flattened. The
+    /// table combines them with `and`, `or` and `not`; the flat list is
+    /// enough to tell copies of one action apart by weapon or posture.
+    pub conditions: Vec<Condition>,
+}
+
+impl Action {
+    /// The value a condition asks of `input`, when one asks for a value and
+    /// is not negated.
+    pub fn requires(&self, input: &str) -> Option<&str> {
+        self.conditions
+            .iter()
+            .find(|c| !c.negated && c.input.eq_ignore_ascii_case(input))
+            .map(|c| c.value.as_str())
+    }
+}
+
+/// A clip event the table names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub id: u32,
+    pub name: String,
+}
+
+/// The event id a melee strike fires when it lands.
+pub const RIGHT_WEAPON_HIT: u32 = 12;
+
+/// A whole action table.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ActionTable {
+    pub header: Header,
+    /// Every action, in the order the table writes them.
+    pub actions: Vec<Action>,
+    /// The clip events by id.
+    pub events: Vec<Event>,
+    /// The animation network files the table names, without duplicates.
+    pub networks: Vec<String>,
+}
+
+impl ActionTable {
+    /// Every copy of the action called `name`, matched without regard to
+    /// case. Effect scripts write some names in a different case from the
+    /// table (`overlayCritDamage` against `OverlayCritDamage`).
+    pub fn all(&self, name: &str) -> impl Iterator<Item = &Action> {
+        self.actions
+            .iter()
+            .filter(move |a| a.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The first copy of `name` whose weapon condition matches `weapon`, or
+    /// that has no weapon condition, else the first copy of all.
+    pub fn find(&self, name: &str, weapon: Option<&str>) -> Option<&Action> {
+        let copies: Vec<&Action> = self.all(name).collect();
+        if let Some(weapon) = weapon {
+            let fits = copies.iter().find(|a| {
+                a.requires("Weapon")
+                    .is_some_and(|w| w.eq_ignore_ascii_case(weapon))
+            });
+            if let Some(action) = fits {
+                return Some(action);
+            }
+        }
+        copies
+            .iter()
+            .find(|a| a.requires("Weapon").is_none())
+            .or(copies.first())
+            .copied()
+    }
+
+    /// The name of the event with id `id`.
+    pub fn event_name(&self, id: u32) -> Option<&str> {
+        self.events
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.name.as_str())
+    }
+}
+
+/// Whether `bytes` look like an action table: XML whose root is `<aam>`.
+/// Only the first kilobyte is looked at, past the table's leading comment.
+pub fn is_action_table(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(4096)];
+    let text = String::from_utf8_lossy(head);
+    text.trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with("<?xml")
+        && text.contains("<aam>")
+}
+
+/// Reads an action table.
+pub fn read(bytes: &[u8]) -> Result<ActionTable, MatError> {
+    let text = std::str::from_utf8(bytes).map_err(|e| MatError(format!("not UTF-8: {e}")))?;
+    let root = read_xml(text)?;
+    if !root.name.eq_ignore_ascii_case("aam") {
+        return Err(MatError(format!("the root is <{}>, not <aam>", root.name)));
+    }
+    let mut table = ActionTable::default();
+    if let Some(header) = root.child("header") {
+        if let Some(v) = number(header.attribute("blendInTime")) {
+            table.header.blend_in = v;
+        }
+        if let Some(v) = number(header.attribute("blendOutTime")) {
+            table.header.blend_out = v;
+        }
+        if let Some(mask) = header.attribute("DefaultMask") {
+            table.header.default_mask = mask.to_string();
+        }
+    }
+    if let Some(events) = root.child("events") {
+        for evt in events.children.iter().filter(|e| e.name == "evt") {
+            if let (Some(name), Some(id)) = (
+                evt.attribute("name"),
+                evt.attribute("id").and_then(|v| v.trim().parse().ok()),
+            ) {
+                table.events.push(Event {
+                    id,
+                    name: name.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(networks) = root.child("networks") {
+        let mut found = Vec::new();
+        collect_fqns(networks, &mut found);
+        for fqn in found {
+            if !fqn.is_empty() && !table.networks.contains(&fqn) {
+                table.networks.push(fqn);
+            }
+        }
+    }
+    if let Some(actions) = root.child("actions") {
+        for element in actions.children.iter().filter(|e| e.name == "action") {
+            table.actions.push(action(element));
+        }
+    }
+    Ok(table)
+}
+
+fn action(element: &Element) -> Action {
+    let flag = |name: &str| element.attribute(name).is_some();
+    // `ambient` is a boolean when it has a value; present and empty means on.
+    let ambient = match element.attribute("ambient") {
+        None => false,
+        Some(v) => !v.trim().eq_ignore_ascii_case("false"),
+    };
+    let mut out = Action {
+        name: element.attribute("name").unwrap_or_default().to_string(),
+        clip: element
+            .attribute("animName")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        provider: element
+            .attribute("actionProvider")
+            .unwrap_or_default()
+            .to_string(),
+        full_body: flag("fullBody"),
+        locked: flag("locked"),
+        ambient,
+        ends_ambient: flag("ambientTerminator"),
+        blend_in: number(
+            element
+                .attribute("blendInTime")
+                .or(element.attribute("blendIn")),
+        ),
+        blend_out: number(element.attribute("blendOutTime")),
+        mask: element
+            .attribute("mask")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        ..Action::default()
+    };
+    for child in &element.children {
+        match child.name.as_str() {
+            "sa" => {
+                if out.state.is_none() {
+                    out.state = child.attribute("path").map(str::to_string);
+                }
+            }
+            "rq" => {
+                if out.request.is_none() {
+                    out.request = child.attribute("request").map(str::to_string);
+                }
+            }
+            "in" => {
+                if let (Some(name), Some(value)) =
+                    (child.attribute("name"), child.attribute("value"))
+                {
+                    out.inputs.push((name.to_string(), value.to_string()));
+                }
+            }
+            "conditions" => collect_conditions(child, false, &mut out.conditions),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn collect_conditions(element: &Element, negated: bool, out: &mut Vec<Condition>) {
+    for child in &element.children {
+        match child.name.as_str() {
+            "input" => {
+                if let (Some(input), Some(value)) =
+                    (child.attribute("name"), child.attribute("value"))
+                {
+                    out.push(Condition {
+                        input: input.to_string(),
+                        value: value.to_string(),
+                        negated,
+                    });
+                }
+            }
+            "not" => collect_conditions(child, !negated, out),
+            _ => collect_conditions(child, negated, out),
+        }
+    }
+}
+
+fn collect_fqns(element: &Element, out: &mut Vec<String>) {
+    for child in &element.children {
+        if let Some(fqn) = child.attribute("fqn") {
+            out.push(fqn.trim().to_string());
+        }
+        collect_fqns(child, out);
+    }
+}
+
+fn number(value: Option<&str>) -> Option<f32> {
+    value.and_then(|v| v.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A made-up table in the shape of the game's, with no game content.
+    const TABLE: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<!-- a leading comment, as the real table has -->
+<aam>
+  <header blendInTime=\"0.25\" blendOutTime=\"0.5\" DefaultMask=\"upperbody\" />
+  <networks>
+    <symbolic name=\"loco\" switchType=\"loco\">
+      <literal fqn=\"net_a.mph\" />
+      <literal fqn=\"\" />
+    </symbolic>
+    <symbolic name=\"other\"><literal fqn=\"net_a.mph\" /><literal fqn=\"net_b.mph\" /></symbolic>
+  </networks>
+  <events>
+    <evt name=\"*BEGIN\" id=\"0\" />
+    <evt name=\"right_weapon_hit\" id=\"12\"><rq request=\"X\" /></evt>
+  </events>
+  <actions>
+    <action name=\"swing_one\" duration=\"\" actionProvider=\"p\" animName=\"test_swing_1\" blendInTime=\"0.1\">
+      <sa path=\"AutoGen|animation1\" />
+    </action>
+    <action name=\"Chop\" duration=\"\" fullBody=\"\" locked=\"\" actionProvider=\"q\">
+      <in name=\"ActionType\" value=\"3\" />
+      <conditions><and><input name=\"Weapon\" value=\"Saber\" /><not><input name=\"BrainState\" value=\"Dead\" /></not></and></conditions>
+      <sa path=\"Combat|Chop\" />
+    </action>
+    <action name=\"Chop\" duration=\"\" actionProvider=\"q\">
+      <conditions><input name=\"Weapon\" value=\"Pistol\" /></conditions>
+      <sa path=\"Combat|ChopPistol\" />
+    </action>
+    <action name=\"Crit\"><in name=\"OverlayActionType\" value=\"Crit\" /><rq request=\"OverlayAction\" /></action>
+    <action name=\"Loop\" ambient=\"\" ambientTerminator=\"\" animName=\"test_loop\" mask=\"lowerbody\" />
+    <action name=\"NotLoop\" ambient=\"false\" animName=\"x\" />
+  </actions>
+</aam>";
+
+    #[test]
+    fn reads_the_header_events_and_networks() {
+        let t = read(TABLE.as_bytes()).unwrap();
+        assert_eq!(t.header.blend_in, 0.25);
+        assert_eq!(t.header.blend_out, 0.5);
+        assert_eq!(t.event_name(RIGHT_WEAPON_HIT), Some("right_weapon_hit"));
+        assert_eq!(t.networks, vec!["net_a.mph", "net_b.mph"]);
+        assert!(is_action_table(TABLE.as_bytes()));
+        assert!(!is_action_table(b"<?xml version=\"1.0\"?><Material/>"));
+    }
+
+    #[test]
+    fn reads_an_actions_clip_flags_and_conditions() {
+        let t = read(TABLE.as_bytes()).unwrap();
+        let swing = t.find("SWING_ONE", None).unwrap();
+        assert_eq!(swing.clip.as_deref(), Some("test_swing_1"));
+        assert_eq!(swing.state.as_deref(), Some("AutoGen|animation1"));
+        assert_eq!(swing.blend_in, Some(0.1));
+        assert!(!swing.full_body && !swing.locked && !swing.ambient);
+
+        let chop = t.find("Chop", Some("saber")).unwrap();
+        assert!(chop.full_body && chop.locked);
+        assert_eq!(chop.clip, None);
+        assert_eq!(chop.inputs, vec![("ActionType".into(), "3".into())]);
+        assert_eq!(chop.requires("Weapon"), Some("Saber"));
+        assert_eq!(
+            chop.requires("BrainState"),
+            None,
+            "a negated condition is not a requirement"
+        );
+
+        let pistol = t.find("Chop", Some("Pistol")).unwrap();
+        assert_eq!(pistol.state.as_deref(), Some("Combat|ChopPistol"));
+        assert_eq!(t.all("chop").count(), 2);
+
+        let looping = t.find("Loop", None).unwrap();
+        assert!(looping.ambient && looping.ends_ambient);
+        assert_eq!(looping.mask.as_deref(), Some("lowerbody"));
+        assert!(!t.find("NotLoop", None).unwrap().ambient);
+
+        let crit = t.find("Crit", None).unwrap();
+        assert_eq!(crit.request.as_deref(), Some("OverlayAction"));
+        assert_eq!(
+            crit.inputs,
+            vec![("OverlayActionType".into(), "Crit".into())]
+        );
+    }
+
+    #[test]
+    fn refuses_a_document_that_is_not_a_table() {
+        assert!(read(b"<?xml version=\"1.0\"?><Material/>").is_err());
+    }
+}

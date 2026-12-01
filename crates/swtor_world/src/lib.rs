@@ -4,6 +4,7 @@
 //! so a report and a running game agree on what the files say.
 
 pub mod abilities;
+pub mod actions;
 pub mod appearance;
 pub mod arealist;
 pub mod areas;

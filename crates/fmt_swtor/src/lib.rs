@@ -22,6 +22,7 @@
 //! | `clo` | cloth files (`OLCB`): the particle bones a hair or skirt moves on | rest places, parents, strands |
 
 // Readers written: no game data needed to build or test.
+pub mod aam;
 pub mod acb;
 pub mod amx;
 pub mod appearance;
