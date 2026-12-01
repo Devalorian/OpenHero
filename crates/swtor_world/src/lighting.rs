@@ -1,0 +1,801 @@
+//! An area's own light rig, read from the settings text its `area.dat`
+//! carries: each room's static light model, its front, side and back light
+//! colours, how strong they are, and where the key light stands.
+//!
+//! Section 3 of an `area.dat` is a list of room profiles. Each one is a name
+//! and a blob that reads
+//!
+//! ```text
+//! ~0|34|23|diffuse_bloom_intensity|1|0|15|static_light_front|8|#1,1,1,1|
+//! ```
+//!
+//! so after a tilde and two numbers that are not needed to read it, a key
+//! comes as its length and its text, then its value as its length and its
+//! text, over and over. `tor lights <area id>` prints the whole text.
+//!
+//! A room's `static_light_model` says how the game lights it. `three_point`
+//! rooms are lit by the three colour entries below, with the key light at
+//! `light_azimuth` and `light_polar`. `textured` rooms are shaded by the
+//! baked ramp their `illumination_map` names, and their polar points past the
+//! horizon because no sun stands in the room. Nothing here guesses a light:
+//! a profile with no entry answers `None` and leaves the choice to the
+//! caller.
+
+use std::collections::BTreeMap;
+
+use fmt_swtor::area::{self, Area};
+use tor_vfs::Install;
+
+use crate::materials::Files;
+use crate::spawners::GR2_TO_METRES;
+
+/// One room's settings: the room's name and every key its blob holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub name: String,
+    values: BTreeMap<String, String>,
+}
+
+impl Profile {
+    /// One profile from its name and its setting blob. A blob that does not
+    /// open with the tilde marker is not one.
+    pub fn read(name: &str, blob: &str) -> Option<Profile> {
+        let rest = blob.trim().strip_prefix('~')?;
+        let mut tokens = rest.split('|');
+        tokens.next()?; // the marker's own two numbers
+        tokens.next()?;
+        let mut values = BTreeMap::new();
+        while let (Some(key_len), Some(key), Some(value_len), Some(value)) =
+            (tokens.next(), tokens.next(), tokens.next(), tokens.next())
+        {
+            if key_len.is_empty() || key.is_empty() {
+                break;
+            }
+            let _ = value_len;
+            values.insert(key.to_string(), value.to_string());
+        }
+        if values.is_empty() {
+            None
+        } else {
+            Some(Profile {
+                name: name.to_string(),
+                values,
+            })
+        }
+    }
+
+    /// One setting as it is written.
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.values.get(key).map(String::as_str)
+    }
+
+    /// One setting as a number.
+    pub fn number(&self, key: &str) -> Option<f32> {
+        self.text(key)?.trim().parse().ok()
+    }
+
+    /// One setting as true or false.
+    pub fn flag(&self, key: &str) -> Option<bool> {
+        match self.text(key)?.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// One setting as a colour, written `#r,g,b,a` or `#r,g,b`. The alpha is
+    /// dropped, because a light's colour is its red, green and blue.
+    pub fn colour(&self, key: &str) -> Option<[f32; 3]> {
+        let body = self.text(key)?.trim().strip_prefix('#')?;
+        let mut parts = body.split(',');
+        let mut channel = || parts.next()?.trim().parse::<f32>().ok();
+        Some([channel()?, channel()?, channel()?])
+    }
+}
+
+/// Every room profile an `area.dat` holds, in file order.
+pub fn profiles_of(bytes: &[u8]) -> Result<Vec<Profile>, String> {
+    let section = area::section(bytes, 3).map_err(|error| error.to_string())?;
+    let mut out = Vec::new();
+    let mut name: Option<&str> = None;
+    for text in &area::texts(section) {
+        if text.starts_with('~') {
+            if let Some(name) = name.take() {
+                if let Some(profile) = Profile::read(name, text) {
+                    out.push(profile);
+                }
+            }
+        } else {
+            name = Some(text);
+        }
+    }
+    Ok(out)
+}
+
+/// The profile a room's own name asks for, ignoring case.
+pub fn named<'a>(profiles: &'a [Profile], name: &str) -> Option<&'a Profile> {
+    profiles
+        .iter()
+        .find(|profile| profile.name.eq_ignore_ascii_case(name.trim()))
+}
+
+/// What one room's profile says lights it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lighting {
+    pub profile: String,
+    /// `three_point` for a room lit by the colours below, `textured` for one
+    /// shaded by its baked illumination ramp.
+    pub model: String,
+    pub front: [f32; 3],
+    pub side: [f32; 3],
+    pub back: [f32; 3],
+    /// `static_light_intensity`, the scale on all three colours.
+    pub intensity: f32,
+    /// `rimlight_intensity`, the scale on the colour behind the subject.
+    pub rim: f32,
+    /// Degrees, measured from +x towards +y.
+    pub azimuth: f32,
+    /// Degrees, measured from straight up. Past 90 the light stands below the
+    /// horizon, which is how an interior says it has no sun.
+    pub polar: f32,
+    pub shadows: bool,
+    pub outdoor: bool,
+    /// The baked ramp a `textured` room is shaded by, as the profile names
+    /// it. Not read yet.
+    pub illumination_map: Option<String>,
+    /// The cubemap the room reflects, as the profile names it. Not read yet.
+    pub environment_map: Option<String>,
+}
+
+impl Lighting {
+    /// A profile's lighting, with the game's own defaults where it is
+    /// silent: a white front light, a half-white side, no back light and a
+    /// strength of one.
+    pub fn of(profile: &Profile) -> Lighting {
+        Lighting {
+            profile: profile.name.clone(),
+            model: profile
+                .text("static_light_model")
+                .unwrap_or("textured")
+                .to_string(),
+            front: profile.colour("static_light_front").unwrap_or([1.0; 3]),
+            side: profile.colour("static_light_side").unwrap_or([0.5; 3]),
+            back: profile.colour("static_light_back").unwrap_or([0.0; 3]),
+            intensity: profile.number("static_light_intensity").unwrap_or(1.0),
+            rim: profile.number("rimlight_intensity").unwrap_or(1.0),
+            azimuth: profile.number("light_azimuth").unwrap_or(0.0),
+            polar: profile.number("light_polar").unwrap_or(90.0),
+            shadows: profile.flag("cast_directional_shadows").unwrap_or(false),
+            outdoor: profile.flag("is_outdoor").unwrap_or(false),
+            illumination_map: non_empty(profile.text("illumination_map")),
+            environment_map: non_empty(profile.text("environment_map")),
+        }
+    }
+
+    /// Whether the room is lit by the three colours rather than by its baked
+    /// ramp.
+    pub fn three_point(&self) -> bool {
+        self.model.eq_ignore_ascii_case("three_point")
+    }
+
+    /// The direction towards the key light, in the game's axes (x right, y
+    /// forward, z up), from the polar angle off straight up and the azimuth
+    /// off +x.
+    pub fn toward(&self) -> [f32; 3] {
+        let polar = self.polar.to_radians();
+        let azimuth = self.azimuth.to_radians();
+        [
+            polar.sin() * azimuth.cos(),
+            polar.sin() * azimuth.sin(),
+            polar.cos(),
+        ]
+    }
+}
+
+/// The asset a light instance places. Every lamp in the ship points at this
+/// one file; the instance's own properties say what the light is.
+pub const LIGHT_ASSET: &str = "\\engine\\light.lit";
+
+/// The property ids a `.lit` instance carries: its colour, its strength, the
+/// light ramp it shines with and the curve its light falls off along.
+pub const LAMP_COLOUR: u32 = 0xa67a_e663;
+pub const LAMP_INTENSITY: u32 = 0xbc68_cff3;
+pub const LAMP_PROFILE: u32 = 0x429c_878a;
+pub const LAMP_FALLOFF: u32 = 0x3b92_d7b4;
+pub const LAMP_LENS: u32 = 0x6c84_a1cd;
+
+/// One light placed in a room, as its instance names it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lamp {
+    pub room: String,
+    /// Metres, in the game's axes (x right, y forward, z up): the same scale
+    /// the placed models use.
+    pub position: [f32; 3],
+    /// The instance's own colour, or white when it names none.
+    pub colour: [f32; 3],
+    /// The lamp's strength, a plain multiplier written as text.
+    pub intensity: f32,
+    /// The light ramp the lamp shines with, as `art/lights/...`.
+    pub profile: Option<String>,
+    /// The curve its light falls off along, as `art/lights/...`.
+    pub falloff: Option<String>,
+    /// The lens art its glow is drawn with, when it names one.
+    pub lens: Option<String>,
+}
+
+impl Lamp {
+    /// The lamp one instance places, or `None` when the instance does not
+    /// place a light at all.
+    pub fn of(room: &str, asset: &str, instance: &area::Instance) -> Option<Lamp> {
+        if !asset.to_ascii_lowercase().ends_with(".lit") {
+            return None;
+        }
+        let position = instance.position()?.map(|value| value * GR2_TO_METRES);
+        Some(Lamp {
+            room: room.to_string(),
+            position,
+            colour: match prop(instance, LAMP_COLOUR) {
+                Some(area::Prop::Vec4(colour)) => [colour[0], colour[1], colour[2]],
+                Some(area::Prop::Vec3(colour)) => *colour,
+                _ => [1.0; 3],
+            },
+            intensity: match prop(instance, LAMP_INTENSITY) {
+                Some(area::Prop::Str(text)) => text.trim().parse().unwrap_or(1.0),
+                Some(area::Prop::Int(value)) => *value as f32,
+                Some(area::Prop::Long(value)) => *value as f32,
+                _ => 1.0,
+            },
+            profile: text_prop(instance, LAMP_PROFILE),
+            falloff: text_prop(instance, LAMP_FALLOFF),
+            lens: text_prop(instance, LAMP_LENS),
+        })
+    }
+}
+
+fn prop<'a>(instance: &'a area::Instance, id: u32) -> Option<&'a area::Prop> {
+    instance
+        .props
+        .iter()
+        .find(|(key, _)| *key == id)
+        .map(|(_, value)| value)
+}
+
+fn text_prop(instance: &area::Instance, id: u32) -> Option<String> {
+    match prop(instance, id) {
+        Some(area::Prop::Str(text)) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        _ => None,
+    }
+}
+
+/// Every light an area's rooms place, in room order.
+pub fn lamps(files: &dyn Files, area_id: &str) -> Result<Vec<Lamp>, String> {
+    let base = format!("/resources/world/areas/{area_id}");
+    let bytes = files
+        .read(&format!("{base}/area.dat"))
+        .ok_or("area.dat is not in the install")?
+        .map_err(|error| error)?;
+    let area = area::read_area(&bytes).map_err(|error| error.to_string())?;
+    let mut out = Vec::new();
+    for room in &area.rooms {
+        let Some(Ok(bytes)) = files.read(&format!("{base}/{room}.dat")) else {
+            continue;
+        };
+        let Ok(instances) = area::read_room(&bytes) else {
+            continue;
+        };
+        for instance in &instances {
+            let Some(asset) = area.asset(instance.asset) else {
+                continue;
+            };
+            if let Some(lamp) = Lamp::of(room, asset, instance) {
+                out.push(lamp);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The install path an art name points at, as a texture: `art\lights\x` and
+/// `art/lights/x` both become `/resources/art/lights/x.dds`.
+pub fn art_texture(name: &str) -> String {
+    let trimmed = name
+        .trim()
+        .trim_start_matches(['/', '\\'])
+        .replace('\\', "/");
+    let trimmed = trimmed.strip_suffix(".dds").unwrap_or(&trimmed);
+    format!("/resources/{trimmed}.dds")
+}
+
+/// The colours along a light ramp, from its darkest end to its brightest.
+///
+/// A ramp is a 32 by 2 texture in the game's art, named `art/lights/...`
+/// with no extension. Both rows hold the same gradient on every ramp that
+/// was checked. The ship's interior ramp runs from a dark blue to a lighter
+/// one, and `fill_warm_space` from black to a warm grey.
+pub fn ramp(files: &dyn Files, name: &str) -> Result<Vec<[f32; 3]>, String> {
+    let path = art_texture(name);
+    let bytes = files
+        .read(&path)
+        .ok_or_else(|| format!("{path}: not in the install"))?
+        .map_err(|error| error)?;
+    let image = fmt_swtor::dds::read(&bytes)?;
+    Ok(image
+        .rgba
+        .chunks_exact(4)
+        .take(image.width as usize)
+        .map(|pixel| {
+            [
+                f32::from(pixel[0]) / 255.0,
+                f32::from(pixel[1]) / 255.0,
+                f32::from(pixel[2]) / 255.0,
+            ]
+        })
+        .collect())
+}
+
+/// The six faces of the cubemap a room's `environment_map` names, its first
+/// mip each, packed as one buffer in the order a cubemap is addressed
+/// (+x, -x, +y, -y, +z, -z), with the size of one face.
+pub fn environment_faces(files: &dyn Files, name: &str) -> Result<(u32, Vec<u8>), String> {
+    let path = art_texture(name);
+    let bytes = files
+        .read(&path)
+        .ok_or_else(|| format!("{path}: not in the install"))?
+        .map_err(|error| error)?;
+    if fmt_swtor::dds::faces(&bytes)? != 6 {
+        return Err(format!("{path}: not a cubemap"));
+    }
+    let mut out = Vec::new();
+    let mut size = 0;
+    for face in 0..6 {
+        let image = fmt_swtor::dds::read_face(&bytes, face)?;
+        if image.width != image.height {
+            return Err(format!("{path}: a face is not square"));
+        }
+        if size == 0 {
+            size = image.width;
+        } else if size != image.width {
+            return Err(format!("{path}: its faces differ in size"));
+        }
+        out.extend_from_slice(&image.rgba);
+    }
+    Ok((size, out))
+}
+
+fn non_empty(text: Option<&str>) -> Option<String> {
+    text.map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+/// The lighting of the room a player arrives in.
+///
+/// `named` picks a profile by its room name instead, which is how one room's
+/// light can be tried without walking there. A room whose placed props
+/// surround the arrival point wins; otherwise the nearest room with a
+/// profile does, and failing that the first profile in the file.
+pub fn of_area(install: &Install, area_id: &str, named: Option<&str>) -> Result<Lighting, String> {
+    let base = format!("/resources/world/areas/{area_id}");
+    let bytes = install
+        .read(&format!("{base}/area.dat"))
+        .ok_or("area.dat is not in the install")?
+        .map_err(|error| error.to_string())?;
+    let area = area::read_area(&bytes).map_err(|error| error.to_string())?;
+    let profiles = profiles_of(&bytes)?;
+    if profiles.is_empty() {
+        return Err("its area.dat carries no room lighting profile".into());
+    }
+    let chosen = named
+        .and_then(|name| self::named(&profiles, name))
+        .or_else(|| room_profile(install, &area, &base, &profiles))
+        .unwrap_or(&profiles[0]);
+    Ok(Lighting::of(chosen))
+}
+
+/// The profile of the room whose props surround the area's arrival point, or
+/// of the nearest room that has one.
+fn room_profile<'a>(
+    install: &Install,
+    area: &Area,
+    base: &str,
+    profiles: &'a [Profile],
+) -> Option<&'a Profile> {
+    let point = area
+        .arrival()
+        .and_then(|path| path.points.first())
+        .map(|path| path.position);
+    let mut best: Option<(f32, &'a Profile)> = None;
+    for room in &area.rooms {
+        let Some(profile) = named(profiles, room) else {
+            continue;
+        };
+        let Some(Ok(bytes)) = install.read(&format!("{base}/{room}.dat")) else {
+            continue;
+        };
+        let Ok(instances) = area::read_room(&bytes) else {
+            continue;
+        };
+        let Some(bounds) = props_box(&instances) else {
+            continue;
+        };
+        let distance = point.map_or(0.0, |point| distance_to(point, bounds));
+        if best.is_none_or(|(best, _)| distance < best) {
+            best = Some((distance, profile));
+        }
+    }
+    best.map(|(_, profile)| profile)
+}
+
+/// The box every placed position in a room falls in. Instance positions are
+/// relative to their parent, so this is the room's rough extent rather than
+/// its walls.
+fn props_box(instances: &[area::Instance]) -> Option<([f32; 3], [f32; 3])> {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    let mut found = false;
+    for position in instances.iter().filter_map(area::Instance::position) {
+        found = true;
+        for axis in 0..3 {
+            min[axis] = min[axis].min(position[axis]);
+            max[axis] = max[axis].max(position[axis]);
+        }
+    }
+    found.then_some((min, max))
+}
+
+/// How far a point is from a box, zero when it is inside.
+fn distance_to(point: [f32; 3], (min, max): ([f32; 3], [f32; 3])) -> f32 {
+    let mut sum = 0.0;
+    for axis in 0..3 {
+        let outside = (min[axis] - point[axis])
+            .max(point[axis] - max[axis])
+            .max(0.0);
+        sum += outside * outside;
+    }
+    sum.sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Area profile of the Jedi Knight's ship, as its `area.dat` writes
+    /// it.
+    const SHIP: &str = "~0|34|23|diffuse_bloom_intensity|1|0|15|static_fog_ramp|2|30|18|static_light_front|8|#1,1,1,1|14|static_fog_max|1|0|20|static_clip_extended|3|100|17|static_light_side|14|#0.5,0.5,0.5,1|17|static_fog_colors|8|#1,1,1,1|13|skyscene_room|8|skyscene|16|static_fog_start|2|10|21|specular_bloom_cutoff|4|0.75|15|bloom_intensity|1|1|19|skybox_bloom_cutoff|3|0.5|11|light_polar|3|180|20|static_clip_distance|3|100|14|static_fog_min|1|0|16|illumination_map|46|/art/lights/spc_exterior_lightramp_imp_foundry|17|skyspec_intensity|1|4|24|emissive_bloom_intensity|1|1|18|rimlight_intensity|1|2|22|skybox_bloom_intensity|1|1|20|static_fog_color_sky|8|#1,1,1,1|13|light_azimuth|1|0|24|specular_bloom_intensity|1|1|15|environment_map|0||21|static_fog_colors_end|2|20|20|diffuse_bloom_cutoff|1|1|24|cast_directional_shadows|5|false|22|static_light_intensity|1|1|17|static_light_back|8|#0,0,0,1|11|modified_by|1|0|18|static_light_model|8|textured|23|static_fog_colors_start|1|5|10|is_outdoor|5|false|8|timeline|1|0|";
+
+    #[test]
+    fn a_profile_reads_its_keys_and_values() {
+        let profile = Profile::read("Area", SHIP).unwrap();
+        assert_eq!(profile.text("static_light_model"), Some("textured"));
+        assert_eq!(
+            profile.text("illumination_map"),
+            Some("/art/lights/spc_exterior_lightramp_imp_foundry")
+        );
+        assert_eq!(profile.number("light_polar"), Some(180.0));
+        assert_eq!(profile.number("light_azimuth"), Some(0.0));
+        assert_eq!(profile.number("rimlight_intensity"), Some(2.0));
+        assert_eq!(profile.flag("cast_directional_shadows"), Some(false));
+        assert_eq!(profile.flag("is_outdoor"), Some(false));
+        assert_eq!(profile.colour("static_light_front"), Some([1.0, 1.0, 1.0]));
+        assert_eq!(profile.colour("static_light_side"), Some([0.5, 0.5, 0.5]));
+        assert_eq!(profile.colour("static_light_back"), Some([0.0, 0.0, 0.0]));
+        // An empty value is a key with nothing after it, not a missing key.
+        assert_eq!(profile.text("environment_map"), Some(""));
+    }
+
+    #[test]
+    fn a_blob_without_its_marker_is_not_a_profile() {
+        assert!(Profile::read("Area", "static_light_front=#1,1,1,1").is_none());
+        assert!(Profile::read("Area", "~0|0|").is_none());
+    }
+
+    #[test]
+    fn the_settings_text_yields_one_profile_per_room() {
+        let bytes = area_bytes(&[
+            "cine_space",
+            "~0|2|12|light_polar|7|147.381|18|static_light_front|8|#1,1,1,1|",
+            "spc_ps_jedi_int_blue",
+            "~0|3|18|static_light_model|11|three_point|13|light_azimuth|7|86.6335|15|environment_map|60|/art/environmentMaps/spc_ps_jedi_knight/spc_ps_jedi_int_blue|",
+        ]);
+        let profiles = profiles_of(&bytes).unwrap();
+        assert_eq!(profiles.len(), 2, "{profiles:?}");
+        assert_eq!(profiles[0].name, "cine_space");
+        assert_eq!(profiles[0].number("light_polar"), Some(147.381));
+        assert_eq!(profiles[1].name, "spc_ps_jedi_int_blue");
+        assert_eq!(profiles[1].text("static_light_model"), Some("three_point"));
+        assert_eq!(
+            Lighting::of(&profiles[1]).environment_map.as_deref(),
+            Some("/art/environmentMaps/spc_ps_jedi_knight/spc_ps_jedi_int_blue")
+        );
+    }
+
+    #[test]
+    fn a_rooms_lighting_is_its_own_colours_and_angles() {
+        let profile = Profile::read("Area", SHIP).unwrap();
+        let lighting = Lighting::of(&profile);
+        assert_eq!(lighting.profile, "Area");
+        assert_eq!(lighting.model, "textured");
+        assert!(!lighting.three_point());
+        assert_eq!(lighting.intensity, 1.0);
+        assert!(!lighting.shadows, "the ship's profile casts none");
+        assert!(lighting.outdoor == false);
+        // A polar past 90 is a light below the horizon: no sun in the room.
+        assert!(lighting.toward()[2] < -0.99, "{:?}", lighting.toward());
+        assert!(lighting.illumination_map.is_some());
+        assert!(lighting.environment_map.is_none(), "an empty path is none");
+    }
+
+    #[test]
+    fn a_three_point_room_points_its_key_from_its_angles() {
+        let mut lighting = Lighting::of(&Profile::read("Area", SHIP).unwrap());
+        lighting.model = "three_point".into();
+        lighting.azimuth = 0.0;
+        lighting.polar = 0.0;
+        assert_eq!(lighting.toward(), [0.0, 0.0, 1.0], "straight above");
+        lighting.polar = 90.0;
+        lighting.azimuth = 90.0;
+        let toward = lighting.toward();
+        assert!(toward[0].abs() < 1e-6, "{toward:?}");
+        assert!((toward[1] - 1.0).abs() < 1e-6, "{toward:?}");
+        assert!(toward[2].abs() < 1e-6, "{toward:?}");
+    }
+
+    /// The real `area.dat` of the Jedi Knight's ship, when the install is
+    /// there: the text above is one profile, and this checks the reader
+    /// against the file it was copied from.
+    #[test]
+    fn the_ships_rooms_carry_the_light_the_game_draws() -> Result<(), String> {
+        let Some(root) = Install::find() else {
+            return Ok(());
+        };
+        let install = Install::open(&root).map_err(|error| error.to_string())?;
+        let id = "4611686051284476033";
+        let lighting = of_area(&install, id, None)?;
+        assert!(!lighting.profile.is_empty(), "{lighting:?}");
+        assert!(lighting.intensity > 0.0, "{lighting:?}");
+        // Every profile on the ship lights with white in front and grey to
+        // the side, and a back light that is off.
+        assert!(
+            lighting.front.iter().all(|channel| *channel > 0.9),
+            "{lighting:?}"
+        );
+        assert!(
+            lighting.side.iter().all(|channel| *channel >= 0.4),
+            "{lighting:?}"
+        );
+        assert!(
+            lighting.back.iter().all(|channel| *channel < 0.1),
+            "{lighting:?}"
+        );
+        // A named room wins over the arrival's, and the cockpit is the one
+        // profile the ship gives an environment map.
+        let cockpit = of_area(&install, id, Some("spc_ps_jedi_int_cockpit"))?;
+        assert_eq!(cockpit.profile, "spc_ps_jedi_int_cockpit");
+        assert!(cockpit.environment_map.is_some(), "{cockpit:?}");
+        Ok(())
+    }
+
+    /// A fake install: files by path, the way the materials tests read one
+    /// without the game being there.
+    struct Map(std::collections::HashMap<String, Vec<u8>>);
+
+    impl Map {
+        fn new() -> Map {
+            Map(Default::default())
+        }
+        fn file(mut self, path: &str, bytes: Vec<u8>) -> Self {
+            self.0.insert(path.to_string(), bytes);
+            self
+        }
+    }
+
+    impl Files for Map {
+        fn read(&self, path: &str) -> Option<Result<Vec<u8>, String>> {
+            self.0.get(path).map(|bytes| Ok(bytes.clone()))
+        }
+    }
+
+    /// An uncompressed 32-bit `.dds` of the given pixels, stored the way the
+    /// format stores them, with `faces` faces and `mips` levels a face.
+    fn dds(width: u32, height: u32, pixels: &[[u8; 4]], faces: u32, mips: u32) -> Vec<u8> {
+        let mut out = vec![0u8; 128];
+        out[0..4].copy_from_slice(b"DDS ");
+        out[4..8].copy_from_slice(&124u32.to_le_bytes());
+        out[12..16].copy_from_slice(&height.to_le_bytes());
+        out[16..20].copy_from_slice(&width.to_le_bytes());
+        out[28..32].copy_from_slice(&mips.to_le_bytes());
+        out[76..80].copy_from_slice(&32u32.to_le_bytes());
+        out[88..92].copy_from_slice(&32u32.to_le_bytes());
+        for (index, mask) in [0x00ff_0000u32, 0x0000_ff00, 0x0000_00ff, 0xff00_0000]
+            .iter()
+            .enumerate()
+        {
+            out[92 + index * 4..96 + index * 4].copy_from_slice(&mask.to_le_bytes());
+        }
+        out[112..116].copy_from_slice(&(if faces == 6 { 0xfe00u32 } else { 0 }).to_le_bytes());
+        // Stored BGRA, its channels taken from the header's masks.
+        for pixel in pixels {
+            out.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+        out
+    }
+
+    #[test]
+    fn a_lamp_reads_its_colour_strength_and_ramp() {
+        let instance = area::Instance {
+            id: 1,
+            asset: 2,
+            props: vec![
+                (area::POSITION, area::Prop::Vec3([10.0, 20.0, 30.0])),
+                (LAMP_COLOUR, area::Prop::Vec4([0.18, 0.66, 0.82, 1.0])),
+                (LAMP_INTENSITY, area::Prop::Str("1.5".into())),
+                (
+                    LAMP_PROFILE,
+                    area::Prop::Str("art/lights/fill_235_210_207".into()),
+                ),
+                (
+                    LAMP_FALLOFF,
+                    area::Prop::Str("art/lights/falloff_exponential".into()),
+                ),
+            ],
+        };
+        let lamp = Lamp::of("commons", LIGHT_ASSET, &instance).unwrap();
+        assert_eq!(lamp.room, "commons");
+        assert_eq!(lamp.position, [100.0, 200.0, 300.0], "a game unit is 10 m");
+        assert_eq!(lamp.colour, [0.18, 0.66, 0.82]);
+        assert_eq!(lamp.intensity, 1.5);
+        assert_eq!(lamp.profile.as_deref(), Some("art/lights/fill_235_210_207"));
+        assert_eq!(
+            lamp.falloff.as_deref(),
+            Some("art/lights/falloff_exponential")
+        );
+        assert!(lamp.lens.is_none());
+        // A model instance is not a light, whatever it is called.
+        assert!(Lamp::of("commons", r"\art\x.gr2", &instance).is_none());
+        // An instance that names no colour is a white light at full
+        // strength.
+        let bare = area::Instance {
+            id: 3,
+            asset: 4,
+            props: vec![(area::POSITION, area::Prop::Vec3([0.0; 3]))],
+        };
+        let lamp = Lamp::of("commons", LIGHT_ASSET, &bare).unwrap();
+        assert_eq!(lamp.colour, [1.0; 3]);
+        assert_eq!(lamp.intensity, 1.0);
+    }
+
+    #[test]
+    fn a_ramp_runs_from_its_darkest_end_to_its_brightest() {
+        let files = Map::new().file(
+            "/resources/art/lights/x_ramp.dds",
+            dds(
+                3,
+                1,
+                &[[0, 0, 0, 255], [128, 64, 32, 255], [255, 255, 255, 255]],
+                1,
+                1,
+            ),
+        );
+        let ramp = ramp(&files, r"art\lights\x_ramp").unwrap();
+        assert_eq!(ramp.len(), 3);
+        assert_eq!(ramp[0], [0.0, 0.0, 0.0]);
+        assert!((ramp[1][0] - 128.0 / 255.0).abs() < 1e-6, "{:?}", ramp[1]);
+        assert_eq!(ramp[2], [1.0, 1.0, 1.0]);
+        assert_eq!(
+            art_texture("art/lights/x_ramp.dds"),
+            "/resources/art/lights/x_ramp.dds"
+        );
+    }
+
+    #[test]
+    fn a_cubemap_gives_its_six_faces_in_order() {
+        let mut pixels = Vec::new();
+        for face in 0..6u8 {
+            for _ in 0..4 {
+                pixels.push([face * 10, 0, 0, 255]);
+            }
+        }
+        let files = Map::new().file("/resources/art/env.dds", dds(2, 2, &pixels, 6, 1));
+        let (size, data) = environment_faces(&files, "art/env").unwrap();
+        assert_eq!(size, 2);
+        assert_eq!(data.len(), 6 * 2 * 2 * 4);
+        for face in 0..6usize {
+            assert_eq!(data[face * 16], face as u8 * 10, "face {face} is its own");
+        }
+        // A plain image is not a cubemap.
+        let plain = Map::new().file("/resources/art/plain.dds", dds(2, 2, &pixels[..4], 1, 1));
+        assert!(environment_faces(&plain, "art/plain").is_err());
+    }
+
+    /// The ship's real lamps, ramp and environment map, when the install is
+    /// there: the counts are the ones `tor lamps` reports.
+    #[test]
+    fn the_ship_places_lamps_and_names_a_ramp_and_a_cubemap() -> Result<(), String> {
+        let Some(root) = Install::find() else {
+            return Ok(());
+        };
+        let install = Install::open(&root).map_err(|error| error.to_string())?;
+        let id = "4611686051284476033";
+        let lamps = lamps(&install, id)?;
+        assert_eq!(lamps.len(), 121, "the ship places 121 lights");
+        let rooms: std::collections::BTreeSet<&str> =
+            lamps.iter().map(|lamp| lamp.room.as_str()).collect();
+        assert_eq!(rooms.len(), 11);
+        assert!(
+            lamps.iter().all(|lamp| lamp.intensity > 0.5),
+            "every lamp has a strength"
+        );
+        assert!(
+            lamps
+                .iter()
+                .all(|lamp| lamp.profile.as_deref() == Some("art/lights/fill_235_210_207")),
+            "the ship's lamps share one ramp"
+        );
+
+        let lighting = of_area(&install, id, None)?;
+        let ramp = ramp(&install, lighting.illumination_map.as_deref().unwrap())?;
+        assert_eq!(ramp.len(), 32, "a ramp is 32 texels long");
+        assert!(ramp.iter().all(|colour| colour.iter().all(|c| *c <= 1.0)));
+
+        let name = lighting.environment_map.as_deref().unwrap();
+        let (size, faces) = environment_faces(&install, name)?;
+        assert_eq!(size, 256, "the ship's cubemap is 256 texels a side");
+        assert_eq!(faces.len(), 6 * 256 * 256 * 4, "six faces, packed");
+        // The six faces really are different images.
+        let first = &faces[..256 * 256 * 4];
+        let second = &faces[256 * 256 * 4..2 * 256 * 256 * 4];
+        assert_ne!(first, second, "two faces of a cubemap are not the same");
+        Ok(())
+    }
+
+    #[test]
+    fn a_room_is_found_by_name_and_a_point_by_its_box() {
+        let profiles = [
+            Profile::read("cine_space", SHIP).unwrap(),
+            Profile::read("skyscene", SHIP).unwrap(),
+        ];
+        assert_eq!(named(&profiles, "SkyScene").unwrap().name, "skyscene");
+        assert!(named(&profiles, "nowhere").is_none());
+        let bounds = ([-10.0, -10.0, 0.0], [10.0, 10.0, 4.0]);
+        assert_eq!(distance_to([0.0, 0.0, 1.0], bounds), 0.0);
+        assert_eq!(distance_to([13.0, 0.0, 1.0], bounds), 3.0);
+        assert!((distance_to([13.0, 14.0, 1.0], bounds) - 5.0).abs() < 1e-5);
+    }
+
+    /// An `area.dat` with the given strings in section 3 and nothing else a
+    /// lighting read needs: no rooms, no assets, no paths.
+    fn area_bytes(settings: &[&str]) -> Vec<u8> {
+        fn string(out: &mut Vec<u8>, text: &str) {
+            out.extend((text.len() as u32 + 1).to_le_bytes());
+            out.extend(text.as_bytes());
+            out.push(0);
+        }
+        let mut file = vec![];
+        string(&mut file, area::AREA_SIGNATURE);
+        let offsets_at = file.len();
+        file.extend([0u8; 36]);
+        let mut offsets = [0u32; 9];
+        // Sections 0 to 2 hold a count and nothing else, so each is one
+        // empty table.
+        for offset in offsets.iter_mut().take(3) {
+            *offset = file.len() as u32;
+            file.extend(0u32.to_le_bytes());
+        }
+        offsets[3] = file.len() as u32;
+        for text in settings {
+            file.extend(text.as_bytes());
+            file.push(0);
+        }
+        for offset in offsets.iter_mut().take(8).skip(4) {
+            *offset = file.len() as u32;
+        }
+        offsets[8] = file.len() as u32;
+        file.extend(1u64.to_le_bytes());
+        string(&mut file, "test_area");
+        for (index, offset) in offsets.iter().enumerate() {
+            file[offsets_at + index * 4..offsets_at + index * 4 + 4]
+                .copy_from_slice(&offset.to_le_bytes());
+        }
+        file
+    }
+}

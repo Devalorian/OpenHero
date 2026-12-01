@@ -68,6 +68,7 @@ use bevy::camera::{PerspectiveProjection, Projection};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
 use bevy::input::mouse::AccumulatedMouseMotion;
+use bevy::input::{ButtonState, keyboard::KeyboardInput};
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::ui::{RelativeCursorPosition, UiScale};
@@ -125,6 +126,7 @@ fn main() {
         Update,
         (
             fit_ui,
+            picker,
             read_input,
             interact,
             aim,
@@ -145,6 +147,7 @@ fn main() {
         Update,
         (watch_look_preview, bind_skins, lip_sync.after(speak)),
     )
+    .add_systems(Update, report_environment)
     .add_systems(FixedUpdate, step);
     if let Some(path) = shot {
         let at = std::env::var("OPENHERO_SHOT_FRAME")
@@ -171,12 +174,14 @@ fn main() {
 }
 
 /// `--demo-ship` (or `OPENHERO_DEMO_SHIP=1`): fills the run's settings from
-/// `data/demo/ship.txt`, so milestones 1 and 2 are one command. Anything the
-/// environment already sets is left alone, so a one-off change is a prefix
-/// away. A preset that cannot be read stops the run rather than leaving the
-/// practice arena in its place, which would look like the demo and not be it.
+/// `data/demo/ship.txt`, so milestones 1 and 2 are one command. `--preset
+/// <path>` reads another file on its own, which is how a map is loaded by one
+/// command (`data/demo/carrick.txt`). Anything the environment already sets is
+/// left alone, so a one-off change is a prefix away. A preset that cannot be
+/// read stops the run rather than leaving the practice arena in its place,
+/// which would look like the demo and not be it.
 fn ship_demo() {
-    let asked = std::env::args().any(|arg| arg == "--demo-ship")
+    let asked = std::env::args().any(|arg| arg == "--demo-ship" || arg == "--preset")
         || std::env::var("OPENHERO_DEMO_SHIP").is_ok_and(|value| value == "1");
     if !asked {
         return;
@@ -191,7 +196,7 @@ fn ship_demo() {
     };
     let count = preset.fillable(|_| false).len();
     eprintln!(
-        "ship demo: {} ({count} setting{}, a variable already set wins)",
+        "preset: {} ({count} setting{}, a variable already set wins)",
         path.display(),
         if count == 1 { "" } else { "s" }
     );
@@ -203,7 +208,7 @@ fn ship_demo() {
         || std::env::var_os("OPENHERO_IDLE_CLIP").is_some();
     if !clips {
         eprintln!(
-            "ship demo: no idle/walk clip in {}; add `idle_clip`/`walk_clip` (a `find:` animation name, a path or a 16-hex hash) to animate the player, the ship's NPCs and the droid's stand-in",
+            "preset: no idle/walk clip in {}; add `idle_clip`/`walk_clip` (a `find:` animation name, a path or a 16-hex hash) to animate the player, the ship's NPCs and the droid's stand-in",
             path.display()
         );
     }
@@ -496,12 +501,59 @@ struct AreaNpc;
 /// How close the player must be to an NPC to interact, in centimetres.
 const INTERACT_REACH: i64 = 300;
 
+/// The test bodies the options screen can put the player in. Each is built
+/// once when an area loads, and the screen shows one at a time.
+const TEST_PLAYERS: [(&str, &str); 4] = [
+    ("Kira Carsen", "npc.companion.jedi_knight.kira_carsen"),
+    ("Vette", "npc.companion.sith_warrior.vette"),
+    ("Doc", "npc.companion.jedi_knight.doc"),
+    ("Scourge", "npc.companion.jedi_knight.scourge"),
+];
+
+/// The bounty hunter's ship interior, which the options screen uses as its
+/// test spawn.
+const BOUNTY_HUNTER_SHIP: &str = "4611686051849071023";
+
 #[derive(Component)]
 struct Body(EntityId);
 /// A body's own material and resting colour, recoloured to show what it is
 /// doing: winding up, casting, staggered, blocking.
 #[derive(Component)]
 struct Tint(Handle<StandardMaterial>, Color);
+/// The player bodies the options screen switches between, and the one shown.
+/// A slot's body is built the first time it is picked, so an area load pays
+/// nothing for models the player never looks at.
+#[derive(Resource, Default)]
+struct TestPlayers {
+    slots: Vec<TestSlot>,
+    active: Option<usize>,
+}
+
+struct TestSlot {
+    label: String,
+    record: String,
+    body: Option<Entity>,
+}
+
+impl TestPlayers {
+    /// The record of the body on show, for the next viewer to dress.
+    fn record(&self) -> Option<&str> {
+        self.active
+            .and_then(|index| self.slots.get(index))
+            .map(|slot| slot.record.as_str())
+    }
+}
+
+/// What a test body is built from when the options screen first asks for it.
+/// The catalog and the animation caches stay, so a later pick does not read
+/// the install again.
+#[derive(Resource)]
+struct TestBodyBuilder {
+    catalog: viewer::talk::PrototypeCatalog,
+    sets: std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: Option<String>,
+    library: viewer::materials::Library,
+}
 #[derive(Component)]
 struct MainCamera;
 /// A game model on show, turning slowly.
@@ -741,11 +793,14 @@ fn show_model(
 /// `OPENHERO_AREA`: an area's id, its rooms' models read from the install
 /// Read the area and its arrival path before `setup`. Only a valid area
 /// becomes area play; otherwise `setup` builds the practice arena.
-fn load_area_play(mut commands: Commands, mut game: ResMut<Game>) {
-    let Ok(id) = std::env::var("OPENHERO_AREA") else {
-        return;
-    };
+fn load_area_play(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let id = std::env::var("OPENHERO_AREA").unwrap_or_default();
     if id.trim().is_empty() {
+        open_picker(&mut commands, &mut game);
         return;
     }
     let Some(root) = tor_vfs::Install::find() else {
@@ -793,7 +848,252 @@ fn load_area_play(mut commands: Commands, mut game: ResMut<Game>) {
         return;
     }
     game.log.push(viewer::area_play_report(&area));
+    // The room's own light rig, from the settings text beside its rooms. A
+    // room can be tried on its own with `OPENHERO_LIGHT_PROFILE`.
+    let profile = std::env::var("OPENHERO_LIGHT_PROFILE").ok();
+    let lighting = match swtor_world::lighting::of_area(&install, &id, profile.as_deref()) {
+        Ok(lighting) => {
+            let line = lighting_line(&lighting);
+            // The log is drawn on screen, and a still run has no one to read
+            // it, so the same line goes to the terminal.
+            println!("{line}");
+            game.log.push(line);
+            Some(lighting)
+        }
+        Err(error) => {
+            game.log.push(format!(
+                "lighting: {id}: {error}; the practice arena's sun stands in"
+            ));
+            None
+        }
+    };
+    // The lights the rooms place, the ramp the room is shaded by, and the
+    // cubemap it reflects. Each one is named by the profile the room reads.
+    let lamps = match swtor_world::lighting::lamps(&install, &id) {
+        Ok(lamps) => lamps,
+        Err(error) => {
+            game.log.push(format!("lamps: {error}"));
+            vec![]
+        }
+    };
+    let ramp = lighting
+        .as_ref()
+        .and_then(|lighting| lighting.illumination_map.as_deref())
+        .and_then(|name| match swtor_world::lighting::ramp(&install, name) {
+            Ok(ramp) => Some(ramp),
+            Err(error) => {
+                game.log.push(format!("ramp: {error}"));
+                None
+            }
+        });
+    let environment = lighting
+        .as_ref()
+        .and_then(|lighting| lighting.environment_map.as_deref())
+        .and_then(|name| {
+            match swtor_world::lighting::environment_faces(&install, name) {
+                Ok((size, faces)) => {
+                    // The game's cubemaps hold radiance, and this interior's is
+                    // a dim room: the probe's strength is set from the map's
+                    // own average, so its light lands at the level the room was
+                    // calibrated to.
+                    let mean = mean_radiance(size, &faces);
+                    let line =
+                        format!("environment map: {size} texels a side, mean radiance {mean:.4}");
+                    println!("{line}");
+                    game.log.push(line);
+                    Some((images.add(cube_image(size, faces)), mean))
+                }
+                Err(error) => {
+                    game.log.push(format!("environment map: {error}"));
+                    None
+                }
+            }
+        });
+    if !lamps.is_empty() {
+        let rooms: std::collections::BTreeSet<&str> =
+            lamps.iter().map(|lamp| lamp.room.as_str()).collect();
+        let line = format!(
+            "lamps: {} placed in {} rooms; the warmest is {:.2},{:.2},{:.2} and the strongest {:.2}",
+            lamps.len(),
+            rooms.len(),
+            lamps
+                .iter()
+                .map(|lamp| lamp.colour[0])
+                .fold(0.0f32, f32::max),
+            lamps
+                .iter()
+                .map(|lamp| lamp.colour[1])
+                .fold(0.0f32, f32::max),
+            lamps
+                .iter()
+                .map(|lamp| lamp.colour[2])
+                .fold(0.0f32, f32::max),
+            lamps
+                .iter()
+                .map(|lamp| lamp.intensity)
+                .fold(0.0f32, f32::max)
+        );
+        println!("{line}");
+        game.log.push(line);
+    }
     commands.insert_resource(AreaPlay { id, area });
+    if let Some(lighting) = lighting {
+        commands.insert_resource(AreaLighting {
+            lighting,
+            lamps,
+            ramp,
+            environment,
+        });
+    }
+}
+
+/// One line once Bevy has filtered the camera's cubemap, so a still run can
+/// tell whether the probe pass ran at all.
+fn report_environment(
+    camera: Query<&bevy::light::EnvironmentMapLight, With<MainCamera>>,
+    mut said: Local<bool>,
+) {
+    if *said {
+        return;
+    }
+    if let Ok(light) = camera.single() {
+        let line = format!(
+            "environment map: diffuse and specular built, intensity {:.2}",
+            light.intensity
+        );
+        println!("{line}");
+        *said = true;
+    }
+}
+
+/// The cubemap's average radiance, from the linear values its sRGB texels
+/// decode to. Every fourth texel is enough to find an average.
+fn mean_radiance(size: u32, faces: &[u8]) -> f32 {
+    let linear = |value: u8| {
+        let value = value as f32 / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let side = size as usize;
+    let mut sum = 0.0f64;
+    let mut count = 0.0f64;
+    for face in faces.chunks_exact(side * side * 4) {
+        for texel in face.chunks_exact(4).step_by(4) {
+            let red = linear(texel[0]);
+            let green = linear(texel[1]);
+            let blue = linear(texel[2]);
+            sum += (0.2126 * red + 0.7152 * green + 0.0722 * blue) as f64;
+            count += 1.0;
+        }
+    }
+    (sum / count.max(1.0)) as f32
+}
+
+/// A cubemap image from its six faces, in the order a cubemap is addressed.
+fn cube_image(size: u32, faces: Vec<u8>) -> Image {
+    use bevy::render::render_resource::{
+        Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
+    };
+    let mut image = Image::new(
+        Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 6,
+        },
+        TextureDimension::D2,
+        faces,
+        // The art is sRGB; a sampler turns it into linear light, which is
+        // what an environment light is meant to be.
+        TextureFormat::Rgba8UnormSrgb,
+        bevy::asset::RenderAssetUsages::default(),
+    );
+    image.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::Cube),
+        ..default()
+    });
+    image
+}
+
+/// The area's own lighting, read from its files before the scene is built:
+/// each room's settings, the lights its rooms place, the ramp the chosen
+/// room is shaded by and the cubemap it reflects. `setup` turns them into
+/// Bevy's lights.
+#[derive(Resource)]
+struct AreaLighting {
+    lighting: swtor_world::lighting::Lighting,
+    lamps: Vec<swtor_world::lighting::Lamp>,
+    ramp: Option<Vec<[f32; 3]>>,
+    /// The room's cubemap, with the average radiance its texels hold.
+    environment: Option<(Handle<Image>, f32)>,
+}
+
+/// What a room's profile says, for the run's log: which profile was read,
+/// how it lights the room and where its key light stands.
+fn lighting_line(lighting: &swtor_world::lighting::Lighting) -> String {
+    let c = |colour: [f32; 3]| format!("{:.2},{:.2},{:.2}", colour[0], colour[1], colour[2]);
+    let mut line = format!(
+        "lighting: profile {} ({}), front {}, side {}, back {}, intensity {:.2}, azimuth {:.1} deg, polar {:.1} deg",
+        lighting.profile,
+        lighting.model,
+        c(lighting.front),
+        c(lighting.side),
+        c(lighting.back),
+        lighting.intensity,
+        lighting.azimuth,
+        lighting.polar
+    );
+    if let Some(map) = &lighting.illumination_map {
+        line.push_str(&format!(", ramp {map}"));
+    }
+    if let Some(map) = &lighting.environment_map {
+        line.push_str(&format!(", environment map {map}"));
+    }
+    line
+}
+
+/// The area list, when the run named no area: the viewer opens on a picker
+/// rather than the practice arena, so any map the install holds can be tried
+/// without knowing its folder id. The list is `data/areas.txt`, each id
+/// checked against the install, and the arena stays behind the panel because
+/// nothing from the install is read until a map is picked.
+fn open_picker(commands: &mut Commands, g: &mut Game) {
+    let Some(root) = tor_vfs::Install::find() else {
+        g.log
+            .push("picker: no game install found; using the practice arena".into());
+        return;
+    };
+    let install = match tor_vfs::Install::open(&root) {
+        Ok(install) => install,
+        Err(error) => {
+            g.log.push(format!("picker: {error}"));
+            return;
+        }
+    };
+    let path = swtor_world::arealist::path();
+    let listed = match swtor_world::arealist::listed(&path) {
+        Ok(listed) => listed,
+        Err(error) => {
+            g.log.push(format!("picker: {error}"));
+            return;
+        }
+    };
+    let areas = swtor_world::arealist::catalog(&install, &listed);
+    if areas.is_empty() {
+        g.log.push(format!(
+            "picker: none of the {} listed areas is in the install",
+            listed.len()
+        ));
+        return;
+    }
+    g.log.push(format!(
+        "picker: {} areas in the install, of {} listed",
+        areas.len(),
+        listed.len()
+    ));
+    commands.insert_resource(viewer::chooser::Picker::new(&areas));
 }
 
 /// and placed as the game places them, with each placement's rotation.
@@ -982,14 +1282,13 @@ fn show_area(
                     // the looks shrunk to a texel or two, drawn flat.
                     let mut look_library =
                         viewer::materials::Library::with_budget(viewer::materials::TEXEL_BUDGET);
-                    dress_player(
+                    let test_library = dress_env_player(
                         &mut commands,
                         &mut game,
                         &install,
                         &catalog,
                         &mut sets,
                         &mut clip_names,
-                        &mut look_library,
                         &mut meshes,
                         &mut materials,
                         &mut images,
@@ -1075,6 +1374,12 @@ fn show_area(
                         aliases.len()
                     );
                     commands.insert_resource(SpeakerAliases(aliases));
+                    commands.insert_resource(TestBodyBuilder {
+                        catalog,
+                        sets,
+                        clip_names,
+                        library: test_library,
+                    });
                     game.log.push(format!(
                         "area {}: {creatures} creature spawners placed, {placeables} conversational placeables, {linked} linked to conversations",
                         area.name
@@ -1801,10 +2106,9 @@ fn body_set(
         .clone()
 }
 
-/// `OPENHERO_PLAYER=<npc.…|npp.…>`: the player wears that record's whole
-/// look, skinned to its body type and playing that body type's idle and walk
-/// clips. The player is only dressed in an area; without one the placeholder
-/// body stays. Answers whether it drew the player.
+/// The player wears `name`'s whole look, skinned to its body type and
+/// playing that body type's idle and walk clips. The body is only dressed in
+/// an area; without one the placeholder stays. Answers the root it spawned.
 #[allow(clippy::too_many_arguments)]
 fn dress_player(
     commands: &mut Commands,
@@ -1817,14 +2121,8 @@ fn dress_player(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-) -> bool {
-    let Ok(name) = std::env::var("OPENHERO_PLAYER") else {
-        return false;
-    };
-    let name = name.trim();
-    if name.is_empty() {
-        return false;
-    }
+    name: &str,
+) -> Option<Entity> {
     let say = |game: &mut Game, line: String| {
         println!("{line}");
         game.log.push(line);
@@ -1833,21 +2131,21 @@ fn dress_player(
         Ok(appearance) => appearance,
         Err(e) => {
             say(game, format!("player {name}: {e}"));
-            return false;
+            return None;
         }
     };
     let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
     let skin = viewer::appearance::skin_colour(install, &appearance);
     let dyes = viewer::appearance::garment_dyes(install, &appearance);
     let Some(set) = body_set(install, game, sets, clip_names, &outfit.body_type) else {
-        return false;
+        return None;
     };
     let assets = outfit_assets(
         install, &outfit, &set, skin, &dyes, library, meshes, materials, images,
     );
     if assets.parts.is_empty() {
         say(game, format!("player {name}: no part could be drawn"));
-        return false;
+        return None;
     }
     let parts = assets.parts.len();
     // The root only carries the sim's body id and the state tint; its own
@@ -1900,7 +2198,86 @@ fn dress_player(
             format!("player {name}: skin {skin:?}, {} dyed slot(s)", dyes.len()),
         );
     }
-    true
+    Some(root)
+}
+
+/// Builds the player named by `OPENHERO_PLAYER`, when one is set, and lists
+/// the models the options screen can build later. Nothing else is decoded
+/// here, so an area load costs what it did before the menu rows existed. The
+/// test looks decode into a budget of their own, so they do not shrink the
+/// area's NPCs.
+#[allow(clippy::too_many_arguments)]
+fn dress_env_player(
+    commands: &mut Commands,
+    game: &mut Game,
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: &mut Option<String>,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> viewer::materials::Library {
+    let from_env = std::env::var("OPENHERO_PLAYER")
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+    let mut slots: Vec<TestSlot> = vec![];
+    if let Some(name) = &from_env {
+        slots.push(TestSlot {
+            label: model_label(name),
+            record: name.clone(),
+            body: None,
+        });
+    }
+    for (label, record) in TEST_PLAYERS {
+        if from_env.as_deref() != Some(record) {
+            slots.push(TestSlot {
+                label: label.to_string(),
+                record: record.to_string(),
+                body: None,
+            });
+        }
+    }
+    let mut library = viewer::materials::Library::with_budget(viewer::materials::TEXEL_BUDGET);
+    let mut active = None;
+    if let Some(name) = &from_env
+        && let Some(entity) = dress_player(
+            commands,
+            game,
+            install,
+            catalog,
+            sets,
+            clip_names,
+            &mut library,
+            meshes,
+            materials,
+            images,
+            name,
+        )
+    {
+        slots[0].body = Some(entity);
+        active = Some(0);
+    }
+    game.menu.player = 0;
+    game.menu.players = slots.iter().map(|slot| slot.label.clone()).collect();
+    commands.insert_resource(TestPlayers { slots, active });
+    library
+}
+
+/// "kira_carsen" from a record path, for the options row.
+fn model_label(record: &str) -> String {
+    let last = record.rsplit('.').next().unwrap_or(record);
+    last.split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A head's meshes and material, read from the player's install: the head
@@ -2928,7 +3305,7 @@ fn animate_skinned_bodies(
     game: Res<Game>,
     mut clock: ResMut<ClipClock>,
     face: Option<Res<FaceLine>>,
-    mut bodies: Query<(Entity, &mut SkinnedBody, Option<&Body>)>,
+    mut bodies: Query<(Entity, &mut SkinnedBody, Option<&Body>, &Visibility)>,
     mut transforms: Query<&mut Transform, Without<SkinnedBody>>,
 ) {
     if bodies.is_empty() {
@@ -2958,7 +3335,11 @@ fn animate_skinned_bodies(
         Vec<Transform>,
         Vec<fmt_swtor::gr2::Mat4>,
     )> = Vec::new();
-    for (entity, mut body, sim) in &mut bodies {
+    for (entity, mut body, sim, visibility) in &mut bodies {
+        // A hidden test body waits its turn; posing it would only cost time.
+        if matches!(*visibility, Visibility::Hidden) {
+            continue;
+        }
         let player = sim.is_some_and(|body| body.0 == PLAYER);
         let target = if player {
             locomotion_weights(game.movement, game.facing, game.sprinting)
@@ -3854,33 +4235,118 @@ fn setup(
     mut commands: Commands,
     game: Res<Game>,
     area_play: Option<Res<AreaPlay>>,
+    lighting: Option<Res<AreaLighting>>,
     animation: Option<Res<AnimationSet>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
     let area_mode = area_play.is_some();
-    commands.spawn((
-        Camera3d::default(),
-        // The pass judges props from `play`'s frame, and `tor occlusion`
-        // reads the same one: said out loud rather than left to Bevy's
-        // default, so the two cannot drift.
-        Projection::Perspective(PerspectiveProjection {
-            fov: FOV_Y.to_radians(),
-            ..default()
-        }),
-        Tonemapping::Reinhard,
-        Transform::from_xyz(0.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
-        MainCamera,
-    ));
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 9_000.0,
-            shadow_maps_enabled: true,
+    // A room lights itself from its profile; the practice arena keeps a sun.
+    let room = lighting
+        .as_ref()
+        .map(|lighting| room_light(&lighting.lighting, lighting.ramp.as_deref()));
+    let ambient = match &room {
+        Some(room) => AmbientLight {
+            color: room.ambient,
+            // A room with an environment map lights itself from that, so the
+            // flat fill only has to soften what the map cannot see.
+            brightness: if lighting
+                .as_ref()
+                .is_some_and(|lighting| lighting.environment.is_some())
+            {
+                room.brightness * ENVIRONMENT_AMBIENT
+            } else {
+                room.brightness
+            },
             ..default()
         },
-        Transform::from_xyz(4.0, 10.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
+        None => AmbientLight {
+            color: Color::srgb(0.92, 0.95, 1.0),
+            brightness: ARENA_AMBIENT * ROOM_LIGHT * light_scale(),
+            ..default()
+        },
+    };
+    let camera = commands
+        .spawn((
+            Camera3d::default(),
+            // The pass judges props from `play`'s frame, and `tor occlusion`
+            // reads the same one: said out loud rather than left to Bevy's
+            // default, so the two cannot drift.
+            Projection::Perspective(PerspectiveProjection {
+                fov: FOV_Y.to_radians(),
+                ..default()
+            }),
+            // The game has no film curve of its own: its colours come out of the
+            // shader and onto the screen, while Reinhard pulled every midtone
+            // down and greyed it. So the viewer keeps the curve off and lets the
+            // room's own colours decide the tone.
+            Tonemapping::None,
+            ambient,
+            Transform::from_xyz(0.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
+            MainCamera,
+        ))
+        .id();
+    // The room's own cubemap, filtered on the GPU into its diffuse and
+    // specular light by Bevy's probe pass.
+    if let Some((environment, mean)) = lighting.as_ref().and_then(|lighting| {
+        lighting
+            .environment
+            .as_ref()
+            .map(|(handle, mean)| (handle.clone(), *mean))
+    }) {
+        commands
+            .entity(camera)
+            .insert(bevy::light::GeneratedEnvironmentMapLight {
+                environment_map: environment,
+                intensity: ENVIRONMENT_LIGHT * environment_light() / mean.max(0.0001),
+                ..default()
+            });
+    }
+    match &room {
+        Some(room) => {
+            for light in &room.lights {
+                commands.spawn((
+                    DirectionalLight {
+                        color: light.colour,
+                        illuminance: light.illuminance,
+                        shadow_maps_enabled: light.shadows,
+                        ..default()
+                    },
+                    light_transform(light.toward),
+                ));
+            }
+        }
+        None => {
+            commands.spawn((
+                DirectionalLight {
+                    illuminance: ARENA_SUN * ROOM_LIGHT * light_scale(),
+                    shadow_maps_enabled: true,
+                    ..default()
+                },
+                Transform::from_xyz(4.0, 10.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
+            ));
+        }
+    }
+    // The lights the rooms place. They are the light a `textured` room
+    // actually has in the game, and the room's own colours above stand in
+    // for them only where the files place none.
+    if let Some(lighting) = &lighting {
+        for lamp in &lighting.lamps {
+            commands.spawn((
+                PointLight {
+                    color: Color::srgb(lamp.colour[0], lamp.colour[1], lamp.colour[2]),
+                    intensity: LAMP_LUMENS * lamp.intensity * lamp_light(),
+                    range: LAMP_RANGE,
+                    // A room's lamps are many and close; shadows from each
+                    // would cost more than they show.
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                Transform::from_translation(viewer::dir_to_bevy(lamp.position)),
+            ));
+        }
+    }
     if !area_mode {
         commands.spawn((
             Mesh3d(meshes.add(Plane3d::default().mesh().size(80.0, 80.0))),
@@ -3988,6 +4454,226 @@ fn setup(
         Visibility::Hidden,
         Reticle,
     ));
+}
+
+/// How much light a room's profile gives, in the units a plain gamma picture
+/// wants. The game draws without a tone curve, so the viewer does too, and
+/// Bevy divides a directional light's illuminance by π: these are the numbers
+/// a surface multiplies its own colour by, not lux.
+const KEY_LIGHT: f32 = 2.2;
+const FILL_LIGHT: f32 = 0.8;
+const RIM_LIGHT: f32 = 0.5;
+/// A `textured` room has no sun, because the game shades it from a baked
+/// ramp. Light from above keeps its geometry readable until that ramp is
+/// drawn.
+const CEILING_LIGHT: f32 = 1.0;
+/// The scale on the ambient fill the room's own colours make. The game's
+/// interiors are lit mostly by this rather than by a sun.
+const AMBIENT_FILL: f32 = 1.3;
+/// The practice arena has no profile of its own, so it keeps a sun.
+const ARENA_SUN: f32 = 2.4;
+const ARENA_AMBIENT: f32 = 0.9;
+
+/// The profile's numbers are the game's shader multipliers, not light in
+/// radiance: a `textured` room is carried mostly by its baked light ramp and
+/// the lamps placed in it, and this reads neither yet, so the plain product
+/// lands far below the picture the game draws. Measured on the Jedi Knight's
+/// ship against the game's own look, the room reads right at about this many
+/// times the product. `OPENHERO_LIGHT_SCALE` moves it for a run.
+const ROOM_LIGHT: f32 = 60.0;
+
+/// How many lumens one unit of a lamp's strength gives. A room's lamps are
+/// the light it actually has in the game, so this is calibrated against the
+/// same ship still as `ROOM_LIGHT`.
+const LAMP_LUMENS: f32 = 30_000.0;
+/// How far a lamp reaches, in metres: the ship's cabins are about ten metres
+/// across, so a lamp lights the room it hangs in and not the next one.
+const LAMP_RANGE: f32 = 14.0;
+/// What the environment map's diffuse light should add to a surface, in the
+/// same units as `ROOM_LIGHT`. The probe's own strength is worked out from
+/// the cubemap's average radiance, because the game's cubemaps hold radiance
+/// and this interior's average is a small fraction of a unit.
+const ENVIRONMENT_LIGHT: f32 = 22.0;
+/// How much of the flat fill is kept when a room has an environment map: the
+/// map adds its own light, so the flat fill comes down rather than doubling
+/// it, but it still supplies most of the room, because the game's cubemaps
+/// are dim rooms seen from the inside.
+const ENVIRONMENT_AMBIENT: f32 = 0.5;
+
+/// `OPENHERO_LAMP_LIGHT` and `OPENHERO_ENV_LIGHT`: multipliers on the lamps a
+/// room places and on its environment map, so each one's share of the light
+/// can be tried without a build.
+fn lamp_light() -> f32 {
+    multiplier("OPENHERO_LAMP_LIGHT")
+}
+
+fn environment_light() -> f32 {
+    multiplier("OPENHERO_ENV_LIGHT")
+}
+
+fn multiplier(name: &str) -> f32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|value: &f32| value.is_finite() && *value >= 0.0)
+        .unwrap_or(1.0)
+}
+
+/// `OPENHERO_LIGHT_SCALE`: a multiplier on every light a room's profile
+/// makes, so two runs can be compared without a build.
+fn light_scale() -> f32 {
+    std::env::var("OPENHERO_LIGHT_SCALE")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|scale: &f32| scale.is_finite() && *scale >= 0.0)
+        .unwrap_or(1.0)
+}
+
+/// One room's profile as Bevy lights: its ambient fill and up to three
+/// directional lights.
+struct RoomLight {
+    ambient: Color,
+    brightness: f32,
+    lights: Vec<OneLight>,
+}
+
+struct OneLight {
+    colour: Color,
+    illuminance: f32,
+    /// Towards the light, in Bevy's axes.
+    toward: Vec3,
+    shadows: bool,
+}
+
+/// The darkest and brightest colours of a room's ramp, each scaled so the
+/// ramp's brightest texel is full.
+///
+/// The texels are a gradient of hue and relative strength, not a light
+/// level; the room's own intensity sets the level. `fill_warm_space` runs
+/// from black to a warm grey, and the ship's interior ramp from a dark blue
+/// to a lighter one. A room that names no ramp falls back to its front
+/// colour, at a tenth of it for the dark end.
+fn ramp_ends(ramp: Option<&[[f32; 3]]>, front: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let Some(ramp) = ramp.filter(|ramp| !ramp.is_empty()) else {
+        return ([front[0] * 0.1, front[1] * 0.1, front[2] * 0.1], front);
+    };
+    let peak = ramp
+        .iter()
+        .flat_map(|colour| *colour)
+        .fold(0.0f32, f32::max)
+        .max(0.001);
+    let scale = |colour: [f32; 3]| {
+        [
+            colour[0] / peak * front[0],
+            colour[1] / peak * front[1],
+            colour[2] / peak * front[2],
+        ]
+    };
+    (scale(ramp[0]), scale(ramp[ramp.len() - 1]))
+}
+
+/// A light standing ten metres along `toward`, shining at the origin.
+///
+/// `looking_at` has no answer when the light looks straight along its up
+/// axis, and a ceiling light does exactly that: its up is leaned onto z
+/// first so the transform is a turn rather than a nan.
+fn light_transform(toward: Vec3) -> Transform {
+    let toward = toward.normalize_or(Vec3::Y);
+    let up = if toward.y.abs() > 0.99 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    Transform::from_translation(toward * 10.0).looking_at(Vec3::ZERO, up)
+}
+
+/// Turns a room's profile into the lights the viewer spawns.
+///
+/// A `three_point` room gets its key light along `light_azimuth`/
+/// `light_polar`, a fill from the other side in the profile's side colour and
+/// a rim in its back colour. A `textured` room gets no sun, because the game
+/// shades it from the ramp its `illumination_map` names: its brightest end
+/// lights the room from above and its darkest from below. Both get an ambient
+/// fill mixed from the front and side colours, tinted the way the room is and
+/// strong enough to carry an interior on its own.
+fn room_light(lighting: &swtor_world::lighting::Lighting, ramp: Option<&[[f32; 3]]>) -> RoomLight {
+    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let mix = |a: [f32; 3], b: [f32; 3], t: f32| {
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ]
+    };
+    let colour = |c: [f32; 3]| Color::srgb(c[0], c[1], c[2]);
+    let fill = mix(lighting.front, lighting.side, 0.5);
+    // The ambient's colour carries the room's tint; its strength carries the
+    // brightness, so a grey side light does not dim the tint as well.
+    let brightest = fill[0].max(fill[1]).max(fill[2]).max(0.001);
+    let tint = [
+        fill[0] / brightest,
+        fill[1] / brightest,
+        fill[2] / brightest,
+    ];
+    let scale = ROOM_LIGHT * light_scale();
+    let mut lights = Vec::new();
+    let toward = viewer::dir_to_bevy(lighting.toward());
+    if lighting.three_point() {
+        // A polar past the horizon puts the light below the room, which the
+        // game uses to say there is none; hold it just above instead.
+        let key = if toward.y < 0.08 {
+            Vec3::new(toward.x, 0.08, toward.z).normalize_or(Vec3::Y)
+        } else {
+            toward.normalize_or(Vec3::Y)
+        };
+        lights.push(OneLight {
+            colour: colour(lighting.front),
+            illuminance: KEY_LIGHT * lighting.intensity * luma(lighting.front),
+            toward: key,
+            shadows: lighting.shadows,
+        });
+        lights.push(OneLight {
+            colour: colour(lighting.side),
+            illuminance: FILL_LIGHT * lighting.intensity * luma(lighting.side),
+            toward: Vec3::new(-key.x, 0.35, -key.z).normalize_or(Vec3::Y),
+            shadows: false,
+        });
+        if luma(lighting.back) > 0.02 {
+            lights.push(OneLight {
+                colour: colour(lighting.back),
+                illuminance: RIM_LIGHT * lighting.intensity * lighting.rim * luma(lighting.back),
+                toward: Vec3::new(-key.x, 0.1, -key.z).normalize_or(Vec3::NEG_Z),
+                shadows: false,
+            });
+        }
+    } else {
+        // The room's ramp runs from its darkest end to its brightest, and the
+        // game shades each normal by where it falls on that ramp. Two lights,
+        // one from above and one from below, are this viewer's stand-in for
+        // it until the ramp is sampled per normal; the ramp's own colours set
+        // their hue.
+        let (low, high) = ramp_ends(ramp, lighting.front);
+        lights.push(OneLight {
+            colour: colour(high),
+            illuminance: CEILING_LIGHT * lighting.intensity * scale,
+            toward: Vec3::Y,
+            shadows: false,
+        });
+        lights.push(OneLight {
+            colour: colour(low),
+            illuminance: 0.45 * CEILING_LIGHT * lighting.intensity * scale,
+            toward: Vec3::NEG_Y,
+            shadows: false,
+        });
+    }
+    for light in &mut lights {
+        light.illuminance *= scale;
+    }
+    RoomLight {
+        ambient: colour(tint),
+        brightness: scale * AMBIENT_FILL * lighting.intensity * luma(fill),
+        lights,
+    }
 }
 
 /// Voices each conversation node once, as it is reached: its sound from the
@@ -4203,6 +4889,16 @@ fn fit_ui(window: Query<&Window, With<PrimaryWindow>>, mut scale: ResMut<UiScale
 
 fn read_input(
     mut game: ResMut<Game>,
+    picker: Option<Res<viewer::chooser::Picker>>,
+    mut commands: Commands,
+    mut players: Option<ResMut<TestPlayers>>,
+    mut builder: Option<ResMut<TestBodyBuilder>>,
+    area: Option<Res<AreaMaterials>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    bodies: Query<(Entity, &Body)>,
+    mut exit: MessageWriter<AppExit>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
@@ -4211,7 +4907,26 @@ fn read_input(
 ) {
     let g = &mut *game;
     if g.menu.open {
-        menu_input(g, &keys, &mouse, &pads);
+        menu_input(
+            g,
+            &keys,
+            &mouse,
+            &pads,
+            &mut commands,
+            players.as_deref_mut(),
+            builder.as_deref_mut(),
+            area.as_deref(),
+            &bodies,
+            &mut meshes,
+            &mut materials,
+            &mut images,
+            &mut exit,
+        );
+        return;
+    }
+    if picker.is_some() {
+        // While the area list is up, its keys are typing, not play: a filter
+        // that reads "carrick" must not also walk the arena's placeholder.
         return;
     }
     if let Some(t) = &mut g.talk {
@@ -4298,11 +5013,21 @@ fn read_input(
 
 /// Keys and buttons while the options screen is open: they move through
 /// it, or (rebinding) become the new binding. None reach the game.
+#[allow(clippy::too_many_arguments)]
 fn menu_input(
     g: &mut Game,
     keys: &ButtonInput<KeyCode>,
     mouse: &ButtonInput<MouseButton>,
     pads: &Query<&Gamepad>,
+    commands: &mut Commands,
+    mut players: Option<&mut TestPlayers>,
+    mut builder: Option<&mut TestBodyBuilder>,
+    area: Option<&AreaMaterials>,
+    bodies: &Query<(Entity, &Body)>,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    exit: &mut MessageWriter<AppExit>,
 ) {
     // Only presses after the rebind began count, not the one that began it.
     let awaiting = g.menu.awaiting.is_some();
@@ -4371,6 +5096,7 @@ fn menu_input(
     if let Some((source, held)) = captured {
         g.menu.capture(source, held, &mut g.mapper.profiles);
     }
+    let mut starting = false;
     for n in navs {
         match g.menu.nav(n, &mut g.mapper.profiles) {
             Outcome::Closed => {
@@ -4381,7 +5107,253 @@ fn menu_input(
                 let action = g.menu.action_style;
                 set_style(g, action, true);
             }
+            Outcome::PlayerChanged => {
+                switch_test_player(
+                    commands,
+                    players.as_deref_mut(),
+                    builder.as_deref_mut(),
+                    area,
+                    bodies,
+                    g,
+                    meshes,
+                    materials,
+                    images,
+                );
+            }
+            Outcome::AreaChanged if !starting => {
+                starting = spawn_bounty_hunter(g, players.as_deref());
+                if starting {
+                    exit.write(AppExit::Success);
+                }
+            }
+            Outcome::AreaChanged => {}
             Outcome::Stay => {}
+        }
+    }
+}
+
+/// Shows the options screen's chosen body at the player's feet and hides
+/// whichever body carried `Body(PLAYER)` before, test model or placeholder.
+fn switch_test_player(
+    commands: &mut Commands,
+    players: Option<&mut TestPlayers>,
+    builder: Option<&mut TestBodyBuilder>,
+    area: Option<&AreaMaterials>,
+    bodies: &Query<(Entity, &Body)>,
+    g: &mut Game,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) {
+    let index = g.menu.player;
+    let Some(players) = players else {
+        g.menu.note = "Player models are only built in an area.".into();
+        return;
+    };
+    if players.active == Some(index) {
+        return;
+    }
+    let Some(slot) = players.slots.get(index) else {
+        return;
+    };
+    let label = slot.label.clone();
+    let record = slot.record.clone();
+    let entity = match slot.body {
+        Some(entity) => entity,
+        None => {
+            let (Some(builder), Some(area)) = (builder, area) else {
+                g.menu.note = "Test models need an area the viewer has loaded.".into();
+                return;
+            };
+            let TestBodyBuilder {
+                catalog,
+                sets,
+                clip_names,
+                library,
+            } = builder;
+            let Some(entity) = dress_player(
+                commands,
+                g,
+                &area.install,
+                catalog,
+                sets,
+                clip_names,
+                library,
+                meshes,
+                materials,
+                images,
+                &record,
+            ) else {
+                g.menu.note = format!("Could not build {label}.");
+                return;
+            };
+            players.slots[index].body = Some(entity);
+            entity
+        }
+    };
+    for (old, body) in bodies {
+        if body.0 == PLAYER && old != entity {
+            commands.entity(old).remove::<Body>();
+            commands.entity(old).insert(Visibility::Hidden);
+        }
+    }
+    let feet = g
+        .world
+        .unit(PLAYER)
+        .map(|unit| to_bevy(unit.position))
+        .unwrap_or(Vec3::ZERO);
+    commands.entity(entity).insert((
+        Body(PLAYER),
+        Visibility::Inherited,
+        Transform::from_translation(feet),
+    ));
+    players.active = Some(index);
+    g.log.push(format!("player model: {label}"));
+}
+
+/// The area picker's keys: typing part of a name narrows the list, Backspace
+/// erases a letter, up and down choose, PageUp and PageDown move a page, Home
+/// and End go to the ends, and Enter loads the map the cursor is on. Loading
+/// starts a second viewer with `OPENHERO_AREA` set and leaves, the way the
+/// options screen starts the bounty hunter's ship. Esc clears the filter, and
+/// quits once there is nothing to clear.
+fn picker(
+    picker: Option<ResMut<viewer::chooser::Picker>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut typed: MessageReader<KeyboardInput>,
+    mut game: ResMut<Game>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Some(mut picker) = picker else { return };
+    let g = &mut *game;
+    for input in typed.read() {
+        if input.state != ButtonState::Pressed {
+            continue;
+        }
+        // A key that carries text has a character to add; Enter and Tab carry
+        // control characters only, which the filter drops.
+        if let Some(text) = &input.text {
+            picker.type_text(text);
+        }
+    }
+    if keys.just_pressed(KeyCode::Backspace) {
+        picker.erase();
+    }
+    if keys.just_pressed(KeyCode::ArrowUp) {
+        picker.step(-1);
+    }
+    if keys.just_pressed(KeyCode::ArrowDown) {
+        picker.step(1);
+    }
+    if keys.just_pressed(KeyCode::PageUp) {
+        picker.page(-1);
+    }
+    if keys.just_pressed(KeyCode::PageDown) {
+        picker.page(1);
+    }
+    if keys.just_pressed(KeyCode::Home) {
+        picker.first();
+    }
+    if keys.just_pressed(KeyCode::End) {
+        picker.last();
+    }
+    if keys.just_pressed(KeyCode::Escape) && !picker.clear() {
+        exit.write(AppExit::Success);
+    }
+    if (keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter))
+        && let Some(area) = picker.chosen().cloned()
+        && spawn_area(g, &area.id)
+    {
+        exit.write(AppExit::Success);
+    }
+}
+
+/// Starts a second viewer in `id`'s area, carrying the body and clips this run
+/// already had and no conversation, screenshot or model view over it. The
+/// caller exits once this returns true.
+fn spawn_area(g: &mut Game, id: &str) -> bool {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            g.log.push(format!("Could not find the viewer: {error}"));
+            return false;
+        }
+    };
+    let mut command = std::process::Command::new(exe);
+    command.env("OPENHERO_AREA", id);
+    for key in [
+        "OPENHERO_CNV",
+        "OPENHERO_DEMO",
+        "OPENHERO_DEMO_SHIP",
+        "OPENHERO_MODEL",
+        "OPENHERO_SHOT",
+        "OPENHERO_SHOT_FRAME",
+        "OPENHERO_SHOT_ACTION",
+        "OPENHERO_SHOT_WALK",
+        "OPENHERO_SHOT_RUN",
+        "OPENHERO_SHOT_BACK",
+        "OPENHERO_SHOT_STRAFE",
+        "OPENHERO_SHOT_DIAGONAL",
+        "OPENHERO_AIM",
+        "OPENHERO_APPEARANCE",
+    ] {
+        command.env_remove(key);
+    }
+    match command.spawn() {
+        Ok(_) => {
+            g.log.push(format!("Opening area {id}"));
+            true
+        }
+        Err(error) => {
+            g.log.push(format!("Could not start the viewer: {error}"));
+            false
+        }
+    }
+}
+
+/// Starts a second viewer in the bounty hunter's ship, carrying the chosen
+/// body and class over. The caller exits once this returns true.
+fn spawn_bounty_hunter(g: &mut Game, players: Option<&TestPlayers>) -> bool {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            g.menu.note = format!("Could not find the viewer: {error}");
+            return false;
+        }
+    };
+    let mut command = std::process::Command::new(exe);
+    command.env("OPENHERO_AREA", BOUNTY_HUNTER_SHIP);
+    command.env("OPENHERO_CLASS", "bounty_hunter");
+    if let Some(record) = players.and_then(TestPlayers::record) {
+        command.env("OPENHERO_PLAYER", record);
+    }
+    // The ship is a test scene, so it opens clean: no conversation, no demo
+    // preset, no screenshot run carried in from the viewer that started it.
+    for key in [
+        "OPENHERO_CNV",
+        "OPENHERO_DEMO",
+        "OPENHERO_DEMO_SHIP",
+        "OPENHERO_SHOT",
+        "OPENHERO_SHOT_FRAME",
+        "OPENHERO_SHOT_ACTION",
+        "OPENHERO_SHOT_WALK",
+        "OPENHERO_SHOT_RUN",
+        "OPENHERO_SHOT_BACK",
+        "OPENHERO_SHOT_STRAFE",
+        "OPENHERO_SHOT_DIAGONAL",
+        "OPENHERO_AIM",
+        "OPENHERO_APPEARANCE",
+    ] {
+        command.env_remove(key);
+    }
+    match command.spawn() {
+        Ok(_) => {
+            g.menu.note = "Starting the bounty hunter ship...".into();
+            true
+        }
+        Err(error) => {
+            g.menu.note = format!("Could not start the viewer: {error}");
+            false
         }
     }
 }
@@ -5098,7 +6070,7 @@ fn controls_text(action: bool, pad: bool) -> &'static str {
 }
 
 /// What the HUD draws this frame, from the sim and the viewer's own state.
-fn build_hud(g: &Game) -> hud::Model {
+fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> hud::Model {
     let w = &g.world;
     let pad = g.frame.last_device == Device::Gamepad;
     let mut m = hud::Model::default();
@@ -5214,12 +6186,20 @@ fn build_hud(g: &Game) -> hud::Model {
     m.menu = g.menu.open.then(|| hud::Menu {
         rows: g.menu.lines(&g.mapper.profiles),
     });
+    m.picker = picker.map(|p| hud::PickList {
+        title: p.title(),
+        rows: p.lines(),
+        hint: "Type part of a name to filter, Backspace erases a letter.\n\
+Up/Down move, PageUp/PageDown jump 16, Home/End ends, Enter loads, Esc clears or quits"
+            .into(),
+    });
     m
 }
 
 #[allow(clippy::too_many_arguments)]
 fn hud(
     game: Res<Game>,
+    picker: Option<Res<viewer::chooser::Picker>>,
     mut text: Query<(&hud::Part, &mut Text)>,
     mut node: Query<(&hud::Part, &mut Node)>,
     mut background: Query<(&hud::Part, &mut BackgroundColor)>,
@@ -5231,7 +6211,7 @@ fn hud(
 ) {
     let g = &*game;
     hud::apply(
-        &build_hud(g),
+        &build_hud(g, picker.as_deref()),
         &mut text,
         &mut node,
         &mut background,

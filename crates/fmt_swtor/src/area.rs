@@ -184,8 +184,9 @@ pub struct PathPoint {
 /// signature, with each section running to the next one's offset (the last,
 /// the area's id and name, to the end of the file). A section whose layout
 /// is not worked out yet is still reachable this way, so it can be looked
-/// at before its reader exists — section 3, per-room settings as text, is
-/// one.
+/// at before its reader exists. Section 3, the per-room settings, reads as a
+/// name and a blob per room; `swtor_world::lighting` reads the light rig out
+/// of those blobs.
 pub fn section(file: &[u8], index: usize) -> Result<&[u8], Error> {
     if index >= 9 {
         return Err(Error::Section { index });
@@ -209,7 +210,8 @@ pub fn section(file: &[u8], index: usize) -> Result<&[u8], Error> {
 
 /// The printable runs of `bytes`, each at least four characters long: how
 /// a section whose layout is not worked out yet is read, one string at a
-/// time. Anything outside printable ASCII (a length prefix, a zero) ends a
+/// time; that is how a room's settings blob is found before its own reader
+/// runs. Anything outside printable ASCII (a length prefix, a zero) ends a
 /// run, so a section of text yields its strings and a binary section yields
 /// whatever happens to look like text.
 pub fn texts(bytes: &[u8]) -> Vec<String> {

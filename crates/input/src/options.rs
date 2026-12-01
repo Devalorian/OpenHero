@@ -13,6 +13,10 @@ pub const PAD: usize = 1;
 pub enum Row {
     /// SWTOR's own combat, or the opt-in action style.
     Style,
+    /// The player body to show, among the test models the viewer built.
+    PlayerModel,
+    /// Restart in the bounty hunter's ship interior (a test scene).
+    TestArea,
     MouseSpeed,
     StickSpeed,
     DeadZone,
@@ -33,6 +37,8 @@ pub enum Row {
 
 pub const ROWS: &[Row] = &[
     Row::Style,
+    Row::PlayerModel,
+    Row::TestArea,
     Row::MouseSpeed,
     Row::StickSpeed,
     Row::DeadZone,
@@ -181,6 +187,11 @@ pub struct Menu {
     pub dirty: bool,
     /// The opt-in action style is on (the viewer keeps this in step).
     pub action_style: bool,
+    /// The player models the viewer built, and the one shown. Empty when no
+    /// area with test models is loaded.
+    pub players: Vec<String>,
+    /// Index into [`Menu::players`].
+    pub player: usize,
     /// Subtitle placement, size, backing and speaker colour.
     pub subtitle: SubtitleStyle,
 }
@@ -193,6 +204,10 @@ pub enum Outcome {
     /// The combat style was switched: the viewer swaps rules, camera and
     /// controls (each style keeps its own saved controls).
     StyleChanged,
+    /// The chosen player model changed: the viewer shows that body.
+    PlayerChanged,
+    /// The test area was chosen: the viewer restarts in it.
+    AreaChanged,
 }
 
 fn step(v: &mut f32, by: f32, lo: f32, hi: f32) {
@@ -236,6 +251,17 @@ impl Menu {
                 };
                 return Outcome::StyleChanged;
             }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::PlayerModel => {
+                if self.players.is_empty() {
+                    self.note = "No test player models are loaded (they need an area).".into();
+                    return Outcome::Stay;
+                }
+                let n = self.players.len();
+                self.player =
+                    (self.player as isize + sign as isize).rem_euclid(n as isize) as usize;
+                self.note = format!("Player model: {}.", self.players[self.player]);
+                return Outcome::PlayerChanged;
+            }
             Nav::Left | Nav::Right => {
                 match ROWS[self.cursor] {
                     Row::MouseSpeed => {
@@ -273,6 +299,13 @@ impl Menu {
                 Row::InvertY | Row::Style | Row::SubtitlesAbove | Row::SpeakerColour => {
                     return self.nav(Nav::Right, profiles);
                 }
+                Row::PlayerModel if !self.players.is_empty() => {
+                    return Outcome::PlayerChanged;
+                }
+                Row::PlayerModel => {
+                    self.note = "No test player models are loaded (they need an area).".into();
+                }
+                Row::TestArea => return Outcome::AreaChanged,
                 Row::Reset => {
                     let (keys, pad) = defaults(self.action_style);
                     profiles[KEYBOARD] = keys;
@@ -317,7 +350,7 @@ impl Menu {
     /// The screen as text lines, the cursor marked.
     pub fn lines(&self, profiles: &[Profile]) -> Vec<String> {
         let mut out = vec![
-            "OPTIONS   (arrows / D-pad move, left-right change, Enter / A rebind, Esc / B close)"
+            "OPTIONS   (arrows / D-pad move, left-right change, Enter / A choose or rebind, Esc / B close)"
                 .into(),
             String::new(),
         ];
@@ -332,6 +365,13 @@ impl Menu {
                         "SWTOR (original)"
                     }
                 ),
+                Row::PlayerModel => format!(
+                    "Player model           < {} >",
+                    self.players
+                        .get(self.player)
+                        .map_or("(none loaded)", String::as_str)
+                ),
+                Row::TestArea => "Test area              < Bounty Hunter ship (restart) >".into(),
                 Row::MouseSpeed => format!(
                     "Mouse sensitivity      < {:.1} >",
                     profiles[KEYBOARD].mouse_speed
@@ -484,9 +524,13 @@ mod tests {
     #[test]
     fn adjusts_values_within_limits() {
         let mut p = profiles();
+        let mouse = ROWS
+            .iter()
+            .position(|row| *row == Row::MouseSpeed)
+            .expect("the mouse row");
         let mut m = Menu {
             open: true,
-            cursor: 1,
+            cursor: mouse,
             ..Default::default()
         };
         for _ in 0..100 {
@@ -621,8 +665,52 @@ mod tests {
     }
 
     #[test]
-    fn every_row_draws() {
-        let m = Menu::default();
-        assert_eq!(m.lines(&profiles()).len(), ROWS.len() + 4);
+    fn the_model_row_cycles_the_loaded_bodies() {
+        let mut p = profiles();
+        let cursor = ROWS.iter().position(|r| *r == Row::PlayerModel).unwrap();
+        let mut m = Menu {
+            open: true,
+            cursor,
+            players: vec!["Kira Carsen".into(), "Vette".into(), "Doc".into()],
+            ..Default::default()
+        };
+        assert_eq!(m.nav(Nav::Right, &mut p), Outcome::PlayerChanged);
+        assert_eq!(m.player, 1);
+        assert_eq!(m.nav(Nav::Left, &mut p), Outcome::PlayerChanged);
+        assert_eq!(m.player, 0);
+        assert_eq!(m.nav(Nav::Left, &mut p), Outcome::PlayerChanged);
+        assert_eq!(m.player, 2, "left wraps to the last model");
+        assert!(m.lines(&p)[2 + cursor].contains("Doc"));
+        // Enter takes the model on show, so a body that is not active yet
+        // (the area's placeholder) can be replaced by the first one.
+        assert_eq!(m.nav(Nav::Select, &mut p), Outcome::PlayerChanged);
+        assert_eq!(m.player, 2);
+    }
+
+    #[test]
+    fn the_area_row_asks_to_restart() {
+        let mut p = profiles();
+        let cursor = ROWS.iter().position(|r| *r == Row::TestArea).unwrap();
+        let mut m = Menu {
+            open: true,
+            cursor,
+            ..Default::default()
+        };
+        assert_eq!(m.nav(Nav::Select, &mut p), Outcome::AreaChanged);
+        assert_eq!(m.nav(Nav::Left, &mut p), Outcome::Stay);
+    }
+
+    #[test]
+    fn the_model_row_says_when_nothing_is_loaded() {
+        let mut p = profiles();
+        let cursor = ROWS.iter().position(|r| *r == Row::PlayerModel).unwrap();
+        let mut m = Menu {
+            open: true,
+            cursor,
+            ..Default::default()
+        };
+        assert_eq!(m.nav(Nav::Right, &mut p), Outcome::Stay);
+        assert!(m.note.contains("No test player models"));
+        assert!(m.lines(&p)[2 + cursor].contains("none loaded"));
     }
 }

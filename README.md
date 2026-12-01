@@ -190,18 +190,62 @@ placeholders until the faithful combat model.
 Both devices work at once; the on-screen help follows whichever you touched
 last.
 
-**Options** (Esc, or Menu on the pad): combat style, mouse sensitivity, stick look speed
-and dead zone, invert look, how conversation subtitles are drawn (above the
-reply wheel or at the bottom, their size, the backing's opacity and the
-speaker's colour), rebinding: pick a row and press the new key or button
-(hold the left trigger first for a pad chord), and one row that puts the
-controls back to their defaults. Settings are saved
+**Options** (Esc, or Menu on the pad): combat style, the test player model to
+wear, a test area that restarts the viewer inside the bounty hunter's ship,
+mouse sensitivity, stick look speed and dead zone, invert look, how
+conversation subtitles are drawn (above the reply wheel or at the bottom,
+their size, the backing's opacity and the speaker's colour), rebinding: pick a
+row and press the new key or button (hold the left trigger first for a pad
+chord), and one row that puts the controls back to their defaults. Settings are saved
 as editable text files in OpenHero's settings folder (`OPENHERO_SETTINGS`,
 else `%APPDATA%\OpenHero\settings`, `~/Library/Application Support/OpenHero/settings`,
 or `$XDG_DATA_HOME/OpenHero/settings` — or `~/.local/share/OpenHero/settings`
 without `XDG_DATA_HOME`).
 
 ![Options screen](docs/images/viewer-options.png)
+
+### Choosing a map
+
+Run the viewer with no area named and it opens on a list of the areas in your
+install, rather than the practice arena:
+
+```bash
+./openhero
+```
+
+The cursor starts on the first row. The arrow keys, PageUp, PageDown, Home and
+End move it, and Enter loads the map under the cursor. Esc quits. Loading
+starts a second viewer with that area's id and leaves the first one, so
+nothing from the install is read until a map is picked.
+
+Typing part of an area's name narrows the list to the areas whose name holds
+it, ignoring case. Backspace erases a letter, and Esc clears the whole filter
+rather than quitting while one is set. The heading counts what the filter
+leaves, so "3 of 267 maps match" says how far the list has been cut down.
+
+The list is `data/areas.txt`, one `id<TAB>name` line per area. The archives
+keep their file names hashed and the install ships no hash dictionary, so the
+area folders cannot be listed by reading the install. `tor areas` prints the
+same list without a window. `tor areas --all` also names the listed areas the
+install does not have, which are the beta lobbies and the unfinished maps.
+Each id is checked by reading its `area.dat`, so an area the install does not
+hold is left out rather than offered and then failed on. `OPENHERO_AREAS`
+points a run at another list, and a hash dictionary (`OPENHERO_NAMES` or
+`--names`) adds any area folder a patch brought in.
+
+#### Carrick Station
+
+`data/demo/carrick.txt` loads the Republic Fleet's station, the area the game
+calls `republic_fleet`:
+
+```bash
+./openhero --preset data/demo/carrick.txt
+```
+
+The station has 133 rooms and about 24,000 placements. That is 45 times the
+Jedi Knight's ship, so the first load takes about three minutes and the deck
+then draws at about 20 ms a frame on an RTX 3060. `explore-carrick.sh` in a
+release folder sets the same area with the player's dressed body and clips.
 
 ## Building
 
@@ -364,6 +408,7 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_CACHE` | Where the archives' file tables are cached. Defaults to the platform's cache folder. |
 | `OPENHERO_NO_CACHE` | Set it (to any value) to skip that cache: every table is parsed and nothing is written. |
 | `OPENHERO_NAMES` | A hash dictionary (one path a line) for naming files the install's hashes do not name. |
+| `OPENHERO_AREAS` | The area list the picker shows, instead of `data/areas.txt` ([Choosing a map](#choosing-a-map)). |
 | `OPENHERO_STANDARD_KEYS` | The `[verify]` attacker-key setting `tor combat` reads, instead of `data/combat/standard_keys.txt`. |
 | `OPENHERO_MOTIONS` | The motion vocabulary file, instead of `motions.txt` in the settings folder. |
 
@@ -374,14 +419,18 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_DEMO=1` | The same as `--demo`. |
 | `OPENHERO_DEMO_SHIP=1` | The same as `--demo-ship`. |
 | `OPENHERO_PRESET` | The preset file to read, instead of the named demo's own. `tor probe` reads it too. |
-| `OPENHERO_AREA` | An area id to assemble from the install. |
+| `OPENHERO_AREA` | An area id to assemble from the install. Without it the viewer opens on the area picker ([Choosing a map](#choosing-a-map)). |
 | `OPENHERO_CNV` | A conversation to start. `OPENHERO_CNV_TEXT=1` shows its lines' text and speakers, and `OPENHERO_QUEST_STEP=<n>` puts the saved quests at step n first. |
 | `OPENHERO_CLASS` | The class an NPC's records are read for (a Jedi Knight by default). |
 | `OPENHERO_APPEARANCE` | An `npc.…` or `npp.…` record whose look the stand-in beside the mannequin wears. |
-| `OPENHERO_PLAYER` | An `npc.…` or `npp.…` record the player wears in an area, skinned to its body type and playing that body type's idle, walk, run and backward clips. |
+| `OPENHERO_PLAYER` | An `npc.…` or `npp.…` record the player wears in an area, skinned to its body type and playing that body type's idle, walk, run and backward clips. The options screen's Player model row switches to Kira Carsen, Vette, Doc or Scourge after the area loads. |
 | `OPENHERO_CLIP`, `OPENHERO_IDLE_CLIP`, `OPENHERO_WALK_CLIP` | A `.jba` clip, or a `find:` name to search for, to play on the mannequin and the placeholder player. Without the idle and walk ones, `OPENHERO_CLIP` is used for both. A dressed player uses its own body type's clips instead. |
 | `OPENHERO_SKELETON` | The skeleton the clips are played on, instead of the built-in one. |
 | `OPENHERO_OCCLUSION=1` | Turns the occlusion pass on (`1`, `on`, `true` or `yes`). It is off by default, and every prop then draws and is decoded as the area is built. |
+| `OPENHERO_LIGHT_PROFILE` | The room lighting profile to light the area with, instead of the one belonging to the room the arrival point stands in. `tor lights <area id>` prints the profiles an area carries. |
+| `OPENHERO_LIGHT_SCALE` | A multiplier on the lights a room's profile makes, so two runs can be compared without a build. |
+| `OPENHERO_LAMP_LIGHT` | A multiplier on the lights an area places in its rooms, so their share of the light can be tried without a build. |
+| `OPENHERO_ENV_LIGHT` | A multiplier on the area's environment map, which lights and reflects in the room it belongs to. |
 | `OPENHERO_MODEL` | A `.gr2` model (a path or a 16-hex hash) to show on a stand, checker-textured. |
 | `OPENHERO_SHOT` | A PNG path: run a short scripted fight, save a screenshot and exit. `OPENHERO_SHOT_ACTION=1` uses the action style, `OPENHERO_SHOT_MENU=1` leaves the options screen open at the end, `OPENHERO_SHOT_WALK=1` holds the player walking away from the camera, `OPENHERO_SHOT_RUN=1` does the same with the sprint toggle on, `OPENHERO_SHOT_BACK=1` holds the player moving toward the camera for the backward clip, `OPENHERO_SHOT_STRAFE=1` walks out of the doorway and then strafes right, and `OPENHERO_SHOT_DIAGONAL=1` walks out and then moves forward and right at once. `OPENHERO_AIM=<degrees>` forces the player's chest turn, for seeing the aim layer without a hostile target. |
 

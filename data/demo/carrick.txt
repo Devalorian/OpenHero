@@ -1,0 +1,22 @@
+# Carrick Station: the Republic Fleet's station.
+#
+#   ./openhero --demo-ship --preset data/demo/carrick.txt
+#
+# from the repository root, or from the folder a release was unzipped into.
+#
+# The area is the station itself (`republic_fleet` in the game's data): 133
+# rooms and about 24,000 placements, which is 45 times the Jedi Knight's
+# ship, so the load takes a while. The arrival point is on the main deck.
+#
+# Everything after the area line is optional. Without the clips the player is
+# the placeholder shape; with them the player wears a companion's dressed body
+# and plays that body type's own idle and walk. The class only matters to
+# records that ask who is looking, and no conversation runs here.
+area 4611686198204660000
+
+# A dressed body for the player until character creation exists, and the
+# body type its clips come from (`bfnnew`).
+player npc.companion.jedi_knight.kira_carsen
+skeleton /resources/art/dynamic/spec/bfnnew_skeleton.gr2
+idle_clip find:bfnnew/cc_stand_idle_1 find:bfnnew/mv_walk_stop_wait_idle_01
+walk_clip find:bfnnew/mv_walk_forward find:bfnnew/mv_run_forward

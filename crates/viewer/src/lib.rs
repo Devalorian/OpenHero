@@ -2,6 +2,7 @@
 //! into `input`'s, sim space into Bevy's, the camera's place, the demo arena.
 
 pub mod appearance;
+pub mod chooser;
 pub mod dds;
 pub mod materials;
 pub mod model;

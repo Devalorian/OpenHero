@@ -5,6 +5,7 @@
 
 pub mod abilities;
 pub mod appearance;
+pub mod arealist;
 pub mod areas;
 pub mod catalog;
 pub mod clips;
@@ -14,6 +15,7 @@ pub mod combat;
 pub mod companions;
 pub mod encounter;
 pub mod face;
+pub mod lighting;
 pub mod lights;
 pub mod looks;
 pub mod materials;

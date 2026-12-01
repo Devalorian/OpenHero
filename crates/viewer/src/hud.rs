@@ -130,6 +130,15 @@ pub struct Menu {
     pub rows: Vec<String>,
 }
 
+/// The area picker's panel: a title, one marked line per visible area, and
+/// the keys under them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickList {
+    pub title: String,
+    pub rows: Vec<String>,
+    pub hint: String,
+}
+
 /// Everything the HUD draws for one frame.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Model {
@@ -151,6 +160,8 @@ pub struct Model {
     pub talk: Option<Talk>,
     pub subtitle: SubtitleStyle,
     pub menu: Option<Menu>,
+    /// The area list, while the viewer waits for a map to be chosen.
+    pub picker: Option<PickList>,
 }
 
 /// A panel or a piece inside one, so one query can update everything.
@@ -159,6 +170,10 @@ pub enum Kind {
     Combat,
     Talk,
     Menu,
+    Picker,
+    PickerTitle,
+    PickerRow(usize),
+    PickerHint,
     PlayerHpFill,
     PlayerHpText,
     PlayerResFill,
@@ -537,6 +552,7 @@ pub fn spawn(commands: &mut Commands, images: &mut Assets<Image>) {
             });
             talk_frame(root, wheel, wheel_six);
             menu_frame(root);
+            picker_frame(root);
         });
 }
 
@@ -1116,6 +1132,41 @@ fn menu_frame(p: &mut ChildSpawnerCommands) {
     });
 }
 
+/// The area picker: a wide panel of rows, the cursor's in gold, and the keys
+/// under them. It is drawn over the practice arena, which is why the arena
+/// is still there behind it.
+fn picker_frame(p: &mut ChildSpawnerCommands) {
+    p.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(50.0),
+            top: Val::Percent(50.0),
+            width: Val::Px(720.0),
+            margin: UiRect {
+                left: Val::Px(-360.0),
+                top: Val::Px(-300.0),
+                ..default()
+            },
+            padding: UiRect::all(Val::Px(18.0)),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(2.0),
+            border: UiRect::all(Val::Px(1.0)),
+            ..default()
+        },
+        panel(),
+        BorderColor::all(Color::srgba(0.7, 0.8, 0.95, 0.6)),
+        Part(Kind::Picker),
+        Visibility::Hidden,
+    ))
+    .with_children(|f| {
+        text(f, Kind::PickerTitle, "", 18.0, white(), Node::default());
+        for i in 0..crate::chooser::ROWS {
+            text(f, Kind::PickerRow(i), "", 13.0, white(), Node::default());
+        }
+        text(f, Kind::PickerHint, "", 12.0, dim(), Node::default());
+    });
+}
+
 /// Draws one frame's model into the entities `spawn` created.
 #[allow(clippy::too_many_arguments)]
 pub fn apply(
@@ -1128,7 +1179,7 @@ pub fn apply(
     colour: &mut Query<(&Part, &mut TextColor)>,
     fonts: &mut Query<(&Part, &mut TextFont)>,
 ) {
-    let combat = model.talk.is_none() && model.menu.is_none();
+    let combat = model.talk.is_none() && model.menu.is_none() && model.picker.is_none();
     let talk = model.talk.as_ref().filter(|_| model.menu.is_none());
     let wheel_choices = talk.map_or(0, |t| t.choices.len());
     let wheel = (1..=WHEEL_CHOICES).contains(&wheel_choices);
@@ -1143,6 +1194,7 @@ pub fn apply(
             Kind::TalkFallback => talk.is_some() && wheel_choices > WHEEL_CHOICES,
             Kind::TalkOption(i) | Kind::TalkNumber(i) => wheel && i < wheel_choices,
             Kind::Menu => model.menu.is_some(),
+            Kind::Picker => model.picker.is_some(),
             Kind::TargetPanel => model.target.is_some(),
             Kind::CastPanel => model.cast.is_some(),
             Kind::TargetCastPanel => model.target.as_ref().is_some_and(|t| t.cast.is_some()),
@@ -1241,6 +1293,20 @@ pub fn apply(
                 .and_then(|m| m.rows.get(i))
                 .cloned()
                 .unwrap_or_default(),
+            Kind::PickerTitle => model
+                .picker
+                .as_ref()
+                .map_or_else(String::new, |p| p.title.clone()),
+            Kind::PickerRow(i) => model
+                .picker
+                .as_ref()
+                .and_then(|p| p.rows.get(i))
+                .cloned()
+                .unwrap_or_default(),
+            Kind::PickerHint => model
+                .picker
+                .as_ref()
+                .map_or_else(String::new, |p| p.hint.clone()),
             _ => continue,
         };
         if t.0 != value {
@@ -1370,6 +1436,19 @@ pub fn apply(
                     .menu
                     .as_ref()
                     .and_then(|m| m.rows.get(i))
+                    .is_some_and(|row| row.starts_with('>'))
+                {
+                    gold()
+                } else {
+                    white()
+                }
+            }
+            Kind::PickerTitle => gold(),
+            Kind::PickerRow(i) => {
+                if model
+                    .picker
+                    .as_ref()
+                    .and_then(|p| p.rows.get(i))
                     .is_some_and(|row| row.starts_with('>'))
                 {
                     gold()

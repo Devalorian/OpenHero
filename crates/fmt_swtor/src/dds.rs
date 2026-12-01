@@ -154,54 +154,126 @@ fn halve(src: &Decoded) -> Decoded {
     }
 }
 
-/// The pixels of a `.dds` file.
+/// The pixels of a `.dds` file, its first face and first mip.
 pub fn read(bytes: &[u8]) -> Result<Decoded, String> {
+    read_face(bytes, 0)
+}
+
+/// The cubemap flag in a header's `caps2` word.
+const CUBEMAP: u32 = 0x200;
+
+/// How many faces a `.dds` file holds: six for a cubemap, one otherwise.
+pub fn faces(bytes: &[u8]) -> Result<u32, String> {
+    Ok(
+        if u32_at(bytes, 112).ok_or("DDS header is short")? & CUBEMAP != 0 {
+            6
+        } else {
+            1
+        },
+    )
+}
+
+/// The pixels of one face of a `.dds` file, its first mip.
+///
+/// A cubemap stores its six faces one after another, and each face keeps its
+/// whole mip chain before the next begins, so a later face is only where the
+/// header says it is. An environment map in the game's art is 256 texels a
+/// side with nine mips and six faces.
+pub fn read_face(bytes: &[u8], face: u32) -> Result<Decoded, String> {
     let (width, height) = size(bytes)?;
-    let u32_at = |at: usize| {
-        bytes
-            .get(at..at + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-    };
-    let fourcc: [u8; 4] = bytes
-        .get(84..88)
-        .and_then(|b| b.try_into().ok())
-        .unwrap_or(*b"    ");
-    let bits = u32_at(88).unwrap_or(0);
-    let masks = [
-        u32_at(92).unwrap_or(0),
-        u32_at(96).unwrap_or(0),
-        u32_at(100).unwrap_or(0),
-        u32_at(104).unwrap_or(0),
-    ];
-    let (format, data_at) = if fourcc == *b"DX10" {
-        let format = u32_at(128).ok_or("DX10 header is short")?;
-        (Format::Dxgi(format), 148)
-    } else {
-        (Format::FourCC(fourcc), 128)
-    };
-    let data = bytes.get(data_at..).ok_or("DDS has no pixel data")?;
-    let rgba = match format {
-        Format::FourCC(f) if f == *b"DXT1" => compressed(Kind::Dxt1, data, width, height)?,
-        Format::FourCC(f) if f == *b"DXT5" => compressed(Kind::Dxt5, data, width, height)?,
-        Format::FourCC(f) if f == [0, 0, 0, 0] && bits == 32 => {
-            uncompressed(data, width, height, masks)?
-        }
-        Format::Dxgi(71 | 72) => compressed(Kind::Dxt1, data, width, height)?,
-        Format::Dxgi(77 | 78) => compressed(Kind::Dxt5, data, width, height)?,
-        Format::Dxgi(87 | 88 | 91 | 93) => uncompressed(data, width, height, masks)?,
-        Format::Dxgi(other) => return Err(format!("DDS format DXGI {other} is not read")),
-        Format::FourCC(f) => {
-            return Err(format!(
-                "DDS format {} is not read",
-                String::from_utf8_lossy(&f)
-            ));
-        }
-    };
+    let layout = Layout::read(bytes)?;
+    let faces = faces(bytes)?;
+    if face >= faces {
+        return Err(format!("a DDS of {faces} face(s) has no face {face}"));
+    }
+    let mips = u32_at(bytes, 28).unwrap_or(1).max(1);
+    let stride: usize = (0..mips)
+        .map(|level| layout.level_bytes((width >> level).max(1), (height >> level).max(1)))
+        .sum();
+    let at = layout.data_at + face as usize * stride;
+    let data = bytes.get(at..).ok_or("DDS has no pixel data")?;
     Ok(Decoded {
         width,
         height,
-        rgba,
+        rgba: layout.decode(data, width, height)?,
     })
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    bytes
+        .get(at..at + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+}
+
+/// Where a `.dds` file's pixels are and how they are stored, from its
+/// header.
+struct Layout {
+    format: Format,
+    bits: u32,
+    masks: [u32; 4],
+    data_at: usize,
+}
+
+impl Layout {
+    fn read(bytes: &[u8]) -> Result<Layout, String> {
+        let fourcc: [u8; 4] = bytes
+            .get(84..88)
+            .and_then(|b| b.try_into().ok())
+            .unwrap_or(*b"    ");
+        let (format, data_at) = if fourcc == *b"DX10" {
+            let format = u32_at(bytes, 128).ok_or("DX10 header is short")?;
+            (Format::Dxgi(format), 148)
+        } else {
+            (Format::FourCC(fourcc), 128)
+        };
+        Ok(Layout {
+            format,
+            bits: u32_at(bytes, 88).unwrap_or(0),
+            masks: [
+                u32_at(bytes, 92).unwrap_or(0),
+                u32_at(bytes, 96).unwrap_or(0),
+                u32_at(bytes, 100).unwrap_or(0),
+                u32_at(bytes, 104).unwrap_or(0),
+            ],
+            data_at,
+        })
+    }
+
+    /// How many bytes one mip level of this size takes. A compressed level
+    /// is a whole block across, so a level under four texels still takes one.
+    fn level_bytes(&self, width: u32, height: u32) -> usize {
+        let block = match self.format {
+            Format::FourCC(f) if f == *b"DXT1" => Some(8),
+            Format::FourCC(f) if f == *b"DXT5" => Some(16),
+            Format::Dxgi(71 | 72) => Some(8),
+            Format::Dxgi(77 | 78) => Some(16),
+            _ => None,
+        };
+        match block {
+            Some(bytes) => {
+                width.div_ceil(4).max(1) as usize * height.div_ceil(4).max(1) as usize * bytes
+            }
+            None => width as usize * height as usize * (self.bits as usize / 8).max(1),
+        }
+    }
+
+    fn decode(&self, data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+        match self.format {
+            Format::FourCC(f) if f == *b"DXT1" => compressed(Kind::Dxt1, data, width, height),
+            Format::FourCC(f) if f == *b"DXT5" => compressed(Kind::Dxt5, data, width, height),
+            Format::FourCC(f) if f == [0, 0, 0, 0] && self.bits == 32 => {
+                uncompressed(data, width, height, self.masks)
+            }
+            Format::Dxgi(71 | 72) => compressed(Kind::Dxt1, data, width, height),
+            Format::Dxgi(77 | 78) => compressed(Kind::Dxt5, data, width, height),
+            Format::Dxgi(87 | 88 | 91 | 93) => uncompressed(data, width, height, self.masks),
+            Format::Dxgi(other) => Err(format!("DDS format DXGI {other} is not read")),
+            Format::FourCC(f) => Err(format!(
+                "DDS format {} is not read",
+                String::from_utf8_lossy(&f)
+            )),
+        }
+    }
 }
 
 /// A gloss map as the metallic-roughness texture a renderer samples:
@@ -283,6 +355,7 @@ pub fn with_opacity(diffuse: &Decoded, opacity: &Decoded) -> Option<Decoded> {
     })
 }
 
+#[derive(Clone, Copy)]
 enum Format {
     FourCC([u8; 4]),
     Dxgi(u32),
@@ -491,6 +564,43 @@ mod tests {
         file.extend_from_slice(&0u32.to_le_bytes());
         let out = read(&file).unwrap();
         assert_eq!(out.rgba[3], 218);
+    }
+
+    /// A cubemap stores one face's whole mip chain before the next face
+    /// begins, so the second face only lands right when that chain is
+    /// skipped.
+    #[test]
+    fn a_cubemaps_faces_are_read_one_after_another() {
+        let mut file = header(4, 4, b"DXT1", 0, [0; 4]);
+        file[28..32].copy_from_slice(&2u32.to_le_bytes()); // two mips
+        file[112..116].copy_from_slice(&0xfe00u32.to_le_bytes()); // six faces
+        let mut store = |file: &mut Vec<u8>, colour: u16| {
+            for _ in 0..2 {
+                file.extend_from_slice(&colour.to_le_bytes());
+                file.extend_from_slice(&colour.to_le_bytes());
+                file.extend_from_slice(&0u32.to_le_bytes());
+            }
+        };
+        store(&mut file, 0xf800); // face 0: red
+        store(&mut file, 0x001f); // face 1: blue
+        assert_eq!(faces(&file).unwrap(), 6);
+        assert_eq!(&read_face(&file, 0).unwrap().rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&read_face(&file, 1).unwrap().rgba[0..4], &[0, 0, 255, 255]);
+        assert_eq!(read(&file).unwrap().rgba, read_face(&file, 0).unwrap().rgba);
+        assert!(read_face(&file, 6).is_err(), "there is no seventh face");
+    }
+
+    #[test]
+    fn a_plain_dds_has_one_face() {
+        let file = header(
+            1,
+            1,
+            &[0; 4],
+            32,
+            [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000],
+        );
+        assert_eq!(faces(&file).unwrap(), 1);
+        assert!(read_face(&file, 1).is_err());
     }
 
     #[test]
