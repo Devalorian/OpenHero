@@ -398,6 +398,108 @@ pub fn joint_transforms(world: &[gr2::Mat4]) -> Vec<Transform> {
         .collect()
 }
 
+/// One bone's local-space rotation and translation in SWTOR's skeleton frame
+/// (before `GR2_TO_METRES` scaling and parent multiplication).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalBone {
+    pub rotation: Quat,
+    pub translation: Vec3,
+}
+
+impl LocalBone {
+    /// Decomposes a row-vector `gr2::Mat4` local bone matrix into rotation and
+    /// translation.
+    pub fn from_gr2_matrix(m: &gr2::Mat4) -> Self {
+        let mat = bevy::math::Mat4::from_cols_array_2d(m);
+        let (_, rotation, translation) = mat.to_scale_rotation_translation();
+        let rotation = if rotation.is_finite() && rotation.length_squared() > 1e-6 {
+            rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        Self {
+            rotation,
+            translation,
+        }
+    }
+
+    /// Rebuilds the row-vector `gr2::Mat4` local bone matrix from rotation and
+    /// translation.
+    pub fn to_gr2_matrix(self) -> gr2::Mat4 {
+        let q = if self.rotation.is_finite() && self.rotation.length_squared() > 1e-6 {
+            self.rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        bevy::math::Mat4::from_rotation_translation(q, self.translation).to_cols_array_2d()
+    }
+}
+
+/// Samples a `.jba` clip into one local-space [`LocalBone`] per joint in
+/// `skeleton`. Any bone not keyed by the clip keeps its rest local matrix from
+/// `skeleton`.
+pub fn sample_local(
+    skeleton: &gr2::Model,
+    clip: &Jba,
+    clip_bone: &[Option<usize>],
+    seconds: f32,
+) -> Vec<LocalBone> {
+    let pose = clip.skeleton_pose_at(seconds);
+    skeleton
+        .skeleton
+        .iter()
+        .enumerate()
+        .map(|(i, bone)| match clip_bone.get(i).copied().flatten() {
+            Some(clip_idx) => {
+                let (q, t) = pose[clip_idx];
+                LocalBone {
+                    rotation: Quat::from_xyzw(q.x, q.y, q.z, q.w),
+                    translation: Vec3::new(t.x, t.y, t.z),
+                }
+            }
+            None => LocalBone::from_gr2_matrix(&bone.local),
+        })
+        .collect()
+}
+
+/// Overwrites `fc_*` facial bones in `local` with FaceFX keys in skeleton
+/// space, leaving head and neck bones on the body's own blended pose.
+pub fn apply_face_local(
+    skeleton: &gr2::Model,
+    local: &mut [LocalBone],
+    face: &[fmt_swtor::facefx::SkeletonKey],
+) {
+    if face.is_empty() {
+        return;
+    }
+    let faced: HashMap<&str, &fmt_swtor::facefx::SkeletonKey> = face
+        .iter()
+        .filter(|key| key.name.starts_with("fc_"))
+        .map(|key| (key.name.as_str(), key))
+        .collect();
+    for (bone, out) in skeleton.skeleton.iter().zip(local.iter_mut()) {
+        if let Some(key) = faced.get(bone.name.as_str()) {
+            out.rotation = Quat::from_xyzw(key.turn.x, key.turn.y, key.turn.z, key.turn.w);
+            out.translation = Vec3::new(key.place.x, key.place.y, key.place.z);
+        }
+    }
+}
+
+/// Runs forward kinematics over `local` (one [`LocalBone`] per joint in
+/// `skeleton`) and returns clip-frame world matrices in metres.
+pub fn world_from_local(skeleton: &gr2::Model, local: &[LocalBone]) -> Vec<gr2::Mat4> {
+    let mut out: Vec<gr2::Mat4> = Vec::with_capacity(skeleton.skeleton.len());
+    for (i, bone) in skeleton.skeleton.iter().enumerate() {
+        let local_mat = local.get(i).map_or(bone.local, |b| b.to_gr2_matrix());
+        let world = match bone.parent.and_then(|p| out.get(p as usize)) {
+            Some(parent) => gr2::mul(&local_mat, parent),
+            None => local_mat,
+        };
+        out.push(world);
+    }
+    out.into_iter().map(in_metres).collect()
+}
+
 /// [`pose_world`] with a face laid over the clip: each `fc_*` bone the face
 /// names takes the face's place and turn instead of the clip's. The face's
 /// keys are in the skeleton's own space already

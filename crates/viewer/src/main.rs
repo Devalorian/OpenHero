@@ -3700,25 +3700,6 @@ impl CutsceneAnim {
     }
 }
 
-/// Blends `target` joint transforms into `base` by `weight` in `[0, 1]`.
-fn blend_transforms(base: &mut [Transform], target: &[Transform], weight: f32) {
-    let w = weight.clamp(0.0, 1.0);
-    if w <= 1e-4 {
-        return;
-    }
-    if w >= 1.0 - 1e-4 {
-        for (place, next) in base.iter_mut().zip(target) {
-            *place = *next;
-        }
-        return;
-    }
-    for (place, next) in base.iter_mut().zip(target) {
-        place.translation = place.translation.lerp(next.translation, w);
-        place.rotation = place.rotation.slerp(next.rotation, w);
-        place.scale = place.scale.lerp(next.scale, w);
-    }
-}
-
 /// A look skinned by the GPU: its joint entities, which
 /// [`animate_skinned_bodies`] poses each frame, and the pieces they skin.
 #[derive(Component)]
@@ -4142,12 +4123,13 @@ fn world_from_transforms(places: &[Transform]) -> Vec<fmt_swtor::gr2::Mat4> {
 /// blended in with its share of the total, which is the same result as a
 /// normalized weighted blend and keeps every quaternion on its short path.
 /// `aim` turns the spine chain on top of the blend and never moves the legs.
-fn pose_blended(
+/// Samples and blends all active locomotion gaits in local bone space so bone
+/// lengths stay exact through every gait transition.
+fn pose_blended_local(
     set: &AnimationSet,
     weights: &[f32; 9],
     phase: f32,
-    aim: f32,
-) -> (Vec<Transform>, Vec<fmt_swtor::gr2::Mat4>) {
+) -> Vec<viewer::model::LocalBone> {
     let fallback = idle_weights();
     let weights = if weights.iter().any(|weight| *weight > 1e-4) {
         weights
@@ -4159,39 +4141,56 @@ fn pose_blended(
         .zip(weights)
         .filter(|(_, weight)| **weight > 1e-4);
     let Some((gait, _)) = active.next() else {
-        return pose_blended(set, &fallback, phase, aim);
+        return pose_blended_local(set, &fallback, phase);
     };
-    let (clip, bone) = set.clip(*gait);
-    let mut places = viewer::model::joint_transforms(&viewer::model::pose_world(
-        &set.skeleton,
-        clip,
-        bone,
-        phase * clip.length,
-    ));
+    let sample = |gait: Gait| {
+        let (clip, bone) = set.clip(gait);
+        viewer::model::sample_local(&set.skeleton, clip, bone, phase * clip.length)
+    };
+    let mut local = sample(*gait);
     let mut total = weights[gait.index()];
     for (gait, _) in active {
         let weight = weights[gait.index()];
         if weight <= 1e-4 {
             continue;
         }
-        let (clip, bone) = set.clip(*gait);
-        let next = viewer::model::joint_transforms(&viewer::model::pose_world(
-            &set.skeleton,
-            clip,
-            bone,
-            phase * clip.length,
-        ));
+        let next = sample(*gait);
         let t = weight / (total + weight);
-        for (place, next) in places.iter_mut().zip(next) {
-            place.translation = place.translation.lerp(next.translation, t);
-            place.rotation = place.rotation.slerp(next.rotation, t);
-            place.scale = place.scale.lerp(next.scale, t);
-        }
+        viewer::blend::blend_local_masked(&mut local, &next, t, None);
         total += weight;
     }
-    aim_transforms(&set.skeleton, &mut places, aim);
-    let world = world_from_transforms(&places);
-    (places, world)
+    local
+}
+
+/// Applies optional FaceFX lip-sync keys once in local space, runs forward
+/// kinematics once, and applies additive spine aim and cutscene head look-at.
+fn finish_local_pose(
+    skeleton: &fmt_swtor::gr2::Model,
+    mut local: Vec<viewer::model::LocalBone>,
+    aim: f32,
+    look_at: Option<(f32, f32)>,
+    face_keys: Option<&[fmt_swtor::facefx::SkeletonKey]>,
+) -> (Vec<Transform>, Vec<fmt_swtor::gr2::Mat4>) {
+    if let Some(keys) = face_keys {
+        viewer::model::apply_face_local(skeleton, &mut local, keys);
+    }
+    let world_fk = viewer::model::world_from_local(skeleton, &local);
+    let mut places = viewer::model::joint_transforms(&world_fk);
+    let mut turned = false;
+    if aim.abs() >= 1e-5 {
+        aim_transforms(skeleton, &mut places, aim);
+        turned = true;
+    }
+    if let Some((yaw, pitch)) = look_at {
+        head_look_transforms(skeleton, &mut places, yaw, pitch);
+        turned = true;
+    }
+    if turned {
+        let world = world_from_transforms(&places);
+        (places, world)
+    } else {
+        (places, world_fk)
+    }
 }
 
 fn animate_skinned_bodies(
@@ -4322,66 +4321,55 @@ fn animate_skinned_bodies(
                 None => body.speaks,
             };
         let face_keys = keys.as_deref().filter(|_| speaks);
-        let pose_clip = |clip: &fmt_swtor::jba::Jba, bone_map: &[Option<usize>], t: f32| {
+        let sample_clip = |clip: &fmt_swtor::jba::Jba, bone_map: &[Option<usize>], t: f32| {
             let t = t.min(clip.length.max(0.0));
-            let world = if let Some(keys) = face_keys {
-                viewer::model::pose_world_with_face(&set.skeleton, clip, bone_map, t, keys)
-            } else {
-                viewer::model::pose_world(&set.skeleton, clip, bone_map, t)
-            };
-            viewer::model::joint_transforms(&world)
+            viewer::model::sample_local(&set.skeleton, clip, bone_map, t)
         };
         let (gesture_places, gesture_world) = if body.cutscene_anim.is_active() || has_look_at {
-            let mut base = if let Some(keys) = face_keys {
-                viewer::model::joint_transforms(&viewer::model::pose_world_with_face(
-                    &set.skeleton,
-                    &set.idle,
-                    &set.idle_bone,
-                    body.phase * set.idle.length,
-                    keys,
-                ))
-            } else {
-                pose_blended(&set, &weights, body.phase, body.aim).0
-            };
-            // Layer any cutscene standing/sitting posture over the idle base.
+            let mut base = pose_blended_local(&set, &weights, body.phase);
+            // Layer any cutscene standing/sitting posture over the base in local bone space.
             if let Some(posture) = &body.cutscene_anim.posture {
-                let p_places = pose_clip(&posture.clip, &posture.bone_map, posture.time);
-                blend_transforms(&mut base, &p_places, posture.weight);
+                let p_local = sample_clip(&posture.clip, &posture.bone_map, posture.time);
+                viewer::blend::blend_local_masked(&mut base, &p_local, posture.weight, None);
             }
             // Crossfade directly from outgoing gesture into incoming gesture
-            // so consecutive gestures never snap back through the idle pose.
+            // in local bone space so consecutive gestures never snap through idle
+            // or shrink limbs mid-swing.
             match (&body.cutscene_anim.outgoing, &body.cutscene_anim.gesture) {
                 (Some(out), Some(inc)) => {
                     let w_out = out.weight.clamp(0.0, 1.0);
                     let w_in = inc.weight.clamp(0.0, 1.0);
                     let total = w_out + w_in;
                     if total > 1e-4 {
-                        let mut combined = pose_clip(&out.clip, &out.bone_map, out.time);
-                        let inc_places = pose_clip(&inc.clip, &inc.bone_map, inc.time);
-                        blend_transforms(&mut combined, &inc_places, w_in / total);
-                        blend_transforms(&mut base, &combined, total.min(1.0));
+                        let mut combined = sample_clip(&out.clip, &out.bone_map, out.time);
+                        let inc_local = sample_clip(&inc.clip, &inc.bone_map, inc.time);
+                        viewer::blend::blend_local_masked(
+                            &mut combined,
+                            &inc_local,
+                            w_in / total,
+                            None,
+                        );
+                        viewer::blend::blend_local_masked(
+                            &mut base,
+                            &combined,
+                            total.min(1.0),
+                            None,
+                        );
                     }
                 }
                 (Some(out), None) => {
-                    let out_places = pose_clip(&out.clip, &out.bone_map, out.time);
-                    blend_transforms(&mut base, &out_places, out.weight);
+                    let out_local = sample_clip(&out.clip, &out.bone_map, out.time);
+                    viewer::blend::blend_local_masked(&mut base, &out_local, out.weight, None);
                 }
                 (None, Some(inc)) => {
-                    let inc_places = pose_clip(&inc.clip, &inc.bone_map, inc.time);
-                    blend_transforms(&mut base, &inc_places, inc.weight);
+                    let inc_local = sample_clip(&inc.clip, &inc.bone_map, inc.time);
+                    viewer::blend::blend_local_masked(&mut base, &inc_local, inc.weight, None);
                 }
                 (None, None) => {}
             }
-            if has_look_at {
-                head_look_transforms(
-                    &set.skeleton,
-                    &mut base,
-                    body.look_at_yaw,
-                    body.look_at_pitch,
-                );
-            }
-            let world = world_from_transforms(&base);
-            (Some(base), Some(world))
+            let look = has_look_at.then_some((body.look_at_yaw, body.look_at_pitch));
+            let (places, world) = finish_local_pose(&set.skeleton, base, body.aim, look, face_keys);
+            (Some(places), Some(world))
         } else {
             (None, None)
         };
@@ -4402,23 +4390,9 @@ fn animate_skinned_bodies(
                 {
                     Some(at) => at,
                     None => {
-                        let (places, world) = if let (Some(keys), true) =
-                            (&keys, speaks && weights[Gait::Idle.index()] > 0.99)
-                        {
-                            let world = viewer::model::pose_world_with_face(
-                                &set.skeleton,
-                                &set.idle,
-                                &set.idle_bone,
-                                body.phase * set.idle.length,
-                                keys,
-                            );
-                            let mut places = viewer::model::joint_transforms(&world);
-                            aim_transforms(&set.skeleton, &mut places, body.aim);
-                            let world = world_from_transforms(&places);
-                            (places, world)
-                        } else {
-                            pose_blended(&set, &weights, body.phase, body.aim)
-                        };
+                        let local = pose_blended_local(&set, &weights, body.phase);
+                        let (places, world) =
+                            finish_local_pose(&set.skeleton, local, body.aim, None, face_keys);
                         posed.push((key.0, key.1, key.2, key.3, key.4, places, world));
                         posed.len() - 1
                     }
