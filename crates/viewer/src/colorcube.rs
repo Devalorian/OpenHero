@@ -256,7 +256,7 @@ fn apply_colorcube(
     mut ctx: RenderContext,
 ) {
     let (target, view_pipeline, cube, params, uniform_index) = view.into_inner();
-    if params.strength <= 0.001 {
+    if params.strength <= 0.001 || std::env::var_os("OPENHERO_NO_GRADE").is_some() {
         return;
     }
     let Some(pipeline) = pipeline_cache.get_render_pipeline(view_pipeline.0) else {

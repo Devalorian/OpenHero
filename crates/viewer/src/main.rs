@@ -2313,6 +2313,7 @@ fn outfit_assets(
     set: &AnimationSet,
     skin: Option<[u8; 3]>,
     dyes: &std::collections::HashMap<String, viewer::materials::Dye>,
+    face: &viewer::materials::FaceLayers,
     library: &mut viewer::materials::Library,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
@@ -2389,8 +2390,18 @@ fn outfit_assets(
         // hand take the character's own skin. Both are read the way the look
         // tool reads them, so an NPC here wears the colours the look tool
         // previews.
-        let dye = dyes.get(&part.slot).copied();
-        let part_skin = skin.filter(|_| SKIN_SLOTS.contains(&part.slot.as_str()));
+        let part_dye = if part.slot == "hair" {
+            None
+        } else {
+            dyes.get(&part.slot).copied()
+        };
+        let eye_dye = dyes.get("eyes").copied();
+        let part_skin = if part.slot == "hair" {
+            // The hair colour paints the hair's map the way skin paints a head's.
+            dyes.get("hair").map(|dye| dye.0)
+        } else {
+            skin.filter(|_| SKIN_SLOTS.contains(&part.slot.as_str()))
+        };
         let mut pieces = Vec::with_capacity(shapes.len());
         for shape in shapes {
             // A model's groups do not all draw alike: a head's eyeballs are
@@ -2407,9 +2418,17 @@ fn outfit_assets(
             } else {
                 None
             };
+            // A head's eyeball group takes the record's eye colour.
+            let dye = if part.slot == "head" && path != part.material.as_deref() {
+                eye_dye
+            } else {
+                part_dye
+            };
             let material = path
                 .and_then(|path| {
-                    library.at_dressed(install, path, dye, skin_here, materials, images)
+                    // Only the head's own skin wears the face's paint.
+                    let face_here = (part.slot == "head" && skin_here.is_some()).then_some(face);
+                    library.at_dressed(install, path, dye, skin_here, face_here, materials, images)
                 })
                 .unwrap_or_else(|| untextured.clone());
             pieces.push(OutfitPiece {
@@ -2596,7 +2615,8 @@ fn dress_area_npc(
     // The colours the record names: the character's own skin, and the dye
     // its garment slots carry. A missing table leaves the art's own colours.
     let skin = viewer::appearance::skin_colour(install, &appearance);
-    let dyes = viewer::appearance::garment_dyes(install, &appearance);
+    let dyes = viewer::appearance::look_dyes(install, &appearance);
+    let face = viewer::appearance::face_layers(install, &appearance);
     // An area often places one character twice, a spawner for each stage of
     // the story (`kira_carsen` and `kira_carsen_ship`, 10 cm apart), and the
     // game shows only one of them. Drawing both put a second face over the
@@ -2635,7 +2655,7 @@ fn dress_area_npc(
         return false;
     };
     let assets = outfit_assets(
-        install, &outfit, &set, skin, &dyes, library, meshes, materials, images,
+        install, &outfit, &set, skin, &dyes, &face, library, meshes, materials, images,
     );
     if assets.parts.is_empty() {
         game.log
@@ -2746,12 +2766,13 @@ fn dress_player(
     };
     let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
     let skin = viewer::appearance::skin_colour(install, &appearance);
-    let dyes = viewer::appearance::garment_dyes(install, &appearance);
+    let dyes = viewer::appearance::look_dyes(install, &appearance);
+    let face = viewer::appearance::face_layers(install, &appearance);
     let Some(set) = body_set(install, game, sets, clip_names, &outfit.body_type) else {
         return None;
     };
     let assets = outfit_assets(
-        install, &outfit, &set, skin, &dyes, library, meshes, materials, images,
+        install, &outfit, &set, skin, &dyes, &face, library, meshes, materials, images,
     );
     if assets.parts.is_empty() {
         say(game, format!("player {name}: no part could be drawn"));
@@ -2805,7 +2826,12 @@ fn dress_player(
     if skin.is_some() || !dyes.is_empty() {
         say(
             game,
-            format!("player {name}: skin {skin:?}, {} dyed slot(s)", dyes.len()),
+            format!(
+                "player {name}: skin {skin:?}, hair {:?}, eyes {:?}, {} dyed slot(s)",
+                dyes.get("hair").map(|d| d.0),
+                dyes.get("eyes").map(|d| d.0),
+                dyes.len()
+            ),
         );
     }
     Some(root)
@@ -4775,7 +4801,8 @@ fn dressed_standin(
     };
     let outfit = viewer::appearance::outfit_for_appearance(&install, &worn);
     let skin = viewer::appearance::skin_colour(&install, &worn);
-    let dyes = viewer::appearance::garment_dyes(&install, &worn);
+    let dyes = viewer::appearance::look_dyes(&install, &worn);
+    let face = viewer::appearance::face_layers(&install, &worn);
     load_face_line(commands, game, &install, &outfit.body_type);
     let source = match look {
         Some(record) => format!(", {} slots from the look", record.slots.len()),
@@ -4808,6 +4835,7 @@ fn dressed_standin(
         set,
         skin,
         &dyes,
+        &face,
         &mut library,
         meshes,
         materials,
@@ -8798,7 +8826,27 @@ fn shot_talk(mut game: ResMut<Game>, mut step: Local<(u32, usize)>) {
 /// instead of from the camera the game moves. This is how a still of one
 /// part of a scene is taken, such as a skinned look's face, on a machine
 /// with no one at it.
-fn shot_camera(mut camera: Query<&mut Transform, With<MainCamera>>) {
+fn shot_camera(
+    mut camera: Query<&mut Transform, With<MainCamera>>,
+    bodies: Query<(&Body, &GlobalTransform), Without<MainCamera>>,
+) {
+    // `OPENHERO_SHOT_FACE=<metres>` films the player's face from that far in
+    // front of them, at head height, for judging skin and eyes.
+    if let Ok(text) = std::env::var("OPENHERO_SHOT_FACE") {
+        let mut parts = text.split(',').map(|part| part.trim().parse::<f32>().ok());
+        let distance = parts.next().flatten().unwrap_or(0.8);
+        let height = parts.next().flatten().unwrap_or(1.72);
+        if let Some((_, at)) = bodies.iter().find(|(body, _)| body.0 == PLAYER) {
+            let (_, rotation, feet) = at.to_scale_rotation_translation();
+            let front = rotation * Vec3::Z;
+            let head = feet + Vec3::Y * height;
+            for mut transform in &mut camera {
+                *transform = Transform::from_translation(head + front * distance + Vec3::Y * 0.02)
+                    .looking_at(head, Vec3::Y);
+            }
+        }
+        return;
+    }
     let Ok(text) = std::env::var("OPENHERO_SHOT_CAMERA") else {
         return;
     };
