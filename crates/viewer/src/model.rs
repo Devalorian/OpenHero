@@ -222,23 +222,6 @@ pub fn skinned(model: &gr2::Model, skeleton: &gr2::Model) -> Vec<SkinnedPart> {
     skinned_with(model, skeleton, &HashMap::new())
 }
 
-/// Whether a bone name belongs to the head or face rig, so an unmapped facial
-/// bone falls back to `Head` instead of being dropped or pinned to root joint 0.
-fn is_facial_bone_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("fa_")
-        || lower.starts_with("face")
-        || lower.starts_with("eye")
-        || lower.starts_with("jaw")
-        || lower.starts_with("lip")
-        || lower.starts_with("brow")
-        || lower.starts_with("cheek")
-        || lower.starts_with("nose")
-        || lower.starts_with("chin")
-        || lower.starts_with("tongue")
-        || lower.starts_with("head")
-}
-
 /// [`skinned`], with cloth bones a `.clo` defines: `extra` maps a bone name
 /// to the joint it was given after the skeleton's own bones. A hair or skirt
 /// weighs its vertices to `newtonparticle*` bones the skeleton does not have,
@@ -254,13 +237,6 @@ pub fn skinned_with(
         .enumerate()
         .map(|(i, bone)| (bone.name.as_str(), i))
         .collect();
-    let place_lower: HashMap<String, usize> = skeleton
-        .skeleton
-        .iter()
-        .enumerate()
-        .map(|(i, bone)| (bone.name.to_ascii_lowercase(), i))
-        .collect();
-    let head_joint = place_lower.get("head").copied();
     // The model is stored half a turn from the skeleton, and the shared
     // inverse bind matrices carry that turn (see `swtor_world::skin`).
     let inverse_bind = swtor_world::skin::inverse_bind_rest(skeleton);
@@ -269,7 +245,6 @@ pub fn skinned_with(
         if !swtor_world::models::drawn(m) || m.indices.is_empty() {
             continue;
         }
-        let mesh_is_head = m.bones.iter().any(|b| is_facial_bone_name(b));
         let mut skin = Skin {
             bones: Vec::with_capacity(m.vertices.len()),
             weights: Vec::with_capacity(m.vertices.len()),
@@ -288,22 +263,12 @@ pub fn skinned_with(
                 let Some(name) = m.bones.get(*bone as usize) else {
                     continue;
                 };
-                // Look up by exact name, cloth extras, case-insensitive name,
-                // or fall back unmapped facial bones to `Head` so head meshes
-                // skin cleanly instead of dropping facial vertices to root 0.
-                let at = place
+                // A bone the skeleton does not have is dropped, and the
+                // vertex's other bones share the whole of it.
+                let Some(&at) = place
                     .get(name.as_str())
-                    .copied()
-                    .or_else(|| extra.get(name.as_str()).copied())
-                    .or_else(|| place_lower.get(&name.to_ascii_lowercase()).copied())
-                    .or_else(|| {
-                        if is_facial_bone_name(name) {
-                            head_joint
-                        } else {
-                            None
-                        }
-                    });
-                let Some(at) = at else {
+                    .or_else(|| extra.get(name.as_str()))
+                else {
                     continue;
                 };
                 bones[slot] = at as u16;
@@ -326,12 +291,7 @@ pub fn skinned_with(
         }
         // The joints and weights go on the mesh too, so the GPU can skin it
         // with Bevy's own skinning. A vertex weighted to nothing hangs from
-        // `Head` on head meshes, or joint 0 (the skeleton's root) otherwise.
-        let fallback_joint = if mesh_is_head {
-            head_joint.unwrap_or(0) as u16
-        } else {
-            0
-        };
+        // joint 0, the skeleton's root, which no clip moves away from rest.
         let mut joints: Vec<[u16; 4]> = Vec::with_capacity(skin.bones.len());
         let mut weights: Vec<[f32; 4]> = Vec::with_capacity(skin.weights.len());
         for (bones, w) in skin.bones.iter().zip(&skin.weights) {
@@ -339,7 +299,7 @@ pub fn skinned_with(
                 joints.push(*bones);
                 weights.push(*w);
             } else {
-                joints.push([fallback_joint, 0, 0, 0]);
+                joints.push([0; 4]);
                 weights.push([1.0, 0.0, 0.0, 0.0]);
             }
         }
@@ -934,28 +894,5 @@ mod tests {
         assert!((fwd - bevy::math::Vec3::X).length() < 1e-5, "{fwd}");
         let none = super::placement_rotation([0.0, 0.0, 0.0]);
         assert!(none.angle_between(bevy::math::Quat::IDENTITY) < 1e-6);
-    }
-
-    #[test]
-    fn unmapped_facial_bones_skin_to_head_instead_of_root() {
-        let (mut model, mut skeleton) = weighted_quad();
-        // Add a Head bone at index 1; index 0 is the root.
-        let mut head = skeleton.skeleton[0].clone();
-        head.name = "Head".into();
-        head.parent = Some(0);
-        skeleton.skeleton.push(head);
-        // Weight the mesh to an unmapped facial bone (`fa_jaw`) that the
-        // skeleton lacks.
-        model.meshes[0].bones = vec!["fa_jaw".into()];
-        let parts = super::skinned(&model, &skeleton);
-        assert_eq!(
-            parts.len(),
-            1,
-            "head mesh should still skin via Head fallback"
-        );
-        assert_eq!(
-            parts[0].skin.bones[0][0], 1,
-            "unmapped facial bone should fall back to Head (joint 1), not root (joint 0)"
-        );
     }
 }

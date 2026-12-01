@@ -51,31 +51,6 @@ fn skin_scatter_emissive(
     LinearRgba::new(r * strength, g * strength, b * strength, 1.0)
 }
 
-/// Computes the subtle self-illumination for an `Eye` material. Normal eyes
-/// get a small lift so the iris stays readable under brow shadow; vivid
-/// high-saturation warm eyes (such as Sith Pureblood red or yellow eyes) get
-/// a stronger glow.
-fn eye_emissive(dye: Option<Dye>) -> LinearRgba {
-    if let Some((rgb, _)) = dye {
-        let r = rgb[0] as f32 / 255.0;
-        let g = rgb[1] as f32 / 255.0;
-        let b = rgb[2] as f32 / 255.0;
-        let max_c = r.max(g).max(b);
-        let min_c = r.min(g).min(b);
-        let sat = if max_c > 0.01 {
-            (max_c - min_c) / max_c
-        } else {
-            0.0
-        };
-        // High-saturation warm irises (red, orange, yellow) glow like Sith eyes.
-        if sat > 0.72 && r > 0.55 && r > b * 2.0 {
-            let glow = 0.85 * sat;
-            return LinearRgba::new(r * glow, g * glow, b * glow, 1.0);
-        }
-    }
-    LinearRgba::new(0.08, 0.08, 0.08, 1.0)
-}
-
 /// The handles one run has made: each material and each image once, by the
 /// file and cap it came from.
 #[derive(Default)]
@@ -270,14 +245,11 @@ impl Library {
             }
             if is_hair {
                 // `HairC` carries `RimWidth` and `RimStrength` for its strand
-                // sheen. Anisotropy + clearcoat give the characteristic band
-                // highlight across hair strands, and double-sided rendering
-                // keeps thin hair card tips visible from every angle.
-                let rim = resolved.character.rim_strength.clamp(0.25, 2.0);
-                out.clearcoat = (0.35 * rim).clamp(0.2, 0.7);
-                out.clearcoat_perceptual_roughness = 0.42;
-                out.anisotropy_strength = 0.65;
-                out.anisotropy_rotation = 0.0;
+                // sheen. Clearcoat brightens the grazing edges of a lock
+                // without needing vertex tangents.
+                let rim = resolved.character.rim_strength.clamp(0.25, 1.5);
+                out.clearcoat = (0.35 * rim).clamp(0.2, 0.55);
+                out.clearcoat_perceptual_roughness = 0.5;
                 out.reflectance = 0.35;
                 out.double_sided = true;
             } else if is_skin || (skin.is_some() && !is_eye) {
@@ -294,18 +266,11 @@ impl Library {
                     out.emissive_texture = Some(tex);
                 }
             } else if is_eye {
-                // Wet cornea clearcoat for crisp specular catchlights, plus
-                // subtle iris lift (or Sith glow for saturated warm eyes).
-                out.clearcoat = 1.0;
-                out.clearcoat_perceptual_roughness = 0.04;
-                out.reflectance = 0.65;
-                if resolved.roughness.is_none() {
-                    out.perceptual_roughness = 0.15;
-                }
-                if let Some(tex) = out.base_color_texture.clone() {
-                    out.emissive = eye_emissive(dye);
-                    out.emissive_texture = Some(tex);
-                }
+                // Subtle corneal gloss for catchlights without washing out the
+                // iris or making the sclera glow.
+                out.clearcoat = 0.35;
+                out.clearcoat_perceptual_roughness = 0.12;
+                out.reflectance = 0.6;
             }
             if let Some(roughness) = &resolved.roughness {
                 out.metallic_roughness_texture = Some(self.image(roughness, images, true));
@@ -396,18 +361,6 @@ fn image(decoded: &Decoded, images: &mut Assets<Image>, linear: bool) -> Handle<
 mod tests {
     use super::*;
     use swtor_world::materials::CharacterParams;
-
-    #[test]
-    fn normal_eyes_get_subtle_lift_and_sith_red_eyes_glow() {
-        let blue = eye_emissive(Some(([103, 136, 137], [0, 0, 0])));
-        assert!((blue.red - 0.08).abs() < 1e-4);
-        let sith_red = eye_emissive(Some(([240, 25, 15], [0, 0, 0])));
-        assert!(
-            sith_red.red > 0.6,
-            "saturated red eyes should glow: {sith_red:?}"
-        );
-        assert!(sith_red.red > sith_red.blue * 4.0);
-    }
 
     #[test]
     fn skin_scatter_respects_flesh_brightness_and_skin_tone() {

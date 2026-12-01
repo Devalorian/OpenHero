@@ -118,8 +118,6 @@ const BODY: &[(&str, &str, f32)] = &[
     ("Chest1", "Neck", 0.12),
     ("Neck", "Head", 0.05),
     ("Head", "Head", 0.09),
-    ("Neck", "LeftShoulder", 0.065),
-    ("Neck", "RightShoulder", 0.065),
     ("LeftHip", "LeftKnee", 0.075),
     ("LeftKnee", "LeftAnkle", 0.055),
     ("RightHip", "RightKnee", 0.075),
