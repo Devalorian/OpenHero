@@ -118,10 +118,25 @@ pub enum Role {
     Knockdown,
     GetUpFromBack,
     GetUpFromFront,
+    /// Combat only: the plain attack (a saber swing, a blaster shot).
+    Attack,
+    /// Combat only: the three special attacks the clip names number
+    /// (`sp1`, `sp2`, `sp3`), or a heavier shot for a gun.
+    Special1,
+    Special2,
+    Special3,
+    /// Combat only: a kick, or a blow with the weapon for a gun.
+    Kick,
+    /// Combat only: a leap or charge at the target.
+    Charge,
+    /// A Force push or throw with one hand.
+    ForcePush,
+    /// Force lightning from one hand.
+    ForceLightning,
 }
 
 impl Role {
-    pub const ALL: [Role; 28] = [
+    pub const ALL: [Role; 36] = [
         Role::Idle,
         Role::WalkForward,
         Role::WalkBack,
@@ -150,7 +165,30 @@ impl Role {
         Role::Knockdown,
         Role::GetUpFromBack,
         Role::GetUpFromFront,
+        Role::Attack,
+        Role::Special1,
+        Role::Special2,
+        Role::Special3,
+        Role::Kick,
+        Role::Charge,
+        Role::ForcePush,
+        Role::ForceLightning,
     ];
+
+    /// Whether the role is one of the attacks.
+    pub fn attack(self) -> bool {
+        matches!(
+            self,
+            Role::Attack
+                | Role::Special1
+                | Role::Special2
+                | Role::Special3
+                | Role::Kick
+                | Role::Charge
+                | Role::ForcePush
+                | Role::ForceLightning
+        )
+    }
 }
 
 /// Which set of clips a character is moving with.
@@ -197,7 +235,8 @@ fn candidates(stance: Stance, role: Role) -> Vec<String> {
                 Knockdown => &["dg_knockdown"],
                 GetUpFromBack => &["dg_getup_back_right"],
                 GetUpFromFront => &["dg_getup_front_right"],
-                Draw | Sheathe | Parry => &[],
+                Draw | Sheathe | Parry | Attack | Special1 | Special2 | Special3 | Kick
+                | Charge | ForcePush | ForceLightning => &[],
             },
         ),
         Stance::Ready(w) => (
@@ -268,6 +307,30 @@ fn candidates(stance: Stance, role: Role) -> Vec<String> {
                 Parry => &["cb_{s}_parry_north_right", "cb_knight_{s}_parry"],
                 Hurt => &["dg_{s}_2h_damage", "dg_{s}", "dg_normal"],
                 HurtCrit => &["dg_{s}_crit_damage_right", "dg_unarmed_crit_damage_right"],
+                Attack => &["cb_{s}_attack_right", "cb_{s}_fire", "cb_{s}_attack"],
+                Special1 => &[
+                    "cb_{s}_sp1_attack_right",
+                    "cb_{s}_fire_big",
+                    "cb_{s}_crit_attack_right",
+                ],
+                Special2 => &[
+                    "cb_{s}_sp2_attack_right",
+                    "cb_{s}_fire_big_2",
+                    "cb_{s}_crit_attack",
+                ],
+                Special3 => &[
+                    "cb_{s}_sp3_attack_right",
+                    "cb_{s}_crit_attack",
+                    "cb_{s}_kill_attack_right",
+                ],
+                Kick => &[
+                    "cb_{s}_kick_attack_right",
+                    "cb_{s}_attack",
+                    "cb_unarmed_attack_right",
+                ],
+                Charge => &["cb_{s}_charge", "cb_{s}_dash_attack"],
+                ForcePush => &["fp_force_push", "fp_force_project"],
+                ForceLightning => &["fp_1h_elect_instant_right"],
                 _ => &[],
             },
         ),
