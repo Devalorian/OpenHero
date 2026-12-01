@@ -251,7 +251,7 @@ mod tests {
             Some("cnv.location.companion_characters.multi.republic.c2n2.c2n2")
         );
         assert_eq!(preset.get("class"), Some("jedi_knight"));
-        assert_eq!(preset.get("quest_step"), Some("11"));
+        assert_eq!(preset.get("quest_step"), Some("1"));
         assert_eq!(
             preset.get("face"),
             Some("npc.companion.jedi_knight.kira_carsen")

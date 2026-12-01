@@ -100,6 +100,71 @@ impl Walk {
         o.len() > 1 || o.iter().any(|n| n.speaker.is_none() && n.line.is_some())
     }
 
+    /// Follow-on nodes that a player of `class` may enter. If none carry a
+    /// matching class predicate, falls back to all follow-on nodes so a
+    /// conversation never stalls.
+    pub fn options_for(&self, class: &str) -> Vec<&fmt_swtor::cnv::Node> {
+        let all = self.options();
+        let filtered: Vec<&fmt_swtor::cnv::Node> = all
+            .iter()
+            .copied()
+            .filter(|n| n.allows_class(class))
+            .collect();
+        if filtered.is_empty() { all } else { filtered }
+    }
+
+    /// Whether the player must pick a response on the dialogue wheel for
+    /// `class`: at least one eligible follow-on node is a spoken player line.
+    /// Multiple NPC-spoken branches are automatic engine branches, not wheel
+    /// choices.
+    pub fn is_choice_for(&self, class: &str) -> bool {
+        self.options_for(class)
+            .iter()
+            .any(|n| n.speaker.is_none() && n.line.is_some())
+    }
+
+    /// Follow option `i` (0-based) among the `class`-eligible options, ending
+    /// the conversation when there are none.
+    pub fn pick_for(&mut self, class: &str, i: usize) -> bool {
+        let options = self.options_for(class);
+        if options.is_empty() {
+            self.at = None;
+            return true;
+        }
+        match options.get(i) {
+            Some(n) => {
+                self.at = Some(n.id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Steps automatically past pure routing nodes (no spoken line and no
+    /// timed cinematic beat) as long as they do not present a player wheel
+    /// choice. Stops at the first spoken line, timed silent beat, choice hub,
+    /// or conversation end (at most 16 hops so a cycle cannot hang).
+    pub fn skip_silent_routing(&mut self, class: &str, female: bool) {
+        for _ in 0..16 {
+            let Some(node) = self.node() else { break };
+            let has_line = node.line.is_some();
+            let has_beat = node.duration(class, female).is_some();
+            if has_line || has_beat || self.is_choice_for(class) {
+                break;
+            }
+            let next_id = self.options_for(class).first().map(|n| n.id);
+            match next_id {
+                Some(id) if Some(id) != self.at => self.at = Some(id),
+                _ => {
+                    if self.options_for(class).is_empty() {
+                        self.at = None;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     /// Follow option `i` (0-based); the end of the conversation when there
     /// is none. False if `i` is not an option.
     pub fn pick(&mut self, i: usize) -> bool {

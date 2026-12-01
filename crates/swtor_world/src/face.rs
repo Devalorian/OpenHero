@@ -246,6 +246,19 @@ pub fn spoken_line(
     body_type: &str,
     class: &str,
 ) -> Result<SpokenLine, String> {
+    spoken_line_for(install, conversation, node, body_type, class, false)
+}
+
+/// Same as [`spoken_line`], with the player's gender chosen for player-spoken
+/// lines (`_f` when `female` is true, `_m` otherwise).
+pub fn spoken_line_for(
+    install: &tor_vfs::Install,
+    conversation: &str,
+    node: i64,
+    body_type: &str,
+    class: &str,
+    female: bool,
+) -> Result<SpokenLine, String> {
     let read = |path: &str| match install.read(path) {
         Some(Ok(bytes)) => Ok(bytes.into_owned()),
         Some(Err(e)) => Err(format!("{path}: {e}")),
@@ -270,7 +283,7 @@ pub fn spoken_line(
     let Some((fxe, set)) = found else {
         return Err(format!("no .fxe for {conversation}: {}", tried.join("; ")));
     };
-    let wanted = fmt_swtor::cnv::voice_entries(conversation, node, class, false);
+    let wanted = fmt_swtor::cnv::voice_entries(conversation, node, class, female);
     let bank = fmt_swtor::cnv::voice_bank_path("en-us", conversation);
     let sound = read(&bank).ok().and_then(|bytes| {
         let sounds = fmt_swtor::acb::read(&bytes).ok()?;

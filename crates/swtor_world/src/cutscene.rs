@@ -1,0 +1,1175 @@
+//! Cutscene staging, timeline playback, and gesture resolution without a window.
+//!
+//! Every coordinate here is in Bevy world metres (Y up, matching `areas.rs`
+//! and `spawners.rs`). Stage records (`fmt_swtor::stg`) store positions in the
+//! same 10-metre HeroEngine units and `[pitch, yaw, roll]` degree rotations as
+//! room placements, so a placed `.stg` instance from an area's room `.dat`
+//! lands on the exact floor spot the game authored for it.
+
+use std::collections::HashMap;
+
+use fmt_swtor::cnv::{
+    ACTOR_LISTENER, ACTOR_PLAYER, ACTOR_SPEAKER, Conversation, Node, TimelineAction,
+};
+use fmt_swtor::math::{Quat, V3};
+use fmt_swtor::stg;
+
+use crate::catalog::PrototypeCatalog;
+use crate::spawners::{GR2_TO_METRES, placement_turn, turn_product, world_transform};
+
+/// One `.stg` instance placed in an area's room `.dat`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedStage {
+    /// Stage prototype name (`stg.location.all...`).
+    pub fqn: String,
+    pub room: String,
+    /// Stage origin in Bevy world metres (Y up).
+    pub position: [f32; 3],
+    /// Stage orientation in Bevy space (`placement_turn` composed with parents).
+    pub rotation: Quat,
+}
+
+/// Converts a room `.dat` stage asset path such as
+/// `\gamedata\stg\location\...\ship_droid_intro.stg` into its GOM FQN
+/// `stg.location....ship_droid_intro`.
+pub fn stage_asset_fqn(path: &str) -> Option<String> {
+    let normalized = path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    if !normalized.ends_with(".stg") {
+        return None;
+    }
+    let without_ext = normalized.strip_suffix(".stg")?;
+    let trimmed = without_ext
+        .strip_prefix("gamedata/")
+        .or_else(|| without_ext.strip_prefix("resources/gamedata/"))
+        .unwrap_or(without_ext);
+    if !trimmed.starts_with("stg/") {
+        return None;
+    }
+    Some(trimmed.replace('/', "."))
+}
+
+/// Reads every placed `.stg` instance in an area's rooms.
+pub fn area_stages(install: &tor_vfs::Install, area_id: &str) -> Result<Vec<PlacedStage>, String> {
+    use fmt_swtor::area::{read_area, read_room};
+    let base = format!("/resources/world/areas/{area_id}");
+    let bytes = install
+        .read(&format!("{base}/area.dat"))
+        .ok_or("area.dat is not in the install")?
+        .map_err(|e| e.to_string())?;
+    let area = read_area(&bytes).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for room in &area.rooms {
+        let Some(Ok(rbytes)) = install.read(&format!("{base}/{room}.dat")) else {
+            continue;
+        };
+        let Ok(instances) = read_room(&rbytes) else {
+            continue;
+        };
+        let objects: HashMap<u64, &fmt_swtor::area::Instance> =
+            instances.iter().map(|i| (i.id, i)).collect();
+        for inst in &instances {
+            let Some(path) = area.asset(inst.asset) else {
+                continue;
+            };
+            let Some(fqn) = stage_asset_fqn(path) else {
+                continue;
+            };
+            let Some((at, turn)) = world_transform(&objects, inst.id) else {
+                continue;
+            };
+            out.push(PlacedStage {
+                fqn,
+                room: room.clone(),
+                position: (at * GR2_TO_METRES).to_array(),
+                rotation: turn,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Finds the placed instance of `fqn` closest to `near`, when the area places
+/// one (a shared stage like `pc_npccc_i_frame` is placed once per companion).
+pub fn nearest_placed<'a>(
+    placed: &'a [PlacedStage],
+    fqn: &str,
+    near: [f32; 3],
+) -> Option<&'a PlacedStage> {
+    let dist2 = |p: [f32; 3]| {
+        let dx = p[0] - near[0];
+        let dy = p[1] - near[1];
+        let dz = p[2] - near[2];
+        dx * dx + dy * dy + dz * dz
+    };
+    placed
+        .iter()
+        .filter(|s| s.fqn.eq_ignore_ascii_case(fqn))
+        .min_by(|a, b| dist2(a.position).total_cmp(&dist2(b.position)))
+}
+
+/// An actor's world-space standing pose in Bevy metres (Y up).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActorPose {
+    pub position: [f32; 3],
+    /// Unit horizontal facing direction in Bevy XZ (`[dx, 0, dz]`).
+    pub facing: [f32; 3],
+}
+
+impl ActorPose {
+    /// Rotation about Bevy `+Y` (radians) that turns a `+Z`-facing character
+    /// model to face `self.facing`.
+    pub fn model_yaw(&self) -> f32 {
+        self.facing[0].atan2(self.facing[2])
+    }
+
+    /// Sim-convention facing angle (`facing = sin, cos` against `-Z`? In the
+    /// viewer `Quat::from_rotation_y(-g.facing + PI)` faces `(-sin g, -cos g)`
+    /// or `(sin g, cos g)`: matching `model_yaw = -g.facing + PI`).
+    pub fn sim_facing(&self) -> f32 {
+        std::f32::consts::PI - self.model_yaw()
+    }
+}
+
+/// A cutscene camera pose in Bevy space: eye in metres, camera rotation
+/// looking down local `-Z` with `+Y` up, and vertical field of view in degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraShot {
+    pub eye: [f32; 3],
+    pub rotation: Quat,
+    pub fov_degrees: f32,
+}
+
+/// A decoded stage anchored in Bevy world space.
+#[derive(Debug, Clone)]
+pub struct WorldStage {
+    pub fqn: String,
+    pub origin: [f32; 3],
+    pub rotation: Quat,
+    pub stage: stg::Stage,
+}
+
+impl WorldStage {
+    /// Creates a world stage from an area's placed `.stg` instance.
+    pub fn from_placed(placed: &PlacedStage, stage: stg::Stage) -> Self {
+        Self {
+            fqn: placed.fqn.clone(),
+            origin: placed.position,
+            rotation: placed.rotation,
+            stage,
+        }
+    }
+
+    /// Anchors an unplaced stage dynamically so its `NPC1` mark (or `PC1` if
+    /// it has no `NPC1`) lands on `anchor_pose`.
+    pub fn anchored_at(fqn: String, stage: stg::Stage, anchor_pose: ActorPose) -> Self {
+        let anchor_mark = stage
+            .actor("NPC1")
+            .or_else(|| stage.actor("PC1"))
+            .or_else(|| stage.actors().next());
+        let Some(mark) = anchor_mark else {
+            return Self {
+                fqn,
+                origin: anchor_pose.position,
+                rotation: Quat::IDENTITY,
+                stage,
+            };
+        };
+        let mark_yaw = mark.angles.map_or(0.0, |a| a[1]);
+        // In stage space an actor mark faces +X turned by +Y yaw.
+        let local_facing = Quat::from_axis_degrees(V3::Y, mark_yaw).rotate(V3::X);
+        let local_angle = local_facing.x.atan2(local_facing.z);
+        let target_angle = anchor_pose.facing[0].atan2(anchor_pose.facing[2]);
+        let stage_rot = Quat::from_axis_degrees(V3::Y, (target_angle - local_angle).to_degrees());
+        let local_pos = V3::from_array(mark.position) * GR2_TO_METRES;
+        let offset = stage_rot.rotate(local_pos);
+        let origin = [
+            anchor_pose.position[0] - offset.x,
+            anchor_pose.position[1] - offset.y,
+            anchor_pose.position[2] - offset.z,
+        ];
+        Self {
+            fqn,
+            origin,
+            rotation: stage_rot,
+            stage,
+        }
+    }
+
+    /// World-space pose for an actor mark (`PC1`, `PC2`, `NPC1`, ...).
+    pub fn actor_pose(&self, mark_name: &str) -> Option<ActorPose> {
+        let mark = self.stage.actor(mark_name)?;
+        let local_pos = V3::from_array(mark.position) * GR2_TO_METRES;
+        let world_offset = self.rotation.rotate(local_pos);
+        let position = [
+            self.origin[0] + world_offset.x,
+            self.origin[1] + world_offset.y,
+            self.origin[2] + world_offset.z,
+        ];
+        let yaw = mark.angles.map_or(0.0, |a| a[1]);
+        let local_facing = Quat::from_axis_degrees(V3::Y, yaw).rotate(V3::X);
+        let f = self.rotation.rotate(local_facing);
+        let len = (f.x * f.x + f.z * f.z).sqrt();
+        let facing = if len > 1e-5 {
+            [f.x / len, 0.0, f.z / len]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        Some(ActorPose { position, facing })
+    }
+
+    /// World-space camera shot for a named camera mark (`CAM1`, `CAM3`, ...).
+    ///
+    /// Verified against `pc_npccc_i_frame` and `ship_droid_intro`: stage
+    /// positions are in 10 m units, cameras look along local `-Z` with `+Y`
+    /// up, and `angles` are `[pitch, yaw, roll]` in degrees applied in the
+    /// same yaw-pitch-roll order as `placement_turn`.
+    pub fn camera_shot(&self, mark_name: &str) -> Option<CameraShot> {
+        let mark = self.stage.camera(mark_name)?;
+        let local_pos = V3::from_array(mark.position) * GR2_TO_METRES;
+        let world_offset = self.rotation.rotate(local_pos);
+        let eye = [
+            self.origin[0] + world_offset.x,
+            self.origin[1] + world_offset.y,
+            self.origin[2] + world_offset.z,
+        ];
+        let angles = mark.angles.unwrap_or([0.0; 3]);
+        let local_rot = placement_turn(angles);
+        let rotation = turn_product(self.rotation, local_rot).normalized();
+        // Stage camera marks store half vertical FOV in degrees (typically
+        // 12..28, giving 24..56 degrees full vertical FOV; verified on
+        // `pc_npccc_i_frame:CAM1` and `ship_droid_intro:CAM3`).
+        let fov_degrees = mark
+            .field_of_view
+            .map_or(36.0, |half| half * 2.0)
+            .clamp(16.0, 80.0);
+        Some(CameraShot {
+            eye,
+            rotation,
+            fov_degrees,
+        })
+    }
+}
+
+/// Builds a Bevy camera rotation looking from `eye` toward `target` with `+Y` up.
+pub fn look_rotation(eye: [f32; 3], target: [f32; 3]) -> Quat {
+    let dir = V3::new(target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]);
+    let Some(forward) = dir.normalized() else {
+        return Quat::IDENTITY;
+    };
+    let up = V3::Y;
+    let right = forward.cross(up).normalized().unwrap_or(V3::X);
+    let true_up = right.cross(forward).normalized().unwrap_or(V3::Y);
+    Quat::from_columns(right, true_up, -forward)
+}
+
+/// Frames an `auto.<TYPE>` cutscene camera (`OVER_THE_SHOULDER`, `MEDIUM`,
+/// `CLOSE_UP`, `MEDIUM_WIDE`, `TWO_SHOT`, `WIDE`) around `subject` and
+/// `partner` in Bevy world metres.
+pub fn auto_camera_shot(
+    preset: &str,
+    subject: ActorPose,
+    partner: ActorPose,
+    reverse_side: bool,
+) -> CameraShot {
+    let preset = preset
+        .trim()
+        .strip_prefix("auto.")
+        .unwrap_or(preset.trim())
+        .to_ascii_uppercase();
+    let dx = partner.position[0] - subject.position[0];
+    let dz = partner.position[2] - subject.position[2];
+    let dist = (dx * dx + dz * dz).sqrt();
+    // Unit vector from subject toward partner (or subject's facing if coincident).
+    let (fx, fz) = if dist > 0.25 {
+        (dx / dist, dz / dist)
+    } else {
+        (subject.facing[0], subject.facing[2])
+    };
+    // Right of `forward` in Y-up right-handed coordinates: forward x Y = (-fz, 0, fx).
+    let side = if reverse_side { -1.0 } else { 1.0 };
+    let (rx, rz) = (-fz * side, fx * side);
+    let mid = [
+        (subject.position[0] + partner.position[0]) * 0.5,
+        (subject.position[1] + partner.position[1]) * 0.5,
+        (subject.position[2] + partner.position[2]) * 0.5,
+    ];
+    let sub = subject.position;
+
+    let (eye, target, fov) = match preset.as_str() {
+        "CLOSE_UP" | "EXTREME_CLOSE_UP" => {
+            let eye = [
+                sub[0] + fx * 1.30 + rx * 0.35,
+                sub[1] + 1.66,
+                sub[2] + fz * 1.30 + rz * 0.35,
+            ];
+            let target = [sub[0], sub[1] + 1.60, sub[2]];
+            (eye, target, 28.0)
+        }
+        "OVER_THE_SHOULDER" => {
+            let d = dist.clamp(1.2, 3.2) + 0.55;
+            let eye = [
+                sub[0] + fx * d + rx * 0.55,
+                sub[1] + 1.66,
+                sub[2] + fz * d + rz * 0.55,
+            ];
+            let target = [sub[0] + rx * 0.08, sub[1] + 1.56, sub[2] + rz * 0.08];
+            (eye, target, 32.0)
+        }
+        "TWO_SHOT" | "WIDE" => {
+            let eye = [mid[0] + rx * 2.6, mid[1] + 1.62, mid[2] + rz * 2.6];
+            let target = [mid[0], mid[1] + 1.48, mid[2]];
+            (eye, target, 36.0)
+        }
+        "MEDIUM_WIDE" => {
+            let eye = [
+                mid[0] + fx * 1.4 + rx * 2.1,
+                mid[1] + 1.64,
+                mid[2] + fz * 1.4 + rz * 2.1,
+            ];
+            let target = [
+                sub[0] * 0.65 + mid[0] * 0.35,
+                sub[1] + 1.52,
+                sub[2] * 0.65 + mid[2] * 0.35,
+            ];
+            (eye, target, 34.0)
+        }
+        // `MEDIUM` and any unknown auto preset.
+        _ => {
+            let eye = [
+                sub[0] + fx * 1.95 + rx * 0.65,
+                sub[1] + 1.64,
+                sub[2] + fz * 1.95 + rz * 0.65,
+            ];
+            let target = [sub[0], sub[1] + 1.54, sub[2]];
+            (eye, target, 32.0)
+        }
+    };
+    CameraShot {
+        eye,
+        rotation: look_rotation(eye, target),
+        fov_degrees: fov,
+    }
+}
+
+/// Turns a cutscene `Play Animation` action argument such as
+/// `_conversation._standing.hand.dl_2hand_10`, `robodirector.dl_righthand_16`,
+/// or `creature.ProtocolDroid.ConversationRightHandUp` into ordered `.jba`
+/// clip stem candidates to search under a body type's animation folder.
+pub fn gesture_clip_candidates(action: &str) -> Vec<String> {
+    let stem = action.trim().rsplit('.').next().unwrap_or("").trim();
+    if stem.is_empty() {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    let mut push = |s: String| {
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    let lower = stem.to_ascii_lowercase();
+    push(lower.clone());
+    if let Some(rest) = stem.strip_prefix("Conversation") {
+        let snake = camel_to_dl_snake(rest);
+        push(format!("dl_{snake}"));
+    }
+    if !lower.starts_with("dl_") && !lower.starts_with("mv_") {
+        push(format!("dl_{lower}"));
+    }
+    out
+}
+
+/// Converts SWTOR's `Conversation*` gesture suffixes (`RightHandUp`,
+/// `TwoHandStop`, `LookRight`, `Agree`, `Shrug`) to their `.jba` stems
+/// (`righthand_up`, `2hand_stop`, `look_right`, `agree`, `shrug`).
+fn camel_to_dl_snake(s: &str) -> String {
+    let replaced = s
+        .replace("TwoHand", "2hand_")
+        .replace("RightHand", "righthand_")
+        .replace("LeftHand", "lefthand_");
+    let mut out = String::new();
+    let mut prev_sep = true;
+    for ch in replaced.chars() {
+        if ch == '_' {
+            if !prev_sep {
+                out.push('_');
+                prev_sep = true;
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() && !prev_sep {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_lowercase());
+        prev_sep = false;
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// Which actor in the scene a timeline action targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActorTarget {
+    Player,
+    PrimaryNpc,
+    CastNpc(String),
+}
+
+/// One event produced by [`Director`] as a cutscene timeline runs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CutsceneEvent {
+    Camera {
+        shot: CameraShot,
+        label: String,
+    },
+    PlaceActor {
+        target: ActorTarget,
+        pose: ActorPose,
+    },
+    PlayGesture {
+        target: ActorTarget,
+        action: String,
+        start_time: f32,
+        looping: bool,
+    },
+    HideActor {
+        target: ActorTarget,
+        hidden: bool,
+    },
+    Fade {
+        to_black: bool,
+        seconds: f32,
+    },
+}
+
+/// Tracks the current fullscreen fade-to-black / fade-from-black opacity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FadeState {
+    pub alpha: f32,
+    pub target: f32,
+    pub speed: f32,
+}
+
+impl Default for FadeState {
+    fn default() -> Self {
+        Self {
+            alpha: 0.0,
+            target: 0.0,
+            speed: 0.0,
+        }
+    }
+}
+
+impl FadeState {
+    pub fn start(&mut self, to_black: bool, seconds: f32) {
+        self.target = if to_black { 1.0 } else { 0.0 };
+        if seconds <= 0.01 {
+            self.alpha = self.target;
+            self.speed = 0.0;
+        } else {
+            self.speed = 1.0 / seconds;
+        }
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        if (self.alpha - self.target).abs() < 1e-4 {
+            self.alpha = self.target;
+            return;
+        }
+        let delta = self.speed * dt.max(0.0);
+        if self.alpha < self.target {
+            self.alpha = (self.alpha + delta).min(self.target);
+        } else {
+            self.alpha = (self.alpha - delta).max(self.target);
+        }
+    }
+}
+
+/// Runs a conversation's timed cutscene script: stages, actor placements,
+/// camera cuts, auto cameras, gestures, and fades.
+#[derive(Debug, Clone)]
+pub struct Director {
+    pub stages: HashMap<String, WorldStage>,
+    pub active_stage: Option<String>,
+    pub active_stage_group: Option<i64>,
+    pub player_pose: ActorPose,
+    pub npc_pose: ActorPose,
+    pub shot: Option<CameraShot>,
+    pub fade: FadeState,
+    pub node_time: f32,
+    pub node_duration: f32,
+    active_node: Option<i64>,
+    next_keyframe: usize,
+    active_keyframes: Vec<fmt_swtor::cnv::Keyframe>,
+    speaker_is_player: bool,
+    cast: Vec<(i64, String)>,
+    primary_npc_fqn: Option<String>,
+}
+
+impl Director {
+    /// Builds a cutscene director for `conversation`, loading every stage the
+    /// conversation references and anchoring each one from `placed` (falling
+    /// back to `npc_pose` when a stage is not placed in the area).
+    pub fn load(
+        catalog: &PrototypeCatalog,
+        install: &tor_vfs::Install,
+        conversation: &Conversation,
+        placed: &[PlacedStage],
+        player_pose: ActorPose,
+        npc_pose: ActorPose,
+        primary_npc_fqn: Option<String>,
+    ) -> Self {
+        let mut wanted: Vec<String> = conversation.stages.clone();
+        if let Some(s) = &conversation.stage
+            && !wanted.iter().any(|x| x.eq_ignore_ascii_case(s))
+        {
+            wanted.push(s.clone());
+        }
+        for sg in &conversation.stage_groups {
+            if let Some(p) = &sg.player
+                && !wanted.iter().any(|x| x.eq_ignore_ascii_case(&p.stage))
+            {
+                wanted.push(p.stage.clone());
+            }
+            for (_, m) in &sg.npcs {
+                if !wanted.iter().any(|x| x.eq_ignore_ascii_case(&m.stage)) {
+                    wanted.push(m.stage.clone());
+                }
+            }
+        }
+        let mut stages = HashMap::new();
+        for name in wanted {
+            let Some((full_name, decoded)) = catalog.stage(install, &name) else {
+                continue;
+            };
+            let world = match nearest_placed(placed, &full_name, npc_pose.position) {
+                Some(p) => WorldStage::from_placed(p, decoded),
+                None => WorldStage::anchored_at(full_name.clone(), decoded, npc_pose),
+            };
+            stages.insert(full_name.to_ascii_lowercase(), world);
+        }
+        Self::new(
+            stages,
+            conversation.cast.clone(),
+            player_pose,
+            npc_pose,
+            primary_npc_fqn,
+        )
+    }
+
+    pub fn new(
+        stages: HashMap<String, WorldStage>,
+        cast: Vec<(i64, String)>,
+        player_pose: ActorPose,
+        npc_pose: ActorPose,
+        primary_npc_fqn: Option<String>,
+    ) -> Self {
+        Self {
+            stages,
+            active_stage: None,
+            active_stage_group: None,
+            player_pose,
+            npc_pose,
+            shot: None,
+            fade: FadeState::default(),
+            node_time: 0.0,
+            node_duration: 0.0,
+            active_node: None,
+            next_keyframe: 0,
+            active_keyframes: Vec::new(),
+            speaker_is_player: false,
+            cast,
+            primary_npc_fqn,
+        }
+    }
+
+    pub fn stage(&self, fqn: &str) -> Option<&WorldStage> {
+        self.stages.get(&fqn.trim().to_ascii_lowercase())
+    }
+
+    /// Starts a conversation node's timeline, applies its stage-group actor
+    /// placements if changed, and immediately fires keyframes at `t = 0.0`.
+    pub fn enter_node(
+        &mut self,
+        conversation: &Conversation,
+        node: &Node,
+        class: &str,
+        female: bool,
+    ) -> Vec<CutsceneEvent> {
+        if self.active_node == Some(node.id) {
+            return Vec::new();
+        }
+        let mut events = self.flush_remaining_state();
+        self.active_node = Some(node.id);
+        self.speaker_is_player = node.speaker.is_none();
+        self.node_time = 0.0;
+        self.next_keyframe = 0;
+
+        // Apply stage-group default actor marks when entering a new stage group.
+        if let Some(group_id) = node.stage_group
+            && self.active_stage_group != Some(group_id)
+        {
+            self.active_stage_group = Some(group_id);
+            if let Some(group) = conversation.stage_group(group_id) {
+                if let Some(pm) = &group.player
+                    && let Some(pose) = self.stage(&pm.stage).and_then(|s| s.actor_pose(&pm.mark))
+                {
+                    self.active_stage = Some(pm.stage.clone());
+                    self.player_pose = pose;
+                    events.push(CutsceneEvent::PlaceActor {
+                        target: ActorTarget::Player,
+                        pose,
+                    });
+                }
+                for (_, nm) in &group.npcs {
+                    if let Some(pose) = self.stage(&nm.stage).and_then(|s| s.actor_pose(&nm.mark)) {
+                        if self.active_stage.is_none() {
+                            self.active_stage = Some(nm.stage.clone());
+                        }
+                        self.npc_pose = pose;
+                        events.push(CutsceneEvent::PlaceActor {
+                            target: ActorTarget::PrimaryNpc,
+                            pose,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(tl) = node.timeline_for(class, female) {
+            self.node_duration = tl.duration();
+            self.active_keyframes = tl.keyframes.clone();
+        } else {
+            self.node_duration = 0.0;
+            self.active_keyframes.clear();
+        }
+
+        events.extend(self.fire_due_keyframes());
+
+        // If a spoken line has no camera cut yet, frame the speaker automatically.
+        if self.shot.is_none() && node.line.is_some() {
+            let (subject, partner, rev) = if self.speaker_is_player {
+                (self.player_pose, self.npc_pose, true)
+            } else {
+                (self.npc_pose, self.player_pose, false)
+            };
+            let shot = auto_camera_shot("OVER_THE_SHOULDER", subject, partner, rev);
+            self.shot = Some(shot);
+            events.push(CutsceneEvent::Camera {
+                shot,
+                label: "auto.OVER_THE_SHOULDER (default)".into(),
+            });
+        }
+
+        events
+    }
+
+    /// Advances the active node's timeline by `dt` seconds and returns any
+    /// actions whose keyframe timestamp was reached.
+    pub fn advance(&mut self, dt: f32) -> Vec<CutsceneEvent> {
+        let dt = dt.max(0.0);
+        self.node_time += dt;
+        self.fade.step(dt);
+        self.fire_due_keyframes()
+    }
+
+    /// Whether the active node's timeline has reached its final timestamp.
+    pub fn node_finished(&self) -> bool {
+        self.node_duration > 0.0 && self.node_time >= self.node_duration
+    }
+
+    /// Applies state-changing actions (`Fade to Black`, `Fade from Black`,
+    /// `Set Mark`, `Hide Actor`) from any remaining keyframes when a node is
+    /// skipped early, snapping fade opacity so skipping past a `Fade from Black`
+    /// never leaves the screen stuck black.
+    fn flush_remaining_state(&mut self) -> Vec<CutsceneEvent> {
+        let mut events = Vec::new();
+        while self.next_keyframe < self.active_keyframes.len() {
+            let actions = self.active_keyframes[self.next_keyframe].actions.clone();
+            self.next_keyframe += 1;
+            for action in &actions {
+                match action.kind.as_str() {
+                    "Fade to Black" | "Fade from Black" => {
+                        let to_black = action.kind == "Fade to Black";
+                        self.fade.start(to_black, 0.0);
+                        events.push(CutsceneEvent::Fade {
+                            to_black,
+                            seconds: 0.0,
+                        });
+                    }
+                    "Set Mark" | "Hide Actor" => {
+                        if let Some(ev) = self.apply_action(action) {
+                            events.push(ev);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        events
+    }
+
+    fn fire_due_keyframes(&mut self) -> Vec<CutsceneEvent> {
+        let mut events = Vec::new();
+        while self.next_keyframe < self.active_keyframes.len()
+            && self.active_keyframes[self.next_keyframe].time <= self.node_time + 1e-4
+        {
+            let actions = self.active_keyframes[self.next_keyframe].actions.clone();
+            self.next_keyframe += 1;
+            for action in &actions {
+                if let Some(ev) = self.apply_action(action) {
+                    events.push(ev);
+                }
+            }
+        }
+        events
+    }
+
+    fn resolve_target(&self, actor_id: i64) -> ActorTarget {
+        if actor_id == ACTOR_PLAYER {
+            return ActorTarget::Player;
+        }
+        if actor_id == ACTOR_SPEAKER {
+            return if self.speaker_is_player {
+                ActorTarget::Player
+            } else {
+                ActorTarget::PrimaryNpc
+            };
+        }
+        if actor_id == ACTOR_LISTENER {
+            return if self.speaker_is_player {
+                ActorTarget::PrimaryNpc
+            } else {
+                ActorTarget::Player
+            };
+        }
+        if let Some((_, fqn)) = self.cast.iter().find(|(id, _)| *id == actor_id) {
+            if let Some(primary) = &self.primary_npc_fqn {
+                let fqn_last = fqn.rsplit('.').next().unwrap_or(fqn);
+                let pri_last = primary.rsplit('.').next().unwrap_or(primary);
+                if fqn.eq_ignore_ascii_case(primary)
+                    || fqn_last
+                        .replace('_', "")
+                        .eq_ignore_ascii_case(&pri_last.replace('_', ""))
+                {
+                    return ActorTarget::PrimaryNpc;
+                }
+            }
+            return ActorTarget::CastNpc(fqn.clone());
+        }
+        ActorTarget::CastNpc(format!("unknown:{actor_id}"))
+    }
+
+    fn apply_action(&mut self, action: &TimelineAction) -> Option<CutsceneEvent> {
+        match action.kind.as_str() {
+            "Set Camera" => {
+                if action.arg.starts_with("auto.") {
+                    let target = self.resolve_target(action.actor);
+                    let (subject, partner, rev) = match target {
+                        ActorTarget::Player => (self.player_pose, self.npc_pose, true),
+                        ActorTarget::PrimaryNpc | ActorTarget::CastNpc(_) => {
+                            (self.npc_pose, self.player_pose, false)
+                        }
+                    };
+                    let shot = auto_camera_shot(&action.arg, subject, partner, rev);
+                    self.shot = Some(shot);
+                    let who = if matches!(target, ActorTarget::Player) {
+                        "player"
+                    } else {
+                        "npc"
+                    };
+                    return Some(CutsceneEvent::Camera {
+                        shot,
+                        label: format!("{} ({who})", action.arg),
+                    });
+                }
+                if let Some((stage_name, mark_name)) = action.arg.split_once(':')
+                    && let Some(shot) = self
+                        .stage(stage_name)
+                        .and_then(|s| s.camera_shot(mark_name))
+                {
+                    self.active_stage = Some(stage_name.to_string());
+                    self.shot = Some(shot);
+                    let short = stage_name.rsplit('.').next().unwrap_or(stage_name);
+                    return Some(CutsceneEvent::Camera {
+                        shot,
+                        label: format!("{short}:{mark_name}"),
+                    });
+                }
+                None
+            }
+            "Set Mark" => {
+                let (stage_name, mark_name) = action.arg.split_once(':')?;
+                let pose = self.stage(stage_name)?.actor_pose(mark_name)?;
+                let target = self.resolve_target(action.actor);
+                match target {
+                    ActorTarget::Player => self.player_pose = pose,
+                    ActorTarget::PrimaryNpc => self.npc_pose = pose,
+                    ActorTarget::CastNpc(_) => {}
+                }
+                self.active_stage = Some(stage_name.to_string());
+                Some(CutsceneEvent::PlaceActor { target, pose })
+            }
+            "Play Animation" | "Queue Animation" => {
+                let target = self.resolve_target(action.actor);
+                let start_time = action.param_f32("start").unwrap_or(0.0);
+                let looping = action.flag.unwrap_or(false);
+                Some(CutsceneEvent::PlayGesture {
+                    target,
+                    action: action.arg.clone(),
+                    start_time,
+                    looping,
+                })
+            }
+            "Hide Actor" => {
+                let target = self.resolve_target(action.actor);
+                let hidden = action.arg.eq_ignore_ascii_case("true");
+                Some(CutsceneEvent::HideActor { target, hidden })
+            }
+            "Fade to Black" => {
+                let seconds = parse_fade_seconds(&action.arg);
+                self.fade.start(true, seconds);
+                Some(CutsceneEvent::Fade {
+                    to_black: true,
+                    seconds,
+                })
+            }
+            "Fade from Black" => {
+                let seconds = parse_fade_seconds(&action.arg);
+                self.fade.start(false, seconds);
+                Some(CutsceneEvent::Fade {
+                    to_black: false,
+                    seconds,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn parse_fade_seconds(arg: &str) -> f32 {
+    if arg.trim().eq_ignore_ascii_case("instant") {
+        0.0
+    } else {
+        arg.trim().parse::<f32>().unwrap_or(0.5).max(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fmt_swtor::cnv::{Keyframe, StageGroup, StageMarkRef, Timeline};
+    use fmt_swtor::stg::{Kind, Mark, Shape, Stage};
+
+    fn mark(
+        name: &str,
+        kind: Kind,
+        pos: [f32; 3],
+        angles: Option<[f32; 3]>,
+        fov: Option<f32>,
+    ) -> Mark {
+        Mark {
+            name: name.into(),
+            kind,
+            place: Shape::Vector,
+            position: pos,
+            angles,
+            angle_shape: angles.map(|_| Shape::Vector),
+            field_of_view: fov,
+            shot_type: None,
+            frames: vec![],
+            frames_refs: vec![],
+            numbers: vec![],
+        }
+    }
+
+    #[test]
+    fn stage_asset_paths_become_gom_fqns() {
+        assert_eq!(
+            stage_asset_fqn(
+                r"\gamedata\stg\location\all\single_player\player_ships\ship_tour\republic\ship_droid_intro.stg"
+            )
+            .as_deref(),
+            Some("stg.location.all.single_player.player_ships.ship_tour.republic.ship_droid_intro")
+        );
+        assert_eq!(stage_asset_fqn(r"\art\prop\box.gr2"), None);
+    }
+
+    #[test]
+    fn stage_camera_and_actor_marks_scale_to_metres_and_aim_at_actors() {
+        // Real numbers from pc_npccc_i_frame: CAM1 at (-0.03, 0.18, 0.28),
+        // angles (-7.1, 0, 0), framing NPC1 (+0.051, 0, 0) and PC1 (-0.099, 0, 0).
+        let stage = Stage {
+            marks: vec![
+                mark(
+                    "CAM1",
+                    Kind::Camera,
+                    [-0.03, 0.18, 0.28],
+                    Some([-7.1, 0.0, 0.0]),
+                    Some(40.0),
+                ),
+                mark(
+                    "NPC1",
+                    Kind::Actor,
+                    [0.051, 0.0, 0.0],
+                    Some([0.0, 180.0, 0.0]),
+                    None,
+                ),
+                mark("PC1", Kind::Actor, [-0.099, 0.0, 0.0], None, None),
+            ],
+            auto_cameras: vec![],
+            numbers: vec![],
+        };
+        let ws = WorldStage {
+            fqn: "stg.test".into(),
+            origin: [0.0, 0.0, 0.0],
+            rotation: Quat::IDENTITY,
+            stage,
+        };
+        let npc = ws.actor_pose("NPC1").unwrap();
+        let pc = ws.actor_pose("PC1").unwrap();
+        assert!((npc.position[0] - 0.51).abs() < 1e-4);
+        assert!((pc.position[0] - (-0.99)).abs() < 1e-4);
+        // PC1 faces +X toward NPC1; NPC1 faces -X toward PC1.
+        assert!(pc.facing[0] > 0.99);
+        assert!(npc.facing[0] < -0.99);
+
+        let cam = ws.camera_shot("CAM1").unwrap();
+        assert!((cam.eye[1] - 1.8).abs() < 1e-4);
+        assert!((cam.eye[2] - 2.8).abs() < 1e-4);
+        let fwd = cam.rotation.rotate(-V3::Z);
+        // Looks along -Z and slightly downward (-7.1 deg -> y ≈ -0.1236).
+        assert!(fwd.z < -0.98, "{fwd:?}");
+        assert!(
+            (fwd.y - (-7.1f32).to_radians().sin()).abs() < 1e-3,
+            "{fwd:?}"
+        );
+        // Zero roll: camera's local +X stays level in Y.
+        let right = cam.rotation.rotate(V3::X);
+        assert!(right.y.abs() < 1e-4, "{right:?}");
+    }
+
+    #[test]
+    fn gesture_candidates_map_humanoid_and_protocol_droid_names() {
+        assert_eq!(
+            gesture_clip_candidates("_conversation._standing.hand.dl_2hand_10"),
+            vec!["dl_2hand_10"]
+        );
+        assert!(
+            gesture_clip_candidates("creature.ProtocolDroid.ConversationRightHandUp")
+                .contains(&"dl_righthand_up".to_string())
+        );
+        assert!(
+            gesture_clip_candidates("creature.ProtocolDroid.ConversationTwoHandStop")
+                .contains(&"dl_2hand_stop".to_string())
+        );
+        assert!(
+            gesture_clip_candidates("creature.ProtocolDroid.ConversationAgree")
+                .contains(&"dl_agree".to_string())
+        );
+        assert!(
+            gesture_clip_candidates("_conversation._standing.head.look_right")
+                .contains(&"dl_look_right".to_string())
+        );
+    }
+
+    #[test]
+    fn director_fires_timed_keyframes_fades_and_auto_cameras() {
+        let stage = Stage {
+            marks: vec![
+                mark(
+                    "CAM3",
+                    Kind::Camera,
+                    [-0.02, 0.19, 0.11],
+                    Some([-4.5, 278.0, 0.0]),
+                    Some(20.0),
+                ),
+                mark(
+                    "NPC1",
+                    Kind::Actor,
+                    [0.1, 0.0, 0.0],
+                    Some([0.0, 180.0, 0.0]),
+                    None,
+                ),
+                mark(
+                    "PC2",
+                    Kind::Actor,
+                    [-0.1, 0.0, 0.0],
+                    Some([0.0, 0.0, 0.0]),
+                    None,
+                ),
+            ],
+            auto_cameras: vec![],
+            numbers: vec![],
+        };
+        let mut stages = HashMap::new();
+        stages.insert(
+            "stg.ship.intro".into(),
+            WorldStage {
+                fqn: "stg.ship.intro".into(),
+                origin: [0.0, 13.5, -9.2],
+                rotation: Quat::IDENTITY,
+                stage,
+            },
+        );
+        let cnv = Conversation {
+            stage_groups: vec![StageGroup {
+                id: 1,
+                player: Some(StageMarkRef {
+                    stage: "stg.ship.intro".into(),
+                    mark: "PC2".into(),
+                }),
+                npcs: vec![(
+                    10,
+                    StageMarkRef {
+                        stage: "stg.ship.intro".into(),
+                        mark: "NPC1".into(),
+                    },
+                )],
+            }],
+            ..Default::default()
+        };
+        let node = Node {
+            id: 142,
+            speaker: Some(10),
+            stage_group: Some(1),
+            timelines: vec![Timeline {
+                logic: "and".into(),
+                conditions: vec![],
+                keyframes: vec![
+                    Keyframe {
+                        time: 0.0,
+                        actions: vec![
+                            TimelineAction {
+                                kind: "Set Camera".into(),
+                                arg: "stg.ship.intro:CAM3".into(),
+                                actor: ACTOR_SPEAKER,
+                                params: String::new(),
+                                flag: None,
+                            },
+                            TimelineAction {
+                                kind: "Fade to Black".into(),
+                                arg: "Instant".into(),
+                                actor: ACTOR_PLAYER,
+                                params: String::new(),
+                                flag: None,
+                            },
+                        ],
+                    },
+                    Keyframe {
+                        time: 1.5,
+                        actions: vec![
+                            TimelineAction {
+                                kind: "Fade from Black".into(),
+                                arg: "1.00".into(),
+                                actor: ACTOR_PLAYER,
+                                params: String::new(),
+                                flag: None,
+                            },
+                            TimelineAction {
+                                kind: "Play Animation".into(),
+                                arg: "creature.ProtocolDroid.ConversationRightHandUp".into(),
+                                actor: ACTOR_SPEAKER,
+                                params: String::new(),
+                                flag: Some(true),
+                            },
+                        ],
+                    },
+                    Keyframe {
+                        time: 3.0,
+                        actions: vec![TimelineAction {
+                            kind: "Set Camera".into(),
+                            arg: "auto.OVER_THE_SHOULDER".into(),
+                            actor: ACTOR_LISTENER,
+                            params: String::new(),
+                            flag: None,
+                        }],
+                    },
+                    Keyframe {
+                        time: 4.0,
+                        actions: vec![],
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let mut dir = Director::new(
+            stages,
+            vec![],
+            ActorPose {
+                position: [0.0; 3],
+                facing: [0.0, 0.0, 1.0],
+            },
+            ActorPose {
+                position: [0.0, 0.0, 2.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+            None,
+        );
+        let init = dir.enter_node(&cnv, &node, "jedi_knight", false);
+        assert!(init.iter().any(|e| matches!(
+            e,
+            CutsceneEvent::PlaceActor {
+                target: ActorTarget::Player,
+                ..
+            }
+        )));
+        assert!(
+            init.iter()
+                .any(|e| matches!(e, CutsceneEvent::Camera { .. }))
+        );
+        assert!((dir.fade.alpha - 1.0).abs() < 1e-4);
+        assert!(!dir.node_finished());
+
+        let mid = dir.advance(1.6);
+        assert!(mid.iter().any(|e| matches!(
+            e,
+            CutsceneEvent::PlayGesture {
+                target: ActorTarget::PrimaryNpc,
+                ..
+            }
+        )));
+        assert!(dir.fade.target == 0.0);
+
+        let late = dir.advance(1.5);
+        assert!(
+            late.iter().any(
+                |e| matches!(e, CutsceneEvent::Camera { label, .. } if label.contains("player"))
+            )
+        );
+        assert!(!dir.node_finished());
+
+        dir.advance(1.0);
+        assert!(dir.node_finished());
+
+        // Skipping a node early flushes pending Fade from Black keyframes so
+        // the screen is never left stuck black.
+        let mut dir2 = Director::new(
+            HashMap::new(),
+            vec![],
+            ActorPose {
+                position: [0.0; 3],
+                facing: [0.0, 0.0, 1.0],
+            },
+            ActorPose {
+                position: [0.0, 0.0, 2.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+            None,
+        );
+        dir2.enter_node(&cnv, &node, "jedi_knight", false);
+        assert!((dir2.fade.alpha - 1.0).abs() < 1e-4);
+        let next = Node {
+            id: 143,
+            ..Default::default()
+        };
+        dir2.enter_node(&cnv, &next, "jedi_knight", false);
+        assert!(
+            dir2.fade.alpha < 1e-4,
+            "skipping past Fade from Black must clear the screen"
+        );
+    }
+}

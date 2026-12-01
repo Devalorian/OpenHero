@@ -115,6 +115,25 @@ pub fn lookup<'a, 'b>(entries: &'b [Entry<'a>], id: u64) -> Vec<&'b Entry<'a>> {
     found
 }
 
+/// Every entry carrying `id` exactly, in table order. Conversation string
+/// tables store a spoken line and its short response-wheel paraphrase as two
+/// consecutive entries under the same 64-bit id.
+pub fn exact<'a, 'b>(entries: &'b [Entry<'a>], id: u64) -> Vec<&'b Entry<'a>> {
+    entries.iter().filter(|e| e.id == id).collect()
+}
+
+/// A conversation line's spoken text and its optional short wheel paraphrase,
+/// from the two entries stored under `id`.
+pub fn dialogue_line<'a>(entries: &[Entry<'a>], id: u64) -> Option<(&'a str, Option<&'a str>)> {
+    let hits = exact(entries, id);
+    let spoken = hits.first()?.text;
+    let option = hits
+        .get(1)
+        .map(|entry| entry.text)
+        .filter(|text| !text.is_empty());
+    Some((spoken, option))
+}
+
 /// A string reference from game data: `str.<table>#<id>`.
 pub fn parse_ref(r: &str) -> Option<(&str, u64)> {
     let (table, id) = r.strip_prefix("str.")?.split_once('#')?;
@@ -207,5 +226,30 @@ mod tests {
         let e = read(&only_one).unwrap();
         assert_eq!(lookup(&e, base).len(), 1);
         assert!(lookup(&e, 9 << 32).is_empty());
+    }
+
+    #[test]
+    fn dialogue_line_reads_spoken_text_and_wheel_paraphrase() {
+        let id = (17u64 << 32) | 477_121;
+        let other = (17u64 << 32) | 477_122;
+        let file = table(&[
+            (id, "Always happy to have another droid."),
+            (id, "That's nice to hear."),
+            (other, "A fine utility model."),
+            (other, ""),
+        ]);
+        let entries = read(&file).unwrap();
+        assert_eq!(
+            dialogue_line(&entries, id),
+            Some((
+                "Always happy to have another droid.",
+                Some("That's nice to hear.")
+            ))
+        );
+        assert_eq!(
+            dialogue_line(&entries, other),
+            Some(("A fine utility model.", None))
+        );
+        assert_eq!(dialogue_line(&entries, other + 1), None);
     }
 }

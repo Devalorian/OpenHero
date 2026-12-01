@@ -46,6 +46,35 @@ pub const FOV_MIN: f32 = 10.0;
 /// The widest float taken for a field of view, in degrees.
 pub const FOV_MAX: f32 = 120.0;
 
+/// Verified GOM field ids on live `stg.` records (`pc_npccc_i_frame`,
+/// `ship_droid_intro`, and sibling stages).
+pub const CAMERAS_MAP: u64 = 0x4000_0005_ac0a_2391;
+pub const ACTORS_MAP: u64 = 0x4000_0005_ac0a_2392;
+pub const AUTOS_MAP: u64 = 0x4000_0005_ac0a_2393;
+pub const MARK_POSITION: u64 = 0x4000_0001_6650_8c3a;
+pub const MARK_ROTATION: u64 = 0x4000_0001_6650_8c3b;
+pub const MARK_NAME: u64 = 0x4000_0001_6650_8c3d;
+pub const CAM_PRIMARY: u64 = 0x4000_0001_be54_e5a1;
+pub const CAM_SECONDARY: u64 = 0x4000_0001_be54_e5a2;
+pub const CAM_FOV: u64 = 0x4000_0001_be54_e5a6;
+pub const CAM_SHOT_TYPE: u64 = 0x4000_0001_c44a_c696;
+pub const AUTO_SUBJECT: u64 = 0x4000_0001_bc16_dc6e;
+pub const AUTO_OTHER: u64 = 0x4000_0001_bc16_dc6f;
+pub const AUTO_MIRRORED: u64 = 0x4000_0001_bc16_dc70;
+pub const AUTO_TEMPLATE: u64 = 0x4000_0001_bc16_dc71;
+pub const AUTO_NAME: u64 = 0x4000_0001_bc16_dc96;
+
+/// An auto-camera entry on a stage (`AUTO1`, ...): links a pair of actor
+/// marks to a `cam.auto.*` template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoCamera {
+    pub name: String,
+    pub subject: String,
+    pub other: String,
+    pub mirrored: bool,
+    pub template: String,
+}
+
 /// What a mark is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -87,6 +116,8 @@ pub struct Mark {
     pub angle_shape: Option<Shape>,
     /// A camera's field of view in degrees, when one is stored.
     pub field_of_view: Option<f32>,
+    /// A camera's shot type (`CUSTOM`, `TWO_SHOT`, `OVER_THE_SHOULDER`, ...).
+    pub shot_type: Option<String>,
     /// The marks this one frames, by name, as the record names them.
     pub frames: Vec<String>,
     /// References inside the mark, as stored: a framing list may hold these
@@ -100,6 +131,9 @@ pub struct Mark {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Stage {
     pub marks: Vec<Mark>,
+    /// The stage's auto-camera entries (`AUTO1`, ...), which name a speaker
+    /// mark, a partner mark, and a `cam.auto.*` template.
+    pub auto_cameras: Vec<AutoCamera>,
     /// The stage's own floats (outside any mark), in field order.
     pub numbers: Vec<f32>,
 }
@@ -117,6 +151,18 @@ impl Stage {
         self.marks.iter().filter(|m| m.kind == Kind::Auto)
     }
 
+    /// A camera mark by name, ignoring ASCII case.
+    pub fn camera(&self, name: &str) -> Option<&Mark> {
+        self.cameras()
+            .find(|m| m.name.eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// An actor mark by name, ignoring ASCII case.
+    pub fn actor(&self, name: &str) -> Option<&Mark> {
+        self.actors()
+            .find(|m| m.name.eq_ignore_ascii_case(name.trim()))
+    }
+
     /// Whether the reader found no mark at all in the stage's fields.
     pub fn is_empty(&self) -> bool {
         self.marks.is_empty()
@@ -130,9 +176,51 @@ impl Stage {
 pub fn read(fields: &Fields) -> Stage {
     let mut stage = Stage::default();
     for field in &fields.fields {
+        if field.id == AUTOS_MAP {
+            collect_autos(&field.value, &mut stage.auto_cameras);
+            continue;
+        }
         collect(&field.value, None, &mut stage);
     }
     stage
+}
+
+fn collect_autos(value: &Value, out: &mut Vec<AutoCamera>) {
+    let Value::Map(entries) = value else { return };
+    for (key, val) in entries {
+        let Value::Object(fields) = val else { continue };
+        let str_of = |id: u64| {
+            fields.iter().find_map(|f| {
+                if f.id == id
+                    && let Value::Str(s) = &f.value
+                {
+                    Some(s.trim().to_string())
+                } else {
+                    None
+                }
+            })
+        };
+        let key_name = match key {
+            Value::Str(s) => s.trim().to_string(),
+            _ => String::new(),
+        };
+        let name = str_of(AUTO_NAME).unwrap_or(key_name);
+        let subject = str_of(AUTO_SUBJECT).unwrap_or_default();
+        let other = str_of(AUTO_OTHER).unwrap_or_default();
+        let template = str_of(AUTO_TEMPLATE).unwrap_or_default();
+        let mirrored = fields
+            .iter()
+            .any(|f| f.id == AUTO_MIRRORED && matches!(f.value, Value::Bool(true)));
+        if !template.is_empty() {
+            out.push(AutoCamera {
+                name,
+                subject,
+                other,
+                mirrored,
+                template,
+            });
+        }
+    }
 }
 
 fn collect(value: &Value, hint: Option<String>, stage: &mut Stage) {
@@ -224,6 +312,15 @@ fn mark_from(fields: &[Field], hint: Option<String>) -> Option<Mark> {
         .filter(|s| looks_like_mark_name(s) && **s != name)
         .map(|s| (*s).to_string())
         .collect();
+    let shot_type = fields.iter().find_map(|f| {
+        if f.id == CAM_SHOT_TYPE
+            && let Value::Str(s) = &f.value
+        {
+            Some(s.trim().to_string())
+        } else {
+            None
+        }
+    });
     Some(Mark {
         name,
         kind,
@@ -232,6 +329,7 @@ fn mark_from(fields: &[Field], hint: Option<String>) -> Option<Mark> {
         angles,
         angle_shape,
         field_of_view,
+        shot_type,
         frames,
         frames_refs: refs,
         numbers,
@@ -612,6 +710,58 @@ mod tests {
         assert_eq!(mark_kind("PC1"), Some(Kind::Actor));
         assert_eq!(mark_kind("AUTO5"), Some(Kind::Auto));
         assert_eq!(mark_kind("spn.x"), None);
+    }
+
+    #[test]
+    fn reads_auto_cameras_and_shot_type() {
+        let fields = Fields {
+            header_ids: vec![],
+            class: 12,
+            fields: vec![
+                f(
+                    CAMERAS_MAP,
+                    Value::Map(vec![(
+                        Value::Str("CAM1".into()),
+                        Value::Object(vec![
+                            f(MARK_POSITION, Value::Vec3([-0.03, 0.18, 0.28])),
+                            f(MARK_ROTATION, Value::Vec3([-7.1, 0.0, 0.0])),
+                            f(CAM_FOV, Value::Float(40.0)),
+                            f(CAM_SHOT_TYPE, Value::Str("TWO_SHOT".into())),
+                        ]),
+                    )]),
+                ),
+                f(
+                    AUTOS_MAP,
+                    Value::Map(vec![(
+                        Value::Str("AUTO2".into()),
+                        Value::Object(vec![
+                            f(AUTO_SUBJECT, Value::Str("PC2".into())),
+                            f(AUTO_OTHER, Value::Str("NPC1".into())),
+                            f(AUTO_MIRRORED, Value::Bool(true)),
+                            f(
+                                AUTO_TEMPLATE,
+                                Value::Str("cam.auto.2-0.over_the_shoulder".into()),
+                            ),
+                            f(AUTO_NAME, Value::Str("AUTO2".into())),
+                        ]),
+                    )]),
+                ),
+            ],
+        };
+        let stage = read(&fields);
+        assert_eq!(
+            stage.camera("cam1").and_then(|c| c.shot_type.as_deref()),
+            Some("TWO_SHOT")
+        );
+        assert_eq!(stage.auto_cameras.len(), 1);
+        assert_eq!(stage.auto_cameras[0].name, "AUTO2");
+        assert_eq!(stage.auto_cameras[0].subject, "PC2");
+        assert_eq!(stage.auto_cameras[0].other, "NPC1");
+        assert!(stage.auto_cameras[0].mirrored);
+        assert_eq!(
+            stage.auto_cameras[0].template,
+            "cam.auto.2-0.over_the_shoulder"
+        );
     }
 
     #[test]

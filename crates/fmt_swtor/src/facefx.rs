@@ -431,10 +431,14 @@ impl AnimSet {
             .map(stem)
             .filter(|s| !s.is_empty())
             .collect();
-        let by_sound: Vec<&Anim> = self
-            .anims()
-            .filter(|a| stems.iter().any(|s| names(&a.name, s)))
-            .collect();
+        let mut by_sound = Vec::new();
+        for s in stems {
+            let hits: Vec<&Anim> = self.anims().filter(|a| names(&a.name, s)).collect();
+            if !hits.is_empty() {
+                by_sound = hits;
+                break;
+            }
+        }
         let matched = if by_sound.is_empty() {
             self.anims().filter(|a| field(&a.name, node)).collect()
         } else {

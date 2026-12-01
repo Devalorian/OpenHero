@@ -158,6 +158,8 @@ pub struct Model {
     /// A close-range interaction prompt, when one is available.
     pub interact: Option<String>,
     pub talk: Option<Talk>,
+    /// Cutscene fade-to-black opacity (0.0 transparent to 1.0 solid black).
+    pub fade_alpha: f32,
     pub subtitle: SubtitleStyle,
     pub menu: Option<Menu>,
     /// The area list, while the viewer waits for a map to be chosen.
@@ -168,6 +170,7 @@ pub struct Model {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Combat,
+    CutsceneFade,
     Talk,
     Menu,
     Picker,
@@ -550,6 +553,21 @@ pub fn spawn(commands: &mut Commands, images: &mut Assets<Image>) {
                 interact_frame(c);
                 ability_bar(c);
             });
+            // Fullscreen cutscene fade-to-black overlay sits behind the
+            // dialogue wheel and subtitles so text stays readable.
+            root.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(0.0),
+                    top: Val::Px(0.0),
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.0)),
+                Part(Kind::CutsceneFade),
+                Visibility::Hidden,
+            ));
             talk_frame(root, wheel, wheel_six);
             menu_frame(root);
             picker_frame(root);
@@ -1187,7 +1205,9 @@ pub fn apply(
     for (part, mut v) in visibility.iter_mut() {
         let show = match part.0 {
             Kind::Combat => combat,
+            Kind::CutsceneFade => model.fade_alpha > 0.005,
             Kind::Talk => talk.is_some(),
+            Kind::TalkSubtitle => talk.is_some_and(|t| !t.line.is_empty() || !t.speaker.is_empty()),
             Kind::TalkWheel => wheel,
             Kind::TalkWheelArt => wheel && wheel_choices <= WHEEL_SIDE,
             Kind::TalkWheelArtSix => wheel && wheel_choices > WHEEL_SIDE,
@@ -1315,13 +1335,20 @@ pub fn apply(
     }
 
     for (part, mut n) in node.iter_mut() {
+        // Keep the dialogue wheel low at the bottom of the screen like SWTOR
+        // when subtitles sit above it, and lift it above the subtitle strip
+        // when the player places subtitles at the bottom.
+        if part.0 == Kind::TalkWheel || part.0 == Kind::TalkFallback {
+            n.bottom = Val::Px(if model.subtitle.above { 14.0 } else { 120.0 });
+            continue;
+        }
         // Subtitles sit above the wheel when the player asked for that and
         // there are choices; otherwise at the bottom.
         if part.0 == Kind::TalkSubtitle {
             n.bottom = Val::Px(if wheel && model.subtitle.above {
-                390.0
+                238.0
             } else {
-                22.0
+                18.0
             });
             continue;
         }
@@ -1373,6 +1400,7 @@ pub fn apply(
                 .map_or(Color::srgba(0.1, 0.14, 0.2, 0.95), |s| {
                     slot_background(s.state, s.suggested)
                 }),
+            Kind::CutsceneFade => Color::srgba(0.0, 0.0, 0.0, model.fade_alpha.clamp(0.0, 1.0)),
             Kind::TalkSubtitle => Color::srgba(0.005, 0.01, 0.02, model.subtitle.background),
             Kind::TalkOption(i) => {
                 if i == selected {

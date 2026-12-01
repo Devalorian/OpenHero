@@ -41,8 +41,52 @@ pub const QUEST_STEPS: u64 = 0x4000_0041_6428_709a;
 /// one-liner": 77% of the starts it marks are a line with nothing after
 /// it, against 15% of quest-conditioned starts and 27% of the rest.
 pub const PLAIN_START: u64 = 0x4000_0002_e82b_5106;
-/// A list of other conditions (objects; not decoded yet).
-pub const OTHER_CONDITIONS: u64 = 0x4000_0003_1a4f_51c8;
+/// A list of cinematic timeline tracks on a node (`400000031a4f51c8`).
+/// Earlier notes treated this field as an opaque list of extra conditions.
+pub const TIMELINES: u64 = 0x4000_0003_1a4f_51c8;
+/// Alias kept for callers that checked the older name.
+pub const OTHER_CONDITIONS: u64 = TIMELINES;
+/// Inside a timeline track: its list of timed keyframes and its condition block.
+pub const TRACK_KEYFRAMES: u64 = 0x4000_0001_e52e_42ef;
+pub const TRACK_CONDITIONS: u64 = 0x4000_0001_e52e_4395;
+pub const TRACK_COND_LIST: u64 = 0x4000_0002_9e1f_7013;
+pub const TRACK_COND_LOGIC: u64 = 0x4000_0002_9e1f_7025;
+/// Inside a keyframe: its action list and its timestamp in seconds (0.0 when absent).
+pub const KEYFRAME_ACTIONS: u64 = 0x4000_0001_e534_715a;
+pub const KEYFRAME_TIME: u64 = 0x4000_0001_e9b9_3dcd;
+/// Inside a cinematic action: action name, argument, target actor slot,
+/// optional semicolon-delimited parameters (`start=2.10;`), and optional flag.
+pub const ACTION_NAME: u64 = 0x4000_0001_e534_6fa0;
+pub const ACTION_ARG: u64 = 0x4000_0001_e534_6faf;
+pub const ACTION_ACTOR: u64 = 0x4000_001c_ed10_e6a4;
+pub const ACTION_PARAMS: u64 = 0x4000_0002_9014_4511;
+pub const ACTION_FLAG: u64 = 0x4000_0003_b970_d7ce;
+/// Special actor slot ids used inside cinematic actions across live
+/// conversations (`c2n2`, `kira_carsen`, and others).
+pub const ACTOR_SPEAKER: i64 = -1_933_245_424_770_544_766;
+pub const ACTOR_LISTENER: i64 = -2_509_535_007_270_242_735;
+pub const ACTOR_PLAYER: i64 = -4_446_954_125_917_094_877;
+/// Conversation-level stage list, cast map, and stage-group default actor marks.
+pub const STAGES: u64 = 0x4000_0002_c61a_e9a5;
+pub const CAST: u64 = 0x4000_001c_ed10_e6a0;
+pub const CAST_FQN: u64 = 0x4000_0002_080c_e2d2;
+pub const STAGE_GROUP: u64 = 0x4000_000b_b7fe_66fe;
+pub const STAGE_PLAYER_MARKS: u64 = 0x4000_000b_b7fe_66f7;
+pub const STAGE_NPC_MARKS: u64 = 0x4000_000b_b7fe_66f9;
+pub const STAGE_MARK_INNER: u64 = 0x4000_000b_b7fe_66fd;
+pub const STAGE_MARK_STAGE: u64 = 0x4000_000b_b7fe_66fb;
+pub const STAGE_MARK_NAME: u64 = 0x4000_000b_b7fe_66fc;
+/// Who the speaker addresses on a player or reaction node.
+pub const LISTENER: u64 = 0x4000_000b_ada8_873f;
+/// Compiled node condition stream (holds class predicate references among others).
+pub const CONDITION_STREAM: u64 = 0x4000_0034_bc12_6753;
+
+/// Verified class-predicate reference ids seen in `CONDITION_STREAM` on
+/// multi-class Republic ship conversations (`c2n2`).
+pub const CLASS_REF_JEDI_KNIGHT: u64 = 0x9267_32e5_5b40_0065;
+pub const CLASS_REF_JEDI_WIZARD: u64 = 0x9267_32e5_5b40_0066;
+pub const CLASS_REF_TROOPER: u64 = 0x9267_32e5_5b40_0067;
+pub const CLASS_REF_SMUGGLER: u64 = 0x9267_32e5_5b40_0068;
 
 /// Link nodes: a second map whose entries only jump to another node.
 pub const LINKS: u64 = 0x4000_0007_6683_c66e;
@@ -243,26 +287,170 @@ fn is_stage_name(s: &str) -> bool {
     s.starts_with("stg.") || s.contains(".stg.")
 }
 
+/// One cinematic action fired at a keyframe of a node's timeline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineAction {
+    /// Action type as the game names it (`Set Camera`, `Play Animation`,
+    /// `Set Mark`, `Fade to Black`, `Fade from Black`, `Hide Actor`, ...).
+    pub kind: String,
+    /// Action argument (`stg....:CAM3`, `auto.OVER_THE_SHOULDER`,
+    /// `_conversation._standing.hand.dl_2hand_10`, `1.00`, `true`, ...).
+    pub arg: String,
+    /// Actor slot id (`ACTOR_SPEAKER`, `ACTOR_LISTENER`, `ACTOR_PLAYER`, or a
+    /// key in [`Conversation::cast`]).
+    pub actor: i64,
+    /// Optional semicolon-separated parameters such as `start=2.10;`.
+    pub params: String,
+    /// Optional boolean flag carried by some actions.
+    pub flag: Option<bool>,
+}
+
+impl TimelineAction {
+    /// Reads a float parameter such as `start` or `end` from `params`
+    /// (`start=2.10;`).
+    pub fn param_f32(&self, key: &str) -> Option<f32> {
+        for part in self.params.split(';') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case(key) {
+                return v.trim().parse().ok();
+            }
+        }
+        None
+    }
+}
+
+/// One timed keyframe on a node's cinematic timeline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Keyframe {
+    /// Seconds from the start of the node.
+    pub time: f32,
+    pub actions: Vec<TimelineAction>,
+}
+
+/// A condition guarding one cinematic track (such as `Is Class` or `Is Gender`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackCondition {
+    pub kind: String,
+    pub arg: String,
+}
+
+/// One cinematic timeline track on a conversation node. A node may carry
+/// several tracks guarded by class or gender conditions; the first track
+/// whose conditions hold plays for that run.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Timeline {
+    pub logic: String,
+    pub conditions: Vec<TrackCondition>,
+    pub keyframes: Vec<Keyframe>,
+}
+
+impl Timeline {
+    /// Whether this track applies to a player of `class` and gender.
+    pub fn matches(&self, class: &str, female: bool) -> bool {
+        if self.conditions.is_empty() {
+            return true;
+        }
+        let check = |c: &TrackCondition| {
+            if c.kind.eq_ignore_ascii_case("Is Class") {
+                c.arg.eq_ignore_ascii_case(class)
+            } else if c.kind.eq_ignore_ascii_case("Is Gender") {
+                let want_female = c.arg.eq_ignore_ascii_case("female");
+                want_female == female
+            } else {
+                true
+            }
+        };
+        if self.logic.eq_ignore_ascii_case("or") {
+            self.conditions.iter().any(check)
+        } else {
+            self.conditions.iter().all(check)
+        }
+    }
+
+    /// The track's length in seconds, from its final keyframe's timestamp.
+    pub fn duration(&self) -> f32 {
+        self.keyframes
+            .iter()
+            .map(|kf| kf.time)
+            .fold(0.0f32, f32::max)
+    }
+}
+
+/// A stage mark binding stored in a conversation's stage-group maps
+/// (`4000000bb7fe66f7` for the player and `4000000bb7fe66f9` for NPCs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageMarkRef {
+    pub stage: String,
+    pub mark: String,
+}
+
+/// Default stage marks for the player and NPCs while a conversation is in a
+/// given stage group (`Node::stage_group`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StageGroup {
+    pub id: i64,
+    pub player: Option<StageMarkRef>,
+    /// `(npc_prototype_id, stage_mark)`.
+    pub npcs: Vec<(u64, StageMarkRef)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Node {
     pub id: i64,
     pub next: Vec<i64>,
     pub speaker: Option<u64>,
+    /// Who the line is directed to (on player lines and reactions).
+    pub listener: Option<u64>,
     pub voice_bank: Option<String>,
     pub sound: Option<i64>,
     /// The string table (`str.cnv...`) and the string's id in it.
     pub line: Option<(String, u64)>,
-    /// The camera instructions this node's line carries.
+    /// The camera instructions this node's line carries (legacy shape scan).
     pub camera: Vec<CameraAction>,
+    /// Cinematic timeline tracks decoded from `TIMELINES`.
+    pub timelines: Vec<Timeline>,
+    /// The stage-group id naming default actor marks for this node.
+    pub stage_group: Option<i64>,
+    /// Class names that this node's condition stream restricts it to. Empty
+    /// when no known class predicate is present.
+    pub classes: Vec<String>,
     /// Quest conditions: (quest, its flag, the step ids it must be at).
     pub quests: Vec<QuestCondition>,
     pub plain_start: bool,
-    /// How many entries the other-conditions list holds.
+    /// How many non-timeline entries the extra-conditions list holds.
     pub other_conditions: usize,
     /// For a node from another node-shaped map than the main one (later
     /// expansions' special nodes), that map's field id; their own fields
     /// are not decoded.
     pub special: Option<u64>,
+}
+
+impl Node {
+    /// The cinematic timeline track that applies to `class` and `female`,
+    /// preferring a conditional match and falling back to an unconditional
+    /// track or the first track present.
+    pub fn timeline_for(&self, class: &str, female: bool) -> Option<&Timeline> {
+        self.timelines
+            .iter()
+            .find(|t| !t.conditions.is_empty() && t.matches(class, female))
+            .or_else(|| self.timelines.iter().find(|t| t.conditions.is_empty()))
+            .or_else(|| self.timelines.first())
+    }
+
+    /// The node's cinematic duration in seconds, when its active timeline
+    /// carries one.
+    pub fn duration(&self, class: &str, female: bool) -> Option<f32> {
+        let secs = self.timeline_for(class, female)?.duration();
+        (secs > 0.0).then_some(secs)
+    }
+
+    /// Whether a player of `class` satisfies this node's decoded class
+    /// predicates. Nodes with no decoded class predicates allow every class.
+    pub fn allows_class(&self, class: &str) -> bool {
+        self.classes.is_empty() || self.classes.iter().any(|c| c.eq_ignore_ascii_case(class))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -280,13 +468,29 @@ pub struct Conversation {
     pub links: Vec<(i64, i64)>,
     /// The start nodes in the root's order (empty if it has no root).
     pub root: Vec<i64>,
-    /// The stage the conversation films, where it names one (`stg.…`).
+    /// The primary stage the conversation films, where it names one (`stg.…`).
     pub stage: Option<String>,
+    /// Every stage name listed in `STAGES` (`40000002c61ae9a5`).
+    pub stages: Vec<String>,
+    /// Cast slot ids (`4000001ced10e6a0`) mapped to their `npc.*` or `stg.*` FQN.
+    pub cast: Vec<(i64, String)>,
+    /// Default actor stage marks keyed by stage-group id.
+    pub stage_groups: Vec<StageGroup>,
     /// Camera instructions outside the nodes.
     pub camera: Vec<CameraAction>,
 }
 
 impl Conversation {
+    pub fn cast_fqn(&self, actor_id: i64) -> Option<&str> {
+        self.cast
+            .iter()
+            .find(|(id, _)| *id == actor_id)
+            .map(|(_, fqn)| fqn.as_str())
+    }
+
+    pub fn stage_group(&self, id: i64) -> Option<&StageGroup> {
+        self.stage_groups.iter().find(|g| g.id == id)
+    }
     pub fn node(&self, id: i64) -> Option<&Node> {
         self.nodes.iter().find(|n| n.id == id)
     }
@@ -460,6 +664,183 @@ fn quest_entry(quests: &mut Vec<QuestCondition>, quest: u64) -> usize {
     quests.len() - 1
 }
 
+fn parse_action(fields: &[Field]) -> Option<TimelineAction> {
+    let Some(Value::Str(kind)) = get(fields, ACTION_NAME) else {
+        return None;
+    };
+    let arg = match get(fields, ACTION_ARG) {
+        Some(Value::Str(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let actor = match get(fields, ACTION_ACTOR) {
+        Some(Value::Int(i)) => *i,
+        _ => 0,
+    };
+    let params = match get(fields, ACTION_PARAMS) {
+        Some(Value::Str(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let flag = match get(fields, ACTION_FLAG) {
+        Some(Value::Bool(b)) => Some(*b),
+        _ => None,
+    };
+    Some(TimelineAction {
+        kind: kind.clone(),
+        arg,
+        actor,
+        params,
+        flag,
+    })
+}
+
+fn parse_timelines(value: Option<&Value>) -> (Vec<Timeline>, usize) {
+    let Some(Value::List(items)) = value else {
+        return (vec![], 0);
+    };
+    let mut timelines = Vec::new();
+    let mut non_timeline = 0usize;
+    for item in items {
+        let Value::Object(track_fields) = item else {
+            non_timeline += 1;
+            continue;
+        };
+        let Some(Value::List(kf_list)) = get(track_fields, TRACK_KEYFRAMES) else {
+            non_timeline += 1;
+            continue;
+        };
+        let mut keyframes = Vec::with_capacity(kf_list.len());
+        for kf in kf_list {
+            let Value::Object(kf_fields) = kf else {
+                continue;
+            };
+            let time = match get(kf_fields, KEYFRAME_TIME) {
+                Some(Value::Float(t)) => *t,
+                _ => 0.0,
+            };
+            let mut actions = Vec::new();
+            if let Some(Value::List(act_list)) = get(kf_fields, KEYFRAME_ACTIONS) {
+                for act in act_list {
+                    if let Value::Object(af) = act
+                        && let Some(parsed) = parse_action(af)
+                    {
+                        actions.push(parsed);
+                    }
+                }
+            }
+            keyframes.push(Keyframe { time, actions });
+        }
+        keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let mut logic = "and".to_string();
+        let mut conditions = Vec::new();
+        if let Some(Value::Object(cond_fields)) = get(track_fields, TRACK_CONDITIONS) {
+            if let Some(Value::Str(s)) = get(cond_fields, TRACK_COND_LOGIC) {
+                logic = s.clone();
+            }
+            if let Some(Value::List(cond_list)) = get(cond_fields, TRACK_COND_LIST) {
+                for cond in cond_list {
+                    if let Value::Object(cf) = cond
+                        && let Some(act) = parse_action(cf)
+                    {
+                        conditions.push(TrackCondition {
+                            kind: act.kind,
+                            arg: act.arg,
+                        });
+                    }
+                }
+            }
+        }
+        timelines.push(Timeline {
+            logic,
+            conditions,
+            keyframes,
+        });
+    }
+    (timelines, non_timeline)
+}
+
+fn parse_classes(value: Option<&Value>) -> Vec<String> {
+    let Some(Value::List(items)) = value else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let (Value::Ref(id) | Value::Ref2(id)) = item else {
+            continue;
+        };
+        let name = match *id {
+            CLASS_REF_JEDI_KNIGHT => "jedi_knight",
+            CLASS_REF_JEDI_WIZARD => "jedi_wizard",
+            CLASS_REF_TROOPER => "trooper",
+            CLASS_REF_SMUGGLER => "smuggler",
+            _ => continue,
+        };
+        if !out.iter().any(|c| c == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+fn parse_stage_mark_ref(value: &Value) -> Option<StageMarkRef> {
+    let Value::Object(outer) = value else {
+        return None;
+    };
+    let Some(Value::Object(inner)) = get(outer, STAGE_MARK_INNER) else {
+        return None;
+    };
+    let Some(Value::Str(stage)) = get(inner, STAGE_MARK_STAGE) else {
+        return None;
+    };
+    let Some(Value::Str(mark)) = get(inner, STAGE_MARK_NAME) else {
+        return None;
+    };
+    Some(StageMarkRef {
+        stage: stage.trim().to_string(),
+        mark: mark.trim().to_string(),
+    })
+}
+
+fn stage_group_entry(groups: &mut Vec<StageGroup>, id: i64) -> usize {
+    if let Some(i) = groups.iter().position(|g| g.id == id) {
+        return i;
+    }
+    groups.push(StageGroup {
+        id,
+        ..Default::default()
+    });
+    groups.len() - 1
+}
+
+fn parse_stage_groups(fields: &[Field]) -> Vec<StageGroup> {
+    let mut groups: Vec<StageGroup> = Vec::new();
+    if let Some(Value::Map(by_group)) = get(fields, STAGE_PLAYER_MARKS) {
+        for (gk, gv) in by_group {
+            let Value::Int(gid) = gk else { continue };
+            let Value::Map(slots) = gv else { continue };
+            if let Some(mark_ref) = slots.iter().find_map(|(_, v)| parse_stage_mark_ref(v)) {
+                let i = stage_group_entry(&mut groups, *gid);
+                groups[i].player = Some(mark_ref);
+            }
+        }
+    }
+    if let Some(Value::Map(by_group)) = get(fields, STAGE_NPC_MARKS) {
+        for (gk, gv) in by_group {
+            let Value::Int(gid) = gk else { continue };
+            let Value::Map(npcs) = gv else { continue };
+            let i = stage_group_entry(&mut groups, *gid);
+            for (nk, nv) in npcs {
+                let (Value::Ref(npc_id) | Value::Ref2(npc_id)) = nk else {
+                    continue;
+                };
+                if let Some(mark_ref) = parse_stage_mark_ref(nv) {
+                    groups[i].npcs.push((*npc_id, mark_ref));
+                }
+            }
+        }
+    }
+    groups
+}
+
 fn node(fields: &[Field]) -> Option<Node> {
     let Some(Value::Int(id)) = get(fields, NODE_ID) else {
         return None;
@@ -482,18 +863,26 @@ fn node(fields: &[Field]) -> Option<Node> {
             }
         }
     }
+    let (timelines, other_conditions) = parse_timelines(get(fields, TIMELINES));
     Some(Node {
         camera: camera_actions(fields),
+        timelines,
+        stage_group: match get(fields, STAGE_GROUP) {
+            Some(Value::Int(g)) => Some(*g),
+            _ => None,
+        },
+        classes: parse_classes(get(fields, CONDITION_STREAM)),
         quests,
         special: None,
         plain_start: matches!(get(fields, PLAIN_START), Some(Value::Bool(true))),
-        other_conditions: match get(fields, OTHER_CONDITIONS) {
-            Some(Value::List(l)) => l.len(),
-            _ => 0,
-        },
+        other_conditions,
         id: *id,
         next: ints(get(fields, NEXT)),
         speaker: match get(fields, SPEAKER) {
+            Some(Value::Ref(r) | Value::Ref2(r)) => Some(*r),
+            _ => None,
+        },
+        listener: match get(fields, LISTENER) {
             Some(Value::Ref(r) | Value::Ref2(r)) => Some(*r),
             _ => None,
         },
@@ -567,10 +956,40 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
         Some(Value::Object(f)) => ints(get(f, NEXT)),
         _ => vec![],
     };
+    let stages: Vec<String> = match get(&fields.fields, STAGES) {
+        Some(Value::List(items)) => items
+            .iter()
+            .filter_map(|v| match v {
+                Value::Str(s) => Some(s.trim().to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => vec![],
+    };
+    let cast: Vec<(i64, String)> = match get(&fields.fields, CAST) {
+        Some(Value::Map(entries)) => entries
+            .iter()
+            .filter_map(|(k, v)| {
+                let Value::Int(id) = k else { return None };
+                let Value::Object(obj) = v else { return None };
+                let Value::Str(fqn) = get(obj, CAST_FQN)? else {
+                    return None;
+                };
+                Some((*id, fqn.trim().to_string()))
+            })
+            .collect(),
+        _ => vec![],
+    };
+    let stage_groups = parse_stage_groups(&fields.fields);
     // Camera instructions outside the node maps (a per-node camera map, say).
     let mut camera = vec![];
     for top in &fields.fields {
-        if node_maps.contains(&top.id) || top.id == LINKS || top.id == ROOT {
+        if node_maps.contains(&top.id)
+            || top.id == LINKS
+            || top.id == ROOT
+            || top.id == STAGE_PLAYER_MARKS
+            || top.id == STAGE_NPC_MARKS
+        {
             continue;
         }
         camera.extend(actions_under(top));
@@ -579,7 +998,13 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
         nodes,
         links,
         root,
-        stage: stage_name(&fields.fields),
+        stage: stages
+            .first()
+            .cloned()
+            .or_else(|| stage_name(&fields.fields)),
+        stages,
+        cast,
+        stage_groups,
         camera,
     })
 }
@@ -897,5 +1322,135 @@ mod tests {
         assert_eq!(c.camera_actions().len(), 1);
         assert_eq!(c.camera_actions()[0].0, None);
         assert_eq!(c.stage, None);
+    }
+
+    #[test]
+    fn reads_timelines_cast_stage_groups_and_class_predicates() {
+        let act = |kind: &str, arg: &str, actor: i64, params: &str| {
+            let mut fs = vec![
+                f(ACTION_NAME, Value::Str(kind.into())),
+                f(ACTION_ARG, Value::Str(arg.into())),
+                f(ACTION_ACTOR, Value::Int(actor)),
+            ];
+            if !params.is_empty() {
+                fs.push(f(ACTION_PARAMS, Value::Str(params.into())));
+            }
+            Value::Object(fs)
+        };
+        let track = |conds: Vec<Value>, kfs: Vec<Value>| {
+            Value::Object(vec![
+                f(TRACK_KEYFRAMES, Value::List(kfs)),
+                f(
+                    TRACK_CONDITIONS,
+                    Value::Object(vec![
+                        f(TRACK_COND_LIST, Value::List(conds)),
+                        f(TRACK_COND_LOGIC, Value::Str("and".into())),
+                    ]),
+                ),
+            ])
+        };
+        let Value::Object(mut n1) = node_value(142, &[143], 73014921152) else {
+            unreachable!()
+        };
+        n1.push(f(STAGE_GROUP, Value::Int(99)));
+        n1.push(f(
+            CONDITION_STREAM,
+            Value::List(vec![Value::Ref(CLASS_REF_JEDI_KNIGHT)]),
+        ));
+        n1.push(f(
+            TIMELINES,
+            Value::List(vec![
+                track(
+                    vec![act("Is Class", "trooper", ACTOR_SPEAKER, "")],
+                    vec![Value::Object(vec![
+                        f(KEYFRAME_TIME, Value::Float(2.0)),
+                        f(KEYFRAME_ACTIONS, Value::List(vec![])),
+                    ])],
+                ),
+                track(
+                    vec![],
+                    vec![
+                        Value::Object(vec![f(
+                            KEYFRAME_ACTIONS,
+                            Value::List(vec![
+                                act("Set Camera", "stg.ship.intro:CAM3", ACTOR_SPEAKER, ""),
+                                act(
+                                    "Play Animation",
+                                    "_conversation._standing.hand.dl_2hand_10",
+                                    ACTOR_SPEAKER,
+                                    "start=0.50;",
+                                ),
+                            ]),
+                        )]),
+                        Value::Object(vec![
+                            f(KEYFRAME_TIME, Value::Float(7.62)),
+                            f(KEYFRAME_ACTIONS, Value::List(vec![])),
+                        ]),
+                    ],
+                ),
+            ]),
+        ));
+        let mark_obj = |stage: &str, mark: &str| {
+            Value::Object(vec![f(
+                STAGE_MARK_INNER,
+                Value::Object(vec![
+                    f(STAGE_MARK_STAGE, Value::Str(stage.into())),
+                    f(STAGE_MARK_NAME, Value::Str(mark.into())),
+                ]),
+            )])
+        };
+        let fields = Fields {
+            header_ids: vec![],
+            class: 25,
+            fields: vec![
+                f(
+                    STAGES,
+                    Value::List(vec![Value::Str("stg.ship.intro".into())]),
+                ),
+                f(
+                    CAST,
+                    Value::Map(vec![(
+                        Value::Int(42),
+                        Value::Object(vec![f(CAST_FQN, Value::Str("npc.ship.c2n2".into()))]),
+                    )]),
+                ),
+                f(
+                    STAGE_PLAYER_MARKS,
+                    Value::Map(vec![(
+                        Value::Int(99),
+                        Value::Map(vec![(Value::Int(1), mark_obj("stg.ship.intro", "PC2"))]),
+                    )]),
+                ),
+                f(
+                    STAGE_NPC_MARKS,
+                    Value::Map(vec![(
+                        Value::Int(99),
+                        Value::Map(vec![(
+                            Value::Ref(0xe000_0000_0000_0001),
+                            mark_obj("stg.ship.intro", "NPC1"),
+                        )]),
+                    )]),
+                ),
+                f(
+                    NODES,
+                    Value::Map(vec![(Value::Int(142), Value::Object(n1))]),
+                ),
+            ],
+        };
+        let c = read(&fields).unwrap();
+        assert_eq!(c.stages, ["stg.ship.intro"]);
+        assert_eq!(c.cast_fqn(42), Some("npc.ship.c2n2"));
+        let sg = c.stage_group(99).unwrap();
+        assert_eq!(sg.player.as_ref().unwrap().mark, "PC2");
+        assert_eq!(sg.npcs[0].1.mark, "NPC1");
+        let node = c.node(142).unwrap();
+        assert!(node.allows_class("jedi_knight"));
+        assert!(!node.allows_class("trooper"));
+        assert_eq!(node.other_conditions, 0);
+        let tl = node.timeline_for("jedi_knight", false).unwrap();
+        assert!((tl.duration() - 7.62).abs() < 1e-4);
+        assert_eq!(tl.keyframes[0].actions[0].kind, "Set Camera");
+        assert_eq!(tl.keyframes[0].actions[1].param_f32("start"), Some(0.5));
+        assert_eq!(node.duration("trooper", false), Some(2.0));
     }
 }

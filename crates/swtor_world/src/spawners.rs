@@ -200,7 +200,7 @@ fn last_segment(fqn: &str) -> String {
     fqn.rsplit(['.', ':']).next().unwrap_or(fqn).to_string()
 }
 
-fn world_transform(
+pub(crate) fn world_transform(
     objects: &std::collections::HashMap<u64, &fmt_swtor::area::Instance>,
     id: u64,
 ) -> Option<(V3, Quat)> {
@@ -230,7 +230,7 @@ fn world_transform(
 }
 
 /// `a` then `b`: the turn `b` makes of `a`'s result (Hamilton product).
-fn turn_product(a: Quat, b: Quat) -> Quat {
+pub(crate) fn turn_product(a: Quat, b: Quat) -> Quat {
     Quat {
         x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
         y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,

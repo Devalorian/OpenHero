@@ -121,6 +121,9 @@ fn main() {
     .insert_resource(LookPreview::from_env())
     .init_resource::<Walk>()
     .init_resource::<ClipClock>()
+    .init_resource::<AreaStages>()
+    .init_resource::<GestureCache>()
+    .init_resource::<CutsceneState>()
     .add_systems(Startup, (load_animations, load_area_play).before(setup))
     .add_systems(Startup, setup)
     .add_systems(
@@ -613,6 +616,32 @@ struct AreaMaterials {
     last_report: std::time::Instant,
 }
 
+/// Placed cutscene `.stg` instances read from the active area's rooms.
+#[derive(Resource, Default)]
+struct AreaStages(Vec<swtor_world::cutscene::PlacedStage>);
+
+/// Lazily loaded cutscene gesture clips keyed by `(animation_folder, action_name)`.
+#[derive(Resource, Default)]
+struct GestureCache {
+    clips: std::collections::HashMap<
+        (String, String),
+        Option<(std::sync::Arc<fmt_swtor::jba::Jba>, Vec<Option<usize>>)>,
+    >,
+}
+
+/// Live cutscene state for the open conversation: actor snapshots restored
+/// when the conversation closes, the player's current stage pose, and the
+/// resolved primary NPC entity.
+#[derive(Resource, Default)]
+struct CutsceneState {
+    active: bool,
+    conversation: String,
+    primary_npc: Option<Entity>,
+    player_pose: Option<swtor_world::cutscene::ActorPose>,
+    saved_player: Option<([i32; 3], f32)>,
+    saved_npcs: std::collections::HashMap<Entity, (Transform, Visibility)>,
+}
+
 struct Talk {
     walk: viewer::talk::Walk,
     /// The reply the wheel has focused.
@@ -623,15 +652,26 @@ struct Talk {
     /// The node last voiced, so each is spoken once.
     voiced: Option<i64>,
     speakers: std::collections::HashMap<u64, String>,
-    /// Per node: its line's text, shown only with `OPENHERO_CNV_TEXT=1`;
-    /// otherwise a stand-in with the line's number and length.
+    /// Full GOM names of speakers, used to match cast entries to area NPCs.
+    speaker_fqns: std::collections::HashMap<u64, String>,
+    /// Per node: its spoken line text (shown only with `OPENHERO_CNV_TEXT=1`;
+    /// otherwise a stand-in with the line's number and length).
     lines: std::collections::HashMap<i64, String>,
-    /// The conversation's stage and where its camera is: the marks its own
-    /// instructions cut and pan between.
+    /// Per node: the short dialogue wheel paraphrase from the string table,
+    /// when one is present.
+    wheel_lines: std::collections::HashMap<i64, String>,
+    /// The player's class tag (`jedi_knight`, `sith_warrior`, ...), used to
+    /// filter class-specific conversation branches and voice lines.
+    class: String,
+    /// Whether the player body uses female voice and FaceFX lines.
+    female: bool,
+    /// The timed cutscene director driving stages, cameras, gestures, and fades.
+    director: Option<swtor_world::cutscene::Director>,
+    /// Fallback camera from the older single-stage path when no director shot exists.
     film: Option<viewer::talk::Camera>,
-    /// The shot playing and the second it started.
+    /// The fallback shot playing and the second it started.
     shot: Option<(viewer::talk::Shot, f32)>,
-    /// The node whose camera instructions were last applied.
+    /// The node whose fallback camera instructions were last applied.
     framed: Option<i64>,
     /// The spawner the player talked to, whose body speaks its lines.
     npc: Option<String>,
@@ -657,23 +697,37 @@ impl Talk {
                 hint: "Esc close".into(),
             };
         };
-        let speaker = match n.speaker {
-            None => "you".to_string(),
-            Some(id) => self
-                .speakers
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| format!("{id:016x}")),
-        };
-        let options = self.walk.options();
-        let choices: Vec<String> = if self.walk.is_choice() {
+        let options = self.walk.options_for(&self.class);
+        let is_choice = self.walk.is_choice_for(&self.class);
+        let choices: Vec<String> = if is_choice {
             options
                 .iter()
-                .map(|o| viewer::talk::wheel_text(&line(o)))
+                .map(|o| {
+                    self.wheel_lines
+                        .get(&o.id)
+                        .cloned()
+                        .unwrap_or_else(|| viewer::talk::wheel_text(&line(o)))
+                })
                 .collect()
         } else {
             Vec::new()
         };
+        // A silent cinematic beat (such as an intro camera move or fade-in)
+        // has no spoken line and hides the subtitle strip.
+        let silent = n.line.is_none() && choices.is_empty();
+        let speaker = if silent {
+            String::new()
+        } else {
+            match n.speaker {
+                None => "you".to_string(),
+                Some(id) => self
+                    .speakers
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{id:016x}")),
+            }
+        };
+        let shown_line = if silent { String::new() } else { line(n) };
         let hint = if !choices.is_empty() {
             if choices.len() <= 9 {
                 format!(
@@ -686,15 +740,20 @@ impl Talk {
         } else if options.is_empty() {
             "Space end   Esc close".into()
         } else {
-            "Space continue   Esc close".into()
+            "Space skip   Esc close".into()
         };
         hud::Talk {
             speaker,
-            line: line(n),
+            line: shown_line,
             selected: self.selected.min(choices.len().saturating_sub(1)),
             choices,
             hint,
         }
+    }
+
+    /// Current fullscreen fade-to-black opacity, from 0.0 to 1.0.
+    fn fade_alpha(&self) -> f32 {
+        self.director.as_ref().map_or(0.0, |d| d.fade.alpha)
     }
 }
 
@@ -708,15 +767,20 @@ fn resolve_string(install: &tor_vfs::Install, table: &str, id: u64) -> Option<St
         .map(|e| e.text.to_string())
 }
 
-/// Each node's line for the panel: the text itself if `show_text`, else
-/// the line's number and length. Tables come from the install.
+/// Each node's spoken line and optional short dialogue wheel paraphrase from
+/// the install's string tables. Real text is returned only when `show_text`
+/// is true; otherwise a stand-in gives the line's number and length.
 fn node_lines(
     install: &tor_vfs::Install,
     c: &fmt_swtor::cnv::Conversation,
     show_text: bool,
-) -> std::collections::HashMap<i64, String> {
+) -> (
+    std::collections::HashMap<i64, String>,
+    std::collections::HashMap<i64, String>,
+) {
     let mut tables: std::collections::HashMap<String, Option<Vec<u8>>> = Default::default();
-    let mut out = std::collections::HashMap::new();
+    let mut spoken_out = std::collections::HashMap::new();
+    let mut wheel_out = std::collections::HashMap::new();
     for n in &c.nodes {
         let Some((table, id)) = &n.line else { continue };
         let t = table.strip_prefix("str.").unwrap_or(table).to_string();
@@ -726,17 +790,34 @@ fn node_lines(
                 .and_then(|b| b.ok())
                 .map(|b| b.to_vec())
         });
-        let shown = match bytes.as_deref().map(fmt_swtor::stb::read) {
-            Some(Ok(entries)) => match fmt_swtor::stb::lookup(&entries, *id).first() {
-                Some(e) if show_text => e.text.to_string(),
-                Some(e) => format!("(line {id}, {} characters)", e.text.chars().count()),
-                None => format!("(line {id}: not in its table)"),
+        match bytes.as_deref().map(fmt_swtor::stb::read) {
+            Some(Ok(entries)) => match fmt_swtor::stb::dialogue_line(&entries, *id) {
+                Some((spoken, paraphrase)) => {
+                    let shown = if show_text {
+                        spoken.to_string()
+                    } else {
+                        format!("(line {id}, {} characters)", spoken.chars().count())
+                    };
+                    spoken_out.insert(n.id, shown);
+                    if let Some(short) = paraphrase {
+                        let shown_short = if show_text {
+                            short.to_string()
+                        } else {
+                            format!("(reply {id}, {} characters)", short.chars().count())
+                        };
+                        wheel_out.insert(n.id, shown_short);
+                    }
+                }
+                None => {
+                    spoken_out.insert(n.id, format!("(line {id}: not in its table)"));
+                }
             },
-            _ => format!("(line {id}: table not in the install)"),
-        };
-        out.insert(n.id, shown);
+            _ => {
+                spoken_out.insert(n.id, format!("(line {id}: table not in the install)"));
+            }
+        }
     }
-    out
+    (spoken_out, wheel_out)
 }
 
 /// `OPENHERO_MODEL`: a model's path or 16-hex-digit hash, read from the
@@ -1646,6 +1727,19 @@ fn show_area(
                 area.name,
                 walk.collision.len()
             ));
+            match swtor_world::cutscene::area_stages(&install, &id) {
+                Ok(stages) => {
+                    let msg = format!(
+                        "area {}: {} placed cutscene stage(s)",
+                        area.name,
+                        stages.len()
+                    );
+                    println!("{msg}");
+                    game.log.push(msg);
+                    commands.insert_resource(AreaStages(stages));
+                }
+                Err(e) => game.log.push(format!("area {id}: stages: {e}")),
+            }
             commands.insert_resource(walk);
             commands.insert_resource(AreaMaterials {
                 install,
@@ -2181,6 +2275,7 @@ fn attach_outfit(
         weights: idle_weights(),
         phase: 0.0,
         aim: 0.0,
+        gesture: None,
         inverse_bind,
         cloth,
     });
@@ -2665,6 +2760,11 @@ fn spawn_area_npc(
 
 /// A visible placeable anchor: placeables have no stand-in body, so a
 /// linked one gets a bright post at the point the room places it.
+/// Debug pedestal marking an interactive placeable spawner; hidden during
+/// cutscenes so it never blocks camera framing.
+#[derive(Component)]
+struct PlaceableMarker;
+
 fn spawn_placeable_marker(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -2682,6 +2782,7 @@ fn spawn_placeable_marker(
             Transform::from_translation(Vec3::from(spawner.position))
                 .with_rotation(viewer::model::bevy_turn(spawner.rotation)),
             Visibility::Inherited,
+            PlaceableMarker,
         ))
         .with_children(|p| {
             p.spawn((
@@ -2816,10 +2917,12 @@ fn open_conversation(game: &mut Game, spec: &str) {
             game.log
                 .push(format!("  starts at node {id}, spoken by {speaker}"));
             let show_text = std::env::var("OPENHERO_CNV_TEXT").is_ok_and(|v| v == "1");
-            let lines = node_lines(&install, &c, show_text);
+            let (lines, wheel_lines) = node_lines(&install, &c, show_text);
             // On-screen names from the install's string tables when text is
             // shown; the internal name's last part otherwise.
             let mut found = 0;
+            let speaker_fqns: std::collections::HashMap<u64, String> =
+                names.iter().map(|(k, v)| (*k, v.clone())).collect();
             let mut speakers: std::collections::HashMap<u64, String> = names
                 .iter()
                 .map(|(k, v)| (*k, v.rsplit('.').next().unwrap_or(v).to_string()))
@@ -2878,14 +2981,23 @@ fn open_conversation(game: &mut Game, spec: &str) {
                     None
                 }
             };
+            let class = std::env::var("OPENHERO_CLASS").unwrap_or_else(|_| "jedi_knight".into());
+            let female = std::env::var("OPENHERO_FEMALE").is_ok_and(|v| v == "1");
+            let mut walk = viewer::talk::Walk::new(c.clone(), id);
+            walk.skip_silent_routing(&class, female);
             game.talk = Some(Talk {
-                walk: viewer::talk::Walk::new(c.clone(), id),
+                walk,
                 selected: 0,
                 name: name.clone(),
                 bank,
                 voiced: None,
                 speakers,
+                speaker_fqns,
                 lines,
+                wheel_lines,
+                class,
+                female,
+                director: None,
                 film,
                 shot: None,
                 framed: None,
@@ -3014,6 +3126,7 @@ fn body_type_set(
     let walk_back_bone = viewer::model::match_bones(&skeleton, &walk_back);
     let run_back_bone = viewer::model::match_bones(&skeleton, &run_back);
     Ok(AnimationSet {
+        folder,
         skeleton: std::sync::Arc::new(skeleton),
         idle: std::sync::Arc::new(idle),
         walk: std::sync::Arc::new(walk),
@@ -3127,6 +3240,9 @@ fn locomotion_weights(movement: (f32, f32), facing: f32, sprinting: bool) -> [f3
 /// once. Each body shares this set; nothing from the install is stored.
 #[derive(Resource, Clone)]
 struct AnimationSet {
+    /// Animation folder name under `/resources/anim/` (`bfnnew`, `bmnnew`,
+    /// `protocol`, ...), used to resolve cutscene gesture clips lazily.
+    folder: String,
     skeleton: std::sync::Arc<fmt_swtor::gr2::Model>,
     idle: std::sync::Arc<fmt_swtor::jba::Jba>,
     walk: std::sync::Arc<fmt_swtor::jba::Jba>,
@@ -3164,6 +3280,15 @@ impl AnimationSet {
     }
 }
 
+/// One cutscene gesture clip playing on top of a body's idle pose.
+struct ActiveGesture {
+    clip: std::sync::Arc<fmt_swtor::jba::Jba>,
+    bone_map: Vec<Option<usize>>,
+    time: f32,
+    weight: f32,
+    looping: bool,
+}
+
 /// A look skinned by the GPU: its joint entities, which
 /// [`animate_skinned_bodies`] poses each frame, and the pieces they skin.
 #[derive(Component)]
@@ -3188,6 +3313,8 @@ struct SkinnedBody {
     phase: f32,
     /// The chest's turn from the body's facing, in radians, eased over time.
     aim: f32,
+    /// Active cutscene body gesture, blended over the idle pose while playing.
+    gesture: Option<ActiveGesture>,
     /// The inverse bind place of every joint: the skeleton's, then the cloth
     /// particles'. One array serves every piece of the body.
     inverse_bind: Vec<bevy::math::Mat4>,
@@ -3251,17 +3378,17 @@ struct FaceLine {
 #[derive(Resource, Default)]
 struct SpeakerAliases(std::collections::HashMap<String, String>);
 
-/// Starts each conversation line's FaceFX face on the body of the NPC the
-/// player talked to, as the line is reached. A line voiced for the player's
-/// class (`_jedi_knight_m.wem`) is the player's own, and moves no NPC's
-/// face. The face plays once, beside the voice.
+/// Starts each conversation line's FaceFX face on the speaking body (either
+/// the NPC or the player's own dressed head) as the line is reached. Silent
+/// cinematic beats and droids without a FaceFX actor are skipped quietly.
 fn lip_sync(
     mut commands: Commands,
     mut game: ResMut<Game>,
     mut clock: ResMut<ClipClock>,
     area: Option<Res<AreaMaterials>>,
     aliases: Option<Res<SpeakerAliases>>,
-    bodies: Query<(Entity, &SkinnedBody)>,
+    cutscene: Res<CutsceneState>,
+    bodies: Query<(Entity, &SkinnedBody, Option<&Body>, &Visibility)>,
 ) {
     let g = &mut *game;
     let Some(t) = &mut g.talk else { return };
@@ -3269,31 +3396,64 @@ fn lip_sync(
         return;
     }
     t.faced = t.walk.at;
-    let (Some(node), Some(npc), Some(area)) = (t.walk.at, t.npc.clone(), area) else {
+    let (Some(node_id), Some(node), Some(area)) = (t.walk.at, t.walk.node().cloned(), area) else {
         return;
     };
-    let npc = aliases
-        .as_deref()
-        .and_then(|a| a.0.get(&npc).cloned())
-        .unwrap_or(npc);
-    let Some((entity, body)) = bodies
-        .iter()
-        .find(|(_, body)| body.spawner.as_deref() == Some(npc.as_str()))
-    else {
+    if node.line.is_none() {
         return;
-    };
-    let class = std::env::var("OPENHERO_CLASS").unwrap_or_else(|_| "jedi_knight".into());
-    if let Some(bank) = &t.bank
-        && let Ok(sounds) = fmt_swtor::acb::read(bank)
-    {
-        let players = format!("_{node}_{class}_");
-        if sounds.iter().any(|s| s.name.contains(&players)) {
-            return;
-        }
     }
-    match swtor_world::face::spoken_line(&area.install, &t.name, node, &body.body_type, &class) {
+    let player_speaking = node.speaker.is_none();
+    let (entity, body_type, label, female) = if player_speaking {
+        let Some((entity, body, _, _)) = bodies.iter().find(|(_, _, sim, vis)| {
+            sim.is_some_and(|b| b.0 == PLAYER) && !matches!(**vis, Visibility::Hidden)
+        }) else {
+            return;
+        };
+        (
+            entity,
+            body.body_type.clone(),
+            "player".to_string(),
+            t.female,
+        )
+    } else {
+        let found = cutscene
+            .primary_npc
+            .and_then(|e| bodies.get(e).ok())
+            .or_else(|| {
+                let npc = t.npc.as_deref()?;
+                let resolved = aliases
+                    .as_deref()
+                    .and_then(|a| a.0.get(npc).map(String::as_str))
+                    .unwrap_or(npc);
+                bodies
+                    .iter()
+                    .find(|(_, body, _, _)| body.spawner.as_deref() == Some(resolved))
+            });
+        let Some((entity, body, _, _)) = found else {
+            return;
+        };
+        let label = body.spawner.clone().unwrap_or_else(|| "npc".to_string());
+        (entity, body.body_type.clone(), label, false)
+    };
+    // Droids and creatures without a FaceFX actor cannot lip-sync; skip
+    // quietly instead of logging a missing `.fxa` on every line.
+    if area
+        .install
+        .read(&fmt_swtor::facefx::actor_path(&body_type))
+        .is_none()
+    {
+        return;
+    }
+    match swtor_world::face::spoken_line_for(
+        &area.install,
+        &t.name,
+        node_id,
+        &body_type,
+        &t.class,
+        female,
+    ) {
         Ok(line) => {
-            let said = format!("face: {npc} says node {node} ({:.1} s)", line.length());
+            let said = format!("face: {label} says node {node_id} ({:.1} s)", line.length());
             println!("{said}");
             g.log.push(said);
             clock.face = 0.0;
@@ -3304,7 +3464,7 @@ fn lip_sync(
             });
         }
         Err(e) => {
-            let said = format!("face: {npc}, node {node}: {e}");
+            let said = format!("face: {label}, node {node_id}: {e}");
             println!("{said}");
             g.log.push(said);
         }
@@ -3572,24 +3732,26 @@ fn animate_skinned_bodies(
             continue;
         }
         let player = sim.is_some_and(|body| body.0 == PLAYER);
-        let target = if player {
+        let in_cutscene = game.talk.is_some();
+        let target = if player && !in_cutscene {
             locomotion_weights(game.movement, game.facing, game.sprinting)
         } else {
             idle_weights()
         };
         // Morpheme transitions are timed blends; every weight here reaches
         // its target with the same 0.18 s ease.
-        let k = 1.0 - (-time.delta_secs() / 0.18).exp();
+        let dt = time.delta_secs();
+        let k = 1.0 - (-dt / 0.18).exp();
         for (weight, target) in body.weights.iter_mut().zip(target) {
             *weight += (target - *weight) * k;
         }
         normalize_weights(&mut body.weights);
-        let aim = if player {
+        let aim = if player && !in_cutscene {
             forced_aim().unwrap_or_else(|| aim_twist(&game))
         } else {
             0.0
         };
-        body.aim += (aim - body.aim) * (1.0 - (-time.delta_secs() / 0.12).exp());
+        body.aim += (aim - body.aim) * (1.0 - (-dt / 0.12).exp());
         let set = body.set.clone();
         let length: f32 = GAITS
             .iter()
@@ -3598,9 +3760,29 @@ fn animate_skinned_bodies(
             .sum::<f32>()
             .max(0.001);
         if player {
-            body.phase = (body.phase + time.delta_secs() / length) % 1.0;
+            body.phase = (body.phase + dt / length) % 1.0;
         } else {
             body.phase = (clock.phase / length) % 1.0;
+        }
+        // Step any active cutscene gesture clip and ease its blend weight.
+        let mut gesture_finished = false;
+        if let Some(gesture) = &mut body.gesture {
+            gesture.time += dt;
+            let clip_len = gesture.clip.length.max(0.01);
+            if gesture.looping {
+                gesture.time %= clip_len;
+                gesture.weight = (gesture.weight + dt / 0.15).min(1.0);
+            } else if gesture.time >= clip_len {
+                gesture_finished = true;
+            } else if clip_len > 0.35 && gesture.time > clip_len - 0.25 {
+                let fade = ((clip_len - gesture.time) / 0.25).clamp(0.0, 1.0);
+                gesture.weight = gesture.weight.min(fade);
+            } else {
+                gesture.weight = (gesture.weight + dt / 0.15).min(1.0);
+            }
+        }
+        if gesture_finished {
+            body.gesture = None;
         }
         let weights = body.weights;
         let speaks = keys.is_some()
@@ -3608,41 +3790,87 @@ fn animate_skinned_bodies(
                 Some(speaker) => speaker == entity,
                 None => body.speaks,
             };
-        let key = (
-            std::sync::Arc::as_ptr(&set),
-            speaks,
-            weights.map(f32::to_bits),
-            body.phase.to_bits(),
-            body.aim.to_bits(),
-        );
-        let at = match posed
-            .iter()
-            .position(|(s, f, w, t, a, _, _)| (*s, *f, *w, *t, *a) == key)
-        {
-            Some(at) => at,
-            None => {
-                let (places, world) = if let (Some(keys), true) =
-                    (&keys, speaks && weights[Gait::Idle.index()] > 0.99)
-                {
-                    let world = viewer::model::pose_world_with_face(
-                        &set.skeleton,
-                        &set.idle,
-                        &set.idle_bone,
-                        body.phase * set.idle.length,
-                        keys,
-                    );
-                    let mut places = viewer::model::joint_transforms(&world);
-                    aim_transforms(&set.skeleton, &mut places, body.aim);
-                    let world = world_from_transforms(&places);
-                    (places, world)
-                } else {
-                    pose_blended(&set, &weights, body.phase, body.aim)
-                };
-                posed.push((key.0, key.1, key.2, key.3, key.4, places, world));
-                posed.len() - 1
+        let (gesture_places, gesture_world) = if let Some(gesture) = &body.gesture {
+            let t = gesture.time.min(gesture.clip.length.max(0.0));
+            let mut base = if let Some(keys) = keys.as_deref().filter(|_| speaks) {
+                viewer::model::joint_transforms(&viewer::model::pose_world_with_face(
+                    &set.skeleton,
+                    &set.idle,
+                    &set.idle_bone,
+                    body.phase * set.idle.length,
+                    keys,
+                ))
+            } else {
+                pose_blended(&set, &weights, body.phase, body.aim).0
+            };
+            let gest_world = if let Some(keys) = keys.as_deref().filter(|_| speaks) {
+                viewer::model::pose_world_with_face(
+                    &set.skeleton,
+                    &gesture.clip,
+                    &gesture.bone_map,
+                    t,
+                    keys,
+                )
+            } else {
+                viewer::model::pose_world(&set.skeleton, &gesture.clip, &gesture.bone_map, t)
+            };
+            let gest_places = viewer::model::joint_transforms(&gest_world);
+            let w = gesture.weight.clamp(0.0, 1.0);
+            if w >= 0.99 {
+                base = gest_places;
+            } else if w > 0.01 {
+                for (place, next) in base.iter_mut().zip(gest_places) {
+                    place.translation = place.translation.lerp(next.translation, w);
+                    place.rotation = place.rotation.slerp(next.rotation, w);
+                    place.scale = place.scale.lerp(next.scale, w);
+                }
             }
+            let world = world_from_transforms(&base);
+            (Some(base), Some(world))
+        } else {
+            (None, None)
         };
-        for (joint, place) in body.joints.iter().zip(&posed[at].5) {
+        let (places_ref, world_ref): (&[Transform], &[fmt_swtor::gr2::Mat4]) =
+            if let (Some(places), Some(world)) = (&gesture_places, &gesture_world) {
+                (places.as_slice(), world.as_slice())
+            } else {
+                let key = (
+                    std::sync::Arc::as_ptr(&set),
+                    speaks,
+                    weights.map(f32::to_bits),
+                    body.phase.to_bits(),
+                    body.aim.to_bits(),
+                );
+                let at = match posed
+                    .iter()
+                    .position(|(s, f, w, t, a, _, _)| (*s, *f, *w, *t, *a) == key)
+                {
+                    Some(at) => at,
+                    None => {
+                        let (places, world) = if let (Some(keys), true) =
+                            (&keys, speaks && weights[Gait::Idle.index()] > 0.99)
+                        {
+                            let world = viewer::model::pose_world_with_face(
+                                &set.skeleton,
+                                &set.idle,
+                                &set.idle_bone,
+                                body.phase * set.idle.length,
+                                keys,
+                            );
+                            let mut places = viewer::model::joint_transforms(&world);
+                            aim_transforms(&set.skeleton, &mut places, body.aim);
+                            let world = world_from_transforms(&places);
+                            (places, world)
+                        } else {
+                            pose_blended(&set, &weights, body.phase, body.aim)
+                        };
+                        posed.push((key.0, key.1, key.2, key.3, key.4, places, world));
+                        posed.len() - 1
+                    }
+                };
+                (&posed[at].5, &posed[at].6)
+            };
+        for (joint, place) in body.joints.iter().zip(places_ref) {
             if let Ok(mut transform) = transforms.get_mut(*joint) {
                 *transform = *place;
             }
@@ -3651,11 +3879,10 @@ fn animate_skinned_bodies(
         // placed where its simulation put it, and turned as its parent bone
         // turned.
         if !body.cloth.is_empty() {
-            let world = &posed[at].6;
             let dt = time.delta_secs();
             for run in &mut body.cloth {
-                run.sim.step(world, dt);
-                for (joint, place) in run.joints.iter().zip(run.sim.joint_places(world)) {
+                run.sim.step(world_ref, dt);
+                for (joint, place) in run.joints.iter().zip(run.sim.joint_places(world_ref)) {
                     if let Ok(mut transform) = transforms.get_mut(*joint) {
                         *transform = viewer::model::cloth_joint_transform(&place);
                     }
@@ -3765,6 +3992,7 @@ fn load_animations(
         skeleton.skeleton.len()
     ));
     let set = std::sync::Arc::new(AnimationSet {
+        folder: String::new(),
         skeleton,
         idle,
         // One clip named for the environment stands in for every gait,
@@ -4921,6 +5149,7 @@ fn update_room_lighting(
     mut commands: Commands,
     time: Res<Time>,
     game: Res<Game>,
+    cutscene: Res<CutsceneState>,
     area_lighting: Option<Res<AreaLighting>>,
     transition: Option<ResMut<RoomTransition>>,
     mut clear_color: ResMut<ClearColor>,
@@ -4943,10 +5172,14 @@ fn update_room_lighting(
     if area_lighting.zones.is_empty() {
         return;
     }
-    let Some(player) = game.world.units.iter().find(|u| u.id == PLAYER) else {
-        return;
+    let pos = if let Some(pose) = cutscene.player_pose {
+        Vec3::from(pose.position)
+    } else {
+        let Some(player) = game.world.units.iter().find(|u| u.id == PLAYER) else {
+            return;
+        };
+        viewer::to_bevy(player.position)
     };
-    let pos = viewer::to_bevy(player.position);
     let raw_zones: Vec<&swtor_world::lighting::RoomZone> =
         area_lighting.zones.iter().map(|z| &z.zone).collect();
     // Pick the best room zone containing or nearest to the player.
@@ -5252,9 +5485,10 @@ fn room_light(lighting: &swtor_world::lighting::Lighting, ramp: Option<&[[f32; 3
 }
 
 /// Voices each conversation node once, as it is reached: its sound from the
-/// conversation's bank, turned into Ogg Vorbis and played. The player's
+/// conversation's bank, turned into Ogg Vorbis and played. Silent cinematic
+/// beats (nodes with no dialogue line) are skipped quietly. The player's
 /// class (`OPENHERO_CLASS`, else `jedi_knight`) and gender pick among a
-/// line's versions (male until characters exist).
+/// line's versions.
 fn speak(mut commands: Commands, mut game: ResMut<Game>, mut sources: ResMut<Assets<AudioSource>>) {
     let g = &mut *game;
     let Some(t) = &mut g.talk else { return };
@@ -5262,21 +5496,25 @@ fn speak(mut commands: Commands, mut game: ResMut<Game>, mut sources: ResMut<Ass
         return;
     }
     t.voiced = t.walk.at;
-    let Some(node) = t.walk.at else { return };
+    let (Some(node_id), Some(node)) = (t.walk.at, t.walk.node()) else {
+        return;
+    };
+    if node.line.is_none() {
+        return;
+    }
     let Some(bank) = &t.bank else { return };
     let Ok(sounds) = fmt_swtor::acb::read(bank) else {
         println!("voice bank unreadable");
         return g.log.push("voice bank unreadable".into());
     };
-    let class = std::env::var("OPENHERO_CLASS").unwrap_or_else(|_| "jedi_knight".into());
-    let wanted = fmt_swtor::cnv::voice_entries(&t.name, node, &class, false);
+    let wanted = fmt_swtor::cnv::voice_entries(&t.name, node_id, &t.class, t.female);
     let Some(sound) = wanted
         .iter()
         .find_map(|w| sounds.iter().find(|s| s.name == w))
     else {
         let names: Vec<&str> = sounds.iter().take(2).map(|s| s.name).collect();
         let msg = format!(
-            "voice: node {node} has none (wanted {}, bank has e.g. {names:?})",
+            "voice: node {node_id} has none (wanted {}, bank has e.g. {names:?})",
             wanted[0]
         );
         println!("{msg}");
@@ -5284,55 +5522,488 @@ fn speak(mut commands: Commands, mut game: ResMut<Game>, mut sources: ResMut<Ass
     };
     match fmt_swtor::wwise::to_ogg(sound.bytes) {
         Ok(ogg) => {
-            let msg = format!("voice: node {node}, {} KB", ogg.len() / 1024);
+            let msg = format!("voice: node {node_id}, {} KB", ogg.len() / 1024);
             println!("{msg}");
             g.log.push(msg);
             let source = sources.add(AudioSource { bytes: ogg.into() });
             commands.spawn((AudioPlayer(source), PlaybackSettings::DESPAWN));
         }
         Err(e) => {
-            let msg = format!("voice: node {node}: {e}");
+            let msg = format!("voice: node {node_id}: {e}");
             println!("{msg}");
             g.log.push(msg);
         }
     }
 }
 
-/// Plays a conversation's own camera: as each line is reached, its
-/// instruction cuts to a mark of the stage the conversation films, or pans
-/// to one over its seconds from the mark the camera is already on. A line
-/// with no instruction of its own keeps the shot it had.
-fn film(time: Res<Time>, mut game: ResMut<Game>) {
+/// Loads (and caches) a cutscene gesture `.jba` clip for a body's animation
+/// folder (`bfnnew`, `bmnnew`, `protocol`, ...).
+fn load_gesture_clip(
+    cache: &mut GestureCache,
+    install: &tor_vfs::Install,
+    clip_names: &mut Option<String>,
+    folder: &str,
+    skeleton: &fmt_swtor::gr2::Model,
+    action: &str,
+) -> Option<(std::sync::Arc<fmt_swtor::jba::Jba>, Vec<Option<usize>>)> {
+    if folder.is_empty() || action.trim().is_empty() {
+        return None;
+    }
+    let key = (folder.to_string(), action.trim().to_ascii_lowercase());
+    if let Some(hit) = cache.clips.get(&key) {
+        return hit.clone();
+    }
+    let names_list = clip_names.get_or_insert_with(|| swtor_world::clips::game_clip_names(install));
+    let candidates = swtor_world::cutscene::gesture_clip_candidates(action);
+    let mut loaded = None;
+    for stem in candidates {
+        let query = format!("{folder}/{stem}");
+        let Some(path) = swtor_world::clips::choose(names_list.lines(), &query) else {
+            continue;
+        };
+        let Some(Ok(bytes)) = install.read(path) else {
+            continue;
+        };
+        let Ok(mut clip) = fmt_swtor::jba::read(&bytes) else {
+            continue;
+        };
+        if !clip.bones.iter().all(|b| b.name.is_some()) {
+            let Some(bone_names) = swtor_world::clips::network_names(install, path) else {
+                continue;
+            };
+            let refs: Vec<&str> = bone_names.iter().map(String::as_str).collect();
+            clip.name_bones(&refs);
+        }
+        let bone_map = viewer::model::match_bones(skeleton, &clip);
+        if bone_map.iter().any(Option::is_some) {
+            loaded = Some((std::sync::Arc::new(clip), bone_map));
+            break;
+        }
+    }
+    cache.clips.insert(key, loaded.clone());
+    loaded
+}
+
+/// Restores player and NPC transforms, visibility, and gestures after a
+/// cutscene closes.
+fn restore_cutscene(
+    commands: &mut Commands,
+    g: &mut Game,
+    cutscene: &mut CutsceneState,
+    actors: &mut Query<(
+        Entity,
+        &mut SkinnedBody,
+        Option<&Body>,
+        &mut Transform,
+        &mut Visibility,
+    )>,
+) {
+    if let Some((_, saved_facing)) = cutscene.saved_player.take() {
+        g.facing = saved_facing;
+    }
+    for (entity, (saved_transform, saved_vis)) in cutscene.saved_npcs.drain() {
+        if let Ok((_, _, _, mut transform, mut vis)) = actors.get_mut(entity) {
+            *transform = saved_transform;
+            *vis = saved_vis;
+        }
+    }
+    for (_, mut body, _, _, _) in actors.iter_mut() {
+        body.gesture = None;
+    }
+    commands.remove_resource::<FaceLine>();
+    *cutscene = CutsceneState::default();
+}
+
+/// Drives the active cutscene: loads placed area stages into the cutscene
+/// director, runs per-node timelines (camera cuts, auto cameras, stage actor
+/// placement, timed body gestures, and fade-to-black transitions), advances
+/// non-choice nodes automatically when their timeline ends, and restores
+/// actors cleanly when the conversation closes.
+#[allow(clippy::too_many_arguments)]
+fn film(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut game: ResMut<Game>,
+    walk: Res<Walk>,
+    stages: Res<AreaStages>,
+    mut cutscene: ResMut<CutsceneState>,
+    mut gestures: ResMut<GestureCache>,
+    area: Option<Res<AreaMaterials>>,
+    aliases: Option<Res<SpeakerAliases>>,
+    mut builder: Option<ResMut<TestBodyBuilder>>,
+    mut actors: Query<(
+        Entity,
+        &mut SkinnedBody,
+        Option<&Body>,
+        &mut Transform,
+        &mut Visibility,
+    )>,
+) {
     let now = time.elapsed_secs();
+    let dt = time.delta_secs().min(0.1);
     let g = &mut *game;
-    let Some(t) = &mut g.talk else { return };
-    if t.framed == t.walk.at || t.film.is_none() {
+    if g.talk.is_none() {
+        if cutscene.active {
+            restore_cutscene(&mut commands, g, &mut cutscene, &mut actors);
+        }
         return;
     }
-    t.framed = t.walk.at;
-    let Some(node) = t.walk.node() else { return };
-    let actions = if node.camera.is_empty() {
-        if t.shot.is_some() {
-            return;
+    // Check if a new conversation opened (or replaced a previous one).
+    let talk_name = g.talk.as_ref().map(|t| t.name.clone()).unwrap_or_default();
+    if !cutscene.active || cutscene.conversation != talk_name {
+        if cutscene.active {
+            restore_cutscene(&mut commands, g, &mut cutscene, &mut actors);
         }
-        // Before any line has one, the conversation's own instructions open
-        // the scene.
-        t.walk.conversation.camera.clone()
-    } else {
-        node.camera.clone()
+        cutscene.active = true;
+        cutscene.conversation = talk_name.clone();
+
+        // Match player gender to the active dressed player body when
+        // `OPENHERO_FEMALE` is not explicitly set.
+        if std::env::var("OPENHERO_FEMALE").is_err()
+            && let Some((_, body, _, _, _)) = actors.iter().find(|(_, _, sim, _, vis)| {
+                sim.is_some_and(|b| b.0 == PLAYER) && !matches!(**vis, Visibility::Hidden)
+            })
+            && let Some(t) = &mut g.talk
+        {
+            t.female = body.body_type.starts_with("bf");
+        }
+
+        // Resolve the primary NPC entity in the area.
+        let primary_npc = {
+            let t = g.talk.as_ref().unwrap();
+            let resolve_spawner = |name: &str| -> Option<Entity> {
+                let target = aliases
+                    .as_deref()
+                    .and_then(|a| a.0.get(name).map(String::as_str))
+                    .unwrap_or(name);
+                actors
+                    .iter()
+                    .find(|(_, body, _, _, _)| body.spawner.as_deref() == Some(target))
+                    .map(|(e, _, _, _, _)| e)
+            };
+            let by_interact = t.npc.as_deref().and_then(resolve_spawner);
+            let by_link = by_interact.or_else(|| {
+                g.npcs
+                    .iter()
+                    .find(|npc| {
+                        npc.conversation.as_deref().is_some_and(|c| {
+                            c.eq_ignore_ascii_case(&t.name)
+                                || t.name.ends_with(c)
+                                || c.ends_with(&t.name)
+                        })
+                    })
+                    .and_then(|npc| resolve_spawner(&npc.name))
+            });
+            by_link.or_else(|| {
+                let norm = |s: &str| -> String {
+                    s.chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect()
+                };
+                let first_fqn = t
+                    .walk
+                    .conversation
+                    .nodes
+                    .iter()
+                    .filter_map(|n| n.speaker)
+                    .find_map(|id| t.speaker_fqns.get(&id))
+                    .or_else(|| t.walk.conversation.cast.first().map(|(_, f)| f))?;
+                let short = norm(first_fqn.rsplit('.').next()?);
+                actors
+                    .iter()
+                    .find(|(_, body, _, _, _)| {
+                        body.spawner
+                            .as_deref()
+                            .is_some_and(|s| norm(s).contains(&short) || short.contains(&norm(s)))
+                    })
+                    .map(|(e, _, _, _, _)| e)
+            })
+        };
+        cutscene.primary_npc = primary_npc;
+
+        if let (Some(t), Some(area)) = (&mut g.talk, area.as_deref())
+            && t.director.is_none()
+        {
+            let feet = walk.feet(&g.world).unwrap_or(Vec3::ZERO);
+            let player_yaw = -g.facing + std::f32::consts::PI;
+            let player_pose = swtor_world::cutscene::ActorPose {
+                position: feet.to_array(),
+                facing: [player_yaw.sin(), 0.0, player_yaw.cos()],
+            };
+            let npc_pose = primary_npc
+                .and_then(|e| actors.get(e).ok())
+                .map(|(_, _, _, tr, _)| {
+                    let f = tr.rotation * Vec3::Z;
+                    let len = (f.x * f.x + f.z * f.z).sqrt().max(1e-5);
+                    swtor_world::cutscene::ActorPose {
+                        position: tr.translation.to_array(),
+                        facing: [f.x / len, 0.0, f.z / len],
+                    }
+                })
+                .unwrap_or_else(|| swtor_world::cutscene::ActorPose {
+                    position: [
+                        player_pose.position[0] + player_pose.facing[0] * 2.0,
+                        player_pose.position[1],
+                        player_pose.position[2] + player_pose.facing[2] * 2.0,
+                    ],
+                    facing: [-player_pose.facing[0], 0.0, -player_pose.facing[2]],
+                });
+            let primary_fqn = t
+                .walk
+                .conversation
+                .nodes
+                .iter()
+                .filter_map(|n| n.speaker)
+                .find_map(|id| t.speaker_fqns.get(&id).cloned());
+            let director = if let Some(b) = builder.as_deref() {
+                swtor_world::cutscene::Director::load(
+                    &b.catalog,
+                    &area.install,
+                    &t.walk.conversation,
+                    &stages.0,
+                    player_pose,
+                    npc_pose,
+                    primary_fqn,
+                )
+            } else {
+                let catalog = viewer::talk::PrototypeCatalog::new(&area.install);
+                swtor_world::cutscene::Director::load(
+                    &catalog,
+                    &area.install,
+                    &t.walk.conversation,
+                    &stages.0,
+                    player_pose,
+                    npc_pose,
+                    primary_fqn,
+                )
+            };
+            let msg = format!(
+                "cutscene {}: {} stage(s) ready, primary NPC {}",
+                t.name,
+                director.stages.len(),
+                primary_npc
+                    .and_then(|e| actors.get(e).ok())
+                    .and_then(|(_, b, _, _, _)| b.spawner.clone())
+                    .unwrap_or_else(|| "none".into())
+            );
+            println!("{msg}");
+            g.log.push(msg);
+            t.director = Some(director);
+        }
+    }
+
+    // Step the cutscene director and collect timed events for this frame.
+    let mut events = Vec::new();
+    let mut fallback_log = None;
+    {
+        let Some(t) = &mut g.talk else { return };
+        if let Some(director) = t.director.as_mut() {
+            if let Some(node) = t.walk.node().cloned() {
+                events.extend(director.enter_node(&t.walk.conversation, &node, &t.class, t.female));
+                events.extend(director.advance(dt));
+                // Automatically advance non-choice nodes (including silent
+                // intro beats and spoken responses) when their timeline ends.
+                if !t.walk.is_choice_for(&t.class)
+                    && director.node_finished()
+                    && !t.walk.options_for(&t.class).is_empty()
+                    && t.walk.pick_for(&t.class, 0)
+                {
+                    t.walk.skip_silent_routing(&t.class, t.female);
+                    t.selected = 0;
+                    if let Some(next_node) = t.walk.node().cloned() {
+                        events.extend(director.enter_node(
+                            &t.walk.conversation,
+                            &next_node,
+                            &t.class,
+                            t.female,
+                        ));
+                    }
+                }
+            }
+        } else if t.framed != t.walk.at && t.film.is_some() {
+            t.framed = t.walk.at;
+            if let Some(node) = t.walk.node() {
+                let actions = if node.camera.is_empty() {
+                    if t.shot.is_some() {
+                        Vec::new()
+                    } else {
+                        t.walk.conversation.camera.clone()
+                    }
+                } else {
+                    node.camera.clone()
+                };
+                if !actions.is_empty()
+                    && let Some(camera) = t.film.as_mut()
+                    && let Some((shot, what)) = camera.shot_for(&actions)
+                {
+                    t.shot = Some((shot, now));
+                    fallback_log = Some(format!("camera: {what}"));
+                }
+            }
+        }
+    }
+    if let Some(msg) = fallback_log {
+        g.log.push(msg);
+    }
+
+    // Helper to locate an actor entity for a cutscene target.
+    let find_target = |target: &swtor_world::cutscene::ActorTarget,
+                       primary: Option<Entity>,
+                       actors: &Query<(
+        Entity,
+        &mut SkinnedBody,
+        Option<&Body>,
+        &mut Transform,
+        &mut Visibility,
+    )>|
+     -> Option<Entity> {
+        match target {
+            swtor_world::cutscene::ActorTarget::Player => actors
+                .iter()
+                .find(|(_, _, sim, _, vis)| {
+                    sim.is_some_and(|b| b.0 == PLAYER) && !matches!(**vis, Visibility::Hidden)
+                })
+                .map(|(e, _, _, _, _)| e),
+            swtor_world::cutscene::ActorTarget::PrimaryNpc => primary,
+            swtor_world::cutscene::ActorTarget::CastNpc(fqn) => {
+                let norm = |s: &str| -> String {
+                    s.chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect()
+                };
+                let short = norm(fqn.rsplit('.').next()?);
+                if short.is_empty() || fqn.starts_with("unknown:") {
+                    return None;
+                }
+                actors
+                    .iter()
+                    .find(|(_, body, _, _, _)| {
+                        body.spawner
+                            .as_deref()
+                            .is_some_and(|s| norm(s) == short || norm(s).contains(&short))
+                    })
+                    .map(|(e, _, _, _, _)| e)
+            }
+        }
     };
-    let Some(camera) = t.film.as_mut() else {
-        return;
-    };
-    if let Some((shot, what)) = camera.shot_for(&actions) {
-        t.shot = Some((shot, now));
-        g.log.push(format!("camera: {what}"));
+
+    // Apply cutscene events to actors, camera log, and gestures.
+    for event in events {
+        match event {
+            swtor_world::cutscene::CutsceneEvent::Camera { shot, label } => {
+                let fwd = viewer::model::bevy_turn(shot.rotation) * Vec3::NEG_Z;
+                let msg = format!(
+                    "cutscene camera: {label} eye=[{:.2}, {:.2}, {:.2}] fwd=[{:.2}, {:.2}, {:.2}] fov={:.1}",
+                    shot.eye[0], shot.eye[1], shot.eye[2], fwd.x, fwd.y, fwd.z, shot.fov_degrees
+                );
+                println!("{msg}");
+                g.log.push(msg);
+            }
+            swtor_world::cutscene::CutsceneEvent::PlaceActor { target, pose } => match target {
+                swtor_world::cutscene::ActorTarget::Player => {
+                    if cutscene.saved_player.is_none()
+                        && let Some(u) = g.world.unit(PLAYER)
+                    {
+                        cutscene.saved_player = Some((u.position, g.facing));
+                    }
+                    cutscene.player_pose = Some(pose);
+                    g.facing = pose.sim_facing();
+                }
+                other => {
+                    if let Some(entity) = find_target(&other, cutscene.primary_npc, &actors)
+                        && let Ok((_, body, _, mut transform, vis)) = actors.get_mut(entity)
+                    {
+                        let who = body.spawner.as_deref().unwrap_or("npc");
+                        println!(
+                            "cutscene place: {who} -> [{:.2}, {:.2}, {:.2}] yaw={:.1} deg",
+                            pose.position[0],
+                            pose.position[1],
+                            pose.position[2],
+                            pose.model_yaw().to_degrees()
+                        );
+                        cutscene
+                            .saved_npcs
+                            .entry(entity)
+                            .or_insert((*transform, *vis));
+                        transform.translation = Vec3::from(pose.position);
+                        transform.rotation = Quat::from_rotation_y(pose.model_yaw());
+                    }
+                }
+            },
+            swtor_world::cutscene::CutsceneEvent::PlayGesture {
+                target,
+                action,
+                start_time,
+                looping,
+            } => {
+                let Some(area) = area.as_deref() else {
+                    continue;
+                };
+                let Some(entity) = find_target(&target, cutscene.primary_npc, &actors) else {
+                    continue;
+                };
+                if let Ok((_, mut body, _, _, _)) = actors.get_mut(entity) {
+                    let folder = body.set.folder.clone();
+                    let skeleton = body.set.skeleton.clone();
+                    let mut local_names = None;
+                    let names_ref = builder
+                        .as_deref_mut()
+                        .map(|b| &mut b.clip_names)
+                        .unwrap_or(&mut local_names);
+                    if let Some((clip, bone_map)) = load_gesture_clip(
+                        &mut gestures,
+                        &area.install,
+                        names_ref,
+                        &folder,
+                        &skeleton,
+                        &action,
+                    ) {
+                        let who = body.spawner.as_deref().unwrap_or("player");
+                        let msg = format!(
+                            "cutscene gesture: {who} ({folder}) -> {action} ({:.1} s)",
+                            clip.length
+                        );
+                        println!("{msg}");
+                        g.log.push(msg);
+                        body.gesture = Some(ActiveGesture {
+                            clip,
+                            bone_map,
+                            time: start_time.max(0.0),
+                            weight: 0.0,
+                            looping,
+                        });
+                    }
+                }
+            }
+            swtor_world::cutscene::CutsceneEvent::HideActor { target, hidden } => {
+                if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors)
+                    && let Ok((_, _, _, transform, mut vis)) = actors.get_mut(entity)
+                {
+                    cutscene
+                        .saved_npcs
+                        .entry(entity)
+                        .or_insert((*transform, *vis));
+                    *vis = if hidden {
+                        Visibility::Hidden
+                    } else {
+                        Visibility::Inherited
+                    };
+                }
+            }
+            swtor_world::cutscene::CutsceneEvent::Fade { to_black, seconds } => {
+                let kind = if to_black { "to black" } else { "from black" };
+                g.log
+                    .push(format!("cutscene fade: {kind} ({seconds:.2} s)"));
+            }
+        }
     }
 }
 
 /// Keys and pad buttons while a conversation is open: 1-9 pick directly,
 /// arrows or the D-pad move the focus, Enter/Space/A pick it, and B/Menu
-/// closes. Space also continues a line with no choices.
+/// closes. Space also skips a line with no choices.
 fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>, pads: &Query<&Gamepad>) -> bool {
     const DIGITS: [KeyCode; 9] = [
         KeyCode::Digit1,
@@ -5346,8 +6017,8 @@ fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>, pads: &Query<&Gamepad>)
         KeyCode::Digit9,
     ];
     let mut closed = false;
-    if t.walk.is_choice() {
-        let count = t.walk.options().len();
+    if t.walk.is_choice_for(&t.class) {
+        let count = t.walk.options_for(&t.class).len();
         let mut step = 0isize;
         if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::ArrowLeft) {
             step -= 1;
@@ -5377,8 +6048,9 @@ fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>, pads: &Query<&Gamepad>)
             t.selected = (t.selected as isize + step).rem_euclid(count as isize) as usize;
         }
         if let Some(i) = pick
-            && t.walk.pick(i)
+            && t.walk.pick_for(&t.class, i)
         {
+            t.walk.skip_silent_routing(&t.class, t.female);
             t.selected = 0;
         }
     } else {
@@ -5393,7 +6065,8 @@ fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>, pads: &Query<&Gamepad>)
             }
         }
         if next && !t.walk.ended() {
-            t.walk.pick(0);
+            t.walk.pick_for(&t.class, 0);
+            t.walk.skip_silent_routing(&t.class, t.female);
             t.selected = 0;
         }
     }
@@ -5410,10 +6083,10 @@ fn talk_pointer(
     mouse: Res<ButtonInput<MouseButton>>,
 ) {
     let Some(t) = &mut game.talk else { return };
-    if !t.walk.is_choice() {
+    if !t.walk.is_choice_for(&t.class) {
         return;
     }
-    let count = t.walk.options().len();
+    let count = t.walk.options_for(&t.class).len();
     let over_label = labels.iter().any(|(i, choice)| {
         choice.0 < count && matches!(i, Interaction::Hovered | Interaction::Pressed)
     });
@@ -5425,7 +6098,8 @@ fn talk_pointer(
             continue;
         }
         t.selected = choice.0;
-        if *interaction == Interaction::Pressed && t.walk.pick(choice.0) {
+        if *interaction == Interaction::Pressed && t.walk.pick_for(&t.class, choice.0) {
+            t.walk.skip_silent_routing(&t.class, t.female);
             t.selected = 0;
             break;
         }
@@ -5446,7 +6120,8 @@ fn talk_pointer(
     ];
     if let Some(i) = hud::wheel_reply(offset, count) {
         t.selected = i;
-        if mouse.just_pressed(MouseButton::Left) && t.walk.pick(i) {
+        if mouse.just_pressed(MouseButton::Left) && t.walk.pick_for(&t.class, i) {
+            t.walk.skip_silent_routing(&t.class, t.female);
             t.selected = 0;
         }
     }
@@ -6153,6 +6828,9 @@ fn aim(mut game: ResMut<Game>, walk: Res<Walk>) {
 /// One sim tick: queued intents, movement, hold-to-attack, respawns.
 fn step(mut game: ResMut<Game>, mut walk: ResMut<Walk>, time: Res<Time<Fixed>>) {
     let g = &mut *game;
+    if g.talk.is_some() {
+        return;
+    }
     let (now, busy) = (g.world.now, busy_until(&g.world));
     // Where the sim has the player, to hand the area the step it takes.
     let before = g.world.unit(PLAYER).map(|u| u.position);
@@ -6332,6 +7010,7 @@ fn sync(
     mut game: ResMut<Game>,
     time: Res<Time>,
     walk: Res<Walk>,
+    cutscene: Res<CutsceneState>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut bodies: Query<
         (
@@ -6348,47 +7027,72 @@ fn sync(
     mut projection: Query<&mut Projection, With<MainCamera>>,
     mut marker: Query<
         (&mut Transform, &mut Visibility),
-        (With<TargetMarker>, Without<Body>, Without<MainCamera>),
+        (
+            With<TargetMarker>,
+            Without<Body>,
+            Without<MainCamera>,
+            Without<PlaceableMarker>,
+        ),
+    >,
+    mut placeable_markers: Query<
+        &mut Visibility,
+        (With<PlaceableMarker>, Without<Body>, Without<TargetMarker>),
     >,
 ) {
     let g = &mut *game;
     let moving = g.movement != (0.0, 0.0);
-    if g.rig.character_follows(moving) && g.rig.mode == Mode::Action {
-        g.facing = g.rig.yaw;
-    } else if moving {
-        g.facing = g.movement.0.atan2(g.movement.1);
+    if g.talk.is_none() {
+        if g.rig.character_follows(moving) && g.rig.mode == Mode::Action {
+            g.facing = g.rig.yaw;
+        } else if moving {
+            g.facing = g.movement.0.atan2(g.movement.1);
+        }
     }
     let feet = walk.feet(&g.world).unwrap_or(Vec3::ZERO);
-    // A conversation films itself from its stage's own marks, and the
+    // A conversation films itself from its cutscene director's camera shot
+    // (or the older stage fallback when no director shot exists), and the
     // player's camera takes over again when it closes.
-    let filming = g.talk.as_ref().and_then(|t| {
+    let director_shot = g
+        .talk
+        .as_ref()
+        .and_then(|t| t.director.as_ref())
+        .and_then(|d| d.shot);
+    let legacy_shot = g.talk.as_ref().and_then(|t| {
         let (shot, started) = t.shot.as_ref()?;
         Some(shot.pose_at(time.elapsed_secs() - started))
     });
+    let filming = director_shot.is_some() || legacy_shot.is_some() || g.talk.is_some();
     let (eye, look, head) = camera_view(&g.rig, feet, &walk.collision);
-    let first_person = head && filming.is_none();
+    let first_person = head && !filming;
     for (body, tint, mut t, mut vis, animated, skinned) in &mut bodies {
         let Some(u) = g.world.unit(body.0) else {
             continue;
         };
         // A capsule is centred on the body; a skeleton root stands at the
-        // feet, where its joint blocks already carry the height. The player
-        // stands where the area's collision puts it.
+        // feet, where its joint blocks already carry the height. During a
+        // cutscene the player stands on the stage's PC mark; otherwise the
+        // area's collision places the feet.
         let lift = if animated.is_some() || skinned.is_some() {
             0.0
         } else {
             0.9
         };
         let at = if u.id == PLAYER {
-            feet
+            cutscene
+                .player_pose
+                .map_or(feet, |pose| Vec3::from(pose.position))
         } else {
             to_bevy(u.position)
         };
         t.translation = at + Vec3::Y * lift;
         if u.id == PLAYER {
-            // The character models face +Z in their rest pose, while the
-            // sim's facing and the camera measure forward as -Z.
-            t.rotation = Quat::from_rotation_y(-g.facing + std::f32::consts::PI);
+            if let Some(pose) = cutscene.player_pose {
+                t.rotation = Quat::from_rotation_y(pose.model_yaw());
+            } else {
+                // The character models face +Z in their rest pose, while the
+                // sim's facing and the camera measure forward as -Z.
+                t.rotation = Quat::from_rotation_y(-g.facing + std::f32::consts::PI);
+            }
         } else if let Some(goal) = u.target.and_then(|t| g.world.unit(t)) {
             let to = |p: [i32; 3]| p.map(|v| v as f32);
             t.rotation =
@@ -6414,19 +7118,20 @@ fn sync(
         };
     }
     let mut fov = 0.0;
-    match filming {
-        Some(pose) => {
-            let (eye, turn, shot_fov) = talk_camera(&pose);
-            if let Ok(mut c) = camera.single_mut() {
-                *c = Transform::from_translation(eye).with_rotation(turn);
-            }
-            fov = shot_fov;
+    if let Some(shot) = director_shot {
+        let turn = viewer::model::bevy_turn(shot.rotation);
+        if let Ok(mut c) = camera.single_mut() {
+            *c = Transform::from_translation(Vec3::from(shot.eye)).with_rotation(turn);
         }
-        None => {
-            if let Ok(mut c) = camera.single_mut() {
-                *c = Transform::from_translation(eye).looking_at(look, Vec3::Y);
-            }
+        fov = shot.fov_degrees;
+    } else if let Some(pose) = legacy_shot {
+        let (eye, turn, shot_fov) = talk_camera(&pose);
+        if let Ok(mut c) = camera.single_mut() {
+            *c = Transform::from_translation(eye).with_rotation(turn);
         }
+        fov = shot_fov;
+    } else if let Ok(mut c) = camera.single_mut() {
+        *c = Transform::from_translation(eye).looking_at(look, Vec3::Y);
     }
     if let Ok(mut p) = projection.single_mut() {
         set_fov(&mut p, fov);
@@ -6444,6 +7149,16 @@ fn sync(
                 *vis = Visibility::Visible;
             }
             None => *vis = Visibility::Hidden,
+        }
+    }
+    let placeable_vis = if g.talk.is_some() {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    };
+    for mut vis in &mut placeable_markers {
+        if *vis != placeable_vis {
+            *vis = placeable_vis;
         }
     }
 }
@@ -6757,6 +7472,7 @@ fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> hud::Model {
         m.status.push(format!("Quests: {}", quests.join(", ")));
     }
     m.talk = g.talk.as_ref().map(Talk::scene);
+    m.fade_alpha = g.talk.as_ref().map_or(0.0, Talk::fade_alpha);
     m.subtitle = g.menu.subtitle;
     m.menu = g.menu.open.then(|| hud::Menu {
         rows: g.menu.lines(&g.mapper.profiles),
@@ -6868,12 +7584,14 @@ fn shot_talk(mut game: ResMut<Game>, mut step: Local<(u32, usize)>) {
         .split(',')
         .filter_map(|n| n.trim().parse::<usize>().ok())
         .collect();
-    if t.walk.is_choice() {
+    if t.walk.is_choice_for(&t.class) {
         let pick = picks.get(step.1).copied().unwrap_or(1).saturating_sub(1);
         step.1 += 1;
-        t.walk.pick(pick);
+        t.walk.pick_for(&t.class, pick);
+        t.walk.skip_silent_routing(&t.class, t.female);
     } else {
-        t.walk.pick(0);
+        t.walk.pick_for(&t.class, 0);
+        t.walk.skip_silent_routing(&t.class, t.female);
     }
     t.selected = 0;
 }
