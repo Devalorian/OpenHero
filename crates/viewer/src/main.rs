@@ -3568,7 +3568,17 @@ impl AnimationSet {
 }
 
 /// Crossfade duration (seconds) between consecutive cutscene gestures.
-const GESTURE_CROSSFADE_SECS: f32 = 0.25;
+const GESTURE_CROSSFADE_SECS: f32 = 0.4;
+/// How long a finished gesture holds its last frame before releasing, so a
+/// follow-up gesture on the next dialogue line can take over from it
+/// directly instead of passing through the idle pose.
+const GESTURE_HOLD_SECS: f32 = 1.0;
+/// How long a finished, held gesture takes to release back to the base pose.
+const GESTURE_RELEASE_SECS: f32 = 0.7;
+/// How long a frozen snapshot of the previous pose takes to fade out after a
+/// hard transition (a third gesture during a crossfade, a posture swap or the
+/// end of the cutscene).
+const POSE_SNAPSHOT_SECS: f32 = 0.35;
 
 /// One cutscene animation clip playing on top of a body's base pose.
 struct ActiveGesture {
@@ -3577,22 +3587,47 @@ struct ActiveGesture {
     time: f32,
     weight: f32,
     looping: bool,
+    /// Seconds spent holding the last frame after the clip ended.
+    held: f32,
+}
+
+impl ActiveGesture {
+    fn new(
+        clip: std::sync::Arc<fmt_swtor::jba::Jba>,
+        bone_map: Vec<Option<usize>>,
+        time: f32,
+        looping: bool,
+    ) -> Self {
+        Self { clip, bone_map, time, weight: 0.0, looping, held: 0.0 }
+    }
 }
 
 /// Cutscene animation state for one skinned body: an optional looping posture
 /// (from `Set Posture`), an active gesture, an outgoing gesture being
-/// crossfaded out directly into the incoming one, and queued follow-up clips.
+/// crossfaded out directly into the incoming one, queued follow-up clips, and
+/// a frozen snapshot of the last pose that covers any transition the layers
+/// alone would snap through.
 #[derive(Default)]
 struct CutsceneAnim {
     posture: Option<ActiveGesture>,
     gesture: Option<ActiveGesture>,
     outgoing: Option<ActiveGesture>,
     queue: std::collections::VecDeque<ActiveGesture>,
+    /// The final local pose of the previous frame, while a cutscene drives it.
+    last_pose: Option<Vec<viewer::model::LocalBone>>,
+    /// A frozen pose and its remaining weight (1 down to 0).
+    snapshot: Option<(Vec<viewer::model::LocalBone>, f32)>,
+    /// Set when a transition happens; the next frame freezes `last_pose`.
+    capture: bool,
 }
 
 impl CutsceneAnim {
     fn is_active(&self) -> bool {
-        self.posture.is_some() || self.gesture.is_some() || self.outgoing.is_some()
+        self.posture.is_some()
+            || self.gesture.is_some()
+            || self.outgoing.is_some()
+            || self.snapshot.is_some()
+            || self.capture
     }
 
     fn clear(&mut self) {
@@ -3600,6 +3635,7 @@ impl CutsceneAnim {
         self.gesture = None;
         self.outgoing = None;
         self.queue.clear();
+        self.capture = true;
     }
 
     fn set_posture(
@@ -3607,41 +3643,72 @@ impl CutsceneAnim {
         clip: std::sync::Arc<fmt_swtor::jba::Jba>,
         bone_map: Vec<Option<usize>>,
     ) {
-        self.posture = Some(ActiveGesture {
-            clip,
-            bone_map,
-            time: 0.0,
-            weight: 0.0,
-            looping: true,
-        });
+        if self.posture.is_some() {
+            self.capture = true;
+        }
+        self.posture = Some(ActiveGesture::new(clip, bone_map, 0.0, true));
     }
 
-    /// Starts a new gesture immediately, moving any active gesture into
-    /// `outgoing` so the skeleton crossfades directly from the outgoing pose
-    /// into the incoming pose instead of snapping back to idle.
-    fn play(&mut self, next: ActiveGesture) {
-        self.queue.clear();
+    /// Moves the active gesture into `outgoing`. If a crossfade is already
+    /// running, the pose it shows is frozen into the snapshot first, so the
+    /// dropped layer fades out instead of vanishing.
+    fn retire_current(&mut self) {
         if let Some(prev) = self.gesture.take()
             && prev.weight > 0.01
         {
+            if self.outgoing.is_some() {
+                self.capture = true;
+            }
             self.outgoing = Some(prev);
         }
+    }
+
+    /// Starts a new gesture immediately, crossfading from the active gesture
+    /// (or the held last frame of a finished one) instead of from idle.
+    fn play(&mut self, next: ActiveGesture) {
+        self.queue.clear();
+        self.retire_current();
         self.gesture = Some(next);
     }
 
     /// Queues a gesture to start with a crossfade when the active non-looping
-    /// gesture nears its end (or immediately when no gesture is active).
+    /// gesture nears its end (or immediately when no gesture is active or the
+    /// active one already ended and is only holding its last frame).
     fn enqueue(&mut self, next: ActiveGesture) {
-        if self.gesture.is_none() {
+        let idle = match &self.gesture {
+            None => true,
+            Some(g) => !g.looping && g.time >= g.clip.length.max(0.01),
+        };
+        if idle {
             self.play(next);
         } else {
             self.queue.push_back(next);
         }
     }
 
+    /// Freezes `pose` as the snapshot if a transition asked for one, blends
+    /// the snapshot over `pose`, and remembers the result for the next frame.
+    fn finish_pose(&mut self, pose: &mut [viewer::model::LocalBone]) {
+        if std::mem::take(&mut self.capture)
+            && let Some(last) = self.last_pose.take()
+        {
+            self.snapshot = Some((last, 1.0));
+        }
+        if let Some((snap, w)) = &self.snapshot {
+            viewer::blend::blend_local_masked(pose, snap, viewer::blend::smoothstep(*w), None);
+        }
+        self.last_pose = Some(pose.to_vec());
+    }
+
     /// Advances playheads and blend weights by `dt` seconds.
     fn step(&mut self, dt: f32) {
         let rate = 1.0 / GESTURE_CROSSFADE_SECS;
+        if let Some((_, w)) = &mut self.snapshot {
+            *w -= dt / POSE_SNAPSHOT_SECS;
+            if *w <= 1e-4 {
+                self.snapshot = None;
+            }
+        }
         if let Some(posture) = &mut self.posture {
             let len = posture.clip.length.max(0.01);
             posture.time = (posture.time + dt) % len;
@@ -3660,42 +3727,40 @@ impl CutsceneAnim {
             }
         }
         let mut promote_next = false;
-        let mut gesture_finished = false;
+        let mut released = false;
         if let Some(gesture) = &mut self.gesture {
-            gesture.time += dt;
             let len = gesture.clip.length.max(0.01);
             if gesture.looping {
-                gesture.time %= len;
+                gesture.time = (gesture.time + dt) % len;
                 gesture.weight = (gesture.weight + dt * rate).min(1.0);
-            } else if !self.queue.is_empty()
-                && gesture.time >= (len - GESTURE_CROSSFADE_SECS).max(0.0)
-            {
-                promote_next = true;
-            } else if gesture.time >= len {
-                gesture_finished = true;
-            } else if len > GESTURE_CROSSFADE_SECS + 0.1
-                && gesture.time > len - GESTURE_CROSSFADE_SECS
-            {
-                let fade = ((len - gesture.time) / GESTURE_CROSSFADE_SECS).clamp(0.0, 1.0);
-                gesture.weight = gesture.weight.min(fade);
             } else {
-                gesture.weight = (gesture.weight + dt * rate).min(1.0);
+                gesture.time += dt;
+                if !self.queue.is_empty() && gesture.time >= (len - GESTURE_CROSSFADE_SECS).max(0.0)
+                {
+                    promote_next = true;
+                }
+                if gesture.time >= len {
+                    // Hold the last frame, then release slowly to the base pose.
+                    gesture.time = len;
+                    if !promote_next {
+                        gesture.held += dt;
+                    }
+                    if gesture.held > GESTURE_HOLD_SECS {
+                        gesture.weight -= dt / GESTURE_RELEASE_SECS;
+                        released = gesture.weight <= 1e-4;
+                    }
+                } else {
+                    gesture.weight = (gesture.weight + dt * rate).min(1.0);
+                }
             }
         }
         if promote_next {
             if let Some(next) = self.queue.pop_front() {
-                if let Some(prev) = self.gesture.take()
-                    && prev.weight > 0.01
-                {
-                    self.outgoing = Some(prev);
-                }
+                self.retire_current();
                 self.gesture = Some(next);
             }
-        } else if gesture_finished {
+        } else if released {
             self.gesture = None;
-            if let Some(next) = self.queue.pop_front() {
-                self.gesture = Some(next);
-            }
         }
     }
 }
@@ -4368,10 +4433,12 @@ fn animate_skinned_bodies(
                 }
                 (None, None) => {}
             }
+            body.cutscene_anim.finish_pose(&mut base);
             let look = has_look_at.then_some((body.look_at_yaw, body.look_at_pitch));
             let (places, world) = finish_local_pose(&set.skeleton, base, body.aim, look, face_keys);
             (Some(places), Some(world))
         } else {
+            body.cutscene_anim.last_pose = None;
             (None, None)
         };
         let (places_ref, world_ref): (&[Transform], &[fmt_swtor::gr2::Mat4]) =
@@ -5102,28 +5169,16 @@ mod gait_tests {
             })
         };
         let mut anim = CutsceneAnim::default();
-        anim.play(ActiveGesture {
-            clip: make_clip(2.0),
-            bone_map: vec![],
-            time: 0.0,
-            weight: 0.0,
-            looping: false,
-        });
-        // After 0.3 s the first gesture reaches full weight.
-        anim.step(0.3);
+        anim.play(ActiveGesture::new(make_clip(2.0), vec![], 0.0, false));
+        // After 0.45 s the first gesture reaches full weight.
+        anim.step(0.45);
         assert!((anim.gesture.as_ref().unwrap().weight - 1.0).abs() < 1e-4);
 
         // Starting a second gesture moves the first to `outgoing` so total
         // gesture weight stays at 1.0 across the crossfade (zero snap to idle).
-        anim.play(ActiveGesture {
-            clip: make_clip(2.0),
-            bone_map: vec![],
-            time: 0.0,
-            weight: 0.0,
-            looping: false,
-        });
+        anim.play(ActiveGesture::new(make_clip(2.0), vec![], 0.0, false));
         assert!(anim.outgoing.is_some());
-        for _ in 0..5 {
+        for _ in 0..8 {
             anim.step(0.05);
             let w_out = anim.outgoing.as_ref().map_or(0.0, |g| g.weight);
             let w_in = anim.gesture.as_ref().map_or(0.0, |g| g.weight);
@@ -5132,22 +5187,27 @@ mod gait_tests {
                 "crossfade total weight must stay 1.0, got {w_out} + {w_in}"
             );
         }
-        // After 0.25 s total, outgoing has finished fading out.
+        // After 0.4 s total, outgoing has finished fading out.
         assert!(anim.outgoing.is_none());
 
         // Queuing a third clip promotes it smoothly as the second nears its end.
-        anim.enqueue(ActiveGesture {
-            clip: make_clip(1.5),
-            bone_map: vec![],
-            time: 0.0,
-            weight: 0.0,
-            looping: false,
-        });
+        anim.enqueue(ActiveGesture::new(make_clip(1.5), vec![], 0.0, false));
         assert_eq!(anim.queue.len(), 1);
         anim.step(1.6);
         assert!(anim.queue.is_empty());
         assert!(anim.outgoing.is_some());
         assert!(anim.gesture.is_some());
+
+        // A finished gesture holds its last frame at full weight, then releases.
+        for _ in 0..40 {
+            anim.step(0.05);
+        }
+        let g = anim.gesture.as_ref().unwrap();
+        assert!((g.weight - 1.0).abs() < 1e-4, "held gesture must keep full weight");
+        for _ in 0..((GESTURE_HOLD_SECS + GESTURE_RELEASE_SECS) / 0.05) as usize + 2 {
+            anim.step(0.05);
+        }
+        assert!(anim.gesture.is_none());
     }
 
     #[test]
@@ -7009,13 +7069,7 @@ fn film(
                         );
                         println!("{msg}");
                         g.log.push(msg);
-                        let next = ActiveGesture {
-                            clip,
-                            bone_map,
-                            time: start_time.max(0.0),
-                            weight: 0.0,
-                            looping,
-                        };
+                        let next = ActiveGesture::new(clip, bone_map, start_time.max(0.0), looping);
                         if queued {
                             body.cutscene_anim.enqueue(next);
                         } else {
