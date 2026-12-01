@@ -16,6 +16,7 @@ pub mod collision;
 pub mod combat;
 pub mod companions;
 pub mod cutscene;
+pub mod driver;
 pub mod encounter;
 pub mod face;
 pub mod lighting;

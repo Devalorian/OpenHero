@@ -1,0 +1,892 @@
+//! The character animation driver: which clips a body plays, frame by frame.
+//!
+//! The driver holds no clip data. It works with clip names and lengths, and
+//! the viewer samples the clips it names. That keeps the whole state
+//! machine testable without a window or an install.
+//!
+//! A body's pose is made of three parts:
+//!
+//! - The **stance** picks the clip set the legs move with: the plain set,
+//!   a weapon's ready set, or a weapon's combat set
+//!   ([`crate::clipset::Stance`]). The viewer blends that set's idle, walk,
+//!   run and back clips by direction and speed, as it already does.
+//! - The **full-body layer** replaces the movement while it plays. Jumps,
+//!   falls and landings, deaths, knockdowns and get-ups, and full-body
+//!   abilities play here.
+//! - The **upper-body layer** plays over the legs. Abilities that are not
+//!   full body, drawing and sheathing on the move, and hit reactions play
+//!   here.
+//!
+//! Each layer fades in and out over the times the action table gives, or
+//! the table's defaults (0.2 s in, 0.4 s out). A dead body plays its death
+//! clip once and then holds the death pose until it is revived.
+
+use crate::clipset::{ClipSet, Role, Stance, Weapon};
+
+/// Seconds a layer takes to fade in when nothing names a time.
+pub const DEFAULT_BLEND_IN: f32 = 0.2;
+/// Seconds a layer takes to fade out when nothing names a time.
+pub const DEFAULT_BLEND_OUT: f32 = 0.4;
+/// Falling faster than this (metres a second) makes a hard landing.
+pub const HARD_LANDING_SPEED: f32 = 9.0;
+/// How long a body stays in the combat stance after its last fight event,
+/// in seconds, before it puts its weapon away.
+pub const COMBAT_LINGER: f32 = 6.0;
+/// The turn rate (radians a second) above which a standing body plays a
+/// turn-in-place clip.
+pub const TURN_IN_PLACE_RATE: f32 = 1.5;
+
+/// What the body is doing this frame, from the movement code.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Motion {
+    /// Whether the body is moving along the ground under its own power.
+    pub moving: bool,
+    /// Whether it moves at a run (the sprint toggle) rather than a walk.
+    pub running: bool,
+    /// Whether its feet are on the ground.
+    pub grounded: bool,
+    /// Upward speed in metres a second (negative when falling).
+    pub vertical_speed: f32,
+    /// How fast the body turns, in radians a second, positive to the left.
+    pub turn_rate: f32,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Motion {
+            moving: false,
+            running: false,
+            grounded: true,
+            vertical_speed: 0.0,
+            turn_rate: 0.0,
+        }
+    }
+}
+
+/// A clip to play on a layer, with the action table's flags.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionClip {
+    pub clip: String,
+    /// Its length in seconds.
+    pub length: f32,
+    pub full_body: bool,
+    /// The body cannot move while it plays.
+    pub locked: bool,
+    /// It loops until replaced (a channel, or a cast's loop).
+    pub looped: bool,
+    pub blend_in: Option<f32>,
+    pub blend_out: Option<f32>,
+}
+
+impl ActionClip {
+    /// A one-shot clip with the table's default flags.
+    pub fn once(clip: &str, length: f32) -> Self {
+        ActionClip {
+            clip: clip.to_string(),
+            length,
+            full_body: false,
+            locked: false,
+            looped: false,
+            blend_in: None,
+            blend_out: None,
+        }
+    }
+}
+
+/// Something the fight asks the body to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    /// Play an ability's clip.
+    Action(ActionClip),
+    /// Stop a looping action (a cast or a channel ends).
+    StopAction,
+    /// The body was hit. `crit` picks the critical reaction.
+    Hurt { crit: bool },
+    /// The body died. `on_back` picks which death pose it ends in.
+    Die { on_back: bool, clip: Option<String> },
+    /// The body was knocked down.
+    KnockDown { on_back: bool },
+    /// The body comes back to life, standing.
+    Revive,
+    /// The body enters a fight, so it takes its weapon out.
+    EnterCombat,
+    /// The body puts its weapon away now.
+    LeaveCombat,
+}
+
+/// One clip a layer plays this frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Play {
+    pub clip: String,
+    /// Seconds into the clip.
+    pub time: f32,
+    pub looped: bool,
+    /// The layer's weight, 0 to 1, after its fades.
+    pub weight: f32,
+}
+
+/// What the viewer draws this frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pose {
+    /// The clip set the legs move with.
+    pub stance: Stance,
+    /// The body plays a turn-in-place clip instead of the idle.
+    pub turn: Option<Play>,
+    /// Replaces the movement while its weight is above zero.
+    pub full: Option<Play>,
+    /// Plays over the legs.
+    pub upper: Option<Play>,
+    /// The body may not move this frame.
+    pub locked: bool,
+}
+
+/// One layer's clip as it plays and fades.
+#[derive(Debug, Clone, PartialEq)]
+struct Layer {
+    clip: String,
+    length: f32,
+    time: f32,
+    looped: bool,
+    locked: bool,
+    blend_in: f32,
+    blend_out: f32,
+    /// Set when the layer starts its fade out; seconds into the fade.
+    leaving: Option<f32>,
+    /// A clip that holds its last frame instead of ending (a death pose).
+    holds: bool,
+    /// A clip that follows this one on the same layer without a fade (a
+    /// get-up after a knockdown), with its length.
+    then: Option<(String, f32)>,
+}
+
+impl Layer {
+    fn new(a: &ActionClip) -> Self {
+        Layer {
+            clip: a.clip.clone(),
+            length: a.length.max(0.001),
+            time: 0.0,
+            looped: a.looped,
+            locked: a.locked,
+            blend_in: a.blend_in.unwrap_or(DEFAULT_BLEND_IN),
+            blend_out: a.blend_out.unwrap_or(DEFAULT_BLEND_OUT),
+            leaving: None,
+            holds: false,
+            then: None,
+        }
+    }
+
+    fn holding(clip: &str, length: f32) -> Self {
+        let mut l = Layer::new(&ActionClip::once(clip, length));
+        l.holds = true;
+        l
+    }
+
+    fn weight(&self) -> f32 {
+        let fade_in = if self.blend_in <= 0.0 {
+            1.0
+        } else {
+            (self.time / self.blend_in).min(1.0)
+        };
+        let fade_out = match self.leaving {
+            None => 1.0,
+            Some(t) if self.blend_out <= 0.0 => {
+                if t > 0.0 {
+                    0.0
+                } else {
+                    1.0
+                }
+            }
+            Some(t) => (1.0 - t / self.blend_out).max(0.0),
+        };
+        smoothstep(fade_in.min(fade_out))
+    }
+
+    /// Moves the layer on by `dt`. Returns false once it has faded out.
+    fn step(&mut self, dt: f32) -> bool {
+        self.time += dt;
+        if self.time >= self.length
+            && let Some((clip, length)) = self.then.take()
+        {
+            self.time -= self.length;
+            self.clip = clip;
+            self.length = length.max(0.001);
+            // The fade in has already happened on the first clip.
+            self.blend_in = 0.0;
+        }
+        if let Some(t) = self.leaving.as_mut() {
+            *t += dt;
+            return *t < self.blend_out;
+        }
+        let ending = self.time >= self.length - self.blend_out.min(self.length);
+        if !self.looped && !self.holds && self.then.is_none() && ending {
+            self.leaving = Some(0.0);
+        }
+        true
+    }
+
+    fn play(&self) -> Play {
+        let time = if self.looped {
+            self.time.rem_euclid(self.length)
+        } else {
+            self.time.min(self.length)
+        };
+        Play {
+            clip: self.clip.clone(),
+            time,
+            looped: self.looped,
+            weight: self.weight(),
+        }
+    }
+
+    fn leave(&mut self) {
+        if self.leaving.is_none() {
+            self.leaving = Some(0.0);
+        }
+    }
+}
+
+fn smoothstep(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Where the body is in a jump.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Air {
+    Grounded,
+    /// Off the ground, with the fastest fall seen so far.
+    Airborne {
+        fastest_fall: f32,
+    },
+}
+
+/// Clip lengths, by name. The viewer answers from the clips it loaded.
+pub trait Lengths {
+    fn length(&self, clip: &str) -> Option<f32>;
+}
+
+impl<F: Fn(&str) -> Option<f32>> Lengths for F {
+    fn length(&self, clip: &str) -> Option<f32> {
+        self(clip)
+    }
+}
+
+/// One body's clip sets, one per stance it can take.
+#[derive(Debug, Clone, Default)]
+pub struct Sets {
+    pub normal: ClipSet,
+    pub ready: ClipSet,
+    pub combat: ClipSet,
+    pub deaths: Vec<String>,
+    pub death_pose_back: Option<String>,
+    pub death_pose_front: Option<String>,
+}
+
+impl Sets {
+    /// The sets for `weapon`, from one body type's clip names.
+    pub fn from_clips(clips: &std::collections::BTreeSet<String>, weapon: Weapon) -> Self {
+        use crate::clipset::{clip_set, death_pose, deaths};
+        Sets {
+            normal: clip_set(clips, Stance::Normal),
+            ready: clip_set(clips, Stance::Ready(weapon)),
+            combat: clip_set(clips, Stance::Combat(weapon)),
+            deaths: deaths(clips),
+            death_pose_back: death_pose(clips, true),
+            death_pose_front: death_pose(clips, false),
+        }
+    }
+
+    fn of(&self, stance: Stance) -> &ClipSet {
+        match stance {
+            Stance::Normal => &self.normal,
+            Stance::Ready(_) => &self.ready,
+            Stance::Combat(_) => &self.combat,
+        }
+    }
+
+    /// The clip for `role` in `stance`, falling back to the plain set.
+    pub fn clip(&self, stance: Stance, role: Role) -> Option<&str> {
+        self.of(stance).get(role).or_else(|| self.normal.get(role))
+    }
+}
+
+/// One body's animation state.
+#[derive(Debug, Clone)]
+pub struct Driver {
+    pub weapon: Weapon,
+    stance: Stance,
+    air: Air,
+    full: Option<Layer>,
+    upper: Option<Layer>,
+    turn: Option<Layer>,
+    dead: bool,
+    /// Seconds since the last fight event, while in combat.
+    calm: f32,
+    /// A seed for picking among death clips, so each body need not die the
+    /// same way.
+    seed: u32,
+}
+
+impl Driver {
+    pub fn new(weapon: Weapon, seed: u32) -> Self {
+        Driver {
+            weapon,
+            stance: Stance::Normal,
+            air: Air::Grounded,
+            full: None,
+            upper: None,
+            turn: None,
+            dead: false,
+            calm: 0.0,
+            seed,
+        }
+    }
+
+    pub fn stance(&self) -> Stance {
+        self.stance
+    }
+
+    pub fn dead(&self) -> bool {
+        self.dead
+    }
+
+    /// Handles one request from the fight.
+    pub fn request(&mut self, request: Request, sets: &Sets, lengths: &dyn Lengths) {
+        let one_shot = |role: Role, stance: Stance| -> Option<ActionClip> {
+            let clip = sets.clip(stance, role)?;
+            Some(ActionClip::once(clip, lengths.length(clip)?))
+        };
+        if self.dead && !matches!(request, Request::Revive) {
+            return;
+        }
+        match request {
+            Request::Action(a) => {
+                self.enter_combat(sets, lengths);
+                if a.full_body {
+                    self.full = Some(Layer::new(&a));
+                } else {
+                    self.upper = Some(Layer::new(&a));
+                }
+            }
+            Request::StopAction => {
+                for layer in [self.full.as_mut(), self.upper.as_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if layer.looped {
+                        layer.leave();
+                    }
+                }
+            }
+            Request::Hurt { crit } => {
+                self.calm = 0.0;
+                let role = if crit { Role::HurtCrit } else { Role::Hurt };
+                // A reaction never cuts off the body's own ability.
+                let busy = self.upper.as_ref().is_some_and(|l| l.leaving.is_none());
+                if !busy && let Some(a) = one_shot(role, self.stance) {
+                    self.upper = Some(Layer::new(&a));
+                }
+            }
+            Request::Die { on_back, clip } => {
+                let clip = clip.or_else(|| self.pick_death(sets, on_back));
+                self.dead = true;
+                self.upper = None;
+                self.turn = None;
+                let pose = if on_back {
+                    sets.death_pose_back.as_deref()
+                } else {
+                    sets.death_pose_front.as_deref()
+                };
+                self.full = match (clip, pose) {
+                    (Some(c), _) => lengths.length(&c).map(|len| Layer::holding(&c, len)),
+                    (None, Some(p)) => lengths.length(p).map(|len| Layer::holding(p, len)),
+                    (None, None) => None,
+                };
+            }
+            Request::KnockDown { on_back } => {
+                self.calm = 0.0;
+                let role = if on_back {
+                    Role::GetUpFromBack
+                } else {
+                    Role::GetUpFromFront
+                };
+                // The knockdown falls, then the get-up stands the body back up.
+                if let Some(mut a) = one_shot(Role::Knockdown, self.stance) {
+                    a.full_body = true;
+                    a.locked = true;
+                    let mut layer = Layer::new(&a);
+                    layer.then = one_shot(role, self.stance).map(|up| (up.clip, up.length));
+                    self.full = Some(layer);
+                }
+            }
+            Request::Revive => {
+                self.dead = false;
+                self.full = None;
+                self.upper = None;
+                self.stance = Stance::Normal;
+            }
+            Request::EnterCombat => self.enter_combat(sets, lengths),
+            Request::LeaveCombat => self.leave_combat(sets, lengths),
+        }
+    }
+
+    fn pick_death(&self, sets: &Sets, on_back: bool) -> Option<String> {
+        let wanted = if on_back { "back" } else { "front" };
+        let fitting: Vec<&String> = sets.deaths.iter().filter(|d| d.contains(wanted)).collect();
+        let pool: Vec<&String> = if fitting.is_empty() {
+            sets.deaths.iter().collect()
+        } else {
+            fitting
+        };
+        if pool.is_empty() {
+            return None;
+        }
+        Some(pool[self.seed as usize % pool.len()].clone())
+    }
+
+    fn enter_combat(&mut self, sets: &Sets, lengths: &dyn Lengths) {
+        self.calm = 0.0;
+        if matches!(self.stance, Stance::Combat(_)) {
+            return;
+        }
+        self.stance = Stance::Combat(self.weapon);
+        if let Some(clip) = sets.clip(self.stance, Role::Draw)
+            && let Some(length) = lengths.length(clip)
+            && self.upper.is_none()
+        {
+            self.upper = Some(Layer::new(&ActionClip::once(clip, length)));
+        }
+    }
+
+    fn leave_combat(&mut self, sets: &Sets, lengths: &dyn Lengths) {
+        if !matches!(self.stance, Stance::Combat(_)) {
+            return;
+        }
+        if let Some(clip) = sets.clip(self.stance, Role::Sheathe)
+            && let Some(length) = lengths.length(clip)
+        {
+            self.upper = Some(Layer::new(&ActionClip::once(clip, length)));
+        }
+        self.stance = Stance::Normal;
+    }
+
+    /// Moves the driver on by `dt` seconds and returns the pose to draw.
+    pub fn step(&mut self, dt: f32, motion: Motion, sets: &Sets, lengths: &dyn Lengths) -> Pose {
+        let dt = dt.clamp(0.0, 0.25);
+        if !self.dead {
+            self.step_air(motion, sets, lengths);
+            self.step_turn(motion, sets, lengths);
+            if matches!(self.stance, Stance::Combat(_)) {
+                self.calm += dt;
+                let busy = self.full.is_some() || self.upper.is_some();
+                if self.calm >= COMBAT_LINGER && !busy {
+                    self.leave_combat(sets, lengths);
+                }
+            }
+        }
+        for slot in [&mut self.full, &mut self.upper, &mut self.turn] {
+            if let Some(layer) = slot
+                && !layer.step(dt)
+            {
+                *slot = None;
+            }
+        }
+        let locked = self.dead
+            || self
+                .full
+                .as_ref()
+                .is_some_and(|l| l.locked && l.leaving.is_none())
+            || self
+                .upper
+                .as_ref()
+                .is_some_and(|l| l.locked && l.leaving.is_none());
+        Pose {
+            stance: self.stance,
+            turn: self.turn.as_ref().map(Layer::play),
+            full: self.full.as_ref().map(Layer::play),
+            upper: self.upper.as_ref().map(Layer::play),
+            locked,
+        }
+    }
+
+    fn step_air(&mut self, motion: Motion, sets: &Sets, lengths: &dyn Lengths) {
+        let clip = |role: Role| -> Option<ActionClip> {
+            let name = sets.clip(self.stance, role)?;
+            let mut a = ActionClip::once(name, lengths.length(name)?);
+            a.full_body = true;
+            a.blend_in = Some(0.1);
+            a.blend_out = Some(0.2);
+            Some(a)
+        };
+        match (self.air, motion.grounded) {
+            (Air::Grounded, false) => {
+                let fall = (-motion.vertical_speed).max(0.0);
+                self.air = Air::Airborne { fastest_fall: fall };
+                // A jump starts going up; a walk off a ledge starts falling.
+                let role = if motion.vertical_speed > 0.5 {
+                    Role::JumpStart
+                } else {
+                    Role::Fall
+                };
+                if let Some(a) = clip(role) {
+                    self.full = Some(Layer::new(&a));
+                }
+            }
+            (Air::Airborne { fastest_fall }, false) => {
+                let fall = fastest_fall.max(-motion.vertical_speed);
+                self.air = Air::Airborne { fastest_fall: fall };
+                // After the take-off clip, hold the airborne loop.
+                let taking_off = self
+                    .full
+                    .as_ref()
+                    .is_some_and(|l| !l.looped && l.leaving.is_none() && l.time < l.length * 0.8);
+                if !taking_off {
+                    let role = if motion.vertical_speed > 0.0 {
+                        Role::JumpAir
+                    } else {
+                        Role::Fall
+                    };
+                    let wanted = sets.clip(self.stance, role).map(str::to_string);
+                    let playing = self.full.as_ref().map(|l| l.clip.clone());
+                    if wanted.is_some()
+                        && wanted != playing
+                        && let Some(mut a) = clip(role)
+                    {
+                        a.looped = true;
+                        self.full = Some(Layer::new(&a));
+                    }
+                }
+            }
+            (Air::Airborne { fastest_fall }, true) => {
+                self.air = Air::Grounded;
+                let role = if fastest_fall >= HARD_LANDING_SPEED {
+                    Role::HardLand
+                } else if motion.moving {
+                    Role::RunJumpLand
+                } else {
+                    Role::JumpLand
+                };
+                match clip(role) {
+                    Some(mut a) => {
+                        // A soft landing on the move keeps the legs going.
+                        a.full_body = role != Role::RunJumpLand;
+                        a.locked = role == Role::HardLand;
+                        if a.full_body {
+                            self.full = Some(Layer::new(&a));
+                        } else {
+                            if let Some(l) = self.full.as_mut() {
+                                l.leave();
+                            }
+                            self.upper = Some(Layer::new(&a));
+                        }
+                    }
+                    None => {
+                        if let Some(l) = self.full.as_mut() {
+                            l.leave();
+                        }
+                    }
+                }
+            }
+            (Air::Grounded, true) => {}
+        }
+    }
+
+    fn step_turn(&mut self, motion: Motion, sets: &Sets, lengths: &dyn Lengths) {
+        let standing = motion.grounded && !motion.moving && self.full.is_none();
+        let turning = motion.turn_rate.abs() > TURN_IN_PLACE_RATE;
+        if !(standing && turning) {
+            if let Some(t) = self.turn.as_mut() {
+                t.leave();
+            }
+            return;
+        }
+        let role = if motion.turn_rate > 0.0 {
+            Role::TurnLeft
+        } else {
+            Role::TurnRight
+        };
+        let Some(name) = sets.clip(self.stance, role) else {
+            return;
+        };
+        let same = self
+            .turn
+            .as_ref()
+            .is_some_and(|t| t.clip == name && t.leaving.is_none());
+        if !same && let Some(length) = lengths.length(name) {
+            let mut a = ActionClip::once(name, length);
+            a.looped = true;
+            a.blend_in = Some(0.15);
+            a.blend_out = Some(0.25);
+            self.turn = Some(Layer::new(&a));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn clips() -> BTreeSet<String> {
+        [
+            "cc_stand_idle_1",
+            "mv_walk_forward",
+            "mv_run_forward",
+            "mv_jump_start",
+            "mv_jump_mid_idle",
+            "mv_jump_end",
+            "mv_run_jump_end",
+            "mv_fall",
+            "mv_hard_land",
+            "mv_turn_left_90",
+            "mv_turn_right_90",
+            "cb_saber_normal_to_combat",
+            "cb_saber_combat_to_normal",
+            "cb_saber_idle_knight",
+            "mv_cb_walk_forward",
+            "dg_normal_1",
+            "dg_saber_crit_damage_right_1",
+            "dg_knockdown",
+            "dg_getup_back_right_1",
+            "dg_death_1",
+            "dg_death_back",
+            "dg_death_back_pose",
+            "dg_death_front_pose",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    fn lengths(_: &str) -> Option<f32> {
+        Some(1.0)
+    }
+
+    fn sets() -> Sets {
+        Sets::from_clips(&clips(), Weapon::Saber)
+    }
+
+    fn run(d: &mut Driver, seconds: f32, motion: Motion, s: &Sets) -> Pose {
+        let mut pose = d.step(0.0, motion, s, &lengths);
+        let mut t = 0.0;
+        while t < seconds {
+            pose = d.step(1.0 / 60.0, motion, s, &lengths);
+            t += 1.0 / 60.0;
+        }
+        pose
+    }
+
+    #[test]
+    fn a_jump_plays_take_off_air_and_landing() {
+        let s = sets();
+        let mut d = Driver::new(Weapon::Saber, 0);
+        let up = Motion {
+            grounded: false,
+            vertical_speed: 4.0,
+            ..Motion::default()
+        };
+        let pose = run(&mut d, 0.1, up, &s);
+        assert_eq!(pose.full.unwrap().clip, "mv_jump_start");
+        let pose = run(&mut d, 1.0, up, &s);
+        let air = pose.full.unwrap();
+        assert_eq!(air.clip, "mv_jump_mid_idle");
+        assert!(air.looped);
+        let down = Motion {
+            grounded: false,
+            vertical_speed: -3.0,
+            ..Motion::default()
+        };
+        let pose = run(&mut d, 0.3, down, &s);
+        assert_eq!(pose.full.unwrap().clip, "mv_fall");
+        let pose = run(&mut d, 0.05, Motion::default(), &s);
+        let land = pose.full.unwrap();
+        assert_eq!(land.clip, "mv_jump_end");
+        assert!(!pose.locked, "a soft landing does not lock movement");
+        let pose = run(&mut d, 2.0, Motion::default(), &s);
+        assert!(
+            pose.full.is_none(),
+            "the landing ends and the legs take over"
+        );
+    }
+
+    #[test]
+    fn a_long_fall_lands_hard_and_locks_movement() {
+        let s = sets();
+        let mut d = Driver::new(Weapon::Saber, 0);
+        let falling = Motion {
+            grounded: false,
+            vertical_speed: -12.0,
+            ..Motion::default()
+        };
+        let pose = run(&mut d, 0.5, falling, &s);
+        assert_eq!(pose.full.unwrap().clip, "mv_fall");
+        let pose = run(&mut d, 0.05, Motion::default(), &s);
+        assert_eq!(pose.full.unwrap().clip, "mv_hard_land");
+        assert!(pose.locked);
+    }
+
+    #[test]
+    fn landing_on_the_move_keeps_the_legs_running() {
+        let s = sets();
+        let mut d = Driver::new(Weapon::Saber, 0);
+        run(
+            &mut d,
+            0.3,
+            Motion {
+                grounded: false,
+                vertical_speed: -2.0,
+                moving: true,
+                ..Motion::default()
+            },
+            &s,
+        );
+        let pose = run(
+            &mut d,
+            0.05,
+            Motion {
+                moving: true,
+                ..Motion::default()
+            },
+            &s,
+        );
+        assert_eq!(pose.upper.unwrap().clip, "mv_run_jump_end");
+    }
+
+    #[test]
+    fn an_ability_draws_the_weapon_and_the_body_sheathes_it_later() {
+        let s = sets();
+        let mut d = Driver::new(Weapon::Saber, 0);
+        d.request(Request::EnterCombat, &s, &lengths);
+        let pose = run(&mut d, 0.1, Motion::default(), &s);
+        assert_eq!(pose.stance, Stance::Combat(Weapon::Saber));
+        assert_eq!(pose.upper.unwrap().clip, "cb_saber_normal_to_combat");
+        let mut swing = ActionClip::once("cb_test_swing", 1.0);
+        swing.full_body = true;
+        swing.locked = true;
+        d.request(Request::Action(swing), &s, &lengths);
+        let pose = run(&mut d, 0.3, Motion::default(), &s);
+        assert_eq!(pose.full.as_ref().unwrap().clip, "cb_test_swing");
+        assert!(pose.locked);
+        let pose = run(&mut d, COMBAT_LINGER + 2.0, Motion::default(), &s);
+        assert_eq!(pose.stance, Stance::Normal);
+        let pose = run(&mut d, 0.0, Motion::default(), &s);
+        assert!(
+            pose.upper
+                .is_none_or(|u| u.clip == "cb_saber_combat_to_normal")
+        );
+    }
+
+    #[test]
+    fn a_layer_fades_in_and_out() {
+        let s = sets();
+        let mut d = Driver::new(Weapon::Saber, 0);
+        let mut a = ActionClip::once("cb_test", 2.0);
+        a.blend_in = Some(0.5);
+        a.blend_out = Some(0.5);
+        d.request(Request::Action(a), &s, &lengths);
+        let early = run(&mut d, 0.1, Motion::default(), &s).upper.unwrap();
+        assert!(early.weight > 0.0 && early.weight < 0.5);
+        let middle = run(&mut d, 0.6, Motion::default(), &s).upper.unwrap();
+        assert_eq!(middle.weight, 1.0);
+        let late = run(&mut d, 1.1, Motion::default(), &s).upper.unwrap();
+        assert!(late.weight < 1.0);
+        assert!(run(&mut d, 1.0, Motion::default(), &s).upper.is_none());
+    }
+
+    #[test]
+    fn a_looping_cast_plays_until_it_is_stopped() {
+        let s = sets();
+        let mut d = Driver::new(Weapon::Saber, 0);
+        let mut cast = ActionClip::once("cb_test_cast_loop", 1.0);
+        cast.looped = true;
+        d.request(Request::Action(cast), &s, &lengths);
+        let pose = run(&mut d, 3.5, Motion::default(), &s);
+        let upper = pose.upper.unwrap();
+        assert_eq!(upper.weight, 1.0);
+        assert!(upper.time < 1.0, "a loop wraps its time");
+        d.request(Request::StopAction, &s, &lengths);
+        assert!(run(&mut d, 1.0, Motion::default(), &s).upper.is_none());
+    }
+
+    #[test]
+    fn a_hit_plays_a_reaction_but_never_cuts_off_an_ability() {
+        let s = sets();
+        let mut d = Driver::new(Weapon::Saber, 0);
+        d.request(Request::EnterCombat, &s, &lengths);
+        run(&mut d, 2.0, Motion::default(), &s);
+        d.request(Request::Hurt { crit: true }, &s, &lengths);
+        let pose = run(&mut d, 0.1, Motion::default(), &s);
+        assert_eq!(pose.upper.unwrap().clip, "dg_saber_crit_damage_right_1");
+        run(&mut d, 2.0, Motion::default(), &s);
+        d.request(
+            Request::Action(ActionClip::once("cb_test_swing", 1.0)),
+            &s,
+            &lengths,
+        );
+        d.request(Request::Hurt { crit: false }, &s, &lengths);
+        let pose = run(&mut d, 0.1, Motion::default(), &s);
+        assert_eq!(pose.upper.unwrap().clip, "cb_test_swing");
+    }
+
+    #[test]
+    fn a_death_plays_once_holds_and_ignores_the_rest() {
+        let s = sets();
+        let mut d = Driver::new(Weapon::Saber, 0);
+        d.request(
+            Request::Die {
+                on_back: true,
+                clip: None,
+            },
+            &s,
+            &lengths,
+        );
+        let pose = run(&mut d, 5.0, Motion::default(), &s);
+        let full = pose.full.unwrap();
+        assert_eq!(full.clip, "dg_death_back");
+        assert_eq!(full.weight, 1.0);
+        assert_eq!(full.time, 1.0, "the death holds its last frame");
+        assert!(pose.locked);
+        d.request(Request::Hurt { crit: false }, &s, &lengths);
+        d.request(Request::EnterCombat, &s, &lengths);
+        let pose = run(&mut d, 0.1, Motion::default(), &s);
+        assert!(pose.upper.is_none());
+        d.request(Request::Revive, &s, &lengths);
+        let pose = run(&mut d, 0.1, Motion::default(), &s);
+        assert!(pose.full.is_none() && !pose.locked);
+    }
+
+    #[test]
+    fn a_standing_turn_plays_the_turn_clip() {
+        let s = sets();
+        let mut d = Driver::new(Weapon::Saber, 0);
+        let turning = Motion {
+            turn_rate: 3.0,
+            ..Motion::default()
+        };
+        let pose = run(&mut d, 0.3, turning, &s);
+        assert_eq!(pose.turn.unwrap().clip, "mv_turn_left_90");
+        let pose = run(&mut d, 1.0, Motion::default(), &s);
+        assert!(pose.turn.is_none());
+        let walking = Motion {
+            turn_rate: 3.0,
+            moving: true,
+            ..Motion::default()
+        };
+        assert!(run(&mut d, 0.3, walking, &s).turn.is_none());
+    }
+
+    #[test]
+    fn a_knockdown_gets_back_up() {
+        let s = sets();
+        let mut d = Driver::new(Weapon::Saber, 0);
+        d.request(Request::KnockDown { on_back: true }, &s, &lengths);
+        let pose = run(&mut d, 0.5, Motion::default(), &s);
+        assert_eq!(pose.full.unwrap().clip, "dg_knockdown");
+        assert!(pose.locked);
+        let pose = run(&mut d, 0.7, Motion::default(), &s);
+        let full = pose.full.unwrap();
+        assert_eq!(full.clip, "dg_getup_back_right_1");
+        assert_eq!(full.weight, 1.0, "the get-up follows without a fade");
+        assert!(run(&mut d, 1.5, Motion::default(), &s).full.is_none());
+    }
+}
