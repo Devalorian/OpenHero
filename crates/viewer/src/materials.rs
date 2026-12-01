@@ -266,8 +266,10 @@ impl Library {
                     out.emissive_texture = Some(tex);
                 }
             } else if is_eye {
-                // Subtle corneal gloss for catchlights without washing out the
-                // iris or making the sclera glow.
+                // Eyeballs are always opaque in Bevy; `Eye` `.mat` files can
+                // carry alpha flags meant for the game's corneal shader, which
+                // otherwise make the eyeball semi-transparent.
+                out.alpha_mode = AlphaMode::Opaque;
                 out.clearcoat = 0.35;
                 out.clearcoat_perceptual_roughness = 0.12;
                 out.reflectance = 0.6;
