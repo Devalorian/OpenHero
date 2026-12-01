@@ -2574,16 +2574,24 @@ fn weapon_assets(
             if attachment.name != "fx_saber" && !attachment.name.starts_with("fx_saber_") {
                 continue;
             }
-            // The attachment matrix is flat and row-major. Column 1 is the
-            // emitter's local Y, and the blade grows the other way.
+            // The attachment matrix is flat and row-major. A saber's blade
+            // runs from its `fx_saber` emitter toward the matching `fx_clash`
+            // point, which settles the direction at both ends of a dualsaber.
             let matrix = attachment.matrix;
-            let axis = -Vec3::new(matrix[1], matrix[5], matrix[9]);
-            let at = Vec3::new(matrix[12], matrix[13], matrix[14]) * viewer::model::GR2_TO_METRES;
+            let from = Vec3::new(matrix[12], matrix[13], matrix[14]);
+            let suffix = attachment.name.strip_prefix("fx_saber").unwrap_or("");
+            let clash = format!("fx_clash{suffix}");
+            let axis = model
+                .attachments
+                .iter()
+                .find(|other| other.name == clash)
+                .map(|other| Vec3::new(other.matrix[12], other.matrix[13], other.matrix[14]) - from)
+                .unwrap_or_else(|| -Vec3::new(matrix[1], matrix[5], matrix[9]));
             let axis = (turn * axis).normalize_or_zero();
             if axis.length_squared() < 0.5 {
                 continue;
             }
-            let at = turn * at;
+            let at = turn * from * viewer::model::GR2_TO_METRES;
             pieces.push(OutfitPiece {
                 mesh: blade_mesh.clone(),
                 skin: None,
