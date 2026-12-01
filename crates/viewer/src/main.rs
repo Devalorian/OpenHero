@@ -4831,10 +4831,17 @@ fn animate_skinned_bodies(
         // and turn reach the cloth too. Bevy's column matrix, read as rows,
         // is the solver's row-vector matrix.
         if !body.cloth.is_empty() {
+            let cloth_physics = std::env::var("OPENHERO_CLOTH_PHYSICS")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
             let dt = time.delta_secs();
             let placed = global.to_matrix().to_cols_array_2d();
             for run in &mut body.cloth {
-                run.sim.step(world_ref, &placed, dt);
+                if cloth_physics {
+                    run.sim.step(world_ref, &placed, dt);
+                } else {
+                    run.sim.snap_to_pose(world_ref, &placed);
+                }
                 for (joint, place) in run.joints.iter().zip(run.sim.joint_places(world_ref)) {
                     if let Ok(mut transform) = transforms.get_mut(*joint) {
                         *transform = viewer::model::cloth_joint_transform(&place);

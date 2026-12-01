@@ -450,6 +450,26 @@ impl Sim {
             .collect()
     }
 
+    /// Locks every cloth particle rigidly to its parent bone's current pose
+    /// with no physics, gravity, or collision push.
+    pub fn snap_to_pose(&mut self, posed: &[Mat4], world: &Mat4) {
+        if self.pos.is_empty() {
+            return;
+        }
+        let to_model = gr2::inverse(world).unwrap_or(IDENTITY);
+        let targets: Vec<V3> = self
+            .targets(posed)
+            .iter()
+            .map(|t| point(world, t.to_array()))
+            .collect();
+        self.pos = targets.clone();
+        self.prev = targets.clone();
+        self.last = targets;
+        self.world = *world;
+        self.to_model = to_model;
+        self.started = true;
+    }
+
     /// Advances `seconds` of simulation under `posed`, a skeleton's bone
     /// places in metres (see [`crate::skin::pose_world`]), with the body
     /// placed in the world by `world` (row-vector, model to world).
