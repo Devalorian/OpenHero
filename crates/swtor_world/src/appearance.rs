@@ -68,46 +68,71 @@ pub fn head_for_record(
 /// and each entry names a melee item and a ranged item.
 const NPC_EQUIPMENT: u64 = 0x4000_0008_2de6_de61;
 const EQUIP_BODY: u64 = 0x4000_0008_2de6_de58;
+const EQUIP_MELEE: u64 = 0x4000_0009_f512_9c77;
 const EQUIP_RANGED: u64 = 0x4000_0009_f512_9c79;
 
-/// The mesh path of the ranged weapon a spawner's record gives `body_type`,
-/// read from the item its equipment entry names.
+/// The weapon meshes an equipment entry names. A record usually gives one
+/// real item and an `itm.npc.unarmed` placeholder in the other field.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WeaponMeshes {
+    pub melee: Option<String>,
+    pub ranged: Option<String>,
+}
+
+/// The weapon meshes a spawner's record gives `body_type`, read from the
+/// items its equipment entry names.
+pub fn weapon_meshes_for_spawner(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    spawner: &Spawner,
+    body_type: &str,
+) -> WeaponMeshes {
+    let Ok(records) = catalog.spawned_records(install, spawner) else {
+        return WeaponMeshes::default();
+    };
+    records
+        .iter()
+        .find_map(|(_, record)| {
+            let weapons = weapon_meshes_for_record(install, catalog, record, body_type);
+            (weapons.melee.is_some() || weapons.ranged.is_some()).then_some(weapons)
+        })
+        .unwrap_or_default()
+}
+
+/// The mesh path of the ranged weapon a spawner's record gives `body_type`.
 pub fn weapon_mesh_for_spawner(
     install: &tor_vfs::Install,
     catalog: &PrototypeCatalog,
     spawner: &Spawner,
     body_type: &str,
 ) -> Option<String> {
-    let records = catalog.spawned_records(install, spawner).ok()?;
-    records
-        .iter()
-        .find_map(|(_, record)| weapon_mesh_for_record(install, catalog, record, body_type))
+    weapon_meshes_for_spawner(install, catalog, spawner, body_type).ranged
 }
 
-/// The mesh path of the ranged weapon `body_type` wears in `record`. The
-/// record keeps one equipment entry per body type; an entry that names no
-/// matching body type still counts when nothing else names one.
-pub fn weapon_mesh_for_record(
+/// The weapon meshes `body_type` wears in `record`. The record keeps one
+/// equipment entry per body type; an entry that names no matching body type
+/// still counts when nothing else names one.
+pub fn weapon_meshes_for_record(
     install: &tor_vfs::Install,
     catalog: &PrototypeCatalog,
     record: &Fields,
     body_type: &str,
-) -> Option<String> {
-    let list = record
-        .fields
-        .iter()
-        .find(|field| field.id == NPC_EQUIPMENT)?;
-    let Value::List(entries) = &list.value else {
-        return None;
+) -> WeaponMeshes {
+    let Some(list) = record.fields.iter().find(|field| field.id == NPC_EQUIPMENT) else {
+        return WeaponMeshes::default();
     };
-    let mut first = None;
+    let Value::List(entries) = &list.value else {
+        return WeaponMeshes::default();
+    };
+    let mut matched = None;
+    let mut fallback = None;
     for entry in entries {
         let Value::Object(inner) = entry else {
             continue;
         };
-        let Some(item) = item_ref(inner, EQUIP_RANGED) else {
+        if item_ref(inner, EQUIP_MELEE).is_none() && item_ref(inner, EQUIP_RANGED).is_none() {
             continue;
-        };
+        }
         let body = inner
             .iter()
             .find(|field| field.id == EQUIP_BODY)
@@ -116,14 +141,33 @@ pub fn weapon_mesh_for_record(
                 _ => None,
             });
         if body.is_some_and(|name| name.eq_ignore_ascii_case(body_type)) {
-            return weapon_mesh_from_item(install, catalog, item);
+            matched = Some(inner);
+            break;
         }
-        first.get_or_insert(item);
+        fallback.get_or_insert(inner);
     }
-    first.and_then(|item| weapon_mesh_from_item(install, catalog, item))
+    let Some(inner) = matched.or(fallback) else {
+        return WeaponMeshes::default();
+    };
+    WeaponMeshes {
+        melee: item_ref(inner, EQUIP_MELEE)
+            .and_then(|item| weapon_mesh_from_item(install, catalog, item)),
+        ranged: item_ref(inner, EQUIP_RANGED)
+            .and_then(|item| weapon_mesh_from_item(install, catalog, item)),
+    }
 }
 
-/// The ranged item's id in an equipment entry.
+/// The mesh path of the ranged weapon `body_type` wears in `record`.
+pub fn weapon_mesh_for_record(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    record: &Fields,
+    body_type: &str,
+) -> Option<String> {
+    weapon_meshes_for_record(install, catalog, record, body_type).ranged
+}
+
+/// An item's id in an equipment entry.
 fn item_ref(fields: &[Field], id: u64) -> Option<u64> {
     fields
         .iter()

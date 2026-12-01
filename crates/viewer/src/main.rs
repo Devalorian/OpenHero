@@ -2239,7 +2239,9 @@ struct OutfitPiece {
 const SKIN_SLOTS: [&str; 2] = ["head", "hand"];
 
 /// The slots a look draws a held weapon from, when its record names one.
-const WEAPON_SLOTS: [&str; 2] = ["mainhand", "offhand"];
+/// `mainhand` and `offhand` are a look's own slots; `ranged` is the gun an
+/// equipment list names, which also hangs from the right hand.
+const WEAPON_SLOTS: [&str; 3] = ["mainhand", "offhand", "ranged"];
 
 /// A whole look read from the install, and the slots that could not be
 /// read, named rather than dropped.
@@ -2473,14 +2475,30 @@ fn outfit_assets(
     assets
 }
 
-/// Whether an `Equip Weapon` name asks for a melee weapon. The viewer draws
-/// only the ranged weapon an equipment list names, so a melee name leaves it
-/// sheathed.
-fn weapon_names_melee(name: &str) -> bool {
+/// The kind of weapon an `Equip Weapon` name asks for. A name that says
+/// neither is the actor's own weapon, which is whichever one the record gives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WeaponKind {
+    Melee,
+    Ranged,
+    Any,
+}
+
+fn weapon_kind(name: &str) -> WeaponKind {
     let lower = name.to_ascii_lowercase();
-    ["melee", "saber", "blade", "sword"]
+    if ["melee", "saber", "blade", "sword", "staff", "vibro"]
         .iter()
         .any(|word| lower.contains(word))
+    {
+        return WeaponKind::Melee;
+    }
+    if ["ranged", "rifle", "blaster", "pistol", "gun", "cannon"]
+        .iter()
+        .any(|word| lower.contains(word))
+    {
+        return WeaponKind::Ranged;
+    }
+    WeaponKind::Any
 }
 
 /// The pieces of a held weapon, read from the model its equipment item names.
@@ -2489,6 +2507,7 @@ fn weapon_names_melee(name: &str) -> bool {
 fn weapon_assets(
     install: &tor_vfs::Install,
     path: &str,
+    slot: &str,
     library: &mut viewer::materials::Library,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
@@ -2521,7 +2540,7 @@ fn weapon_assets(
         return None;
     }
     Some(OutfitPart {
-        slot: "mainhand".into(),
+        slot: slot.into(),
         pieces,
     })
 }
@@ -2636,11 +2655,13 @@ fn attach_outfit(
         .iter()
         .position(|bone| bone.name.eq_ignore_ascii_case("LeftWeapon"));
     let mut skinned = Vec::new();
-    let mut weapon_pieces = Vec::new();
+    let mut melee_pieces = Vec::new();
+    let mut ranged_pieces = Vec::new();
     let mut head_pieces = Vec::new();
     let mut helmet_pieces = Vec::new();
     for part in parts {
         let weapon = WEAPON_SLOTS.contains(&part.slot.as_str());
+        let ranged_weapon = part.slot == "ranged";
         // The `face` slot is the helmet or mask a look wears: its models are
         // named `face_gehelmet…`, `face_bhhelmet…` and the like, while the
         // `head` slot is the face underneath.
@@ -2651,7 +2672,11 @@ fn attach_outfit(
                 .spawn((Mesh3d(piece.mesh), MeshMaterial3d(piece.material)))
                 .id();
             if weapon {
-                weapon_pieces.push(drawn);
+                if ranged_weapon {
+                    ranged_pieces.push(drawn);
+                } else {
+                    melee_pieces.push(drawn);
+                }
             }
             if is_helmet {
                 helmet_pieces.push(drawn);
@@ -2671,7 +2696,7 @@ fn attach_outfit(
                 // part, and on the root otherwise.
                 None => {
                     let parent = match part.slot.as_str() {
-                        "mainhand" => right_weapon.map(|i| joints[i]),
+                        "mainhand" | "ranged" => right_weapon.map(|i| joints[i]),
                         "offhand" => left_weapon.map(|i| joints[i]),
                         slot if is_head_part(slot) => head.map(|i| joints[i]),
                         _ => None,
@@ -2680,6 +2705,14 @@ fn attach_outfit(
                     commands.entity(parent).add_child(drawn);
                 }
             }
+        }
+    }
+    // A record that names both keeps the melee weapon in hand and the gun
+    // holstered until a cutscene asks for it.
+    let melee_in_hand = !melee_pieces.is_empty();
+    for piece in &ranged_pieces {
+        if melee_in_hand {
+            commands.entity(*piece).insert(Visibility::Hidden);
         }
     }
     commands.entity(root).insert(SkinnedBody {
@@ -2693,7 +2726,8 @@ fn attach_outfit(
         phase: 0.0,
         aim: 0.0,
         cutscene_anim: CutsceneAnim::default(),
-        weapon_pieces,
+        melee_pieces,
+        ranged_pieces,
         weapon_drawn: true,
         head_pieces,
         helmet_pieces,
@@ -2779,12 +2813,16 @@ fn dress_area_npc(
     let mut assets = outfit_assets(
         install, &outfit, &set, skin, &dyes, &face, library, meshes, materials, images,
     );
-    if let Some(path) =
-        viewer::appearance::weapon_mesh_for_spawner(install, catalog, spawner, &outfit.body_type)
-    {
-        if let Some(part) = weapon_assets(install, &path, library, meshes, materials, images) {
+    let weapons =
+        viewer::appearance::weapon_meshes_for_spawner(install, catalog, spawner, &outfit.body_type);
+    for (slot, path) in [("mainhand", weapons.melee), ("ranged", weapons.ranged)] {
+        let Some(path) = path else {
+            continue;
+        };
+        if let Some(part) = weapon_assets(install, &path, slot, library, meshes, materials, images)
+        {
             game.log.push(format!(
-                "look {}: weapon {}",
+                "look {}: {slot} weapon {}",
                 spawner.name,
                 file_name(&path)
             ));
@@ -2908,15 +2946,28 @@ fn dress_player(
     let mut assets = outfit_assets(
         install, &outfit, &set, skin, &dyes, &face, library, meshes, materials, images,
     );
-    let weapon = catalog
+    let weapons = catalog
         .fields_by_name(install, name)
         .ok()
-        .and_then(|record| {
-            viewer::appearance::weapon_mesh_for_record(install, catalog, &record, &outfit.body_type)
-        });
-    if let Some(path) = weapon {
-        if let Some(part) = weapon_assets(install, &path, library, meshes, materials, images) {
-            say(game, format!("player {name}: weapon {}", file_name(&path)));
+        .map(|record| {
+            viewer::appearance::weapon_meshes_for_record(
+                install,
+                catalog,
+                &record,
+                &outfit.body_type,
+            )
+        })
+        .unwrap_or_default();
+    for (slot, path) in [("mainhand", weapons.melee), ("ranged", weapons.ranged)] {
+        let Some(path) = path else {
+            continue;
+        };
+        if let Some(part) = weapon_assets(install, &path, slot, library, meshes, materials, images)
+        {
+            say(
+                game,
+                format!("player {name}: {slot} weapon {}", file_name(&path)),
+            );
             assets.parts.push(part);
         }
     }
@@ -3993,8 +4044,10 @@ struct SkinnedBody {
     aim: f32,
     /// Active cutscene posture, crossfading gestures, and queued clips.
     cutscene_anim: CutsceneAnim,
-    /// The pieces the look draws for a held weapon (`mainhand`, `offhand`).
-    weapon_pieces: Vec<Entity>,
+    /// The pieces the look draws for a melee weapon (`mainhand`, `offhand`).
+    melee_pieces: Vec<Entity>,
+    /// The pieces the look draws for the ranged weapon a record names.
+    ranged_pieces: Vec<Entity>,
     /// Whether a cutscene asks for those pieces to be shown.
     weapon_drawn: bool,
     /// The pieces the look draws for its head (the `head` slot).
@@ -6935,8 +6988,17 @@ fn restore_cutscene(
         body.look_at_target = None;
         body.weapon_drawn = true;
         body.helmet_hidden = false;
-        for piece in &body.weapon_pieces {
+        // The record's melee weapon is the one in hand after a conversation.
+        let melee = !body.melee_pieces.is_empty();
+        for piece in &body.melee_pieces {
             commands.entity(*piece).insert(Visibility::Inherited);
+        }
+        for piece in &body.ranged_pieces {
+            commands.entity(*piece).insert(if melee {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            });
         }
         for piece in &body.helmet_pieces {
             commands.entity(*piece).insert(Visibility::Inherited);
@@ -7395,26 +7457,42 @@ fn film(
                             (true, "its weapon".to_string())
                         }
                     };
-                    // The viewer draws the ranged weapon a record names, so
-                    // a melee name leaves that gun in its holster.
-                    let drawn = drawn && !weapon_names_melee(&name);
+                    // A record can name a melee item and a ranged item. The
+                    // action chooses which one is in hand.
+                    let (show_melee, show_ranged) = if !drawn {
+                        (false, false)
+                    } else {
+                        match weapon_kind(&name) {
+                            WeaponKind::Melee => (true, false),
+                            WeaponKind::Ranged => (false, true),
+                            // A bare `true` draws whichever the record gives,
+                            // and the melee item wins when it gives both.
+                            WeaponKind::Any => {
+                                let melee = !body.melee_pieces.is_empty();
+                                (melee, !melee)
+                            }
+                        }
+                    };
                     let changed = body.weapon_drawn != drawn;
                     body.weapon_drawn = drawn;
-                    for piece in &body.weapon_pieces {
-                        commands.entity(*piece).insert(if drawn {
+                    for piece in &body.melee_pieces {
+                        commands.entity(*piece).insert(if show_melee {
                             Visibility::Inherited
                         } else {
                             Visibility::Hidden
                         });
                     }
-                    let msg = format!(
-                        "cutscene weapon: {who} -> {name} ({} piece{}{})",
-                        body.weapon_pieces.len(),
-                        if body.weapon_pieces.len() == 1 {
-                            ""
+                    for piece in &body.ranged_pieces {
+                        commands.entity(*piece).insert(if show_ranged {
+                            Visibility::Inherited
                         } else {
-                            "s"
-                        },
+                            Visibility::Hidden
+                        });
+                    }
+                    let count = body.melee_pieces.len() + body.ranged_pieces.len();
+                    let msg = format!(
+                        "cutscene weapon: {who} -> {name} ({count} piece{}{})",
+                        if count == 1 { "" } else { "s" },
                         if changed { "" } else { ", already so" }
                     );
                     println!("{msg}");
