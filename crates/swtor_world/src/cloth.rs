@@ -82,6 +82,9 @@ pub struct Cloth {
     pub gravity: f32,
     /// The file's drag number, kept as it is.
     pub drag: f32,
+    /// True when the cloth is anchored to the head or neck (hair, lekku,
+    /// tendrils) rather than the torso or hips.
+    pub is_hair: bool,
 }
 
 /// A point under a row-vector matrix, in metres.
@@ -115,6 +118,8 @@ const BODY: &[(&str, &str, f32)] = &[
     ("Chest1", "Neck", 0.12),
     ("Neck", "Head", 0.05),
     ("Head", "Head", 0.09),
+    ("Neck", "LeftShoulder", 0.065),
+    ("Neck", "RightShoulder", 0.065),
     ("LeftHip", "LeftKnee", 0.075),
     ("LeftKnee", "LeftAnkle", 0.055),
     ("RightHip", "RightKnee", 0.075),
@@ -284,12 +289,22 @@ pub fn bind(file: &clo::Cloth, skeleton: &gr2::Model) -> Result<Cloth, String> {
         });
     }
 
+    let head_or_neck = bones
+        .iter()
+        .filter(|b| {
+            let name = skeleton.skeleton[b.parent].name.as_str();
+            name.eq_ignore_ascii_case("Head") || name.eq_ignore_ascii_case("Neck")
+        })
+        .count();
+    let is_hair = !bones.is_empty() && head_or_neck * 2 >= bones.len();
+
     Ok(Cloth {
         bones,
         links,
         capsules,
         gravity: V3::from_array(file.gravity).length(),
         drag: file.drag,
+        is_hair,
     })
 }
 
@@ -354,6 +369,18 @@ pub struct Sim {
 impl Sim {
     pub fn new(cloth: Cloth) -> Sim {
         let pos: Vec<V3> = cloth.bones.iter().map(|b| V3::from_array(b.rest)).collect();
+        let (spring, damping, max_lag) = if cloth.is_hair {
+            // Hair is sculpted in its resting drape, so it holds its shape
+            // more firmly, settles smoothly, and caps lag tightly so fast
+            // head turns or cutscene cuts never stretch it across the face.
+            (260.0, 26.0, 0.25)
+        } else {
+            // A cape's or a skirt's most of a metre from its parent comes back
+            // to its place in about half a second, with one small overshoot:
+            // a natural turn of about 14 rad/s and a little under critical
+            // damping. The game's own numbers are not in the install.
+            (200.0, 20.0, 1.0)
+        };
         Sim {
             prev: pos.clone(),
             pos,
@@ -362,15 +389,11 @@ impl Sim {
             to_model: IDENTITY,
             started: false,
             last: Vec::new(),
-            // A cape's or a hair's most of a metre from its parent comes back
-            // to its place in about half a second, with one small overshoot:
-            // a natural turn of about 14 rad/s and a little under critical
-            // damping. The game's own numbers are not in the install.
-            spring: 200.0,
-            damping: 20.0,
+            spring,
+            damping,
             passes: 4,
             max_step: 1.0 / 120.0,
-            max_lag: 1.0,
+            max_lag,
         }
     }
 
@@ -465,7 +488,8 @@ impl Sim {
         let total = seconds.min(0.1);
         let count = (total / self.max_step).ceil().max(1.0) as usize;
         let dt = total / count as f32;
-        let keep = (-self.damping * dt).exp();
+        let effective_damping = self.damping + self.cloth.drag.max(0.0);
+        let keep = (-effective_damping * dt).exp();
         let fall = V3::new(0.0, -self.cloth.gravity, 0.0);
         let old_targets = if self.last.len() == targets.len() {
             self.last.clone()
@@ -487,7 +511,12 @@ impl Sim {
                 let velocity = target_move + (own - target_move) * keep;
                 self.prev[i] = p;
                 let hold = self.cloth.bones[i].hold;
-                let pull = (target - p) * (self.spring * hold) + fall;
+                let gravity_pull = if self.cloth.is_hair {
+                    fall * ((1.0 - hold) * 0.35).max(0.08)
+                } else {
+                    fall
+                };
+                let pull = (target - p) * (self.spring * hold) + gravity_pull;
                 let mut next = p + velocity + pull * (dt * dt);
                 let lag = next - target;
                 if lag.length() > self.max_lag {
@@ -743,5 +772,39 @@ mod tests {
         let fast = run(24);
         let slow = run(4);
         assert!((fast - slow).length() < 0.01, "{fast:?} {slow:?}");
+    }
+
+    #[test]
+    fn head_anchored_cloth_is_detected_as_hair_with_tight_lag() {
+        let (file, skeleton) = cloth();
+        let bound = bind(&file, &skeleton).unwrap();
+        assert!(
+            bound.is_hair,
+            "Head-anchored cloth should be detected as hair"
+        );
+        let sim = Sim::new(bound);
+        assert!(sim.spring > 200.0);
+        assert!(sim.max_lag <= 0.25);
+    }
+
+    #[test]
+    fn hair_sags_less_at_rest_than_a_cape() {
+        let (file, skeleton) = cloth();
+        let rest = rest_world(&skeleton);
+        let mut hair_sim = Sim::new(bind(&file, &skeleton).unwrap());
+        let mut cape_cloth = bind(&file, &skeleton).unwrap();
+        cape_cloth.is_hair = false;
+        let mut cape_sim = Sim::new(cape_cloth);
+        for _ in 0..60 {
+            hair_sim.step(&rest, &IDENTITY, 1.0 / 60.0);
+            cape_sim.step(&rest, &IDENTITY, 1.0 / 60.0);
+        }
+        let rest_y = hair_sim.cloth.bones[0].rest[1];
+        let hair_sag = rest_y - hair_sim.pos[0].y;
+        let cape_sag = rest_y - cape_sim.pos[0].y;
+        assert!(
+            hair_sag < cape_sag * 0.5,
+            "hair sag {hair_sag} should be much smaller than cape sag {cape_sag}"
+        );
     }
 }

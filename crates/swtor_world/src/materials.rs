@@ -216,7 +216,7 @@ pub fn tinted_hair(map: &Decoded, colour: [u8; 3]) -> Decoded {
         let mean = ((sum / count.max(1) as f64) as f32).max(0.0001);
         let tint = colour.map(to_linear);
         for pixel in rgba.as_chunks_mut::<4>().0.iter_mut().take(texels) {
-            let gain = (luma(pixel) / mean).clamp(0.25, 1.4) * HAIR_BODY;
+            let gain = (luma(pixel) / mean).clamp(0.22, 1.65) * HAIR_BODY;
             for axis in 0..3 {
                 pixel[axis] = to_srgb(tint[axis] * gain);
             }
@@ -313,12 +313,50 @@ impl Surface {
 
 /// A material the library resolved: the pixels the viewer would upload, and
 /// the look they are drawn with.
+/// Character shader family read from a `.mat` file's `<Derived>` element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShaderKind {
+    Hair,
+    Skin,
+    Eye,
+    #[default]
+    Other,
+}
+
+/// Shader parameters read from `SkinB` and `HairC` `.mat` files.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterParams {
+    /// `SkinB` `FleshBrightness` scalar (defaults to 0.1).
+    pub flesh_brightness: f32,
+    /// `SkinB` `FlushTone` RGB tint (defaults to warm flesh `[0.85, 0.35, 0.25]`).
+    pub flush_tone: [f32; 3],
+    /// `HairC` `RimWidth` scalar (defaults to 1.5).
+    pub rim_width: f32,
+    /// `HairC` `RimStrength` scalar (defaults to 0.5).
+    pub rim_strength: f32,
+}
+
+impl Default for CharacterParams {
+    fn default() -> Self {
+        Self {
+            flesh_brightness: 0.1,
+            flush_tone: [0.85, 0.35, 0.25],
+            rim_width: 1.5,
+            rim_strength: 0.5,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Resolved {
     /// The `.mat`'s install path.
     pub path: String,
     /// The cap its maps were decoded at.
     pub cap: u32,
+    /// Character shader family from `<Derived>` (`HairC`, `SkinB`, `Eye`, or other).
+    pub shader: ShaderKind,
+    /// `SkinB` and `HairC` parameters from the `.mat` file.
+    pub character: CharacterParams,
     /// Its colour map, with the game's opacity already taken from the
     /// rotation map when the material is tested or blended.
     pub diffuse: Option<Arc<Decoded>>,
@@ -620,9 +658,29 @@ impl Library {
         } else {
             alpha(&look)
         };
+        let shader = if material.is(&["HairC"]) {
+            ShaderKind::Hair
+        } else if material.is(&["SkinB"]) {
+            ShaderKind::Skin
+        } else if material.is(&["Eye"]) {
+            ShaderKind::Eye
+        } else {
+            ShaderKind::Other
+        };
+        let flush = material
+            .vector::<3>("FlushTone", 0.0)
+            .unwrap_or([0.85, 0.35, 0.25]);
+        let character = CharacterParams {
+            flesh_brightness: material.float("FleshBrightness").unwrap_or(0.1),
+            flush_tone: flush,
+            rim_width: material.float("RimWidth").unwrap_or(1.5),
+            rim_strength: material.float("RimStrength").unwrap_or(0.5),
+        };
         Some(Arc::new(Resolved {
             path: path.to_string(),
             cap: max_side,
+            shader,
+            character,
             diffuse,
             roughness,
             normal,
@@ -1481,5 +1539,35 @@ mod tests {
         let rough = material.roughness.as_ref().expect("gloss is roughness");
         assert_eq!(rough.rgba[1], 255, "no gloss is fully rough");
         assert_eq!(library.textures_read, 2);
+    }
+
+    #[test]
+    fn character_shader_kind_and_params_are_read_from_mat() {
+        let hair_mat = r#"<Material><Derived>HairC</Derived><AlphaMode>None</AlphaMode>
+            <input><semantic>RimWidth</semantic><type>float</type><value>2.0</value></input>
+            <input><semantic>RimStrength</semantic><type>float</type><value>0.8</value></input>
+        </Material>"#;
+        let skin_mat = r#"<Material><Derived>SkinB</Derived><AlphaMode>None</AlphaMode>
+            <input><semantic>FleshBrightness</semantic><type>float</type><value>0.14</value></input>
+            <input><semantic>FlushTone</semantic><type>vector3</type><value>0.9,0.3,0.2</value></input>
+        </Material>"#;
+        let eye_mat = r#"<Material><Derived>Eye</Derived><AlphaMode>None</AlphaMode></Material>"#;
+        let files = Map::new()
+            .file("resources/art/hair.mat", hair_mat)
+            .file("resources/art/skin.mat", skin_mat)
+            .file("resources/art/eye.mat", eye_mat);
+        let mut library = Library::default();
+        let hair = library.named(&files, r"\art\hair").unwrap();
+        assert_eq!(hair.shader, ShaderKind::Hair);
+        assert!((hair.character.rim_width - 2.0).abs() < 1e-4);
+        assert!((hair.character.rim_strength - 0.8).abs() < 1e-4);
+
+        let skin = library.named(&files, r"\art\skin").unwrap();
+        assert_eq!(skin.shader, ShaderKind::Skin);
+        assert!((skin.character.flesh_brightness - 0.14).abs() < 1e-4);
+        assert!((skin.character.flush_tone[0] - 0.9).abs() < 1e-4);
+
+        let eye = library.named(&files, r"\art\eye").unwrap();
+        assert_eq!(eye.shader, ShaderKind::Eye);
     }
 }

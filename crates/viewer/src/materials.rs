@@ -25,13 +25,56 @@ use tor_vfs::Install;
 pub use swtor_world::appearance::FaceLayers;
 pub use swtor_world::materials::{Dye, HEAD_MAX_SIDE, PROP_MAX_SIDE, TEXEL_BUDGET, surface};
 
-/// The light a skin adds to itself, standing in for what real flesh
-/// scatters: the game's `SkinB` shader has a `FleshBrightness` term and a
-/// `FlushTone`, and without one a face in a blue-lit room reads as grey
-/// plastic. The colour is warm because light scattered through flesh comes
-/// back red, and the amount is small enough to leave the room's own light
-/// in charge.
-const SKIN_SCATTER: LinearRgba = LinearRgba::new(0.09, 0.045, 0.037, 1.0);
+/// Computes the subsurface scatter emission for a `SkinB` material from its
+/// `.mat` parameters (`FleshBrightness` and `FlushTone`) and the character's
+/// skin colour. Blending `FlushTone` with the character's own skin tone keeps
+/// human and Sith Pureblood faces warm in blue room lighting without tinting
+/// blue- or green-skinned species orange.
+fn skin_scatter_emissive(
+    params: &swtor_world::materials::CharacterParams,
+    skin_rgb: Option<[u8; 3]>,
+) -> LinearRgba {
+    let strength = params.flesh_brightness.clamp(0.03, 0.25);
+    let [fr, fg, fb] = params.flush_tone;
+    let (r, g, b) = if let Some([sr, sg, sb]) = skin_rgb {
+        let lr = (sr as f32 / 255.0).powf(2.2);
+        let lg = (sg as f32 / 255.0).powf(2.2);
+        let lb = (sb as f32 / 255.0).powf(2.2);
+        (
+            fr * 0.65 + lr * 0.35,
+            fg * 0.65 + lg * 0.35,
+            fb * 0.65 + lb * 0.35,
+        )
+    } else {
+        (fr, fg, fb)
+    };
+    LinearRgba::new(r * strength, g * strength, b * strength, 1.0)
+}
+
+/// Computes the subtle self-illumination for an `Eye` material. Normal eyes
+/// get a small lift so the iris stays readable under brow shadow; vivid
+/// high-saturation warm eyes (such as Sith Pureblood red or yellow eyes) get
+/// a stronger glow.
+fn eye_emissive(dye: Option<Dye>) -> LinearRgba {
+    if let Some((rgb, _)) = dye {
+        let r = rgb[0] as f32 / 255.0;
+        let g = rgb[1] as f32 / 255.0;
+        let b = rgb[2] as f32 / 255.0;
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let sat = if max_c > 0.01 {
+            (max_c - min_c) / max_c
+        } else {
+            0.0
+        };
+        // High-saturation warm irises (red, orange, yellow) glow like Sith eyes.
+        if sat > 0.72 && r > 0.55 && r > b * 2.0 {
+            let glow = 0.85 * sat;
+            return LinearRgba::new(r * glow, g * glow, b * glow, 1.0);
+        }
+    }
+    LinearRgba::new(0.08, 0.08, 0.08, 1.0)
+}
 
 /// The handles one run has made: each material and each image once, by the
 /// file and cap it came from.
@@ -180,11 +223,15 @@ impl Library {
                 fog_enabled: !resolved.skydome,
                 ..default()
             };
+            let is_hair = resolved.shader == swtor_world::materials::ShaderKind::Hair
+                || path.to_ascii_lowercase().contains("/hair_");
+            let is_skin = resolved.shader == swtor_world::materials::ShaderKind::Skin;
+            let is_eye = resolved.shader == swtor_world::materials::ShaderKind::Eye;
             if let Some(diffuse) = &resolved.diffuse {
                 let handle = match skin {
                     // A head's colour map is painted in one neutral tone and
                     // the game paints the character's skin over it.
-                    Some(colour) if path.to_ascii_lowercase().contains("/hair_") => {
+                    Some(colour) if is_hair => {
                         let tinted = swtor_world::materials::tinted_hair(diffuse, colour);
                         image(&tinted, images, false)
                     }
@@ -206,13 +253,11 @@ impl Library {
                             );
                         }
                         // The game's skin shader scatters light through the
-                        // flesh, so a face in a coloured room still reads as
-                        // skin. A little of the painted skin is added as warm
-                        // emission to stand in for that, as the scene's teal
-                        // lamps would otherwise turn it green. The glow uses
-                        // the painted map, so brows and makeup stay dark.
+                        // flesh using `FleshBrightness` and `FlushTone`. The
+                        // glow uses the painted map, so brows and makeup stay
+                        // dark.
                         let handle = image(&tinted, images, false);
-                        out.emissive = SKIN_SCATTER;
+                        out.emissive = skin_scatter_emissive(&resolved.character, Some(colour));
                         out.emissive_texture = Some(handle.clone());
                         handle
                     }
@@ -223,14 +268,44 @@ impl Library {
             if out.base_color_texture.is_none() {
                 out.base_color = Color::srgb(0.7, 0.7, 0.72);
             }
-            // Hair catches a sheen along its strands that a plain diffuse
-            // surface does not, and the game's `HairC` shader carries a rim
-            // and a specular for it (`RimWidth`, `RimStrength`). A little
-            // clearcoat stands in for both, brightening the grazing edges of
-            // a lock the way the reference art does.
-            if path.to_ascii_lowercase().contains("/hair_") {
-                out.clearcoat = 0.4;
-                out.clearcoat_perceptual_roughness = 0.5;
+            if is_hair {
+                // `HairC` carries `RimWidth` and `RimStrength` for its strand
+                // sheen. Anisotropy + clearcoat give the characteristic band
+                // highlight across hair strands, and double-sided rendering
+                // keeps thin hair card tips visible from every angle.
+                let rim = resolved.character.rim_strength.clamp(0.25, 2.0);
+                out.clearcoat = (0.35 * rim).clamp(0.2, 0.7);
+                out.clearcoat_perceptual_roughness = 0.42;
+                out.anisotropy_strength = 0.65;
+                out.anisotropy_rotation = 0.0;
+                out.reflectance = 0.35;
+                out.double_sided = true;
+            } else if is_skin || (skin.is_some() && !is_eye) {
+                // Real skin has a lower dielectric F0 than plastic (~0.028)
+                // and a soft oil sheen that catches highlights on the nose
+                // bridge, cheekbones, brow ridges and lips.
+                out.reflectance = 0.35;
+                out.clearcoat = 0.12;
+                out.clearcoat_perceptual_roughness = 0.45;
+                if out.emissive_texture.is_none()
+                    && let Some(tex) = out.base_color_texture.clone()
+                {
+                    out.emissive = skin_scatter_emissive(&resolved.character, skin);
+                    out.emissive_texture = Some(tex);
+                }
+            } else if is_eye {
+                // Wet cornea clearcoat for crisp specular catchlights, plus
+                // subtle iris lift (or Sith glow for saturated warm eyes).
+                out.clearcoat = 1.0;
+                out.clearcoat_perceptual_roughness = 0.04;
+                out.reflectance = 0.65;
+                if resolved.roughness.is_none() {
+                    out.perceptual_roughness = 0.15;
+                }
+                if let Some(tex) = out.base_color_texture.clone() {
+                    out.emissive = eye_emissive(dye);
+                    out.emissive_texture = Some(tex);
+                }
             }
             if let Some(roughness) = &resolved.roughness {
                 out.metallic_roughness_texture = Some(self.image(roughness, images, true));
@@ -315,4 +390,38 @@ fn image(decoded: &Decoded, images: &mut Assets<Image>, linear: bool) -> Handle<
         ..default()
     });
     images.add(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swtor_world::materials::CharacterParams;
+
+    #[test]
+    fn normal_eyes_get_subtle_lift_and_sith_red_eyes_glow() {
+        let blue = eye_emissive(Some(([103, 136, 137], [0, 0, 0])));
+        assert!((blue.red - 0.08).abs() < 1e-4);
+        let sith_red = eye_emissive(Some(([240, 25, 15], [0, 0, 0])));
+        assert!(
+            sith_red.red > 0.6,
+            "saturated red eyes should glow: {sith_red:?}"
+        );
+        assert!(sith_red.red > sith_red.blue * 4.0);
+    }
+
+    #[test]
+    fn skin_scatter_respects_flesh_brightness_and_skin_tone() {
+        let params = CharacterParams {
+            flesh_brightness: 0.12,
+            flush_tone: [0.85, 0.35, 0.25],
+            ..CharacterParams::default()
+        };
+        let human = skin_scatter_emissive(&params, Some([220, 175, 150]));
+        let chiss = skin_scatter_emissive(&params, Some([60, 110, 190]));
+        assert!(human.red > human.blue);
+        assert!(
+            chiss.blue > human.blue,
+            "blue skin should shift scatter toward blue: chiss={chiss:?} human={human:?}"
+        );
+    }
 }
