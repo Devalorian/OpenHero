@@ -269,9 +269,16 @@ impl Library {
                 // Eyeballs are dielectric, never metallic; `UsesReflection` on
                 // an `Eye` `.mat` is for corneal reflection, not metal, and
                 // setting `metallic = 1.0` turns the white sclera black.
+                // A neutral emissive lift from the eye's own texture keeps the
+                // sclera white and the iris readable in deep eye-socket shadow
+                // while keeping the black pupil dark.
                 out.alpha_mode = AlphaMode::Opaque;
                 out.metallic = 0.0;
                 out.perceptual_roughness = 0.25;
+                if let Some(tex) = out.base_color_texture.clone() {
+                    out.emissive = LinearRgba::rgb(0.28, 0.28, 0.28);
+                    out.emissive_texture = Some(tex);
+                }
             }
             if let Some(roughness) = &resolved.roughness {
                 out.metallic_roughness_texture = Some(self.image(roughness, images, true));
