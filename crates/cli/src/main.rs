@@ -1263,54 +1263,6 @@ fn main() {
                 flag("--weapon"),
             );
         }
-        Some("plays") => {
-            let spec = args.get(1).unwrap_or_else(|| usage());
-            plays(&open(flag("--names")), spec, flag("--weapon"));
-        }
-        Some("motions") => {
-            motions(
-                &open(flag("--names")),
-                args.iter().any(|a| a == "--json"),
-                args.iter().any(|a| a == "--all"),
-            );
-        }
-        Some("clips") => {
-            let install = open(flag("--names"));
-            if let Some(needle) = flag("--grep") {
-                let needle = needle.as_bytes();
-                for hash in install.sweep_order() {
-                    let Some(Ok(bytes)) = install.read_hash(hash) else {
-                        continue;
-                    };
-                    if bytes.len() > 64 << 20 {
-                        continue;
-                    }
-                    if bytes.windows(needle.len()).any(|w| w == needle) {
-                        let magic: String = bytes
-                            .iter()
-                            .take(4)
-                            .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
-                            .collect();
-                        println!("{hash:016x} {} {magic}", bytes.len());
-                    }
-                }
-            } else if args.iter().any(|a| a == "--amx") {
-                for hash in install.sweep_order() {
-                    let is_list = matches!(install.read_hash_prefix(hash, 4), Some(Ok(m)) if m.as_ref() == fmt_swtor::amx::MAGIC);
-                    if !is_list {
-                        continue;
-                    }
-                    let Some(Ok(bytes)) = install.read_hash(hash) else {
-                        continue;
-                    };
-                    let list = fmt_swtor::amx::clips(&bytes).unwrap_or_default();
-                    let folder = list.first().map(|c| c.folder.clone()).unwrap_or_default();
-                    println!("{hash:016x} {} {} {folder}", bytes.len(), list.len());
-                }
-            } else {
-                print!("{}", swtor_world::clips::game_clip_names(&install));
-            }
-        }
         Some("scan") => {
             scan(&open(flag("--names")));
         }

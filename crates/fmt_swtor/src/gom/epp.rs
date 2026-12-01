@@ -125,7 +125,7 @@ fn key(v: &Value) -> Option<i64> {
     }
 }
 
-fn map_get<'a>(fields: &'a [Field], id: u64, k: i64) -> Option<&'a Value> {
+fn map_get(fields: &[Field], id: u64, k: i64) -> Option<&Value> {
     match field(fields, id) {
         Some(Value::Map(entries)) => entries
             .iter()
