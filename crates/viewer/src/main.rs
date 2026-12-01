@@ -4205,6 +4205,7 @@ fn animate_skinned_bodies(
         Option<&Body>,
         &Visibility,
         &Transform,
+        &GlobalTransform,
     )>,
     mut transforms: Query<&mut Transform, Without<SkinnedBody>>,
 ) {
@@ -4216,7 +4217,7 @@ fn animate_skinned_bodies(
     let mut actor_positions: std::collections::HashMap<Entity, Vec3> =
         std::collections::HashMap::new();
     let mut player_entity: Option<Entity> = None;
-    for (entity, _, sim, visibility, transform) in bodies.iter() {
+    for (entity, _, sim, visibility, transform, _) in bodies.iter() {
         if matches!(*visibility, Visibility::Hidden) {
             continue;
         }
@@ -4248,7 +4249,7 @@ fn animate_skinned_bodies(
         Vec<Transform>,
         Vec<fmt_swtor::gr2::Mat4>,
     )> = Vec::new();
-    for (entity, mut body, sim, visibility, transform) in &mut bodies {
+    for (entity, mut body, sim, visibility, transform, global) in &mut bodies {
         // A hidden test body waits its turn; posing it would only cost time.
         if matches!(*visibility, Visibility::Hidden) {
             continue;
@@ -4405,12 +4406,15 @@ fn animate_skinned_bodies(
             }
         }
         // Hair and skirts hang from the same pose: each particle's joint is
-        // placed where its simulation put it, and turned as its parent bone
-        // turned.
+        // placed where its simulation put it, and turned toward where it
+        // hangs. The simulation runs in the world, so the body's own walk
+        // and turn reach the cloth too. Bevy's column matrix, read as rows,
+        // is the solver's row-vector matrix.
         if !body.cloth.is_empty() {
             let dt = time.delta_secs();
+            let placed = global.to_matrix().to_cols_array_2d();
             for run in &mut body.cloth {
-                run.sim.step(world_ref, dt);
+                run.sim.step(world_ref, &placed, dt);
                 for (joint, place) in run.joints.iter().zip(run.sim.joint_places(world_ref)) {
                     if let Ok(mut transform) = transforms.get_mut(*joint) {
                         *transform = viewer::model::cloth_joint_transform(&place);

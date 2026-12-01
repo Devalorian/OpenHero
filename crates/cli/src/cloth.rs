@@ -181,6 +181,8 @@ pub fn show(install: &Install, ask: &Ask) {
     let run_to = 2.0f32.max(ask.seconds);
     let samples = [0.05f32, 0.1, 0.2, 0.4, 0.8, 1.2];
     let mut sim = solver::Sim::new(bound.clone());
+    // The first step places the cloth on the resting body.
+    sim.step(&rest, &solver::IDENTITY, 1e-4);
     let start: Vec<V3> = sim.pos.clone();
     let mut moved = 0.0f32;
     let mut report = Vec::new();
@@ -188,7 +190,7 @@ pub fn show(install: &Install, ask: &Ask) {
     let mut done = 0.0f32;
     while done + 1e-4 < run_to {
         let dt = 0.008f32.min(run_to - done);
-        sim.step(&posed, dt);
+        sim.step(&posed, &solver::IDENTITY, dt);
         done += dt;
         let most = sim
             .pos
@@ -204,12 +206,13 @@ pub fn show(install: &Install, ask: &Ask) {
     }
     let end = sim.pos.clone();
     let mut sim = solver::Sim::new(bound);
+    sim.step(&rest, &solver::IDENTITY, 1e-4);
     let mut settled = None;
     let mut calm = 0.0f32;
     let mut done = 0.0f32;
     while done + 1e-4 < run_to {
         let dt = 0.008f32.min(run_to - done);
-        sim.step(&posed, dt);
+        sim.step(&posed, &solver::IDENTITY, dt);
         done += dt;
         let off = sim
             .pos
