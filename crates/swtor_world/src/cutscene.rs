@@ -239,13 +239,10 @@ impl WorldStage {
         let angles = mark.angles.unwrap_or([0.0; 3]);
         let local_rot = placement_turn(angles);
         let rotation = turn_product(self.rotation, local_rot).normalized();
-        // Stage camera marks store half vertical FOV in degrees (typically
-        // 12..28, giving 24..56 degrees full vertical FOV; verified on
-        // `pc_npccc_i_frame:CAM1` and `ship_droid_intro:CAM3`).
-        let fov_degrees = mark
-            .field_of_view
-            .map_or(36.0, |half| half * 2.0)
-            .clamp(16.0, 80.0);
+        // Stage camera marks store full vertical FOV in degrees (verified
+        // frame-by-frame against C2-N2's live cutscene: CAM2=17.6, CAM3=19.2,
+        // CAM6=14.8, galaxy_map:CAM3=16.4, captains_locker:CAM2=25.0).
+        let fov_degrees = mark.field_of_view.unwrap_or(25.0).clamp(12.0, 75.0);
         Some(CameraShot {
             eye,
             rotation,
@@ -289,9 +286,17 @@ pub fn auto_camera_shot(
     } else {
         (subject.facing[0], subject.facing[2])
     };
-    // Right of `forward` in Y-up right-handed coordinates: forward x Y = (-fz, 0, fx).
-    let side = if reverse_side { -1.0 } else { 1.0 };
-    let (rx, rz) = (-fz * side, fx * side);
+    // Side vector perpendicular to subject->partner in Y-up right-handed space:
+    // `(fx, 0, fz) x Y = (-fz, 0, fx)`.
+    // Verified against BioWare's `cam.auto.2-0.over_the_shoulder` template
+    // (position `[+3.07, +1.935, -0.634]`, pitch `-5.5`, yaw `107.96`, FOV `21.0`)
+    // and C2-N2's live video: when `reverse_side` is false (NPC speaking), the
+    // camera sits to the `-side` of the axis so the player's shoulder frames the
+    // left foreground and the NPC sits on the right third; when `reverse_side`
+    // is true (player speaking, `AUTO2` mirrored), the side flips so the NPC's
+    // shoulder frames the right foreground and the player sits on the left third.
+    let side = if reverse_side { 1.0 } else { -1.0 };
+    let (sx, sz) = (-fz * side, fx * side);
     let mid = [
         (subject.position[0] + partner.position[0]) * 0.5,
         (subject.position[1] + partner.position[1]) * 0.5,
@@ -302,50 +307,53 @@ pub fn auto_camera_shot(
     let (eye, target, fov) = match preset.as_str() {
         "CLOSE_UP" | "EXTREME_CLOSE_UP" => {
             let eye = [
-                sub[0] + fx * 1.30 + rx * 0.35,
+                sub[0] + fx * 1.35 + sx * 0.24,
                 sub[1] + 1.66,
-                sub[2] + fz * 1.30 + rz * 0.35,
+                sub[2] + fz * 1.35 + sz * 0.24,
             ];
             let target = [sub[0], sub[1] + 1.60, sub[2]];
-            (eye, target, 28.0)
+            (eye, target, 22.0)
         }
         "OVER_THE_SHOULDER" => {
-            let d = dist.clamp(1.2, 3.2) + 0.55;
+            let d = dist.clamp(1.2, 3.0) + 1.07;
             let eye = [
-                sub[0] + fx * d + rx * 0.55,
-                sub[1] + 1.66,
-                sub[2] + fz * d + rz * 0.55,
+                sub[0] + fx * d + sx * 0.63,
+                sub[1] + 1.93,
+                sub[2] + fz * d + sz * 0.63,
             ];
-            let target = [sub[0] + rx * 0.08, sub[1] + 1.56, sub[2] + rz * 0.08];
-            (eye, target, 32.0)
+            // Offset the aim point slightly across the axis toward the partner
+            // side (`-sx`) so the subject sits cleanly on the opposite rule-of-
+            // thirds line while the partner's shoulder frames the foreground.
+            let target = [sub[0] - sx * 0.34, sub[1] + 1.62, sub[2] - sz * 0.34];
+            (eye, target, 21.0)
         }
         "TWO_SHOT" | "WIDE" => {
-            let eye = [mid[0] + rx * 2.6, mid[1] + 1.62, mid[2] + rz * 2.6];
-            let target = [mid[0], mid[1] + 1.48, mid[2]];
-            (eye, target, 36.0)
+            let eye = [mid[0] + sx * 2.8, mid[1] + 1.64, mid[2] + sz * 2.8];
+            let target = [mid[0], mid[1] + 1.50, mid[2]];
+            (eye, target, 30.0)
         }
         "MEDIUM_WIDE" => {
             let eye = [
-                mid[0] + fx * 1.4 + rx * 2.1,
-                mid[1] + 1.64,
-                mid[2] + fz * 1.4 + rz * 2.1,
+                mid[0] + fx * 1.5 + sx * 2.2,
+                mid[1] + 1.66,
+                mid[2] + fz * 1.5 + sz * 2.2,
             ];
             let target = [
                 sub[0] * 0.65 + mid[0] * 0.35,
-                sub[1] + 1.52,
+                sub[1] + 1.54,
                 sub[2] * 0.65 + mid[2] * 0.35,
             ];
-            (eye, target, 34.0)
+            (eye, target, 28.0)
         }
         // `MEDIUM` and any unknown auto preset.
         _ => {
             let eye = [
-                sub[0] + fx * 1.95 + rx * 0.65,
-                sub[1] + 1.64,
-                sub[2] + fz * 1.95 + rz * 0.65,
+                sub[0] + fx * 1.95 + sx * 0.34,
+                sub[1] + 1.66,
+                sub[2] + fz * 1.95 + sz * 0.34,
             ];
-            let target = [sub[0], sub[1] + 1.54, sub[2]];
-            (eye, target, 32.0)
+            let target = [sub[0], sub[1] + 1.56, sub[2]];
+            (eye, target, 24.0)
         }
     };
     CameraShot {
@@ -501,6 +509,7 @@ pub struct Director {
     pub node_time: f32,
     pub node_duration: f32,
     active_node: Option<i64>,
+    mark_overridden: bool,
     next_keyframe: usize,
     active_keyframes: Vec<fmt_swtor::cnv::Keyframe>,
     speaker_is_player: bool,
@@ -577,6 +586,7 @@ impl Director {
             node_time: 0.0,
             node_duration: 0.0,
             active_node: None,
+            mark_overridden: false,
             next_keyframe: 0,
             active_keyframes: Vec::new(),
             speaker_is_player: false,
@@ -607,11 +617,15 @@ impl Director {
         self.node_time = 0.0;
         self.next_keyframe = 0;
 
-        // Apply stage-group default actor marks when entering a new stage group.
+        // Apply stage-group default actor marks when entering a new stage group
+        // or returning to the group's defaults after an earlier node overrode
+        // a mark (for example Node 239 placing the player on PC1 before Node
+        // 142 returns to the group's default PC2).
         if let Some(group_id) = node.stage_group
-            && self.active_stage_group != Some(group_id)
+            && (self.active_stage_group != Some(group_id) || self.mark_overridden)
         {
             self.active_stage_group = Some(group_id);
+            self.mark_overridden = false;
             if let Some(group) = conversation.stage_group(group_id) {
                 if let Some(pm) = &group.player
                     && let Some(pose) = self.stage(&pm.stage).and_then(|s| s.actor_pose(&pm.mark))
@@ -679,6 +693,26 @@ impl Director {
     /// Whether the active node's timeline has reached its final timestamp.
     pub fn node_finished(&self) -> bool {
         self.node_duration > 0.0 && self.node_time >= self.node_duration
+    }
+
+    /// Whether a choice node's dialogue wheel should now be shown: SWTOR keeps
+    /// the wheel hidden while the NPC delivers their line and reveals it during
+    /// the final ~0.85 s (or immediately when a node has no timeline).
+    pub fn wheel_ready(&self) -> bool {
+        self.node_duration <= 0.0 || self.node_time >= (self.node_duration - 0.85).max(0.0)
+    }
+
+    /// Jumps to the end of the active node's timeline and fires any remaining
+    /// due keyframes (such as the reaction-shot camera cut before a wheel),
+    /// used when the player presses Space during a choice node to skip ahead
+    /// to the dialogue wheel.
+    pub fn skip_to_end(&mut self) -> Vec<CutsceneEvent> {
+        if self.node_duration > self.node_time {
+            self.node_time = self.node_duration;
+        }
+        let events = self.fire_due_keyframes();
+        self.fade.alpha = self.fade.target;
+        events
     }
 
     /// Applies state-changing actions (`Fade to Black`, `Fade from Black`,
@@ -806,8 +840,14 @@ impl Director {
                 let pose = self.stage(stage_name)?.actor_pose(mark_name)?;
                 let target = self.resolve_target(action.actor);
                 match target {
-                    ActorTarget::Player => self.player_pose = pose,
-                    ActorTarget::PrimaryNpc => self.npc_pose = pose,
+                    ActorTarget::Player => {
+                        self.player_pose = pose;
+                        self.mark_overridden = true;
+                    }
+                    ActorTarget::PrimaryNpc => {
+                        self.npc_pose = pose;
+                        self.mark_overridden = true;
+                    }
                     ActorTarget::CastNpc(_) => {}
                 }
                 self.active_stage = Some(stage_name.to_string());

@@ -275,25 +275,93 @@ fn mark_from(fields: &[Field], hint: Option<String>) -> Option<Mark> {
             }
         }
     }
-    let (position, place, angles, angle_shape, used) = place_and_angles(&slots)?;
-    // Floats the place and the rotation didn't take are the mark's own.
-    let floats: Vec<f32> = slots
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !used[*i])
-        .filter_map(|(_, slot)| match slot {
-            Slot::Float(x) => Some(*x),
-            _ => None,
-        })
-        .collect();
-    let fov_at = floats.iter().position(|x| (FOV_MIN..=FOV_MAX).contains(x));
-    let field_of_view = fov_at.map(|i| floats[i]);
-    let numbers = floats
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| Some(*i) != fov_at)
-        .map(|(_, x)| *x)
-        .collect();
+    let known_pos = fields.iter().enumerate().find_map(|(i, f)| {
+        if f.id == MARK_POSITION
+            && let Value::Vec3(v) = f.value
+        {
+            Some((i, v))
+        } else {
+            None
+        }
+    });
+    let known_rot = fields.iter().enumerate().find_map(|(i, f)| {
+        if f.id == MARK_ROTATION
+            && let Value::Vec3(v) = f.value
+        {
+            Some((i, v))
+        } else {
+            None
+        }
+    });
+    let has_known_mark =
+        known_pos.is_some() || known_rot.is_some() || fields.iter().any(|f| f.id == MARK_NAME);
+
+    // When a real SWTOR stage mark carries explicit position/rotation/name
+    // field IDs, read them by ID so an actor standing at origin (omitted
+    // `MARK_POSITION`) never misreads `MARK_ROTATION` (`[0, 180, 0]`) as a
+    // 1800-metre elevation. Synthetic tests without SWTOR field IDs keep using
+    // the shape heuristic below.
+    let (position, place, angles, angle_shape, used) = if has_known_mark {
+        let mut used = vec![false; slots.len()];
+        let position = if let Some((i, v)) = known_pos {
+            used[i] = true;
+            v
+        } else {
+            [0.0; 3]
+        };
+        let (angles, angle_shape) = if let Some((i, v)) = known_rot {
+            used[i] = true;
+            (Some(v), Some(Shape::Vector))
+        } else {
+            (None, None)
+        };
+        (position, Shape::Vector, angles, angle_shape, used)
+    } else {
+        place_and_angles(&slots)?
+    };
+    // Prefer the verified `CAM_FOV` field ID over the range heuristic so depth-
+    // of-field distance floats (such as `50.0`) never masquerade as FOV.
+    let known_fov = fields.iter().enumerate().find_map(|(i, f)| {
+        if f.id == CAM_FOV
+            && let Value::Float(x) = f.value
+        {
+            Some((i, x))
+        } else {
+            None
+        }
+    });
+    let (field_of_view, numbers) = if let Some((fov_idx, fov)) = known_fov {
+        let numbers = slots
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !used[*i] && *i != fov_idx)
+            .filter_map(|(_, slot)| match slot {
+                Slot::Float(x) => Some(*x),
+                _ => None,
+            })
+            .collect();
+        (Some(fov), numbers)
+    } else {
+        // Floats the place and the rotation didn't take are the mark's own.
+        let floats: Vec<f32> = slots
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !used[*i])
+            .filter_map(|(_, slot)| match slot {
+                Slot::Float(x) => Some(*x),
+                _ => None,
+            })
+            .collect();
+        let fov_at = floats.iter().position(|x| (FOV_MIN..=FOV_MAX).contains(x));
+        let field_of_view = fov_at.map(|i| floats[i]);
+        let numbers = floats
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != fov_at)
+            .map(|(_, x)| *x)
+            .collect();
+        (field_of_view, numbers)
+    };
     // The key the mark sits under names it; failing that, a name-shaped
     // string inside it.
     let name = match hint.filter(|h| mark_kind(h).is_some() || looks_like_mark_name(h)) {
@@ -762,6 +830,48 @@ mod tests {
             stage.auto_cameras[0].template,
             "cam.auto.2-0.over_the_shoulder"
         );
+    }
+
+    #[test]
+    fn origin_actor_mark_and_explicit_cam_fov_read_by_field_id() {
+        let fields = Fields {
+            header_ids: vec![],
+            class: 12,
+            fields: vec![
+                f(
+                    ACTORS_MAP,
+                    Value::Map(vec![(
+                        Value::Str("NPC1".into()),
+                        Value::Object(vec![
+                            // Position omitted because actor stands at stage origin.
+                            f(MARK_ROTATION, Value::Vec3([0.0, 180.0, 0.0])),
+                            f(MARK_NAME, Value::Str("NPC1".into())),
+                        ]),
+                    )]),
+                ),
+                f(
+                    CAMERAS_MAP,
+                    Value::Map(vec![(
+                        Value::Str("CAM6".into()),
+                        Value::Object(vec![
+                            f(MARK_POSITION, Value::Vec3([-2.15, 0.26, 0.87])),
+                            f(MARK_ROTATION, Value::Vec3([-3.0, 289.5, 0.0])),
+                            f(MARK_NAME, Value::Str("CAM6".into())),
+                            // Depth-of-field distance float appearing before CAM_FOV.
+                            f(0x4000_0001_be54_e5a4, Value::Float(50.0)),
+                            f(CAM_FOV, Value::Float(14.8)),
+                        ]),
+                    )]),
+                ),
+            ],
+        };
+        let stage = read(&fields);
+        let npc = stage.actor("NPC1").expect("origin actor mark");
+        assert_eq!(npc.position, [0.0, 0.0, 0.0]);
+        assert_eq!(npc.angles, Some([0.0, 180.0, 0.0]));
+
+        let cam = stage.camera("CAM6").expect("camera mark");
+        assert_eq!(cam.field_of_view, Some(14.8));
     }
 
     #[test]

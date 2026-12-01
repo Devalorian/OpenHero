@@ -2095,6 +2095,28 @@ fn conversation(i: &tor_vfs::Install, what: &str, text: bool, lang: &str) {
                     |n| n.rsplit('.').next().unwrap_or(n).to_string()
                 ))
         );
+        if std::env::args().any(|a| a == "--timelines") {
+            let class = std::env::args()
+                .skip_while(|a| a != "--class")
+                .nth(1)
+                .unwrap_or_else(|| "jedi_knight".to_string());
+            if let Some(tl) = n.timeline_for(&class, true) {
+                println!(
+                    "       stage_group={:?} classes={:?} duration={:.3}s",
+                    n.stage_group,
+                    n.classes,
+                    tl.duration()
+                );
+                for kf in &tl.keyframes {
+                    for act in &kf.actions {
+                        println!(
+                            "       t={:.3}s  {}  arg={:?}  actor={}  params={:?}  flag={:?}",
+                            kf.time, act.kind, act.arg, act.actor, act.params, act.flag
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

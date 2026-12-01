@@ -680,6 +680,14 @@ struct Talk {
 }
 
 impl Talk {
+    /// Whether the dialogue wheel should be shown right now: on choice nodes,
+    /// SWTOR waits until the NPC's line reaches its final ~0.85 s (or the
+    /// player taps Space to skip ahead to the wheel).
+    fn wheel_visible(&self) -> bool {
+        self.walk.is_choice_for(&self.class)
+            && self.director.as_ref().is_none_or(|d| d.wheel_ready())
+    }
+
     /// What the HUD's conversation panel needs, in the same shape.
     fn scene(&self) -> hud::Talk {
         let line = |n: &fmt_swtor::cnv::Node| {
@@ -698,8 +706,8 @@ impl Talk {
             };
         };
         let options = self.walk.options_for(&self.class);
-        let is_choice = self.walk.is_choice_for(&self.class);
-        let choices: Vec<String> = if is_choice {
+        let show_wheel = self.wheel_visible();
+        let choices: Vec<String> = if show_wheel {
             options
                 .iter()
                 .map(|o| {
@@ -719,7 +727,7 @@ impl Talk {
             String::new()
         } else {
             match n.speaker {
-                None => "you".to_string(),
+                None => "You".to_string(),
                 Some(id) => self
                     .speakers
                     .get(&id)
@@ -5172,13 +5180,20 @@ fn update_room_lighting(
     if area_lighting.zones.is_empty() {
         return;
     }
-    let pos = if let Some(pose) = cutscene.player_pose {
-        Vec3::from(pose.position)
+    let (pos, snap_cutscene_cut) = if let Some(shot) = game
+        .talk
+        .as_ref()
+        .and_then(|t| t.director.as_ref())
+        .and_then(|d| d.shot)
+    {
+        (Vec3::from(shot.eye), true)
+    } else if let Some(pose) = cutscene.player_pose {
+        (Vec3::from(pose.position), true)
     } else {
         let Some(player) = game.world.units.iter().find(|u| u.id == PLAYER) else {
             return;
         };
-        viewer::to_bevy(player.position)
+        (viewer::to_bevy(player.position), false)
     };
     let raw_zones: Vec<&swtor_world::lighting::RoomZone> =
         area_lighting.zones.iter().map(|z| &z.zone).collect();
@@ -5205,14 +5220,19 @@ fn update_room_lighting(
         return;
     };
     let dt = time.delta_secs().min(0.1);
-    let alpha = 1.0 - (-dt * 2.5).exp();
     let target = &area_lighting.zones[target_idx];
     let Ok((cam_entity, mut ambient, bloom, fog, cube, cube_params)) = camera.single_mut() else {
         return;
     };
 
     // Detect room change for discrete resources (cubemap, LUT crossfade, sky).
-    if transition.active_zone != Some(target_idx) {
+    let room_changed = transition.active_zone != Some(target_idx);
+    let alpha = if snap_cutscene_cut && room_changed {
+        1.0
+    } else {
+        1.0 - (-dt * 2.5).exp()
+    };
+    if room_changed {
         transition.active_zone = Some(target_idx);
         transition.active_sky = target
             .zone
@@ -5236,7 +5256,7 @@ fn update_room_lighting(
                 .unwrap_or_else(|| area_lighting.identity_lut.clone());
             cc.lut_a = cc.lut_b.clone();
             cc.lut_b = next_lut;
-            transition.lut_blend = 0.0;
+            transition.lut_blend = if snap_cutscene_cut { 1.0 } else { 0.0 };
         }
     }
 
@@ -6017,7 +6037,7 @@ fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>, pads: &Query<&Gamepad>)
         KeyCode::Digit9,
     ];
     let mut closed = false;
-    if t.walk.is_choice_for(&t.class) {
+    if t.wheel_visible() {
         let count = t.walk.options_for(&t.class).len();
         let mut step = 0isize;
         if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::ArrowLeft) {
@@ -6065,9 +6085,18 @@ fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>, pads: &Query<&Gamepad>)
             }
         }
         if next && !t.walk.ended() {
-            t.walk.pick_for(&t.class, 0);
-            t.walk.skip_silent_routing(&t.class, t.female);
-            t.selected = 0;
+            if t.walk.is_choice_for(&t.class) {
+                // On a choice node whose NPC line is still playing, Space
+                // skips straight to the end of the line so the reaction shot
+                // and dialogue wheel appear immediately.
+                if let Some(director) = t.director.as_mut() {
+                    let _ = director.skip_to_end();
+                }
+            } else {
+                t.walk.pick_for(&t.class, 0);
+                t.walk.skip_silent_routing(&t.class, t.female);
+                t.selected = 0;
+            }
         }
     }
     closed
@@ -6083,7 +6112,7 @@ fn talk_pointer(
     mouse: Res<ButtonInput<MouseButton>>,
 ) {
     let Some(t) = &mut game.talk else { return };
-    if !t.walk.is_choice_for(&t.class) {
+    if !t.wheel_visible() {
         return;
     }
     let count = t.walk.options_for(&t.class).len();

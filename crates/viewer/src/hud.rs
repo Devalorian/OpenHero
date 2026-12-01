@@ -28,15 +28,15 @@ pub const MENU_ROWS: usize = ROWS.len() + 4;
 pub const WHEEL_SIDE: usize = 3;
 pub const WHEEL_CHOICES: usize = WHEEL_SIDE * 2;
 /// The wheel's on-screen box and the hub's place in it.
-pub const WHEEL_BOX: [f32; 2] = [700.0, 230.0];
-pub const WHEEL_HUB: [f32; 2] = [350.0, 115.0];
+pub const WHEEL_BOX: [f32; 2] = [620.0, 148.0];
+pub const WHEEL_HUB: [f32; 2] = [310.0, 74.0];
 
 /// The reply under a point from the wheel's hub: one of the six bearings,
 /// if the point is far enough out and close enough to one.
 pub fn wheel_reply(offset: [f32; 2], count: usize) -> Option<usize> {
     // Right top-to-bottom, then left top-to-bottom (the label order).
     const BEARINGS: [f32; WHEEL_CHOICES] = [45.0, 90.0, 135.0, 315.0, 270.0, 225.0];
-    if (offset[0] * offset[0] + offset[1] * offset[1]).sqrt() < 35.0 {
+    if (offset[0] * offset[0] + offset[1] * offset[1]).sqrt() < 24.0 {
         return None;
     }
     let bearing = offset[0].atan2(-offset[1]).to_degrees().rem_euclid(360.0);
@@ -919,7 +919,7 @@ fn wheel_option(parent: &mut ChildSpawnerCommands, i: usize, far: bool) {
     parent.spawn((
         Text::new(""),
         TextFont {
-            font_size: FontSize::Px(16.0),
+            font_size: FontSize::Px(14.0),
             ..default()
         },
         TextColor(talk_blue()),
@@ -930,9 +930,9 @@ fn wheel_option(parent: &mut ChildSpawnerCommands, i: usize, far: bool) {
         },
         Node {
             position_type: PositionType::Absolute,
-            left: Val::Px(if far { 15.0 } else { 435.0 }),
-            top: Val::Px(50.0 + (i % WHEEL_SIDE) as f32 * 54.0),
-            width: Val::Px(250.0),
+            left: Val::Px(if far { 10.0 } else { 382.0 }),
+            top: Val::Px(26.0 + (i % WHEEL_SIDE) as f32 * 38.0),
+            width: Val::Px(228.0),
             padding: UiRect::axes(Val::Px(4.0), Val::Px(1.0)),
             border: UiRect::all(Val::Px(1.0)),
             ..default()
@@ -959,16 +959,16 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>, wheel_six: Han
         Visibility::Hidden,
     ))
     .with_children(|root| {
-        // The wheel sits bottom-centre; its hub is on the screen's midline.
+        // The compact SWTOR wheel sits bottom-centre; its hub is on the screen's midline.
         root.spawn((
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Percent(50.0),
-                bottom: Val::Px(150.0),
-                width: Val::Px(700.0),
-                height: Val::Px(230.0),
+                bottom: Val::Px(10.0),
+                width: Val::Px(WHEEL_BOX[0]),
+                height: Val::Px(WHEEL_BOX[1]),
                 margin: UiRect {
-                    left: Val::Px(-350.0),
+                    left: Val::Px(-WHEEL_HUB[0]),
                     ..default()
                 },
                 ..default()
@@ -984,10 +984,10 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>, wheel_six: Han
                     ImageNode::new(art),
                     Node {
                         position_type: PositionType::Absolute,
-                        left: Val::Px(260.0),
-                        top: Val::Px(25.0),
-                        width: Val::Px(180.0),
-                        height: Val::Px(180.0),
+                        left: Val::Px(247.0),
+                        top: Val::Px(11.0),
+                        width: Val::Px(126.0),
+                        height: Val::Px(126.0),
                         ..default()
                     },
                     Part(if six {
@@ -1000,12 +1000,12 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>, wheel_six: Han
             // Numbers sit inside the wedges; labels fan right, or left on the
             // far side for a four-to-six-choice (Mass Effect style) wheel.
             for (i, (x, y)) in [
-                (140.0, 52.0),
-                (150.0, 90.0),
-                (140.0, 128.0),
-                (40.0, 52.0),
-                (30.0, 90.0),
-                (40.0, 128.0),
+                (98.0, 36.0),
+                (105.0, 63.0),
+                (98.0, 90.0),
+                (28.0, 36.0),
+                (21.0, 63.0),
+                (28.0, 90.0),
             ]
             .iter()
             .enumerate()
@@ -1014,13 +1014,13 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>, wheel_six: Han
                     w,
                     Kind::TalkNumber(i),
                     "",
-                    17.0,
+                    13.0,
                     wedge_ink(),
                     Node {
                         position_type: PositionType::Absolute,
-                        left: Val::Px(260.0 + x - 8.0),
-                        top: Val::Px(25.0 + y - 10.0),
-                        width: Val::Px(18.0),
+                        left: Val::Px(247.0 + x - 6.0),
+                        top: Val::Px(11.0 + y - 8.0),
+                        width: Val::Px(14.0),
                         ..default()
                     },
                 );
@@ -1339,16 +1339,16 @@ pub fn apply(
         // when subtitles sit above it, and lift it above the subtitle strip
         // when the player places subtitles at the bottom.
         if part.0 == Kind::TalkWheel || part.0 == Kind::TalkFallback {
-            n.bottom = Val::Px(if model.subtitle.above { 14.0 } else { 120.0 });
+            n.bottom = Val::Px(if model.subtitle.above { 10.0 } else { 96.0 });
             continue;
         }
         // Subtitles sit above the wheel when the player asked for that and
-        // there are choices; otherwise at the bottom.
+        // there are choices; otherwise cleanly at the bottom.
         if part.0 == Kind::TalkSubtitle {
             n.bottom = Val::Px(if wheel && model.subtitle.above {
-                238.0
+                162.0
             } else {
-                18.0
+                20.0
             });
             continue;
         }
@@ -1493,8 +1493,8 @@ pub fn apply(
 
     for (part, mut font) in fonts.iter_mut() {
         let size = match part.0 {
-            Kind::TalkSpeaker => 15.0 * model.subtitle.scale,
-            Kind::TalkLine => 21.0 * model.subtitle.scale,
+            Kind::TalkSpeaker => 13.0 * model.subtitle.scale,
+            Kind::TalkLine => 17.5 * model.subtitle.scale,
             _ => continue,
         };
         let size = FontSize::Px(size);
