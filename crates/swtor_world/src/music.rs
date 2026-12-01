@@ -1,0 +1,649 @@
+//! SWTOR interactive music bank (`music_data.bnk`) and zone music resolution.
+//!
+//! SWTOR routes both cutscene `Play Music` cues (such as
+//! `event.regalmoment_22` and `eventtheme.class.jedi_calm`) and zone music
+//! entries from `sndAudioRegionsTablePrototype` (`playmusic_regionevent_*`,
+//! `playmusic_regionbackground_*`) through `/resources/bnk2/music_data.bnk`.
+//!
+//! Each `playmusic_*` event (HIRC kind 4) triggers one or more `SetState`
+//! actions (HIRC kind 3, type `0x19`) or `Play` actions (type `0x04`). The
+//! state ID selects a `MusicPlaylistContainer` (kind 13) or `MusicSegment`
+//! (kind 10) inside a `MusicSwitchContainer` (kind 12), which leads to
+//! `MusicTrack` (kind 11) objects whose source IDs stream from
+//! `/resources/bnk2/streamed/<source_id>.wem` (or sit embedded in
+//! `/resources/bnk2/music_media.bnk`).
+
+use std::collections::{HashMap, HashSet};
+
+use fmt_swtor::gom::fields::Value;
+use fmt_swtor::wwise;
+
+use crate::catalog::PrototypeCatalog;
+
+/// Install path of SWTOR's interactive music logic bank.
+pub const MUSIC_DATA_BANK: &str = "/resources/bnk2/music_data.bnk";
+/// Install path of SWTOR's embedded music media bank.
+pub const MUSIC_MEDIA_BANK: &str = "/resources/bnk2/music_media.bnk";
+
+/// GOM prototype holding all 538 zone/region music definitions.
+pub const AUDIO_REGIONS_PROTO: &str = "sndAudioRegionsTablePrototype";
+
+/// Wwise lowercase 32-bit FNV-1 hash used for event, state-group, and state IDs.
+pub fn fnv1_32(s: &str) -> u32 {
+    let mut h: u32 = 2_166_136_261;
+    for b in s.as_bytes() {
+        h = h.wrapping_mul(16_777_619);
+        h ^= u32::from(b.to_ascii_lowercase());
+    }
+    h
+}
+
+/// Converts a cutscene `Play Music` argument (such as `event.regalmoment_22` or
+/// `eventtheme.class.jedi_calm`) or a Wwise event name (`playmusic_...`) into
+/// ordered candidate Wwise event names to look up in [`MusicBank`].
+pub fn event_name_candidates(cue: &str) -> Vec<String> {
+    let trimmed = cue.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let underscored = lower.replace('.', "_");
+    let mut out = Vec::new();
+    let mut push = |s: String| {
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    if lower.starts_with("playmusic_") {
+        push(lower.clone());
+        push(underscored);
+    } else {
+        push(format!("playmusic_{underscored}"));
+        push(underscored);
+        push(lower);
+    }
+    out
+}
+
+/// Converts a cutscene `Play Music` argument into candidate Wwise state names
+/// (the fallback when an event name is absent from `music_data.bnk` but its
+/// state leaf still exists in a `MusicSwitchContainer`).
+pub fn state_name_candidates(cue: &str) -> Vec<String> {
+    let trimmed = cue.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push = |s: String| {
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    let stripped = trimmed
+        .strip_prefix("playmusic_")
+        .unwrap_or(&trimmed)
+        .replace('.', "_");
+    for prefix in [
+        "eventtheme_",
+        "event_",
+        "regionevent_",
+        "regionbackground_",
+        "background_",
+    ] {
+        if let Some(rest) = stripped.strip_prefix(prefix) {
+            push(rest.to_string());
+        }
+    }
+    push(stripped);
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionTarget {
+    SetState { state: u32 },
+    Play { target: u32 },
+}
+
+/// One decoded `MusicTrack` source reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackSource {
+    /// 0 = embedded in `music_media.bnk`, 1 = streamed `.wem`, 2 = prefetch.
+    pub stream_type: u32,
+    pub source_id: u32,
+}
+
+/// Parsed Wwise interactive music graph from `/resources/bnk2/music_data.bnk`.
+#[derive(Debug, Clone, Default)]
+pub struct MusicBank {
+    /// HIRC kind 4 (Event) -> action IDs.
+    events: HashMap<u32, Vec<u32>>,
+    /// HIRC kind 3 (Action) -> SetState or Play target.
+    actions: HashMap<u32, ActionTarget>,
+    /// HIRC kind 12 (MusicSwitchContainer) decision leaves: state ID -> playlist/segment IDs.
+    state_nodes: HashMap<u32, Vec<u32>>,
+    /// HIRC kind 13 (MusicPlaylistContainer) -> child segment IDs (kind 10).
+    playlist_segments: HashMap<u32, Vec<u32>>,
+    /// HIRC kind 10 (MusicSegment) -> child track IDs (kind 11).
+    segment_tracks: HashMap<u32, Vec<u32>>,
+    /// HIRC kind 11 (MusicTrack) -> `.wem` source IDs.
+    track_sources: HashMap<u32, TrackSource>,
+}
+
+impl MusicBank {
+    /// Loads and indexes `/resources/bnk2/music_data.bnk` from `install`.
+    pub fn load(install: &tor_vfs::Install) -> Result<Self, String> {
+        let bytes = install
+            .read(MUSIC_DATA_BANK)
+            .ok_or_else(|| format!("{MUSIC_DATA_BANK} is not in the install"))?
+            .map_err(|e| e.to_string())?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Parses a Wwise `.bnk` byte slice into a [`MusicBank`] graph.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let bank = wwise::read_bank(bytes).map_err(|e| e.to_string())?;
+        let mut kinds: HashMap<u32, u32> = HashMap::with_capacity(bank.objects.len());
+        for obj in &bank.objects {
+            kinds.insert(obj.id, obj.kind);
+        }
+
+        let mut out = MusicBank::default();
+
+        // 1. Events (kind 4): u32 count, then count * u32 action_id.
+        for obj in bank.objects_of(4) {
+            let s = &bytes[obj.offset..obj.offset + obj.len];
+            if s.len() < 4 {
+                continue;
+            }
+            let count = u32::from_le_bytes(s[0..4].try_into().unwrap()) as usize;
+            let mut list = Vec::with_capacity(count.min(16));
+            for i in 0..count {
+                let off = 4 + i * 4;
+                if off + 4 > s.len() {
+                    break;
+                }
+                list.push(u32::from_le_bytes(s[off..off + 4].try_into().unwrap()));
+            }
+            out.events.insert(obj.id, list);
+        }
+
+        // 2. Actions (kind 3): byte 0 = scope, byte 1 = action type.
+        //    0x19 = SetState (group @ 8, state @ 12), 0x04 = Play (target @ 2).
+        for obj in bank.objects_of(3) {
+            let s = &bytes[obj.offset..obj.offset + obj.len];
+            if s.len() < 6 {
+                continue;
+            }
+            match s[1] {
+                0x19 if s.len() >= 16 => {
+                    let state = u32::from_le_bytes(s[12..16].try_into().unwrap());
+                    out.actions.insert(obj.id, ActionTarget::SetState { state });
+                }
+                0x04 => {
+                    let target = u32::from_le_bytes(s[2..6].try_into().unwrap());
+                    out.actions.insert(obj.id, ActionTarget::Play { target });
+                }
+                _ => {}
+            }
+        }
+
+        // 3. MusicTracks (kind 11): stream_type @ 8, source_id @ 12.
+        for obj in bank.objects_of(11) {
+            let s = &bytes[obj.offset..obj.offset + obj.len];
+            if s.len() >= 16 {
+                let stream_type = u32::from_le_bytes(s[8..12].try_into().unwrap());
+                let source_id = u32::from_le_bytes(s[12..16].try_into().unwrap());
+                if source_id != 0 {
+                    out.track_sources.insert(
+                        obj.id,
+                        TrackSource {
+                            stream_type,
+                            source_id,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 4. MusicSegments (kind 10): collect references to known MusicTrack IDs.
+        for obj in bank.objects_of(10) {
+            let s = &bytes[obj.offset..obj.offset + obj.len];
+            let mut tracks = Vec::new();
+            for pos in 0..s.len().saturating_sub(3) {
+                let val = u32::from_le_bytes(s[pos..pos + 4].try_into().unwrap());
+                if kinds.get(&val) == Some(&11) && !tracks.contains(&val) {
+                    tracks.push(val);
+                }
+            }
+            if !tracks.is_empty() {
+                out.segment_tracks.insert(obj.id, tracks);
+            }
+        }
+
+        // 5. MusicPlaylistContainers (kind 13): collect references to known MusicSegment IDs.
+        for obj in bank.objects_of(13) {
+            let s = &bytes[obj.offset..obj.offset + obj.len];
+            let mut segs = Vec::new();
+            for pos in 0..s.len().saturating_sub(3) {
+                let val = u32::from_le_bytes(s[pos..pos + 4].try_into().unwrap());
+                if kinds.get(&val) == Some(&10) && !segs.contains(&val) {
+                    segs.push(val);
+                }
+            }
+            if !segs.is_empty() {
+                out.playlist_segments.insert(obj.id, segs);
+            }
+        }
+
+        // 6. MusicSwitchContainers (kind 12): decision tree leaves pair
+        //    `[state_id: u32][node_id: u32]` where `node_id` is a kind 13
+        //    playlist or kind 10 segment.
+        let valid_states: HashSet<u32> = out
+            .actions
+            .values()
+            .filter_map(|a| match *a {
+                ActionTarget::SetState { state } => Some(state),
+                ActionTarget::Play { .. } => None,
+            })
+            .collect();
+        for obj in bank.objects_of(12) {
+            let s = &bytes[obj.offset..obj.offset + obj.len];
+            for pos in 0..s.len().saturating_sub(7) {
+                let state = u32::from_le_bytes(s[pos..pos + 4].try_into().unwrap());
+                if !valid_states.contains(&state) {
+                    continue;
+                }
+                let node = u32::from_le_bytes(s[pos + 4..pos + 8].try_into().unwrap());
+                if matches!(kinds.get(&node), Some(10 | 13)) {
+                    let list = out.state_nodes.entry(state).or_default();
+                    if !list.contains(&node) {
+                        list.push(node);
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Number of indexed Wwise events in this bank.
+    pub fn event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Resolves a cutscene `Play Music` cue or `playmusic_*` Wwise event name
+    /// into its ordered list of playable `.wem` source IDs.
+    pub fn resolve_cue(&self, cue: &str) -> Vec<TrackSource> {
+        for cand in event_name_candidates(cue) {
+            let sources = self.resolve_event_id(fnv1_32(&cand));
+            if !sources.is_empty() {
+                return sources;
+            }
+        }
+        for state_name in state_name_candidates(cue) {
+            let sources = self.resolve_state_id(fnv1_32(&state_name));
+            if !sources.is_empty() {
+                return sources;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Resolves a Wwise event ID (FNV-1 32-bit hash) to its `.wem` sources.
+    pub fn resolve_event_id(&self, event_id: u32) -> Vec<TrackSource> {
+        let Some(action_ids) = self.events.get(&event_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for &aid in action_ids {
+            match self.actions.get(&aid) {
+                Some(&ActionTarget::SetState { state }) => {
+                    for src in self.resolve_state_id(state) {
+                        if seen.insert(src.source_id) {
+                            out.push(src);
+                        }
+                    }
+                }
+                Some(&ActionTarget::Play { target }) => {
+                    for src in self.collect_node_sources(target) {
+                        if seen.insert(src.source_id) {
+                            out.push(src);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// Resolves a Wwise state ID to its `.wem` sources through the switch trees.
+    pub fn resolve_state_id(&self, state_id: u32) -> Vec<TrackSource> {
+        let Some(nodes) = self.state_nodes.get(&state_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for &node in nodes {
+            for src in self.collect_node_sources(node) {
+                if seen.insert(src.source_id) {
+                    out.push(src);
+                }
+            }
+        }
+        out
+    }
+
+    fn collect_node_sources(&self, node_id: u32) -> Vec<TrackSource> {
+        let mut out = Vec::new();
+        if let Some(segs) = self.playlist_segments.get(&node_id) {
+            for &seg in segs {
+                if let Some(tracks) = self.segment_tracks.get(&seg) {
+                    for &trk in tracks {
+                        if let Some(&src) = self.track_sources.get(&trk) {
+                            out.push(src);
+                        }
+                    }
+                }
+            }
+        } else if let Some(tracks) = self.segment_tracks.get(&node_id) {
+            for &trk in tracks {
+                if let Some(&src) = self.track_sources.get(&trk) {
+                    out.push(src);
+                }
+            }
+        } else if let Some(&src) = self.track_sources.get(&node_id) {
+            out.push(src);
+        }
+        out
+    }
+}
+
+/// Reads a music track's `.wem` bytes (streamed from `/resources/bnk2/streamed/`
+/// or embedded inside `/resources/bnk2/music_media.bnk`) and converts Wwise
+/// Vorbis into standard Ogg Vorbis bytes ready for playback.
+pub fn read_track_ogg(install: &tor_vfs::Install, source: TrackSource) -> Result<Vec<u8>, String> {
+    let streamed_path = format!("/resources/bnk2/streamed/{}.wem", source.source_id);
+    if let Some(res) = install.read(&streamed_path) {
+        let wem = res.map_err(|e| e.to_string())?;
+        return wwise::to_ogg(&wem).map_err(|e| format!("{streamed_path}: {e}"));
+    }
+    if let Some(res) = install.read(MUSIC_MEDIA_BANK) {
+        let bank_bytes = res.map_err(|e| e.to_string())?;
+        let bank = wwise::read_bank(&bank_bytes).map_err(|e| e.to_string())?;
+        if let Some(wem) = bank.sound(&bank_bytes, source.source_id) {
+            return wwise::to_ogg(wem)
+                .map_err(|e| format!("music_media:{}: {e}", source.source_id));
+        }
+    }
+    Err(format!(
+        "music source {} is not in streamed archives or music_media.bnk",
+        source.source_id
+    ))
+}
+
+/// Resolved zone music playlist for one game area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneMusic {
+    pub label: String,
+    pub event: String,
+    pub tracks: Vec<TrackSource>,
+}
+
+fn collect_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Str(s) if !s.trim().is_empty() => out.push(s.trim().to_string()),
+        Value::List(items) => items.iter().for_each(|v| collect_strings(v, out)),
+        Value::Map(entries) => entries.iter().for_each(|(_, v)| collect_strings(v, out)),
+        Value::Object(fields) => fields.iter().for_each(|f| collect_strings(&f.value, out)),
+        _ => {}
+    }
+}
+
+/// Picks authentic zone music for `area_name` by matching against the install's
+/// `sndAudioRegionsTablePrototype` and falling back to faction/class themes for
+/// player ships and fleet hubs whose table entries are silence guards.
+pub fn zone_music_for_area(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    area_name: &str,
+    bank: &MusicBank,
+) -> Option<ZoneMusic> {
+    let area_low = area_name.to_ascii_lowercase();
+
+    // 1. Class ships and fleet hubs use explicit calm/theme cues so they are
+    //    never left silent by "Ship Silence" login-music guard regions.
+    let explicit: Option<(&str, &str)> = if area_low.contains("jedi")
+        && (area_low.contains("ship") || area_low.contains("ps_"))
+    {
+        Some(("Jedi Ship Theme", "playmusic_eventtheme_class_jedi_calm"))
+    } else if area_low.contains("sith") && (area_low.contains("ship") || area_low.contains("ps_")) {
+        Some(("Sith Ship Theme", "playmusic_eventtheme_class_sith_calm"))
+    } else if area_low.contains("bounty") && (area_low.contains("ship") || area_low.contains("ps_"))
+    {
+        Some((
+            "Bounty Hunter Ship Theme",
+            "playmusic_eventtheme_class_bountyhunter_calm",
+        ))
+    } else if area_low.contains("smuggler")
+        && (area_low.contains("ship") || area_low.contains("ps_"))
+    {
+        Some((
+            "Smuggler Ship Theme",
+            "playmusic_eventtheme_class_smuggler_calm",
+        ))
+    } else if area_low.contains("trooper")
+        && (area_low.contains("ship") || area_low.contains("ps_"))
+    {
+        Some((
+            "Trooper Ship Theme",
+            "playmusic_eventtheme_class_trooper_calm",
+        ))
+    } else if area_low.contains("agent") && (area_low.contains("ship") || area_low.contains("ps_"))
+    {
+        Some((
+            "Imperial Agent Ship Theme",
+            "playmusic_eventtheme_class_agent_calm",
+        ))
+    } else if area_low.contains("republic_fleet") || area_low.contains("carrick") {
+        Some((
+            "Republic Fleet Theme",
+            "playmusic_eventtheme_general_jediorder_01",
+        ))
+    } else if area_low.contains("imperial_fleet") || area_low.contains("vaiken") {
+        Some((
+            "Imperial Fleet Theme",
+            "playmusic_regionbackground_flagship",
+        ))
+    } else {
+        None
+    };
+    if let Some((label, ev)) = explicit {
+        let tracks = bank.resolve_cue(ev);
+        if !tracks.is_empty() {
+            return Some(ZoneMusic {
+                label: label.to_string(),
+                event: ev.to_string(),
+                tracks,
+            });
+        }
+    }
+
+    // 2. Match against `sndAudioRegionsTablePrototype`'s 538 region entries.
+    let tokens: Vec<String> = area_low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| {
+            t.len() >= 4
+                && !matches!(
+                    *t,
+                    "area"
+                        | "main"
+                        | "zone"
+                        | "world"
+                        | "planet"
+                        | "flashpoint"
+                        | "republic"
+                        | "imperial"
+                        | "empire"
+                        | "multi"
+                        | "single"
+                        | "player"
+                        | "phase"
+                        | "story"
+                        | "heroic"
+                        | "daily"
+                        | "ship"
+                        | "space"
+                        | "station"
+                )
+        })
+        .map(str::to_string)
+        .collect();
+
+    if let Ok(fields) = catalog.fields_by_name(install, AUDIO_REGIONS_PROTO)
+        && let Some(Value::Map(entries)) = fields.fields.first().map(|f| &f.value)
+    {
+        let mut best: Option<(i32, String, String, Vec<TrackSource>)> = None;
+        for (_, value) in entries {
+            let mut strs = Vec::new();
+            collect_strings(value, &mut strs);
+            if strs.is_empty() {
+                continue;
+            }
+            let joined = strs.join(" ").to_ascii_lowercase();
+            if joined.contains("silence") || joined.contains("cantina_inside") {
+                continue;
+            }
+            let token_hits = tokens
+                .iter()
+                .filter(|t| joined.contains(t.as_str()))
+                .count() as i32;
+            if token_hits == 0 {
+                continue;
+            }
+            let events: Vec<&String> = strs
+                .iter()
+                .filter(|s| s.to_ascii_lowercase().starts_with("playmusic_"))
+                .collect();
+            for ev in events {
+                let tracks = bank.resolve_cue(ev);
+                if tracks.is_empty() {
+                    continue;
+                }
+                let mut score = token_hits * 100;
+                let ev_low = ev.to_ascii_lowercase();
+                if joined.contains("default") || ev_low.contains("default") {
+                    score += 30;
+                }
+                if joined.contains("main") || ev_low.contains("_main") {
+                    score += 25;
+                }
+                if ev_low.contains("regionbackground_") {
+                    score += 20;
+                }
+                if joined.contains("action") || joined.contains("combat") || joined.contains("boss")
+                {
+                    score -= 40;
+                }
+                if best.as_ref().is_none_or(|b| score > b.0) {
+                    let label = strs.first().cloned().unwrap_or_else(|| ev.clone());
+                    best = Some((score, label, ev.clone(), tracks));
+                }
+            }
+        }
+        if let Some((_, label, event, tracks)) = best {
+            return Some(ZoneMusic {
+                label,
+                event,
+                tracks,
+            });
+        }
+    }
+
+    // 3. Calm ambient Star Wars fallback when an area has no named region entry.
+    for fallback in [
+        "playmusic_background_calm",
+        "playmusic_eventtheme_general_jediorder_01",
+        "playmusic_eventtheme_class_jedi_calm",
+    ] {
+        let tracks = bank.resolve_cue(fallback);
+        if !tracks.is_empty() {
+            return Some(ZoneMusic {
+                label: "Ambient Star Wars Theme".to_string(),
+                event: fallback.to_string(),
+                tracks,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wwise_fnv1_matches_verified_swtor_music_hashes() {
+        assert_eq!(fnv1_32("playmusic_event_regalmoment_22"), 4_294_204_968);
+        assert_eq!(
+            fnv1_32("playmusic_eventtheme_class_jedi_calm"),
+            2_976_731_560
+        );
+        assert_eq!(fnv1_32("regalmoment_22"), 4_027_744_445);
+        assert_eq!(fnv1_32("class_jedi_calm"), 3_563_912_354);
+    }
+
+    #[test]
+    fn cue_names_normalize_to_playmusic_event_and_state_candidates() {
+        assert_eq!(
+            event_name_candidates("event.regalmoment_22")[0],
+            "playmusic_event_regalmoment_22"
+        );
+        assert_eq!(
+            event_name_candidates("eventtheme.class.jedi_calm")[0],
+            "playmusic_eventtheme_class_jedi_calm"
+        );
+        assert_eq!(
+            event_name_candidates("playmusic_regionevent_tython_main")[0],
+            "playmusic_regionevent_tython_main"
+        );
+        assert!(state_name_candidates("event.regalmoment_22").contains(&"regalmoment_22".into()));
+        assert!(
+            state_name_candidates("eventtheme.class.jedi_calm").contains(&"class_jedi_calm".into())
+        );
+    }
+
+    #[test]
+    fn synthetic_music_bank_resolves_event_through_state_switch_to_wem() {
+        let mut bank = MusicBank::default();
+        let ev_id = fnv1_32("playmusic_event_regalmoment_22");
+        let st_id = fnv1_32("regalmoment_22");
+        bank.events.insert(ev_id, vec![100]);
+        bank.actions
+            .insert(100, ActionTarget::SetState { state: st_id });
+        bank.state_nodes.insert(st_id, vec![200]);
+        bank.playlist_segments.insert(200, vec![300, 301]);
+        bank.segment_tracks.insert(300, vec![400]);
+        bank.segment_tracks.insert(301, vec![401]);
+        bank.track_sources.insert(
+            400,
+            TrackSource {
+                stream_type: 1,
+                source_id: 80_809_533,
+            },
+        );
+        bank.track_sources.insert(
+            401,
+            TrackSource {
+                stream_type: 1,
+                source_id: 91_179_527,
+            },
+        );
+
+        let sources = bank.resolve_cue("event.regalmoment_22");
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].source_id, 80_809_533);
+        assert_eq!(sources[1].source_id, 91_179_527);
+    }
+}
