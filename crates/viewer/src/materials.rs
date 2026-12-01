@@ -22,7 +22,12 @@ use tor_vfs::Install;
 
 /// The caps and the budget are the shared crate's, so the report and the
 /// run cannot drift apart.
+pub use swtor_world::appearance::FaceLayers;
 pub use swtor_world::materials::{Dye, HEAD_MAX_SIDE, PROP_MAX_SIDE, TEXEL_BUDGET, surface};
+
+/// How much of a skin's own colour is added as light, in the units of
+/// `StandardMaterial::emissive` (nits at exposure 1).
+const SKIN_GLOW: f32 = 0.1;
 
 /// The handles one run has made: each material and each image once, by the
 /// file and cap it came from.
@@ -80,10 +85,11 @@ impl Library {
         path: &str,
         dye: Option<Dye>,
         skin: Option<[u8; 3]>,
+        face: Option<&FaceLayers>,
         materials: &mut Assets<StandardMaterial>,
         images: &mut Assets<Image>,
     ) -> Option<Handle<StandardMaterial>> {
-        self.capped_dressed(install, path, HEAD_MAX_SIDE, dye, skin, materials, images)
+        self.capped_dressed(install, path, HEAD_MAX_SIDE, dye, skin, face, materials, images)
     }
 
     fn capped(
@@ -94,7 +100,7 @@ impl Library {
         materials: &mut Assets<StandardMaterial>,
         images: &mut Assets<Image>,
     ) -> Option<Handle<StandardMaterial>> {
-        self.capped_dressed(install, path, max_side, None, None, materials, images)
+        self.capped_dressed(install, path, max_side, None, None, None, materials, images)
     }
 
     fn capped_dressed(
@@ -104,10 +110,15 @@ impl Library {
         max_side: u32,
         dye: Option<Dye>,
         skin: Option<[u8; 3]>,
+        face: Option<&FaceLayers>,
         materials: &mut Assets<StandardMaterial>,
         images: &mut Assets<Image>,
     ) -> Option<Handle<StandardMaterial>> {
-        let key = format!("{max_side}:{}:{dye:?}:{skin:?}", path.to_ascii_lowercase());
+        let face = face.filter(|face| !face.is_empty());
+        let key = format!(
+            "{max_side}:{}:{dye:?}:{skin:?}:{face:?}",
+            path.to_ascii_lowercase()
+        );
         if let Some(cached) = self.materials.get(&key) {
             return cached.clone();
         }
@@ -160,9 +171,37 @@ impl Library {
                 let handle = match skin {
                     // A head's colour map is painted in one neutral tone and
                     // the game paints the character's skin over it.
-                    Some(colour) => {
-                        let tinted = swtor_world::materials::tinted_skin(diffuse, colour);
+                    Some(colour) if path.to_ascii_lowercase().contains("/hair_") => {
+                        let tinted = swtor_world::materials::tinted_hair(diffuse, colour);
                         image(&tinted, images, false)
+                    }
+                    Some(colour) => {
+                        let mut tinted = swtor_world::materials::tinted_skin(diffuse, colour);
+                        // A face's complexion and makeup are painted over
+                        // its skin: eyebrows, blush, eyeshadow and lips.
+                        if let Some(face) = face {
+                            let mut layer = |path: &Option<String>| {
+                                path.as_deref()
+                                    .and_then(|path| self.inner.texture(install, path, max_side))
+                            };
+                            let complexion = layer(&face.complexion);
+                            let facepaint = layer(&face.facepaint);
+                            tinted = swtor_world::materials::painted_face(
+                                &tinted,
+                                complexion.as_deref(),
+                                facepaint.as_deref(),
+                            );
+                        }
+                        // The game's skin shader scatters light through the
+                        // flesh, so a face in a coloured room still reads as
+                        // skin. A little of the painted skin is added as
+                        // emission to stand in for that, as the scene's teal
+                        // lamps would otherwise turn it green. The glow uses
+                        // the painted map, so brows and makeup stay dark.
+                        let handle = image(&tinted, images, false);
+                        out.emissive = LinearRgba::new(SKIN_GLOW, SKIN_GLOW, SKIN_GLOW, 1.0);
+                        out.emissive_texture = Some(handle.clone());
+                        handle
                     }
                     None => self.image(diffuse, images, false),
                 };

@@ -227,6 +227,85 @@ pub fn garment_dyes(install: &tor_vfs::Install, appearance: &Appearance) -> Hash
     dyes
 }
 
+/// The colour a character's own colour slot names (`haircolor`, `eyecolor`),
+/// as a dye with that colour as both of its hues.
+pub fn colour_dye(install: &tor_vfs::Install, appearance: &Appearance, slot: &str) -> Option<Dye> {
+    let id = appearance.slot(slot)?.model;
+    let colour = colour_table(install, slot)?.get(id)?;
+    Some((colour, colour))
+}
+
+/// The dyes a whole look wears: its garments' (see [`garment_dyes`]), the
+/// `hair` slot in the record's hair colour, and under the key `eyes` the
+/// colour the head's eyeball material is painted in.
+pub fn look_dyes(install: &tor_vfs::Install, appearance: &Appearance) -> HashMap<String, Dye> {
+    let mut dyes = garment_dyes(install, appearance);
+    if let Some(dye) = colour_dye(install, appearance, "haircolor") {
+        dyes.insert("hair".to_string(), dye);
+    }
+    if let Some(dye) = colour_dye(install, appearance, "eyecolor") {
+        dyes.insert("eyes".to_string(), dye);
+    }
+    dyes
+}
+
+/// The texture files a face's paint layers come from: the `complexion`
+/// slot's map (eyebrows, blush, lip and lid shading, multiplied into the
+/// skin) and the `facepaint` slot's map (makeup, laid over the skin by its
+/// alpha). Each is an install path, such as
+/// `resources/art/dynamic/player_character/face_customization/make_up/makeup_human_non_c02_f.dds`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct FaceLayers {
+    pub complexion: Option<String>,
+    pub facepaint: Option<String>,
+}
+
+impl FaceLayers {
+    pub fn is_empty(&self) -> bool {
+        self.complexion.is_none() && self.facepaint.is_none()
+    }
+}
+
+/// The texture a face slot (`complexion`, `facepaint`, `age`) names. Those
+/// slots carry no mesh. Their `index.xml` lists each id with one
+/// `<BaseFile>`, the texture the game paints onto the head.
+pub fn face_layer(install: &tor_vfs::Install, appearance: &Appearance, slot: &str) -> Option<String> {
+    let id = appearance.slot(slot)?.model;
+    let xml = install
+        .read(&format!("resources/art/dynamic/{slot}/index.xml"))?
+        .ok()?;
+    base_file_of(&String::from_utf8_lossy(&xml), id)
+}
+
+/// The `<BaseFile>` of the asset with `<ID>id</ID>` in an `index.xml`, as an
+/// install path (the file names it from `/art/...`).
+fn base_file_of(xml: &str, id: u32) -> Option<String> {
+    let at = xml.find(&format!("<ID>{id}</ID>"))?;
+    let rest = &xml[at..];
+    let end_of_asset = rest.find("</Asset>").unwrap_or(rest.len());
+    let asset = &rest[..end_of_asset];
+    let start = asset.find("<BaseFile>")? + "<BaseFile>".len();
+    let stop = asset[start..].find("</BaseFile>")? + start;
+    let file = asset[start..stop].trim().replace('\\', "/");
+    if file.is_empty() {
+        return None;
+    }
+    let file = file.trim_start_matches('/');
+    Some(if file.starts_with("resources/") {
+        file.to_string()
+    } else {
+        format!("resources/{file}")
+    })
+}
+
+/// The paint layers an appearance's face wears.
+pub fn face_layers(install: &tor_vfs::Install, appearance: &Appearance) -> FaceLayers {
+    FaceLayers {
+        complexion: face_layer(install, appearance, "complexion"),
+        facepaint: face_layer(install, appearance, "facepaint"),
+    }
+}
+
 /// The material one of a model's groups draws with: the override that names
 /// it, else the short `-1` override for the model's second group, else the
 /// part's own material. Every `.gr2` names its groups `default` and
@@ -444,5 +523,18 @@ mod tests {
         );
         assert_eq!(dye_of(&table(), &[]), None);
         assert_eq!(dye_of(&table(), &[99]), None);
+    }
+
+    #[test]
+    fn a_face_slot_reads_its_base_file() {
+        let xml = "<Assets><Asset><ID>7</ID><BaseFile>/art/a.dds</BaseFile></Asset>\
+                   <Asset><ID>1003490</ID><ArtName>x</ArtName>\
+                   <BaseFile>/art/dynamic/make_up/m_f.dds</BaseFile></Asset></Assets>";
+        assert_eq!(
+            base_file_of(xml, 1003490).as_deref(),
+            Some("resources/art/dynamic/make_up/m_f.dds")
+        );
+        assert_eq!(base_file_of(xml, 7).as_deref(), Some("resources/art/a.dds"));
+        assert_eq!(base_file_of(xml, 8), None);
     }
 }
