@@ -31,7 +31,7 @@ use tor_vfs::{Install, hash};
 /// The commands and the shape of their arguments: `tor --help` prints it on
 /// stdout, a bad command line on stderr.
 fn usage_text() -> &'static str {
-    "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor areas [--all] [--names dict.txt] (every area the install holds, by folder id and the name its data carries, which is the viewer's picker; --all also names the listed ones this install lacks)\n  tor lights <area id> [--json]     (what the area's files carry for lighting: its settings text, its rooms' properties, its models' texture coordinate sets and the material inputs not read yet)\n  tor lights --areas [--names dict.txt] [--json] (the same across every area the install names, each finding once with the areas it appears in; reads model material names only)\n  tor lamps <area id>               (the lights its rooms place: each one's colour, strength, ramp and falloff, and where it hangs; no window)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or a sweep round and up and down; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor arena <area id> [--json]      (where the player enters, and the enemies its spawners post: each spawner, its npc record and anchor, with what could not be read)\n  tor walk <area id> [--steps n] [--heading deg] [--stride m] [--json] (the capsule walks from the arrival point; where it ends up; no window)\n  tor terrain <area id> [--tiles] [--json] (the area's heightmap tiles decoded and placed: samples, triangles, heights and world box; no window)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor outfit <npc.…|npp.…> [--json] (the whole look a record assembles to: each slot's mesh and material from its own art/dynamic index; no window)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor ui [hash] [--json] [--sheet file.ppm] [--tile n] [--columns n] [--skip n] [--limit n] (the interface's own pictures from the main_gfx archives, by hash, or drawn into one contact sheet so a person can name them; no window)\n  tor ability <abl.…|short name|id> [--json] [--actions] [--fields] (one ability's cooldown, costs, range, animation and damage, from your install; --actions prints every effect action's type and parameters, --fields the record's own fields, id by id)\n  tor combat [<abl.…|short name|id>] [--level n] [--bonus n] [--json] [--definition] (the install's standard damage and healing tables, the key each attacker reads and the alacrity tiers; with an ability, its range and every table key at the level it trains at, so a tooltip settles the key; --definition prints the sim::AbilityDef built from it)\n  tor companions [--json] [--lang en-us] (the companion records your install names, with their on-screen names)\n  tor motions [--json] [--all] (every animation your install's abilities name, the abilities that play it and the motion bound to it)\n  tor clip <clip.jba|hash|find:name> [--skeleton <skeleton.gr2|hash>] [--json] [--names dict.txt] (a clip's length and rate, how many of the humanoid skeleton's bones it drives, and whether its last frame comes back to its first; no window)\n  tor probe [<area id>] [--preset data/demo/ship.txt] [--cnv <name>] [--out dir] [--names dict.txt] (a session's headless checks in one go: the area, its lighting, materials, an occlusion sweep, the walk, its spawners and coverage, its palette, and the preset's conversation, head and whole look; each report written to <dir>, with the clips the demo will play and its command in index.json; no window)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor face <npc.… | head.gr2 | actor.fxa | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path] [--json] (a head's fc_* bones and the actor's bones it lacks; loose files need no install)\n  tor skin <npc.… | head.gr2> [--json] (a head's vertices mapped onto the body skeleton: the joints they use, the bones it lacks, and the rest pose drawn back; no window)\n  tor cloth <model.gr2> [--skeleton <skeleton.gr2>] [--seconds n] (the particle bones a hair or skirt moves on: their rest places against the mesh, the bone each hangs from, and a short simulation; no window)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
+    "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor areas [--all] [--names dict.txt] (every area the install holds, by folder id and the name its data carries, which is the viewer's picker; --all also names the listed ones this install lacks)\n  tor lights <area id> [--json]     (what the area's files carry for lighting: its settings text, its rooms' properties, its models' texture coordinate sets and the material inputs not read yet)\n  tor lights --areas [--names dict.txt] [--json] (the same across every area the install names, each finding once with the areas it appears in; reads model material names only)\n  tor lamps <area id>               (the lights its rooms place: each one's colour, strength, ramp and falloff, and where it hangs; no window)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or a sweep round and up and down; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor arena <area id> [--json]      (where the player enters, and the enemies its spawners post: each spawner, its npc record and anchor, with what could not be read)\n  tor walk <area id> [--steps n] [--heading deg] [--stride m] [--json] (the capsule walks from the arrival point; where it ends up; no window)\n  tor terrain <area id> [--tiles] [--json] (the area's heightmap tiles decoded and placed: samples, triangles, heights and world box; no window)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor outfit <npc.…|npp.…> [--json] (the whole look a record assembles to: each slot's mesh and material from its own art/dynamic index; no window)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor ui [hash] [--json] [--sheet file.ppm] [--numbered] [--tile n] [--columns n] [--skip n] [--limit n] [--check] (the interface's own pictures from the main_gfx archives, by hash, or drawn into one contact sheet so a person can name them; --check reads data/ui/pictures.txt against the install; no window)\n  tor ability <abl.…|short name|id> [--json] [--actions] [--fields] (one ability's cooldown, costs, range, animation and damage, from your install; --actions prints every effect action's type and parameters, --fields the record's own fields, id by id)\n  tor combat [<abl.…|short name|id>] [--level n] [--bonus n] [--json] [--definition] (the install's standard damage and healing tables, the key each attacker reads and the alacrity tiers; with an ability, its range and every table key at the level it trains at, so a tooltip settles the key; --definition prints the sim::AbilityDef built from it)\n  tor companions [--json] [--lang en-us] (the companion records your install names, with their on-screen names)\n  tor motions [--json] [--all] (every animation your install's abilities name, the abilities that play it and the motion bound to it)\n  tor clip <clip.jba|hash|find:name> [--skeleton <skeleton.gr2|hash>] [--json] [--names dict.txt] (a clip's length and rate, how many of the humanoid skeleton's bones it drives, and whether its last frame comes back to its first; no window)\n  tor probe [<area id>] [--preset data/demo/ship.txt] [--cnv <name>] [--out dir] [--names dict.txt] (a session's headless checks in one go: the area, its lighting, materials, an occlusion sweep, the walk, its spawners and coverage, its palette, and the preset's conversation, head and whole look; each report written to <dir>, with the clips the demo will play and its command in index.json; no window)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor face <npc.… | head.gr2 | actor.fxa | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path] [--json] (a head's fc_* bones and the actor's bones it lacks; loose files need no install)\n  tor skin <npc.… | head.gr2> [--json] (a head's vertices mapped onto the body skeleton: the joints they use, the bones it lacks, and the rest pose drawn back; no window)\n  tor cloth <model.gr2> [--skeleton <skeleton.gr2>] [--seconds n] (the particle bones a hair or skirt moves on: their rest places against the mesh, the bone each hangs from, and a short simulation; no window)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
 }
 
 /// The usage lines that describe one command, for `tor <command> --help`:
@@ -163,8 +163,36 @@ fn ui(
     columns: Option<u32>,
     skip: Option<usize>,
     limit: Option<usize>,
+    check: bool,
+    numbered: bool,
 ) {
     let mut textures = swtor_world::ui::textures(install);
+    if check {
+        let path = std::env::var("OPENHERO_UI").unwrap_or_else(|_| swtor_world::ui::TABLE.into());
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            eprintln!("{path}: {e}");
+            std::process::exit(1)
+        });
+        let names = swtor_world::ui::read_names(&text).unwrap_or_else(|e| {
+            eprintln!("{path}: {e}");
+            std::process::exit(1)
+        });
+        let report = swtor_world::ui::check_names(install, &names);
+        println!(
+            "{} named pictures, {} pictures still unnamed",
+            report.matched, report.unnamed
+        );
+        for named in &report.not_in_the_archive {
+            println!(
+                "  {} {:016x}: no picture answers to this hash",
+                named.name, named.hash
+            );
+        }
+        if !report.not_in_the_archive.is_empty() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(hash) = only {
         textures.retain(|texture| texture.hash == hash);
         if textures.is_empty() {
@@ -186,7 +214,7 @@ fn ui(
     if let Some(path) = sheet {
         let tile = tile.unwrap_or(96);
         let columns = columns.unwrap_or(12);
-        let report = swtor_world::ui::sheet(install, &textures, tile, columns);
+        let report = swtor_world::ui::sheet(install, &textures, tile, columns, numbered);
         if let Err(e) = std::fs::write(path, swtor_world::ui::ppm(&report.sheet)) {
             eprintln!("{path}: {e}");
             std::process::exit(1);
@@ -200,6 +228,11 @@ fn ui(
         );
         for (hash, reason) in &report.skipped {
             println!("  {hash:016x} left out: {reason}");
+        }
+        if numbered {
+            for (index, texture) in textures.iter().enumerate() {
+                println!("{index:03} {:02x} {hash:016x}", index, hash = texture.hash);
+            }
         }
         return;
     }
@@ -1195,6 +1228,8 @@ fn main() {
                 flag("--columns").and_then(|v| v.parse().ok()),
                 flag("--skip").and_then(|v| v.parse().ok()),
                 flag("--limit").and_then(|v| v.parse().ok()),
+                args.iter().any(|a| a == "--check"),
+                args.iter().any(|a| a == "--numbered"),
             );
         }
         Some("ability") => {

@@ -165,6 +165,19 @@ pub const MISSING: [u8; 4] = [120, 40, 40, 255];
 /// red frame, so a texture the reader could not decode still takes its
 /// place and cannot shift the rest.
 pub fn sheet_of(pictures: &[Option<&Decoded>], tile: u32, columns: u32) -> Sheet {
+    build(pictures, tile, columns, false)
+}
+
+/// The same grid with each cell's index drawn in its corner, in hex. The
+/// index counts the pictures in the order the sheet was given them, so a
+/// person naming the art reads the number off the picture and looks the
+/// hash up in `tor ui`'s own numbered listing. Without it the only way to
+/// tell two similar frames apart is to count columns and rows.
+pub fn sheet_of_numbered(pictures: &[Option<&Decoded>], tile: u32, columns: u32) -> Sheet {
+    build(pictures, tile, columns, true)
+}
+
+fn build(pictures: &[Option<&Decoded>], tile: u32, columns: u32, numbered: bool) -> Sheet {
     let tile = tile.max(1);
     let columns = columns.max(1);
     let cell = tile + 2;
@@ -181,9 +194,18 @@ pub fn sheet_of(pictures: &[Option<&Decoded>], tile: u32, columns: u32) -> Sheet
         let left = (index % columns) * cell;
         let top = (index / columns) * cell;
         let frame = if picture.is_some() { BORDER } else { MISSING };
-        frame_rect(&mut sheet, left, top, cell, frame);
+        fill_rect(&mut sheet, left, top, cell, cell, frame);
         if let Some(picture) = picture {
             draw(&mut sheet, left + 1, top + 1, tile, picture);
+        }
+        if numbered {
+            label(
+                &mut sheet,
+                left + 1,
+                top + 1,
+                index as usize,
+                label_scale(tile),
+            );
         }
     }
     sheet
@@ -192,7 +214,13 @@ pub fn sheet_of(pictures: &[Option<&Decoded>], tile: u32, columns: u32) -> Sheet
 /// The install-facing sheet: decode each texture and draw it, keeping the
 /// textures the reader could not decode in the report rather than dropping
 /// them from the grid.
-pub fn sheet(install: &Install, textures: &[Texture], tile: u32, columns: u32) -> SheetReport {
+pub fn sheet(
+    install: &Install,
+    textures: &[Texture],
+    tile: u32,
+    columns: u32,
+    numbered: bool,
+) -> SheetReport {
     let mut decoded: Vec<Option<Decoded>> = Vec::with_capacity(textures.len());
     let mut skipped = Vec::new();
     for texture in textures {
@@ -216,7 +244,7 @@ pub fn sheet(install: &Install, textures: &[Texture], tile: u32, columns: u32) -
     }
     let borrowed: Vec<Option<&Decoded>> = decoded.iter().map(Option::as_ref).collect();
     SheetReport {
-        sheet: sheet_of(&borrowed, tile, columns),
+        sheet: build(&borrowed, tile, columns, numbered),
         drawn: decoded.iter().filter(|picture| picture.is_some()).count(),
         skipped,
     }
@@ -233,11 +261,71 @@ pub fn ppm(sheet: &Sheet) -> Vec<u8> {
     bytes
 }
 
-/// Fill a square of the sheet with one colour.
-fn frame_rect(sheet: &mut Sheet, left: u32, top: u32, side: u32, colour: [u8; 4]) {
-    for y in top..(top + side).min(sheet.height) {
-        for x in left..(left + side).min(sheet.width) {
+/// Fill a rectangle of the sheet with one colour, clipped to its edges.
+fn fill_rect(sheet: &mut Sheet, left: u32, top: u32, width: u32, height: u32, colour: [u8; 4]) {
+    for y in top..(top + height).min(sheet.height) {
+        for x in left..(left + width).min(sheet.width) {
             put(sheet, x, y, colour);
+        }
+    }
+}
+
+/// Two hex digits in a 3 by 5 pixel font, at a scale that grows with the
+/// cell. Only the characters an index needs are in it, so a sheet has no
+/// font file and no dependency to draw a number.
+const GLYPHS: [[u8; 5]; 16] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111], // 0
+    [0b010, 0b110, 0b010, 0b010, 0b111], // 1
+    [0b111, 0b001, 0b111, 0b100, 0b111], // 2
+    [0b111, 0b001, 0b111, 0b001, 0b111], // 3
+    [0b101, 0b101, 0b111, 0b001, 0b001], // 4
+    [0b111, 0b100, 0b111, 0b001, 0b111], // 5
+    [0b111, 0b100, 0b111, 0b101, 0b111], // 6
+    [0b111, 0b001, 0b001, 0b001, 0b001], // 7
+    [0b111, 0b101, 0b111, 0b101, 0b111], // 8
+    [0b111, 0b101, 0b111, 0b001, 0b111], // 9
+    [0b111, 0b101, 0b111, 0b101, 0b101], // a
+    [0b110, 0b101, 0b110, 0b101, 0b110], // b
+    [0b111, 0b100, 0b100, 0b100, 0b111], // c
+    [0b110, 0b101, 0b101, 0b101, 0b110], // d
+    [0b111, 0b100, 0b111, 0b100, 0b111], // e
+    [0b111, 0b100, 0b111, 0b100, 0b100], // f
+];
+
+/// The backing behind a label, dark enough to read white on and dark
+/// enough not to be mistaken for art.
+const LABEL_BACKING: [u8; 4] = [6, 6, 8, 255];
+/// The label's own colour.
+const LABEL_INK: [u8; 4] = [240, 240, 240, 255];
+
+/// How much a label is enlarged for a cell of this size: legible at the
+/// 96 texel sheet a whole archive needs and larger on a close look.
+fn label_scale(tile: u32) -> u32 {
+    (tile / 48).max(1)
+}
+
+/// Draw `index` as two hex digits in the corner of a cell, backed by a dark
+/// rectangle so the number reads over any art.
+fn label(sheet: &mut Sheet, left: u32, top: u32, index: usize, scale: u32) {
+    let text = format!("{index:02x}");
+    let scale = scale.max(1);
+    let width = text.len() as u32 * 4 * scale;
+    let height = 5 * scale;
+    fill_rect(sheet, left, top, width + 2, height + 2, LABEL_BACKING);
+    for (i, digit) in text.chars().enumerate() {
+        let Some(value) = digit.to_digit(16) else {
+            continue;
+        };
+        let glyph = &GLYPHS[value as usize];
+        for (row, bits) in glyph.iter().enumerate() {
+            for column in 0..3u32 {
+                if bits & (1 << (2 - column)) == 0 {
+                    continue;
+                }
+                let x = left + 1 + (i as u32) * 4 * scale + column * scale;
+                let y = top + 1 + (row as u32) * scale;
+                fill_rect(sheet, x, y, scale, scale, LABEL_INK);
+            }
         }
     }
 }
@@ -275,6 +363,115 @@ fn draw(sheet: &mut Sheet, left: u32, top: u32, tile: u32, picture: &Decoded) {
             let texel = &picture.rgba[at..at + 4];
             put(sheet, left + x, top + y, texel.try_into().unwrap());
         }
+    }
+}
+
+/// A picture with the name a person gave it, from `data/ui/pictures.txt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    pub name: String,
+    pub hash: u64,
+}
+
+/// Where the table lives, under the repository's `data/`.
+pub const TABLE: &str = "data/ui/pictures.txt";
+
+/// Read the name table: `name hash` a line, `#` starting a comment, and a
+/// name of letters, digits, `.`, `_` or `-`. A name used twice, two names
+/// for one picture, a hash that is not sixteen hex digits or a stray word
+/// is reported with its line number, never skipped: a table that loses a
+/// line without saying so would put the wrong picture behind a widget.
+pub fn read_names(text: &str) -> Result<Vec<Named>, String> {
+    let mut named: Vec<Named> = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let line_number = number + 1;
+        let mut words = line.split_whitespace();
+        let name = words.next().unwrap_or_default();
+        let Some(hash) = words.next() else {
+            return Err(format!("line {line_number}: `{name}` has no hash"));
+        };
+        if words.next().is_some() {
+            return Err(format!(
+                "line {line_number}: `{name}` has more than a name and a hash"
+            ));
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(format!(
+                "line {line_number}: `{name}` holds a character a name should not"
+            ));
+        }
+        if hash.len() != 16 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("line {line_number}: `{hash}` is not 16 hex digits"));
+        }
+        let hash = u64::from_str_radix(hash, 16).unwrap_or_default();
+        if named.iter().any(|other| other.name == name) {
+            return Err(format!("line {line_number}: `{name}` is named twice"));
+        }
+        if let Some(other) = named.iter().find(|other| other.hash == hash) {
+            return Err(format!(
+                "line {line_number}: `{name}` is the same picture as `{}`",
+                other.name
+            ));
+        }
+        named.push(Named {
+            name: name.to_string(),
+            hash,
+        });
+    }
+    Ok(named)
+}
+
+/// The name a table gives a picture, if it has one.
+pub fn name_of<'a>(names: &'a [Named], hash: u64) -> Option<&'a str> {
+    names
+        .iter()
+        .find(|named| named.hash == hash)
+        .map(|named| named.name.as_str())
+}
+
+/// What a table makes of an install: the names that are pictures, the ones
+/// no picture answers to, and how many pictures still have no name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameReport {
+    pub matched: usize,
+    /// Named hashes the interface archives do not hold. A patch that drops
+    /// art, or a hash typed wrong, shows here rather than as an empty cell.
+    pub not_in_the_archive: Vec<Named>,
+    /// Pictures with no name yet, so the table's own progress is a number.
+    pub unnamed: usize,
+}
+
+/// Check a table against the install's pictures.
+pub fn check_names(install: &Install, names: &[Named]) -> NameReport {
+    let pictures = textures(install);
+    let held: Vec<u64> = pictures
+        .iter()
+        .filter(|texture| texture.is_picture())
+        .map(|texture| texture.hash)
+        .collect();
+    let named_hashes: Vec<u64> = names
+        .iter()
+        .map(|named| named.hash)
+        .filter(|hash| held.contains(hash))
+        .collect();
+    NameReport {
+        matched: named_hashes.len(),
+        not_in_the_archive: names
+            .iter()
+            .filter(|named| !held.contains(&named.hash))
+            .cloned()
+            .collect(),
+        unnamed: held
+            .iter()
+            .filter(|hash| !named_hashes.contains(hash))
+            .count(),
     }
 }
 
@@ -343,5 +540,69 @@ mod tests {
         let ppm = ppm(&sheet);
         assert!(ppm.starts_with(b"P6\n2 1\n255\n"));
         assert_eq!(&ppm[ppm.len() - 6..], &[1, 2, 3, 4, 5, 6]);
+    }
+}
+
+#[cfg(test)]
+mod naming_tests {
+    use super::*;
+
+    #[test]
+    fn a_name_table_reads_names_and_hashes() {
+        let text =
+            "# a comment\ntarget.ring 005afae1545a9467\n\ncast.bar\t015ab88193777a38  # trailing\n";
+        let names = read_names(text).unwrap();
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0].name, "target.ring");
+        assert_eq!(names[1].hash, 0x015a_b881_9377_7a38);
+        assert_eq!(name_of(&names, 0x005a_fae1_545a_9467), Some("target.ring"));
+        assert_eq!(name_of(&names, 1), None);
+    }
+
+    #[test]
+    fn a_short_hash_is_reported_with_its_line() {
+        let err = read_names("a 1234").unwrap_err();
+        assert!(err.contains("line 1"), "{err}");
+        assert!(err.contains("16 hex digits"), "{err}");
+    }
+
+    #[test]
+    fn one_picture_cannot_have_two_names() {
+        let err = read_names("a 0000000000000001\nb 0000000000000001").unwrap_err();
+        assert!(err.contains("the same picture as `a`"), "{err}");
+    }
+
+    #[test]
+    fn a_name_cannot_be_used_twice() {
+        let err = read_names("a 0000000000000001\na 0000000000000002").unwrap_err();
+        assert!(err.contains("named twice"), "{err}");
+    }
+
+    #[test]
+    fn the_index_is_drawn_in_the_cells_corner() {
+        let mut rgba = Vec::new();
+        for _ in 0..64 {
+            rgba.extend([200, 200, 200, 255]);
+        }
+        let picture = Decoded {
+            width: 8,
+            height: 8,
+            rgba,
+        };
+        let plain = sheet_of(&[Some(&picture)], 48, 1);
+        let numbered = sheet_of_numbered(&[Some(&picture)], 48, 1);
+        let at = (plain.width as usize + 1) * 4;
+        assert_eq!(&numbered.rgba[at..at + 4], &LABEL_BACKING);
+        assert_ne!(&plain.rgba[at..at + 4], &LABEL_BACKING);
+    }
+
+    #[test]
+    fn the_shipped_table_reads() {
+        // The table starts with the one picture that has been looked at and
+        // grows a name at a time, so this holds it to being readable rather
+        // than to a count that would fail every time a line is added.
+        let names = read_names(include_str!("../../../data/ui/pictures.txt"))
+            .expect("the shipped table reads");
+        assert!(!names.is_empty(), "the shipped table names nothing");
     }
 }

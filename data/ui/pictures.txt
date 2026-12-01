@@ -1,0 +1,18 @@
+# The interface's own pictures, named by eye from the contact sheet.
+#
+# Each line is `name hash`, where the hash is the path hash the archives keep
+# and `tor ui` prints. Names describe the widget the picture is for, because
+# a name is what the HUD asks for. The hashes are content, not places: a
+# patch that moves art keeps its name here.
+#
+# Only a picture someone has looked at is named. The rest wait: `tor ui
+# --sheet /tmp/ui/pictures.ppm --numbered --tile 160 --columns 6` draws the
+# sheet with each cell's index in hex, the same command's listing prints
+# `index hash`, and the two together say which hash a cell is.
+#
+# `tor ui --check` reads this file against the install and names any hash no
+# picture answers to.
+
+# The game's window chrome: title bar, plate edge, scroll track and the
+# wells its buttons sit in. Seen in a 2048 by 1024 decode from the archive.
+window.frame a54c8ea9aa2c926d
