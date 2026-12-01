@@ -70,7 +70,7 @@ use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::input::{ButtonState, keyboard::KeyboardInput};
-use bevy::light::cluster::GlobalClusterSettings;
+use bevy::light::cluster::{ClusterConfig, ClusterFarZMode, ClusterZConfig, GlobalClusterSettings};
 use bevy::pbr::{DistanceFog, FogFalloff, ScreenSpaceAmbientOcclusion};
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
@@ -160,6 +160,7 @@ fn main() {
             animate_materials,
             sync_skyscene.after(sync),
             update_room_lighting.after(sync),
+            shadow_near_lamps.after(sync),
             update_character_rim.after(sync),
         ),
     )
@@ -4793,6 +4794,21 @@ fn setup(
             Msaa::Off,
             Fxaa::default(),
             ScreenSpaceAmbientOcclusion::default(),
+            // Bevy builds the light cluster grid from the previous frame's
+            // contents unless it is told otherwise: the far plane follows the
+            // farthest light seen and `dynamic_resizing` follows the index
+            // count. A ship with 121 lamps gives those two rules something to
+            // oscillate over, and the room strobes between two brightnesses a
+            // frame apart. A fixed grid answers the same way every frame.
+            ClusterConfig::FixedZ {
+                total: 4096,
+                z_slices: 24,
+                z_config: ClusterZConfig {
+                    first_slice_depth: 1.0,
+                    far_z_mode: ClusterFarZMode::Constant(CLUSTER_FAR),
+                },
+                dynamic_resizing: false,
+            },
             ambient,
             Transform::from_xyz(0.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
             MainCamera,
@@ -4849,7 +4865,10 @@ fn setup(
             .entity(camera)
             .insert(bevy::light::GeneratedEnvironmentMapLight {
                 environment_map: environment,
-                intensity: ENVIRONMENT_LIGHT * environment_light() / mean.max(0.0001),
+                intensity: ENVIRONMENT_LIGHT
+                    * environment_share(&lighting.as_ref().unwrap().lighting)
+                    * environment_light()
+                    / mean.max(0.0001),
                 ..default()
             });
     }
@@ -4954,12 +4973,16 @@ fn setup(
                     inner_angle: LAMP_INNER_ANGLE,
                     outer_angle: LAMP_OUTER_ANGLE,
                     radius: 0.15,
-                    // A room's lamps are many and close; shadows from each
-                    // would cost more than they show.
+                    // A lamp without shadows shines through the bulkhead behind
+                    // it and lights the next room, which the game's baked
+                    // lighting never does. Only the lamps nearest the camera
+                    // turn theirs on, because each one is a shadow map redrawn
+                    // every frame.
                     shadow_maps_enabled: false,
                     ..default()
                 },
                 Transform::from_translation(Vec3::from(lamp.position)).with_rotation(turn),
+                RoomLamp,
             ));
         }
     }
@@ -5082,36 +5105,63 @@ const RIM_LIGHT: f32 = 350.0;
 /// illumination ramp and placed lamps. Gentle upper and lower ramp lights keep
 /// geometry readable without blowing out horizontal floors or drowning out the
 /// room's placed lamps.
-const RAMP_HIGH_LIGHT: f32 = 360.0;
+const RAMP_HIGH_LIGHT: f32 = 250.0;
 /// The light a room's placed lamps put into it, per unit of their mean
 /// strength. It sits under the ramp's ceiling light so a room reads as lit
 /// from its fixtures without losing the profile's shape.
 const LAMP_ROOM_FILL: f32 = 420.0;
-const RAMP_LOW_LIGHT: f32 = 160.0;
+const RAMP_LOW_LIGHT: f32 = 110.0;
 /// Base flat ambient fill (cd/m²) when a room has no environment cubemap.
-const AMBIENT_FILL: f32 = 220.0;
+const AMBIENT_FILL: f32 = 110.0;
 /// Subtle camera-relative rim light (lux) multiplied by `rimlight_intensity`.
 const CHARACTER_RIM_LIGHT: f32 = 160.0;
 /// The practice arena has no profile of its own, so it keeps a sun.
 const ARENA_SUN: f32 = 2_400.0;
 const ARENA_AMBIENT: f32 = 260.0;
 
+/// A placed lamp, so the viewer can decide which ones cast shadows.
+#[derive(Component)]
+struct RoomLamp;
+
+/// How many placed lamps near the camera cast shadows. Each one is a shadow map
+/// redrawn every frame. With vsync off, the lounge takes 6.9 ms a frame with no
+/// lamp shadows, 9.0 ms with 24 and 12.4 ms with all 33 of its lamps, so the cap
+/// keeps the biggest rooms inside a 60-fps budget. Twenty-four is every lamp in
+/// ten of this ship's eleven rooms.
+const LAMP_SHADOWS_NEAR: usize = 24;
+
+/// How near a lamp must be to the camera to be considered for shadows, in
+/// metres. A lamp further off lights its own room, which the player is not in.
+const LAMP_SHADOW_REACH: f32 = 30.0;
+
+/// How far the camera's light clusters reach, in metres. The ship is about 100
+/// metres long and its lamps reach at most 45, so this holds every lamp that
+/// can be seen from inside an area without reaching the 10 km view distance.
+const CLUSTER_FAR: f32 = 250.0;
+
 /// How many lumens one unit of a standard room lamp's strength gives at an
 /// 8-metre reference reach. The figure is large next to a real light bulb
-/// because the room's other fill is generous too: at a few thousand lumens a
-/// lamp only warms the ceiling above its own fixture and the deck stays dark.
-/// At this level the ship's 121 lamps carry the room the way the game's do.
-const LAMP_LUMENS: f32 = 500_000.0;
-/// The cone a placed lamp lights, in radians from its own axis. The game's
-/// lamps are volume lights that fill a room, so the cone is wide and its edge
-/// is soft: an inner angle close to the outer one would draw a ring on the
-/// deck at the cone's rim.
-const LAMP_INNER_ANGLE: f32 = 0.85;
-const LAMP_OUTER_ANGLE: f32 = 1.35;
+/// because a room's other fill is small by comparison: the game bakes a room's
+/// light from its lamps, so at a few thousand lumens a lamp only warms the
+/// ceiling above its own fixture and the deck stays dark. This level was set
+/// against the game's own ship footage.
+const LAMP_LUMENS: f32 = 900_000.0;
+/// The cone a placed lamp lights, in radians from its own axis. The edge is
+/// soft, because an inner angle close to the outer one draws a ring on the deck
+/// at the cone's rim. It is not as wide as a first pass made it: light spilling
+/// sideways off a fixture lifts the walls it crosses, and the game's walls sit
+/// in shadow with the glow kept to the lamps.
+const LAMP_INNER_ANGLE: f32 = 0.72;
+const LAMP_OUTER_ANGLE: f32 = 1.15;
 /// Diffuse and specular strength of the room's environment cubemap in Bevy
 /// exposure units. Normalized by the cubemap's mean linear radiance so dim
 /// interior cubemaps still deliver authentic reflections and fill.
 const ENVIRONMENT_LIGHT: f32 = 300.0;
+/// How much of an interior room's own cubemap lights it. The game bakes a
+/// room's light from its ceiling fixtures, and indoors the cubemap is mostly a
+/// reflection probe: at full strength the walls read twenty levels brighter than
+/// the game's own footage, because a room does not have a sky in it.
+const ENVIRONMENT_LIGHT_INTERIOR: f32 = 0.6;
 /// Share of flat ambient kept when a room has an environment cubemap: keeps
 /// recessed corners grounded while the cubemap and SSAO provide depth.
 const ENVIRONMENT_AMBIENT: f32 = 0.45;
@@ -5211,6 +5261,63 @@ fn update_character_rim(
     light.illuminance = CHARACTER_RIM_LIGHT * rim_mult * light_scale();
 }
 
+/// The share of a room's cubemap that lights it. A room with a sky over it
+/// takes the whole map; an interior takes `ENVIRONMENT_LIGHT_INTERIOR` of it.
+fn environment_share(lighting: &swtor_world::lighting::Lighting) -> f32 {
+    if lighting.outdoor {
+        1.0
+    } else {
+        ENVIRONMENT_LIGHT_INTERIOR
+    }
+}
+fn lamps_to_shadow(mut lamps: Vec<(f32, Entity)>, count: usize) -> Vec<Entity> {
+    lamps.retain(|(distance, _)| *distance <= LAMP_SHADOW_REACH);
+    lamps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    lamps
+        .into_iter()
+        .take(count)
+        .map(|(_, lamp)| lamp)
+        .collect()
+}
+
+/// How many lamps are allowed shadows this frame. `OPENHERO_LAMP_SHADOWS` sets
+/// the count, which is how the leak is measured: the same room with and without
+/// shows what a lamp was lighting through a bulkhead.
+fn lamp_shadow_count() -> usize {
+    std::env::var("OPENHERO_LAMP_SHADOWS")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(LAMP_SHADOWS_NEAR)
+}
+
+/// Turns shadows on for the lamps nearest the camera and off for the rest.
+///
+/// A placed lamp lights in a wide cone, so one in the next room shines through
+/// the bulkhead between them and the room the player stands in picks up light
+/// from rooms they cannot see. A shadow map fixes that, and only the nearest
+/// handful are worth one each.
+fn shadow_near_lamps(
+    camera: Query<&GlobalTransform, With<MainCamera>>,
+    lamps: Query<(Entity, &GlobalTransform), With<RoomLamp>>,
+    mut lights: Query<(Entity, &mut SpotLight), With<RoomLamp>>,
+) {
+    let Ok(camera) = camera.single() else {
+        return;
+    };
+    let eye = camera.translation();
+    let mut distances: Vec<(f32, Entity)> = Vec::with_capacity(lamps.iter().len());
+    for (entity, transform) in &lamps {
+        distances.push((transform.translation().distance(eye), entity));
+    }
+    let casters = lamps_to_shadow(distances, lamp_shadow_count());
+    for (entity, mut light) in &mut lights {
+        let wanted = casters.contains(&entity);
+        if light.shadow_maps_enabled != wanted {
+            light.shadow_maps_enabled = wanted;
+        }
+    }
+}
+
 /// Tracks which room zone the player stands in and smoothly blends ambient
 /// fill, directional lights, bloom, fog, environment cubemap, 3D colour cube,
 /// and active skyscene room as the player walks between rooms.
@@ -5270,6 +5377,17 @@ fn update_room_lighting(
         return;
     };
 
+    // `OPENHERO_LIGHT_LOG=1` prints the room the lights are easing toward and
+    // the numbers they ease to, every frame. A flicker shows here as a value
+    // that jumps up and down from one line to the next.
+    if std::env::var_os("OPENHERO_LIGHT_LOG").is_some() {
+        let illums: Vec<f32> = target.room.lights.iter().map(|l| l.illuminance).collect();
+        eprintln!(
+            "light {} amb {:.1} dirs {:?}",
+            target.zone.room, target.room.brightness, illums
+        );
+    }
+
     // Detect room change for discrete resources (cubemap, LUT crossfade, sky).
     let room_changed = transition.active_zone != Some(target_idx);
     let alpha = if snap_cutscene_cut && room_changed {
@@ -5278,6 +5396,15 @@ fn update_room_lighting(
         1.0 - (-dt * 2.5).exp()
     };
     if room_changed {
+        // `OPENHERO_ROOM_LOG=1` prints every room change with the position it
+        // was judged from, so a room that keeps changing back and forth shows
+        // as a run of alternating lines rather than a feeling of flicker.
+        if std::env::var_os("OPENHERO_ROOM_LOG").is_some() {
+            eprintln!(
+                "room {} from ({:.2}, {:.2}, {:.2})",
+                target.zone.room, pos.x, pos.y, pos.z
+            );
+        }
         transition.active_zone = Some(target_idx);
         transition.active_sky = target
             .zone
@@ -5290,7 +5417,10 @@ fn update_room_lighting(
                 .entity(cam_entity)
                 .insert(bevy::light::GeneratedEnvironmentMapLight {
                     environment_map: env.clone(),
-                    intensity: ENVIRONMENT_LIGHT * environment_light() / mean.max(0.0001),
+                    intensity: ENVIRONMENT_LIGHT
+                        * environment_share(&target.zone.lighting)
+                        * environment_light()
+                        / mean.max(0.0001),
                     ..default()
                 });
         }
@@ -7663,6 +7793,15 @@ struct Shot {
     started: Option<(std::time::Instant, Option<f32>)>,
 }
 
+/// `frame_007.png` for a numbered frame of a sequence, keeping the extension.
+fn numbered(path: &str, index: u32) -> String {
+    let (stem, extension) = match path.rsplit_once('.') {
+        Some((stem, extension)) => (stem, format!(".{extension}")),
+        None => (path, String::new()),
+    };
+    format!("{stem}_{index:03}{extension}")
+}
+
 /// The processor time this process has used, in seconds, from Linux's
 /// `/proc/self/stat`. `None` elsewhere.
 fn cpu_seconds() -> Option<f32> {
@@ -7951,12 +8090,26 @@ fn scripted(
             started.elapsed().as_secs_f32() * 1000.0 / frames
         );
     }
-    if shot.frame == shot.at {
+    // `OPENHERO_SHOT_SEQ=n` saves n frames in a row from `OPENHERO_SHOT_FRAME`
+    // on, numbered from `path`, instead of the one still. Comparing them is how
+    // a flicker is measured rather than guessed at: a still camera in a still
+    // scene gives the same picture twice unless something is moving.
+    let sequence: u32 = std::env::var("OPENHERO_SHOT_SEQ")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    if shot.frame >= shot.at && (sequence == 0 || shot.frame < shot.at + sequence) {
+        let path = if sequence == 0 {
+            shot.path.clone()
+        } else {
+            numbered(&shot.path, shot.frame - shot.at)
+        };
         commands
             .spawn(Screenshot::primary_window())
-            .observe(save_to_disk(shot.path.clone()));
+            .observe(save_to_disk(path));
     }
-    if shot.frame == shot.at + 40 {
+    let last = if sequence == 0 { 40 } else { sequence + 2 };
+    if shot.frame == shot.at + last {
         exit.write(AppExit::Success);
     }
 }
@@ -7983,6 +8136,34 @@ mod animation_tests {
         assert_eq!(warm, Some(([1.0, 0.5, 0.0], 2.0)));
         let mixed = lamp_fill(&[lamp([0.0, 0.0, 1.0], 1.0), lamp([1.0, 1.0, 1.0], 1.0)]);
         assert_eq!(mixed.map(|(colour, _)| colour), Some([0.5, 0.5, 1.0]));
+    }
+
+    #[test]
+    fn only_the_nearest_lamps_inside_reach_cast_shadows() {
+        let lamp = Entity::from_bits;
+        // A lamp every metre along a corridor, so more of them sit inside the
+        // 30 m reach than the cap allows and the cap is what decides.
+        let mut asked: Vec<(f32, Entity)> =
+            (0..40).map(|i| (i as f32, lamp(100 + i as u64))).collect();
+        // One lamp far beyond any room the player could be in.
+        asked.push((LAMP_SHADOW_REACH + 1.0, lamp(999)));
+        let chosen = lamps_to_shadow(asked, LAMP_SHADOWS_NEAR);
+        assert_eq!(chosen.len(), LAMP_SHADOWS_NEAR);
+        assert_eq!(chosen[0], lamp(100), "the nearest lamp comes first");
+        assert!(
+            !chosen.contains(&lamp(999)),
+            "a lamp out of reach is left dark"
+        );
+        assert!(
+            !chosen.contains(&lamp(100 + LAMP_SHADOWS_NEAR as u64)),
+            "one lamp past the cap is left without a shadow"
+        );
+    }
+
+    #[test]
+    fn a_sequence_frame_keeps_its_folder_and_extension() {
+        assert_eq!(numbered("/tmp/shot.png", 7), "/tmp/shot_007.png");
+        assert_eq!(numbered("shot", 12), "shot_012");
     }
 
     #[test]

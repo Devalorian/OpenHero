@@ -9,7 +9,6 @@
 use bevy::asset::{RenderAssetUsages, embedded_asset, load_embedded_asset};
 use bevy::core_pipeline::FullscreenShader;
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
-use bevy::core_pipeline::tonemapping::tonemapping;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::extract_component::{
@@ -29,10 +28,11 @@ use bevy::render::render_resource::{
     TextureFormat, TextureSampleType, TextureUsages,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
-use bevy::render::texture::{FallbackImage, GpuImage};
+use bevy::render::texture::GpuImage;
 use bevy::render::view::{ExtractedView, ViewTarget};
 use bevy::render::{Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::Shader;
+use bevy::ui_render::render_pass::ui_pass;
 
 /// Active 3D LUT handles attached to a `Camera3d`.
 #[derive(Component, Clone, Debug, ExtractComponent)]
@@ -122,11 +122,20 @@ impl Plugin for ColorCubePlugin {
                 Render,
                 prepare_colorcube_pipelines.in_set(RenderSystems::Prepare),
             )
+            // After every post-process in the set, and before the interface is
+            // drawn over it.
+            //
+            // Sitting inside `PostProcess` beside FXAA, with only
+            // `after(tonemapping)` to go on, left the two passes unordered. Both
+            // write the view target, so which one won varied from frame to
+            // frame and the picture strobed between graded and ungraded. The
+            // interface pass holds the same slot, so leaving it unordered too
+            // has the same effect on the HUD.
             .add_systems(
                 Core3d,
                 apply_colorcube
-                    .in_set(Core3dSystems::PostProcess)
-                    .after(tonemapping),
+                    .after(Core3dSystems::PostProcess)
+                    .before(ui_pass),
             );
     }
 }
@@ -243,7 +252,6 @@ fn apply_colorcube(
     pipeline_cache: Res<PipelineCache>,
     cc_pipeline: Res<ColorCubePipeline>,
     gpu_images: Res<RenderAssets<GpuImage>>,
-    fallback: Res<FallbackImage>,
     uniforms: Res<ComponentUniforms<ColorCubeParams>>,
     mut ctx: RenderContext,
 ) {
@@ -257,12 +265,18 @@ fn apply_colorcube(
     let Some(uniform_binding) = uniforms.uniforms().binding() else {
         return;
     };
-    let lut_a = gpu_images
-        .get(&cube.lut_a)
-        .map_or(&fallback.d3.texture_view, |img| &img.texture_view);
-    let lut_b = gpu_images
-        .get(&cube.lut_b)
-        .map_or(&fallback.d3.texture_view, |img| &img.texture_view);
+    // A LUT that is not in the render assets yet leaves the frame ungraded. It
+    // used to be bound as a 1×1 white texture, which is not a no-op: grading
+    // toward white washes the whole frame out, so a single frame with the image
+    // missing showed as a flash.
+    let (Some(lut_a), Some(lut_b)) = (gpu_images.get(&cube.lut_a), gpu_images.get(&cube.lut_b))
+    else {
+        if std::env::var_os("OPENHERO_LUT_TRACE").is_some() {
+            error!("colour grade skipped: a LUT image is not in the render assets");
+        }
+        return;
+    };
+    let (lut_a, lut_b) = (&lut_a.texture_view, &lut_b.texture_view);
     let post = target.post_process_write();
     let bind_group = ctx.render_device().create_bind_group(
         "openhero_colorcube_bind_group",
@@ -270,8 +284,8 @@ fn apply_colorcube(
         &BindGroupEntries::sequential((
             post.source,
             &cc_pipeline.screen_sampler,
-            lut_a,
-            lut_b,
+            lut_a as &_,
+            lut_b as &_,
             &cc_pipeline.lut_sampler,
             uniform_binding,
         )),
