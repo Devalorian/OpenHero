@@ -4865,7 +4865,10 @@ fn setup(
             .entity(camera)
             .insert(bevy::light::GeneratedEnvironmentMapLight {
                 environment_map: environment,
-                intensity: ENVIRONMENT_LIGHT * environment_light() / mean.max(0.0001),
+                intensity: ENVIRONMENT_LIGHT
+                    * environment_share(&lighting.as_ref().unwrap().lighting)
+                    * environment_light()
+                    / mean.max(0.0001),
                 ..default()
             });
     }
@@ -5102,14 +5105,14 @@ const RIM_LIGHT: f32 = 350.0;
 /// illumination ramp and placed lamps. Gentle upper and lower ramp lights keep
 /// geometry readable without blowing out horizontal floors or drowning out the
 /// room's placed lamps.
-const RAMP_HIGH_LIGHT: f32 = 360.0;
+const RAMP_HIGH_LIGHT: f32 = 250.0;
 /// The light a room's placed lamps put into it, per unit of their mean
 /// strength. It sits under the ramp's ceiling light so a room reads as lit
 /// from its fixtures without losing the profile's shape.
 const LAMP_ROOM_FILL: f32 = 420.0;
-const RAMP_LOW_LIGHT: f32 = 160.0;
+const RAMP_LOW_LIGHT: f32 = 110.0;
 /// Base flat ambient fill (cd/m²) when a room has no environment cubemap.
-const AMBIENT_FILL: f32 = 220.0;
+const AMBIENT_FILL: f32 = 110.0;
 /// Subtle camera-relative rim light (lux) multiplied by `rimlight_intensity`.
 const CHARACTER_RIM_LIGHT: f32 = 160.0;
 /// The practice arena has no profile of its own, so it keeps a sun.
@@ -5138,20 +5141,27 @@ const CLUSTER_FAR: f32 = 250.0;
 
 /// How many lumens one unit of a standard room lamp's strength gives at an
 /// 8-metre reference reach. The figure is large next to a real light bulb
-/// because the room's other fill is generous too: at a few thousand lumens a
-/// lamp only warms the ceiling above its own fixture and the deck stays dark.
-/// At this level the ship's 121 lamps carry the room the way the game's do.
-const LAMP_LUMENS: f32 = 500_000.0;
-/// The cone a placed lamp lights, in radians from its own axis. The game's
-/// lamps are volume lights that fill a room, so the cone is wide and its edge
-/// is soft: an inner angle close to the outer one would draw a ring on the
-/// deck at the cone's rim.
-const LAMP_INNER_ANGLE: f32 = 0.85;
-const LAMP_OUTER_ANGLE: f32 = 1.35;
+/// because a room's other fill is small by comparison: the game bakes a room's
+/// light from its lamps, so at a few thousand lumens a lamp only warms the
+/// ceiling above its own fixture and the deck stays dark. This level was set
+/// against the game's own ship footage.
+const LAMP_LUMENS: f32 = 900_000.0;
+/// The cone a placed lamp lights, in radians from its own axis. The edge is
+/// soft, because an inner angle close to the outer one draws a ring on the deck
+/// at the cone's rim. It is not as wide as a first pass made it: light spilling
+/// sideways off a fixture lifts the walls it crosses, and the game's walls sit
+/// in shadow with the glow kept to the lamps.
+const LAMP_INNER_ANGLE: f32 = 0.72;
+const LAMP_OUTER_ANGLE: f32 = 1.15;
 /// Diffuse and specular strength of the room's environment cubemap in Bevy
 /// exposure units. Normalized by the cubemap's mean linear radiance so dim
 /// interior cubemaps still deliver authentic reflections and fill.
 const ENVIRONMENT_LIGHT: f32 = 300.0;
+/// How much of an interior room's own cubemap lights it. The game bakes a
+/// room's light from its ceiling fixtures, and indoors the cubemap is mostly a
+/// reflection probe: at full strength the walls read twenty levels brighter than
+/// the game's own footage, because a room does not have a sky in it.
+const ENVIRONMENT_LIGHT_INTERIOR: f32 = 0.6;
 /// Share of flat ambient kept when a room has an environment cubemap: keeps
 /// recessed corners grounded while the cubemap and SSAO provide depth.
 const ENVIRONMENT_AMBIENT: f32 = 0.45;
@@ -5251,7 +5261,15 @@ fn update_character_rim(
     light.illuminance = CHARACTER_RIM_LIGHT * rim_mult * light_scale();
 }
 
-/// The nearest `count` lamps that are near enough to cast a shadow.
+/// The share of a room's cubemap that lights it. A room with a sky over it
+/// takes the whole map; an interior takes `ENVIRONMENT_LIGHT_INTERIOR` of it.
+fn environment_share(lighting: &swtor_world::lighting::Lighting) -> f32 {
+    if lighting.outdoor {
+        1.0
+    } else {
+        ENVIRONMENT_LIGHT_INTERIOR
+    }
+}
 fn lamps_to_shadow(mut lamps: Vec<(f32, Entity)>, count: usize) -> Vec<Entity> {
     lamps.retain(|(distance, _)| *distance <= LAMP_SHADOW_REACH);
     lamps.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -5399,7 +5417,10 @@ fn update_room_lighting(
                 .entity(cam_entity)
                 .insert(bevy::light::GeneratedEnvironmentMapLight {
                     environment_map: env.clone(),
-                    intensity: ENVIRONMENT_LIGHT * environment_light() / mean.max(0.0001),
+                    intensity: ENVIRONMENT_LIGHT
+                        * environment_share(&target.zone.lighting)
+                        * environment_light()
+                        / mean.max(0.0001),
                     ..default()
                 });
         }
