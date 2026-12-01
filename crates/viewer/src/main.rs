@@ -1120,7 +1120,20 @@ fn load_area_play(
             .color_lookup_table
             .as_deref()
             .and_then(|n| load_lut(n, &mut images, &mut game, false));
-        let built = room_light(&zone.lighting, z_ramp.as_deref());
+        let here: Vec<swtor_world::lighting::Lamp> = lamps
+            .iter()
+            .filter(|lamp| lamp.room.eq_ignore_ascii_case(&zone.room))
+            .cloned()
+            .collect();
+        let built = room_light(&zone.lighting, z_ramp.as_deref(), &here);
+        if std::env::var_os("OPENHERO_LAMP_LOG").is_some() {
+            eprintln!(
+                "zone {} takes {} of {} lamps",
+                zone.room,
+                here.len(),
+                lamps.len()
+            );
+        }
         zones.push(LoadedZone {
             zone,
             room: built,
@@ -4727,9 +4740,13 @@ fn setup(
         clear_color.0 = Color::srgb(0.02, 0.03, 0.05);
     }
     // A room lights itself from its profile; the practice arena keeps a sun.
-    let room = lighting
-        .as_ref()
-        .map(|lighting| room_light(&lighting.lighting, lighting.ramp.as_deref()));
+    let room = lighting.as_ref().map(|lighting| {
+        room_light(
+            &lighting.lighting,
+            lighting.ramp.as_deref(),
+            &lighting.lamps,
+        )
+    });
     let ambient = match &room {
         Some(room) => AmbientLight {
             color: room.ambient,
@@ -4916,21 +4933,33 @@ fn setup(
     }
     // The lights the rooms place. Instance positions in `*.dat` are already in
     // Y-up Bevy metres (same space as placed props). Each lamp's range comes
-    // from its instance scale (10-metre game units).
+    // from its instance scale (10-metre game units), and its turn is the
+    // fixture's own: a lamp's light leaves it along its local +Z, which the
+    // ship's own turns point down for 92% of them.
     if let Some(lighting) = &lighting {
         for lamp in &lighting.lamps {
             let reach_scale = (lamp.range / 8.0).clamp(0.35, 1.6);
+            // A spot shines along its own -Z, so the fixture's +Z becomes that.
+            let shines = viewer::model::placement_rotation(lamp.rotation) * Vec3::Z;
+            let turn = Quat::from_rotation_arc(Vec3::NEG_Z, shines.normalize_or(Vec3::NEG_Y));
             commands.spawn((
-                PointLight {
+                SpotLight {
                     color: Color::srgb(lamp.colour[0], lamp.colour[1], lamp.colour[2]),
                     intensity: LAMP_LUMENS * lamp.intensity * reach_scale * lamp_light(),
                     range: lamp.range,
+                    // A wide, soft cone: the game's lamps are volume lights that
+                    // fill a room rather than spotlights cutting a circle on
+                    // the deck. The inner angle keeps the cone's edge from
+                    // showing as a ring on the floor.
+                    inner_angle: LAMP_INNER_ANGLE,
+                    outer_angle: LAMP_OUTER_ANGLE,
+                    radius: 0.15,
                     // A room's lamps are many and close; shadows from each
                     // would cost more than they show.
                     shadow_maps_enabled: false,
                     ..default()
                 },
-                Transform::from_translation(Vec3::from(lamp.position)),
+                Transform::from_translation(Vec3::from(lamp.position)).with_rotation(turn),
             ));
         }
     }
@@ -5054,6 +5083,10 @@ const RIM_LIGHT: f32 = 350.0;
 /// geometry readable without blowing out horizontal floors or drowning out the
 /// room's placed lamps.
 const RAMP_HIGH_LIGHT: f32 = 360.0;
+/// The light a room's placed lamps put into it, per unit of their mean
+/// strength. It sits under the ramp's ceiling light so a room reads as lit
+/// from its fixtures without losing the profile's shape.
+const LAMP_ROOM_FILL: f32 = 420.0;
 const RAMP_LOW_LIGHT: f32 = 160.0;
 /// Base flat ambient fill (cd/m²) when a room has no environment cubemap.
 const AMBIENT_FILL: f32 = 220.0;
@@ -5064,10 +5097,17 @@ const ARENA_SUN: f32 = 2_400.0;
 const ARENA_AMBIENT: f32 = 260.0;
 
 /// How many lumens one unit of a standard room lamp's strength gives at an
-/// 8-metre reference reach. Now that lamps sit inside each room at their
-/// actual ceiling coordinates, 22,000 lumens gives authentic warm and cool
-/// pools without washing out the deck.
-const LAMP_LUMENS: f32 = 22_000.0;
+/// 8-metre reference reach. The figure is large next to a real light bulb
+/// because the room's other fill is generous too: at a few thousand lumens a
+/// lamp only warms the ceiling above its own fixture and the deck stays dark.
+/// At this level the ship's 121 lamps carry the room the way the game's do.
+const LAMP_LUMENS: f32 = 500_000.0;
+/// The cone a placed lamp lights, in radians from its own axis. The game's
+/// lamps are volume lights that fill a room, so the cone is wide and its edge
+/// is soft: an inner angle close to the outer one would draw a ring on the
+/// deck at the cone's rim.
+const LAMP_INNER_ANGLE: f32 = 0.85;
+const LAMP_OUTER_ANGLE: f32 = 1.35;
 /// Diffuse and specular strength of the room's environment cubemap in Bevy
 /// exposure units. Normalized by the cubemap's mean linear radiance so dim
 /// interior cubemaps still deliver authentic reflections and fill.
@@ -5431,7 +5471,11 @@ fn light_transform(toward: Vec3) -> Transform {
 /// lights the room from above and its darkest from below. Both get an ambient
 /// fill mixed from the front and side colours, tinted the way the room is and
 /// strong enough to carry an interior on its own.
-fn room_light(lighting: &swtor_world::lighting::Lighting, ramp: Option<&[[f32; 3]]>) -> RoomLight {
+fn room_light(
+    lighting: &swtor_world::lighting::Lighting,
+    ramp: Option<&[[f32; 3]]>,
+    lamps: &[swtor_world::lighting::Lamp],
+) -> RoomLight {
     let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     let mix = |a: [f32; 3], b: [f32; 3], t: f32| {
         [
@@ -5500,6 +5544,18 @@ fn room_light(lighting: &swtor_world::lighting::Lighting, ramp: Option<&[[f32; 3
             shadows: false,
         });
     }
+    // The room's own fixtures. Its lamps hang at the ceiling, so the light a
+    // room gets from them comes from above, in their colour rather than the
+    // profile's ramp colour. This is what makes the barracks read warm and a
+    // corridor read blue: rooms whose lamps are amber get amber from above.
+    if let Some((lamp_colour, lamp_strength)) = lamp_fill(lamps) {
+        lights.push(OneLight {
+            colour: colour(lamp_colour),
+            illuminance: LAMP_ROOM_FILL * lighting.intensity * lamp_strength,
+            toward: Vec3::Y,
+            shadows: false,
+        });
+    }
     for light in &mut lights {
         light.illuminance *= scale;
     }
@@ -5508,6 +5564,25 @@ fn room_light(lighting: &swtor_world::lighting::Lighting, ramp: Option<&[[f32; 3
         brightness: scale * AMBIENT_FILL * lighting.intensity * luma(fill),
         lights,
     }
+}
+
+/// The colour a room's fixtures put into it, weighted by their strength, and
+/// their mean strength. `None` when the room places no lamp at all.
+fn lamp_fill(lamps: &[swtor_world::lighting::Lamp]) -> Option<([f32; 3], f32)> {
+    let mut sum = [0.0f32; 3];
+    let mut weights = 0.0f32;
+    for lamp in lamps {
+        let weight = lamp.intensity.max(0.0);
+        for (axis, part) in sum.iter_mut().enumerate() {
+            *part += lamp.colour[axis] * weight;
+        }
+        weights += weight;
+    }
+    if lamps.is_empty() || weights <= 0.0 {
+        return None;
+    }
+    let colour = [sum[0] / weights, sum[1] / weights, sum[2] / weights];
+    Some((colour, weights / lamps.len() as f32))
 }
 
 /// Voices each conversation node once, as it is reached: its sound from the
@@ -7889,6 +7964,26 @@ fn scripted(
 #[cfg(test)]
 mod animation_tests {
     use super::*;
+
+    #[test]
+    fn a_room_takes_the_colour_of_its_lamps_weighted_by_strength() {
+        let lamp = |colour: [f32; 3], intensity: f32| swtor_world::lighting::Lamp {
+            room: "a_room".into(),
+            position: [0.0; 3],
+            range: 8.0,
+            colour,
+            intensity,
+            profile: None,
+            falloff: None,
+            lens: None,
+            rotation: [0.0; 3],
+        };
+        assert!(lamp_fill(&[]).is_none(), "a room with no lamp adds no fill");
+        let warm = lamp_fill(&[lamp([1.0, 0.5, 0.0], 1.0), lamp([1.0, 0.5, 0.0], 3.0)]);
+        assert_eq!(warm, Some(([1.0, 0.5, 0.0], 2.0)));
+        let mixed = lamp_fill(&[lamp([0.0, 0.0, 1.0], 1.0), lamp([1.0, 1.0, 1.0], 1.0)]);
+        assert_eq!(mixed.map(|(colour, _)| colour), Some([0.5, 0.5, 1.0]));
+    }
 
     #[test]
     fn only_a_moving_player_uses_the_walk_clip() {

@@ -309,6 +309,12 @@ pub struct Lamp {
     pub falloff: Option<String>,
     /// The lens art its glow is drawn with, when it names one.
     pub lens: Option<String>,
+    /// The fixture's own turn, as the instance stores it: degrees, read as
+    /// (pitch, yaw, roll) the way placed models are (`spawners::placement_turn`).
+    /// A lamp's light leaves it along its own local +Z: on the Jedi ship that
+    /// direction points down for 92% of its 121 lamps. [verify] that the turn
+    /// means the same thing on other areas.
+    pub rotation: [f32; 3],
 }
 
 /// Default reach of a lamp in metres when its instance carries no scale.
@@ -346,6 +352,7 @@ impl Lamp {
             profile: text_prop(instance, LAMP_PROFILE),
             falloff: text_prop(instance, LAMP_FALLOFF),
             lens: text_prop(instance, LAMP_LENS),
+            rotation: instance.rotation().unwrap_or([0.0; 3]),
         })
     }
 }
@@ -878,6 +885,10 @@ mod tests {
         );
         assert_eq!(lamp.colour, [0.18, 0.66, 0.82]);
         assert_eq!(lamp.intensity, 1.5);
+        assert_eq!(
+            lamp.rotation, [0.0; 3],
+            "a lamp that stores no turn has none"
+        );
         assert_eq!(lamp.profile.as_deref(), Some("art/lights/fill_235_210_207"));
         assert_eq!(
             lamp.falloff.as_deref(),
