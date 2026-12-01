@@ -266,13 +266,9 @@ impl Library {
                     out.emissive_texture = Some(tex);
                 }
             } else if is_eye {
-                // Eyeballs are always opaque in Bevy; `Eye` `.mat` files can
-                // carry alpha flags meant for the game's corneal shader, which
-                // otherwise make the eyeball semi-transparent.
+                // Keep eyeballs opaque without clearcoat, which reflects the
+                // room's blue lighting across the whole eye and hides the iris.
                 out.alpha_mode = AlphaMode::Opaque;
-                out.clearcoat = 0.35;
-                out.clearcoat_perceptual_roughness = 0.12;
-                out.reflectance = 0.6;
             }
             if let Some(roughness) = &resolved.roughness {
                 out.metallic_roughness_texture = Some(self.image(roughness, images, true));
