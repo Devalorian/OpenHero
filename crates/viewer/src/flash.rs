@@ -77,7 +77,7 @@ impl Plugin for FlashHudPlugin {
             .add_systems(Startup, start)
             .add_systems(
                 Update,
-                (resize, send, show, hide_own_combat_panels)
+                (resize, send, show, hide_own_combat_panels, step_aside)
                     .chain()
                     .in_set(FlashSet),
             );
@@ -284,6 +284,28 @@ fn hide_own_combat_panels(overlay: Res<Overlay>, mut parts: Query<(&hud::Part, &
     for (part, mut v) in &mut parts {
         if part.0 == hud::Kind::Combat {
             *v = Visibility::Hidden;
+        }
+    }
+}
+
+/// While the character creator is open, the SWTOR HUD is hidden, so the
+/// panel and the character are all that is on screen.
+fn step_aside(
+    overlay: Res<Overlay>,
+    creating: Option<Res<crate::creator::CreatorScreen>>,
+    mut node: Query<&mut Visibility, With<OverlayNode>>,
+) {
+    if !overlay.shown {
+        return;
+    }
+    let want = if creating.is_some() {
+        Visibility::Hidden
+    } else {
+        Visibility::Visible
+    };
+    for mut v in &mut node {
+        if *v != want {
+            *v = want;
         }
     }
 }

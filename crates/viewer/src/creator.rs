@@ -1,0 +1,550 @@
+//! The character creator screen: the player picks a body type, a species,
+//! a head and its colours, hair and an outfit, and watches their character
+//! change as they do.
+//!
+//! The choices and the saved look are `swtor_world::creator`'s, which is
+//! tested without a window. This module opens the screen, feeds it the keys
+//! and pad buttons, dresses the preview body and frames it with the camera.
+//!
+//! The preview is the player's own body. While the screen is open it stands
+//! where the player stood, the player's other body is hidden, and the sim
+//! gets no input. **Save** writes the look to `character.look` in
+//! OpenHero's settings folder and keeps the preview as the player's body,
+//! listed in the options screen as "Your character". **Cancel** puts the
+//! previous body back.
+
+use super::*;
+use bevy::ecs::system::SystemParam;
+use bevy::input::mouse::AccumulatedMouseScroll;
+use swtor_world::creator::{self as model, Creator, Move, Outcome, View};
+
+/// The name the options screen gives the saved character.
+pub(crate) const LABEL: &str = "Your character";
+
+/// How long after the last change the preview is dressed again, in seconds.
+/// Holding a key down steps through many faces; only the one it stops on is
+/// built.
+const SETTLE: f32 = 0.18;
+
+/// Asks for the creator: it opens as soon as an area has loaded, because
+/// the preview body is built from the area's install.
+#[derive(Resource)]
+pub(crate) struct CreatorRequest;
+
+/// `--create` or `OPENHERO_CREATE=1` asks for the creator at start-up.
+pub(crate) fn ask_at_start(mut commands: Commands) {
+    let flag = std::env::args().any(|a| a == "--create");
+    let env = std::env::var("OPENHERO_CREATE").is_ok_and(|v| v.trim() == "1");
+    if flag || env {
+        commands.insert_resource(CreatorRequest);
+    }
+}
+
+/// The open creator: its model, the preview body and how it is filmed.
+#[derive(Resource)]
+pub(crate) struct CreatorScreen {
+    pub model: Creator,
+    /// The preview body, once one has been built.
+    body: Option<Entity>,
+    /// The body that was the player's before the creator opened, put back
+    /// on Cancel.
+    before: Option<Entity>,
+    /// When the look last changed (seconds since start-up), while the
+    /// preview has not caught up with it.
+    changed_at: Option<f32>,
+    /// The creator's own texture library, so stepping back to a face
+    /// already seen decodes nothing, and the area's budget is untouched.
+    library: viewer::materials::Library,
+    /// The height of the preview's head above its feet, in metres.
+    head_height: f32,
+    /// Which way the camera looks from, fixed when the screen opens. The
+    /// character turns in front of it.
+    yaw: f32,
+    /// The camera's distance, as a share of the view's usual one.
+    zoom: f32,
+    /// Moves still to play from `OPENHERO_CREATOR_MOVES`, and when the last
+    /// one was played.
+    script: Vec<Move>,
+    scripted_at: f32,
+}
+
+/// `OPENHERO_CREATOR_MOVES`: moves for a run with no one at it, one every
+/// 0.6 seconds, written as `up`, `down`, `left`, `right`, `select` and
+/// `back` separated by commas. A number before a move repeats it, so
+/// `2down,3right` moves down twice and then right three times.
+fn scripted_moves() -> Vec<Move> {
+    let Ok(text) = std::env::var("OPENHERO_CREATOR_MOVES") else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for word in text.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+        let digits: String = word.chars().take_while(char::is_ascii_digit).collect();
+        let times = digits.parse::<usize>().unwrap_or(1);
+        let m = match &word[digits.len()..] {
+            "up" => Move::Up,
+            "down" => Move::Down,
+            "left" => Move::Left,
+            "right" => Move::Right,
+            "select" => Move::Select,
+            "back" => Move::Back,
+            other => {
+                eprintln!("OPENHERO_CREATOR_MOVES: unknown move `{other}`");
+                continue;
+            }
+        };
+        out.extend(std::iter::repeat_n(m, times));
+    }
+    out
+}
+
+impl CreatorScreen {
+    /// Where the camera stands: in front of the character, at its face or
+    /// far enough back for the whole body. It looks a little to the left of
+    /// the character, so the character stands right of centre, clear of the
+    /// panel down the left side.
+    pub(crate) fn camera(&self, feet: Vec3) -> Transform {
+        // The body is turned by `-facing + PI` about the up axis (see
+        // `sync`), and that turn takes -Z to the way the character faces.
+        // Checked on a headless shot, which showed the back of the head with
+        // +Z.
+        let toward_camera = Quat::from_rotation_y(-self.yaw + std::f32::consts::PI) * Vec3::NEG_Z;
+        let (height, distance) = match self.model.view {
+            View::Face => (self.head_height, 0.95),
+            View::Body => (self.head_height * 0.55, 3.2),
+        };
+        let distance = distance * self.zoom;
+        let target = feet + Vec3::Y * height;
+        let eye = target + toward_camera * distance;
+        let right = (target - eye).normalize_or_zero().cross(Vec3::Y);
+        let aim = target - right * distance * 0.3;
+        Transform::from_translation(eye).looking_at(aim, Vec3::Y)
+    }
+
+    /// The panel the HUD draws.
+    pub(crate) fn panel(&self) -> hud::CreatorPanel {
+        let waiting = if self.changed_at.is_some() {
+            "Dressing the preview..."
+        } else {
+            ""
+        };
+        let note = if self.model.note.is_empty() {
+            waiting.to_string()
+        } else {
+            self.model.note.clone()
+        };
+        hud::CreatorPanel {
+            title: "CHARACTER CREATOR".into(),
+            rows: self.model.lines(),
+            note,
+            hint: "Up and Down choose a row. Left and Right change it. \
+Enter or A uses Random face, Save or Cancel.\n\
+Drag with the left mouse button, press Q and E, or use the right stick to turn the character. \
+The mouse wheel zooms. Esc or B cancels."
+                .into(),
+        }
+    }
+}
+
+/// The mesh, material and image stores, in one parameter.
+#[derive(SystemParam)]
+pub(crate) struct Stores<'w> {
+    meshes: ResMut<'w, Assets<Mesh>>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
+    images: ResMut<'w, Assets<Image>>,
+}
+
+/// The keys, buttons and pads the creator reads.
+#[derive(SystemParam)]
+pub(crate) struct Controls<'w, 's> {
+    keys: Res<'w, ButtonInput<KeyCode>>,
+    mouse: Res<'w, ButtonInput<MouseButton>>,
+    motion: Res<'w, AccumulatedMouseMotion>,
+    scroll: Res<'w, AccumulatedMouseScroll>,
+    pads: Query<'w, 's, &'static Gamepad>,
+}
+
+/// Opens the creator when it was asked for, takes its input, dresses the
+/// preview once the choices settle, and saves or cancels.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    request: Option<Res<CreatorRequest>>,
+    mut screen: Option<ResMut<CreatorScreen>>,
+    mut players: Option<ResMut<TestPlayers>>,
+    mut builder: Option<ResMut<TestBodyBuilder>>,
+    area: Option<Res<AreaMaterials>>,
+    mut stores: Stores,
+    bodies: Query<(Entity, &Body)>,
+    controls: Controls,
+    time: Res<Time>,
+) {
+    let g = &mut *game;
+    let now = time.elapsed_secs();
+    let Some(screen) = screen.as_deref_mut() else {
+        if request.is_some() {
+            open(
+                &mut commands,
+                g,
+                builder.as_deref(),
+                area.as_deref(),
+                &bodies,
+                now,
+            );
+        }
+        return;
+    };
+    let mut outcome = Outcome::Stay;
+    let mut pressed = moves(&controls);
+    // A scripted move waits for the preview to catch up with the last one,
+    // so a screenshot shows each step.
+    if !screen.script.is_empty() && screen.changed_at.is_none() && now - screen.scripted_at >= 0.6
+    {
+        pressed.push(screen.script.remove(0));
+        screen.scripted_at = now;
+    }
+    for m in pressed {
+        match screen.model.nav(m) {
+            Outcome::Changed => {
+                screen.changed_at = Some(now);
+                outcome = Outcome::Changed;
+            }
+            Outcome::Stay | Outcome::Reframed => {}
+            done @ (Outcome::Save | Outcome::Cancel) => {
+                outcome = done;
+                break;
+            }
+        }
+    }
+    turn_and_zoom(g, screen, &controls, time.delta_secs());
+
+    let settled = screen.changed_at.is_some_and(|at| now - at >= SETTLE);
+    let saving = outcome == Outcome::Save;
+    if (settled || (saving && screen.changed_at.is_some()))
+        && let (Some(builder), Some(area)) = (builder.as_deref_mut(), area.as_deref())
+    {
+        screen.changed_at = None;
+        dress(&mut commands, g, screen, builder, area, &mut stores, &bodies);
+    }
+    match outcome {
+        Outcome::Save => {
+            save(&mut commands, g, screen, players.as_deref_mut());
+            close(&mut commands, g);
+        }
+        Outcome::Cancel => {
+            if let Some(preview) = screen.body.take() {
+                commands.entity(preview).despawn();
+            }
+            if let Some(before) = screen.before {
+                commands
+                    .entity(before)
+                    .insert((Body(PLAYER), Visibility::Inherited));
+            }
+            g.log.push("character creator: cancelled".into());
+            close(&mut commands, g);
+        }
+        _ => {}
+    }
+}
+
+/// Builds the creator from the install the area was read from, and opens
+/// it on the saved character when there is one.
+fn open(
+    commands: &mut Commands,
+    g: &mut Game,
+    builder: Option<&TestBodyBuilder>,
+    area: Option<&AreaMaterials>,
+    bodies: &Query<(Entity, &Body)>,
+    now: f32,
+) {
+    let (Some(builder), Some(area)) = (builder, area) else {
+        // The request waits for an area. Say so once, not every frame.
+        const WAITING: &str = "character creator: waiting for an area to load";
+        if g.log.last().map(String::as_str) != Some(WAITING) {
+            g.log.push(WAITING.into());
+        }
+        return;
+    };
+    commands.remove_resource::<CreatorRequest>();
+    let install = &area.install;
+    let (catalog, problems) = model::Catalog::read(install);
+    for problem in problems {
+        g.log.push(format!("character creator: {problem}"));
+    }
+    let mut outfits = vec![];
+    match builder.catalog.fields_by_name(install, "appdefaultparts") {
+        Ok(fields) => outfits.extend(model::Outfit::undersuit(&model::read_undersuit(&fields))),
+        Err(e) => g
+            .log
+            .push(format!("character creator: no undersuit table: {e}")),
+    }
+    for (label, record) in TEST_PLAYERS {
+        match viewer::appearance::appearance_for_record(install, &builder.catalog, record) {
+            Ok(appearance) => outfits.push(model::Outfit::from_appearance(
+                &format!("{label}'s clothes"),
+                &appearance.slots,
+            )),
+            Err(e) => g
+                .log
+                .push(format!("character creator: {label}'s clothes: {e}")),
+        }
+    }
+    let mut creator = Creator::new(catalog, outfits);
+    creator.reseed(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64),
+    );
+    if let Some(path) = character_file().filter(|p| p.is_file()) {
+        match std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| fmt_swtor::appearance::parse(&text).map_err(|e| e.to_string()))
+        {
+            Ok(record) => {
+                creator.load(&record);
+                creator.note = "Opened on your saved character.".into();
+            }
+            Err(e) => g
+                .log
+                .push(format!("character creator: {}: {e}", path.display())),
+        }
+    }
+    let before = bodies
+        .iter()
+        .find(|(_, body)| body.0 == PLAYER)
+        .map(|(entity, _)| entity);
+    // Let go of everything held, as the options screen does, so the player
+    // does not keep running while the creator is open.
+    g.mapper.release_all();
+    let _ = g.mapper.finish(0.0);
+    g.movement = (0.0, 0.0);
+    g.creating = true;
+    g.log.push("character creator: open".into());
+    commands.insert_resource(CreatorScreen {
+        model: creator,
+        body: None,
+        before,
+        // Dress the first preview straight away.
+        changed_at: Some(now - SETTLE),
+        library: viewer::materials::Library::default(),
+        head_height: 1.65,
+        yaw: g.facing,
+        zoom: 1.0,
+        script: scripted_moves(),
+        scripted_at: now,
+    });
+}
+
+fn close(commands: &mut Commands, g: &mut Game) {
+    g.creating = false;
+    commands.remove_resource::<CreatorScreen>();
+}
+
+/// The moves pressed this frame, from the arrow keys and Enter or the pad's
+/// d-pad and face buttons.
+fn moves(controls: &Controls) -> Vec<Move> {
+    let mut out = vec![];
+    for k in controls.keys.get_just_pressed() {
+        out.extend(match k {
+            KeyCode::ArrowUp | KeyCode::KeyW => Some(Move::Up),
+            KeyCode::ArrowDown | KeyCode::KeyS => Some(Move::Down),
+            KeyCode::ArrowLeft | KeyCode::KeyA => Some(Move::Left),
+            KeyCode::ArrowRight | KeyCode::KeyD => Some(Move::Right),
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => Some(Move::Select),
+            KeyCode::Escape => Some(Move::Back),
+            _ => None,
+        });
+    }
+    for pad in &controls.pads {
+        for b in pad.digital().get_just_pressed() {
+            out.extend(match b {
+                GamepadButton::DPadUp => Some(Move::Up),
+                GamepadButton::DPadDown => Some(Move::Down),
+                GamepadButton::DPadLeft => Some(Move::Left),
+                GamepadButton::DPadRight => Some(Move::Right),
+                GamepadButton::South => Some(Move::Select),
+                GamepadButton::East => Some(Move::Back),
+                _ => None,
+            });
+        }
+    }
+    out
+}
+
+/// Turns the character (left mouse drag, Q and E, the right stick) and
+/// zooms the camera (the mouse wheel, the triggers).
+fn turn_and_zoom(g: &mut Game, screen: &mut CreatorScreen, controls: &Controls, dt: f32) {
+    let mut turn = 0.0;
+    if controls.mouse.pressed(MouseButton::Left) {
+        turn += controls.motion.delta.x * 0.01;
+    }
+    let keys = &controls.keys;
+    turn += (keys.pressed(KeyCode::KeyE) as i32 - keys.pressed(KeyCode::KeyQ) as i32) as f32 * 2.0 * dt;
+    let mut zoom = -controls.scroll.delta.y * 0.08;
+    for pad in &controls.pads {
+        let x = pad.get(GamepadAxis::RightStickX).unwrap_or(0.0);
+        if x.abs() > 0.2 {
+            turn += x * 2.5 * dt;
+        }
+        let out = pad.get(GamepadButton::LeftTrigger2).unwrap_or(0.0);
+        let inward = pad.get(GamepadButton::RightTrigger2).unwrap_or(0.0);
+        zoom += (out - inward) * dt;
+    }
+    g.facing = (g.facing + turn).rem_euclid(std::f32::consts::TAU);
+    screen.zoom = (screen.zoom + zoom).clamp(0.5, 2.5);
+}
+
+/// Dresses a new preview from the draft and shows it as the player's body.
+/// A look that cannot be built leaves the last preview standing, and the
+/// panel says why.
+fn dress(
+    commands: &mut Commands,
+    g: &mut Game,
+    screen: &mut CreatorScreen,
+    builder: &mut TestBodyBuilder,
+    area: &AreaMaterials,
+    stores: &mut Stores,
+    bodies: &Query<(Entity, &Body)>,
+) {
+    let record = screen.model.record();
+    let appearance = match record.appearance() {
+        Ok(appearance) => appearance,
+        Err(e) => {
+            screen.model.note = format!("This look cannot be built: {e}.");
+            return;
+        }
+    };
+    let TestBodyBuilder {
+        catalog,
+        sets,
+        clip_names,
+        ..
+    } = builder;
+    let started = std::time::Instant::now();
+    let Some(entity) = dress_player_as(
+        commands,
+        g,
+        &area.install,
+        catalog,
+        sets,
+        clip_names,
+        &mut screen.library,
+        &mut stores.meshes,
+        &mut stores.materials,
+        &mut stores.images,
+        "character creator",
+        &appearance,
+    ) else {
+        screen.model.note =
+            "This look could not be dressed; the log says why. The last one stays.".into();
+        return;
+    };
+    let old = screen.body.replace(entity);
+    if let Some(old) = old {
+        commands.entity(old).despawn();
+    }
+    // Every other body that was the player's is hidden, as the options
+    // screen's model switch does. The new body is spawned as the player's.
+    // The old preview is skipped, because it is despawned above and a
+    // command on it would fail.
+    for (other, body) in bodies {
+        if body.0 == PLAYER && other != entity && Some(other) != old {
+            commands.entity(other).remove::<Body>();
+            commands.entity(other).insert(Visibility::Hidden);
+        }
+    }
+    if let Some(head) = head_height(sets, &appearance.body_type) {
+        screen.head_height = head;
+    }
+    g.log.push(format!(
+        "character creator: dressed {} in {} ms",
+        appearance.body_type,
+        started.elapsed().as_millis()
+    ));
+}
+
+/// How high a body type's head is in its idle pose, from the skeleton's
+/// `Head` bone.
+fn head_height(
+    sets: &std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    body_type: &str,
+) -> Option<f32> {
+    let set = sets.get(body_type)?.as_ref()?;
+    let head = set
+        .skeleton
+        .skeleton
+        .iter()
+        .position(|bone| bone.name.eq_ignore_ascii_case("Head"))?;
+    let rest = viewer::model::joint_transforms(&viewer::model::pose_world(
+        &set.skeleton,
+        &set.idle,
+        &set.idle_bone,
+        0.0,
+    ));
+    rest.get(head).map(|at| at.translation.y)
+}
+
+/// Writes the look and keeps the preview as the player's body, listed in
+/// the options screen as [`LABEL`].
+fn save(
+    commands: &mut Commands,
+    g: &mut Game,
+    screen: &mut CreatorScreen,
+    players: Option<&mut TestPlayers>,
+) {
+    let Some(path) = character_file() else {
+        g.log
+            .push("character creator: no settings folder to save into".into());
+        return;
+    };
+    let text = format!(
+        "# The player's own character, saved by OpenHero's character creator.\n{}",
+        screen.model.record().write()
+    );
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&path, text));
+    match written {
+        Ok(()) => g
+            .log
+            .push(format!("character creator: saved {}", path.display())),
+        Err(e) => {
+            g.log
+                .push(format!("character creator: {}: {e}", path.display()));
+            return;
+        }
+    }
+    // The previous body stays hidden; the preview is the player now.
+    let Some(preview) = screen.body.take() else {
+        return;
+    };
+    let Some(players) = players else {
+        return;
+    };
+    let record = format!("{LOOK_PREFIX}{}", path.display());
+    let index = match players.slots.iter().position(|slot| slot.record == record) {
+        Some(index) => {
+            if let Some(old) = players.slots[index].body.replace(preview)
+                && old != preview
+            {
+                commands.entity(old).despawn();
+            }
+            index
+        }
+        None => {
+            players.slots.insert(
+                0,
+                TestSlot {
+                    label: LABEL.into(),
+                    record,
+                    body: Some(preview),
+                },
+            );
+            g.menu.players.insert(0, LABEL.into());
+            0
+        }
+    };
+    players.active = Some(index);
+    g.menu.player = index;
+}

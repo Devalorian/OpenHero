@@ -15,6 +15,7 @@ pub mod cloth;
 pub mod collision;
 pub mod combat;
 pub mod companions;
+pub mod creator;
 pub mod cutscene;
 pub mod driver;
 pub mod encounter;

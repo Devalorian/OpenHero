@@ -139,6 +139,19 @@ pub struct PickList {
     pub hint: String,
 }
 
+/// The character creator's panel: a title, one marked line per row, a note
+/// about the last change and the keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatorPanel {
+    pub title: String,
+    pub rows: Vec<String>,
+    pub note: String,
+    pub hint: String,
+}
+
+/// How many rows the creator's panel has room for.
+pub const CREATOR_ROWS: usize = swtor_world::creator::ROWS.len();
+
 /// Everything the HUD draws for one frame.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Model {
@@ -164,6 +177,8 @@ pub struct Model {
     pub menu: Option<Menu>,
     /// The area list, while the viewer waits for a map to be chosen.
     pub picker: Option<PickList>,
+    /// The character creator, while it is open.
+    pub creator: Option<CreatorPanel>,
 }
 
 /// A panel or a piece inside one, so one query can update everything.
@@ -177,6 +192,13 @@ pub enum Kind {
     PickerTitle,
     PickerRow(usize),
     PickerHint,
+    /// The character creator's panel, down the left side so the character
+    /// stays in view.
+    Creator,
+    CreatorTitle,
+    CreatorRow(usize),
+    CreatorNote,
+    CreatorHint,
     PlayerHpFill,
     PlayerHpText,
     PlayerResFill,
@@ -571,6 +593,7 @@ pub fn spawn(commands: &mut Commands, images: &mut Assets<Image>) {
             talk_frame(root, wheel, wheel_six);
             menu_frame(root);
             picker_frame(root);
+            creator_frame(root);
         });
 }
 
@@ -1185,6 +1208,40 @@ fn picker_frame(p: &mut ChildSpawnerCommands) {
     });
 }
 
+/// The character creator: a narrow panel down the left side, so the
+/// character stands clear of it on the right.
+fn creator_frame(p: &mut ChildSpawnerCommands) {
+    p.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(24.0),
+            top: Val::Percent(50.0),
+            width: Val::Px(520.0),
+            margin: UiRect {
+                top: Val::Px(-260.0),
+                ..default()
+            },
+            padding: UiRect::all(Val::Px(16.0)),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(3.0),
+            border: UiRect::all(Val::Px(1.0)),
+            ..default()
+        },
+        panel(),
+        BorderColor::all(Color::srgba(0.7, 0.8, 0.95, 0.6)),
+        Part(Kind::Creator),
+        Visibility::Hidden,
+    ))
+    .with_children(|f| {
+        text(f, Kind::CreatorTitle, "", 18.0, white(), Node::default());
+        for i in 0..CREATOR_ROWS {
+            text(f, Kind::CreatorRow(i), "", 13.0, white(), Node::default());
+        }
+        text(f, Kind::CreatorNote, "", 12.0, white(), Node::default());
+        text(f, Kind::CreatorHint, "", 11.0, dim(), Node::default());
+    });
+}
+
 /// Draws one frame's model into the entities `spawn` created.
 #[allow(clippy::too_many_arguments)]
 pub fn apply(
@@ -1197,7 +1254,10 @@ pub fn apply(
     colour: &mut Query<(&Part, &mut TextColor)>,
     fonts: &mut Query<(&Part, &mut TextFont)>,
 ) {
-    let combat = model.talk.is_none() && model.menu.is_none() && model.picker.is_none();
+    let combat = model.talk.is_none()
+        && model.menu.is_none()
+        && model.picker.is_none()
+        && model.creator.is_none();
     let talk = model.talk.as_ref().filter(|_| model.menu.is_none());
     let wheel_choices = talk.map_or(0, |t| t.choices.len());
     let wheel = (1..=WHEEL_CHOICES).contains(&wheel_choices);
@@ -1215,6 +1275,7 @@ pub fn apply(
             Kind::TalkOption(i) | Kind::TalkNumber(i) => wheel && i < wheel_choices,
             Kind::Menu => model.menu.is_some(),
             Kind::Picker => model.picker.is_some(),
+            Kind::Creator => model.creator.is_some(),
             Kind::TargetPanel => model.target.is_some(),
             Kind::CastPanel => model.cast.is_some(),
             Kind::TargetCastPanel => model.target.as_ref().is_some_and(|t| t.cast.is_some()),
@@ -1327,6 +1388,24 @@ pub fn apply(
                 .picker
                 .as_ref()
                 .map_or_else(String::new, |p| p.hint.clone()),
+            Kind::CreatorTitle => model
+                .creator
+                .as_ref()
+                .map_or_else(String::new, |c| c.title.clone()),
+            Kind::CreatorRow(i) => model
+                .creator
+                .as_ref()
+                .and_then(|c| c.rows.get(i))
+                .cloned()
+                .unwrap_or_default(),
+            Kind::CreatorNote => model
+                .creator
+                .as_ref()
+                .map_or_else(String::new, |c| c.note.clone()),
+            Kind::CreatorHint => model
+                .creator
+                .as_ref()
+                .map_or_else(String::new, |c| c.hint.clone()),
             _ => continue,
         };
         if t.0 != value {
@@ -1471,7 +1550,19 @@ pub fn apply(
                     white()
                 }
             }
-            Kind::PickerTitle => gold(),
+            Kind::PickerTitle | Kind::CreatorTitle => gold(),
+            Kind::CreatorRow(i) => {
+                if model
+                    .creator
+                    .as_ref()
+                    .and_then(|c| c.rows.get(i))
+                    .is_some_and(|row| row.starts_with('>'))
+                {
+                    gold()
+                } else {
+                    white()
+                }
+            }
             Kind::PickerRow(i) => {
                 if model
                     .picker

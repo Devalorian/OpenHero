@@ -54,6 +54,13 @@
 //! from the walk and run clips by yawing the pelvis while the chest stays
 //! forward.
 //!
+//! `--create` (or `OPENHERO_CREATE=1`) opens the character creator as soon
+//! as an area has loaded; the options screen opens it too. The creator saves
+//! the player's own character as `character.look` in OpenHero's settings
+//! folder, and from then on the player wears it whenever `OPENHERO_PLAYER`
+//! is not set. `OPENHERO_PLAYER=character` asks for it by name, and
+//! `OPENHERO_PLAYER=look:<file>` wears any saved look.
+//!
 //! The occlusion pass is off unless `OPENHERO_OCCLUSION=1` turns it on.
 //! While it is off, every placed prop draws and is decoded as the area is
 //! built, rather than as the frame comes to see it. The log counts what the pass hides and times it — the pass's
@@ -87,6 +94,7 @@ use play::targeting::{self, Candidate, Soft};
 use play::{AbilityId, Aim, EntityId, Intent};
 use sim::{Defence, Event, Refusal, World};
 
+mod creator;
 mod driven;
 use swtor_prep::combat::Refused;
 use swtor_world::occlusion::{Box3, Occluder, Occlusion, Sight, View};
@@ -194,6 +202,7 @@ fn main() {
     .insert_resource(ClearColor(Color::srgb(0.52, 0.62, 0.72)))
     .insert_resource(new_game(shot.is_some()))
     .insert_resource(LookPreview::from_env())
+    .add_systems(Startup, creator::ask_at_start)
     .init_resource::<Walk>()
     .init_resource::<driven::ClipBank>()
     .init_resource::<driven::Asks>()
@@ -223,6 +232,7 @@ fn main() {
             fit_ui,
             picker,
             read_input,
+            creator::update,
             interact,
             aim,
             film,
@@ -396,6 +406,9 @@ struct Game {
     interact: bool,
     /// The options screen (`viewer::options`).
     menu: Menu,
+    /// The character creator is open ([`creator::CreatorScreen`]): its own
+    /// system takes the keys, and the player stands still.
+    creating: bool,
 }
 
 /// The area's collision, and the player's capsule in it. With no geometry
@@ -599,6 +612,7 @@ fn new_game(scripted: bool) -> Game {
         orbit: false,
         npcs: vec![],
         interact: false,
+        creating: false,
         menu: Menu {
             action_style: action,
             subtitle: load_subtitles(),
@@ -638,7 +652,8 @@ struct AreaNpc;
 /// How close the player must be to an NPC to interact, in centimetres.
 const INTERACT_REACH: i64 = 400;
 
-/// Default dressed player character when `OPENHERO_PLAYER` is not set.
+/// Default dressed player character when `OPENHERO_PLAYER` is not set and
+/// the character creator has not saved a character yet.
 const DEFAULT_PLAYER_MODEL: &str = "npc.companion.sith_warrior.vette";
 
 /// The test bodies the options screen can put the player in. Each is built
@@ -3025,17 +3040,70 @@ fn dress_player(
     images: &mut Assets<Image>,
     name: &str,
 ) -> Option<Entity> {
+    let appearance = match player_appearance(install, catalog, name) {
+        Ok(appearance) => appearance,
+        Err(e) => {
+            let line = format!("player {name}: {e}");
+            println!("{line}");
+            game.log.push(line);
+            return None;
+        }
+    };
+    dress_player_as(
+        commands, game, install, catalog, sets, clip_names, library, meshes, materials, images,
+        name, &appearance,
+    )
+}
+
+/// The file the character creator saves the player's own character to:
+/// `character.look` in OpenHero's settings folder.
+fn character_file() -> Option<std::path::PathBuf> {
+    input::settings_dir().map(|dir| dir.join("character.look"))
+}
+
+/// What a player record name starts with when it names a saved look file
+/// rather than a record in the install.
+const LOOK_PREFIX: &str = "look:";
+
+/// The appearance a player record name gives: a record in the install
+/// (`npc.…`, `npp.…`), or with `look:<file>` a saved look such as the one
+/// the character creator writes.
+fn player_appearance(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    name: &str,
+) -> Result<fmt_swtor::appearance::Appearance, String> {
+    if let Some(path) = name.strip_prefix(LOOK_PREFIX) {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let record = fmt_swtor::appearance::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+        return record.appearance();
+    }
+    viewer::appearance::appearance_for_record(install, catalog, name)
+}
+
+/// As [`dress_player`], from an appearance already read: the creator's
+/// draft, or a record or saved look. `name` is only for the log, and names
+/// the record whose weapons the body carries when it is one.
+#[allow(clippy::too_many_arguments)]
+fn dress_player_as(
+    commands: &mut Commands,
+    game: &mut Game,
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: &mut Option<String>,
+    library: &mut viewer::materials::Library,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    name: &str,
+    appearance: &fmt_swtor::appearance::Appearance,
+) -> Option<Entity> {
     let say = |game: &mut Game, line: String| {
         println!("{line}");
         game.log.push(line);
     };
-    let appearance = match viewer::appearance::appearance_for_record(install, catalog, name) {
-        Ok(appearance) => appearance,
-        Err(e) => {
-            say(game, format!("player {name}: {e}"));
-            return None;
-        }
-    };
+    let appearance = appearance.clone();
     let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
     let skin = viewer::appearance::skin_colour(install, &appearance);
     let dyes = viewer::appearance::look_dyes(install, &appearance);
@@ -3167,8 +3235,25 @@ fn dress_env_player(
                 Some(trimmed.to_string())
             }
         }
-        Err(_) => Some(DEFAULT_PLAYER_MODEL.to_string()),
+        // The player's own character, once the creator has saved one;
+        // until then the default test model.
+        Err(_) => Some(
+            character_file()
+                .filter(|path| path.is_file())
+                .map_or_else(
+                    || DEFAULT_PLAYER_MODEL.to_string(),
+                    |path| format!("{LOOK_PREFIX}{}", path.display()),
+                ),
+        ),
     };
+    // `OPENHERO_PLAYER=character` asks for the saved character by name.
+    let from_env = from_env.map(|name| {
+        if name.eq_ignore_ascii_case("character") {
+            character_file().map_or(name, |path| format!("{LOOK_PREFIX}{}", path.display()))
+        } else {
+            name
+        }
+    });
     let mut slots: Vec<TestSlot> = vec![];
     if let Some(name) = &from_env {
         slots.push(TestSlot {
@@ -3214,6 +3299,9 @@ fn dress_env_player(
 
 /// "kira_carsen" from a record path, for the options row.
 fn model_label(record: &str) -> String {
+    if record.starts_with(LOOK_PREFIX) {
+        return creator::LABEL.to_string();
+    }
     let last = record.rsplit('.').next().unwrap_or(record);
     last.split('_')
         .map(|word| {
@@ -7936,6 +8024,10 @@ fn read_input(
     time: Res<Time>,
 ) {
     let g = &mut *game;
+    if g.creating {
+        // The creator reads its own keys ([`creator::update`]).
+        return;
+    }
     if g.menu.open {
         menu_input(
             g,
@@ -8157,6 +8249,11 @@ fn menu_input(
                 }
             }
             Outcome::AreaChanged => {}
+            Outcome::OpenCreator => {
+                close_menu(g);
+                commands.insert_resource(creator::CreatorRequest);
+                return;
+            }
             Outcome::Stay => {}
         }
     }
@@ -8813,6 +8910,7 @@ fn sync(
     time: Res<Time>,
     walk: Res<Walk>,
     cutscene: Res<CutsceneState>,
+    creating: Option<Res<creator::CreatorScreen>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut bodies: Query<
         (
@@ -8863,7 +8961,12 @@ fn sync(
         let (shot, started) = t.shot.as_ref()?;
         Some(shot.pose_at(time.elapsed_secs() - started))
     });
-    let filming = director_shot.is_some() || legacy_shot.is_some() || g.talk.is_some();
+    // The creator films the character from in front, so the body is never
+    // hidden for first person while it is open.
+    let filming = director_shot.is_some()
+        || legacy_shot.is_some()
+        || g.talk.is_some()
+        || creating.is_some();
     let (eye, look, head) = camera_view(&g.rig, feet, &walk.collision);
     let first_person = head && !filming;
     for (body, tint, mut t, mut vis, animated, skinned) in &mut bodies {
@@ -8920,7 +9023,11 @@ fn sync(
         };
     }
     let mut fov = 0.0;
-    if let Some(shot) = director_shot {
+    if let Some(screen) = creating.as_deref() {
+        if let Ok(mut c) = camera.single_mut() {
+            *c = screen.camera(feet);
+        }
+    } else if let Some(shot) = director_shot {
         let turn = viewer::model::bevy_turn(shot.rotation);
         if let Ok(mut c) = camera.single_mut() {
             *c = Transform::from_translation(Vec3::from(shot.eye)).with_rotation(turn);
@@ -9337,6 +9444,7 @@ fn hud(
     mut colour: Query<(&hud::Part, &mut TextColor)>,
     mut fonts: Query<(&hud::Part, &mut TextFont)>,
     mut reticle: Query<&mut Visibility, (With<Reticle>, Without<hud::Part>)>,
+    creating: Option<Res<creator::CreatorScreen>>,
     #[cfg(feature = "flash_hud")] feed: Option<ResMut<flash::Feed>>,
 ) {
     let g = &*game;
@@ -9347,8 +9455,10 @@ fn hud(
             *feed = next;
         }
     }
+    let mut model = build_hud(g, picker.as_deref());
+    model.creator = creating.as_deref().map(creator::CreatorScreen::panel);
     hud::apply(
-        &build_hud(g, picker.as_deref()),
+        &model,
         &mut text,
         &mut node,
         &mut background,
@@ -9358,7 +9468,7 @@ fn hud(
         &mut fonts,
     );
     if let Ok(mut v) = reticle.single_mut() {
-        *v = if g.rig.mode == Mode::Action && !g.menu.open && g.talk.is_none() {
+        *v = if g.rig.mode == Mode::Action && !g.menu.open && !g.creating && g.talk.is_none() {
             Visibility::Visible
         } else {
             Visibility::Hidden
@@ -9373,6 +9483,7 @@ fn cursor(game: Res<Game>, mut windows: Query<&mut CursorOptions, With<PrimaryWi
     let grab = game.rig.mode == Mode::Action
         && !game.rig.cursor_free
         && !game.menu.open
+        && !game.creating
         && game.talk.is_none();
     let (mode, visible) = if grab {
         (CursorGrabMode::Locked, false)

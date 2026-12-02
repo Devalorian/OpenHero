@@ -1,0 +1,1393 @@
+//! The character creator's model: which faces, colours and hair the
+//! player may choose for a body type and species, the draft being made, and
+//! the saved look it becomes. No drawing here, so it is tested without a
+//! window; the viewer draws [`Creator::lines`] and feeds [`Creator::nav`].
+//!
+//! **Where the choices come from.** Every face part sits in an
+//! `art/dynamic/<slot>/index.xml` in the install. Each asset there lists the
+//! body types it fits (`<Bodytypes>`) and the species it belongs to, as
+//! `Race` values under `<Filters>`, `<Identities>` and `<Tags>`. The creator
+//! offers an asset when it fits the chosen body type and names the chosen
+//! species. Heads are narrowed further to the player heads by their names
+//! (see [`is_player_head`]).
+//!
+//! [verify] SWTOR's own creator has its own tables of which head goes with
+//! which species and which colours each species may take. Those tables have
+//! not been found in the install yet, so this is the closest reading of
+//! the index files rather than the game's own lists. A species whose tags
+//! name nothing in a slot is offered every asset of the body type instead,
+//! and the screen says so.
+//!
+//! **What the player wears.** A new character wears the game's own
+//! undersuit, from the `appdefaultparts` table (one model per gear slot for
+//! men and one for women), or the gear of one of the records the viewer
+//! lists, which keeps their dyes.
+//!
+//! **The result** is a [`Record`]: a `body` line and one `slot` line per
+//! choice, the same saved-look text a restyle uses, so the viewer dresses
+//! the player from it the way it dresses any NPC.
+
+use fmt_swtor::appearance::{Record, Slot};
+use fmt_swtor::gom::fields::{Fields, Value};
+use fmt_swtor::mat::{Element, read_xml};
+
+/// One of the eight body types, by its code and the creator's name for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyType {
+    pub code: &'static str,
+    pub label: &'static str,
+}
+
+/// The body types in the order SWTOR's creator numbers them: four female
+/// bodies, then four male bodies, each from slim to heavy.
+pub const BODY_TYPES: [BodyType; 8] = [
+    BodyType {
+        code: "bfs",
+        label: "Female, body type 1",
+    },
+    BodyType {
+        code: "bfn",
+        label: "Female, body type 2",
+    },
+    BodyType {
+        code: "bfa",
+        label: "Female, body type 3",
+    },
+    BodyType {
+        code: "bfb",
+        label: "Female, body type 4",
+    },
+    BodyType {
+        code: "bms",
+        label: "Male, body type 1",
+    },
+    BodyType {
+        code: "bmn",
+        label: "Male, body type 2",
+    },
+    BodyType {
+        code: "bma",
+        label: "Male, body type 3",
+    },
+    BodyType {
+        code: "bmf",
+        label: "Male, body type 4",
+    },
+];
+
+/// A playable species: its name, the words its player heads are named
+/// with (`head_<word>_<body type>_…`), and the `Race` values its other parts
+/// are tagged with. A tag matches when it is one of these or starts with one
+/// and an underscore, so `chiss` also takes `chiss_african`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Species {
+    pub label: &'static str,
+    pub heads: &'static [&'static str],
+    pub races: &'static [&'static str],
+}
+
+/// The species the creator offers: SWTOR's playable species. Cyborgs are
+/// humans with implants, which are attachments this first creator does not
+/// offer yet.
+pub const SPECIES: [Species; 11] = [
+    Species {
+        label: "Human",
+        heads: &["human"],
+        races: &["human", "caucasian", "african", "asian"],
+    },
+    Species {
+        label: "Zabrak",
+        heads: &["zabrakimp", "zabrakrep"],
+        races: &["zabrak", "zabrakimp", "zabrakrep"],
+    },
+    Species {
+        label: "Mirialan",
+        heads: &["mirialan"],
+        races: &["mirialan"],
+    },
+    Species {
+        label: "Miraluka",
+        heads: &["miralukan"],
+        races: &["miralukan"],
+    },
+    Species {
+        label: "Rattataki",
+        heads: &["rattataki"],
+        races: &["rattataki"],
+    },
+    Species {
+        label: "Chiss",
+        heads: &["chiss"],
+        races: &["chiss"],
+    },
+    Species {
+        label: "Sith Pureblood",
+        heads: &["bloodsith"],
+        races: &["sith", "bloodsith"],
+    },
+    Species {
+        label: "Twi'lek",
+        heads: &["twilek"],
+        races: &["twilek"],
+    },
+    Species {
+        label: "Cathar",
+        heads: &["cathar"],
+        races: &["cathar"],
+    },
+    Species {
+        label: "Togruta",
+        heads: &["pctogruta", "togruta"],
+        races: &["pctogruta", "togruta"],
+    },
+    Species {
+        label: "Nautolan",
+        heads: &["nautolan", "pcnautolan"],
+        races: &["pcnautolan", "nautolan"],
+    },
+];
+
+/// The face parts the creator offers, each one appearance slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
+    Head,
+    SkinColour,
+    Complexion,
+    EyeColour,
+    Hair,
+    HairColour,
+    FacialHair,
+    FacePaint,
+    Scars,
+}
+
+/// Every part, in the order the screen lists them.
+pub const PARTS: [Part; 9] = [
+    Part::Head,
+    Part::SkinColour,
+    Part::Complexion,
+    Part::EyeColour,
+    Part::Hair,
+    Part::HairColour,
+    Part::FacialHair,
+    Part::FacePaint,
+    Part::Scars,
+];
+
+impl Part {
+    /// The appearance slot the part fills, which is also its index folder.
+    pub fn slot(self) -> &'static str {
+        match self {
+            Part::Head => "head",
+            Part::SkinColour => "skincolor",
+            Part::Complexion => "complexion",
+            Part::EyeColour => "eyecolor",
+            Part::Hair => "hair",
+            Part::HairColour => "haircolor",
+            Part::FacialHair => "facehair",
+            Part::FacePaint => "facepaint",
+            Part::Scars => "age",
+        }
+    }
+
+    /// The name the screen shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Part::Head => "Head",
+            Part::SkinColour => "Skin colour",
+            Part::Complexion => "Complexion",
+            Part::EyeColour => "Eye colour",
+            Part::Hair => "Hair",
+            Part::HairColour => "Hair colour",
+            Part::FacialHair => "Facial hair",
+            Part::FacePaint => "Face paint",
+            Part::Scars => "Scars",
+        }
+    }
+
+    /// A part the character may go without. A head and the three colours
+    /// are always chosen.
+    pub fn optional(self) -> bool {
+        !matches!(
+            self,
+            Part::Head | Part::SkinColour | Part::EyeColour | Part::HairColour
+        )
+    }
+
+    fn position(self) -> usize {
+        PARTS.iter().position(|p| *p == self).unwrap_or(0)
+    }
+}
+
+/// One asset from a slot's index: its id, its name, the body types it fits,
+/// the species it names and, for a mesh, its material ids.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Asset {
+    pub id: u32,
+    /// The index's `<ArtName>`, such as `head_chiss_bfn_non_a03`.
+    pub name: String,
+    /// The `<Bodytypes>` it lists. An empty list fits every body.
+    pub body_types: Vec<String>,
+    /// Every `Race` value under its filters, identities and tags, lower case.
+    pub races: Vec<String>,
+    /// The ids of its materials, in the index's order. A head's materials
+    /// are its variants.
+    pub materials: Vec<u32>,
+    /// A colour's place in the game's colour order (`ColorSortOrder`).
+    pub order: Option<u32>,
+}
+
+impl Asset {
+    fn fits(&self, body: &str) -> bool {
+        self.body_types.is_empty() || self.body_types.iter().any(|b| b == body)
+    }
+
+    fn names_species(&self, species: &Species) -> bool {
+        self.races.iter().any(|race| {
+            species.races.iter().any(|want| {
+                race == want
+                    || race
+                        .strip_prefix(want)
+                        .is_some_and(|rest| rest.starts_with('_'))
+            })
+        })
+    }
+}
+
+/// Reads every `<Asset>` of an `index.xml`.
+pub fn read_assets(xml: &str) -> Result<Vec<Asset>, String> {
+    let root = read_xml(xml).map_err(|e| e.to_string())?;
+    let mut out = vec![];
+    collect_assets(&root, &mut out);
+    Ok(out)
+}
+
+fn collect_assets(element: &Element, out: &mut Vec<Asset>) {
+    if element.name.eq_ignore_ascii_case("Asset") {
+        if let Some(asset) = asset_of(element) {
+            out.push(asset);
+        }
+        return;
+    }
+    for child in &element.children {
+        collect_assets(child, out);
+    }
+}
+
+fn asset_of(element: &Element) -> Option<Asset> {
+    let id = element.child_text("ID")?.parse::<u32>().ok()?;
+    let name = element
+        .child_text("ArtName")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let body_types = element
+        .child("Bodytypes")
+        .map(|list| {
+            list.children
+                .iter()
+                .map(|b| b.text.trim().to_ascii_lowercase())
+                .filter(|b| !b.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut races = vec![];
+    for group in ["Filters", "Identities", "Tags"] {
+        let Some(list) = element.child(group) else {
+            continue;
+        };
+        for item in &list.children {
+            if item
+                .attribute("name")
+                .is_some_and(|n| n.eq_ignore_ascii_case("Race"))
+                && let Some(value) = item.attribute("value")
+            {
+                let value = value.trim().to_ascii_lowercase();
+                if !value.is_empty() && !races.contains(&value) {
+                    races.push(value);
+                }
+            }
+        }
+    }
+    let materials = element
+        .child("Materials")
+        .map(|list| {
+            list.children
+                .iter()
+                .filter_map(|m| m.attribute("id")?.trim().parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let order = element
+        .child("CustomData")
+        .and_then(|data| data.child("Data"))
+        .and_then(|data| data.attribute("ColorSortOrder"))
+        .and_then(|text| text.trim().parse::<u32>().ok());
+    Some(Asset {
+        id,
+        name,
+        body_types,
+        races,
+        materials,
+        order,
+    })
+}
+
+/// Whether a head is one the player may choose: a head named
+/// `head_<species word>_<body type>_<rest>` whose rest is a player variant.
+/// The rest starts with `non`, `pc` or a human ethnicity and ends in a
+/// variant number (`_a03`, `_b01`). Story characters' heads are named for
+/// them (`head_human_bfn_lana_a02`) and never match, and heads marked `npc`,
+/// `child` or `infected` are left out.
+pub fn is_player_head(name: &str, species: &Species, body: &str) -> bool {
+    let Some(rest) = name.strip_prefix("head_") else {
+        return false;
+    };
+    let Some(rest) = species.heads.iter().find_map(|word| {
+        rest.strip_prefix(word)
+            .and_then(|r| r.strip_prefix('_'))
+            .and_then(|r| r.strip_prefix(body))
+            .and_then(|r| r.strip_prefix('_'))
+    }) else {
+        return false;
+    };
+    let first = rest.split('_').next().unwrap_or("");
+    if !["non", "pc", "caucasian", "african", "asian"].contains(&first) {
+        return false;
+    }
+    if ["npc", "child", "infected", "rakghoul"]
+        .iter()
+        .any(|word| rest.split('_').any(|part| part.starts_with(word)))
+    {
+        return false;
+    }
+    let last = rest.rsplit('_').next().unwrap_or("");
+    let mut chars = last.chars();
+    matches!(chars.next(), Some('a'..='e')) && last.len() == 3 && chars.all(|c| c.is_ascii_digit())
+}
+
+/// How many assets named for a species a list needs before the creator
+/// offers only those.
+const NAMED_ENOUGH: usize = 4;
+
+/// Whether an asset's name has one of the species' words as a whole word
+/// (`comp_twilek_non_c01_f` for a Twi'lek).
+fn names_word(name: &str, species: &Species) -> bool {
+    name.split('_')
+        .any(|word| species.heads.contains(&word) || species.races.contains(&word))
+}
+
+/// One undersuit piece from `appdefaultparts`: a gear slot and its model
+/// and material for men and for women.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undersuit {
+    pub slot: String,
+    pub male: (u32, Option<u32>),
+    pub female: (u32, Option<u32>),
+}
+
+/// Reads the `appdefaultparts` table. Its rows are lists of five values,
+/// and a second field maps each column's name (`slot`, `model_male`,
+/// `model_female`, `material_male`, `material_female`) to its place in a
+/// row, counted from 1. The fields are found by their shape rather than
+/// their ids, so a patch that renumbers them still reads.
+pub fn read_undersuit(fields: &Fields) -> Vec<Undersuit> {
+    let mut columns: Vec<(String, usize)> = vec![];
+    let mut rows: Option<&Vec<Value>> = None;
+    for field in &fields.fields {
+        match &field.value {
+            Value::Map(entries) => {
+                let named: Vec<(String, usize)> = entries
+                    .iter()
+                    .filter_map(|(k, v)| match (k, v) {
+                        (Value::Str(name), Value::Int(at)) => {
+                            Some((name.to_string(), usize::try_from(*at).ok()?))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if named.iter().any(|(n, _)| n == "model_male") {
+                    columns = named;
+                }
+            }
+            Value::List(items)
+                if !items.is_empty() && items.iter().all(|row| matches!(row, Value::List(_))) =>
+            {
+                rows = Some(items);
+            }
+            _ => {}
+        }
+    }
+    let column = |name: &str| {
+        columns
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, at)| at.saturating_sub(1))
+    };
+    let (Some(slot), Some(mm), Some(mf)) =
+        (column("slot"), column("model_male"), column("model_female"))
+    else {
+        return vec![];
+    };
+    let (am, af) = (column("material_male"), column("material_female"));
+    let mut out = vec![];
+    for row in rows.into_iter().flatten() {
+        let Value::List(cells) = row else { continue };
+        let text = |at: usize| match cells.get(at) {
+            Some(Value::Str(s)) => Some(s.to_string()),
+            _ => None,
+        };
+        let number = |at: Option<usize>| match at.and_then(|at| cells.get(at)) {
+            Some(Value::Int(n)) | Some(Value::Enum(n)) => u32::try_from(*n).ok(),
+            Some(Value::Str(s)) => s.trim().parse::<u32>().ok(),
+            _ => None,
+        };
+        let (Some(name), Some(male), Some(female)) =
+            (text(slot), number(Some(mm)), number(Some(mf)))
+        else {
+            continue;
+        };
+        let material = |at| number(at).filter(|m| *m != 0 && *m != u32::MAX);
+        out.push(Undersuit {
+            slot: fmt_swtor::appearance::slot_name(&name),
+            male: (male, material(am)),
+            female: (female, material(af)),
+        });
+    }
+    out
+}
+
+/// What the player wears below the face: a name and its gear slots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outfit {
+    pub label: String,
+    /// Gear slots for men and for women. They differ only for the
+    /// undersuit; a record's gear fits either, since gear indexes fill in
+    /// the body type themselves.
+    pub male: Vec<Slot>,
+    pub female: Vec<Slot>,
+}
+
+/// The gear slots an outfit may carry. Everything else in a record (its
+/// face, hair and colours) belongs to that character, not to the clothes.
+pub const GEAR_SLOTS: [&str; 7] = ["chest", "leg", "boot", "hand", "waist", "bracer", "face"];
+
+impl Outfit {
+    /// The undersuit outfit, from [`read_undersuit`]'s rows.
+    pub fn undersuit(rows: &[Undersuit]) -> Option<Self> {
+        if rows.is_empty() {
+            return None;
+        }
+        let slot = |name: &str, (model, material): (u32, Option<u32>)| Slot {
+            slot: name.to_string(),
+            model,
+            material,
+            attachments: vec![],
+            hues: vec![],
+        };
+        Some(Self {
+            label: "Undersuit".into(),
+            male: rows.iter().map(|r| slot(&r.slot, r.male)).collect(),
+            female: rows.iter().map(|r| slot(&r.slot, r.female)).collect(),
+        })
+    }
+
+    /// The gear a whole appearance wears, keeping its dyes. The helmet
+    /// (`face`) is left out, so the new face shows.
+    pub fn from_appearance(label: &str, slots: &[Slot]) -> Self {
+        let gear: Vec<Slot> = slots
+            .iter()
+            .filter(|s| GEAR_SLOTS.contains(&s.slot.as_str()) && s.slot != "face")
+            .cloned()
+            .collect();
+        Self {
+            label: label.to_string(),
+            male: gear.clone(),
+            female: gear,
+        }
+    }
+
+    fn slots_for(&self, body: &str) -> &[Slot] {
+        if body.starts_with("bf") {
+            &self.female
+        } else {
+            &self.male
+        }
+    }
+}
+
+/// Every asset the creator chooses from: one list per part, as the
+/// install's indexes give them.
+#[derive(Debug, Clone, Default)]
+pub struct Catalog {
+    pub parts: Vec<Vec<Asset>>,
+}
+
+impl Catalog {
+    /// Reads each part's index from the install. A part whose index is
+    /// missing or broken is named in the answer and left empty.
+    pub fn read(install: &tor_vfs::Install) -> (Self, Vec<String>) {
+        let mut problems = vec![];
+        let parts = PARTS
+            .iter()
+            .map(|part| {
+                let path = format!("resources/art/dynamic/{}/index.xml", part.slot());
+                let xml = match install.read(&path) {
+                    Some(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Some(Err(e)) => {
+                        problems.push(format!("{path}: {e}"));
+                        return vec![];
+                    }
+                    None => {
+                        problems.push(format!("{path} is not in the install"));
+                        return vec![];
+                    }
+                };
+                read_assets(&xml).unwrap_or_else(|e| {
+                    problems.push(format!("{path}: {e}"));
+                    vec![]
+                })
+            })
+            .collect();
+        (Self { parts }, problems)
+    }
+
+    fn assets(&self, part: Part) -> &[Asset] {
+        self.parts
+            .get(part.position())
+            .map_or(&[][..], Vec::as_slice)
+    }
+
+    /// The assets a part offers a body type and species, in the order the
+    /// screen steps through them, and whether the species' own tags named
+    /// any (false means every asset of the body type is offered instead).
+    pub fn options(&self, part: Part, body: &str, species: &Species) -> (Vec<usize>, bool) {
+        let assets = self.assets(part);
+        let fitting = |keep: &dyn Fn(&Asset) -> bool| -> Vec<usize> {
+            let mut picked: Vec<usize> = assets
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.fits(body) && keep(a))
+                .map(|(i, _)| i)
+                .collect();
+            picked.sort_by(|a, b| {
+                let (a, b) = (&assets[*a], &assets[*b]);
+                (a.order, &a.name).cmp(&(b.order, &b.name))
+            });
+            picked.dedup_by(|a, b| assets[*a].id == assets[*b].id);
+            picked
+        };
+        if part == Part::Head {
+            let heads = fitting(&|a| is_player_head(&a.name, species, body));
+            return (heads, true);
+        }
+        let own = fitting(&|a| a.names_species(species));
+        // Tags are generous: a human's skin colour list is tagged for a
+        // dozen species. When at least [`NAMED_ENOUGH`] of the tagged assets
+        // are named for the species itself (`skincolor_human_…`), only those
+        // are offered. Fewer than that is usually one odd asset, and the
+        // tags are the better list.
+        let named: Vec<usize> = own
+            .iter()
+            .copied()
+            .filter(|i| names_word(&assets[*i].name, species))
+            .collect();
+        if named.len() >= NAMED_ENOUGH {
+            return (named, true);
+        }
+        if own.is_empty() {
+            (fitting(&|_| true), false)
+        } else {
+            (own, true)
+        }
+    }
+}
+
+/// The screen's rows, top to bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    Body,
+    Species,
+    Part(Part),
+    HeadVariant,
+    Outfit,
+    View,
+    Randomise,
+    Save,
+    Cancel,
+}
+
+pub const ROWS: [Row; 17] = [
+    Row::Body,
+    Row::Species,
+    Row::Part(Part::Head),
+    Row::HeadVariant,
+    Row::Part(Part::SkinColour),
+    Row::Part(Part::Complexion),
+    Row::Part(Part::EyeColour),
+    Row::Part(Part::Hair),
+    Row::Part(Part::HairColour),
+    Row::Part(Part::FacialHair),
+    Row::Part(Part::FacePaint),
+    Row::Part(Part::Scars),
+    Row::Outfit,
+    Row::View,
+    Row::Randomise,
+    Row::Save,
+    Row::Cancel,
+];
+
+/// A move on the screen, from the keyboard or a pad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Move {
+    Up,
+    Down,
+    Left,
+    Right,
+    Select,
+    Back,
+}
+
+/// What a move did, for the viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Nothing the character wears changed.
+    Stay,
+    /// The look changed: the viewer dresses the preview again.
+    Changed,
+    /// The camera's framing changed.
+    Reframed,
+    /// The player chose Save: the viewer writes [`Creator::record`].
+    Save,
+    /// The player left without saving.
+    Cancel,
+}
+
+/// How the camera frames the character while the creator is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum View {
+    #[default]
+    Face,
+    Body,
+}
+
+/// The draft character and the screen's cursor.
+#[derive(Debug, Clone)]
+pub struct Creator {
+    pub catalog: Catalog,
+    pub outfits: Vec<Outfit>,
+    pub body: usize,
+    pub species: usize,
+    /// Per part, the place in that part's options. For an optional part, 0
+    /// is "none" and the options start at 1.
+    pub picks: [usize; PARTS.len()],
+    /// The head's material, as a place in its material list.
+    pub variant: usize,
+    pub outfit: usize,
+    pub view: View,
+    pub cursor: usize,
+    pub note: String,
+    seed: u64,
+}
+
+impl Creator {
+    /// A creator with the first body type and species and every part on
+    /// its first option. `outfits` is what may be worn; the undersuit, if
+    /// the install has one, should be first.
+    pub fn new(catalog: Catalog, outfits: Vec<Outfit>) -> Self {
+        let mut creator = Self {
+            catalog,
+            outfits,
+            body: 1,
+            species: 0,
+            picks: [0; PARTS.len()],
+            variant: 0,
+            outfit: 0,
+            view: View::Face,
+            cursor: 0,
+            note: String::new(),
+            seed: 0x9e37_79b9_7f4a_7c15,
+        };
+        // Mandatory parts start on their first option; optional ones on
+        // "none", except hair and complexion, which every face has.
+        for part in [Part::Hair, Part::Complexion] {
+            creator.picks[part.position()] = 1;
+        }
+        creator.clamp();
+        creator
+    }
+
+    pub fn body_type(&self) -> &BodyType {
+        &BODY_TYPES[self.body % BODY_TYPES.len()]
+    }
+
+    pub fn species_now(&self) -> &Species {
+        &SPECIES[self.species % SPECIES.len()]
+    }
+
+    /// The options a part offers the current body and species.
+    pub fn options(&self, part: Part) -> (Vec<usize>, bool) {
+        self.catalog
+            .options(part, self.body_type().code, self.species_now())
+    }
+
+    /// The asset a part has chosen, if any.
+    pub fn chosen(&self, part: Part) -> Option<&Asset> {
+        let (options, _) = self.options(part);
+        let pick = self.picks[part.position()];
+        let at = if part.optional() {
+            pick.checked_sub(1)?
+        } else {
+            pick
+        };
+        let index = *options.get(at)?;
+        self.catalog.assets(part).get(index)
+    }
+
+    /// Keeps every pick inside its options after the body type or species
+    /// changed the lists.
+    fn clamp(&mut self) {
+        for part in PARTS {
+            let (options, _) = self.options(part);
+            let count = options.len() + usize::from(part.optional());
+            let pick = &mut self.picks[part.position()];
+            if count == 0 {
+                *pick = 0;
+            } else if *pick >= count {
+                *pick = count - 1;
+            }
+        }
+        let variants = self.chosen(Part::Head).map_or(0, |a| a.materials.len());
+        if self.variant >= variants.max(1) {
+            self.variant = 0;
+        }
+        if self.outfit >= self.outfits.len().max(1) {
+            self.outfit = 0;
+        }
+    }
+
+    fn step_part(&mut self, part: Part, by: isize) {
+        let (options, _) = self.options(part);
+        let count = options.len() + usize::from(part.optional());
+        if count == 0 {
+            self.note = format!(
+                "The install has no {} for a {} {}.",
+                part.label().to_lowercase(),
+                self.species_now().label,
+                self.body_type().label.to_lowercase()
+            );
+            return;
+        }
+        let pick = &mut self.picks[part.position()];
+        *pick = (*pick as isize + by).rem_euclid(count as isize) as usize;
+        if part == Part::Head {
+            self.variant = 0;
+        }
+    }
+
+    /// One move. Up and down move the cursor; left and right change the
+    /// row's value; Select runs the action rows; Back cancels.
+    pub fn nav(&mut self, m: Move) -> Outcome {
+        let by: isize = match m {
+            Move::Left => -1,
+            Move::Right => 1,
+            _ => 0,
+        };
+        let row = ROWS[self.cursor];
+        match m {
+            Move::Up => {
+                self.cursor = (self.cursor + ROWS.len() - 1) % ROWS.len();
+                return Outcome::Stay;
+            }
+            Move::Down => {
+                self.cursor = (self.cursor + 1) % ROWS.len();
+                return Outcome::Stay;
+            }
+            Move::Back => return Outcome::Cancel,
+            Move::Select => {
+                return match row {
+                    Row::Randomise => {
+                        self.randomise();
+                        Outcome::Changed
+                    }
+                    Row::Save => Outcome::Save,
+                    Row::Cancel => Outcome::Cancel,
+                    Row::View => self.nav(Move::Right),
+                    _ => Outcome::Stay,
+                };
+            }
+            Move::Left | Move::Right => {}
+        }
+        self.note.clear();
+        match row {
+            Row::Body => {
+                self.body =
+                    (self.body as isize + by).rem_euclid(BODY_TYPES.len() as isize) as usize;
+            }
+            Row::Species => {
+                self.species =
+                    (self.species as isize + by).rem_euclid(SPECIES.len() as isize) as usize;
+            }
+            Row::Part(part) => self.step_part(part, by),
+            Row::HeadVariant => {
+                let count = self.chosen(Part::Head).map_or(0, |a| a.materials.len());
+                if count < 2 {
+                    self.note = "This head has only one variant.".into();
+                    return Outcome::Stay;
+                }
+                self.variant = (self.variant as isize + by).rem_euclid(count as isize) as usize;
+            }
+            Row::Outfit => {
+                if self.outfits.is_empty() {
+                    self.note = "No outfits could be read from the install.".into();
+                    return Outcome::Stay;
+                }
+                self.outfit =
+                    (self.outfit as isize + by).rem_euclid(self.outfits.len() as isize) as usize;
+            }
+            Row::View => {
+                self.view = match self.view {
+                    View::Face => View::Body,
+                    View::Body => View::Face,
+                };
+                return Outcome::Reframed;
+            }
+            Row::Randomise | Row::Save | Row::Cancel => return Outcome::Stay,
+        }
+        self.clamp();
+        if matches!(row, Row::Body | Row::Species) && self.options(Part::Head).0.is_empty() {
+            self.note = format!(
+                "The install has no player heads for a {} {}.",
+                self.species_now().label,
+                self.body_type().label.to_lowercase()
+            );
+        }
+        Outcome::Changed
+    }
+
+    /// A random face for the current body type and species: every part,
+    /// the head's variant and the outfit stay within their options.
+    pub fn randomise(&mut self) {
+        for part in PARTS {
+            let (options, _) = self.options(part);
+            let count = options.len() + usize::from(part.optional());
+            if count > 0 {
+                self.picks[part.position()] = (self.next_random() % count as u64) as usize;
+            }
+        }
+        // A head is never left out.
+        let variants = self.chosen(Part::Head).map_or(0, |a| a.materials.len());
+        self.variant = if variants > 0 {
+            (self.next_random() % variants as u64) as usize
+        } else {
+            0
+        };
+        self.note = "A random face for this body type and species.".into();
+    }
+
+    /// Seeds the random face, so a run can start somewhere other than the
+    /// same face every time.
+    pub fn reseed(&mut self, seed: u64) {
+        self.seed = seed | 1;
+    }
+
+    fn next_random(&mut self) -> u64 {
+        // xorshift64*: plenty for picking a face.
+        let mut x = self.seed;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.seed = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// The saved look the draft describes: the body type, every chosen
+    /// part and the outfit's gear.
+    pub fn record(&self) -> Record {
+        let body = self.body_type().code;
+        let mut slots = vec![];
+        for part in PARTS {
+            let Some(asset) = self.chosen(part) else {
+                continue;
+            };
+            let material = if part == Part::Head {
+                asset
+                    .materials
+                    .get(self.variant)
+                    .or(asset.materials.first())
+                    .copied()
+            } else {
+                None
+            };
+            slots.push(Slot {
+                slot: part.slot().to_string(),
+                model: asset.id,
+                material,
+                attachments: vec![],
+                hues: vec![],
+            });
+        }
+        if let Some(outfit) = self.outfits.get(self.outfit) {
+            slots.extend(outfit.slots_for(body).iter().cloned());
+        }
+        Record {
+            key: Some("player".into()),
+            body: Some(body.to_string()),
+            slots,
+            removals: vec![],
+        }
+    }
+
+    /// Takes a saved look's choices back into the draft, so the creator
+    /// opens on the character the player already made. Parts the look does
+    /// not name, or that the current lists do not offer, keep their picks.
+    pub fn load(&mut self, record: &Record) {
+        if let Some(body) = &record.body
+            && let Some(at) = BODY_TYPES.iter().position(|b| b.code == body)
+        {
+            self.body = at;
+        }
+        // The species is the one whose player heads include the saved head.
+        if let Some(head) = record.slots.iter().find(|s| s.slot == "head") {
+            let body = self.body_type().code;
+            let assets = self.catalog.assets(Part::Head);
+            if let Some(asset) = assets.iter().find(|a| a.id == head.model)
+                && let Some(at) = SPECIES
+                    .iter()
+                    .position(|s| is_player_head(&asset.name, s, body))
+            {
+                self.species = at;
+            }
+        }
+        for part in PARTS {
+            let Some(slot) = record.slots.iter().find(|s| s.slot == part.slot()) else {
+                if part.optional() {
+                    self.picks[part.position()] = 0;
+                }
+                continue;
+            };
+            let (options, _) = self.options(part);
+            let assets = self.catalog.assets(part);
+            if let Some(at) = options.iter().position(|i| assets[*i].id == slot.model) {
+                self.picks[part.position()] = at + usize::from(part.optional());
+                if part == Part::Head
+                    && let Some(material) = slot.material
+                {
+                    self.variant = assets[options[at]]
+                        .materials
+                        .iter()
+                        .position(|m| *m == material)
+                        .unwrap_or(0);
+                }
+            }
+        }
+        // The outfit whose gear the look wears, when it is one of the list.
+        let gear: Vec<&Slot> = record
+            .slots
+            .iter()
+            .filter(|s| GEAR_SLOTS.contains(&s.slot.as_str()))
+            .collect();
+        let body = self.body_type().code;
+        if let Some(at) = self.outfits.iter().position(|o| {
+            let wanted = o.slots_for(body);
+            wanted.len() == gear.len() && wanted.iter().zip(&gear).all(|(a, b)| a == *b)
+        }) {
+            self.outfit = at;
+        }
+        self.clamp();
+    }
+
+    /// The screen as text lines, the cursor's row marked with `>`.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = vec![];
+        for (i, row) in ROWS.iter().enumerate() {
+            let mark = if i == self.cursor { ">" } else { " " };
+            let text = match row {
+                Row::Body => format!("{:<14}< {} >", "Body type", self.body_type().label),
+                Row::Species => format!("{:<14}< {} >", "Species", self.species_now().label),
+                Row::Part(part) => {
+                    let (options, own) = self.options(*part);
+                    let pick = self.picks[part.position()];
+                    let shown = match self.chosen(*part) {
+                        Some(asset) => {
+                            let at = pick + usize::from(!part.optional());
+                            format!(
+                                "{} of {}  {}",
+                                at,
+                                options.len(),
+                                short_name(&asset.name, *part)
+                            )
+                        }
+                        None if options.is_empty() => "(none in the install)".into(),
+                        None => format!("none  ({} to choose from)", options.len()),
+                    };
+                    let any = if own { "" } else { "  (any species)" };
+                    format!("{:<14}< {shown} >{any}", part.label())
+                }
+                Row::HeadVariant => {
+                    let count = self.chosen(Part::Head).map_or(0, |a| a.materials.len());
+                    if count > 1 {
+                        format!("{:<14}< {} of {count} >", "Head variant", self.variant + 1)
+                    } else {
+                        format!("{:<14}  only one", "Head variant")
+                    }
+                }
+                Row::Outfit => format!(
+                    "{:<14}< {} >",
+                    "Outfit",
+                    self.outfits
+                        .get(self.outfit)
+                        .map_or("(none)", |o| o.label.as_str())
+                ),
+                Row::View => format!(
+                    "{:<14}< {} >",
+                    "Camera",
+                    match self.view {
+                        View::Face => "Face",
+                        View::Body => "Whole body",
+                    }
+                ),
+                Row::Randomise => "Random face".into(),
+                Row::Save => "Save and play this character".into(),
+                Row::Cancel => "Cancel".into(),
+            };
+            out.push(format!("{mark} {text}"));
+        }
+        out
+    }
+}
+
+/// An asset's name without the words every option in the list shares: the
+/// slot (`head_`), the species and the body type, so `head_chiss_bfn_non_a03`
+/// reads `non a03`.
+pub fn short_name(name: &str, part: Part) -> String {
+    let trimmed = name
+        .strip_prefix(part.slot())
+        .and_then(|rest| rest.strip_prefix('_'))
+        .or_else(|| name.strip_prefix("comp_"))
+        .unwrap_or(name);
+    let words: Vec<&str> = trimmed
+        .split('_')
+        .filter(|w| !BODY_TYPES.iter().any(|b| b.code == *w) && *w != "[bt]")
+        .collect();
+    words.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEADS: &str = r#"<Assets>
+  <Asset><ID>10</ID><ArtName>head_chiss_bfn_non_a01</ArtName>
+    <Materials><Material id="101" name="v1" filename="a.mat" /><Material id="102" name="v2" filename="b.mat" /></Materials>
+    <Bodytypes><Bodytype>bfn</Bodytype></Bodytypes>
+    <Filters><Filter name="Race" value="chiss" /></Filters></Asset>
+  <Asset><ID>11</ID><ArtName>head_chiss_bfn_non_african_a02</ArtName>
+    <Materials><Material id="111" name="v1" filename="a.mat" /></Materials>
+    <Bodytypes><Bodytype>bfn</Bodytype></Bodytypes>
+    <Filters><Filter name="Race" value="chiss_african" /></Filters></Asset>
+  <Asset><ID>12</ID><ArtName>head_bfn_lana_a01</ArtName>
+    <Bodytypes><Bodytype>bfn</Bodytype></Bodytypes></Asset>
+  <Asset><ID>13</ID><ArtName>head_human_bfn_caucasian_a01</ArtName>
+    <Bodytypes><Bodytype>bfn</Bodytype></Bodytypes></Asset>
+  <Asset><ID>14</ID><ArtName>head_human_bfn_caucasian_npc01</ArtName>
+    <Bodytypes><Bodytype>bfn</Bodytype></Bodytypes></Asset>
+  <Asset><ID>15</ID><ArtName>head_human_bmn_caucasian_a01</ArtName>
+    <Bodytypes><Bodytype>bmn</Bodytype></Bodytypes></Asset>
+</Assets>"#;
+
+    const HAIR: &str = r#"<Assets>
+  <Asset><ID>20</ID><ArtName>hair_chiss_[bt]_non_a01</ArtName>
+    <Bodytypes><Bodytype>bfn</Bodytype><Bodytype>bmn</Bodytype></Bodytypes>
+    <Tags><Tag name="Race" value="chiss" /></Tags></Asset>
+  <Asset><ID>21</ID><ArtName>hair_human_mtx_a01_m</ArtName>
+    <Bodytypes><Bodytype>bmn</Bodytype></Bodytypes>
+    <Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+</Assets>"#;
+
+    const COLOURS: &str = r#"<Assets>
+  <Asset><ID>31</ID><ArtName>skincolor_b</ArtName><Bodytypes /><Identities><Identity name="Race" value="chiss" /></Identities>
+    <CustomData><Data RepresentativeColor="0.1,0.2,0.3" ColorSortOrder="002" /></CustomData></Asset>
+  <Asset><ID>30</ID><ArtName>skincolor_a</ArtName><Bodytypes /><Identities><Identity name="Race" value="chiss" /></Identities>
+    <CustomData><Data RepresentativeColor="0.1,0.2,0.3" ColorSortOrder="001" /></CustomData></Asset>
+</Assets>"#;
+
+    fn catalog() -> Catalog {
+        let mut parts = vec![vec![]; PARTS.len()];
+        parts[Part::Head.position()] = read_assets(HEADS).unwrap();
+        parts[Part::Hair.position()] = read_assets(HAIR).unwrap();
+        parts[Part::SkinColour.position()] = read_assets(COLOURS).unwrap();
+        Catalog { parts }
+    }
+
+    fn chiss() -> &'static Species {
+        SPECIES.iter().find(|s| s.label == "Chiss").unwrap()
+    }
+
+    #[test]
+    fn an_asset_keeps_its_body_types_races_materials_and_order() {
+        let heads = read_assets(HEADS).unwrap();
+        assert_eq!(heads[0].id, 10);
+        assert_eq!(heads[0].body_types, ["bfn"]);
+        assert_eq!(heads[0].races, ["chiss"]);
+        assert_eq!(heads[0].materials, [101, 102]);
+        let colours = read_assets(COLOURS).unwrap();
+        assert_eq!(colours[0].order, Some(2));
+    }
+
+    #[test]
+    fn only_player_heads_of_the_species_and_body_are_offered() {
+        let catalog = catalog();
+        let (heads, own) = catalog.options(Part::Head, "bfn", chiss());
+        let ids: Vec<u32> = heads.iter().map(|i| catalog.parts[0][*i].id).collect();
+        assert_eq!(ids, [10, 11]);
+        assert!(own);
+        let human = &SPECIES[0];
+        let (heads, _) = catalog.options(Part::Head, "bfn", human);
+        let ids: Vec<u32> = heads.iter().map(|i| catalog.parts[0][*i].id).collect();
+        assert_eq!(ids, [13], "the story head and the npc head are left out");
+        assert!(!is_player_head("head_human_bfn_lana_a02", human, "bfn"));
+        assert!(is_player_head(
+            "head_nautolan_bfa_pc_a01",
+            &SPECIES[10],
+            "bfa"
+        ));
+    }
+
+    #[test]
+    fn a_species_tag_with_a_suffix_still_matches() {
+        let asset = Asset {
+            races: vec!["chiss_african".into()],
+            ..Asset::default()
+        };
+        assert!(asset.names_species(chiss()));
+        let asset = Asset {
+            races: vec!["chissy".into()],
+            ..Asset::default()
+        };
+        assert!(!asset.names_species(chiss()));
+    }
+
+    #[test]
+    fn a_part_with_nothing_for_the_species_offers_the_whole_body_type() {
+        let catalog = catalog();
+        let cathar = SPECIES.iter().find(|s| s.label == "Cathar").unwrap();
+        let (hair, own) = catalog.options(Part::Hair, "bmn", cathar);
+        assert_eq!(hair.len(), 2);
+        assert!(!own);
+        let (hair, own) = catalog.options(Part::Hair, "bmn", chiss());
+        assert_eq!(hair.len(), 1);
+        assert!(own);
+    }
+
+    #[test]
+    fn assets_named_for_the_species_win_over_merely_tagged_ones() {
+        let xml = r#"<Assets>
+  <Asset><ID>40</ID><ArtName>skincolor_alien_non_h01_p</ArtName><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+  <Asset><ID>41</ID><ArtName>skincolor_human_non_h01_p</ArtName><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+  <Asset><ID>42</ID><ArtName>skincolor_human_non_h02_p</ArtName><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+  <Asset><ID>43</ID><ArtName>skincolor_human_non_h03_p</ArtName><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+  <Asset><ID>44</ID><ArtName>skincolor_human_non_h04_p</ArtName><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+</Assets>"#;
+        let mut parts = vec![vec![]; PARTS.len()];
+        parts[Part::SkinColour.position()] = read_assets(xml).unwrap();
+        let catalog = Catalog { parts };
+        let (colours, own) = catalog.options(Part::SkinColour, "bfn", &SPECIES[0]);
+        assert_eq!(colours.len(), 4);
+        assert_eq!(
+            catalog.parts[Part::SkinColour.position()][colours[0]].id,
+            41
+        );
+        assert!(own);
+        // One named asset is not enough to drop the tagged ones.
+        let mut parts = vec![vec![]; PARTS.len()];
+        parts[Part::SkinColour.position()] = read_assets(xml).unwrap()[..2].to_vec();
+        let catalog = Catalog { parts };
+        let (colours, _) = catalog.options(Part::SkinColour, "bfn", &SPECIES[0]);
+        assert_eq!(colours.len(), 2);
+    }
+
+    #[test]
+    fn colours_follow_the_games_colour_order() {
+        let catalog = catalog();
+        let (colours, _) = catalog.options(Part::SkinColour, "bfn", chiss());
+        let ids: Vec<u32> = colours
+            .iter()
+            .map(|i| catalog.parts[Part::SkinColour.position()][*i].id)
+            .collect();
+        assert_eq!(ids, [30, 31]);
+    }
+
+    fn creator() -> Creator {
+        let outfits = vec![
+            Outfit::undersuit(&[Undersuit {
+                slot: "chest".into(),
+                male: (500, None),
+                female: (600, Some(7)),
+            }])
+            .unwrap(),
+        ];
+        let mut c = Creator::new(catalog(), outfits);
+        c.species = SPECIES.iter().position(|s| s.label == "Chiss").unwrap();
+        c.body = BODY_TYPES.iter().position(|b| b.code == "bfn").unwrap();
+        c.clamp();
+        c
+    }
+
+    #[test]
+    fn the_record_names_the_body_each_part_and_the_outfit() {
+        let mut c = creator();
+        c.variant = 1;
+        let record = c.record();
+        assert_eq!(record.body.as_deref(), Some("bfn"));
+        let head = record.slots.iter().find(|s| s.slot == "head").unwrap();
+        assert_eq!((head.model, head.material), (10, Some(102)));
+        let chest = record.slots.iter().find(|s| s.slot == "chest").unwrap();
+        assert_eq!((chest.model, chest.material), (600, Some(7)));
+        let hair = record.slots.iter().find(|s| s.slot == "hair").unwrap();
+        assert_eq!(hair.model, 20);
+        assert!(record.slots.iter().all(|s| s.slot != "facepaint"));
+        let parsed = fmt_swtor::appearance::parse(&record.write()).unwrap();
+        assert_eq!(parsed, record);
+    }
+
+    #[test]
+    fn stepping_a_part_wraps_and_an_optional_part_can_be_none() {
+        let mut c = creator();
+        c.cursor = ROWS
+            .iter()
+            .position(|r| *r == Row::Part(Part::Hair))
+            .unwrap();
+        assert!(c.chosen(Part::Hair).is_some());
+        assert_eq!(c.nav(Move::Right), Outcome::Changed);
+        assert!(c.chosen(Part::Hair).is_none(), "past the last is none");
+        c.nav(Move::Right);
+        assert_eq!(c.chosen(Part::Hair).unwrap().id, 20);
+        c.nav(Move::Left);
+        c.nav(Move::Left);
+        assert_eq!(
+            c.chosen(Part::Hair).unwrap().id,
+            20,
+            "left wraps the same way"
+        );
+    }
+
+    #[test]
+    fn changing_species_keeps_picks_inside_the_new_lists() {
+        let mut c = creator();
+        c.picks[Part::Head.position()] = 1;
+        c.cursor = ROWS.iter().position(|r| *r == Row::Species).unwrap();
+        // Chiss -> Sith Pureblood: no heads in the test catalog.
+        c.nav(Move::Right);
+        assert!(c.chosen(Part::Head).is_none());
+        assert!(c.note.contains("no player heads"), "{}", c.note);
+        c.nav(Move::Left);
+        assert_eq!(
+            c.chosen(Part::Head).unwrap().id,
+            10,
+            "clamped to the only head left"
+        );
+    }
+
+    #[test]
+    fn a_saved_look_loads_back_into_the_draft() {
+        let mut c = creator();
+        c.picks[Part::Head.position()] = 1;
+        c.picks[Part::Hair.position()] = 0;
+        let record = c.record();
+        let mut fresh = creator();
+        fresh.species = 0;
+        fresh.body = 0;
+        fresh.load(&record);
+        assert_eq!(fresh.body_type().code, "bfn");
+        assert_eq!(fresh.species_now().label, "Chiss");
+        assert_eq!(fresh.chosen(Part::Head).unwrap().id, 11);
+        assert!(fresh.chosen(Part::Hair).is_none());
+        assert_eq!(fresh.record(), record);
+    }
+
+    #[test]
+    fn randomising_stays_inside_the_options() {
+        let mut c = creator();
+        for seed in 1..40 {
+            c.reseed(seed);
+            c.randomise();
+            assert!(c.chosen(Part::Head).is_some());
+            let heads = c.chosen(Part::Head).unwrap().materials.len();
+            assert!(c.variant < heads.max(1));
+        }
+    }
+
+    #[test]
+    fn the_screen_marks_the_cursor_and_names_each_choice() {
+        let mut c = creator();
+        let lines = c.lines();
+        assert_eq!(lines.len(), ROWS.len());
+        assert!(lines[0].starts_with("> Body type"), "{}", lines[0]);
+        assert!(lines[2].contains("1 of 2  chiss non a01"), "{}", lines[2]);
+        c.nav(Move::Down);
+        assert!(c.lines()[1].starts_with("> Species"));
+        assert_eq!(c.nav(Move::Up), Outcome::Stay);
+        c.cursor = ROWS.iter().position(|r| *r == Row::Save).unwrap();
+        assert_eq!(c.nav(Move::Select), Outcome::Save);
+        assert_eq!(c.nav(Move::Back), Outcome::Cancel);
+    }
+
+    #[test]
+    fn short_names_drop_the_slot_and_body_type() {
+        assert_eq!(
+            short_name("head_chiss_bfn_non_a03", Part::Head),
+            "chiss non a03"
+        );
+        assert_eq!(
+            short_name("hair_chiss_[bt]_non_a01", Part::Hair),
+            "chiss non a01"
+        );
+        assert_eq!(
+            short_name("comp_cathar_cc_c01_m", Part::Complexion),
+            "cathar cc c01 m"
+        );
+    }
+
+    #[test]
+    fn the_undersuit_table_reads_by_its_column_names() {
+        use fmt_swtor::gom::fields::Field;
+        let row = |slot: &str, mm: i64, mf: i64| {
+            Value::List(vec![
+                Value::Str(slot.into()),
+                Value::Int(mm),
+                Value::Int(mf),
+                Value::Int(0),
+                Value::Int(3),
+            ])
+        };
+        let columns = Value::Map(vec![
+            (Value::Str("slot".into()), Value::Int(1)),
+            (Value::Str("model_male".into()), Value::Int(2)),
+            (Value::Str("model_female".into()), Value::Int(3)),
+            (Value::Str("material_male".into()), Value::Int(4)),
+            (Value::Str("material_female".into()), Value::Int(5)),
+        ]);
+        let fields = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                Field {
+                    id: 1,
+                    kind: 7,
+                    value: Value::List(vec![row("chest", 11, 12), row("appSlotBoot", 21, 22)]),
+                },
+                Field {
+                    id: 2,
+                    kind: 8,
+                    value: columns,
+                },
+            ],
+        };
+        let rows = read_undersuit(&fields);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].slot, "chest");
+        assert_eq!(rows[0].male, (11, None));
+        assert_eq!(rows[0].female, (12, Some(3)));
+        assert_eq!(rows[1].slot, "boot");
+    }
+}

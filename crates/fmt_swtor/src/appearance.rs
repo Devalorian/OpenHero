@@ -351,8 +351,14 @@ impl std::error::Error for RecordError {}
 /// body bfn                                   # the body type
 /// slot head 1000970 1583915                  # name, model id, material index
 /// slot hair 3053962 - 12,13                  # `-` for no material
+/// slot chest 2041 1                          # a garment
+/// hue chest 37 52                            # its dye: primary, secondary
 /// remove facepaint                           # a slot this look drops
 /// ```
+///
+/// A `hue` line dyes a slot named on an earlier `slot` line. A slot with no
+/// `hue` line keeps the colours its base gives it, so a restyle that only
+/// swaps a mesh does not change the NPC's own dye.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Record {
     /// What the record belongs to, when it says (an NPC's name, a
@@ -426,6 +432,10 @@ impl Record {
                 out.push_str(&format!(" {}", list.join(",")));
             }
             out.push('\n');
+            if !slot.hues.is_empty() {
+                let list: Vec<String> = slot.hues.iter().map(u32::to_string).collect();
+                out.push_str(&format!("hue {} {}\n", slot.slot, list.join(" ")));
+            }
         }
         for name in &self.removals {
             out.push_str(&format!("remove {name}\n"));
@@ -465,9 +475,19 @@ pub fn parse(text: &str) -> Result<Record, RecordError> {
                 record.slots.push(slot);
             }
             "remove" => record.removals.push(slot_name(&word("a slot name")?)),
+            "hue" => {
+                let (name, hues) = hue_line(rest).map_err(|e| err(&e))?;
+                let slot = record
+                    .slots
+                    .iter_mut()
+                    .rev()
+                    .find(|slot| slot.slot == name)
+                    .ok_or_else(|| err(&format!("`hue {name}` comes before any `slot {name}`")))?;
+                slot.hues = hues;
+            }
             other => {
                 return Err(err(&format!(
-                    "unknown `{other}`; use key, body, slot or remove"
+                    "unknown `{other}`; use key, body, slot, hue or remove"
                 )));
             }
         }
@@ -479,6 +499,22 @@ fn one_word(rest: &str) -> Option<String> {
     let mut parts = rest.split_whitespace();
     let only = parts.next()?;
     parts.next().is_none().then(|| only.to_string())
+}
+
+/// A `hue` line's slot name and its one or two garment hue ids.
+fn hue_line(rest: &str) -> Result<(String, Vec<u32>), String> {
+    let mut parts = rest.split_whitespace();
+    let name = parts.next().ok_or("`hue` needs a slot name and a hue id")?;
+    let hues = parts
+        .map(|text| {
+            text.parse::<u32>()
+                .map_err(|_| format!("hue `{text}` is not a number"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if hues.is_empty() || hues.len() > 2 {
+        return Err("`hue` takes a slot name and one or two hue ids".into());
+    }
+    Ok((slot_name(name), hues))
 }
 
 fn slot_line(rest: &str) -> Result<Slot, String> {
@@ -521,8 +557,8 @@ fn slot_line(rest: &str) -> Result<Slot, String> {
         model,
         material,
         attachments,
-        // A saved look names meshes, not hues; it wears the colours the
-        // NPC's own record gives the slot.
+        // A later `hue` line dyes the slot. Without one the slot wears the
+        // colours the NPC's own record gives it.
         hues: vec![],
     })
 }
@@ -1490,6 +1526,18 @@ mod tests {
                 .to_string()
                 .contains("attachment")
         );
+    }
+
+    #[test]
+    fn a_hue_line_dyes_its_slot_and_survives_a_write() {
+        let record =
+            parse("body bfn\nslot chest 2041 1\nhue chest 37 52\nslot leg 9\nhue leg 4\n").unwrap();
+        assert_eq!(record.slots[0].hues, [37, 52]);
+        assert_eq!(record.slots[1].hues, [4]);
+        assert_eq!(parse(&record.write()).unwrap(), record);
+        let early = parse("hue chest 37\nslot chest 2041\n").unwrap_err();
+        assert!(early.to_string().contains("before any"), "{early}");
+        assert!(parse("slot chest 1\nhue chest 1 2 3\n").is_err());
     }
 
     #[test]
