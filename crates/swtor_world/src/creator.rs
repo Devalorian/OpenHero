@@ -322,10 +322,28 @@ fn asset_of(element: &Element) -> Option<Asset> {
     let materials = element
         .child("Materials")
         .map(|list| {
-            list.children
+            let mut usable: Vec<(bool, u32)> = list
+                .children
                 .iter()
-                .filter_map(|m| m.attribute("id")?.trim().parse::<u32>().ok())
-                .collect()
+                .filter_map(|m| {
+                    let mat_id = m.attribute("id")?.trim().parse::<u32>().ok()?;
+                    let mat_name = m.attribute("name").unwrap_or("").trim();
+                    if mat_name.eq_ignore_ascii_case("DO NOT USE") {
+                        return None;
+                    }
+                    Some((is_hidden_asset(mat_name), mat_id))
+                })
+                .collect();
+            usable.sort_by_key(|(npc, _)| *npc);
+            let out: Vec<u32> = usable.into_iter().map(|(_, id)| id).collect();
+            if out.is_empty() {
+                list.children
+                    .iter()
+                    .filter_map(|m| m.attribute("id")?.trim().parse::<u32>().ok())
+                    .collect()
+            } else {
+                out
+            }
         })
         .unwrap_or_default();
     let attachments = element
@@ -452,6 +470,22 @@ pub fn is_cybernetic(name: &str) -> bool {
 /// How many assets named for a species a list needs before the creator
 /// offers only those.
 const NAMED_ENOUGH: usize = 4;
+
+/// Whether `species` shares the human base head shape and can wear human
+/// beard models without clipping.
+fn uses_human_base_head(species: &Species) -> bool {
+    matches!(
+        species.label,
+        "Human"
+            | "Zabrak"
+            | "Mirialan"
+            | "Miraluka"
+            | "Rattataki"
+            | "Chiss"
+            | "Sith Pureblood"
+            | "Twi'lek"
+    )
+}
 
 /// Whether an asset's name has one of the species' words as a whole word
 /// (`comp_twilek_non_c01_f` for a Twi'lek).
@@ -678,6 +712,10 @@ impl Catalog {
         if part == Part::Head {
             let heads = fitting(&|a| is_player_head(&a.name, species, body));
             return (heads, true);
+        }
+        if part == Part::FacialHair && uses_human_base_head(species) {
+            let beards = fitting(&|a| a.names_species(species) || a.names_species(&SPECIES[0]));
+            return (beards, true);
         }
         let own = fitting(&|a| a.names_species(species));
         // Tags are generous: a human's skin colour list is tagged for a

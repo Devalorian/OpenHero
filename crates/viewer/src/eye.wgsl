@@ -133,7 +133,7 @@ fn fragment(
     cornea_input.material.clearcoat_perceptual_roughness = 0.03;
     let cornea_spec = apply_pbr_lighting(cornea_input);
 
-    out.color = vec4<f32>(diffuse_lit.rgb * 0.8 + cornea_spec.rgb, pbr_input.material.base_color.a);
+    out.color = vec4<f32>(diffuse_lit.rgb + cornea_spec.rgb, pbr_input.material.base_color.a);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;
 #endif

@@ -25,30 +25,55 @@ use tor_vfs::Install;
 pub use swtor_world::appearance::FaceLayers;
 pub use swtor_world::materials::{Dye, HEAD_MAX_SIDE, PROP_MAX_SIDE, TEXEL_BUDGET, surface};
 
-/// Computes the subsurface scatter emission for a `SkinB` material from its
-/// `.mat` parameters (`FleshBrightness` and `FlushTone`) and the character's
-/// skin colour. Blending `FlushTone` with the character's own skin tone keeps
-/// human and Sith Pureblood faces warm in blue room lighting without tinting
-/// blue- or green-skinned species orange.
-fn skin_scatter_emissive(
+/// Character shader parameters recorded per `StandardMaterial` so the
+/// viewer's material plugins can upgrade `SkinB`, `HairC`, and `Eye` meshes.
+#[derive(Debug, Clone, Copy)]
+pub enum CharacterShader {
+    Skin {
+        flush_tone: Vec3,
+        flesh_brightness: f32,
+    },
+    Hair {
+        rim_width: f32,
+        rim_strength: f32,
+    },
+    Eye,
+}
+
+/// Computes the blended flush tone for a `SkinB` material from its `.mat`
+/// `FlushTone` and the character's skin colour.
+fn skin_flush_tint(
     params: &swtor_world::materials::CharacterParams,
     skin_rgb: Option<[u8; 3]>,
-) -> LinearRgba {
-    let strength = params.flesh_brightness.clamp(0.03, 0.25);
+) -> Vec3 {
     let [fr, fg, fb] = params.flush_tone;
-    let (r, g, b) = if let Some([sr, sg, sb]) = skin_rgb {
+    if let Some([sr, sg, sb]) = skin_rgb {
         let lr = (sr as f32 / 255.0).powf(2.2);
         let lg = (sg as f32 / 255.0).powf(2.2);
         let lb = (sb as f32 / 255.0).powf(2.2);
-        (
+        Vec3::new(
             fr * 0.65 + lr * 0.35,
             fg * 0.65 + lg * 0.35,
             fb * 0.65 + lb * 0.35,
         )
     } else {
-        (fr, fg, fb)
-    };
-    LinearRgba::new(r * strength, g * strength, b * strength, 1.0)
+        Vec3::new(fr, fg, fb)
+    }
+}
+
+/// Computes the subsurface scatter emission for a `SkinB` material from its
+/// `.mat` parameters (`FleshBrightness` and `FlushTone`) and the character's
+/// skin colour. Blending `FlushTone` with the character's own skin tone keeps
+/// human and Sith Pureblood faces warm in blue room lighting without tinting
+/// blue- or green-skinned species orange.
+#[cfg_attr(not(test), allow(dead_code))]
+fn skin_scatter_emissive(
+    params: &swtor_world::materials::CharacterParams,
+    skin_rgb: Option<[u8; 3]>,
+) -> LinearRgba {
+    let strength = params.flesh_brightness.clamp(0.03, 0.25);
+    let tint = skin_flush_tint(params, skin_rgb);
+    LinearRgba::new(tint.x * strength, tint.y * strength, tint.z * strength, 1.0)
 }
 
 /// The handles one run has made: each material and each image once, by the
@@ -57,6 +82,7 @@ fn skin_scatter_emissive(
 pub struct Library {
     inner: swtor_world::materials::Library,
     materials: HashMap<String, Option<Handle<StandardMaterial>>>,
+    character_shaders: HashMap<AssetId<StandardMaterial>, CharacterShader>,
     images: HashMap<(usize, bool), Handle<Image>>,
     /// Materials with `AnimatedUV` scroll speeds, updated each frame.
     pub animated: Vec<(Handle<StandardMaterial>, Vec2)>,
@@ -230,14 +256,9 @@ impl Library {
                                 facepaint.as_deref(),
                             );
                         }
-                        // The game's skin shader scatters light through the
-                        // flesh using `FleshBrightness` and `FlushTone`. The
-                        // glow uses the painted map, so brows and makeup stay
-                        // dark.
-                        let handle = image(&tinted, images, false);
-                        out.emissive = skin_scatter_emissive(&resolved.character, Some(colour));
-                        out.emissive_texture = Some(handle.clone());
-                        handle
+                        // `SkinPlugin` / `skin.wgsl` applies wrapped subsurface scattering
+                        // instead of a flat emissive lift so shadow contrast stays intact.
+                        image(&tinted, images, false)
                     }
                     None => self.image(diffuse, images, false),
                 };
@@ -259,24 +280,17 @@ impl Library {
                 // Real skin has a lower dielectric F0 than plastic (~0.028)
                 // and a soft oil sheen that catches highlights on the nose
                 // bridge, cheekbones, brow ridges and lips.
-                out.reflectance = 0.35;
-                out.clearcoat = 0.12;
-                out.clearcoat_perceptual_roughness = 0.45;
-                if out.emissive_texture.is_none()
-                    && let Some(tex) = out.base_color_texture.clone()
-                {
-                    out.emissive = skin_scatter_emissive(&resolved.character, skin);
-                    out.emissive_texture = Some(tex);
-                }
+                out.reflectance = 0.42;
+                out.clearcoat = 0.22;
+                out.clearcoat_perceptual_roughness = 0.34;
             } else if is_eye {
                 // Eyeballs are dielectric, never metallic; `UsesReflection` on
                 // an `Eye` `.mat` is for corneal reflection, not metal, and
                 // setting `metallic = 1.0` turns the white sclera black.
                 // A tight clearcoat over a low-roughness dielectric surface
                 // produces crisp corneal catchlights without washing out the
-                // iris. A neutral emissive lift from the eye's own texture
-                // keeps the sclera bright white and the iris vivid in deep
-                // eye-socket shadow while keeping the black pupil dark.
+                // iris. A gentle emissive lift from the eye's own texture
+                // keeps the sclera clean in shadow without glowing in dark rooms.
                 out.alpha_mode = AlphaMode::Opaque;
                 out.metallic = 0.0;
                 out.perceptual_roughness = 0.08;
@@ -284,7 +298,7 @@ impl Library {
                 out.clearcoat = 0.85;
                 out.clearcoat_perceptual_roughness = 0.04;
                 if let Some(tex) = out.base_color_texture.clone() {
-                    out.emissive = LinearRgba::rgb(0.32, 0.32, 0.32);
+                    out.emissive = LinearRgba::rgb(0.14, 0.14, 0.14);
                     out.emissive_texture = Some(tex);
                 }
             }
@@ -316,6 +330,26 @@ impl Library {
                 out.emissive_texture = Some(self.image(emissive, images, false));
             }
             let handle = materials.add(out);
+            if is_eye {
+                self.character_shaders
+                    .insert(handle.id(), CharacterShader::Eye);
+            } else if is_hair {
+                self.character_shaders.insert(
+                    handle.id(),
+                    CharacterShader::Hair {
+                        rim_width: resolved.character.rim_width,
+                        rim_strength: resolved.character.rim_strength,
+                    },
+                );
+            } else if is_skin || skin.is_some() {
+                self.character_shaders.insert(
+                    handle.id(),
+                    CharacterShader::Skin {
+                        flush_tone: skin_flush_tint(&resolved.character, skin),
+                        flesh_brightness: resolved.character.flesh_brightness,
+                    },
+                );
+            }
             if let Some(scroll) = resolved.uv_scroll {
                 self.animated
                     .push((handle.clone(), Vec2::new(scroll[0], scroll[1])));
@@ -341,6 +375,11 @@ impl Library {
         let made = image(decoded, images, linear);
         self.images.insert(key, made.clone());
         made
+    }
+
+    /// What character shader, if any, was built for `material`.
+    pub fn character_shader(&self, material: &Handle<StandardMaterial>) -> Option<CharacterShader> {
+        self.character_shaders.get(&material.id()).copied()
     }
 
     /// What the library did, for the run's log.

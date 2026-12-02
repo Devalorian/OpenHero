@@ -28,6 +28,14 @@ use viewer::tune::{Lighting, Tunable, Tuned};
 #[derive(Resource, Default)]
 pub struct LightFocus(pub Option<(Vec3, bool)>);
 
+/// Overrides room lighting with a neutral three-point studio rig while the
+/// character creator is open.
+#[derive(Resource, Default)]
+pub struct StudioLighting {
+    pub active: bool,
+    pub facing: f32,
+}
+
 /// The lighting systems that follow the camera. The program orders this set
 /// after the system that moves the camera and the player.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -40,6 +48,7 @@ pub struct LightingPlugin;
 impl Plugin for LightingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<LightFocus>()
+            .init_resource::<StudioLighting>()
             .add_systems(
                 Update,
                 (
@@ -167,6 +176,11 @@ pub struct RoomLightSlot(pub usize);
 /// `rimlight_intensity`, separating characters from darker alcoves.
 #[derive(Component)]
 pub struct CharacterRimLight;
+
+/// Subtle camera-relative key light so characters retain facial readability
+/// and eye catchlights in cool-lit interiors and conversations.
+#[derive(Component)]
+pub struct CharacterKeyLight;
 
 /// A placed skybox / space-scene mesh kept centred on the main camera.
 #[derive(Component)]
@@ -310,24 +324,46 @@ pub fn sync_skyscene(
 /// Keeps the subtle character rim light oriented opposite the camera's forward
 /// direction so characters in darker rooms retain crisp rim separation.
 pub fn update_character_rim(
+    focus: Res<LightFocus>,
+    studio: Option<Res<StudioLighting>>,
     transition: Option<Res<RoomTransition>>,
-    camera: Query<&Transform, (With<MainCamera>, Without<CharacterRimLight>)>,
-    mut rim: Query<(&mut Transform, &mut DirectionalLight), With<CharacterRimLight>>,
+    camera: Query<&Transform, (With<MainCamera>, Without<CharacterRimLight>, Without<CharacterKeyLight>)>,
+    mut rim: Query<(&mut Transform, &mut DirectionalLight), (With<CharacterRimLight>, Without<CharacterKeyLight>)>,
+    mut key: Query<(&mut Transform, &mut DirectionalLight), (With<CharacterKeyLight>, Without<CharacterRimLight>)>,
 ) {
     let Ok(cam) = camera.single() else { return };
-    let Ok((mut transform, mut light)) = rim.single_mut() else {
-        return;
-    };
-    let mut back = cam.forward().as_vec3();
-    back.y = 0.0;
-    let back = back.normalize_or(Vec3::NEG_Z);
-    let toward = (back * 0.85 + Vec3::Y * 0.45).normalize();
-    *transform = light_transform(toward);
-    let rim_mult = transition
-        .as_ref()
-        .map_or(1.0, |t| t.active_rim)
-        .clamp(0.0, 3.0);
-    light.illuminance = Lighting::current().character_rim_light * rim_mult * light_scale();
+    let studio_active = studio.is_some_and(|s| s.active);
+    let in_cutscene = focus.0.is_some_and(|(_, cut)| cut);
+    if let Ok((mut transform, mut light)) = rim.single_mut() {
+        if studio_active {
+            light.illuminance = 0.0;
+        } else {
+            let mut back = cam.forward().as_vec3();
+            back.y = 0.0;
+            let back = back.normalize_or(Vec3::NEG_Z);
+            let toward = (back * 0.85 + Vec3::Y * 0.45).normalize();
+            *transform = light_transform(toward);
+            let rim_mult = transition
+                .as_ref()
+                .map_or(1.0, |t| t.active_rim)
+                .clamp(0.0, 3.0);
+            light.illuminance = Lighting::current().character_rim_light * rim_mult * light_scale();
+        }
+    }
+    if let Ok((mut transform, mut light)) = key.single_mut() {
+        if studio_active {
+            light.illuminance = 0.0;
+        } else {
+            let mut to_cam = -cam.forward().as_vec3();
+            to_cam.y = 0.0;
+            let to_cam = to_cam.normalize_or(Vec3::Z);
+            let right = cam.right().as_vec3();
+            let toward = (to_cam * 0.72 + right * 0.48 + Vec3::Y * 0.50).normalize();
+            *transform = light_transform(toward);
+            let base = if in_cutscene { 1100.0 } else { 260.0 };
+            light.illuminance = base * light_scale();
+        }
+    }
 }
 
 /// The share of a room's cubemap that lights it. A room with a sky over it
@@ -400,6 +436,7 @@ pub fn update_room_lighting(
     mut commands: Commands,
     time: Res<Time>,
     focus: Res<LightFocus>,
+    studio: Option<Res<StudioLighting>>,
     tune: Res<Tuned<Lighting>>,
     area_lighting: Option<ResMut<AreaLighting>>,
     transition: Option<ResMut<RoomTransition>>,
@@ -417,6 +454,59 @@ pub fn update_room_lighting(
     >,
     mut dir_lights: Query<(&RoomLightSlot, &mut DirectionalLight, &mut Transform)>,
 ) {
+    if let Some(studio) = studio.as_deref()
+        && studio.active
+    {
+        if let Some(mut transition) = transition {
+            // Force a clean room-resource reapply when the creator closes.
+            transition.active_zone = None;
+        }
+        clear_color.0 = Color::srgb(0.03, 0.04, 0.07);
+        if let Ok((cam_entity, mut ambient, _bloom, fog, _cube, cube_params)) =
+            camera.single_mut()
+        {
+            ambient.color = Color::srgb(0.84, 0.87, 0.94);
+            ambient.brightness = 140.0;
+            commands
+                .entity(cam_entity)
+                .remove::<bevy::light::GeneratedEnvironmentMapLight>()
+                .remove::<bevy::light::EnvironmentMapLight>();
+            if let Some(mut fog) = fog {
+                fog.color = Color::srgba(0.03, 0.04, 0.07, 0.0);
+            }
+            if let Some(mut params) = cube_params {
+                params.blend = 0.0;
+                params.strength = 0.0;
+            }
+        }
+        let turn = Quat::from_rotation_y(-studio.facing + std::f32::consts::PI);
+        let key_dir = turn * Vec3::new(0.45, 0.55, 0.70);
+        let fill_dir = turn * Vec3::new(-0.70, 0.25, 0.65);
+        let rim_dir = turn * Vec3::new(-0.35, 0.45, -0.82);
+        for (slot, mut light, mut transform) in &mut dir_lights {
+            match slot.0 {
+                0 => {
+                    light.color = Color::srgb(1.0, 0.96, 0.92);
+                    light.illuminance = 2200.0;
+                    *transform = light_transform(key_dir);
+                }
+                1 => {
+                    light.color = Color::srgb(0.85, 0.91, 1.0);
+                    light.illuminance = 750.0;
+                    *transform = light_transform(fill_dir);
+                }
+                2 => {
+                    light.color = Color::srgb(0.92, 0.96, 1.0);
+                    light.illuminance = 950.0;
+                    *transform = light_transform(rim_dir);
+                }
+                _ => {
+                    light.illuminance = 0.0;
+                }
+            }
+        }
+        return;
+    }
     let (Some(mut area_lighting), Some(mut transition)) = (area_lighting, transition) else {
         return;
     };
