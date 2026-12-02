@@ -1,0 +1,296 @@
+# The SWTOR data files OpenHero does not read yet
+
+A census of every file in the Steam install, measured on 2026-12-02 against
+the readers in `fmt_swtor`. The install is 101 archives under `Assets/`,
+holding 812,754 files. Unpacked, they come to 111.99 GB.
+
+The census answers one question. Which of those 812,754 files can one of our
+readers take, and which cannot? Everything a reader cannot take is listed
+below with what it holds, so the next session starts from facts rather than
+a guess.
+
+## How the numbers were made
+
+Every file was opened and its first four bytes read. Files that share those
+bytes were grouped. There are 723 such groups. Six files were then drawn
+from each group and every reader was run against them. The counts below are
+each group's size, and the verdict is what the sample showed, so a group of
+many files whose six samples disagree is called out as mixed.
+
+Two runs are enough to repeat it, from a checkout of this branch:
+
+```
+OPENHERO_GAME_DIR=<install> cargo run --release -p cli --example readers
+OPENHERO_GAME_DIR=<install> cargo run --release -p cli --example readers -- dds
+```
+
+The first prints a verdict for each family. Extra modes cover one family in
+detail. `dds` samples the textures, `spec` reads character specifications,
+`scpt` prints SCPT headers, and `riff` prints the RIFF streams' format
+chunks.
+
+## What the readers take today
+
+| files | what they are | reader |
+|---|---|---|
+| 309,512 | textures (DDS) | `dds` |
+| 133,111 | models, skeletons, animations (Granny) | `gr2` |
+| 113,422 | XML, UTF-8 | `mat::read_xml` |
+| 91,109 | skeletal clips | `jba` |
+| 43,360 | XML, UTF-16 | none; readable as text |
+| 41,647 | see "No reader at all" | none |
+| 21,240 | voice-over containers | `acb` |
+| 18,664 | Morpheme networks | `mph` |
+| 15,208 | animation cue lists | `amx` |
+| 10,752 | game object prototypes | `gom::prototype` |
+| 6,051 | string tables | `stb` |
+| 4,480 | lip sync and face graphs | `facefx` |
+| 2,252 | cloth | `clo` |
+| 997 | game object buckets | `gom::bucket` |
+| 849 | Wwise banks | `wwise` |
+| 22 | small groups the sample could not read or did not reach | none |
+
+Three things that looked like unknown formats are not, and it is worth
+writing down so no one chases them again.
+
+- A group can look like a new format when its first four bytes are a
+  count. The `.stb` tables have no magic, so they fall into about fifty
+  groups named after their entry count (`01000002` holds two entries,
+  `01000014` twenty). All 6,051 of them are string tables the `stb` reader
+  takes.
+- The `.acb` voice containers and the areas' own `.dat` files both begin
+  with the number 0x18 followed by a signature. One group of 17,008 files
+  holds both. `area::read_area`, `area::read_room` and `acb::read` each take
+  their share.
+- `MAWB` is not an unreadable clip container. It is a Morpheme network,
+  which `mph::read` takes, and the 18,664 of them carry named clips such as
+  `Rifle|ex_rifle_talk_1`. `tor clip` refuses them correctly, because they
+  are networks and not clips.
+
+## No reader at all
+
+These 41,647 files are the whole of what no reader touches.
+
+### Particle and character specifications (37,190 files, 52 MB)
+
+These are text files that begin `!` and then a second comment line. Two
+kinds share the style.
+
+A particle system specification lists effect settings in dotted names, such
+as `.EmitterRadius`, `.EmitFrequency`, `.BloomMode`, `.Drag` and
+`.EmitAtDeathSpec`. It also names nested specifications through
+`EmitSpec` and `EmitFXSpec`, so effects compose. The install holds the
+particle system's rules and its presets, and OpenHero draws no particles at
+all, so none of this is used.
+
+A character specification starts `! Character Specification for
+<name>_skeleton`, and it is the most useful unread file in the install. One
+example, for the acklay, carries:
+
+```
+Version=2
+[PARTS]
+    Model=acklay.dyc
+    Behavior=PlayerCharacterBWA
+    Gender=Unisex
+    AnimNetworkFolder=anim\creature\acklay\
+    AnimMetadataFqn=anim\creature\am_creature.xml,anim\creature\am_acklay.xml
+    AnimBodyType=Acklay
+    AnimNetworkPrefix=creature
+    AnimNetworkType=CreatureCombatant
+    AnimInputs=LocomotionStrafes:Yes
+    AnimMoveSpeedFast=0.84
+    AnimLibraryFqn=anim\creature\acklay\anim_library.mph
+    AnimShareMetadataFqn=anim\creature\acklay\anim_sharing.mph.amx
+```
+
+That answers several questions the engine currently guesses at. It names
+the body's model, the animation folder, the animation library and the cue
+list, and it gives the four movement speeds that `docs/DESIGN.md` records
+as "in units not yet known". The model is named with a `.dyc` extension,
+a file type no reader knows.
+
+`crates/swtor_prep/README.md` already lists the `.fxspec` and `.prt`
+readers as not done. This census shows the size of the gap, which is
+37,190 files.
+
+### Music and sound effect streams (2,404 files, 2.78 GB)
+
+These are RIFF/WAVE files in the four `swtor_main_bnk_streamed_*` archives.
+The format chunk gives tag 65535, which is Wwise Vorbis, and a 66-byte
+format chunk. The sampled files are 2 channels at 44100 Hz, or 6 channels
+at 48000 Hz with a cue chunk. Their sound data is the `data` chunk and
+nothing before it.
+
+`swtor_prep::read_wem` reads exactly these containers, and gives the codec,
+the channel count, the sample rate and the length. `fmt_swtor::wwise`
+reads only banks, so the viewer cannot play them. A sound a bank points to
+is streamed from a loose `.wem`, and these RIFF files are that streaming
+side.
+
+### SCPT (1,196 files, 18 MB)
+
+Every one sits in `swtor_main_global_1.tor`, the archive that also holds the
+game object indexes. The header is fixed:
+
+```
+SCPT | u16 6 | u16 5 | u32 1 | u32 0 | u32 varies | u32 0xd000XXXX
+     | u32 0x00000201 | u32 0 | u32 varies | then the payload
+```
+
+The payload from about offset 0x28 has near-maximum byte entropy. It is not
+zlib, gzip, zstd or lzma, since no signature for those appears. Nothing in
+the header is understood beyond the magic and the version pair. A file runs
+from 67 bytes to 411 KB.
+
+The version pair says what family the file belongs to. `PINF`, `PBCK` and
+`SDEF` carry the same `05 00` version word, so SCPT is one of the client's
+data containers rather than a stray. Guessing further than that is not
+useful until its coding is identified.
+
+### Compressed UI art (448 files, 12 MB)
+
+`CFX` followed by a version byte, a 32-bit length, and a zlib stream. Four
+versions exist, which are 8, 9, 10 and 11. All 448 sit in
+`swtor_main_gfx_1.tor`. The decompressed payload begins with what looks
+like a scene description and then holds XMP metadata that names "Adobe
+Flash Professional CS5", with entry names such as `arena_generic_overlay`.
+So these are the interface's vector and Flash-derived art in SWTOR's own
+container, and they are not SWF, so Ruffle cannot load them as they are.
+
+The same archive holds four plain `CWS` files, which are zlib-compressed
+SWF, and one `GFX` file. Those are the ones a Flash runtime can take.
+
+### Animation export settings (359 files, 101 KB)
+
+Text in `swtor_main_anim_1.tor`, beginning `Version=2`, then `[SETTINGS]`,
+then a skeleton name, then `[PARTSMACROS]`. These are the settings the
+export tool wrote beside a clip set. They are readable but unused.
+
+### The four client data indexes (4 files)
+
+`swtor_main_global_1.tor` holds four single files that index the game
+object database.
+
+- `PINF` is 7.3 MB and looks like a prototype index, since it pairs
+  numbers with offsets in ascending order.
+- `PBCK` is 7.9 KB and lists bucket names `0.bkt` through `13.bkt`.
+- `SDEF` is 38 KB.
+- `DBLB` is 922 KB and begins with the words `NONE`, `TOP`, `BOTTOM`,
+  `LEFT`, `RIGHT` and `FILL`.
+
+OpenHero reads individual buckets and prototypes and finds them by reading
+the first four bytes of all 812,754 entries. These four files are the
+database's own index, and following one would replace that sweep.
+
+### One-offs (about a dozen files)
+
+One PNG, four `CWS`, one `GFX`, and a handful of text files that begin mid
+document, such as `[]\r\nVersion=1` and `! Particle`. None is worth a
+reader on its own.
+
+## Read as text, but not understood as data
+
+These files are text, and a person can read them. The engine uses nothing
+from them. Some are UTF-8 and go through the XML reader. The rest are
+UTF-16 and no reader takes them at all, though the text comes back with a
+single conversion.
+
+### Environment materials (20,760 files, 183 MB)
+
+UTF-16LE XML from `swtor_main_gamedata_1.tor`, root element
+`<EnvironmentMaterial>`. Each one names a blend diffuse and a blend normal
+texture and two `vector4` blend parameters, and one switch,
+`enableCreviceMap`:
+
+```
+<EnvironmentMaterial enableCreviceMap="False">
+  <BlendDiffuse ...>art\static\area\all_all\env\texture\all_env_underwater_barnacles_01_d.tex
+  <EnvBlendParams1 type="vector4">0.54,4,0.5,-0.1
+```
+
+This is how the game blends a second surface, such as barnacles, moss or
+sand, over a wall or the ground. OpenHero draws one texture a surface and
+nothing over it.
+
+The paths name a `.tex` file, and that file is not the picture. It is a
+387-byte `<TextureObject>` of sampler settings, and the pixels sit beside
+it as an `.dds` with the same name. Checked on
+`all_env_underwater_barnacles_01_d`: the `.tex` is 387 bytes and the `.dds`
+is 349,680. `mat::full_path` already turns one into the other.
+
+### Effect node definitions (22,591 files, 1.79 GB)
+
+UTF-16LE XML from `swtor_main_art_fx_1.tor`, root `<nodeWClasses>`. Each
+file holds a class list and marshalled node data, with fields such as
+`_FxSpec`, `_fxEmitterList`, `_fxLightList`, `_fxAttachBone` and
+`_fxCritical`. Together with the particle specifications above, this is the
+game's effect system, and none of it is read.
+
+### Texture sampler state (5,930 files, 2 MB)
+
+These are the `.tex` files a material names, all 5,930 of them:
+`<TextureObject>` with `MagFilter`, `MinFilter`, `MipMapFilter`, `UAddress`,
+`VAddress`, `WAddress`, `LODBias`, `MaxMipMap`, `Compression` and `Type`.
+The engine samples every texture the same way today. These files say which
+textures need clamping, a bias or no mipmaps. The palette maps are one
+obvious case, as they must not wrap.
+
+`Compression` is the other half. It reads `Color` or `ColorWithAlpha`, so
+the file also says whether the picture it names carries an alpha channel.
+OpenHero decides opacity from the material's alpha mode alone.
+
+### Palette definitions (646 files, 440 KB)
+
+`<Palette>` with `Brightness`, `Contrast`, `Hue`, `Saturation`, `Specular`,
+`Metallicspecular`, `CarPaintColor`, `MetallicAdjust`, `EnvMapAdjust`,
+`Precedence`, `ColorSortOrder`, `Representativecolor` and a name such as
+`garmenthue_bh_h01_p`. The dye code in `swtor_world` derives its palette
+numbers from the palette map's own colour, and these files carry the
+numbers the shader actually wants.
+
+### Map notes (269 files, 22 MB)
+
+`<v><k>mapNotes</k>` with area ids and escaped note records, in the area
+archives. These are the notes and markers a player sees on the map.
+
+### Interface controls (52 files, 298 KB)
+
+`<createControlType class=... inheritFrom=...>`, the interface's control
+definitions, in `swtor_main_gamedata_1.tor`.
+
+## Read, with holes
+
+- Textures. A sample of 7,626, every fortieth entry, found DXT1 (2,322),
+  DXT5 (4,760) and uncompressed 32-bit (544). Every sampled file decodes
+  whole. No DX10 header, cube map or BC7 texture appeared in the sample,
+  so the three formats the reader takes may well be all of them.
+- Models. `tor scan` reads all 133,111 Granny files, and 20 of them report
+  a problem in their own data.
+- FaceFX. 21 actors and 4,458 animation sets read, and one file reads as
+  neither.
+- String tables. Three further variants exist, 256, 258 and 260, whose
+  meaning is still unconfirmed. They hold more tooltip text for abilities.
+
+## What is worth reading next
+
+Ordered by what each unlocks.
+
+1. The character specifications. They name the model, the animation
+   library, the cue list and the movement speeds for every body type. The
+   open problem this would close is the creature and droid bodies, where
+   T7, HK-51 and the astromech body types still find no model set.
+2. The palette XML and the texture object XML. These give the dye
+   shader's parameters and each texture's sampler state, which is the
+   ground truth for the palette work and for the shading complaints.
+3. The environment materials. They are the missing second layer over
+   floors and walls.
+4. The four client indexes. Following `PINF` and `PBCK` would replace the
+   sweep of all 812,754 entries with a direct lookup, which is what the
+   kinds cache exists to pay for.
+5. The particle specifications and effect node definitions. They are the
+   whole effect system, and nothing draws a blaster bolt or an explosion
+   today.
+6. The RIFF streams. `swtor_prep` already reads the containers, so this is
+   playback work and not format work. The viewer has no music.
+7. SCPT. Nothing is known, so leave it until something needs it.
