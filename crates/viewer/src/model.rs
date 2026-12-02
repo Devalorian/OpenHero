@@ -253,6 +253,7 @@ pub fn skinned_with(
             inverse_bind: inverse_bind.clone(),
         };
         let mut weighted = false;
+        let mut weighted_at: Vec<usize> = Vec::new();
         for v in &m.vertices {
             let mut bones = [0u16; 4];
             let mut weights = [0f32; 4];
@@ -280,11 +281,36 @@ pub fn skinned_with(
                     *w /= total;
                 }
                 weighted = true;
+                weighted_at.push(skin.bones.len());
             }
             skin.bones.push(bones);
             skin.weights.push(weights);
             skin.rest.push(v.position.map(|x| x * GR2_TO_METRES));
             skin.normals.push(v.normal);
+        }
+        // A vertex the file weights to no bone would hang from the
+        // skeleton's root, which holds it still while the rest of the piece
+        // moves: a hair mesh can have a third of its strands written that
+        // way, and they part from the head as it turns. It takes the joints
+        // of the nearest weighted vertex instead.
+        if !weighted_at.is_empty() {
+            for i in 0..skin.bones.len() {
+                if skin.weights[i].iter().sum::<f32>() > 0.0 {
+                    continue;
+                }
+                let at = Vec3::from_array(skin.rest[i]);
+                let mut near = weighted_at[0];
+                let mut best = f32::INFINITY;
+                for &j in &weighted_at {
+                    let d = (Vec3::from_array(skin.rest[j]) - at).length_squared();
+                    if d < best {
+                        best = d;
+                        near = j;
+                    }
+                }
+                skin.bones[i] = skin.bones[near];
+                skin.weights[i] = skin.weights[near];
+            }
         }
         if !weighted {
             continue;
@@ -873,6 +899,51 @@ mod tests {
             panic!()
         };
         assert_eq!(first.len(), 3, "each group keeps its own faces");
+    }
+
+    #[test]
+    fn a_vertex_with_no_weight_takes_the_nearest_weighted_vertexs_joints() {
+        // A hair mesh writes some of its strands with no weight at all. Those
+        // vertices used to keep joint 0, the skeleton's root, and stayed in
+        // place when the head moved.
+        let mut mesh = quad(vec![0, 1, 2, 0, 2, 3]);
+        mesh.bones = vec!["Head".into()];
+        for v in &mut mesh.vertices {
+            v.bones = [0, 0, 0, 0];
+            v.weights = [1.0, 0.0, 0.0, 0.0];
+        }
+        for v in &mut mesh.vertices[1..] {
+            v.weights = [0.0; 4];
+        }
+        let model = gr2::Model {
+            kind: gr2::Kind::Model,
+            bounds: Default::default(),
+            meshes: vec![mesh],
+            materials: vec![],
+            skeleton: vec![],
+            attachments: vec![],
+        };
+        let bone = |name: &str, parent: Option<u32>| gr2::Bone {
+            name: name.into(),
+            parent,
+            local: IDENTITY,
+            inverse_bind: IDENTITY,
+        };
+        let skeleton = gr2::Model {
+            kind: gr2::Kind::Skeleton,
+            bounds: Default::default(),
+            meshes: vec![],
+            materials: vec![],
+            skeleton: vec![bone("Root", None), bone("Head", Some(0))],
+            attachments: vec![],
+        };
+        let parts = super::skinned(&model, &skeleton);
+        assert_eq!(parts.len(), 1);
+        let skin = &parts[0].skin;
+        for (i, bones) in skin.bones.iter().enumerate() {
+            assert_eq!(bones[0], 1, "vertex {i} should take the head joint");
+            assert!((skin.weights[i][0] - 1.0).abs() < 1e-6);
+        }
     }
 
     #[test]

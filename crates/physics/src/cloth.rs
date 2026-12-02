@@ -70,8 +70,13 @@ pub struct Capsule {
     pub b: usize,
     pub radius: f32,
     /// The radius each particle meets. A particle that sits inside the capsule
-    /// at rest gets a smaller radius so the rest pose stays intact.
+    /// at rest gets a smaller radius so the rest pose stays intact, unless the
+    /// capsule pushes at its full radius (`full`).
     pub per_particle: Vec<f32>,
+    /// True when every particle meets the whole radius even where it rests
+    /// inside it. A knee's armour is wider than the cloth over it, so the
+    /// cloth has to be lifted off it rather than left where it was authored.
+    pub full: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -240,10 +245,14 @@ impl Sim {
             .iter()
             .map(|b| Vec3::from_array(b.rest))
             .collect();
+        // Hair is short and light: a tip that trails a hand's width off its
+        // target reads as hair floating away from the head, so it may lag
+        // only a few centimetres. A cape or a robe may swing further, but a
+        // metre of lag let it pass through the body during a fast turn.
         let (spring, damping, max_lag) = if cloth.is_hair {
-            (260.0, 26.0, 0.25)
+            (260.0, 26.0, 0.06)
         } else {
-            (200.0, 20.0, 1.0)
+            (200.0, 20.0, 0.3)
         };
         Sim {
             prev: pos.clone(),
@@ -615,6 +624,19 @@ mod tests {
     }
 
     #[test]
+    fn a_quick_move_does_not_let_a_hair_tip_trail_far_from_its_target() {
+        let mut sim = Sim::new(two_bone_hair(0.75));
+        sim.step(&[IDENTITY], &IDENTITY, 1.0 / 120.0);
+        // The body jumps half a metre in one frame, as a cutscene turn can.
+        let mut jolted = IDENTITY;
+        jolted[3][1] = 0.5;
+        sim.step(&[jolted], &IDENTITY, 1.0 / 60.0);
+        let target = sim.targets(&[jolted])[1];
+        let lag = (sim.pos[1] - target).length();
+        assert!(lag <= 0.06 + 1e-4, "the tip trailed {lag:.3} m");
+    }
+
+    #[test]
     fn segment_vs_capsule_pushes_link_out() {
         let cloth = Cloth {
             bones: vec![
@@ -653,6 +675,7 @@ mod tests {
                 b: 0,
                 radius: 0.1,
                 per_particle: vec![0.1, 0.1],
+                full: false,
             }],
             gravity: 0.0,
             drag: 0.0,

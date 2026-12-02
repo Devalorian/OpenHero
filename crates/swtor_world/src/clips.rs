@@ -494,10 +494,12 @@ pub fn clips_32bit_folder() -> Option<PathBuf> {
 }
 
 pub fn read_spec(install: &Install, spec: &str) -> Result<Vec<u8>, String> {
+    // A path goes through `game_path`, so `resources/art/x.gr2` finds the
+    // file the archive files under `/resources/art/x.gr2`.
     let hash = (spec.len() == 16)
         .then(|| u64::from_str_radix(spec, 16).ok())
         .flatten()
-        .unwrap_or_else(|| tor_vfs::hash::file_hash(spec));
+        .unwrap_or_else(|| tor_vfs::hash::file_hash(&tor_vfs::hash::game_path(spec)));
     match install.read_hash(hash) {
         Some(Ok(bytes)) => Ok(bytes.to_vec()),
         Some(Err(error)) => Err(format!("{spec}: {error}")),

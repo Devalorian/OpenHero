@@ -29,18 +29,28 @@ fn origin(m: &Mat4) -> V3 {
 /// bone it ends at, and its radius in metres. The names are the humanoid
 /// skeleton's (`b*new_skeleton.gr2`); a capsule whose bones a skeleton lacks
 /// is left out.
-const BODY: &[(&str, &str, f32)] = &[
-    ("Pelvis", "LowerBack", 0.14),
-    ("LowerBack", "Chest1", 0.13),
-    ("Chest1", "Neck", 0.12),
-    ("Neck", "Head", 0.05),
-    ("Head", "Head", 0.09),
-    ("LeftHip", "LeftKnee", 0.075),
-    ("LeftKnee", "LeftAnkle", 0.055),
-    ("RightHip", "RightKnee", 0.075),
-    ("RightKnee", "RightAnkle", 0.055),
-    ("LeftShoulder", "LeftElbow", 0.05),
-    ("RightShoulder", "RightElbow", 0.05),
+const BODY: &[(&str, &str, f32, bool)] = &[
+    ("Pelvis", "LowerBack", 0.15, false),
+    ("LowerBack", "Chest1", 0.14, false),
+    ("Chest1", "Neck", 0.13, false),
+    ("Neck", "Head", 0.05, false),
+    ("Head", "Head", 0.09, false),
+    // A thigh is this wide on the body type the clothes are authored for.
+    // A robe's particles sit inside its own shell, so a thinner capsule let
+    // the leg pass through the cloth between two particles.
+    ("LeftHip", "LeftKnee", 0.095, false),
+    // A knee's armour is wider than the cloth drawn over it, and the cloth is
+    // authored close enough that it can start behind the plate. The knee
+    // sphere pushes at its whole radius so the hem sits in front of it.
+    ("LeftKnee", "LeftKnee", 0.13, true),
+    ("LeftKnee", "LeftAnkle", 0.075, false),
+    ("RightHip", "RightKnee", 0.095, false),
+    ("RightKnee", "RightKnee", 0.13, true),
+    ("RightKnee", "RightAnkle", 0.075, false),
+    ("LeftShoulder", "LeftElbow", 0.055, false),
+    ("RightShoulder", "RightElbow", 0.055, false),
+    ("LeftElbow", "LeftWrist", 0.045, false),
+    ("RightElbow", "RightWrist", 0.045, false),
 ];
 
 /// The closest point to `p` on the segment from `a` to `b`.
@@ -65,6 +75,14 @@ pub fn bind(file: &clo::Cloth, skeleton: &gr2::Model) -> Result<Cloth, String> {
         .map(|(i, bone)| (bone.name.as_str(), i))
         .collect();
     let rest = rest_world(skeleton);
+    // A strand's root is the particle the file hangs the chain from, so it
+    // stays where the body puts it whatever the file's flag says.
+    let mut strand_root = vec![false; file.bones.len()];
+    for strand in &file.strands {
+        if let Some(root) = strand_root.get_mut(strand.root) {
+            *root = true;
+        }
+    }
     let mut bones = Vec::with_capacity(file.bones.len());
     for bone in &file.bones {
         let Some(&parent) = place.get(bone.parent.as_str()) else {
@@ -83,6 +101,16 @@ pub fn bind(file: &clo::Cloth, skeleton: &gr2::Model) -> Result<Cloth, String> {
         } else {
             1.0
         };
+        // The `0x68` pin flag marks a particle the body carries rather than
+        // one the solver moves. Every particle of a skirt and most of a
+        // robe's waistband are flagged, so taking the flag literally left
+        // the garment rigid to the knees and the legs passed through it.
+        // Only the anchors of the body keep it: the head and neck for hair
+        // and lekku, the pelvis for a robe's waistband, and a strand's root.
+        let anchor_name = skeleton.skeleton[parent].name.as_str();
+        let body_anchor = anchor_name.eq_ignore_ascii_case("Head")
+            || anchor_name.eq_ignore_ascii_case("Neck")
+            || anchor_name.eq_ignore_ascii_case("Pelvis");
         bones.push(Bone {
             name: bone.name.clone(),
             parent,
@@ -90,7 +118,7 @@ pub fn bind(file: &clo::Cloth, skeleton: &gr2::Model) -> Result<Cloth, String> {
             local: point(&inverse, at).to_array(),
             rest: at,
             hold,
-            pinned: bone.pinned,
+            pinned: bone.pinned && (body_anchor || strand_root[bones.len()]),
             anchor: Anchor::Bone,
             max_angle: std::f32::consts::PI,
         });
@@ -120,6 +148,14 @@ pub fn bind(file: &clo::Cloth, skeleton: &gr2::Model) -> Result<Cloth, String> {
         });
         bones[b].anchor = Anchor::Particle(a);
     }
+    let head_or_neck = bones
+        .iter()
+        .filter(|b| {
+            let name = skeleton.skeleton[b.parent].name.as_str();
+            name.eq_ignore_ascii_case("Head") || name.eq_ignore_ascii_case("Neck")
+        })
+        .count();
+    let is_hair = !bones.is_empty() && head_or_neck * 2 >= bones.len();
     let has_authored_holds = file.bones.iter().any(|b| b.hold.is_some() || b.pinned);
     if !has_authored_holds {
         // Fallback when a .clo has no 0x68 per-bone hold block: fall off with
@@ -192,7 +228,7 @@ pub fn bind(file: &clo::Cloth, skeleton: &gr2::Model) -> Result<Cloth, String> {
     }
 
     let mut capsules = Vec::new();
-    for &(a, b, radius) in BODY {
+    for &(a, b, radius, full) in BODY {
         let (Some(&a), Some(&b)) = (place.get(a), place.get(b)) else {
             continue;
         };
@@ -202,8 +238,18 @@ pub fn bind(file: &clo::Cloth, skeleton: &gr2::Model) -> Result<Cloth, String> {
             .map(|bone| {
                 let p = V3::from_array(bone.rest);
                 let d = (p - closest_on_segment(p, pa, pb)).length();
-                if d < radius {
-                    (d * 0.9).max(0.0)
+                // A particle that rests inside its capsule keeps the
+                // clearance it was authored with. A hair's roots sit inside
+                // the head, and a robe's hem passes close to the knees, so
+                // pushing those out to the full radius would tear the piece
+                // away from the body. One that rests outside takes the whole
+                // radius, which is what stops a leg passing through it. A
+                // knee plate is the exception: the cloth is authored behind
+                // it, so it is lifted to the plate's own radius.
+                if full && !is_hair {
+                    radius
+                } else if d < radius {
+                    d
                 } else {
                     radius
                 }
@@ -214,17 +260,10 @@ pub fn bind(file: &clo::Cloth, skeleton: &gr2::Model) -> Result<Cloth, String> {
             b,
             radius,
             per_particle,
+            full,
         });
     }
 
-    let head_or_neck = bones
-        .iter()
-        .filter(|b| {
-            let name = skeleton.skeleton[b.parent].name.as_str();
-            name.eq_ignore_ascii_case("Head") || name.eq_ignore_ascii_case("Neck")
-        })
-        .count();
-    let is_hair = !bones.is_empty() && head_or_neck * 2 >= bones.len();
     let cone = if is_hair { 0.75 } else { 1.25 };
     for bone in &mut bones {
         bone.max_angle = cone;
@@ -449,6 +488,48 @@ mod tests {
         let sim = Sim::new(bound);
         assert!(sim.spring > 200.0);
         assert!(sim.max_lag <= 0.25);
+    }
+
+    /// A skeleton with a pelvis and a knee, where a robe and a skirt hang.
+    fn leg_skeleton() -> Model {
+        Model {
+            kind: Kind::Skeleton,
+            bounds: Bounds::default(),
+            meshes: vec![],
+            materials: vec![],
+            skeleton: vec![
+                bone("Root", None, 0.0),
+                bone("Pelvis", Some(0), 1.0),
+                bone("LeftKnee", Some(0), 0.4),
+            ],
+            attachments: vec![],
+        }
+    }
+
+    #[test]
+    fn a_flagged_waistband_stays_put_but_a_flagged_skirt_particle_simulates() {
+        let hanging = |name: &str, parent: &str| clo::Bone {
+            name: name.into(),
+            parent: parent.into(),
+            rest: [0.02, 0.1, 0.0],
+            direction: [0.0, -1.0, 0.0],
+            twist: 0.0,
+            link: -1,
+            hold: Some(1.0),
+            pinned: true,
+        };
+        let file = clo::Cloth {
+            gravity: [0.0, -0.3, 0.0],
+            drag: 0.0,
+            bones: vec![hanging("waist", "Pelvis"), hanging("hem", "LeftKnee")],
+            strands: vec![],
+        };
+        let bound = bind(&file, &leg_skeleton()).unwrap();
+        assert!(bound.bones[0].pinned, "the pelvis carries the waistband");
+        assert!(
+            !bound.bones[1].pinned,
+            "a skirt particle on the knee must be simulated, or the leg passes through it"
+        );
     }
 
     #[test]
