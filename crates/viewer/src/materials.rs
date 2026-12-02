@@ -66,7 +66,6 @@ fn skin_flush_tint(
 /// skin colour. Blending `FlushTone` with the character's own skin tone keeps
 /// human and Sith Pureblood faces warm in blue room lighting without tinting
 /// blue- or green-skinned species orange.
-#[cfg_attr(not(test), allow(dead_code))]
 fn skin_scatter_emissive(
     params: &swtor_world::materials::CharacterParams,
     skin_rgb: Option<[u8; 3]>,
@@ -265,9 +264,14 @@ impl Library {
                                 facepaint.as_deref(),
                             );
                         }
-                        // `SkinPlugin` / `skin.wgsl` applies wrapped subsurface scattering
-                        // instead of a flat emissive lift so shadow contrast stays intact.
-                        image(&tinted, images, false)
+                        // The game's skin shader scatters light through the
+                        // flesh using `FleshBrightness` and `FlushTone`. The
+                        // glow uses the painted map, so brows and makeup stay
+                        // dark.
+                        let handle = image(&tinted, images, false);
+                        out.emissive = skin_scatter_emissive(&resolved.character, Some(colour));
+                        out.emissive_texture = Some(handle.clone());
+                        handle
                     }
                     None => self.image(diffuse, images, false),
                 };
@@ -289,9 +293,15 @@ impl Library {
                 // Real skin has a lower dielectric F0 than plastic (~0.028)
                 // and a soft oil sheen that catches highlights on the nose
                 // bridge, cheekbones, brow ridges and lips.
-                out.reflectance = 0.42;
-                out.clearcoat = 0.22;
-                out.clearcoat_perceptual_roughness = 0.34;
+                out.reflectance = 0.35;
+                out.clearcoat = 0.12;
+                out.clearcoat_perceptual_roughness = 0.45;
+                if out.emissive_texture.is_none()
+                    && let Some(tex) = out.base_color_texture.clone()
+                {
+                    out.emissive = skin_scatter_emissive(&resolved.character, skin);
+                    out.emissive_texture = Some(tex);
+                }
             } else if is_eye {
                 // Eyeballs are dielectric, never metallic; `UsesReflection` on
                 // an `Eye` `.mat` is for corneal reflection, not metal, and
@@ -346,14 +356,6 @@ impl Library {
                     CharacterShader::Hair {
                         rim_width: resolved.character.rim_width,
                         rim_strength: resolved.character.rim_strength,
-                    },
-                );
-            } else if is_skin || skin.is_some() {
-                self.character_shaders.insert(
-                    handle.id(),
-                    CharacterShader::Skin {
-                        flush_tone: skin_flush_tint(&resolved.character, skin),
-                        flesh_brightness: resolved.character.flesh_brightness,
                     },
                 );
             }

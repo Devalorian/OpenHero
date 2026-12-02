@@ -677,10 +677,32 @@ impl Catalog {
                         return vec![];
                     }
                 };
-                read_assets(&xml).unwrap_or_else(|e| {
+                let mut assets = read_assets(&xml).unwrap_or_else(|e| {
                     problems.push(format!("{path}: {e}"));
                     vec![]
-                })
+                });
+                if *part == Part::Head
+                    && let Ok(index) = fmt_swtor::appearance::Index::read("head", &xml)
+                {
+                    // Drop heads or variants whose mesh or material is missing
+                    // from the archives, so the creator never offers a flat
+                    // untextured face.
+                    assets.retain_mut(|asset| {
+                        let Some(mesh) = index.mesh(asset.id) else {
+                            return false;
+                        };
+                        if install.locate(&mesh).is_none() {
+                            return false;
+                        }
+                        asset.materials.retain(|&mat_id| {
+                            index
+                                .material(asset.id, Some(mat_id))
+                                .is_some_and(|mat| install.locate(&mat).is_some())
+                        });
+                        !asset.materials.is_empty()
+                    });
+                }
+                assets
             })
             .collect();
         (Self { parts }, problems)
