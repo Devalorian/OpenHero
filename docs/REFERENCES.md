@@ -326,7 +326,16 @@ In the same two blocks it names `ablMinRange` (`…421f`), `ablCombatMode`
 `effConditions` (`0x4000_0040_f104_0f75`), and two that would answer the
 "which class owns this ability" gap in `swtor_world::abilities`:
 `chrAbilityPackage` (`0x4000_000a_1d72_ea3a`) and `ablPackageAbilitiesList`
-(`0x4000_0009_f478_7f5b`).
+(`0x4000_0009_f478_7f5b`). The second one answers it: on an `apc.*` package the
+map is keyed by an ability's id and each entry names the level it is granted
+at, which `examples/ability_map.rs` reads.
+
+The field names themselves are in the same repository, in a generated file,
+`src/main/kotlin/swtoremu/generated/cache/GomFields.kt`. It is built from the
+client's own `gom.js` and holds 11,911 `put(<decimal id>, "<name>")` lines, so
+an id can be checked against the client's name for it before any install work.
+`docs/ABILITY-PACKAGES.md` §3 gives the command and the eleven names it settled
+on the ability-package entries.
 
 Where the two agree, which is most of what we had:
 

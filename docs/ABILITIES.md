@@ -42,8 +42,6 @@ tests build their own records.
 These are `[verify]` work against a real install, looked up by hand the way the
 numbers above were. The catalog does not guess them:
 
-- an ability's class and discipline (`chrAbilityPackage` and
-  `ablPackageAbilitiesList` are the candidates, `docs/REFERENCES.md`);
 - whether it is instant, cast, channelled or passive (`ablCastingTime`,
   `ablChannelingTime` and `effGCD`, with `ablGlobalCooldownTime` beside them);
 - its tooltip text, which is where an effect's shape is said in words;
@@ -61,6 +59,26 @@ numbers above were. The catalog does not guess them:
 The umbrella groups of `docs/DESIGN.md` §16 are filled in from these once they
 are known, by our own classification of what the fields say — never by a
 written list of abilities.
+
+## Class, discipline and level come from the packages
+
+An ability record does not name a class. The packages do. Each
+`apc.<class>.base`, `apc.<class>.<advanced>.base` and
+`apc.<class>.<advanced>.<discipline>` record holds `ablPackageAbilitiesList`, a
+map from an ability's object id to an entry naming the level it is granted at.
+`apc.….<discipline>_mods` holds the discipline path's tiers, and
+`apc.<class>.<advanced>.utility` the utility pool.
+
+`crates/swtor_world/examples/ability_map.rs` reads all of them and prints each
+ability with the level it unlocks at, its record name and its name from the
+English `str.abl` table. The walk runs in about six seconds. It is an example,
+not part of the catalog: no engine code reads a class from a package yet on
+this branch.
+
+The field ids, the string-table trap, the checks made against the install and
+the commands to reproduce all of it are in
+[`ABILITY-PACKAGES.md`](ABILITY-PACKAGES.md), written for the ability reader
+that comes next.
 
 ## Ours: the motion vocabulary
 
