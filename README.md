@@ -242,8 +242,7 @@ damage taken puts a guard on its user for the effect's duration. The
 reader takes the numbers from the effects' stat modifiers and damage absorb,
 as swtor-dx12-emu reads them. Saber Ward gives 50% more defence and 25% less
 Force and tech damage for 12 seconds. Reactive Shield cuts all damage taken
-by 25% for 12 seconds, and Adrenaline Rush by 30% for 8 seconds. Up to 2
-self-only defensives go on the bar after the attacks, and the one-button
+by 25% for 12 seconds, and Adrenaline Rush by 30% for 8 seconds. The defensives go on the bar after the attacks, and the one-button
 rotation leaves them to the player. Passives (`ablIsPassive`) never go on
 the bar. A heal used with an enemy or nothing targeted heals its caster, as
 in SWTOR.
@@ -254,6 +253,33 @@ straight line to 1.5 metres short of the target over half a second, eased
 in and out. The user cannot move by itself during the leap. The half
 second is our choice. Ravage's Deflect plays one of the saber's 4 high
 deflect clips at random.
+
+**Abilities come from the game data.** Each class names only its ability
+packages, its disciplines' packages and its weapon. Everything else is read
+from the install: which abilities the class has, their numbers and effects,
+their animations and their English names (from the `str.abl` string table).
+The basic attack is the first free striking ability with no cooldown and no
+cast, preferring the game's `abl.flurry.` basics. The interrupt is the first
+ability whose effects break a cast, that deals no damage and reaches a
+target. These effect actions are played:
+
+| Action | What it does in OpenHero |
+|---|---|
+| 2, stat modifier | defence and damage reduction while a guard lasts |
+| 6, stun | the target cannot act or move |
+| 12, heal | heals the target, or the caster without a friendly target |
+| 16, movement speed | a slow below 100% |
+| 20 and 51, to target | the user leaps to the target (Force Leap) |
+| 22 and 70, restore | gives back Force or energy (Recharge Cells: 30) |
+| 25, interrupt | breaks the target's cast |
+| 30, absorb | cuts Force and tech damage while a guard lasts |
+| 33, regenerate health | a rest: 7% of maximum health a second, out of combat only |
+| 36, to caster | pulls the target to the user (Harpoon) |
+
+The taunt (action 11) changes nothing while the player fights alone. The
+purge in Resolute and Tenacity is not played, because the removal action
+(13) does not say which effects it removes. Up to 3 self-only abilities go
+on the bar, the rest first.
 
 The practice foes stand in pairs, and both foes in a pair join the fight
 together. The pairs stand about 15 metres apart where the floor has room,

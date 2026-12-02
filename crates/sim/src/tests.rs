@@ -956,3 +956,31 @@ fn a_unit_with_god_mode_takes_no_damage() {
     assert_eq!(w.unit(ME).unwrap().hp, start_hp);
     assert!(w.unit(ME).unwrap().alive());
 }
+
+#[test]
+fn a_rest_heals_out_of_combat_only() {
+    let mut w = world();
+    let mut rest = AbilityDef::instant(ability("t.rest"), 0, 0);
+    rest.regen = 70;
+    w.abilities.push(rest);
+    w.unit_mut(ME).unwrap().hp = 50_000;
+    // The foe is fighting the player, so the rest waits.
+    w.unit_mut(FOE).unwrap().target = Some(ME);
+    let events = use_(&mut w, "t.rest");
+    assert!(matches!(events[0], Event::Refused { why: Refusal::Busy, .. }));
+    w.unit_mut(FOE).unwrap().target = None;
+    use_(&mut w, "t.rest");
+    assert_eq!(w.unit(ME).unwrap().hp, 57_000);
+}
+
+#[test]
+fn a_pull_brings_the_target_to_the_user() {
+    let mut w = world();
+    let mut pull = AbilityDef::instant(ability("t.pull"), 100, 3_000);
+    pull.pull = true;
+    w.abilities.push(pull);
+    w.unit_mut(FOE).unwrap().position = [0, 2_000, 0];
+    use_(&mut w, "t.pull");
+    run(&mut w, LEAP_MS + TICK);
+    assert_eq!(w.unit(FOE).unwrap().position, [0, LEAP_STOP_CM, 0]);
+}

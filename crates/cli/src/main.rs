@@ -1068,6 +1068,32 @@ fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool, wi
     if print_actions || with_fields {
         record_fields(install, &catalog, &a.name, print_actions, with_fields);
     }
+    if print_actions {
+        // The effect records hold most of an ability's actions.
+        use swtor_world::catalog::PrototypeSource;
+        let source = swtor_world::catalog::InstallSource {
+            install,
+            catalog: &catalog,
+        };
+        for id in &a.numbers.effect_ids {
+            let Ok((name, fields)) = source.fields_and_name_by_id(*id) else {
+                continue;
+            };
+            let meta = fmt_swtor::gom::known::effect_meta(&fields.fields);
+            println!("  effect {name} ({id:016x}), duration {:?} ms", meta.duration_ms);
+            for action in fmt_swtor::gom::known::actions(&fields.fields) {
+                let ints: Vec<String> = action.ints.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                let floats: Vec<String> =
+                    action.floats.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                println!(
+                    "    type {}: ints [{}] floats [{}]",
+                    action.kind,
+                    ints.join(" "),
+                    floats.join(" ")
+                );
+            }
+        }
+    }
 }
 
 /// The shipped [`Keys`](swtor_world::combat::Keys) setting, unless

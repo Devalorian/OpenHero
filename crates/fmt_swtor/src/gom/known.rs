@@ -258,6 +258,17 @@ pub const ACTION_ABSORB_DAMAGE: i64 = 30;
 /// `effAction_TeleportToTarget` and `effAction_BallisticToTarget`: the
 /// caster goes to its target (swtor-dx12-emu GomEnums names).
 pub const ACTION_TELEPORT_TO_TARGET: i64 = 20;
+/// `effAction_RestoreForce` and `effAction_RestoreEnergy`: float 3 is the
+/// amount (Recharge Cells restores 30 energy).
+pub const ACTION_RESTORE_FORCE: i64 = 22;
+pub const ACTION_RESTORE_ENERGY: i64 = 70;
+/// `effAction_RegenHealth`: float 108 is the share of maximum health each
+/// tick restores (Introspection: 0.07).
+pub const ACTION_REGEN_HEALTH: i64 = 33;
+pub const PARAM_REGEN_SHARE: i64 = 108;
+/// `effAction_BallisticToCaster`: the target is pulled to the caster
+/// (Harpoon).
+pub const ACTION_BALLISTIC_TO_CASTER: i64 = 36;
 /// `effAction_AbilityInterrupt`: breaks the target's cast (an interrupt).
 pub const ACTION_ABILITY_INTERRUPT: i64 = 25;
 pub const ACTION_BALLISTIC_TO_TARGET: i64 = 51;
@@ -425,6 +436,12 @@ pub struct EffectMeta {
     pub to_target: bool,
     /// Whether it interrupts its target's cast (action 25).
     pub interrupts: bool,
+    /// The share of maximum health each tick restores (action 33).
+    pub regen_share: Option<f32>,
+    /// The resource it restores at once (action 22 or 70, the first one).
+    pub restore: Option<f32>,
+    /// Whether it pulls its target to the caster (action 36).
+    pub pulls: bool,
 }
 
 /// Every action in a decoded object (an ability's rank), in order, whichever
@@ -638,6 +655,17 @@ pub fn effect_meta(fields: &[Field]) -> EffectMeta {
             ACTION_BECOME_STEALTHED => meta.has_stealth = true,
             ACTION_TELEPORT_TO_TARGET | ACTION_BALLISTIC_TO_TARGET => meta.to_target = true,
             ACTION_ABILITY_INTERRUPT => meta.interrupts = true,
+            ACTION_BALLISTIC_TO_CASTER => meta.pulls = true,
+            ACTION_REGEN_HEALTH => {
+                if let Some(share) = action.float(PARAM_REGEN_SHARE).filter(|s| *s > 0.0) {
+                    meta.regen_share = Some(meta.regen_share.unwrap_or(0.0).max(share));
+                }
+            }
+            ACTION_RESTORE_FORCE | ACTION_RESTORE_ENERGY => {
+                if meta.restore.is_none() {
+                    meta.restore = action.float(PARAM_AMOUNT).filter(|a| *a > 0.0);
+                }
+            }
             ACTION_STAT_MODIFIER => {
                 if let (Some(stat), Some(value)) =
                     (action.int(PARAM_STAT_ID), action.float(PARAM_AMOUNT))

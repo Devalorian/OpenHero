@@ -206,6 +206,9 @@ impl Ability {
             own.action_point_gain += meta.action_point_gain;
             own.has_stun |= meta.has_stun;
             own.interrupts |= meta.interrupts;
+            own.pulls |= meta.pulls;
+            own.regen_share = own.regen_share.or(meta.regen_share);
+            own.restore = own.restore.or(meta.restore);
             own.to_target |= meta.to_target;
             own.has_stealth |= meta.has_stealth;
             own.movement_speed_percent = own.movement_speed_percent.or(meta.movement_speed_percent);

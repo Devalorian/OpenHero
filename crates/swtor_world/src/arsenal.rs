@@ -322,10 +322,10 @@ fn build(
 /// How many attacks the player's bar holds. The keyboard bar has 12 slots,
 /// and the twelfth is kept for the interrupt.
 pub const BAR_ATTACKS: usize = 11;
-/// At most this many self-only defensive cooldowns (Saber Ward, Reactive
-/// Shield) share those slots, so the bar keeps most of its attacks. This
-/// is our choice.
-pub const BAR_DEFENSIVES: usize = 2;
+/// At most this many self-only abilities (the rest, then defensive
+/// cooldowns such as Saber Ward) share those slots, so the bar keeps most
+/// of its attacks. This is our choice.
+pub const BAR_DEFENSIVES: usize = 3;
 
 /// The player's kit for a class: its packages' striking abilities, ordered
 /// by the level they are learned at, up to [`BAR_ATTACKS`] of them, then the
@@ -385,18 +385,23 @@ pub fn player_kit(
         let is_interrupt = Some(&a.name) == interrupt.as_ref();
         // A defensive cooldown (Saber Ward, Reactive Shield) goes on the
         // bar too, though it strikes nothing.
+        // A self-only ability that guards, rests or restores the resource
+        // (Saber Ward, Introspection, Recharge Cells) goes on the bar too,
+        // though it strikes nothing.
         let guards = a.numbers.max_range_metres.unwrap_or(0.0) <= 0.0
-            && a.controls
+            && (a.controls
                 .guard
                 .and_then(crate::combat::sim_guard)
-                .is_some();
+                .is_some()
+                || a.meta.regen_share.is_some()
+                || a.meta.restore.is_some());
         if !(is_basic || is_interrupt || loadout::strikes(a) || guards) || a.numbers.passive {
             continue;
         }
         match build(a, tables, keys, caster, is_interrupt) {
             Ok(def) => {
                 let id = def.id;
-                let striking = def.guard.is_none() || loadout::strikes(a);
+                let striking = !guards || loadout::strikes(a);
                 out.abilities.push((def, a.name.clone()));
                 if let Some(r) = &a.name_ref {
                     out.name_refs.push((id, r.clone()));
@@ -407,6 +412,9 @@ pub fn player_kit(
                     out.interrupt = Some(id);
                 } else if striking {
                     attacks.push(id);
+                } else if a.meta.regen_share.is_some() {
+                    // The rest first: a player reaches for it after every fight.
+                    defensives.insert(0, id);
                 } else {
                     defensives.push(id);
                 }

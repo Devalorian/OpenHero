@@ -466,6 +466,13 @@ pub fn definition(
     def.interruptible = shape.interruptible && shape.activation.is_some();
     def.guard = a.controls.guard.and_then(sim_guard);
     def.leap = a.controls.to_target;
+    def.pull = a.meta.pulls;
+    def.regen = a.meta.regen_share.map_or(0, |s| (s.clamp(0.0, 1.0) * 1000.0).round() as i32);
+    // An ability that restores its user's resource (Recharge Cells) gives
+    // it back when it lands, as a builder does.
+    if let Some(amount) = a.meta.restore {
+        def.builds += (amount * 100.0).round() as Centi;
+    }
     if a.meta.action_point_gain > 0.0 {
         def.builds = (a.meta.action_point_gain * 100.0).round() as Centi;
     }

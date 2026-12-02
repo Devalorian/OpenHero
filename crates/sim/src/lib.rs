@@ -132,6 +132,13 @@ pub struct AbilityDef {
     pub guard: Option<Guard>,
     /// The user leaps to its target when it lands (Force Leap).
     pub leap: bool,
+    /// It pulls its target to just short of the user when it lands
+    /// (Harpoon).
+    pub pull: bool,
+    /// Each landing (each tick of a channel) restores this much of the
+    /// user's maximum health, per mille (Introspection: 70). Such a rest
+    /// cannot start while an enemy is fighting the user.
+    pub regen: i32,
 }
 
 /// How long a leap takes, in ms. This is our choice ([verify]).
@@ -196,6 +203,8 @@ impl AbilityDef {
             slow: None,
             guard: None,
             leap: false,
+            pull: false,
+            regen: 0,
         }
     }
 
@@ -775,6 +784,15 @@ impl World {
     ) -> Result<(), Refusal> {
         let target = self.check_aim(who, ability, aim)?;
         let def = self.ability(ability).unwrap().clone();
+        // A rest (a channel that restores health) waits for the fight to end.
+        if def.regen > 0
+            && self
+                .units
+                .iter()
+                .any(|u| u.alive() && u.target == Some(who) && self.unit(who).is_some_and(|me| me.opposes(u)))
+        {
+            return Err(Refusal::Busy);
+        }
         let idx = slot(self, ability).unwrap();
         let now = self.now;
         let u = self.unit_mut(who).unwrap();
@@ -818,6 +836,21 @@ impl World {
 
     fn land(&mut self, by: EntityId, def: &AbilityDef, target: Option<EntityId>) {
         let now = self.now;
+        if def.regen > 0
+            && let Some(u) = self.unit_mut(by)
+            && u.alive()
+        {
+            let before = u.hp;
+            u.hp = (u.hp + u.max_hp * i64::from(def.regen) / 1_000).min(u.max_hp);
+            let amount = u.hp - before;
+            self.events.push(Event::Healed {
+                by,
+                on: by,
+                ability: def.id,
+                amount,
+                critical: false,
+            });
+        }
         if def.builds > 0
             && let Some(u) = self.unit_mut(by)
         {
@@ -833,6 +866,29 @@ impl World {
             }
             return;
         };
+        // A pull brings the target to just short of the user.
+        if def.pull
+            && let (Some(to), Some(from)) = (
+                self.unit(by).map(|u| u.position),
+                self.unit(t).map(|u| u.position),
+            )
+        {
+            let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+            let length = isqrt(d.iter().map(|v| (*v as i64).pow(2)).sum::<i64>()) as i32;
+            if length > LEAP_STOP_CM {
+                let keep = length - LEAP_STOP_CM;
+                let end: [i32; 3] =
+                    std::array::from_fn(|i| from[i] + (d[i] as i64 * keep as i64 / length as i64) as i32);
+                if let Some(u) = self.unit_mut(t) {
+                    u.leaping = Some(Leap {
+                        from,
+                        to: end,
+                        start: now,
+                        end: now + LEAP_MS,
+                    });
+                }
+            }
+        }
         // A leap carries the user to just short of its target.
         if def.leap
             && let (Some(from), Some(to)) = (

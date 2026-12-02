@@ -1210,7 +1210,13 @@ fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
         .iter()
         // The one-button rotation leaves the interrupt and the defensive
         // cooldowns to the player, as SWTOR's own helper does.
-        .filter(|(d, _)| kit.bar.contains(&d.id) && d.interrupts == 0 && d.guard.is_none())
+        .filter(|(d, _)| {
+            kit.bar.contains(&d.id)
+                && d.interrupts == 0
+                && d.guard.is_none()
+                && d.regen == 0
+                && !(d.damage == 0 && d.builds > 0 && d.range == 0)
+        })
         .collect();
     ordered.sort_by_key(|(d, _)| std::cmp::Reverse(d.damage));
     let mut text = format!("discipline {discipline}\n");
