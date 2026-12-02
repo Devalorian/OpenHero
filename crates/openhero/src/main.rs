@@ -783,6 +783,10 @@ fn new_game(scripted: bool) -> Game {
         frame: Frame::default(),
         facing: 0.0,
         sprinting: false,
+        walking: false,
+        steer_keys: Default::default(),
+        steered: false,
+        turn_rate: 0.0,
         log,
         caption: String::new(),
         talk: None,
@@ -3296,10 +3300,43 @@ fn read_input(
     }
     let axis =
         |a: KeyCode, b: KeyCode| keys.pressed(b) as i32 as f32 - keys.pressed(a) as i32 as f32;
-    g.mapper.key_movement(
-        axis(KeyCode::KeyA, KeyCode::KeyD),
-        axis(KeyCode::KeyS, KeyCode::KeyW),
-    );
+    // In the classic camera the keys steer the way SWTOR's do (`play::steer`):
+    // W and S move along the facing, A and D turn, and Q and E strafe. Q is
+    // the block key in the action style, so it strafes only in the classic
+    // style.
+    if g.rig.mode == Mode::Classic {
+        g.steer_keys = play::steer::Keys {
+            forward: axis(KeyCode::KeyS, KeyCode::KeyW),
+            turn: axis(KeyCode::KeyA, KeyCode::KeyD),
+            strafe: if g.world.rules.action {
+                0.0
+            } else {
+                axis(KeyCode::KeyQ, KeyCode::KeyE)
+            },
+        };
+        // `OPENHERO_SHOT_KEYS="<forward> <turn> <strafe>"` holds the keys for
+        // a test run without a keyboard, such as "-1 0 0" for a backpedal.
+        if let Ok(held) = std::env::var("OPENHERO_SHOT_KEYS") {
+            let v: Vec<f32> = held
+                .split_whitespace()
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            if let [forward, turn, strafe] = v[..] {
+                g.steer_keys = play::steer::Keys {
+                    forward,
+                    turn,
+                    strafe,
+                };
+            }
+        }
+        g.mapper.key_movement(0.0, 0.0);
+    } else {
+        g.steer_keys = play::steer::Keys::default();
+        g.mapper.key_movement(
+            axis(KeyCode::KeyA, KeyCode::KeyD),
+            axis(KeyCode::KeyS, KeyCode::KeyW),
+        );
+    }
     if motion.delta != Vec2::ZERO {
         g.mapper.mouse_motion(motion.delta.x, motion.delta.y);
     }
@@ -3334,6 +3371,7 @@ fn read_input(
     g.orbit = mouse.pressed(MouseButton::Right);
     let frame = g.mapper.finish(time.delta_secs());
     act(g, &frame);
+    steer(g, &frame, time.delta_secs());
     g.frame = frame;
     if g.menu.open {
         // The menu takes over: let go of everything held (running,
@@ -3797,6 +3835,10 @@ fn act(g: &mut Game, f: &Frame) {
                 g.queued.push(Intent::Dodge { x, y });
             }
             Action::Jump => g.queued.push(Intent::Jump),
+            Action::Walk => {
+                g.walking = !g.walking;
+                g.log.push(if g.walking { "walk on" } else { "walk off" }.into());
+            }
             Action::Sprint => {
                 g.sprinting = !g.sprinting;
                 g.log.push(
@@ -3828,7 +3870,43 @@ fn act(g: &mut Game, f: &Frame) {
     }
     let from_pad = f.last_device == Device::Gamepad;
     g.rig.look(f.look.0, f.look.1, g.orbit, from_pad);
-    g.movement = camera_relative(f.movement.0, f.movement.1, g.rig.yaw);
+}
+
+/// Turns this frame's movement input into the player's movement, facing and
+/// camera yaw. A gamepad stick moves relative to the camera, and the body
+/// turns to where it goes. The keys in the classic camera steer the way
+/// SWTOR's do (`play::steer`). In the action camera the body faces the
+/// camera, so a move toward the camera is a backpedal at its slower pace.
+fn steer(g: &mut Game, f: &Frame, dt: f32) {
+    use play::steer::{Rates, local_move, steer as steer_keys};
+    let tuned = viewer::tune::Movement::current();
+    let rates = Rates {
+        turn: tuned.keyboard_turn_degrees.to_radians(),
+        backpedal: tuned.backpedal_share,
+    };
+    g.steered = false;
+    g.turn_rate = 0.0;
+    let from_pad = f.last_device == Device::Gamepad && f.movement != (0.0, 0.0);
+    if g.rig.mode == Mode::Classic && !from_pad {
+        let s = steer_keys(g.steer_keys, g.orbit, g.facing, g.rig.yaw, rates, dt);
+        g.facing = s.facing;
+        g.rig.yaw = s.camera_yaw;
+        g.movement = s.movement;
+        g.turn_rate = s.turn_rate;
+        g.steered = true;
+        if std::env::var("OPENHERO_STEER_LOG").is_ok_and(|v| v == "1") {
+            let at = g.world.unit(PLAYER).map(|u| u.position);
+            info!(
+                "steer: facing {:.2} camera {:.2} movement ({:.2}, {:.2}) turn {:.2} at {at:?}",
+                g.facing, g.rig.yaw, g.movement.0, g.movement.1, g.turn_rate
+            );
+        }
+    } else if g.rig.mode == Mode::Action {
+        let (x, y) = local_move(f.movement.0, f.movement.1, rates.backpedal);
+        g.movement = camera_relative(x, y, g.rig.yaw);
+    } else {
+        g.movement = camera_relative(f.movement.0, f.movement.1, g.rig.yaw);
+    }
 }
 
 /// When the player is next free to use an ability on the GCD: the end of
@@ -4002,8 +4080,11 @@ fn step(
         if me.god_mode && me.hp < me.max_hp {
             me.hp = me.max_hp;
         }
-        me.speed = if g.sprinting && !in_combat {
-            sim::SPRINT_SPEED
+        let sprint = viewer::tune::Movement::current().sprint_share;
+        me.speed = if g.walking {
+            sim::WALK_SPEED
+        } else if g.sprinting && !in_combat {
+            (sim::BASE_RUN_SPEED as f32 * sprint).round() as i32
         } else {
             sim::BASE_RUN_SPEED
         };
@@ -4225,7 +4306,7 @@ fn sync(
 ) {
     let g = &mut *game;
     let moving = g.movement != (0.0, 0.0);
-    if g.talk.is_none() {
+    if g.talk.is_none() && !g.steered {
         if g.rig.character_follows(moving) && g.rig.mode == Mode::Action {
             g.facing = g.rig.yaw;
         } else if moving {
@@ -4601,8 +4682,9 @@ fn controls_text(action: bool, pad: bool) -> &'static str {
              D-pad up rotation, bumpers target. Menu: options (combat style)"
         }
         (false, false) => {
-            "Keys: WASD move, right mouse look, 1 to 0, minus and equals abilities (the last one \
-             interrupts), Tab target, R one-button rotation. Esc: options (loadout, combat style)"
+            "Keys: W and S move, A and D turn (strafe with right mouse held), Q and E strafe, \
+             right mouse look, Shift sprint, Z walk, 1 to 0, minus and equals abilities (the last \
+             one interrupts), Tab target, R one-button rotation. Esc: options (loadout, combat style)"
         }
     }
 }

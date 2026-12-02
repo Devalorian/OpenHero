@@ -85,6 +85,8 @@ pub enum Action {
     Menu,
     Map,
     Inventory,
+    /// The walk toggle: the player walks instead of running.
+    Walk,
 }
 
 /// Held buttons that change what other buttons do (gamepad bars).
@@ -217,7 +219,8 @@ impl Profile {
             .bind(Source::Key("KeyM".into()), none, Action::Map)
             .bind(Source::Key("KeyI".into()), none, Action::Inventory)
             .bind(Source::Key("KeyR".into()), none, Action::Rotation)
-            .bind(Source::Key("ShiftLeft".into()), none, Action::Sprint);
+            .bind(Source::Key("ShiftLeft".into()), none, Action::Sprint)
+            .bind(Source::Key("KeyZ".into()), none, Action::Walk);
         p
     }
 
@@ -362,7 +365,7 @@ impl PadButton {
     }
 }
 
-const SIMPLE_ACTIONS: [(Action, &str); 17] = [
+const SIMPLE_ACTIONS: [(Action, &str); 18] = [
     (Action::Rotation, "rotation"),
     (Action::Attack, "attack"),
     (Action::LockTarget, "lock_target"),
@@ -371,6 +374,7 @@ const SIMPLE_ACTIONS: [(Action, &str); 17] = [
     (Action::Dodge, "dodge"),
     (Action::Interact, "interact"),
     (Action::Sprint, "sprint"),
+    (Action::Walk, "walk"),
     (Action::TargetNext, "target_next"),
     (Action::TargetPrevious, "target_previous"),
     (Action::TargetNearest, "target_nearest"),

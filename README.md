@@ -244,8 +244,10 @@ in the middle of the map.
 
 | SWTOR style (default) | Keyboard and mouse | Gamepad |
 |---|---|---|
-| Move / look | WASD, right mouse to look | left stick / right stick |
-| Run (toggle) | Shift | left stick click |
+| Move | W and S move, A and D turn, Q and E strafe | left stick |
+| Look | right mouse (A and D strafe while it is held) | right stick |
+| Sprint (toggle) | Shift | left stick click |
+| Walk (toggle) | Z | |
 | Abilities | 1 to 0, minus and equals (the last one is the interrupt) | A, B, X, Y; hold LT, RT or both for more bars |
 | One-button rotation | R | D-pad up |
 | Targets | Tab | bumpers |
@@ -272,12 +274,30 @@ centimetres each way.
 
 Movement is blended rather than switched. The direction blends the forward,
 backward and side clips, so a diagonal is half forward and half sideways.
-The sprint toggle blends each walk clip into its run clip. Every clip is
+The walk toggle blends each run clip into its walk clip. Every clip is
 sampled at the same fraction of its own length, which keeps the feet in step
 while the lengths differ, and a change of direction or speed eases over 0.18
-seconds. In the classic camera the character turns to face the way it moves,
-so only the action camera strafes. Backward movement in the action camera
-plays the backward clip.
+seconds.
+
+The keys steer the way SWTOR's do. The player runs by default. In the
+classic camera, W and S move the character along the way it faces, not the
+way the camera looks. A and D turn the character at 180 degrees a second,
+and the camera turns with it. A standing turn plays the turn-in-place clip.
+While the right mouse button is held, the character turns to face where the
+camera looks, and A and D strafe instead. Q and E always strafe, except in
+the action style, where Q is the block key. A gamepad stick still moves
+relative to the camera, and the character turns to the way it goes.
+
+Moving backward, straight or at a slant, goes at 60% of the run speed. The
+humanoid character specification gives a back speed of 0.36 against a run
+speed of 0.6, which is where the 60% comes from. Sprint makes the player 35%
+faster out of combat, which is the Sprint ability's own multiplier, and the
+run clip plays faster by the same share so the feet keep up. In the action
+camera the character faces the camera, so a move toward the camera is a
+backpedal at the same slower pace. The turn rate, the backpedal share, the
+Sprint share and the clip speed-up are settings in
+`data/tuning/movement.txt`, which the viewer reads again when it changes.
+The turn rate is a guess until the game's own rate is found.
 
 The chest turns on top of the movement. It aims at the action camera's soft
 target, or at the classic camera's tab target, and otherwise follows the
@@ -595,7 +615,7 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_LAMP_LIGHT` | A multiplier on the lights an area places in its rooms, so their share of the light can be tried without a build. |
 | `OPENHERO_ENV_LIGHT` | A multiplier on the area's environment map, which lights and reflects in the room it belongs to. |
 | `OPENHERO_MODEL` | A `.gr2` model (a path or a 16-hex hash) to show on a stand, checker-textured. |
-| `OPENHERO_SHOT` | A PNG path: run a short scripted fight, save a screenshot and exit. `OPENHERO_SHOT_ACTION=1` uses the action style, `OPENHERO_SHOT_MENU=1` leaves the options screen open at the end, `OPENHERO_SHOT_WALK=1` holds the player walking away from the camera, `OPENHERO_SHOT_RUN=1` does the same with the sprint toggle on, `OPENHERO_SHOT_BACK=1` holds the player moving toward the camera for the backward clip, `OPENHERO_SHOT_STRAFE=1` walks out of the doorway and then strafes right, and `OPENHERO_SHOT_DIAGONAL=1` walks out and then moves forward and right at once. `OPENHERO_SHOT_JUMP=<frame>` makes the player jump on that frame. `OPENHERO_AIM=<degrees>` forces the player's chest turn, for seeing the aim layer without a hostile target. |
+| `OPENHERO_SHOT` | A PNG path: run a short scripted fight, save a screenshot and exit. `OPENHERO_SHOT_ACTION=1` uses the action style, `OPENHERO_SHOT_MENU=1` leaves the options screen open at the end, `OPENHERO_SHOT_WALK=1` holds the player walking away from the camera, `OPENHERO_SHOT_RUN=1` does the same with the sprint toggle on, `OPENHERO_SHOT_BACK=1` holds the player moving toward the camera for the backward clip, `OPENHERO_SHOT_STRAFE=1` walks out of the doorway and then strafes right, and `OPENHERO_SHOT_DIAGONAL=1` walks out and then moves forward and right at once. `OPENHERO_SHOT_JUMP=<frame>` makes the player jump on that frame. `OPENHERO_SHOT_KEYS="<forward> <turn> <strafe>"` holds the classic camera's steering keys, each from -1 to 1, so `"-1 0 0"` backpedals and `"1 1 0"` runs in a circle to the right. `OPENHERO_STEER_LOG=1` logs the facing, the camera yaw, the movement and the position every frame. `OPENHERO_AIM=<degrees>` forces the player's chest turn, for seeing the aim layer without a hostile target. |
 | `OPENHERO_DRIVER` | Set it to `0` to turn the animation driver off. Bodies then play only their idle, walk, run and backward clips, as before the driver existed. |
 | `OPENHERO_DRIVER_LOG` | Set it to `1` and each body that runs the animation driver prints its stance and the clips on its layers whenever they change. |
 

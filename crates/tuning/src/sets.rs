@@ -121,6 +121,25 @@ crate::tunables! {
     }
 }
 
+crate::tunables! {
+    /// How the player moves: SWTOR's keyboard turning, backpedal and Sprint.
+    pub struct Movement in "movement.txt" {
+        /// How fast the turn keys turn the player in the classic camera, in
+        /// degrees a second ([verify]: not read from the game yet).
+        keyboard_turn_degrees: f32 = 180.0,
+        /// The share of the run speed the player keeps while moving
+        /// backward. The humanoid character specification gives a back
+        /// speed of 0.36 against a run speed of 0.6, which is 60%.
+        backpedal_share: f32 = 0.6,
+        /// The share of the run speed Sprint gives out of combat. The
+        /// Sprint ability's movement multiplier is 1.35.
+        sprint_share: f32 = 1.35,
+        /// How much faster the run clip plays at Sprint speed, from 0 (the
+        /// clip's own pace) to 1 (as much faster as the player moves).
+        sprint_clip_speedup: f32 = 1.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +174,6 @@ mod tests {
         complete::<Animation>();
         complete::<Talk>();
         complete::<Music>();
+        complete::<Movement>();
     }
 }

@@ -2647,7 +2647,7 @@ pub fn animate_skinned_bodies(
             .and_then(|b| walk.foes.get(&b.0))
             .is_some_and(|fw| fw.moving);
         let target = if player && !in_cutscene {
-            locomotion_weights(game.movement, game.facing, game.sprinting)
+            locomotion_weights(game.movement, game.facing, !game.walking)
         } else if foe_moving && !in_cutscene {
             // A foe faces where it goes, so it runs straight ahead.
             locomotion_weights((0.0, 1.0), 0.0, true)
@@ -2737,14 +2737,14 @@ pub fn animate_skinned_bodies(
             let motion = if player {
                 swtor_world::driver::Motion {
                     moving: game.movement != (0.0, 0.0),
-                    running: game.sprinting,
+                    running: !game.walking,
                     grounded: walk.collision.is_empty() || walk.motion.grounded,
                     vertical_speed: if walk.collision.is_empty() {
                         0.0
                     } else {
                         walk.motion.velocity_y
                     },
-                    turn_rate: 0.0,
+                    turn_rate: game.turn_rate,
                 }
             } else {
                 swtor_world::driver::Motion {
@@ -2767,7 +2767,14 @@ pub fn animate_skinned_bodies(
             .sum::<f32>()
             .max(0.001);
         if player {
-            body.phase = (body.phase + dt / length) % 1.0;
+            // At Sprint speed the run clip plays faster, by the share
+            // `data/tuning/movement.txt` gives, so the feet keep up.
+            let pace = game.world.unit(PLAYER).map_or(1.0, |u| {
+                let ratio = u.speed_at(game.world.now) as f32 / sim::BASE_RUN_SPEED as f32;
+                1.0 + (ratio - 1.0).max(0.0)
+                    * viewer::tune::Movement::current().sprint_clip_speedup
+            });
+            body.phase = (body.phase + dt * pace / length) % 1.0;
         } else {
             body.phase = (clock.phase / length) % 1.0;
         }

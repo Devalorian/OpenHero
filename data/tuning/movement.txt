@@ -1,0 +1,22 @@
+# How the player moves.
+#
+# Every line is `<name> <value>`. A line that starts with `#` is a comment.
+# The viewer reads this file again within half a second of a change and
+# logs every value that changed. A missing line keeps its built-in value.
+
+# How fast the turn keys (A and D) turn the player in the classic camera,
+# in degrees a second. This is a guess until the game's own rate is found.
+keyboard_turn_degrees 180.0
+
+# The share of the run speed the player keeps while moving backward. The
+# humanoid character specification gives a back speed of 0.36 against a
+# run speed of 0.6, which is 60%.
+backpedal_share 0.6
+
+# The share of the run speed Sprint gives out of combat. The Sprint
+# ability's movement multiplier is 1.35.
+sprint_share 1.35
+
+# How much faster the run clip plays at Sprint speed, from 0 (the clip's
+# own pace) to 1 (as much faster as the player moves).
+sprint_clip_speedup 1.0
