@@ -11,8 +11,8 @@ use bevy::prelude::*;
 use viewer::tune::Tunable;
 use viewer::{AreaMaterials, Game};
 
-/// The music system. The program orders this set after the conversation's
-/// voice lines.
+/// The music system. It runs in the audio stage, and the conversation crate
+/// orders its voice lines before it.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MusicSet;
 
@@ -22,6 +22,7 @@ pub struct MusicPlugin;
 impl Plugin for MusicPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MusicPlayer>()
+            .configure_sets(Update, MusicSet.in_set(viewer::Stage::Audio))
             .add_systems(Update, step_music.in_set(MusicSet));
     }
 }

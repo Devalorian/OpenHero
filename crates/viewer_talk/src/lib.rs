@@ -8,8 +8,9 @@
 //! line's audio and moves on when it ends. When the conversation closes, the
 //! actors, the player and the music go back to where they were.
 //!
-//! The program still orders the film and voice systems inside its own
-//! update chain, and it still draws the conversation panel in its HUD.
+//! The film system runs in the cutscene stage. The voice system runs in the
+//! audio stage, before the music and the lip sync that follow it. The
+//! program still draws the conversation panel in its HUD.
 
 use bevy::input::gamepad::{Gamepad, GamepadButton};
 use bevy::prelude::*;
@@ -18,13 +19,19 @@ use viewer::*;
 use viewer_bodies::*;
 use viewer_music::*;
 
-/// Adds the resources conversations and cutscenes use.
+/// Adds the resources conversations and cutscenes use, and their systems.
 pub struct TalkPlugin;
 
 impl Plugin for TalkPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<AreaStages>()
-            .init_resource::<CutsceneState>();
+            .init_resource::<CutsceneState>()
+            .add_systems(Update, film.in_set(Stage::Cutscene))
+            .add_systems(
+                Update,
+                speak.in_set(Stage::Audio).before(MusicSet).before(lip_sync),
+            )
+            .configure_sets(Update, MusicSet.after(lip_sync));
     }
 }
 

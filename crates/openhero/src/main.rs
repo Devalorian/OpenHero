@@ -77,7 +77,6 @@ use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::input::{ButtonState, keyboard::KeyboardInput};
-use bevy::light::NotShadowCaster;
 use bevy::light::cluster::{ClusterConfig, ClusterFarZMode, ClusterZConfig, GlobalClusterSettings};
 use bevy::pbr::{DistanceFog, FogFalloff, ScreenSpaceAmbientOcclusion};
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
@@ -104,7 +103,7 @@ use viewer_bodies::driven;
 use viewer_bodies::*;
 use viewer_talk::*;
 use viewer_hud as hud;
-use viewer_hud::{TalkScene, fit_ui, talk_pointer};
+use viewer_hud::{HudPlugin, HudSet, TalkScene};
 
 #[cfg(feature = "flash_hud")]
 mod flash;
@@ -195,15 +194,24 @@ fn main() {
     .add_plugins(viewer::colorcube::ColorCubePlugin)
     .add_plugins(viewer::eye::EyePlugin)
     .add_plugins(viewer::tune::TuningPlugin)
+    .add_plugins(StagesPlugin)
     .add_plugins(LightingPlugin)
     .add_plugins(MusicPlugin)
     .add_plugins(BodiesPlugin)
     .add_plugins(TalkPlugin)
-    .configure_sets(Update, MusicSet.after(speak))
-    .configure_sets(Update, LightingSet.after(sync))
-    .add_systems(Update, light_focus.after(sync).before(LightingSet))
+    .add_plugins(HudPlugin)
+    .add_systems(
+        Update,
+        light_focus.in_set(Stage::Lighting).before(LightingSet),
+    )
     .add_systems(Startup, viewer::crash::refuse_software_adapter)
-    .add_systems(Update, update_crash_breadcrumbs)
+    .add_systems(
+        Update,
+        update_crash_breadcrumbs
+            .in_set(Stage::Audio)
+            .after(MusicSet)
+            .after(lip_sync),
+    )
     // Bevy packs every shadow-casting SpotLight into layers of the
     // `directional_light_shadow_map_texture` 2D array. At the default 2048 px
     // each layer costs 16 MB, so room transitions that reallocate 24+ layers
@@ -227,63 +235,27 @@ fn main() {
             tick_loading_screen,
         )
             .chain()
-            .before(fit_ui),
+            .in_set(Stage::Loading),
     )
     .add_systems(
         Update,
-        // Bevy takes at most 20 systems in one tuple, so the frame's ordered
-        // run is two chained halves, chained one after the other.
-        (
-            (
-                fit_ui,
-                picker,
-                read_input,
-                creator::update,
-                interact,
-                aim,
-                film,
-                sync,
-                occlude,
-                talk_pointer,
-                hud,
-            )
-                .chain(),
-            (
-                cursor,
-                spin,
-                animate_bodies,
-                attach_drivers,
-                animate_skinned_bodies,
-                saber_blades,
-                stow_weapons,
-                fly_bolts,
-                speak,
-            )
-                .chain(),
-        )
-            .chain(),
+        (picker, read_input, creator::update, interact, aim)
+            .chain()
+            .in_set(Stage::Input),
+    )
+    .add_systems(Update, (sync, occlude).chain().in_set(Stage::World))
+    .add_systems(
+        Update,
+        (hud, cursor).chain().in_set(Stage::Hud).after(HudSet),
     )
     .add_systems(
         Update,
-        (
-            watch_look_preview,
-            lip_sync.after(speak),
-            animate_materials,
-        ),
+        animate_materials.in_set(Stage::Animation).after(fly_bolts),
     )
-    // A body's pieces carry joint attributes from the moment they are spawned,
-    // so the pipeline that draws them is the skinned one. Until [`bind_skins`]
-    // gives a piece its joints, the mesh instance has no skin and is handed
-    // the model-only bind group, which the skinned pipeline rejects: wgpu
-    // reports a validation error and Bevy ends the app. A body built in
-    // `Update` (the options screen's player model, an area's NPCs) must
-    // therefore be bound before that same frame is drawn. PostUpdate runs
-    // after every spawn in Update and before the render world extracts.
-    .add_systems(PostUpdate, bind_skins)
     .add_systems(FixedUpdate, step);
     #[cfg(feature = "flash_hud")]
     app.add_plugins(flash::FlashHudPlugin)
-        .configure_sets(Update, flash::FlashSet.after(hud));
+        .configure_sets(Update, flash::FlashSet.in_set(Stage::Hud).after(hud));
     if let Some(path) = shot {
         let at = std::env::var("OPENHERO_SHOT_FRAME")
             .ok()
@@ -295,15 +267,24 @@ fn main() {
             at,
             started: None,
         })
-        .add_systems(Update, scripted.after(read_input).before(sync))
-        .add_systems(Update, shot_camera.after(film).after(sync))
-        .add_systems(Update, shot_talk.before(speak));
+        .add_systems(
+            Update,
+            scripted
+                .in_set(Stage::Input)
+                .after(creator::update)
+                .before(interact),
+        )
+        .add_systems(Update, shot_camera.in_set(Stage::World).after(occlude))
+        .add_systems(Update, shot_talk.in_set(Stage::Audio).before(speak));
     }
     if std::env::args().any(|a| a == "--demo")
         || std::env::var("OPENHERO_DEMO").is_ok_and(|v| v == "1")
     {
         app.init_resource::<Demo>()
-            .add_systems(Update, demo.before(read_input));
+            .add_systems(
+                Update,
+                demo.in_set(Stage::Input).after(picker).before(read_input),
+            );
     }
     if let Some(commands) = cmds {
         app.insert_resource(console::RunFolder(console_run_folder()))
@@ -1939,139 +1920,6 @@ fn spawn_placeable_marker(
 
 // How far the chest turns to aim is `aim_limit_degrees` in
 // `data/tuning/animation.txt`.
-
-/// Lights a driven body's lightsaber blades while it is in the combat stance
-/// and puts them out when it leaves it, growing each blade out of its hilt.
-/// Conversations keep their own weapon handling, so the blades are left
-/// alone while one plays.
-fn saber_blades(
-    time: Res<Time>,
-    game: Res<Game>,
-    bodies: Query<(&SkinnedBody, &driven::Driven)>,
-    mut blades: Query<(&mut driven::SaberBlade, &mut Transform, &mut Visibility)>,
-) {
-    if game.talk.is_some() {
-        return;
-    }
-    let dt = time.delta_secs();
-    for (body, d) in &bodies {
-        let on = matches!(d.driver.stance(), swtor_world::clipset::Stance::Combat(_))
-            && !d.driver.dead();
-        for piece in &body.melee_pieces {
-            if let Ok((mut blade, mut transform, mut visibility)) = blades.get_mut(*piece) {
-                let shows = blade.step(on, dt, &mut transform);
-                *visibility = if shows {
-                    Visibility::Inherited
-                } else {
-                    Visibility::Hidden
-                };
-            }
-        }
-    }
-}
-
-/// Spawns the bolts the guns fired this frame and moves the ones in flight,
-/// removing each when it reaches its target.
-fn fly_bolts(
-    mut commands: Commands,
-    time: Res<Time>,
-    mut bolts: ResMut<driven::Bolts>,
-    mut flying: Query<(Entity, &mut driven::Bolt, &mut Transform)>,
-    places: Query<&GlobalTransform>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut look: Local<Option<(Handle<Mesh>, Handle<StandardMaterial>)>>,
-) {
-    let (mesh, material) = look
-        .get_or_insert_with(|| {
-            (
-                meshes.add(Mesh::from(Capsule3d::new(0.02, 0.5))),
-                materials.add(StandardMaterial {
-                    base_color: Color::srgb(1.0, 0.25, 0.2),
-                    emissive: LinearRgba::rgb(8.0, 1.0, 0.6),
-                    unlit: true,
-                    ..default()
-                }),
-            )
-        })
-        .clone();
-    for (muzzle, fallback, to) in bolts.0.drain(..) {
-        // A gun's muzzle where its model marks one; else in front of the
-        // shooter's chest.
-        let from = muzzle
-            .and_then(|m| places.get(m).ok())
-            .map_or(fallback, GlobalTransform::translation);
-        let way = (to - from).normalize_or_zero();
-        commands.spawn((
-            Mesh3d(mesh.clone()),
-            MeshMaterial3d(material.clone()),
-            Transform::from_translation(from).with_rotation(Quat::from_rotation_arc(Vec3::Y, way)),
-            NotShadowCaster,
-            driven::Bolt {
-                from,
-                to,
-                travelled: 0.0,
-            },
-        ));
-    }
-    let step = driven::BOLT_SPEED * time.delta_secs();
-    for (entity, mut bolt, mut transform) in &mut flying {
-        bolt.travelled += step;
-        let length = bolt.from.distance(bolt.to);
-        if bolt.travelled >= length {
-            commands.entity(entity).despawn();
-            continue;
-        }
-        let way = (bolt.to - bolt.from).normalize_or_zero();
-        transform.translation = bolt.from + way * bolt.travelled;
-    }
-}
-
-/// Moves a driven body's weapon between its hands and its sockets: in hand
-/// in the combat stance, on the hip or back otherwise. Putting it away waits
-/// [`driven::STOW_DELAY`] so the sheathe clip's hand reaches the socket
-/// first. Conversations keep their own weapon handling, and
-/// `OPENHERO_STOW=0` keeps every weapon in hand.
-fn stow_weapons(
-    mut commands: Commands,
-    time: Res<Time>,
-    game: Res<Game>,
-    mut bodies: Query<(&mut SkinnedBody, &driven::Driven)>,
-) {
-    if game.talk.is_some() || std::env::var("OPENHERO_STOW").is_ok_and(|v| v == "0") {
-        return;
-    }
-    for (mut body, d) in &mut bodies {
-        if body.weapon_homes.is_empty() {
-            continue;
-        }
-        let in_hand = matches!(d.driver.stance(), swtor_world::clipset::Stance::Combat(_))
-            && !d.driver.dead();
-        let want_stowed = !in_hand;
-        if want_stowed == body.stowed {
-            body.stow_wait = driven::STOW_DELAY;
-            continue;
-        }
-        if want_stowed {
-            body.stow_wait -= time.delta_secs();
-            if body.stow_wait > 0.0 {
-                continue;
-            }
-        }
-        for (piece, hand, socket) in body.weapon_homes.clone() {
-            let parent = if want_stowed { socket } else { hand };
-            commands.entity(parent).add_child(piece);
-        }
-        body.stowed = want_stowed;
-        body.stow_wait = driven::STOW_DELAY;
-    }
-}
-
-fn spin(time: Res<Time>, mut shown: Query<&mut Transform, With<Spin>>) {
-    for mut t in &mut shown {
-        t.rotate_y(time.delta_secs() * 0.6);
-    }
-}
 
 fn setup(
     tune: Res<Tuned<Lighting>>,

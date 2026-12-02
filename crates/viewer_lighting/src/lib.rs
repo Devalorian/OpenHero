@@ -28,8 +28,8 @@ use viewer::tune::{Lighting, Tunable, Tuned};
 #[derive(Resource, Default)]
 pub struct LightFocus(pub Option<(Vec3, bool)>);
 
-/// The lighting systems that follow the camera. The program orders this set
-/// after the system that moves the camera and the player.
+/// The lighting systems that follow the camera. They run in the lighting
+/// stage, after the world stage has moved the camera and the player.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LightingSet;
 
@@ -43,15 +43,22 @@ impl Plugin for LightingPlugin {
             .add_systems(
                 Update,
                 (
-                    sync_skyscene,
+                    retune_lights,
                     update_room_lighting,
                     shadow_near_lamps,
                     update_character_rim,
-                    retune_lights,
+                    sync_skyscene,
                 )
+                    .chain()
                     .in_set(LightingSet),
             )
-            .add_systems(Update, report_environment);
+            .configure_sets(Update, LightingSet.in_set(viewer::Stage::Lighting))
+            .add_systems(
+                Update,
+                report_environment
+                    .in_set(viewer::Stage::Lighting)
+                    .after(LightingSet),
+            );
     }
 }
 

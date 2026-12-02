@@ -13,10 +13,12 @@ pub mod materials;
 pub mod model;
 pub mod options;
 pub mod setup;
+pub mod stages;
 pub mod state;
 pub mod talk;
 pub mod tune;
 
+pub use stages::{Stage, StagesPlugin};
 pub use state::*;
 pub use swtor_world::collision;
 

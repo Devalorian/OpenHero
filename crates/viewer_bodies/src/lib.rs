@@ -8,9 +8,8 @@
 //! the action clips that combat asks for, such as attacks, hits, blocks and
 //! deaths, and keeps lightsaber blades and stowed weapons in place.
 //!
-//! The program still orders these systems inside its own update chain,
-//! because they run between its camera, its weapons and its voice lines.
-//! [`BodiesPlugin`] adds the resources the bodies need.
+//! [`BodiesPlugin`] adds the resources the bodies need and puts the body
+//! systems in the animation stage, and lip sync in the audio stage.
 
 pub mod driven;
 
@@ -27,7 +26,7 @@ use viewer::*;
 /// character creator.
 pub const CREATED_LABEL: &str = "Your character";
 
-/// Adds the resources the body systems read and write.
+/// Adds the resources the body systems read and write, and the systems.
 pub struct BodiesPlugin;
 
 impl Plugin for BodiesPlugin {
@@ -38,7 +37,35 @@ impl Plugin for BodiesPlugin {
             .init_resource::<driven::PlayerLocked>()
             .init_resource::<driven::Bolts>()
             .init_resource::<ClipClock>()
-            .init_resource::<GestureCache>();
+            .init_resource::<GestureCache>()
+            .add_systems(
+                Update,
+                (
+                    spin,
+                    animate_bodies,
+                    attach_drivers,
+                    animate_skinned_bodies,
+                    saber_blades,
+                    stow_weapons,
+                    fly_bolts,
+                )
+                    .chain()
+                    .in_set(Stage::Animation),
+            )
+            .add_systems(Update, lip_sync.in_set(Stage::Audio))
+            .add_systems(
+                Update,
+                watch_look_preview.in_set(Stage::Animation).before(spin),
+            );
+        // A body's pieces carry joint attributes from the moment they are spawned,
+        // so the pipeline that draws them is the skinned one. Until [`bind_skins`]
+        // gives a piece its joints, the mesh instance has no skin and is handed
+        // the model-only bind group, which the skinned pipeline rejects: wgpu
+        // reports a validation error and Bevy ends the app. A body built in
+        // `Update` (the options screen's player model, an area's NPCs) must
+        // therefore be bound before that same frame is drawn. PostUpdate runs
+        // after every spawn in Update and before the render world extracts.
+        app.add_systems(PostUpdate, bind_skins);
     }
 }
 
@@ -3805,5 +3832,138 @@ impl TestPlayers {
         self.active
             .and_then(|index| self.slots.get(index))
             .map(|slot| slot.record.as_str())
+    }
+}
+
+/// Lights a driven body's lightsaber blades while it is in the combat stance
+/// and puts them out when it leaves it, growing each blade out of its hilt.
+/// Conversations keep their own weapon handling, so the blades are left
+/// alone while one plays.
+pub fn saber_blades(
+    time: Res<Time>,
+    game: Res<Game>,
+    bodies: Query<(&SkinnedBody, &driven::Driven)>,
+    mut blades: Query<(&mut driven::SaberBlade, &mut Transform, &mut Visibility)>,
+) {
+    if game.talk.is_some() {
+        return;
+    }
+    let dt = time.delta_secs();
+    for (body, d) in &bodies {
+        let on = matches!(d.driver.stance(), swtor_world::clipset::Stance::Combat(_))
+            && !d.driver.dead();
+        for piece in &body.melee_pieces {
+            if let Ok((mut blade, mut transform, mut visibility)) = blades.get_mut(*piece) {
+                let shows = blade.step(on, dt, &mut transform);
+                *visibility = if shows {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                };
+            }
+        }
+    }
+}
+
+/// Spawns the bolts the guns fired this frame and moves the ones in flight,
+/// removing each when it reaches its target.
+pub fn fly_bolts(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut bolts: ResMut<driven::Bolts>,
+    mut flying: Query<(Entity, &mut driven::Bolt, &mut Transform)>,
+    places: Query<&GlobalTransform>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut look: Local<Option<(Handle<Mesh>, Handle<StandardMaterial>)>>,
+) {
+    let (mesh, material) = look
+        .get_or_insert_with(|| {
+            (
+                meshes.add(Mesh::from(Capsule3d::new(0.02, 0.5))),
+                materials.add(StandardMaterial {
+                    base_color: Color::srgb(1.0, 0.25, 0.2),
+                    emissive: LinearRgba::rgb(8.0, 1.0, 0.6),
+                    unlit: true,
+                    ..default()
+                }),
+            )
+        })
+        .clone();
+    for (muzzle, fallback, to) in bolts.0.drain(..) {
+        // A gun's muzzle where its model marks one; else in front of the
+        // shooter's chest.
+        let from = muzzle
+            .and_then(|m| places.get(m).ok())
+            .map_or(fallback, GlobalTransform::translation);
+        let way = (to - from).normalize_or_zero();
+        commands.spawn((
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(material.clone()),
+            Transform::from_translation(from).with_rotation(Quat::from_rotation_arc(Vec3::Y, way)),
+            NotShadowCaster,
+            driven::Bolt {
+                from,
+                to,
+                travelled: 0.0,
+            },
+        ));
+    }
+    let step = driven::BOLT_SPEED * time.delta_secs();
+    for (entity, mut bolt, mut transform) in &mut flying {
+        bolt.travelled += step;
+        let length = bolt.from.distance(bolt.to);
+        if bolt.travelled >= length {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        let way = (bolt.to - bolt.from).normalize_or_zero();
+        transform.translation = bolt.from + way * bolt.travelled;
+    }
+}
+
+/// Moves a driven body's weapon between its hands and its sockets: in hand
+/// in the combat stance, on the hip or back otherwise. Putting it away waits
+/// [`driven::STOW_DELAY`] so the sheathe clip's hand reaches the socket
+/// first. Conversations keep their own weapon handling, and
+/// `OPENHERO_STOW=0` keeps every weapon in hand.
+pub fn stow_weapons(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<Game>,
+    mut bodies: Query<(&mut SkinnedBody, &driven::Driven)>,
+) {
+    if game.talk.is_some() || std::env::var("OPENHERO_STOW").is_ok_and(|v| v == "0") {
+        return;
+    }
+    for (mut body, d) in &mut bodies {
+        if body.weapon_homes.is_empty() {
+            continue;
+        }
+        let in_hand = matches!(d.driver.stance(), swtor_world::clipset::Stance::Combat(_))
+            && !d.driver.dead();
+        let want_stowed = !in_hand;
+        if want_stowed == body.stowed {
+            body.stow_wait = driven::STOW_DELAY;
+            continue;
+        }
+        if want_stowed {
+            body.stow_wait -= time.delta_secs();
+            if body.stow_wait > 0.0 {
+                continue;
+            }
+        }
+        for (piece, hand, socket) in body.weapon_homes.clone() {
+            let parent = if want_stowed { socket } else { hand };
+            commands.entity(parent).add_child(piece);
+        }
+        body.stowed = want_stowed;
+        body.stow_wait = driven::STOW_DELAY;
+    }
+}
+
+pub fn spin(time: Res<Time>, mut shown: Query<&mut Transform, With<Spin>>) {
+    for mut t in &mut shown {
+        t.rotate_y(time.delta_secs() * 0.6);
     }
 }

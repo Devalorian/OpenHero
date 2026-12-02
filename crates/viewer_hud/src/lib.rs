@@ -9,6 +9,9 @@
 //! resource, cooldowns and refusals, the rotation's suggestion, the buffs
 //! and the enemies' casts. It never changes a rule.
 //!
+//! [`HudPlugin`] puts the UI scaling and the conversation-choice clicks in
+//! the HUD stage, in [`HudSet`], before the program's own HUD system.
+//!
 //! The program still builds the [`Model`] from its game state, because that
 //! gathers abilities, threats and names from many parts of the program.
 //! This crate also scales the UI to the window and turns mouse clicks on
@@ -1822,5 +1825,24 @@ pub fn fit_ui(window: Query<&Window, With<PrimaryWindow>>, mut scale: ResMut<UiS
     let target = hud_scale(window.width(), window.height());
     if (scale.0 - target).abs() > 0.001 {
         scale.0 = target;
+    }
+}
+
+/// The HUD crate's own systems. The program runs its HUD system after them.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HudSet;
+
+/// Puts the UI scaling and the conversation-choice clicks in the HUD stage.
+pub struct HudPlugin;
+
+impl Plugin for HudPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(
+            Update,
+            (fit_ui, talk_pointer)
+                .chain()
+                .in_set(viewer::Stage::Hud)
+                .in_set(HudSet),
+        );
     }
 }

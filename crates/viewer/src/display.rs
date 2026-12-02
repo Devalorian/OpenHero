@@ -253,7 +253,12 @@ impl Plugin for DisplayPlugin {
             active,
         })
         .init_resource::<LastFrame>()
-        .add_systems(Update, (alt_enter, apply_display, settle_trial).chain())
+        .add_systems(
+            Update,
+            (alt_enter, apply_display, settle_trial)
+                .chain()
+                .in_set(crate::Stage::Window),
+        )
         .add_systems(Pace, pace);
 
         let mut order = app.world_mut().resource_mut::<MainScheduleOrder>();
