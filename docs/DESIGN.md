@@ -702,6 +702,133 @@ Agreed next work, in order (what the first vertical slices need first):
    `hud::Model` already is, so the screen is tested without a window and
    only the widgets themselves need a display.
 
+5. **Movement, animation and combat you can see.** A fight has no body
+   behind it yet. When the player uses an ability, lands a hit or kills an
+   enemy, the viewer writes a line to its log, and no attack, hit reaction
+   or death plays. This item gives the sim's events a body. It comes in
+   four parts, and the first part is groundwork for the other three.
+
+   **Part 0: a survey of the install's clips.** Every later part depends on
+   which clips the game has, so no clip is chosen from memory. `tor clips`
+   sorts a body type's clips by kind. The kinds are movement, combat
+   stance, weapon draw and sheathe, jump, turn in place, hit reaction,
+   knockdown and get-up, death, and ability clips. The report also names
+   each kind it found no clip for. `tor motions` is run on a real install,
+   and the first motions in the motions file are bound from what it
+   prints. The result is a table of which clip plays for each state, kept
+   beside the motions file.
+
+   What the survey found (12-01). `tor clips` is built
+   (`swtor_world::clipset`). It finds a clip for every movement role in
+   the plain stance and in every weapon's ready and combat stances on the
+   male humanoid body type. The only gaps are parries for the four gun
+   stances, and guns do not parry. The install also has humanoid side
+   steps for running (`mv_run_left`, `mv_run_right`), 25 death clips and a
+   pose for lying dead on the back or the front.
+
+   The ability record's `animation` field is not how an ability picks its
+   clip. No value of that field matches an action name. The real chain has
+   three links, and `tor plays <ability>` prints it from the install:
+
+   - The ability record names its effect scripts (`epp.…` records) by
+     their full names.
+   - Each effect script plays named actions. The caster's action sits in
+     the first step, and the target's reaction sits in a step that one of
+     the script's triggers starts. Only trigger 0 (the start) is
+     understood. The other trigger numbers are the script's own and are
+     not the clip event ids.
+   - The humanoid action table (`/resources/anim/humanoid/am_humanoid.xml`,
+     read by `fmt_swtor::aam`) turns an action name into a clip. It also
+     gives the action's blend times and whether it is full body, locks
+     movement or loops. About 6,100 of its 6,600 actions name their clip
+     outright. The rest name a state in an animation network, or send an
+     overlay request with an input (`OverlayActionType` = `Crit`), and the
+     networks are not read yet.
+
+   Each body type has a character spec, a small text file that starts
+   `! Character Specification for <skeleton>`. It names the action table,
+   the animation folder and four movement speeds (fast 0.84, medium 0.6,
+   slow 0.15 and back 0.36 for humanoids, in units not yet known). The
+   table's event list names event 12 `right_weapon_hit`, the moment a
+   strike lands, but where a clip stores its events is not known yet.
+
+   **Part 1: a character animation driver.** Character animation moves out
+   of the viewer into one state machine in `swtor_world`, so it is tested
+   without a window. The driver has four layers. The movement layer plays
+   idle, walking, running, jumping, falling and turning. The full-body
+   action layer plays an ability, a hit reaction, a knockdown or a death,
+   and it replaces the movement layer while it plays. The upper-body layer
+   plays an instant ability over the legs while the character moves. The
+   pose layer holds the weapon stance, with one set of clips for an empty
+   hand and one set for each kind of weapon. The sim's events (used, hit,
+   staggered and died) become requests to the driver, and the viewer only
+   applies the pose the driver returns. The sim keeps owning a character's
+   position. A clip that moves its root, such as a charge or a leap, has
+   that movement taken out, and the sim moves the character instead, so
+   the sim stays deterministic.
+
+   **Part 2: movement.** The game's jump start, air and landing clips
+   follow the capsule's state, and a walk off a ledge plays the falling
+   clip. A character plays start and stop clips. It turns in place when
+   the classic camera turns it while it stands still. Each walk and run
+   clip's stride is measured, and the character's speed matches it so the
+   feet do not slide, unless a game record gives the speed. While a weapon
+   is drawn, the character uses the combat idle, walk and run clips.
+   Drawing and sheathing the weapon play their own clips, and a lightsaber
+   ignites as it is drawn. Enemies that the sim's brain moves use the same
+   capsule collision and the same blend. A straight-line approach is enough
+   for the first fights. A navigation mesh waits until an enemy is seen to
+   get stuck. Foot placement on slopes and stairs comes last.
+
+   **Part 3: visible combat.** Each ability plays the animation its own
+   record names, through the motions file. A cast loops its clip while the
+   cast bar fills, and a channel loops its clip for as long as it lasts.
+   Damage lands on the clip's strike rather than on the button press. The
+   game's own timing is looked for in the ability record before any number
+   is chosen ([verify]). The target flinches on a hit, and it plays a parry
+   or a dodge when it defends. A dying character plays the game's own death
+   clip. The ragdoll crate is not used for deaths for now. A ranged attack
+   fires a visible bolt from the weapon's muzzle point.
+
+   **Where it stands (12-01).** Parts 0 and 1 are built, and parts 2 and 3
+   have their first half. The driver is `swtor_world::driver`, with 12
+   tests, and the viewer side is `crates/viewer/src/driven.rs`. In the
+   viewer, a humanoid body that fights takes the driver. A jump plays its
+   take-off, air, fall and landing clips. A hard landing and a full-body
+   attack hold the player still. Drawing the weapon swaps the legs to the
+   combat stance's clips, and the body puts the weapon away six seconds
+   after the fight's last event. An ability plays a clip, a hit plays a
+   reaction, and a death plays a death clip and holds its pose until the
+   body respawns. A headless run on the Jedi Knight's ship showed the jump
+   and a lightsaber charge.
+
+   Still open:
+
+   - The practice arena's abilities use a combat role each (attack,
+     specials, kick, charge, Force push, Force lightning). An ability with
+     a game record should play the clip its effect script asks for, through
+     `swtor_world::actions`. That join is built but not yet used by the
+     viewer.
+   - Damage still lands on the button press. The clip's strike event
+     (`right_weapon_hit`) is named in the action table, but where a clip
+     stores its events is not known.
+   - The arena's enemies are stand-in shapes, not skinned bodies, so their
+     reactions and deaths are not drawn. Area NPCs do not fight yet.
+   - Start and stop clips, the ready stance (weapon out of combat), stride
+     matching, foot placement and NPC movement with the capsule are not
+     done.
+   - The lightsaber blade stays lit when the saber is put away, and it does
+     not ignite as the saber is drawn. Blaster bolts are not drawn.
+   - Only humanoid body types run the driver. Creatures and droids keep
+     their idle.
+
+   Each part is checked without a window where it can be, through the
+   driver's tests and `tor clips`. Where a part needs an eye, it is checked
+   with headless screenshots and short clip captures. A fight that can be
+   lost is slice 6, and it is not part of this item. The block pose, the
+   stagger clip and the dodge roll of the action style (§7) come after
+   slice 6.
+
 Done: the `.gr2` reader (checked on real skeletons and weapon models and
 drawn in the viewer); the GOM reader (every object and field decoded).
 

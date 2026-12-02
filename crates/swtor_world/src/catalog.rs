@@ -151,9 +151,10 @@ impl PrototypeCatalog {
         Self::build(install, false)
     }
 
-    /// As [`new`](Self::new), and also indexes `abl` names, for the ability
-    /// reader ([`crate::abilities`]), which is the one caller that looks an
-    /// ability up by name. The walk is the same; only the ability names are
+    /// As [`new`](Self::new), and also indexes `abl` names and the `epp`
+    /// effect scripts abilities name, for the ability reader
+    /// ([`crate::abilities`]) and the action reader ([`crate::actions`]),
+    /// which are the callers that look them up by name. The walk is the same; only the ability names are
     /// extra, so a run that does not read abilities pays nothing for them.
     pub fn with_abilities(install: &tor_vfs::Install) -> Self {
         Self::build(install, true)
@@ -231,7 +232,7 @@ impl PrototypeCatalog {
                 let wanted = matches!(
                     node.kind(),
                     "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv" | "stg"
-                ) || (abilities && node.kind() == "abl")
+                ) || (abilities && matches!(node.kind(), "abl" | "epp"))
                     || !node.name.contains('.');
                 if !wanted {
                     continue;

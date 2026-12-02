@@ -1,0 +1,518 @@
+//! The viewer's side of the animation driver (`swtor_world::driver`).
+//!
+//! A body with a [`Driven`] component takes its movement clips from the
+//! stance the driver picks, and plays the driver's jump, landing, turn,
+//! attack, reaction and death clips over them. The fight's events reach
+//! the bodies through [`Asks`]: the sim step pushes what happened, and the
+//! animation system hands each body the asks that name it.
+//!
+//! Clips are loaded by name from the body's own animation folder the first
+//! time a role asks for them, and kept in the [`ClipBank`].
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use bevy::prelude::*;
+use fmt_swtor::jba::Jba;
+use play::EntityId;
+use play::rotation::ability;
+use swtor_world::clipset::{Role, Stance, Weapon};
+use swtor_world::driver::{ActionClip, Driver, Motion, Pose, Request, Sets};
+
+use super::AnimationSet;
+
+/// How long a stance change takes to blend the legs from the old set to the
+/// new one, in seconds.
+const STANCE_FADE: f32 = 0.3;
+
+/// A clip loaded for one skeleton, with the joint each of its bones drives.
+pub struct Loaded {
+    pub clip: Jba,
+    pub bones: Vec<Option<usize>>,
+}
+
+/// Clips by animation folder and name, loaded the first time they are asked
+/// for. A clip that could not be loaded is remembered as `None`, so it is
+/// not read again every frame.
+#[derive(Resource, Default)]
+pub struct ClipBank {
+    names: Option<String>,
+    folders: HashMap<String, Arc<BTreeSet<String>>>,
+    clips: HashMap<(String, String), Option<Arc<Loaded>>>,
+    paths: HashMap<(String, String), String>,
+}
+
+impl ClipBank {
+    /// The bare names of the clips in `folder` (`bfnnew`, `protocol`).
+    pub fn folder_clips(
+        &mut self,
+        install: &tor_vfs::Install,
+        folder: &str,
+    ) -> Arc<BTreeSet<String>> {
+        if let Some(hit) = self.folders.get(folder) {
+            return hit.clone();
+        }
+        let names = self
+            .names
+            .get_or_insert_with(|| swtor_world::clips::game_clip_names(install));
+        let needle = format!("/{folder}/");
+        let mut clips = BTreeSet::new();
+        for path in names.lines() {
+            let Some(at) = path.find(&needle) else {
+                continue;
+            };
+            let rest = &path[at + needle.len()..];
+            if rest.contains('/') {
+                continue;
+            }
+            if let Some(name) = rest.strip_suffix(".jba") {
+                clips.insert(name.to_string());
+                self.paths
+                    .insert((folder.to_string(), name.to_string()), path.to_string());
+            }
+        }
+        let clips = Arc::new(clips);
+        self.folders.insert(folder.to_string(), clips.clone());
+        clips
+    }
+
+    /// One clip of `folder`, by bare name, matched to `skeleton`.
+    pub fn clip(
+        &mut self,
+        install: &tor_vfs::Install,
+        folder: &str,
+        skeleton: &fmt_swtor::gr2::Model,
+        name: &str,
+    ) -> Option<Arc<Loaded>> {
+        let key = (folder.to_string(), name.to_string());
+        if let Some(hit) = self.clips.get(&key) {
+            return hit.clone();
+        }
+        self.folder_clips(install, folder);
+        let loaded = self.paths.get(&key).and_then(|path| {
+            let bytes = match install.read(path) {
+                Some(Ok(bytes)) => bytes,
+                _ => return None,
+            };
+            let mut clip = fmt_swtor::jba::read(&bytes).ok()?;
+            if !clip.bones.iter().all(|b| b.name.is_some()) {
+                let names = swtor_world::clips::network_names(install, path)?;
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                clip.name_bones(&refs);
+            }
+            let bones = viewer::model::match_bones(skeleton, &clip);
+            bones
+                .iter()
+                .any(Option::is_some)
+                .then(|| Arc::new(Loaded { clip, bones }))
+        });
+        if loaded.is_none() {
+            eprintln!("driver: clip {folder}/{name} could not be loaded");
+        }
+        self.clips.insert(key, loaded.clone());
+        loaded
+    }
+
+    /// A clip's length, loading it if needed.
+    fn length(
+        &mut self,
+        install: &tor_vfs::Install,
+        folder: &str,
+        skeleton: &fmt_swtor::gr2::Model,
+        name: &str,
+    ) -> Option<f32> {
+        self.clip(install, folder, skeleton, name)
+            .map(|l| l.clip.length.max(0.001))
+    }
+}
+
+/// What the fight asks of a body, before it is turned into a driver request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Ask {
+    /// The body used an ability.
+    Ability(play::AbilityId),
+    /// The body was hit.
+    Hurt { crit: bool },
+    /// The body died.
+    Die,
+    /// The body is in a fight.
+    Fight,
+}
+
+/// The fight's asks this frame, by body.
+#[derive(Resource, Default)]
+pub struct Asks(pub Vec<(EntityId, Ask)>);
+
+/// Whether the player's driver locks movement this frame (a full-body
+/// attack, a hard landing, a knockdown or a death).
+#[derive(Resource, Default)]
+pub struct PlayerLocked(pub bool);
+
+/// The role a practice-arena ability plays. These abilities are OpenHero's
+/// own, so no game record names their clips; each one takes the body's clip
+/// for a combat role instead.
+fn arena_role(id: play::AbilityId) -> Option<(Role, bool)> {
+    let roles: [(&str, Role, bool); 11] = [
+        (sim::demo::BASIC_ATTACK, Role::Attack, false),
+        ("demo.strike", Role::Special1, false),
+        ("demo.slam", Role::Special2, true),
+        ("demo.bleed", Role::Special3, false),
+        ("demo.charge", Role::Charge, true),
+        ("demo.blast", Role::ForcePush, false),
+        ("demo.kick", Role::Kick, true),
+        (sim::demo::FOE_SLASH, Role::Attack, false),
+        (sim::demo::FOE_HEAVY, Role::Special2, true),
+        (sim::demo::FOE_BOLT, Role::Attack, false),
+        (sim::demo::FOE_ZAP, Role::ForceLightning, false),
+    ];
+    roles
+        .iter()
+        .find(|(name, _, _)| ability(name) == id)
+        .map(|(_, role, full)| (*role, *full))
+}
+
+/// The weapon a body holds, from the pieces its look draws.
+pub fn weapon_of(melee: bool, ranged: bool) -> Weapon {
+    match (melee, ranged) {
+        (true, _) => Weapon::Saber,
+        (false, true) => Weapon::Pistol,
+        (false, false) => Weapon::Unarmed,
+    }
+}
+
+/// One body's driver, its clip sets and its stance blend.
+#[derive(Component)]
+pub struct Driven {
+    pub driver: Driver,
+    sets: Arc<Sets>,
+    /// The movement set for each stance used so far. The plain stance uses
+    /// the body's own set.
+    stance_sets: HashMap<Stance, Option<Arc<AnimationSet>>>,
+    stance: Stance,
+    /// The pose the legs had before a stance change, and how far through
+    /// its fade they are.
+    fade: Option<(Vec<viewer::model::LocalBone>, f32)>,
+    /// The last frame's pose, kept for a stance change's fade.
+    last: Option<Vec<viewer::model::LocalBone>>,
+    last_facing: Option<f32>,
+    /// The upper-body mask for this body's skeleton.
+    upper_mask: Option<Vec<bool>>,
+    /// The latest pose the driver returned.
+    pub pose: Option<Pose>,
+    /// Varies which death clip a body plays and which way it falls.
+    seed: u32,
+    /// The sim id the body stands for, for the log.
+    id: u32,
+    /// The last line `OPENHERO_DRIVER_LOG=1` printed for this body.
+    logged: Option<String>,
+}
+
+impl Driven {
+    /// A driver for a body of `set`'s type, holding `weapon`.
+    pub fn new(
+        bank: &mut ClipBank,
+        install: &tor_vfs::Install,
+        set: &AnimationSet,
+        weapon: Weapon,
+        seed: u32,
+    ) -> Self {
+        let clips = bank.folder_clips(install, &set.folder);
+        let sets = Sets::from_clips(&clips, weapon);
+        let upper_mask = viewer::blend::BoneMask::UpperBody.resolve(&set.skeleton);
+        Driven {
+            driver: Driver::new(weapon, seed),
+            sets: Arc::new(sets),
+            stance_sets: HashMap::new(),
+            stance: Stance::Normal,
+            fade: None,
+            last: None,
+            last_facing: None,
+            upper_mask,
+            pose: None,
+            seed,
+            id: seed,
+            logged: None,
+        }
+    }
+
+    /// Hands the driver one ask from the fight.
+    pub fn ask(
+        &mut self,
+        ask: Ask,
+        bank: &mut ClipBank,
+        install: &tor_vfs::Install,
+        set: &AnimationSet,
+    ) {
+        let folder = set.folder.clone();
+        let skeleton = set.skeleton.clone();
+        let mut lengths = |name: &str| bank.length(install, &folder, &skeleton, name);
+        let request = match ask {
+            Ask::Fight => Request::EnterCombat,
+            Ask::Hurt { crit } => Request::Hurt { crit },
+            Ask::Die => Request::Die {
+                on_back: self.seed.is_multiple_of(2),
+                clip: None,
+            },
+            Ask::Ability(id) => {
+                let (role, full_body) = arena_role(id).unwrap_or((Role::Attack, false));
+                let stance = Stance::Combat(self.driver.weapon);
+                let Some(name) = self.sets.clip(stance, role).map(str::to_string) else {
+                    return;
+                };
+                let Some(length) = lengths(&name) else {
+                    return;
+                };
+                let mut clip = ActionClip::once(&name, length);
+                clip.full_body = full_body;
+                clip.locked = full_body;
+                Request::Action(clip)
+            }
+        };
+        // The driver asks for lengths through a shared reference.
+        let cache: std::cell::RefCell<HashMap<String, Option<f32>>> = Default::default();
+        let mut wanted: Vec<String> = Vec::new();
+        for role in [
+            Role::Draw,
+            Role::Sheathe,
+            Role::Hurt,
+            Role::HurtCrit,
+            Role::Knockdown,
+            Role::GetUpFromBack,
+            Role::GetUpFromFront,
+        ] {
+            if let Some(n) = self.sets.clip(self.driver.stance(), role) {
+                wanted.push(n.to_string());
+            }
+            if let Some(n) = self.sets.clip(Stance::Combat(self.driver.weapon), role) {
+                wanted.push(n.to_string());
+            }
+        }
+        wanted.extend(self.sets.deaths.iter().cloned());
+        wanted.extend(self.sets.death_pose_back.iter().cloned());
+        wanted.extend(self.sets.death_pose_front.iter().cloned());
+        for name in wanted {
+            let length = lengths(&name);
+            cache.borrow_mut().insert(name, length);
+        }
+        let known = |name: &str| cache.borrow().get(name).copied().flatten();
+        self.driver.request(request, &self.sets, &known);
+    }
+
+    /// Brings a dead body back, standing, when the fight revives it.
+    pub fn revive(&mut self, bank: &mut ClipBank, install: &tor_vfs::Install, set: &AnimationSet) {
+        let _ = (bank, install, set);
+        let none = |_: &str| None;
+        self.driver.request(Request::Revive, &self.sets, &none);
+        self.seed = self.seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+    }
+
+    /// Steps the driver and returns the movement set the legs use.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        dt: f32,
+        mut motion: Motion,
+        facing: Option<f32>,
+        bank: &mut ClipBank,
+        install: &tor_vfs::Install,
+        base: &Arc<AnimationSet>,
+    ) -> Arc<AnimationSet> {
+        if let (Some(now), Some(before)) = (facing, self.last_facing)
+            && dt > 0.0
+        {
+            let turn = (now - before + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI;
+            motion.turn_rate = turn / dt;
+        }
+        self.last_facing = facing;
+        // Load every clip the driver may name this frame before it asks.
+        let folder = base.folder.clone();
+        let skeleton = base.skeleton.clone();
+        let stance = self.driver.stance();
+        let mut names: Vec<String> = [
+            Role::JumpStart,
+            Role::JumpAir,
+            Role::JumpLand,
+            Role::RunJumpLand,
+            Role::Fall,
+            Role::HardLand,
+            Role::TurnLeft,
+            Role::TurnRight,
+            Role::Sheathe,
+        ]
+        .iter()
+        .filter_map(|r| self.sets.clip(stance, *r).map(str::to_string))
+        .collect();
+        names.dedup();
+        let mut known: HashMap<String, Option<f32>> = HashMap::new();
+        for name in names {
+            let length = bank.length(install, &folder, &skeleton, &name);
+            known.insert(name, length);
+        }
+        let lengths = |name: &str| known.get(name).copied().flatten();
+        let pose = self.driver.step(dt, motion, &self.sets, &lengths);
+        if pose.stance != self.stance {
+            if let Some(last) = self.last.take() {
+                self.fade = Some((last, 0.0));
+            }
+            self.stance = pose.stance;
+        }
+        if let Some((_, t)) = self.fade.as_mut() {
+            *t += dt;
+            if *t >= STANCE_FADE {
+                self.fade = None;
+            }
+        }
+        if std::env::var("OPENHERO_DRIVER_LOG").is_ok_and(|v| v == "1") {
+            let name = |p: &Option<swtor_world::driver::Play>| {
+                p.as_ref().map_or("-".to_string(), |p| p.clip.clone())
+            };
+            let line = format!(
+                "{:?} full {} upper {} turn {}{}",
+                pose.stance,
+                name(&pose.full),
+                name(&pose.upper),
+                name(&pose.turn),
+                if pose.locked { " locked" } else { "" }
+            );
+            if self.logged.as_deref() != Some(line.as_str()) {
+                eprintln!("driver #{}: {line}", self.id);
+                self.logged = Some(line);
+            }
+        }
+        self.pose = Some(pose);
+        self.movement_set(bank, install, base)
+    }
+
+    /// The movement set for the current stance, built from the stance's own
+    /// clips the first time it is used. A stance whose clips cannot be
+    /// loaded keeps the body's own set.
+    fn movement_set(
+        &mut self,
+        bank: &mut ClipBank,
+        install: &tor_vfs::Install,
+        base: &Arc<AnimationSet>,
+    ) -> Arc<AnimationSet> {
+        if self.stance == Stance::Normal {
+            return base.clone();
+        }
+        let stance = self.stance;
+        if !self.stance_sets.contains_key(&stance) {
+            let built = build_set(bank, install, base, &self.sets, stance).map(Arc::new);
+            if built.is_none() {
+                eprintln!("driver: no movement clips for {stance:?}; the plain set is used");
+            }
+            self.stance_sets.insert(stance, built);
+        }
+        self.stance_sets
+            .get(&stance)
+            .cloned()
+            .flatten()
+            .unwrap_or_else(|| base.clone())
+    }
+
+    /// Lays the driver's layers over `local`, the body's movement pose.
+    pub fn apply(
+        &mut self,
+        local: &mut Vec<viewer::model::LocalBone>,
+        bank: &mut ClipBank,
+        install: &tor_vfs::Install,
+        set: &AnimationSet,
+    ) {
+        if let Some((before, t)) = &self.fade {
+            let w = 1.0 - viewer::blend::smoothstep(t / STANCE_FADE);
+            viewer::blend::blend_local_masked(local, before, w, None);
+        }
+        let Some(pose) = self.pose.clone() else {
+            return;
+        };
+        let folder = set.folder.clone();
+        let skeleton = set.skeleton.clone();
+        let mut layer = |local: &mut Vec<viewer::model::LocalBone>,
+                         play: &swtor_world::driver::Play,
+                         mask: Option<&[bool]>| {
+            let Some(loaded) = bank.clip(install, &folder, &skeleton, &play.clip) else {
+                return;
+            };
+            let t = play.time.min(loaded.clip.length.max(0.0));
+            let sampled = viewer::model::sample_local(&skeleton, &loaded.clip, &loaded.bones, t);
+            viewer::blend::blend_local_masked(local, &sampled, play.weight, mask);
+        };
+        if let Some(turn) = &pose.turn {
+            layer(local, turn, None);
+        }
+        if let Some(full) = &pose.full {
+            layer(local, full, None);
+        }
+        if let Some(upper) = &pose.upper {
+            let mask = self.upper_mask.clone();
+            layer(local, upper, mask.as_deref());
+        }
+        self.last = Some(local.clone());
+    }
+}
+
+/// A movement set from a stance's own clips.
+fn build_set(
+    bank: &mut ClipBank,
+    install: &tor_vfs::Install,
+    base: &AnimationSet,
+    sets: &Sets,
+    stance: Stance,
+) -> Option<AnimationSet> {
+    let mut get = |role: Role| -> Option<Arc<Loaded>> {
+        let name = sets.clip(stance, role)?;
+        bank.clip(install, &base.folder, &base.skeleton, name)
+    };
+    let idle = get(Role::Idle)?;
+    let walk = get(Role::WalkForward).unwrap_or_else(|| idle.clone());
+    let run = get(Role::RunForward).unwrap_or_else(|| walk.clone());
+    let walk_back = get(Role::WalkBack).unwrap_or_else(|| walk.clone());
+    let run_back = get(Role::RunBack).unwrap_or_else(|| run.clone());
+    Some(AnimationSet {
+        folder: base.folder.clone(),
+        skeleton: base.skeleton.clone(),
+        idle: Arc::new(idle.clip.clone()),
+        walk: Arc::new(walk.clip.clone()),
+        run: Arc::new(run.clip.clone()),
+        walk_back: Arc::new(walk_back.clip.clone()),
+        run_back: Arc::new(run_back.clip.clone()),
+        strafe_left: Arc::new(super::strafe_clip(&walk.clip, 90.0, -12.0)),
+        strafe_right: Arc::new(super::strafe_clip(&walk.clip, -90.0, 12.0)),
+        run_strafe_left: Arc::new(super::strafe_clip(&run.clip, 90.0, -12.0)),
+        run_strafe_right: Arc::new(super::strafe_clip(&run.clip, -90.0, 12.0)),
+        idle_bone: idle.bones.clone(),
+        walk_bone: walk.bones.clone(),
+        run_bone: run.bones.clone(),
+        walk_back_bone: walk_back.bones.clone(),
+        run_back_bone: run_back.bones.clone(),
+        strafe_left_bone: walk.bones.clone(),
+        strafe_right_bone: walk.bones.clone(),
+        run_strafe_left_bone: run.bones.clone(),
+        run_strafe_right_bone: run.bones.clone(),
+    })
+}
+
+/// Turns the sim's events into asks for the bodies they name.
+pub fn asks_from_events(events: &[sim::Event], asks: &mut Asks) {
+    use sim::Event;
+    for e in events {
+        match *e {
+            Event::Used { by, ability, .. } => {
+                asks.0.push((by, Ask::Ability(ability)));
+            }
+            Event::Hit {
+                by, on, critical, ..
+            } => {
+                asks.0.push((by, Ask::Fight));
+                asks.0.push((on, Ask::Hurt { crit: critical }));
+            }
+            Event::Blocked { by, on, .. } | Event::Defended { by, on, .. } => {
+                asks.0.push((by, Ask::Fight));
+                asks.0.push((on, Ask::Fight));
+            }
+            Event::Died { who } => asks.0.push((who, Ask::Die)),
+            _ => {}
+        }
+    }
+}

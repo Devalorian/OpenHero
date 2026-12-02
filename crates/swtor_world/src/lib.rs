@@ -4,16 +4,19 @@
 //! so a report and a running game agree on what the files say.
 
 pub mod abilities;
+pub mod actions;
 pub mod appearance;
 pub mod arealist;
 pub mod areas;
 pub mod catalog;
 pub mod clips;
+pub mod clipset;
 pub mod cloth;
 pub mod collision;
 pub mod combat;
 pub mod companions;
 pub mod cutscene;
+pub mod driver;
 pub mod encounter;
 pub mod face;
 pub mod lighting;

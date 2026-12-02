@@ -11,3 +11,4 @@
 *.fxa
 *.stb
 *.acb
+/target-box
