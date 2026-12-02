@@ -1,0 +1,220 @@
+//! Area music for the OpenHero program.
+//!
+//! An area's zone playlist plays when the area loads and moves on to the next
+//! track when one ends. A cutscene's `Play Music` cue interrupts it; the zone
+//! playlist comes back when that cue ends. Music is quieter while a
+//! conversation is open. The volume and fade times come from
+//! `data/tuning/music.txt`, and `OPENHERO_MUSIC=0` turns music off.
+
+use bevy::audio::{AudioSink, AudioSinkPlayback};
+use bevy::prelude::*;
+use viewer::tune::Tunable;
+use viewer::{AreaMaterials, Game};
+
+/// The music system. The program orders this set after the conversation's
+/// voice lines.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MusicSet;
+
+/// Adds the music player and its system.
+pub struct MusicPlugin;
+
+impl Plugin for MusicPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<MusicPlayer>()
+            .add_systems(Update, step_music.in_set(MusicSet));
+    }
+}
+
+/// Component on an active or fading-out music track entity.
+#[derive(Component)]
+pub struct MusicTrackPlayer {
+    pub volume: f32,
+    pub fading_out: bool,
+}
+
+/// Manages zone background music playlists and cutscene `Play Music` cues,
+/// with smooth crossfades and dialogue ducking.
+#[derive(Resource, Default)]
+pub struct MusicPlayer {
+    pub bank: Option<swtor_world::music::MusicBank>,
+    pub zone_tracks: Vec<swtor_world::music::TrackSource>,
+    pub zone_index: usize,
+    pub zone_label: Option<String>,
+    pub active: Option<Entity>,
+    pub in_cutscene_cue: bool,
+    pub pending_cue: Option<String>,
+    pub resume_zone: bool,
+    pub cache: std::collections::HashMap<u32, Handle<AudioSource>>,
+}
+
+pub fn music_enabled() -> bool {
+    !std::env::var("OPENHERO_MUSIC").is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off"))
+}
+
+/// The music volume: `OPENHERO_MUSIC_VOLUME` when it is set, else the
+/// `volume` in `data/tuning/music.txt`.
+pub fn music_base_volume() -> f32 {
+    std::env::var("OPENHERO_MUSIC_VOLUME")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or_else(|| viewer::tune::Music::current().volume)
+        .clamp(0.0, 1.0)
+}
+
+/// Drives zone background music playlists and cutscene `Play Music` cues with
+/// smooth crossfades and dialogue volume ducking.
+#[allow(clippy::too_many_arguments)]
+pub fn step_music(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut game: ResMut<Game>,
+    mut music: ResMut<MusicPlayer>,
+    area: Option<Res<AreaMaterials>>,
+    mut sources: ResMut<Assets<AudioSource>>,
+    mut tracks: Query<(Entity, &mut MusicTrackPlayer, Option<&mut AudioSink>)>,
+) {
+    if !music_enabled() {
+        return;
+    }
+    let dt = time.delta_secs().min(0.1);
+    let base_vol = music_base_volume();
+    let tune = viewer::tune::Music::current();
+    let target_vol = if game.talk.is_some() {
+        base_vol * tune.talk_share
+    } else {
+        base_vol
+    };
+    let fade_rate = base_vol.max(0.05) / tune.fade_seconds.max(0.01);
+
+    // 1. Start a pending cutscene `Play Music` cue if one arrived.
+    if let Some(cue) = music.pending_cue.take()
+        && let Some(area) = area.as_deref()
+        && let Some(bank) = music.bank.as_ref()
+    {
+        let resolved = bank.resolve_cue(&cue);
+        if let Some(source) = resolved.first().copied() {
+            let handle = if let Some(cached) = music.cache.get(&source.source_id) {
+                Some(cached.clone())
+            } else {
+                match swtor_world::music::read_track_ogg(&area.install, source) {
+                    Ok(ogg) => {
+                        let h = sources.add(AudioSource { bytes: ogg.into() });
+                        music.cache.insert(source.source_id, h.clone());
+                        Some(h)
+                    }
+                    Err(e) => {
+                        game.log.push(format!("cutscene music {cue}: {e}"));
+                        None
+                    }
+                }
+            };
+            if let Some(handle) = handle {
+                if let Some(prev) = music.active.take()
+                    && let Ok((_, mut tp, _)) = tracks.get_mut(prev)
+                {
+                    tp.fading_out = true;
+                }
+                let entity = commands
+                    .spawn((
+                        AudioPlayer(handle),
+                        PlaybackSettings::ONCE.with_volume(bevy::audio::Volume::Linear(0.0)),
+                        MusicTrackPlayer {
+                            volume: 0.0,
+                            fading_out: false,
+                        },
+                    ))
+                    .id();
+                music.active = Some(entity);
+                music.in_cutscene_cue = true;
+                music.resume_zone = false;
+                let msg = format!("cutscene music: {cue} (wem {})", source.source_id);
+                println!("{msg}");
+                game.log.push(msg);
+            }
+        } else {
+            game.log
+                .push(format!("cutscene music: {cue} (no playable track in bank)"));
+        }
+    }
+
+    // 2. Check if the active track finished playing.
+    let mut active_finished = false;
+    for (entity, mut tp, sink) in &mut tracks {
+        if tp.fading_out {
+            tp.volume = (tp.volume - fade_rate * dt).max(0.0);
+            if let Some(mut sink) = sink {
+                sink.set_volume(bevy::audio::Volume::Linear(tp.volume));
+                if tp.volume <= 1e-4 || sink.empty() {
+                    commands.entity(entity).despawn();
+                }
+            } else if tp.volume <= 1e-4 {
+                commands.entity(entity).despawn();
+            }
+        } else {
+            if tp.volume < target_vol {
+                tp.volume = (tp.volume + fade_rate * dt).min(target_vol);
+            } else {
+                tp.volume = (tp.volume - fade_rate * dt).max(target_vol);
+            }
+            if let Some(mut sink) = sink {
+                sink.set_volume(bevy::audio::Volume::Linear(tp.volume));
+                if sink.empty() && music.active == Some(entity) {
+                    active_finished = true;
+                }
+            }
+        }
+    }
+    if active_finished {
+        if let Some(done) = music.active.take() {
+            commands.entity(done).despawn();
+        }
+        if !music.in_cutscene_cue && !music.zone_tracks.is_empty() {
+            music.zone_index = (music.zone_index + 1) % music.zone_tracks.len();
+            music.resume_zone = true;
+        }
+    }
+
+    // 3. Start or resume the area's zone music playlist when requested.
+    if music.resume_zone
+        && !music.zone_tracks.is_empty()
+        && let Some(area) = area.as_deref()
+    {
+        music.resume_zone = false;
+        let count = music.zone_tracks.len();
+        let mut started = None;
+        for step in 0..count {
+            let idx = (music.zone_index + step) % count;
+            let src = music.zone_tracks[idx];
+            if let Some(cached) = music.cache.get(&src.source_id) {
+                started = Some((idx, src.source_id, cached.clone()));
+                break;
+            }
+            if let Ok(ogg) = swtor_world::music::read_track_ogg(&area.install, src) {
+                let h = sources.add(AudioSource { bytes: ogg.into() });
+                music.cache.insert(src.source_id, h.clone());
+                started = Some((idx, src.source_id, h));
+                break;
+            }
+        }
+        if let Some((idx, _src_id, handle)) = started {
+            music.zone_index = idx;
+            if let Some(prev) = music.active.take()
+                && let Ok((_, mut tp, _)) = tracks.get_mut(prev)
+            {
+                tp.fading_out = true;
+            }
+            let entity = commands
+                .spawn((
+                    AudioPlayer(handle),
+                    PlaybackSettings::ONCE.with_volume(bevy::audio::Volume::Linear(0.0)),
+                    MusicTrackPlayer {
+                        volume: 0.0,
+                        fading_out: false,
+                    },
+                ))
+                .id();
+            music.active = Some(entity);
+        }
+    }
+}

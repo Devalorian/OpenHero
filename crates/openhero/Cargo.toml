@@ -26,6 +26,7 @@ swtor_world.workspace = true
 tuning.workspace = true
 viewer.workspace = true
 viewer_lighting.workspace = true
+viewer_music.workspace = true
 flash_hud = { path = "../flash_hud", optional = true }
 
 [features]

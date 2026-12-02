@@ -218,3 +218,29 @@ impl Talk {
         self.director.as_ref().map_or(0.0, |d| d.fade.alpha)
     }
 }
+
+/// An area's install and the materials decoded for it so far, for the props
+/// that come into view after it is assembled.
+#[derive(Resource)]
+pub struct AreaMaterials {
+    pub install: tor_vfs::Install,
+    pub library: crate::materials::Library,
+    /// What the log line last said, so it is only rewritten when the library
+    /// has decoded something new.
+    pub reported: usize,
+    /// Whether the occlusion pass runs: only `OPENHERO_OCCLUSION=1` turns it on.
+    pub enabled: bool,
+    /// What the pass last made of the frame — hidden, in view, off frame —
+    /// so its log line is only rewritten when the count changes.
+    pub counts: (usize, usize, usize),
+    /// What the pass and the first-sight decoding have cost so far.
+    pub cost: crate::PassCost,
+    /// When the log line was last written: a figure that changes every
+    /// frame is no easier to read than none, so it is rewritten twice a
+    /// second besides when something changes.
+    pub last_report: std::time::Instant,
+}
+
+/// Placed cutscene `.stg` instances read from the active area's rooms.
+#[derive(Resource, Default)]
+pub struct AreaStages(pub Vec<swtor_world::cutscene::PlacedStage>);

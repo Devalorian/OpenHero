@@ -4876,6 +4876,7 @@ dependencies = [
  "tuning",
  "viewer",
  "viewer_lighting",
+ "viewer_music",
 ]
 
 [[package]]
@@ -6750,6 +6751,16 @@ dependencies = [
 
 [[package]]
 name = "viewer_lighting"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "swtor_world",
+ "tuning",
+ "viewer",
+]
+
+[[package]]
+name = "viewer_music"
 version = "0.1.0"
 dependencies = [
  "bevy",

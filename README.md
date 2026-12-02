@@ -552,6 +552,7 @@ appearance. The record reader that will wear it at run time is still to come
 | `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `gom`, `area`, `lights`, `materials`, `occlusion`, `spawners`, `arena`, `walk`, `terrain`, `coverage`, `outfit`, `palette`, `dds`, `ability`, `combat`, `companions`, `motions`, `clip`, `probe`, `cnv`, `face`, `str`, `scan` |
 | `viewer` | what the window is built from (Bevy): device names, sim space in Bevy's, models, materials, looks, the options screen, the tuning files |
 | `viewer_lighting` | room lighting: a room's lighting profile as Bevy lights, eased between rooms, lamp shadows, the rim light and the sky scene |
+| `viewer_music` | area music: zone playlists, cutscene music cues and the quieter music during a conversation |
 | `openhero` | the `openhero` program: puts `viewer` and its plugin crates together, and still holds the systems not yet moved into a plugin crate |
 
 Some pieces are adapted from [kjk](https://github.com/kjk-engine/kjk) (MIT).

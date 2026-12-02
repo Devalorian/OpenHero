@@ -1,0 +1,13 @@
+[package]
+name = "viewer_music"
+description = "Area music for the OpenHero program: zone playlists, cutscene cues and the conversation duck."
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bevy.workspace = true
+swtor_world.workspace = true
+tuning.workspace = true
+viewer.workspace = true
