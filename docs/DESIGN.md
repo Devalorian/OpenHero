@@ -950,9 +950,10 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
 9. **The class's own abilities**: `chrAbilityPackage` and
    `ablPackageAbilitiesList` (the candidates in `docs/REFERENCES.md`)
    identified, so a character's abilities and the levels they train at come
-   from its own records. Experience and level follow from them, and the
-   bars fill from the character instead of the six abilities the practice
-   arena hardcodes.
+   from its own records. Experience and level follow from them, and every
+   advanced class fills its bars the way the Guardian's and the Vanguard's
+   do. Each ability also plays its own animation and puts its own stun, slow
+   and cost on its target.
 10. **Two areas and the way between them**: the ship, a door, the Esseles,
     and the way back. An area changes without leaving the program, a
     mission step shows and hides spawners as the game does, and the save
@@ -1077,8 +1078,10 @@ own UI panels.
 **One fight that ends.** The standard damage and healing tables, a
 character's bonus damage and healing, the alacrity tiers, damage over time,
 threat and the healing formula are read and tested, and the arena posts an
-area's spawners as combatants. Open: the encounter's plan from each NPC's
-records, the standard-damage key, and defeat and a way back.
+area's spawners as combatants. Each enemy fights with the abilities its own
+package gives it, in its priority order. Open: the whole encounter's plan
+from each NPC's records, which is its hit points and stats, the
+standard-damage key, and defeat and a way back.
 
 **A mission that advances.** `fmt_swtor::qst` reads a mission's branches,
 steps and tasks, and `sim::quests` keeps a log in the world's own hash, so a
@@ -1091,11 +1094,26 @@ objective selector.
 sheet the damage and healing formulas take. Open: item records, equip
 slots, credits, vendors, and the worn look replacing the forced one.
 
-**The class's own abilities.** One ability is read from its own record with
-its cooldown, cost, range, animation and damage actions, and
-`swtor_world::combat::definition` builds a `sim::AbilityDef` from it. Open:
-the class package, cast against channel, the global cooldown field, and
-experience and level.
+**The class's own abilities.** A player class's base package
+(`apc.<class>.base`) and an NPC's `apn.…` package are read, and each entry
+gives its ability record, the level it trains at, and the enemy's priority
+and chance, so the bar fills from the character instead of six hardcoded
+abilities. An enemy works its package from the highest priority and rolls
+each chance-gated special, and an enemy with no attack it always uses falls
+back on `abl.flurry.npc.melee` or `abl.flurry.npc.ranged`. A stun (action 6)
+and a slow (action 16 below 100%) last their effect's own duration, a stun
+breaks a cast, and a boss ignores a stun but not a slow. The Trooper's
+`ablEnergyCost` draws on a pool of 100 that refills by the steps and rates in
+`data/combat/practice.txt`. Each ability's effect records name the scripts
+that play its actions, the humanoid action table turns most of them into a
+clip, and a body plays the first clip its own animation folder holds that
+fits its weapon.
+
+Open: the other advanced classes, experience and level, training, and the
+effects beyond damage that remain (buffs and heals). A multi-part clip plays
+only its first part. The tests written for the stuns, slows, chances and
+energy have not been run, and nobody has seen the ability animations in a
+window, which is why the bar stays short of half.
 
 **Two areas and the way between them.** Nothing is built. The area reader
 assembles any area by id, and the viewer leaves and starts itself again
