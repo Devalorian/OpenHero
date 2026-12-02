@@ -168,7 +168,7 @@ pub fn show(install: &Install, ask: &Ask) {
         println!("simulate: no particle to move");
         return;
     };
-    let rest = skin::rest_world(&skeleton);
+    let rest = solver::model_pose(&skin::rest_world(&skeleton));
     let pivot = V3::new(rest[parent][3][0], rest[parent][3][1], rest[parent][3][2]);
     let mut posed = rest.clone();
     posed[parent] = turn_about_y(&rest[parent], 30.0, pivot);

@@ -64,6 +64,18 @@ fn closest_on_segment(p: V3, a: V3, b: V3) -> V3 {
     a + ab * t
 }
 
+/// Converts a skeleton-frame matrix (`rest_world` / `pose_world`) into the
+/// model's own frame (`HALF_TURN_Y * m * HALF_TURN_Y`), so bone origins and
+/// rotations match `.clo` rest positions and Bevy's model-space joints.
+pub fn model_frame(m: &Mat4) -> Mat4 {
+    gr2::mul(&gr2::HALF_TURN_Y, &gr2::mul(m, &gr2::HALF_TURN_Y))
+}
+
+/// Converts a slice of skeleton-frame bone matrices into the model's own frame.
+pub fn model_pose(posed: &[Mat4]) -> Vec<Mat4> {
+    posed.iter().map(model_frame).collect()
+}
+
 /// `file`'s particles bound to `skeleton`: each one's place in the rest frame
 /// of the bone it names, and links from the file's strands and from
 /// particles that sit near each other at rest.
@@ -74,7 +86,7 @@ pub fn bind(file: &clo::Cloth, skeleton: &gr2::Model) -> Result<Cloth, String> {
         .enumerate()
         .map(|(i, bone)| (bone.name.as_str(), i))
         .collect();
-    let rest = rest_world(skeleton);
+    let rest = model_pose(&rest_world(skeleton));
     // A strand's root is the particle the file hangs the chain from, so it
     // stays where the body puts it whatever the file's flag says.
     let mut strand_root = vec![false; file.bones.len()];
@@ -551,5 +563,44 @@ mod tests {
             hair_sag < cape_sag * 0.5,
             "hair sag {hair_sag} should be much smaller than cape sag {cape_sag}"
         );
+    }
+
+    #[test]
+    fn off_centre_and_translated_bones_follow_the_model_frame() {
+        // In skeleton space LeftKnee sits at x = -0.1 m; in model space (half
+        // a turn about Y) it sits at x = +0.1 m. A particle at x = +0.1 m in
+        // model space should bind at local zero and move in -Z when the
+        // skeleton translates +Z in skeleton space.
+        let mut skel = leg_skeleton();
+        skel.skeleton[2].local[3][0] = -0.01;
+        let file = clo::Cloth {
+            gravity: [0.0, 0.0, 0.0],
+            drag: 0.0,
+            bones: vec![clo::Bone {
+                name: "hem".into(),
+                parent: "LeftKnee".into(),
+                rest: [0.01, 0.04, 0.0],
+                direction: [0.0, -1.0, 0.0],
+                twist: 0.0,
+                link: -1,
+                hold: Some(1.0),
+                pinned: false,
+            }],
+            strands: vec![],
+        };
+        let bound = bind(&file, &skel).unwrap();
+        assert!(
+            bound.bones[0].local[0].abs() < 1e-5,
+            "particle should sit on the model-space knee: {:?}",
+            bound.bones[0].local
+        );
+        let mut posed = rest_world(&skel);
+        posed[2][3][2] = 1.5;
+        let model_posed = model_pose(&posed);
+        let mut sim = Sim::new(bound);
+        sim.snap_to_pose(&model_posed, &IDENTITY);
+        let joint = sim.joint_places(&model_posed)[0];
+        assert!((joint[3][0] - 0.1).abs() < 1e-5, "{:?}", joint[3]);
+        assert!((joint[3][2] + 1.5).abs() < 1e-5, "{:?}", joint[3]);
     }
 }

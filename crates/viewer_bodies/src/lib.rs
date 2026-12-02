@@ -2859,13 +2859,14 @@ pub fn animate_skinned_bodies(
             let cloth_physics = game.menu.gameplay.cloth_physics;
             let dt = time.delta_secs();
             let placed = global.to_matrix().to_cols_array_2d();
+            let model_posed = swtor_world::cloth::model_pose(world_ref);
             for run in &mut body.cloth {
                 if cloth_physics {
-                    run.sim.step(world_ref, &placed, dt);
+                    run.sim.step(&model_posed, &placed, dt);
                 } else {
-                    run.sim.snap_to_pose(world_ref, &placed);
+                    run.sim.snap_to_pose(&model_posed, &placed);
                 }
-                for (joint, place) in run.joints.iter().zip(run.sim.joint_places(world_ref)) {
+                for (joint, place) in run.joints.iter().zip(run.sim.joint_places(&model_posed)) {
                     if let Ok(mut transform) = transforms.get_mut(*joint) {
                         *transform = viewer::model::cloth_joint_transform(&place);
                     }
