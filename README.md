@@ -92,7 +92,7 @@ The piece in hand is slice 5, the interface, because a fight and a gear screen b
 ## The viewer
 
 ```bash
-cargo run -p viewer --release
+cargo run -p openhero --release
 ```
 
 ### Running a release (Linux, including Bazzite)
@@ -277,8 +277,8 @@ The toolchain is pinned by `rust-toolchain.toml` (1.98.1 with rustfmt and
 clippy); rustup installs it on the first build.
 
 While working on the viewer, `scripts/viewer-quick.sh` builds it in the
-kjk-dev container with incremental compilation turned on for the viewer
-crate only. A small change to the viewer then rebuilds in about 6 to 9
+kjk-dev container with incremental compilation turned on for the program's
+own crates only. A small change to the viewer then rebuilds in about 6 to 9
 seconds instead of about 20 to 24. Every other crate, Bevy included, is
 compiled exactly as in a normal release build, so an existing `target-box`
 folder is reused without recompiling anything else. The viewer it builds runs
@@ -550,7 +550,9 @@ appearance. The record reader that will wear it at run time is still to come
 | `sim` | the deterministic world: abilities, global cooldown, casts, cooldowns, resources, buffs |
 | `swtor_world` | the install's own world without a window: spawners, appearances, materials and palettes, areas, conversations, model math — shared by `tor` and the viewer |
 | `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `gom`, `area`, `lights`, `materials`, `occlusion`, `spawners`, `arena`, `walk`, `terrain`, `coverage`, `outfit`, `palette`, `dds`, `ability`, `combat`, `companions`, `motions`, `clip`, `probe`, `cnv`, `face`, `str`, `scan` |
-| `viewer` | the `openhero` window: everything above, drawn (Bevy) |
+| `viewer` | what the window is built from (Bevy): device names, sim space in Bevy's, models, materials, looks, the options screen, the tuning files |
+| `viewer_lighting` | room lighting: a room's lighting profile as Bevy lights, eased between rooms, lamp shadows, the rim light and the sky scene |
+| `openhero` | the `openhero` program: puts `viewer` and its plugin crates together, and still holds the systems not yet moved into a plugin crate |
 
 Some pieces are adapted from [kjk](https://github.com/kjk-engine/kjk) (MIT).
 

@@ -1,14 +1,10 @@
 [package]
 name = "viewer"
-description = "A window onto the sim: placeholder shapes, both cameras, keyboard, mouse and gamepad."
+description = "What the OpenHero program is built from: device names, sim space in Bevy's, models, materials, looks, the options screen and the tuning files."
 version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-
-[[bin]]
-name = "openhero"
-path = "src/main.rs"
 
 [dependencies]
 bevy.workspace = true
@@ -24,13 +20,6 @@ tor_vfs.workspace = true
 fmt_swtor.workspace = true
 swtor_world.workspace = true
 tuning.workspace = true
-flash_hud = { path = "../flash_hud", optional = true }
-
-[features]
-# SWTOR's own HUD, run in Ruffle. Built by default; shown when
-# OPENHERO_FLASH_HUD is set.
-default = ["flash_hud"]
-flash_hud = ["dep:flash_hud"]
 
 [dev-dependencies]
 miniz_oxide.workspace = true

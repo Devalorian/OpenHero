@@ -18,6 +18,11 @@ pub mod tune;
 
 pub use swtor_world::collision;
 
+/// The camera the game is seen through. Room lighting, the HUD and the
+/// camera rig all look for it.
+#[derive(bevy::prelude::Component)]
+pub struct MainCamera;
+
 use bevy::input::gamepad::GamepadButton;
 use bevy::input::keyboard::KeyCode;
 use bevy::math::{Quat, Vec3};

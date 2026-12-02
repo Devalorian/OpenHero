@@ -4857,6 +4857,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "openhero"
+version = "0.1.1"
+dependencies = [
+ "bevy",
+ "console",
+ "flash_hud",
+ "fmt_swtor",
+ "input",
+ "play",
+ "rfd",
+ "serde_json",
+ "sim",
+ "store",
+ "swtor_prep",
+ "swtor_world",
+ "tor_vfs",
+ "tuning",
+ "viewer",
+ "viewer_lighting",
+]
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6712,7 +6734,6 @@ version = "0.1.1"
 dependencies = [
  "bevy",
  "console",
- "flash_hud",
  "fmt_swtor",
  "input",
  "miniz_oxide 0.9.1",
@@ -6725,6 +6746,16 @@ dependencies = [
  "swtor_world",
  "tor_vfs",
  "tuning",
+]
+
+[[package]]
+name = "viewer_lighting"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "swtor_world",
+ "tuning",
+ "viewer",
 ]
 
 [[package]]

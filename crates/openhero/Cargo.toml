@@ -1,0 +1,35 @@
+[package]
+name = "openhero"
+description = "The OpenHero program: a window onto the sim that puts the viewer library and its plugin crates together."
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "openhero"
+path = "src/main.rs"
+
+[dependencies]
+bevy.workspace = true
+console.workspace = true
+input.workspace = true
+play.workspace = true
+rfd.workspace = true
+serde_json.workspace = true
+sim.workspace = true
+store.workspace = true
+swtor_prep.workspace = true
+tor_vfs.workspace = true
+fmt_swtor.workspace = true
+swtor_world.workspace = true
+tuning.workspace = true
+viewer.workspace = true
+viewer_lighting.workspace = true
+flash_hud = { path = "../flash_hud", optional = true }
+
+[features]
+# SWTOR's own HUD, run in Ruffle. Built by default; shown when
+# OPENHERO_FLASH_HUD is set.
+default = ["flash_hud"]
+flash_hud = ["dep:flash_hud"]
