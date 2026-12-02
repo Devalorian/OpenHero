@@ -29,6 +29,11 @@ pub struct Brain {
     /// same order (the package's `ablAbilityDataAIChanceToUse`). An ability
     /// past the end of this list, or at 100 or more, is always used.
     pub chances: Vec<u32>,
+    /// Each ability's health threshold, in the same order (the package's
+    /// `ablAbilityDataAIHealthThreshold`). 0, or past the end of this list,
+    /// means the ability has none. Otherwise the ability waits until the
+    /// unit's health is at or below this percentage.
+    pub thresholds: Vec<u32>,
     /// Closes to within this many centimetres before attacking.
     pub reach: i32,
     /// Delay in milliseconds after acquiring a fresh target before casting.
@@ -47,6 +52,7 @@ impl Brain {
             leash: 3_000,
             abilities,
             chances: vec![],
+            thresholds: vec![],
             reach,
             pull_delay_ms: 0,
             aggro_group: None,
@@ -69,6 +75,7 @@ impl Brain {
             leash: SWTOR_LEASH_CM,
             abilities,
             chances: vec![],
+            thresholds: vec![],
             reach,
             pull_delay_ms: SWTOR_PULL_DELAY_MS,
             aggro_group,
@@ -156,6 +163,10 @@ fn turn(w: &mut World, id: EntityId) {
         return;
     }
     for (i, a) in brain.abilities.iter().enumerate() {
+        let threshold = brain.thresholds.get(i).copied().unwrap_or(0);
+        if !threshold_allows(threshold, me.hp, me.max_hp) {
+            continue;
+        }
         if w.check(id, *a, Some(t)).is_ok() {
             // A chance-gated special is rolled each time it could be used;
             // when the roll fails, the next ability in line gets its turn.
@@ -174,6 +185,14 @@ fn turn(w: &mut World, id: EntityId) {
     }
 }
 
+/// Whether an ability's health threshold lets an enemy use it now: a
+/// threshold of 0 means no limit, and otherwise the health must be at or
+/// below the percentage. The direction is an inference from the abilities
+/// that carry a threshold, not an observed rule.
+pub fn threshold_allows(threshold: u32, hp: i64, max_hp: i64) -> bool {
+    threshold == 0 || max_hp <= 0 || hp * 100 <= max_hp * i64::from(threshold)
+}
+
 fn step_toward(w: &mut World, id: EntityId, from: [i32; 3], to: [i32; 3], speed: i32) {
     let (dx, dy) = ((to[0] - from[0]) as i64, (to[1] - from[1]) as i64);
     let len = isqrt(dx * dx + dy * dy);
@@ -182,4 +201,17 @@ fn step_toward(w: &mut World, id: EntityId, from: [i32; 3], to: [i32; 3], speed:
     }
     let step = (speed as i64).min(len);
     w.move_by(id, (dx * step / len) as i32, (dy * step / len) as i32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::threshold_allows;
+
+    #[test]
+    fn a_health_threshold_waits_until_the_health_is_low_enough() {
+        assert!(threshold_allows(0, 100, 100));
+        assert!(threshold_allows(50, 50, 100));
+        assert!(threshold_allows(50, 49, 100));
+        assert!(!threshold_allows(50, 51, 100));
+    }
 }

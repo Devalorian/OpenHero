@@ -140,14 +140,33 @@ pub fn rank_of_toughness(toughness: Option<i64>) -> NpcRank {
     }
 }
 
-/// What the player can pick in the options: the class's key, the package its
-/// bar is read from, its basic attack, its interrupt, and its weapon.
+/// One of an advanced class's disciplines, with the package its trade
+/// abilities are listed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Discipline {
+    /// The settings name, which matches the options screen's
+    /// `input::options::DISCIPLINES` entry.
+    pub key: &'static str,
+    /// The package that lists its abilities, such as
+    /// `apc.jedi_knight.guardian.defense`.
+    pub package: &'static str,
+}
+
+/// What the player can pick in the options: the class's key, the packages its
+/// bar is read from, its disciplines, its basic attack, its interrupt, and
+/// its weapon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClassKit {
     pub class: &'static str,
-    /// The package the bar comes from: an advanced class's base package, so
-    /// the bar holds that advanced class's weapon attacks.
+    /// The class's shared package, `apc.<class>.base`. Its marked abilities
+    /// are the ones both advanced classes get.
+    pub base: &'static str,
+    /// The advanced class's base package, so the bar holds that advanced
+    /// class's weapon attacks. It is read after [`ClassKit::base`].
     pub package: &'static str,
+    /// The advanced class's disciplines, in the order the options screen
+    /// offers them.
+    pub disciplines: &'static [Discipline],
     /// The free attack held on the attack button.
     pub basic: &'static str,
     /// The basic attack's name on screen. Its record name is an internal
@@ -165,6 +184,38 @@ pub enum Weapon {
     BlasterRifle,
 }
 
+/// The Guardian's disciplines, whose trade abilities join the bar.
+const JEDI_KNIGHT_DISCIPLINES: &[Discipline] = &[
+    Discipline {
+        key: "defense",
+        package: "apc.jedi_knight.guardian.defense",
+    },
+    Discipline {
+        key: "focus",
+        package: "apc.jedi_knight.guardian.focus",
+    },
+    Discipline {
+        key: "vigilance",
+        package: "apc.jedi_knight.guardian.vigilance",
+    },
+];
+
+/// The Vanguard's disciplines, which the install calls `specialist`.
+const TROOPER_DISCIPLINES: &[Discipline] = &[
+    Discipline {
+        key: "plasmatech",
+        package: "apc.trooper.specialist.plasmatech",
+    },
+    Discipline {
+        key: "shield_specialist",
+        package: "apc.trooper.specialist.shield_specialist",
+    },
+    Discipline {
+        key: "tactics",
+        package: "apc.trooper.specialist.tactics",
+    },
+];
+
 /// The two loadouts the options screen offers. The Jedi Knight fights as a
 /// Guardian with a lightsaber. The Trooper fights as a Vanguard, whose
 /// package is `specialist` in the install, because the Vanguard carries a
@@ -172,7 +223,9 @@ pub enum Weapon {
 pub const CLASS_KITS: [ClassKit; 2] = [
     ClassKit {
         class: "jedi_knight",
+        base: "apc.jedi_knight.base",
         package: "apc.jedi_knight.guardian.base",
+        disciplines: JEDI_KNIGHT_DISCIPLINES,
         basic: "abl.flurry.jedi_knight.strike_optimize",
         basic_label: "Saber Strike",
         interrupt: "abl.jedi_knight.force_kick",
@@ -180,7 +233,9 @@ pub const CLASS_KITS: [ClassKit; 2] = [
     },
     ClassKit {
         class: "trooper",
+        base: "apc.trooper.base",
         package: "apc.trooper.specialist.base",
+        disciplines: TROOPER_DISCIPLINES,
         basic: "abl.trooper.hammer_shot",
         basic_label: "Hammer Shot",
         interrupt: "abl.trooper.riot_strike",
@@ -209,8 +264,18 @@ pub struct Kit {
     /// For an enemy: each bar ability's chance to be used, in percent, in
     /// bar order.
     pub chances: Vec<u32>,
+    /// For an enemy: the health percentage each bar ability waits for, in
+    /// bar order. 0 means the ability has no threshold.
+    pub thresholds: Vec<u32>,
     /// What could not be built, with the reason.
     pub problems: Vec<String>,
+}
+
+/// The health percentage at which an enemy starts using an ability: 0 when
+/// the package sets none, and otherwise a number from 1 to 100. The client
+/// field is `ablAbilityDataAIHealthThreshold`.
+pub fn threshold_of(entry: &loadout::Entry) -> u32 {
+    entry.health_threshold.map_or(0, |t| t.clamp(0, 100) as u32)
 }
 
 /// A record's on-screen name in words: `abl.jedi_knight.blade_barrage`
@@ -266,30 +331,50 @@ fn build(
 /// and the twelfth is kept for the interrupt.
 pub const BAR_ATTACKS: usize = 11;
 
-/// The player's kit for a class: the package's striking abilities, ordered
+/// The player's kit for a class: its packages' striking abilities, ordered
 /// by the level they are learned at, up to [`BAR_ATTACKS`] of them, then the
 /// interrupt, with the basic attack kept apart from the bar.
+///
+/// The class's shared package is read first, the advanced class's second and
+/// the discipline's third. An ability several list is kept once, at the level
+/// its marked entry gives. `discipline` names one of [`ClassKit::disciplines`]
+/// by key; `None` reads the class and advanced class packages only.
 pub fn player_kit(
     source: &dyn PrototypeSource,
     tables: &Tables,
     keys: &Keys,
     kit: ClassKit,
+    discipline: Option<&str>,
     practice: &Practice,
 ) -> Kit {
     let mut out = Kit::default();
-    let package = match source.fields_by_name(kit.package) {
-        Ok(fields) => fields,
-        Err(error) => {
-            out.problems.push(format!("{}: {error}", kit.package));
-            return out;
+    let mut packages = vec![];
+    for name in [kit.base, kit.package] {
+        match source.fields_by_name(name) {
+            Ok(fields) => packages.push(fields),
+            Err(error) => out.problems.push(format!("{name}: {error}")),
         }
-    };
+    }
+    if let Some(key) = discipline {
+        match kit.disciplines.iter().find(|d| d.key == key) {
+            Some(found) => match source.fields_by_name(found.package) {
+                Ok(fields) => packages.push(fields),
+                Err(error) => out.problems.push(format!("{}: {error}", found.package)),
+            },
+            None => out
+                .problems
+                .push(format!("{} has no discipline `{key}`", kit.class)),
+        }
+    }
+    if packages.is_empty() {
+        return out;
+    }
     let caster = Caster {
         attacker: Attacker::Player,
         level: practice.level,
         bonus_damage: 0.0,
     };
-    let (mut read, unread) = loadout::read_package(source, &package);
+    let (mut read, unread) = loadout::read_packages(source, &packages);
     out.problems.extend(
         unread
             .into_iter()
@@ -362,6 +447,7 @@ pub fn npc_kit(
                 def.damage = def.damage * practice.npc_damage_percent / 100;
                 out.bar.push(def.id);
                 out.chances.push(entry.chance_percent());
+                out.thresholds.push(threshold_of(entry));
                 out.abilities.push((def, a.name.clone()));
             }
             Err(error) => out.problems.push(format!("{}: {error}", a.name)),
@@ -389,6 +475,7 @@ pub fn npc_kit(
                 def.damage = def.damage * practice.npc_damage_percent / 100;
                 out.bar.push(def.id);
                 out.chances.push(100);
+                out.thresholds.push(0);
                 out.abilities.push((def, basic.to_string()));
             }
             Err(error) => out.problems.push(format!("{basic}: {error}")),
@@ -485,5 +572,31 @@ mod tests {
     fn an_unknown_class_gets_the_jedi_knight() {
         assert_eq!(class_kit("trooper").weapon, Weapon::BlasterRifle);
         assert_eq!(class_kit("nobody").class, "jedi_knight");
+    }
+
+    #[test]
+    fn a_health_threshold_reads_as_a_percentage_or_none() {
+        let entry = |threshold: Option<i64>| loadout::Entry {
+            health_threshold: threshold,
+            ..loadout::Entry::default()
+        };
+        assert_eq!(threshold_of(&entry(None)), 0);
+        assert_eq!(threshold_of(&entry(Some(-1))), 0);
+        assert_eq!(threshold_of(&entry(Some(50))), 50);
+        assert_eq!(threshold_of(&entry(Some(150))), 100);
+    }
+
+    #[test]
+    fn each_class_lists_its_disciplines_in_the_options_order() {
+        let knight = class_kit("jedi_knight");
+        let keys: Vec<&str> = knight.disciplines.iter().map(|d| d.key).collect();
+        assert_eq!(keys, vec!["defense", "focus", "vigilance"]);
+        assert_eq!(
+            knight.disciplines[0].package,
+            "apc.jedi_knight.guardian.defense"
+        );
+        let trooper = class_kit("trooper");
+        let keys: Vec<&str> = trooper.disciplines.iter().map(|d| d.key).collect();
+        assert_eq!(keys, vec!["plasmatech", "shield_specialist", "tactics"]);
     }
 }

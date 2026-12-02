@@ -17,7 +17,20 @@
 //! - `ablAbilityDataPriority` (`0x4000_000a_71b3_36b1`): an NPC tries its
 //!   abilities highest priority first;
 //! - `ablAbilityDataAIChanceToUse` (`0x4000_0002_eeb6_a65f`): the percentage
-//!   chance an NPC uses the ability when it could. A missing chance is 100.
+//!   chance an NPC uses the ability when it could. A missing chance is 100;
+//! - `ablAbilityDataAIHealthThreshold` (`0x4000_0002_eeb6_a660`): the health
+//!   percentage at which an NPC starts using it, absent on most entries;
+//! - `ablAbilityDataRanks` (`0x4000_0003_8b8e_a0df`): the levels the ability's
+//!   rank table covers;
+//! - `ablAbilityDataAutoAcquire` (`0x4000_0003_c502_92db`) and
+//!   `ablAbilityDataAutoAcquireLearnPath` (`0x4000_004e_142d_b5e8`): which
+//!   entry of a duplicated ability is the live one. Both are written true or
+//!   not written at all, never false.
+//!
+//! A package can list an ability again at the level the old levelling curve
+//! gave it, with neither acquirement flag. [`merged`] keeps one entry per
+//! ability and prefers the marked entry, and [`read_packages`] reads a whole
+//! class that way.
 
 use crate::abilities::Ability;
 use crate::catalog::PrototypeSource;
@@ -30,9 +43,19 @@ pub const ENTRY_LEVEL: u64 = 0x4000_0002_eeb6_a65c;
 pub const ENTRY_PRIORITY: u64 = 0x4000_000a_71b3_36b1;
 /// `ablAbilityDataAIChanceToUse`: an NPC's chance to use it, in percent.
 pub const ENTRY_CHANCE: u64 = 0x4000_0002_eeb6_a65f;
+/// `ablAbilityDataAIHealthThreshold`: the health percentage an NPC uses it
+/// at. The comparison (at or below) is not observed, so the field is handed
+/// on as the package writes it.
+pub const ENTRY_HEALTH_THRESHOLD: u64 = 0x4000_0002_eeb6_a660;
+/// `ablAbilityDataRanks`: the levels the ability's rank table covers.
+pub const ENTRY_RANKS: u64 = 0x4000_0003_8b8e_a0df;
+/// `ablAbilityDataAutoAcquire`: the package hands the ability over whole.
+pub const ENTRY_AUTO_ACQUIRE: u64 = 0x4000_0003_c502_92db;
+/// `ablAbilityDataAutoAcquireLearnPath`: the player learns it by levelling.
+pub const ENTRY_LEARN_PATH: u64 = 0x4000_004e_142d_b5e8;
 
 /// One ability a package lists.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Entry {
     /// The ability record's object id.
     pub id: u64,
@@ -42,6 +65,14 @@ pub struct Entry {
     pub priority: Option<i64>,
     /// An NPC's chance to use it when it could, in percent (missing is 100).
     pub chance: Option<i64>,
+    /// The health percentage an NPC uses it at, when the package says.
+    pub health_threshold: Option<i64>,
+    /// The levels the ability's rank table covers, when the package says.
+    pub ranks: Vec<i64>,
+    /// The package hands the ability over whole.
+    pub auto_acquire: bool,
+    /// The player learns the ability by levelling.
+    pub learn_path: bool,
 }
 
 impl Entry {
@@ -52,6 +83,13 @@ impl Entry {
             Some(c) if (1..100).contains(&c) => c as u32,
             _ => 100,
         }
+    }
+
+    /// Whether this is the live entry when packages list the ability twice.
+    /// An entry with neither acquirement flag is history from an older
+    /// levelling curve.
+    pub fn marked(&self) -> bool {
+        self.auto_acquire || self.learn_path
     }
 }
 
@@ -83,14 +121,65 @@ pub fn entries(package: &Fields) -> Vec<Entry> {
                 }
                 _ => None,
             };
+            let flag = |wanted: u64| match value {
+                Value::Object(fields) => fields
+                    .iter()
+                    .any(|f| f.id == wanted && matches!(f.value, Value::Bool(true))),
+                _ => false,
+            };
+            let ranks = match value {
+                Value::Object(fields) => fields
+                    .iter()
+                    .find(|f| f.id == ENTRY_RANKS)
+                    .and_then(|f| match &f.value {
+                        Value::List(items) => Some(
+                            items
+                                .iter()
+                                .filter_map(|v| match v {
+                                    Value::Int(i) | Value::Enum(i) => Some(*i),
+                                    _ => None,
+                                })
+                                .collect(),
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+                _ => vec![],
+            };
             Some(Entry {
                 id,
                 level: number(ENTRY_LEVEL),
                 priority: number(ENTRY_PRIORITY),
                 chance: number(ENTRY_CHANCE),
+                health_threshold: number(ENTRY_HEALTH_THRESHOLD),
+                ranks,
+                auto_acquire: flag(ENTRY_AUTO_ACQUIRE),
+                learn_path: flag(ENTRY_LEARN_PATH),
             })
         })
         .collect()
+}
+
+/// One entry per ability across several packages, in the order the first
+/// package holds them.
+///
+/// A class lists its shared abilities in `apc.<class>.base` and again in an
+/// advanced class package, sometimes at an older level. The marked entry
+/// (`AutoAcquire` or `AutoAcquireLearnPath`) is the live one, so it replaces
+/// an unmarked duplicate; the first marked entry wins over a later one. An
+/// ability no package marks keeps the first entry that lists it.
+pub fn merged(packages: &[Fields]) -> Vec<Entry> {
+    let mut out: Vec<Entry> = vec![];
+    for package in packages {
+        for entry in entries(package) {
+            match out.iter().position(|e| e.id == entry.id) {
+                None => out.push(entry),
+                Some(at) if entry.marked() && !out[at].marked() => out[at] = entry,
+                Some(_) => {}
+            }
+        }
+    }
+    out
 }
 
 /// A package's abilities, read with their effects, and the level and
@@ -100,9 +189,18 @@ pub fn read_package(
     source: &dyn PrototypeSource,
     package: &Fields,
 ) -> (Vec<(Ability, Entry)>, Vec<(u64, String)>) {
+    read_packages(source, std::slice::from_ref(package))
+}
+
+/// Several packages' abilities, read the way [`merged`] joins their entries:
+/// one entry per ability, with the marked duplicate kept.
+pub fn read_packages(
+    source: &dyn PrototypeSource,
+    packages: &[Fields],
+) -> (Vec<(Ability, Entry)>, Vec<(u64, String)>) {
     let mut read = vec![];
     let mut unread = vec![];
-    for entry in entries(package) {
+    for entry in merged(packages) {
         match source.fields_and_name_by_id(entry.id) {
             Ok((name, fields)) if name.starts_with("abl.") => {
                 let ability = Ability::from_record(&name, &fields).with_effects(source);
@@ -194,13 +292,15 @@ mod tests {
                     id: 0xe000_0001,
                     level: Some(8),
                     priority: Some(7),
-                    chance: Some(-1)
+                    chance: Some(-1),
+                    ..Entry::default()
                 },
                 Entry {
                     id: 0xe000_0002,
                     level: Some(1),
                     priority: Some(7),
-                    chance: Some(150)
+                    chance: Some(150),
+                    ..Entry::default()
                 },
             ]
         );
@@ -209,5 +309,79 @@ mod tests {
     #[test]
     fn the_class_package_is_named_after_the_class() {
         assert_eq!(class_package_name("trooper"), "apc.trooper.base");
+    }
+
+    fn package(entries: Vec<(u64, Value)>) -> Fields {
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: known::ABL_PACKAGE_ABILITIES_LIST,
+                kind: 8,
+                value: Value::Map(
+                    entries
+                        .into_iter()
+                        .map(|(id, value)| (Value::Ref(id), value))
+                        .collect(),
+                ),
+            }],
+        }
+    }
+
+    fn marked(level: i64) -> Value {
+        Value::Object(vec![
+            Field {
+                id: ENTRY_LEVEL,
+                kind: 0,
+                value: Value::Int(level),
+            },
+            Field {
+                id: ENTRY_LEARN_PATH,
+                kind: 0,
+                value: Value::Bool(true),
+            },
+        ])
+    }
+
+    #[test]
+    fn a_marked_duplicate_gives_the_live_level() {
+        let class = package(vec![(0xe000_0001, entry(7, -1))]);
+        let advanced = package(vec![(0xe000_0001, marked(15))]);
+        let live = merged(&[class, advanced]);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].level, Some(15));
+        assert!(live[0].learn_path);
+    }
+
+    #[test]
+    fn the_first_marked_entry_wins_over_a_later_one() {
+        let class = package(vec![(0xe000_0001, marked(6))]);
+        let advanced = package(vec![(0xe000_0001, marked(7))]);
+        assert_eq!(merged(&[class, advanced])[0].level, Some(6));
+    }
+
+    #[test]
+    fn the_ranks_and_health_threshold_are_read() {
+        let value = Value::Object(vec![
+            Field {
+                id: ENTRY_LEVEL,
+                kind: 0,
+                value: Value::Int(15),
+            },
+            Field {
+                id: ENTRY_HEALTH_THRESHOLD,
+                kind: 0,
+                value: Value::Int(50),
+            },
+            Field {
+                id: ENTRY_RANKS,
+                kind: 0,
+                value: Value::List(vec![Value::Int(15), Value::Int(80)]),
+            },
+        ]);
+        let read = entries(&package(vec![(0xe000_0001, value)]));
+        assert_eq!(read[0].health_threshold, Some(50));
+        assert_eq!(read[0].ranks, vec![15, 80]);
+        assert!(!read[0].marked());
     }
 }

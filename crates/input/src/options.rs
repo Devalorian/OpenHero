@@ -21,6 +21,9 @@ pub enum Row {
     /// The class whose weapon and abilities the player fights with: one of
     /// [`LOADOUTS`].
     Loadout,
+    /// The class's discipline, whose own abilities join the bar: one of
+    /// [`DISCIPLINES`] for the chosen loadout.
+    Discipline,
     /// Whether hair, skirts and robes move with physics or hold the pose.
     ClothPhysics,
     /// Restart in the bounty hunter's ship interior (a test scene).
@@ -48,6 +51,7 @@ pub const ROWS: &[Row] = &[
     Row::PlayerModel,
     Row::CharacterCreator,
     Row::Loadout,
+    Row::Discipline,
     Row::ClothPhysics,
     Row::TestArea,
     Row::MouseSpeed,
@@ -95,12 +99,31 @@ const fn slot(bar: u8, slot: u8) -> Action {
 /// a lightsaber and the Trooper with a blaster rifle.
 pub const LOADOUTS: [(&str, &str); 2] = [("jedi_knight", "Jedi Knight"), ("trooper", "Trooper")];
 
+/// Each class's disciplines, in the order the options screen offers them,
+/// with the settings name and the name on screen. The keys match the
+/// `swtor_world::arsenal::Discipline` entries for the same class.
+pub const DISCIPLINES: [&[(&str, &str)]; 2] = [
+    &[
+        ("defense", "Defense"),
+        ("focus", "Focus"),
+        ("vigilance", "Vigilance"),
+    ],
+    &[
+        ("plasmatech", "Plasmatech"),
+        ("shield_specialist", "Shield Specialist"),
+        ("tactics", "Tactics"),
+    ],
+];
+
 /// The play settings the options screen changes and `gameplay.txt` keeps:
-/// the class loadout and whether hair and cloth move with physics.
+/// the class loadout, its discipline, and whether hair and cloth move with
+/// physics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gameplay {
     /// Index into [`LOADOUTS`].
     pub loadout: usize,
+    /// Index into the chosen loadout's [`DISCIPLINES`] list.
+    pub discipline: usize,
     /// Hair, skirts and robes move with physics when this is on.
     pub cloth_physics: bool,
 }
@@ -109,6 +132,7 @@ impl Default for Gameplay {
     fn default() -> Self {
         Self {
             loadout: 0,
+            discipline: 0,
             cloth_physics: true,
         }
     }
@@ -125,11 +149,24 @@ impl Gameplay {
         LOADOUTS[self.loadout.min(LOADOUTS.len() - 1)].1
     }
 
+    /// The chosen discipline's settings name, such as `defense`.
+    pub fn discipline_key(self) -> &'static str {
+        let list = DISCIPLINES[self.loadout.min(DISCIPLINES.len() - 1)];
+        list[self.discipline.min(list.len() - 1)].0
+    }
+
+    /// The chosen discipline's name on screen, such as "Shield Specialist".
+    pub fn discipline_name(self) -> &'static str {
+        let list = DISCIPLINES[self.loadout.min(DISCIPLINES.len() - 1)];
+        list[self.discipline.min(list.len() - 1)].1
+    }
+
     /// One line per setting, for the `gameplay.txt` file.
     pub fn to_text(self) -> String {
         format!(
-            "loadout {}\ncloth_physics {}\n",
+            "loadout {}\ndiscipline {}\ncloth_physics {}\n",
             self.loadout_key(),
+            self.discipline_key(),
             u8::from(self.cloth_physics)
         )
     }
@@ -138,6 +175,7 @@ impl Gameplay {
     /// keeps the default.
     pub fn from_text(text: &str) -> Self {
         let mut out = Self::default();
+        let mut discipline = None;
         for line in text.lines() {
             let mut words = line.split_whitespace();
             let (Some(key), Some(value)) = (words.next(), words.next()) else {
@@ -149,8 +187,15 @@ impl Gameplay {
                         out.loadout = i;
                     }
                 }
+                "discipline" => discipline = Some(value.to_string()),
                 "cloth_physics" => out.cloth_physics = value == "1" || value == "true",
                 _ => {}
+            }
+        }
+        if let Some(key) = discipline {
+            let list = DISCIPLINES[out.loadout.min(DISCIPLINES.len() - 1)];
+            if let Some(i) = list.iter().position(|(k, _)| *k == key) {
+                out.discipline = i;
             }
         }
         out
@@ -343,10 +388,23 @@ impl Menu {
                 let n = LOADOUTS.len();
                 self.gameplay.loadout = (self.gameplay.loadout as isize + sign as isize)
                     .rem_euclid(n as isize) as usize;
+                let disciplines = DISCIPLINES[self.gameplay.loadout].len();
+                self.gameplay.discipline = self.gameplay.discipline.min(disciplines - 1);
                 self.dirty = true;
                 self.note = format!(
                     "Loadout: {}. The player gets this class's weapon and abilities.",
                     self.gameplay.loadout_name()
+                );
+                return Outcome::LoadoutChanged;
+            }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::Discipline => {
+                let n = DISCIPLINES[self.gameplay.loadout].len();
+                self.gameplay.discipline = (self.gameplay.discipline as isize + sign as isize)
+                    .rem_euclid(n as isize) as usize;
+                self.dirty = true;
+                self.note = format!(
+                    "Discipline: {}. Its own abilities join the bar.",
+                    self.gameplay.discipline_name()
                 );
                 return Outcome::LoadoutChanged;
             }
@@ -493,6 +551,10 @@ impl Menu {
                 Row::Loadout => format!(
                     "Loadout                < {} >",
                     self.gameplay.loadout_name()
+                ),
+                Row::Discipline => format!(
+                    "Discipline             < {} >",
+                    self.gameplay.discipline_name()
                 ),
                 Row::ClothPhysics => format!(
                     "Hair and cloth physics < {} >",
@@ -656,11 +718,18 @@ mod tests {
     fn the_play_settings_round_trip_and_the_rows_change_them() {
         let saved = Gameplay {
             loadout: 1,
+            discipline: 2,
             cloth_physics: false,
         };
         assert_eq!(Gameplay::from_text(&saved.to_text()), saved);
         assert_eq!(saved.loadout_key(), "trooper");
+        assert_eq!(saved.discipline_key(), "tactics");
+        assert_eq!(Gameplay::from_text(&saved.to_text()), saved);
         assert_eq!(Gameplay::from_text("loadout nobody\n"), Gameplay::default());
+        assert_eq!(
+            Gameplay::from_text("loadout trooper\ndiscipline tactics\n").discipline_key(),
+            "tactics"
+        );
         let mut p = profiles();
         let mut menu = Menu::default();
         menu.cursor = ROWS.iter().position(|r| *r == Row::Loadout).unwrap();
@@ -668,6 +737,9 @@ mod tests {
         assert_eq!(menu.gameplay.loadout_name(), "Trooper");
         assert_eq!(menu.nav(Nav::Right, &mut p), Outcome::LoadoutChanged);
         assert_eq!(menu.gameplay.loadout_name(), "Jedi Knight");
+        menu.cursor = ROWS.iter().position(|r| *r == Row::Discipline).unwrap();
+        assert_eq!(menu.nav(Nav::Right, &mut p), Outcome::LoadoutChanged);
+        assert_eq!(menu.gameplay.discipline_name(), "Focus");
         menu.cursor = ROWS.iter().position(|r| *r == Row::ClothPhysics).unwrap();
         assert_eq!(menu.nav(Nav::Select, &mut p), Outcome::ClothChanged);
         assert!(!menu.gameplay.cloth_physics);

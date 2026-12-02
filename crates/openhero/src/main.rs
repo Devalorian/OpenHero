@@ -833,12 +833,13 @@ fn name_of(a: AbilityId) -> String {
 #[derive(Resource)]
 struct LoadoutRequest;
 
-/// The abilities read from the install for this fight: the player's two
-/// class kits, in `swtor_world::arsenal::CLASS_KITS` order, and the kit, rank
-/// and pull radius of each record the practice foes fight as.
+/// The abilities read from the install for this fight: the player's kit for
+/// each class and discipline, keyed by the class's settings name and the
+/// discipline's, and the kit, rank and pull radius of each record the
+/// practice foes fight as.
 #[derive(Resource)]
 struct Armory {
-    player: Vec<swtor_world::arsenal::Kit>,
+    player: std::collections::HashMap<(&'static str, &'static str), swtor_world::arsenal::Kit>,
     foes: std::collections::HashMap<
         String,
         (swtor_world::arsenal::Kit, swtor_prep::stats::NpcRank, i32),
@@ -889,10 +890,20 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
             }
             None => swtor_world::arsenal::Practice::default(),
         };
-    let player: Vec<_> = swtor_world::arsenal::CLASS_KITS
-        .iter()
-        .map(|kit| swtor_world::arsenal::player_kit(&source, &tables, &keys, *kit, &practice))
-        .collect();
+    let mut player = std::collections::HashMap::new();
+    for class in swtor_world::arsenal::CLASS_KITS.iter() {
+        for discipline in class.disciplines {
+            let kit = swtor_world::arsenal::player_kit(
+                &source,
+                &tables,
+                &keys,
+                *class,
+                Some(discipline.key),
+                &practice,
+            );
+            player.insert((class.class, discipline.key), kit);
+        }
+    }
     let mut foes = std::collections::HashMap::new();
     for record in FOE_LOOKS_MELEE.iter().chain(FOE_LOOKS_RANGED.iter()) {
         match catalog.fields_by_name(&install, record) {
@@ -918,9 +929,8 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
         Ok(table) => {
             let kits = player
                 .iter()
-                .zip(swtor_world::arsenal::CLASS_KITS.iter())
-                .map(|(kit, class)| {
-                    let weapon = match class.weapon {
+                .map(|((class, _), kit)| {
+                    let weapon = match swtor_world::arsenal::class_kit(class).weapon {
                         swtor_world::arsenal::Weapon::Lightsaber => "Saber",
                         swtor_world::arsenal::Weapon::BlasterRifle => "Rifle",
                     };
@@ -954,14 +964,15 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
         practice,
     };
     let loadout = game.menu.gameplay.loadout;
-    arm_player(&mut game, &armory, loadout);
+    let discipline = game.menu.gameplay.discipline_key();
+    arm_player(&mut game, &armory, loadout, discipline);
     arm_foes(&mut game, &armory);
     let line = format!(
         "abilities: {} player abilities and {} foe kits read in {:.1} s; {clipped} name their own clips",
         armory
             .player
-            .iter()
-            .map(|k| k.abilities.len())
+            .values()
+            .map(|kit| kit.abilities.len())
             .sum::<usize>(),
         armory.foes.len(),
         started.elapsed().as_secs_f32()
@@ -1063,10 +1074,15 @@ fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
     }
 }
 
-/// Gives the player loadout `index`: its bar, basic attack, health and
-/// resource, and a rotation that uses the bar's hardest hitters first.
-fn arm_player(g: &mut Game, armory: &Armory, index: usize) {
-    let Some(kit) = armory.player.get(index) else {
+/// Gives the player the kit for a class and discipline: its bar, basic
+/// attack, health and resource, and a rotation that uses the bar's hardest
+/// hitters first.
+fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
+    let class =
+        swtor_world::arsenal::CLASS_KITS[loadout.min(swtor_world::arsenal::CLASS_KITS.len() - 1)];
+    let Some(kit) = armory.player.get(&(class.class, discipline)) else {
+        g.log
+            .push(format!("loadout: no kit for {} {discipline}", class.class));
         return;
     };
     if kit.bar.is_empty() {
@@ -1080,8 +1096,6 @@ fn arm_player(g: &mut Game, armory: &Armory, index: usize) {
     add_kit(&mut g.world, kit);
     g.bar = kit.bar.clone();
     g.basic = kit.basic.unwrap_or(kit.bar[0]);
-    let class =
-        swtor_world::arsenal::CLASS_KITS[index.min(swtor_world::arsenal::CLASS_KITS.len() - 1)];
     remember_name(g.basic, class.basic_label.to_string());
     g.player_weapons = Some(weapon_record(class.weapon).to_string());
     let now = g.world.now;
@@ -1104,7 +1118,7 @@ fn arm_player(g: &mut Game, armory: &Armory, index: usize) {
         .filter(|(d, _)| kit.bar.contains(&d.id) && d.interrupts == 0)
         .collect();
     ordered.sort_by_key(|(d, _)| std::cmp::Reverse(d.damage));
-    let mut text = format!("discipline {}\n", class.class);
+    let mut text = format!("discipline {discipline}\n");
     for (_, name) in ordered {
         text.push_str(&format!("use {name} if ready, in_range\n"));
     }
@@ -1116,8 +1130,9 @@ fn arm_player(g: &mut Game, armory: &Armory, index: usize) {
         Err(error) => g.log.push(format!("abilities: rotation: {error:?}")),
     }
     g.log.push(format!(
-        "loadout: {}, {} abilities on the bar",
+        "loadout: {} {}, {} abilities on the bar",
         swtor_world::arsenal::display_name(class.class),
+        swtor_world::arsenal::display_name(discipline),
         g.bar.len()
     ));
 }
@@ -1167,6 +1182,7 @@ fn arm_foes(g: &mut Game, armory: &Armory) {
                 None,
             );
             brain.chances = kit.chances.clone();
+            brain.thresholds = kit.thresholds.clone();
             u.brain = Some(brain);
         }
         g.foe_records.insert(id, record.to_string());
@@ -1192,13 +1208,14 @@ fn swap_loadout(
 ) {
     commands.remove_resource::<LoadoutRequest>();
     let index = game.menu.gameplay.loadout;
+    let discipline = game.menu.gameplay.discipline_key();
     let Some(armory) = armory else {
         game.log
             .push("loadout: no class loadouts were read from an install".into());
         return;
     };
     let before = game.player_weapons.clone();
-    arm_player(&mut game, &armory, index);
+    arm_player(&mut game, &armory, index, discipline);
     if game.player_weapons == before {
         return;
     }
