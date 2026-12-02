@@ -203,10 +203,14 @@ from them. Some are UTF-8 and go through the XML reader. The rest are
 UTF-16 and no reader takes them at all, though the text comes back with a
 single conversion.
 
-### Environment materials (20,760 files, 183 MB)
+### Environment materials (51 files, 57 KB)
 
-UTF-16LE XML from `swtor_main_gamedata_1.tor`, root element
-`<EnvironmentMaterial>`. Each one names a blend diffuse and a blend normal
+A correction to the first pass: the 20,760 files of the UTF-16LE group are
+mostly something else. Reading every one of them gives 20,646 `<Appearance>`
+files, 51 `<EnvironmentMaterial>` files and a handful of other roots. So the
+blend feature is 51 small files, and `fmt_swtor::envmat` reads them now.
+
+Each one names a blend diffuse and a blend normal
 texture and two `vector4` blend parameters, and one switch,
 `enableCreviceMap`:
 
@@ -219,6 +223,28 @@ texture and two `vector4` blend parameters, and one switch,
 This is how the game blends a second surface, such as barnacles, moss or
 sand, over a wall or the ground. OpenHero draws one texture a surface and
 nothing over it.
+
+The 51 are per area: 6 for Makeb's moss and rock, 3 for Odessen's grass and
+light moss, 5 for the strongholds' wet, grime, sand, moss and blank, and 2
+for the shared underwater barnacles. Blends that share the same two textures
+still carry different numbers, so the numbers tune one surface rather than
+describe the picture.
+
+How the game attaches one to a surface is now partly known, and it is not by
+hash. No XML in the install mentions an EnvironmentMaterial, no area or room
+file holds a blend's hash or its texture's name, and none of the 51 has a
+path that can be spelled: 79,380 guesses built from each blend's own area
+folder and texture name all missed. The reference is a settings integer,
+`envmaterial_index`, in the settings blocks of `area.dat`. Zero means no
+blend. One and up pick a blend belonging to that area, which the areas that
+hold the key bear out: Khar Shian holds one blend and reads 1, Odessen holds
+three and its areas read 1, 2 and 3, and the strongholds hold five while the
+housing areas read 1 through 4.
+
+Still not known: which blend of an area is number n, whether the order is
+that area's archive order or its hash order, and why Makeb and Elom read 0
+in the blocks read so far, since their terrain layers may attach a blend
+another way.
 
 The paths name a `.tex` file, and that file is not the picture. It is a
 387-byte `<TextureObject>` of sampler settings, and the pixels sit beside

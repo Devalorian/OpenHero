@@ -30,6 +30,7 @@ pub mod area;
 pub mod clo;
 pub mod cnv;
 pub mod dds;
+pub mod envmat;
 pub mod facefx;
 pub mod gom;
 pub mod gr2;
