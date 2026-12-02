@@ -149,23 +149,37 @@ fn clip(install: &mut Install, what: &str, skeleton: &str, as_json: bool, names:
     }
 }
 
-/// `tor ui`: the interface's own pictures, from the game's `main_gfx`
-/// archives. Listed by hash, or drawn into one contact sheet, so a person
-/// can look at the game's art and write down which picture is which widget.
-/// The hash is the file's path hash: content, not a place, so a patch that
-/// moves the art keeps the name a table gives it.
-fn ui(
-    install: &Install,
+/// What `tor ui` was asked for: one picture or all of them, how they are
+/// printed, and the shape of the contact sheet.
+struct UiOptions {
     only: Option<u64>,
     json: bool,
-    sheet: Option<&str>,
+    sheet: Option<String>,
     tile: Option<u32>,
     columns: Option<u32>,
     skip: Option<usize>,
     limit: Option<usize>,
     check: bool,
     numbered: bool,
-) {
+}
+
+/// `tor ui`: the interface's own pictures, from the game's `main_gfx`
+/// archives. Listed by hash, or drawn into one contact sheet, so a person
+/// can look at the game's art and write down which picture is which widget.
+/// The hash is the file's path hash: content, not a place, so a patch that
+/// moves the art keeps the name a table gives it.
+fn ui(install: &Install, options: UiOptions) {
+    let UiOptions {
+        only,
+        json,
+        sheet,
+        tile,
+        columns,
+        skip,
+        limit,
+        check,
+        numbered,
+    } = options;
     let mut textures = swtor_world::ui::textures(install);
     if check {
         let path = std::env::var("OPENHERO_UI").unwrap_or_else(|_| swtor_world::ui::TABLE.into());
@@ -215,7 +229,7 @@ fn ui(
         let tile = tile.unwrap_or(96);
         let columns = columns.unwrap_or(12);
         let report = swtor_world::ui::sheet(install, &textures, tile, columns, numbered);
-        if let Err(e) = std::fs::write(path, swtor_world::ui::ppm(&report.sheet)) {
+        if let Err(e) = std::fs::write(&path, swtor_world::ui::ppm(&report.sheet)) {
             eprintln!("{path}: {e}");
             std::process::exit(1);
         }
@@ -2089,15 +2103,17 @@ fn main() {
             });
             ui(
                 &open(flag("--names")),
-                only,
-                args.iter().any(|a| a == "--json"),
-                flag("--sheet"),
-                flag("--tile").and_then(|v| v.parse().ok()),
-                flag("--columns").and_then(|v| v.parse().ok()),
-                flag("--skip").and_then(|v| v.parse().ok()),
-                flag("--limit").and_then(|v| v.parse().ok()),
-                args.iter().any(|a| a == "--check"),
-                args.iter().any(|a| a == "--numbered"),
+                UiOptions {
+                    only,
+                    json: args.iter().any(|a| a == "--json"),
+                    sheet: flag("--sheet").map(str::to_string),
+                    tile: flag("--tile").and_then(|v| v.parse().ok()),
+                    columns: flag("--columns").and_then(|v| v.parse().ok()),
+                    skip: flag("--skip").and_then(|v| v.parse().ok()),
+                    limit: flag("--limit").and_then(|v| v.parse().ok()),
+                    check: args.iter().any(|a| a == "--check"),
+                    numbered: args.iter().any(|a| a == "--numbered"),
+                },
             );
         }
         Some("gfx") => {
@@ -3343,6 +3359,97 @@ fn area(i: &tor_vfs::Install, id: &str) {
     println!("{total} instances; assets by kind {by:?}; {missing} not in the area's list");
 }
 
+/// `tor creator`: the creator's lists for every body type and species, or
+/// one of each with `--body` and `--species`, which also prints every
+/// option's name and a sample saved look.
+fn creator(install: &tor_vfs::Install, body: Option<&str>, species: Option<&str>) {
+    use swtor_world::creator::{self, BODY_TYPES, PARTS, SPECIES};
+    let (catalog, problems) = creator::Catalog::read(install);
+    for problem in &problems {
+        println!("problem: {problem}");
+    }
+    for (part, assets) in PARTS.iter().zip(&catalog.parts) {
+        println!("{:<12} {} assets in its index", part.label(), assets.len());
+    }
+    let names = swtor_world::catalog::PrototypeCatalog::new(install);
+    let undersuit = names
+        .fields_by_name(install, "appdefaultparts")
+        .map(|fields| creator::read_undersuit(&fields));
+    match &undersuit {
+        Ok(rows) => {
+            for row in rows {
+                println!(
+                    "undersuit {:<6} male {:?}  female {:?}",
+                    row.slot, row.male, row.female
+                );
+            }
+        }
+        Err(e) => println!("undersuit: {e}"),
+    }
+    let bodies: Vec<_> = BODY_TYPES
+        .iter()
+        .filter(|b| body.is_none_or(|want| b.code == want))
+        .collect();
+    let kinds: Vec<_> = SPECIES
+        .iter()
+        .filter(|s| species.is_none_or(|want| s.label.eq_ignore_ascii_case(want)))
+        .collect();
+    let detail = body.is_some() && species.is_some();
+    for b in &bodies {
+        for s in &kinds {
+            let counts: Vec<String> = PARTS
+                .iter()
+                .map(|part| {
+                    let (options, own) = catalog.options(*part, b.code, s);
+                    format!("{}{}", options.len(), if own { "" } else { "*" })
+                })
+                .collect();
+            println!("{} {:<15} {}", b.code, s.label, counts.join(" "));
+            if detail {
+                for (at, part) in PARTS.iter().enumerate() {
+                    let (options, _) = catalog.options(*part, b.code, s);
+                    let list: Vec<String> = options
+                        .iter()
+                        .map(|i| {
+                            let a = &catalog.parts[at][*i];
+                            format!("{} {}", a.id, a.name)
+                        })
+                        .collect();
+                    println!("  {}: {}", part.label(), list.join(", "));
+                }
+            }
+        }
+    }
+    println!(
+        "(counts per part: {}; * = the species names none, so the whole body type is offered)",
+        PARTS
+            .iter()
+            .map(|p| p.label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if detail {
+        let mut outfits = vec![];
+        if let Ok(rows) = &undersuit
+            && let Some(o) = creator::Outfit::undersuit(rows)
+        {
+            outfits.push(o);
+        }
+        let mut c = creator::Creator::new(catalog, outfits);
+        c.body = BODY_TYPES
+            .iter()
+            .position(|x| Some(x.code) == body)
+            .unwrap_or(1);
+        c.species = SPECIES
+            .iter()
+            .position(|x| species.is_some_and(|w| x.label.eq_ignore_ascii_case(w)))
+            .unwrap_or(0);
+        c.nav(creator::Move::Left);
+        c.nav(creator::Move::Right);
+        println!("sample look:\n{}", c.record().write());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::mod_files;
@@ -3465,96 +3572,5 @@ mod tests {
             gcd.len() - gcd.trim_start().len() > 2,
             "a field inside a list is indented past it: {gcd:?}"
         );
-    }
-}
-
-/// `tor creator`: the creator's lists for every body type and species, or
-/// one of each with `--body` and `--species`, which also prints every
-/// option's name and a sample saved look.
-fn creator(install: &tor_vfs::Install, body: Option<&str>, species: Option<&str>) {
-    use swtor_world::creator::{self, BODY_TYPES, PARTS, SPECIES};
-    let (catalog, problems) = creator::Catalog::read(install);
-    for problem in &problems {
-        println!("problem: {problem}");
-    }
-    for (part, assets) in PARTS.iter().zip(&catalog.parts) {
-        println!("{:<12} {} assets in its index", part.label(), assets.len());
-    }
-    let names = swtor_world::catalog::PrototypeCatalog::new(install);
-    let undersuit = names
-        .fields_by_name(install, "appdefaultparts")
-        .map(|fields| creator::read_undersuit(&fields));
-    match &undersuit {
-        Ok(rows) => {
-            for row in rows {
-                println!(
-                    "undersuit {:<6} male {:?}  female {:?}",
-                    row.slot, row.male, row.female
-                );
-            }
-        }
-        Err(e) => println!("undersuit: {e}"),
-    }
-    let bodies: Vec<_> = BODY_TYPES
-        .iter()
-        .filter(|b| body.is_none_or(|want| b.code == want))
-        .collect();
-    let kinds: Vec<_> = SPECIES
-        .iter()
-        .filter(|s| species.is_none_or(|want| s.label.eq_ignore_ascii_case(want)))
-        .collect();
-    let detail = body.is_some() && species.is_some();
-    for b in &bodies {
-        for s in &kinds {
-            let counts: Vec<String> = PARTS
-                .iter()
-                .map(|part| {
-                    let (options, own) = catalog.options(*part, b.code, s);
-                    format!("{}{}", options.len(), if own { "" } else { "*" })
-                })
-                .collect();
-            println!("{} {:<15} {}", b.code, s.label, counts.join(" "));
-            if detail {
-                for (at, part) in PARTS.iter().enumerate() {
-                    let (options, _) = catalog.options(*part, b.code, s);
-                    let list: Vec<String> = options
-                        .iter()
-                        .map(|i| {
-                            let a = &catalog.parts[at][*i];
-                            format!("{} {}", a.id, a.name)
-                        })
-                        .collect();
-                    println!("  {}: {}", part.label(), list.join(", "));
-                }
-            }
-        }
-    }
-    println!(
-        "(counts per part: {}; * = the species names none, so the whole body type is offered)",
-        PARTS
-            .iter()
-            .map(|p| p.label())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    if detail {
-        let mut outfits = vec![];
-        if let Ok(rows) = &undersuit
-            && let Some(o) = creator::Outfit::undersuit(rows)
-        {
-            outfits.push(o);
-        }
-        let mut c = creator::Creator::new(catalog, outfits);
-        c.body = BODY_TYPES
-            .iter()
-            .position(|x| Some(x.code) == body)
-            .unwrap_or(1);
-        c.species = SPECIES
-            .iter()
-            .position(|x| species.is_some_and(|w| x.label.eq_ignore_ascii_case(w)))
-            .unwrap_or(0);
-        c.nav(creator::Move::Left);
-        c.nav(creator::Move::Right);
-        println!("sample look:\n{}", c.record().write());
     }
 }

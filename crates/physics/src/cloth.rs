@@ -339,7 +339,8 @@ impl Sim {
     /// Advances `seconds` of simulation under `posed`, a skeleton's bone
     /// places in metres, with the body placed in the world by `world`.
     pub fn step(&mut self, posed: &[Mat4], world: &Mat4, seconds: f32) {
-        if self.pos.is_empty() || !(seconds > 0.0) {
+        // A time that is not positive, or is not a number, steps nothing.
+        if self.pos.is_empty() || seconds.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return;
         }
         let to_model = inverse_mat4(world).unwrap_or(IDENTITY);

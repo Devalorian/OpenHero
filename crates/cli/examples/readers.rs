@@ -83,14 +83,14 @@ fn verdicts(b: &[u8]) -> Vec<&'static str> {
     }
     if b.starts_with(b"\xff\xfe<\0") || b.starts_with(b"<\0") {
         got.push("text-utf16");
-    } else if b.starts_with(b"\xef\xbb\xbf") || b.starts_with(b"<") {
-        if std::str::from_utf8(b).is_ok() {
-            got.push("text-utf8");
-            if let Ok(text) = std::str::from_utf8(b)
-                && fmt_swtor::mat::read_xml(text).is_ok()
-            {
-                got.push("mat");
-            }
+    } else if (b.starts_with(b"\xef\xbb\xbf") || b.starts_with(b"<"))
+        && std::str::from_utf8(b).is_ok()
+    {
+        got.push("text-utf8");
+        if let Ok(text) = std::str::from_utf8(b)
+            && fmt_swtor::mat::read_xml(text).is_ok()
+        {
+            got.push("mat");
         }
     }
     got

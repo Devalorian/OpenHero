@@ -182,13 +182,18 @@ pub fn merged(packages: &[Fields]) -> Vec<Entry> {
     out
 }
 
+/// The abilities a package holds, each with the entry it came from.
+pub type PackageAbilities = Vec<(Ability, Entry)>;
+/// The package entries that could not be read, each with the reason.
+pub type UnreadEntries = Vec<(u64, String)>;
+
 /// A package's abilities, read with their effects, and the level and
 /// priority the package gives each. An entry whose record cannot be read is
 /// returned in the second list with the reason.
 pub fn read_package(
     source: &dyn PrototypeSource,
     package: &Fields,
-) -> (Vec<(Ability, Entry)>, Vec<(u64, String)>) {
+) -> (PackageAbilities, UnreadEntries) {
     read_packages(source, std::slice::from_ref(package))
 }
 
@@ -197,7 +202,7 @@ pub fn read_package(
 pub fn read_packages(
     source: &dyn PrototypeSource,
     packages: &[Fields],
-) -> (Vec<(Ability, Entry)>, Vec<(u64, String)>) {
+) -> (PackageAbilities, UnreadEntries) {
     let mut read = vec![];
     let mut unread = vec![];
     for entry in merged(packages) {

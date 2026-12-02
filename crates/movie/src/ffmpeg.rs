@@ -23,7 +23,7 @@ const HOMEBREW_BINS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 /// Locates `ffmpeg` or `ffprobe` on `PATH` (and Homebrew on macOS).
 pub fn program(name: &str) -> PathBuf {
     if cfg!(target_os = "macos") {
-        let path = std::env::var_os("PATH").unwrap_or_else(std::ffi::OsString::new);
+        let path = std::env::var_os("PATH").unwrap_or_default();
         let on_path: Vec<PathBuf> = std::env::split_paths(&path).collect();
         first_existing(name, &on_path, |file| file.is_file())
     } else {

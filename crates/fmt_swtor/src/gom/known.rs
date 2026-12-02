@@ -613,11 +613,9 @@ pub fn effect_meta(fields: &[Field]) -> EffectMeta {
                     min_speed = Some(min_speed.map_or(pct, |cur| cur.min(pct)));
                 }
             }
-            ACTION_WEAPON_DAMAGE | ACTION_DAMAGE => {
-                if meta.spell_type == SpellType::None {
-                    let dt = action.int(PARAM_SPELL_TYPE).unwrap_or(0);
-                    meta.spell_type = spell_type_of_damage(dt, action.kind);
-                }
+            ACTION_WEAPON_DAMAGE | ACTION_DAMAGE if meta.spell_type == SpellType::None => {
+                let dt = action.int(PARAM_SPELL_TYPE).unwrap_or(0);
+                meta.spell_type = spell_type_of_damage(dt, action.kind);
             }
             _ => {}
         }

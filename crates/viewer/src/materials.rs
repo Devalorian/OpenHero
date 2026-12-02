@@ -88,6 +88,16 @@ pub struct Library {
     pub animated: Vec<(Handle<StandardMaterial>, Vec2)>,
 }
 
+/// What a record paints on a material beyond its own maps: the garment's
+/// dye, the skin colour on a part the game paints with it, and the face
+/// layers over a head.
+#[derive(Debug, Clone, Copy)]
+pub struct Dress<'a> {
+    pub dye: Option<Dye>,
+    pub skin: Option<[u8; 3]>,
+    pub face: Option<&'a FaceLayers>,
+}
+
 impl Library {
     /// A library that may decode `budget` texels, apart from any other
     /// library's. The area's NPCs get one of their own, so that the props,
@@ -131,22 +141,11 @@ impl Library {
         &mut self,
         install: &Install,
         path: &str,
-        dye: Option<Dye>,
-        skin: Option<[u8; 3]>,
-        face: Option<&FaceLayers>,
+        dress: Dress<'_>,
         materials: &mut Assets<StandardMaterial>,
         images: &mut Assets<Image>,
     ) -> Option<Handle<StandardMaterial>> {
-        self.capped_dressed(
-            install,
-            path,
-            HEAD_MAX_SIDE,
-            dye,
-            skin,
-            face,
-            materials,
-            images,
-        )
+        self.capped_dressed(install, path, HEAD_MAX_SIDE, dress, materials, images)
     }
 
     fn capped(
@@ -157,7 +156,18 @@ impl Library {
         materials: &mut Assets<StandardMaterial>,
         images: &mut Assets<Image>,
     ) -> Option<Handle<StandardMaterial>> {
-        self.capped_dressed(install, path, max_side, None, None, None, materials, images)
+        self.capped_dressed(
+            install,
+            path,
+            max_side,
+            Dress {
+                dye: None,
+                skin: None,
+                face: None,
+            },
+            materials,
+            images,
+        )
     }
 
     fn capped_dressed(
@@ -165,12 +175,11 @@ impl Library {
         install: &Install,
         path: &str,
         max_side: u32,
-        dye: Option<Dye>,
-        skin: Option<[u8; 3]>,
-        face: Option<&FaceLayers>,
+        dress: Dress<'_>,
         materials: &mut Assets<StandardMaterial>,
         images: &mut Assets<Image>,
     ) -> Option<Handle<StandardMaterial>> {
+        let Dress { dye, skin, face } = dress;
         let face = face.filter(|face| !face.is_empty());
         let key = format!(
             "{max_side}:{}:{dye:?}:{skin:?}:{face:?}",

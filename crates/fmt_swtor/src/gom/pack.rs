@@ -72,9 +72,8 @@ pub fn objects(file: &[u8]) -> Result<Vec<Object>, Error> {
     }
     let mut out = Vec::new();
     let mut at = PINF_RECORDS_AT;
-    // The last byte of the file is not a record, so the records end two
-    // bytes before the end at the least.
-    while at + RECORD_SIZE <= file.len() - 1 {
+    // A record must fit inside the file whole.
+    while at + RECORD_SIZE < file.len() {
         let r = &file[at..at + RECORD_SIZE];
         if r[0] != RECORD_MARKER {
             return Err(Error::Short { at });

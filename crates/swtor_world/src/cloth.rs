@@ -78,10 +78,8 @@ pub fn bind(file: &clo::Cloth, skeleton: &gr2::Model) -> Result<Cloth, String> {
             .ok_or_else(|| format!("{}: its parent's rest place cannot be inverted", bone.name))?;
         let hold = if bone.pinned {
             1.0
-        } else if let Some(w) = bone.hold {
-            w
         } else {
-            1.0
+            bone.hold.unwrap_or(1.0)
         };
         bones.push(Bone {
             name: bone.name.clone(),

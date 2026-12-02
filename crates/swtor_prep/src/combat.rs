@@ -785,21 +785,22 @@ mod pool_step_tests {
 
     #[test]
     fn a_stepped_pool_refills_faster_when_fuller() {
-        // 100 energy; 5 a second at 60% or more, 3 at 20% or more, else 2.
+        // Hundredths of a point: 100 energy; 5 a second at 60% or more, 3 at
+        // 20% or more, else 2.
         let steps = [(60, 500), (20, 300)];
-        let mut high = Pool::new(70_00, 100_00, 200, 0).with_steps(steps);
+        let mut high = Pool::new(7000, 10_000, 200, 0).with_steps(steps);
         high.advance(1_000);
-        assert_eq!(high.current, 75_00);
-        let mut mid = Pool::new(30_00, 100_00, 200, 0).with_steps(steps);
+        assert_eq!(high.current, 7500);
+        let mut mid = Pool::new(3000, 10_000, 200, 0).with_steps(steps);
         mid.advance(1_000);
-        assert_eq!(mid.current, 33_00);
-        let mut low = Pool::new(10_00, 100_00, 200, 0).with_steps(steps);
+        assert_eq!(mid.current, 3300);
+        let mut low = Pool::new(1000, 10_000, 200, 0).with_steps(steps);
         low.advance(1_000);
-        assert_eq!(low.current, 12_00);
+        assert_eq!(low.current, 1200);
         // A plain pool keeps its one rate.
-        let mut plain = Pool::new(10_00, 100_00, 200, 0);
+        let mut plain = Pool::new(1000, 10_000, 200, 0);
         plain.advance(1_000);
-        assert_eq!(plain.current, 12_00);
+        assert_eq!(plain.current, 1200);
     }
 }
 

@@ -160,11 +160,11 @@ impl OverlayStack {
     /// Starts a new overlay clip, smoothly crossfading from any active clip.
     pub fn play(&mut self, clip: Arc<Jba>, bone_map: Vec<Option<usize>>, spec: PlaySpec) {
         let crossfade = spec.fade_in.max(0.01);
-        if let Some(mut prev) = self.current.take() {
-            if prev.alpha > 0.01 {
-                prev.fade_out = crossfade;
-                self.push_outgoing(prev);
-            }
+        if let Some(mut prev) = self.current.take()
+            && prev.alpha > 0.01
+        {
+            prev.fade_out = crossfade;
+            self.push_outgoing(prev);
         }
         self.current = Some(OverlayClip {
             clip,
@@ -645,12 +645,12 @@ mod tests {
         blend_masked(&mut base, &overlay, 1.0, Some(&mask));
 
         // Root (0), Pelvis (1), LeftLeg (2) stay at origin.
-        for i in 0..=2 {
-            assert_eq!(base[i].translation, Vec3::ZERO);
+        for joint in &base[..=2] {
+            assert_eq!(joint.translation, Vec3::ZERO);
         }
         // RootSpine (3), Chest2 (4), Neck (5), Neck1 (6) take the overlay.
-        for i in 3..=6 {
-            assert_eq!(base[i].translation, Vec3::new(1.0, 2.0, 3.0));
+        for joint in &base[3..=6] {
+            assert_eq!(joint.translation, Vec3::new(1.0, 2.0, 3.0));
         }
     }
 

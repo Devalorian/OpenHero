@@ -191,7 +191,7 @@ fn main() {
 
     for (name, c) in &all {
         if let Some(fields) = lookup(&catalog, &install, name) {
-            raw_walk(&fields.fields, &mut report, &c, name);
+            raw_walk(&fields.fields, &mut report, c, name);
         } else {
             vanished += 1;
         }
@@ -234,11 +234,11 @@ fn lookup(catalog: &PrototypeCatalog, install: &Install, name: &str) -> Option<F
     catalog.fields_by_name(install, name).ok()
 }
 
-fn get<'a>(fields: &'a [Field], id: u64) -> Option<&'a Value> {
+fn get(fields: &[Field], id: u64) -> Option<&Value> {
     fields.iter().find(|f| f.id == id).map(|f| &f.value)
 }
 
-fn text<'a>(fields: &'a [Field], id: u64) -> &'a str {
+fn text(fields: &[Field], id: u64) -> &str {
     match get(fields, id) {
         Some(Value::Str(s)) => s.as_str(),
         _ => "",

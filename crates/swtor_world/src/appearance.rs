@@ -182,7 +182,7 @@ fn saber_blade_colour(
         .find(|field| field.id == ITEM_COLOUR)
         .and_then(|field| match field.value {
             Value::Int(value) => Some(value),
-            Value::Enum(value) => Some(value as i64),
+            Value::Enum(value) => Some(value),
             _ => None,
         })?;
     saber_colour(id)

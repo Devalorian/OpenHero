@@ -100,10 +100,10 @@ pub fn profiles_of(bytes: &[u8]) -> Result<Vec<Profile>, String> {
     let mut name: Option<&str> = None;
     for text in &area::texts(section) {
         if text.starts_with('~') {
-            if let Some(name) = name.take() {
-                if let Some(profile) = Profile::read(name, text) {
-                    out.push(profile);
-                }
+            if let Some(name) = name.take()
+                && let Some(profile) = Profile::read(name, text)
+            {
+                out.push(profile);
             }
         } else {
             name = Some(text);
@@ -357,7 +357,7 @@ impl Lamp {
     }
 }
 
-fn prop<'a>(instance: &'a area::Instance, id: u32) -> Option<&'a area::Prop> {
+fn prop(instance: &area::Instance, id: u32) -> Option<&area::Prop> {
     instance
         .props
         .iter()
@@ -377,8 +377,7 @@ pub fn lamps(files: &dyn Files, area_id: &str) -> Result<Vec<Lamp>, String> {
     let base = format!("/resources/world/areas/{area_id}");
     let bytes = files
         .read(&format!("{base}/area.dat"))
-        .ok_or("area.dat is not in the install")?
-        .map_err(|error| error)?;
+        .ok_or("area.dat is not in the install")??;
     let area = area::read_area(&bytes).map_err(|error| error.to_string())?;
     let mut out = Vec::new();
     for room in &area.rooms {
@@ -421,12 +420,13 @@ pub fn ramp(files: &dyn Files, name: &str) -> Result<Vec<[f32; 3]>, String> {
     let path = art_texture(name);
     let bytes = files
         .read(&path)
-        .ok_or_else(|| format!("{path}: not in the install"))?
-        .map_err(|error| error)?;
+        .ok_or_else(|| format!("{path}: not in the install"))??;
     let image = fmt_swtor::dds::read(&bytes)?;
     Ok(image
         .rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .take(image.width as usize)
         .map(|pixel| {
             [
@@ -445,8 +445,7 @@ pub fn environment_faces(files: &dyn Files, name: &str) -> Result<(u32, Vec<u8>)
     let path = art_texture(name);
     let bytes = files
         .read(&path)
-        .ok_or_else(|| format!("{path}: not in the install"))?
-        .map_err(|error| error)?;
+        .ok_or_else(|| format!("{path}: not in the install"))??;
     if fmt_swtor::dds::faces(&bytes)? != 6 {
         return Err(format!("{path}: not a cubemap"));
     }
@@ -473,8 +472,7 @@ pub fn color_cube(files: &dyn Files, name: &str) -> Result<(u32, Vec<u8>), Strin
     let path = art_texture(name);
     let bytes = files
         .read(&path)
-        .ok_or_else(|| format!("{path}: not in the install"))?
-        .map_err(|error| error)?;
+        .ok_or_else(|| format!("{path}: not in the install"))??;
     let vol = fmt_swtor::dds::read_volume(&bytes)?;
     if vol.width != vol.height || vol.width != vol.depth {
         return Err(format!(
@@ -753,7 +751,7 @@ mod tests {
         assert!(!lighting.three_point());
         assert_eq!(lighting.intensity, 1.0);
         assert!(!lighting.shadows, "the ship's profile casts none");
-        assert!(lighting.outdoor == false);
+        assert!(!lighting.outdoor);
         // A polar past 90 is a light below the horizon: no sun in the room.
         assert!(lighting.toward()[2] < -0.99, "{:?}", lighting.toward());
         assert!(lighting.illumination_map.is_some());

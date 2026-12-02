@@ -1902,6 +1902,8 @@ fn reveal_area(
 }
 
 /// and placed as the game places them, with each placement's rotation.
+// Bevy system parameters are resources, not one argument list.
+#[allow(clippy::too_many_arguments)]
 fn show_area(
     mut commands: Commands,
     mut game: ResMut<Game>,
@@ -2808,6 +2810,8 @@ fn setup_base(
     ));
 }
 
+// Bevy system parameters are resources, not one argument list.
+#[allow(clippy::too_many_arguments)]
 fn setup(
     tune: Res<Tuned<Lighting>>,
     mut commands: Commands,
@@ -3208,6 +3212,8 @@ fn animate_materials(
     }
 }
 
+// Bevy system parameters are resources, not one argument list.
+#[allow(clippy::too_many_arguments)]
 fn read_input(
     mut game: ResMut<Game>,
     picker: Option<Res<viewer::chooser::Picker>>,
@@ -3471,6 +3477,9 @@ fn menu_input(
 
 /// Shows the options screen's chosen body at the player's feet and hides
 /// whichever body carried `Body(PLAYER)` before, test model or placeholder.
+// One body swap's job: the record, the two body resources, and the asset
+// collections it fills.
+#[allow(clippy::too_many_arguments)]
 fn switch_test_player(
     commands: &mut Commands,
     players: Option<&mut TestPlayers>,
@@ -3554,6 +3563,8 @@ fn switch_test_player(
 /// starts a second viewer with `OPENHERO_AREA` set and leaves, the way the
 /// options screen starts the bounty hunter's ship. Esc clears the filter, and
 /// quits once there is nothing to clear.
+// Bevy system parameters are resources, not one argument list.
+#[allow(clippy::too_many_arguments)]
 fn picker(
     mut commands: Commands,
     picker: Option<ResMut<viewer::chooser::Picker>>,
@@ -4933,7 +4944,7 @@ fn sync_console_state(
     mut facts: ResMut<console::DumpFacts>,
 ) {
     states.0.insert("world".into(), true);
-    let tick = (g.world.now / sim::TICK) as u64;
+    let tick = g.world.now / sim::TICK;
     world_tick.0 = Some(tick);
     game_clock.0 = Some(g.world.now as f64);
     if facts.wanted() {
@@ -4991,7 +5002,7 @@ fn apply_console_requests(
 
 /// Keeps crash breadcrumbs current with the simulation tick and active screen.
 fn update_crash_breadcrumbs(g: Res<Game>) {
-    let tick = (g.world.now / sim::TICK) as u64;
+    let tick = g.world.now / sim::TICK;
     let screen = if g.menu.open {
         Some("options".to_string())
     } else {

@@ -612,6 +612,17 @@ impl Default for Library {
     }
 }
 
+/// One recolour request: what to paint, the material's own palette settings,
+/// its path, the size cap, the dye and whether this is an eye.
+struct RecolourRequest<'a> {
+    diffuse: &'a Arc<Decoded>,
+    settings: &'a SurfaceRecolour,
+    diffuse_path: &'a str,
+    max_side: u32,
+    dye: Option<Dye>,
+    is_eye: bool,
+}
+
 impl Library {
     /// A library that may decode `budget` texels: a run keeps the default,
     /// a report can project a smaller run.
@@ -797,12 +808,14 @@ impl Library {
                 let diffuse_path = mat::full_path(name);
                 self.recoloured(
                     files,
-                    &diffuse,
-                    settings,
-                    &diffuse_path,
-                    max_side,
-                    dye,
-                    shader == ShaderKind::Eye,
+                    &RecolourRequest {
+                        diffuse: &diffuse,
+                        settings,
+                        diffuse_path: &diffuse_path,
+                        max_side,
+                        dye,
+                        is_eye: shader == ShaderKind::Eye,
+                    },
                 )
             }
             _ => None,
@@ -978,16 +991,15 @@ impl Library {
     /// The diffuse with its material's palette applied, or `None` when one
     /// of the palette's maps is not in the install: a recolouring that
     /// cannot be done is named, never approximated from a missing map.
-    fn recoloured(
-        &mut self,
-        files: &dyn Files,
-        diffuse: &Arc<Decoded>,
-        settings: &SurfaceRecolour,
-        diffuse_path: &str,
-        max_side: u32,
-        dye: Option<Dye>,
-        is_eye: bool,
-    ) -> Option<Arc<Decoded>> {
+    fn recoloured(&mut self, files: &dyn Files, request: &RecolourRequest) -> Option<Arc<Decoded>> {
+        let RecolourRequest {
+            diffuse,
+            settings,
+            diffuse_path,
+            max_side,
+            dye,
+            is_eye,
+        } = *request;
         let key = format!(
             "recolour:{max_side}:{is_eye}:{:?}:{}",
             dye,

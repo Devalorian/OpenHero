@@ -721,7 +721,7 @@ mod tests {
         let mut file = header(4, 4, b"DXT1", 0, [0; 4]);
         file[28..32].copy_from_slice(&2u32.to_le_bytes()); // two mips
         file[112..116].copy_from_slice(&0xfe00u32.to_le_bytes()); // six faces
-        let mut store = |file: &mut Vec<u8>, colour: u16| {
+        let store = |file: &mut Vec<u8>, colour: u16| {
             for _ in 0..2 {
                 file.extend_from_slice(&colour.to_le_bytes());
                 file.extend_from_slice(&colour.to_le_bytes());

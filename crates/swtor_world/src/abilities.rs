@@ -191,7 +191,7 @@ impl Ability {
             None
         };
         let on_gcd = match self.numbers.global_cooldown_seconds {
-            Some(g) if g == 0.0 => false,
+            Some(0.0) => false,
             Some(g) if g > 0.0 => true,
             _ => self.meta.gcd_ms.is_none_or(|ms| ms > 0),
         };

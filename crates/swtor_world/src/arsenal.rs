@@ -121,7 +121,7 @@ impl Practice {
     pub fn energy_pool(&self, now: u64) -> swtor_prep::combat::Pool {
         let [high, mid] = self.energy_steps;
         let [fast, middle, slow] = self.energy_rates;
-        swtor_prep::combat::Pool::new(100_00, 100_00, slow * 100, now)
+        swtor_prep::combat::Pool::new(10_000, 10_000, slow * 100, now)
             .with_steps([(high, fast * 100), (mid, middle * 100)])
     }
 }
@@ -513,8 +513,8 @@ mod tests {
         .unwrap();
         assert_eq!(p.level, 50);
         assert_eq!(p.player_health, 9_000);
-        assert_eq!(p.health(NpcRank::Elite), 2_500_00);
-        assert_eq!(p.health(NpcRank::Standard), 1_000_00);
+        assert_eq!(p.health(NpcRank::Elite), 250_000);
+        assert_eq!(p.health(NpcRank::Standard), 100_000);
         assert_eq!(p.energy_rates, [6, 4, 1]);
         assert!(Practice::parse("helth 5\n").is_err());
         assert!(Practice::parse("level many\n").is_err());
@@ -524,20 +524,20 @@ mod tests {
     #[test]
     fn health_follows_the_rank_ratio_and_rounds_to_five() {
         let p = Practice::default();
-        assert_eq!(p.health(NpcRank::Standard), 40_000_00);
-        assert_eq!(p.health(NpcRank::Strong), 124_000_00);
-        assert_eq!(p.health(NpcRank::Weak), 16_000_00);
+        assert_eq!(p.health(NpcRank::Standard), 4_000_000);
+        assert_eq!(p.health(NpcRank::Strong), 12_400_000);
+        assert_eq!(p.health(NpcRank::Weak), 1_600_000);
         let odd = Practice {
             npc_base_health: 10_473,
             ..Practice::default()
         };
-        assert_eq!(odd.health(NpcRank::Standard), 10_475_00);
+        assert_eq!(odd.health(NpcRank::Standard), 1_047_500);
     }
 
     #[test]
     fn a_trooper_starts_with_full_energy() {
         let pool = Practice::default().energy_pool(0);
-        assert_eq!((pool.current, pool.max), (100_00, 100_00));
+        assert_eq!((pool.current, pool.max), (10_000, 10_000));
         assert_eq!(pool.rate(), 500);
     }
 

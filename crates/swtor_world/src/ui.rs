@@ -429,7 +429,7 @@ pub fn read_names(text: &str) -> Result<Vec<Named>, String> {
 }
 
 /// The name a table gives a picture, if it has one.
-pub fn name_of<'a>(names: &'a [Named], hash: u64) -> Option<&'a str> {
+pub fn name_of(names: &[Named], hash: u64) -> Option<&str> {
     names
         .iter()
         .find(|named| named.hash == hash)

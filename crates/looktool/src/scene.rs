@@ -466,10 +466,12 @@ mod tests {
             rgba: vec![200, 160, 140, 255, 100, 80, 70, 255],
         };
         let tinted = tinted(&map, [136, 115, 108]);
-        // The average was (150, 120, 105), so the scale is about 0.9 and
-        // the dark texel keeps its place below the light one.
-        assert_eq!(tinted.rgba[..4], [181, 153, 144, 255]);
-        assert_eq!(tinted.rgba[4..], [91, 77, 72, 255]);
+        // The average was (150, 120, 105), so the tint is a little darker; it
+        // is measured and applied in linear light, and the dark texel keeps
+        // its place below the light one. The shared crate's tint test holds
+        // the same numbers.
+        assert_eq!(tinted.rgba[..4], [170, 144, 135, 255]);
+        assert_eq!(tinted.rgba[4..], [84, 71, 67, 255]);
         assert_eq!((tinted.width, tinted.height), (2, 1));
     }
 

@@ -308,7 +308,7 @@ fn string_table(
     stb::read(bytes).ok()
 }
 
-fn get<'a>(fields: &'a Fields, id: u64) -> Option<&'a Value> {
+fn get(fields: &Fields, id: u64) -> Option<&Value> {
     fields.fields.iter().find(|f| f.id == id).map(|f| &f.value)
 }
 

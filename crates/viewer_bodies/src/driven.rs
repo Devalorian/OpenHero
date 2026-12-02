@@ -250,8 +250,14 @@ fn arena_role(id: play::AbilityId) -> Option<(Role, bool)> {
 /// (`cb_saber_hilt_strike`). A body plays the first candidate its animation
 /// folder holds that fits its weapon. Filled when an area's abilities are
 /// read.
-static ABILITY_CLIPS: std::sync::Mutex<Option<HashMap<play::AbilityId, Vec<(String, bool)>>>> =
-    std::sync::Mutex::new(None);
+/// One ability's clip candidates: a clip name and whether it plays on the
+/// whole body.
+type AbilityClips = Vec<(String, bool)>;
+
+/// The clip candidates read so far, by ability id.
+type ClipTable = HashMap<play::AbilityId, AbilityClips>;
+
+static ABILITY_CLIPS: std::sync::Mutex<Option<ClipTable>> = std::sync::Mutex::new(None);
 
 /// Records the clips an ability's scripts ask for (see [`ABILITY_CLIPS`]).
 pub fn set_ability_clips(id: play::AbilityId, clips: Vec<(String, bool)>) {

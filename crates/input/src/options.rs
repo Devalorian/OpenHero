@@ -731,8 +731,10 @@ mod tests {
             "tactics"
         );
         let mut p = profiles();
-        let mut menu = Menu::default();
-        menu.cursor = ROWS.iter().position(|r| *r == Row::Loadout).unwrap();
+        let mut menu = Menu {
+            cursor: ROWS.iter().position(|r| *r == Row::Loadout).unwrap(),
+            ..Menu::default()
+        };
         assert_eq!(menu.nav(Nav::Right, &mut p), Outcome::LoadoutChanged);
         assert_eq!(menu.gameplay.loadout_name(), "Trooper");
         assert_eq!(menu.nav(Nav::Right, &mut p), Outcome::LoadoutChanged);

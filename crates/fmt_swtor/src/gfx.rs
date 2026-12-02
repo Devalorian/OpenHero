@@ -684,17 +684,14 @@ fn cuts(
     }
     let root = timeline(&body[header_end..]);
     let mut out = Vec::new();
+    let parts = Parts {
+        shapes: &shapes,
+        sprites: &sprites,
+        regions: &regions,
+        images,
+    };
     for place in root {
-        flatten(
-            &place,
-            Matrix::IDENTITY,
-            &shapes,
-            &sprites,
-            &regions,
-            images,
-            &mut out,
-            0,
-        );
+        flatten(&place, Matrix::IDENTITY, &parts, &mut out, 0);
     }
     (out, symbols)
 }
@@ -784,22 +781,22 @@ fn timeline(bytes: &[u8]) -> Vec<Place> {
     depth_of.into_values().collect()
 }
 
+/// The tables a sprite walk reads: what a character's shape fills, what a
+/// sprite holds, the region a fill tag names, and the pictures themselves.
+struct Parts<'a> {
+    shapes: &'a std::collections::HashMap<u16, Shape>,
+    sprites: &'a std::collections::HashMap<u16, Vec<Place>>,
+    regions: &'a std::collections::HashMap<u16, Region>,
+    images: &'a [Image],
+}
+
 /// Walk one placement down to the pictures it draws.
-fn flatten(
-    place: &Place,
-    parent: Matrix,
-    shapes: &std::collections::HashMap<u16, Shape>,
-    sprites: &std::collections::HashMap<u16, Vec<Place>>,
-    regions: &std::collections::HashMap<u16, Region>,
-    images: &[Image],
-    out: &mut Vec<Cut>,
-    depth: usize,
-) {
+fn flatten(place: &Place, parent: Matrix, parts: &Parts, out: &mut Vec<Cut>, depth: usize) {
     if depth > MAX_NESTING {
         return;
     }
     let matrix = place.matrix.then(&parent);
-    if let Some(shape) = shapes.get(&place.character) {
+    if let Some(shape) = parts.shapes.get(&place.character) {
         for (fill, mapping) in &shape.fills {
             let Some(inverse) = mapping.inverse() else {
                 continue;
@@ -808,7 +805,7 @@ fn flatten(
             // that region on the shape, so the part of the shape the region
             // paints is the part to cut, and the cut lives at the region's
             // own corner in the picture.
-            let resolved = match regions.get(fill) {
+            let resolved = match parts.regions.get(fill) {
                 Some(region) => {
                     // The region's own corner is the matrix's origin, so the
                     // shape-space box it paints starts at zero, not at the
@@ -828,7 +825,8 @@ fn flatten(
                     Some((region.image, local, (region.source.x, region.source.y)))
                 }
                 // A few fills name a picture straight, with no region tag.
-                None => images
+                None => parts
+                    .images
                     .iter()
                     .find(|image| image.id == *fill)
                     .map(|_| (*fill, inverse.rect(shape.bounds), (0.0, 0.0))),
@@ -836,7 +834,7 @@ fn flatten(
             let Some((picture, local, (origin_x, origin_y))) = resolved else {
                 continue;
             };
-            let Some(image) = images.iter().find(|image| image.id == picture) else {
+            let Some(image) = parts.images.iter().find(|image| image.id == picture) else {
                 continue;
             };
             let whole = Twips {
@@ -880,18 +878,9 @@ fn flatten(
             });
         }
     }
-    if let Some(places) = sprites.get(&place.character) {
+    if let Some(places) = parts.sprites.get(&place.character) {
         for inner in places {
-            flatten(
-                inner,
-                matrix,
-                shapes,
-                sprites,
-                regions,
-                images,
-                out,
-                depth + 1,
-            );
+            flatten(inner, matrix, parts, out, depth + 1);
         }
     }
 }
@@ -1058,7 +1047,7 @@ mod tests {
         }
 
         fn align(&mut self) {
-            while self.bits.len() % 8 != 0 {
+            while !self.bits.len().is_multiple_of(8) {
                 self.bits.push(0);
             }
         }

@@ -105,7 +105,7 @@ pub fn mean_radiance(size: u32, faces: &[u8]) -> f32 {
     let mut sum = 0.0f64;
     let mut count = 0.0f64;
     for face in faces.chunks_exact(side * side * 4) {
-        for texel in face.chunks_exact(4).step_by(4) {
+        for texel in face.as_chunks::<4>().0.iter().step_by(4) {
             let red = linear(texel[0]);
             let green = linear(texel[1]);
             let blue = linear(texel[2]);
@@ -330,6 +330,8 @@ pub fn sync_skyscene(
 
 /// Keeps the subtle character rim light oriented opposite the camera's forward
 /// direction so characters in darker rooms retain crisp rim separation.
+// Bevy system parameters are resources, not one argument list.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn update_character_rim(
     focus: Res<LightFocus>,
     studio: Option<Res<StudioLighting>>,
@@ -452,6 +454,8 @@ pub fn shadow_near_lamps(
 /// Tracks which room zone the player stands in and smoothly blends ambient
 /// fill, directional lights, bloom, fog, environment cubemap, 3D colour cube,
 /// and active skyscene room as the player walks between rooms.
+// Bevy system parameters are resources, not one argument list.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn update_room_lighting(
     mut commands: Commands,
     time: Res<Time>,

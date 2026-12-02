@@ -111,13 +111,13 @@ pub struct TestBodyBuilder {
 #[derive(Component)]
 pub struct Spin;
 
+/// A gesture clip and the joints its bones drive.
+type GestureClip = Option<(std::sync::Arc<fmt_swtor::jba::Jba>, Vec<Option<usize>>)>;
+
 /// Lazily loaded cutscene gesture clips keyed by `(animation_folder, action_name)`.
 #[derive(Resource, Default)]
 pub struct GestureCache {
-    pub clips: std::collections::HashMap<
-        (String, String),
-        Option<(std::sync::Arc<fmt_swtor::jba::Jba>, Vec<Option<usize>>)>,
-    >,
+    pub clips: std::collections::HashMap<(String, String), GestureClip>,
 }
 
 /// `OPENHERO_MODEL`: a model's path or 16-hex-digit hash, read from the
@@ -264,6 +264,9 @@ pub struct ClothPiece {
 /// Reads the `.clo` beside a cloth model and binds it to `skeleton`, adding
 /// its particles to the body's joint list. A model that is not cloth, or a
 /// file that cannot be read, leaves the look as it was and says why.
+// One model's cloth job: the model, its reader, the skeleton it binds to, and
+// the lists it fills.
+#[allow(clippy::too_many_arguments)]
 pub fn take_cloth(
     model: &fmt_swtor::gr2::Model,
     path: &str,
@@ -345,6 +348,9 @@ pub fn is_head_part(slot: &str) -> bool {
 /// mesh and attachment models, with the material its index named (decoded
 /// here, never stored). A slot that cannot be read is named in `notes`
 /// rather than dropped.
+// One outfit's job: the install, the record's look, and the asset collections
+// it fills.
+#[allow(clippy::too_many_arguments)]
 pub fn outfit_assets(
     install: &tor_vfs::Install,
     outfit: &viewer::appearance::Outfit,
@@ -478,7 +484,17 @@ pub fn outfit_assets(
                 .and_then(|path| {
                     // Only the head's own skin wears the face's paint.
                     let face_here = (part.slot == "head" && skin_here.is_some()).then_some(face);
-                    library.at_dressed(install, path, dye, skin_here, face_here, materials, images)
+                    library.at_dressed(
+                        install,
+                        path,
+                        viewer::materials::Dress {
+                            dye,
+                            skin: skin_here,
+                            face: face_here,
+                        },
+                        materials,
+                        images,
+                    )
                 })
                 .unwrap_or_else(|| untextured.clone());
             let shader = library.character_shader(&material);
@@ -505,6 +521,9 @@ pub fn outfit_assets(
 /// The pieces of a held weapon, read from the model its equipment item names.
 /// The model's own material gives it the weapon's textures; a material the
 /// install lacks leaves a plain dark metal.
+// One weapon's job: the install, the item's model, and the asset collections
+// it fills.
+#[allow(clippy::too_many_arguments)]
 pub fn weapon_assets(
     install: &tor_vfs::Install,
     path: &str,
@@ -1251,9 +1270,7 @@ pub fn dress_unit(
     let skin = viewer::appearance::skin_colour(install, &appearance);
     let dyes = viewer::appearance::look_dyes(install, &appearance);
     let face = viewer::appearance::face_layers(install, &appearance);
-    let Some(set) = body_set(install, game, sets, clip_names, &outfit.body_type) else {
-        return None;
-    };
+    let set = body_set(install, game, sets, clip_names, &outfit.body_type)?;
     let mut assets = outfit_assets(
         install, &outfit, &set, skin, &dyes, &face, library, meshes, materials, images,
     );
@@ -2532,10 +2549,23 @@ pub fn attach_drivers(
     }
 }
 
+/// A body type's posed skeleton, shared by every body of that type: its
+/// animation set, whether the body speaks, its clips and their weights, and
+/// the joint and cloth-space matrices worked out for it.
+type PosedBody = (
+    *const AnimationSet,
+    bool,
+    [u32; 9],
+    u32,
+    u32,
+    Vec<Transform>,
+    Vec<fmt_swtor::gr2::Mat4>,
+);
+
 /// Pose every skinned piece of a look at the clip clock's own time. The bones
 /// are worked out once a frame and shared, because every piece of a body
 /// hangs from the same skeleton.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn animate_skinned_bodies(
     time: Res<Time>,
     game: Res<Game>,
@@ -2605,15 +2635,7 @@ pub fn animate_skinned_bodies(
     let speaker = face.as_deref().and_then(|face| face.body);
     // Each body type's skeleton is posed once a frame, and once more for the
     // body that speaks; every body of that type shares the pose.
-    let mut posed: Vec<(
-        *const AnimationSet,
-        bool,
-        [u32; 9],
-        u32,
-        u32,
-        Vec<Transform>,
-        Vec<fmt_swtor::gr2::Mat4>,
-    )> = Vec::new();
+    let mut posed: Vec<PosedBody> = Vec::new();
     for (entity, mut body, sim, visibility, transform, global, mut driven) in &mut bodies {
         // A hidden test body waits its turn; posing it would only cost time.
         if matches!(*visibility, Visibility::Hidden) {
@@ -3930,6 +3952,8 @@ pub fn saber_blades(
 
 /// Spawns the bolts the guns fired this frame and moves the ones in flight,
 /// removing each when it reaches its target.
+// Bevy system parameters are resources, not one argument list.
+#[allow(clippy::too_many_arguments)]
 pub fn fly_bolts(
     mut commands: Commands,
     time: Res<Time>,

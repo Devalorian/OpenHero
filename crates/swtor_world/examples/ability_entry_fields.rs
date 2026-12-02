@@ -169,7 +169,7 @@ fn visit(
     let kind = node.kind().to_string();
     if kind == "abl" {
         if let Ok(fields) = node.decode() {
-            facts.insert(node.id, facts_of(&node.name, &fields));
+            facts.insert(node.id, facts_of(node.name, &fields));
         }
         return;
     }
@@ -262,7 +262,7 @@ fn gom_paths(install: &Install) -> Vec<String> {
     paths
 }
 
-fn get<'a>(fields: &'a Fields, id: u64) -> Option<&'a Value> {
+fn get(fields: &Fields, id: u64) -> Option<&Value> {
     fields.fields.iter().find(|f| f.id == id).map(|f| &f.value)
 }
 

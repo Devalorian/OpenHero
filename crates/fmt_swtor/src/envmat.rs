@@ -174,12 +174,14 @@ fn read_four(text: &str) -> Option<[String; 4]> {
 fn decode(bytes: &[u8]) -> Result<String, MatError> {
     if bytes.starts_with(&[0xff, 0xfe]) {
         let body = &bytes[2..];
-        if body.len() % 2 != 0 {
+        if !body.len().is_multiple_of(2) {
             return Err(MatError("a UTF-16 file has an odd length".into()));
         }
         let units: Vec<u16> = body
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|unit| u16::from_le_bytes(*unit))
             .collect();
         return String::from_utf16(&units)
             .map_err(|_| MatError("a UTF-16 file is not valid text".into()));

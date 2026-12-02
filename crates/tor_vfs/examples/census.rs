@@ -124,13 +124,13 @@ fn main() {
     let mut by_count: Vec<_> = kinds.iter().collect();
     by_count.sort_by_key(|(_, k)| std::cmp::Reverse(k.count));
     println!(
-        "{:>9}  {:>14}  {:>9}  {:>5}  {:>17}  {}",
-        "count", "bytes", "min..max", "comp", "hex", "label"
+        "{:>9}  {:>14}  {:>9}  {:>5}  {:>17}  label",
+        "count", "bytes", "min..max", "comp", "hex"
     );
     for (label, k) in &by_count {
         println!(
-            "{:>9}  {:>14}  {:>4}..{:<4}  {:>5}  {}  {}",
-            k.count, k.bytes, k.min, k.max, k.compressed, label, ""
+            "{:>9}  {:>14}  {:>4}..{:<4}  {:>5}  {label}  ",
+            k.count, k.bytes, k.min, k.max, k.compressed
         );
     }
 
