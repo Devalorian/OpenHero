@@ -16,3 +16,4 @@ RangeFireRapid cb_rifle_burst
 RifleButt cb_rifle_attack_1
 RoundhouseKick cb_saber_kick_attack_right_1
 BladeBarrageStart cb_saber_blade_barrage_start_01
+Deflect cb_saber_deflect_high_right_1

@@ -255,6 +255,10 @@ pub const ACTION_BECOME_STEALTHED: i64 = 29;
 /// `effAction_AbsorbDamage`: a shield that soaks damage; float 5 holds
 /// its amount (swtor-dx12-emu `SelfAbilityRules.kt`).
 pub const ACTION_ABSORB_DAMAGE: i64 = 30;
+/// `effAction_TeleportToTarget` and `effAction_BallisticToTarget`: the
+/// caster goes to its target (swtor-dx12-emu GomEnums names).
+pub const ACTION_TELEPORT_TO_TARGET: i64 = 20;
+pub const ACTION_BALLISTIC_TO_TARGET: i64 = 51;
 /// The stats a stat modifier (action 2, int 6) names, from swtor-dx12-emu's
 /// `PlayerMitigation.kt`: kinetic, energy, elemental and internal damage
 /// reduction, then melee and ranged defence.
@@ -415,6 +419,8 @@ pub struct EffectMeta {
     pub stat_mods: Vec<(i64, f32)>,
     /// The amount its damage absorb (action 30, float 5) holds.
     pub absorb: Option<f32>,
+    /// Whether it sends the caster to its target (action 20 or 51).
+    pub to_target: bool,
 }
 
 /// Every action in a decoded object (an ability's rank), in order, whichever
@@ -626,6 +632,7 @@ pub fn effect_meta(fields: &[Field]) -> EffectMeta {
         match action.kind {
             ACTION_STUN => meta.has_stun = true,
             ACTION_BECOME_STEALTHED => meta.has_stealth = true,
+            ACTION_TELEPORT_TO_TARGET | ACTION_BALLISTIC_TO_TARGET => meta.to_target = true,
             ACTION_STAT_MODIFIER => {
                 if let (Some(stat), Some(value)) =
                     (action.int(PARAM_STAT_ID), action.float(PARAM_AMOUNT))

@@ -384,8 +384,9 @@ pub fn stow_socket(weapon: Weapon, off_hand: bool) -> Option<&'static str> {
 }
 
 /// The name shared by a basic attack's numbered variants, when `name` is
-/// one: a plain swing (`cb_saber_attack_right_3`) or a plain shot
-/// (`cb_rifle_fire_2`). The game holds 8 saber swings and 3 rifle shots.
+/// one: a plain swing (`cb_saber_attack_right_3`), a plain shot
+/// (`cb_rifle_fire_2`) or a high deflect (`cb_saber_deflect_high_right_2`).
+/// The game holds 8 saber swings, 3 rifle shots and 4 high deflects.
 /// Special moves (`cb_saber_sp2_attack_right_12`) are each their own move,
 /// so they give nothing.
 pub fn variant_family(name: &str) -> Option<&str> {
@@ -395,7 +396,7 @@ pub fn variant_family(name: &str) -> Option<&str> {
     }
     let rest = stem.strip_prefix("cb_")?;
     let (weapon, kind) = rest.split_once('_')?;
-    let plain = matches!(kind, "attack_right" | "fire");
+    let plain = matches!(kind, "attack_right" | "fire" | "deflect_high_right");
     (plain && !weapon.is_empty()).then_some(&name[..stem.len() + 1])
 }
 
@@ -412,11 +413,17 @@ fn vary(
     let Some(family) = variant_family(&name) else {
         return (name, length);
     };
-    let variants: Vec<(String, f32)> = (1..=12)
-        .map(|n| format!("{family}{n}"))
-        .filter(|n| Some(n) != last.as_ref())
-        .filter_map(|n| lengths(&n).map(|l| (n, l)))
-        .collect();
+    // The variants are numbered from 1 with no gaps, so the first number
+    // the folder lacks ends the search (and asks the bank for no clip that
+    // is not there).
+    let mut variants: Vec<(String, f32)> = vec![];
+    for n in 1..=12 {
+        let clip = format!("{family}{n}");
+        let Some(l) = lengths(&clip) else { break };
+        if Some(&clip) != last.as_ref() {
+            variants.push((clip, l));
+        }
+    }
     if variants.is_empty() {
         return (name, length);
     }
@@ -490,6 +497,10 @@ mod tests {
     fn only_plain_swings_and_shots_have_variants() {
         assert_eq!(variant_family("cb_saber_attack_right_3"), Some("cb_saber_attack_right_"));
         assert_eq!(variant_family("cb_rifle_fire_1"), Some("cb_rifle_fire_"));
+        assert_eq!(
+            variant_family("cb_saber_deflect_high_right_1"),
+            Some("cb_saber_deflect_high_right_")
+        );
         assert_eq!(variant_family("cb_saber_sp2_attack_right_12"), None);
         assert_eq!(variant_family("cb_rifle_fire_big_1"), None);
         assert_eq!(variant_family("cb_saber_hilt_strike"), None);

@@ -130,6 +130,34 @@ pub struct AbilityDef {
     /// A guard it puts on its user when used (a defensive cooldown such as
     /// Saber Ward or Reactive Shield).
     pub guard: Option<Guard>,
+    /// The user leaps to its target when it lands (Force Leap).
+    pub leap: bool,
+}
+
+/// How long a leap takes, in ms. This is our choice ([verify]).
+pub const LEAP_MS: Ms = 500;
+/// How far short of its target a leap stops, in cm.
+pub const LEAP_STOP_CM: i32 = 150;
+
+/// A leap under way: from where, to where, and when it started and ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Leap {
+    pub from: [i32; 3],
+    pub to: [i32; 3],
+    pub start: Ms,
+    pub end: Ms,
+}
+
+impl Leap {
+    /// Where the leaper is at `now`: a straight line, eased in and out.
+    pub fn at(&self, now: Ms) -> [i32; 3] {
+        let span = self.end.saturating_sub(self.start).max(1) as f32;
+        let t = (now.saturating_sub(self.start) as f32 / span).clamp(0.0, 1.0);
+        let t = t * t * (3.0 - 2.0 * t);
+        std::array::from_fn(|i| {
+            self.from[i] + ((self.to[i] - self.from[i]) as f32 * t).round() as i32
+        })
+    }
 }
 
 /// A defensive buff on its user: more defence and less damage taken, for a
@@ -167,6 +195,7 @@ impl AbilityDef {
             stun: 0,
             slow: None,
             guard: None,
+            leap: false,
         }
     }
 
@@ -206,6 +235,8 @@ pub struct Unit {
     pub slowed: (u32, Ms),
     /// A guard on the unit, and when it ends.
     pub guarded: Option<(Guard, Ms)>,
+    /// A leap under way. The unit does not move by itself until it lands.
+    pub leaping: Option<Leap>,
     /// How an enemy decides what to do (`ai`); `None` for players.
     pub brain: Option<ai::Brain>,
     /// Accuracy, defence, criticals, shields, armour (`resolve`).
@@ -231,6 +262,7 @@ impl Unit {
             stunned_until: 0,
             slowed: (100, 0),
             guarded: None,
+            leaping: None,
             brain: None,
             stats: if hostile {
                 Stats::STANDARD_ENEMY
@@ -435,6 +467,16 @@ impl World {
         for (who, intent) in intents {
             self.apply(*who, intent);
         }
+        // Leaps carry their units along.
+        let now = self.now;
+        for u in &mut self.units {
+            if let Some(leap) = u.leaping {
+                u.position = leap.at(now);
+                if now >= leap.end {
+                    u.leaping = None;
+                }
+            }
+        }
         // Then every enemy, in a fixed order, through the same rules.
         ai::act(self);
         let now = self.now;
@@ -536,6 +578,7 @@ impl World {
             && (dx, dy) != (0, 0)
             && u.alive()
             && !u.staggered(now)
+            && u.leaping.is_none()
         {
             u.position[0] += dx;
             u.position[1] += dy;
@@ -790,6 +833,29 @@ impl World {
             }
             return;
         };
+        // A leap carries the user to just short of its target.
+        if def.leap
+            && let (Some(from), Some(to)) = (
+                self.unit(by).map(|u| u.position),
+                self.unit(t).map(|u| u.position),
+            )
+        {
+            let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+            let length = isqrt(d.iter().map(|v| (*v as i64).pow(2)).sum::<i64>()) as i32;
+            if length > LEAP_STOP_CM {
+                let keep = length - LEAP_STOP_CM;
+                let end: [i32; 3] =
+                    std::array::from_fn(|i| from[i] + (d[i] as i64 * keep as i64 / length as i64) as i32);
+                if let Some(u) = self.unit_mut(by) {
+                    u.leaping = Some(Leap {
+                        from,
+                        to: end,
+                        start: now,
+                        end: now + LEAP_MS,
+                    });
+                }
+            }
+        }
         // An interrupt breaks an interruptible cast and locks that ability.
         if def.interrupts > 0
             && let Some(CastEvent::Broken { ability, .. }) = self
@@ -1035,6 +1101,7 @@ impl World {
             eat(u.staggered_until as i64);
             eat(u.stunned_until as i64);
             eat(i64::from(u.slowed.0) ^ (u.slowed.1 as i64));
+            eat(u.leaping.map_or(-1, |l| (l.end as i64) ^ i64::from(l.to[0]) ^ i64::from(l.to[1])));
             eat(u.guarded.map_or(-1, |(g, until)| {
                 (until as i64) ^ i64::from(g.defence) ^ (i64::from(g.weapon_cut) << 16)
             }));

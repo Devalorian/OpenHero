@@ -894,6 +894,9 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
                 if let Some((what, amount)) = a.cost() {
                     extra.push_str(&format!(", costs {amount} {what}"));
                 }
+                if a.controls.to_target {
+                    extra.push_str(", goes to its target");
+                }
                 if let Some(g) = a.controls.guard {
                     extra.push_str(&format!(
                         ", guards {:.1} s (defence +{}, weapon damage -{}, Force and tech damage -{}, absorb {})",

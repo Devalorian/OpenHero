@@ -104,6 +104,8 @@ pub struct Controls {
     pub slow: Option<(u32, u32)>,
     /// A self buff's defence and damage reduction, while it lasts.
     pub guard: Option<Guard>,
+    /// The caster goes to its target (a leap or a charge).
+    pub to_target: bool,
 }
 
 /// The scripts an effect's appearance actions name (action 3, string 8), in
@@ -168,6 +170,7 @@ impl Ability {
             self.damage.extend(effects.damage);
             self.heal.extend(effects.heal);
             let meta = known::effect_meta(&fields.fields);
+            self.controls.to_target |= meta.to_target;
             for name in appearance_scripts(&fields.fields) {
                 if !self.scripts.contains(&name) {
                     self.scripts.push(name);

@@ -248,6 +248,13 @@ rotation leaves them to the player. Passives (`ablIsPassive`) never go on
 the bar. A heal used with an enemy or nothing targeted heals its caster, as
 in SWTOR.
 
+Force Leap carries its user to the target. Its effect record holds a
+go-to-target action (action 20 or 51), and the sim moves the user along a
+straight line to 1.5 metres short of the target over half a second, eased
+in and out. The user cannot move by itself during the leap. The half
+second is our choice. Ravage's Deflect plays one of the saber's 4 high
+deflect clips at random.
+
 The practice foes stand in pairs, and both foes in a pair join the fight
 together. The pairs stand about 15 metres apart where the floor has room,
 so the player can take one pair at a time.

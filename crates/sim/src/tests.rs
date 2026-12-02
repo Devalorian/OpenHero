@@ -732,6 +732,23 @@ fn a_heal_reaches_an_ally_but_not_an_enemy() {
 }
 
 #[test]
+fn a_leap_carries_its_user_to_the_target() {
+    let mut w = world();
+    let mut leap = AbilityDef::instant(ability("t.leap"), 100, 3_000);
+    leap.leap = true;
+    w.abilities.push(leap);
+    w.unit_mut(FOE).unwrap().position = [0, 2_000, 0];
+    use_(&mut w, "t.leap");
+    assert!(w.unit(ME).unwrap().leaping.is_some());
+    // Moving does nothing while in the air.
+    w.move_by(ME, 50, 0);
+    run(&mut w, LEAP_MS + TICK);
+    let me = w.unit(ME).unwrap();
+    assert!(me.leaping.is_none());
+    assert_eq!(me.position, [0, 2_000 - LEAP_STOP_CM, 0]);
+}
+
+#[test]
 fn a_guard_adds_defence_and_cuts_damage_until_it_ends() {
     let mut w = world();
     let mut ward = AbilityDef::instant(ability("t.ward"), 0, 0);

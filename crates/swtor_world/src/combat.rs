@@ -465,6 +465,7 @@ pub fn definition(
         .map(|(percent, ms)| (percent, u64::from(ms)));
     def.interruptible = shape.interruptible && shape.activation.is_some();
     def.guard = a.controls.guard.and_then(sim_guard);
+    def.leap = a.controls.to_target;
     if a.meta.action_point_gain > 0.0 {
         def.builds = (a.meta.action_point_gain * 100.0).round() as Centi;
     }
