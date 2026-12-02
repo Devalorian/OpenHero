@@ -1,0 +1,3809 @@
+//! Character bodies for the OpenHero program: the models, outfits, heads and
+//! weapons a character is dressed in, and how those bodies are animated.
+//!
+//! A unit is dressed from its appearance into a skinned body. The body plays
+//! idle and walking clips, blends the gaits by speed and direction, turns
+//! its spine and head toward what it looks at, plays cutscene gestures and
+//! moves its face to the voice line being spoken. The `driven` module plays
+//! the action clips that combat asks for, such as attacks, hits, blocks and
+//! deaths, and keeps lightsaber blades and stowed weapons in place.
+//!
+//! The program still orders these systems inside its own update chain,
+//! because they run between its camera, its weapons and its voice lines.
+//! [`BodiesPlugin`] adds the resources the bodies need.
+
+pub mod driven;
+
+use bevy::light::NotShadowCaster;
+use bevy::prelude::*;
+use play::EntityId;
+use play::camera::Mode;
+use play::targeting;
+use viewer::tune::Tunable;
+use viewer::*;
+
+
+/// The name the options screen shows for the character made in the
+/// character creator.
+pub const CREATED_LABEL: &str = "Your character";
+
+/// Adds the resources the body systems read and write.
+pub struct BodiesPlugin;
+
+impl Plugin for BodiesPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(LookPreview::from_env())
+            .init_resource::<driven::ClipBank>()
+            .init_resource::<driven::Asks>()
+            .init_resource::<driven::PlayerLocked>()
+            .init_resource::<driven::Bolts>()
+            .init_resource::<ClipClock>()
+            .init_resource::<GestureCache>();
+    }
+}
+
+#[derive(Component)]
+pub struct AreaNpc;
+
+/// Default dressed player character when `OPENHERO_PLAYER` is not set and
+/// the character creator has not saved a character yet.
+pub const DEFAULT_PLAYER_MODEL: &str = "npc.companion.sith_warrior.vette";
+
+/// The test bodies the options screen can put the player in. Each is built
+/// once when an area loads, and the screen shows one at a time.
+/// The Foundry's Jedi Knight is there for the animation driver: the record
+/// carries a lightsaber, so the saber stance and attacks can be seen.
+pub const TEST_PLAYERS: [(&str, &str); 5] = [
+    ("Vette", "npc.companion.sith_warrior.vette"),
+    ("Kira Carsen", "npc.companion.jedi_knight.kira_carsen"),
+    ("Doc", "npc.companion.jedi_knight.doc"),
+    ("Scourge", "npc.companion.jedi_knight.scourge"),
+    (
+        "Foundry Jedi Knight",
+        "npc.location.flashpoint.imperial.revan.enemy.foundry_jedi_knight",
+    ),
+];
+
+pub struct TestSlot {
+    pub label: String,
+    pub record: String,
+    pub body: Option<Entity>,
+}
+
+/// What a test body is built from when the options screen first asks for it.
+/// The catalog and the animation caches stay, so a later pick does not read
+/// the install again.
+#[derive(Resource)]
+pub struct TestBodyBuilder {
+    pub catalog: viewer::talk::PrototypeCatalog,
+    pub sets: std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    pub clip_names: Option<String>,
+    pub library: viewer::materials::Library,
+}
+
+/// A game model on show, turning slowly.
+#[derive(Component)]
+pub struct Spin;
+
+/// Lazily loaded cutscene gesture clips keyed by `(animation_folder, action_name)`.
+#[derive(Resource, Default)]
+pub struct GestureCache {
+    pub clips: std::collections::HashMap<
+        (String, String),
+        Option<(std::sync::Arc<fmt_swtor::jba::Jba>, Vec<Option<usize>>)>,
+    >,
+}
+
+/// `OPENHERO_MODEL`: a model's path or 16-hex-digit hash, read from the
+/// install (`OPENHERO_GAME_DIR`) and shown on a stand, drawn with a checker
+/// texture so bad texture coordinates show. Nothing is stored.
+pub fn show_model(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let Ok(spec) = std::env::var("OPENHERO_MODEL") else {
+        return;
+    };
+    match load_model(&spec) {
+        Err(e) => game.log.push(format!("model {spec}: {e}")),
+        Ok(model) => {
+            use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+            let parts = viewer::model::meshes(&model);
+            let verts: usize = model.meshes.iter().map(|m| m.vertices.len()).sum();
+            let tris: usize = model.meshes.iter().map(|m| m.indices.len() / 3).sum();
+            game.log.push(format!(
+                "model {spec}: {} meshes, {verts} vertices, {tris} triangles, materials {:?}",
+                parts.len(),
+                model.materials
+            ));
+            let size = 256;
+            let checker = images.add(Image::new(
+                Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                viewer::model::checker(size, 16),
+                TextureFormat::Rgba8UnormSrgb,
+                bevy::asset::RenderAssetUsages::default(),
+            ));
+            let material = materials.add(StandardMaterial {
+                base_color_texture: Some(checker),
+                perceptual_roughness: 0.6,
+                ..default()
+            });
+            // A stand beside the start, the model at chest height above it.
+            let at = to_bevy([250, 250, 0]);
+            commands.spawn((
+                Mesh3d(meshes.add(Cylinder::new(0.4, 1.0))),
+                MeshMaterial3d(materials.add(Color::srgb(0.3, 0.3, 0.32))),
+                Transform::from_translation(at + Vec3::Y * 0.5),
+            ));
+            commands
+                .spawn((
+                    Transform::from_translation(at + Vec3::Y * 1.4),
+                    Visibility::Inherited,
+                    Spin,
+                ))
+                .with_children(|c| {
+                    for (_, mesh) in parts {
+                        c.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material.clone())));
+                    }
+                });
+        }
+    }
+}
+
+/// A resolved head's meshes and material, ready to attach to a body.
+pub struct HeadAssets {
+    pub meshes: Vec<Handle<Mesh>>,
+    pub material: Handle<StandardMaterial>,
+}
+
+/// The file name of an install path, for a log line.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// One assembled slot ready to draw: its meshes, each with the material
+/// its own group draws with.
+pub struct OutfitPart {
+    pub slot: String,
+    pub pieces: Vec<OutfitPiece>,
+    /// For a held weapon: what kind it is, read from its model's file name.
+    pub weapon: Option<swtor_world::clipset::Weapon>,
+    /// For a gun: its `fx_muzzle` point under the hand bone, in metres.
+    pub muzzle: Option<Vec3>,
+}
+
+/// One mesh of a slot before its material is chosen: the Bevy mesh, its
+/// skin, and the model's material group its faces belong to.
+pub struct PieceMesh {
+    pub mesh: Handle<Mesh>,
+    /// `None` for a piece no vertex of which is weighted. It is drawn as the
+    /// file has it, on the joint its slot names.
+    pub skin: Option<viewer::model::Skin>,
+    pub group: Option<u32>,
+}
+
+/// One mesh of a slot, ready to draw.
+pub struct OutfitPiece {
+    /// For a lightsaber blade: the hilt's emitter and the way the blade
+    /// points, under the weapon joint, so the blade can grow out of the hilt.
+    pub blade: Option<(Vec3, Vec3)>,
+    pub mesh: Handle<Mesh>,
+    /// `None` for a piece no vertex of which is weighted. It is drawn as the
+    /// file has it, on the joint its slot names.
+    pub skin: Option<viewer::model::Skin>,
+    pub material: Handle<StandardMaterial>,
+    pub is_eye: bool,
+    /// Where the piece sits under its joint. A weapon turns onto the body's
+    /// barrel axis; a blade sits at the hilt's emitter.
+    pub transform: Transform,
+}
+
+/// The slots the game paints with a character's own skin colour. A head's
+/// colour map is painted in one neutral tone and the game puts the chosen
+/// skin over it; so are the bare hands.
+pub const SKIN_SLOTS: [&str; 2] = ["head", "hand"];
+
+/// The slots a look draws a held weapon from, when its record names one.
+/// `mainhand` and `offhand` are a look's own slots; `ranged` is the gun an
+/// equipment list names, which also hangs from the right hand.
+pub const WEAPON_SLOTS: [&str; 3] = ["mainhand", "offhand", "ranged"];
+
+/// A whole look read from the install, and the slots that could not be
+/// read, named rather than dropped.
+pub struct OutfitAssets {
+    pub parts: Vec<OutfitPart>,
+    pub notes: Vec<String>,
+    /// Each cloth model's particles, bound to the skeleton.
+    pub cloth: Vec<ClothPiece>,
+    /// The rest place of every cloth joint, appended after the skeleton's.
+    pub cloth_rests: Vec<[f32; 3]>,
+}
+
+/// A cloth model's particles and the joint each one was given in the body's
+/// joint list. A name two models share keeps one joint.
+pub struct ClothPiece {
+    pub joints: Vec<usize>,
+    pub cloth: swtor_world::cloth::Cloth,
+}
+
+/// Reads the `.clo` beside a cloth model and binds it to `skeleton`, adding
+/// its particles to the body's joint list. A model that is not cloth, or a
+/// file that cannot be read, leaves the look as it was and says why.
+pub fn take_cloth(
+    model: &fmt_swtor::gr2::Model,
+    path: &str,
+    read: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    skeleton: &fmt_swtor::gr2::Model,
+    joints_at: &mut std::collections::HashMap<String, usize>,
+    rests: &mut Vec<[f32; 3]>,
+    pieces: &mut Vec<ClothPiece>,
+    notes: &mut Vec<String>,
+) {
+    if model.kind != fmt_swtor::gr2::Kind::Cloth {
+        return;
+    }
+    let Some(clo_path) = path
+        .strip_suffix(".gr2")
+        .or_else(|| path.strip_suffix(".GR2"))
+        .map(|stem| format!("{stem}.clo"))
+    else {
+        notes.push(format!("{path}: a cloth model with no .clo path"));
+        return;
+    };
+    let bytes = match read(&clo_path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            notes.push(format!("{clo_path}: {e}"));
+            return;
+        }
+    };
+    let file = match fmt_swtor::clo::read(&bytes) {
+        Ok(file) => file,
+        Err(e) => {
+            notes.push(format!("{clo_path}: {e}"));
+            return;
+        }
+    };
+    let bound = match swtor_world::cloth::bind(&file, skeleton) {
+        Ok(bound) => bound,
+        Err(e) => {
+            notes.push(format!("{clo_path}: {e}"));
+            return;
+        }
+    };
+    let mut joints = Vec::with_capacity(bound.bones.len());
+    for bone in &bound.bones {
+        if let Some(&at) = joints_at.get(&bone.name) {
+            joints.push(at);
+            continue;
+        }
+        let at = skeleton.skeleton.len() + rests.len();
+        joints_at.insert(bone.name.clone(), at);
+        rests.push(bone.rest);
+        joints.push(at);
+    }
+    pieces.push(ClothPiece {
+        joints,
+        cloth: bound,
+    });
+}
+
+/// Whether a slot's parts belong on the skeleton's head joint: the head, the
+/// helmet or mask over it, the hair, and the paint on it. Everything else is
+/// authored around the body's origin.
+pub fn is_head_part(slot: &str) -> bool {
+    matches!(
+        slot,
+        "head"
+            | "face"
+            | "facehair"
+            | "cybernetics"
+            | "hair"
+            | "eyes"
+            | "eyecolor"
+            | "facepaint"
+            | "complexion"
+    )
+}
+
+/// Every part of `outfit` read from the player's install: each slot's own
+/// mesh and attachment models, with the material its index named (decoded
+/// here, never stored). A slot that cannot be read is named in `notes`
+/// rather than dropped.
+pub fn outfit_assets(
+    install: &tor_vfs::Install,
+    outfit: &viewer::appearance::Outfit,
+    set: &AnimationSet,
+    skin: Option<[u8; 3]>,
+    dyes: &std::collections::HashMap<String, viewer::materials::Dye>,
+    face: &viewer::materials::FaceLayers,
+    library: &mut viewer::materials::Library,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> OutfitAssets {
+    let read = |path: &str| -> Result<Vec<u8>, String> {
+        install
+            .read(path)
+            .ok_or_else(|| format!("{} is not in the install", file_name(path)))?
+            .map(|bytes| bytes.to_vec())
+            .map_err(|e| e.to_string())
+    };
+    let untextured = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.62, 0.5, 0.44),
+        perceptual_roughness: 0.75,
+        ..default()
+    });
+    let mut assets = OutfitAssets {
+        parts: vec![],
+        notes: vec![],
+        cloth: vec![],
+        cloth_rests: vec![],
+    };
+    let mut cloth_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for part in &outfit.parts {
+        // An implant, and some beards, are only their attachments: their
+        // part has no base model of its own.
+        let mut shapes = if part.mesh.is_empty() {
+            vec![]
+        } else {
+            let model = match read(&part.mesh)
+                .and_then(|bytes| fmt_swtor::gr2::read(&bytes).map_err(|e| e.to_string()))
+            {
+                Ok(model) => model,
+                Err(e) => {
+                    assets.notes.push(format!("{}: {e}", part.slot));
+                    continue;
+                }
+            };
+            take_cloth(
+                &model,
+                &part.mesh,
+                &read,
+                &set.skeleton,
+                &mut cloth_at,
+                &mut assets.cloth_rests,
+                &mut assets.cloth,
+                &mut assets.notes,
+            );
+            skinned_pieces(&model, set, meshes, &cloth_at)
+        };
+        for attachment in &part.attachments {
+            let Ok(bytes) = read(attachment) else {
+                continue;
+            };
+            let Ok(model) = fmt_swtor::gr2::read(&bytes) else {
+                continue;
+            };
+            take_cloth(
+                &model,
+                attachment,
+                &read,
+                &set.skeleton,
+                &mut cloth_at,
+                &mut assets.cloth_rests,
+                &mut assets.cloth,
+                &mut assets.notes,
+            );
+            shapes.extend(skinned_pieces(&model, set, meshes, &cloth_at));
+        }
+        if shapes.is_empty() {
+            assets.notes.push(format!(
+                "{}: {} has no meshes",
+                part.slot,
+                file_name(&part.mesh)
+            ));
+            continue;
+        }
+        // A record's garment slot names two dye hues, and a head and bare
+        // hand take the character's own skin. Both are read the way the look
+        // tool reads them, so an NPC here wears the colours the look tool
+        // previews.
+        let part_dye = if part.slot == "hair" {
+            None
+        } else {
+            dyes.get(&part.slot).copied()
+        };
+        let eye_dye = dyes.get("eyes").copied();
+        let part_skin = if part.slot == "hair" {
+            // The hair colour paints the hair's map the way skin paints a head's.
+            dyes.get("hair").map(|dye| dye.0)
+        } else {
+            skin.filter(|_| SKIN_SLOTS.contains(&part.slot.as_str()))
+        };
+        let mut pieces = Vec::with_capacity(shapes.len());
+        for shape in shapes {
+            // A model's groups do not all draw alike: a head's eyeballs are
+            // its second group, and its index swaps the eye material in.
+            let path = viewer::appearance::chosen_material(
+                shape.group,
+                &part.overrides,
+                part.material.as_deref(),
+            );
+            // The skin paints the character's own skin map, not a material
+            // the index swaps in: a head's eyes keep their eye texture.
+            let skin_here = if path == part.material.as_deref() {
+                part_skin
+            } else {
+                None
+            };
+            // A head's eyeball group takes the record's eye colour.
+            let is_eye = part.slot == "head" && path != part.material.as_deref();
+            let dye = if is_eye { eye_dye } else { part_dye };
+            let material = path
+                .and_then(|path| {
+                    // Only the head's own skin wears the face's paint.
+                    let face_here = (part.slot == "head" && skin_here.is_some()).then_some(face);
+                    library.at_dressed(install, path, dye, skin_here, face_here, materials, images)
+                })
+                .unwrap_or_else(|| untextured.clone());
+            pieces.push(OutfitPiece {
+                blade: None,
+                mesh: shape.mesh,
+                skin: shape.skin,
+                material,
+                is_eye,
+                transform: Transform::default(),
+            });
+        }
+        assets.parts.push(OutfitPart {
+            weapon: None,
+            muzzle: None,
+            slot: part.slot.clone(),
+            pieces,
+        });
+    }
+    assets
+}
+
+/// The pieces of a held weapon, read from the model its equipment item names.
+/// The model's own material gives it the weapon's textures; a material the
+/// install lacks leaves a plain dark metal.
+pub fn weapon_assets(
+    install: &tor_vfs::Install,
+    path: &str,
+    slot: &str,
+    blade: Option<[f32; 3]>,
+    library: &mut viewer::materials::Library,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> Option<OutfitPart> {
+    let bytes = install.read(path)?.ok()?;
+    let model = fmt_swtor::gr2::read(&bytes).ok()?;
+    let material = model
+        .materials
+        .first()
+        .and_then(|name| fmt_swtor::mat::install_path(name))
+        .and_then(|path| library.at(install, &path, materials, images))
+        .unwrap_or_else(|| {
+            materials.add(StandardMaterial {
+                base_color: Color::srgb(0.16, 0.16, 0.18),
+                metallic: 0.7,
+                perceptual_roughness: 0.4,
+                ..default()
+            })
+        });
+    // A weapon's model is authored in its hand bone's own frame, so it hangs
+    // from `RightWeapon` (or `LeftWeapon`, or a stowing socket) with no turn
+    // of its own. Checked by eye on a lightsaber, which holds its hilt
+    // upright through both fists in the Jedi Knight's guard and hangs
+    // straight down at the hip, and on a rifle, which aims forward from the
+    // shoulder. SWTOR-Model-Viewer's converter reaches the same grip (see
+    // docs/REFERENCES.md). An earlier quarter turn for sabers laid the blade
+    // flat.
+    //
+    // `OPENHERO_WEAPON_TURN` / `OPENHERO_GUN_TURN` ("x y z" degrees, applied
+    // in that order) give melee and ranged weapons a turn, for checking a
+    // grip against the game.
+    let turn = Quat::IDENTITY;
+    let var = if slot == "ranged" {
+        "OPENHERO_GUN_TURN"
+    } else {
+        "OPENHERO_WEAPON_TURN"
+    };
+    let turn = std::env::var(var)
+        .ok()
+        .and_then(|v| {
+            let d: Vec<f32> = v
+                .split_whitespace()
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            (d.len() == 3).then(|| {
+                Quat::from_euler(
+                    EulerRot::ZYX,
+                    d[2].to_radians(),
+                    d[1].to_radians(),
+                    d[0].to_radians(),
+                )
+            })
+        })
+        .unwrap_or(turn);
+    let mut pieces: Vec<OutfitPiece> = viewer::model::meshes(&model)
+        .into_iter()
+        .map(|(_, mesh)| OutfitPiece {
+            blade: None,
+            mesh: meshes.add(mesh),
+            skin: None,
+            material: material.clone(),
+            is_eye: false,
+            transform: Transform::from_rotation(turn),
+        })
+        .collect();
+    // A lightsaber's blade is built by the game, not stored in the hilt. It
+    // grows from each `fx_saber` emitter along the emitter's local -Y.
+    if let Some(colour) = blade {
+        let glow = materials.add(StandardMaterial {
+            base_color: Color::srgb(colour[0], colour[1], colour[2]),
+            emissive: LinearRgba::rgb(colour[0] * 4.0, colour[1] * 4.0, colour[2] * 4.0),
+            unlit: true,
+            ..default()
+        });
+        let blade_mesh = meshes.add(Mesh::from(Cylinder::new(0.012, 1.0)));
+        for attachment in &model.attachments {
+            if attachment.name != "fx_saber" && !attachment.name.starts_with("fx_saber_") {
+                continue;
+            }
+            // The attachment matrix is flat and row-major. A saber's blade
+            // runs from its `fx_saber` emitter toward the matching `fx_clash`
+            // point, which settles the direction at both ends of a dualsaber.
+            let matrix = attachment.matrix;
+            let from = Vec3::new(matrix[12], matrix[13], matrix[14]);
+            let suffix = attachment.name.strip_prefix("fx_saber").unwrap_or("");
+            let clash = format!("fx_clash{suffix}");
+            let axis = model
+                .attachments
+                .iter()
+                .find(|other| other.name == clash)
+                .map(|other| Vec3::new(other.matrix[12], other.matrix[13], other.matrix[14]) - from)
+                .unwrap_or_else(|| -Vec3::new(matrix[1], matrix[5], matrix[9]));
+            let axis = (turn * axis).normalize_or_zero();
+            if axis.length_squared() < 0.5 {
+                continue;
+            }
+            let at = turn * from * viewer::model::GR2_TO_METRES;
+            pieces.push(OutfitPiece {
+                blade: Some((at, axis)),
+                mesh: blade_mesh.clone(),
+                skin: None,
+                material: glow.clone(),
+                is_eye: false,
+                transform: Transform {
+                    translation: at + axis * 0.5,
+                    rotation: Quat::from_rotation_arc(Vec3::Y, axis),
+                    scale: Vec3::ONE,
+                },
+            });
+        }
+    }
+    if pieces.is_empty() {
+        return None;
+    }
+    // A gun's model marks the tip of its barrel with an `fx_muzzle`
+    // attachment, which is where its bolts start.
+    let muzzle = model
+        .attachments
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("fx_muzzle"))
+        .map(|a| {
+            turn * Vec3::new(a.matrix[12], a.matrix[13], a.matrix[14])
+                * viewer::model::GR2_TO_METRES
+        });
+    Some(OutfitPart {
+        slot: slot.into(),
+        pieces,
+        weapon: Some(driven::weapon_from_model(path, slot)),
+        muzzle,
+    })
+}
+
+/// A model's pieces, skinned where its vertices hang from the skeleton and
+/// drawn as the file has them where they do not. A model whose meshes are all
+/// unweighted is drawn the way it always was.
+pub fn skinned_pieces(
+    model: &fmt_swtor::gr2::Model,
+    set: &AnimationSet,
+    meshes: &mut Assets<Mesh>,
+    cloth_at: &std::collections::HashMap<String, usize>,
+) -> Vec<PieceMesh> {
+    let skinned = viewer::model::skinned_with(model, &set.skeleton, cloth_at);
+    if skinned.is_empty() {
+        return viewer::model::meshes(model)
+            .into_iter()
+            .map(|(_, mesh)| PieceMesh {
+                mesh: meshes.add(mesh),
+                skin: None,
+                group: None,
+            })
+            .collect();
+    }
+    skinned
+        .into_iter()
+        .map(|part| PieceMesh {
+            mesh: meshes.add(part.mesh),
+            skin: Some(part.skin),
+            group: part.group,
+        })
+        .collect()
+}
+
+pub fn attach_outfit(
+    commands: &mut Commands,
+    set: &std::sync::Arc<AnimationSet>,
+    root: Entity,
+    outfit: OutfitAssets,
+    speaks: bool,
+    who: (&str, Option<&str>),
+) {
+    let OutfitAssets {
+        parts,
+        notes: _,
+        cloth,
+        cloth_rests,
+    } = outfit;
+    // One entity a skeleton joint, under the root. The GPU skins every
+    // piece of the body from these; [`animate_skinned_bodies`] poses them.
+    let rest = viewer::model::joint_transforms(&viewer::model::pose_world(
+        &set.skeleton,
+        &set.idle,
+        &set.idle_bone,
+        0.0,
+    ));
+    let mut joints: Vec<Entity> = rest
+        .into_iter()
+        .map(|at| {
+            let joint = commands.spawn((at, Visibility::Inherited)).id();
+            commands.entity(root).add_child(joint);
+            joint
+        })
+        .collect();
+    // A cloth joint follows the skeleton's own, one a particle, in the order
+    // `cloth_rests` was built. It starts at the particle's rest place with no
+    // turn, which is the same place the simulation starts from.
+    let skeleton_joints = joints.len();
+    let cloth_joints: Vec<Entity> = cloth_rests
+        .iter()
+        .map(|at| {
+            let joint = commands
+                .spawn((
+                    Transform::from_translation(Vec3::from(*at)),
+                    Visibility::Inherited,
+                ))
+                .id();
+            commands.entity(root).add_child(joint);
+            joint
+        })
+        .collect();
+    joints.extend(cloth_joints.iter().copied());
+    let inverse_bind = viewer::model::inverse_bindposes_with(&set.skeleton, &cloth_rests);
+    let cloth: Vec<ClothRun> = cloth
+        .into_iter()
+        .map(|piece| ClothRun {
+            joints: piece
+                .joints
+                .iter()
+                .map(|at| cloth_joints[at - skeleton_joints])
+                .collect(),
+            sim: swtor_world::cloth::Sim::new(piece.cloth),
+        })
+        .collect();
+    let head = set
+        .skeleton
+        .skeleton
+        .iter()
+        .position(|bone| bone.name.eq_ignore_ascii_case("Head"));
+    // A held weapon hangs from the skeleton's own weapon bones: `RightWeapon`
+    // for a main hand and `LeftWeapon` for an off hand. Both are on the body
+    // type's skeleton (`bmanew_skeleton.gr2`), beside the back sockets the
+    // game uses for a stowed weapon.
+    let right_weapon = set
+        .skeleton
+        .skeleton
+        .iter()
+        .position(|bone| bone.name.eq_ignore_ascii_case("RightWeapon"));
+    let left_weapon = set
+        .skeleton
+        .skeleton
+        .iter()
+        .position(|bone| bone.name.eq_ignore_ascii_case("LeftWeapon"));
+    let mut skinned = Vec::new();
+    let mut melee_pieces = Vec::new();
+    let mut ranged_pieces = Vec::new();
+    let mut head_pieces = Vec::new();
+    let mut helmet_pieces = Vec::new();
+    let mut weapon_homes: Vec<(Entity, Entity, Entity)> = Vec::new();
+    let mut melee_kind = None;
+    let mut ranged_kind = None;
+    let mut muzzle = None;
+    for part in parts {
+        let weapon = WEAPON_SLOTS.contains(&part.slot.as_str());
+        // The muzzle is an empty point under the same joint as the gun, and
+        // it moves with the gun between hand and socket.
+        if let Some(at) = part.muzzle
+            && muzzle.is_none()
+        {
+            let hand = match part.slot.as_str() {
+                "offhand" => left_weapon,
+                _ => right_weapon,
+            }
+            .map(|i| joints[i]);
+            if let Some(hand) = hand {
+                let point = commands
+                    .spawn((Transform::from_translation(at), Visibility::Inherited))
+                    .id();
+                commands.entity(hand).add_child(point);
+                if let Some(kind) = part.weapon
+                    && let Some(socket) = driven::stow_socket(kind, part.slot == "offhand")
+                    && let Some(i) = set
+                        .skeleton
+                        .skeleton
+                        .iter()
+                        .position(|bone| bone.name.eq_ignore_ascii_case(socket))
+                {
+                    weapon_homes.push((point, hand, joints[i]));
+                }
+                muzzle = Some(point);
+            }
+        }
+        let ranged_weapon = part.slot == "ranged";
+        // The `face` slot is the helmet or mask a look wears: its models are
+        // named `face_gehelmet…`, `face_bhhelmet…` and the like, while the
+        // `head` slot is the face underneath.
+        let is_helmet = part.slot == "face";
+        let is_head = part.slot == "head";
+        for piece in part.pieces {
+            // A character does not cast a lamp's shadow. A lamp's shadow map
+            // covers a whole room, so on a face a centimetre of skin is a few
+            // texels and the hair's own shadow lands on the cheek as blotches.
+            // The game's characters are lit by its baked light, with no
+            // dynamic shadow of their own, so they look closer this way too.
+            let drawn = commands
+                .spawn((
+                    Mesh3d(piece.mesh),
+                    MeshMaterial3d(piece.material),
+                    piece.transform,
+                    NotShadowCaster,
+                ))
+                .id();
+            if piece.is_eye {
+                commands.entity(drawn).insert(viewer::eye::EyeMesh);
+            }
+            if let Some((hilt, axis)) = piece.blade {
+                commands
+                    .entity(drawn)
+                    .insert(driven::SaberBlade::new(hilt, axis));
+            }
+            if weapon {
+                if ranged_weapon {
+                    ranged_pieces.push(drawn);
+                } else {
+                    melee_pieces.push(drawn);
+                }
+            }
+            if is_helmet {
+                helmet_pieces.push(drawn);
+            }
+            if is_head {
+                head_pieces.push(drawn);
+            }
+            match piece.skin {
+                // A skinned piece's vertices are placed on the whole body,
+                // so it hangs off the root; the joints move it.
+                Some(_) => {
+                    commands.entity(root).add_child(drawn);
+                    skinned.push(drawn);
+                }
+                // A piece with no weights is drawn as the file has it: on the
+                // weapon bone for a hand slot, on the head joint for a head
+                // part, and on the root otherwise.
+                None => {
+                    let parent = match part.slot.as_str() {
+                        "mainhand" | "ranged" => right_weapon.map(|i| joints[i]),
+                        "offhand" => left_weapon.map(|i| joints[i]),
+                        slot if is_head_part(slot) => head.map(|i| joints[i]),
+                        _ => None,
+                    }
+                    .unwrap_or(root);
+                    commands.entity(parent).add_child(drawn);
+                    // A weapon also has a socket on the body where it is
+                    // stowed out of combat: a hip for a saber or pistol,
+                    // the back for a rifle, staff or cannon.
+                    if weapon
+                        && let Some(kind) = part.weapon
+                        && let Some(socket) = driven::stow_socket(kind, part.slot == "offhand")
+                        && let Some(at) = set
+                            .skeleton
+                            .skeleton
+                            .iter()
+                            .position(|bone| bone.name.eq_ignore_ascii_case(socket))
+                    {
+                        weapon_homes.push((drawn, parent, joints[at]));
+                    }
+                    if weapon && let Some(kind) = part.weapon {
+                        if ranged_weapon {
+                            ranged_kind.get_or_insert(kind);
+                        } else if part.slot == "mainhand" {
+                            melee_kind = Some(kind);
+                        } else if melee_kind == Some(swtor_world::clipset::Weapon::Saber) {
+                            melee_kind = Some(swtor_world::clipset::Weapon::DualSaber);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A record that names both keeps the melee weapon in hand and the gun
+    // holstered until a cutscene asks for it.
+    let melee_in_hand = !melee_pieces.is_empty();
+    for piece in &ranged_pieces {
+        if melee_in_hand {
+            commands.entity(*piece).insert(Visibility::Hidden);
+        }
+    }
+    commands.entity(root).insert(SkinnedBody {
+        set: set.clone(),
+        joints,
+        pieces: skinned,
+        speaks,
+        body_type: who.0.to_string(),
+        spawner: who.1.map(str::to_string),
+        weights: idle_weights(),
+        phase: 0.0,
+        aim: 0.0,
+        cutscene_anim: CutsceneAnim::default(),
+        weapon: melee_kind.or(ranged_kind),
+        muzzle,
+        weapon_homes,
+        stowed: false,
+        stow_wait: 0.0,
+        melee_pieces,
+        ranged_pieces,
+        weapon_drawn: true,
+        head_pieces,
+        helmet_pieces,
+        helmet_hidden: false,
+        look_at_target: None,
+        look_at_yaw: 0.0,
+        look_at_pitch: 0.0,
+        inverse_bind,
+        cloth,
+    });
+}
+
+/// Dresses one area NPC in its whole look: the spawner's record's
+/// appearance, every slot's mesh and material, skinned to the skeleton of
+/// its own body type and playing that body type's idle. Answers whether it
+/// drew anything; a reason it did not is put in the log.
+#[allow(clippy::too_many_arguments)]
+pub fn dress_area_npc(
+    commands: &mut Commands,
+    game: &mut Game,
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    spawner: &viewer::model::Spawner,
+    sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: &mut Option<String>,
+    placed: &mut Vec<(String, Vec3, String)>,
+    aliases: &mut std::collections::HashMap<String, String>,
+    library: &mut viewer::materials::Library,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> bool {
+    let appearance = match viewer::appearance::appearance_for_spawner(install, catalog, spawner) {
+        Ok(appearance) => appearance,
+        Err(e) => {
+            game.log.push(format!("look {}: {e}", spawner.name));
+            return false;
+        }
+    };
+    let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
+    // The colours the record names: the character's own skin, and the dye
+    // its garment slots carry. A missing table leaves the art's own colours.
+    let skin = viewer::appearance::skin_colour(install, &appearance);
+    let dyes = viewer::appearance::look_dyes(install, &appearance);
+    let face = viewer::appearance::face_layers(install, &appearance);
+    // An area often places one character twice, a spawner for each stage of
+    // the story (`kira_carsen` and `kira_carsen_ship`, 10 cm apart), and the
+    // game shows only one of them. Drawing both put a second face over the
+    // first. The same look within 1.5 m of one already drawn is not drawn
+    // again, and its name points at the one that was.
+    let look: String = std::iter::once(outfit.body_type.as_str())
+        .chain(outfit.parts.iter().map(|part| part.mesh.as_str()))
+        .collect::<Vec<_>>()
+        .join("|");
+    let at = Vec3::from(spawner.position);
+    if let Some((_, _, kept)) = placed
+        .iter()
+        .find(|(other, place, _)| *other == look && place.distance(at) < 1.5)
+    {
+        aliases.insert(spawner.name.clone(), kept.clone());
+        game.log.push(format!(
+            "look {}: the same as {kept}, drawn once",
+            spawner.name
+        ));
+        return true;
+    }
+    if std::env::var("OPENHERO_LOOK_TRACE").is_ok() {
+        println!(
+            "look trace {}: body {}, parts {:?}, unresolved {:?}",
+            spawner.name,
+            outfit.body_type,
+            outfit
+                .parts
+                .iter()
+                .map(|p| format!("{} {}", p.slot, p.mesh))
+                .collect::<Vec<_>>(),
+            outfit.unresolved
+        );
+    }
+    let Some(set) = body_set(install, game, sets, clip_names, &outfit.body_type) else {
+        return false;
+    };
+    let mut assets = outfit_assets(
+        install, &outfit, &set, skin, &dyes, &face, library, meshes, materials, images,
+    );
+    let weapons =
+        viewer::appearance::weapon_meshes_for_spawner(install, catalog, spawner, &outfit.body_type);
+    for (slot, path, blade) in [
+        ("mainhand", weapons.melee, weapons.blade),
+        ("ranged", weapons.ranged, None),
+    ] {
+        let Some(path) = path else {
+            continue;
+        };
+        if let Some(part) = weapon_assets(
+            install, &path, slot, blade, library, meshes, materials, images,
+        ) {
+            game.log.push(format!(
+                "look {}: {slot} weapon {}",
+                spawner.name,
+                file_name(&path)
+            ));
+            assets.parts.push(part);
+        }
+    }
+    if assets.parts.is_empty() {
+        game.log
+            .push(format!("look {}: no part could be drawn", spawner.name));
+        return false;
+    }
+    placed.push((look, at, spawner.name.clone()));
+    let root = commands
+        .spawn((
+            Transform::from_translation(Vec3::from(spawner.position))
+                .with_rotation(viewer::model::bevy_turn(spawner.rotation)),
+            Visibility::Inherited,
+            AreaNpc,
+        ))
+        .id();
+    let line = format!(
+        "look {}: body {}, {} parts, at {:.1?}",
+        spawner.name,
+        outfit.body_type,
+        assets.parts.len(),
+        spawner.position
+    );
+    println!("{line}");
+    game.log.push(line);
+    if skin.is_some() || !dyes.is_empty() {
+        let line = format!(
+            "look {}: skin {skin:?}, {} dyed slot(s)",
+            spawner.name,
+            dyes.len()
+        );
+        println!("{line}");
+        game.log.push(line);
+    }
+    if !assets.cloth_rests.is_empty() {
+        let line = format!(
+            "look {}: {} cloth joints for its hair and skirts",
+            spawner.name,
+            assets.cloth_rests.len()
+        );
+        println!("{line}");
+        game.log.push(line);
+    }
+    attach_outfit(
+        commands,
+        &set,
+        root,
+        assets,
+        false,
+        (outfit.body_type.as_str(), Some(spawner.name.as_str())),
+    );
+    true
+}
+
+/// The skeleton and clips for a body type, read once a run. A body type
+/// whose clips cannot be read is remembered as a failure, so every NPC of
+/// that type costs one attempt rather than one each.
+pub fn body_set(
+    install: &tor_vfs::Install,
+    game: &mut Game,
+    sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: &mut Option<String>,
+    body_type: &str,
+) -> Option<std::sync::Arc<AnimationSet>> {
+    sets.entry(body_type.to_string())
+        .or_insert_with(|| {
+            // The clip names come from the install's own animation lists,
+            // read the first time a body type is needed.
+            let names =
+                clip_names.get_or_insert_with(|| swtor_world::clips::game_clip_names(install));
+            match body_type_set(install, names, body_type) {
+                Ok(set) => Some(std::sync::Arc::new(set)),
+                Err(e) => {
+                    game.log.push(format!("look: body type {body_type}: {e}"));
+                    None
+                }
+            }
+        })
+        .clone()
+}
+
+/// The player wears `name`'s whole look, skinned to its body type and
+/// playing that body type's idle and walk clips. The body is only dressed in
+/// an area; without one the placeholder stays. Answers the root it spawned.
+#[allow(clippy::too_many_arguments)]
+pub fn dress_player(
+    commands: &mut Commands,
+    game: &mut Game,
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: &mut Option<String>,
+    library: &mut viewer::materials::Library,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    name: &str,
+) -> Option<Entity> {
+    let appearance = match player_appearance(install, catalog, name) {
+        Ok(appearance) => appearance,
+        Err(e) => {
+            let line = format!("player {name}: {e}");
+            println!("{line}");
+            game.log.push(line);
+            return None;
+        }
+    };
+    dress_player_as(
+        commands,
+        game,
+        install,
+        catalog,
+        sets,
+        clip_names,
+        library,
+        meshes,
+        materials,
+        images,
+        name,
+        &appearance,
+    )
+}
+
+/// The file the character creator saves the player's own character to:
+/// `character.look` in OpenHero's settings folder.
+pub fn character_file() -> Option<std::path::PathBuf> {
+    input::settings_dir().map(|dir| dir.join("character.look"))
+}
+
+/// The first usable player in `OPENHERO_PLAYER`'s list. `character` counts
+/// only when the creator has saved a character to `saved`; any other name
+/// is taken as it is. When nothing in the list is usable, the player is the
+/// default test model.
+pub fn pick_player(list: &str, saved: Option<std::path::PathBuf>) -> String {
+    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if !name.eq_ignore_ascii_case("character") {
+            return name.to_string();
+        }
+        if let Some(path) = saved.as_ref().filter(|p| p.is_file()) {
+            return format!("{LOOK_PREFIX}{}", path.display());
+        }
+    }
+    DEFAULT_PLAYER_MODEL.to_string()
+}
+
+/// What a player record name starts with when it names a saved look file
+/// rather than a record in the install.
+pub const LOOK_PREFIX: &str = "look:";
+
+/// The appearance a player record name gives: a record in the install
+/// (`npc.…`, `npp.…`), or with `look:<file>` a saved look such as the one
+/// the character creator writes.
+pub fn player_appearance(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    name: &str,
+) -> Result<fmt_swtor::appearance::Appearance, String> {
+    if let Some(path) = name.strip_prefix(LOOK_PREFIX) {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let record = fmt_swtor::appearance::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+        return record.appearance();
+    }
+    viewer::appearance::appearance_for_record(install, catalog, name)
+}
+
+/// As [`dress_player`], from an appearance already read: the creator's
+/// draft, or a record or saved look. `name` is only for the log, and names
+/// the record whose weapons the body carries when it is one.
+#[allow(clippy::too_many_arguments)]
+pub fn dress_player_as(
+    commands: &mut Commands,
+    game: &mut Game,
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: &mut Option<String>,
+    library: &mut viewer::materials::Library,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    name: &str,
+    appearance: &fmt_swtor::appearance::Appearance,
+) -> Option<Entity> {
+    dress_unit(
+        commands, game, install, catalog, sets, clip_names, library, meshes, materials, images,
+        name, appearance, PLAYER,
+    )
+}
+
+/// Builds a fighting unit's body from a whole look, and gives it the unit's
+/// sim id. The player and the area's practice foes are both built this way.
+/// `name` is the record whose weapons the body carries, when it is one, and
+/// names the unit in the log.
+#[allow(clippy::too_many_arguments)]
+pub fn dress_unit(
+    commands: &mut Commands,
+    game: &mut Game,
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: &mut Option<String>,
+    library: &mut viewer::materials::Library,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    name: &str,
+    appearance: &fmt_swtor::appearance::Appearance,
+    id: EntityId,
+) -> Option<Entity> {
+    let who = if id == PLAYER {
+        "player".to_string()
+    } else {
+        format!("foe #{}", id.0)
+    };
+    let say = |game: &mut Game, line: String| {
+        println!("{line}");
+        game.log.push(line);
+    };
+    let appearance = appearance.clone();
+    let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
+    let skin = viewer::appearance::skin_colour(install, &appearance);
+    let dyes = viewer::appearance::look_dyes(install, &appearance);
+    let face = viewer::appearance::face_layers(install, &appearance);
+    let Some(set) = body_set(install, game, sets, clip_names, &outfit.body_type) else {
+        return None;
+    };
+    let mut assets = outfit_assets(
+        install, &outfit, &set, skin, &dyes, &face, library, meshes, materials, images,
+    );
+    let weapons = catalog
+        .fields_by_name(install, name)
+        .ok()
+        .map(|record| {
+            viewer::appearance::weapon_meshes_for_record(
+                install,
+                catalog,
+                &record,
+                &outfit.body_type,
+            )
+        })
+        .unwrap_or_default();
+    for (slot, path, blade) in [
+        ("mainhand", weapons.melee, weapons.blade),
+        ("ranged", weapons.ranged, None),
+    ] {
+        let Some(path) = path else {
+            continue;
+        };
+        if let Some(part) = weapon_assets(
+            install, &path, slot, blade, library, meshes, materials, images,
+        ) {
+            say(
+                game,
+                format!("{who} {name}: {slot} weapon {}", file_name(&path)),
+            );
+            assets.parts.push(part);
+        }
+    }
+    if assets.parts.is_empty() {
+        say(game, format!("{who} {name}: no part could be drawn"));
+        return None;
+    }
+    let parts = assets.parts.len();
+    // The root only carries the sim's body id and the state tint; its own
+    // material is never drawn, so a stagger does not recolour a garment.
+    let colour = Color::srgb(0.25, 0.45, 0.85);
+    let paint = materials.add(StandardMaterial {
+        base_color: colour,
+        ..default()
+    });
+    let root = commands
+        .spawn((
+            Transform::default(),
+            Visibility::Inherited,
+            Body(id),
+            Tint(paint, colour),
+        ))
+        .id();
+    if !assets.cloth_rests.is_empty() {
+        say(
+            game,
+            format!(
+                "{who} {name}: {} cloth joints for its hair and skirts",
+                assets.cloth_rests.len()
+            ),
+        );
+    }
+    attach_outfit(
+        commands,
+        &set,
+        root,
+        assets,
+        false,
+        (outfit.body_type.as_str(), None),
+    );
+    say(
+        game,
+        format!(
+            "{who} {name}: body {}, {parts} parts, idle {:.1} s, walk {:.1} s, run {:.1} s, back {:.1}/{:.1} s",
+            outfit.body_type,
+            set.idle.length,
+            set.walk.length,
+            set.run.length,
+            set.walk_back.length,
+            set.run_back.length
+        ),
+    );
+    if skin.is_some() || !dyes.is_empty() {
+        say(
+            game,
+            format!(
+                "{who} {name}: skin {skin:?}, hair {:?}, eyes {:?}, {} dyed slot(s)",
+                dyes.get("hair").map(|d| d.0),
+                dyes.get("eyes").map(|d| d.0),
+                dyes.len()
+            ),
+        );
+    }
+    Some(root)
+}
+
+/// Builds the player named by `OPENHERO_PLAYER`, when one is set, and lists
+/// the models the options screen can build later. Nothing else is decoded
+/// here, so an area load costs what it did before the menu rows existed. The
+/// test looks decode into a budget of their own, so they do not shrink the
+/// area's NPCs.
+#[allow(clippy::too_many_arguments)]
+pub fn dress_env_player(
+    commands: &mut Commands,
+    game: &mut Game,
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: &mut Option<String>,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> viewer::materials::Library {
+    let from_env = match std::env::var("OPENHERO_PLAYER") {
+        Ok(name) => {
+            let trimmed = name.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        // The player's own character, once the creator has saved one;
+        // until then the default test model.
+        Err(_) => Some(character_file().filter(|path| path.is_file()).map_or_else(
+            || DEFAULT_PLAYER_MODEL.to_string(),
+            |path| format!("{LOOK_PREFIX}{}", path.display()),
+        )),
+    };
+    // `OPENHERO_PLAYER=character` asks for the saved character by name. A
+    // list separated by commas is tried in order, so
+    // `character,npc.companion.jedi_knight.kira_carsen` is the saved
+    // character when there is one and Kira until then.
+    let from_env = from_env.map(|name| pick_player(&name, character_file()));
+    let mut slots: Vec<TestSlot> = vec![];
+    if let Some(name) = &from_env {
+        slots.push(TestSlot {
+            label: model_label(name),
+            record: name.clone(),
+            body: None,
+        });
+    }
+    for (label, record) in TEST_PLAYERS {
+        if from_env.as_deref() != Some(record) {
+            slots.push(TestSlot {
+                label: label.to_string(),
+                record: record.to_string(),
+                body: None,
+            });
+        }
+    }
+    let mut library = viewer::materials::Library::with_budget(viewer::materials::TEXEL_BUDGET);
+    let mut active = None;
+    if let Some(name) = &from_env
+        && let Some(entity) = dress_player(
+            commands,
+            game,
+            install,
+            catalog,
+            sets,
+            clip_names,
+            &mut library,
+            meshes,
+            materials,
+            images,
+            name,
+        )
+    {
+        slots[0].body = Some(entity);
+        active = Some(0);
+    }
+    game.menu.player = 0;
+    game.menu.players = slots.iter().map(|slot| slot.label.clone()).collect();
+    commands.insert_resource(TestPlayers { slots, active });
+    library
+}
+
+/// "kira_carsen" from a record path, for the options row.
+pub fn model_label(record: &str) -> String {
+    if record.starts_with(LOOK_PREFIX) {
+        return CREATED_LABEL.to_string();
+    }
+    let last = record.rsplit('.').next().unwrap_or(record);
+    last.split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A head's meshes and material, read from the player's install: the head
+/// model, any attachment models, and the material the index names with its
+/// diffuse texture (decoded here, never stored).
+pub fn head_assets(
+    install: &tor_vfs::Install,
+    head: &viewer::appearance::Head,
+    library: &mut viewer::materials::Library,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> Result<HeadAssets, String> {
+    let read = |path: &str| -> Result<Vec<u8>, String> {
+        install
+            .read(path)
+            .ok_or_else(|| format!("{} is not in the install", file_name(path)))?
+            .map(|bytes| bytes.to_vec())
+            .map_err(|e| e.to_string())
+    };
+    let model = fmt_swtor::gr2::read(&read(&head.mesh)?).map_err(|e| e.to_string())?;
+    let mut pieces: Vec<Handle<Mesh>> = viewer::model::meshes(&model)
+        .into_iter()
+        .map(|(_, mesh)| meshes.add(mesh))
+        .collect();
+    if pieces.is_empty() {
+        return Err(format!("{} has no meshes", file_name(&head.mesh)));
+    }
+    for attachment in &head.attachments {
+        let Ok(bytes) = read(attachment) else {
+            continue;
+        };
+        let Ok(model) = fmt_swtor::gr2::read(&bytes) else {
+            continue;
+        };
+        pieces.extend(
+            viewer::model::meshes(&model)
+                .into_iter()
+                .map(|(_, mesh)| meshes.add(mesh)),
+        );
+    }
+    // The head's own material, through the same library the area's props
+    // use, so its textures, gloss, cut-outs and two-sided faces come with
+    // it. A material the install does not have leaves the stand-in skin.
+    let material = head
+        .material
+        .as_deref()
+        .and_then(|path| library.at(install, path, materials, images))
+        .unwrap_or_else(|| {
+            materials.add(StandardMaterial {
+                base_color: Color::srgb(0.62, 0.5, 0.44),
+                perceptual_roughness: 0.75,
+                ..default()
+            })
+        });
+    Ok(HeadAssets {
+        meshes: pieces,
+        material,
+    })
+}
+
+/// A file from the install by path or 16-hex-digit hash.
+pub fn read_install(spec: &str) -> Result<Vec<u8>, String> {
+    let root = tor_vfs::Install::find().ok_or("no game install found; set OPENHERO_GAME_DIR")?;
+    let install = tor_vfs::Install::open(&root).map_err(|e| e.to_string())?;
+    let hash = (spec.len() == 16)
+        .then(|| u64::from_str_radix(spec, 16).ok())
+        .flatten()
+        .unwrap_or_else(|| tor_vfs::hash::file_hash(spec));
+    let bytes = install
+        .read_hash(hash)
+        .ok_or("not in the install")?
+        .map_err(|e| e.to_string())?;
+    Ok(bytes.to_vec())
+}
+
+pub fn load_model(spec: &str) -> Result<fmt_swtor::gr2::Model, String> {
+    fmt_swtor::gr2::read(&read_install(spec)?).map_err(|e| e.to_string())
+}
+
+/// The skeleton and idle clip of one body type, read from `install`.
+///
+/// A humanoid body type (`bmn`, `bfn`, `bma`, ...) has its skeleton at
+/// `/resources/art/dynamic/spec/<type>new_skeleton.gr2` and its clips under
+/// `/resources/anim/humanoid/<type>new/`. A creature's (`protocol`,
+/// `astromech`, `assassin`, ...) drops the `new`: C2-N2's skeleton is
+/// `spec/protocol_skeleton.gr2` and his clips are under
+/// `/resources/anim/droid/protocol/`. The clip's folder is found through the
+/// install's own animation lists, so a creature's category (`droid`,
+/// `creature`, ...) does not have to be known. The idle is
+/// `cc_stand_idle_1` where the body type has one, and otherwise the first
+/// clip whose name holds `idle`.
+pub fn body_type_set(
+    install: &tor_vfs::Install,
+    clip_names: &str,
+    body_type: &str,
+) -> Result<AnimationSet, String> {
+    let read = |path: &str| -> Option<Vec<u8>> {
+        match install.read(path) {
+            Some(Ok(bytes)) => Some(bytes.into_owned()),
+            _ => None,
+        }
+    };
+    let mut skeleton = None;
+    let mut folder = body_type.to_string();
+    for stem in [format!("{body_type}new"), body_type.to_string()] {
+        let path = format!("/resources/art/dynamic/spec/{stem}_skeleton.gr2");
+        if let Some(bytes) = read(&path) {
+            skeleton = Some(fmt_swtor::gr2::read(&bytes).map_err(|e| format!("{path}: {e}"))?);
+            folder = stem;
+            break;
+        }
+    }
+    let skeleton = skeleton.ok_or_else(|| format!("no skeleton for body type {body_type}"))?;
+    let clip_path = |name: &str| -> Option<String> {
+        swtor_world::clips::choose(clip_names.lines(), &format!("{folder}/{name}"))
+            .map(str::to_string)
+    };
+    let load = |path: &str| -> Result<fmt_swtor::jba::Jba, String> {
+        let mut clip =
+            fmt_swtor::jba::read(&read(path).ok_or_else(|| format!("{path}: not in the install"))?)
+                .map_err(|e| format!("{path}: {e}"))?;
+        if !clip.bones.iter().all(|bone| bone.name.is_some()) {
+            let names = swtor_world::clips::network_names(install, path)
+                .ok_or_else(|| format!("{path}: no network names its bones"))?;
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            clip.name_bones(&names);
+        }
+        Ok(clip)
+    };
+    let idle_path = ["cc_stand_idle_1", "idle"]
+        .iter()
+        .find_map(|name| clip_path(name))
+        .ok_or_else(|| format!("no idle clip under {folder}/"))?;
+    let idle = load(&idle_path)?;
+    // Each gait takes its own clip where the body type has one. A body type
+    // with no animation of its own keeps the nearest clip it has, so a look
+    // never loses its NPCs to a missing clip.
+    let pick = |names: &[&str], fallback: &fmt_swtor::jba::Jba| {
+        for name in names {
+            let Some(path) = clip_path(name) else {
+                continue;
+            };
+            match load(&path) {
+                Ok(clip) => return clip,
+                Err(e) => eprintln!("clips: {e}; {name} falls back"),
+            }
+        }
+        fallback.clone()
+    };
+    let walk = pick(&["mv_walk_forward", "walk"], &idle);
+    let run = pick(&["mv_run_forward", "run"], &walk);
+    let walk_back = pick(&["mv_walk_back", "walk_back"], &walk);
+    let run_back = pick(&["mv_run_back", "run_back"], &run);
+    let strafe_left = strafe_clip(&walk, 90.0, -12.0);
+    let strafe_right = strafe_clip(&walk, -90.0, 12.0);
+    let run_strafe_left = strafe_clip(&run, 90.0, -12.0);
+    let run_strafe_right = strafe_clip(&run, -90.0, 12.0);
+    let idle_bone = viewer::model::match_bones(&skeleton, &idle);
+    let walk_bone = viewer::model::match_bones(&skeleton, &walk);
+    let run_bone = viewer::model::match_bones(&skeleton, &run);
+    let walk_back_bone = viewer::model::match_bones(&skeleton, &walk_back);
+    let run_back_bone = viewer::model::match_bones(&skeleton, &run_back);
+    Ok(AnimationSet {
+        folder,
+        skeleton: std::sync::Arc::new(skeleton),
+        idle: std::sync::Arc::new(idle),
+        walk: std::sync::Arc::new(walk),
+        run: std::sync::Arc::new(run),
+        walk_back: std::sync::Arc::new(walk_back),
+        run_back: std::sync::Arc::new(run_back),
+        strafe_left: std::sync::Arc::new(strafe_left),
+        strafe_right: std::sync::Arc::new(strafe_right),
+        run_strafe_left: std::sync::Arc::new(run_strafe_left),
+        run_strafe_right: std::sync::Arc::new(run_strafe_right),
+        idle_bone,
+        walk_bone: walk_bone.clone(),
+        run_bone: run_bone.clone(),
+        walk_back_bone,
+        run_back_bone,
+        strafe_left_bone: walk_bone.clone(),
+        strafe_right_bone: walk_bone.clone(),
+        run_strafe_left_bone: run_bone.clone(),
+        run_strafe_right_bone: run_bone,
+    })
+}
+
+/// The skeleton the mannequin stands on unless `OPENHERO_SKELETON` names
+/// another.
+pub const MANNEQUIN_SKELETON: &str = swtor_world::clips::SKELETON;
+
+/// The clip a moving body plays. `StrafeLeft` and its three siblings are
+/// synthesized from the walk and run clips; the install has no side-step
+/// clip of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Gait {
+    #[default]
+    Idle,
+    Walk,
+    Run,
+    WalkBack,
+    RunBack,
+    StrafeLeft,
+    StrafeRight,
+    RunStrafeLeft,
+    RunStrafeRight,
+}
+
+/// The gaits in the order the locomotion weights use.
+pub const GAITS: [Gait; 9] = [
+    Gait::Idle,
+    Gait::Walk,
+    Gait::Run,
+    Gait::WalkBack,
+    Gait::RunBack,
+    Gait::StrafeLeft,
+    Gait::StrafeRight,
+    Gait::RunStrafeLeft,
+    Gait::RunStrafeRight,
+];
+
+impl Gait {
+    pub fn index(self) -> usize {
+        GAITS.iter().position(|g| *g == self).unwrap_or(0)
+    }
+}
+
+/// Only the idle has weight when nothing moves.
+pub fn idle_weights() -> [f32; 9] {
+    let mut weights = [0.0; 9];
+    weights[Gait::Idle.index()] = 1.0;
+    weights
+}
+
+pub fn normalize_weights(weights: &mut [f32; 9]) {
+    let sum: f32 = weights.iter().sum();
+    if sum > 1e-6 {
+        for weight in weights.iter_mut() {
+            *weight /= sum;
+        }
+    } else {
+        *weights = idle_weights();
+    }
+}
+
+/// A Morpheme-style 2D blend over the movement direction, with the sprint
+/// toggle blending the walk clips into the run clips. The four direction
+/// weights are the lobes of the angle, so a diagonal moves half forward and
+/// half sideways, and the pose turns half way with it.
+pub fn locomotion_weights(movement: (f32, f32), facing: f32, sprinting: bool) -> [f32; 9] {
+    use std::f32::consts::TAU;
+    let mut weights = [0.0; 9];
+    if movement == (0.0, 0.0) {
+        weights[Gait::Idle.index()] = 1.0;
+        return weights;
+    }
+    let off = (movement.0.atan2(movement.1) - facing).rem_euclid(TAU);
+    let (sin, cos) = off.sin_cos();
+    let (forward, back) = (cos.max(0.0), (-cos).max(0.0));
+    let (right, left) = (sin.max(0.0), (-sin).max(0.0));
+    let sum = (forward + back + left + right).max(1e-6);
+    let run = if sprinting { 1.0 } else { 0.0 };
+    let walk = 1.0 - run;
+    weights[Gait::Walk.index()] = forward / sum * walk;
+    weights[Gait::Run.index()] = forward / sum * run;
+    weights[Gait::WalkBack.index()] = back / sum * walk;
+    weights[Gait::RunBack.index()] = back / sum * run;
+    weights[Gait::StrafeLeft.index()] = left / sum * walk;
+    weights[Gait::StrafeRight.index()] = right / sum * walk;
+    weights[Gait::RunStrafeLeft.index()] = left / sum * run;
+    weights[Gait::RunStrafeRight.index()] = right / sum * run;
+    weights
+}
+
+/// The clips every stand-in body can play, matched to the game's skeleton
+/// once. Each body shares this set; nothing from the install is stored.
+#[derive(Resource, Clone)]
+pub struct AnimationSet {
+    /// Animation folder name under `/resources/anim/` (`bfnnew`, `bmnnew`,
+    /// `protocol`, ...), used to resolve cutscene gesture clips lazily.
+    pub folder: String,
+    pub skeleton: std::sync::Arc<fmt_swtor::gr2::Model>,
+    pub idle: std::sync::Arc<fmt_swtor::jba::Jba>,
+    pub walk: std::sync::Arc<fmt_swtor::jba::Jba>,
+    pub run: std::sync::Arc<fmt_swtor::jba::Jba>,
+    pub walk_back: std::sync::Arc<fmt_swtor::jba::Jba>,
+    pub run_back: std::sync::Arc<fmt_swtor::jba::Jba>,
+    pub strafe_left: std::sync::Arc<fmt_swtor::jba::Jba>,
+    pub strafe_right: std::sync::Arc<fmt_swtor::jba::Jba>,
+    pub run_strafe_left: std::sync::Arc<fmt_swtor::jba::Jba>,
+    pub run_strafe_right: std::sync::Arc<fmt_swtor::jba::Jba>,
+    pub idle_bone: Vec<Option<usize>>,
+    pub walk_bone: Vec<Option<usize>>,
+    pub run_bone: Vec<Option<usize>>,
+    pub walk_back_bone: Vec<Option<usize>>,
+    pub run_back_bone: Vec<Option<usize>>,
+    pub strafe_left_bone: Vec<Option<usize>>,
+    pub strafe_right_bone: Vec<Option<usize>>,
+    pub run_strafe_left_bone: Vec<Option<usize>>,
+    pub run_strafe_right_bone: Vec<Option<usize>>,
+}
+
+impl AnimationSet {
+    pub fn clip(&self, gait: Gait) -> (&fmt_swtor::jba::Jba, &[Option<usize>]) {
+        match gait {
+            Gait::Idle => (&self.idle, &self.idle_bone),
+            Gait::Walk => (&self.walk, &self.walk_bone),
+            Gait::Run => (&self.run, &self.run_bone),
+            Gait::WalkBack => (&self.walk_back, &self.walk_back_bone),
+            Gait::RunBack => (&self.run_back, &self.run_back_bone),
+            Gait::StrafeLeft => (&self.strafe_left, &self.strafe_left_bone),
+            Gait::StrafeRight => (&self.strafe_right, &self.strafe_right_bone),
+            Gait::RunStrafeLeft => (&self.run_strafe_left, &self.run_strafe_left_bone),
+            Gait::RunStrafeRight => (&self.run_strafe_right, &self.run_strafe_right_bone),
+        }
+    }
+}
+
+/// One cutscene animation clip playing on top of a body's base pose.
+pub struct ActiveGesture {
+    pub clip: std::sync::Arc<fmt_swtor::jba::Jba>,
+    pub bone_map: Vec<Option<usize>>,
+    pub time: f32,
+    pub weight: f32,
+    pub looping: bool,
+    /// Seconds spent holding the last frame after the clip ended.
+    pub held: f32,
+}
+
+impl ActiveGesture {
+    pub fn new(
+        clip: std::sync::Arc<fmt_swtor::jba::Jba>,
+        bone_map: Vec<Option<usize>>,
+        time: f32,
+        looping: bool,
+    ) -> Self {
+        Self {
+            clip,
+            bone_map,
+            time,
+            weight: 0.0,
+            looping,
+            held: 0.0,
+        }
+    }
+}
+
+/// Cutscene animation state for one skinned body: an optional looping posture
+/// (from `Set Posture`), an active gesture, an outgoing gesture being
+/// crossfaded out directly into the incoming one, queued follow-up clips, and
+/// a frozen snapshot of the last pose that covers any transition the layers
+/// alone would snap through.
+#[derive(Default)]
+pub struct CutsceneAnim {
+    pub posture: Option<ActiveGesture>,
+    pub gesture: Option<ActiveGesture>,
+    pub outgoing: Option<ActiveGesture>,
+    pub queue: std::collections::VecDeque<ActiveGesture>,
+    /// The final local pose of the previous frame, while a cutscene drives it.
+    pub last_pose: Option<Vec<viewer::model::LocalBone>>,
+    /// A frozen pose and its remaining weight (1 down to 0).
+    pub snapshot: Option<(Vec<viewer::model::LocalBone>, f32)>,
+    /// Set when a transition happens; the next frame freezes `last_pose`.
+    pub capture: bool,
+}
+
+impl CutsceneAnim {
+    pub fn is_active(&self) -> bool {
+        self.posture.is_some()
+            || self.gesture.is_some()
+            || self.outgoing.is_some()
+            || self.snapshot.is_some()
+            || self.capture
+    }
+
+    pub fn clear(&mut self) {
+        self.posture = None;
+        self.gesture = None;
+        self.outgoing = None;
+        self.queue.clear();
+        self.capture = true;
+    }
+
+    pub fn set_posture(
+        &mut self,
+        clip: std::sync::Arc<fmt_swtor::jba::Jba>,
+        bone_map: Vec<Option<usize>>,
+        snap: bool,
+    ) {
+        if !snap && self.posture.is_some() {
+            self.capture = true;
+        }
+        let mut next = ActiveGesture::new(clip, bone_map, 0.0, true);
+        if snap {
+            next.weight = 1.0;
+        }
+        self.posture = Some(next);
+    }
+
+    /// Returns the body to its own standing pose, fading the held posture out
+    /// over the snapshot so the actor does not pop upright.
+    pub fn clear_posture(&mut self) {
+        if self.posture.take().is_some() {
+            self.capture = true;
+        }
+    }
+
+    /// Moves the active gesture into `outgoing`. If a crossfade is already
+    /// running, the pose it shows is frozen into the snapshot first, so the
+    /// dropped layer fades out instead of vanishing.
+    pub fn retire_current(&mut self) {
+        if let Some(prev) = self.gesture.take()
+            && prev.weight > 0.01
+        {
+            if self.outgoing.is_some() {
+                self.capture = true;
+            }
+            self.outgoing = Some(prev);
+        }
+    }
+
+    /// Starts a new gesture immediately, crossfading from the active gesture
+    /// (or the held last frame of a finished one) instead of from idle.
+    pub fn play(&mut self, next: ActiveGesture) {
+        self.queue.clear();
+        self.retire_current();
+        self.gesture = Some(next);
+    }
+
+    /// Queues a gesture to start with a crossfade when the active non-looping
+    /// gesture nears its end (or immediately when no gesture is active or the
+    /// active one already ended and is only holding its last frame).
+    pub fn enqueue(&mut self, next: ActiveGesture) {
+        let idle = match &self.gesture {
+            None => true,
+            Some(g) => !g.looping && g.time >= g.clip.length.max(0.01),
+        };
+        if idle {
+            self.play(next);
+        } else {
+            self.queue.push_back(next);
+        }
+    }
+
+    /// Freezes `pose` as the snapshot if a transition asked for one, blends
+    /// the snapshot over `pose`, and remembers the result for the next frame.
+    pub fn finish_pose(&mut self, pose: &mut [viewer::model::LocalBone]) {
+        if std::mem::take(&mut self.capture)
+            && let Some(last) = self.last_pose.take()
+        {
+            self.snapshot = Some((last, 1.0));
+        }
+        if let Some((snap, w)) = &self.snapshot {
+            viewer::blend::blend_local_masked(pose, snap, viewer::blend::smoothstep(*w), None);
+        }
+        self.last_pose = Some(pose.to_vec());
+    }
+
+    /// Advances playheads and blend weights by `dt` seconds.
+    pub fn step(&mut self, dt: f32) {
+        let tune = viewer::tune::Animation::current();
+        let rate = 1.0 / tune.gesture_crossfade.max(0.01);
+        if let Some((_, w)) = &mut self.snapshot {
+            *w -= dt / tune.pose_snapshot.max(0.01);
+            if *w <= 1e-4 {
+                self.snapshot = None;
+            }
+        }
+        if let Some(posture) = &mut self.posture {
+            let len = posture.clip.length.max(0.01);
+            posture.time = (posture.time + dt) % len;
+            posture.weight = (posture.weight + dt * rate).min(1.0);
+        }
+        if let Some(out) = &mut self.outgoing {
+            let len = out.clip.length.max(0.01);
+            if out.looping {
+                out.time = (out.time + dt) % len;
+            } else {
+                out.time = (out.time + dt).min(len);
+            }
+            out.weight = (out.weight - dt * rate).max(0.0);
+            if out.weight <= 1e-4 {
+                self.outgoing = None;
+            }
+        }
+        let mut promote_next = false;
+        let mut released = false;
+        if let Some(gesture) = &mut self.gesture {
+            let len = gesture.clip.length.max(0.01);
+            if gesture.looping {
+                gesture.time = (gesture.time + dt) % len;
+                gesture.weight = (gesture.weight + dt * rate).min(1.0);
+            } else {
+                gesture.time += dt;
+                if !self.queue.is_empty() && gesture.time >= (len - tune.gesture_crossfade).max(0.0)
+                {
+                    promote_next = true;
+                }
+                if gesture.time >= len {
+                    // Hold the last frame, then release slowly to the base pose.
+                    gesture.time = len;
+                    if !promote_next {
+                        gesture.held += dt;
+                    }
+                    if gesture.held > tune.gesture_hold {
+                        gesture.weight -= dt / tune.gesture_release.max(0.01);
+                        released = gesture.weight <= 1e-4;
+                    }
+                } else {
+                    gesture.weight = (gesture.weight + dt * rate).min(1.0);
+                }
+            }
+        }
+        if promote_next {
+            if let Some(next) = self.queue.pop_front() {
+                self.retire_current();
+                self.gesture = Some(next);
+            }
+        } else if released {
+            self.gesture = None;
+        }
+    }
+}
+
+/// A look skinned by the GPU: its joint entities, which
+/// [`animate_skinned_bodies`] poses each frame, and the pieces they skin.
+#[derive(Component)]
+pub struct SkinnedBody {
+    /// The skeleton and clip of the body type it is made for.
+    pub set: std::sync::Arc<AnimationSet>,
+    /// One entity a skeleton joint, in the skeleton's order.
+    pub joints: Vec<Entity>,
+    /// The skinned pieces, which [`bind_skins`] gives their joints.
+    pub pieces: Vec<Entity>,
+    /// Whether `OPENHERO_FACE_LINE`'s face plays on it: only the stand-in's.
+    pub speaks: bool,
+    /// The body type its face is read for (`bfn`, `bmn`, ...).
+    pub body_type: String,
+    /// The spawner it stands for, when it is an area NPC.
+    pub spawner: Option<String>,
+    /// The blend weights, in [`GAITS`] order. NPCs hold the idle at 1.
+    pub weights: [f32; 9],
+    /// Progress through the blended cycle, 0 to 1. The clips are sampled at
+    /// this same fraction of their own length, so their feet stay in step
+    /// while their lengths differ.
+    pub phase: f32,
+    /// The chest's turn from the body's facing, in radians, eased over time.
+    pub aim: f32,
+    /// Active cutscene posture, crossfading gestures, and queued clips.
+    pub cutscene_anim: CutsceneAnim,
+    /// The weapon the body fights with: its melee weapon if it has one, else
+    /// its gun.
+    pub weapon: Option<swtor_world::clipset::Weapon>,
+    /// The point at the tip of a gun's barrel, where its bolts start.
+    pub muzzle: Option<Entity>,
+    /// Each weapon piece with its hand joint and the socket joint it is
+    /// stowed on out of combat.
+    pub weapon_homes: Vec<(Entity, Entity, Entity)>,
+    /// Whether the weapon pieces are on their sockets now.
+    pub stowed: bool,
+    /// Seconds left before a sheathed weapon goes onto its socket, so the
+    /// sheathe clip's hand reaches the socket first.
+    pub stow_wait: f32,
+    /// The pieces the look draws for a melee weapon (`mainhand`, `offhand`).
+    pub melee_pieces: Vec<Entity>,
+    /// The pieces the look draws for the ranged weapon a record names.
+    pub ranged_pieces: Vec<Entity>,
+    /// Whether a cutscene asks for those pieces to be shown.
+    pub weapon_drawn: bool,
+    /// The pieces the look draws for its head (the `head` slot).
+    pub head_pieces: Vec<Entity>,
+    /// The pieces the look draws for its helmet or mask (the `face` slot).
+    pub helmet_pieces: Vec<Entity>,
+    /// Whether a cutscene hid those helmet pieces. A look with no head part
+    /// keeps its helmet, because hiding it would leave nothing there.
+    pub helmet_hidden: bool,
+    /// Explicit cutscene `Set Look At` override: `None` uses default
+    /// speaker/listener tracking, `Some(None)` disables it (`OFF`), and
+    /// `Some(Some(e))` tracks `e`.
+    pub look_at_target: Option<Option<Entity>>,
+    /// Eased head/neck look-at yaw (radians) in local space.
+    pub look_at_yaw: f32,
+    /// Eased head/neck look-at pitch (radians) in local space.
+    pub look_at_pitch: f32,
+    /// The inverse bind place of every joint: the skeleton's, then the cloth
+    /// particles'. One array serves every piece of the body.
+    pub inverse_bind: Vec<bevy::math::Mat4>,
+    /// The cloth models this body wears, stepped every frame.
+    pub cloth: Vec<ClothRun>,
+}
+
+/// One cloth model bound to a body: its simulation and one joint a particle.
+pub struct ClothRun {
+    pub sim: swtor_world::cloth::Sim,
+    pub joints: Vec<Entity>,
+}
+
+/// Gives a new skinned body's pieces their joints and the skeleton's inverse
+/// bind matrices, which is what turns on Bevy's skinning for them.
+pub fn bind_skins(
+    mut commands: Commands,
+    bodies: Query<&SkinnedBody, Added<SkinnedBody>>,
+    mut bindposes: ResMut<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
+) {
+    for body in &bodies {
+        let handle = bindposes.add(body.inverse_bind.clone());
+        for piece in &body.pieces {
+            commands
+                .entity(*piece)
+                .insert(bevy::mesh::skinning::SkinnedMesh {
+                    inverse_bindposes: handle.clone(),
+                    joints: body.joints.clone(),
+                });
+        }
+    }
+}
+
+/// The clip clock every skinned piece reads, so all the pieces of a look stay
+/// in step with each other.
+#[derive(Resource, Default)]
+pub struct ClipClock {
+    /// Seconds since the first skinned piece was posed. Each body type's
+    /// idle takes this modulo its own length.
+    pub phase: f32,
+    /// Seconds into the face's line, which loops on its own length.
+    pub face: f32,
+}
+
+/// `OPENHERO_FACE_LINE="<conversation> <node>"`: the line's FaceFX face,
+/// played over the look's idle clip and looped. The face is read for the
+/// look's own body type, so a look with a head speaks the line with its own
+/// jaw, lips, eyes and brows.
+#[derive(Resource)]
+pub struct FaceLine {
+    pub line: swtor_world::face::SpokenLine,
+    /// The body that speaks it: `None` for `OPENHERO_FACE_LINE`'s, which
+    /// plays on the stand-in.
+    pub body: Option<Entity>,
+    /// Whether it loops. A conversation's line plays once, with its voice.
+    pub looping: bool,
+}
+
+/// Spawners that were not drawn because another spawner already drew the
+/// same character there, each pointing at the one that was drawn.
+#[derive(Resource, Default)]
+pub struct SpeakerAliases(pub std::collections::HashMap<String, String>);
+
+/// Starts each conversation line's FaceFX face on the speaking body (either
+/// the NPC or the player's own dressed head) as the line is reached. Silent
+/// cinematic beats and droids without a FaceFX actor are skipped quietly.
+pub fn lip_sync(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut clock: ResMut<ClipClock>,
+    area: Option<Res<AreaMaterials>>,
+    aliases: Option<Res<SpeakerAliases>>,
+    cutscene: Res<CutsceneState>,
+    bodies: Query<(Entity, &SkinnedBody, Option<&Body>, &Visibility)>,
+) {
+    let g = &mut *game;
+    let Some(t) = &mut g.talk else { return };
+    if t.faced == t.walk.at {
+        return;
+    }
+    t.faced = t.walk.at;
+    let (Some(node_id), Some(node), Some(area)) = (t.walk.at, t.walk.node().cloned(), area) else {
+        return;
+    };
+    if node.line.is_none() {
+        return;
+    }
+    let player_speaking = node.speaker.is_none();
+    let (entity, body_type, label, female) = if player_speaking {
+        let Some((entity, body, _, _)) = bodies.iter().find(|(_, _, sim, vis)| {
+            sim.is_some_and(|b| b.0 == PLAYER) && !matches!(**vis, Visibility::Hidden)
+        }) else {
+            return;
+        };
+        (
+            entity,
+            body.body_type.clone(),
+            "player".to_string(),
+            t.female,
+        )
+    } else {
+        let found = cutscene
+            .primary_npc
+            .and_then(|e| bodies.get(e).ok())
+            .or_else(|| {
+                let npc = t.npc.as_deref()?;
+                let resolved = aliases
+                    .as_deref()
+                    .and_then(|a| a.0.get(npc).map(String::as_str))
+                    .unwrap_or(npc);
+                bodies
+                    .iter()
+                    .find(|(_, body, _, _)| body.spawner.as_deref() == Some(resolved))
+            });
+        let Some((entity, body, _, _)) = found else {
+            return;
+        };
+        let label = body.spawner.clone().unwrap_or_else(|| "npc".to_string());
+        (entity, body.body_type.clone(), label, false)
+    };
+    // Droids and creatures without a FaceFX actor cannot lip-sync; skip
+    // quietly instead of logging a missing `.fxa` on every line.
+    if area
+        .install
+        .read(&fmt_swtor::facefx::actor_path(&body_type))
+        .is_none()
+    {
+        return;
+    }
+    match swtor_world::face::spoken_line_for(
+        &area.install,
+        &t.name,
+        node_id,
+        &body_type,
+        &t.class,
+        female,
+    ) {
+        Ok(line) => {
+            let said = format!("face: {label} says node {node_id} ({:.1} s)", line.length());
+            println!("{said}");
+            g.log.push(said);
+            clock.face = 0.0;
+            commands.insert_resource(FaceLine {
+                line,
+                body: Some(entity),
+                looping: false,
+            });
+        }
+        Err(e) => {
+            let said = format!("face: {label}, node {node_id}: {e}");
+            println!("{said}");
+            g.log.push(said);
+        }
+    }
+}
+
+/// Reads the line `OPENHERO_FACE_LINE` names for a look of `body_type`, and
+/// says what happened in the log.
+pub fn load_face_line(
+    commands: &mut Commands,
+    game: &mut Game,
+    install: &tor_vfs::Install,
+    body_type: &str,
+) {
+    let Ok(text) = std::env::var("OPENHERO_FACE_LINE") else {
+        return;
+    };
+    let mut parts = text.split_whitespace();
+    let (Some(conversation), Some(node)) = (
+        parts.next(),
+        parts.next().and_then(|n| n.parse::<i64>().ok()),
+    ) else {
+        let line =
+            format!("face: OPENHERO_FACE_LINE wants \"<conversation> <node>\", not {text:?}");
+        println!("{line}");
+        game.log.push(line);
+        return;
+    };
+    let class = std::env::var("OPENHERO_CLASS").unwrap_or_else(|_| "jedi_knight".into());
+    let line = match swtor_world::face::spoken_line(install, conversation, node, body_type, &class)
+    {
+        Ok(line) => {
+            let said = format!(
+                "face: node {node} of {conversation}, {} ({:.1} s), on body {body_type}",
+                line.anim.name,
+                line.length()
+            );
+            println!("{said}");
+            game.log.push(said);
+            line
+        }
+        Err(e) => {
+            let said = format!("face: {e}");
+            println!("{said}");
+            game.log.push(said);
+            return;
+        }
+    };
+    commands.insert_resource(FaceLine {
+        line,
+        body: None,
+        looping: true,
+    });
+}
+
+/// The spine bones the aim twist is shared between, with each one's share of
+/// the turn. The pelvis and the legs are left alone, which is what lets the
+/// legs keep their locomotion while the chest faces a target.
+pub const AIM_CHAIN: [(&str, f32); 6] = [
+    ("LowerBack", 0.10),
+    ("Chest", 0.20),
+    ("Chest1", 0.20),
+    ("Chest2", 0.20),
+    ("Neck", 0.20),
+    ("Neck1", 0.10),
+];
+
+/// The chest turn for a target at `want` when the body faces `facing`, both
+/// in sim yaw. The body root turns by `-facing`, so a chest turn toward the
+/// target is the negative of the target's offset. The turn is capped so a
+/// target behind the player does not spin the chest round.
+pub fn aim_offset(want: f32, facing: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let off = (want - facing + PI).rem_euclid(TAU) - PI;
+    let limit = viewer::tune::Animation::current()
+        .aim_limit_degrees
+        .to_radians();
+    -off.clamp(-limit, limit)
+}
+
+/// The yaw the player's chest wants, relative to the direction the body
+/// faces, as a Bevy turn about +Y. The action camera's soft target wins,
+/// then the classic camera's tab target, then the camera's own yaw.
+pub fn aim_twist(g: &Game) -> f32 {
+    let Some(me) = g.world.unit(PLAYER) else {
+        return 0.0;
+    };
+    let target = g.soft.current.or(me.target);
+    let want = match target.and_then(|t| g.world.unit(t)) {
+        Some(u) => targeting::face_yaw(me.position.map(|v| v as f32), u.position.map(|v| v as f32)),
+        None if g.rig.mode == Mode::Action => g.rig.yaw,
+        None => return 0.0,
+    };
+    aim_offset(want, g.facing)
+}
+
+pub fn is_descendant(skeleton: &fmt_swtor::gr2::Model, mut bone: usize, ancestor: usize) -> bool {
+    loop {
+        if bone == ancestor {
+            return true;
+        }
+        match skeleton.skeleton.get(bone).and_then(|b| b.parent) {
+            Some(parent) => bone = parent as usize,
+            None => return false,
+        }
+    }
+}
+
+/// Turns the spine chain about each bone's own joint, so the chest and head
+/// face `yaw` while the pelvis keeps the locomotion's facing. The joint
+/// transforms are flat under the body root, so turning a world transform and
+/// its descendants is the whole operation.
+pub fn aim_transforms(skeleton: &fmt_swtor::gr2::Model, places: &mut [Transform], yaw: f32) {
+    if yaw.abs() < 1e-5 {
+        return;
+    }
+    for (name, share) in AIM_CHAIN {
+        let Some(index) = skeleton
+            .skeleton
+            .iter()
+            .position(|bone| bone.name.eq_ignore_ascii_case(name))
+        else {
+            continue;
+        };
+        if index >= places.len() {
+            continue;
+        }
+        let pivot = places[index].translation;
+        let turn = Quat::from_rotation_y(yaw * share);
+        for (joint, place) in places.iter_mut().enumerate() {
+            if !is_descendant(skeleton, joint, index) {
+                continue;
+            }
+            place.translation = pivot + turn * (place.translation - pivot);
+            place.rotation = turn * place.rotation;
+        }
+    }
+}
+
+/// Bones that share a cutscene `Set Look At` head turn.
+pub const HEAD_LOOK_CHAIN: [(&str, f32); 3] = [("Neck", 0.25), ("Neck1", 0.25), ("Head", 0.50)];
+
+/// Computes the local yaw and pitch (radians) needed for a `+Z`-facing actor
+/// at `actor_pos` with heading `actor_yaw` to look at `target_pos`. Returns
+/// `(0.0, 0.0)` when the target sits behind the actor so heads never twist
+/// unnaturally backwards.
+pub fn head_look_angles(actor_pos: Vec3, actor_yaw: f32, target_pos: Vec3) -> (f32, f32) {
+    let delta = target_pos - actor_pos;
+    let local = Quat::from_rotation_y(-actor_yaw) * delta;
+    if local.z <= 0.15 {
+        return (0.0, 0.0);
+    }
+    let horiz = (local.x * local.x + local.z * local.z).sqrt().max(1e-4);
+    let max_yaw = 55f32.to_radians();
+    let max_pitch = 25f32.to_radians();
+    let yaw = local.x.atan2(local.z).clamp(-max_yaw, max_yaw);
+    // In right-handed Y-up space, a positive X rotation tilts +Z downward, so
+    // looking up toward +Y takes a negative X angle.
+    let pitch = (-local.y.atan2(horiz)).clamp(-max_pitch, max_pitch);
+    (yaw, pitch)
+}
+
+/// Applies a smooth cutscene head/neck look-at turn across whichever bones of
+/// [`HEAD_LOOK_CHAIN`] exist in `skeleton`, normalizing their shares so a rig
+/// with only `Neck` and `Head` still completes the full turn.
+pub fn head_look_transforms(
+    skeleton: &fmt_swtor::gr2::Model,
+    places: &mut [Transform],
+    yaw: f32,
+    pitch: f32,
+) {
+    if yaw.abs() < 1e-4 && pitch.abs() < 1e-4 {
+        return;
+    }
+    let mut chain: Vec<(usize, f32)> = Vec::new();
+    let mut weight_sum = 0.0f32;
+    for (name, share) in HEAD_LOOK_CHAIN {
+        if let Some(index) = skeleton
+            .skeleton
+            .iter()
+            .position(|bone| bone.name.eq_ignore_ascii_case(name))
+            && index < places.len()
+        {
+            chain.push((index, share));
+            weight_sum += share;
+        }
+    }
+    if weight_sum <= 1e-5 {
+        return;
+    }
+    for (index, share) in chain {
+        let s = share / weight_sum;
+        let pivot = places[index].translation;
+        let turn = Quat::from_rotation_y(yaw * s) * Quat::from_rotation_x(pitch * s);
+        for (joint, place) in places.iter_mut().enumerate() {
+            if !is_descendant(skeleton, joint, index) {
+                continue;
+            }
+            place.translation = pivot + turn * (place.translation - pivot);
+            place.rotation = turn * place.rotation;
+        }
+    }
+}
+
+/// The clip-frame world matrices for a posed set of joint transforms.
+pub fn world_from_transforms(places: &[Transform]) -> Vec<fmt_swtor::gr2::Mat4> {
+    places
+        .iter()
+        .map(|place| {
+            fmt_swtor::gr2::mul(
+                &place.to_matrix().to_cols_array_2d(),
+                &fmt_swtor::gr2::HALF_TURN_Y,
+            )
+        })
+        .collect()
+}
+
+/// Pose a skeleton from a weighted set of clips. Every clip is sampled at the
+/// same fraction of its own length, so a walk and a run stay in step while
+/// their lengths differ. The first clip is the base and each further clip is
+/// blended in with its share of the total, which is the same result as a
+/// normalized weighted blend and keeps every quaternion on its short path.
+/// `aim` turns the spine chain on top of the blend and never moves the legs.
+/// Samples and blends all active locomotion gaits in local bone space so bone
+/// lengths stay exact through every gait transition.
+pub fn pose_blended_local(
+    set: &AnimationSet,
+    weights: &[f32; 9],
+    phase: f32,
+) -> Vec<viewer::model::LocalBone> {
+    let fallback = idle_weights();
+    let weights = if weights.iter().any(|weight| *weight > 1e-4) {
+        weights
+    } else {
+        &fallback
+    };
+    let mut active = GAITS
+        .iter()
+        .zip(weights)
+        .filter(|(_, weight)| **weight > 1e-4);
+    let Some((gait, _)) = active.next() else {
+        return pose_blended_local(set, &fallback, phase);
+    };
+    let sample = |gait: Gait| {
+        let (clip, bone) = set.clip(gait);
+        viewer::model::sample_local(&set.skeleton, clip, bone, phase * clip.length)
+    };
+    let mut local = sample(*gait);
+    let mut total = weights[gait.index()];
+    for (gait, _) in active {
+        let weight = weights[gait.index()];
+        if weight <= 1e-4 {
+            continue;
+        }
+        let next = sample(*gait);
+        let t = weight / (total + weight);
+        viewer::blend::blend_local_masked(&mut local, &next, t, None);
+        total += weight;
+    }
+    local
+}
+
+/// Applies optional FaceFX lip-sync keys once in local space, runs forward
+/// kinematics once, and applies additive spine aim and cutscene head look-at.
+pub fn finish_local_pose(
+    skeleton: &fmt_swtor::gr2::Model,
+    mut local: Vec<viewer::model::LocalBone>,
+    aim: f32,
+    look_at: Option<(f32, f32)>,
+    face_keys: Option<&[fmt_swtor::facefx::SkeletonKey]>,
+) -> (Vec<Transform>, Vec<fmt_swtor::gr2::Mat4>) {
+    if let Some(keys) = face_keys {
+        viewer::model::apply_face_local(skeleton, &mut local, keys);
+    }
+    let world_fk = viewer::model::world_from_local(skeleton, &local);
+    let mut places = viewer::model::joint_transforms(&world_fk);
+    let mut turned = false;
+    if aim.abs() >= 1e-5 {
+        aim_transforms(skeleton, &mut places, aim);
+        turned = true;
+    }
+    if let Some((yaw, pitch)) = look_at {
+        head_look_transforms(skeleton, &mut places, yaw, pitch);
+        turned = true;
+    }
+    if turned {
+        let world = world_from_transforms(&places);
+        (places, world)
+    } else {
+        (places, world_fk)
+    }
+}
+
+/// Gives each humanoid body that fights (it carries a sim id) its animation
+/// driver. `OPENHERO_DRIVER=0` turns the driver off.
+pub fn attach_drivers(
+    mut commands: Commands,
+    area: Option<Res<AreaMaterials>>,
+    mut bank: ResMut<driven::ClipBank>,
+    bodies: Query<(Entity, &SkinnedBody, &Body), Without<driven::Driven>>,
+) {
+    let Some(area) = area else {
+        return;
+    };
+    if std::env::var("OPENHERO_DRIVER").is_ok_and(|v| v == "0") {
+        return;
+    }
+    for (entity, body, sim) in &bodies {
+        // Humanoid folders end in `new` (`bfnnew`); creatures have no
+        // weapon stances to drive yet.
+        if !body.set.folder.ends_with("new") {
+            continue;
+        }
+        let weapon = body.weapon.unwrap_or(swtor_world::clipset::Weapon::Unarmed);
+        let mut driver = driven::Driven::new(&mut bank, &area.install, &body.set, weapon, sim.0.0);
+        // `OPENHERO_SHOT_COMBAT=1` starts the player with the weapon drawn,
+        // for stills of the combat stance with no foe about.
+        if sim.0 == PLAYER && std::env::var("OPENHERO_SHOT_COMBAT").is_ok_and(|v| v == "1") {
+            driver.ask(driven::Ask::Fight, &mut bank, &area.install, &body.set);
+        }
+        commands.entity(entity).insert(driver);
+    }
+}
+
+/// Pose every skinned piece of a look at the clip clock's own time. The bones
+/// are worked out once a frame and shared, because every piece of a body
+/// hangs from the same skeleton.
+#[allow(clippy::too_many_arguments)]
+pub fn animate_skinned_bodies(
+    time: Res<Time>,
+    game: Res<Game>,
+    cutscene: Res<CutsceneState>,
+    mut clock: ResMut<ClipClock>,
+    face: Option<Res<FaceLine>>,
+    mut bodies: Query<(
+        Entity,
+        &mut SkinnedBody,
+        Option<&Body>,
+        &Visibility,
+        &Transform,
+        &GlobalTransform,
+        Option<&mut driven::Driven>,
+    )>,
+    mut transforms: Query<&mut Transform, Without<SkinnedBody>>,
+    area: Option<Res<AreaMaterials>>,
+    mut bank: ResMut<driven::ClipBank>,
+    mut asks: ResMut<driven::Asks>,
+    mut locked: ResMut<driven::PlayerLocked>,
+    walk: Res<Walk>,
+    mut waiting: Local<Vec<(EntityId, driven::Ask, f32)>>,
+    mut bolts: ResMut<driven::Bolts>,
+) {
+    // Asks that wait (a blow's reaction until the swing lands) count down
+    // here, and the ones that are due go to their bodies this frame.
+    waiting.extend(std::mem::take(&mut asks.0));
+    let frame = time.delta_secs();
+    let mut asked: Vec<(EntityId, driven::Ask)> = Vec::new();
+    waiting.retain_mut(|(who, ask, wait)| {
+        *wait -= frame;
+        if *wait <= 0.0 {
+            asked.push((*who, *ask));
+            false
+        } else {
+            true
+        }
+    });
+    if bodies.is_empty() {
+        return;
+    }
+    clock.phase += time.delta_secs();
+    // Snapshot visible actor world transforms once per frame for head look-at.
+    let mut actor_positions: std::collections::HashMap<Entity, Vec3> =
+        std::collections::HashMap::new();
+    let mut player_entity: Option<Entity> = None;
+    for (entity, _, sim, visibility, transform, _, _) in bodies.iter() {
+        if matches!(*visibility, Visibility::Hidden) {
+            continue;
+        }
+        actor_positions.insert(entity, transform.translation);
+        if sim.is_some_and(|b| b.0 == PLAYER) {
+            player_entity = Some(entity);
+        }
+    }
+    let keys = face.as_deref().and_then(|face| {
+        let line_length = face.line.length().max(0.001);
+        clock.face += time.delta_secs();
+        if face.looping {
+            clock.face %= line_length;
+        } else if clock.face > line_length {
+            // A line that has been said leaves the face at rest.
+            return None;
+        }
+        Some(face.line.keys_at(clock.face))
+    });
+    let speaker = face.as_deref().and_then(|face| face.body);
+    // Each body type's skeleton is posed once a frame, and once more for the
+    // body that speaks; every body of that type shares the pose.
+    let mut posed: Vec<(
+        *const AnimationSet,
+        bool,
+        [u32; 9],
+        u32,
+        u32,
+        Vec<Transform>,
+        Vec<fmt_swtor::gr2::Mat4>,
+    )> = Vec::new();
+    for (entity, mut body, sim, visibility, transform, global, mut driven) in &mut bodies {
+        // A hidden test body waits its turn; posing it would only cost time.
+        if matches!(*visibility, Visibility::Hidden) {
+            continue;
+        }
+        let player = sim.is_some_and(|body| body.0 == PLAYER);
+        let in_cutscene = game.talk.is_some();
+        let foe_moving = sim
+            .and_then(|b| walk.foes.get(&b.0))
+            .is_some_and(|fw| fw.moving);
+        let target = if player && !in_cutscene {
+            locomotion_weights(game.movement, game.facing, game.sprinting)
+        } else if foe_moving && !in_cutscene {
+            // A foe faces where it goes, so it runs straight ahead.
+            locomotion_weights((0.0, 1.0), 0.0, true)
+        } else {
+            idle_weights()
+        };
+        // Morpheme transitions are timed blends; every weight here reaches
+        // its target with the same 0.18 s ease.
+        let dt = time.delta_secs();
+        let k = 1.0 - (-dt / 0.18).exp();
+        for (weight, target) in body.weights.iter_mut().zip(target) {
+            *weight += (target - *weight) * k;
+        }
+        normalize_weights(&mut body.weights);
+        let aim = if player && !in_cutscene {
+            forced_aim().unwrap_or_else(|| aim_twist(&game))
+        } else {
+            0.0
+        };
+        body.aim += (aim - body.aim) * (1.0 - (-dt / 0.12).exp());
+        // Step cutscene head look-at toward the active target (or neutral).
+        let look_entity = match body.look_at_target {
+            Some(explicit) => explicit,
+            None if in_cutscene => {
+                if player {
+                    cutscene.primary_npc
+                } else if cutscene.primary_npc == Some(entity) {
+                    player_entity
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let (want_yaw, want_pitch) = look_entity
+            .and_then(|e| actor_positions.get(&e).copied())
+            .map(|target_pos| {
+                let fwd = transform.rotation * Vec3::Z;
+                let actor_yaw = fwd.x.atan2(fwd.z);
+                head_look_angles(transform.translation, actor_yaw, target_pos)
+            })
+            .unwrap_or((0.0, 0.0));
+        let look_k = 1.0 - (-dt / 0.18).exp();
+        body.look_at_yaw += (want_yaw - body.look_at_yaw) * look_k;
+        body.look_at_pitch += (want_pitch - body.look_at_pitch) * look_k;
+        let has_look_at = body.look_at_yaw.abs() > 1e-4 || body.look_at_pitch.abs() > 1e-4;
+        // The driver picks the movement set for its stance, and its layers
+        // play over the movement below. Conversations keep the plain set.
+        let install = area.as_deref().map(|a| &a.install);
+        let mut set = body.set.clone();
+        if let (Some(d), Some(install)) = (driven.as_deref_mut(), install)
+            && !in_cutscene
+        {
+            let id = sim.map(|b| b.0);
+            for (who, ask) in &asked {
+                if Some(*who) == id {
+                    d.ask(*ask, &mut bank, install, &body.set);
+                    // A gun's shot draws a bolt from the shooter's chest to
+                    // the target's.
+                    if matches!(ask, driven::Ask::Ability(_))
+                        && driven::shoots(d.driver.weapon)
+                        && let Some(me) = id.and_then(|id| game.world.unit(id))
+                        && let Some(them) = me.target.and_then(|t| game.world.unit(t))
+                    {
+                        let feet = |u: &sim::Unit| {
+                            if u.id == PLAYER && !walk.collision.is_empty() {
+                                area_to_bevy(walk.motion.feet)
+                            } else if let Some(fw) = walk.foes.get(&u.id) {
+                                area_to_bevy(fw.motion.feet)
+                            } else {
+                                to_bevy(u.position)
+                            }
+                        };
+                        let from = feet(me) + Vec3::Y * 1.4;
+                        let to = feet(them) + Vec3::Y * 1.2;
+                        let start = from + (to - from).normalize_or_zero() * 0.6;
+                        bolts.0.push((body.muzzle, start, to));
+                    }
+                }
+            }
+            let alive = id
+                .and_then(|id| game.world.unit(id))
+                .is_some_and(|u| u.alive());
+            if d.driver.dead() && alive {
+                d.revive(&mut bank, install, &body.set);
+            }
+            let motion = if player {
+                swtor_world::driver::Motion {
+                    moving: game.movement != (0.0, 0.0),
+                    running: game.sprinting,
+                    grounded: walk.collision.is_empty() || walk.motion.grounded,
+                    vertical_speed: if walk.collision.is_empty() {
+                        0.0
+                    } else {
+                        walk.motion.velocity_y
+                    },
+                    turn_rate: 0.0,
+                }
+            } else {
+                swtor_world::driver::Motion {
+                    moving: foe_moving,
+                    running: foe_moving,
+                    ..Default::default()
+                }
+            };
+            let facing = player.then_some(game.facing);
+            set = d.step(dt, motion, facing, &mut bank, install, &body.set);
+            if player {
+                locked.0 = d.pose.as_ref().is_some_and(|p| p.locked);
+            }
+        }
+        let driving = driven.is_some() && install.is_some() && !in_cutscene;
+        let length: f32 = GAITS
+            .iter()
+            .zip(&body.weights)
+            .map(|(gait, weight)| weight * set.clip(*gait).0.length)
+            .sum::<f32>()
+            .max(0.001);
+        if player {
+            body.phase = (body.phase + dt / length) % 1.0;
+        } else {
+            body.phase = (clock.phase / length) % 1.0;
+        }
+        // Step any active cutscene posture, outgoing crossfade, and gesture.
+        body.cutscene_anim.step(dt);
+        let weights = body.weights;
+        let speaks = keys.is_some()
+            && match speaker {
+                Some(speaker) => speaker == entity,
+                None => body.speaks,
+            };
+        let face_keys = keys.as_deref().filter(|_| speaks);
+        let sample_clip = |clip: &fmt_swtor::jba::Jba, bone_map: &[Option<usize>], t: f32| {
+            let t = t.min(clip.length.max(0.0));
+            viewer::model::sample_local(&set.skeleton, clip, bone_map, t)
+        };
+        let (gesture_places, gesture_world) =
+            if body.cutscene_anim.is_active() || has_look_at || driving {
+                let mut base = pose_blended_local(&set, &weights, body.phase);
+                // Layer any cutscene standing/sitting posture over the base in local bone space.
+                if let Some(posture) = &body.cutscene_anim.posture {
+                    let p_local = sample_clip(&posture.clip, &posture.bone_map, posture.time);
+                    viewer::blend::blend_local_masked(&mut base, &p_local, posture.weight, None);
+                }
+                // Crossfade directly from outgoing gesture into incoming gesture
+                // in local bone space so consecutive gestures never snap through idle
+                // or shrink limbs mid-swing.
+                match (&body.cutscene_anim.outgoing, &body.cutscene_anim.gesture) {
+                    (Some(out), Some(inc)) => {
+                        let w_out = out.weight.clamp(0.0, 1.0);
+                        let w_in = inc.weight.clamp(0.0, 1.0);
+                        let total = w_out + w_in;
+                        if total > 1e-4 {
+                            let mut combined = sample_clip(&out.clip, &out.bone_map, out.time);
+                            let inc_local = sample_clip(&inc.clip, &inc.bone_map, inc.time);
+                            viewer::blend::blend_local_masked(
+                                &mut combined,
+                                &inc_local,
+                                w_in / total,
+                                None,
+                            );
+                            viewer::blend::blend_local_masked(
+                                &mut base,
+                                &combined,
+                                total.min(1.0),
+                                None,
+                            );
+                        }
+                    }
+                    (Some(out), None) => {
+                        let out_local = sample_clip(&out.clip, &out.bone_map, out.time);
+                        viewer::blend::blend_local_masked(&mut base, &out_local, out.weight, None);
+                    }
+                    (None, Some(inc)) => {
+                        let inc_local = sample_clip(&inc.clip, &inc.bone_map, inc.time);
+                        viewer::blend::blend_local_masked(&mut base, &inc_local, inc.weight, None);
+                    }
+                    (None, None) => {}
+                }
+                if driving && let (Some(d), Some(install)) = (driven.as_deref_mut(), install) {
+                    d.apply(&mut base, &mut bank, install, &set);
+                }
+                body.cutscene_anim.finish_pose(&mut base);
+                let look = has_look_at.then_some((body.look_at_yaw, body.look_at_pitch));
+                let (places, world) =
+                    finish_local_pose(&set.skeleton, base, body.aim, look, face_keys);
+                (Some(places), Some(world))
+            } else {
+                body.cutscene_anim.last_pose = None;
+                (None, None)
+            };
+        let (places_ref, world_ref): (&[Transform], &[fmt_swtor::gr2::Mat4]) =
+            if let (Some(places), Some(world)) = (&gesture_places, &gesture_world) {
+                (places.as_slice(), world.as_slice())
+            } else {
+                let key = (
+                    std::sync::Arc::as_ptr(&set),
+                    speaks,
+                    weights.map(f32::to_bits),
+                    body.phase.to_bits(),
+                    body.aim.to_bits(),
+                );
+                let at = match posed
+                    .iter()
+                    .position(|(s, f, w, t, a, _, _)| (*s, *f, *w, *t, *a) == key)
+                {
+                    Some(at) => at,
+                    None => {
+                        let local = pose_blended_local(&set, &weights, body.phase);
+                        let (places, world) =
+                            finish_local_pose(&set.skeleton, local, body.aim, None, face_keys);
+                        posed.push((key.0, key.1, key.2, key.3, key.4, places, world));
+                        posed.len() - 1
+                    }
+                };
+                (&posed[at].5, &posed[at].6)
+            };
+        for (joint, place) in body.joints.iter().zip(places_ref) {
+            if let Ok(mut transform) = transforms.get_mut(*joint) {
+                *transform = *place;
+            }
+        }
+        // Hair and skirts hang from the same pose: each particle's joint is
+        // placed where its simulation put it, and turned toward where it
+        // hangs. The simulation runs in the world, so the body's own walk
+        // and turn reach the cloth too. Bevy's column matrix, read as rows,
+        // is the solver's row-vector matrix.
+        if !body.cloth.is_empty() {
+            let cloth_physics = std::env::var("OPENHERO_CLOTH_PHYSICS")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let dt = time.delta_secs();
+            let placed = global.to_matrix().to_cols_array_2d();
+            for run in &mut body.cloth {
+                if cloth_physics {
+                    run.sim.step(world_ref, &placed, dt);
+                } else {
+                    run.sim.snap_to_pose(world_ref, &placed);
+                }
+                for (joint, place) in run.joints.iter().zip(run.sim.joint_places(world_ref)) {
+                    if let Ok(mut transform) = transforms.get_mut(*joint) {
+                        *transform = viewer::model::cloth_joint_transform(&place);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A stand-in body posed by [`animate_bodies`]. The root carries the body's
+/// world transform; one child block per skeleton bone carries the pose.
+#[derive(Component)]
+pub struct AnimatedBody {
+    pub set: std::sync::Arc<AnimationSet>,
+    /// One entry a skeleton joint, `None` for a joint that gets no block
+    /// (see [`shows_a_block`]).
+    pub bones: Vec<Option<Entity>>,
+    /// The idle and walk weights, in that order.
+    pub weights: [f32; 2],
+    /// Progress through the blended cycle, 0 to 1.
+    pub phase: f32,
+}
+
+/// `OPENHERO_CLIP` (or `OPENHERO_IDLE_CLIP` / `OPENHERO_WALK_CLIP`): loads
+/// real clips on the game's skeleton and makes the shared animated-body
+/// setup used by the player, area NPCs and the demo mannequin.
+pub fn load_animations(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let env = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
+    let fallback = env("OPENHERO_CLIP");
+    let walk_spec = env("OPENHERO_WALK_CLIP");
+    let Some(idle_spec) = env("OPENHERO_IDLE_CLIP")
+        .or_else(|| fallback.clone())
+        .or_else(|| walk_spec.clone())
+    else {
+        return;
+    };
+    let walk_spec = walk_spec.unwrap_or_else(|| idle_spec.clone());
+    let (idle_spec, walk_spec) = resolve_clips(&mut game, &idle_spec, &walk_spec);
+    let skel_spec =
+        std::env::var("OPENHERO_SKELETON").unwrap_or_else(|_| MANNEQUIN_SKELETON.to_string());
+    let skeleton = match load_model(&skel_spec) {
+        Ok(s) => s,
+        Err(e) => {
+            return game
+                .log
+                .push(format!("animation skeleton {skel_spec}: {e}"));
+        }
+    };
+    let names: Vec<&str> = skeleton.skeleton.iter().map(|b| b.name.as_str()).collect();
+    let load_clip = |spec: &str| {
+        let bytes = swtor_world::clips::readable_clip(
+            read_install(spec)?,
+            spec,
+            swtor_world::clips::clips_32bit_folder().as_deref(),
+        )?;
+        let mut clip = fmt_swtor::jba::read(&bytes).map_err(|e| e.to_string())?;
+        // A 64-bit clip stores no bone names. Its folder's network does, so
+        // that is preferred; the skeleton's own order is the last resort.
+        // Which names a clip got is printed, because the skeleton's order
+        // is wrong for the 64-bit clips and scatters every joint.
+        let stored = clip.bones.iter().all(|bone| bone.name.is_some());
+        match swtor_world::clips::network_names_for_spec(spec) {
+            Some(network) if !stored => {
+                let network: Vec<&str> = network.iter().map(String::as_str).collect();
+                clip.name_bones(&network);
+                println!("clips: {spec}: bone names from its folder's network");
+            }
+            _ if stored => println!("clips: {spec}: bone names stored in the clip"),
+            _ => {
+                clip.name_bones(&names);
+                println!(
+                    "clips: {spec}: no network names its bones, so the skeleton's order is used \
+                     and the pose may be wrong"
+                );
+            }
+        }
+        Ok::<_, String>(clip)
+    };
+    let idle = match load_clip(&idle_spec) {
+        Ok(c) => c,
+        Err(e) => return game.log.push(format!("animation idle {idle_spec}: {e}")),
+    };
+    let walk = if walk_spec == idle_spec {
+        idle.clone()
+    } else {
+        match load_clip(&walk_spec) {
+            Ok(c) => c,
+            Err(e) => return game.log.push(format!("animation walk {walk_spec}: {e}")),
+        }
+    };
+    let skeleton = std::sync::Arc::new(skeleton);
+    let idle = std::sync::Arc::new(idle);
+    let walk = std::sync::Arc::new(walk);
+    let idle_bone = viewer::model::match_bones(&skeleton, &idle);
+    let walk_bone = viewer::model::match_bones(&skeleton, &walk);
+    game.log.push(format!(
+        "animation: idle {idle_spec} ({:.1} s), walk {walk_spec} ({:.1} s), {} of {} bones keyed",
+        idle.length,
+        walk.length,
+        idle_bone.iter().flatten().count(),
+        skeleton.skeleton.len()
+    ));
+    let set = std::sync::Arc::new(AnimationSet {
+        folder: String::new(),
+        skeleton,
+        idle,
+        // One clip named for the environment stands in for every gait,
+        // since the environment names only an idle and a walk.
+        walk: walk.clone(),
+        run: walk.clone(),
+        walk_back: walk.clone(),
+        run_back: walk.clone(),
+        strafe_left: walk.clone(),
+        strafe_right: walk.clone(),
+        run_strafe_left: walk.clone(),
+        run_strafe_right: walk,
+        idle_bone,
+        walk_bone: walk_bone.clone(),
+        run_bone: walk_bone.clone(),
+        walk_back_bone: walk_bone.clone(),
+        run_back_bone: walk_bone.clone(),
+        strafe_left_bone: walk_bone.clone(),
+        strafe_right_bone: walk_bone.clone(),
+        run_strafe_left_bone: walk_bone.clone(),
+        run_strafe_right_bone: walk_bone,
+    });
+    commands.insert_resource((*set).clone());
+
+    // A look, when one is named, is the body the clips play on: a real body
+    // skinned to the skeleton, instead of a block at each joint. Without one
+    // there is no body mesh to draw, and the blocks are what shows the clip.
+    let stand_in = spawn_dressed_standin(
+        &mut commands,
+        &mut game,
+        &mut meshes,
+        &mut materials,
+        &mut images,
+        &set,
+    );
+    if stand_in.is_none() {
+        let root = commands
+            .spawn((
+                Transform::from_translation(to_bevy([-250, 250, 0])),
+                Visibility::Inherited,
+            ))
+            .id();
+        let paint = materials.add(Color::srgb(0.85, 0.55, 0.2));
+        attach_animated_body(&mut commands, &mut meshes, set.clone(), root, paint, None);
+    }
+}
+
+/// The clips a run plays: a `find:` value is resolved through the install's
+/// own names, so the demo's preset can name an animation (`mv_walk_fwd`)
+/// rather than a hash. A value nothing answers is left as it is, so the clip
+/// loader's own line still names it, after this says what to do about it.
+pub fn resolve_clips(game: &mut Game, idle: &str, walk: &str) -> (String, String) {
+    use swtor_world::clips;
+    let values = [idle, walk];
+    if !values.iter().any(|value| clips::searches(value)) {
+        return (idle.to_string(), walk.to_string());
+    }
+    let say = |game: &mut Game, line: String| {
+        game.log.push(line.clone());
+        println!("{line}");
+    };
+    // A dictionary file wins when one is named or found. Without one, the
+    // install's own animation lists name its clips.
+    let dictionary = clips::dictionary(std::env::var("OPENHERO_NAMES").ok().as_deref());
+    let (names, source) = match &dictionary {
+        Some(path) => (clips::Names::open(path), path.display().to_string()),
+        None => (
+            clips::Names::from_game(),
+            "the install's own animation lists".to_string(),
+        ),
+    };
+    let names = match names {
+        Ok(names) => names,
+        Err(error) => {
+            for value in values.iter().filter(|value| clips::searches(value)) {
+                say(game, format!("clips: {value}: {error}; {}", clips::HINT));
+            }
+            return (idle.to_string(), walk.to_string());
+        }
+    };
+    say(game, format!("clips: names from {source}"));
+    let mut resolved = [idle.to_string(), walk.to_string()];
+    for (i, answer) in clips::resolve(&values, |query| names.find(query))
+        .into_iter()
+        .enumerate()
+    {
+        match answer {
+            Ok(path) => {
+                if clips::searches(values[i]) {
+                    say(game, format!("clips: {} -> {path}", values[i]));
+                }
+                resolved[i] = path;
+            }
+            Err(error) => say(game, format!("clips: {}: {error}", values[i])),
+        }
+    }
+    let [idle, walk] = resolved;
+    (idle, walk)
+}
+
+/// `OPENHERO_APPEARANCE=<npc.…|npp.…>`: a stand-in beside the mannequin
+/// wearing that record's whole look — body, head, hair and armour, each slot
+/// assembled through its own index — resolved from the install. It is the
+/// same shared appearance record an area NPC uses, so a humanoid whose area
+/// is not loaded can still be looked at, and `tor outfit <name>` prints the
+/// same parts without a window.
+///
+/// `OPENHERO_LOOK=<file>` lays a saved look over that record, which is how
+/// the look tool's draft is watched as it is edited ([`watch_look_preview`]).
+pub fn spawn_dressed_standin(
+    commands: &mut Commands,
+    game: &mut Game,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    set: &std::sync::Arc<AnimationSet>,
+) -> Option<Entity> {
+    let Ok(name) = std::env::var("OPENHERO_APPEARANCE") else {
+        return None;
+    };
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    dressed_standin(commands, game, meshes, materials, images, set, &name, None)
+}
+
+/// One stand-in: the look `name` resolves to, with `look` worn over it when
+/// one is given, drawn in its rest pose beside the mannequin. Answers the
+/// root that was spawned, so a watcher can take it away and draw it again.
+#[allow(clippy::too_many_arguments)]
+pub fn dressed_standin(
+    commands: &mut Commands,
+    game: &mut Game,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    set: &std::sync::Arc<AnimationSet>,
+    name: &str,
+    look: Option<&fmt_swtor::appearance::Record>,
+) -> Option<Entity> {
+    // A headless run has no one to read the on-screen log, so every reason a
+    // look did not draw is printed as well.
+    let say = |game: &mut Game, line: String| {
+        println!("{line}");
+        game.log.push(line);
+    };
+    let Some(root) = tor_vfs::Install::find() else {
+        say(game, "appearance: no game install found".into());
+        return None;
+    };
+    let install = match tor_vfs::Install::open(&root) {
+        Ok(i) => i,
+        Err(e) => {
+            say(game, format!("appearance: {e}"));
+            return None;
+        }
+    };
+    let catalog = viewer::talk::PrototypeCatalog::new(&install);
+    let appearance = match viewer::appearance::appearance_for_record(&install, &catalog, name) {
+        Ok(appearance) => appearance,
+        Err(e) => {
+            say(game, format!("appearance {name}: {e}"));
+            return None;
+        }
+    };
+    // A look names only what it changes, so it is worn over the record's own
+    // appearance rather than replacing it.
+    let worn = match look {
+        Some(record) => record.apply(&appearance),
+        None => appearance,
+    };
+    let outfit = viewer::appearance::outfit_for_appearance(&install, &worn);
+    let skin = viewer::appearance::skin_colour(&install, &worn);
+    let dyes = viewer::appearance::look_dyes(&install, &worn);
+    let face = viewer::appearance::face_layers(&install, &worn);
+    load_face_line(commands, game, &install, &outfit.body_type);
+    let source = match look {
+        Some(record) => format!(", {} slots from the look", record.slots.len()),
+        None => String::new(),
+    };
+    say(
+        game,
+        format!(
+            "appearance {name}: body {}, {} parts{source}",
+            outfit.body_type,
+            outfit.parts.len()
+        ),
+    );
+    if !outfit.no_index.is_empty() {
+        say(
+            game,
+            format!(
+                "appearance {name}: slots with no mesh: {}",
+                outfit.no_index.join(", ")
+            ),
+        );
+    }
+    for why in outfit.unresolved.clone() {
+        say(game, format!("appearance {name}: {why}"));
+    }
+    let mut library = viewer::materials::Library::default();
+    let assets = outfit_assets(
+        &install,
+        &outfit,
+        set,
+        skin,
+        &dyes,
+        &face,
+        &mut library,
+        meshes,
+        materials,
+        images,
+    );
+    for note in assets.notes.clone() {
+        say(game, format!("appearance {name}: {note}"));
+    }
+    if assets.parts.is_empty() {
+        say(game, format!("appearance {name}: nothing to draw"));
+        return None;
+    }
+    let drawn = assets.parts.len();
+    let skinned: usize = assets
+        .parts
+        .iter()
+        .map(|part| {
+            part.pieces
+                .iter()
+                .filter(|piece| piece.skin.is_some())
+                .count()
+        })
+        .sum();
+    // Left of the player's start, where the joint mannequin used to stand, so
+    // a look and the player are in one frame.
+    let body = commands
+        .spawn((
+            Transform::from_translation(to_bevy([-250, 250, 0])),
+            Visibility::Inherited,
+        ))
+        .id();
+    attach_outfit(
+        commands,
+        set,
+        body,
+        assets,
+        true,
+        (outfit.body_type.as_str(), None),
+    );
+    say(
+        game,
+        format!("appearance {name}: {drawn} parts drawn, {skinned} pieces skinned to the clip"),
+    );
+    if skin.is_some() || !dyes.is_empty() {
+        say(
+            game,
+            format!(
+                "appearance {name}: skin {skin:?}, {} dyed slot(s)",
+                dyes.len()
+            ),
+        );
+    }
+    Some(body)
+}
+
+/// `OPENHERO_LOOK=<file>`: the look tool's draft, worn over the record
+/// `OPENHERO_APPEARANCE` names. The file is read again whenever it changes,
+/// so the stand-in follows an edit as it is made.
+#[derive(Resource, Default)]
+pub struct LookPreview {
+    /// The file to follow, when `OPENHERO_LOOK` names one.
+    pub file: Option<std::path::PathBuf>,
+    /// Its length and modification time when it was last read.
+    pub stamp: Option<(u64, u128)>,
+    /// The stand-in drawn from it, taken away before the next one.
+    pub stand_in: Option<Entity>,
+}
+
+impl LookPreview {
+    pub fn from_env() -> Self {
+        let file = std::env::var("OPENHERO_LOOK")
+            .ok()
+            .map(|path| path.trim().to_string())
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from);
+        if let Some(path) = &file {
+            println!("look: following {}", path.display());
+        }
+        LookPreview { file, ..default() }
+    }
+}
+
+/// Draws a stand-in from the look file whenever the file changes. A file
+/// that cannot be read or parsed is named in the log, and the stand-in that
+/// is already there stays as it was.
+pub fn watch_look_preview(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    animations: Option<Res<AnimationSet>>,
+    mut preview: ResMut<LookPreview>,
+) {
+    let Some(path) = preview.file.clone() else {
+        return;
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return;
+    };
+    let stamp = (
+        meta.len(),
+        meta.modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| since.as_nanos())
+            .unwrap_or(0),
+    );
+    if preview.stamp == Some(stamp) {
+        return;
+    }
+    preview.stamp = Some(stamp);
+    let Some(set) = animations else {
+        return;
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) => {
+            game.log.push(format!("look {}: {e}", path.display()));
+            return;
+        }
+    };
+    let record = match fmt_swtor::appearance::parse(&text) {
+        Ok(record) => record,
+        Err(e) => {
+            game.log.push(format!("look {}: {e}", path.display()));
+            return;
+        }
+    };
+    // The look names the NPC it belongs to; the record it is worn over is
+    // the one `OPENHERO_APPEARANCE` names, so a draft is watched before it
+    // has been saved into a mod.
+    let name = record
+        .key
+        .clone()
+        .or_else(|| std::env::var("OPENHERO_APPEARANCE").ok())
+        .unwrap_or_default();
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        game.log.push(format!(
+            "look {}: it names no record, and OPENHERO_APPEARANCE is not set",
+            path.display()
+        ));
+        return;
+    }
+    if let Some(old) = preview.stand_in.take() {
+        commands.entity(old).despawn();
+    }
+    let set = std::sync::Arc::new((*set).clone());
+    preview.stand_in = dressed_standin(
+        &mut commands,
+        &mut game,
+        &mut meshes,
+        &mut materials,
+        &mut images,
+        &set,
+        &name,
+        Some(&record),
+    );
+    game.log
+        .push(format!("look {}: drawn over {name}", path.display()));
+}
+
+/// Give one root a block per skeleton joint and the shared clip playback.
+pub fn attach_animated_body(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    set: std::sync::Arc<AnimationSet>,
+    root: Entity,
+    material: Handle<StandardMaterial>,
+    head: Option<HeadAssets>,
+) {
+    let block = meshes.add(Cuboid::new(0.05, 0.05, 0.05));
+    let bones: Vec<Option<Entity>> = set
+        .skeleton
+        .skeleton
+        .iter()
+        .map(|joint| {
+            if !shows_a_block(&joint.name) {
+                return None;
+            }
+            let bone = commands
+                .spawn((Mesh3d(block.clone()), MeshMaterial3d(material.clone())))
+                .id();
+            commands.entity(root).add_child(bone);
+            Some(bone)
+        })
+        .collect();
+    // A real head sits on the skeleton's head joint, so it moves with the
+    // body; without a head joint it stands where a head would be.
+    if let Some(head) = head {
+        let joint = set
+            .skeleton
+            .skeleton
+            .iter()
+            .position(|bone| bone.name.eq_ignore_ascii_case("Head"));
+        let parent = joint
+            .and_then(|i| bones.get(i).copied().flatten())
+            .unwrap_or(root);
+        let at = if joint.is_some() {
+            Transform::IDENTITY
+        } else {
+            Transform::from_xyz(0.0, 1.5, 0.0)
+        };
+        for mesh in head.meshes {
+            let piece = commands
+                .spawn((Mesh3d(mesh), MeshMaterial3d(head.material.clone()), at))
+                .id();
+            commands.entity(parent).add_child(piece);
+        }
+    }
+    commands.entity(root).insert(AnimatedBody {
+        set,
+        bones,
+        weights: [1.0, 0.0],
+        phase: 0.0,
+    });
+}
+
+/// Only the player uses the moving clips, and only while movement input is
+/// active. Area NPCs and the demo mannequin stay idle.
+pub fn uses_walk_clip(moving: bool, id: Option<EntityId>) -> bool {
+    moving && id == Some(PLAYER)
+}
+
+/// A side-step made from a forward clip: the pelvis is yawed a quarter turn
+/// so its leg swing runs across the body, while the torso (a sibling of the
+/// pelvis under `Root`) keeps facing forward. The root sways sideways over
+/// the cycle. `side` is the pelvis yaw in degrees; `sway` is the root's
+/// sideways travel in clip units, where a hundred is about a metre.
+pub fn strafe_clip(walk: &fmt_swtor::jba::Jba, side: f32, sway: f32) -> fmt_swtor::jba::Jba {
+    use fmt_swtor::math::{Quat, V3};
+    let mut clip = walk.clone();
+    let yaw = Quat::from_axis_degrees(V3::Z, side);
+    let pelvis = clip
+        .bones
+        .iter()
+        .position(|bone| bone.name.as_deref() == Some("Pelvis"));
+    let root = clip
+        .bones
+        .iter()
+        .position(|bone| bone.name.as_deref() == Some("Root"));
+    let Some(pelvis) = pelvis else {
+        return clip;
+    };
+    for frame in 0..clip.frames {
+        let turn = clip.bones[pelvis].rotations[frame];
+        clip.bones[pelvis].rotations[frame] = (yaw * turn).normalized();
+        if let Some(root) = root {
+            let phase = frame as f32 / clip.frames.max(1) as f32 * std::f32::consts::TAU;
+            clip.bones[root].translations[frame].x += sway * phase.sin();
+        }
+    }
+    clip
+}
+
+/// Pose every animated body. The player switches to the walk clip while the
+/// sim is moving; the demo mannequin and area NPCs stay idle.
+pub fn posed_mannequin(
+    posed: &mut Vec<(*const fmt_swtor::jba::Jba, u32, Vec<Vec3>)>,
+    skeleton: &fmt_swtor::gr2::Model,
+    clip: &fmt_swtor::jba::Jba,
+    clip_bone: &[Option<usize>],
+    seconds: f32,
+) -> usize {
+    let key = (clip as *const fmt_swtor::jba::Jba, seconds.to_bits());
+    if let Some(at) = posed.iter().position(|(c, p, _)| (*c, *p) == key) {
+        return at;
+    }
+    let joints = viewer::model::mannequin_joints(skeleton, clip, clip_bone, seconds);
+    posed.push((key.0, key.1, joints));
+    posed.len() - 1
+}
+
+pub fn animate_bodies(
+    time: Res<Time>,
+    game: Res<Game>,
+    mut bodies: Query<(&mut AnimatedBody, Option<&Body>)>,
+    mut transforms: Query<&mut Transform, Without<AnimatedBody>>,
+) {
+    let dt = time.delta_secs();
+    let moving = game.movement != (0.0, 0.0);
+    // Bodies that play the same clip at the same moment share one pose, so
+    // the mannequin and a placeholder player do not pose the same clip twice.
+    let mut posed: Vec<(*const fmt_swtor::jba::Jba, u32, Vec<Vec3>)> = Vec::new();
+    for (mut body, sim) in &mut bodies {
+        let target = if uses_walk_clip(moving, sim.map(|b| b.0)) {
+            1.0
+        } else {
+            0.0
+        };
+        // The same 0.18 s ease and normalized phase the skinned bodies use.
+        let k = 1.0 - (-dt / 0.18).exp();
+        body.weights[0] += (1.0 - target - body.weights[0]) * k;
+        body.weights[1] += (target - body.weights[1]) * k;
+        let sum = body.weights[0] + body.weights[1];
+        if sum > 1e-6 {
+            body.weights = [body.weights[0] / sum, body.weights[1] / sum];
+        } else {
+            body.weights = if target > 0.5 { [0.0, 1.0] } else { [1.0, 0.0] };
+        }
+        let weights = body.weights;
+        let set = body.set.clone();
+        let length = (weights[0] * set.idle.length + weights[1] * set.walk.length).max(0.001);
+        body.phase = (body.phase + dt / length) % 1.0;
+        let idle_at = posed_mannequin(
+            &mut posed,
+            &set.skeleton,
+            &set.idle,
+            &set.idle_bone,
+            body.phase * set.idle.length,
+        );
+        let walk_at = (weights[1] > 1e-4).then(|| {
+            posed_mannequin(
+                &mut posed,
+                &set.skeleton,
+                &set.walk,
+                &set.walk_bone,
+                body.phase * set.walk.length,
+            )
+        });
+        let joints: Vec<Vec3> = if let Some(walk_at) = walk_at {
+            (0..set.skeleton.skeleton.len())
+                .map(|i| posed[idle_at].2[i].lerp(posed[walk_at].2[i], weights[1]))
+                .collect()
+        } else {
+            posed[idle_at].2.clone()
+        };
+        for (entity, at) in body.bones.iter().zip(&joints) {
+            if let Some(entity) = entity
+                && let Ok(mut transform) = transforms.get_mut(*entity)
+            {
+                transform.translation = *at;
+            }
+        }
+    }
+}
+
+/// Whether a joint of a stand-in body gets a block. The face's 29 `fc_*`
+/// joints, the 30 finger joints and the helper joints (camera, name plate,
+/// effects, weapon and twist joints) sit inside or on top of the bigger
+/// joints, where a 5 cm block shows nothing. Leaving them out takes a body
+/// from 140 moving entities to about 40, which is what kept a ship of 40
+/// animated NPCs from holding 60 frames a second.
+pub fn shows_a_block(joint: &str) -> bool {
+    let name = joint.to_ascii_lowercase();
+    !(name.starts_with("fc_")
+        || name.contains("finger")
+        || name.contains("twist")
+        || name.contains("blend")
+        || name.contains("weapon")
+        || name.contains("skirt")
+        || matches!(
+            name.as_str(),
+            "camera" | "nameplate" | "fxroot" | "god" | "master"
+        ))
+}
+
+/// Loads (and caches) a cutscene gesture `.jba` clip for a body's animation
+/// folder (`bfnnew`, `bmnnew`, `protocol`, ...).
+pub fn load_gesture_clip(
+    cache: &mut GestureCache,
+    install: &tor_vfs::Install,
+    clip_names: &mut Option<String>,
+    folder: &str,
+    skeleton: &fmt_swtor::gr2::Model,
+    action: &str,
+) -> Option<(std::sync::Arc<fmt_swtor::jba::Jba>, Vec<Option<usize>>)> {
+    if folder.is_empty() || action.trim().is_empty() {
+        return None;
+    }
+    let key = (folder.to_string(), action.trim().to_ascii_lowercase());
+    if let Some(hit) = cache.clips.get(&key) {
+        return hit.clone();
+    }
+    let names_list = clip_names.get_or_insert_with(|| swtor_world::clips::game_clip_names(install));
+    let candidates = swtor_world::cutscene::gesture_clip_candidates(action);
+    let mut loaded = None;
+    for stem in candidates {
+        let query = format!("{folder}/{stem}");
+        let Some(path) = swtor_world::clips::choose(names_list.lines(), &query) else {
+            continue;
+        };
+        let Some(Ok(bytes)) = install.read(path) else {
+            continue;
+        };
+        let Ok(mut clip) = fmt_swtor::jba::read(&bytes) else {
+            continue;
+        };
+        if !clip.bones.iter().all(|b| b.name.is_some()) {
+            let Some(bone_names) = swtor_world::clips::network_names(install, path) else {
+                continue;
+            };
+            let refs: Vec<&str> = bone_names.iter().map(String::as_str).collect();
+            clip.name_bones(&refs);
+        }
+        let bone_map = viewer::model::match_bones(skeleton, &clip);
+        if bone_map.iter().any(Option::is_some) {
+            loaded = Some((std::sync::Arc::new(clip), bone_map));
+            break;
+        }
+    }
+    cache.clips.insert(key, loaded.clone());
+    loaded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_moving_player_uses_the_walk_clip() {
+        assert!(uses_walk_clip(true, Some(PLAYER)));
+        assert!(!uses_walk_clip(false, Some(PLAYER)));
+        assert!(!uses_walk_clip(true, Some(EntityId(10))));
+        assert!(!uses_walk_clip(true, None));
+    }
+
+    #[test]
+    fn the_player_list_falls_back_until_a_character_is_saved() {
+        let dir = std::env::temp_dir().join(format!("openhero-pick-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("character.look");
+        let _ = std::fs::remove_file(&saved);
+        let kira = "npc.companion.jedi_knight.kira_carsen";
+        let list = format!("character, {kira}");
+        // No saved character yet: the next name in the list.
+        assert_eq!(pick_player(&list, Some(saved.clone())), kira);
+        assert_eq!(pick_player("character", Some(saved.clone())), DEFAULT_PLAYER_MODEL);
+        assert_eq!(pick_player("character", None), DEFAULT_PLAYER_MODEL);
+        std::fs::write(&saved, "key player\nbody bfn\n").unwrap();
+        let look = format!("{LOOK_PREFIX}{}", saved.display());
+        assert_eq!(pick_player(&list, Some(saved.clone())), look);
+        assert_eq!(pick_player("CHARACTER", Some(saved.clone())), look);
+        // A record named first wins over the saved character.
+        assert_eq!(pick_player(&format!("{kira},character"), Some(saved.clone())), kira);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod gait_tests {
+    use super::*;
+
+    fn weight(weights: [f32; 9], gait: Gait) -> f32 {
+        weights[gait.index()]
+    }
+
+    #[test]
+    fn forward_and_back_weights() {
+        // Facing 0 is +y, so (0, 1) is straight ahead and (0, -1) behind.
+        let walk = locomotion_weights((0.0, 1.0), 0.0, false);
+        assert!((weight(walk, Gait::Walk) - 1.0).abs() < 1e-5);
+        let run = locomotion_weights((0.0, 1.0), 0.0, true);
+        assert!((weight(run, Gait::Run) - 1.0).abs() < 1e-5);
+        let back = locomotion_weights((0.0, -1.0), 0.0, false);
+        assert!((weight(back, Gait::WalkBack) - 1.0).abs() < 1e-5);
+        let run_back = locomotion_weights((0.0, -1.0), 0.0, true);
+        assert!((weight(run_back, Gait::RunBack) - 1.0).abs() < 1e-5);
+        let idle = locomotion_weights((0.0, 0.0), 0.0, true);
+        assert!((weight(idle, Gait::Idle) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sides_and_diagonals_blend() {
+        // Facing +y, moving +x is to the right, and -x is to the left.
+        let right = locomotion_weights((1.0, 0.0), 0.0, false);
+        assert!((weight(right, Gait::StrafeRight) - 1.0).abs() < 1e-5);
+        let left = locomotion_weights((-1.0, 0.0), 0.0, false);
+        assert!((weight(left, Gait::StrafeLeft) - 1.0).abs() < 1e-5);
+        // Facing +x, moving +y is to the player's left.
+        let left = locomotion_weights((0.0, 1.0), std::f32::consts::FRAC_PI_2, false);
+        assert!((weight(left, Gait::StrafeLeft) - 1.0).abs() < 1e-5);
+        // A diagonal is half forward and half sideways.
+        let diagonal = locomotion_weights((1.0, 1.0), 0.0, false);
+        assert!((weight(diagonal, Gait::Walk) - 0.5).abs() < 1e-5);
+        assert!((weight(diagonal, Gait::StrafeRight) - 0.5).abs() < 1e-5);
+        assert!((diagonal.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        let diagonal = locomotion_weights((1.0, 1.0), 0.0, true);
+        assert!((weight(diagonal, Gait::Run) - 0.5).abs() < 1e-5);
+        assert!((weight(diagonal, Gait::RunStrafeRight) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn aim_turns_toward_a_target_on_either_side() {
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_3};
+        // A target to the right is a negative chest turn, capped at 60 deg.
+        assert!((aim_offset(FRAC_PI_2, 0.0) + FRAC_PI_3).abs() < 1e-5);
+        // A target to the left is the positive mirror.
+        assert!((aim_offset(-FRAC_PI_2, 0.0) - FRAC_PI_3).abs() < 1e-5);
+        // A target behind is capped rather than turned all the way round;
+        // straight behind has no side, so either sign is a full cap.
+        assert!((aim_offset(std::f32::consts::PI, 0.0).abs() - FRAC_PI_3).abs() < 1e-5);
+        assert!((aim_offset(0.9 * std::f32::consts::PI, 0.0) + FRAC_PI_3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn aim_turns_the_spine_and_leaves_the_pelvis() {
+        use fmt_swtor::gr2::{Bone, Kind, Model};
+        let skeleton = Model {
+            kind: Kind::Skeleton,
+            bounds: Default::default(),
+            meshes: vec![],
+            materials: vec![],
+            skeleton: vec![
+                Bone {
+                    name: "LowerBack".into(),
+                    parent: None,
+                    local: Default::default(),
+                    inverse_bind: Default::default(),
+                },
+                Bone {
+                    name: "Head".into(),
+                    parent: Some(0),
+                    local: Default::default(),
+                    inverse_bind: Default::default(),
+                },
+                Bone {
+                    name: "Pelvis".into(),
+                    parent: None,
+                    local: Default::default(),
+                    inverse_bind: Default::default(),
+                },
+            ],
+            attachments: vec![],
+        };
+        let mut places = vec![
+            Transform::from_xyz(0.0, 0.0, 0.0),
+            Transform::from_xyz(0.0, 0.0, 2.0),
+            Transform::from_xyz(0.0, 0.0, 1.0),
+        ];
+        aim_transforms(&skeleton, &mut places, std::f32::consts::FRAC_PI_2);
+        // LowerBack keeps 0.10 of the turn and Head hangs under it.
+        let turn = std::f32::consts::FRAC_PI_2 * 0.10;
+        assert!((places[1].translation.x - 2.0 * turn.sin()).abs() < 1e-4);
+        assert!(places[1].translation.z > 1.9);
+        // The pelvis is not in the chain, so it does not move.
+        assert_eq!(places[2].translation, Vec3::new(0.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn cutscene_anim_crossfades_directly_and_promotes_queued_clips() {
+        use fmt_swtor::jba::Jba;
+        let make_clip = |length: f32| {
+            std::sync::Arc::new(Jba {
+                length,
+                fps: 30.0,
+                frames: 31,
+                bones: vec![],
+                root_motion: Default::default(),
+            })
+        };
+        let mut anim = CutsceneAnim::default();
+        anim.play(ActiveGesture::new(make_clip(2.0), vec![], 0.0, false));
+        // After 0.45 s the first gesture reaches full weight.
+        anim.step(0.45);
+        assert!((anim.gesture.as_ref().unwrap().weight - 1.0).abs() < 1e-4);
+
+        // Starting a second gesture moves the first to `outgoing` so total
+        // gesture weight stays at 1.0 across the crossfade (zero snap to idle).
+        anim.play(ActiveGesture::new(make_clip(2.0), vec![], 0.0, false));
+        assert!(anim.outgoing.is_some());
+        for _ in 0..8 {
+            anim.step(0.05);
+            let w_out = anim.outgoing.as_ref().map_or(0.0, |g| g.weight);
+            let w_in = anim.gesture.as_ref().map_or(0.0, |g| g.weight);
+            assert!(
+                (w_out + w_in - 1.0).abs() < 1e-4,
+                "crossfade total weight must stay 1.0, got {w_out} + {w_in}"
+            );
+        }
+        // After 0.4 s total, outgoing has finished fading out.
+        assert!(anim.outgoing.is_none());
+
+        // Queuing a third clip promotes it smoothly as the second nears its end.
+        anim.enqueue(ActiveGesture::new(make_clip(1.5), vec![], 0.0, false));
+        assert_eq!(anim.queue.len(), 1);
+        anim.step(1.6);
+        assert!(anim.queue.is_empty());
+        assert!(anim.outgoing.is_some());
+        assert!(anim.gesture.is_some());
+
+        // A finished gesture holds its last frame at full weight, then releases.
+        for _ in 0..40 {
+            anim.step(0.05);
+        }
+        let g = anim.gesture.as_ref().unwrap();
+        assert!(
+            (g.weight - 1.0).abs() < 1e-4,
+            "held gesture must keep full weight"
+        );
+        let tune = viewer::tune::Animation::default();
+        for _ in 0..((tune.gesture_hold + tune.gesture_release) / 0.05) as usize + 2 {
+            anim.step(0.05);
+        }
+        assert!(anim.gesture.is_none());
+    }
+
+    #[test]
+    fn head_look_angles_and_transforms_turn_head_toward_target() {
+        use fmt_swtor::gr2::{Bone, Kind, Model};
+        // Actor at origin facing +Z (yaw = 0); target to the actor's left (+X) and slightly up (+Y).
+        let (yaw, pitch) = head_look_angles(Vec3::ZERO, 0.0, Vec3::new(1.0, 0.3, 2.0));
+        assert!(yaw > 0.4 && yaw < 0.6, "yaw={yaw}");
+        assert!(pitch < -0.1 && pitch > -0.3, "pitch={pitch}");
+        // Target behind the actor returns (0, 0).
+        assert_eq!(
+            head_look_angles(Vec3::ZERO, 0.0, Vec3::new(0.0, 0.0, -2.0)),
+            (0.0, 0.0)
+        );
+
+        // Skeleton with only Neck and Head normalizes shares to 100% of the turn.
+        let skeleton = Model {
+            kind: Kind::Skeleton,
+            bounds: Default::default(),
+            meshes: vec![],
+            materials: vec![],
+            skeleton: vec![
+                Bone {
+                    name: "Neck".into(),
+                    parent: None,
+                    local: Default::default(),
+                    inverse_bind: Default::default(),
+                },
+                Bone {
+                    name: "Head".into(),
+                    parent: Some(0),
+                    local: Default::default(),
+                    inverse_bind: Default::default(),
+                },
+            ],
+            attachments: vec![],
+        };
+        let mut places = vec![
+            Transform::from_xyz(0.0, 1.5, 0.0),
+            Transform::from_xyz(0.0, 1.6, 0.0),
+        ];
+        head_look_transforms(&skeleton, &mut places, 0.5, 0.0);
+        let fwd = places[1].rotation * Vec3::Z;
+        assert!((fwd.x.atan2(fwd.z) - 0.5).abs() < 1e-3, "fwd={fwd:?}");
+    }
+
+    #[test]
+    fn a_strafe_yaws_the_lower_body_and_sways_the_root() {
+        use fmt_swtor::jba::{BoneKeys, Jba};
+        use fmt_swtor::math::{Quat, V3};
+        let bone = |name: &str| BoneKeys {
+            name: Some(name.into()),
+            decoding: Default::default(),
+            rotations: vec![Quat::IDENTITY; 3],
+            translations: vec![V3::ZERO; 3],
+            moves: false,
+        };
+        let walk = Jba {
+            length: 2.0 / 30.0,
+            fps: 30.0,
+            frames: 3,
+            bones: vec![bone("Root"), bone("Pelvis")],
+            root_motion: Default::default(),
+        };
+        let strafe = strafe_clip(&walk, 90.0, 12.0);
+        assert!(strafe.bones[1].rotations[0].same_turn(Quat::from_axis_degrees(V3::Z, 90.0), 1e-4));
+        assert_eq!(strafe.bones[0].translations[0].x, 0.0);
+        let expected = 12.0 * (std::f32::consts::TAU / 3.0).sin();
+        assert!((strafe.bones[0].translations[1].x - expected).abs() < 1e-3);
+    }
+}
+
+#[derive(Component)]
+pub struct Body(pub EntityId);
+
+/// A body's own material and resting colour, recoloured to show what it is
+/// doing: winding up, casting, staggered, blocking.
+#[derive(Component)]
+pub struct Tint(pub Handle<StandardMaterial>, pub Color);
+
+/// The player bodies the options screen switches between, and the one shown.
+/// A slot's body is built the first time it is picked, so an area load pays
+/// nothing for models the player never looks at.
+#[derive(Resource, Default)]
+pub struct TestPlayers {
+    pub slots: Vec<TestSlot>,
+    pub active: Option<usize>,
+}
+
+/// `OPENHERO_AIM=<degrees>`: forces the player's chest turn, so the layer can
+/// be seen without a hostile target. Positive turns the chest to the body's
+/// left in the viewer's axes.
+pub fn forced_aim() -> Option<f32> {
+    static AIM: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *AIM.get_or_init(|| {
+        std::env::var("OPENHERO_AIM")
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok())
+            .map(f32::to_radians)
+    })
+}
+
+impl TestPlayers {
+    /// The record of the body on show, for the next viewer to dress.
+    pub fn record(&self) -> Option<&str> {
+        self.active
+            .and_then(|index| self.slots.get(index))
+            .map(|slot| slot.record.as_str())
+    }
+}

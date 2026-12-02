@@ -19,7 +19,7 @@ use bevy::input::mouse::AccumulatedMouseScroll;
 use swtor_world::creator::{self as model, Creator, Move, Outcome, View};
 
 /// The name the options screen gives the saved character.
-pub(crate) const LABEL: &str = "Your character";
+pub(crate) const LABEL: &str = viewer_bodies::CREATED_LABEL;
 
 /// How long after the last change the preview is dressed again, in seconds.
 /// Holding a key down steps through many faces; only the one it stops on is
