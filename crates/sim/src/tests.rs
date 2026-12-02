@@ -790,3 +790,87 @@ fn encounter_group_aggro_pulls_peers_and_waits_for_pull_delay() {
     run(&mut w, 400);
     assert!(w.unit(ME).unwrap().hp < hp_before);
 }
+
+#[test]
+fn a_stun_holds_the_target_and_breaks_its_cast() {
+    let mut w = world();
+    let mut stun = AbilityDef::instant(ability("t.stun"), 100, 400);
+    stun.stun = 2_000;
+    w.abilities.push(stun);
+    // The foe starts a cast, and the stun breaks it.
+    w.step(&[(
+        FOE,
+        Intent::Use {
+            ability: ability("t.cast"),
+            aim: Aim::Target(ME),
+        },
+    )]);
+    assert!(w.unit(FOE).unwrap().caster.activating.is_some());
+    let events = use_(&mut w, "t.stun");
+    assert!(events.iter().any(|e| matches!(e, Event::Stunned { who, .. } if *who == FOE)));
+    assert!(events.iter().any(|e| matches!(e, Event::CastBroken { by, .. } if *by == FOE)));
+    let now = w.now;
+    assert!(w.unit(FOE).unwrap().staggered(now));
+    // A stunned unit does not move.
+    let before = w.unit(FOE).unwrap().position;
+    w.move_by(FOE, 50, 0);
+    assert_eq!(w.unit(FOE).unwrap().position, before);
+    run(&mut w, 2_100);
+    let now = w.now;
+    assert!(!w.unit(FOE).unwrap().staggered(now));
+}
+
+#[test]
+fn a_boss_shrugs_off_a_stun() {
+    let mut w = world();
+    let mut stun = AbilityDef::instant(ability("t.stun"), 100, 400);
+    stun.stun = 2_000;
+    w.abilities.push(stun);
+    w.unit_mut(FOE).unwrap().staggerable = false;
+    let events = use_(&mut w, "t.stun");
+    assert!(!events.iter().any(|e| matches!(e, Event::Stunned { .. })));
+}
+
+#[test]
+fn a_slow_cuts_speed_until_it_ends() {
+    let mut w = world();
+    let mut slow = AbilityDef::instant(ability("t.slow"), 100, 400);
+    slow.slow = Some((50, 3_000));
+    w.abilities.push(slow);
+    let full = w.unit(FOE).unwrap().speed;
+    let events = use_(&mut w, "t.slow");
+    assert!(events.iter().any(|e| matches!(e, Event::Slowed { percent: 50, .. })));
+    let now = w.now;
+    assert_eq!(w.unit(FOE).unwrap().speed_at(now), full / 2);
+    run(&mut w, 3_100);
+    let now = w.now;
+    assert_eq!(w.unit(FOE).unwrap().speed_at(now), full);
+}
+
+#[test]
+fn a_brain_skips_an_ability_whose_chance_fails() {
+    let mut w = world();
+    w.unit_mut(FOE).unwrap().position = [300, 0, 0];
+    let mut brain = ai::Brain::new(
+        [300, 0, 0],
+        vec![ability("t.big"), ability("t.builder")],
+        400,
+    );
+    // A 0% chance is never used (a missing chance would mean 100%), so the
+    // foe falls through to the next ability in line.
+    brain.chances = vec![0, 100];
+    w.unit_mut(FOE).unwrap().brain = Some(brain);
+    let mut used = vec![];
+    for _ in 0..200 {
+        w.step(&[]);
+        for e in &w.events {
+            if let Event::Used { by, ability, .. } = e
+                && *by == FOE
+            {
+                used.push(*ability);
+            }
+        }
+    }
+    assert!(!used.is_empty());
+    assert!(used.iter().all(|a| *a == ability("t.builder")));
+}

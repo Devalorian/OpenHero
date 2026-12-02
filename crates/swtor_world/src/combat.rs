@@ -261,6 +261,36 @@ pub fn worked(
     level: i64,
     bonus: f32,
 ) -> Result<Worked, String> {
+    worked_with(a, tables, kind, key, level, bonus, PLAYER_WEAPON_SHARE)
+}
+
+/// The standard-health share a player's weapon attack is given when its
+/// record has none: a tenth of its coefficient, because abilities that give
+/// both carry a share that size (Slash: 1.66 and 0.166). The weapon's own
+/// damage is not read yet ([verify] against a tooltip).
+pub const PLAYER_WEAPON_SHARE: f32 = 0.1;
+
+/// The same share for an enemy: also a tenth of its coefficient.
+/// swtor-dx12-emu measured 0.4 on the generic NPC basic attack, but only in
+/// a level 1 capture (`NpcDamageTable.hit`). At level 75 the table has grown
+/// so fast (tier 3 is 3,651 at level 50 and 52,906 at 75) that 0.4 makes a
+/// basic attack hit 21,000, harder than the enemies' own authored specials
+/// (Rifle Shot 7,935, Hilt Strike 11,706). A tenth keeps the basic below
+/// them ([verify]); `npc_damage_percent` in the practice settings scales
+/// every enemy hit.
+pub const NPC_WEAPON_SHARE: f32 = 0.1;
+
+/// As [`worked`], with the share a weapon attack with no share of its own
+/// is given, as a fraction of its coefficient.
+pub fn worked_with(
+    a: &Ability,
+    tables: &Tables,
+    kind: Kind,
+    key: i64,
+    level: i64,
+    bonus: f32,
+    weapon_share: f32,
+) -> Result<Worked, String> {
     let (action, object) = match kind {
         Kind::Damage => (a.damage.first(), known::STANDARD_DAMAGE),
         Kind::Healing => (a.heal.first(), known::STANDARD_HEALING),
@@ -274,18 +304,16 @@ pub fn worked(
         .ok_or_else(|| format!("{} has no key {key} at level {level}", object))?
         as f32;
     // A weapon attack (action 8) gives no standard-health share: its base is
-    // the weapon's own damage, which nothing reads yet. Abilities that give
-    // both carry a share a tenth of their coefficient (Slash: 1.66 and
-    // 0.166), so that tenth stands in for the weapon's part ([verify] against
-    // a tooltip).
+    // the weapon's own damage, which nothing reads yet. The caller says what
+    // stands in for it (see `PLAYER_WEAPON_SHARE` and `NPC_WEAPON_SHARE`).
     let mut action = action;
     if action.standard_health_min == 0.0
         && action.standard_health_max == 0.0
         && action.coefficient > 0.0
         && kind == Kind::Damage
     {
-        action.standard_health_min = action.coefficient / 10.0;
-        action.standard_health_max = action.coefficient / 10.0;
+        action.standard_health_min = action.coefficient * weapon_share;
+        action.standard_health_max = action.coefficient * weapon_share;
     }
     let at = |roll: i32| -> Centi {
         match kind {
@@ -326,13 +354,18 @@ pub fn damage(
     attacker_level: u8,
     bonus_damage: f32,
 ) -> Result<Worked, String> {
-    worked(
+    let share = match attacker {
+        Attacker::Player => PLAYER_WEAPON_SHARE,
+        Attacker::Rank(_) => NPC_WEAPON_SHARE,
+    };
+    worked_with(
         a,
         tables,
         Kind::Damage,
         keys.key(attacker),
         read_level(a, attacker_level),
         bonus_damage,
+        share,
     )
 }
 
@@ -425,6 +458,8 @@ pub fn definition(
         .map_or(0, |(_, amount)| (amount.max(0.0) * 100.0).round() as Centi);
     def.on_gcd = shape.on_gcd;
     def.activation = shape.activation;
+    def.stun = a.controls.stun_ms.map_or(0, u64::from);
+    def.slow = a.controls.slow.map(|(percent, ms)| (percent, u64::from(ms)));
     def.interruptible = shape.interruptible && shape.activation.is_some();
     if a.meta.action_point_gain > 0.0 {
         def.builds = (a.meta.action_point_gain * 100.0).round() as Centi;

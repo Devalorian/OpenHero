@@ -575,6 +575,11 @@ pub struct Pool {
     pub max: Centi,
     /// Hundredths a second (negative drains, as heat cooling does).
     pub per_second: Centi,
+    /// Faster rates while the pool is fuller: each pair is a percentage of
+    /// the pool and the rate at or above it, highest first. A Trooper's
+    /// energy comes back faster the more of it is left. Below every step the
+    /// pool uses `per_second`.
+    pub steps: [(i64, Centi); 2],
     last: Ms,
     carry: i64,
 }
@@ -585,16 +590,39 @@ impl Pool {
             current: current.clamp(0, max),
             max,
             per_second,
+            steps: [(i64::MAX, 0); 2],
             last: now,
             carry: 0,
         }
+    }
+
+    /// The same pool with faster rates while it is fuller (see
+    /// [`Pool::steps`]).
+    pub fn with_steps(mut self, steps: [(i64, Centi); 2]) -> Pool {
+        self.steps = steps;
+        self
+    }
+
+    /// The rate the pool fills at right now.
+    pub fn rate(&self) -> Centi {
+        for (percent, rate) in self.steps {
+            if self.max > 0
+                && self
+                    .max
+                    .checked_mul(percent)
+                    .is_some_and(|line| self.current * 100 >= line)
+            {
+                return rate;
+            }
+        }
+        self.per_second
     }
 
     /// Moves the pool on to `now`.
     pub fn advance(&mut self, now: Ms) {
         let elapsed = now.saturating_sub(self.last) as i64;
         self.last = self.last.max(now);
-        let total = self.per_second * elapsed + self.carry;
+        let total = self.rate() * elapsed + self.carry;
         let whole = total / 1000;
         self.carry = total % 1000;
         self.current = (self.current + whole).clamp(0, self.max);
@@ -748,6 +776,30 @@ impl GroundArea {
 
     pub fn finished(&self) -> bool {
         self.ticks_left == 0
+    }
+}
+
+#[cfg(test)]
+mod pool_step_tests {
+    use super::*;
+
+    #[test]
+    fn a_stepped_pool_refills_faster_when_fuller() {
+        // 100 energy; 5 a second at 60% or more, 3 at 20% or more, else 2.
+        let steps = [(60, 500), (20, 300)];
+        let mut high = Pool::new(70_00, 100_00, 200, 0).with_steps(steps);
+        high.advance(1_000);
+        assert_eq!(high.current, 75_00);
+        let mut mid = Pool::new(30_00, 100_00, 200, 0).with_steps(steps);
+        mid.advance(1_000);
+        assert_eq!(mid.current, 33_00);
+        let mut low = Pool::new(10_00, 100_00, 200, 0).with_steps(steps);
+        low.advance(1_000);
+        assert_eq!(low.current, 12_00);
+        // A plain pool keeps its one rate.
+        let mut plain = Pool::new(10_00, 100_00, 200, 0);
+        plain.advance(1_000);
+        assert_eq!(plain.current, 12_00);
     }
 }
 

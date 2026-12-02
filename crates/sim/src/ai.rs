@@ -25,6 +25,10 @@ pub struct Brain {
     pub leash: i32,
     /// In priority order: the first that can be used, is.
     pub abilities: Vec<AbilityId>,
+    /// Each ability's chance to be used when it is ready, in percent, in the
+    /// same order (the package's `ablAbilityDataAIChanceToUse`). An ability
+    /// past the end of this list, or at 100 or more, is always used.
+    pub chances: Vec<u32>,
     /// Closes to within this many centimetres before attacking.
     pub reach: i32,
     /// Delay in milliseconds after acquiring a fresh target before casting.
@@ -42,6 +46,7 @@ impl Brain {
             aggro: 1_200,
             leash: 3_000,
             abilities,
+            chances: vec![],
             reach,
             pull_delay_ms: 0,
             aggro_group: None,
@@ -63,6 +68,7 @@ impl Brain {
             aggro,
             leash: SWTOR_LEASH_CM,
             abilities,
+            chances: vec![],
             reach,
             pull_delay_ms: SWTOR_PULL_DELAY_MS,
             aggro_group,
@@ -116,7 +122,7 @@ fn turn(w: &mut World, id: EntityId) {
             }
         }
         if dist2(me.position, brain.home) > 100 * 100 {
-            step_toward(w, id, me.position, brain.home, me.speed);
+            step_toward(w, id, me.position, brain.home, me.speed_at(now));
         } else if let Some(u) = w.units.iter_mut().find(|u| u.id == id) {
             u.hp = u.max_hp;
         }
@@ -149,8 +155,14 @@ fn turn(w: &mut World, id: EntityId) {
     if now < ready_at || me.caster.activating.is_some() {
         return;
     }
-    for a in &brain.abilities {
+    for (i, a) in brain.abilities.iter().enumerate() {
         if w.check(id, *a, Some(t)).is_ok() {
+            // A chance-gated special is rolled each time it could be used;
+            // when the roll fails, the next ability in line gets its turn.
+            let chance = brain.chances.get(i).copied().unwrap_or(100);
+            if chance < 100 && !w.rng.chance(chance as i32 * 10) {
+                continue;
+            }
             let _ = w.use_ability(id, *a, Aim::Target(t));
             return;
         }
@@ -158,7 +170,7 @@ fn turn(w: &mut World, id: EntityId) {
     let goal = w.unit(t).unwrap().position;
     let approach = (brain.reach * 85 / 100).max(50);
     if dist2(me.position, goal) > (approach as i64).pow(2) {
-        step_toward(w, id, me.position, goal, me.speed);
+        step_toward(w, id, me.position, goal, me.speed_at(now));
     }
 }
 

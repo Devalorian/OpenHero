@@ -901,6 +901,40 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
             Err(error) => game.log.push(format!("abilities: {record}: {error}")),
         }
     }
+    // Each ability's own clips, from its effect scripts.
+    let mut clipped = 0;
+    match swtor_world::actions::table(&install, swtor_world::actions::HUMANOID_ACTIONS) {
+        Ok(table) => {
+            let kits = player
+                .iter()
+                .zip(swtor_world::arsenal::CLASS_KITS.iter())
+                .map(|(kit, class)| {
+                    let weapon = match class.weapon {
+                        swtor_world::arsenal::Weapon::Lightsaber => "Saber",
+                        swtor_world::arsenal::Weapon::BlasterRifle => "Rifle",
+                    };
+                    (kit, weapon)
+                })
+                .chain(foes.iter().map(|(record, (kit, _, _))| {
+                    let ranged = FOE_LOOKS_RANGED.contains(&record.as_str());
+                    (kit, if ranged { "Rifle" } else { "Saber" })
+                }));
+            for (kit, weapon) in kits {
+                for (def, name) in &kit.abilities {
+                    let clips = ability_clips(&install, &catalog, &source, &table, name, weapon);
+                    if !clips.is_empty() {
+                        clipped += 1;
+                    }
+                    if std::env::var("OPENHERO_DRIVER_LOG").is_ok() {
+                        let names: Vec<&str> = clips.iter().map(|(n, _)| n.as_str()).collect();
+                        println!("ability clips {name} ({weapon}): {}", names.join(", "));
+                    }
+                    viewer_bodies::driven::set_ability_clips(def.id, clips);
+                }
+            }
+        }
+        Err(error) => game.log.push(format!("abilities: no action table: {error}")),
+    }
     let armory = Armory {
         player,
         foes,
@@ -910,7 +944,7 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
     arm_player(&mut game, &armory, loadout);
     arm_foes(&mut game, &armory);
     let line = format!(
-        "abilities: {} player abilities and {} foe kits read in {:.1} s",
+        "abilities: {} player abilities and {} foe kits read in {:.1} s; {clipped} name their own clips",
         armory.player.iter().map(|k| k.abilities.len()).sum::<usize>(),
         armory.foes.len(),
         started.elapsed().as_secs_f32()
@@ -918,6 +952,83 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
     println!("{line}");
     game.log.push(line);
     commands.insert_resource(armory);
+}
+
+/// The clips an ability's effect scripts ask its caster to play: for each
+/// action the caster plays on its whole body, the clip the action table
+/// gives it, then the action's own name (see
+/// `viewer_bodies::driven::set_ability_clips`). `weapon` is the action
+/// table's weapon value (`Saber`, `Rifle`).
+fn ability_clips(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    source: &swtor_world::catalog::InstallSource,
+    table: &fmt_swtor::aam::ActionTable,
+    name: &str,
+    weapon: &str,
+) -> Vec<(String, bool)> {
+    let Ok(fields) = catalog.fields_by_name(install, name) else {
+        return vec![];
+    };
+    let ability = swtor_world::abilities::Ability::from_record(name, &fields).with_effects(source);
+    let mut out: Vec<(String, bool)> = vec![];
+    for script in swtor_world::actions::plays(install, catalog, &ability.scripts, table, Some(weapon)) {
+        for played in script.played {
+            if played.who != fmt_swtor::gom::epp::Who::Caster || played.overlay {
+                continue;
+            }
+            let full = played
+                .entry
+                .as_ref()
+                .is_some_and(|e| e.full_body || e.locked);
+            let mut candidates = vec![played.clip().map(str::to_string), Some(played.action.clone())];
+            candidates.extend(network_action_clips(&played.action).into_iter().map(Some));
+            for candidate in candidates.into_iter().flatten() {
+                if !out.iter().any(|(n, _)| *n == candidate) {
+                    out.push((candidate, full));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Clips for an action the table sends to an animation network (see
+/// `data/combat/action_clips.txt`): `SaberSpecial2Attack4` plays
+/// `cb_saber_sp2_attack_right_4` (or the double-bladed saber's copy), and
+/// the settings file names the rest ([verify] until the networks are read).
+fn network_action_clips(action: &str) -> Vec<String> {
+    let mut out = vec![];
+    if let Some(rest) = action.strip_prefix("SaberSpecial")
+        && let Some((special, attack)) = rest.split_once("Attack")
+        && special.chars().all(|c| c.is_ascii_digit())
+        && attack.chars().all(|c| c.is_ascii_digit())
+        && !special.is_empty()
+        && !attack.is_empty()
+    {
+        for weapon in ["saber", "2saber"] {
+            out.push(format!("cb_{weapon}_sp{special}_attack_right_{attack}"));
+        }
+    }
+    static TABLE: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        combat_setting("action_clips.txt")
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let line = line.split('#').next()?.trim();
+                let (action, clip) = line.split_once(char::is_whitespace)?;
+                Some((action.to_string(), clip.trim().to_string()))
+            })
+            .collect()
+    });
+    out.extend(
+        table
+            .iter()
+            .filter(|(a, _)| a == action)
+            .map(|(_, clip)| clip.clone()),
+    );
+    out
 }
 
 /// Adds a kit's abilities to the world, once each, and remembers their names.
@@ -954,13 +1065,12 @@ fn arm_player(g: &mut Game, armory: &Armory, index: usize) {
     if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
         me.max_hp = armory.practice.player_health * 100;
         me.hp = me.max_hp;
-        // A Knight's Focus starts empty and is built by attacks; a
-        // Trooper's energy cells start full and recharge.
+        // A Knight's Focus starts empty and is built by attacks, up to 12.
+        // A Trooper's energy starts full at 100 and comes back faster the
+        // more of it is left.
         me.resource = match class.weapon {
             swtor_world::arsenal::Weapon::Lightsaber => swtor_prep::combat::Pool::new(0, 1_200, 0, now),
-            swtor_world::arsenal::Weapon::BlasterRifle => {
-                swtor_prep::combat::Pool::new(1_200, 1_200, 100, now)
-            }
+            swtor_world::arsenal::Weapon::BlasterRifle => armory.practice.energy_pool(now),
         };
     }
     let mut ordered: Vec<&(sim::AbilityDef, String)> = kit
@@ -1024,13 +1134,15 @@ fn arm_foes(g: &mut Game, armory: &Armory) {
             let home = u.brain.as_ref().map_or(u.position, |b| b.home);
             u.max_hp = health;
             u.hp = health;
-            u.brain = Some(sim::ai::Brain::swtor(
+            let mut brain = sim::ai::Brain::swtor(
                 home,
                 kit.bar.clone(),
                 swtor_world::arsenal::reach(kit),
                 *aggro,
                 None,
-            ));
+            );
+            brain.chances = kit.chances.clone();
+            u.brain = Some(brain);
         }
         g.foe_records.insert(id, record.to_string());
     }
@@ -1921,6 +2033,9 @@ fn show_area(
                     .as_ref()
                     .ok()
                     .and_then(|list| swtor_world::areas::warzone_middle(list));
+                // `OPENHERO_FOES_AT_START=1` puts them by the player instead,
+                // for a quick test.
+                let middle = middle.filter(|_| std::env::var("OPENHERO_FOES_AT_START").is_err());
                 let (label, centre) = match (&anchor, middle) {
                     (Some((name, at)), _) => (format!("around spawner {name}"), *at),
                     (None, Some(at)) => ("in the middle of the warzone".to_string(), Vec3::from(at)),
@@ -3933,6 +4048,26 @@ fn step(
                 )
             }
             Event::Staggered { who, .. } => format!("#{} STAGGERED", who.0),
+            Event::Stunned {
+                who, ability, until, ..
+            } => format!(
+                "#{} STUNNED by {} for {:.1} s",
+                who.0,
+                name_of(ability),
+                until.saturating_sub(now) as f32 / 1000.0
+            ),
+            Event::Slowed {
+                who,
+                ability,
+                percent,
+                until,
+                ..
+            } => format!(
+                "#{} SLOWED to {percent}% by {} for {:.1} s",
+                who.0,
+                name_of(ability),
+                until.saturating_sub(now) as f32 / 1000.0
+            ),
             Event::Interrupted { who, ability, .. } => {
                 format!("#{} INTERRUPTED: {} locked out", who.0, name_of(ability))
             }

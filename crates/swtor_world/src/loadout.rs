@@ -9,22 +9,27 @@
 //! themselves, and that one is used first.
 //!
 //! Every package keeps its abilities in one map (`ablPackageAbilitiesList`).
-//! Each key is an ability record's id, and each value holds two numbers this
-//! module reads:
-//! - the level the ability is learned at (`0x4000_0002_eeb6_a65c`), and
-//! - a second number, which NPC packages fill with 100, 150 or 200 and player
-//!   packages leave at -1 or a small number (`0x4000_0002_eeb6_a65f`). It is
-//!   read as the NPC's priority for the ability, highest first ([verify]).
+//! Each key is an ability record's id, and each value holds the numbers this
+//! module reads. Their names come from swtor-dx12-emu's generated field
+//! table (`GomFields.kt`) and its NPC rotation (`CachedPopulation.kt`):
+//! - `ablAbilityDataRequiredLevel` (`0x4000_0002_eeb6_a65c`): the level the
+//!   ability is learned at;
+//! - `ablAbilityDataPriority` (`0x4000_000a_71b3_36b1`): an NPC tries its
+//!   abilities highest priority first;
+//! - `ablAbilityDataAIChanceToUse` (`0x4000_0002_eeb6_a65f`): the percentage
+//!   chance an NPC uses the ability when it could. A missing chance is 100.
 
 use crate::abilities::Ability;
 use crate::catalog::PrototypeSource;
 use fmt_swtor::gom::fields::{Fields, Value};
 use fmt_swtor::gom::known;
 
-/// The level an ability is learned at, in a package entry ([verify]).
+/// `ablAbilityDataRequiredLevel`: the level an ability is learned at.
 pub const ENTRY_LEVEL: u64 = 0x4000_0002_eeb6_a65c;
-/// The package entry's second number, read as an NPC's priority ([verify]).
-pub const ENTRY_PRIORITY: u64 = 0x4000_0002_eeb6_a65f;
+/// `ablAbilityDataPriority`: an NPC's order of preference, highest first.
+pub const ENTRY_PRIORITY: u64 = 0x4000_000a_71b3_36b1;
+/// `ablAbilityDataAIChanceToUse`: an NPC's chance to use it, in percent.
+pub const ENTRY_CHANCE: u64 = 0x4000_0002_eeb6_a65f;
 
 /// One ability a package lists.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,8 +38,21 @@ pub struct Entry {
     pub id: u64,
     /// The level it is learned at, when the package says.
     pub level: Option<i64>,
-    /// The package's second number for it (see the module notes).
+    /// An NPC's priority for it, highest first (missing is 0).
     pub priority: Option<i64>,
+    /// An NPC's chance to use it when it could, in percent (missing is 100).
+    pub chance: Option<i64>,
+}
+
+impl Entry {
+    /// The chance an NPC uses it, in percent: 100 when the package leaves it
+    /// out or gives a number outside 1 to 100.
+    pub fn chance_percent(&self) -> u32 {
+        match self.chance {
+            Some(c) if (1..100).contains(&c) => c as u32,
+            _ => 100,
+        }
+    }
 }
 
 /// The entries of one package's ability map, in the order the map holds them.
@@ -67,6 +85,7 @@ pub fn entries(package: &Fields) -> Vec<Entry> {
                 id,
                 level: number(ENTRY_LEVEL),
                 priority: number(ENTRY_PRIORITY),
+                chance: number(ENTRY_CHANCE),
             })
         })
         .collect()
@@ -131,7 +150,7 @@ mod tests {
     use super::*;
     use fmt_swtor::gom::fields::Field;
 
-    fn entry(level: i64, priority: i64) -> Value {
+    fn entry(level: i64, chance: i64) -> Value {
         Value::Object(vec![
             Field {
                 id: ENTRY_LEVEL,
@@ -139,15 +158,20 @@ mod tests {
                 value: Value::Int(level),
             },
             Field {
+                id: ENTRY_CHANCE,
+                kind: 0,
+                value: Value::Int(chance),
+            },
+            Field {
                 id: ENTRY_PRIORITY,
                 kind: 0,
-                value: Value::Int(priority),
+                value: Value::Int(7),
             },
         ])
     }
 
     #[test]
-    fn a_package_lists_each_ability_with_its_level_and_priority() {
+    fn a_package_lists_each_ability_with_its_level_priority_and_chance() {
         let package = Fields {
             header_ids: vec![],
             class: 0,
@@ -167,12 +191,14 @@ mod tests {
                 Entry {
                     id: 0xe000_0001,
                     level: Some(8),
-                    priority: Some(-1)
+                    priority: Some(7),
+                    chance: Some(-1)
                 },
                 Entry {
                     id: 0xe000_0002,
                     level: Some(1),
-                    priority: Some(150)
+                    priority: Some(7),
+                    chance: Some(150)
                 },
             ]
         );

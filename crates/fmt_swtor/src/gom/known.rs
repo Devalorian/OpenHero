@@ -22,6 +22,11 @@ pub const ABILITY_FIELDS: &[(u64, &str, &str)] = &[
     (0x4000_0000_3d2e_421a, "channeling_time", "seconds (float)"),
     (0x4000_0000_3d2e_421c, "force_cost", "Force points (float)"),
     (
+        0x4000_0000_3d2e_421d,
+        "energy_cost",
+        "energy, the Trooper's and the Smuggler's resource, out of 100 (float; `ablEnergyCost`)",
+    ),
+    (
         0x4000_0000_3d2e_421e,
         "action_point_cost",
         "Focus / Rage points (float)",
@@ -96,6 +101,8 @@ pub struct Ability {
     pub casting_seconds: Option<f32>,
     pub channeling_seconds: Option<f32>,
     pub force_cost: Option<f32>,
+    /// Energy, out of a pool of 100 (Stockstrike costs 15).
+    pub energy_cost: Option<f32>,
     pub action_point_cost: Option<f32>,
     pub min_range_metres: Option<f32>,
     pub max_range_metres: Option<f32>,
@@ -132,6 +139,7 @@ impl Ability {
                 (Some("casting_time"), Value::Float(v)) => a.casting_seconds = Some(*v),
                 (Some("channeling_time"), Value::Float(v)) => a.channeling_seconds = Some(*v),
                 (Some("force_cost"), Value::Float(v)) => a.force_cost = Some(*v),
+                (Some("energy_cost"), Value::Float(v)) => a.energy_cost = Some(*v),
                 (Some("action_point_cost"), Value::Float(v)) => a.action_point_cost = Some(*v),
                 (Some("min_range"), Value::Float(v)) => a.min_range_metres = Some(*v * 10.0),
                 (Some("max_range"), Value::Float(v)) => a.max_range_metres = Some(*v * 10.0),
@@ -218,6 +226,13 @@ pub const FILTER_CONE: i64 = 5;
 pub const ACTION_STAT_MODIFIER: i64 = 2;
 pub const ACTION_PLAY_APPEARANCE: i64 = 3;
 pub const ACTION_CALL_EFFECT: i64 = 5;
+/// Plays an effect script on a body: string parameter
+/// [`PARAM_APPEARANCE_SCRIPT`] names the `epp.…` record. A script whose name
+/// ends in `_reaction` is the target's flinch; the others are the caster's
+/// own motion (as swtor-dx12-emu's `AttackRuleResolution.kt` reads them).
+pub const ACTION_APPEARANCE: i64 = 3;
+/// The string parameter of an appearance action that names its script.
+pub const PARAM_APPEARANCE_SCRIPT: i64 = 8;
 pub const ACTION_STUN: i64 = 6;
 pub const ACTION_WEAPON_DAMAGE: i64 = 8;
 pub const ACTION_THREAT: i64 = 11;

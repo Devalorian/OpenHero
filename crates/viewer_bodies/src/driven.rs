@@ -242,6 +242,54 @@ fn arena_role(id: play::AbilityId) -> Option<(Role, bool)> {
         .map(|(_, role, full)| (*role, *full))
 }
 
+/// The clips each real ability's effect scripts ask its caster to play, by
+/// ability id. Each candidate is a clip name and whether it plays on the
+/// whole body. The action table gives some actions a clip, and the others a
+/// state in an animation network, which is not read yet; for those the
+/// action's own name is offered, because it is usually a clip's name too
+/// (`cb_saber_hilt_strike`). A body plays the first candidate its animation
+/// folder holds that fits its weapon. Filled when an area's abilities are
+/// read.
+static ABILITY_CLIPS: std::sync::Mutex<Option<HashMap<play::AbilityId, Vec<(String, bool)>>>> =
+    std::sync::Mutex::new(None);
+
+/// Records the clips an ability's scripts ask for (see [`ABILITY_CLIPS`]).
+pub fn set_ability_clips(id: play::AbilityId, clips: Vec<(String, bool)>) {
+    if let Ok(mut map) = ABILITY_CLIPS.lock() {
+        map.get_or_insert_with(Default::default).insert(id, clips);
+    }
+}
+
+/// The candidates recorded for an ability.
+pub fn ability_clips(id: play::AbilityId) -> Vec<(String, bool)> {
+    ABILITY_CLIPS
+        .lock()
+        .ok()
+        .and_then(|map| map.as_ref().and_then(|m| m.get(&id).cloned()))
+        .unwrap_or_default()
+}
+
+/// Whether a clip name fits a weapon: it names that weapon's token, or no
+/// weapon at all. `cb_2saber_sp2_attack_right_12` fits only a double-bladed
+/// saber, and `cb_saber_hilt_strike` only a single saber.
+pub fn clip_fits(name: &str, weapon: Weapon) -> bool {
+    let wrapped = format!("_{}_", name.to_ascii_lowercase().trim_matches('_'));
+    let names = |w: Weapon| wrapped.contains(&format!("_{}_", w.token()));
+    names(weapon) || !Weapon::ALL.iter().any(|w| names(*w))
+}
+
+/// The first candidate that fits `weapon` and that `has` finds.
+pub fn pick_clip(
+    candidates: &[(String, bool)],
+    weapon: Weapon,
+    mut has: impl FnMut(&str) -> Option<f32>,
+) -> Option<(String, bool, f32)> {
+    candidates
+        .iter()
+        .filter(|(name, _)| clip_fits(name, weapon))
+        .find_map(|(name, full)| has(name).map(|length| (name.clone(), *full, length)))
+}
+
 /// How long after a body leaves the combat stance its weapon goes onto its
 /// socket, in seconds.
 pub const STOW_DELAY: f32 = 0.5;
@@ -388,6 +436,16 @@ impl Driven {
                 on_back: self.seed.is_multiple_of(2),
                 clip: None,
             },
+            Ask::Ability(id)
+                if let Some((name, full_body, length)) =
+                    pick_clip(&ability_clips(id), self.driver.weapon, &mut lengths) =>
+            {
+                // The ability's own clip, from its effect scripts.
+                let mut clip = ActionClip::once(&name, length);
+                clip.full_body = full_body;
+                clip.locked = full_body;
+                Request::Action(clip)
+            }
             Ask::Ability(id) => {
                 let (mut role, mut full_body) = arena_role(id).unwrap_or((Role::Attack, false));
                 // A body with a gun has no Force powers or saber charge to

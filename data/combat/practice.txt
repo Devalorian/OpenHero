@@ -1,10 +1,10 @@
 # The numbers a practice fight is played at.
 #
-# The abilities, their cooldowns, costs, ranges, cast and channel times, and
-# their damage shares all come from the install. What the install has not
-# been read for yet is set here: the level everyone fights at, and how much
-# health the player and each rank of enemy has. These are [verify] settings,
-# not game content. Edit them and start the area again.
+# The abilities, their cooldowns, costs, ranges, cast and channel times, their
+# damage shares, stuns and slows, and each enemy's priorities and chances all
+# come from the install. What the install has not been read for yet is set
+# here. These are [verify] settings, not game content. Edit them and start the
+# area again.
 
 # Everyone fights at this level. The standard damage table is read at it.
 level 75
@@ -12,12 +12,26 @@ level 75
 # The player's health: the level 75 curve's 52,295 at 900 Endurance.
 player_health 52295
 
-# An enemy's health by its rank. An enemy's rank comes from its record's
-# toughness: 3 is standard, 4 strong, 5 elite, 6 to 10 champion and 11 or
-# more a boss.
-weak 20000
-standard 40000
-strong 80000
-elite 160000
-champion 320000
-boss 640000
+# A standard enemy's health at this level, in whole points.
+npc_base_health 40000
+
+# Each rank's health as a percentage of the standard enemy's. These are the
+# ratios swtor-dx12-emu measured in captured fights. An enemy's rank comes
+# from its record's toughness: 3 is standard, 4 strong, 5 elite, 6 to 10
+# champion and 11 or more a boss.
+weak 40
+standard 100
+strong 310
+elite 600
+champion 4000
+boss 4000
+
+# A scale on every enemy hit, in percent. Lower it if the fights are too
+# hard while the enemies' damage is still being settled.
+npc_damage_percent 100
+
+# A Trooper's energy, out of 100, comes back faster the more of it is left.
+# At or above the first step it returns the first rate each second, at or
+# above the second step the second rate, and below that the third rate.
+energy_steps 60 20
+energy_rates 5 3 2

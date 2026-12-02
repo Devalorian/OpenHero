@@ -43,6 +43,36 @@ pub struct Ability {
     /// The effect scripts (`epp.…`) it runs, in the order its record lists
     /// them. [`crate::actions`] reads what each one plays.
     pub scripts: Vec<String>,
+    /// What it does to its target's ability to act and move.
+    pub controls: Controls,
+}
+
+/// The crowd control an ability's effects put on their target: a stun
+/// (action 6) or a slow (action 16 below 100% speed), each lasting its
+/// effect's duration.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Controls {
+    /// How long the target cannot act or move, in milliseconds.
+    pub stun_ms: Option<u32>,
+    /// The target's speed as a percentage of normal, and for how many
+    /// milliseconds.
+    pub slow: Option<(u32, u32)>,
+}
+
+/// The scripts an effect's appearance actions name (action 3, string 8), in
+/// order, without repeats.
+pub fn appearance_scripts(fields: &[fmt_swtor::gom::fields::Field]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for action in known::actions(fields) {
+        if action.kind == known::ACTION_APPEARANCE
+            && let Some(name) = action.string(known::PARAM_APPEARANCE_SCRIPT)
+            && name.starts_with("epp.")
+            && !out.iter().any(|n| n == name)
+        {
+            out.push(name.to_string());
+        }
+    }
+    out
 }
 
 impl Ability {
@@ -61,7 +91,16 @@ impl Ability {
             damage: effects.damage,
             heal: effects.heal,
             meta: known::effect_meta(&fields.fields),
-            scripts: fmt_swtor::gom::epp::ability_scripts(&fields.fields),
+            scripts: {
+                let mut scripts = fmt_swtor::gom::epp::ability_scripts(&fields.fields);
+                for name in appearance_scripts(&fields.fields) {
+                    if !scripts.contains(&name) {
+                        scripts.push(name);
+                    }
+                }
+                scripts
+            },
+            controls: Controls::default(),
         }
     }
 
@@ -82,6 +121,25 @@ impl Ability {
             self.damage.extend(effects.damage);
             self.heal.extend(effects.heal);
             let meta = known::effect_meta(&fields.fields);
+            for name in appearance_scripts(&fields.fields) {
+                if !self.scripts.contains(&name) {
+                    self.scripts.push(name);
+                }
+            }
+            // A stun or a slow lasts as long as the effect that carries it.
+            if let Some(ms) = meta.duration_ms.filter(|ms| *ms > 0) {
+                let ms = ms.min(i64::from(u32::MAX)) as u32;
+                if meta.has_stun && self.controls.stun_ms.is_none() {
+                    self.controls.stun_ms = Some(ms);
+                }
+                if let Some(percent) = meta.movement_speed_percent
+                    && percent > 0.0
+                    && percent < 100.0
+                    && self.controls.slow.is_none()
+                {
+                    self.controls.slow = Some((percent.round() as u32, ms));
+                }
+            }
             let own = &mut self.meta;
             own.duration_ms = own.duration_ms.or(meta.duration_ms);
             own.tick_interval_ms = own.tick_interval_ms.or(meta.tick_interval_ms);
@@ -155,9 +213,14 @@ impl Ability {
     /// the game stores as action points (Focus for a Knight, Rage for a
     /// Warrior, and so on). `None` when it is free.
     pub fn cost(&self) -> Option<(&'static str, f32)> {
-        match (self.numbers.force_cost, self.numbers.action_point_cost) {
-            (Some(force), _) if force > 0.0 => Some(("Force", force)),
-            (_, Some(points)) if points > 0.0 => Some(("action points", points)),
+        match (
+            self.numbers.force_cost,
+            self.numbers.energy_cost,
+            self.numbers.action_point_cost,
+        ) {
+            (Some(force), _, _) if force > 0.0 => Some(("Force", force)),
+            (_, Some(energy), _) if energy > 0.0 => Some(("energy", energy)),
+            (_, _, Some(points)) if points > 0.0 => Some(("action points", points)),
             _ => None,
         }
     }

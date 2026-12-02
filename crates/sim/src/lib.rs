@@ -122,6 +122,11 @@ pub struct AbilityDef {
     /// Interrupts the target's interruptible cast, locking that ability for
     /// this many ms (0: not an interrupt).
     pub interrupts: Ms,
+    /// Stuns the target for this many ms when it lands (0: no stun). A
+    /// stunned unit cannot act or move, and its cast breaks.
+    pub stun: Ms,
+    /// Slows the target to this percentage of its speed for this many ms.
+    pub slow: Option<(u32, Ms)>,
 }
 
 impl AbilityDef {
@@ -143,6 +148,8 @@ impl AbilityDef {
             damage_type: DamageType::Kinetic,
             can_crit: true,
             interrupts: 0,
+            stun: 0,
+            slow: None,
         }
     }
 
@@ -173,8 +180,13 @@ pub struct Unit {
     pub blocking: bool,
     pub staggered_until: Ms,
     pub stagger_immune_until: Ms,
-    /// Bosses: block cuts their damage but never staggers them.
+    /// Bosses: block cuts their damage but never staggers them, and a stun
+    /// does not hold them either.
     pub staggerable: bool,
+    /// A stun holds the unit still and silent until this time.
+    pub stunned_until: Ms,
+    /// A slow: the percentage of normal speed, and when it ends.
+    pub slowed: (u32, Ms),
     /// How an enemy decides what to do (`ai`); `None` for players.
     pub brain: Option<ai::Brain>,
     /// Accuracy, defence, criticals, shields, armour (`resolve`).
@@ -195,6 +207,8 @@ impl Unit {
             staggered_until: 0,
             stagger_immune_until: 0,
             staggerable: true,
+            stunned_until: 0,
+            slowed: (100, 0),
             brain: None,
             stats: if hostile {
                 Stats::STANDARD_ENEMY
@@ -210,8 +224,20 @@ impl Unit {
     pub fn alive(&self) -> bool {
         self.hp > 0
     }
+    /// Whether a stagger or a stun holds the unit at `now`: it cannot act
+    /// or move.
     pub fn staggered(&self, now: Ms) -> bool {
-        now < self.staggered_until
+        now < self.staggered_until || now < self.stunned_until
+    }
+
+    /// Its speed at `now`, with any slow on it.
+    pub fn speed_at(&self, now: Ms) -> i32 {
+        let (percent, until) = self.slowed;
+        if now < until {
+            self.speed * percent as i32 / 100
+        } else {
+            self.speed
+        }
     }
     /// Whether `other` is on the other side.
     pub fn opposes(&self, other: &Unit) -> bool {
@@ -303,6 +329,21 @@ pub enum Event {
         who: EntityId,
         ability: AbilityId,
         by: EntityId,
+    },
+    /// A stun landed: `who` cannot act or move until `until`.
+    Stunned {
+        who: EntityId,
+        by: EntityId,
+        ability: AbilityId,
+        until: Ms,
+    },
+    /// A slow landed: `who` moves at `percent` of its speed until `until`.
+    Slowed {
+        who: EntityId,
+        by: EntityId,
+        ability: AbilityId,
+        percent: u32,
+        until: Ms,
     },
 }
 
@@ -424,8 +465,8 @@ impl World {
                 let Some(u) = self.unit(who) else { return };
                 let step = match intent {
                     Intent::Dodge { .. } => 400,
-                    _ if u.blocking => u.speed / 2,
-                    _ => u.speed,
+                    _ if u.blocking => u.speed_at(self.now) / 2,
+                    _ => u.speed_at(self.now),
                 };
                 // Quantized at the boundary: floats never enter the world.
                 let (dx, dy) = (
@@ -808,6 +849,23 @@ impl World {
         if blocked && def.defence == Defence::Staggers {
             self.stagger(by);
         }
+        if def.stun > 0 && !died {
+            self.stun(by, t, def.id, def.stun);
+        }
+        if let Some((percent, ms)) = def.slow
+            && !died
+            && let Some(tu) = self.unit_mut(t)
+        {
+            let until = now + ms;
+            tu.slowed = (percent, until);
+            self.events.push(Event::Slowed {
+                who: t,
+                by,
+                ability: def.id,
+                percent,
+                until,
+            });
+        }
         if let Some((d, ms)) = def.debuff {
             let idx = self.effect_slot(d).unwrap_or_else(|| {
                 self.effects.push(d);
@@ -817,6 +875,30 @@ impl World {
         }
         if died {
             self.events.push(Event::Died { who: t });
+        }
+    }
+
+    /// Stuns `who` for `ms`: it cannot act or move, and its cast breaks. A
+    /// boss (not staggerable) shrugs it off.
+    pub fn stun(&mut self, by: EntityId, who: EntityId, ability: AbilityId, ms: Ms) {
+        let now = self.now;
+        let Some(u) = self.unit_mut(who) else { return };
+        if !u.staggerable || !u.alive() {
+            return;
+        }
+        let until = (now + ms).max(u.stunned_until);
+        u.stunned_until = until;
+        u.blocking = false;
+        let broken = u.caster.break_off(now, combat::Break::Held);
+        self.events.push(Event::Stunned {
+            who,
+            by,
+            ability,
+            until,
+        });
+        if let Some(CastEvent::Broken { ability, .. }) = broken {
+            let id = self.abilities[ability as usize].id;
+            self.events.push(Event::CastBroken { by: who, ability: id });
         }
     }
 
@@ -881,6 +963,8 @@ impl World {
             eat(u.caster.activating.map_or(-1, |a| a.ends as i64));
             eat(u.blocking as i64);
             eat(u.staggered_until as i64);
+            eat(u.stunned_until as i64);
+            eat(i64::from(u.slowed.0) ^ (u.slowed.1 as i64));
             eat(u.target.map_or(-1, |t| t.0 as i64));
         }
         for b in &self.buffs.running {
