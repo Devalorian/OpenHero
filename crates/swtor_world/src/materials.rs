@@ -171,17 +171,24 @@ pub fn tinted_skin(map: &Decoded, colour: [u8; 3]) -> Decoded {
 /// - The complexion map multiplies the skin. It is white where it changes
 ///   nothing, and holds the eyebrows, the blush on the cheeks and nose, the
 ///   shading round the lids and the lips' colour.
+/// - The scar map (the `age` slot) shades the skin with its blue channel,
+///   which is white where there is no scar and darker in the scar's grooves.
+///   Its other channels are a normal map; see [`scarred_normal`].
 /// - The facepaint map is makeup. Its colour replaces the skin by its alpha,
 ///   which is 0 where there is no makeup.
 ///
-/// Both blends are in linear light, the way the game's shader works. Doing
+/// The blends are in linear light, the way the game's shader works. Doing
 /// them on sRGB bytes left the eyebrows and the makeup almost invisible.
 ///
-/// [verify] The order (complexion first, then makeup) and the blends are
-/// read from how the maps are painted, not yet from the game's own shader.
+/// [verify] The order (complexion, then scar, then makeup) and the blends
+/// are read from how the maps are painted, not yet from the game's own
+/// shader. The scar's blue channel as shading is read from 3 scar maps:
+/// red is 0 everywhere, green and alpha average 0.5 like a packed normal
+/// map, and blue averages 0.99 and darkens only inside the scar.
 pub fn painted_face(
     skin: &Decoded,
     complexion: Option<&Decoded>,
+    scar: Option<&Decoded>,
     facepaint: Option<&Decoded>,
 ) -> Decoded {
     let (width, height) = (skin.width, skin.height);
@@ -206,6 +213,12 @@ pub fn painted_face(
                     colour[axis] *= c[axis];
                 }
             }
+            if let Some(map) = scar {
+                let shade = bilinear(map, u, v)[2];
+                for value in &mut colour {
+                    *value *= shade;
+                }
+            }
             if let Some(map) = facepaint {
                 let f = bilinear(map, u, v);
                 for axis in 0..3 {
@@ -222,6 +235,79 @@ pub fn painted_face(
         height,
         rgba,
     }
+}
+
+/// A head's normal map with a scar's bumps added. `normal` is an unpacked
+/// tangent-space map (x, y and z in red, green and blue, as
+/// [`fmt_swtor::dds::unpacked_normal`] makes them). `scar` is the packed
+/// `age` map, read the same way as the game's other packed normal maps: x
+/// in alpha and y in green, with y flipped. The two are added with a
+/// "whiteout" blend: their x and y are summed, their z multiplied, and the
+/// result normalised. A flat scar texel leaves the head's normal as it was.
+/// The scar is sampled at the same place in the head's texture layout, so
+/// the two maps need not be the same size.
+///
+/// [verify] The scar's channel layout is taken from the head's own packed
+/// normal maps, not yet from the game's shader.
+pub fn scarred_normal(normal: &Decoded, scar: &Decoded) -> Decoded {
+    let (width, height) = (normal.width, normal.height);
+    let texels = (width as usize) * (height as usize);
+    let mut rgba = normal.rgba.clone();
+    if texels == 0 || rgba.len() < texels * 4 {
+        return normal.clone();
+    }
+    let unit = |byte: f32| byte / 127.5 - 1.0;
+    for y in 0..height {
+        let v = (y as f32 + 0.5) / height as f32;
+        for x in 0..width {
+            let u = (x as f32 + 0.5) / width as f32;
+            let at = ((y * width + x) * 4) as usize;
+            let s = bilinear_raw(scar, u, v);
+            let sx = unit(s[3]);
+            let sy = -unit(s[1]);
+            let sz = (1.0 - sx * sx - sy * sy).max(0.0).sqrt();
+            let bx = unit(f32::from(rgba[at]));
+            let by = unit(f32::from(rgba[at + 1]));
+            let bz = unit(f32::from(rgba[at + 2]));
+            let (nx, ny, nz) = (bx + sx, by + sy, bz * sz);
+            let length = (nx * nx + ny * ny + nz * nz).sqrt();
+            if length <= f32::EPSILON {
+                continue;
+            }
+            for (axis, value) in [nx, ny, nz].into_iter().enumerate() {
+                rgba[at + axis] = ((value / length * 0.5 + 0.5) * 255.0).round() as u8;
+            }
+        }
+    }
+    Decoded {
+        width,
+        height,
+        rgba,
+    }
+}
+
+/// A map's four channels at `u`/`v` (0 to 1) as raw byte values, blended
+/// from the four nearest texels. This is for maps that hold numbers, such as
+/// a normal map, which must not be turned into linear light. A map with no
+/// texels reads as a flat packed normal.
+fn bilinear_raw(map: &Decoded, u: f32, v: f32) -> [f32; 4] {
+    let (w, h) = (map.width as usize, map.height as usize);
+    if w == 0 || h == 0 || map.rgba.len() < w * h * 4 {
+        return [0.0, 127.5, 255.0, 127.5];
+    }
+    let fx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+    let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+    let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+    let texel = |x: usize, y: usize, c: usize| f32::from(map.rgba[(y * w + x) * 4 + c]);
+    let mut out = [0.0; 4];
+    for (c, value) in out.iter_mut().enumerate() {
+        let top = texel(x0, y0, c) * (1.0 - tx) + texel(x1, y0, c) * tx;
+        let bottom = texel(x0, y1, c) * (1.0 - tx) + texel(x1, y1, c) * tx;
+        *value = top * (1.0 - ty) + bottom * ty;
+    }
+    out
 }
 
 /// A map's colour (in linear light) and alpha at `u`/`v` (0 to 1), blended
@@ -1211,16 +1297,52 @@ mod tests {
         // its sRGB byte. sRGB would leave it at (100, 80, 70), far too light,
         // and that is what made a face's brows and eye shading disappear.
         let brow = one([128, 128, 128, 255]);
-        let out = painted_face(&skin, Some(&brow), None);
+        let out = painted_face(&skin, Some(&brow), None, None);
         assert_eq!(&out.rgba[..3], &[99, 78, 67]);
         // Makeup at alpha 0 changes nothing, and at full alpha replaces it.
         let none = one([10, 20, 30, 0]);
-        assert_eq!(painted_face(&skin, None, Some(&none)).rgba, skin.rgba);
+        assert_eq!(painted_face(&skin, None, None, Some(&none)).rgba, skin.rgba);
         let full = one([10, 20, 30, 255]);
         assert_eq!(
-            &painted_face(&skin, None, Some(&full)).rgba[..3],
+            &painted_face(&skin, None, None, Some(&full)).rgba[..3],
             &[10, 20, 30]
         );
+        // A scar's blue channel shades the skin the way a complexion does,
+        // and a scar texel with white blue changes nothing.
+        let groove = one([0, 128, 128, 128]);
+        assert_eq!(
+            &painted_face(&skin, None, Some(&groove), None).rgba[..3],
+            &[99, 78, 67]
+        );
+        let clear = one([0, 128, 255, 128]);
+        assert_eq!(painted_face(&skin, None, Some(&clear), None).rgba, skin.rgba);
+    }
+
+    #[test]
+    fn a_scar_bends_the_heads_normals_and_a_flat_scar_does_not() {
+        let one = |rgba: [u8; 4]| Decoded {
+            width: 1,
+            height: 1,
+            rgba: rgba.to_vec(),
+        };
+        // An unpacked normal map that leans right, and a packed scar that is
+        // flat (x and y at the middle, 128).
+        let base = one([166, 128, 249, 255]);
+        let flat = one([0, 128, 255, 128]);
+        let same = scarred_normal(&base, &flat);
+        for axis in 0..3 {
+            assert!(
+                (i32::from(same.rgba[axis]) - i32::from(base.rgba[axis])).abs() <= 1,
+                "{:?} against {:?}",
+                same.rgba,
+                base.rgba
+            );
+        }
+        // A scar that leans left (packed x in alpha) cancels the lean.
+        let left = one([0, 128, 255, 89]);
+        let out = scarred_normal(&base, &left);
+        assert!((i32::from(out.rgba[0]) - 128).abs() <= 3, "{:?}", out.rgba);
+        assert!(out.rgba[2] > 250, "{:?}", out.rgba);
     }
 
     #[test]

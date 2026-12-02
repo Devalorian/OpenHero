@@ -398,7 +398,7 @@ pub fn head_of(install: &tor_vfs::Install, appearance: &Appearance) -> Result<He
 pub fn slot_index(install: &tor_vfs::Install, slot: &str) -> Option<Index> {
     let path = appearance::index_path(slot);
     let xml = install.read(&path)?.ok()?;
-    let folder = format!("resources/art/dynamic/{slot}");
+    let folder = format!("resources/art/dynamic/{}", appearance::index_folder(slot));
     Index::read(&folder, &String::from_utf8_lossy(&xml)).ok()
 }
 
@@ -409,7 +409,7 @@ pub fn outfit_for_appearance(install: &tor_vfs::Install, appearance: &Appearance
     let mut indexes = Vec::new();
     let mut seen = BTreeSet::new();
     for slot in &appearance.slots {
-        if !seen.insert(slot.slot.as_str()) {
+        if !seen.insert(appearance::index_folder(&slot.slot)) {
             continue;
         }
         if let Some(index) = slot_index(install, &slot.slot) {
@@ -500,17 +500,19 @@ pub fn look_dyes(install: &tor_vfs::Install, appearance: &Appearance) -> HashMap
 /// The texture files a face's paint layers come from: the `complexion`
 /// slot's map (eyebrows, blush, lip and lid shading, multiplied into the
 /// skin) and the `facepaint` slot's map (makeup, laid over the skin by its
-/// alpha). Each is an install path, such as
+/// alpha) and the `age` slot's map (a scar or the lines of age, which
+/// shades the skin and bends its normals). Each is an install path, such as
 /// `resources/art/dynamic/player_character/face_customization/make_up/makeup_human_non_c02_f.dds`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct FaceLayers {
     pub complexion: Option<String>,
     pub facepaint: Option<String>,
+    pub scar: Option<String>,
 }
 
 impl FaceLayers {
     pub fn is_empty(&self) -> bool {
-        self.complexion.is_none() && self.facepaint.is_none()
+        self.complexion.is_none() && self.facepaint.is_none() && self.scar.is_none()
     }
 }
 
@@ -555,6 +557,7 @@ pub fn face_layers(install: &tor_vfs::Install, appearance: &Appearance) -> FaceL
     FaceLayers {
         complexion: face_layer(install, appearance, "complexion"),
         facepaint: face_layer(install, appearance, "facepaint"),
+        scar: face_layer(install, appearance, "age"),
     }
 }
 

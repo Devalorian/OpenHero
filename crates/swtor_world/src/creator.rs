@@ -157,12 +157,13 @@ pub enum Part {
     Hair,
     HairColour,
     FacialHair,
+    Cybernetics,
     FacePaint,
     Scars,
 }
 
 /// Every part, in the order the screen lists them.
-pub const PARTS: [Part; 9] = [
+pub const PARTS: [Part; 10] = [
     Part::Head,
     Part::SkinColour,
     Part::Complexion,
@@ -170,12 +171,16 @@ pub const PARTS: [Part; 9] = [
     Part::Hair,
     Part::HairColour,
     Part::FacialHair,
+    Part::Cybernetics,
     Part::FacePaint,
     Part::Scars,
 ];
 
 impl Part {
-    /// The appearance slot the part fills, which is also its index folder.
+    /// The appearance slot the part fills. It is also the part's index
+    /// folder, except for implants: their slot is `cybernetics`, and the
+    /// game keeps them in the facial hair index
+    /// ([`fmt_swtor::appearance::index_folder`]).
     pub fn slot(self) -> &'static str {
         match self {
             Part::Head => "head",
@@ -185,6 +190,7 @@ impl Part {
             Part::Hair => "hair",
             Part::HairColour => "haircolor",
             Part::FacialHair => "facehair",
+            Part::Cybernetics => "cybernetics",
             Part::FacePaint => "facepaint",
             Part::Scars => "age",
         }
@@ -200,6 +206,7 @@ impl Part {
             Part::Hair => "Hair",
             Part::HairColour => "Hair colour",
             Part::FacialHair => "Facial hair",
+            Part::Cybernetics => "Cybernetics",
             Part::FacePaint => "Face paint",
             Part::Scars => "Scars",
         }
@@ -235,6 +242,10 @@ pub struct Asset {
     pub materials: Vec<u32>,
     /// A colour's place in the game's colour order (`ColorSortOrder`).
     pub order: Option<u32>,
+    /// The ids of its attachments, the extra models it is built with: a
+    /// ponytail, a beard's chops and goatee, or the pieces of an implant.
+    /// Some assets are made only of these.
+    pub attachments: Vec<u32>,
 }
 
 impl Asset {
@@ -317,6 +328,15 @@ fn asset_of(element: &Element) -> Option<Asset> {
                 .collect()
         })
         .unwrap_or_default();
+    let attachments = element
+        .child("Attachments")
+        .map(|list| {
+            list.children
+                .iter()
+                .filter_map(|a| a.attribute("id")?.trim().parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
     let order = element
         .child("CustomData")
         .and_then(|data| data.child("Data"))
@@ -329,15 +349,21 @@ fn asset_of(element: &Element) -> Option<Asset> {
         races,
         materials,
         order,
+        attachments,
     })
 }
 
 /// Whether a head is one the player may choose: a head named
-/// `head_<species word>_<body type>_<rest>` whose rest is a player variant.
-/// The rest starts with `non`, `pc` or a human ethnicity and ends in a
-/// variant number (`_a03`, `_b01`). Story characters' heads are named for
-/// them (`head_human_bfn_lana_a02`) and never match, and heads marked `npc`,
-/// `child` or `infected` are left out.
+/// `head_<species word>_<body type>_<rest>`. Three kinds of rest count:
+///
+/// - A player variant: the rest starts with `non`, `pc` or a human
+///   ethnicity and ends in a variant number (`_a03`, `_b01`).
+/// - A story character's head, named for them (`head_human_bfn_lana_a02`),
+///   also ending in a variant number.
+/// - A child's or an infected head (`head_human_bfa_child_a01`,
+///   `head_human_bfn_infected_npc01_rakghoul`), whatever its ending.
+///
+/// Other heads marked `npc` are left out.
 pub fn is_player_head(name: &str, species: &Species, body: &str) -> bool {
     let Some(rest) = name.strip_prefix("head_") else {
         return false;
@@ -350,19 +376,77 @@ pub fn is_player_head(name: &str, species: &Species, body: &str) -> bool {
     }) else {
         return false;
     };
-    let first = rest.split('_').next().unwrap_or("");
-    if !["non", "pc", "caucasian", "african", "asian"].contains(&first) {
+    let words: Vec<&str> = rest.split('_').collect();
+    if words.iter().any(|word| is_child_or_infected(word)) {
+        return true;
+    }
+    let first = words.first().copied().unwrap_or("");
+    let player = ["non", "pc", "caucasian", "african", "asian"].contains(&first);
+    let story = STORY_NAMES.iter().any(|story| first.starts_with(story));
+    if !(player || story) || words.iter().any(|word| word.starts_with("npc")) {
         return false;
     }
-    if ["npc", "child", "infected", "rakghoul"]
-        .iter()
-        .any(|word| rest.split('_').any(|part| part.starts_with(word)))
-    {
-        return false;
-    }
-    let last = rest.rsplit('_').next().unwrap_or("");
+    let last = words.last().copied().unwrap_or("");
     let mut chars = last.chars();
     matches!(chars.next(), Some('a'..='e')) && last.len() == 3 && chars.all(|c| c.is_ascii_digit())
+}
+
+/// Story characters whose own heads and face parts sit in the install's
+/// player lists, named for them (`comp_human_lana_a02v01_u` is Lana
+/// Beniko's complexion, `scar_human_non_theron01_u` is Theron Shan's
+/// scar). Players may choose them. The list was taken from every asset the
+/// creator could offer on the 12-02-2026 install. Both spellings of
+/// Andronikos Revel are kept, because the assets spell him "andronikus" and
+/// his companion record "andronikos".
+const STORY_NAMES: [&str; 22] = [
+    "andronikos", "andronikus", "doc", "huntmaster", "jace", "jorgan", "kephess", "koth", "lana",
+    "lresso", "mako", "malora", "nadia", "quinn", "qyzen", "revan", "riggs", "senya", "shae",
+    "theron", "torian", "vector",
+];
+
+/// Whether a word of a name marks a child or one of the infected (the
+/// rakghoul plague). Players may choose these assets.
+fn is_child_or_infected(word: &str) -> bool {
+    ["child", "infected", "rakghoul"]
+        .iter()
+        .any(|mark| word.starts_with(mark))
+}
+
+/// Whether an asset belongs to a story character, a child or one of the
+/// infected. These are offered, after the ordinary assets.
+pub fn is_special_asset(name: &str) -> bool {
+    name.to_ascii_lowercase()
+        .split(['_', '-'])
+        .any(|word| {
+            is_child_or_infected(word) || STORY_NAMES.iter().any(|story| word.starts_with(story))
+        })
+}
+
+/// Whether an asset is not a player's choice: the game's own test assets
+/// (`test`, `donotuse`), and assets marked `npc` unless they are also a
+/// child's or an infected one. Each word of the name is compared with its
+/// trailing number taken off, so `npc02` counts. Names are split at
+/// underscores and hyphens (`test-donotusehair_…`).
+pub fn is_hidden_asset(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(['_', '-'])
+        .map(|word| word.trim_end_matches(|c: char| c.is_ascii_digit()))
+        .collect();
+    if words.iter().any(|word| ["test", "donotuse"].contains(word)) {
+        return true;
+    }
+    words.contains(&"npc") && !words.iter().any(|word| is_child_or_infected(word))
+}
+
+/// Whether a facial hair asset is a cybernetic implant: a word of its name
+/// starts with `cyber` (`facehair_human_non_african_sw_cyber01`). The game
+/// keeps implants in the facial hair index; the creator offers them in a
+/// row of their own, to every species.
+pub fn is_cybernetic(name: &str) -> bool {
+    name.to_ascii_lowercase()
+        .split(['_', '-'])
+        .any(|word| word.starts_with("cyber"))
 }
 
 /// How many assets named for a species a list needs before the creator
@@ -530,7 +614,7 @@ impl Catalog {
         let parts = PARTS
             .iter()
             .map(|part| {
-                let path = format!("resources/art/dynamic/{}/index.xml", part.slot());
+                let path = fmt_swtor::appearance::index_path(part.slot());
                 let xml = match install.read(&path) {
                     Some(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
                     Some(Err(e)) => {
@@ -566,12 +650,27 @@ impl Catalog {
             let mut picked: Vec<usize> = assets
                 .iter()
                 .enumerate()
-                .filter(|(_, a)| a.fits(body) && keep(a))
+                .filter(|(_, a)| {
+                    a.fits(body)
+                        && !is_hidden_asset(&a.name)
+                        && match part {
+                            Part::FacialHair => !is_cybernetic(&a.name),
+                            Part::Cybernetics => is_cybernetic(&a.name),
+                            _ => true,
+                        }
+                        && keep(a)
+                })
                 .map(|(i, _)| i)
                 .collect();
+            // Story characters', children's and the infected's assets come
+            // after the ordinary ones, so a list starts on a player's look.
             picked.sort_by(|a, b| {
                 let (a, b) = (&assets[*a], &assets[*b]);
-                (a.order, &a.name).cmp(&(b.order, &b.name))
+                (is_special_asset(&a.name), a.order, &a.name).cmp(&(
+                    is_special_asset(&b.name),
+                    b.order,
+                    &b.name,
+                ))
             });
             picked.dedup_by(|a, b| assets[*a].id == assets[*b].id);
             picked
@@ -616,7 +715,7 @@ pub enum Row {
     Cancel,
 }
 
-pub const ROWS: [Row; 17] = [
+pub const ROWS: [Row; 18] = [
     Row::Body,
     Row::Species,
     Row::Part(Part::Head),
@@ -627,6 +726,7 @@ pub const ROWS: [Row; 17] = [
     Row::Part(Part::Hair),
     Row::Part(Part::HairColour),
     Row::Part(Part::FacialHair),
+    Row::Part(Part::Cybernetics),
     Row::Part(Part::FacePaint),
     Row::Part(Part::Scars),
     Row::Outfit,
@@ -868,6 +968,11 @@ impl Creator {
     /// the head's variant and the outfit stay within their options.
     pub fn randomise(&mut self) {
         for part in PARTS {
+            // Implants are a deliberate choice, so a random face has none.
+            if part == Part::Cybernetics {
+                self.picks[part.position()] = 0;
+                continue;
+            }
             let (options, _) = self.options(part);
             let count = options.len() + usize::from(part.optional());
             if count > 0 {
@@ -922,7 +1027,7 @@ impl Creator {
                 slot: part.slot().to_string(),
                 model: asset.id,
                 material,
-                attachments: vec![],
+                attachments: asset.attachments.clone(),
                 hues: vec![],
             });
         }
@@ -1144,8 +1249,7 @@ mod tests {
         let human = &SPECIES[0];
         let (heads, _) = catalog.options(Part::Head, "bfn", human);
         let ids: Vec<u32> = heads.iter().map(|i| catalog.parts[0][*i].id).collect();
-        assert_eq!(ids, [13], "the story head and the npc head are left out");
-        assert!(!is_player_head("head_human_bfn_lana_a02", human, "bfn"));
+        assert_eq!(ids, [13], "the npc head is left out");
         assert!(is_player_head(
             "head_nautolan_bfa_pc_a01",
             &SPECIES[10],
@@ -1204,6 +1308,110 @@ mod tests {
         let catalog = Catalog { parts };
         let (colours, _) = catalog.options(Part::SkinColour, "bfn", &SPECIES[0]);
         assert_eq!(colours.len(), 2);
+    }
+
+    #[test]
+    fn story_child_and_infected_parts_are_offered_and_npc_and_test_parts_are_not() {
+        // Lana's complexion is offered, as a player's choice like any other.
+        let xml = r#"<Assets>
+  <Asset><ID>50</ID><ArtName>comp_human_lana_a02v01_u</ArtName><Bodytypes><Bodytype>bfn</Bodytype></Bodytypes><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+  <Asset><ID>51</ID><ArtName>comp_human_non_c01_f</ArtName><Bodytypes><Bodytype>bfn</Bodytype></Bodytypes><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+  <Asset><ID>52</ID><ArtName>facepaint_human_caucasian_npc02_f</ArtName><Bodytypes><Bodytype>bfn</Bodytype></Bodytypes><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+  <Asset><ID>53</ID><ArtName>comp_human_non_c02_f</ArtName><Bodytypes><Bodytype>bfn</Bodytype></Bodytypes><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+</Assets>"#;
+        let mut parts = vec![vec![]; PARTS.len()];
+        parts[Part::Complexion.position()] = read_assets(xml).unwrap();
+        let catalog = Catalog { parts };
+        let (offered, _) = catalog.options(Part::Complexion, "bfn", &SPECIES[0]);
+        let ids: Vec<u32> = offered
+            .iter()
+            .map(|i| catalog.parts[Part::Complexion.position()][*i].id)
+            .collect();
+        assert_eq!(ids, [51, 53, 50], "Lana's comes after the ordinary ones");
+
+        for name in [
+            "facepaint_human_caucasian_npc02_f",
+            "hair_cathar_bmn_npc_a01_hair",
+            "test-donotusehair_pctogruta_non_a01_v02",
+        ] {
+            assert!(is_hidden_asset(name), "{name}");
+        }
+        for name in [
+            "scar_human_non_theron01_u",
+            "hair_bfn_malora_a01",
+            "hair_human_bma_child_a01",
+            "tattoo_twilek_cc_infected01_f",
+            "comp_human_non_a01c01_u",
+            "makeup_human_non_c01_f",
+            "comp_cathar_cc_c01_m",
+        ] {
+            assert!(!is_hidden_asset(name), "{name}");
+        }
+
+        // Heads follow the same rule.
+        let human = &SPECIES[0];
+        for head in [
+            "head_human_bfn_lana_a02",
+            "head_human_bfn_revanevil_a01",
+            "head_human_bfa_child_a01",
+            "head_human_bfn_infected_npc01",
+            "head_human_bfn_infected_npc01_rakghoul",
+        ] {
+            let body = &head[11..14];
+            assert!(is_player_head(head, human, body), "{head}");
+        }
+        assert!(!is_player_head("head_human_bfn_caucasian_npc01", human, "bfn"));
+    }
+
+    #[test]
+    fn implants_have_their_own_row_for_every_species() {
+        let heads = r#"<Assets>
+  <Asset><ID>13</ID><ArtName>head_chiss_bmn_non_a01</ArtName><Bodytypes><Bodytype>bmn</Bodytype></Bodytypes><Materials><Material id="70" /></Materials></Asset>
+</Assets>"#;
+        let facehair = r#"<Assets>
+  <Asset><ID>60</ID><ArtName>facehair_chiss_non_a01</ArtName><Bodytypes><Bodytype>bmn</Bodytype></Bodytypes><Tags><Tag name="Race" value="chiss" /></Tags>
+    <Attachments><Attachment id="160" name="chops" filename="/art/dynamic/facehair/model/a01_chops.gr2" /><Attachment id="161" name="goatee" filename="/art/dynamic/facehair/model/a01_goatee.gr2" /></Attachments></Asset>
+  <Asset><ID>61</ID><ArtName>facehair_human_caucasian_sm_cyber01</ArtName><Bodytypes><Bodytype>bmn</Bodytype></Bodytypes><Tags><Tag name="Race" value="chiss" /></Tags>
+    <Attachments><Attachment id="162" name="top" filename="/art/dynamic/facehair/model/cyber01_top.gr2" /></Attachments></Asset>
+</Assets>"#;
+        let mut parts = vec![vec![]; PARTS.len()];
+        parts[Part::Head.position()] = read_assets(heads).unwrap();
+        parts[Part::FacialHair.position()] = read_assets(facehair).unwrap();
+        parts[Part::Cybernetics.position()] = read_assets(facehair).unwrap();
+        let mut c = Creator::new(Catalog { parts }, vec![]);
+        c.species = SPECIES.iter().position(|s| s.label == "Chiss").unwrap();
+        c.body = BODY_TYPES.iter().position(|b| b.code == "bmn").unwrap();
+        c.clamp();
+        let ids = |c: &Creator, part: Part| -> Vec<u32> {
+            let (offered, _) = c.options(part);
+            offered
+                .iter()
+                .map(|i| c.catalog.parts[part.position()][*i].id)
+                .collect()
+        };
+        assert_eq!(ids(&c, Part::FacialHair), [60]);
+        assert_eq!(ids(&c, Part::Cybernetics), [61]);
+
+        // A beard and an implant are worn together, each in its own slot,
+        // with every attachment it is built from.
+        c.picks[Part::FacialHair.position()] = 1;
+        c.picks[Part::Cybernetics.position()] = 1;
+        let record = c.record();
+        let slot = |name: &str| record.slots.iter().find(|s| s.slot == name).unwrap();
+        assert_eq!(slot("facehair").model, 60);
+        assert_eq!(slot("facehair").attachments, [160, 161]);
+        assert_eq!(slot("cybernetics").model, 61);
+        assert_eq!(slot("cybernetics").attachments, [162]);
+        c.picks[Part::Cybernetics.position()] = 0;
+        c.load(&record);
+        assert_eq!(c.chosen(Part::Cybernetics).map(|a| a.id), Some(61));
+
+        // A random face never adds implants.
+        for seed in 1..20 {
+            c.reseed(seed);
+            c.randomise();
+            assert!(c.chosen(Part::Cybernetics).is_none());
+        }
     }
 
     #[test]

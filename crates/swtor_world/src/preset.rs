@@ -256,9 +256,10 @@ mod tests {
             preset.get("face"),
             Some("npc.companion.jedi_knight.kira_carsen")
         );
+        // The saved character when there is one, Kira until then.
         assert_eq!(
             preset.get("player"),
-            Some("npc.companion.jedi_knight.kira_carsen")
+            Some("character,npc.companion.jedi_knight.kira_carsen")
         );
         // Named, not hashed: the clips are found through the install's own
         // names, with a second name in case a patch renames the first.

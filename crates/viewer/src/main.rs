@@ -2647,7 +2647,15 @@ fn take_cloth(
 fn is_head_part(slot: &str) -> bool {
     matches!(
         slot,
-        "head" | "face" | "facehair" | "hair" | "eyes" | "eyecolor" | "facepaint" | "complexion"
+        "head"
+            | "face"
+            | "facehair"
+            | "cybernetics"
+            | "hair"
+            | "eyes"
+            | "eyecolor"
+            | "facepaint"
+            | "complexion"
     )
 }
 
@@ -2687,26 +2695,32 @@ fn outfit_assets(
     };
     let mut cloth_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for part in &outfit.parts {
-        let model = match read(&part.mesh)
-            .and_then(|bytes| fmt_swtor::gr2::read(&bytes).map_err(|e| e.to_string()))
-        {
-            Ok(model) => model,
-            Err(e) => {
-                assets.notes.push(format!("{}: {e}", part.slot));
-                continue;
-            }
+        // An implant, and some beards, are only their attachments: their
+        // part has no base model of its own.
+        let mut shapes = if part.mesh.is_empty() {
+            vec![]
+        } else {
+            let model = match read(&part.mesh)
+                .and_then(|bytes| fmt_swtor::gr2::read(&bytes).map_err(|e| e.to_string()))
+            {
+                Ok(model) => model,
+                Err(e) => {
+                    assets.notes.push(format!("{}: {e}", part.slot));
+                    continue;
+                }
+            };
+            take_cloth(
+                &model,
+                &part.mesh,
+                &read,
+                &set.skeleton,
+                &mut cloth_at,
+                &mut assets.cloth_rests,
+                &mut assets.cloth,
+                &mut assets.notes,
+            );
+            skinned_pieces(&model, set, meshes, &cloth_at)
         };
-        take_cloth(
-            &model,
-            &part.mesh,
-            &read,
-            &set.skeleton,
-            &mut cloth_at,
-            &mut assets.cloth_rests,
-            &mut assets.cloth,
-            &mut assets.notes,
-        );
-        let mut shapes = skinned_pieces(&model, set, meshes, &cloth_at);
         for attachment in &part.attachments {
             let Ok(bytes) = read(attachment) else {
                 continue;
@@ -3455,6 +3469,22 @@ fn character_file() -> Option<std::path::PathBuf> {
     input::settings_dir().map(|dir| dir.join("character.look"))
 }
 
+/// The first usable player in `OPENHERO_PLAYER`'s list. `character` counts
+/// only when the creator has saved a character to `saved`; any other name
+/// is taken as it is. When nothing in the list is usable, the player is the
+/// default test model.
+fn pick_player(list: &str, saved: Option<std::path::PathBuf>) -> String {
+    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if !name.eq_ignore_ascii_case("character") {
+            return name.to_string();
+        }
+        if let Some(path) = saved.as_ref().filter(|p| p.is_file()) {
+            return format!("{LOOK_PREFIX}{}", path.display());
+        }
+    }
+    DEFAULT_PLAYER_MODEL.to_string()
+}
+
 /// What a player record name starts with when it names a saved look file
 /// rather than a record in the install.
 const LOOK_PREFIX: &str = "look:";
@@ -3667,14 +3697,11 @@ fn dress_env_player(
             |path| format!("{LOOK_PREFIX}{}", path.display()),
         )),
     };
-    // `OPENHERO_PLAYER=character` asks for the saved character by name.
-    let from_env = from_env.map(|name| {
-        if name.eq_ignore_ascii_case("character") {
-            character_file().map_or(name, |path| format!("{LOOK_PREFIX}{}", path.display()))
-        } else {
-            name
-        }
-    });
+    // `OPENHERO_PLAYER=character` asks for the saved character by name. A
+    // list separated by commas is tried in order, so
+    // `character,npc.companion.jedi_knight.kira_carsen` is the saved
+    // character when there is one and Kira until then.
+    let from_env = from_env.map(|name| pick_player(&name, character_file()));
     let mut slots: Vec<TestSlot> = vec![];
     if let Some(name) = &from_env {
         slots.push(TestSlot {
@@ -10731,5 +10758,26 @@ mod animation_tests {
         assert!(!uses_walk_clip(false, Some(PLAYER)));
         assert!(!uses_walk_clip(true, Some(EntityId(10))));
         assert!(!uses_walk_clip(true, None));
+    }
+
+    #[test]
+    fn the_player_list_falls_back_until_a_character_is_saved() {
+        let dir = std::env::temp_dir().join(format!("openhero-pick-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("character.look");
+        let _ = std::fs::remove_file(&saved);
+        let kira = "npc.companion.jedi_knight.kira_carsen";
+        let list = format!("character, {kira}");
+        // No saved character yet: the next name in the list.
+        assert_eq!(pick_player(&list, Some(saved.clone())), kira);
+        assert_eq!(pick_player("character", Some(saved.clone())), DEFAULT_PLAYER_MODEL);
+        assert_eq!(pick_player("character", None), DEFAULT_PLAYER_MODEL);
+        std::fs::write(&saved, "key player\nbody bfn\n").unwrap();
+        let look = format!("{LOOK_PREFIX}{}", saved.display());
+        assert_eq!(pick_player(&list, Some(saved.clone())), look);
+        assert_eq!(pick_player("CHARACTER", Some(saved.clone())), look);
+        // A record named first wins over the saved character.
+        assert_eq!(pick_player(&format!("{kira},character"), Some(saved.clone())), kira);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
