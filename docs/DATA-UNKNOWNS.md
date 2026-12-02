@@ -167,21 +167,28 @@ Text in `swtor_main_anim_1.tor`, beginning `Version=2`, then `[SETTINGS]`,
 then a skeleton name, then `[PARTSMACROS]`. These are the settings the
 export tool wrote beside a clip set. They are readable but unused.
 
-### The four client data indexes (4 files)
+### The client data indexes
 
-`swtor_main_global_1.tor` holds four single files that index the game
-object database.
+`swtor_main_global_1.tor` holds the game object database's own indexes.
+Two of them are read now, and the rest are not.
 
-- `PINF` is 7.3 MB and looks like a prototype index, since it pairs
-  numbers with offsets in ascending order.
-- `PBCK` is 7.9 KB and lists bucket names `0.bkt` through `13.bkt`.
-- `SDEF` is 38 KB.
+- `PINF` is read. It holds 726,494 records of ten bytes: the byte `0xcf`,
+  the object's 8-byte id, and a byte saying how it is stored. Kind 1 is a
+  file of its own at `/resources/systemgenerated/prototypes/<id>.node`,
+  where the id is in decimal. Kinds 2 and 3 are records inside a bucket.
+  The 10,752 of kind 1 are the conversations, and the other 715,742 fill
+  the 997 buckets.
+- `PBCK` is read. It lists the 997 bucket files, `0.bkt` through
+  `996.bkt`, each at `/resources/systemgenerated/buckets/<name>`.
+- `SDEF` is 38 KB and holds 2,392 records of 16 bytes, which is two for
+  each of the 1,196 `SCPT` files, differing only in the last byte.
 - `DBLB` is 922 KB and begins with the words `NONE`, `TOP`, `BOTTOM`,
   `LEFT`, `RIGHT` and `FILL`.
 
-OpenHero reads individual buckets and prototypes and finds them by reading
-the first four bytes of all 812,754 entries. These four files are the
-database's own index, and following one would replace that sweep.
+`tor gom` reads the objects through `PINF` and `PBCK`, so it no longer
+probes every entry. Still not known: the four bytes after each header's
+version word, the single byte at each file's end, and what separates kind 2
+from kind 3.
 
 ### One-offs (about a dozen files)
 
@@ -196,10 +203,14 @@ from them. Some are UTF-8 and go through the XML reader. The rest are
 UTF-16 and no reader takes them at all, though the text comes back with a
 single conversion.
 
-### Environment materials (20,760 files, 183 MB)
+### Environment materials (51 files, 57 KB)
 
-UTF-16LE XML from `swtor_main_gamedata_1.tor`, root element
-`<EnvironmentMaterial>`. Each one names a blend diffuse and a blend normal
+A correction to the first pass: the 20,760 files of the UTF-16LE group are
+mostly something else. Reading every one of them gives 20,646 `<Appearance>`
+files, 51 `<EnvironmentMaterial>` files and a handful of other roots. So the
+blend feature is 51 small files, and `fmt_swtor::envmat` reads them now.
+
+Each one names a blend diffuse and a blend normal
 texture and two `vector4` blend parameters, and one switch,
 `enableCreviceMap`:
 
@@ -212,6 +223,40 @@ texture and two `vector4` blend parameters, and one switch,
 This is how the game blends a second surface, such as barnacles, moss or
 sand, over a wall or the ground. OpenHero draws one texture a surface and
 nothing over it.
+
+The 51 are per area: 6 for Makeb's moss and rock, 3 for Odessen's grass and
+light moss, 5 for the strongholds' wet, grime, sand, moss and blank, and 2
+for the shared underwater barnacles. Blends that share the same two textures
+still carry different numbers, so the numbers tune one surface rather than
+describe the picture.
+
+They are named, and the client's own string table gives the folder:
+`/art/shaders/environmentmaterials/`, with `emt` right after it. So a blend
+sits at `/resources/art/shaders/environmentmaterials/<name>.emt`. Eight
+names were hashed against eight blends found by sweeping, and every one
+landed: `str_dro_wet_env_blend`, `str_yavin_moss_01_envblend`,
+`str_env_tat_sand_envblend`, `str_env_nar_grime_envblend`,
+`str_strongholds_blank_envblend`, `ter_khar_rock01_snow_blend_01`,
+`elo_env_snow` and `all_env_underwater_coral_blend`.
+
+The names come from the areas themselves. An area's `area.dat` lists the
+blends it can use, and `tor envmats --areas` over the 282 named areas names
+all 51, with 42 areas listing at least one. The names are picked per area
+for its own surfaces: Makeb lists `mak_blend_moss_med` through
+`mak_mining_small_rocks`, Ossus lists four snow and dirt blends, and several
+areas reuse another area's, such as Dantooine listing `elo_env_snow`.
+
+What attaches one is a zero-based index into that list. Each settings block
+in `area.dat` carries `envmaterial_index`, and the number counts the area's
+blends from zero. The housing gallery settles it: it lists the blank, then
+Dromund Kaas wet, Yavin moss, Tatooine sand and Nar Shaddaa grime, and its
+four exterior rooms read 1, 2, 3 and 4 in exactly that order, while its
+interiors read 0, which is the blank. Khar Shian lists two, its snow and
+Elom's, and its rooms read 0 and 1.
+
+Still not known: what the two four-number pairs do and how the blend is
+weighted, what `enableCreviceMap` reads when it is true, and whether the
+numbers of a surface's own material change them.
 
 The paths name a `.tex` file, and that file is not the picture. It is a
 387-byte `<TextureObject>` of sampler settings, and the pixels sit beside
@@ -285,9 +330,10 @@ Ordered by what each unlocks.
    ground truth for the palette work and for the shading complaints.
 3. The environment materials. They are the missing second layer over
    floors and walls.
-4. The four client indexes. Following `PINF` and `PBCK` would replace the
-   sweep of all 812,754 entries with a direct lookup, which is what the
-   kinds cache exists to pay for.
+4. The client indexes. `PINF` and `PBCK` are read and `tor gom` uses
+   them, so the sweep of all 812,754 entries is gone from that path. What
+   is left is `SDEF`, which pairs with `SCPT` and may be the missing key
+   to it.
 5. The particle specifications and effect node definitions. They are the
    whole effect system, and nothing draws a blaster bolt or an explosion
    today.
