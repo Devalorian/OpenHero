@@ -307,6 +307,22 @@ pub(crate) fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
+/// The library folders a Steam `libraryfolders.vdf` file lists: the value
+/// of each `"path"` line, with the file's doubled backslashes made single.
+fn steam_libraries(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split('"').filter(|part| !part.trim().is_empty());
+            match (parts.next(), parts.next()) {
+                (Some(key), Some(value)) if key.eq_ignore_ascii_case("path") => {
+                    Some(PathBuf::from(value.replace("\\\\", "\\")))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 impl Install {
     /// The install named by `OPENHERO_GAME_DIR` (or the older `SWTOR_DIR`),
     /// else the usual Steam / EA folders.
@@ -317,7 +333,7 @@ impl Install {
             }
         }
         let home = std::env::var("HOME").unwrap_or_default();
-        [
+        let mut places: Vec<PathBuf> = [
             r"C:\Program Files (x86)\Steam\steamapps\common\Star Wars - The Old Republic",
             r"C:\Program Files\EA Games\Star Wars The Old Republic",
             r"C:\Program Files (x86)\Electronic Arts\BioWare\Star Wars - The Old Republic",
@@ -325,7 +341,25 @@ impl Install {
         ]
         .iter()
         .map(PathBuf::from)
-        .find(|p| p.join("Assets").is_dir())
+        .collect();
+        // Every Steam library the user has added, on any drive. Steam lists
+        // them in `libraryfolders.vdf` beside its own `steamapps` folder.
+        for steam in [
+            format!("{home}/.steam/steam"),
+            format!("{home}/.local/share/Steam"),
+            r"C:\Program Files (x86)\Steam".to_string(),
+        ] {
+            let list = Path::new(&steam).join("steamapps").join("libraryfolders.vdf");
+            if let Ok(text) = std::fs::read_to_string(list) {
+                places.extend(steam_libraries(&text).into_iter().map(|library| {
+                    library
+                        .join("steamapps")
+                        .join("common")
+                        .join("Star Wars - The Old Republic")
+                }));
+            }
+        }
+        places.into_iter().find(|p| p.join("Assets").is_dir())
     }
 
     /// Maps every `.tor` in `root/Assets` and reads their file tables.
@@ -837,6 +871,18 @@ fn fingerprint_text(f: &Fingerprint) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn steam_libraries_reads_every_path_line() {
+        let text = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"/home/me/.local/share/Steam\"\n\t\t\"label\"\t\t\"\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\Games\\\\SteamLibrary\"\n\t}\n}\n";
+        assert_eq!(
+            steam_libraries(text),
+            vec![
+                PathBuf::from("/home/me/.local/share/Steam"),
+                PathBuf::from(r"D:\Games\SteamLibrary"),
+            ]
+        );
+    }
 
     fn install(files: &[(&str, &[u8], bool)]) -> (tempdir::Dir, Install) {
         let dir = tempdir::Dir::new();

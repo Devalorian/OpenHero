@@ -1,0 +1,26 @@
+# The settings every OpenHero run starts with. The program reads this file
+# at each start, after any `--preset` file. A setting already given by an
+# environment variable or by the preset wins over the one here.
+#
+# Each line is a setting's name and its value. The settings are the same
+# ones a preset such as `data/demo/ship.txt` holds.
+
+# NPC records are read as a Jedi Knight sees them.
+class jedi_knight
+
+# The quests a conversation checks start at step 1, so talking to C2-N2 on
+# the Jedi Knight's ship plays his full introduction.
+quest_step 1
+
+# Show each conversation line's text and its speaker's name. 0 hides them.
+conversation_text 1
+
+# The player wears the character saved by the character creator. Until one
+# is saved, the player wears Kira's dressed body.
+player character,npc.companion.jedi_knight.kira_carsen
+
+# The player's idle and walking clips and their skeleton, which match Kira's
+# body type.
+idle_clip find:bfnnew/cc_stand_idle_1 find:bfnnew/mv_walk_stop_wait_idle_01
+walk_clip find:bfnnew/mv_walk_forward find:bfnnew/mv_run_forward
+skeleton /resources/art/dynamic/spec/bfnnew_skeleton.gr2

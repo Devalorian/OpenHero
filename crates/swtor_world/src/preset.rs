@@ -24,11 +24,12 @@ use std::path::{Path, PathBuf};
 pub const SHIP: &str = "ship";
 
 /// A preset key, and the viewer variable it fills.
-pub const VIEWER_KEYS: [(&str, &str); 12] = [
+pub const VIEWER_KEYS: [(&str, &str); 13] = [
     ("area", "OPENHERO_AREA"),
     ("conversation", "OPENHERO_CNV"),
     ("class", "OPENHERO_CLASS"),
     ("quest_step", "OPENHERO_QUEST_STEP"),
+    ("conversation_text", "OPENHERO_CNV_TEXT"),
     ("idle_clip", "OPENHERO_IDLE_CLIP"),
     ("walk_clip", "OPENHERO_WALK_CLIP"),
     ("names", "OPENHERO_NAMES"),

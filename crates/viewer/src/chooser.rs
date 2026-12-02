@@ -117,21 +117,23 @@ impl Picker {
     }
 
     /// The panel's heading: how many maps the install holds, and what the
-    /// filter leaves of them.
+    /// filter leaves of them. Only rows with a numeric id are the install's
+    /// maps; a row such as the practice arena is not counted.
     pub fn title(&self) -> String {
-        let total = self.all.len();
+        let is_map = |area: &&Area| area.id.parse::<u64>().is_ok();
+        let total = self.all.iter().filter(is_map).count();
+        let shown = self.rows.iter().filter(is_map).count();
         if self.filter.is_empty() {
             return format!("Choose an area: {total} maps in the install");
         }
-        if self.rows.is_empty() {
+        if shown == 0 {
             return format!(
                 "Choose an area: no map of {total} matches \"{}\"",
                 self.filter
             );
         }
         format!(
-            "Choose an area: {} of {total} maps match \"{}\"",
-            self.rows.len(),
+            "Choose an area: {shown} of {total} maps match \"{}\"",
             self.filter
         )
     }
@@ -309,6 +311,20 @@ mod tests {
         assert_eq!(p.len(), 4);
         p.type_text("area\r");
         assert_eq!(p.filter(), "area");
+    }
+
+    #[test]
+    fn the_title_does_not_count_the_practice_arena_as_a_map() {
+        let mut rows = vec![Area {
+            id: "practice-arena".into(),
+            name: "Practice arena".into(),
+        }];
+        rows.extend(areas(3));
+        let mut p = Picker::new(&rows);
+        assert_eq!(p.len(), 4);
+        assert_eq!(p.title(), "Choose an area: 3 maps in the install");
+        p.type_text("a");
+        assert_eq!(p.title(), "Choose an area: 3 of 3 maps match \"a\"");
     }
 
     #[test]

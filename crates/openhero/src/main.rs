@@ -109,7 +109,14 @@ use viewer_hud::{HudPlugin, HudSet, TalkScene};
 mod flash;
 
 fn main() {
-    if std::env::args().any(|arg| arg == "--setup") {
+    viewer::setup::apply_saved_game_dir();
+    // The setup screen asks for the game's folder. It opens when asked for,
+    // and on a run that needs the game's files but cannot find them.
+    let no_install = tor_vfs::Install::find().is_none() && !arena_requested();
+    if no_install {
+        eprintln!("No SWTOR install was found, so the setup screen opens.");
+    }
+    if no_install || std::env::args().any(|arg| arg == "--setup") {
         let mut app = App::new();
         app.add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
@@ -129,8 +136,8 @@ fn main() {
         return;
     }
 
-    viewer::setup::apply_saved_game_dir();
     ship_demo();
+    apply_defaults();
     let shot = std::env::var("OPENHERO_SHOT").ok();
     let cmds = console_commands();
     let player_run = viewer::crash::PlayerRun::of(shot.is_some() || cmds.is_some());
@@ -222,20 +229,14 @@ fn main() {
     // 1024 px keeps the whole array under 64 MB while keeping crisp shadows.
     .insert_resource(bevy::light::DirectionalLightShadowMap { size: 1024 })
     .insert_resource(Time::<Fixed>::from_hz(1000.0 / sim::TICK as f64))
-    .insert_resource(ClearColor(Color::srgb(0.52, 0.62, 0.72)))
+    .insert_resource(ClearColor(Color::srgb(0.03, 0.05, 0.09)))
     .insert_resource(new_game(shot.is_some()))
     .add_systems(Startup, creator::ask_at_start)
     .init_resource::<Walk>()
-    // A run that names no area starts as before. A run that names one
-    // shows the loading screen first and does this same start-up work in
-    // `AreaStartup` once the screen is up.
-    .add_systems(
-        Startup,
-        (load_animations, load_area_play, setup, show_model)
-            .chain()
-            .run_if(no_area_named),
-    )
-    .add_systems(Startup, start_area_load.run_if(area_named))
+    // Start-up builds only the camera and the HUD, then opens the area
+    // picker or starts loading what the run asked for. The area's own
+    // start-up work runs in `AreaStartup` once the loading screen is up.
+    .add_systems(Startup, (setup_base, choose_start).chain())
     .add_systems(
         AreaStartup,
         (load_animations, load_area_play, setup, show_model).chain(),
@@ -283,7 +284,11 @@ fn main() {
         Update,
         animate_materials.in_set(Stage::Animation).after(fly_bolts),
     )
-    .add_systems(FixedUpdate, step.run_if(not(resource_exists::<AreaLoad>)));
+    .add_systems(
+        FixedUpdate,
+        step.run_if(not(resource_exists::<AreaLoad>))
+            .run_if(not(resource_exists::<Picking>)),
+    );
     #[cfg(feature = "flash_hud")]
     app.add_plugins(flash::FlashHudPlugin)
         .configure_sets(Update, flash::FlashSet.in_set(Stage::Hud).after(hud));
@@ -378,6 +383,24 @@ fn ship_demo() {
             "preset: no idle/walk clip in {}; add `idle_clip`/`walk_clip` (a `find:` animation name, a path or a 16-hex hash) to animate the player, the ship's NPCs and the droid's stand-in",
             path.display()
         );
+    }
+}
+
+/// Fills every setting that neither the environment nor a preset gave from
+/// `data/defaults.txt` beside the program. A missing file is not an error:
+/// the program then runs with its built-in choices.
+fn apply_defaults() {
+    let path = swtor_world::preset::beside_program(std::path::PathBuf::from("data/defaults.txt"));
+    if !path.exists() {
+        eprintln!("defaults: {} is missing; using the built-in choices", path.display());
+        return;
+    }
+    match swtor_world::preset::Preset::read(&path) {
+        Ok(defaults) => {
+            let filled = defaults.fill_environment();
+            eprintln!("defaults: {} ({} setting(s) filled)", path.display(), filled.len());
+        }
+        Err(error) => eprintln!("defaults: {error}"),
     }
 }
 
@@ -745,22 +768,18 @@ struct AreaProp {
 #[derive(Component)]
 struct Reveal(String);
 
-/// `OPENHERO_AREA`: an area's id, its rooms' models read from the install
-/// Read the area and its arrival path before `setup`. Only a valid area
-/// becomes area play; otherwise `setup` builds the practice arena.
+/// Reads the chosen area and its arrival path before `setup`. Only a valid
+/// area becomes area play; otherwise `setup` builds the practice arena.
 fn load_area_play(
     mut commands: Commands,
     mut game: ResMut<Game>,
     mut images: ResMut<Assets<Image>>,
+    choice: Res<AreaChoice>,
 ) {
-    let id = std::env::var("OPENHERO_AREA").unwrap_or_default();
-    if id.trim().is_empty() {
-        if !arena_requested() {
-            open_picker(&mut commands, &mut game);
-            commands.insert_resource(Picking);
-        }
+    let AreaChoice::Area(id) = &*choice else {
         return;
-    }
+    };
+    let id = id.trim().to_string();
     let Some(root) = tor_vfs::Install::find() else {
         game.log.push(format!(
             "area {id}: no game install found; using the practice arena"
@@ -1061,8 +1080,9 @@ fn arena_requested() -> bool {
         || std::env::var("OPENHERO_CMDS").is_ok_and(|v| !v.trim().is_empty())
 }
 
-/// Present while the program shows the area picker at start-up. Nothing is
-/// built behind the picker, so the window shows a plain dark background.
+/// Present while the program shows the area picker. Nothing is built behind
+/// the picker, so the window shows a plain dark background, and the sim does
+/// not run.
 #[derive(Resource)]
 struct Picking;
 
@@ -1136,17 +1156,76 @@ fn tick_loading_screen(pending: Option<ResMut<PendingAreaBuild>>) {
     }
 }
 
-/// Whether the run names an area with `OPENHERO_AREA`.
-fn area_named() -> bool {
-    std::env::var("OPENHERO_AREA").is_ok_and(|id| !id.trim().is_empty())
+/// What a run loads: an area by its id, or the practice arena. A plain run
+/// chooses in the area picker; `OPENHERO_AREA`, `--arena` and the presets
+/// choose at start-up.
+#[derive(Resource, Clone, Debug, PartialEq, Eq)]
+enum AreaChoice {
+    Area(String),
+    Arena,
 }
 
-fn no_area_named() -> bool {
-    !area_named()
+/// What the run asked for at start-up, if anything: `OPENHERO_AREA`, then
+/// the practice arena. `None` opens the area picker.
+fn start_choice() -> Option<AreaChoice> {
+    match std::env::var("OPENHERO_AREA") {
+        Ok(id) if !id.trim().is_empty() => Some(AreaChoice::Area(id.trim().to_string())),
+        _ if arena_requested() => Some(AreaChoice::Arena),
+        _ => None,
+    }
 }
 
-/// The start-up work of a run that names an area: reading the clips and
-/// the area, building the camera and the lights, and the model view. It runs
+/// Opens the area picker, or starts loading what the run asked for.
+fn choose_start(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    drawn: Res<viewer::drawn::DrawnFrames>,
+) {
+    match start_choice() {
+        Some(choice) => begin_load(&mut commands, &drawn, choice, None),
+        None => {
+            open_picker(&mut commands, &mut game);
+            commands.insert_resource(Picking);
+        }
+    }
+}
+
+/// Puts up the loading screen and asks for `choice` to be loaded once the
+/// screen has been drawn. The title names the area when its name is known,
+/// and its id otherwise.
+fn begin_load(
+    commands: &mut Commands,
+    drawn: &viewer::drawn::DrawnFrames,
+    choice: AreaChoice,
+    name: Option<&str>,
+) {
+    let title = match (&choice, name) {
+        (AreaChoice::Arena, _) => "Loading the practice arena...".to_string(),
+        (AreaChoice::Area(_), Some(name)) => format!("Loading {name}..."),
+        (AreaChoice::Area(id), None) => format!("Loading area {id}..."),
+    };
+    let camera = commands
+        .spawn((
+            Camera2d,
+            Camera {
+                // After the area's camera, and over what it drew.
+                order: 1,
+                clear_color: ClearColorConfig::None,
+                ..default()
+            },
+            LoadingCamera,
+        ))
+        .id();
+    commands.insert_resource(choice);
+    commands.insert_resource(AreaLoad {
+        drawn: drawn.count(),
+        since: std::time::Instant::now(),
+    });
+    spawn_loading_screen(commands, camera, title);
+}
+
+/// The start-up work of an area or the practice arena: reading the clips and
+/// the area, building the lights and the scene, and the model view. It runs
 /// once the loading screen has been drawn, instead of before the first frame.
 #[derive(bevy::ecs::schedule::ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
 struct AreaStartup;
@@ -1190,32 +1269,6 @@ struct RevealArea {
 /// The loading screen's heading, which names the area once it has been read.
 #[derive(Component)]
 struct LoadingTitle;
-
-/// Shows the loading screen at start-up in a run that names an area.
-fn start_area_load(mut commands: Commands, drawn: Res<viewer::drawn::DrawnFrames>) {
-    let id = std::env::var("OPENHERO_AREA").unwrap_or_default();
-    let camera = commands
-        .spawn((
-            Camera2d,
-            Camera {
-                // After the area's camera, and over what it drew.
-                order: 1,
-                clear_color: ClearColorConfig::None,
-                ..default()
-            },
-            LoadingCamera,
-        ))
-        .id();
-    commands.insert_resource(AreaLoad {
-        drawn: drawn.count(),
-        since: std::time::Instant::now(),
-    });
-    spawn_loading_screen(
-        &mut commands,
-        camera,
-        format!("Loading area {}...", id.trim()),
-    );
-}
 
 /// Runs the area's start-up work once the loading screen has been drawn.
 /// The program does not answer the window while this runs, but the loading
@@ -2149,6 +2202,82 @@ fn spawn_placeable_marker(
 // How far the chest turns to aim is `aim_limit_degrees` in
 // `data/tuning/animation.txt`.
 
+/// Builds what every run needs before an area is chosen: the main camera
+/// with the settings that do not depend on the area, the HUD and the
+/// crosshair. The area's own lighting is added to the camera by [`setup`].
+fn setup_base(
+    tune: Res<Tuned<Lighting>>,
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+) {
+    commands
+        .spawn((
+            Camera3d::default(),
+            // The pass judges props from `play`'s frame, and `tor occlusion`
+            // reads the same one: said out loud rather than left to Bevy's
+            // default, so the two cannot drift.
+            Projection::Perspective(PerspectiveProjection {
+                fov: FOV_Y.to_radians(),
+                far: 10_000.0,
+                ..default()
+            }),
+            // Khronos PBR Neutral keeps colours faithful below 0.8 (unlike
+            // Reinhard, which greyed midtones) and smoothly compresses HDR
+            // highlights and emissive strips into bloom instead of clipping.
+            Tonemapping::KhronosPbrNeutral,
+            DebandDither::Enabled,
+            // SSAO requires MSAA off; FXAA keeps edges smooth at low cost.
+            Msaa::Off,
+            Fxaa::default(),
+            ScreenSpaceAmbientOcclusion::default(),
+            // Bevy builds the light cluster grid from the previous frame's
+            // contents unless it is told otherwise: the far plane follows the
+            // farthest light seen and `dynamic_resizing` follows the index
+            // count. A ship with 121 lamps gives those two rules something to
+            // oscillate over, and the room strobes between two brightnesses a
+            // frame apart. A fixed grid answers the same way every frame.
+            ClusterConfig::FixedZ {
+                total: 4096,
+                z_slices: 24,
+                z_config: ClusterZConfig {
+                    first_slice_depth: 1.0,
+                    far_z_mode: ClusterFarZMode::Constant(tune.cluster_far),
+                },
+                dynamic_resizing: false,
+            },
+            Transform::from_xyz(0.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
+            MainCamera,
+        ));
+    let art = hud::uiart::load(&mut images);
+    if art.is_empty() {
+        eprintln!("hud: the game's interface pictures were not read; drawing the flat panels");
+    } else {
+        eprintln!("hud: {} interface pictures from the game", art.len());
+    }
+    hud::spawn(&mut commands, &mut images, &art);
+    commands.spawn((
+        Text::new("+"),
+        TextFont {
+            font_size: FontSize::Px(28.0),
+            ..default()
+        },
+        TextColor(Color::WHITE),
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(50.0),
+            top: Val::Percent(50.0),
+            margin: UiRect {
+                left: Val::Px(-8.0),
+                top: Val::Px(-17.0),
+                ..default()
+            },
+            ..default()
+        },
+        Visibility::Hidden,
+        Reticle,
+    ));
+}
+
 fn setup(
     tune: Res<Tuned<Lighting>>,
     mut commands: Commands,
@@ -2156,12 +2285,11 @@ fn setup(
     area_play: Option<Res<AreaPlay>>,
     lighting: Option<Res<AreaLighting>>,
     animation: Option<Res<AnimationSet>>,
-    picking: Option<Res<Picking>>,
+    camera: Single<Entity, With<MainCamera>>,
     mut clear_color: ResMut<ClearColor>,
     mut cluster_settings: Option<ResMut<GlobalClusterSettings>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
 ) {
     // Areas like player ships and stations place 100+ point lights, which can
     // overflow the default 1024 Z-slice cluster capacity on the first frames.
@@ -2171,12 +2299,9 @@ fn setup(
         gpu.initial_z_slice_list_capacity = gpu.initial_z_slice_list_capacity.max(4096);
     }
     let area_mode = area_play.is_some();
-    // While the picker is open nothing stands behind it, so the arena's
-    // floor, posts, bodies and target ring are left out.
-    let picking = picking.is_some();
-    if picking {
-        clear_color.0 = Color::srgb(0.03, 0.05, 0.09);
-    }
+    // The practice arena and outdoor areas stand under a daytime sky; indoor
+    // rooms below turn it dark again.
+    clear_color.0 = Color::srgb(0.52, 0.62, 0.72);
     if let Some(area_light) = &lighting
         && (!area_light.lighting.outdoor
             || (!area_light.lighting.three_point() && area_light.lighting.polar > 90.0))
@@ -2219,46 +2344,8 @@ fn setup(
         .as_ref()
         .map_or(1.0, |l| l.lighting.bloom_intensity)
         * bloom_light();
-    let camera = commands
-        .spawn((
-            Camera3d::default(),
-            // The pass judges props from `play`'s frame, and `tor occlusion`
-            // reads the same one: said out loud rather than left to Bevy's
-            // default, so the two cannot drift.
-            Projection::Perspective(PerspectiveProjection {
-                fov: FOV_Y.to_radians(),
-                far: 10_000.0,
-                ..default()
-            }),
-            // Khronos PBR Neutral keeps colours faithful below 0.8 (unlike
-            // Reinhard, which greyed midtones) and smoothly compresses HDR
-            // highlights and emissive strips into bloom instead of clipping.
-            Tonemapping::KhronosPbrNeutral,
-            DebandDither::Enabled,
-            // SSAO requires MSAA off; FXAA keeps edges smooth at low cost.
-            Msaa::Off,
-            Fxaa::default(),
-            ScreenSpaceAmbientOcclusion::default(),
-            // Bevy builds the light cluster grid from the previous frame's
-            // contents unless it is told otherwise: the far plane follows the
-            // farthest light seen and `dynamic_resizing` follows the index
-            // count. A ship with 121 lamps gives those two rules something to
-            // oscillate over, and the room strobes between two brightnesses a
-            // frame apart. A fixed grid answers the same way every frame.
-            ClusterConfig::FixedZ {
-                total: 4096,
-                z_slices: 24,
-                z_config: ClusterZConfig {
-                    first_slice_depth: 1.0,
-                    far_z_mode: ClusterFarZMode::Constant(tune.cluster_far),
-                },
-                dynamic_resizing: false,
-            },
-            ambient,
-            Transform::from_xyz(0.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
-            MainCamera,
-        ))
-        .id();
+    let camera = camera.entity();
+    commands.entity(camera).insert(ambient);
     if bloom_scale > 0.01 {
         commands.entity(camera).insert(Bloom {
             intensity: (tune.bloom * bloom_scale).clamp(0.0, tune.bloom_max),
@@ -2444,7 +2531,7 @@ fn setup(
             ));
         }
     }
-    if !area_mode && !picking {
+    if !area_mode {
         commands.spawn((
             Mesh3d(meshes.add(Plane3d::default().mesh().size(80.0, 80.0))),
             MeshMaterial3d(materials.add(Color::srgb(0.36, 0.42, 0.33))),
@@ -2477,7 +2564,7 @@ fn setup(
             v.is_empty() || v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off")
         });
     for u in &game.world.units {
-        if picking || (area_mode && u.id != PLAYER) {
+        if area_mode && u.id != PLAYER {
             continue;
         }
         if u.id == PLAYER && dressed_player {
@@ -2519,7 +2606,7 @@ fn setup(
                 });
         }
     }
-    if !area_mode && !picking {
+    if !area_mode {
         commands.spawn((
             Mesh3d(meshes.add(Torus::new(0.5, 0.62))),
             MeshMaterial3d(materials.add(StandardMaterial {
@@ -2532,34 +2619,6 @@ fn setup(
             TargetMarker,
         ));
     }
-    let art = hud::uiart::load(&mut images);
-    if art.is_empty() {
-        eprintln!("hud: the game's interface pictures were not read; drawing the flat panels");
-    } else {
-        eprintln!("hud: {} interface pictures from the game", art.len());
-    }
-    hud::spawn(&mut commands, &mut images, &art);
-    commands.spawn((
-        Text::new("+"),
-        TextFont {
-            font_size: FontSize::Px(28.0),
-            ..default()
-        },
-        TextColor(Color::WHITE),
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Percent(50.0),
-            top: Val::Percent(50.0),
-            margin: UiRect {
-                left: Val::Px(-8.0),
-                top: Val::Px(-17.0),
-                ..default()
-            },
-            ..default()
-        },
-        Visibility::Hidden,
-        Reticle,
-    ));
 }
 
 /// The light levels a room's profile is turned into are in
@@ -2959,14 +3018,28 @@ fn switch_test_player(
 /// options screen starts the bounty hunter's ship. Esc clears the filter, and
 /// quits once there is nothing to clear.
 fn picker(
+    mut commands: Commands,
     picker: Option<ResMut<viewer::chooser::Picker>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut typed: MessageReader<KeyboardInput>,
     mut game: ResMut<Game>,
+    drawn: Res<viewer::drawn::DrawnFrames>,
     mut exit: MessageWriter<AppExit>,
+    mut frames: Local<u32>,
 ) {
     let Some(mut picker) = picker else { return };
-    let g = &mut *game;
+    // `OPENHERO_PICKER_CHOOSE=<text>`: a test run types the text into the
+    // filter on the picker's 30th frame and presses Enter on the first row.
+    *frames += 1;
+    let scripted = *frames == 30
+        && match std::env::var("OPENHERO_PICKER_CHOOSE") {
+            Ok(text) if !text.is_empty() => {
+                picker.clear();
+                picker.type_text(&text);
+                true
+            }
+            _ => false,
+        };
     for input in typed.read() {
         if input.state != ButtonState::Pressed {
             continue;
@@ -3001,69 +3074,23 @@ fn picker(
     if keys.just_pressed(KeyCode::Escape) && !picker.clear() {
         exit.write(AppExit::Success);
     }
-    if (keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter))
+    if (scripted || keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter))
         && let Some(area) = picker.chosen().cloned()
-        && spawn_area(g, &area.id)
     {
-        exit.write(AppExit::Success);
+        // The pick loads in this window: the picker goes, and the loading
+        // screen comes up in its place.
+        commands.remove_resource::<viewer::chooser::Picker>();
+        commands.remove_resource::<Picking>();
+        let choice = if area.id == ARENA_ID {
+            AreaChoice::Arena
+        } else {
+            AreaChoice::Area(area.id.clone())
+        };
+        game.log.push(format!("Opening {}", area.label()));
+        begin_load(&mut commands, &drawn, choice, Some(&area.name));
     }
 }
 
-/// Starts a second viewer in `id`'s area, carrying the body and clips this run
-/// already had and no conversation, screenshot or model view over it. The
-/// caller exits once this returns true.
-fn spawn_area(g: &mut Game, id: &str) -> bool {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(error) => {
-            g.log.push(format!("Could not find the viewer: {error}"));
-            return false;
-        }
-    };
-    let mut command = std::process::Command::new(exe);
-    if id == ARENA_ID {
-        command.env_remove("OPENHERO_AREA").env("OPENHERO_ARENA", "1");
-    } else {
-        command.env("OPENHERO_AREA", id);
-    }
-    if std::env::var_os("OPENHERO_CNV_TEXT").is_none() {
-        command.env("OPENHERO_CNV_TEXT", "1");
-    }
-    if std::env::var_os("OPENHERO_CLASS").is_none() {
-        command.env("OPENHERO_CLASS", "jedi_knight");
-    }
-    if std::env::var_os("OPENHERO_QUEST_STEP").is_none() {
-        command.env("OPENHERO_QUEST_STEP", "1");
-    }
-    for key in [
-        "OPENHERO_CNV",
-        "OPENHERO_DEMO",
-        "OPENHERO_DEMO_SHIP",
-        "OPENHERO_MODEL",
-        "OPENHERO_SHOT",
-        "OPENHERO_SHOT_FRAME",
-        "OPENHERO_SHOT_ACTION",
-        "OPENHERO_SHOT_WALK",
-        "OPENHERO_SHOT_RUN",
-        "OPENHERO_SHOT_BACK",
-        "OPENHERO_SHOT_STRAFE",
-        "OPENHERO_SHOT_DIAGONAL",
-        "OPENHERO_AIM",
-        "OPENHERO_APPEARANCE",
-    ] {
-        command.env_remove(key);
-    }
-    match command.spawn() {
-        Ok(_) => {
-            g.log.push(format!("Opening area {id}"));
-            true
-        }
-        Err(error) => {
-            g.log.push(format!("Could not start the viewer: {error}"));
-            false
-        }
-    }
-}
 
 /// Starts a second viewer in the bounty hunter's ship, carrying the chosen
 /// body and class over. The caller exits once this returns true.

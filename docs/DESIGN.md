@@ -693,7 +693,9 @@ Agreed next work, in order (what the first vertical slices need first):
    from the game each frame and one screen that draws it, so every later
    slice has somewhere to be read and clicked. The bars, the options
    screen, the dialogue wheel, the subtitles and the area picker are
-   built. What the slice still needs is the player's and the target's
+   built. The program opens on the picker, and a picked area loads in the
+   same window behind a loading screen that stays up until the area has
+   been drawn. What the slice still needs is the player's and the target's
    frames, the cast bar with its interrupt window, buffs and debuffs with
    their time left, floating numbers and the log, the character sheet, the
    inventory, the journal and the map. Element positions are data (anchor,

@@ -61,7 +61,7 @@ eye, such as a palette's colours or the direction a placement is turned,
 carries a `[verify]` note and stays out of the count until someone has
 looked at it.
 
-Together the fifteen slices come to 23%.
+Together the fifteen slices come to 24%.
 
 `█████░░░░░░░░░░░░░░░`
 
@@ -71,7 +71,7 @@ Together the fifteen slices come to 23%.
 | 2 | **Meet the ship's droid** | `███████████████████░` 97% | C2-N2's introduction plays with the game's own stage cameras, dialogue wheel, voice and lip sync, and `--demo-ship` runs it. Consecutive gestures crossfade, the head follows whoever speaks, and a camera pan eases across a room. Still to do: letterbox framing for unvoiced lines and companion gear. |
 | 3 | **The player character** | `████████████░░░░░░░░` 58% | A dressed player wears a record's whole look from your install, with its skin, hair and eye colours, and plays its body type's idle, walk, run and backward clips, blended as it moves. Cloth moves on its hair and skirt. Still to do: `[verify]` the skin, dye, hair and eye colours, and the player's own appearance choices. |
 | 4 | **One fight on the Esseles** | `██████░░░░░░░░░░░░░░` 30% | A fight resolves. The damage and healing tables, a character's bonus damage, the alacrity tiers, damage over time and threat are read, and the arena posts an area's own spawners as combatants. The fight's outcome is slice 6, so the two slices never count the same work. |
-| 5 | **The interface** | `█████████░░░░░░░░░░░` 45% | The bars, the options screen, the dialogue wheel, the subtitles and the area picker are in. Set `OPENHERO_FLASH_HUD` and the game's own HUD program runs in place of the viewer's combat panels, drawing the player and target frames where the game's GUI profile puts them. Still to do: portraits and ability icons, the game's own font, the class line and levels, and the data behind casts, buffs, the character sheet, the inventory, the journal and the map. |
+| 5 | **The interface** | `██████████░░░░░░░░░░` 50% | The bars, the options screen, the dialogue wheel, the subtitles and the area picker are in. The program opens on the area picker, and a picked area loads in the same window behind a loading screen. Set `OPENHERO_FLASH_HUD` and the game's own HUD program runs in place of the viewer's combat panels, drawing the player and target frames where the game's GUI profile puts them. Still to do: portraits and ability icons, the game's own font, the class line and levels, and the data behind casts, buffs, the character sheet, the inventory, the journal and the map. |
 | 6 | **One fight that ends** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. It is the rest of slice 4's scope: each combatant's hit points, stats and abilities from its own records, the standard-damage key settled against one tooltip, and a fight that can be lost. |
 | 7 | **A mission that advances** | `██░░░░░░░░░░░░░░░░░░` 10% | The mission reader holds branches, steps and tasks, worked out on the ship droid's quest. Still to do: a mission read into the journal, a kill that completes a step, and a conversation's start node following the mission's state. |
 | 8 | **Gear and the character sheet** | `██░░░░░░░░░░░░░░░░░░` 10% | The stat sheet turns ratings into bonus damage, healing and the level 50 and 75 curves. Still to do: items read from the install, equip slots, credits, a vendor, and worn gear feeding the sheet. |
@@ -83,7 +83,7 @@ Together the fifteen slices come to 23%.
 | 14 | **Companions and groups** | `█░░░░░░░░░░░░░░░░░░░` 5% | Companion records are read from the install and each wears its dressed base look. Still to do: a companion that follows, fights and wears gear, and the group side of combat. |
 | 15 | **The rest of the game** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. |
 
-The piece in hand is slice 5, the interface, because a fight and a gear screen both need somewhere to be read and clicked. Its first half runs the game's own HUD program, and the rest is the data behind its windows and the art inside them. After it comes slice 6, the encounter's own plan, which is an NPC's hit points, stats and ability list read from its records. The arena already posts a fight's combatants from an area's own spawners. The standard damage and healing tables, a character's bonus damage and healing, the alacrity tiers, damage over time and threat are all read. The one open guess is which standard-damage key an attacker uses, and that is a setting to check against a single tooltip.
+The piece in hand is combat and movement, which is slices 4, 6 and 9 worked on together. The player gets a lightsaber and a trooper's blaster, the two classes' real abilities in place of the arena's stand-in ones, and enemies that use the abilities their records give them. Slice 5, the interface, stays open alongside it: its first half runs the game's own HUD program, and the rest is the data behind its windows and the art inside them. Slice 6 is the encounter's own plan, which is an NPC's hit points, stats and ability list read from its records. The arena already posts a fight's combatants from an area's own spawners. The standard damage and healing tables, a character's bonus damage and healing, the alacrity tiers, damage over time and threat are all read. The one open guess is which standard-damage key an attacker uses, and that is a setting to check against a single tooltip.
 
 | Classic camera, tab target | Action camera, reticle target |
 |---|---|
@@ -99,6 +99,24 @@ cargo run -p openhero --release
 
 Download `openhero-linux-x64.zip` from the Releases page, unzip it, and
 run the viewer from its folder:
+
+```bash
+./openhero
+```
+
+The program opens on the area picker ([Choosing a map](#choosing-a-map)).
+It finds SWTOR by itself in the usual Windows folders and in every Steam
+library the user has added, on any drive. When it cannot find the game, it
+opens a setup screen that asks for the game's folder and remembers the
+answer. `./openhero --setup` opens that screen again, and
+`OPENHERO_GAME_DIR` names the folder for one run.
+
+The settings every run starts with are in `data/defaults.txt`. They read
+NPC records as a Jedi Knight sees them, put the quests a conversation
+checks at step 1, show each line's text and speaker, and dress the player in
+the character saved by the character creator, or in Kira Carsen's look until
+one is saved. An environment variable or a preset file wins over a line in
+that file.
 
 ```bash
 ./openhero --demo
@@ -235,14 +253,21 @@ practice arena is the list's first entry:
 ```
 
 The cursor starts on the first row. The arrow keys, PageUp, PageDown, Home and
-End move it, and Enter loads the map under the cursor. Esc quits. Loading
-starts a second viewer with that area's id and leaves the first one, so
-nothing from the install is read until a map is picked.
+End move it, and Enter loads the map under the cursor. Esc quits. The map
+loads in the same window. A loading screen with the area's name comes up
+first, and it stays until the area has been built and drawn, so the window
+never shows a half-built scene. Nothing from the install is read until a map
+is picked, and the fight simulation does not run while the list is open.
+
+Loading a second area after the first one is not in yet. To change areas,
+start the program again.
 
 Typing part of an area's name narrows the list to the areas whose name holds
 it, ignoring case. Backspace erases a letter, and Esc clears the whole filter
 rather than quitting while one is set. The heading counts what the filter
 leaves, so "3 of 267 maps match" says how far the list has been cut down.
+The practice arena is not one of the install's maps, so the heading leaves it
+out of the count.
 
 The list is `data/areas.txt`, one `id<TAB>name` line per area. The archives
 keep their file names hashed and the install ships no hash dictionary, so the
@@ -469,6 +494,7 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_NO_CACHE` | Set it (to any value) to skip that cache: every table is parsed and nothing is written. |
 | `OPENHERO_NAMES` | A hash dictionary (one path a line) for naming files the install's hashes do not name. |
 | `OPENHERO_AREAS` | The area list the picker shows, instead of `data/areas.txt` ([Choosing a map](#choosing-a-map)). |
+| `OPENHERO_PICKER_CHOOSE` | For test runs. On the picker's 30th frame, the program types this text into the filter and loads the first row it leaves. |
 | `OPENHERO_STANDARD_KEYS` | The `[verify]` attacker-key setting `tor combat` reads, instead of `data/combat/standard_keys.txt`. |
 | `OPENHERO_MOTIONS` | The motion vocabulary file, instead of `motions.txt` in the settings folder. |
 
