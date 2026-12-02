@@ -4878,6 +4878,7 @@ dependencies = [
  "viewer_bodies",
  "viewer_lighting",
  "viewer_music",
+ "viewer_talk",
 ]
 
 [[package]]
@@ -6784,6 +6785,24 @@ dependencies = [
  "swtor_world",
  "tuning",
  "viewer",
+]
+
+[[package]]
+name = "viewer_talk"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "fmt_swtor",
+ "input",
+ "play",
+ "sim",
+ "swtor_prep",
+ "swtor_world",
+ "tor_vfs",
+ "tuning",
+ "viewer",
+ "viewer_bodies",
+ "viewer_music",
 ]
 
 [[package]]
