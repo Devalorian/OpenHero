@@ -500,17 +500,19 @@ pub fn look_dyes(install: &tor_vfs::Install, appearance: &Appearance) -> HashMap
 /// The texture files a face's paint layers come from: the `complexion`
 /// slot's map (eyebrows, blush, lip and lid shading, multiplied into the
 /// skin) and the `facepaint` slot's map (makeup, laid over the skin by its
-/// alpha). Each is an install path, such as
+/// alpha) and the `age` slot's map (a scar or the lines of age, which
+/// shades the skin and bends its normals). Each is an install path, such as
 /// `resources/art/dynamic/player_character/face_customization/make_up/makeup_human_non_c02_f.dds`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct FaceLayers {
     pub complexion: Option<String>,
     pub facepaint: Option<String>,
+    pub scar: Option<String>,
 }
 
 impl FaceLayers {
     pub fn is_empty(&self) -> bool {
-        self.complexion.is_none() && self.facepaint.is_none()
+        self.complexion.is_none() && self.facepaint.is_none() && self.scar.is_none()
     }
 }
 
@@ -555,6 +557,7 @@ pub fn face_layers(install: &tor_vfs::Install, appearance: &Appearance) -> FaceL
     FaceLayers {
         complexion: face_layer(install, appearance, "complexion"),
         facepaint: face_layer(install, appearance, "facepaint"),
+        scar: face_layer(install, appearance, "age"),
     }
 }
 

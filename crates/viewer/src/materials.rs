@@ -212,18 +212,21 @@ impl Library {
                     }
                     Some(colour) => {
                         let mut tinted = swtor_world::materials::tinted_skin(diffuse, colour);
-                        // A face's complexion and makeup are painted over
-                        // its skin: eyebrows, blush, eyeshadow and lips.
+                        // A face's complexion, scar and makeup are painted
+                        // over its skin: eyebrows, blush, eyeshadow, lips and
+                        // the shading in a scar's grooves.
                         if let Some(face) = face {
                             let mut layer = |path: &Option<String>| {
                                 path.as_deref()
                                     .and_then(|path| self.inner.texture(install, path, max_side))
                             };
                             let complexion = layer(&face.complexion);
+                            let scar = layer(&face.scar);
                             let facepaint = layer(&face.facepaint);
                             tinted = swtor_world::materials::painted_face(
                                 &tinted,
                                 complexion.as_deref(),
+                                scar.as_deref(),
                                 facepaint.as_deref(),
                             );
                         }
@@ -291,7 +294,19 @@ impl Library {
                 out.metallic_roughness_texture = Some(self.image(roughness, images, true));
             }
             if let Some(normal) = &resolved.normal {
-                out.normal_map_texture = Some(self.image(normal, images, true));
+                // A scar's bumps are added to a face's own normal map.
+                let scar = face
+                    .filter(|_| skin.is_some() && !is_hair && !is_eye)
+                    .and_then(|face| face.scar.as_deref())
+                    .and_then(|path| self.inner.texture(install, path, max_side));
+                out.normal_map_texture = Some(match scar {
+                    Some(scar) => image(
+                        &swtor_world::materials::scarred_normal(normal, &scar),
+                        images,
+                        true,
+                    ),
+                    None => self.image(normal, images, true),
+                });
             }
             if let Some(emissive) = &resolved.emissive {
                 // Emissive strips, ceiling light panels and consoles glow into
