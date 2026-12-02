@@ -20,9 +20,20 @@ use fmt_swtor::mat::{self, Material, SurfacePalette, SurfaceRecolour};
 
 use crate::palette::{self, Recolour};
 
-/// A garment's two dye colours: the primary and the secondary a record names
-/// with its two hue ids, already turned into the colours the game paints.
-pub type Dye = ([u8; 3], [u8; 3]);
+/// A garment's dye: the primary and the secondary colour a record names with
+/// its two hue ids, as the sRGB colours the game shows for them, and the
+/// numbers the game paints them with when the install has the dye's files.
+/// Only the garment dyes have such files. A hair or eye colour has its
+/// colour alone, and its numbers are worked out from that colour.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dye(pub [u8; 3], pub [u8; 3], pub Option<[SurfacePalette; 2]>);
+
+impl Dye {
+    /// A dye known only by its two colours.
+    pub fn colours(primary: [u8; 3], secondary: [u8; 3]) -> Self {
+        Dye(primary, secondary, None)
+    }
+}
 
 /// One sRGB byte as linear light, 0 to 1. The game's shaders work in linear
 /// light, and so must every blend that is meant to match them: a multiply
@@ -68,7 +79,7 @@ fn recolour_eye(diffuse: &Decoded, mask: &Decoded, dye: Dye) -> Decoded {
     {
         return out;
     }
-    let (iris_rgb, sclera_rgb) = dye;
+    let Dye(iris_rgb, sclera_rgb, _) = dye;
     let iris_lin = [
         to_linear(iris_rgb[0]),
         to_linear(iris_rgb[1]),
@@ -1047,7 +1058,9 @@ impl Library {
                     }
                 } else {
                     let palettes = match (dye, palette_map.as_deref()) {
-                        (Some(dye), Some(map)) => Self::dyed_palettes(&settings.palettes, map, dye),
+                        (Some(dye), Some(map)) => {
+                            Self::dyed_palettes(&settings.palettes, map, &mask, dye)
+                        }
                         _ => settings.palettes,
                     };
                     palette::recolour(
@@ -1068,27 +1081,31 @@ impl Library {
         made
     }
 
-    /// A material's palettes with a dye's two colours in place of the
-    /// numbers its art holds. The palette map's own colour is the colour the
-    /// art was painted in, so the numbers are the step from that colour to
-    /// the dye's: the map and the mask then place it exactly where the shader
-    /// places a garment's own colours.
+    /// A material's palettes with a dye's in place of the numbers its art
+    /// holds. A garment dye from the install brings the game's own numbers,
+    /// which are used as they are. A dye known only by its colours has its
+    /// numbers worked out from the palette map: the mean map texel under each
+    /// palette is the colour the art was painted in, and the numbers are the
+    /// step from that texel to the dye's colour.
     fn dyed_palettes(
         settings: &[SurfacePalette; 2],
         map: &Decoded,
+        mask: &Decoded,
         dye: Dye,
     ) -> [SurfacePalette; 2] {
-        let base = palette::along_palette_map(map, 0.5);
-        let base = [base[0], base[1], base[2]];
+        if let Some(palettes) = dye.2 {
+            return palettes;
+        }
+        let means = palette::mean_texels(map, mask);
+        let fallback = means[0].or(means[1]).unwrap_or([1.0, 0.5, 0.5, 0.7]);
         let mut out = *settings;
-        for (palette, target) in out.iter_mut().zip([dye.0, dye.1]) {
-            let (hue, saturation) = palette::numbers_for(base, target);
+        for ((palette, target), mean) in out.iter_mut().zip([dye.0, dye.1]).zip(means) {
+            let (hue, saturation, brightness, contrast) =
+                palette::numbers_for(mean.unwrap_or(fallback), target);
             palette.hue = hue;
             palette.saturation = saturation;
-            palette.brightness = 0.0;
-            // One is neutral: zero would flatten every texel to half
-            // brightness.
-            palette.contrast = 1.0;
+            palette.brightness = brightness;
+            palette.contrast = contrast;
         }
         out
     }
@@ -1619,10 +1636,11 @@ mod tests {
         let material = library.named(&files, r"\art\a").unwrap();
         assert!(material.recolour, "the palette was applied");
         let diffuse = material.diffuse.as_ref().unwrap();
-        // A half turn of hue takes the red texture to cyan, and the two
-        // palette maps are decoded too.
-        assert!(diffuse.rgba[0] < 10, "{:?}", &diffuse.rgba[..4]);
-        assert!(diffuse.rgba[1] > 245, "{:?}", &diffuse.rgba[..4]);
+        // The map holds numbers, not a colour: a red texel is full occlusion,
+        // no hue, no saturation and half lightness. A palette with no
+        // saturation leaves no hue to turn, so the texel comes out neutral
+        // grey, and the two palette maps are decoded too.
+        assert_eq!(&diffuse.rgba[..4], &[180, 180, 180, 255]);
         assert_eq!(library.textures_read, 3);
         assert!(library.report().contains("1 recoloured from their palette"));
     }

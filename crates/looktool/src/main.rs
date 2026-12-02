@@ -543,7 +543,22 @@ impl Tool {
                 let primary = colour(slot.hues.first());
                 let secondary = colour(slot.hues.get(1)).or(primary);
                 if let (Some(primary), Some(secondary)) = (primary, secondary) {
-                    dyes.insert(record::slot_name(slot.number), (primary, secondary));
+                    // The game's own numbers for each hue, when the install
+                    // has the hue's file.
+                    let numbers = |id: Option<&u32>| {
+                        id.and_then(|id| swtor_world::appearance::dye_palette(install, &table, *id))
+                    };
+                    let first = numbers(slot.hues.first());
+                    let second = if slot.hues.len() > 1 {
+                        numbers(slot.hues.get(1))
+                    } else {
+                        first
+                    };
+                    let palettes = first.zip(second).map(|(a, b)| [a, b]);
+                    dyes.insert(
+                        record::slot_name(slot.number),
+                        swtor_world::materials::Dye(primary, secondary, palettes),
+                    );
                 }
             }
         }
