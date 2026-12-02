@@ -864,6 +864,10 @@ pub struct Colours {
     pub folder: String,
     /// Each colour's id and the colour it paints, as sRGB bytes.
     pub by_id: Vec<(u32, [u8; 3])>,
+    /// Each colour's id and the file its numbers are in, as an install path
+    /// (`resources/art/dynamic/garmenthue/garmenthue_bh_h01_p.xml`). Only the
+    /// garment dyes' files are in the install.
+    pub files: Vec<(u32, String)>,
 }
 
 impl Colours {
@@ -873,7 +877,22 @@ impl Colours {
         let folder = folder.trim_end_matches('/').to_ascii_lowercase();
         let mut by_id = vec![];
         colour_entries(&root, &mut by_id);
-        Ok(Self { folder, by_id })
+        let mut files = vec![];
+        colour_files(&root, &mut files);
+        Ok(Self {
+            folder,
+            by_id,
+            files,
+        })
+    }
+
+    /// The install path of the file that holds the numbers of the colour a
+    /// slot's id names.
+    pub fn file(&self, id: u32) -> Option<&str> {
+        self.files
+            .iter()
+            .find(|(at, _)| *at == id)
+            .map(|(_, path)| path.as_str())
     }
 
     /// The colour a slot's id names, as sRGB bytes.
@@ -900,6 +919,59 @@ fn colour_entries(element: &crate::mat::Element, out: &mut Vec<(u32, [u8; 3])>) 
     for child in &element.children {
         colour_entries(child, out);
     }
+}
+
+/// Every asset in a colour table that has both an id and a base file, with
+/// the base file as an install path.
+fn colour_files(element: &crate::mat::Element, out: &mut Vec<(u32, String)>) {
+    if element.name.eq_ignore_ascii_case("Asset") {
+        let id = element
+            .child_text("ID")
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        let file = element
+            .child_text("BaseFile")
+            .filter(|file| !file.is_empty());
+        if let (Some(id), Some(file)) = (id, file) {
+            let file = file.replace('\\', "/");
+            out.push((id, format!("resources/{}", file.trim_start_matches('/'))));
+        }
+        return;
+    }
+    for child in &element.children {
+        colour_files(child, out);
+    }
+}
+
+/// A dye's numbers, read from the file a colour table names for it
+/// (`<Palette>` with `Hue`, `Saturation`, `Brightness`, `Contrast`,
+/// `Specular` and `Metallicspecular`). These are the numbers the shader
+/// moves a garment's palette map by. `None` when the file is not a palette
+/// or lacks one of the four numbers.
+pub fn read_dye_palette(xml: &str) -> Option<crate::mat::SurfacePalette> {
+    let root = read_xml(xml).ok()?;
+    if !root.name.eq_ignore_ascii_case("Palette") {
+        return None;
+    }
+    let number = |name: &str| -> Option<f32> { root.child_text(name)?.parse().ok() };
+    let colour = |name: &str| -> [f32; 3] {
+        let mut out = [1.0; 3];
+        if let Some(text) = root.child_text(name) {
+            for (slot, part) in out.iter_mut().zip(text.split(',')) {
+                if let Ok(value) = part.trim().parse() {
+                    *slot = value;
+                }
+            }
+        }
+        out
+    };
+    Some(crate::mat::SurfacePalette {
+        hue: number("Hue")?,
+        saturation: number("Saturation")?,
+        brightness: number("Brightness")?,
+        contrast: number("Contrast")?,
+        specular: colour("Specular"),
+        metallic_specular: colour("Metallicspecular"),
+    })
 }
 
 /// An attribute anywhere below an element: a colour sits inside
@@ -1172,6 +1244,41 @@ pub fn for_body_type(path: &str, body_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dye_file_gives_its_numbers() {
+        let xml = "<Palette>
+  <Brightness>-0.082199155623811748</Brightness>
+  <Contrast>0.4494</Contrast>
+  <Hue>0.28020000000000012</Hue>
+  <Metallicspecular>0.611765, 0.921569, 1, 1</Metallicspecular>
+  <Name>garmenthue_bh_h01_p</Name>
+  <Saturation>0.58428276321310246</Saturation>
+  <Specular>1, 0.909804, 0.666667, 1</Specular>
+</Palette>";
+        let palette = read_dye_palette(xml).unwrap();
+        assert!((palette.hue - 0.2802).abs() < 1e-6);
+        assert!((palette.saturation - 0.584_282_8).abs() < 1e-6);
+        assert!((palette.brightness + 0.082_199_16).abs() < 1e-6);
+        assert!((palette.contrast - 0.4494).abs() < 1e-6);
+        assert_eq!(palette.specular, [1.0, 0.909804, 0.666667]);
+        assert_eq!(palette.metallic_specular, [0.611765, 0.921569, 1.0]);
+        assert_eq!(read_dye_palette("<Palette><Hue>1</Hue></Palette>"), None);
+        assert_eq!(read_dye_palette("<Material />"), None);
+    }
+
+    #[test]
+    fn a_colour_table_names_each_colours_file() {
+        let xml = r#"<Assets><Asset><ID>7</ID>
+<BaseFile>/art/dynamic/garmenthue/garmenthue_x.xml</BaseFile>
+<CustomData><Data RepresentativeColor="0.5,0.5,0.5" /></CustomData></Asset></Assets>"#;
+        let table = Colours::read("resources/art/dynamic/garmenthue", xml).unwrap();
+        assert_eq!(
+            table.file(7),
+            Some("resources/art/dynamic/garmenthue/garmenthue_x.xml")
+        );
+        assert_eq!(table.file(8), None);
+    }
 
     fn field(id: u64, value: Value) -> Field {
         Field { id, kind: 2, value }
