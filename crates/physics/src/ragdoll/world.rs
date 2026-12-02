@@ -8,8 +8,8 @@ use glam::{Mat3, Quat, Vec3};
 use rapier3d::math::{Pose, Rotation, Vector};
 use rapier3d::prelude::*;
 
-use crate::Frame;
-use crate::body::{Joint, JointKind, Part, Solid, Template};
+use crate::ragdoll::Frame;
+use crate::ragdoll::body::{Joint, JointKind, Part, Solid, Template};
 
 /// The physics step (s): 120 a second.
 const STEP: f32 = 1.0 / 120.0;

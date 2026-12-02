@@ -2833,8 +2833,8 @@ pub fn animate_skinned_bodies(
         // is the solver's row-vector matrix.
         if !body.cloth.is_empty() {
             let cloth_physics = std::env::var("OPENHERO_CLOTH_PHYSICS")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
             let dt = time.delta_secs();
             let placed = global.to_matrix().to_cols_array_2d();
             for run in &mut body.cloth {
