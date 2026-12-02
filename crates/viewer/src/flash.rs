@@ -66,10 +66,16 @@ struct Overlay {
 #[derive(Component)]
 struct OverlayNode;
 
+#[derive(Resource, Default)]
+struct GameUiFont(Option<Handle<Font>>);
+
 pub struct FlashHudPlugin;
 
 impl Plugin for FlashHudPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<GameUiFont>()
+            .add_systems(Startup, load_game_ui_font)
+            .add_systems(PostUpdate, apply_game_ui_font);
         if std::env::var_os("OPENHERO_FLASH_HUD").is_none() {
             return;
         }
@@ -81,6 +87,37 @@ impl Plugin for FlashHudPlugin {
                     .chain()
                     .in_set(FlashSet),
             );
+    }
+}
+
+/// Load `SWTOREuro` from `/resources/gfx/fonts/swtor_fonts.gfx` into Bevy's
+/// font assets so the viewer's own panels match the game's typography.
+fn load_game_ui_font(mut ui_font: ResMut<GameUiFont>, mut fonts: ResMut<Assets<Font>>) {
+    let Some(root) = tor_vfs::Install::find() else {
+        return;
+    };
+    let Ok(install) = tor_vfs::Install::open(&root) else {
+        return;
+    };
+    match flash_hud::load_game_ttf(&install, "SWTOREuro", false, false) {
+        Ok(bytes) => {
+            ui_font.0 = Some(fonts.add(Font::from_bytes(bytes)));
+            info!("loaded SWTOREuro from swtor_fonts.gfx for UI text");
+        }
+        Err(error) => warn!("could not extract SWTOREuro for UI text: {error}"),
+    }
+}
+
+/// Apply the game's UI font to every newly spawned Bevy `TextFont` that uses
+/// the default font source.
+fn apply_game_ui_font(ui_font: Res<GameUiFont>, mut query: Query<&mut TextFont, Added<TextFont>>) {
+    let Some(handle) = &ui_font.0 else {
+        return;
+    };
+    for mut tf in &mut query {
+        if tf.font == FontSource::default() {
+            tf.font = FontSource::Handle(handle.clone());
+        }
     }
 }
 
