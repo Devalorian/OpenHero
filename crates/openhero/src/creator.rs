@@ -61,7 +61,7 @@ pub(crate) struct CreatorScreen {
     changed_at: Option<f32>,
     /// The creator's own texture library, so stepping back to a face
     /// already seen decodes nothing, and the area's budget is untouched.
-    library: viewer::materials::Library,
+    pub(crate) library: viewer::materials::Library,
     /// The height of the preview's head above its feet, in metres.
     head_height: f32,
     /// Which way the camera looks from, fixed when the screen opens. The
@@ -472,6 +472,7 @@ fn dress(
         ..
     } = builder;
     let started = std::time::Instant::now();
+    screen.library.track_upscale = true;
     let Some(entity) = dress_player_as(
         commands,
         g,

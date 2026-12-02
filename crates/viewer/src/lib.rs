@@ -9,6 +9,7 @@ pub mod crash;
 pub mod dds;
 pub mod display;
 pub mod eye;
+pub mod garment;
 pub mod hair;
 pub mod materials;
 pub mod model;

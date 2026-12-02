@@ -19,7 +19,7 @@ pub type SkinMaterial = ExtendedMaterial<StandardMaterial, SkinMaterialExt>;
 pub struct SkinMaterialUniform {
     pub flush_tone: Vec4,
     pub flesh_brightness: f32,
-    pub _pad0: f32,
+    pub sharpen: f32,
     pub _pad1: f32,
     pub _pad2: f32,
 }
@@ -29,7 +29,7 @@ pub struct SkinMaterialUniform {
 pub struct SkinMaterialExt {
     pub flush_tone: Vec4,
     pub flesh_brightness: f32,
-    pub _pad0: f32,
+    pub sharpen: f32,
     pub _pad1: f32,
     pub _pad2: f32,
 }
@@ -39,7 +39,7 @@ impl From<&SkinMaterialExt> for SkinMaterialUniform {
         Self {
             flush_tone: ext.flush_tone,
             flesh_brightness: ext.flesh_brightness,
-            _pad0: 0.0,
+            sharpen: ext.sharpen,
             _pad1: 0.0,
             _pad2: 0.0,
         }
@@ -106,7 +106,7 @@ fn upgrade_skin_materials(
                 extension: SkinMaterialExt {
                     flush_tone: skin.flush_tone.extend(1.0),
                     flesh_brightness: skin.flesh_brightness,
-                    _pad0: 0.0,
+                    sharpen: 0.0,
                     _pad1: 0.0,
                     _pad2: 0.0,
                 },

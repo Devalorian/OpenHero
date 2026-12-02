@@ -32,6 +32,10 @@ pub enum Row {
     SubtitleBackground,
     /// One of [`SPEAKER_COLOURS`].
     SpeakerColour,
+    /// Opt-in Contrast Adaptive Sharpening on characters during conversations.
+    ConversationSharpen,
+    /// Opt-in CPU-side 2x deposterize + bicubic upscaling on character textures.
+    CharacterUpscale2x,
     /// A binding: the action on the keyboard, the action on the pad
     /// (bars are numbered differently on each), and its label.
     Bind(Action, Action, &'static str),
@@ -51,6 +55,8 @@ pub const ROWS: &[Row] = &[
     Row::SubtitleSize,
     Row::SubtitleBackground,
     Row::SpeakerColour,
+    Row::ConversationSharpen,
+    Row::CharacterUpscale2x,
     Row::Bind(Action::Attack, Action::Attack, "Attack (hold)"),
     Row::Bind(Action::Block, Action::Block, "Block (hold)"),
     Row::Bind(Action::Dodge, Action::Dodge, "Dodge"),
@@ -113,6 +119,10 @@ pub struct SubtitleStyle {
     pub background: f32,
     /// Index into [`SPEAKER_COLOURS`].
     pub speaker: usize,
+    /// Opt-in shader-side character sharpening during conversations.
+    pub conversation_sharpen: bool,
+    /// Opt-in CPU-side 2x character texture upscaling.
+    pub character_upscale_2x: bool,
 }
 
 impl Default for SubtitleStyle {
@@ -122,6 +132,8 @@ impl Default for SubtitleStyle {
             scale: 1.0,
             background: 0.0,
             speaker: 0,
+            conversation_sharpen: false,
+            character_upscale_2x: false,
         }
     }
 }
@@ -138,11 +150,13 @@ impl SubtitleStyle {
     /// One line per setting, for the `subtitles.txt` file.
     pub fn to_text(self) -> String {
         format!(
-            "above {}\nscale {:.2}\nbackground {:.2}\nspeaker {}\n",
+            "above {}\nscale {:.2}\nbackground {:.2}\nspeaker {}\nconversation_sharpen {}\ncharacter_upscale_2x {}\n",
             u8::from(self.above),
             self.scale,
             self.background,
-            self.speaker
+            self.speaker,
+            u8::from(self.conversation_sharpen),
+            u8::from(self.character_upscale_2x),
         )
     }
 
@@ -171,6 +185,12 @@ impl SubtitleStyle {
                     if let Ok(v) = value.parse::<usize>() {
                         out.speaker = v.min(SPEAKER_COLOURS.len() - 1);
                     }
+                }
+                "conversation_sharpen" => {
+                    out.conversation_sharpen = value == "1" || value == "true";
+                }
+                "character_upscale_2x" => {
+                    out.character_upscale_2x = value == "1" || value == "true";
                 }
                 _ => {}
             }
@@ -293,6 +313,22 @@ impl Menu {
                             .rem_euclid(n as isize)
                             as usize;
                     }
+                    Row::ConversationSharpen => {
+                        self.subtitle.conversation_sharpen = !self.subtitle.conversation_sharpen;
+                        self.note = if self.subtitle.conversation_sharpen {
+                            "Conversation character sharpen on.".into()
+                        } else {
+                            "Conversation character sharpen off.".into()
+                        };
+                    }
+                    Row::CharacterUpscale2x => {
+                        self.subtitle.character_upscale_2x = !self.subtitle.character_upscale_2x;
+                        self.note = if self.subtitle.character_upscale_2x {
+                            "Character 2x texture upscale on (conversations and creator).".into()
+                        } else {
+                            "Character 2x texture upscale off.".into()
+                        };
+                    }
                     _ => return Outcome::Stay,
                 }
                 self.dirty = true;
@@ -303,7 +339,12 @@ impl Menu {
                     self.note =
                         format!("Press a key or pad button for {label} (Esc / Start cancels).");
                 }
-                Row::InvertY | Row::Style | Row::SubtitlesAbove | Row::SpeakerColour => {
+                Row::InvertY
+                | Row::Style
+                | Row::SubtitlesAbove
+                | Row::SpeakerColour
+                | Row::ConversationSharpen
+                | Row::CharacterUpscale2x => {
                     return self.nav(Nav::Right, profiles);
                 }
                 Row::PlayerModel if !self.players.is_empty() => {
@@ -420,6 +461,22 @@ impl Menu {
                 Row::SpeakerColour => format!(
                     "Speaker colour         < {} >",
                     self.subtitle.speaker_name()
+                ),
+                Row::ConversationSharpen => format!(
+                    "Conversation sharpen   < {} >",
+                    if self.subtitle.conversation_sharpen {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ),
+                Row::CharacterUpscale2x => format!(
+                    "Character 2x upscale   < {} >",
+                    if self.subtitle.character_upscale_2x {
+                        "on"
+                    } else {
+                        "off"
+                    }
                 ),
                 Row::Bind(keys, pad, label) => format!(
                     "{label:<22} keys: {:<22} pad: {}",
@@ -633,6 +690,8 @@ mod tests {
             scale: 1.3,
             background: 0.25,
             speaker: 2,
+            conversation_sharpen: true,
+            character_upscale_2x: true,
         };
         assert_eq!(SubtitleStyle::from_text(&style.to_text()), style);
         let repaired = SubtitleStyle::from_text("scale nope\nspeaker 99");

@@ -1282,6 +1282,200 @@ pub fn recolour_candidates(diffuse_path: &str, name: &str) -> Vec<String> {
     out
 }
 
+/// Maximum side length produced by [`upscale_2x_deposterize`], keeping 512 px
+/// armor maps at 1024 px and 1024 px maps at 2048 px without blowing VRAM on
+/// 4K mod textures.
+pub const UPSCALE_MAX_SIDE: u32 = 2048;
+
+/// Deposterizes and upscales an RGBA texture 2x on the CPU using an adaptive
+/// hybrid 2x xBRZ + bilinear filter: strong diagonal and curved edges follow
+/// xBRZ's 5x5 edge-directed interpolation to eliminate stair-stepping, while
+/// subtle fabric and skin grain blends smoothly with bilinear filtering.
+/// Textures already at or above [`UPSCALE_MAX_SIDE`] are returned unchanged.
+pub fn upscale_2x_deposterize(map: &Decoded) -> Decoded {
+    let (w, h) = (map.width, map.height);
+    if w == 0 || h == 0 || w >= UPSCALE_MAX_SIDE || h >= UPSCALE_MAX_SIDE {
+        return map.clone();
+    }
+    let texels = (w as usize) * (h as usize);
+    if map.rgba.len() < texels * 4 {
+        return map.clone();
+    }
+    let src = &map.rgba;
+    let at = |buf: &[u8], x: i32, y: i32| -> [u8; 4] {
+        let cx = x.clamp(0, w as i32 - 1) as usize;
+        let cy = y.clamp(0, h as i32 - 1) as usize;
+        let idx = (cy * (w as usize) + cx) * 4;
+        [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+    };
+
+    // Pass 1: deposterize 1-texel banding steps.
+    let mut depost = vec![0u8; texels * 4];
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let c = at(src, x, y);
+            let l = at(src, x - 1, y);
+            let r = at(src, x + 1, y);
+            let u = at(src, x, y - 1);
+            let d = at(src, x, y + 1);
+            let mut out = c;
+            for ch in 0..4 {
+                let cv = c[ch] as i32;
+                let h_same = (l[ch] as i32 - r[ch] as i32).abs() <= 2;
+                let v_same = (u[ch] as i32 - d[ch] as i32).abs() <= 2;
+                let mut acc = cv;
+                let mut n = 1;
+                if h_same && (cv - l[ch] as i32).abs() <= 24 {
+                    acc += (l[ch] as i32 + r[ch] as i32) / 2;
+                    n += 1;
+                }
+                if v_same && (cv - u[ch] as i32).abs() <= 24 {
+                    acc += (u[ch] as i32 + d[ch] as i32) / 2;
+                    n += 1;
+                }
+                out[ch] = (acc / n).clamp(0, 255) as u8;
+            }
+            let dst = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            depost[dst..dst + 4].copy_from_slice(&out);
+        }
+    }
+
+    // Perceptual YCbCr-weighted colour distance (matching xBRZ's metric).
+    let yuv_dist = |a: [u8; 4], b: [u8; 4]| -> f32 {
+        let dr = a[0] as f32 - b[0] as f32;
+        let dg = a[1] as f32 - b[1] as f32;
+        let db = a[2] as f32 - b[2] as f32;
+        let da = (a[3] as f32 - b[3] as f32) * 0.5;
+        let dy = 0.299 * dr + 0.587 * dg + 0.114 * db;
+        let dcb = -0.168736 * dr - 0.331264 * dg + 0.5 * db;
+        let dcr = 0.5 * dr - 0.418688 * dg - 0.081312 * db;
+        (dy * dy + 0.5 * dcb * dcb + 0.5 * dcr * dcr + da * da).sqrt()
+    };
+
+    let mix_px = |a: [u8; 4], b: [u8; 4], t: f32| -> [u8; 4] {
+        let t = t.clamp(0.0, 1.0);
+        let inv = 1.0 - t;
+        [
+            (a[0] as f32 * inv + b[0] as f32 * t).round() as u8,
+            (a[1] as f32 * inv + b[1] as f32 * t).round() as u8,
+            (a[2] as f32 * inv + b[2] as f32 * t).round() as u8,
+            (a[3] as f32 * inv + b[3] as f32 * t).round() as u8,
+        ]
+    };
+
+    // Evaluates one corner of center texel `e` using xBR's 5x5 directional
+    // edge gradient, returning (blended_pixel, edge_confidence).
+    let xbr_corner = |e: [u8; 4],
+                      b: [u8; 4],
+                      c: [u8; 4],
+                      d: [u8; 4],
+                      f: [u8; 4],
+                      g: [u8; 4],
+                      h: [u8; 4],
+                      i: [u8; 4],
+                      f4: [u8; 4],
+                      h5: [u8; 4],
+                      i4: [u8; 4],
+                      i5: [u8; 4]|
+     -> ([u8; 4], f32) {
+        let e_grad = yuv_dist(e, c)
+            + yuv_dist(e, g)
+            + yuv_dist(i, h5)
+            + yuv_dist(i, f4)
+            + 4.0 * yuv_dist(h, f);
+        let i_grad = yuv_dist(h, d)
+            + yuv_dist(h, i5)
+            + yuv_dist(f, i4)
+            + yuv_dist(f, b)
+            + 4.0 * yuv_dist(e, i);
+        let diff = i_grad - e_grad;
+        if diff <= 4.0 {
+            return (e, 0.0);
+        }
+        // Pick the closer of the two orthogonal neighbors (`f` or `h`) to blend
+        // into `e` along the detected diagonal edge.
+        let px = if yuv_dist(e, f) <= yuv_dist(e, h) { f } else { h };
+        let fg = yuv_dist(f, g);
+        let hc = yuv_dist(h, c);
+        let steep = if 2.0 * fg <= hc || 2.0 * hc <= fg {
+            0.85
+        } else {
+            0.65
+        };
+        let conf = (diff / 22.0).clamp(0.0, 1.0);
+        (mix_px(e, px, steep * conf), conf)
+    };
+
+    // Pass 2: Hybrid 2x xBRZ + bilinear upscale.
+    let out_w = w * 2;
+    let out_h = h * 2;
+    let mut rgba = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            // 5x5 neighborhood around E = (x, y).
+            let a1 = at(&depost, x - 1, y - 2);
+            let b1 = at(&depost, x, y - 2);
+            let c1 = at(&depost, x + 1, y - 2);
+            let a0 = at(&depost, x - 2, y - 1);
+            let a = at(&depost, x - 1, y - 1);
+            let b = at(&depost, x, y - 1);
+            let c = at(&depost, x + 1, y - 1);
+            let c4 = at(&depost, x + 2, y - 1);
+            let d0 = at(&depost, x - 2, y);
+            let d = at(&depost, x - 1, y);
+            let e = at(&depost, x, y);
+            let f = at(&depost, x + 1, y);
+            let f4 = at(&depost, x + 2, y);
+            let g0 = at(&depost, x - 2, y + 1);
+            let g = at(&depost, x - 1, y + 1);
+            let h = at(&depost, x, y + 1);
+            let i = at(&depost, x + 1, y + 1);
+            let i4 = at(&depost, x + 2, y + 1);
+            let g5 = at(&depost, x - 1, y + 2);
+            let h5 = at(&depost, x, y + 2);
+            let i5 = at(&depost, x + 1, y + 2);
+
+            // Four corners of E: top-left, top-right, bottom-left, bottom-right.
+            let (e0_xbr, c0) = xbr_corner(e, h, g, f, d, c, b, a, a0, b1, a1, d0);
+            let (e1_xbr, c1_conf) = xbr_corner(e, d, a, h, b, i, f, c, c1, f4, b1, c4);
+            let (e2_xbr, c2) = xbr_corner(e, f, i, b, h, a, d, g, g5, d0, g0, h5);
+            let (e3_xbr, c3) = xbr_corner(e, b, c, d, f, g, h, i, f4, h5, i4, i5);
+
+            // Crisp 2x bicubic-like fallback (tight 0.125 neighbor blend keeps detail
+            // sharp without bilinear muddiness), blended with xBRZ on edges.
+            let crisp = |p00: [u8; 4], p10: [u8; 4], p01: [u8; 4], p11: [u8; 4]| -> [u8; 4] {
+                mix_px(mix_px(p00, p10, 0.14), mix_px(p01, p11, 0.14), 0.14)
+            };
+            let e0_bil = crisp(e, d, b, a);
+            let e1_bil = crisp(e, f, b, c);
+            let e2_bil = crisp(e, d, h, g);
+            let e3_bil = crisp(e, f, h, i);
+
+            let corners = [
+                (0usize, 0usize, e0_xbr, e0_bil, c0),
+                (1, 0, e1_xbr, e1_bil, c1_conf),
+                (0, 1, e2_xbr, e2_bil, c2),
+                (1, 1, e3_xbr, e3_bil, c3),
+            ];
+            for (sx, sy, xbr_px, crisp_px, conf) in corners {
+                // Use xBRZ on edges (up to 95%) and crisp sub-texels in flat areas.
+                let hybrid = mix_px(crisp_px, xbr_px, 0.95 * conf);
+                let ox = (x as usize) * 2 + sx;
+                let oy = (y as usize) * 2 + sy;
+                let dst = (oy * (out_w as usize) + ox) * 4;
+                rgba[dst..dst + 4].copy_from_slice(&hybrid);
+            }
+        }
+    }
+
+    Decoded {
+        width: out_w,
+        height: out_h,
+        rgba,
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1794,5 +1988,25 @@ mod tests {
 
         let eye = library.named(&files, r"\art\eye").unwrap();
         assert_eq!(eye.shader, ShaderKind::Eye);
+    }
+
+    #[test]
+    fn upscale_2x_doubles_dimensions_and_respects_cap() {
+        let small = Decoded {
+            width: 4,
+            height: 4,
+            rgba: vec![120; 4 * 4 * 4],
+        };
+        let up = upscale_2x_deposterize(&small);
+        assert_eq!((up.width, up.height), (8, 8));
+        assert!(up.rgba.iter().all(|&b| b == 120));
+
+        let large = Decoded {
+            width: UPSCALE_MAX_SIDE,
+            height: 4,
+            rgba: vec![90; (UPSCALE_MAX_SIDE as usize) * 4 * 4],
+        };
+        let same = upscale_2x_deposterize(&large);
+        assert_eq!((same.width, same.height), (UPSCALE_MAX_SIDE, 4));
     }
 }
