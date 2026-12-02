@@ -230,21 +230,33 @@ for the shared underwater barnacles. Blends that share the same two textures
 still carry different numbers, so the numbers tune one surface rather than
 describe the picture.
 
-How the game attaches one to a surface is now partly known, and it is not by
-hash. No XML in the install mentions an EnvironmentMaterial, no area or room
-file holds a blend's hash or its texture's name, and none of the 51 has a
-path that can be spelled: 79,380 guesses built from each blend's own area
-folder and texture name all missed. The reference is a settings integer,
-`envmaterial_index`, in the settings blocks of `area.dat`. Zero means no
-blend. One and up pick a blend belonging to that area, which the areas that
-hold the key bear out: Khar Shian holds one blend and reads 1, Odessen holds
-three and its areas read 1, 2 and 3, and the strongholds hold five while the
-housing areas read 1 through 4.
+They are named, and the client's own string table gives the folder:
+`/art/shaders/environmentmaterials/`, with `emt` right after it. So a blend
+sits at `/resources/art/shaders/environmentmaterials/<name>.emt`. Eight
+names were hashed against eight blends found by sweeping, and every one
+landed: `str_dro_wet_env_blend`, `str_yavin_moss_01_envblend`,
+`str_env_tat_sand_envblend`, `str_env_nar_grime_envblend`,
+`str_strongholds_blank_envblend`, `ter_khar_rock01_snow_blend_01`,
+`elo_env_snow` and `all_env_underwater_coral_blend`.
 
-Still not known: which blend of an area is number n, whether the order is
-that area's archive order or its hash order, and why Makeb and Elom read 0
-in the blocks read so far, since their terrain layers may attach a blend
-another way.
+The names come from the areas themselves. An area's `area.dat` lists the
+blends it can use, and `tor envmats --areas` over the 282 named areas names
+all 51, with 42 areas listing at least one. The names are picked per area
+for its own surfaces: Makeb lists `mak_blend_moss_med` through
+`mak_mining_small_rocks`, Ossus lists four snow and dirt blends, and several
+areas reuse another area's, such as Dantooine listing `elo_env_snow`.
+
+What attaches one is a zero-based index into that list. Each settings block
+in `area.dat` carries `envmaterial_index`, and the number counts the area's
+blends from zero. The housing gallery settles it: it lists the blank, then
+Dromund Kaas wet, Yavin moss, Tatooine sand and Nar Shaddaa grime, and its
+four exterior rooms read 1, 2, 3 and 4 in exactly that order, while its
+interiors read 0, which is the blank. Khar Shian lists two, its snow and
+Elom's, and its rooms read 0 and 1.
+
+Still not known: what the two four-number pairs do and how the blend is
+weighted, what `enableCreviceMap` reads when it is true, and whether the
+numbers of a surface's own material change them.
 
 The paths name a `.tex` file, and that file is not the picture. It is a
 387-byte `<TextureObject>` of sampler settings, and the pixels sit beside
