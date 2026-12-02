@@ -365,6 +365,33 @@ pub fn is_player_head(name: &str, species: &Species, body: &str) -> bool {
     matches!(chars.next(), Some('a'..='e')) && last.len() == 3 && chars.all(|c| c.is_ascii_digit())
 }
 
+/// Story characters whose own face parts sit in the player's lists. The
+/// game tags them for the player's species and body types, so only their
+/// names tell them apart (`comp_human_lana_a02v01_u` is Lana Beniko's
+/// complexion, `scar_human_non_theron01_u` is Theron Shan's scar). The list
+/// was taken from every asset the creator offered on the 12-02-2026 install.
+/// Both spellings of Andronikos Revel are kept, because the assets spell
+/// him "andronikus" and his companion record "andronikos".
+const STORY_NAMES: [&str; 18] = [
+    "andronikos", "andronikus", "doc", "jace", "jorgan", "koth", "lana", "lresso", "mako",
+    "malora", "nadia", "quinn", "revan", "riggs", "senya", "shae", "theron", "torian",
+];
+
+/// Words that mark an asset as not meant for players: non-player
+/// characters, children, the infected, and the game's own test assets.
+const NOT_FOR_PLAYERS: [&str; 6] = ["npc", "child", "infected", "rakghoul", "test", "donotuse"];
+
+/// Whether an asset belongs to a story character or is otherwise not a
+/// player's choice. Each word of its name is compared with its trailing
+/// number taken off, so `theron01` and `npc02` both count. Names are split
+/// at underscores and hyphens (`test-donotusehair_…`).
+pub fn is_story_asset(name: &str) -> bool {
+    name.to_ascii_lowercase()
+        .split(['_', '-'])
+        .map(|word| word.trim_end_matches(|c: char| c.is_ascii_digit()))
+        .any(|word| STORY_NAMES.contains(&word) || NOT_FOR_PLAYERS.contains(&word))
+}
+
 /// How many assets named for a species a list needs before the creator
 /// offers only those.
 const NAMED_ENOUGH: usize = 4;
@@ -566,7 +593,7 @@ impl Catalog {
             let mut picked: Vec<usize> = assets
                 .iter()
                 .enumerate()
-                .filter(|(_, a)| a.fits(body) && keep(a))
+                .filter(|(_, a)| a.fits(body) && !is_story_asset(&a.name) && keep(a))
                 .map(|(i, _)| i)
                 .collect();
             picked.sort_by(|a, b| {
@@ -1204,6 +1231,50 @@ mod tests {
         let catalog = Catalog { parts };
         let (colours, _) = catalog.options(Part::SkinColour, "bfn", &SPECIES[0]);
         assert_eq!(colours.len(), 2);
+    }
+
+    #[test]
+    fn story_characters_face_parts_are_not_offered() {
+        // Lana's complexion was the first in the human list, because the
+        // game tags it for every human.
+        let xml = r#"<Assets>
+  <Asset><ID>50</ID><ArtName>comp_human_lana_a02v01_u</ArtName><Bodytypes><Bodytype>bfn</Bodytype></Bodytypes><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+  <Asset><ID>51</ID><ArtName>comp_human_non_c01_f</ArtName><Bodytypes><Bodytype>bfn</Bodytype></Bodytypes><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+  <Asset><ID>52</ID><ArtName>comp_human_senya_c01_u</ArtName><Bodytypes><Bodytype>bfn</Bodytype></Bodytypes><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+  <Asset><ID>53</ID><ArtName>comp_human_non_c02_f</ArtName><Bodytypes><Bodytype>bfn</Bodytype></Bodytypes><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+</Assets>"#;
+        let mut parts = vec![vec![]; PARTS.len()];
+        parts[Part::Complexion.position()] = read_assets(xml).unwrap();
+        let catalog = Catalog { parts };
+        let (offered, _) = catalog.options(Part::Complexion, "bfn", &SPECIES[0]);
+        let ids: Vec<u32> = offered
+            .iter()
+            .map(|i| catalog.parts[Part::Complexion.position()][*i].id)
+            .collect();
+        assert_eq!(ids, [51, 53]);
+
+        for name in [
+            "scar_human_non_theron01_u",
+            "facepaint_human_caucasian_npc02_f",
+            "hair_bfn_malora_a01",
+            "hair_human_bma_child_a01",
+            "tattoo_twilek_cc_infected01_f",
+            "test-donotusehair_pctogruta_non_a01_v02",
+            "scar_human_non_andronikus01_u",
+        ] {
+            assert!(is_story_asset(name), "{name}");
+        }
+        for name in [
+            "comp_human_non_a01c01_u",
+            "comp_human_non_sitheyebrow01_01_f",
+            "makeup_human_non_c01_f",
+            "hair_human_mtx_a02_f",
+            "facehair_nautolan_a01_a",
+            "age_human_non_oldest01_u",
+            "comp_cathar_cc_c01_m",
+        ] {
+            assert!(!is_story_asset(name), "{name}");
+        }
     }
 
     #[test]
