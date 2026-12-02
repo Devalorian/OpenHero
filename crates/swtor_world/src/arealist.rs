@@ -26,9 +26,15 @@ pub struct Area {
 
 impl Area {
     /// What a picker shows: the name the game uses and the id, since two
-    /// areas can carry the same name (a planet and its story-only copy).
+    /// areas can carry the same name (a planet and its story-only copy). An
+    /// entry the program adds itself, such as the practice arena, has a word
+    /// for an id instead of the game's number, and shows its name alone.
     pub fn label(&self) -> String {
-        format!("{} ({})", self.name, self.id)
+        if self.id.bytes().all(|b| b.is_ascii_digit()) {
+            format!("{} ({})", self.name, self.id)
+        } else {
+            self.name.clone()
+        }
     }
 }
 

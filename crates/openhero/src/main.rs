@@ -724,7 +724,10 @@ fn load_area_play(
 ) {
     let id = std::env::var("OPENHERO_AREA").unwrap_or_default();
     if id.trim().is_empty() {
-        open_picker(&mut commands, &mut game);
+        if !arena_requested() {
+            open_picker(&mut commands, &mut game);
+            commands.insert_resource(Picking);
+        }
         return;
     }
     let Some(root) = tor_vfs::Install::find() else {
@@ -1007,11 +1010,36 @@ fn load_area_play(
     }
 }
 
-/// The area list, when the run named no area: the viewer opens on a picker
-/// rather than the practice arena, so any map the install holds can be tried
-/// without knowing its folder id. The list is `data/areas.txt`, each id
-/// checked against the install, and the arena stays behind the panel because
-/// nothing from the install is read until a map is picked.
+/// The id the area picker gives its "Practice arena" entry. No area in the
+/// install has an id like it.
+const ARENA_ID: &str = "practice-arena";
+
+/// Whether the run asked for the practice arena: `--arena` or
+/// `OPENHERO_ARENA=1`, the self-playing tour (`--demo` or `OPENHERO_DEMO=1`),
+/// or a console script (`--cmds` or `OPENHERO_CMDS`), whose fights are set in
+/// the arena.
+fn arena_requested() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let on = |var: &str| std::env::var(var).is_ok_and(|v| v.trim() == "1");
+    flag("--arena")
+        || on("OPENHERO_ARENA")
+        || flag("--demo")
+        || on("OPENHERO_DEMO")
+        || flag("--cmds")
+        || std::env::var("OPENHERO_CMDS").is_ok_and(|v| !v.trim().is_empty())
+}
+
+/// Present while the program shows the area picker at start-up. Nothing is
+/// built behind the picker, so the window shows a plain dark background.
+#[derive(Resource)]
+struct Picking;
+
+/// The area list, when the run named no area and did not ask for the
+/// practice arena: the program opens on a picker over a plain background, so
+/// any map the install holds can be tried without knowing its folder id. The
+/// list is `data/areas.txt`, each id checked against the install, with the
+/// practice arena as its first entry.
 fn open_picker(commands: &mut Commands, g: &mut Game) {
     let Some(root) = tor_vfs::Install::find() else {
         g.log
@@ -1046,7 +1074,12 @@ fn open_picker(commands: &mut Commands, g: &mut Game) {
         areas.len(),
         listed.len()
     ));
-    commands.insert_resource(viewer::chooser::Picker::new(&areas));
+    let mut rows = vec![swtor_world::arealist::Area {
+        id: ARENA_ID.to_string(),
+        name: "Practice arena".to_string(),
+    }];
+    rows.extend(areas);
+    commands.insert_resource(viewer::chooser::Picker::new(&rows));
 }
 
 /// Marker for the fullscreen loading overlay shown while an area builds.
@@ -1928,6 +1961,7 @@ fn setup(
     area_play: Option<Res<AreaPlay>>,
     lighting: Option<Res<AreaLighting>>,
     animation: Option<Res<AnimationSet>>,
+    picking: Option<Res<Picking>>,
     mut clear_color: ResMut<ClearColor>,
     mut cluster_settings: Option<ResMut<GlobalClusterSettings>>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -1942,6 +1976,12 @@ fn setup(
         gpu.initial_z_slice_list_capacity = gpu.initial_z_slice_list_capacity.max(4096);
     }
     let area_mode = area_play.is_some();
+    // While the picker is open nothing stands behind it, so the arena's
+    // floor, posts, bodies and target ring are left out.
+    let picking = picking.is_some();
+    if picking {
+        clear_color.0 = Color::srgb(0.03, 0.05, 0.09);
+    }
     if let Some(area_light) = &lighting
         && (!area_light.lighting.outdoor
             || (!area_light.lighting.three_point() && area_light.lighting.polar > 90.0))
@@ -2199,7 +2239,7 @@ fn setup(
             ));
         }
     }
-    if !area_mode {
+    if !area_mode && !picking {
         commands.spawn((
             Mesh3d(meshes.add(Plane3d::default().mesh().size(80.0, 80.0))),
             MeshMaterial3d(materials.add(Color::srgb(0.36, 0.42, 0.33))),
@@ -2232,7 +2272,7 @@ fn setup(
             v.is_empty() || v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off")
         });
     for u in &game.world.units {
-        if area_mode && u.id != PLAYER {
+        if picking || (area_mode && u.id != PLAYER) {
             continue;
         }
         if u.id == PLAYER && dressed_player {
@@ -2274,7 +2314,7 @@ fn setup(
                 });
         }
     }
-    if !area_mode {
+    if !area_mode && !picking {
         commands.spawn((
             Mesh3d(meshes.add(Torus::new(0.5, 0.62))),
             MeshMaterial3d(materials.add(StandardMaterial {
@@ -2760,7 +2800,11 @@ fn spawn_area(g: &mut Game, id: &str) -> bool {
         }
     };
     let mut command = std::process::Command::new(exe);
-    command.env("OPENHERO_AREA", id);
+    if id == ARENA_ID {
+        command.env_remove("OPENHERO_AREA").env("OPENHERO_ARENA", "1");
+    } else {
+        command.env("OPENHERO_AREA", id);
+    }
     if std::env::var_os("OPENHERO_CNV_TEXT").is_none() {
         command.env("OPENHERO_CNV_TEXT", "1");
     }

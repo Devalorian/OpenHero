@@ -148,7 +148,9 @@ build uses only the system's graphics, sound and input libraries.
 
 A practice arena: you (blue) and six enemies (red) that come back five
 seconds after they fall. Everything goes through the real input, targeting
-and combat code.
+and combat code. Pick "Practice arena" at the top of the area list, or start
+the viewer with `--arena`, to play in it. The self-playing tour (`--demo`)
+and console scripts (`--cmds`) start in it as well.
 
 It starts in SWTOR's own style: classic camera, tab targeting, abilities on
 the bars, no block or dodge.
@@ -225,7 +227,8 @@ without `XDG_DATA_HOME`).
 ### Choosing a map
 
 Run the viewer with no area named and it opens on a list of the areas in your
-install, rather than the practice arena:
+install, over a plain dark background. Nothing is built behind the list. The
+practice arena is the list's first entry:
 
 ```bash
 ./openhero
