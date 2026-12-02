@@ -174,13 +174,22 @@ It starts in SWTOR's own style: classic camera, tab targeting, abilities on
 the bars, no block or dodge.
 
 **Loadouts.** In an area, the player fights with a class's real abilities,
-read from the install. The Jedi Knight loadout plays as a Guardian. It
-carries a lightsaber, uses Saber Strike as its basic attack and Force Kick as
-its interrupt, and builds Focus with its attacks. The Trooper loadout plays as
-a Vanguard. It carries a blaster rifle, uses Hammer Shot as its basic attack
-and Riot Strike as its interrupt. The bar holds up to 11 attacks with the
-interrupt after them. Switch loadouts in Options under Loadout; the bar, the
-resource and the weapon change at once.
+read from the install. Four loadouts are offered:
+
+| Loadout | Fights as | Weapon | Basic attack | Interrupt | Resource |
+|---|---|---|---|---|---|
+| Jedi Knight | Guardian | lightsaber | Strike | Force Kick | Focus, built by attacks |
+| Trooper | Vanguard | blaster rifle | Hammer Shot | Riot Strike | energy |
+| Sith Warrior | Juggernaut | lightsaber | Assault | Disruption | Rage, built by attacks |
+| Bounty Hunter | Powertech | blaster pistol | Rapid Shots | Quell | heat, played as energy |
+
+Each loadout names only its class, its advanced class and its weapon. The
+packages come from the install's names: `apc.<class>.base`,
+`apc.<class>.<advanced>.base`, and one package per discipline. The viewer
+logs any discipline the options screen offers that the install lacks, or
+the other way round. The bar holds up to 11 attacks with the interrupt after
+them. Switch loadouts in Options under Loadout; the bar, the resource and
+the weapon change at once.
 
 **The Trooper's energy.** The Trooper spends energy cells where the Jedi
 Knight builds Focus. Each ability's cost is the one its own record carries
@@ -389,7 +398,7 @@ Both devices work at once; the on-screen help follows whichever you touched
 last.
 
 **Options** (Esc, or Menu on the pad): combat style, the loadout (Jedi
-Knight or Trooper), hair and cloth physics on or off, the test player model to
+Knight, Trooper, Sith Warrior or Bounty Hunter), hair and cloth physics on or off, the test player model to
 wear, a test area that restarts the viewer inside the bounty hunter's ship,
 mouse sensitivity, stick look speed and dead zone, invert look, how
 conversation subtitles are drawn (above the reply wheel or at the bottom,

@@ -99,14 +99,31 @@ const fn slot(bar: u8, slot: u8) -> Action {
 }
 
 /// The class loadouts the player can fight with: the name the settings file
-/// keeps, and the name the options screen shows. The Jedi Knight fights with
-/// a lightsaber and the Trooper with a blaster rifle.
-pub const LOADOUTS: [(&str, &str); 2] = [("jedi_knight", "Jedi Knight"), ("trooper", "Trooper")];
+/// keeps, and the name the options screen shows. The Jedi Knight and the
+/// Sith Warrior fight with a lightsaber, the Trooper with a blaster rifle
+/// and the Bounty Hunter with a blaster pistol.
+pub const LOADOUTS: [(&str, &str); 4] = [
+    ("jedi_knight", "Jedi Knight"),
+    ("trooper", "Trooper"),
+    ("sith_warrior", "Sith Warrior"),
+    ("bounty_hunter", "Bounty Hunter"),
+];
+
+/// A class's disciplines as the options screen offers them, or none for an
+/// unknown class.
+pub fn disciplines_of(class: &str) -> &'static [(&'static str, &'static str)] {
+    LOADOUTS
+        .iter()
+        .position(|(k, _)| *k == class)
+        .map_or(&[], |i| DISCIPLINES[i])
+}
 
 /// Each class's disciplines, in the order the options screen offers them,
-/// with the settings name and the name on screen. The keys match the
-/// `swtor_world::arsenal::Discipline` entries for the same class.
-pub const DISCIPLINES: [&[(&str, &str)]; 2] = [
+/// with the settings name and the name on screen. The keys are the names
+/// of the advanced class's discipline packages in the install, which the
+/// viewer checks when it reads them, so the screen can list them before
+/// the install is read.
+pub const DISCIPLINES: [&[(&str, &str)]; 4] = [
     &[
         ("defense", "Defense"),
         ("focus", "Focus"),
@@ -116,6 +133,16 @@ pub const DISCIPLINES: [&[(&str, &str)]; 2] = [
         ("plasmatech", "Plasmatech"),
         ("shield_specialist", "Shield Specialist"),
         ("tactics", "Tactics"),
+    ],
+    &[
+        ("immortal", "Immortal"),
+        ("rage", "Rage"),
+        ("vengeance", "Vengeance"),
+    ],
+    &[
+        ("advanced_prototype", "Advanced Prototype"),
+        ("pyrotech", "Pyrotech"),
+        ("shield_tech", "Shield Tech"),
     ],
 ];
 
@@ -764,6 +791,10 @@ mod tests {
         };
         assert_eq!(menu.nav(Nav::Right, &mut p), Outcome::LoadoutChanged);
         assert_eq!(menu.gameplay.loadout_name(), "Trooper");
+        assert_eq!(menu.nav(Nav::Left, &mut p), Outcome::LoadoutChanged);
+        assert_eq!(menu.gameplay.loadout_name(), "Jedi Knight");
+        assert_eq!(menu.nav(Nav::Left, &mut p), Outcome::LoadoutChanged);
+        assert_eq!(menu.gameplay.loadout_name(), "Bounty Hunter");
         assert_eq!(menu.nav(Nav::Right, &mut p), Outcome::LoadoutChanged);
         assert_eq!(menu.gameplay.loadout_name(), "Jedi Knight");
         menu.cursor = ROWS.iter().position(|r| *r == Row::Discipline).unwrap();

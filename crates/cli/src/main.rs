@@ -769,7 +769,9 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
             }
         } else {
             let class = arsenal::class_kit(spec);
-            let chosen = discipline.or_else(|| class.disciplines.first().map(|d| d.key));
+            let names = catalog.names_starting_with(&format!("apc.{}.{}.", class.class, class.advanced));
+            let disciplines = class.disciplines(&names);
+            let chosen = discipline.or_else(|| disciplines.first().map(String::as_str));
             (
                 arsenal::player_kit(&source, &tables, &keys, class, chosen, &practice),
                 match chosen {
@@ -2233,6 +2235,22 @@ fn main() {
                 flag("--weapon"),
                 flag("--list"),
             );
+        }
+        Some("weapons") => {
+            // The weapon meshes each named NPC record carries.
+            let install = open(flag("--names"));
+            let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(&install);
+            for name in args.iter().skip(1).filter(|a| !a.starts_with("--")) {
+                match catalog.fields_by_name(&install, name) {
+                    Ok(record) => {
+                        let w = swtor_world::appearance::weapon_meshes_for_record(
+                            &install, &catalog, &record, "bmf",
+                        );
+                        println!("{name}: melee {:?}, ranged {:?}", w.melee, w.ranged);
+                    }
+                    Err(error) => println!("{name}: {error}"),
+                }
+            }
         }
         Some("grep") => {
             let text = args.get(1).unwrap_or_else(|| usage());

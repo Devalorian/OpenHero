@@ -440,14 +440,23 @@ const FOE_LOOKS_MELEE: [&str; 2] = [
 const FOE_LOOKS_RANGED: [&str; 1] =
     ["npc.location.flashpoint.imperial.revan.enemy.foundry_trooper_ranged_v01"];
 
-/// The record whose weapon the player carries for each loadout weapon: the
-/// Foundry Jedi Knight's lightsaber and the Foundry trooper's blaster rifle.
-fn weapon_record(weapon: swtor_world::arsenal::Weapon) -> &'static str {
-    match weapon {
+/// The record whose weapon the player carries for each loadout: the Prison
+/// Sith Warrior's lightsaber for the Sith Warrior, the Foundry Jedi
+/// Knight's for the Jedi Knight, the Foundry trooper's blaster rifle, and a
+/// Hutt palace bounty hunter's blaster pistol.
+fn weapon_record(class: swtor_world::arsenal::ClassKit) -> &'static str {
+    match class.weapon {
+        swtor_world::arsenal::Weapon::Lightsaber if class.class == "sith_warrior" => {
+            FOE_LOOKS_MELEE[0]
+        }
         swtor_world::arsenal::Weapon::Lightsaber => FOE_LOOKS_MELEE[1],
         swtor_world::arsenal::Weapon::BlasterRifle => FOE_LOOKS_RANGED[0],
+        swtor_world::arsenal::Weapon::BlasterPistol => PISTOL_LOOK,
     }
 }
+
+/// A record that carries a blaster pistol, for the Bounty Hunter.
+const PISTOL_LOOK: &str = "npc.location.flashpoint.raid.hutt_palace.enemy.difficulty_1.boss_bounty_hunter_1";
 
 /// A record's last name part in words: `prison_sith_warrior` becomes
 /// "Prison Sith Warrior", and a version suffix such as `_v01` is dropped.
@@ -915,7 +924,7 @@ struct LoadoutRequest;
 /// practice foes fight as.
 #[derive(Resource)]
 struct Armory {
-    player: std::collections::HashMap<(&'static str, &'static str), swtor_world::arsenal::Kit>,
+    player: std::collections::HashMap<(&'static str, String), swtor_world::arsenal::Kit>,
     foes: std::collections::HashMap<
         String,
         (swtor_world::arsenal::Kit, swtor_prep::stats::NpcRank, i32),
@@ -968,16 +977,34 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
         };
     let mut player = std::collections::HashMap::new();
     for class in swtor_world::arsenal::CLASS_KITS.iter() {
-        for discipline in class.disciplines {
+        // The disciplines are the advanced class's packages in the install.
+        let names = catalog.names_starting_with(&format!("apc.{}.{}.", class.class, class.advanced));
+        let disciplines = class.disciplines(&names);
+        let offered = input::options::disciplines_of(class.class);
+        for key in offered.iter().map(|(k, _)| *k) {
+            if !disciplines.iter().any(|d| d == key) {
+                game.log.push(format!(
+                    "abilities: the install has no {} discipline package `{key}`",
+                    class.class
+                ));
+            }
+        }
+        for key in &disciplines {
+            if !offered.iter().any(|(k, _)| k == key) {
+                game.log.push(format!(
+                    "abilities: the options screen does not offer the {} discipline `{key}`",
+                    class.class
+                ));
+            }
             let kit = swtor_world::arsenal::player_kit(
                 &source,
                 &tables,
                 &keys,
                 *class,
-                Some(discipline.key),
+                Some(key),
                 &practice,
             );
-            player.insert((class.class, discipline.key), kit);
+            player.insert((class.class, key.clone()), kit);
         }
     }
     let mut foes = std::collections::HashMap::new();
@@ -1019,6 +1046,7 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
                     let weapon = match swtor_world::arsenal::class_kit(class).weapon {
                         swtor_world::arsenal::Weapon::Lightsaber => "Saber",
                         swtor_world::arsenal::Weapon::BlasterRifle => "Rifle",
+                        swtor_world::arsenal::Weapon::BlasterPistol => "Pistol",
                     };
                     (kit, weapon)
                 })
@@ -1175,7 +1203,7 @@ fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
 fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
     let class =
         swtor_world::arsenal::CLASS_KITS[loadout.min(swtor_world::arsenal::CLASS_KITS.len() - 1)];
-    let Some(kit) = armory.player.get(&(class.class, discipline)) else {
+    let Some(kit) = armory.player.get(&(class.class, discipline.to_string())) else {
         g.log
             .push(format!("loadout: no kit for {} {discipline}", class.class));
         return;
@@ -1191,7 +1219,10 @@ fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
     add_kit(&mut g.world, kit);
     g.bar = kit.bar.clone();
     g.basic = kit.basic.unwrap_or(kit.bar[0]);
-    g.player_weapons = Some(weapon_record(class.weapon).to_string());
+    if let Ok(mut i) = PLAYER_INTERRUPT.lock() {
+        *i = kit.interrupt;
+    }
+    g.player_weapons = Some(weapon_record(class).to_string());
     let now = g.world.now;
     if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
         me.max_hp = armory.practice.player_health * 100;
@@ -1203,7 +1234,10 @@ fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
             swtor_world::arsenal::Weapon::Lightsaber => {
                 swtor_prep::combat::Pool::new(0, 1_200, 0, now)
             }
-            swtor_world::arsenal::Weapon::BlasterRifle => armory.practice.energy_pool(now),
+            // A Bounty Hunter's heat is the Trooper's energy turned
+            // around, so it plays as the same pool.
+            swtor_world::arsenal::Weapon::BlasterRifle
+            | swtor_world::arsenal::Weapon::BlasterPistol => armory.practice.energy_pool(now),
         };
     }
     let mut ordered: Vec<&(sim::AbilityDef, String)> = kit
@@ -4700,6 +4734,9 @@ fn state(w: &World, u: &sim::Unit) -> State {
     }
 }
 
+/// The player's interrupt, which the danger warning names.
+static PLAYER_INTERRUPT: std::sync::Mutex<Option<AbilityId>> = std::sync::Mutex::new(None);
+
 /// Enemies about to land something on the player, and the answer to each.
 fn threats(w: &World) -> Vec<String> {
     w.units
@@ -4709,10 +4746,17 @@ fn threats(w: &World) -> Vec<String> {
             let a = u.caster.activating?;
             let d = w.abilities.get(a.ability as usize)?;
             let answer = match (w.rules.action, d.defence) {
-                (_, _) if d.interruptible => "INTERRUPT (Kick) or get away",
-                (true, Defence::Staggers) => "BLOCK to stagger it",
-                (true, Defence::Blockable) => "block",
-                _ => "get out of reach",
+                (_, _) if d.interruptible => {
+                    let kick = PLAYER_INTERRUPT
+                        .lock()
+                        .ok()
+                        .and_then(|i| *i)
+                        .map_or_else(|| "the interrupt".to_string(), name_of);
+                    format!("INTERRUPT ({kick}) or get away")
+                }
+                (true, Defence::Staggers) => "BLOCK to stagger it".into(),
+                (true, Defence::Blockable) => "block".into(),
+                _ => "get out of reach".into(),
             };
             Some(format!(
                 "!! #{} {} {}%  -> {answer}",

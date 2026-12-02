@@ -140,34 +140,60 @@ pub fn rank_of_toughness(toughness: Option<i64>) -> NpcRank {
     }
 }
 
-/// One of an advanced class's disciplines, with the package its trade
-/// abilities are listed in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Discipline {
-    /// The settings name, which matches the options screen's
-    /// `input::options::DISCIPLINES` entry.
-    pub key: &'static str,
-    /// The package that lists its abilities, such as
-    /// `apc.jedi_knight.guardian.defense`.
-    pub package: &'static str,
-}
-
-/// What the player can pick in the options: the class's key, the packages its
-/// bar is read from, its disciplines, its basic attack, its interrupt, and
-/// its weapon.
+/// A loadout the player can fight with: a class and the advanced class it
+/// fights as. Everything else is read from the install's package names:
+/// `apc.<class>.base` is the class's shared package,
+/// `apc.<class>.<advanced>.base` the advanced class's, and every other
+/// `apc.<class>.<advanced>.<name>` package, except `utility` and the
+/// `_mods` path tiers, is one of its disciplines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClassKit {
     pub class: &'static str,
-    /// The class's shared package, `apc.<class>.base`. Its marked abilities
-    /// are the ones both advanced classes get.
-    pub base: &'static str,
-    /// The advanced class's base package, so the bar holds that advanced
-    /// class's weapon attacks. It is read after [`ClassKit::base`].
-    pub package: &'static str,
-    /// The advanced class's disciplines, in the order the options screen
-    /// offers them.
-    pub disciplines: &'static [Discipline],
+    /// The advanced class, by its install name. The Vanguard is
+    /// `specialist`.
+    pub advanced: &'static str,
+    /// The weapon it fights with. This is the one fact the packages do not
+    /// give, so it is set here.
     pub weapon: Weapon,
+}
+
+impl ClassKit {
+    /// The class's shared package. Its marked abilities are the ones both
+    /// advanced classes get.
+    pub fn base(self) -> String {
+        format!("apc.{}.base", self.class)
+    }
+
+    /// The advanced class's base package, read after [`ClassKit::base`].
+    pub fn package(self) -> String {
+        format!("apc.{}.{}.base", self.class, self.advanced)
+    }
+
+    /// The package a discipline's abilities are listed in.
+    pub fn discipline_package(self, key: &str) -> String {
+        format!("apc.{}.{}.{key}", self.class, self.advanced)
+    }
+
+    /// The advanced class's disciplines, in name order, from the package
+    /// names in `names` (all names, or those starting with
+    /// `apc.<class>.<advanced>.`).
+    pub fn disciplines(self, names: &[String]) -> Vec<String> {
+        let prefix = format!("apc.{}.{}.", self.class, self.advanced);
+        let mut out: Vec<String> = names
+            .iter()
+            .filter_map(|n| n.strip_prefix(&prefix))
+            .filter(|rest| {
+                !rest.contains('.')
+                    && !rest.ends_with("_mods")
+                    && *rest != "base"
+                    && *rest != "utility"
+            })
+            .map(str::to_string)
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
 }
 
 /// The weapon a loadout fights with.
@@ -175,58 +201,34 @@ pub struct ClassKit {
 pub enum Weapon {
     Lightsaber,
     BlasterRifle,
+    BlasterPistol,
 }
 
-/// The Guardian's disciplines, whose trade abilities join the bar.
-const JEDI_KNIGHT_DISCIPLINES: &[Discipline] = &[
-    Discipline {
-        key: "defense",
-        package: "apc.jedi_knight.guardian.defense",
-    },
-    Discipline {
-        key: "focus",
-        package: "apc.jedi_knight.guardian.focus",
-    },
-    Discipline {
-        key: "vigilance",
-        package: "apc.jedi_knight.guardian.vigilance",
-    },
-];
-
-/// The Vanguard's disciplines, which the install calls `specialist`.
-const TROOPER_DISCIPLINES: &[Discipline] = &[
-    Discipline {
-        key: "plasmatech",
-        package: "apc.trooper.specialist.plasmatech",
-    },
-    Discipline {
-        key: "shield_specialist",
-        package: "apc.trooper.specialist.shield_specialist",
-    },
-    Discipline {
-        key: "tactics",
-        package: "apc.trooper.specialist.tactics",
-    },
-];
-
-/// The two loadouts the options screen offers. The Jedi Knight fights as a
-/// Guardian with a lightsaber. The Trooper fights as a Vanguard, whose
-/// package is `specialist` in the install, because the Vanguard carries a
-/// blaster rifle where the Commando carries an assault cannon.
-pub const CLASS_KITS: [ClassKit; 2] = [
+/// The loadouts the options screen offers, in its order. Each class fights
+/// as the advanced class whose weapon OpenHero can show: the Guardian and
+/// the Juggernaut with one lightsaber, the Vanguard with a blaster rifle
+/// (the Commando carries an assault cannon), and the Powertech with one
+/// blaster pistol (the Mercenary carries two).
+pub const CLASS_KITS: [ClassKit; 4] = [
     ClassKit {
         class: "jedi_knight",
-        base: "apc.jedi_knight.base",
-        package: "apc.jedi_knight.guardian.base",
-        disciplines: JEDI_KNIGHT_DISCIPLINES,
+        advanced: "guardian",
         weapon: Weapon::Lightsaber,
     },
     ClassKit {
         class: "trooper",
-        base: "apc.trooper.base",
-        package: "apc.trooper.specialist.base",
-        disciplines: TROOPER_DISCIPLINES,
+        advanced: "specialist",
         weapon: Weapon::BlasterRifle,
+    },
+    ClassKit {
+        class: "sith_warrior",
+        advanced: "juggernaut",
+        weapon: Weapon::Lightsaber,
+    },
+    ClassKit {
+        class: "bounty_hunter",
+        advanced: "powertech",
+        weapon: Weapon::BlasterPistol,
     },
 ];
 
@@ -333,8 +335,9 @@ pub const BAR_DEFENSIVES: usize = 3;
 ///
 /// The class's shared package is read first, the advanced class's second and
 /// the discipline's third. An ability several list is kept once, at the level
-/// its marked entry gives. `discipline` names one of [`ClassKit::disciplines`]
-/// by key; `None` reads the class and advanced class packages only.
+/// its marked entry gives. `discipline` names one of the advanced class's
+/// disciplines (see [`ClassKit::disciplines`]); `None` reads the class and
+/// advanced class packages only.
 pub fn player_kit(
     source: &dyn PrototypeSource,
     tables: &Tables,
@@ -345,21 +348,17 @@ pub fn player_kit(
 ) -> Kit {
     let mut out = Kit::default();
     let mut packages = vec![];
-    for name in [kit.base, kit.package] {
-        match source.fields_by_name(name) {
+    for name in [kit.base(), kit.package()] {
+        match source.fields_by_name(&name) {
             Ok(fields) => packages.push(fields),
             Err(error) => out.problems.push(format!("{name}: {error}")),
         }
     }
     if let Some(key) = discipline {
-        match kit.disciplines.iter().find(|d| d.key == key) {
-            Some(found) => match source.fields_by_name(found.package) {
-                Ok(fields) => packages.push(fields),
-                Err(error) => out.problems.push(format!("{}: {error}", found.package)),
-            },
-            None => out
-                .problems
-                .push(format!("{} has no discipline `{key}`", kit.class)),
+        let name = kit.discipline_package(key);
+        match source.fields_by_name(&name) {
+            Ok(fields) => packages.push(fields),
+            Err(error) => out.problems.push(format!("{name}: {error}")),
         }
     }
     if packages.is_empty() {
@@ -653,16 +652,26 @@ mod tests {
     }
 
     #[test]
-    fn each_class_lists_its_disciplines_in_the_options_order() {
+    fn disciplines_come_from_the_package_names() {
+        let names: Vec<String> = [
+            "apc.jedi_knight.base",
+            "apc.jedi_knight.guardian.base",
+            "apc.jedi_knight.guardian.vigilance",
+            "apc.jedi_knight.guardian.defense",
+            "apc.jedi_knight.guardian.defense_mods",
+            "apc.jedi_knight.guardian.utility",
+            "apc.jedi_knight.guardian.focus",
+            "apc.jedi_knight.sentinel.combat",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         let knight = class_kit("jedi_knight");
-        let keys: Vec<&str> = knight.disciplines.iter().map(|d| d.key).collect();
-        assert_eq!(keys, vec!["defense", "focus", "vigilance"]);
+        assert_eq!(knight.disciplines(&names), vec!["defense", "focus", "vigilance"]);
+        assert_eq!(knight.package(), "apc.jedi_knight.guardian.base");
         assert_eq!(
-            knight.disciplines[0].package,
+            knight.discipline_package("defense"),
             "apc.jedi_knight.guardian.defense"
         );
-        let trooper = class_kit("trooper");
-        let keys: Vec<&str> = trooper.disciplines.iter().map(|d| d.key).collect();
-        assert_eq!(keys, vec!["plasmatech", "shield_specialist", "tactics"]);
     }
 }
