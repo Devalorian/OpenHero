@@ -26,6 +26,8 @@ pub enum Row {
     Discipline,
     /// Whether hair, skirts and robes move with physics or hold the pose.
     ClothPhysics,
+    /// Whether the player takes no damage in combat.
+    GodMode,
     /// Restart in the bounty hunter's ship interior (a test scene).
     TestArea,
     MouseSpeed,
@@ -53,6 +55,7 @@ pub const ROWS: &[Row] = &[
     Row::Loadout,
     Row::Discipline,
     Row::ClothPhysics,
+    Row::GodMode,
     Row::TestArea,
     Row::MouseSpeed,
     Row::StickSpeed,
@@ -126,6 +129,8 @@ pub struct Gameplay {
     pub discipline: usize,
     /// Hair, skirts and robes move with physics when this is on.
     pub cloth_physics: bool,
+    /// When true, the player cannot lose health or die in combat.
+    pub god_mode: bool,
 }
 
 impl Default for Gameplay {
@@ -134,6 +139,7 @@ impl Default for Gameplay {
             loadout: 0,
             discipline: 0,
             cloth_physics: true,
+            god_mode: false,
         }
     }
 }
@@ -164,10 +170,11 @@ impl Gameplay {
     /// One line per setting, for the `gameplay.txt` file.
     pub fn to_text(self) -> String {
         format!(
-            "loadout {}\ndiscipline {}\ncloth_physics {}\n",
+            "loadout {}\ndiscipline {}\ncloth_physics {}\ngod_mode {}\n",
             self.loadout_key(),
             self.discipline_key(),
-            u8::from(self.cloth_physics)
+            u8::from(self.cloth_physics),
+            u8::from(self.god_mode)
         )
     }
 
@@ -189,6 +196,7 @@ impl Gameplay {
                 }
                 "discipline" => discipline = Some(value.to_string()),
                 "cloth_physics" => out.cloth_physics = value == "1" || value == "true",
+                "god_mode" => out.god_mode = value == "1" || value == "true",
                 _ => {}
             }
         }
@@ -341,6 +349,8 @@ pub enum Outcome {
     LoadoutChanged,
     /// Hair and cloth physics was turned on or off.
     ClothChanged,
+    /// Player god mode was turned on or off.
+    GodModeChanged,
 }
 
 fn step(v: &mut f32, by: f32, lo: f32, hi: f32) {
@@ -418,6 +428,16 @@ impl Menu {
                 };
                 return Outcome::ClothChanged;
             }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::GodMode => {
+                self.gameplay.god_mode = !self.gameplay.god_mode;
+                self.dirty = true;
+                self.note = if self.gameplay.god_mode {
+                    "God mode on: the player takes no damage.".into()
+                } else {
+                    "God mode off: the player takes normal damage.".into()
+                };
+                return Outcome::GodModeChanged;
+            }
             Nav::Left | Nav::Right if ROWS[self.cursor] == Row::PlayerModel => {
                 if self.players.is_empty() {
                     self.note = "No test player models are loaded (they need an area).".into();
@@ -468,7 +488,8 @@ impl Menu {
                 | Row::SubtitlesAbove
                 | Row::SpeakerColour
                 | Row::Loadout
-                | Row::ClothPhysics => {
+                | Row::ClothPhysics
+                | Row::GodMode => {
                     return self.nav(Nav::Right, profiles);
                 }
                 Row::PlayerModel if !self.players.is_empty() => {
@@ -563,6 +584,10 @@ impl Menu {
                     } else {
                         "off"
                     }
+                ),
+                Row::GodMode => format!(
+                    "God mode (player)      < {} >",
+                    if self.gameplay.god_mode { "on" } else { "off" }
                 ),
                 Row::TestArea => "Test area              < Bounty Hunter ship (restart) >".into(),
                 Row::MouseSpeed => format!(
@@ -720,6 +745,7 @@ mod tests {
             loadout: 1,
             discipline: 2,
             cloth_physics: false,
+            god_mode: true,
         };
         assert_eq!(Gameplay::from_text(&saved.to_text()), saved);
         assert_eq!(saved.loadout_key(), "trooper");
@@ -745,6 +771,9 @@ mod tests {
         menu.cursor = ROWS.iter().position(|r| *r == Row::ClothPhysics).unwrap();
         assert_eq!(menu.nav(Nav::Select, &mut p), Outcome::ClothChanged);
         assert!(!menu.gameplay.cloth_physics);
+        menu.cursor = ROWS.iter().position(|r| *r == Row::GodMode).unwrap();
+        assert_eq!(menu.nav(Nav::Select, &mut p), Outcome::GodModeChanged);
+        assert!(menu.gameplay.god_mode);
         assert!(menu.dirty);
     }
 

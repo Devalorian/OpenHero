@@ -700,6 +700,9 @@ fn load_gameplay() -> input::options::Gameplay {
     if let Ok(v) = std::env::var("OPENHERO_CLOTH_PHYSICS") {
         gameplay.cloth_physics = v != "0" && !v.eq_ignore_ascii_case("false");
     }
+    if let Ok(v) = std::env::var("OPENHERO_GOD_MODE") {
+        gameplay.god_mode = v == "1" || v.eq_ignore_ascii_case("true");
+    }
     if let Ok(v) = std::env::var("OPENHERO_LOADOUT")
         && let Some(i) = input::options::LOADOUTS.iter().position(|(k, _)| *k == v)
     {
@@ -3465,6 +3468,15 @@ fn menu_input(
             }
             // The cloth step reads the setting from the menu every frame.
             Outcome::ClothChanged => {}
+            Outcome::GodModeChanged => {
+                let god = g.menu.gameplay.god_mode;
+                if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
+                    me.god_mode = god;
+                    if god {
+                        me.hp = me.max_hp;
+                    }
+                }
+            }
             Outcome::LoadoutChanged => {
                 let loadout = g.menu.gameplay.loadout_key();
                 g.log.push(format!("loadout: {loadout}"));
@@ -3980,6 +3992,10 @@ fn step(
         .iter()
         .any(|u| u.hostile && u.alive() && u.target == Some(PLAYER));
     if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
+        me.god_mode = g.menu.gameplay.god_mode;
+        if me.god_mode && me.hp < me.max_hp {
+            me.hp = me.max_hp;
+        }
         me.speed = if g.sprinting && !in_combat {
             sim::SPRINT_SPEED
         } else {

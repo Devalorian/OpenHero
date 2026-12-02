@@ -191,6 +191,8 @@ pub struct Unit {
     pub brain: Option<ai::Brain>,
     /// Accuracy, defence, criticals, shields, armour (`resolve`).
     pub stats: Stats,
+    /// When true, the unit cannot lose health or die from incoming hits.
+    pub god_mode: bool,
 }
 
 impl Unit {
@@ -219,6 +221,7 @@ impl Unit {
             gcd_until: 0,
             resource: Pool::new(0, 10_000, 0, 0),
             caster: Caster::new(id.0),
+            god_mode: false,
         }
     }
     pub fn alive(&self) -> bool {
@@ -824,7 +827,9 @@ impl World {
             amount = amount * BLOCKED_PERCENT / 100;
         }
         let tu = self.unit_mut(t).unwrap();
-        tu.hp = (tu.hp - amount).max(0);
+        if !tu.god_mode {
+            tu.hp = (tu.hp - amount).max(0);
+        }
         let died = !tu.alive();
         if died {
             tu.blocking = false;

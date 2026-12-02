@@ -886,3 +886,20 @@ fn a_brain_skips_an_ability_whose_chance_fails() {
     assert!(!used.is_empty());
     assert!(used.iter().all(|a| *a == ability("t.builder")));
 }
+
+#[test]
+fn a_unit_with_god_mode_takes_no_damage() {
+    let mut w = world();
+    w.unit_mut(FOE).unwrap().position = [200, 0, 0];
+    w.unit_mut(ME).unwrap().god_mode = true;
+    let start_hp = w.unit(ME).unwrap().hp;
+    w.step(&[(
+        FOE,
+        Intent::Use {
+            ability: ability("t.big"),
+            aim: Aim::Target(ME),
+        },
+    )]);
+    assert_eq!(w.unit(ME).unwrap().hp, start_hp);
+    assert!(w.unit(ME).unwrap().alive());
+}
