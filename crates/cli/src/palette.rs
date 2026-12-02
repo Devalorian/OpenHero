@@ -774,11 +774,11 @@ resources/art/x.mat
   mask channels, min/mean/max: r 0/0/0, g 255/255/255, b 0/0/0, a 255/255/255
   palette 1 covers 0 texels (0.0%)
   palette 2 covers 4 texels (100.0%)
-  mean hue of the covered texels: 0° -> 180°
-    (0,0) mask [0, 255, 0, 255] rgb [255, 0, 0] -> [0, 255, 255]
-    (1,0) mask [0, 255, 0, 255] rgb [255, 0, 0] -> [0, 255, 255]
-    (0,1) mask [0, 255, 0, 255] rgb [255, 0, 0] -> [0, 255, 255]
-    (1,1) mask [0, 255, 0, 255] rgb [255, 0, 0] -> [0, 255, 255]
+  mean hue of the covered texels: 0° -> 0°
+    (0,0) mask [0, 255, 0, 255] rgb [255, 0, 0] -> [180, 180, 180]
+    (1,0) mask [0, 255, 0, 255] rgb [255, 0, 0] -> [180, 180, 180]
+    (0,1) mask [0, 255, 0, 255] rgb [255, 0, 0] -> [180, 180, 180]
+    (1,1) mask [0, 255, 0, 255] rgb [255, 0, 0] -> [180, 180, 180]
   to look at: mask covers every texel
   [verify] the palette's neutral numbers are read from KJK's field names; the mask's red and green, the palette choice, and the palette map's uv and level of detail are read from the game's own SkinB pixel shader in shaders.bin.";
 
@@ -840,7 +840,7 @@ resources/art/x.mat
     /// verify line.
     const AREA_REPORT: &str = "\
 4611686051284476033: 1 materials placed, 1 recolourable, 2 not
-resources/art/x.mat  Garment  mask 1x1  covers 0%/100%  hue 0° -> 180°  [mask covers every texel]
+resources/art/x.mat  Garment  mask 1x1  covers 0%/100%  hue 0° -> 0°  [mask covers every texel]
 
 1 to look at:
   resources/art/x.mat  mask covers every texel

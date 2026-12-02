@@ -460,10 +460,18 @@ fail as a named missing file in the run's log, never as a wrong texture.
 
 Normal maps and palette hues are done in the viewer: the packed rotation
 map is unpacked to tangent-space RGB (`dds::unpacked_normal`), and a
-recolourable material's diffuse is shifted by its palette where its mask
-says (`swtor_world::palette`). Both are [verify] — the packed channels
-and the palette's offset semantics come from KJK's field names, not from a
-decoded shader — and neither has been looked at against real art yet:
+recolourable material's diffuse takes the colour its palette map's numbers
+give under its palette, where its mask says (`swtor_world::palette`). The
+packed rotation channels are still [verify], read from KJK's field names. A
+palette map's channels are not: the community's HeroEngine shader graphs for
+Blender (`OpenHero_Reference/blender shaders`, the `HuePixel` and
+`ManipulateHSL` groups) and `SkinB` in `shaders.bin` give occlusion in red,
+hue in green, saturation in blue and lightness in alpha, and the steps a
+palette's hue, saturation, brightness and contrast move them by. The
+saturation step was checked against the install: the representative colour
+each garment dye file stores is matched far better by that step than by the
+other ways of applying a saturation tried. None of it has been looked at
+against real art yet:
 `tor palette <mat>` prints the numbers, the mask and the resulting hue so
 they can be, and says so itself; `tor palette --area <id>` does it for every
 recolourable material an area places, and `tor palette --areas` for every area
