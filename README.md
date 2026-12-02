@@ -549,7 +549,7 @@ appearance. The record reader that will wear it at run time is still to come
 | `play` | intents, classic and action cameras, tab and reticle targeting, hold-to-attack, one-button rotation |
 | `sim` | the deterministic world: abilities, global cooldown, casts, cooldowns, resources, buffs |
 | `swtor_world` | the install's own world without a window: spawners, appearances, materials and palettes, areas, conversations, model math — shared by `tor` and the viewer |
-| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `gom`, `area`, `lights`, `materials`, `occlusion`, `spawners`, `arena`, `walk`, `terrain`, `coverage`, `outfit`, `palette`, `dds`, `ability`, `combat`, `companions`, `motions`, `clip`, `probe`, `cnv`, `face`, `str`, `scan` |
+| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `gom`, `area`, `lights`, `materials`, `occlusion`, `spawners`, `arena`, `walk`, `terrain`, `coverage`, `outfit`, `palette`, `dds`, `ui`, `gfx`, `ability`, `combat`, `companions`, `motions`, `clip`, `probe`, `cnv`, `face`, `str`, `scan` |
 | `viewer` | what the window is built from (Bevy): device names, sim space in Bevy's, models, materials, looks, the options screen, the tuning files |
 | `viewer_lighting` | room lighting: a room's lighting profile as Bevy lights, eased between rooms, lamp shadows, the rim light and the sky scene |
 | `viewer_music` | area music: zone playlists, cutscene music cues and the quieter music during a conversation |
