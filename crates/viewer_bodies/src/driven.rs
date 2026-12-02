@@ -344,6 +344,49 @@ pub fn stow_socket(weapon: Weapon, off_hand: bool) -> Option<&'static str> {
     })
 }
 
+/// The name shared by a basic attack's numbered variants, when `name` is
+/// one: a plain swing (`cb_saber_attack_right_3`) or a plain shot
+/// (`cb_rifle_fire_2`). The game holds 8 saber swings and 3 rifle shots.
+/// Special moves (`cb_saber_sp2_attack_right_12`) are each their own move,
+/// so they give nothing.
+pub fn variant_family(name: &str) -> Option<&str> {
+    let (stem, number) = name.rsplit_once('_')?;
+    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let rest = stem.strip_prefix("cb_")?;
+    let (weapon, kind) = rest.split_once('_')?;
+    let plain = matches!(kind, "attack_right" | "fire");
+    (plain && !weapon.is_empty()).then_some(&name[..stem.len() + 1])
+}
+
+/// Swaps a basic attack's clip for one of its variants at random, never the
+/// one played last, the way the game cycles its basic swings. Any other
+/// clip is kept.
+fn vary(
+    name: String,
+    length: f32,
+    lengths: &mut impl FnMut(&str) -> Option<f32>,
+    seed: &mut u32,
+    last: &mut Option<String>,
+) -> (String, f32) {
+    let Some(family) = variant_family(&name) else {
+        return (name, length);
+    };
+    let variants: Vec<(String, f32)> = (1..=12)
+        .map(|n| format!("{family}{n}"))
+        .filter(|n| Some(n) != last.as_ref())
+        .filter_map(|n| lengths(&n).map(|l| (n, l)))
+        .collect();
+    if variants.is_empty() {
+        return (name, length);
+    }
+    *seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+    let pick = variants[((*seed >> 16) as usize) % variants.len()].clone();
+    *last = Some(pick.0.clone());
+    pick
+}
+
 /// The names the later clips of a set may have, after `first`. A start
 /// is followed by its middle part (`mid` or `loop`) and then its end, and a
 /// middle part by its end. Each inner list holds the names to try for one
@@ -392,6 +435,15 @@ mod tests {
         assert_eq!(later_parts("cb_saber_throw_loop"), vec![vec!["cb_saber_throw_end".to_string()]]);
         assert!(later_parts("cb_saber_hilt_strike").is_empty());
         assert!(later_parts("cb_saber_startle").is_empty());
+    }
+
+    #[test]
+    fn only_plain_swings_and_shots_have_variants() {
+        assert_eq!(variant_family("cb_saber_attack_right_3"), Some("cb_saber_attack_right_"));
+        assert_eq!(variant_family("cb_rifle_fire_1"), Some("cb_rifle_fire_"));
+        assert_eq!(variant_family("cb_saber_sp2_attack_right_12"), None);
+        assert_eq!(variant_family("cb_rifle_fire_big_1"), None);
+        assert_eq!(variant_family("cb_saber_hilt_strike"), None);
     }
 
     #[test]
@@ -445,6 +497,8 @@ pub struct Driven {
     seed: u32,
     /// The sim id the body stands for, for the log.
     id: u32,
+    /// The basic attack variant played last, so the next one differs.
+    last_variant: Option<String>,
     /// The last line `OPENHERO_DRIVER_LOG=1` printed for this body.
     logged: Option<String>,
 }
@@ -473,6 +527,7 @@ impl Driven {
             pose: None,
             seed,
             id: seed,
+            last_variant: None,
             logged: None,
         }
     }
@@ -501,6 +556,13 @@ impl Driven {
             {
                 // The ability's own clip, from its effect scripts. A clip
                 // that is the start of a set plays its middle and end after.
+                let (name, length) = vary(
+                    name,
+                    length,
+                    &mut lengths,
+                    &mut self.seed,
+                    &mut self.last_variant,
+                );
                 let mut clip = ActionClip::once(&name, length);
                 clip.full_body = full_body;
                 clip.locked = full_body;
@@ -529,6 +591,13 @@ impl Driven {
                 let Some(length) = lengths(&name) else {
                     return;
                 };
+                let (name, length) = vary(
+                    name,
+                    length,
+                    &mut lengths,
+                    &mut self.seed,
+                    &mut self.last_variant,
+                );
                 let mut clip = ActionClip::once(&name, length);
                 clip.full_body = full_body;
                 clip.locked = full_body;

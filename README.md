@@ -227,6 +227,18 @@ clip never plays on a rifle. `tor plays <ability>` lists an ability's actions
 and what each one asks for, and `tor clips --list <text>` searches the clip
 names.
 
+An ability whose clip comes in parts plays them in a row. Saber Throw plays
+its start, loop and end clips, and Blade Barrage its start, middle and end.
+A basic swing or shot picks one of its numbered variants at random each
+time, and never the one it played last. The game holds 8 basic saber
+swings (`cb_saber_attack_right_1` to `_8`) and 3 rifle shots
+(`cb_rifle_fire_1` to `_3`). Special moves such as
+`cb_saber_sp2_attack_right_12` are each their own move and do not vary.
+
+The practice foes stand in pairs, and both foes in a pair join the fight
+together. The pairs stand about 15 metres apart where the floor has room,
+so the player can take one pair at a time.
+
 The practice foes fight as real enemy records: a Sith Warrior and a Jedi
 Knight from the Foundry flashpoint up close, and a Foundry trooper at range.
 Each uses its own record's abilities, and its health follows its rank. The
