@@ -344,9 +344,62 @@ pub fn stow_socket(weapon: Weapon, off_hand: bool) -> Option<&'static str> {
     })
 }
 
+/// The names the later clips of a set may have, after `first`. A start
+/// is followed by its middle part (`mid` or `loop`) and then its end, and a
+/// middle part by its end. Each inner list holds the names to try for one
+/// part, in order. `cb_saber_blade_barrage_start_01` gives
+/// `[[..._mid_01, ..._loop_01], [..._end_01]]`. A name that is no part of a
+/// set gives nothing.
+pub fn later_parts(first: &str) -> Vec<Vec<String>> {
+    for token in ["start", "mid", "loop"] {
+        let marker = format!("_{token}");
+        let Some(at) = first.rfind(&marker) else {
+            continue;
+        };
+        let (head, tail) = (&first[..at], &first[at + marker.len()..]);
+        // The token must end there, or be followed by its number.
+        if !(tail.is_empty() || tail.starts_with('_')) {
+            continue;
+        }
+        let name = |part: &str| format!("{head}_{part}{tail}");
+        let end = vec![name("end")];
+        return if token == "start" {
+            vec![vec![name("mid"), name("loop")], end]
+        } else {
+            vec![end]
+        };
+    }
+    vec![]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_clip_names_its_middle_and_end() {
+        assert_eq!(
+            later_parts("cb_saber_blade_barrage_start_01"),
+            vec![
+                vec![
+                    "cb_saber_blade_barrage_mid_01".to_string(),
+                    "cb_saber_blade_barrage_loop_01".to_string()
+                ],
+                vec!["cb_saber_blade_barrage_end_01".to_string()],
+            ]
+        );
+        assert_eq!(later_parts("cb_saber_throw_start")[1], vec!["cb_saber_throw_end".to_string()]);
+        assert_eq!(later_parts("cb_saber_throw_loop"), vec![vec!["cb_saber_throw_end".to_string()]]);
+        assert!(later_parts("cb_saber_hilt_strike").is_empty());
+        assert!(later_parts("cb_saber_startle").is_empty());
+    }
+
+    #[test]
+    fn a_clip_fits_its_weapon_or_names_none() {
+        assert!(clip_fits("cb_saber_force_sweep", Weapon::Saber));
+        assert!(!clip_fits("cb_rifle_fire_1", Weapon::Saber));
+        assert!(clip_fits("fp_force_push_1", Weapon::Rifle));
+    }
 
     #[test]
     fn a_weapons_kind_comes_from_its_model_name() {
@@ -446,10 +499,15 @@ impl Driven {
                 if let Some((name, full_body, length)) =
                     pick_clip(&ability_clips(id), self.driver.weapon, &mut lengths) =>
             {
-                // The ability's own clip, from its effect scripts.
+                // The ability's own clip, from its effect scripts. A clip
+                // that is the start of a set plays its middle and end after.
                 let mut clip = ActionClip::once(&name, length);
                 clip.full_body = full_body;
                 clip.locked = full_body;
+                clip.then = later_parts(&name)
+                    .into_iter()
+                    .filter_map(|part| part.into_iter().find_map(|n| lengths(&n).map(|l| (n, l))))
+                    .collect();
                 Request::Action(clip)
             }
             Ask::Ability(id) => {

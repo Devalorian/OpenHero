@@ -1110,10 +1110,12 @@ clip, and a body plays the first clip its own animation folder holds that
 fits its weapon.
 
 Open: the other advanced classes, experience and level, training, and the
-effects beyond damage that remain (buffs and heals). A multi-part clip plays
-only its first part. The tests written for the stuns, slows, chances and
-energy have not been run, and nobody has seen the ability animations in a
-window, which is why the bar stays short of half.
+effects beyond damage that remain (buffs and heals). An ability whose clip
+comes in parts, such as Saber Throw or Blade Barrage, plays its start, its
+middle and its end in a row, but the middle part plays once rather than for
+the length of the channel. The tests for the stuns, slows, chances and
+energy pass. Nobody has seen the ability animations in a window yet, which
+is why the bar stays short of half.
 
 **Two areas and the way between them.** Nothing is built. The area reader
 assembles any area by id, and the viewer leaves and starts itself again
