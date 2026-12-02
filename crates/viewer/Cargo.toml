@@ -23,6 +23,7 @@ swtor_prep.workspace = true
 tor_vfs.workspace = true
 fmt_swtor.workspace = true
 swtor_world.workspace = true
+tuning.workspace = true
 flash_hud = { path = "../flash_hud", optional = true }
 
 [features]

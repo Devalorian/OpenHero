@@ -190,6 +190,8 @@ fn main() {
     .add_plugins(viewer::display::DisplayPlugin)
     .add_plugins(viewer::colorcube::ColorCubePlugin)
     .add_plugins(viewer::eye::EyePlugin)
+    .add_plugins(viewer::tune::TuningPlugin)
+    .add_systems(Update, retune_lights)
     .add_systems(Startup, viewer::crash::refuse_software_adapter)
     .add_systems(Update, update_crash_breadcrumbs)
     // Bevy packs every shadow-casting SpotLight into layers of the
@@ -834,9 +836,6 @@ struct Npc {
 #[derive(Component)]
 struct AreaNpc;
 
-/// How close the player must be to an NPC to interact, in centimetres.
-const INTERACT_REACH: i64 = 400;
-
 /// Default dressed player character when `OPENHERO_PLAYER` is not set and
 /// the character creator has not saved a character yet.
 const DEFAULT_PLAYER_MODEL: &str = "npc.companion.sith_warrior.vette";
@@ -976,11 +975,13 @@ fn music_enabled() -> bool {
     !std::env::var("OPENHERO_MUSIC").is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off"))
 }
 
+/// The music volume: `OPENHERO_MUSIC_VOLUME` when it is set, else the
+/// `volume` in `data/tuning/music.txt`.
 fn music_base_volume() -> f32 {
     std::env::var("OPENHERO_MUSIC_VOLUME")
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
-        .unwrap_or(0.35)
+        .unwrap_or_else(|| viewer::tune::Music::current().volume)
         .clamp(0.0, 1.0)
 }
 
@@ -1021,9 +1022,6 @@ struct VoiceState {
     /// The node whose audio has finished since the last check.
     finished: Option<i64>,
 }
-
-/// How long a line with no audio is given before the conversation moves on.
-const UNVOICED_LINE_SECONDS: f32 = 2.0;
 
 struct Talk {
     walk: viewer::talk::Walk,
@@ -1528,6 +1526,8 @@ fn load_area_play(
         zones.push(LoadedZone {
             zone,
             room: built,
+            ramp: z_ramp.clone(),
+            lamps: here,
             environment: z_env,
             color_cube: z_lut,
         });
@@ -1648,6 +1648,10 @@ fn cube_image(size: u32, faces: Vec<u8>) -> Image {
 struct LoadedZone {
     zone: swtor_world::lighting::RoomZone,
     room: RoomLight,
+    /// The ramp and the lamps the room was lit from, kept so its lights can
+    /// be worked out again when the tuning changes.
+    ramp: Option<Vec<[f32; 3]>>,
+    lamps: Vec<swtor_world::lighting::Lamp>,
     environment: Option<(Handle<Image>, f32)>,
     color_cube: Option<Handle<Image>>,
 }
@@ -3430,8 +3434,18 @@ fn dress_player(
         }
     };
     dress_player_as(
-        commands, game, install, catalog, sets, clip_names, library, meshes, materials, images,
-        name, &appearance,
+        commands,
+        game,
+        install,
+        catalog,
+        sets,
+        clip_names,
+        library,
+        meshes,
+        materials,
+        images,
+        name,
+        &appearance,
     )
 }
 
@@ -3648,14 +3662,10 @@ fn dress_env_player(
         }
         // The player's own character, once the creator has saved one;
         // until then the default test model.
-        Err(_) => Some(
-            character_file()
-                .filter(|path| path.is_file())
-                .map_or_else(
-                    || DEFAULT_PLAYER_MODEL.to_string(),
-                    |path| format!("{LOOK_PREFIX}{}", path.display()),
-                ),
-        ),
+        Err(_) => Some(character_file().filter(|path| path.is_file()).map_or_else(
+            || DEFAULT_PLAYER_MODEL.to_string(),
+            |path| format!("{LOOK_PREFIX}{}", path.display()),
+        )),
     };
     // `OPENHERO_PLAYER=character` asks for the saved character by name.
     let from_env = from_env.map(|name| {
@@ -4403,18 +4413,8 @@ impl AnimationSet {
     }
 }
 
-/// Crossfade duration (seconds) between consecutive cutscene gestures.
-const GESTURE_CROSSFADE_SECS: f32 = 0.4;
-/// How long a finished gesture holds its last frame before releasing, so a
-/// follow-up gesture on the next dialogue line can take over from it
-/// directly instead of passing through the idle pose.
-const GESTURE_HOLD_SECS: f32 = 1.0;
-/// How long a finished, held gesture takes to release back to the base pose.
-const GESTURE_RELEASE_SECS: f32 = 0.7;
-/// How long a frozen snapshot of the previous pose takes to fade out after a
-/// hard transition (a third gesture during a crossfade, a posture swap or the
-/// end of the cutscene).
-const POSE_SNAPSHOT_SECS: f32 = 0.35;
+// The gesture timings (crossfade, hold, release and the pose snapshot's fade)
+// are in `data/tuning/animation.txt` (`viewer::tune::Animation`).
 
 /// One cutscene animation clip playing on top of a body's base pose.
 struct ActiveGesture {
@@ -4558,9 +4558,10 @@ impl CutsceneAnim {
 
     /// Advances playheads and blend weights by `dt` seconds.
     fn step(&mut self, dt: f32) {
-        let rate = 1.0 / GESTURE_CROSSFADE_SECS;
+        let tune = viewer::tune::Animation::current();
+        let rate = 1.0 / tune.gesture_crossfade.max(0.01);
         if let Some((_, w)) = &mut self.snapshot {
-            *w -= dt / POSE_SNAPSHOT_SECS;
+            *w -= dt / tune.pose_snapshot.max(0.01);
             if *w <= 1e-4 {
                 self.snapshot = None;
             }
@@ -4591,7 +4592,7 @@ impl CutsceneAnim {
                 gesture.weight = (gesture.weight + dt * rate).min(1.0);
             } else {
                 gesture.time += dt;
-                if !self.queue.is_empty() && gesture.time >= (len - GESTURE_CROSSFADE_SECS).max(0.0)
+                if !self.queue.is_empty() && gesture.time >= (len - tune.gesture_crossfade).max(0.0)
                 {
                     promote_next = true;
                 }
@@ -4601,8 +4602,8 @@ impl CutsceneAnim {
                     if !promote_next {
                         gesture.held += dt;
                     }
-                    if gesture.held > GESTURE_HOLD_SECS {
-                        gesture.weight -= dt / GESTURE_RELEASE_SECS;
+                    if gesture.held > tune.gesture_hold {
+                        gesture.weight -= dt / tune.gesture_release.max(0.01);
                         released = gesture.weight <= 1e-4;
                     }
                 } else {
@@ -4886,11 +4887,8 @@ fn load_face_line(
     });
 }
 
-/// Pose every skinned piece of a look at the clip clock's own time. The bones
-/// are worked out once a frame and shared, because every piece of a body
-/// hangs from the same skeleton.
-/// How far the chest can turn from the body's facing, in radians.
-const AIM_LIMIT: f32 = std::f32::consts::PI / 3.0;
+// How far the chest turns to aim is `aim_limit_degrees` in
+// `data/tuning/animation.txt`.
 
 /// The spine bones the aim twist is shared between, with each one's share of
 /// the turn. The pelvis and the legs are left alone, which is what lets the
@@ -4924,7 +4922,10 @@ fn forced_aim() -> Option<f32> {
 fn aim_offset(want: f32, facing: f32) -> f32 {
     use std::f32::consts::{PI, TAU};
     let off = (want - facing + PI).rem_euclid(TAU) - PI;
-    -off.clamp(-AIM_LIMIT, AIM_LIMIT)
+    let limit = viewer::tune::Animation::current()
+        .aim_limit_degrees
+        .to_radians();
+    -off.clamp(-limit, limit)
 }
 
 /// The yaw the player's chest wants, relative to the direction the body
@@ -5298,6 +5299,9 @@ fn attach_drivers(
     }
 }
 
+/// Pose every skinned piece of a look at the clip clock's own time. The bones
+/// are worked out once a frame and shared, because every piece of a body
+/// hangs from the same skeleton.
 #[allow(clippy::too_many_arguments)]
 fn animate_skinned_bodies(
     time: Res<Time>,
@@ -6355,7 +6359,8 @@ mod gait_tests {
             (g.weight - 1.0).abs() < 1e-4,
             "held gesture must keep full weight"
         );
-        for _ in 0..((GESTURE_HOLD_SECS + GESTURE_RELEASE_SECS) / 0.05) as usize + 2 {
+        let tune = viewer::tune::Animation::default();
+        for _ in 0..((tune.gesture_hold + tune.gesture_release) / 0.05) as usize + 2 {
             anim.step(0.05);
         }
         assert!(anim.gesture.is_none());
@@ -6540,6 +6545,7 @@ fn spin(time: Res<Time>, mut shown: Query<&mut Transform, With<Spin>>) {
 }
 
 fn setup(
+    tune: Res<Tuned<Lighting>>,
     mut commands: Commands,
     game: Res<Game>,
     area_play: Option<Res<AreaPlay>>,
@@ -6585,7 +6591,7 @@ fn setup(
                     .as_ref()
                     .is_some_and(|lighting| lighting.environment.is_some())
                 {
-                    room.brightness * ENVIRONMENT_AMBIENT
+                    room.brightness * tune.environment_ambient
                 } else {
                     room.brightness
                 },
@@ -6593,7 +6599,7 @@ fn setup(
         },
         None => AmbientLight {
             color: Color::srgb(0.92, 0.95, 1.0),
-            brightness: ARENA_AMBIENT * light_scale(),
+            brightness: tune.arena_ambient * light_scale(),
             ..default()
         },
     };
@@ -6632,7 +6638,7 @@ fn setup(
                 z_slices: 24,
                 z_config: ClusterZConfig {
                     first_slice_depth: 1.0,
-                    far_z_mode: ClusterFarZMode::Constant(CLUSTER_FAR),
+                    far_z_mode: ClusterFarZMode::Constant(tune.cluster_far),
                 },
                 dynamic_resizing: false,
             },
@@ -6643,7 +6649,7 @@ fn setup(
         .id();
     if bloom_scale > 0.01 {
         commands.entity(camera).insert(Bloom {
-            intensity: (0.14 * bloom_scale).clamp(0.0, 0.45),
+            intensity: (tune.bloom * bloom_scale).clamp(0.0, tune.bloom_max),
             low_frequency_boost: 0.65,
             low_frequency_boost_curvature: 0.9,
             high_pass_frequency: 1.0,
@@ -6692,7 +6698,7 @@ fn setup(
             .entity(camera)
             .insert(bevy::light::GeneratedEnvironmentMapLight {
                 environment_map: environment,
-                intensity: ENVIRONMENT_LIGHT
+                intensity: tune.environment_light
                     * environment_share(&lighting.as_ref().unwrap().lighting)
                     * environment_light()
                     / mean.max(0.0001),
@@ -6758,7 +6764,7 @@ fn setup(
             commands.spawn((
                 DirectionalLight {
                     color: Color::srgb(0.85, 0.92, 1.0),
-                    illuminance: CHARACTER_RIM_LIGHT * rim_strength * light_scale(),
+                    illuminance: tune.character_rim_light * rim_strength * light_scale(),
                     shadow_maps_enabled: false,
                     ..default()
                 },
@@ -6769,11 +6775,12 @@ fn setup(
         None => {
             commands.spawn((
                 DirectionalLight {
-                    illuminance: ARENA_SUN * light_scale(),
+                    illuminance: tune.arena_sun * light_scale(),
                     shadow_maps_enabled: true,
                     ..default()
                 },
                 Transform::from_xyz(4.0, 10.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
+                ArenaSun,
             ));
         }
     }
@@ -6791,14 +6798,14 @@ fn setup(
             commands.spawn((
                 SpotLight {
                     color: Color::srgb(lamp.colour[0], lamp.colour[1], lamp.colour[2]),
-                    intensity: LAMP_LUMENS * lamp.intensity * reach_scale * lamp_light(),
+                    intensity: tune.lamp_lumens * lamp.intensity * reach_scale * lamp_light(),
                     range: lamp.range,
                     // A wide, soft cone: the game's lamps are volume lights that
                     // fill a room rather than spotlights cutting a circle on
                     // the deck. The inner angle keeps the cone's edge from
                     // showing as a ring on the floor.
-                    inner_angle: LAMP_INNER_ANGLE,
-                    outer_angle: LAMP_OUTER_ANGLE,
+                    inner_angle: tune.lamp_inner_angle,
+                    outer_angle: tune.lamp_outer_angle,
                     radius: 0.15,
                     // A lamp without shadows shines through the bulkhead behind
                     // it and lights the next room, which the game's baked
@@ -6809,7 +6816,9 @@ fn setup(
                     ..default()
                 },
                 Transform::from_translation(Vec3::from(lamp.position)).with_rotation(turn),
-                RoomLamp,
+                RoomLamp {
+                    strength: lamp.intensity * reach_scale,
+                },
             ));
         }
     }
@@ -6925,76 +6934,55 @@ fn setup(
     ));
 }
 
-/// Physical light levels calibrated for Bevy's default camera exposure
-/// (`EV100 = 9.7`, where 1,000 lux on a white perpendicular surface produces
-/// roughly 0.32 linear brightness).
-const KEY_LIGHT: f32 = 1_800.0;
-const FILL_LIGHT: f32 = 550.0;
-const RIM_LIGHT: f32 = 350.0;
-/// A `textured` room has no sun, because the game shades it from its baked
-/// illumination ramp and placed lamps. Gentle upper and lower ramp lights keep
-/// geometry readable without blowing out horizontal floors or drowning out the
-/// room's placed lamps.
-const RAMP_HIGH_LIGHT: f32 = 250.0;
-/// The light a room's placed lamps put into it, per unit of their mean
-/// strength. It sits under the ramp's ceiling light so a room reads as lit
-/// from its fixtures without losing the profile's shape.
-const LAMP_ROOM_FILL: f32 = 420.0;
-const RAMP_LOW_LIGHT: f32 = 110.0;
-/// Base flat ambient fill (cd/m²) when a room has no environment cubemap.
-const AMBIENT_FILL: f32 = 110.0;
-/// Subtle camera-relative rim light (lux) multiplied by `rimlight_intensity`.
-const CHARACTER_RIM_LIGHT: f32 = 160.0;
-/// The practice arena has no profile of its own, so it keeps a sun.
-const ARENA_SUN: f32 = 2_400.0;
-const ARENA_AMBIENT: f32 = 260.0;
+/// The light levels a room's profile is turned into are in
+/// `data/tuning/lighting.txt` (`viewer::tune::Lighting`), so they can be
+/// changed while the viewer runs.
+use viewer::tune::{Lighting, Tunable, Tuned};
 
-/// A placed lamp, so the viewer can decide which ones cast shadows.
+/// A placed lamp, so the viewer can decide which ones cast shadows. The
+/// strength is the lamp's own, scaled by its reach, before the tuned lumens
+/// multiply it, so a change to the lumens can be applied to lamps already
+/// placed.
 #[derive(Component)]
-struct RoomLamp;
+struct RoomLamp {
+    strength: f32,
+}
 
-/// How many placed lamps near the camera cast shadows. Each one adds a layer to
-/// Bevy's shadow map texture array (`DirectionalLightShadowMap` at 1024 px =
-/// 4 MB per layer) and is redrawn every frame. Twelve covers the active room's
-/// nearby fixtures while keeping peak shadow-map VRAM under 64 MB during room
-/// transitions.
-const LAMP_SHADOWS_NEAR: usize = 12;
+/// The practice arena's sun, so a change to its tuned strength reaches it.
+#[derive(Component)]
+struct ArenaSun;
 
-/// How near a lamp must be to the camera to be considered for shadows, in
-/// metres. A lamp further off lights its own room, which the player is not in.
-const LAMP_SHADOW_REACH: f32 = 30.0;
-
-/// How far the camera's light clusters reach, in metres. The ship is about 100
-/// metres long and its lamps reach at most 45, so this holds every lamp that
-/// can be seen from inside an area without reaching the 10 km view distance.
-const CLUSTER_FAR: f32 = 250.0;
-
-/// How many lumens one unit of a standard room lamp's strength gives at an
-/// 8-metre reference reach. The figure is large next to a real light bulb
-/// because a room's other fill is small by comparison: the game bakes a room's
-/// light from its lamps, so at a few thousand lumens a lamp only warms the
-/// ceiling above its own fixture and the deck stays dark. This level was set
-/// against the game's own ship footage.
-const LAMP_LUMENS: f32 = 900_000.0;
-/// The cone a placed lamp lights, in radians from its own axis. The edge is
-/// soft, because an inner angle close to the outer one draws a ring on the deck
-/// at the cone's rim. It is not as wide as a first pass made it: light spilling
-/// sideways off a fixture lifts the walls it crosses, and the game's walls sit
-/// in shadow with the glow kept to the lamps.
-const LAMP_INNER_ANGLE: f32 = 0.72;
-const LAMP_OUTER_ANGLE: f32 = 1.15;
-/// Diffuse and specular strength of the room's environment cubemap in Bevy
-/// exposure units. Normalized by the cubemap's mean linear radiance so dim
-/// interior cubemaps still deliver authentic reflections and fill.
-const ENVIRONMENT_LIGHT: f32 = 300.0;
-/// How much of an interior room's own cubemap lights it. The game bakes a
-/// room's light from its ceiling fixtures, and indoors the cubemap is mostly a
-/// reflection probe: at full strength the walls read twenty levels brighter than
-/// the game's own footage, because a room does not have a sky in it.
-const ENVIRONMENT_LIGHT_INTERIOR: f32 = 0.6;
-/// Share of flat ambient kept when a room has an environment cubemap: keeps
-/// recessed corners grounded while the cubemap and SSAO provide depth.
-const ENVIRONMENT_AMBIENT: f32 = 0.45;
+/// Applies new values from `data/tuning/lighting.txt` to the lights that are
+/// already placed: every lamp's strength and cone, the camera's cluster
+/// reach, and the practice arena's sun and fill. Room lights and the cubemap
+/// are handled by `update_room_lighting`, which eases them to the new levels.
+fn retune_lights(
+    tune: Res<Tuned<Lighting>>,
+    area_lighting: Option<Res<AreaLighting>>,
+    mut lamps: Query<(&RoomLamp, &mut SpotLight)>,
+    mut camera: Query<(&mut ClusterConfig, &mut AmbientLight), With<MainCamera>>,
+    mut suns: Query<&mut DirectionalLight, With<ArenaSun>>,
+) {
+    if !tune.is_changed() || tune.is_added() {
+        return;
+    }
+    for (lamp, mut light) in &mut lamps {
+        light.intensity = tune.lamp_lumens * lamp.strength * lamp_light();
+        light.inner_angle = tune.lamp_inner_angle;
+        light.outer_angle = tune.lamp_outer_angle;
+    }
+    for mut sun in &mut suns {
+        sun.illuminance = tune.arena_sun * light_scale();
+    }
+    if let Ok((mut clusters, mut ambient)) = camera.single_mut() {
+        if let ClusterConfig::FixedZ { z_config, .. } = &mut *clusters {
+            z_config.far_z_mode = ClusterFarZMode::Constant(tune.cluster_far);
+        }
+        if area_lighting.is_none() {
+            ambient.brightness = tune.arena_ambient * light_scale();
+        }
+    }
+}
 
 /// `OPENHERO_LAMP_LIGHT`, `OPENHERO_ENV_LIGHT`, `OPENHERO_BLOOM`,
 /// `OPENHERO_LUT`, `OPENHERO_RAMP_LIGHT` and `OPENHERO_AMBIENT_LIGHT`:
@@ -7088,20 +7076,21 @@ fn update_character_rim(
         .as_ref()
         .map_or(1.0, |t| t.active_rim)
         .clamp(0.0, 3.0);
-    light.illuminance = CHARACTER_RIM_LIGHT * rim_mult * light_scale();
+    light.illuminance = Lighting::current().character_rim_light * rim_mult * light_scale();
 }
 
 /// The share of a room's cubemap that lights it. A room with a sky over it
-/// takes the whole map; an interior takes `ENVIRONMENT_LIGHT_INTERIOR` of it.
+/// takes the whole map; an interior takes the tuned `environment_light_interior`
+/// share of it.
 fn environment_share(lighting: &swtor_world::lighting::Lighting) -> f32 {
     if lighting.outdoor {
         1.0
     } else {
-        ENVIRONMENT_LIGHT_INTERIOR
+        Lighting::current().environment_light_interior
     }
 }
-fn lamps_to_shadow(mut lamps: Vec<(f32, Entity)>, count: usize) -> Vec<Entity> {
-    lamps.retain(|(distance, _)| *distance <= LAMP_SHADOW_REACH);
+fn lamps_to_shadow(mut lamps: Vec<(f32, Entity)>, count: usize, reach: f32) -> Vec<Entity> {
+    lamps.retain(|(distance, _)| *distance <= reach);
     lamps.sort_by(|a, b| a.0.total_cmp(&b.0));
     lamps
         .into_iter()
@@ -7117,7 +7106,7 @@ fn lamp_shadow_count() -> usize {
     std::env::var("OPENHERO_LAMP_SHADOWS")
         .ok()
         .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(LAMP_SHADOWS_NEAR)
+        .unwrap_or_else(|| Lighting::current().lamp_shadows_near)
 }
 
 /// Turns shadows on for the lamps nearest the camera and off for the rest.
@@ -7139,7 +7128,11 @@ fn shadow_near_lamps(
     for (entity, transform) in &lamps {
         distances.push((transform.translation().distance(eye), entity));
     }
-    let casters = lamps_to_shadow(distances, lamp_shadow_count());
+    let casters = lamps_to_shadow(
+        distances,
+        lamp_shadow_count(),
+        Lighting::current().lamp_shadow_reach,
+    );
     for (entity, mut light) in &mut lights {
         let wanted = casters.contains(&entity);
         if light.shadow_maps_enabled != wanted {
@@ -7156,7 +7149,8 @@ fn update_room_lighting(
     time: Res<Time>,
     game: Res<Game>,
     cutscene: Res<CutsceneState>,
-    area_lighting: Option<Res<AreaLighting>>,
+    tune: Res<Tuned<Lighting>>,
+    area_lighting: Option<ResMut<AreaLighting>>,
     transition: Option<ResMut<RoomTransition>>,
     mut clear_color: ResMut<ClearColor>,
     mut camera: Query<
@@ -7172,12 +7166,23 @@ fn update_room_lighting(
     >,
     mut dir_lights: Query<(&RoomLightSlot, &mut DirectionalLight, &mut Transform)>,
 ) {
-    let (Some(area_lighting), Some(mut transition)) = (area_lighting, transition) else {
+    let (Some(mut area_lighting), Some(mut transition)) = (area_lighting, transition) else {
         return;
     };
     if area_lighting.zones.is_empty() {
         return;
     }
+    // New values in `data/tuning/lighting.txt`: every room's lights are worked
+    // out again, and forgetting the active room makes this frame apply its
+    // cubemap strength again as well. The lights then ease to the new levels
+    // like they do on a room change.
+    if tune.is_changed() && !tune.is_added() {
+        for zone in &mut area_lighting.zones {
+            zone.room = room_light(&zone.zone.lighting, zone.ramp.as_deref(), &zone.lamps);
+        }
+        transition.active_zone = None;
+    }
+    let area_lighting = &*area_lighting;
     let (pos, snap_cutscene_cut) = if let Some(shot) = game
         .talk
         .as_ref()
@@ -7223,7 +7228,7 @@ fn update_room_lighting(
     let alpha = if snap_cutscene_cut && room_changed {
         1.0
     } else {
-        1.0 - (-dt * 2.5).exp()
+        1.0 - (-dt * tune.room_blend_rate).exp()
     };
     if room_changed {
         // `OPENHERO_ROOM_LOG=1` prints every room change with the position it
@@ -7247,7 +7252,7 @@ fn update_room_lighting(
                 .entity(cam_entity)
                 .insert(bevy::light::GeneratedEnvironmentMapLight {
                     environment_map: env.clone(),
-                    intensity: ENVIRONMENT_LIGHT
+                    intensity: tune.environment_light
                         * environment_share(&target.zone.lighting)
                         * environment_light()
                         / mean.max(0.0001),
@@ -7266,7 +7271,7 @@ fn update_room_lighting(
     }
 
     // Smoothly advance 3D colour cube crossfade.
-    transition.lut_blend = (transition.lut_blend + dt * 1.4).min(1.0);
+    transition.lut_blend = (transition.lut_blend + dt * tune.colour_cube_blend_rate).min(1.0);
     transition.active_rim += (target.zone.lighting.rim - transition.active_rim) * alpha;
     if let Some(mut params) = cube_params {
         params.blend = transition.lut_blend;
@@ -7281,7 +7286,7 @@ fn update_room_lighting(
     // Smoothly blend ambient fill.
     let target_ambient_brightness = ambient_light()
         * if target.environment.is_some() {
-            target.room.brightness * ENVIRONMENT_AMBIENT
+            target.room.brightness * tune.environment_ambient
         } else {
             target.room.brightness
         };
@@ -7314,8 +7319,8 @@ fn update_room_lighting(
 
     // Smoothly blend bloom and fog.
     if let Some(mut bloom) = bloom {
-        let target_bloom =
-            (0.14 * target.zone.lighting.bloom_intensity * bloom_light()).clamp(0.0, 0.45);
+        let target_bloom = (tune.bloom * target.zone.lighting.bloom_intensity * bloom_light())
+            .clamp(0.0, tune.bloom_max);
         bloom.intensity += (target_bloom - bloom.intensity) * alpha;
     }
     if let Some(mut fog) = fog {
@@ -7455,6 +7460,7 @@ fn room_light(
         fill[2] / brightest,
     ];
     let scale = light_scale();
+    let tune = Lighting::current();
     let mut lights = Vec::new();
     let toward = viewer::dir_to_bevy(lighting.toward());
     if lighting.three_point() {
@@ -7467,20 +7473,23 @@ fn room_light(
         };
         lights.push(OneLight {
             colour: colour(lighting.front),
-            illuminance: KEY_LIGHT * lighting.intensity * luma(lighting.front),
+            illuminance: tune.key_light * lighting.intensity * luma(lighting.front),
             toward: key,
             shadows: lighting.shadows,
         });
         lights.push(OneLight {
             colour: colour(lighting.side),
-            illuminance: FILL_LIGHT * lighting.intensity * luma(lighting.side),
+            illuminance: tune.fill_light * lighting.intensity * luma(lighting.side),
             toward: Vec3::new(-key.x, 0.35, -key.z).normalize_or(Vec3::Y),
             shadows: false,
         });
         if luma(lighting.back) > 0.02 {
             lights.push(OneLight {
                 colour: colour(lighting.back),
-                illuminance: RIM_LIGHT * lighting.intensity * lighting.rim * luma(lighting.back),
+                illuminance: tune.rim_light
+                    * lighting.intensity
+                    * lighting.rim
+                    * luma(lighting.back),
                 toward: Vec3::new(-key.x, 0.1, -key.z).normalize_or(Vec3::NEG_Z),
                 shadows: false,
             });
@@ -7493,13 +7502,13 @@ fn room_light(
         let (low, high) = ramp_ends(ramp, lighting.front);
         lights.push(OneLight {
             colour: colour(high),
-            illuminance: RAMP_HIGH_LIGHT * lighting.intensity * ramp_light(),
+            illuminance: tune.ramp_high_light * lighting.intensity * ramp_light(),
             toward: Vec3::new(0.25, 0.94, 0.22).normalize(),
             shadows: false,
         });
         lights.push(OneLight {
             colour: colour(low),
-            illuminance: RAMP_LOW_LIGHT * lighting.intensity * ramp_light(),
+            illuminance: tune.ramp_low_light * lighting.intensity * ramp_light(),
             toward: Vec3::new(-0.25, -0.94, -0.22).normalize(),
             shadows: false,
         });
@@ -7511,7 +7520,7 @@ fn room_light(
     if let Some((lamp_colour, lamp_strength)) = lamp_fill(lamps) {
         lights.push(OneLight {
             colour: colour(lamp_colour),
-            illuminance: LAMP_ROOM_FILL * lighting.intensity * lamp_strength,
+            illuminance: tune.lamp_room_fill * lighting.intensity * lamp_strength,
             toward: Vec3::Y,
             shadows: false,
         });
@@ -7521,7 +7530,7 @@ fn room_light(
     }
     RoomLight {
         ambient: colour(tint),
-        brightness: scale * AMBIENT_FILL * lighting.intensity * luma(fill),
+        brightness: scale * tune.ambient_fill * lighting.intensity * luma(fill),
         lights,
     }
 }
@@ -7652,12 +7661,13 @@ fn step_music(
     }
     let dt = time.delta_secs().min(0.1);
     let base_vol = music_base_volume();
+    let tune = viewer::tune::Music::current();
     let target_vol = if game.talk.is_some() {
-        base_vol * 0.45
+        base_vol * tune.talk_share
     } else {
         base_vol
     };
-    let fade_rate = base_vol.max(0.05) / 1.2;
+    let fade_rate = base_vol.max(0.05) / tune.fade_seconds.max(0.01);
 
     // 1. Start a pending cutscene `Play Music` cue if one arrived.
     if let Some(cue) = music.pending_cue.take()
@@ -8093,7 +8103,8 @@ fn film(
                         line_done = true;
                     } else if !t.voice.playing {
                         t.unvoiced += dt;
-                        line_done = t.unvoiced >= UNVOICED_LINE_SECONDS;
+                        line_done =
+                            t.unvoiced >= viewer::tune::Talk::current().unvoiced_line_seconds;
                     }
                 }
                 if !t.walk.is_choice_for(&t.class)
@@ -9103,6 +9114,8 @@ fn close_menu(g: &mut Game) {
 /// The nearest conversational spawner anchor within interaction reach.
 fn near_npc(g: &Game) -> Option<&Npc> {
     let me = g.world.unit(PLAYER)?;
+    // The sim counts in centimetres.
+    let reach = (viewer::tune::Talk::current().interact_reach * 100.0) as i64;
     g.npcs
         .iter()
         .filter(|n| n.conversation.is_some())
@@ -9111,7 +9124,7 @@ fn near_npc(g: &Game) -> Option<&Npc> {
             let dy = i64::from(n.position[1]) - i64::from(me.position[1]);
             let dz = i64::from(n.position[2]) - i64::from(me.position[2]);
             let d2 = dx * dx + dy * dy + dz * dz;
-            (d2 <= INTERACT_REACH * INTERACT_REACH).then_some((d2, n))
+            (d2 <= reach * reach).then_some((d2, n))
         })
         .min_by_key(|(d2, _)| *d2)
         .map(|(_, n)| n)
@@ -9609,10 +9622,8 @@ fn sync(
     });
     // The creator films the character from in front, so the body is never
     // hidden for first person while it is open.
-    let filming = director_shot.is_some()
-        || legacy_shot.is_some()
-        || g.talk.is_some()
-        || creating.is_some();
+    let filming =
+        director_shot.is_some() || legacy_shot.is_some() || g.talk.is_some() || creating.is_some();
     let (eye, look, head) = camera_view(&g.rig, feet, &walk.collision);
     let first_person = head && !filming;
     for (body, tint, mut t, mut vis, animated, skinned) in &mut bodies {
@@ -10693,16 +10704,17 @@ mod animation_tests {
         let mut asked: Vec<(f32, Entity)> =
             (0..40).map(|i| (i as f32, lamp(100 + i as u64))).collect();
         // One lamp far beyond any room the player could be in.
-        asked.push((LAMP_SHADOW_REACH + 1.0, lamp(999)));
-        let chosen = lamps_to_shadow(asked, LAMP_SHADOWS_NEAR);
-        assert_eq!(chosen.len(), LAMP_SHADOWS_NEAR);
+        let tune = Lighting::default();
+        asked.push((tune.lamp_shadow_reach + 1.0, lamp(999)));
+        let chosen = lamps_to_shadow(asked, tune.lamp_shadows_near, tune.lamp_shadow_reach);
+        assert_eq!(chosen.len(), tune.lamp_shadows_near);
         assert_eq!(chosen[0], lamp(100), "the nearest lamp comes first");
         assert!(
             !chosen.contains(&lamp(999)),
             "a lamp out of reach is left dark"
         );
         assert!(
-            !chosen.contains(&lamp(100 + LAMP_SHADOWS_NEAR as u64)),
+            !chosen.contains(&lamp(100 + tune.lamp_shadows_near as u64)),
             "one lamp past the cap is left without a shadow"
         );
     }

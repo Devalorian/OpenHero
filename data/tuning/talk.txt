@@ -1,0 +1,13 @@
+# Conversations and interacting with characters.
+#
+# Every line is `<name> <value>`. A line that starts with `#` is a comment.
+# The viewer reads this file again within half a second of a change and
+# logs every value that changed. A missing line keeps its built-in value.
+
+# How long a line without voice-over stays up before the
+# conversation moves on, in seconds.
+unvoiced_line_seconds 2.0
+
+# How near the player must be to a character to start a conversation,
+# in metres.
+interact_reach 4.0

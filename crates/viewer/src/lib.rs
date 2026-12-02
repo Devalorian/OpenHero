@@ -14,6 +14,7 @@ pub mod model;
 pub mod options;
 pub mod setup;
 pub mod talk;
+pub mod tune;
 
 pub use swtor_world::collision;
 
