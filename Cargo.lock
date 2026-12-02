@@ -6775,6 +6775,7 @@ dependencies = [
  "bevy",
  "fmt_swtor",
  "swtor_world",
+ "tor_vfs",
  "viewer",
 ]
 

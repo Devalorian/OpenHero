@@ -1,0 +1,14 @@
+# The interface's sprites, cut at the movies' own rectangles.
+#
+# Each line is `name hash x y width height`: the rectangle is cut from the
+# picture the hash names, in that picture's own texels. A name is what the HUD
+# asks for, and the rectangle is what a Scaleform movie cuts, so a widget drawn
+# from this table is drawn at the game's own coordinates rather than at a
+# guess about where the art sits.
+#
+# The line below comes from `tor gfx bwaui_lib_textboxes --layout`, which prints
+# `cut 491,194 28x28` for `bwa_uitexture_41.dds`, drawn on the movie's stage at
+# 34,27. `tor gfx --link` joins that picture name to hash 321332dba40eb4d8,
+# the only 1024 by 512 picture in the interface archives. The crop is the
+# rounded frame the movie draws there.
+slot.frame 321332dba40eb4d8 491 194 28 28

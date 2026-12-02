@@ -2439,7 +2439,13 @@ fn setup(
             TargetMarker,
         ));
     }
-    hud::spawn(&mut commands, &mut images);
+    let art = hud::uiart::load(&mut images);
+    if art.is_empty() {
+        eprintln!("hud: the game's interface pictures were not read; drawing the flat panels");
+    } else {
+        eprintln!("hud: {} interface pictures from the game", art.len());
+    }
+    hud::spawn(&mut commands, &mut images, &art);
     commands.spawn((
         Text::new("+"),
         TextFont {
@@ -4010,6 +4016,7 @@ fn hud(
     mut border: Query<(&hud::Part, &mut BorderColor)>,
     mut visibility: Query<(&hud::Part, &mut Visibility)>,
     mut colour: Query<(&hud::Part, &mut TextColor)>,
+    mut photos: Query<(&hud::Part, &mut ImageNode)>,
     mut fonts: Query<(&hud::Part, &mut TextFont)>,
     mut reticle: Query<&mut Visibility, (With<Reticle>, Without<hud::Part>)>,
     creating: Option<Res<creator::CreatorScreen>>,
@@ -4033,6 +4040,7 @@ fn hud(
         &mut border,
         &mut visibility,
         &mut colour,
+        &mut photos,
         &mut fonts,
     );
     if let Ok(mut v) = reticle.single_mut() {

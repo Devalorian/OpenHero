@@ -23,6 +23,8 @@ use bevy::ui::{RelativeCursorPosition, UiScale};
 use bevy::window::PrimaryWindow;
 use viewer::options::{ROWS, SubtitleStyle};
 
+pub mod uiart;
+
 /// Six bar abilities and the basic attack.
 pub const SLOTS: usize = 7;
 
@@ -222,6 +224,8 @@ pub enum Kind {
     CastFill,
     CastText,
     Slot(usize),
+    /// The game's own frame behind one ability slot, tinted by its state.
+    SlotArt(usize),
     SlotKey(usize),
     SlotName(usize),
     SlotCool(usize),
@@ -352,6 +356,22 @@ fn slot_text(state: SlotState, suggested: bool) -> Color {
     }
 }
 
+/// The tint a slot's own art takes. The picture is the game's blue frame, so
+/// the tint is a multiplier: white leaves it as drawn, and each state pulls
+/// it towards the colour the flat slot used to be.
+fn slot_tint(state: SlotState, suggested: bool) -> Color {
+    if suggested {
+        return Color::srgb(1.0, 0.92, 0.62);
+    }
+    match state {
+        SlotState::Ready => Color::WHITE,
+        SlotState::Gcd => Color::srgb(0.72, 0.74, 0.76),
+        SlotState::Cooling => Color::srgb(0.48, 0.51, 0.55),
+        SlotState::Unaffordable => Color::srgb(1.0, 0.45, 0.42),
+        SlotState::OutOfRange => Color::srgb(0.9, 0.84, 0.66),
+    }
+}
+
 fn text(
     parent: &mut ChildSpawnerCommands,
     kind: Kind,
@@ -399,7 +419,13 @@ fn shadowed(
     ));
 }
 
-fn bar(parent: &mut ChildSpawnerCommands, fill_kind: Kind, width: f32, height: f32) {
+fn bar(
+    parent: &mut ChildSpawnerCommands,
+    fill_kind: Kind,
+    width: f32,
+    height: f32,
+    art: Option<Handle<Image>>,
+) {
     parent
         .spawn((
             Node {
@@ -412,6 +438,23 @@ fn bar(parent: &mut ChildSpawnerCommands, fill_kind: Kind, width: f32, height: f
             BorderColor::all(Color::srgba(0.55, 0.62, 0.72, 0.4)),
         ))
         .with_children(|b| {
+            if let Some(image) = art {
+                b.spawn((
+                    ImageNode {
+                        image,
+                        image_mode: NodeImageMode::Stretch,
+                        ..default()
+                    },
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(0.0),
+                        top: Val::Px(0.0),
+                        width: Val::Percent(100.0),
+                        height: Val::Percent(100.0),
+                        ..default()
+                    },
+                ));
+            }
             b.spawn((
                 Node {
                     width: Val::Percent(100.0),
@@ -424,11 +467,38 @@ fn bar(parent: &mut ChildSpawnerCommands, fill_kind: Kind, width: f32, height: f
         });
 }
 
-fn framed(width: f32, left: Val, top: Val, margin_left: f32) -> Node {
+/// A picture stretched across the whole of its parent, drawn before the
+/// text that follows it. A panel with no art keeps the flat colour it had.
+fn backdrop(parent: &mut ChildSpawnerCommands, art: Option<Handle<Image>>, tint: Color) {
+    let Some(image) = art else {
+        return;
+    };
+    parent.spawn((
+        ImageNode {
+            image,
+            color: tint,
+            image_mode: NodeImageMode::Stretch,
+            ..default()
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+    ));
+}
+
+/// A frame docked to the bottom of the screen, as SWTOR keeps the player's
+/// and the target's: `left` is a percentage of the window, `margin_left`
+/// shifts it by pixels from there, and `bottom` is the gap below it.
+fn docked(width: f32, left: Val, margin_left: f32, bottom: f32) -> Node {
     Node {
         position_type: PositionType::Absolute,
         left,
-        top,
+        bottom: Val::Px(bottom),
         width: Val::Px(width),
         margin: UiRect {
             left: Val::Px(margin_left),
@@ -436,10 +506,28 @@ fn framed(width: f32, left: Val, top: Val, margin_left: f32) -> Node {
         },
         padding: UiRect::all(Val::Px(9.0)),
         flex_direction: FlexDirection::Column,
-        row_gap: Val::Px(4.0),
+        row_gap: Val::Px(3.0),
         border: UiRect::all(Val::Px(1.0)),
         ..default()
     }
+}
+
+/// The round disc the game puts the player's and the target's face in. The
+/// face itself is the game's own render, which this viewer does not make
+/// yet, so the disc is empty and framed in the game's gold.
+fn portrait(parent: &mut ChildSpawnerCommands) {
+    parent.spawn((
+        Node {
+            width: Val::Px(72.0),
+            height: Val::Px(72.0),
+            border: UiRect::all(Val::Px(2.0)),
+            border_radius: BorderRadius::all(Val::Px(36.0)),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.95)),
+        BorderColor::all(Color::srgb(0.72, 0.62, 0.32)),
+    ));
 }
 
 const WHEEL_SIZE: u32 = 256;
@@ -545,8 +633,9 @@ fn wheel_texture(images: &mut Assets<Image>, six: bool) -> Handle<Image> {
     ))
 }
 
-/// Creates the HUD once, at start-up.
-pub fn spawn(commands: &mut Commands, images: &mut Assets<Image>) {
+/// Creates the HUD once, at start-up. `art` is the game's own pictures when
+/// the install gave them, and empty when it did not.
+pub fn spawn(commands: &mut Commands, images: &mut Assets<Image>, art: &uiart::Art) {
     let wheel = wheel_texture(images, false);
     let wheel_six = wheel_texture(images, true);
     commands
@@ -571,15 +660,15 @@ pub fn spawn(commands: &mut Commands, images: &mut Assets<Image>) {
                 Part(Kind::Combat),
             ))
             .with_children(|c| {
-                player_frame(c);
-                target_frame(c);
+                player_frame(c, art);
+                target_frame(c, art);
                 status_frame(c);
                 help_frame(c);
                 threat_frame(c);
                 log_frame(c);
                 cast_frame(c);
                 interact_frame(c);
-                ability_bar(c);
+                ability_bar(c, art);
             });
             // Fullscreen cutscene fade-to-black overlay sits behind the
             // dialogue wheel and subtitles so text stays readable.
@@ -597,103 +686,135 @@ pub fn spawn(commands: &mut Commands, images: &mut Assets<Image>) {
                 Visibility::Hidden,
             ));
             talk_frame(root, wheel, wheel_six);
-            menu_frame(root);
+            menu_frame(root, art);
             picker_frame(root);
             creator_frame(root);
         });
 }
 
-fn player_frame(p: &mut ChildSpawnerCommands) {
+fn player_frame(p: &mut ChildSpawnerCommands, art: &uiart::Art) {
     p.spawn((
-        framed(300.0, Val::Px(16.0), Val::Px(14.0), 0.0),
+        docked(330.0, Val::Percent(50.0), -450.0, 80.0),
         panel(),
         BorderColor::all(edge()),
     ))
     .with_children(|f| {
+        backdrop(f, art.get("frame.slots"), Color::WHITE);
         f.spawn(Node {
             width: Val::Percent(100.0),
-            justify_content: JustifyContent::SpaceBetween,
+            flex_direction: FlexDirection::Row,
+            column_gap: Val::Px(8.0),
             align_items: AlignItems::Center,
             ..default()
         })
-        .with_children(|r| {
-            text(r, Kind::PlayerHpText, "You", 16.0, white(), Node::default());
-        });
-        bar(f, Kind::PlayerHpFill, 280.0, 16.0);
-        f.spawn(Node {
-            width: Val::Percent(100.0),
-            justify_content: JustifyContent::SpaceBetween,
-            ..default()
-        })
-        .with_children(|r| {
-            text(
-                r,
-                Kind::PlayerResText,
-                "Resource",
-                12.0,
-                dim(),
-                Node::default(),
-            );
-        });
-        bar(f, Kind::PlayerResFill, 280.0, 9.0);
-        text(
-            f,
-            Kind::PlayerBuffs,
-            "",
-            11.0,
-            Color::srgb(0.75, 0.85, 0.95),
-            Node {
-                max_width: Val::Px(282.0),
+        .with_children(|row| {
+            portrait(row);
+            row.spawn(Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(2.0),
+                flex_grow: 1.0,
+                min_width: Val::Px(0.0),
                 ..default()
-            },
-        );
+            })
+            .with_children(|c| {
+                text(c, Kind::PlayerHpText, "You", 15.0, white(), Node::default());
+                bar(c, Kind::PlayerHpFill, 226.0, 14.0, None);
+                text(
+                    c,
+                    Kind::PlayerResText,
+                    "Resource",
+                    11.0,
+                    dim(),
+                    Node::default(),
+                );
+                bar(c, Kind::PlayerResFill, 226.0, 8.0, None);
+                text(
+                    c,
+                    Kind::PlayerBuffs,
+                    "",
+                    10.0,
+                    Color::srgb(0.75, 0.85, 0.95),
+                    Node {
+                        max_width: Val::Px(226.0),
+                        ..default()
+                    },
+                );
+            });
+        });
     });
 }
 
-fn target_frame(p: &mut ChildSpawnerCommands) {
+fn target_frame(p: &mut ChildSpawnerCommands, art: &uiart::Art) {
     p.spawn((
-        framed(380.0, Val::Percent(50.0), Val::Px(14.0), -190.0),
+        docked(330.0, Val::Percent(50.0), 120.0, 80.0),
         panel(),
         BorderColor::all(edge()),
         Part(Kind::TargetPanel),
         Visibility::Hidden,
     ))
     .with_children(|f| {
-        text(
-            f,
-            Kind::TargetName,
-            "No target",
-            15.0,
-            white(),
-            Node::default(),
-        );
-        bar(f, Kind::TargetHpFill, 360.0, 15.0);
-        text(f, Kind::TargetHpText, "", 12.0, dim(), Node::default());
-        f.spawn((
-            Node {
-                width: Val::Percent(100.0),
+        backdrop(f, art.get("frame.slots"), Color::WHITE);
+        f.spawn(Node {
+            width: Val::Percent(100.0),
+            flex_direction: FlexDirection::Row,
+            column_gap: Val::Px(8.0),
+            align_items: AlignItems::Center,
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn(Node {
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(2.0),
+                flex_grow: 1.0,
+                min_width: Val::Px(0.0),
                 ..default()
-            },
-            Part(Kind::TargetCastPanel),
-            Visibility::Hidden,
-        ))
-        .with_children(|c| {
-            text(c, Kind::TargetCastText, "", 12.0, white(), Node::default());
-            bar(c, Kind::TargetCastFill, 360.0, 8.0);
+            })
+            .with_children(|c| {
+                text(
+                    c,
+                    Kind::TargetName,
+                    "No target",
+                    15.0,
+                    white(),
+                    Node::default(),
+                );
+                bar(c, Kind::TargetHpFill, 226.0, 14.0, None);
+                text(c, Kind::TargetHpText, "", 11.0, dim(), Node::default());
+                c.spawn((
+                    Node {
+                        width: Val::Percent(100.0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(2.0),
+                        ..default()
+                    },
+                    Part(Kind::TargetCastPanel),
+                    Visibility::Hidden,
+                ))
+                .with_children(|cast| {
+                    text(
+                        cast,
+                        Kind::TargetCastText,
+                        "",
+                        11.0,
+                        white(),
+                        Node::default(),
+                    );
+                    bar(cast, Kind::TargetCastFill, 226.0, 8.0, None);
+                });
+                text(
+                    c,
+                    Kind::TargetDebuffs,
+                    "",
+                    10.0,
+                    Color::srgb(0.9, 0.7, 0.55),
+                    Node {
+                        max_width: Val::Px(226.0),
+                        ..default()
+                    },
+                );
+            });
+            portrait(row);
         });
-        text(
-            f,
-            Kind::TargetDebuffs,
-            "",
-            11.0,
-            Color::srgb(0.9, 0.7, 0.55),
-            Node {
-                max_width: Val::Px(362.0),
-                ..default()
-            },
-        );
     });
 }
 
@@ -763,7 +884,7 @@ fn threat_frame(p: &mut ChildSpawnerCommands) {
         Node {
             position_type: PositionType::Absolute,
             right: Val::Px(16.0),
-            bottom: Val::Px(96.0),
+            bottom: Val::Px(186.0),
             width: Val::Px(380.0),
             padding: UiRect::all(Val::Px(7.0)),
             border: UiRect::all(Val::Px(1.0)),
@@ -794,7 +915,7 @@ fn log_frame(p: &mut ChildSpawnerCommands) {
         Node {
             position_type: PositionType::Absolute,
             left: Val::Px(16.0),
-            bottom: Val::Px(96.0),
+            bottom: Val::Px(186.0),
             width: Val::Px(380.0),
             padding: UiRect::all(Val::Px(7.0)),
             border: UiRect::all(Val::Px(1.0)),
@@ -825,7 +946,7 @@ fn cast_frame(p: &mut ChildSpawnerCommands) {
         Node {
             position_type: PositionType::Absolute,
             left: Val::Percent(50.0),
-            bottom: Val::Px(98.0),
+            bottom: Val::Px(186.0),
             width: Val::Px(430.0),
             margin: UiRect {
                 left: Val::Px(-215.0),
@@ -841,7 +962,7 @@ fn cast_frame(p: &mut ChildSpawnerCommands) {
     ))
     .with_children(|f| {
         text(f, Kind::CastText, "", 13.0, white(), Node::default());
-        bar(f, Kind::CastFill, 430.0, 12.0);
+        bar(f, Kind::CastFill, 430.0, 12.0, None);
     });
 }
 
@@ -849,7 +970,7 @@ fn interact_frame(p: &mut ChildSpawnerCommands) {
     p.spawn(Node {
         position_type: PositionType::Absolute,
         left: Val::Percent(50.0),
-        bottom: Val::Px(136.0),
+        bottom: Val::Px(206.0),
         width: Val::Px(360.0),
         margin: UiRect {
             left: Val::Px(-180.0),
@@ -863,13 +984,37 @@ fn interact_frame(p: &mut ChildSpawnerCommands) {
     });
 }
 
-fn ability_bar(p: &mut ChildSpawnerCommands) {
+/// The game's frame behind one ability slot. Its tint is set every frame,
+/// so the slot still says ready, cooling, unaffordable or suggested.
+fn slot_art(parent: &mut ChildSpawnerCommands, art: Option<Handle<Image>>, index: usize) {
+    let Some(image) = art else {
+        return;
+    };
+    parent.spawn((
+        ImageNode {
+            image,
+            image_mode: NodeImageMode::Stretch,
+            ..default()
+        },
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+        Part(Kind::SlotArt(index)),
+    ));
+}
+
+fn ability_bar(p: &mut ChildSpawnerCommands, art: &uiart::Art) {
     p.spawn(Node {
         position_type: PositionType::Absolute,
         left: Val::Percent(50.0),
-        bottom: Val::Px(16.0),
+        bottom: Val::Px(10.0),
         margin: UiRect {
-            left: Val::Px(-(SLOTS as f32 * 78.0) / 2.0),
+            left: Val::Px(-(SLOTS as f32 * 70.0) / 2.0),
             ..default()
         },
         flex_direction: FlexDirection::Row,
@@ -881,8 +1026,8 @@ fn ability_bar(p: &mut ChildSpawnerCommands) {
             bar_row
                 .spawn((
                     Node {
-                        width: Val::Px(72.0),
-                        height: Val::Px(66.0),
+                        width: Val::Px(64.0),
+                        height: Val::Px(60.0),
                         padding: UiRect::all(Val::Px(3.0)),
                         flex_direction: FlexDirection::Column,
                         align_items: AlignItems::Center,
@@ -896,6 +1041,13 @@ fn ability_bar(p: &mut ChildSpawnerCommands) {
                     Part(Kind::Slot(i)),
                 ))
                 .with_children(|s| {
+                    // The game's own slot frame, cut at the rectangle a movie
+                    // draws; a whole picture stands in when no cut was read.
+                    slot_art(
+                        s,
+                        art.get("slot.frame").or_else(|| art.get("frame.rounded")),
+                        i,
+                    );
                     s.spawn((
                         Text::new(""),
                         TextFont {
@@ -905,8 +1057,8 @@ fn ability_bar(p: &mut ChildSpawnerCommands) {
                         TextColor(dim()),
                         Node {
                             position_type: PositionType::Absolute,
-                            left: Val::Px(4.0),
-                            top: Val::Px(1.0),
+                            right: Val::Px(4.0),
+                            bottom: Val::Px(1.0),
                             ..default()
                         },
                         Part(Kind::SlotKey(i)),
@@ -918,7 +1070,7 @@ fn ability_bar(p: &mut ChildSpawnerCommands) {
                         11.0,
                         white(),
                         Node {
-                            max_width: Val::Px(64.0),
+                            max_width: Val::Px(58.0),
                             ..default()
                         },
                     );
@@ -933,7 +1085,7 @@ fn ability_bar(p: &mut ChildSpawnerCommands) {
                         Node {
                             position_type: PositionType::Absolute,
                             right: Val::Px(4.0),
-                            bottom: Val::Px(1.0),
+                            top: Val::Px(1.0),
                             ..default()
                         },
                         Part(Kind::SlotCost(i)),
@@ -1149,7 +1301,7 @@ fn talk_frame(p: &mut ChildSpawnerCommands, wheel: Handle<Image>, wheel_six: Han
     });
 }
 
-fn menu_frame(p: &mut ChildSpawnerCommands) {
+fn menu_frame(p: &mut ChildSpawnerCommands, art: &uiart::Art) {
     p.spawn((
         Node {
             position_type: PositionType::Absolute,
@@ -1173,6 +1325,11 @@ fn menu_frame(p: &mut ChildSpawnerCommands) {
         Visibility::Hidden,
     ))
     .with_children(|f| {
+        backdrop(
+            f,
+            art.get("window.frame"),
+            Color::srgba(1.0, 1.0, 1.0, 0.92),
+        );
         for i in 0..MENU_ROWS {
             text(f, Kind::MenuRow(i), "", 13.0, white(), Node::default());
         }
@@ -1258,6 +1415,7 @@ pub fn apply(
     border: &mut Query<(&Part, &mut BorderColor)>,
     visibility: &mut Query<(&Part, &mut Visibility)>,
     colour: &mut Query<(&Part, &mut TextColor)>,
+    photos: &mut Query<(&Part, &mut ImageNode)>,
     fonts: &mut Query<(&Part, &mut TextFont)>,
 ) {
     let combat = model.talk.is_none()
@@ -1513,6 +1671,19 @@ pub fn apply(
         };
         if c.top != colour {
             *c = BorderColor::all(colour);
+        }
+    }
+
+    for (part, mut photo) in photos.iter_mut() {
+        let Kind::SlotArt(i) = part.0 else {
+            continue;
+        };
+        let tint = model
+            .slots
+            .get(i)
+            .map_or(Color::WHITE, |s| slot_tint(s.state, s.suggested));
+        if photo.color != tint {
+            photo.color = tint;
         }
     }
 
