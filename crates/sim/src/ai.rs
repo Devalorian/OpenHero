@@ -9,6 +9,12 @@
 
 use crate::{World, dist2, isqrt};
 use play::{AbilityId, Aim, EntityId};
+use swtor_prep::combat::Ms;
+
+/// SWTOR leash distance from spawn in centimetres (4.0 world units = 40 m).
+pub const SWTOR_LEASH_CM: i32 = 4_000;
+/// First-response delay on a fresh pull so the NPC turns and draws before casting.
+pub const SWTOR_PULL_DELAY_MS: Ms = 750;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Brain {
@@ -21,6 +27,12 @@ pub struct Brain {
     pub abilities: Vec<AbilityId>,
     /// Closes to within this many centimetres before attacking.
     pub reach: i32,
+    /// Delay in milliseconds after acquiring a fresh target before casting.
+    pub pull_delay_ms: Ms,
+    /// Encounter group id: pulling one member engages every living member with the same id.
+    pub aggro_group: Option<u32>,
+    /// Timestamp when this NPC may first act after a fresh pull.
+    pub ready_at: Ms,
 }
 
 impl Brain {
@@ -31,6 +43,30 @@ impl Brain {
             leash: 3_000,
             abilities,
             reach,
+            pull_delay_ms: 0,
+            aggro_group: None,
+            ready_at: 0,
+        }
+    }
+
+    /// A brain configured with SWTOR's leash distance (40 m), pull response
+    /// delay (750 ms), and optional encounter aggro group.
+    pub fn swtor(
+        home: [i32; 3],
+        abilities: Vec<AbilityId>,
+        reach: i32,
+        aggro: i32,
+        aggro_group: Option<u32>,
+    ) -> Self {
+        Brain {
+            home,
+            aggro,
+            leash: SWTOR_LEASH_CM,
+            abilities,
+            reach,
+            pull_delay_ms: SWTOR_PULL_DELAY_MS,
+            aggro_group,
+            ready_at: 0,
         }
     }
 }
@@ -72,9 +108,12 @@ fn turn(w: &mut World, id: EntityId) {
             .map(|(_, id)| id)
     });
     let Some(t) = target else {
-        // Nothing to fight: go home, and heal on arrival.
+        // Nothing to fight: go home, and heal on disengage/arrival.
         if let Some(u) = w.units.iter_mut().find(|u| u.id == id) {
             u.target = None;
+            if let Some(b) = &mut u.brain {
+                b.ready_at = 0;
+            }
         }
         if dist2(me.position, brain.home) > 100 * 100 {
             step_toward(w, id, me.position, brain.home, me.speed);
@@ -83,10 +122,31 @@ fn turn(w: &mut World, id: EntityId) {
         }
         return;
     };
-    if let Some(u) = w.units.iter_mut().find(|u| u.id == id) {
-        u.target = Some(t);
+    let fresh_pull = me.target != Some(t);
+    let mut ready_at = brain.ready_at;
+    if fresh_pull {
+        ready_at = now + brain.pull_delay_ms;
+        if let Some(u) = w.units.iter_mut().find(|u| u.id == id) {
+            u.target = Some(t);
+            if let Some(b) = &mut u.brain {
+                b.ready_at = ready_at;
+            }
+        }
+        if let Some(group) = brain.aggro_group {
+            for peer in &mut w.units {
+                if peer.id == id || !peer.alive() || peer.target.is_some() {
+                    continue;
+                }
+                if let Some(pb) = &mut peer.brain
+                    && pb.aggro_group == Some(group)
+                {
+                    peer.target = Some(t);
+                    pb.ready_at = now + pb.pull_delay_ms;
+                }
+            }
+        }
     }
-    if me.caster.activating.is_some() {
+    if now < ready_at || me.caster.activating.is_some() {
         return;
     }
     for a in &brain.abilities {
@@ -96,7 +156,8 @@ fn turn(w: &mut World, id: EntityId) {
         }
     }
     let goal = w.unit(t).unwrap().position;
-    if dist2(me.position, goal) > (brain.reach as i64).pow(2) {
+    let approach = (brain.reach * 85 / 100).max(50);
+    if dist2(me.position, goal) > (approach as i64).pow(2) {
         step_toward(w, id, me.position, goal, me.speed);
     }
 }

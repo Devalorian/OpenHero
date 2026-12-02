@@ -412,6 +412,25 @@ pub fn definition(
     def.on_gcd = shape.on_gcd;
     def.activation = shape.activation;
     def.interruptible = shape.interruptible && shape.activation.is_some();
+    if a.meta.action_point_gain > 0.0 {
+        def.builds = (a.meta.action_point_gain * 100.0).round() as Centi;
+    }
+    def.attack = match a.meta.spell_type {
+        known::SpellType::Force => sim::resolve::Attack::Force,
+        known::SpellType::Tech => sim::resolve::Attack::Tech,
+        known::SpellType::None => {
+            if range > sim::MELEE_REACH {
+                sim::resolve::Attack::Ranged
+            } else {
+                sim::resolve::Attack::Melee
+            }
+        }
+    };
+    def.defence = if !def.attack.is_weapon() || !a.meta.areas.is_empty() {
+        sim::Defence::Unblockable
+    } else {
+        sim::Defence::Blockable
+    };
     if !a.damage.is_empty() {
         let hit = damage(
             a,
@@ -440,6 +459,17 @@ pub fn definition(
         });
     }
     Ok(def)
+}
+
+/// Builds a [`sim::AbilityDef`] using the cast, channel, and GCD shape derived
+/// directly from the ability record's GOM fields ([`Ability::derived_shape`]).
+pub fn definition_from_record(
+    a: &Ability,
+    tables: &Tables,
+    keys: &Keys,
+    caster: Caster,
+) -> Result<sim::AbilityDef, String> {
+    definition(a, tables, keys, caster, a.derived_shape())
 }
 
 #[cfg(test)]

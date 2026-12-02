@@ -249,12 +249,36 @@ fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool, wi
         Some(ms) => facts.push(format!("cooldown {} s", ms as f32 / 1000.0)),
         None => facts.push("no cooldown".to_string()),
     }
+    if let Some(secs) = a.numbers.channeling_seconds
+        && secs > 0.0
+    {
+        facts.push(format!("channel {secs} s"));
+    } else if let Some(secs) = a.numbers.casting_seconds
+        && secs > 0.0
+    {
+        facts.push(format!("cast {secs} s"));
+    } else {
+        facts.push("instant".to_string());
+    }
+    if let Some(gcd) = a.numbers.global_cooldown_seconds {
+        facts.push(format!("gcd {gcd} s"));
+    }
     if let Some((what, amount)) = a.cost() {
         facts.push(format!("{amount} {what}"));
     }
-    match a.numbers.max_range_metres {
-        Some(metres) => facts.push(format!("range {metres} m")),
-        None => facts.push("no range limit".to_string()),
+    if a.meta.action_point_gain > 0.0 {
+        facts.push(format!("builds {}", a.meta.action_point_gain));
+    }
+    match (a.numbers.min_range_metres, a.numbers.max_range_metres) {
+        (Some(min), Some(max)) if min > 0.0 => facts.push(format!("range {min}..{max} m")),
+        (_, Some(metres)) => facts.push(format!("range {metres} m")),
+        _ => facts.push("no range limit".to_string()),
+    }
+    if let Some(rule) = a.numbers.target_rule {
+        facts.push(format!("target_rule {rule}"));
+    }
+    if a.meta.spell_type != fmt_swtor::gom::known::SpellType::None {
+        facts.push(format!("spell {:?}", a.meta.spell_type));
     }
     if let Some(animation) = &a.numbers.animation {
         facts.push(format!("animation {animation:?}"));
@@ -264,12 +288,27 @@ fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool, wi
         1 => "1 direct-damage action".to_string(),
         n => format!("{n} direct-damage actions"),
     });
+    if !a.heal.is_empty() {
+        facts.push(format!("{} heal action(s)", a.heal.len()));
+    }
+    if !a.numbers.effect_ids.is_empty() {
+        facts.push(format!("{} effect(s)", a.numbers.effect_ids.len()));
+    }
     println!("{} ({:#018x}): {}", a.name, a.id.0, facts.join(", "));
     for d in &a.damage {
         println!(
             "  damage: coefficient {}, standard health {}..{}, amount modifier {}",
             d.coefficient, d.standard_health_min, d.standard_health_max, d.amount_modifier
         );
+    }
+    for h in &a.heal {
+        println!(
+            "  heal: coefficient {}, standard health {}..{}",
+            h.coefficient, h.standard_health_min, h.standard_health_max
+        );
+    }
+    for area in &a.meta.areas {
+        println!("  area: {area:?}");
     }
     match motion {
         Some(m) => match &m.clip {

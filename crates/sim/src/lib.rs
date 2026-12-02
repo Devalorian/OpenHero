@@ -46,6 +46,14 @@ pub const BLOCKED_PERCENT: i64 = 25;
 /// Abilities with at most this reach (cm) are melee: they strike in a wide
 /// arc in front when aimed; longer ones along a narrow line.
 pub const MELEE_REACH: i32 = 500;
+/// Base SWTOR run pace at 40 Hz: 0.6 world units/s = 6.0 m/s = 15 cm/tick.
+pub const BASE_RUN_SPEED: i32 = 15;
+/// SWTOR Sprint pace out of combat (+35% haste): 8.1 m/s = 20 cm/tick.
+pub const SPRINT_SPEED: i32 = 20;
+/// Walk toggle pace at 40 Hz: 3.2 m/s = 8 cm/tick.
+pub const WALK_SPEED: i32 = 8;
+/// Distance below which a settle step does not cancel an active channel (0.5 m).
+pub const CHANNEL_MOVE_TOLERANCE_CM: i32 = 50;
 
 /// Which rules the world plays by. The default is SWTOR's own; anything
 /// the original doesn't have is opt-in here, so the faithful game is never
@@ -461,9 +469,16 @@ impl World {
         {
             u.position[0] += dx;
             u.position[1] += dy;
+            let was_channel = matches!(
+                u.caster.activating.map(|a| a.activation),
+                Some(Activation::Channel { .. })
+            );
             if let Some(CastEvent::Broken { ability, .. }) =
                 u.caster.break_off(now, combat::Break::Moved)
             {
+                if was_channel {
+                    u.gcd_until = u.gcd_until.min(now);
+                }
                 let id = self.abilities[ability as usize].id;
                 self.events.push(Event::CastBroken {
                     by: who,

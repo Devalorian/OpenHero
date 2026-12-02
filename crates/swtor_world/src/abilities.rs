@@ -31,13 +31,15 @@ pub struct Ability {
     pub id: AbilityId,
     /// The install's own name for it (`abl.…`), for lookups and reports.
     pub name: String,
-    /// Cooldown, costs, range and animation, from the verified fields.
+    /// Cooldown, costs, range, cast/channel times and animation, from the verified fields.
     pub numbers: known::Ability,
     /// Its direct-damage actions, in the order its rank holds them.
     pub damage: Vec<Damage>,
-    /// Its healing actions, once an action type is known to heal
-    /// ([`known::ActionKinds`]): empty while none is, rather than guessed.
+    /// Its healing actions (action 12 by default), in the order its rank holds them.
     pub heal: Vec<Damage>,
+    /// Extra combat metadata (duration, tick interval, GCD, resource gain,
+    /// stun, stealth, speed modifier, spell type, and AoE shapes).
+    pub meta: known::EffectMeta,
     /// The effect scripts (`epp.…`) it runs, in the order its record lists
     /// them. [`crate::actions`] reads what each one plays.
     pub scripts: Vec<String>,
@@ -49,9 +51,7 @@ impl Ability {
         Ability::from_record_with(name, fields, &known::ActionKinds::default())
     }
 
-    /// As [`from_record`](Self::from_record), with the action types that do
-    /// what (`tor ability --actions` is how a healing or over-time one is
-    /// found on a real install).
+    /// As [`from_record`](Self::from_record), with custom action-kind lists.
     pub fn from_record_with(name: &str, fields: &Fields, kinds: &known::ActionKinds) -> Ability {
         let effects = known::effects(&fields.fields, kinds);
         Ability {
@@ -60,6 +60,7 @@ impl Ability {
             numbers: known::Ability::from_fields(fields),
             damage: effects.damage,
             heal: effects.heal,
+            meta: known::effect_meta(&fields.fields),
             scripts: fmt_swtor::gom::epp::ability_scripts(&fields.fields),
         }
     }
@@ -68,6 +69,51 @@ impl Ability {
         self.numbers
             .cooldown_seconds
             .map(|s| (s.max(0.0) * 1000.0).round() as u32)
+    }
+
+    /// Cast, channel, and global-cooldown shape derived directly from the
+    /// record's `ablCastingTime`, `ablChannelingTime`, `ablGlobalCooldownTime`,
+    /// `effGCD`, and `effTickInterval` fields.
+    pub fn derived_shape(&self) -> crate::combat::Shape {
+        use swtor_prep::combat::Activation;
+        let activation = if let Some(secs) = self.numbers.channeling_seconds
+            && secs > 0.0
+        {
+            let duration_ms = (secs * 1000.0).round() as u64;
+            let interval = self
+                .meta
+                .tick_interval_ms
+                .filter(|&t| t > 0)
+                .map_or(1_000, |t| t as u64);
+            let ticks = (duration_ms / interval).max(1) as u32;
+            Some(Activation::Channel { interval, ticks })
+        } else if let Some(secs) = self.numbers.casting_seconds
+            && secs > 0.0
+        {
+            Some(Activation::Cast {
+                ms: (secs * 1000.0).round() as u64,
+            })
+        } else {
+            None
+        };
+        let on_gcd = match self.numbers.global_cooldown_seconds {
+            Some(g) if g == 0.0 => false,
+            Some(g) if g > 0.0 => true,
+            _ => self.meta.gcd_ms.is_none_or(|ms| ms > 0),
+        };
+        crate::combat::Shape {
+            on_gcd,
+            activation,
+            interruptible: activation.is_some(),
+        }
+    }
+
+    /// True when this ability is an instant out-of-combat movement toggle such
+    /// as Sprint (no cast or channel time and a speed multiplier above 100%).
+    pub fn is_movement_toggle(&self) -> bool {
+        self.numbers.casting_seconds.unwrap_or(0.0) <= 0.0
+            && self.numbers.channeling_seconds.unwrap_or(0.0) <= 0.0
+            && self.meta.movement_speed_percent.is_some_and(|p| p > 100.0)
     }
 
     /// What it spends, as the record names it: Force, or the class resource

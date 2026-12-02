@@ -12,7 +12,14 @@ use super::fields::{Field, Fields, Value};
 
 /// (field id, our name, what it holds)
 pub const ABILITY_FIELDS: &[(u64, &str, &str)] = &[
+    (
+        0x4000_0000_3d2e_41fe,
+        "global_cooldown",
+        "seconds (float); negative falls back to effGCD",
+    ),
     (0x4000_0000_3d2e_41ff, "cooldown", "seconds (float)"),
+    (0x4000_0000_3d2e_4219, "casting_time", "seconds (float)"),
+    (0x4000_0000_3d2e_421a, "channeling_time", "seconds (float)"),
     (0x4000_0000_3d2e_421c, "force_cost", "Force points (float)"),
     (
         0x4000_0000_3d2e_421e,
@@ -20,10 +27,21 @@ pub const ABILITY_FIELDS: &[(u64, &str, &str)] = &[
         "Focus / Rage points (float)",
     ),
     (
+        0x4000_0000_3d2e_421f,
+        "min_range",
+        "in units of 10 metres (float)",
+    ),
+    (
         0x4000_0000_3d2e_4220,
         "max_range",
         "in units of 10 metres (float): 0.4 is 4 m, 3.0 is 30 m",
     ),
+    (
+        0x4000_0000_3d2e_4226,
+        "target_rule",
+        "target rule enum (0 self/untargeted, 2 enemy, 3 friendly, 9 ground AoE, 11 self-movement, 16 special, 21 persistent AoE)",
+    ),
+    (0x4000_0000_3d2e_4227, "combat_mode", "weapon/combat mode enum"),
     (
         0x4000_0000_3d2e_41fd,
         "animation",
@@ -38,6 +56,21 @@ pub const ABILITY_FIELDS: &[(u64, &str, &str)] = &[
         0x4000_0009_ae2f_555c,
         "self",
         "the ability's own id (reference)",
+    ),
+    (
+        0x4000_0009_ae2f_555d,
+        "cooldown_timer_specs",
+        "shared cooldown timer ids (list of refs)",
+    ),
+    (
+        0x4000_000a_1d6b_4918,
+        "effect_ids",
+        "effect prototype ids (list of refs)",
+    ),
+    (
+        0x4000_000c_ec9e_b588,
+        "root_effect",
+        "root effect prototype id (reference)",
     ),
     (
         0x4000_0000_2efd_c39f,
@@ -59,10 +92,34 @@ pub fn name(id: u64) -> Option<&'static str> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Ability {
     pub cooldown_seconds: Option<f32>,
+    pub global_cooldown_seconds: Option<f32>,
+    pub casting_seconds: Option<f32>,
+    pub channeling_seconds: Option<f32>,
     pub force_cost: Option<f32>,
     pub action_point_cost: Option<f32>,
+    pub min_range_metres: Option<f32>,
     pub max_range_metres: Option<f32>,
+    pub target_rule: Option<i64>,
+    pub combat_mode: Option<i64>,
     pub animation: Option<String>,
+    pub effect_ids: Vec<u64>,
+    pub root_effect: Option<u64>,
+    pub cooldown_timer_specs: Vec<u64>,
+}
+
+fn ref_id(v: &Value) -> Option<u64> {
+    match v {
+        Value::Ref(id) | Value::Ref2(id) => Some(*id),
+        Value::Int(id) if *id > 0 => Some(*id as u64),
+        _ => None,
+    }
+}
+
+fn ref_list(v: &Value) -> Vec<u64> {
+    match v {
+        Value::List(items) => items.iter().filter_map(ref_id).collect(),
+        _ => vec![],
+    }
 }
 
 impl Ability {
@@ -71,10 +128,19 @@ impl Ability {
         for field in &f.fields {
             match (name(field.id), &field.value) {
                 (Some("cooldown"), Value::Float(v)) => a.cooldown_seconds = Some(*v),
+                (Some("global_cooldown"), Value::Float(v)) => a.global_cooldown_seconds = Some(*v),
+                (Some("casting_time"), Value::Float(v)) => a.casting_seconds = Some(*v),
+                (Some("channeling_time"), Value::Float(v)) => a.channeling_seconds = Some(*v),
                 (Some("force_cost"), Value::Float(v)) => a.force_cost = Some(*v),
                 (Some("action_point_cost"), Value::Float(v)) => a.action_point_cost = Some(*v),
+                (Some("min_range"), Value::Float(v)) => a.min_range_metres = Some(*v * 10.0),
                 (Some("max_range"), Value::Float(v)) => a.max_range_metres = Some(*v * 10.0),
+                (Some("target_rule"), Value::Enum(v) | Value::Int(v)) => a.target_rule = Some(*v),
+                (Some("combat_mode"), Value::Enum(v) | Value::Int(v)) => a.combat_mode = Some(*v),
                 (Some("animation"), Value::Str(s)) => a.animation = Some(s.clone()),
+                (Some("effect_ids"), v) => a.effect_ids = ref_list(v),
+                (Some("root_effect"), v) => a.root_effect = ref_id(v),
+                (Some("cooldown_timer_specs"), v) => a.cooldown_timer_specs = ref_list(v),
                 _ => {}
             }
         }
@@ -132,14 +198,86 @@ pub const STRING_PARAMS: u64 = 0x4000_0004_e251_d1d4;
 pub const INT_PARAMS: u64 = 0x4000_0004_e251_d1d5;
 pub const FLOAT_PARAMS: u64 = 0x4000_0004_e251_d1d6;
 
+/// Effect prototype fields.
+pub const EFF_DURATION: u64 = 0x4000_0000_2f5d_7053;
+pub const EFF_TICK_INTERVAL: u64 = 0x4000_0000_2f5d_7055;
+pub const EFF_MAX_CHARGES: u64 = 0x4000_0000_2f5d_7057;
+pub const EFF_SLOT_TYPE: u64 = 0x4000_0000_395b_948e;
+pub const EFF_GCD: u64 = 0x4000_0006_f87f_166a;
+pub const EFF_CONDITIONS: u64 = 0x4000_0040_f104_0f75;
+pub const EFF_TARGET_FILTERS: u64 = 0x4000_0004_e251_d1c1;
+pub const EFF_TARGET_FILTER_NAME: u64 = 0x4000_0004_e251_d1cf;
+pub const EFF_TRIGGERS: u64 = 0x4000_0004_e251_d1c3;
+pub const EFF_TRIGGER_NAME: u64 = 0x4000_0004_e251_d1ce;
+
+/// Target filter kinds in `EFF_TARGET_FILTER_NAME`.
+pub const FILTER_SPHERE: i64 = 3;
+pub const FILTER_CONE: i64 = 5;
+
 /// Action types.
+pub const ACTION_STAT_MODIFIER: i64 = 2;
+pub const ACTION_PLAY_APPEARANCE: i64 = 3;
+pub const ACTION_CALL_EFFECT: i64 = 5;
+pub const ACTION_STUN: i64 = 6;
+pub const ACTION_WEAPON_DAMAGE: i64 = 8;
+pub const ACTION_THREAT: i64 = 11;
+pub const ACTION_HEAL: i64 = 12;
+pub const ACTION_ACTION_POINT_GAIN: i64 = 14;
+pub const ACTION_MOVEMENT_SPEED: i64 = 16;
+pub const ACTION_BECOME_STEALTHED: i64 = 29;
 pub const ACTION_DAMAGE: i64 = 91;
 
-/// Float parameters of a damage action.
-pub const PARAM_COEFFICIENT: i64 = 136;
+/// Action and target-filter parameter keys.
+pub const PARAM_AMOUNT: i64 = 3;
+pub const PARAM_MULTIPLIER: i64 = 5;
+pub const PARAM_STAT_ID: i64 = 6;
+pub const PARAM_APPEARANCE: i64 = 8;
+pub const PARAM_CALL_EFFECT_INDEX: i64 = 15;
 pub const PARAM_STANDARD_HEALTH_MAX: i64 = 20;
 pub const PARAM_STANDARD_HEALTH_MIN: i64 = 21;
+pub const PARAM_SPHERE_RADIUS: i64 = 32;
+pub const PARAM_TARGET_CAP: i64 = 42;
 pub const PARAM_AMOUNT_MODIFIER: i64 = 46;
+pub const PARAM_CONE_RANGE: i64 = 63;
+pub const PARAM_CONE_ARC: i64 = 70;
+pub const PARAM_SPELL_TYPE: i64 = 129;
+pub const PARAM_COEFFICIENT: i64 = 136;
+
+/// Client damage class from `PARAM_SPELL_TYPE` (int 129) and the action kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpellType {
+    #[default]
+    None,
+    Tech,
+    Force,
+}
+
+/// Maps a damage action's `PARAM_SPELL_TYPE` (int 129) and action kind to its
+/// client spell class. Action 91 (percent/standard-health damage) presents as
+/// Tech unless it carries Force (3).
+pub fn spell_type_of_damage(damage_type: i64, action_kind: i64) -> SpellType {
+    if damage_type == 3 {
+        SpellType::Force
+    } else if action_kind == ACTION_DAMAGE || damage_type == 2 {
+        SpellType::Tech
+    } else {
+        SpellType::None
+    }
+}
+
+/// Area-of-effect shape decoded from a sub-effect's target filters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AreaShape {
+    Sphere {
+        radius_metres: f32,
+        max_targets: u32,
+    },
+    Cone {
+        range_metres: f32,
+        arc_degrees: f32,
+        max_targets: u32,
+    },
+}
 
 /// One direct-damage action's numbers, as SWTOR's damage formula takes
 /// them (see `sim::resolve::ability_damage`).
@@ -172,14 +310,31 @@ pub struct Action {
     pub damage: Damage,
     /// Every float parameter, by its key, in the order the record holds them.
     pub floats: Vec<(i64, f32)>,
+    /// Every integer or enum parameter, by its key.
+    pub ints: Vec<(i64, i64)>,
+    /// Every string parameter, by its key.
+    pub strings: Vec<(i64, String)>,
 }
 
-/// Which action types do what, as far as the install has shown. Only direct
-/// damage is identified so far; a healing or damage-over-time action's type
-/// number is `[verify]`, and `tor ability <name> --actions` prints every
-/// type one ability's rank holds, with its parameters, so it can be filled
-/// in here in a line. An empty list means the reader claims no action of
-/// that kind rather than guessing one.
+impl Action {
+    pub fn float(&self, key: i64) -> Option<f32> {
+        self.floats.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    }
+
+    pub fn int(&self, key: i64) -> Option<i64> {
+        self.ints.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    }
+
+    pub fn string(&self, key: i64) -> Option<&str> {
+        self.strings
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Which action types do what. Direct damage covers both weapon damage (8)
+/// and standard-health percentage damage (91), and healing is action 12.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActionKinds {
     pub damage: &'static [i64],
@@ -189,8 +344,8 @@ pub struct ActionKinds {
 impl Default for ActionKinds {
     fn default() -> Self {
         ActionKinds {
-            damage: &[ACTION_DAMAGE],
-            heal: &[],
+            damage: &[ACTION_WEAPON_DAMAGE, ACTION_DAMAGE],
+            heal: &[ACTION_HEAL],
         }
     }
 }
@@ -200,6 +355,22 @@ impl Default for ActionKinds {
 pub struct Effects {
     pub damage: Vec<Damage>,
     pub heal: Vec<Damage>,
+}
+
+/// Extra combat metadata decoded from an effect's fields and actions.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EffectMeta {
+    pub duration_ms: Option<i64>,
+    pub tick_interval_ms: Option<i64>,
+    pub gcd_ms: Option<i64>,
+    pub slot_type: Option<i64>,
+    pub max_charges: Option<i64>,
+    pub action_point_gain: f32,
+    pub has_stun: bool,
+    pub has_stealth: bool,
+    pub movement_speed_percent: Option<f32>,
+    pub spell_type: SpellType,
+    pub areas: Vec<AreaShape>,
 }
 
 /// Every action in a decoded object (an ability's rank), in order, whichever
@@ -244,9 +415,16 @@ pub fn action_types(fields: &[Field]) -> Vec<(i64, usize)> {
 pub fn damage_actions(fields: &[Field]) -> Vec<Damage> {
     actions(fields)
         .into_iter()
-        .filter(|action| action.kind == ACTION_DAMAGE)
+        .filter(|action| action.kind == ACTION_DAMAGE || action.kind == ACTION_WEAPON_DAMAGE)
         .map(|action| action.damage)
         .collect()
+}
+
+fn int_value(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(x) | Value::Enum(x) | Value::Time(x) => Some(*x),
+        _ => None,
+    }
 }
 
 fn collect_actions(fields: &[Field], out: &mut Vec<Action>) {
@@ -254,8 +432,28 @@ fn collect_actions(fields: &[Field], out: &mut Vec<Action>) {
         let floats: Vec<(i64, f32)> = match field(fields, FLOAT_PARAMS) {
             Some(Value::Map(m)) => m
                 .iter()
-                .filter_map(|(k, v)| match (k, v) {
-                    (Value::Int(k) | Value::Enum(k), Value::Float(x)) => Some((*k, *x)),
+                .filter_map(|(k, v)| match (int_value(k), v) {
+                    (Some(k), Value::Float(x)) => Some((k, *x)),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        };
+        let ints: Vec<(i64, i64)> = match field(fields, INT_PARAMS) {
+            Some(Value::Map(m)) => m
+                .iter()
+                .filter_map(|(k, v)| match (int_value(k), int_value(v)) {
+                    (Some(k), Some(x)) => Some((k, x)),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        };
+        let strings: Vec<(i64, String)> = match field(fields, STRING_PARAMS) {
+            Some(Value::Map(m)) => m
+                .iter()
+                .filter_map(|(k, v)| match (int_value(k), v) {
+                    (Some(k), Value::Str(s)) => Some((k, s.clone())),
                     _ => None,
                 })
                 .collect(),
@@ -267,15 +465,21 @@ fn collect_actions(fields: &[Field], out: &mut Vec<Action>) {
                 .find(|(k, _)| *k == key)
                 .map_or(0.0, |(_, x)| *x)
         };
+        let mut coefficient = at(PARAM_COEFFICIENT);
+        if coefficient == 0.0 && (*t == ACTION_WEAPON_DAMAGE || *t == ACTION_HEAL) {
+            coefficient = 1.0;
+        }
         out.push(Action {
             kind: *t,
             damage: Damage {
-                coefficient: at(PARAM_COEFFICIENT),
+                coefficient,
                 standard_health_min: at(PARAM_STANDARD_HEALTH_MIN),
                 standard_health_max: at(PARAM_STANDARD_HEALTH_MAX),
                 amount_modifier: at(PARAM_AMOUNT_MODIFIER),
             },
             floats,
+            ints,
+            strings,
         });
     }
     for f in fields {
@@ -290,6 +494,117 @@ fn walk_actions(v: &Value, out: &mut Vec<Action>) {
         Value::Map(entries) => entries.iter().for_each(|(_, x)| walk_actions(x, out)),
         _ => {}
     }
+}
+
+/// Every sphere or cone target filter carried by a decoded effect object.
+pub fn target_areas(fields: &[Field]) -> Vec<AreaShape> {
+    let mut out = vec![];
+    collect_areas(fields, &mut out);
+    out
+}
+
+fn collect_areas(fields: &[Field], out: &mut Vec<AreaShape>) {
+    if let Some(kind) = field(fields, EFF_TARGET_FILTER_NAME).and_then(int_value) {
+        let float_at = |key: i64| -> f32 {
+            match field(fields, FLOAT_PARAMS) {
+                Some(Value::Map(m)) => m
+                    .iter()
+                    .find_map(|(k, v)| match (int_value(k), v) {
+                        (Some(k), Value::Float(x)) if k == key => Some(*x),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0),
+                _ => 0.0,
+            }
+        };
+        let cap = match field(fields, INT_PARAMS) {
+            Some(Value::Map(m)) => m
+                .iter()
+                .find_map(|(k, v)| match (int_value(k), int_value(v)) {
+                    (Some(k), Some(x)) if k == PARAM_TARGET_CAP && x > 0 => Some(x as u32),
+                    _ => None,
+                })
+                .unwrap_or(8),
+            _ => 8,
+        };
+        match kind {
+            FILTER_SPHERE => {
+                let r = float_at(PARAM_SPHERE_RADIUS);
+                if r > 0.0 {
+                    out.push(AreaShape::Sphere {
+                        radius_metres: r * 10.0,
+                        max_targets: cap,
+                    });
+                }
+            }
+            FILTER_CONE => {
+                let r = float_at(PARAM_CONE_RANGE);
+                if r > 0.0 {
+                    out.push(AreaShape::Cone {
+                        range_metres: r * 10.0,
+                        arc_degrees: float_at(PARAM_CONE_ARC),
+                        max_targets: cap,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    for f in fields {
+        walk_areas(&f.value, out);
+    }
+}
+
+fn walk_areas(v: &Value, out: &mut Vec<AreaShape>) {
+    match v {
+        Value::Object(inner) => collect_areas(inner, out),
+        Value::List(items) => items.iter().for_each(|x| walk_areas(x, out)),
+        Value::Map(entries) => entries.iter().for_each(|(_, x)| walk_areas(x, out)),
+        _ => {}
+    }
+}
+
+/// Decodes extra combat metadata (duration, tick interval, GCD, Focus/Rage
+/// gain, stun, stealth, movement speed, spell type, and AoE shapes) from an
+/// effect or ability record's fields.
+pub fn effect_meta(fields: &[Field]) -> EffectMeta {
+    let mut meta = EffectMeta {
+        duration_ms: field(fields, EFF_DURATION).and_then(int_value),
+        tick_interval_ms: field(fields, EFF_TICK_INTERVAL).and_then(int_value),
+        gcd_ms: field(fields, EFF_GCD).and_then(int_value),
+        slot_type: field(fields, EFF_SLOT_TYPE).and_then(int_value),
+        max_charges: field(fields, EFF_MAX_CHARGES).and_then(int_value),
+        areas: target_areas(fields),
+        ..EffectMeta::default()
+    };
+    let mut min_speed: Option<f32> = None;
+    for action in actions(fields) {
+        match action.kind {
+            ACTION_STUN => meta.has_stun = true,
+            ACTION_BECOME_STEALTHED => meta.has_stealth = true,
+            ACTION_ACTION_POINT_GAIN => {
+                if let Some(gain) = action.float(PARAM_AMOUNT) {
+                    meta.action_point_gain += gain;
+                }
+            }
+            ACTION_MOVEMENT_SPEED => {
+                if let Some(pct) = action.float(PARAM_MULTIPLIER)
+                    && pct > 0.0
+                {
+                    min_speed = Some(min_speed.map_or(pct, |cur| cur.min(pct)));
+                }
+            }
+            ACTION_WEAPON_DAMAGE | ACTION_DAMAGE => {
+                if meta.spell_type == SpellType::None {
+                    let dt = action.int(PARAM_SPELL_TYPE).unwrap_or(0);
+                    meta.spell_type = spell_type_of_damage(dt, action.kind);
+                }
+            }
+            _ => {}
+        }
+    }
+    meta.movement_speed_percent = min_speed;
+    meta
 }
 
 #[cfg(test)]
@@ -511,5 +826,204 @@ mod table_tests {
         assert_eq!(t.at(4, 15), Some(500));
         assert_eq!(t.at(4, 9), None, "before the first row is nothing");
         assert_eq!(t.at(5, 20), None, "an absent key is nothing");
+    }
+}
+
+// --- NPC combat and movement fields ------------------------------------
+
+pub const NPC_MIN_LEVEL: u64 = 0x4000_0000_27bd_a14b;
+pub const NPC_TOUGHNESS: u64 = 0x4000_0005_618e_c27c;
+pub const NPC_FACTION: u64 = 0x4000_0009_7e10_ebab;
+pub const NPC_CLASS_PACKAGE: u64 = 0x4000_000a_731c_d8c0;
+pub const NPC_MOVEMENT_PACKAGE: u64 = 0x4000_0007_ee70_d683;
+pub const NPC_WANDER_PACKAGE: u64 = 0x4000_0007_f6b3_b43c;
+pub const NPC_AGGRO_PACKAGE: u64 = 0x4000_0007_f6b3_b43d;
+pub const CHR_SPEC_MELEE_DISTANCE: u64 = 0x4000_000a_1082_3b5c;
+pub const CHR_ABILITY_PACKAGE: u64 = 0x4000_000a_1d72_ea3a;
+pub const ABL_PACKAGE_ABILITIES_LIST: u64 = 0x4000_0009_f478_7f5b;
+pub const SPN_ENCOUNTER_SPAWNER_IDS_TO_FQNS: u64 = 0x4000_0003_d9a5_2ab9;
+
+/// Standard proximity aggro radius in metres when a `pkg.aggro.*` name does
+/// not spell out an explicit metre distance (0.8 world units = 8 m).
+pub const STANDARD_AGGRO_RADIUS_METRES: f32 = 8.0;
+
+/// Combat and movement fields read from an `npc.*` prototype record.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Npc {
+    pub min_level: Option<i64>,
+    pub toughness: Option<i64>,
+    pub faction: Option<u64>,
+    pub class_package: Option<u64>,
+    pub ability_package: Option<u64>,
+    pub movement_package: Option<String>,
+    pub wander_package: Option<String>,
+    pub aggro_package: Option<String>,
+    pub melee_distance_metres: Option<f32>,
+}
+
+impl Npc {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut npc = Npc::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (NPC_MIN_LEVEL, v) => npc.min_level = int_value(v),
+                (NPC_TOUGHNESS, v) => npc.toughness = int_value(v),
+                (NPC_FACTION, v) => npc.faction = ref_id(v),
+                (NPC_CLASS_PACKAGE, v) => npc.class_package = ref_id(v),
+                (CHR_ABILITY_PACKAGE, v) => npc.ability_package = ref_id(v),
+                (NPC_MOVEMENT_PACKAGE, Value::Str(s)) => npc.movement_package = Some(s.clone()),
+                (NPC_WANDER_PACKAGE, Value::Str(s)) => npc.wander_package = Some(s.clone()),
+                (NPC_AGGRO_PACKAGE, Value::Str(s)) => npc.aggro_package = Some(s.clone()),
+                (CHR_SPEC_MELEE_DISTANCE, Value::Float(v)) => {
+                    npc.melee_distance_metres = Some(*v * 10.0)
+                }
+                _ => {}
+            }
+        }
+        npc
+    }
+}
+
+/// Proximity pull radius in metres from an NPC's `pkg.aggro.*` package name,
+/// or `None` when the package never pulls (`no_aggro`, `player`, `companion`).
+/// Explicit metre suffixes such as `_35_meter` or `_70m` are read directly;
+/// other named packages fall back to [`STANDARD_AGGRO_RADIUS_METRES`].
+pub fn aggro_radius_metres(aggro_package: &str) -> Option<f32> {
+    let suffix = aggro_package.strip_prefix("pkg.aggro.")?;
+    if suffix.contains("no_aggro") || suffix == "player" || suffix == "companion" {
+        return None;
+    }
+    let parts: Vec<&str> = suffix.split('_').collect();
+    for i in 0..parts.len() {
+        let token = parts[i];
+        if let Some(num) = token
+            .strip_suffix("meter")
+            .or_else(|| token.strip_suffix('m'))
+            && !num.is_empty()
+            && num.chars().all(|c| c.is_ascii_digit())
+            && let Ok(metres) = num.parse::<f32>()
+        {
+            return Some(metres);
+        }
+        if !token.is_empty()
+            && token.chars().all(|c| c.is_ascii_digit())
+            && matches!(parts.get(i + 1).copied(), Some("m" | "meter"))
+            && let Ok(metres) = token.parse::<f32>()
+        {
+            return Some(metres);
+        }
+    }
+    Some(STANDARD_AGGRO_RADIUS_METRES)
+}
+
+#[cfg(test)]
+mod combat_movement_tests {
+    use super::*;
+
+    fn fl(id: u64, value: Value) -> Field {
+        Field { id, kind: 0, value }
+    }
+
+    #[test]
+    fn reads_ability_cast_channel_gcd_and_range_fields() {
+        let fields = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(0x4000_0000_3d2e_41fe, Value::Float(1.5)),
+                fl(0x4000_0000_3d2e_4219, Value::Float(2.0)),
+                fl(0x4000_0000_3d2e_421a, Value::Float(3.0)),
+                fl(0x4000_0000_3d2e_421f, Value::Float(0.4)),
+                fl(0x4000_0000_3d2e_4220, Value::Float(3.0)),
+                fl(0x4000_0000_3d2e_4226, Value::Enum(2)),
+                fl(0x4000_000a_1d6b_4918, Value::List(vec![Value::Ref(42)])),
+            ],
+        };
+        let a = Ability::from_fields(&fields);
+        assert_eq!(a.global_cooldown_seconds, Some(1.5));
+        assert_eq!(a.casting_seconds, Some(2.0));
+        assert_eq!(a.channeling_seconds, Some(3.0));
+        assert_eq!(a.min_range_metres, Some(4.0));
+        assert_eq!(a.max_range_metres, Some(30.0));
+        assert_eq!(a.target_rule, Some(2));
+        assert_eq!(a.effect_ids, vec![42]);
+    }
+
+    #[test]
+    fn reads_effect_meta_and_aoe_shapes() {
+        let rank = vec![
+            fl(EFF_DURATION, Value::Time(6_000)),
+            fl(EFF_TICK_INTERVAL, Value::Time(1_000)),
+            fl(EFF_GCD, Value::Time(1_500)),
+            fl(
+                EFFECTS,
+                Value::List(vec![Value::Object(vec![
+                    fl(
+                        EFF_TARGET_FILTERS,
+                        Value::List(vec![Value::Object(vec![
+                            fl(EFF_TARGET_FILTER_NAME, Value::Enum(FILTER_CONE)),
+                            fl(
+                                FLOAT_PARAMS,
+                                Value::Map(vec![
+                                    (Value::Int(PARAM_CONE_RANGE), Value::Float(1.0)),
+                                    (Value::Int(PARAM_CONE_ARC), Value::Float(60.0)),
+                                ]),
+                            ),
+                            fl(
+                                INT_PARAMS,
+                                Value::Map(vec![(Value::Int(PARAM_TARGET_CAP), Value::Int(5))]),
+                            ),
+                        ])]),
+                    ),
+                    fl(
+                        ACTIONS,
+                        Value::List(vec![
+                            Value::Object(vec![
+                                fl(ACTION_TYPE, Value::Enum(ACTION_ACTION_POINT_GAIN)),
+                                fl(
+                                    FLOAT_PARAMS,
+                                    Value::Map(vec![(Value::Int(PARAM_AMOUNT), Value::Float(2.0))]),
+                                ),
+                            ]),
+                            Value::Object(vec![
+                                fl(ACTION_TYPE, Value::Enum(ACTION_WEAPON_DAMAGE)),
+                                fl(
+                                    INT_PARAMS,
+                                    Value::Map(vec![(Value::Int(PARAM_SPELL_TYPE), Value::Int(3))]),
+                                ),
+                            ]),
+                            Value::Object(vec![fl(ACTION_TYPE, Value::Enum(ACTION_STUN))]),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ];
+        let meta = effect_meta(&rank);
+        assert_eq!(meta.duration_ms, Some(6_000));
+        assert_eq!(meta.tick_interval_ms, Some(1_000));
+        assert_eq!(meta.gcd_ms, Some(1_500));
+        assert_eq!(meta.action_point_gain, 2.0);
+        assert!(meta.has_stun);
+        assert_eq!(meta.spell_type, SpellType::Force);
+        assert_eq!(
+            meta.areas,
+            vec![AreaShape::Cone {
+                range_metres: 10.0,
+                arc_degrees: 60.0,
+                max_targets: 5,
+            }]
+        );
+    }
+
+    #[test]
+    fn parses_aggro_package_radii() {
+        assert_eq!(aggro_radius_metres("pkg.aggro.no_aggro"), None);
+        assert_eq!(aggro_radius_metres("pkg.aggro.player"), None);
+        assert_eq!(aggro_radius_metres("pkg.aggro.rigid_35_meter"), Some(35.0));
+        assert_eq!(aggro_radius_metres("pkg.aggro.raid_70m"), Some(70.0));
+        assert_eq!(
+            aggro_radius_metres("pkg.aggro.standard"),
+            Some(STANDARD_AGGRO_RADIUS_METRES)
+        );
     }
 }
