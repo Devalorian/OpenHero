@@ -217,7 +217,7 @@ pub struct Sim {
     pub cloth: Cloth,
     /// Each particle's place now, in world metres.
     pub pos: Vec<Vec3>,
-    prev: Vec<Vec3>,
+    vel: Vec<Vec3>,
     /// The body's model-to-world place at the last step, and its inverse.
     world: Mat4,
     to_model: Mat4,
@@ -255,7 +255,7 @@ impl Sim {
             (200.0, 20.0, 0.3)
         };
         Sim {
-            prev: pos.clone(),
+            vel: vec![Vec3::ZERO; pos.len()],
             pos,
             cloth,
             world: IDENTITY,
@@ -299,14 +299,20 @@ impl Sim {
                     c[0][2] * rest_dir.x + c[1][2] * rest_dir.y + c[2][2] * rest_dir.z,
                 );
                 let now_dir = model[i] - now_from;
-                let mut joint = match (
-                    carried_dir
-                        .try_normalize()
-                        .filter(|v| v.length_squared() > 0.0),
-                    now_dir.try_normalize().filter(|v| v.length_squared() > 0.0),
-                ) {
-                    (Some(from), Some(to)) => mul_mat4(&carried, &swing(from, to)),
-                    _ => carried,
+                let long_arm = matches!(bone.anchor, Anchor::Particle(_))
+                    || rest_dir.length_squared() >= 0.05 * 0.05;
+                let mut joint = if long_arm {
+                    match (
+                        carried_dir
+                            .try_normalize()
+                            .filter(|v| v.length_squared() > 0.0),
+                        now_dir.try_normalize().filter(|v| v.length_squared() > 0.0),
+                    ) {
+                        (Some(from), Some(to)) => mul_mat4(&carried, &swing(from, to)),
+                        _ => carried,
+                    }
+                } else {
+                    carried
                 };
                 let at = model[i];
                 joint[3] = [at.x, at.y, at.z, 1.0];
@@ -338,7 +344,7 @@ impl Sim {
             .map(|t| point(world, t.to_array()))
             .collect();
         self.pos = targets.clone();
-        self.prev = targets.clone();
+        self.vel.fill(Vec3::ZERO);
         self.last = targets;
         self.world = *world;
         self.to_model = to_model;
@@ -360,7 +366,7 @@ impl Sim {
             .collect();
         if !self.started {
             self.pos = targets.clone();
-            self.prev = targets.clone();
+            self.vel.fill(Vec3::ZERO);
             self.started = true;
         }
         let ends: Vec<(Vec3, Vec3)> = self
@@ -403,37 +409,45 @@ impl Sim {
         } else {
             targets.clone()
         };
+        let mut predicted = vec![Vec3::ZERO; self.pos.len()];
+        let mut base_vel = vec![Vec3::ZERO; self.pos.len()];
         for n in 1..=count {
             let s = n as f32 / count as f32;
             for i in 0..self.pos.len() {
                 let target = old_targets[i].lerp(targets[i], s);
+                let target_vel = (targets[i] - old_targets[i]) * (1.0 / total);
                 let bone = &self.cloth.bones[i];
                 if bone.pinned {
                     self.pos[i] = target;
-                    self.prev[i] = target;
+                    predicted[i] = target;
+                    base_vel[i] = target_vel;
+                    self.vel[i] = target_vel;
                     continue;
                 }
                 let p = self.pos[i];
-                let target_move = (targets[i] - old_targets[i]) * (1.0 / count as f32);
-                let own = p - self.prev[i];
-                let velocity = target_move + (own - target_move) * keep;
-                self.prev[i] = p;
+                let rel = self.vel[i] - target_vel;
+                let damped = target_vel + rel * keep;
                 let hold = bone.hold;
                 let gravity_pull = if self.cloth.is_hair {
                     fall * ((1.0 - hold) * 0.35).max(0.08)
                 } else {
                     fall
                 };
-                let pull = (target - p) * (self.spring * hold) + gravity_pull;
-                let mut next = p + velocity + pull * (dt * dt);
+                let accel = (target - p) * (self.spring * hold) + gravity_pull;
+                let v_pred = damped + accel * dt;
+                let mut next = p + v_pred * dt;
                 let lag = next - target;
                 let lag_len = lag.length();
                 if lag_len > self.max_lag * 3.0 {
                     next = target;
-                    self.prev[i] = target;
+                    base_vel[i] = target_vel;
                 } else if lag_len > self.max_lag {
                     next = target + lag * (self.max_lag / lag_len);
+                    base_vel[i] = v_pred;
+                } else {
+                    base_vel[i] = v_pred;
                 }
+                predicted[i] = next;
                 self.pos[i] = next;
             }
             for _ in 0..self.passes {
@@ -553,6 +567,12 @@ impl Sim {
                     }
                 }
             }
+            for i in 0..self.pos.len() {
+                if !self.cloth.bones[i].pinned {
+                    let corr = self.pos[i] - predicted[i];
+                    self.vel[i] = base_vel[i] + (corr / dt) * 0.25;
+                }
+            }
         }
         self.world = *world;
         self.to_model = to_model;
@@ -612,7 +632,7 @@ mod tests {
         sim.step(&posed, &IDENTITY, 1.0 / 60.0);
         // Shove the tip sideways (90 degrees from straight down).
         sim.pos[1] = Vec3::new(0.2, 1.0, 0.0);
-        sim.prev[1] = Vec3::new(0.2, 1.0, 0.0);
+        sim.vel[1] = Vec3::ZERO;
         sim.step(&posed, &IDENTITY, 1.0 / 60.0);
 
         assert!((sim.pos[0] - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-6);
@@ -688,9 +708,9 @@ mod tests {
         // Move both endpoints outside the 0.1 m sphere at origin, but with
         // their connecting segment passing close to the origin at z = 0.02.
         sim.pos[0] = Vec3::new(-0.2, 0.0, 0.02);
-        sim.prev[0] = sim.pos[0];
+        sim.vel[0] = Vec3::ZERO;
         sim.pos[1] = Vec3::new(0.2, 0.0, 0.02);
-        sim.prev[1] = sim.pos[1];
+        sim.vel[1] = Vec3::ZERO;
         sim.step(&posed, &IDENTITY, 1.0 / 60.0);
         let (on_link, _) = closest_segments(sim.pos[0], sim.pos[1], Vec3::ZERO, Vec3::ZERO);
         assert!(

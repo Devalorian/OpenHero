@@ -1223,11 +1223,14 @@ fn swap_loadout(
         return;
     }
     // Every built test body carries the old weapon, so all are rebuilt when
-    // next shown; the one on screen is rebuilt now.
+    // next shown; the one on screen is rebuilt now. Despawn the old bodies
+    // after `switch_test_player` so it never queues commands on a despawned
+    // entity.
+    let mut despawned = Vec::new();
     if let Some(players) = players.as_deref_mut() {
         for slot in &mut players.slots {
             if let Some(old) = slot.body.take() {
-                commands.entity(old).despawn();
+                despawned.push(old);
             }
         }
         players.active = None;
@@ -1243,6 +1246,9 @@ fn swap_loadout(
         &mut materials,
         &mut images,
     );
+    for old in despawned {
+        commands.entity(old).despawn();
+    }
 }
 
 /// The bounty hunter's ship interior, which the options screen uses as its

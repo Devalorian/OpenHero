@@ -2636,7 +2636,7 @@ pub fn animate_skinned_bodies(
     // Each body type's skeleton is posed once a frame, and once more for the
     // body that speaks; every body of that type shares the pose.
     let mut posed: Vec<PosedBody> = Vec::new();
-    for (entity, mut body, sim, visibility, transform, global, mut driven) in &mut bodies {
+    for (entity, mut body, sim, visibility, transform, _global, mut driven) in &mut bodies {
         // A hidden test body waits its turn; posing it would only cost time.
         if matches!(*visibility, Visibility::Hidden) {
             continue;
@@ -2880,7 +2880,7 @@ pub fn animate_skinned_bodies(
             // sets for one run.
             let cloth_physics = game.menu.gameplay.cloth_physics;
             let dt = time.delta_secs();
-            let placed = global.to_matrix().to_cols_array_2d();
+            let placed = transform.to_matrix().to_cols_array_2d();
             let model_posed = swtor_world::cloth::model_pose(world_ref);
             for run in &mut body.cloth {
                 if cloth_physics {
