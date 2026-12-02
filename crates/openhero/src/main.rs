@@ -532,11 +532,60 @@ fn walkable_spots(walk: &Walk, arrival: Vec3) -> Vec<(Vec3, usize)> {
     found
 }
 
+/// How many practice foes stand together and pull as one encounter group,
+/// as SWTOR's enemies come in small groups. This is our choice.
+const FOE_GROUP_SIZE: usize = 2;
+/// How far apart the practice foes' groups stand, in metres, when the floor
+/// has room. A gap this wide lets the player pull one group at a time.
+const FOE_GROUP_GAP: f32 = 15.0;
+
+/// Picks a spot for each of `count` foes from `spots`, in groups of
+/// [`FOE_GROUP_SIZE`]. A group's first foe stands at least `gap` metres
+/// from every other group's first foe, and the rest of the group stand
+/// within 6 metres of it. Every foe stands at least 2.5 metres from the
+/// centre and from every other foe. When the floor has no room for the gap,
+/// the gap shrinks, down to 2.5 metres, which is one tight cluster.
+fn group_spots(spots: &[Vec3], centre: Vec3, count: usize, gap: f32) -> Vec<Vec3> {
+    let free = |at: Vec3, taken: &[Vec3]| {
+        at.distance(centre) >= 2.5 && taken.iter().all(|s| s.distance(at) >= 2.5)
+    };
+    let mut gap = gap;
+    loop {
+        let mut taken: Vec<Vec3> = vec![];
+        let mut leaders: Vec<Vec3> = vec![];
+        while taken.len() < count {
+            let Some(&leader) = spots
+                .iter()
+                .find(|&&at| free(at, &taken) && leaders.iter().all(|l| l.distance(at) >= gap))
+            else {
+                break;
+            };
+            leaders.push(leader);
+            taken.push(leader);
+            for _ in 1..FOE_GROUP_SIZE {
+                if taken.len() == count {
+                    break;
+                }
+                if let Some(&near) = spots
+                    .iter()
+                    .find(|&&at| free(at, &taken) && at.distance(leader) <= 6.0)
+                {
+                    taken.push(near);
+                }
+            }
+        }
+        if taken.len() == count || gap <= 2.5 {
+            return taken;
+        }
+        gap = (gap * 0.75).max(2.5);
+    }
+}
+
 /// Moves the fight's hostile units to floor near `centre`, each on its own
-/// capsule, and makes that spot the place they return to. Foes stand at
-/// least 2.5 metres from the centre and from each other, nearest hops
-/// first. Returns the ids placed. A unit with no free spot
-/// stays where it was.
+/// capsule, and makes that spot the place they return to. The foes stand
+/// in groups of [`FOE_GROUP_SIZE`] (see [`group_spots`]), and each group is
+/// an encounter group, so its members pull together. Returns the ids placed.
+/// A unit with no free spot leaves the fight.
 fn place_foes(game: &mut Game, walk: &mut Walk, centre: Vec3) -> Vec<EntityId> {
     // Melee and ranged foes take turns at the nearest spots, so a short
     // corridor still gets both kinds.
@@ -560,26 +609,23 @@ fn place_foes(game: &mut Game, walk: &mut Walk, centre: Vec3) -> Vec<EntityId> {
         hostile.extend(melee.get(i));
         hostile.extend(shooters.get(i));
     }
-    let mut spots: Vec<Vec3> = vec![];
-    for (at, _) in walkable_spots(walk, centre) {
-        if spots.len() == hostile.len() {
-            break;
-        }
-        if at.distance(centre) >= 2.5 && spots.iter().all(|s| s.distance(at) >= 2.5) {
-            spots.push(at);
-        }
-    }
+    let floor: Vec<Vec3> = walkable_spots(walk, centre)
+        .into_iter()
+        .map(|(at, _)| at)
+        .collect();
+    let spots = group_spots(&floor, centre, hostile.len(), FOE_GROUP_GAP);
     // A foe with no spot would fight from inside a wall, out of sight, so
     // it leaves the fight instead.
     let unplaced: Vec<EntityId> = hostile.iter().skip(spots.len()).copied().collect();
     game.world.units.retain(|u| !unplaced.contains(&u.id));
     let mut placed = vec![];
-    for (id, at) in hostile.into_iter().zip(spots) {
+    for (i, (id, at)) in hostile.into_iter().zip(spots).enumerate() {
         let sim = viewer::from_bevy(at).map(|x| x.round() as i32);
         if let Some(u) = game.world.units.iter_mut().find(|u| u.id == id) {
             u.position = sim;
             if let Some(brain) = u.brain.as_mut() {
                 brain.home = sim;
+                brain.aggro_group = Some((i / FOE_GROUP_SIZE) as u32 + 1);
             }
         }
         walk.foes.insert(
@@ -593,6 +639,16 @@ fn place_foes(game: &mut Game, walk: &mut Walk, centre: Vec3) -> Vec<EntityId> {
             },
         );
         placed.push(id);
+    }
+    if std::env::var("OPENHERO_DRIVER_LOG").is_ok() {
+        for u in game.world.units.iter().filter(|u| u.hostile) {
+            if let Some(b) = &u.brain {
+                println!(
+                    "foe #{} at {:?} group {:?} pull radius {} cm",
+                    u.id.0, u.position, b.aggro_group, b.aggro
+                );
+            }
+        }
     }
     placed
 }
@@ -1179,6 +1235,7 @@ fn arm_foes(g: &mut Game, armory: &Armory) {
         let health = armory.practice.health(*rank);
         if let Some(u) = g.world.units.iter_mut().find(|u| u.id == id) {
             let home = u.brain.as_ref().map_or(u.position, |b| b.home);
+            let group = u.brain.as_ref().and_then(|b| b.aggro_group);
             u.max_hp = health;
             u.hp = health;
             let mut brain = sim::ai::Brain::swtor(
@@ -1186,7 +1243,7 @@ fn arm_foes(g: &mut Game, armory: &Armory) {
                 kit.bar.clone(),
                 swtor_world::arsenal::reach(kit),
                 *aggro,
-                None,
+                group,
             );
             brain.chances = kit.chances.clone();
             brain.thresholds = kit.thresholds.clone();
