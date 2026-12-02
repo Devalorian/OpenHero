@@ -395,6 +395,9 @@ struct Game {
     orbit: bool,
     /// NPC anchors read from the area's spawners.
     npcs: Vec<Npc>,
+    /// What each dressed practice foe is called on the target frame, from
+    /// the record its look comes from.
+    foe_names: std::collections::HashMap<EntityId, String>,
     /// The Interact action was pressed this frame.
     interact: bool,
     /// The options screen (`viewer::options`).
@@ -430,6 +433,25 @@ const FOE_LOOKS_MELEE: [&str; 2] = [
 ];
 const FOE_LOOKS_RANGED: [&str; 1] =
     ["npc.location.flashpoint.imperial.revan.enemy.foundry_trooper_ranged_v01"];
+
+/// A record's last name part in words: `prison_sith_warrior` becomes
+/// "Prison Sith Warrior", and a version suffix such as `_v01` is dropped.
+fn foe_label(record: &str) -> String {
+    let tail = record.rsplit('.').next().unwrap_or(record);
+    tail.split('_')
+        .filter(|w| !w.is_empty())
+        .filter(|w| {
+            !(w.starts_with('v') && w[1..].chars().all(|c| c.is_ascii_digit()) && w.len() > 1)
+        })
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 /// Walks a test capsule `distance` metres from `from` along `dir`. Returns
 /// where it ends when it got at least 85% of the way, stands on a floor and
@@ -495,12 +517,12 @@ fn walkable_spots(walk: &Walk, arrival: Vec3) -> Vec<(Vec3, usize)> {
     found
 }
 
-/// Moves the fight's hostile units to floor near the arrival point, each on
-/// its own capsule, and makes that spot the place they return to. Foes stand
-/// at least 5 metres from the arrival and 2.5 metres from each other,
-/// nearest hops first. Returns the ids placed. A unit with no free spot
+/// Moves the fight's hostile units to floor near `centre`, each on its own
+/// capsule, and makes that spot the place they return to. Foes stand at
+/// least 2.5 metres from the centre and from each other, nearest hops
+/// first. Returns the ids placed. A unit with no free spot
 /// stays where it was.
-fn place_foes(game: &mut Game, walk: &mut Walk, arrival: Vec3) -> Vec<EntityId> {
+fn place_foes(game: &mut Game, walk: &mut Walk, centre: Vec3) -> Vec<EntityId> {
     // Melee and ranged foes take turns at the nearest spots, so a short
     // corridor still gets both kinds.
     let ranged = |u: &sim::Unit| u.brain.as_ref().is_some_and(|b| b.reach > 1_000);
@@ -524,11 +546,11 @@ fn place_foes(game: &mut Game, walk: &mut Walk, arrival: Vec3) -> Vec<EntityId> 
         hostile.extend(shooters.get(i));
     }
     let mut spots: Vec<Vec3> = vec![];
-    for (at, _) in walkable_spots(walk, arrival) {
+    for (at, _) in walkable_spots(walk, centre) {
         if spots.len() == hostile.len() {
             break;
         }
-        if at.distance(arrival) >= 5.0 && spots.iter().all(|s| s.distance(at) >= 2.5) {
+        if at.distance(centre) >= 2.5 && spots.iter().all(|s| s.distance(at) >= 2.5) {
             spots.push(at);
         }
     }
@@ -751,6 +773,7 @@ fn new_game(scripted: bool) -> Game {
         respawn: vec![],
         orbit: false,
         npcs: vec![],
+        foe_names: std::collections::HashMap::new(),
         interact: false,
         menu: Menu {
             action_style: action,
@@ -1858,6 +1881,7 @@ fn show_area(
                 collision: viewer::collision::Collision::from_placed(&walkable_owned),
                 ..Default::default()
             };
+            let mut arrival_at = None;
             if let Some(point) = area_play.area.arrival().and_then(|p| p.points.first()) {
                 let at = Vec3::from(point.position) * viewer::model::GR2_TO_METRES;
                 let sim = viewer::from_bevy(at).map(|x| x.round() as i32);
@@ -1865,20 +1889,7 @@ fn show_area(
                     player.position = sim;
                 }
                 walk.motion.feet = bevy_to_area(at);
-                // `OPENHERO_FOES=0` keeps the area free of practice foes.
-                let placed = if std::env::var("OPENHERO_FOES").is_ok_and(|v| v == "0") {
-                    game.world.units.retain(|u| !u.hostile);
-                    vec![]
-                } else {
-                    place_foes(&mut game, &mut walk, at)
-                };
-                let line = format!(
-                    "area {}: {} practice foe(s) placed near the arrival point",
-                    area_play.area.name,
-                    placed.len()
-                );
-                println!("{line}");
-                game.log.push(line);
+                arrival_at = Some(at);
             }
             let grey = materials.add(StandardMaterial {
                 base_color: Color::srgb(0.7, 0.7, 0.72),
@@ -1969,7 +1980,44 @@ fn show_area(
                     spawned.insert(Reveal(name.clone()));
                 }
             }
-            match viewer::model::area_spawners(&install, &id) {
+            let spawner_list = viewer::model::area_spawners(&install, &id);
+            // The practice foes wait away from the arrival point, so the
+            // player walks to the fight: around the spawner
+            // `OPENHERO_FOE_ANCHOR` names (part of its name), by default the
+            // Jedi ship's cargo hold, where Treek stands. Without one they
+            // stand near the arrival point.
+            if let Some(arrival) = arrival_at {
+                let wanted =
+                    std::env::var("OPENHERO_FOE_ANCHOR").unwrap_or_else(|_| "treek".into());
+                let anchor = spawner_list.as_ref().ok().and_then(|list| {
+                    list.iter()
+                        .find(|s| {
+                            s.name
+                                .to_ascii_lowercase()
+                                .contains(&wanted.to_ascii_lowercase())
+                        })
+                        .map(|s| (s.name.clone(), Vec3::from(s.position)))
+                });
+                let (label, centre) = match &anchor {
+                    Some((name, at)) => (format!("around spawner {name}"), *at),
+                    None => ("near the arrival point".to_string(), arrival),
+                };
+                // `OPENHERO_FOES=0` keeps the area free of practice foes.
+                let placed = if std::env::var("OPENHERO_FOES").is_ok_and(|v| v == "0") {
+                    game.world.units.retain(|u| !u.hostile);
+                    vec![]
+                } else {
+                    place_foes(&mut game, &mut walk, centre)
+                };
+                let line = format!(
+                    "area {}: {} practice foe(s) placed {label}",
+                    area_play.area.name,
+                    placed.len()
+                );
+                println!("{line}");
+                game.log.push(line);
+            }
+            match spawner_list {
                 Ok(spawners) => {
                     let catalog = viewer::talk::PrototypeCatalog::new(&install);
                     let mut linked = 0;
@@ -2096,8 +2144,10 @@ fn show_area(
                             record,
                             id,
                         )
-                        .is_none()
+                        .is_some()
                         {
+                            game.foe_names.insert(id, foe_label(record));
+                        } else {
                             let line = format!("foe #{}: {record} could not be dressed", id.0);
                             println!("{line}");
                             game.log.push(line);
@@ -9632,7 +9682,7 @@ fn flash_feed(g: &Game) -> flash::Feed {
     };
     let unit = |u: &sim::Unit, distance: Option<f64>| flash::Unit {
         sim_id: u.id.0 as u64,
-        name: unit_name(u),
+        name: unit_name(u, &g.foe_names),
         level: 1,
         hp: (u.hp as f64 / 100.0).round(),
         max_hp: (u.max_hp as f64 / 100.0).round(),
@@ -9659,9 +9709,11 @@ fn flash_feed(g: &Game) -> flash::Feed {
     }
 }
 
-fn unit_name(u: &sim::Unit) -> String {
+fn unit_name(u: &sim::Unit, foes: &std::collections::HashMap<EntityId, String>) -> String {
     if u.id == PLAYER {
         "You".into()
+    } else if let Some(name) = foes.get(&u.id) {
+        name.clone()
     } else if u.hostile {
         format!("Practice droid #{}", u.id.0)
     } else {
@@ -9797,7 +9849,7 @@ fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> hud::Model {
 
     let target = me.target.and_then(|t| w.unit(t)).filter(|t| t.alive());
     m.target = target.map(|t| hud::Target {
-        name: unit_name(t),
+        name: unit_name(t, &g.foe_names),
         hp_percent: percent(t.hp, t.max_hp),
         hp_text: format!("{}%", percent(t.hp, t.max_hp)),
         locked: g.soft.locked,
