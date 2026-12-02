@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 
-use crate::cut::{Cut, SkinnedMesh, Wound};
-use crate::{Frame, Material, Muscles, Node, Skeleton, Template, Vertex, World, humanoid};
+use crate::ragdoll::cut::{Cut, SkinnedMesh, Wound};
+use crate::ragdoll::{Frame, Material, Muscles, Node, Skeleton, Template, Vertex, World, humanoid};
 
 /// One probe: what it checks, what it measured, whether it passed.
 #[derive(Debug, Clone)]
@@ -161,7 +161,7 @@ fn part(template: &Template, name: &str) -> usize {
 
 /// Runs `world` for `seconds`, driving `id` to `targets` with `muscles`
 /// when given.
-fn run(world: &mut World, (id, seconds): (crate::Id, f32), drive: Option<(&[Frame], Muscles)>) {
+fn run(world: &mut World, (id, seconds): (crate::ragdoll::Id, f32), drive: Option<(&[Frame], Muscles)>) {
     let steps = (seconds / STEP).round() as u32;
     for step in 0..steps {
         if let Some((targets, muscles)) = drive {

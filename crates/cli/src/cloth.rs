@@ -183,7 +183,7 @@ pub fn show(install: &Install, ask: &Ask) {
     let mut sim = solver::Sim::new(bound.clone());
     // The first step places the cloth on the resting body.
     sim.step(&rest, &solver::IDENTITY, 1e-4);
-    let start: Vec<V3> = sim.pos.clone();
+    let start = sim.pos.clone();
     let mut moved = 0.0f32;
     let mut report = Vec::new();
     let mut next = 0;

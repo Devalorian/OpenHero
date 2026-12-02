@@ -12,6 +12,7 @@ fmt_swtor.workspace = true
 swtor_prep.workspace = true
 play.workspace = true
 sim.workspace = true
+physics.workspace = true
 
 [dev-dependencies]
 miniz_oxide.workspace = true

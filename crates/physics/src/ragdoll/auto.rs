@@ -19,7 +19,7 @@
 
 use glam::{Mat3, Quat, Vec3};
 
-use crate::body::{
+use crate::ragdoll::body::{
     Group, Joint, JointKind, Material, Part, Rider, Skeleton, Solid, Template, Vertex, owners,
     segment_distance, skin_by_part,
 };

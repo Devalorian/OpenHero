@@ -100,6 +100,10 @@ pub struct Bone {
     pub twist: f32,
     /// The record's own first integer, or -1. Its meaning is not known.
     pub link: i32,
+    /// Per-bone hold weight from the `0x68` block (`+12`, 0 = free, 1 = pinned).
+    pub hold: Option<f32>,
+    /// True when the `0x68` block's pin flag (`+16`, bit 0) is set.
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -195,6 +199,8 @@ pub fn read(bytes: &[u8]) -> Result<Cloth, Error> {
     let strands = u32_at(bytes, 0x48)? as usize;
     let names_at = place(bytes, 0x58)?;
     let bones_at = place(bytes, 0x60)?;
+    let body_raw = u64_at(bytes, 0x68)?;
+    let body_at = (body_raw > 0).then(|| body_raw as usize + 16);
     let strands_at = place(bytes, 0x80)?;
 
     let mut list = Vec::with_capacity(names);
@@ -254,6 +260,15 @@ pub fn read(bytes: &[u8]) -> Result<Cloth, Error> {
             record: i,
             index: parent,
         })?;
+        let (hold, pinned) = match body_at {
+            Some(base) if base + (i + 1) * 36 <= bytes.len() => {
+                let bat = base + i * 36;
+                let w = f32_at(bytes, bat + 12)?;
+                let flags = u32_at(bytes, bat + 16)?;
+                (Some(w.clamp(0.0, 1.0)), (flags & 1) != 0)
+            }
+            _ => (None, false),
+        };
         bones.push(Bone {
             name: own,
             parent,
@@ -261,6 +276,8 @@ pub fn read(bytes: &[u8]) -> Result<Cloth, Error> {
             direction,
             twist: f32_at(bytes, at + 76)?,
             link: u32_at(bytes, at + 80)? as i32,
+            hold,
+            pinned,
         });
     }
 
