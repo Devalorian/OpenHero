@@ -271,7 +271,7 @@ fn main() {
     )
     .add_systems(
         Update,
-        (picker, read_input, creator::update, interact, aim)
+        (picker, read_input, click_target, creator::update, interact, aim)
             .chain()
             .in_set(Stage::Input),
     )
@@ -841,6 +841,7 @@ fn new_game(scripted: bool) -> Game {
         sprinting: false,
         walking: false,
         steer_keys: Default::default(),
+        picked_npc: None,
         steered: false,
         turn_rate: 0.0,
         log,
@@ -2255,6 +2256,7 @@ fn show_area(
                         }
                     }
                     game.npcs = npcs;
+                    game.picked_npc = None;
                     let animation = animation
                         .as_ref()
                         .map(|set| std::sync::Arc::new((**set).clone()));
@@ -3849,6 +3851,19 @@ fn near_npc(g: &Game) -> Option<&Npc> {
     let me = g.world.unit(PLAYER)?;
     // The sim counts in centimetres.
     let reach = (viewer::tune::Talk::current().interact_reach * 100.0) as i64;
+    let within = |n: &Npc| {
+        let d2: i64 = (0..3)
+            .map(|i| (i64::from(n.position[i]) - i64::from(me.position[i])).pow(2))
+            .sum();
+        d2 <= reach * reach
+    };
+    // The one the player clicked goes first, when it is in reach.
+    if let Some(n) = g.picked_npc.and_then(|i| g.npcs.get(i))
+        && n.conversation.is_some()
+        && within(n)
+    {
+        return Some(n);
+    }
     g.npcs
         .iter()
         .filter(|n| n.conversation.is_some())
@@ -3861,6 +3876,89 @@ fn near_npc(g: &Game) -> Option<&Npc> {
         })
         .min_by_key(|(d2, _)| *d2)
         .map(|(_, n)| n)
+}
+
+/// How far from the cursor's ray a click still picks something, in
+/// radians (about 2.5 degrees). This is our choice.
+const CLICK_PICK_ANGLE: f32 = 0.045;
+
+/// A left click in the classic camera targets what is under the cursor, as
+/// in SWTOR: an enemy or another unit becomes the target, and an NPC or an
+/// interactable becomes the one Interact talks to. The action camera's
+/// left button attacks, so it picks nothing there.
+fn click_target(
+    mut game: ResMut<Game>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    walk: Res<Walk>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    camera: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+) {
+    let g = &mut *game;
+    if !mouse.just_pressed(MouseButton::Left)
+        || g.rig.mode != Mode::Classic
+        || g.menu.open
+        || g.talk.is_some()
+        || g.creating
+    {
+        return;
+    }
+    let (Ok(window), Ok((camera, at))) = (windows.single(), camera.single()) else {
+        return;
+    };
+    let Some(cursor) = window.cursor_position() else {
+        return;
+    };
+    let Ok(ray) = camera.viewport_to_world(at, cursor) else {
+        return;
+    };
+    let (origin, dir) = (ray.origin, Vec3::from(ray.direction));
+    // How far off the ray a point is, as an angle, and how far along it.
+    let score = |p: Vec3| {
+        let to = p - origin;
+        let along = to.dot(dir);
+        (along > 0.0).then(|| (to.angle_between(dir), along))
+    };
+    let chest = Vec3::Y * 1.0;
+    let mut best: Option<(f32, f32, Pick)> = None;
+    let mut offer = |p: Vec3, pick: Pick| {
+        if let Some((angle, along)) = score(p)
+            && angle <= CLICK_PICK_ANGLE
+            && best.as_ref().is_none_or(|(_, d, _)| along < *d)
+        {
+            best = Some((angle, along, pick));
+        }
+    };
+    for u in g.world.units.iter().filter(|u| u.alive() && u.id != PLAYER) {
+        let feet = walk
+            .foes
+            .get(&u.id)
+            .map_or_else(|| to_bevy(u.position), |fw| area_to_bevy(fw.motion.feet));
+        offer(feet + chest, Pick::Unit(u.id));
+    }
+    for (i, n) in g.npcs.iter().enumerate() {
+        offer(to_bevy(n.position) + chest, Pick::Npc(i));
+    }
+    match best.map(|(_, _, pick)| pick) {
+        Some(Pick::Unit(id)) => {
+            g.soft.current = Some(id);
+            g.queued.push(Intent::SetTarget(Some(id)));
+        }
+        Some(Pick::Npc(i)) => {
+            g.picked_npc = Some(i);
+            if let Some(n) = g.npcs.get(i) {
+                let line = format!("targeted {}", n.name);
+                g.log.push(line);
+            }
+        }
+        None => {}
+    }
+}
+
+/// What a click picked.
+#[derive(Clone, Copy)]
+enum Pick {
+    Unit(EntityId),
+    Npc(usize),
 }
 
 /// The Interact action opens the nearest spawner's conversation when the
@@ -4790,7 +4888,7 @@ fn controls_text(action: bool, pad: bool) -> &'static str {
         (false, false) => {
             "Keys: W and S move, A and D turn (strafe with right mouse held), Q and E strafe, \
              right mouse look, Shift sprint, Z walk, 1 to 0, minus and equals abilities (the last \
-             one interrupts), Tab target, R one-button rotation. Esc: options (loadout, combat style)"
+             one interrupts), Tab or left click target, R one-button rotation. Esc: options (loadout, combat style)"
         }
     }
 }

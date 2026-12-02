@@ -308,8 +308,13 @@ in the middle of the map.
 | Walk (toggle) | Z | |
 | Abilities | 1 to 0, minus and equals (the last one is the interrupt) | A, B, X, Y; hold LT, RT or both for more bars |
 | One-button rotation | R | D-pad up |
-| Targets | Tab | bumpers |
+| Targets | Tab, or left click on an enemy, NPC or interactable | bumpers |
 | Options | Esc | Menu |
+
+A left click in the classic camera picks whatever is under the cursor,
+within about 2.5 degrees of it, nearest first. An enemy or another unit
+becomes the target. An NPC or an interactable becomes the one Interact (F)
+talks to while it is within reach, ahead of the nearest one.
 
 **Action style** (opt-in, in Options under Combat style) adds what SWTOR
 doesn't have: an action camera, attacks aimed where you look (they can

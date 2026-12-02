@@ -75,6 +75,9 @@ pub struct Game {
     pub player_weapons: Option<String>,
     /// The Interact action was pressed this frame.
     pub interact: bool,
+    /// The NPC or interactable the player clicked, by its place in `npcs`.
+    /// Interact talks to it, when it is in reach, before the nearest one.
+    pub picked_npc: Option<usize>,
     /// The options screen (`crate::options`).
     pub menu: Menu,
     /// The character creator is open ([`creator::CreatorScreen`]): its own
