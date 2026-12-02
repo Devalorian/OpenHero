@@ -790,6 +790,38 @@ Agreed next work, in order (what the first vertical slices need first):
    clip. The ragdoll crate is not used for deaths for now. A ranged attack
    fires a visible bolt from the weapon's muzzle point.
 
+   **Where it stands (12-01).** Parts 0 and 1 are built, and parts 2 and 3
+   have their first half. The driver is `swtor_world::driver`, with 12
+   tests, and the viewer side is `crates/viewer/src/driven.rs`. In the
+   viewer, a humanoid body that fights takes the driver. A jump plays its
+   take-off, air, fall and landing clips. A hard landing and a full-body
+   attack hold the player still. Drawing the weapon swaps the legs to the
+   combat stance's clips, and the body puts the weapon away six seconds
+   after the fight's last event. An ability plays a clip, a hit plays a
+   reaction, and a death plays a death clip and holds its pose until the
+   body respawns. A headless run on the Jedi Knight's ship showed the jump
+   and a lightsaber charge.
+
+   Still open:
+
+   - The practice arena's abilities use a combat role each (attack,
+     specials, kick, charge, Force push, Force lightning). An ability with
+     a game record should play the clip its effect script asks for, through
+     `swtor_world::actions`. That join is built but not yet used by the
+     viewer.
+   - Damage still lands on the button press. The clip's strike event
+     (`right_weapon_hit`) is named in the action table, but where a clip
+     stores its events is not known.
+   - The arena's enemies are stand-in shapes, not skinned bodies, so their
+     reactions and deaths are not drawn. Area NPCs do not fight yet.
+   - Start and stop clips, the ready stance (weapon out of combat), stride
+     matching, foot placement and NPC movement with the capsule are not
+     done.
+   - The lightsaber blade stays lit when the saber is put away, and it does
+     not ignite as the saber is drawn. Blaster bolts are not drawn.
+   - Only humanoid body types run the driver. Creatures and droids keep
+     their idle.
+
    Each part is checked without a window where it can be, through the
    driver's tests and `tor clips`. Where a part needs an eye, it is checked
    with headless screenshots and short clip captures. A fight that can be
