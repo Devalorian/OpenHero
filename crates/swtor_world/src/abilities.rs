@@ -8,12 +8,13 @@
 //! cooldown, Force and action-point cost, maximum range, the animation it
 //! plays, and its direct-damage actions.
 //!
-//! What this cannot say yet, because no field has been identified for it: an
-//! ability's class and discipline, whether it is instant, cast or channelled,
-//! and its tooltip text (`[verify]`, looked up by hand the way the numbers
-//! were). The catalog carries only what the install verifies rather than
-//! guessing the rest, and the umbrella groups `docs/DESIGN.md` §16 wants are
-//! filled in once those fields are known.
+//! What this cannot say yet is an ability's tooltip text (`[verify]`, looked
+//! up by hand the way the numbers were). The cast time, the channel time and
+//! the global cooldown come from the record's own fields, and the class
+//! package that gives an ability's training level is read in `crate::loadout`.
+//! The catalog carries only what the install verifies rather than guessing the
+//! rest, and the umbrella groups `docs/DESIGN.md` §16 wants are filled in by
+//! our own classification of what the fields say.
 //!
 //! `tor ability <name>` reads one ability this way, so a real install can
 //! check the whole chain before anything is built on it.

@@ -19,7 +19,17 @@ abilities in `fmt_swtor::gom::known` (`docs/REFERENCES.md`):
 | class resource cost (Focus, Rage, …) | `action_point_cost` |
 | maximum range, in units of 10 m | `max_range` |
 | the animation it plays | `animation` |
+| cast time, seconds | `casting_time` (`ablCastingTime`) |
+| channel time, seconds | `channeling_time` (`ablChannelingTime`), with `effTickInterval` between its ticks |
+| global cooldown, seconds | `global_cooldown` (`ablGlobalCooldownTime`) and `effGCD` |
+| energy cost, out of 100 | `energy_cost` (`ablEnergyCost`) |
 | direct damage | its rank's damage actions (type 91): coefficient, standard-health share, amount modifier |
+| healing | its rank's healing actions (type 12): the same three numbers |
+| a stun, and how long it lasts | an effect action of type 6, lasting the effect's `effDuration` |
+| a slow, and how far it cuts speed | an effect action of type 16 whose multiplier is under 100%, lasting the effect's `effDuration` |
+| the scripts it plays | appearance actions (type 3, string 8) naming `epp.…` scripts |
+| the level it trains at | `ablAbilityDataRequiredLevel` in the class package entry |
+| an enemy's priority and chance for it | `ablAbilityDataPriority` and `ablAbilityDataAIChanceToUse` |
 | the standard-health amount it multiplies | the damage or healing table at the level the ability is trainable at (the `/<level>/<rank>` suffix), read by `swtor_world::combat` |
 
 `tor ability <abl.…|short name|id>` prints all of it for one ability, and
@@ -37,26 +47,122 @@ rule are in `docs/REFERENCES.md` with the commands, and an id
 Nothing is copied into the repo, and no test holds game data: the reader's
 tests build their own records.
 
+## The class package, and how an enemy picks
+
+A player class's abilities live in its base package, `apc.<class>.base`. An
+NPC's live in an `apn.…` package: its `npc.…` record names a `class.npc.…`
+package (`npcClassPackage`), and that names the `apn.…` package
+(`chrAbilityPackage`). A record that names an `apn.…` package itself is read
+from that one first. `swtor_world::loadout` reads both.
+
+A package keeps its abilities in one map, `ablPackageAbilitiesList`. Each
+entry's key is an ability record's id, and its value holds three numbers:
+
+| Fact | Field | Id |
+|---|---|---|
+| the level it trains at | `ablAbilityDataRequiredLevel` | `0x4000_0002_eeb6_a65c` |
+| an enemy's priority for it | `ablAbilityDataPriority` | `0x4000_000a_71b3_36b1` |
+| an enemy's chance to use it, in percent | `ablAbilityDataAIChanceToUse` | `0x4000_0002_eeb6_a65f` |
+
+The names come from swtor-dx12-emu's generated field table (`GomFields.kt`),
+and the order an enemy works its list in comes from that project's NPC
+rotation (`CachedPopulation.kt`). The ids are the ones beside the code in
+`swtor_world::loadout`.
+
+The order has two parts. An enemy tries the highest priority first, and
+within one priority the chance-gated specials come before the sure attacks,
+so a basic attack never starves them. A chance below 100% is rolled each
+time that ability could be used, and a failed roll passes to the next ability
+in line. A missing chance is read as 100, and so is a number outside 1 to
+100. An enemy with no attack it always uses also gets the generic NPC basic
+attack, last in line: `abl.flurry.npc.melee` for a swordsman and
+`abl.flurry.npc.ranged` for a rifleman.
+
+`tor loadout <class|npc.…|apc.…|apn.…>` prints every ability in a package
+with its level, priority, chance, range, cooldown, stun, slow and cost, and
+`--sim` prints the bar the viewer builds from it.
+
+## Crowd control, healing and resources
+
+An ability's damage, healing, duration and target shapes usually sit on its
+effect records, which its own record lists by id (`ablEffectIDs`), rather
+than on the ability's own record. `Ability::with_effects` folds them in.
+
+- **A stun** is an effect action of type 6. Its target cannot act or move for
+the effect's own duration (`effDuration`, `0x4000_0000_2f5d_7053`), and a cast
+it had started breaks.
+- **A slow** is an effect action of type 16 whose multiplier (parameter 5) is
+above 0 and below 100%. It cuts the target's speed to that percentage for the
+same duration. Action 16 at 100% or more is a speed-up and is not read as a
+slow.
+- **A heal** is an action of type 12, read with the same coefficient,
+standard-health share and amount modifier a damage action has. Damage is
+type 91, and type 8 is weapon damage. `ActionKinds` holds those three
+defaults, and an experiment can replace them.
+- **Energy** is `energy_cost` (`ablEnergyCost`, `0x4000_0000_3d2e_421d`), out
+of 100. It is the Trooper's and the Smuggler's resource. An ability that
+costs both Force and energy reports the Force, because that is the number a
+Jedi's bar can pay.
+
+These are ours rather than the game's:
+
+- **The Trooper's pool.** It holds 100 points, starts full, and comes back
+  faster the more is left: 5 points a second at 60% or more, 3 at 20% or
+  more, and 2 below that. The two steps and the three rates are settings in
+  `data/combat/practice.txt`, because no record names them yet.
+- **An enemy's health.** It is 40,000 points at the practice level times a
+  rank ratio: 40% for weak, 100% standard, 310% strong, 600% elite, and
+  4,000% for a champion or a boss. swtor-dx12-emu measured the ratios in
+  captured fights. The base and the level are settings.
+- **A boss ignores a stun.** That is our reading of how the game treats a
+  boss's control immunity, and it is not settled against a record. A slow
+  still lands on a boss.
+- **An enemy's weapon attack with no share of its own** uses a tenth of its
+  coefficient, the same rule a player's attack uses. Without it, an enemy's
+  basic attack came to the 21,000 a full coefficient hits for at level 75.
+  It is `[verify]` against a captured parse.
+
+## Ability animations
+
+An ability's effect records name the scripts it runs, through appearance
+actions (type 3, string parameter 8). A script's name starts with `epp.`, and
+`swtor_world::actions` reads the actions it makes its caster and its target
+play, then joins each one to the humanoid action table (`am_humanoid.xml`).
+
+- **An action the table gives a clip plays that clip.** Most actions do.
+- **The rest name a state in an animation network**, and the networks are not
+read yet. Those fall back to the action's own name, which is usually its
+clip's name too (`cb_saber_hilt_strike`).
+- **A saber state follows a naming rule.** `SaberSpecial2Attack4` plays
+`cb_saber_sp2_attack_right_4`, which is the pair Slash's own script shows.
+- **`data/combat/action_clips.txt` covers the rest**, one line at a time:
+the action's name and the clip to play. The rifle actions are there
+(`RangeShoot` plays `cb_rifle_fire_1`), and so is the blade barrage's first
+part. Every line was matched by name against the install's clip list, so the
+file is ours and `[verify]`.
+- **A body only plays a clip that fits its weapon.** A name holding a weapon
+token is offered only to that weapon, and a name holding none plays for
+anyone. A double-bladed saber clip never plays on a single blade.
+
+`tor plays <abl.…|short name|id>` prints what an ability's scripts ask for,
+action by action, and `tor clips --list <text>` searches the install's clip
+names so a line can be written from real ones.
+
 ### Not identified yet
 
 These are `[verify]` work against a real install, looked up by hand the way the
 numbers above were. The catalog does not guess them:
 
-- an ability's class and discipline (`chrAbilityPackage` and
-  `ablPackageAbilitiesList` are the candidates, `docs/REFERENCES.md`);
-- whether it is instant, cast, channelled or passive (`ablCastingTime`,
-  `ablChannelingTime` and `effGCD`, with `ablGlobalCooldownTime` beside them);
-- its tooltip text, which is where an effect's shape is said in words;
-- a healing or damage-over-time action's type number. The reader keeps every
-  action a rank holds with all its parameters, and `tor ability <name>
-  --actions` prints them, so one that heals is found by reading an ability
-  that does, then named in `fmt_swtor::gom::known::ActionKinds`. Until then no
-  action is claimed as a heal rather than read as damage;
+- an ability's tooltip text, which is where an effect's shape is said in words;
+- a damage-over-time action's type number, which `tor ability <name> --actions`
+  shows on an ability that has one;
 - which standard-damage table key an attacker uses. The install's tables hold
   ten keys and no record says whose they are, so this is a setting
   (`data/combat/standard_keys.txt`, `$OPENHERO_STANDARD_KEYS`) instead of a
   constant, and `tor combat` prints every key at the levels abilities train
-  at so one tooltip settles it.
+  at so one tooltip settles it;
+- the clip for a network state that the naming rule and
+  `data/combat/action_clips.txt` do not cover.
 
 The umbrella groups of `docs/DESIGN.md` §16 are filled in from these once they
 are known, by our own classification of what the fields say — never by a
