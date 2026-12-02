@@ -354,11 +354,16 @@ fn asset_of(element: &Element) -> Option<Asset> {
 }
 
 /// Whether a head is one the player may choose: a head named
-/// `head_<species word>_<body type>_<rest>` whose rest is a player variant.
-/// The rest starts with `non`, `pc` or a human ethnicity and ends in a
-/// variant number (`_a03`, `_b01`). Story characters' heads are named for
-/// them (`head_human_bfn_lana_a02`) and never match, and heads marked `npc`,
-/// `child` or `infected` are left out.
+/// `head_<species word>_<body type>_<rest>`. Three kinds of rest count:
+///
+/// - A player variant: the rest starts with `non`, `pc` or a human
+///   ethnicity and ends in a variant number (`_a03`, `_b01`).
+/// - A story character's head, named for them (`head_human_bfn_lana_a02`),
+///   also ending in a variant number.
+/// - A child's or an infected head (`head_human_bfa_child_a01`,
+///   `head_human_bfn_infected_npc01_rakghoul`), whatever its ending.
+///
+/// Other heads marked `npc` are left out.
 pub fn is_player_head(name: &str, species: &Species, body: &str) -> bool {
     let Some(rest) = name.strip_prefix("head_") else {
         return false;
@@ -371,46 +376,67 @@ pub fn is_player_head(name: &str, species: &Species, body: &str) -> bool {
     }) else {
         return false;
     };
-    let first = rest.split('_').next().unwrap_or("");
-    if !["non", "pc", "caucasian", "african", "asian"].contains(&first) {
+    let words: Vec<&str> = rest.split('_').collect();
+    if words.iter().any(|word| is_child_or_infected(word)) {
+        return true;
+    }
+    let first = words.first().copied().unwrap_or("");
+    let player = ["non", "pc", "caucasian", "african", "asian"].contains(&first);
+    let story = STORY_NAMES.iter().any(|story| first.starts_with(story));
+    if !(player || story) || words.iter().any(|word| word.starts_with("npc")) {
         return false;
     }
-    if ["npc", "child", "infected", "rakghoul"]
-        .iter()
-        .any(|word| rest.split('_').any(|part| part.starts_with(word)))
-    {
-        return false;
-    }
-    let last = rest.rsplit('_').next().unwrap_or("");
+    let last = words.last().copied().unwrap_or("");
     let mut chars = last.chars();
     matches!(chars.next(), Some('a'..='e')) && last.len() == 3 && chars.all(|c| c.is_ascii_digit())
 }
 
-/// Story characters whose own face parts sit in the player's lists. The
-/// game tags them for the player's species and body types, so only their
-/// names tell them apart (`comp_human_lana_a02v01_u` is Lana Beniko's
-/// complexion, `scar_human_non_theron01_u` is Theron Shan's scar). The list
-/// was taken from every asset the creator offered on the 12-02-2026 install.
-/// Both spellings of Andronikos Revel are kept, because the assets spell
-/// him "andronikus" and his companion record "andronikos".
-const STORY_NAMES: [&str; 18] = [
-    "andronikos", "andronikus", "doc", "jace", "jorgan", "koth", "lana", "lresso", "mako",
-    "malora", "nadia", "quinn", "revan", "riggs", "senya", "shae", "theron", "torian",
+/// Story characters whose own heads and face parts sit in the install's
+/// player lists, named for them (`comp_human_lana_a02v01_u` is Lana
+/// Beniko's complexion, `scar_human_non_theron01_u` is Theron Shan's
+/// scar). Players may choose them. The list was taken from every asset the
+/// creator could offer on the 12-02-2026 install. Both spellings of
+/// Andronikos Revel are kept, because the assets spell him "andronikus" and
+/// his companion record "andronikos".
+const STORY_NAMES: [&str; 22] = [
+    "andronikos", "andronikus", "doc", "huntmaster", "jace", "jorgan", "kephess", "koth", "lana",
+    "lresso", "mako", "malora", "nadia", "quinn", "qyzen", "revan", "riggs", "senya", "shae",
+    "theron", "torian", "vector",
 ];
 
-/// Words that mark an asset as not meant for players: non-player
-/// characters, children, the infected, and the game's own test assets.
-const NOT_FOR_PLAYERS: [&str; 6] = ["npc", "child", "infected", "rakghoul", "test", "donotuse"];
+/// Whether a word of a name marks a child or one of the infected (the
+/// rakghoul plague). Players may choose these assets.
+fn is_child_or_infected(word: &str) -> bool {
+    ["child", "infected", "rakghoul"]
+        .iter()
+        .any(|mark| word.starts_with(mark))
+}
 
-/// Whether an asset belongs to a story character or is otherwise not a
-/// player's choice. Each word of its name is compared with its trailing
-/// number taken off, so `theron01` and `npc02` both count. Names are split
-/// at underscores and hyphens (`test-donotusehair_…`).
-pub fn is_story_asset(name: &str) -> bool {
+/// Whether an asset belongs to a story character, a child or one of the
+/// infected. These are offered, after the ordinary assets.
+pub fn is_special_asset(name: &str) -> bool {
     name.to_ascii_lowercase()
         .split(['_', '-'])
+        .any(|word| {
+            is_child_or_infected(word) || STORY_NAMES.iter().any(|story| word.starts_with(story))
+        })
+}
+
+/// Whether an asset is not a player's choice: the game's own test assets
+/// (`test`, `donotuse`), and assets marked `npc` unless they are also a
+/// child's or an infected one. Each word of the name is compared with its
+/// trailing number taken off, so `npc02` counts. Names are split at
+/// underscores and hyphens (`test-donotusehair_…`).
+pub fn is_hidden_asset(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(['_', '-'])
         .map(|word| word.trim_end_matches(|c: char| c.is_ascii_digit()))
-        .any(|word| STORY_NAMES.contains(&word) || NOT_FOR_PLAYERS.contains(&word))
+        .collect();
+    if words.iter().any(|word| ["test", "donotuse"].contains(word)) {
+        return true;
+    }
+    words.contains(&"npc") && !words.iter().any(|word| is_child_or_infected(word))
 }
 
 /// Whether a facial hair asset is a cybernetic implant: a word of its name
@@ -626,7 +652,7 @@ impl Catalog {
                 .enumerate()
                 .filter(|(_, a)| {
                     a.fits(body)
-                        && !is_story_asset(&a.name)
+                        && !is_hidden_asset(&a.name)
                         && match part {
                             Part::FacialHair => !is_cybernetic(&a.name),
                             Part::Cybernetics => is_cybernetic(&a.name),
@@ -636,9 +662,15 @@ impl Catalog {
                 })
                 .map(|(i, _)| i)
                 .collect();
+            // Story characters', children's and the infected's assets come
+            // after the ordinary ones, so a list starts on a player's look.
             picked.sort_by(|a, b| {
                 let (a, b) = (&assets[*a], &assets[*b]);
-                (a.order, &a.name).cmp(&(b.order, &b.name))
+                (is_special_asset(&a.name), a.order, &a.name).cmp(&(
+                    is_special_asset(&b.name),
+                    b.order,
+                    &b.name,
+                ))
             });
             picked.dedup_by(|a, b| assets[*a].id == assets[*b].id);
             picked
@@ -1217,8 +1249,7 @@ mod tests {
         let human = &SPECIES[0];
         let (heads, _) = catalog.options(Part::Head, "bfn", human);
         let ids: Vec<u32> = heads.iter().map(|i| catalog.parts[0][*i].id).collect();
-        assert_eq!(ids, [13], "the story head and the npc head are left out");
-        assert!(!is_player_head("head_human_bfn_lana_a02", human, "bfn"));
+        assert_eq!(ids, [13], "the npc head is left out");
         assert!(is_player_head(
             "head_nautolan_bfa_pc_a01",
             &SPECIES[10],
@@ -1280,13 +1311,12 @@ mod tests {
     }
 
     #[test]
-    fn story_characters_face_parts_are_not_offered() {
-        // Lana's complexion was the first in the human list, because the
-        // game tags it for every human.
+    fn story_child_and_infected_parts_are_offered_and_npc_and_test_parts_are_not() {
+        // Lana's complexion is offered, as a player's choice like any other.
         let xml = r#"<Assets>
   <Asset><ID>50</ID><ArtName>comp_human_lana_a02v01_u</ArtName><Bodytypes><Bodytype>bfn</Bodytype></Bodytypes><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
   <Asset><ID>51</ID><ArtName>comp_human_non_c01_f</ArtName><Bodytypes><Bodytype>bfn</Bodytype></Bodytypes><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
-  <Asset><ID>52</ID><ArtName>comp_human_senya_c01_u</ArtName><Bodytypes><Bodytype>bfn</Bodytype></Bodytypes><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
+  <Asset><ID>52</ID><ArtName>facepaint_human_caucasian_npc02_f</ArtName><Bodytypes><Bodytype>bfn</Bodytype></Bodytypes><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
   <Asset><ID>53</ID><ArtName>comp_human_non_c02_f</ArtName><Bodytypes><Bodytype>bfn</Bodytype></Bodytypes><Tags><Tag name="Race" value="caucasian" /></Tags></Asset>
 </Assets>"#;
         let mut parts = vec![vec![]; PARTS.len()];
@@ -1297,30 +1327,40 @@ mod tests {
             .iter()
             .map(|i| catalog.parts[Part::Complexion.position()][*i].id)
             .collect();
-        assert_eq!(ids, [51, 53]);
+        assert_eq!(ids, [51, 53, 50], "Lana's comes after the ordinary ones");
 
         for name in [
-            "scar_human_non_theron01_u",
             "facepaint_human_caucasian_npc02_f",
+            "hair_cathar_bmn_npc_a01_hair",
+            "test-donotusehair_pctogruta_non_a01_v02",
+        ] {
+            assert!(is_hidden_asset(name), "{name}");
+        }
+        for name in [
+            "scar_human_non_theron01_u",
             "hair_bfn_malora_a01",
             "hair_human_bma_child_a01",
             "tattoo_twilek_cc_infected01_f",
-            "test-donotusehair_pctogruta_non_a01_v02",
-            "scar_human_non_andronikus01_u",
-        ] {
-            assert!(is_story_asset(name), "{name}");
-        }
-        for name in [
             "comp_human_non_a01c01_u",
-            "comp_human_non_sitheyebrow01_01_f",
             "makeup_human_non_c01_f",
-            "hair_human_mtx_a02_f",
-            "facehair_nautolan_a01_a",
-            "age_human_non_oldest01_u",
             "comp_cathar_cc_c01_m",
         ] {
-            assert!(!is_story_asset(name), "{name}");
+            assert!(!is_hidden_asset(name), "{name}");
         }
+
+        // Heads follow the same rule.
+        let human = &SPECIES[0];
+        for head in [
+            "head_human_bfn_lana_a02",
+            "head_human_bfn_revanevil_a01",
+            "head_human_bfa_child_a01",
+            "head_human_bfn_infected_npc01",
+            "head_human_bfn_infected_npc01_rakghoul",
+        ] {
+            let body = &head[11..14];
+            assert!(is_player_head(head, human, body), "{head}");
+        }
+        assert!(!is_player_head("head_human_bfn_caucasian_npc01", human, "bfn"));
     }
 
     #[test]
