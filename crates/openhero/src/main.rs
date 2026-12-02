@@ -195,6 +195,7 @@ fn main() {
     .add_plugins(viewer::eye::EyePlugin)
     .add_plugins(viewer::tune::TuningPlugin)
     .add_plugins(StagesPlugin)
+    .add_plugins(viewer::drawn::DrawnFramesPlugin)
     .add_plugins(LightingPlugin)
     .add_plugins(MusicPlugin)
     .add_plugins(BodiesPlugin)
@@ -223,9 +224,37 @@ fn main() {
     .insert_resource(new_game(shot.is_some()))
     .add_systems(Startup, creator::ask_at_start)
     .init_resource::<Walk>()
-    .add_systems(Startup, (load_animations, load_area_play).before(setup))
-    .add_systems(Startup, setup)
-    .add_systems(Startup, (show_model, spawn_loading_screen).after(setup))
+    // A run that names no area starts as before. A run that names one
+    // shows the loading screen first and does this same start-up work in
+    // `AreaStartup` once the screen is up.
+    .add_systems(
+        Startup,
+        (load_animations, load_area_play, setup, show_model)
+            .chain()
+            .run_if(no_area_named),
+    )
+    .add_systems(Startup, start_area_load.run_if(area_named))
+    .add_systems(
+        AreaStartup,
+        (load_animations, load_area_play, setup, show_model).chain(),
+    )
+    // The area's start-up work runs first in the loading stage, then the
+    // area build, then the system that takes the loading screen away. The
+    // start-up work has the whole world to itself while it runs, so its
+    // order against Bevy's own systems does not matter.
+    .add_systems(
+        Update,
+        run_area_startup
+            .in_set(Stage::Loading)
+            .before(show_area)
+            .ambiguous_with_all(),
+    )
+    .add_systems(
+        Update,
+        reveal_area
+            .in_set(Stage::Loading)
+            .after(tick_loading_screen),
+    )
     .add_systems(
         Update,
         (
@@ -252,7 +281,7 @@ fn main() {
         Update,
         animate_materials.in_set(Stage::Animation).after(fly_bolts),
     )
-    .add_systems(FixedUpdate, step);
+    .add_systems(FixedUpdate, step.run_if(not(resource_exists::<AreaLoad>)));
     #[cfg(feature = "flash_hud")]
     app.add_plugins(flash::FlashHudPlugin)
         .configure_sets(Update, flash::FlashSet.in_set(Stage::Hud).after(hud));
@@ -1086,9 +1115,8 @@ fn open_picker(commands: &mut Commands, g: &mut Game) {
 #[derive(Component)]
 struct LoadingScreen;
 
-/// Defers `show_area` and `show_conversation` by two frames on interactive runs
-/// so the window paints the loading screen before decoding meshes, textures,
-/// and characters.
+/// Defers `show_area` and `show_conversation` until the loading screen shows
+/// the area's name, before decoding meshes, textures and characters.
 #[derive(Resource)]
 struct PendingAreaBuild {
     wait_frames: u8,
@@ -1106,19 +1134,131 @@ fn tick_loading_screen(pending: Option<ResMut<PendingAreaBuild>>) {
     }
 }
 
-fn spawn_loading_screen(mut commands: Commands, area_play: Option<Res<AreaPlay>>) {
-    let Some(area_play) = area_play else {
+/// Whether the run names an area with `OPENHERO_AREA`.
+fn area_named() -> bool {
+    std::env::var("OPENHERO_AREA").is_ok_and(|id| !id.trim().is_empty())
+}
+
+fn no_area_named() -> bool {
+    !area_named()
+}
+
+/// The start-up work of a run that names an area: reading the clips and
+/// the area, building the camera and the lights, and the model view. It runs
+/// once the loading screen has been drawn, instead of before the first frame.
+#[derive(bevy::ecs::schedule::ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
+struct AreaStartup;
+
+/// Present while the loading screen waits to be drawn before the area's
+/// start-up work. The sim does not run while it is present. `drawn` is the
+/// renderer's count of complete frames when the loading screen was spawned.
+#[derive(Resource)]
+struct AreaLoad {
+    drawn: u32,
+    since: std::time::Instant,
+}
+
+/// How many complete frames the loading screen is drawn in before the
+/// area's start-up work begins. Bevy compiles its shaders in the background,
+/// so the first frames of a run can come out empty; only a frame drawn with
+/// every shader ready shows the loading screen.
+const LOADING_SCREEN_FRAMES: u32 = 2;
+
+/// How long the loading screen waits for those frames at most. A run whose
+/// renderer never reports a complete frame still loads after this.
+const LOADING_SCREEN_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The camera that draws the loading screen, on top of the area's own
+/// camera. The area's camera draws nothing at all until Bevy has compiled the
+/// shaders of its tone mapping, bloom, ambient occlusion and anti-aliasing,
+/// so the loading screen keeps a plain camera of its own until the area's
+/// camera is drawing.
+#[derive(Component)]
+struct LoadingCamera;
+
+/// Present once the area has been built. The loading screen stays until the
+/// renderer has drawn this many more complete frames, so the area's camera
+/// is drawing when the screen goes.
+#[derive(Resource)]
+struct RevealArea {
+    drawn: u32,
+    since: std::time::Instant,
+}
+
+/// The loading screen's heading, which names the area once it has been read.
+#[derive(Component)]
+struct LoadingTitle;
+
+/// Shows the loading screen at start-up in a run that names an area.
+fn start_area_load(mut commands: Commands, drawn: Res<viewer::drawn::DrawnFrames>) {
+    let id = std::env::var("OPENHERO_AREA").unwrap_or_default();
+    let camera = commands
+        .spawn((
+            Camera2d,
+            Camera {
+                // After the area's camera, and over what it drew.
+                order: 1,
+                clear_color: ClearColorConfig::None,
+                ..default()
+            },
+            LoadingCamera,
+        ))
+        .id();
+    commands.insert_resource(AreaLoad {
+        drawn: drawn.count(),
+        since: std::time::Instant::now(),
+    });
+    spawn_loading_screen(
+        &mut commands,
+        camera,
+        format!("Loading area {}...", id.trim()),
+    );
+}
+
+/// Runs the area's start-up work once the loading screen has been drawn.
+/// The program does not answer the window while this runs, but the loading
+/// screen stays on it.
+fn run_area_startup(world: &mut bevy::ecs::world::World) {
+    let drawn = world.resource::<viewer::drawn::DrawnFrames>().count();
+    let Some(load) = world.get_resource::<AreaLoad>() else {
         return;
     };
-    let shot_mode = std::env::var("OPENHERO_SHOT")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty());
-    let wait_frames = if shot_mode { 0 } else { 2 };
-    commands.insert_resource(PendingAreaBuild { wait_frames });
-    let title = format!("Loading {}...", area_play.area.name);
+    let shown = drawn.saturating_sub(load.drawn) >= LOADING_SCREEN_FRAMES;
+    if !shown && load.since.elapsed() < LOADING_SCREEN_LIMIT {
+        return;
+    }
+    let frame = world.resource::<bevy::diagnostic::FrameCount>().0;
+    info!(
+        "loading screen: {} after {:.2} s, at frame {frame}",
+        if shown {
+            "drawn"
+        } else {
+            "not reported as drawn, going ahead"
+        },
+        load.since.elapsed().as_secs_f32()
+    );
+    world.remove_resource::<AreaLoad>();
+    world.run_schedule(AreaStartup);
+    if let Some(name) = world
+        .get_resource::<AreaPlay>()
+        .map(|play| play.area.name.clone())
+    {
+        let mut titles = world.query_filtered::<&mut Text, With<LoadingTitle>>();
+        for mut title in titles.iter_mut(world) {
+            title.0 = format!("Loading {name}...");
+        }
+    }
+    // Two more frames let the area's name be drawn before the build.
+    world.insert_resource(PendingAreaBuild { wait_frames: 2 });
+}
+
+/// The full-window loading screen, drawn over everything else until
+/// [`finish_loading_screen`] removes it.
+fn spawn_loading_screen(commands: &mut Commands, camera: Entity, title: String) {
     commands
         .spawn((
             LoadingScreen,
+            UiTargetCamera(camera),
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
@@ -1137,6 +1277,7 @@ fn spawn_loading_screen(mut commands: Commands, area_play: Option<Res<AreaPlay>>
         .with_children(|parent| {
             parent.spawn((
                 Text::new(title),
+                LoadingTitle,
                 TextFont {
                     font_size: FontSize::Px(34.0),
                     ..default()
@@ -1154,8 +1295,38 @@ fn spawn_loading_screen(mut commands: Commands, area_play: Option<Res<AreaPlay>>
         });
 }
 
-fn finish_loading_screen(mut commands: Commands, screens: Query<Entity, With<LoadingScreen>>) {
+/// Ends the area build. The loading screen stays up until [`reveal_area`]
+/// sees the area's camera drawing.
+fn finish_loading_screen(mut commands: Commands, drawn: Res<viewer::drawn::DrawnFrames>) {
     commands.remove_resource::<PendingAreaBuild>();
+    commands.insert_resource(RevealArea {
+        drawn: drawn.count(),
+        since: std::time::Instant::now(),
+    });
+}
+
+/// Takes the loading screen and its camera away once the renderer has drawn
+/// two complete frames since the area was built, or after ten seconds if it
+/// never reports one.
+fn reveal_area(
+    mut commands: Commands,
+    reveal: Option<Res<RevealArea>>,
+    drawn: Res<viewer::drawn::DrawnFrames>,
+    screens: Query<Entity, Or<(With<LoadingScreen>, With<LoadingCamera>)>>,
+) {
+    let Some(reveal) = reveal else {
+        return;
+    };
+    let shown = drawn.count().saturating_sub(reveal.drawn) >= LOADING_SCREEN_FRAMES;
+    if !shown && reveal.since.elapsed() < LOADING_SCREEN_LIMIT {
+        return;
+    }
+    info!(
+        "loading screen: area {} after {:.2} s",
+        if shown { "drawn" } else { "not reported as drawn, revealed anyway" },
+        reveal.since.elapsed().as_secs_f32()
+    );
+    commands.remove_resource::<RevealArea>();
     for entity in &screens {
         commands.entity(entity).despawn();
     }
