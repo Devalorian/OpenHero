@@ -167,21 +167,28 @@ Text in `swtor_main_anim_1.tor`, beginning `Version=2`, then `[SETTINGS]`,
 then a skeleton name, then `[PARTSMACROS]`. These are the settings the
 export tool wrote beside a clip set. They are readable but unused.
 
-### The four client data indexes (4 files)
+### The client data indexes
 
-`swtor_main_global_1.tor` holds four single files that index the game
-object database.
+`swtor_main_global_1.tor` holds the game object database's own indexes.
+Two of them are read now, and the rest are not.
 
-- `PINF` is 7.3 MB and looks like a prototype index, since it pairs
-  numbers with offsets in ascending order.
-- `PBCK` is 7.9 KB and lists bucket names `0.bkt` through `13.bkt`.
-- `SDEF` is 38 KB.
+- `PINF` is read. It holds 726,494 records of ten bytes: the byte `0xcf`,
+  the object's 8-byte id, and a byte saying how it is stored. Kind 1 is a
+  file of its own at `/resources/systemgenerated/prototypes/<id>.node`,
+  where the id is in decimal. Kinds 2 and 3 are records inside a bucket.
+  The 10,752 of kind 1 are the conversations, and the other 715,742 fill
+  the 997 buckets.
+- `PBCK` is read. It lists the 997 bucket files, `0.bkt` through
+  `996.bkt`, each at `/resources/systemgenerated/buckets/<name>`.
+- `SDEF` is 38 KB and holds 2,392 records of 16 bytes, which is two for
+  each of the 1,196 `SCPT` files, differing only in the last byte.
 - `DBLB` is 922 KB and begins with the words `NONE`, `TOP`, `BOTTOM`,
   `LEFT`, `RIGHT` and `FILL`.
 
-OpenHero reads individual buckets and prototypes and finds them by reading
-the first four bytes of all 812,754 entries. These four files are the
-database's own index, and following one would replace that sweep.
+`tor gom` reads the objects through `PINF` and `PBCK`, so it no longer
+probes every entry. Still not known: the four bytes after each header's
+version word, the single byte at each file's end, and what separates kind 2
+from kind 3.
 
 ### One-offs (about a dozen files)
 
@@ -285,9 +292,10 @@ Ordered by what each unlocks.
    ground truth for the palette work and for the shading complaints.
 3. The environment materials. They are the missing second layer over
    floors and walls.
-4. The four client indexes. Following `PINF` and `PBCK` would replace the
-   sweep of all 812,754 entries with a direct lookup, which is what the
-   kinds cache exists to pay for.
+4. The client indexes. `PINF` and `PBCK` are read and `tor gom` uses
+   them, so the sweep of all 812,754 entries is gone from that path. What
+   is left is `SDEF`, which pairs with `SCPT` and may be the missing key
+   to it.
 5. The particle specifications and effect node definitions. They are the
    whole effect system, and nothing draws a blaster bolt or an explosion
    today.

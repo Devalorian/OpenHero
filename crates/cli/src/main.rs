@@ -1549,6 +1549,89 @@ fn scan(i: &tor_vfs::Install) {
 
 /// The install's game objects: schema check, counts by kind, and names
 /// under a prefix.
+/// Where one game object file sits: the index names it by path and the
+/// sweep can only offer its hash.
+enum Source {
+    Path(String),
+    Hash(u64),
+}
+
+impl Source {
+    fn read<'a>(
+        &self,
+        i: &'a Install,
+    ) -> Option<Result<std::borrow::Cow<'a, [u8]>, tor_vfs::myp::Error>> {
+        match self {
+            Source::Path(p) => i.read(p),
+            Source::Hash(h) => i.read_hash(*h),
+        }
+    }
+}
+
+/// Every bucket file and every prototype file, found through the object
+/// index when the install has one and by probing each entry's first bytes
+/// when it does not.
+///
+/// The index is `PINF` and `PBCK`, which name every object and its kind and
+/// every bucket file. Both sit in the archive `swtor_main_global_1.tor`, so
+/// finding them reads the first bytes of that archive's 12,951 entries
+/// rather than all 812,754.
+fn gom_sources(i: &Install) -> (Vec<Source>, String) {
+    use fmt_swtor::gom::pack;
+    let (mut pinf, mut pbck) = (None, None);
+    for (h, l) in i.iter() {
+        let name = i
+            .archive_path(l.archive)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if !name.starts_with("swtor_main_global") {
+            continue;
+        }
+        match i.read_hash_prefix(*h, 4) {
+            Some(Ok(p)) if p.starts_with(b"PINF") => pinf = Some(*h),
+            Some(Ok(p)) if p.starts_with(b"PBCK") => pbck = Some(*h),
+            _ => {}
+        }
+    }
+    if let (Some(p), Some(b)) = (pinf, pbck)
+        && let Some(Ok(objects_bytes)) = i.read_hash(p)
+        && let Some(Ok(buckets_bytes)) = i.read_hash(b)
+        && let Ok(objects) = pack::objects(&objects_bytes)
+        && let Ok(buckets) = pack::buckets(&buckets_bytes)
+    {
+        let mut sources: Vec<Source> = buckets
+            .iter()
+            .map(|name| Source::Path(pack::bucket_path(name)))
+            .collect();
+        let mut prototypes = 0usize;
+        for o in objects.iter().filter(|o| o.is_prototype()) {
+            prototypes += 1;
+            sources.push(Source::Path(pack::prototype_path(o.id)));
+        }
+        return (
+            sources,
+            format!(
+                "index: {} objects, {} buckets, {prototypes} prototype files",
+                objects.len(),
+                buckets.len()
+            ),
+        );
+    }
+    let mut sources = vec![];
+    for h in i.sweep_order() {
+        if let Some(Ok(p)) = i.read_hash_prefix(h, 4)
+            && (p.starts_with(b"PBUK") || p.starts_with(b"PROT"))
+        {
+            sources.push(Source::Hash(h));
+        }
+    }
+    (
+        sources,
+        String::from("sweep: the first bytes of every entry"),
+    )
+}
+
 fn gom(
     i: &tor_vfs::Install,
     prefix: Option<&str>,
@@ -1598,7 +1681,8 @@ fn gom(
     let (mut buckets, mut prototypes, mut listed) = (0, 0, 0);
     let (mut decoded, mut undecoded, mut agree, mut disagree, mut unknown) = (0, 0, 0, 0, 0);
     let mut first_failure: Option<String> = None;
-    let hashes = i.sweep_order();
+    let (sources, route) = gom_sources(i);
+    println!("{route}");
     let mut tally = |kinds: &mut BTreeMap<String, usize>, n: &fmt_swtor::gom::Node| {
         *kinds.entry(n.kind().to_string()).or_default() += 1;
         if prefix.is_some_and(|p| n.name.starts_with(p)) {
@@ -1633,15 +1717,15 @@ fn gom(
             first_failure.get_or_insert_with(|| format!("{}: {e}", n.name));
         }
     };
-    for h in hashes {
-        let Some(Ok(head)) = i.read_hash_prefix(h, 4) else {
+    for source in sources {
+        let Some(Ok(bytes)) = source.read(i) else {
             continue;
         };
-        match &head[..] {
+        let Some(head) = bytes.get(..4) else {
+            continue;
+        };
+        match head {
             b"PBUK" => {
-                let Some(Ok(bytes)) = i.read_hash(h) else {
-                    continue;
-                };
                 if let Ok(nodes) = bucket::read(&bytes) {
                     buckets += 1;
                     for n in &nodes {
@@ -1651,9 +1735,6 @@ fn gom(
                 }
             }
             b"PROT" => {
-                let Some(Ok(bytes)) = i.read_hash(h) else {
-                    continue;
-                };
                 if let Ok(n) = prototype::read(&bytes) {
                     prototypes += 1;
                     tally(&mut kinds, &n);

@@ -16,6 +16,10 @@
 //!   objects each, mixed kinds. See `bucket`.
 //! - **Prototypes** (`PROT`, same archive) hold one object each, mostly
 //!   conversations. See `prototype`.
+//! - **The index** is `PINF` and `PBCK`, both in the same archive: the
+//!   first names every object and its storage kind, the second names the
+//!   bucket files. Between them they give each object's path, so the files
+//!   need no probing. See `pack`.
 //! - **An object** has an id, a name (`abl.<...>`, `npc.<...>`) and its
 //!   field values, zlib- or zstd-compressed in buckets, decoded by `fields`.
 
@@ -23,6 +27,7 @@ pub mod bucket;
 pub mod epp;
 pub mod fields;
 pub mod known;
+pub mod pack;
 pub mod prototype;
 pub mod schema;
 
