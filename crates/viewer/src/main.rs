@@ -642,11 +642,17 @@ const DEFAULT_PLAYER_MODEL: &str = "npc.companion.sith_warrior.vette";
 
 /// The test bodies the options screen can put the player in. Each is built
 /// once when an area loads, and the screen shows one at a time.
-const TEST_PLAYERS: [(&str, &str); 4] = [
+/// The Foundry's Jedi Knight is there for the animation driver: the record
+/// carries a lightsaber, so the saber stance and attacks can be seen.
+const TEST_PLAYERS: [(&str, &str); 5] = [
     ("Vette", "npc.companion.sith_warrior.vette"),
     ("Kira Carsen", "npc.companion.jedi_knight.kira_carsen"),
     ("Doc", "npc.companion.jedi_knight.doc"),
     ("Scourge", "npc.companion.jedi_knight.scourge"),
+    (
+        "Foundry Jedi Knight",
+        "npc.location.flashpoint.imperial.revan.enemy.foundry_jedi_knight",
+    ),
 ];
 
 /// The bounty hunter's ship interior, which the options screen uses as its
