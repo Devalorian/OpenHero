@@ -14,6 +14,10 @@ use crate::convert::{self, Picture};
 
 /// The folder that holds the interface movies and their pictures.
 const GFX: &str = "/resources/gfx/gfx_production";
+/// Scaleform's shared font library, holding all 16 of SWTOR's vector fonts
+/// (`SWTOREuro`, `Trajan Pro 3`, `Franklin Gothic`, `Atkinson Hyperlegible`,
+/// `R6D8 Mod` and `Aurek-Besh`) as `DefineFont3` tags.
+pub const FONT_LIBRARY: &str = "/resources/gfx/fonts/swtor_fonts.gfx";
 
 /// The GUI colour table, a game object named `guiColorTablePrototype`. The
 /// 2026 install keeps it in bucket 699; another patch may move it, so the
@@ -93,6 +97,19 @@ impl GameData {
         });
         self.movies.lock().ok()?.insert(stem, converted.clone());
         converted
+    }
+
+    /// SWTOR's shared font library (`/resources/gfx/fonts/swtor_fonts.gfx`),
+    /// converted to a plain SWF so Ruffle can register its `DefineFont3` tags.
+    pub fn font_library(&self) -> Option<Vec<u8>> {
+        let bytes = self.read(FONT_LIBRARY)?;
+        match convert::convert(&bytes, |_| None) {
+            Ok((swf, _)) => Some(swf),
+            Err(error) => {
+                eprintln!("flash hud: swtor_fonts did not convert: {error}");
+                None
+            }
+        }
     }
 
     /// A texture sheet's pixels, by the file name a movie asks for.

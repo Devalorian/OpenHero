@@ -20,6 +20,7 @@
 pub mod convert;
 pub mod game;
 pub mod thread;
+pub mod ttf;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -29,10 +30,12 @@ use std::time::Duration;
 
 use ruffle_core::backend::log::LogBackend;
 use ruffle_core::backend::navigator::{NullExecutor, NullNavigatorBackend};
+use ruffle_core::backend::ui::FontDefinition;
 use ruffle_core::context::UpdateContext;
 use ruffle_core::external::{ExternalInterfaceProvider, FsCommandProvider};
+use ruffle_core::font::DefaultFont;
 use ruffle_core::{
-    FloatDuration, Player, PlayerBuilder, StageAlign, StageScaleMode, ViewportDimensions,
+    FloatDuration, Player, PlayerBuilder, StageAlign, StageScaleMode, ViewportDimensions, swf,
 };
 use ruffle_render_wgpu::backend::{
     WgpuRenderBackend, create_wgpu_instance, request_adapter_and_device,
@@ -41,9 +44,25 @@ use ruffle_render_wgpu::descriptors::Descriptors;
 use ruffle_render_wgpu::target::TextureTarget;
 use ruffle_render_wgpu::wgpu;
 
-pub use game::{GameData, OptionValue, ProfileOption};
+pub use game::{FONT_LIBRARY, GameData, OptionValue, ProfileOption};
 pub use ruffle_core::external::Value;
 pub use thread::{Frame, HudThread, Status};
+
+/// Read SWTOR's shared font library from `install` and encode the named face
+/// (such as `"SWTOREuro"`) as TrueType (`.ttf`) bytes for Bevy's UI.
+pub fn load_game_ttf(
+    install: &tor_vfs::Install,
+    family: &str,
+    bold: bool,
+    italic: bool,
+) -> Result<Vec<u8>, String> {
+    let raw = install
+        .read(FONT_LIBRARY)
+        .ok_or_else(|| format!("{FONT_LIBRARY} is not in the install"))?
+        .map_err(|e| format!("{FONT_LIBRARY} did not read: {e}"))?;
+    let (swf, _) = convert::convert(&raw, |_| None)?;
+    ttf::extract_ttf(&swf, family, bold, italic)
+}
 
 /// Where the HUD's code keeps the profile manager whose
 /// `handleGUIOptionChange` the game calls once per saved option.
@@ -236,10 +255,16 @@ impl FlashHud {
             .with_align(StageAlign::TOP | StageAlign::LEFT, true)
             .with_autoplay(true)
             .build();
-        player
-            .lock()
-            .map_err(|_| "the HUD player is poisoned")?
-            .set_window_mode("transparent");
+        {
+            let mut guard = player.lock().map_err(|_| "the HUD player is poisoned")?;
+            guard.set_window_mode("transparent");
+            if let Some(swf_bytes) = game.font_library() {
+                match register_font_library(&mut guard, &swf_bytes) {
+                    Ok(count) => eprintln!("flash hud: registered {count} fonts from swtor_fonts"),
+                    Err(error) => eprintln!("flash hud: swtor_fonts did not load: {error}"),
+                }
+            }
+        }
 
         Ok(Self {
             player,
@@ -379,6 +404,42 @@ impl FlashHud {
         let (w, h) = (image.width(), image.height());
         Some((w, h, image.into_raw()))
     }
+}
+
+/// Register every `DefineFont2`/`DefineFont3` tag in a converted font library
+/// SWF as a Ruffle device font. SWTOR's interface movies hold empty 0-glyph
+/// font stubs and expect Scaleform's `FontLib` (`swtor_fonts.gfx`) to supply
+/// the outlines; Ruffle resolves those stubs through its device-font table.
+fn register_font_library(player: &mut Player, swf_bytes: &[u8]) -> Result<usize, String> {
+    let buf = swf::decompress_swf(swf_bytes).map_err(|e| e.to_string())?;
+    let parsed = swf::parse_swf(&buf).map_err(|e| e.to_string())?;
+    let encoding = swf::SwfStr::encoding_for_version(parsed.header.version());
+    let mut count = 0usize;
+    let mut has_euro = false;
+    for tag in parsed.tags {
+        let swf::Tag::DefineFont2(font) = tag else {
+            continue;
+        };
+        if font.glyphs.is_empty() {
+            continue;
+        }
+        if font
+            .name
+            .to_string_lossy(encoding)
+            .eq_ignore_ascii_case("SWTOREuro")
+        {
+            has_euro = true;
+        }
+        player.register_device_font(FontDefinition::SwfTag(*font, encoding));
+        count += 1;
+    }
+    if has_euro {
+        player.set_default_font(
+            DefaultFont::Sans,
+            vec!["SWTOREuro".to_string(), "Noto Sans".to_string()],
+        );
+    }
+    Ok(count)
 }
 
 /// The folder local movie URLs resolve in. Nothing is read from it: the

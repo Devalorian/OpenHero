@@ -1061,9 +1061,12 @@ target as the game's own events, and only when they change. When the HUD
 runs, the viewer's own combat panels hide; conversations, menus and the
 area picker stay the viewer's own.
 
-Open: portraits and ability icons, SWTOR's own font in place of Ruffle's
-fallback, the class line (it reads `null`) and levels, and the data behind
-casts, buffs, the character sheet, the inventory, the journal and the map.
+Open: portraits and ability icons, the class line (it reads `null`) and
+levels, and the data behind casts, buffs, the character sheet, the
+inventory, the journal and the map. SWTOR's own vector fonts now load from
+`/resources/gfx/fonts/swtor_fonts.gfx` into Ruffle's device-font table for
+the Flash HUD, and `SWTOREuro` is encoded to TrueType in memory for Bevy's
+own UI panels.
 
 **One fight that ends.** The standard damage and healing tables, a
 character's bonus damage and healing, the alacrity tiers, damage over time,
