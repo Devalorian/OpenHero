@@ -1,35 +1,59 @@
 //! A recolourable material's palette, applied to its diffuse: skin, hair,
-//! eyes and cloth get the hues their `.mat` asks for instead of the flat
-//! colours the texture was painted in.
+//! eyes and cloth get the hues their `.mat` or their dye asks for instead of
+//! the flat colours the texture was painted in.
 //!
-//! The model is read from the game's own pixel shader rather than guessed
-//! from field names. `shaders.bin` holds `SkinB` as Direct3D 9 bytecode, and
-//! its palette block does this for each texel ([`recolour`]):
+//! Which texels are recoloured, and by which palette, is read from the
+//! game's own pixel shader. `shaders.bin` holds `SkinB` as Direct3D 9
+//! bytecode, and its palette block does this for each texel:
 //!
 //! - it samples the mask map at the diffuse's own uv;
 //! - the mask's red and green are added for how much of the texel the
 //!   recolour covers, so a texel with a black mask keeps its colour;
 //! - red against green picks which palette's numbers apply, red at or above
-//!   green choosing the first, and the RGB of the numbers is never blended;
+//!   green choosing the first;
 //! - it samples the palette map at the same uv with a level of detail of one,
-//!   which is the blur a mip below the walk gives;
-//! - it shifts that colour by the chosen palette's hue, saturation,
-//!   brightness and contrast, then blends it into the diffuse by the amount.
+//!   which is the blur a mip below the walk gives.
 //!
-//! The shader's own multiply of the result by a further map is left out,
-//! because that map is not identified. The diffuse keeps the shading it was
-//! painted with instead: the palette map holds one colour over a whole
-//! region, so taking its brightness as well would flatten a face into a
-//! single tone.
+//! The colour a covered texel takes is built as the community's HeroEngine
+//! shader graphs for Blender build it (`OpenHero_Reference/blender shaders`,
+//! the `HuePixel` and `ManipulateHSL` groups). The palette map is not a
+//! picture. Each of its channels holds one number:
+//!
+//! - red is ambient occlusion, the baked shading in creases;
+//! - green is the hue, stored as `green × 0.392 − 0.098`;
+//! - blue is the saturation, stored as `blue × 0.588`;
+//! - alpha is the lightness, stored as `alpha × 0.706`.
+//!
+//! The palette then moves those numbers. The hue is turned by the palette's
+//! hue and wrapped round. The saturation is raised to the power of the
+//! palette's saturation and multiplied by one minus it. The lightness is
+//! raised to the power of the contrast, multiplied by the contrast, and lifted
+//! by the brightness. The occlusion, itself lifted by the brightness,
+//! multiplies the lightness. The result is turned from hue, saturation and
+//! lightness into a colour and blended over the diffuse by the mask's amount.
+//!
+//! The saturation formula was checked against the install: the
+//! representative colour each garment dye file stores is matched far better
+//! by this formula than by the other ways of applying a saturation tried
+//! (`docs/REFERENCES.md`).
 //!
 //! Every material in the install carries the same numbers, hue 0,
 //! saturation 0.5, brightness 0 and contrast 1, because a character's own
-//! skin, hair and dye colours replace them at run time. One half saturation
-//! and one contrast are therefore neutral, and a material with all four
-//! numbers zero reads as that same neutral set.
+//! skin, hair and dye colours replace them at run time. A material with all
+//! four numbers zero reads as that same set, because zeros would paint it
+//! black.
 
 use fmt_swtor::dds::Decoded;
 use fmt_swtor::mat::SurfacePalette;
+
+/// How the palette map's green channel stores the hue: the hue is
+/// `green × HUE_SCALE + HUE_OFFSET`, before the palette turns it.
+const HUE_SCALE: f32 = 0.706 - 0.3137;
+const HUE_OFFSET: f32 = 0.3137 - 0.4118;
+/// The palette map's blue channel times this is the saturation.
+const SATURATION_SCALE: f32 = 0.5882;
+/// The palette map's alpha times this is the lightness.
+const LIGHTNESS_SCALE: f32 = 0.7059;
 
 /// The two palettes a material shifts its colours by, and the maps that say
 /// where and from which hue.
@@ -67,10 +91,11 @@ pub fn recolour(diffuse: &Decoded, recolour: &Recolour) -> Decoded {
     out
 }
 
-/// One texel with the shader's palette block applied: the palette map's
-/// colour at the same uv, tinted by the palette red and green pick, blended
-/// into the diffuse by the amount they add up to. A texel whose mask is black,
-/// and every texel when no palette map is in hand, comes back as it went in.
+/// One texel with the shader's palette block applied: the colour the palette
+/// map's numbers give under the chosen palette, blended into the diffuse by
+/// the amount the mask's red and green add up to. A texel whose mask is
+/// black, and every texel when no palette map is in hand, comes back as it
+/// went in.
 fn shifted(pixel: [u8; 3], mask: [u8; 4], along: f32, across: f32, recolour: &Recolour) -> [u8; 3] {
     let Some((amount, palette)) = weights(mask) else {
         return pixel;
@@ -78,16 +103,7 @@ fn shifted(pixel: [u8; 3], mask: [u8; 4], along: f32, across: f32, recolour: &Re
     let Some(map) = recolour.palette_map else {
         return pixel;
     };
-    let base = averaged(map, along, across);
-    let target = tinted(
-        [
-            f32::from(pixel[0]) / 255.0,
-            f32::from(pixel[1]) / 255.0,
-            f32::from(pixel[2]) / 255.0,
-        ],
-        base,
-        &recolour.palettes[palette],
-    );
+    let target = hue_pixel(averaged(map, along, across), &recolour.palettes[palette]);
     [
         blended(pixel[0], target[0], amount),
         blended(pixel[1], target[1], amount),
@@ -117,18 +133,19 @@ fn blended(pixel: u8, target: f32, amount: f32) -> u8 {
     (mixed.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// A palette map's colour at `along`/`across`, averaged over the 2×2 texels
-/// the coordinate falls in: the blur the shader's level of detail of one
-/// gives, since only the top level is decoded. A map one texel wide or high
-/// averages over what it has, and a map with no texels is black.
-fn averaged(image: &Decoded, along: f32, across: f32) -> [f32; 3] {
+/// A palette map's texel at `along`/`across`, all four channels in 0..1,
+/// averaged over the 2×2 texels the coordinate falls in: the blur the
+/// shader's level of detail of one gives, since only the top level is
+/// decoded. A map one texel wide or high averages over what it has, and a
+/// map with no texels is all zero.
+fn averaged(image: &Decoded, along: f32, across: f32) -> [f32; 4] {
     let (width, height) = (image.width, image.height);
     if width == 0 || height == 0 {
-        return [0.0; 3];
+        return [0.0; 4];
     }
     let x = ((along * width as f32) as u32).min(width.saturating_sub(1));
     let y = ((across * height as f32) as u32).min(height.saturating_sub(1));
-    let mut sum = [0.0f32; 3];
+    let mut sum = [0.0f32; 4];
     let mut texels = 0.0f32;
     for dy in 0..2 {
         for dx in 0..2 {
@@ -144,30 +161,29 @@ fn averaged(image: &Decoded, along: f32, across: f32) -> [f32; 3] {
         }
     }
     if texels == 0.0 {
-        return [0.0; 3];
+        return [0.0; 4];
     }
     sum.map(|channel| channel / texels / 255.0)
 }
 
-/// The colour a recoloured texel takes: the palette map's hue and
-/// saturation, moved by the palette's numbers, and the diffuse's own
-/// brightness, so the shading the texture was painted with survives. Hue
-/// zero, saturation one half, brightness zero and contrast one leave the
-/// map's colour as it is.
-fn tinted(diffuse: [f32; 3], base: [f32; 3], palette: &SurfacePalette) -> [f32; 3] {
+/// The colour one palette map texel gives under `palette`, in the 0..1
+/// space the diffuse's bytes are in. `texel` is the map's red, green, blue
+/// and alpha in 0..1. This is the `HuePixel` group of the HeroEngine shader
+/// graphs: the map's hue, saturation and lightness, moved by the palette,
+/// with the lightness darkened by the map's occlusion.
+pub fn hue_pixel(texel: [f32; 4], palette: &SurfacePalette) -> [f32; 3] {
     let (hue, saturation, brightness, contrast) = neutral(palette);
-    let (base_hue, base_saturation, _) = to_hsv(base);
-    let (_, _, value) = to_hsv(diffuse);
-    let hue = base_hue + hue;
-    let saturation = (base_saturation + saturation - 0.5).clamp(0.0, 1.0);
-    let value = (value + brightness).clamp(0.0, 1.0);
-    let value = ((value - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
-    to_rgb(hue.rem_euclid(1.0), saturation, value)
+    let [occlusion, green, blue, alpha] = texel;
+    let h = (green * HUE_SCALE + HUE_OFFSET + hue).rem_euclid(1.0);
+    let s = ((blue * SATURATION_SCALE).powf(saturation) * (1.0 - saturation)).clamp(0.0, 1.0);
+    let l = brightness + (1.0 - brightness) * contrast * (alpha * LIGHTNESS_SCALE).powf(contrast);
+    let occlusion = (occlusion * ((brightness + 1.0) - brightness * occlusion)).clamp(0.0, 1.0);
+    hsl_to_rgb(h, s, (l * occlusion).clamp(0.0, 1.0))
 }
 
 /// A palette's four numbers with the ones a material without numbers reads
-/// as: hue zero, saturation one half, brightness zero and contrast one are
-/// neutral, so a material that names none keeps its texture's own colours.
+/// as: hue zero, saturation one half, brightness zero and contrast one, which
+/// is the set every shipped material carries.
 fn neutral(palette: &SurfacePalette) -> (f32, f32, f32, f32) {
     let absent = palette.hue == 0.0
         && palette.saturation == 0.0
@@ -183,6 +199,127 @@ fn neutral(palette: &SurfacePalette) -> (f32, f32, f32, f32) {
             palette.contrast,
         )
     }
+}
+
+/// The mean palette map texel under each palette: the texels whose mask
+/// picks the first palette, then those that pick the second, each channel in
+/// 0..1. `None` for a palette no texel uses. The map and the mask are read at
+/// the same normalised coordinates, so they need not be the same size.
+pub fn mean_texels(map: &Decoded, mask: &Decoded) -> [Option<[f32; 4]>; 2] {
+    let mut sums = [[0.0f64; 4]; 2];
+    let mut counts = [0usize; 2];
+    let (width, height) = (map.width, map.height);
+    let texels = (width as usize) * (height as usize);
+    if width == 0 || height == 0 || map.rgba.len() < texels * 4 {
+        return [None, None];
+    }
+    for y in 0..height {
+        let across = (y as f32 + 0.5) / height as f32;
+        for x in 0..width {
+            let along = (x as f32 + 0.5) / width as f32;
+            let Some((_, palette)) = weights(sample(mask, along, across)) else {
+                continue;
+            };
+            let at = ((y * width + x) * 4) as usize;
+            for (channel, sum) in sums[palette].iter_mut().enumerate() {
+                *sum += f64::from(map.rgba[at + channel]) / 255.0;
+            }
+            counts[palette] += 1;
+        }
+    }
+    [0, 1].map(|palette| {
+        (counts[palette] > 0)
+            .then(|| sums[palette].map(|sum| (sum / counts[palette] as f64) as f32))
+    })
+}
+
+/// The palette numbers that paint a palette map texel `base` (its four
+/// channels in 0..1) in `target`: the hue, saturation, brightness and
+/// contrast a palette holds. This is how a dye that names only a colour
+/// becomes the numbers the shader reads. The garment dyes in the install
+/// carry their own numbers, and those are used instead whenever they are
+/// read. The contrast is kept at one, and the brightness lifts the map's
+/// lightness to the target's.
+pub fn numbers_for(base: [f32; 4], target: [u8; 3]) -> (f32, f32, f32, f32) {
+    let (target_h, target_s, target_l) = rgb_to_hsl(target.map(|c| f32::from(c) / 255.0));
+    let [occlusion, green, blue, alpha] = base;
+    let base_h = green * HUE_SCALE + HUE_OFFSET;
+    // The shorter way round, so a red taken to a magenta-red goes backwards
+    // rather than three quarters of the way forwards.
+    let mut hue = (target_h - base_h).rem_euclid(1.0);
+    if hue > 0.5 {
+        hue -= 1.0;
+    }
+    // `s^k × (1 − k)` falls from 1 at k = 0 to 0 at k = 1, so the k that
+    // gives the target's saturation is found by halving the interval.
+    let base_s = (blue * SATURATION_SCALE).clamp(1e-4, 1.0);
+    let (mut low, mut high) = (0.0f32, 1.0f32);
+    for _ in 0..32 {
+        let middle = (low + high) / 2.0;
+        if base_s.powf(middle) * (1.0 - middle) > target_s {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let saturation = (low + high) / 2.0;
+    let base_l = alpha * LIGHTNESS_SCALE;
+    let lifted = (target_l / occlusion.max(0.05)).clamp(0.0, 1.0);
+    let brightness = if base_l < 0.999 {
+        ((lifted - base_l) / (1.0 - base_l)).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    (hue, saturation, brightness, 1.0)
+}
+
+fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> [f32; 3] {
+    if saturation <= 0.0 {
+        return [lightness; 3];
+    }
+    let q = if lightness < 0.5 {
+        lightness * (1.0 + saturation)
+    } else {
+        lightness + saturation - lightness * saturation
+    };
+    let p = 2.0 * lightness - q;
+    let channel = |t: f32| {
+        let t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    [
+        channel(hue + 1.0 / 3.0),
+        channel(hue),
+        channel(hue - 1.0 / 3.0),
+    ]
+}
+
+fn rgb_to_hsl(rgb: [f32; 3]) -> (f32, f32, f32) {
+    let [r, g, b] = rgb;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let lightness = (max + min) / 2.0;
+    let chroma = max - min;
+    if chroma <= f32::EPSILON {
+        return (0.0, 0.0, lightness);
+    }
+    let saturation = chroma / (1.0 - (2.0 * lightness - 1.0).abs()).max(f32::EPSILON);
+    let hue = if max == r {
+        ((g - b) / chroma).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / chroma + 2.0
+    } else {
+        (r - g) / chroma + 4.0
+    } / 6.0;
+    (hue, saturation.clamp(0.0, 1.0), lightness)
 }
 
 /// What a recolouring does to a diffuse, measured instead of drawn: how many
@@ -365,25 +502,6 @@ pub fn hue_degrees(rgb: [u8; 3]) -> f32 {
 /// row. `tor palette` prints these so the map's contents can be checked by
 /// eye; the recolour itself samples the map at the diffuse's own uv, as the
 /// shader does.
-/// The palette numbers that turn a palette map's own colour into `target`:
-/// the hue in turns and the saturation a material's palette holds. The
-/// shader adds both to the map's colour, so a dye paints the garment in its
-/// own colour without this file needing to know how the shader works.
-/// Saturation is written the way a palette writes it, where one half is
-/// neutral.
-pub fn numbers_for(base: [u8; 3], target: [u8; 3]) -> (f32, f32) {
-    let as_float = |rgb: [u8; 3]| rgb.map(|channel| f32::from(channel) / 255.0);
-    let (base_hue, base_saturation, _) = to_hsv(as_float(base));
-    let (target_hue, target_saturation, _) = to_hsv(as_float(target));
-    // The shorter way round, so a red taken to a magenta-red goes backwards
-    // rather than three quarters of the way forwards.
-    let mut hue = (target_hue - base_hue).rem_euclid(1.0);
-    if hue > 0.5 {
-        hue -= 1.0;
-    }
-    (hue, target_saturation - base_saturation + 0.5)
-}
-
 pub fn along_palette_map(map: &Decoded, along: f32) -> [u8; 4] {
     sample(map, along, 0.5)
 }
@@ -422,22 +540,6 @@ fn to_hsv(rgb: [f32; 3]) -> (f32, f32, f32) {
         (r - g) / chroma + 4.0
     } / 6.0;
     (hue, saturation, value)
-}
-
-fn to_rgb(hue: f32, saturation: f32, value: f32) -> [f32; 3] {
-    let chroma = value * saturation;
-    let h = hue * 6.0;
-    let x = chroma * (1.0 - (h % 2.0 - 1.0).abs());
-    let (r, g, b) = match h as u32 {
-        0 => (chroma, x, 0.0),
-        1 => (x, chroma, 0.0),
-        2 => (0.0, chroma, x),
-        3 => (0.0, x, chroma),
-        4 => (x, 0.0, chroma),
-        _ => (chroma, 0.0, x),
-    };
-    let m = value - chroma;
-    [r + m, g + m, b + m]
 }
 
 /// A reason to look at a recolouring by hand: one of the model's guesses
@@ -598,109 +700,169 @@ mod tests {
         assert_eq!(out.rgba[..4], [200, 30, 40, 255]);
     }
 
+    /// A palette map texel: occlusion, stored hue, stored saturation and
+    /// stored lightness.
+    fn texel(occlusion: u8, hue: u8, saturation: u8, lightness: u8) -> Decoded {
+        Decoded {
+            width: 1,
+            height: 1,
+            rgba: vec![occlusion, hue, saturation, lightness],
+        }
+    }
+
+    /// The green that stores a hue of zero: `0.098 / 0.392` of full.
+    const RED_HUE: u8 = 64;
+
     #[test]
-    fn the_palette_map_gives_the_hue_and_the_diffuse_keeps_its_brightness() {
-        // A red map over a half-bright green texture: the hue is the map's,
-        // the brightness stays the texture's.
-        let green = pixel(0, 128, 0);
-        let red = pixel(255, 0, 0);
-        let out = recolour_one(&green, [neutral_numbers(), absent()], &red, &mask(255, 0));
-        assert!(out[0] > 120 && out[0] < 136, "{out:?}");
+    fn the_palette_map_holds_numbers_not_a_colour() {
+        // No stored saturation gives a grey. Full stored lightness is 0.706
+        // of white, whatever the diffuse held.
+        let out = recolour_one(
+            &pixel(0, 200, 0),
+            [neutral_numbers(), absent()],
+            &texel(255, RED_HUE, 0, 255),
+            &mask(255, 0),
+        );
+        assert_eq!(out[0], out[1], "{out:?}");
+        assert_eq!(out[1], out[2], "{out:?}");
+        assert!((176..=184).contains(&out[0]), "{out:?}");
+    }
+
+    #[test]
+    fn the_occlusion_darkens_the_lightness() {
+        let lit = recolour_one(
+            &pixel(0, 0, 0),
+            [neutral_numbers(), absent()],
+            &texel(255, RED_HUE, 0, 255),
+            &mask(255, 0),
+        );
+        let shaded = recolour_one(
+            &pixel(0, 0, 0),
+            [neutral_numbers(), absent()],
+            &texel(128, RED_HUE, 0, 255),
+            &mask(255, 0),
+        );
         assert!(
-            out[1] < 8 && out[2] < 8,
-            "red at the texture's brightness: {out:?}"
+            (i32::from(lit[0]) / 2 - i32::from(shaded[0])).abs() <= 2,
+            "{lit:?} {shaded:?}"
         );
     }
 
     #[test]
     fn a_palette_hue_moves_the_maps_colour() {
-        let white = pixel(255, 255, 255);
-        let red = pixel(255, 0, 0);
-        let out = recolour_one(&white, [hue(0.5), absent()], &red, &mask(255, 0));
-        assert!(out[0] < 10, "{out:?}");
-        assert!(out[1] > 245 && out[2] > 245, "red turned half way: {out:?}");
+        let map = texel(255, RED_HUE, 255, 180);
+        let red = recolour_one(
+            &pixel(0, 0, 0),
+            [neutral_numbers(), absent()],
+            &map,
+            &mask(255, 0),
+        );
+        assert!(red[0] > red[1] && red[0] > red[2], "{red:?}");
+        let cyan = recolour_one(&pixel(0, 0, 0), [hue(0.5), absent()], &map, &mask(255, 0));
+        assert!(cyan[1] > cyan[0] && cyan[2] > cyan[0], "{cyan:?}");
     }
 
     #[test]
     fn a_dyes_colour_becomes_the_numbers_a_palette_holds() {
-        // The palette map's colour is grey here, and the dye is red: the
-        // hue half a turn round, and saturation full at the dye's own.
-        let (hue, saturation) = numbers_for([128, 128, 128], [200, 40, 40]);
-        assert!((hue - 0.0).abs() < 0.01, "hue {hue}");
-        assert!((saturation - 1.3).abs() < 0.02, "saturation {saturation}");
-        // A dye the same colour as the map asks for no change at all.
-        let (hue, saturation) = numbers_for([200, 40, 40], [200, 40, 40]);
-        assert!(hue.abs() < 0.01 && (saturation - 0.5).abs() < 0.01);
-        // A blue over a red map takes the shorter way round: a third of a
-        // turn forwards, not two thirds back.
-        let (hue, _) = numbers_for([200, 40, 40], [40, 40, 200]);
-        assert!(
-            (hue - 0.667).abs() < 0.02 || (hue + 0.333).abs() < 0.02,
-            "hue {hue}"
-        );
+        // The numbers found for a colour paint the same texel back in that
+        // colour.
+        let base = [1.0, 0.5, 0.6, 0.7];
+        for target in [[200, 40, 40], [40, 160, 60], [30, 30, 120], [128, 128, 128]] {
+            let (hue, saturation, brightness, contrast) = numbers_for(base, target);
+            let palette = SurfacePalette {
+                hue,
+                saturation,
+                brightness,
+                contrast,
+                ..neutral_numbers()
+            };
+            let got = hue_pixel(base, &palette).map(|c| (c * 255.0).round() as i32);
+            for (got, want) in got.iter().zip(target) {
+                assert!((got - i32::from(want)).abs() <= 6, "{target:?} -> {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mean_texels_are_taken_under_each_palette() {
+        let mut map = blank(2, 1);
+        map.rgba
+            .copy_from_slice(&[255, 10, 20, 30, 0, 100, 110, 120]);
+        let mut mask_map = blank(2, 1);
+        mask_map
+            .rgba
+            .copy_from_slice(&[255, 0, 0, 255, 0, 255, 0, 255]);
+        let [first, second] = mean_texels(&map, &mask_map);
+        assert_eq!(first.unwrap()[0], 1.0);
+        assert!((second.unwrap()[1] - 100.0 / 255.0).abs() < 1e-6);
+        let [none, _] = mean_texels(&map, &blank(2, 1));
+        assert!(none.is_none());
     }
 
     #[test]
     fn the_mask_adds_its_red_and_green_for_how_much_is_recoloured() {
         let white = pixel(255, 255, 255);
-        let red = pixel(255, 0, 0);
-        // Half of the way from white to red.
-        let half = recolour_one(&white, [neutral_numbers(), absent()], &red, &mask(128, 0));
-        assert!((110..=140).contains(&half[1]), "{half:?}");
-        assert!((110..=140).contains(&half[2]), "{half:?}");
+        // A map texel with no lightness paints black.
+        let black = texel(255, RED_HUE, 0, 0);
+        // Half of the way from white to black.
+        let half = recolour_one(&white, [neutral_numbers(), absent()], &black, &mask(128, 0));
+        assert!((120..=136).contains(&half[1]), "{half:?}");
         // Red and green together are the same weight, and each is clamped
         // with the other before the sum is taken.
         let both = recolour_one(
             &white,
             [neutral_numbers(), neutral_numbers()],
-            &red,
+            &black,
             &mask(64, 64),
         );
-        assert!(both[1] > 60 && both[1] < 130, "{both:?}");
+        assert!(both[1] > 60 && both[1] < 136, "{both:?}");
     }
 
     #[test]
     fn red_over_green_chooses_the_first_palette_and_green_over_red_the_second() {
-        // Green at full weight with a half turn on the first palette and none
-        // on the second: only the second palette's numbers can be in play.
+        // A half turn on the first palette and none on the second: a red
+        // map texel comes out cyan only where the first palette is chosen.
         let white = pixel(255, 255, 255);
-        let red = pixel(255, 0, 0);
+        let red = texel(255, RED_HUE, 255, 180);
         let first = recolour_one(&white, [hue(0.5), absent()], &red, &mask(255, 0));
-        assert!(first[1] > 245, "the first palette turned it: {first:?}");
+        assert!(
+            first[1] > first[0],
+            "the first palette turned it: {first:?}"
+        );
         let second = recolour_one(&white, [hue(0.5), absent()], &red, &mask(0, 255));
-        assert!(second[1] < 10, "the second palette left it red: {second:?}");
+        assert!(
+            second[0] > second[1],
+            "the second palette left it red: {second:?}"
+        );
         // A tie goes to the first palette, as the shader's comparison does.
         let tie = recolour_one(&white, [hue(0.5), absent()], &red, &mask(128, 128));
-        assert!(tie[1] > 120, "a tie picks the first palette: {tie:?}");
+        assert!(tie[1] > tie[0], "a tie picks the first palette: {tie:?}");
     }
 
     #[test]
     fn the_palette_map_is_sampled_at_the_texels_own_uv() {
-        // A map whose left half is red and right half blue, over a white
-        // texture of the same width: the first texel takes red, the last
-        // blue, and the two in between are a mix.
+        // A map whose left half is unshaded and right half fully occluded,
+        // over a black texture of the same width: the first texel comes out
+        // light and the last dark.
         let map = Decoded {
             width: 4,
             height: 1,
             rgba: vec![
-                255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+                255, RED_HUE, 0, 255, 255, RED_HUE, 0, 255, 0, RED_HUE, 0, 255, 0, RED_HUE, 0, 255,
             ],
         };
-        let white = Decoded {
+        let black = Decoded {
             width: 4,
             height: 1,
-            rgba: vec![255; 16],
+            rgba: [0, 0, 0, 255].repeat(4),
         };
-        let mut mask_map = Decoded {
+        let mask_map = Decoded {
             width: 4,
             height: 1,
-            rgba: vec![255; 16],
+            rgba: [255, 0, 0, 255].repeat(4),
         };
-        for texel in mask_map.rgba.as_chunks_mut::<4>().0.iter_mut() {
-            texel[1] = 0;
-        }
         let out = recolour(
-            &white,
+            &black,
             &Recolour {
                 palettes: [neutral_numbers(), absent()],
                 palette_map: Some(&map),
@@ -710,20 +872,21 @@ mod tests {
         // The map is averaged with its neighbours, so the ends lean to their
         // own half without quite reaching it.
         assert!(out.rgba[0] > out.rgba[12], "{:?}", &out.rgba[..16]);
-        assert!(out.rgba[14] > out.rgba[2], "{:?}", &out.rgba[..16]);
+        assert!(out.rgba[0] > 100, "{:?}", &out.rgba[..16]);
     }
 
     #[test]
     fn saturation_and_contrast_bend_the_colour() {
-        // No saturation at all leaves a grey at the texture's brightness.
+        // A saturation of one multiplies the saturation by zero, which
+        // leaves a grey.
         let grey = SurfacePalette {
-            saturation: -1.0,
+            saturation: 1.0,
             ..neutral_numbers()
         };
         let out = recolour_one(
             &pixel(200, 60, 60),
             [grey, absent()],
-            &pixel(255, 0, 0),
+            &texel(255, RED_HUE, 255, 180),
             &mask(255, 0),
         );
         assert!(
@@ -731,7 +894,8 @@ mod tests {
             "no saturation: {out:?}"
         );
 
-        // Contrast zero flattens the value to the middle.
+        // A contrast of zero multiplies the lightness by zero, which leaves
+        // black when there is no brightness to lift it.
         let flat = SurfacePalette {
             contrast: 0.0,
             ..neutral_numbers()
@@ -739,23 +903,31 @@ mod tests {
         let out = recolour_one(
             &pixel(255, 200, 10),
             [flat, absent()],
-            &pixel(0, 0, 255),
+            &texel(255, RED_HUE, 255, 180),
             &mask(255, 0),
         );
-        assert!((120..=135).contains(&out[2]), "half value: {out:?}");
+        assert_eq!(out, [0, 0, 0, 255]);
     }
 
     #[test]
     fn a_material_with_no_palette_numbers_still_takes_the_maps_colour() {
         // All four numbers zero read as the neutral set, so the map's own
-        // colour comes through rather than a flattened grey.
-        let out = recolour_one(
+        // colour comes through rather than black.
+        let map = texel(255, RED_HUE, 200, 180);
+        let absent_out = recolour_one(
             &pixel(255, 255, 255),
             [absent(), absent()],
-            &pixel(0, 0, 255),
+            &map,
             &mask(255, 0),
         );
-        assert_eq!(out, [0, 0, 255, 255]);
+        let neutral_out = recolour_one(
+            &pixel(255, 255, 255),
+            [neutral_numbers(), absent()],
+            &map,
+            &mask(255, 0),
+        );
+        assert_eq!(absent_out, neutral_out);
+        assert_ne!(absent_out, [0, 0, 0, 255]);
     }
 
     #[test]

@@ -83,7 +83,7 @@ fn main() {
                 let dyes = swtor_world::appearance::garment_dyes(&install, &appearance);
                 let mut named: Vec<String> = dyes
                     .iter()
-                    .map(|(slot, (primary, secondary))| format!("{slot}={primary:?}/{secondary:?}"))
+                    .map(|(slot, dye)| format!("{slot}={:?}/{:?}", dye.0, dye.1))
                     .collect();
                 named.sort();
                 eprintln!("  viewer skin {skin:?}, dyes {named:?}");

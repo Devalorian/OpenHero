@@ -454,7 +454,20 @@ pub fn skin_colour(install: &tor_vfs::Install, appearance: &Appearance) -> Optio
 pub fn dye_of(table: &Colours, hues: &[u32]) -> Option<Dye> {
     let primary = hues.first().and_then(|id| table.get(*id))?;
     let secondary = hues.get(1).and_then(|id| table.get(*id)).unwrap_or(primary);
-    Some((primary, secondary))
+    Some(Dye::colours(primary, secondary))
+}
+
+/// The numbers of the colour `id` names in `table`, read from the file the
+/// table names for it. `None` when the table names no file for it or the
+/// install does not have the file.
+pub fn dye_palette(
+    install: &tor_vfs::Install,
+    table: &Colours,
+    id: u32,
+) -> Option<fmt_swtor::mat::SurfacePalette> {
+    let path = table.file(id)?;
+    let bytes = install.read(path)?.ok()?;
+    fmt_swtor::appearance::read_dye_palette(&String::from_utf8_lossy(&bytes))
 }
 
 /// The dyes an appearance's garment slots name, by our slot name (`chest`,
@@ -466,7 +479,20 @@ pub fn garment_dyes(install: &tor_vfs::Install, appearance: &Appearance) -> Hash
         return dyes;
     };
     for slot in &appearance.slots {
-        if let Some(dye) = dye_of(&table, &slot.hues) {
+        if let Some(mut dye) = dye_of(&table, &slot.hues) {
+            // The game paints a garment with each hue's own numbers. A
+            // garment with one hue wears it as both.
+            let primary = slot
+                .hues
+                .first()
+                .and_then(|id| dye_palette(install, &table, *id));
+            let secondary = match slot.hues.get(1) {
+                Some(id) => dye_palette(install, &table, *id),
+                None => primary,
+            };
+            if let (Some(primary), Some(secondary)) = (primary, secondary) {
+                dye.2 = Some([primary, secondary]);
+            }
             dyes.insert(slot.slot.clone(), dye);
         }
     }
@@ -478,7 +504,7 @@ pub fn garment_dyes(install: &tor_vfs::Install, appearance: &Appearance) -> Hash
 pub fn colour_dye(install: &tor_vfs::Install, appearance: &Appearance, slot: &str) -> Option<Dye> {
     let id = appearance.slot(slot)?.model;
     let colour = colour_table(install, slot)?.get(id)?;
-    Some((colour, colour))
+    Some(Dye::colours(colour, colour))
 }
 
 /// The dyes a whole look wears: its garments' (see [`garment_dyes`]), the
@@ -492,7 +518,7 @@ pub fn look_dyes(install: &tor_vfs::Install, appearance: &Appearance) -> HashMap
     if let Some(dye) = colour_dye(install, appearance, "eyecolor") {
         // Palette 1 is the iris and palette 2 is the sclera. Passing the iris
         // colour for both painted the whites of the eyes the iris colour.
-        dyes.insert("eyes".to_string(), (dye.0, [235, 232, 228]));
+        dyes.insert("eyes".to_string(), Dye::colours(dye.0, [235, 232, 228]));
     }
     dyes
 }
@@ -745,6 +771,7 @@ mod tests {
         Colours {
             folder: "resources/art/dynamic/garmenthue".into(),
             by_id: vec![(10, [200, 30, 40]), (11, [20, 40, 90])],
+            files: Vec::new(),
         }
     }
 
@@ -786,15 +813,18 @@ mod tests {
     fn a_slots_two_hues_are_its_primary_and_secondary_dye() {
         assert_eq!(
             dye_of(&table(), &[10, 11]),
-            Some(([200, 30, 40], [20, 40, 90]))
+            Some(Dye::colours([200, 30, 40], [20, 40, 90]))
         );
         // One hue wears its colour twice.
-        assert_eq!(dye_of(&table(), &[11]), Some(([20, 40, 90], [20, 40, 90])));
+        assert_eq!(
+            dye_of(&table(), &[11]),
+            Some(Dye::colours([20, 40, 90], [20, 40, 90]))
+        );
         // A missing secondary falls back to the primary, and no hue at all
         // leaves the slot in its art's own colours.
         assert_eq!(
             dye_of(&table(), &[10, 99]),
-            Some(([200, 30, 40], [200, 30, 40]))
+            Some(Dye::colours([200, 30, 40], [200, 30, 40]))
         );
         assert_eq!(dye_of(&table(), &[]), None);
         assert_eq!(dye_of(&table(), &[99]), None);
