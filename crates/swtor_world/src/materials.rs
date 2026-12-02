@@ -1636,10 +1636,11 @@ mod tests {
         let material = library.named(&files, r"\art\a").unwrap();
         assert!(material.recolour, "the palette was applied");
         let diffuse = material.diffuse.as_ref().unwrap();
-        // A half turn of hue takes the red texture to cyan, and the two
-        // palette maps are decoded too.
-        assert!(diffuse.rgba[0] < 10, "{:?}", &diffuse.rgba[..4]);
-        assert!(diffuse.rgba[1] > 245, "{:?}", &diffuse.rgba[..4]);
+        // The map holds numbers, not a colour: a red texel is full occlusion,
+        // no hue, no saturation and half lightness. A palette with no
+        // saturation leaves no hue to turn, so the texel comes out neutral
+        // grey, and the two palette maps are decoded too.
+        assert_eq!(&diffuse.rgba[..4], &[180, 180, 180, 255]);
         assert_eq!(library.textures_read, 3);
         assert!(library.report().contains("1 recoloured from their palette"));
     }
