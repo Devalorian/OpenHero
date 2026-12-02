@@ -207,6 +207,7 @@ fn main() {
     .init_resource::<driven::ClipBank>()
     .init_resource::<driven::Asks>()
     .init_resource::<driven::PlayerLocked>()
+    .init_resource::<driven::Bolts>()
     .init_resource::<ClipClock>()
     .init_resource::<AreaStages>()
     .init_resource::<GestureCache>()
@@ -228,25 +229,36 @@ fn main() {
     )
     .add_systems(
         Update,
+        // Bevy takes at most 20 systems in one tuple, so the frame's ordered
+        // run is two chained halves, chained one after the other.
         (
-            fit_ui,
-            picker,
-            read_input,
-            creator::update,
-            interact,
-            aim,
-            film,
-            sync,
-            occlude,
-            talk_pointer,
-            hud,
-            cursor,
-            spin,
-            animate_bodies,
-            attach_drivers,
-            animate_skinned_bodies,
-            speak,
-            step_music,
+            (
+                fit_ui,
+                picker,
+                read_input,
+                creator::update,
+                interact,
+                aim,
+                film,
+                sync,
+                occlude,
+                talk_pointer,
+                hud,
+            )
+                .chain(),
+            (
+                cursor,
+                spin,
+                animate_bodies,
+                attach_drivers,
+                animate_skinned_bodies,
+                saber_blades,
+                stow_weapons,
+                fly_bolts,
+                speak,
+                step_music,
+            )
+                .chain(),
         )
             .chain(),
     )
@@ -402,6 +414,9 @@ struct Game {
     orbit: bool,
     /// NPC anchors read from the area's spawners.
     npcs: Vec<Npc>,
+    /// What each dressed practice foe is called on the target frame, from
+    /// the record its look comes from.
+    foe_names: std::collections::HashMap<EntityId, String>,
     /// The Interact action was pressed this frame.
     interact: bool,
     /// The options screen (`viewer::options`).
@@ -419,6 +434,174 @@ struct Walk {
     collision: viewer::collision::Collision,
     body: viewer::collision::Body,
     motion: viewer::collision::Motion,
+    /// Each hostile unit placed in the area walks on its own capsule, the
+    /// same way the player does.
+    foes: std::collections::HashMap<EntityId, FoeWalk>,
+}
+
+/// One hostile unit's capsule, and whether it moved on the last tick.
+#[derive(Default, Clone)]
+struct FoeWalk {
+    motion: viewer::collision::Motion,
+    moving: bool,
+}
+
+/// The looks the area's practice foes wear: melee foes first, then ranged
+/// ones, used in turn. Each record names a humanoid with a weapon, so the
+/// animation driver has a stance to fight in.
+const FOE_LOOKS_MELEE: [&str; 2] = [
+    "npc.location.flashpoint.republic.revan.enemy.prison_sith_warrior",
+    "npc.location.flashpoint.imperial.revan.enemy.foundry_jedi_knight",
+];
+const FOE_LOOKS_RANGED: [&str; 1] =
+    ["npc.location.flashpoint.imperial.revan.enemy.foundry_trooper_ranged_v01"];
+
+/// A record's last name part in words: `prison_sith_warrior` becomes
+/// "Prison Sith Warrior", and a version suffix such as `_v01` is dropped.
+fn foe_label(record: &str) -> String {
+    let tail = record.rsplit('.').next().unwrap_or(record);
+    tail.split('_')
+        .filter(|w| !w.is_empty())
+        .filter(|w| {
+            !(w.starts_with('v') && w[1..].chars().all(|c| c.is_ascii_digit()) && w.len() > 1)
+        })
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Walks a test capsule `distance` metres from `from` along `dir`. Returns
+/// where it ends when it got at least 85% of the way, stands on a floor and
+/// never dropped further than a step, so a foe placed there can walk back
+/// the same way.
+fn probe_walk(
+    collision: &viewer::collision::Collision,
+    body: &viewer::collision::Body,
+    from: Vec3,
+    dir: Vec3,
+    distance: f32,
+) -> Option<Vec3> {
+    let dt = 1.0 / 60.0;
+    let mut motion = viewer::collision::Motion {
+        feet: bevy_to_area(from),
+        grounded: true,
+        ..Default::default()
+    };
+    let still = bevy_to_area(Vec3::ZERO);
+    for _ in 0..10 {
+        collision.step(body, &mut motion, still, dt);
+    }
+    let start = area_to_bevy(motion.feet);
+    let stride = 0.2;
+    let mut lowest = start.y;
+    for _ in 0..(distance / stride).ceil() as usize {
+        collision.step(body, &mut motion, bevy_to_area(dir * stride), dt);
+        lowest = lowest.min(motion.feet.y);
+    }
+    for _ in 0..20 {
+        collision.step(body, &mut motion, still, dt);
+    }
+    let end = area_to_bevy(motion.feet);
+    let walked = Vec3::new(end.x - start.x, 0.0, end.z - start.z).length();
+    let dropped = start.y.min(end.y) - lowest;
+    (motion.grounded && walked >= distance * 0.85 && dropped <= body.step).then_some(end)
+}
+
+/// Spots the capsule can walk to from `arrival`, found by hops of 3 metres
+/// in 16 directions, breadth first, up to eight hops out. Each spot is
+/// listed with how many hops it took.
+fn walkable_spots(walk: &Walk, arrival: Vec3) -> Vec<(Vec3, usize)> {
+    let hop = 3.0;
+    let mut found: Vec<(Vec3, usize)> = vec![(arrival, 0)];
+    let mut next = 0;
+    while next < found.len() && found.len() < 150 {
+        let (from, depth) = found[next];
+        next += 1;
+        if depth >= 8 {
+            continue;
+        }
+        for k in 0..16 {
+            let angle = k as f32 * std::f32::consts::TAU / 16.0;
+            let dir = Vec3::new(angle.sin(), 0.0, -angle.cos());
+            if let Some(at) = probe_walk(&walk.collision, &walk.body, from, dir, hop)
+                && found.iter().all(|(s, _)| s.distance(at) > 1.5)
+            {
+                found.push((at, depth + 1));
+            }
+        }
+    }
+    found.remove(0);
+    found
+}
+
+/// Moves the fight's hostile units to floor near `centre`, each on its own
+/// capsule, and makes that spot the place they return to. Foes stand at
+/// least 2.5 metres from the centre and from each other, nearest hops
+/// first. Returns the ids placed. A unit with no free spot
+/// stays where it was.
+fn place_foes(game: &mut Game, walk: &mut Walk, centre: Vec3) -> Vec<EntityId> {
+    // Melee and ranged foes take turns at the nearest spots, so a short
+    // corridor still gets both kinds.
+    let ranged = |u: &sim::Unit| u.brain.as_ref().is_some_and(|b| b.reach > 1_000);
+    let melee: Vec<EntityId> = game
+        .world
+        .units
+        .iter()
+        .filter(|u| u.hostile && !ranged(u))
+        .map(|u| u.id)
+        .collect();
+    let shooters: Vec<EntityId> = game
+        .world
+        .units
+        .iter()
+        .filter(|u| u.hostile && ranged(u))
+        .map(|u| u.id)
+        .collect();
+    let mut hostile = vec![];
+    for i in 0..melee.len().max(shooters.len()) {
+        hostile.extend(melee.get(i));
+        hostile.extend(shooters.get(i));
+    }
+    let mut spots: Vec<Vec3> = vec![];
+    for (at, _) in walkable_spots(walk, centre) {
+        if spots.len() == hostile.len() {
+            break;
+        }
+        if at.distance(centre) >= 2.5 && spots.iter().all(|s| s.distance(at) >= 2.5) {
+            spots.push(at);
+        }
+    }
+    // A foe with no spot would fight from inside a wall, out of sight, so
+    // it leaves the fight instead.
+    let unplaced: Vec<EntityId> = hostile.iter().skip(spots.len()).copied().collect();
+    game.world.units.retain(|u| !unplaced.contains(&u.id));
+    let mut placed = vec![];
+    for (id, at) in hostile.into_iter().zip(spots) {
+        let sim = viewer::from_bevy(at).map(|x| x.round() as i32);
+        if let Some(u) = game.world.units.iter_mut().find(|u| u.id == id) {
+            u.position = sim;
+            if let Some(brain) = u.brain.as_mut() {
+                brain.home = sim;
+            }
+        }
+        walk.foes.insert(
+            id,
+            FoeWalk {
+                motion: viewer::collision::Motion {
+                    feet: bevy_to_area(at),
+                    ..Default::default()
+                },
+                moving: false,
+            },
+        );
+        placed.push(id);
+    }
+    placed
 }
 
 impl Walk {
@@ -438,6 +621,7 @@ impl Walk {
             collision,
             body,
             motion,
+            ..
         } = self;
         collision.step(body, motion, bevy_to_area(delta), dt);
     }
@@ -611,6 +795,7 @@ fn new_game(scripted: bool) -> Game {
         respawn: vec![],
         orbit: false,
         npcs: vec![],
+        foe_names: std::collections::HashMap::new(),
         interact: false,
         creating: false,
         menu: Menu {
@@ -1720,6 +1905,7 @@ fn show_area(
                 collision: viewer::collision::Collision::from_placed(&walkable_owned),
                 ..Default::default()
             };
+            let mut arrival_at = None;
             if let Some(point) = area_play.area.arrival().and_then(|p| p.points.first()) {
                 let at = Vec3::from(point.position) * viewer::model::GR2_TO_METRES;
                 let sim = viewer::from_bevy(at).map(|x| x.round() as i32);
@@ -1727,6 +1913,7 @@ fn show_area(
                     player.position = sim;
                 }
                 walk.motion.feet = bevy_to_area(at);
+                arrival_at = Some(at);
             }
             let grey = materials.add(StandardMaterial {
                 base_color: Color::srgb(0.7, 0.7, 0.72),
@@ -1817,7 +2004,44 @@ fn show_area(
                     spawned.insert(Reveal(name.clone()));
                 }
             }
-            match viewer::model::area_spawners(&install, &id) {
+            let spawner_list = viewer::model::area_spawners(&install, &id);
+            // The practice foes wait away from the arrival point, so the
+            // player walks to the fight: around the spawner
+            // `OPENHERO_FOE_ANCHOR` names (part of its name), by default the
+            // Jedi ship's cargo hold, where Treek stands. Without one they
+            // stand near the arrival point.
+            if let Some(arrival) = arrival_at {
+                let wanted =
+                    std::env::var("OPENHERO_FOE_ANCHOR").unwrap_or_else(|_| "treek".into());
+                let anchor = spawner_list.as_ref().ok().and_then(|list| {
+                    list.iter()
+                        .find(|s| {
+                            s.name
+                                .to_ascii_lowercase()
+                                .contains(&wanted.to_ascii_lowercase())
+                        })
+                        .map(|s| (s.name.clone(), Vec3::from(s.position)))
+                });
+                let (label, centre) = match &anchor {
+                    Some((name, at)) => (format!("around spawner {name}"), *at),
+                    None => ("near the arrival point".to_string(), arrival),
+                };
+                // `OPENHERO_FOES=0` keeps the area free of practice foes.
+                let placed = if std::env::var("OPENHERO_FOES").is_ok_and(|v| v == "0") {
+                    game.world.units.retain(|u| !u.hostile);
+                    vec![]
+                } else {
+                    place_foes(&mut game, &mut walk, centre)
+                };
+                let line = format!(
+                    "area {}: {} practice foe(s) placed {label}",
+                    area_play.area.name,
+                    placed.len()
+                );
+                println!("{line}");
+                game.log.push(line);
+            }
+            match spawner_list {
                 Ok(spawners) => {
                     let catalog = viewer::talk::PrototypeCatalog::new(&install);
                     let mut linked = 0;
@@ -1913,6 +2137,56 @@ fn show_area(
                         &mut materials,
                         &mut images,
                     );
+                    // The practice foes the area placed wear hostile looks:
+                    // melee foes a melee record, ranged foes a ranged one.
+                    let foe_ids: Vec<EntityId> = walk.foes.keys().copied().collect();
+                    let (mut melee_at, mut ranged_at) = (0, 0);
+                    for id in foe_ids {
+                        let ranged = game
+                            .world
+                            .unit(id)
+                            .and_then(|u| u.brain.as_ref())
+                            .is_some_and(|b| b.reach > 1_000);
+                        let record = if ranged {
+                            ranged_at += 1;
+                            FOE_LOOKS_RANGED[(ranged_at - 1) % FOE_LOOKS_RANGED.len()]
+                        } else {
+                            melee_at += 1;
+                            FOE_LOOKS_MELEE[(melee_at - 1) % FOE_LOOKS_MELEE.len()]
+                        };
+                        let dressed = match viewer::appearance::appearance_for_record(
+                            &install, &catalog, record,
+                        ) {
+                            Ok(appearance) => dress_unit(
+                                &mut commands,
+                                &mut game,
+                                &install,
+                                &catalog,
+                                &mut sets,
+                                &mut clip_names,
+                                &mut look_library,
+                                &mut meshes,
+                                &mut materials,
+                                &mut images,
+                                record,
+                                &appearance,
+                                id,
+                            ),
+                            Err(e) => {
+                                let line = format!("foe #{}: {record}: {e}", id.0);
+                                println!("{line}");
+                                game.log.push(line);
+                                None
+                            }
+                        };
+                        if dressed.is_some() {
+                            game.foe_names.insert(id, foe_label(record));
+                        } else {
+                            let line = format!("foe #{}: {record} could not be dressed", id.0);
+                            println!("{line}");
+                            game.log.push(line);
+                        }
+                    }
                     let looks = !std::env::var("OPENHERO_NPC_LOOKS").is_ok_and(|v| v == "0");
                     for spawner in &spawners {
                         if spawner.kind != viewer::model::SpawnerKind::Creature {
@@ -2241,6 +2515,10 @@ fn file_name(path: &str) -> &str {
 struct OutfitPart {
     slot: String,
     pieces: Vec<OutfitPiece>,
+    /// For a held weapon: what kind it is, read from its model's file name.
+    weapon: Option<swtor_world::clipset::Weapon>,
+    /// For a gun: its `fx_muzzle` point under the hand bone, in metres.
+    muzzle: Option<Vec3>,
 }
 
 /// One mesh of a slot before its material is chosen: the Bevy mesh, its
@@ -2255,6 +2533,9 @@ struct PieceMesh {
 
 /// One mesh of a slot, ready to draw.
 struct OutfitPiece {
+    /// For a lightsaber blade: the hilt's emitter and the way the blade
+    /// points, under the weapon joint, so the blade can grow out of the hilt.
+    blade: Option<(Vec3, Vec3)>,
     mesh: Handle<Mesh>,
     /// `None` for a piece no vertex of which is weighted. It is drawn as the
     /// file has it, on the joint its slot names.
@@ -2492,6 +2773,7 @@ fn outfit_assets(
                 })
                 .unwrap_or_else(|| untextured.clone());
             pieces.push(OutfitPiece {
+                blade: None,
                 mesh: shape.mesh,
                 skin: shape.skin,
                 material,
@@ -2500,6 +2782,8 @@ fn outfit_assets(
             });
         }
         assets.parts.push(OutfitPart {
+            weapon: None,
+            muzzle: None,
             slot: part.slot.clone(),
             pieces,
         });
@@ -2561,27 +2845,45 @@ fn weapon_assets(
                 ..default()
             })
         });
-    // The models do not share a long axis. A gun lies along its local Y, and
-    // a saber or staff along its local Z. A Z-long weapon turns a quarter turn
-    // so its barrel or blade points the way a gun's does.
-    let mut min = Vec3::splat(f32::INFINITY);
-    let mut max = Vec3::splat(f32::NEG_INFINITY);
-    for mesh in &model.meshes {
-        for vertex in &mesh.vertices {
-            let at = Vec3::from(vertex.position);
-            min = min.min(at);
-            max = max.max(at);
-        }
-    }
-    let span = max - min;
-    let turn = if slot == "mainhand" && span.z > span.x.max(span.y) {
-        Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)
+    // A weapon's model is authored in its hand bone's own frame, so it hangs
+    // from `RightWeapon` (or `LeftWeapon`, or a stowing socket) with no turn
+    // of its own. Checked by eye on a lightsaber, which holds its hilt
+    // upright through both fists in the Jedi Knight's guard and hangs
+    // straight down at the hip, and on a rifle, which aims forward from the
+    // shoulder. SWTOR-Model-Viewer's converter reaches the same grip (see
+    // docs/REFERENCES.md). An earlier quarter turn for sabers laid the blade
+    // flat.
+    //
+    // `OPENHERO_WEAPON_TURN` / `OPENHERO_GUN_TURN` ("x y z" degrees, applied
+    // in that order) give melee and ranged weapons a turn, for checking a
+    // grip against the game.
+    let turn = Quat::IDENTITY;
+    let var = if slot == "ranged" {
+        "OPENHERO_GUN_TURN"
     } else {
-        Quat::IDENTITY
+        "OPENHERO_WEAPON_TURN"
     };
+    let turn = std::env::var(var)
+        .ok()
+        .and_then(|v| {
+            let d: Vec<f32> = v
+                .split_whitespace()
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            (d.len() == 3).then(|| {
+                Quat::from_euler(
+                    EulerRot::ZYX,
+                    d[2].to_radians(),
+                    d[1].to_radians(),
+                    d[0].to_radians(),
+                )
+            })
+        })
+        .unwrap_or(turn);
     let mut pieces: Vec<OutfitPiece> = viewer::model::meshes(&model)
         .into_iter()
         .map(|(_, mesh)| OutfitPiece {
+            blade: None,
             mesh: meshes.add(mesh),
             skin: None,
             material: material.clone(),
@@ -2622,6 +2924,7 @@ fn weapon_assets(
             }
             let at = turn * from * viewer::model::GR2_TO_METRES;
             pieces.push(OutfitPiece {
+                blade: Some((at, axis)),
                 mesh: blade_mesh.clone(),
                 skin: None,
                 material: glow.clone(),
@@ -2637,9 +2940,21 @@ fn weapon_assets(
     if pieces.is_empty() {
         return None;
     }
+    // A gun's model marks the tip of its barrel with an `fx_muzzle`
+    // attachment, which is where its bolts start.
+    let muzzle = model
+        .attachments
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("fx_muzzle"))
+        .map(|a| {
+            turn * Vec3::new(a.matrix[12], a.matrix[13], a.matrix[14])
+                * viewer::model::GR2_TO_METRES
+        });
     Some(OutfitPart {
         slot: slot.into(),
         pieces,
+        weapon: Some(driven::weapon_from_model(path, slot)),
+        muzzle,
     })
 }
 
@@ -2757,8 +3072,40 @@ fn attach_outfit(
     let mut ranged_pieces = Vec::new();
     let mut head_pieces = Vec::new();
     let mut helmet_pieces = Vec::new();
+    let mut weapon_homes: Vec<(Entity, Entity, Entity)> = Vec::new();
+    let mut melee_kind = None;
+    let mut ranged_kind = None;
+    let mut muzzle = None;
     for part in parts {
         let weapon = WEAPON_SLOTS.contains(&part.slot.as_str());
+        // The muzzle is an empty point under the same joint as the gun, and
+        // it moves with the gun between hand and socket.
+        if let Some(at) = part.muzzle
+            && muzzle.is_none()
+        {
+            let hand = match part.slot.as_str() {
+                "offhand" => left_weapon,
+                _ => right_weapon,
+            }
+            .map(|i| joints[i]);
+            if let Some(hand) = hand {
+                let point = commands
+                    .spawn((Transform::from_translation(at), Visibility::Inherited))
+                    .id();
+                commands.entity(hand).add_child(point);
+                if let Some(kind) = part.weapon
+                    && let Some(socket) = driven::stow_socket(kind, part.slot == "offhand")
+                    && let Some(i) = set
+                        .skeleton
+                        .skeleton
+                        .iter()
+                        .position(|bone| bone.name.eq_ignore_ascii_case(socket))
+                {
+                    weapon_homes.push((point, hand, joints[i]));
+                }
+                muzzle = Some(point);
+            }
+        }
         let ranged_weapon = part.slot == "ranged";
         // The `face` slot is the helmet or mask a look wears: its models are
         // named `face_gehelmet…`, `face_bhhelmet…` and the like, while the
@@ -2781,6 +3128,11 @@ fn attach_outfit(
                 .id();
             if piece.is_eye {
                 commands.entity(drawn).insert(viewer::eye::EyeMesh);
+            }
+            if let Some((hilt, axis)) = piece.blade {
+                commands
+                    .entity(drawn)
+                    .insert(driven::SaberBlade::new(hilt, axis));
             }
             if weapon {
                 if ranged_weapon {
@@ -2814,6 +3166,29 @@ fn attach_outfit(
                     }
                     .unwrap_or(root);
                     commands.entity(parent).add_child(drawn);
+                    // A weapon also has a socket on the body where it is
+                    // stowed out of combat: a hip for a saber or pistol,
+                    // the back for a rifle, staff or cannon.
+                    if weapon
+                        && let Some(kind) = part.weapon
+                        && let Some(socket) = driven::stow_socket(kind, part.slot == "offhand")
+                        && let Some(at) = set
+                            .skeleton
+                            .skeleton
+                            .iter()
+                            .position(|bone| bone.name.eq_ignore_ascii_case(socket))
+                    {
+                        weapon_homes.push((drawn, parent, joints[at]));
+                    }
+                    if weapon && let Some(kind) = part.weapon {
+                        if ranged_weapon {
+                            ranged_kind.get_or_insert(kind);
+                        } else if part.slot == "mainhand" {
+                            melee_kind = Some(kind);
+                        } else if melee_kind == Some(swtor_world::clipset::Weapon::Saber) {
+                            melee_kind = Some(swtor_world::clipset::Weapon::DualSaber);
+                        }
+                    }
                 }
             }
         }
@@ -2837,6 +3212,11 @@ fn attach_outfit(
         phase: 0.0,
         aim: 0.0,
         cutscene_anim: CutsceneAnim::default(),
+        weapon: melee_kind.or(ranged_kind),
+        muzzle,
+        weapon_homes,
+        stowed: false,
+        stow_wait: 0.0,
         melee_pieces,
         ranged_pieces,
         weapon_drawn: true,
@@ -3099,6 +3479,37 @@ fn dress_player_as(
     name: &str,
     appearance: &fmt_swtor::appearance::Appearance,
 ) -> Option<Entity> {
+    dress_unit(
+        commands, game, install, catalog, sets, clip_names, library, meshes, materials, images,
+        name, appearance, PLAYER,
+    )
+}
+
+/// Builds a fighting unit's body from a whole look, and gives it the unit's
+/// sim id. The player and the area's practice foes are both built this way.
+/// `name` is the record whose weapons the body carries, when it is one, and
+/// names the unit in the log.
+#[allow(clippy::too_many_arguments)]
+fn dress_unit(
+    commands: &mut Commands,
+    game: &mut Game,
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: &mut Option<String>,
+    library: &mut viewer::materials::Library,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    name: &str,
+    appearance: &fmt_swtor::appearance::Appearance,
+    id: EntityId,
+) -> Option<Entity> {
+    let who = if id == PLAYER {
+        "player".to_string()
+    } else {
+        format!("foe #{}", id.0)
+    };
     let say = |game: &mut Game, line: String| {
         println!("{line}");
         game.log.push(line);
@@ -3138,13 +3549,13 @@ fn dress_player_as(
         ) {
             say(
                 game,
-                format!("player {name}: {slot} weapon {}", file_name(&path)),
+                format!("{who} {name}: {slot} weapon {}", file_name(&path)),
             );
             assets.parts.push(part);
         }
     }
     if assets.parts.is_empty() {
-        say(game, format!("player {name}: no part could be drawn"));
+        say(game, format!("{who} {name}: no part could be drawn"));
         return None;
     }
     let parts = assets.parts.len();
@@ -3159,7 +3570,7 @@ fn dress_player_as(
         .spawn((
             Transform::default(),
             Visibility::Inherited,
-            Body(PLAYER),
+            Body(id),
             Tint(paint, colour),
         ))
         .id();
@@ -3167,7 +3578,7 @@ fn dress_player_as(
         say(
             game,
             format!(
-                "player {name}: {} cloth joints for its hair and skirts",
+                "{who} {name}: {} cloth joints for its hair and skirts",
                 assets.cloth_rests.len()
             ),
         );
@@ -3183,7 +3594,7 @@ fn dress_player_as(
     say(
         game,
         format!(
-            "player {name}: body {}, {parts} parts, idle {:.1} s, walk {:.1} s, run {:.1} s, back {:.1}/{:.1} s",
+            "{who} {name}: body {}, {parts} parts, idle {:.1} s, walk {:.1} s, run {:.1} s, back {:.1}/{:.1} s",
             outfit.body_type,
             set.idle.length,
             set.walk.length,
@@ -3196,7 +3607,7 @@ fn dress_player_as(
         say(
             game,
             format!(
-                "player {name}: skin {skin:?}, hair {:?}, eyes {:?}, {} dyed slot(s)",
+                "{who} {name}: skin {skin:?}, hair {:?}, eyes {:?}, {} dyed slot(s)",
                 dyes.get("hair").map(|d| d.0),
                 dyes.get("eyes").map(|d| d.0),
                 dyes.len()
@@ -4236,6 +4647,19 @@ struct SkinnedBody {
     aim: f32,
     /// Active cutscene posture, crossfading gestures, and queued clips.
     cutscene_anim: CutsceneAnim,
+    /// The weapon the body fights with: its melee weapon if it has one, else
+    /// its gun.
+    weapon: Option<swtor_world::clipset::Weapon>,
+    /// The point at the tip of a gun's barrel, where its bolts start.
+    muzzle: Option<Entity>,
+    /// Each weapon piece with its hand joint and the socket joint it is
+    /// stowed on out of combat.
+    weapon_homes: Vec<(Entity, Entity, Entity)>,
+    /// Whether the weapon pieces are on their sockets now.
+    stowed: bool,
+    /// Seconds left before a sheathed weapon goes onto its socket, so the
+    /// sheathe clip's hand reaches the socket first.
+    stow_wait: f32,
     /// The pieces the look draws for a melee weapon (`mainhand`, `offhand`).
     melee_pieces: Vec<Entity>,
     /// The pieces the look draws for the ranged weapon a record names.
@@ -4716,6 +5140,133 @@ fn finish_local_pose(
     }
 }
 
+/// Lights a driven body's lightsaber blades while it is in the combat stance
+/// and puts them out when it leaves it, growing each blade out of its hilt.
+/// Conversations keep their own weapon handling, so the blades are left
+/// alone while one plays.
+fn saber_blades(
+    time: Res<Time>,
+    game: Res<Game>,
+    bodies: Query<(&SkinnedBody, &driven::Driven)>,
+    mut blades: Query<(&mut driven::SaberBlade, &mut Transform, &mut Visibility)>,
+) {
+    if game.talk.is_some() {
+        return;
+    }
+    let dt = time.delta_secs();
+    for (body, d) in &bodies {
+        let on = matches!(d.driver.stance(), swtor_world::clipset::Stance::Combat(_))
+            && !d.driver.dead();
+        for piece in &body.melee_pieces {
+            if let Ok((mut blade, mut transform, mut visibility)) = blades.get_mut(*piece) {
+                let shows = blade.step(on, dt, &mut transform);
+                *visibility = if shows {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                };
+            }
+        }
+    }
+}
+
+/// Spawns the bolts the guns fired this frame and moves the ones in flight,
+/// removing each when it reaches its target.
+fn fly_bolts(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut bolts: ResMut<driven::Bolts>,
+    mut flying: Query<(Entity, &mut driven::Bolt, &mut Transform)>,
+    places: Query<&GlobalTransform>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut look: Local<Option<(Handle<Mesh>, Handle<StandardMaterial>)>>,
+) {
+    let (mesh, material) = look
+        .get_or_insert_with(|| {
+            (
+                meshes.add(Mesh::from(Capsule3d::new(0.02, 0.5))),
+                materials.add(StandardMaterial {
+                    base_color: Color::srgb(1.0, 0.25, 0.2),
+                    emissive: LinearRgba::rgb(8.0, 1.0, 0.6),
+                    unlit: true,
+                    ..default()
+                }),
+            )
+        })
+        .clone();
+    for (muzzle, fallback, to) in bolts.0.drain(..) {
+        // A gun's muzzle where its model marks one; else in front of the
+        // shooter's chest.
+        let from = muzzle
+            .and_then(|m| places.get(m).ok())
+            .map_or(fallback, GlobalTransform::translation);
+        let way = (to - from).normalize_or_zero();
+        commands.spawn((
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(material.clone()),
+            Transform::from_translation(from).with_rotation(Quat::from_rotation_arc(Vec3::Y, way)),
+            NotShadowCaster,
+            driven::Bolt {
+                from,
+                to,
+                travelled: 0.0,
+            },
+        ));
+    }
+    let step = driven::BOLT_SPEED * time.delta_secs();
+    for (entity, mut bolt, mut transform) in &mut flying {
+        bolt.travelled += step;
+        let length = bolt.from.distance(bolt.to);
+        if bolt.travelled >= length {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        let way = (bolt.to - bolt.from).normalize_or_zero();
+        transform.translation = bolt.from + way * bolt.travelled;
+    }
+}
+
+/// Moves a driven body's weapon between its hands and its sockets: in hand
+/// in the combat stance, on the hip or back otherwise. Putting it away waits
+/// [`driven::STOW_DELAY`] so the sheathe clip's hand reaches the socket
+/// first. Conversations keep their own weapon handling, and
+/// `OPENHERO_STOW=0` keeps every weapon in hand.
+fn stow_weapons(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<Game>,
+    mut bodies: Query<(&mut SkinnedBody, &driven::Driven)>,
+) {
+    if game.talk.is_some() || std::env::var("OPENHERO_STOW").is_ok_and(|v| v == "0") {
+        return;
+    }
+    for (mut body, d) in &mut bodies {
+        if body.weapon_homes.is_empty() {
+            continue;
+        }
+        let in_hand = matches!(d.driver.stance(), swtor_world::clipset::Stance::Combat(_))
+            && !d.driver.dead();
+        let want_stowed = !in_hand;
+        if want_stowed == body.stowed {
+            body.stow_wait = driven::STOW_DELAY;
+            continue;
+        }
+        if want_stowed {
+            body.stow_wait -= time.delta_secs();
+            if body.stow_wait > 0.0 {
+                continue;
+            }
+        }
+        for (piece, hand, socket) in body.weapon_homes.clone() {
+            let parent = if want_stowed { socket } else { hand };
+            commands.entity(parent).add_child(piece);
+        }
+        body.stowed = want_stowed;
+        body.stow_wait = driven::STOW_DELAY;
+    }
+}
+
 /// Gives each humanoid body that fights (it carries a sim id) its animation
 /// driver. `OPENHERO_DRIVER=0` turns the driver off.
 fn attach_drivers(
@@ -4736,11 +5287,13 @@ fn attach_drivers(
         if !body.set.folder.ends_with("new") {
             continue;
         }
-        let weapon = driven::weapon_of(
-            !body.melee_pieces.is_empty(),
-            !body.ranged_pieces.is_empty(),
-        );
-        let driver = driven::Driven::new(&mut bank, &area.install, &body.set, weapon, sim.0.0);
+        let weapon = body.weapon.unwrap_or(swtor_world::clipset::Weapon::Unarmed);
+        let mut driver = driven::Driven::new(&mut bank, &area.install, &body.set, weapon, sim.0.0);
+        // `OPENHERO_SHOT_COMBAT=1` starts the player with the weapon drawn,
+        // for stills of the combat stance with no foe about.
+        if sim.0 == PLAYER && std::env::var("OPENHERO_SHOT_COMBAT").is_ok_and(|v| v == "1") {
+            driver.ask(driven::Ask::Fight, &mut bank, &area.install, &body.set);
+        }
         commands.entity(entity).insert(driver);
     }
 }
@@ -4767,8 +5320,23 @@ fn animate_skinned_bodies(
     mut asks: ResMut<driven::Asks>,
     mut locked: ResMut<driven::PlayerLocked>,
     walk: Res<Walk>,
+    mut waiting: Local<Vec<(EntityId, driven::Ask, f32)>>,
+    mut bolts: ResMut<driven::Bolts>,
 ) {
-    let asked: Vec<(EntityId, driven::Ask)> = std::mem::take(&mut asks.0);
+    // Asks that wait (a blow's reaction until the swing lands) count down
+    // here, and the ones that are due go to their bodies this frame.
+    waiting.extend(std::mem::take(&mut asks.0));
+    let frame = time.delta_secs();
+    let mut asked: Vec<(EntityId, driven::Ask)> = Vec::new();
+    waiting.retain_mut(|(who, ask, wait)| {
+        *wait -= frame;
+        if *wait <= 0.0 {
+            asked.push((*who, *ask));
+            false
+        } else {
+            true
+        }
+    });
     if bodies.is_empty() {
         return;
     }
@@ -4816,8 +5384,14 @@ fn animate_skinned_bodies(
         }
         let player = sim.is_some_and(|body| body.0 == PLAYER);
         let in_cutscene = game.talk.is_some();
+        let foe_moving = sim
+            .and_then(|b| walk.foes.get(&b.0))
+            .is_some_and(|fw| fw.moving);
         let target = if player && !in_cutscene {
             locomotion_weights(game.movement, game.facing, game.sprinting)
+        } else if foe_moving && !in_cutscene {
+            // A foe faces where it goes, so it runs straight ahead.
+            locomotion_weights((0.0, 1.0), 0.0, true)
         } else {
             idle_weights()
         };
@@ -4872,6 +5446,27 @@ fn animate_skinned_bodies(
             for (who, ask) in &asked {
                 if Some(*who) == id {
                     d.ask(*ask, &mut bank, install, &body.set);
+                    // A gun's shot draws a bolt from the shooter's chest to
+                    // the target's.
+                    if matches!(ask, driven::Ask::Ability(_))
+                        && driven::shoots(d.driver.weapon)
+                        && let Some(me) = id.and_then(|id| game.world.unit(id))
+                        && let Some(them) = me.target.and_then(|t| game.world.unit(t))
+                    {
+                        let feet = |u: &sim::Unit| {
+                            if u.id == PLAYER && !walk.collision.is_empty() {
+                                area_to_bevy(walk.motion.feet)
+                            } else if let Some(fw) = walk.foes.get(&u.id) {
+                                area_to_bevy(fw.motion.feet)
+                            } else {
+                                to_bevy(u.position)
+                            }
+                        };
+                        let from = feet(me) + Vec3::Y * 1.4;
+                        let to = feet(them) + Vec3::Y * 1.2;
+                        let start = from + (to - from).normalize_or_zero() * 0.6;
+                        bolts.0.push((body.muzzle, start, to));
+                    }
                 }
             }
             let alive = id
@@ -4893,7 +5488,11 @@ fn animate_skinned_bodies(
                     turn_rate: 0.0,
                 }
             } else {
-                swtor_world::driver::Motion::default()
+                swtor_world::driver::Motion {
+                    moving: foe_moving,
+                    running: foe_moving,
+                    ..Default::default()
+                }
             };
             let facing = player.then_some(game.facing);
             set = d.step(dt, motion, facing, &mut bank, install, &body.set);
@@ -8730,6 +9329,12 @@ fn step(
     let (now, busy) = (g.world.now, busy_until(&g.world));
     // Where the sim has the player, to hand the area the step it takes.
     let before = g.world.unit(PLAYER).map(|u| u.position);
+    // And every foe the area placed, for theirs.
+    let foes_before: Vec<(EntityId, [i32; 3])> = walk
+        .foes
+        .keys()
+        .filter_map(|id| g.world.unit(*id).map(|u| (*id, u.position)))
+        .collect();
     if let Some(p) = g.queue.ready(now, busy) {
         fire(g, p);
     }
@@ -8816,6 +9421,37 @@ fn step(
                 me.position[1] = (-walk.motion.feet.z * 100.0).round() as i32;
                 me.position[2] = (walk.motion.feet.y * 100.0).round() as i32;
             }
+        }
+    }
+    // Each placed foe's step goes through its own capsule, so it walks on the
+    // floor and around walls instead of through them.
+    {
+        let Walk {
+            collision,
+            body,
+            foes,
+            ..
+        } = &mut *walk;
+        for (id, was) in foes_before {
+            let (Some(fw), Some(u)) = (
+                foes.get_mut(&id),
+                g.world.units.iter_mut().find(|u| u.id == id),
+            ) else {
+                continue;
+            };
+            let delta = to_bevy(u.position) - to_bevy(was);
+            if delta.length() > 2.0 {
+                // A respawn: the capsule goes home with it.
+                fw.motion = viewer::collision::Motion {
+                    feet: bevy_to_area(to_bevy(u.position)),
+                    ..Default::default()
+                };
+            } else {
+                collision.step(body, &mut fw.motion, bevy_to_area(delta), time.delta_secs());
+            }
+            fw.moving = Vec3::new(delta.x, 0.0, delta.z).length() > 1e-3;
+            let feet = area_to_bevy(fw.motion.feet);
+            u.position = viewer::from_bevy(feet).map(|x| x.round() as i32);
         }
     }
     let now = g.world.now;
@@ -8996,6 +9632,8 @@ fn sync(
             cutscene
                 .player_pose
                 .map_or(feet, |pose| Vec3::from(pose.position))
+        } else if let Some(fw) = walk.foes.get(&u.id) {
+            area_to_bevy(fw.motion.feet)
         } else {
             to_bevy(u.position)
         };
@@ -9008,10 +9646,19 @@ fn sync(
                 // sim's facing and the camera measure forward as -Z.
                 t.rotation = Quat::from_rotation_y(-g.facing + std::f32::consts::PI);
             }
-        } else if let Some(goal) = u.target.and_then(|t| g.world.unit(t)) {
+        } else if let Some(goal) = u.target.and_then(|t| g.world.unit(t))
+            && u.alive()
+        {
             let to = |p: [i32; 3]| p.map(|v| v as f32);
-            t.rotation =
-                Quat::from_rotation_y(-targeting::face_yaw(to(u.position), to(goal.position)));
+            // A dressed body faces +Z at rest, as the player's does.
+            let turn = if skinned.is_some() {
+                std::f32::consts::PI
+            } else {
+                0.0
+            };
+            t.rotation = Quat::from_rotation_y(
+                -targeting::face_yaw(to(u.position), to(goal.position)) + turn,
+            );
         }
         let colour = match state(&g.world, u) {
             State::Staggered => Color::srgb(0.55, 0.55, 0.6),
@@ -9025,8 +9672,11 @@ fn sync(
         {
             m.base_color = colour;
         }
-        // In first person the player's own body is in the camera's way.
-        *vis = if u.alive() && !(u.id == PLAYER && first_person) {
+        // In first person the player's own body is in the camera's way. A
+        // dressed body stays on show while dead, so its death clip and pose
+        // can be seen; the shapes vanish as before.
+        let shown = u.alive() || skinned.is_some();
+        *vis = if shown && !(u.id == PLAYER && first_person) {
             Visibility::Inherited
         } else {
             Visibility::Hidden
@@ -9174,7 +9824,7 @@ fn flash_feed(g: &Game) -> flash::Feed {
     };
     let unit = |u: &sim::Unit, distance: Option<f64>| flash::Unit {
         sim_id: u.id.0 as u64,
-        name: unit_name(u),
+        name: unit_name(u, &g.foe_names),
         level: 1,
         hp: (u.hp as f64 / 100.0).round(),
         max_hp: (u.max_hp as f64 / 100.0).round(),
@@ -9201,9 +9851,11 @@ fn flash_feed(g: &Game) -> flash::Feed {
     }
 }
 
-fn unit_name(u: &sim::Unit) -> String {
+fn unit_name(u: &sim::Unit, foes: &std::collections::HashMap<EntityId, String>) -> String {
     if u.id == PLAYER {
         "You".into()
+    } else if let Some(name) = foes.get(&u.id) {
+        name.clone()
     } else if u.hostile {
         format!("Practice droid #{}", u.id.0)
     } else {
@@ -9339,7 +9991,7 @@ fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> hud::Model {
 
     let target = me.target.and_then(|t| w.unit(t)).filter(|t| t.alive());
     m.target = target.map(|t| hud::Target {
-        name: unit_name(t),
+        name: unit_name(t, &g.foe_names),
         hp_percent: percent(t.hp, t.max_hp),
         hp_text: format!("{}%", percent(t.hp, t.max_hp)),
         locked: g.soft.locked,
@@ -9594,6 +10246,26 @@ fn shot_camera(
             for mut transform in &mut camera {
                 *transform = Transform::from_translation(head + front * distance + Vec3::Y * 0.02)
                     .looking_at(head, Vec3::Y);
+            }
+        }
+        return;
+    }
+    // `OPENHERO_SHOT_ORBIT=<degrees>,<metres>,<height>` films the player from
+    // that angle around their facing (0 in front, 90 on their left), that far
+    // away, looking at that height above the feet. It is for judging a grip
+    // or a swing from the side.
+    if let Ok(text) = std::env::var("OPENHERO_SHOT_ORBIT") {
+        let mut parts = text.split(',').map(|part| part.trim().parse::<f32>().ok());
+        let angle = parts.next().flatten().unwrap_or(90.0).to_radians();
+        let distance = parts.next().flatten().unwrap_or(2.5);
+        let height = parts.next().flatten().unwrap_or(1.2);
+        if let Some((_, at)) = bodies.iter().find(|(body, _)| body.0 == PLAYER) {
+            let (_, rotation, feet) = at.to_scale_rotation_translation();
+            let way = rotation * Quat::from_rotation_y(angle) * Vec3::Z;
+            let focus = feet + Vec3::Y * height;
+            for mut transform in &mut camera {
+                *transform =
+                    Transform::from_translation(focus + way * distance).looking_at(focus, Vec3::Y);
             }
         }
         return;

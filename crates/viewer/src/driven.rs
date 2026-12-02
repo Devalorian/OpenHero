@@ -139,9 +139,80 @@ pub enum Ask {
     Fight,
 }
 
-/// The fight's asks this frame, by body.
+/// How long after the button press a blow lands, in seconds. The target's
+/// reaction, or its death, waits this long, so it plays when the swing
+/// reaches it rather than as the swing starts. The clip's own strike event
+/// would be better, but where a clip keeps its events is not known yet.
+pub const HIT_DELAY: f32 = 0.3;
+
+/// The fight's asks this frame, by body, each with the seconds it waits.
 #[derive(Resource, Default)]
-pub struct Asks(pub Vec<(EntityId, Ask)>);
+pub struct Asks(pub Vec<(EntityId, Ask, f32)>);
+
+/// How long a lightsaber blade takes to grow out of its hilt, or shrink back
+/// into it, in seconds.
+pub const IGNITE_SECS: f32 = 0.25;
+
+/// A lightsaber blade: the hilt's emitter and the way it points under the
+/// weapon joint, and how much of the blade is lit (0 to 1).
+#[derive(Component)]
+pub struct SaberBlade {
+    hilt: Vec3,
+    axis: Vec3,
+    lit: f32,
+}
+
+impl SaberBlade {
+    pub fn new(hilt: Vec3, axis: Vec3) -> Self {
+        SaberBlade {
+            hilt,
+            axis,
+            lit: 1.0,
+        }
+    }
+
+    /// Grows or shrinks the blade toward `on` over [`IGNITE_SECS`], and
+    /// places it. Returns whether any of it shows.
+    pub fn step(&mut self, on: bool, dt: f32, transform: &mut Transform) -> bool {
+        let rate = dt / IGNITE_SECS;
+        self.lit = if on {
+            (self.lit + rate).min(1.0)
+        } else {
+            (self.lit - rate).max(0.0)
+        };
+        // The cylinder is a metre long and centred on its own origin, so it
+        // sits half its lit length out from the emitter.
+        let length = self.lit.max(0.001);
+        transform.translation = self.hilt + self.axis * 0.5 * length;
+        transform.scale = Vec3::new(1.0, length, 1.0);
+        self.lit > 0.001
+    }
+}
+
+/// Blaster bolts to fire this frame: the gun's muzzle point when it has one,
+/// a start to use otherwise, and where the bolt goes, in Bevy's metres.
+#[derive(Resource, Default)]
+pub struct Bolts(pub Vec<(Option<Entity>, Vec3, Vec3)>);
+
+/// How fast a drawn blaster bolt flies, in metres a second.
+pub const BOLT_SPEED: f32 = 40.0;
+
+/// One blaster bolt in flight. It is only a picture: the sim has already
+/// settled the shot.
+#[derive(Component)]
+pub struct Bolt {
+    pub from: Vec3,
+    pub to: Vec3,
+    pub travelled: f32,
+}
+
+/// Whether a body with this weapon fires bolts.
+pub fn shoots(weapon: Weapon) -> bool {
+    matches!(
+        weapon,
+        Weapon::Pistol | Weapon::DualPistol | Weapon::Rifle | Weapon::Cannon
+    )
+}
 
 /// Whether the player's driver locks movement this frame (a full-body
 /// attack, a hard landing, a knockdown or a death).
@@ -171,12 +242,76 @@ fn arena_role(id: play::AbilityId) -> Option<(Role, bool)> {
         .map(|(_, role, full)| (*role, *full))
 }
 
-/// The weapon a body holds, from the pieces its look draws.
-pub fn weapon_of(melee: bool, ranged: bool) -> Weapon {
-    match (melee, ranged) {
-        (true, _) => Weapon::Saber,
-        (false, true) => Weapon::Pistol,
-        (false, false) => Weapon::Unarmed,
+/// How long after a body leaves the combat stance its weapon goes onto its
+/// socket, in seconds.
+pub const STOW_DELAY: f32 = 0.5;
+
+/// A weapon's kind from its model's file name (`saber_low03_a01_v01.gr2`,
+/// `rifle_high03_a02_v01.gr2`). The install names weapon models by kind. A
+/// name this does not recognise counts as a saber in a melee slot and a
+/// pistol in the ranged slot.
+pub fn weapon_from_model(path: &str, slot: &str) -> Weapon {
+    let file = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    if file.contains("staff") || file.contains("pole") || file.contains("dualsaber") {
+        Weapon::Staff
+    } else if file.contains("saber") || file.contains("sword") || file.contains("blade") {
+        Weapon::Saber
+    } else if file.contains("cannon") || file.contains("bfg") {
+        Weapon::Cannon
+    } else if file.contains("rifle") || file.contains("sniper") || file.contains("carbine") {
+        Weapon::Rifle
+    } else if file.contains("pistol") || file.contains("blaster") || slot == "ranged" {
+        Weapon::Pistol
+    } else {
+        Weapon::Saber
+    }
+}
+
+/// The skeleton bone a weapon is stowed on out of combat. The humanoid
+/// skeletons carry these as bones of their own: two saber sockets on the
+/// pelvis, two pistol sockets on the hips, and back sockets on the chest
+/// for rifles, staffs and the assault cannon.
+pub fn stow_socket(weapon: Weapon, off_hand: bool) -> Option<&'static str> {
+    Some(match (weapon, off_hand) {
+        (Weapon::Saber | Weapon::DualSaber, false) => "socket_saber_left",
+        (Weapon::Saber | Weapon::DualSaber, true) => "socket_saber_right",
+        (Weapon::Staff, _) => "socket_staff_back_right",
+        (Weapon::Pistol | Weapon::DualPistol, false) => "socket_pistol_right",
+        (Weapon::Pistol | Weapon::DualPistol, true) => "socket_pistol_left",
+        // Upright on the back. The right back socket lays a rifle across the
+        // shoulders.
+        (Weapon::Rifle, _) => "socket_weapon_back_left",
+        (Weapon::Cannon, _) => "socket_bfg_right",
+        (Weapon::Unarmed, _) => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_weapons_kind_comes_from_its_model_name() {
+        let kind = |p: &str, slot: &str| weapon_from_model(p, slot);
+        assert_eq!(
+            kind("/art/x/saber_low03_a01_v01.gr2", "mainhand"),
+            Weapon::Saber
+        );
+        assert_eq!(
+            kind("/art/x/rifle_high03_a02_v01.gr2", "ranged"),
+            Weapon::Rifle
+        );
+        assert_eq!(kind("/art/x/saberstaff_a01.gr2", "mainhand"), Weapon::Staff);
+        assert_eq!(kind("/art/x/something.gr2", "ranged"), Weapon::Pistol);
+        assert_eq!(
+            stow_socket(Weapon::Rifle, false),
+            Some("socket_weapon_back_left")
+        );
+        assert_eq!(stow_socket(Weapon::Unarmed, false), None);
     }
 }
 
@@ -254,7 +389,17 @@ impl Driven {
                 clip: None,
             },
             Ask::Ability(id) => {
-                let (role, full_body) = arena_role(id).unwrap_or((Role::Attack, false));
+                let (mut role, mut full_body) = arena_role(id).unwrap_or((Role::Attack, false));
+                // A body with a gun has no Force powers or saber charge to
+                // play; it fires its heavy shot instead.
+                let gun = matches!(
+                    self.driver.weapon,
+                    Weapon::Pistol | Weapon::DualPistol | Weapon::Rifle | Weapon::Cannon
+                );
+                if gun && matches!(role, Role::ForcePush | Role::ForceLightning | Role::Charge) {
+                    role = Role::Special1;
+                    full_body = false;
+                }
                 let stance = Stance::Combat(self.driver.weapon);
                 let Some(name) = self.sets.clip(stance, role).map(str::to_string) else {
                     return;
@@ -499,19 +644,20 @@ pub fn asks_from_events(events: &[sim::Event], asks: &mut Asks) {
     for e in events {
         match *e {
             Event::Used { by, ability, .. } => {
-                asks.0.push((by, Ask::Ability(ability)));
+                asks.0.push((by, Ask::Ability(ability), 0.0));
             }
             Event::Hit {
                 by, on, critical, ..
             } => {
-                asks.0.push((by, Ask::Fight));
-                asks.0.push((on, Ask::Hurt { crit: critical }));
+                asks.0.push((by, Ask::Fight, 0.0));
+                asks.0.push((on, Ask::Fight, 0.0));
+                asks.0.push((on, Ask::Hurt { crit: critical }, HIT_DELAY));
             }
             Event::Blocked { by, on, .. } | Event::Defended { by, on, .. } => {
-                asks.0.push((by, Ask::Fight));
-                asks.0.push((on, Ask::Fight));
+                asks.0.push((by, Ask::Fight, 0.0));
+                asks.0.push((on, Ask::Fight, 0.0));
             }
-            Event::Died { who } => asks.0.push((who, Ask::Die)),
+            Event::Died { who } => asks.0.push((who, Ask::Die, HIT_DELAY)),
             _ => {}
         }
     }
