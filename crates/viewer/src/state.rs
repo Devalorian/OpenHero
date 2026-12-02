@@ -49,6 +49,13 @@ pub struct Game {
     /// What each dressed practice foe is called on the target frame, from
     /// the record its look comes from.
     pub foe_names: std::collections::HashMap<EntityId, String>,
+    /// The record each practice foe fights and dresses as, by unit.
+    pub foe_records: std::collections::HashMap<EntityId, String>,
+    /// The player's ability bar, slot by slot. The stand-in abilities fill
+    /// it until the install's class loadout is read.
+    pub bar: Vec<play::AbilityId>,
+    /// The ability the attack button uses.
+    pub basic: play::AbilityId,
     /// The Interact action was pressed this frame.
     pub interact: bool,
     /// The options screen (`crate::options`).

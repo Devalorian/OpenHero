@@ -239,7 +239,7 @@ fn main() {
     .add_systems(Startup, (setup_base, choose_start).chain())
     .add_systems(
         AreaStartup,
-        (load_animations, load_area_play, setup, show_model).chain(),
+        (load_animations, load_area_play, arm, setup, show_model).chain(),
     )
     // The area's start-up work runs first in the loading stage, then the
     // area build, then the system that takes the loading screen away. The
@@ -276,6 +276,13 @@ fn main() {
             .in_set(Stage::Input),
     )
     .add_systems(Update, (sync, occlude).chain().in_set(Stage::World))
+    .add_systems(
+        Update,
+        swap_loadout
+            .run_if(resource_exists::<LoadoutRequest>)
+            .in_set(Stage::World)
+            .before(sync),
+    )
     .add_systems(
         Update,
         (hud, cursor).chain().in_set(Stage::Hud).after(HudSet),
@@ -659,6 +666,44 @@ fn save_profiles(g: &mut Game) {
         paths[0].parent().unwrap().display()
     ));
     save_subtitles(g);
+    save_gameplay(g);
+}
+
+fn gameplay_path() -> Option<std::path::PathBuf> {
+    Some(input::settings_dir()?.join("gameplay.txt"))
+}
+
+/// The saved class loadout and cloth physics setting, or the defaults.
+/// `OPENHERO_CLOTH_PHYSICS=0` turns cloth physics off for one run, and
+/// `OPENHERO_LOADOUT=trooper` picks the loadout for one run.
+fn load_gameplay() -> input::options::Gameplay {
+    let mut gameplay = gameplay_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map_or_else(input::options::Gameplay::default, |s| {
+            input::options::Gameplay::from_text(&s)
+        });
+    if let Ok(v) = std::env::var("OPENHERO_CLOTH_PHYSICS") {
+        gameplay.cloth_physics = v != "0" && !v.eq_ignore_ascii_case("false");
+    }
+    if let Ok(v) = std::env::var("OPENHERO_LOADOUT")
+        && let Some(i) = input::options::LOADOUTS.iter().position(|(k, _)| *k == v)
+    {
+        gameplay.loadout = i;
+    }
+    gameplay
+}
+
+fn save_gameplay(g: &mut Game) {
+    let Some(path) = gameplay_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, g.menu.gameplay.to_text()) {
+        g.log
+            .push(format!("play settings not saved: {}: {e}", path.display()));
+    }
 }
 
 /// Switches between SWTOR's own combat and the opt-in action style: the
@@ -727,22 +772,269 @@ fn new_game(scripted: bool) -> Game {
         orbit: false,
         npcs: vec![],
         foe_names: std::collections::HashMap::new(),
+        foe_records: std::collections::HashMap::new(),
+        bar: DEMO_SLOTS.iter().map(|n| ability(n)).collect(),
+        basic: ability(BASIC_ATTACK),
         interact: false,
         creating: false,
         menu: Menu {
             action_style: action,
             subtitle: load_subtitles(),
+            gameplay: load_gameplay(),
             ..Menu::default()
         },
     }
 }
 
+/// The on-screen names of the abilities the armory read, by id, so the log
+/// and the bar can name a real ability.
+static ABILITY_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
+    std::sync::Mutex::new(None);
+
+fn remember_name(id: AbilityId, label: String) {
+    if let Ok(mut names) = ABILITY_NAMES.lock() {
+        names.get_or_insert_with(Default::default).insert(id, label);
+    }
+}
+
 fn name_of(a: AbilityId) -> String {
+    if let Some(name) = ABILITY_NAMES
+        .lock()
+        .ok()
+        .and_then(|names| names.as_ref().and_then(|n| n.get(&a).cloned()))
+    {
+        return name;
+    }
     DEMO_SLOTS
         .iter()
         .chain(&[BASIC_ATTACK, FOE_SLASH, FOE_HEAVY, FOE_BOLT, FOE_ZAP])
         .find(|n| ability(n) == a)
         .map_or_else(|| format!("{:x}", a.0), |n| n.to_string())
+}
+
+/// Asks for the player's weapon and ability bar to be rebuilt for the
+/// loadout the options screen chose.
+#[derive(Resource)]
+struct LoadoutRequest;
+
+/// The abilities read from the install for this fight: the player's two
+/// class kits, in `swtor_world::arsenal::CLASS_KITS` order, and the kit, rank
+/// and pull radius of each record the practice foes fight as.
+#[derive(Resource)]
+struct Armory {
+    player: Vec<swtor_world::arsenal::Kit>,
+    foes: std::collections::HashMap<String, (swtor_world::arsenal::Kit, swtor_prep::stats::NpcRank, i32)>,
+    practice: swtor_world::arsenal::Practice,
+}
+
+/// A file from `data/combat`, found in the working folder or beside the
+/// program.
+fn combat_setting(name: &str) -> Option<String> {
+    let path = swtor_world::preset::beside_program(std::path::PathBuf::from(format!(
+        "data/combat/{name}"
+    )));
+    std::fs::read_to_string(path).ok()
+}
+
+/// Reads the fight's abilities from the install: both player class kits and
+/// the practice foes' records, then arms the player with the chosen loadout
+/// and each practice foe with its record's own abilities and health. With
+/// no install, the stand-in abilities stay.
+fn arm(mut commands: Commands, mut game: ResMut<Game>) {
+    let started = std::time::Instant::now();
+    let Some(install) = tor_vfs::Install::find().and_then(|root| tor_vfs::Install::open(&root).ok())
+    else {
+        game.log
+            .push("abilities: no game install, so the stand-in abilities stay".into());
+        return;
+    };
+    let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(&install);
+    let source = swtor_world::catalog::InstallSource {
+        catalog: &catalog,
+        install: &install,
+    };
+    let (tables, problems) = swtor_world::combat::Tables::read(&source);
+    for problem in problems {
+        game.log.push(format!("abilities: {problem}"));
+    }
+    let keys = combat_setting("standard_keys.txt")
+        .and_then(|text| swtor_world::combat::Keys::parse(&text).ok())
+        .unwrap_or_default();
+    let practice = match combat_setting("practice.txt").map(|t| swtor_world::arsenal::Practice::parse(&t)) {
+        Some(Ok(practice)) => practice,
+        Some(Err(error)) => {
+            game.log.push(format!("data/combat/practice.txt: {error}"));
+            swtor_world::arsenal::Practice::default()
+        }
+        None => swtor_world::arsenal::Practice::default(),
+    };
+    let player: Vec<_> = swtor_world::arsenal::CLASS_KITS
+        .iter()
+        .map(|kit| swtor_world::arsenal::player_kit(&source, &tables, &keys, *kit, &practice))
+        .collect();
+    let mut foes = std::collections::HashMap::new();
+    for record in FOE_LOOKS_MELEE.iter().chain(FOE_LOOKS_RANGED.iter()) {
+        match catalog.fields_by_name(&install, record) {
+            Ok(fields) => {
+                let (kit, rank) =
+                    swtor_world::arsenal::npc_kit(&source, &tables, &keys, &fields, &practice);
+                let aggro = fmt_swtor::gom::known::Npc::from_fields(&fields)
+                    .aggro_package
+                    .as_deref()
+                    .and_then(fmt_swtor::gom::known::aggro_radius_metres)
+                    .unwrap_or(fmt_swtor::gom::known::STANDARD_AGGRO_RADIUS_METRES);
+                for problem in &kit.problems {
+                    game.log.push(format!("abilities: {record}: {problem}"));
+                }
+                foes.insert(record.to_string(), (kit, rank, (aggro * 100.0) as i32));
+            }
+            Err(error) => game.log.push(format!("abilities: {record}: {error}")),
+        }
+    }
+    let armory = Armory {
+        player,
+        foes,
+        practice,
+    };
+    let loadout = game.menu.gameplay.loadout;
+    arm_player(&mut game, &armory, loadout);
+    arm_foes(&mut game, &armory);
+    let line = format!(
+        "abilities: {} player abilities and {} foe kits read in {:.1} s",
+        armory.player.iter().map(|k| k.abilities.len()).sum::<usize>(),
+        armory.foes.len(),
+        started.elapsed().as_secs_f32()
+    );
+    println!("{line}");
+    game.log.push(line);
+    commands.insert_resource(armory);
+}
+
+/// Adds a kit's abilities to the world, once each, and remembers their names.
+fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
+    for (def, name) in &kit.abilities {
+        remember_name(def.id, swtor_world::arsenal::display_name(name));
+        if world.ability(def.id).is_none() {
+            world.abilities.push(def.clone());
+        }
+    }
+}
+
+/// Gives the player loadout `index`: its bar, basic attack, health and
+/// resource, and a rotation that uses the bar's hardest hitters first.
+fn arm_player(g: &mut Game, armory: &Armory, index: usize) {
+    let Some(kit) = armory.player.get(index) else {
+        return;
+    };
+    if kit.bar.is_empty() {
+        for problem in &kit.problems {
+            g.log.push(format!("abilities: {problem}"));
+        }
+        g.log
+            .push("abilities: the class loadout read empty, so the stand-ins stay".into());
+        return;
+    }
+    add_kit(&mut g.world, kit);
+    g.bar = kit.bar.clone();
+    g.basic = kit.basic.unwrap_or(kit.bar[0]);
+    let class = swtor_world::arsenal::CLASS_KITS[index.min(swtor_world::arsenal::CLASS_KITS.len() - 1)];
+    remember_name(g.basic, class.basic_label.to_string());
+    let now = g.world.now;
+    if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
+        me.max_hp = armory.practice.player_health * 100;
+        me.hp = me.max_hp;
+        // A Knight's Focus starts empty and is built by attacks; a
+        // Trooper's energy cells start full and recharge.
+        me.resource = match class.weapon {
+            swtor_world::arsenal::Weapon::Lightsaber => swtor_prep::combat::Pool::new(0, 1_200, 0, now),
+            swtor_world::arsenal::Weapon::BlasterRifle => {
+                swtor_prep::combat::Pool::new(1_200, 1_200, 100, now)
+            }
+        };
+    }
+    let mut ordered: Vec<&(sim::AbilityDef, String)> = kit
+        .abilities
+        .iter()
+        .filter(|(d, _)| kit.bar.contains(&d.id) && d.interrupts == 0)
+        .collect();
+    ordered.sort_by_key(|(d, _)| std::cmp::Reverse(d.damage));
+    let mut text = format!("discipline {}\n", class.class);
+    for (_, name) in ordered {
+        text.push_str(&format!("use {name} if ready, in_range\n"));
+    }
+    if let Some((_, name)) = kit.abilities.iter().find(|(d, _)| Some(d.id) == kit.basic) {
+        text.push_str(&format!("use {name} if ready, in_range\n"));
+    }
+    match play::rotation::parse(&text) {
+        Ok(rotation) => g.rotation = rotation,
+        Err(error) => g.log.push(format!("abilities: rotation: {error:?}")),
+    }
+    g.log.push(format!(
+        "loadout: {}, {} abilities on the bar",
+        swtor_world::arsenal::display_name(class.class),
+        g.bar.len()
+    ));
+}
+
+/// Gives each practice foe a record to fight as, melee foes a melee record
+/// and ranged foes a ranged one in turn, with that record's abilities,
+/// health by rank, pull radius and reach.
+fn arm_foes(g: &mut Game, armory: &Armory) {
+    let ids: Vec<EntityId> = g
+        .world
+        .units
+        .iter()
+        .filter(|u| u.hostile)
+        .map(|u| u.id)
+        .collect();
+    let (mut melee_at, mut ranged_at) = (0, 0);
+    for id in ids {
+        let ranged = g
+            .world
+            .unit(id)
+            .and_then(|u| u.brain.as_ref())
+            .is_some_and(|b| b.reach > 1_000);
+        let record = if ranged {
+            ranged_at += 1;
+            FOE_LOOKS_RANGED[(ranged_at - 1) % FOE_LOOKS_RANGED.len()]
+        } else {
+            melee_at += 1;
+            FOE_LOOKS_MELEE[(melee_at - 1) % FOE_LOOKS_MELEE.len()]
+        };
+        let Some((kit, rank, aggro)) = armory.foes.get(record) else {
+            continue;
+        };
+        if kit.bar.is_empty() {
+            continue;
+        }
+        add_kit(&mut g.world, kit);
+        let health = armory.practice.health(*rank);
+        if let Some(u) = g.world.units.iter_mut().find(|u| u.id == id) {
+            let home = u.brain.as_ref().map_or(u.position, |b| b.home);
+            u.max_hp = health;
+            u.hp = health;
+            u.brain = Some(sim::ai::Brain::swtor(
+                home,
+                kit.bar.clone(),
+                swtor_world::arsenal::reach(kit),
+                *aggro,
+                None,
+            ));
+        }
+        g.foe_records.insert(id, record.to_string());
+    }
+}
+
+/// Swaps the player's loadout when the options screen asks.
+fn swap_loadout(mut commands: Commands, mut game: ResMut<Game>, armory: Option<Res<Armory>>) {
+    commands.remove_resource::<LoadoutRequest>();
+    let index = game.menu.gameplay.loadout;
+    match armory {
+        Some(armory) => arm_player(&mut game, &armory, index),
+        None => game
+            .log
+            .push("loadout: no class loadouts were read from an install".into()),
+    }
 }
 
 /// The bounty hunter's ship interior, which the options screen uses as its
@@ -809,7 +1101,7 @@ fn load_area_play(
             return;
         }
     };
-    let area = match fmt_swtor::area::read_area(&bytes) {
+    let mut area = match fmt_swtor::area::read_area(&bytes) {
         Ok(a) => a,
         Err(e) => {
             game.log
@@ -817,6 +1109,16 @@ fn load_area_play(
             return;
         }
     };
+    // Warzones and arenas have no arrival path: the player starts at the
+    // Republic team's respawn instead.
+    if area.arrival().is_none()
+        && let Ok(spawners) = swtor_world::spawners::area_spawners(&install, &id)
+        && let Some(start) = swtor_world::areas::add_team_start(&mut area, &spawners)
+    {
+        let line = format!("area {}: no arrival path; the player starts at {start}", area.name);
+        println!("{line}");
+        game.log.push(line);
+    }
     if !viewer::area_in_play(Some(&area)) {
         game.log.push(format!(
             "area {} ({id}): no arrival path; using the practice arena",
@@ -1564,9 +1866,14 @@ fn show_area(
                         })
                         .map(|s| (s.name.clone(), Vec3::from(s.position)))
                 });
-                let (label, centre) = match &anchor {
-                    Some((name, at)) => (format!("around spawner {name}"), *at),
-                    None => ("near the arrival point".to_string(), arrival),
+                let middle = spawner_list
+                    .as_ref()
+                    .ok()
+                    .and_then(|list| swtor_world::areas::warzone_middle(list));
+                let (label, centre) = match (&anchor, middle) {
+                    (Some((name, at)), _) => (format!("around spawner {name}"), *at),
+                    (None, Some(at)) => ("in the middle of the warzone".to_string(), Vec3::from(at)),
+                    (None, None) => ("near the arrival point".to_string(), arrival),
                 };
                 // `OPENHERO_FOES=0` keeps the area free of practice foes.
                 let placed = if std::env::var("OPENHERO_FOES").is_ok_and(|v| v == "0") {
@@ -1689,12 +1996,19 @@ fn show_area(
                             .unit(id)
                             .and_then(|u| u.brain.as_ref())
                             .is_some_and(|b| b.reach > 1_000);
-                        let record = if ranged {
-                            ranged_at += 1;
-                            FOE_LOOKS_RANGED[(ranged_at - 1) % FOE_LOOKS_RANGED.len()]
-                        } else {
-                            melee_at += 1;
-                            FOE_LOOKS_MELEE[(melee_at - 1) % FOE_LOOKS_MELEE.len()]
+                        // The record the armory gave the foe, so it wears
+                        // the look of the character whose abilities it uses.
+                        let armed = game.foe_records.get(&id).cloned();
+                        let record: &str = match &armed {
+                            Some(record) => record,
+                            None if ranged => {
+                                ranged_at += 1;
+                                FOE_LOOKS_RANGED[(ranged_at - 1) % FOE_LOOKS_RANGED.len()]
+                            }
+                            None => {
+                                melee_at += 1;
+                                FOE_LOOKS_MELEE[(melee_at - 1) % FOE_LOOKS_MELEE.len()]
+                            }
                         };
                         let dressed = match viewer::appearance::appearance_for_record(
                             &install, &catalog, record,
@@ -2927,6 +3241,13 @@ fn menu_input(
                 commands.insert_resource(creator::CreatorRequest);
                 return;
             }
+            // The cloth step reads the setting from the menu every frame.
+            Outcome::ClothChanged => {}
+            Outcome::LoadoutChanged => {
+                let loadout = g.menu.gameplay.loadout_key();
+                g.log.push(format!("loadout: {loadout}"));
+                commands.insert_resource(LoadoutRequest);
+            }
             Outcome::Stay => {}
         }
     }
@@ -3198,8 +3519,8 @@ fn act(g: &mut Game, f: &Frame) {
                 } else {
                     bar as usize * 4 + slot as usize
                 };
-                if let Some(name) = DEMO_SLOTS.get(i) {
-                    press(g, Press::Ability(ability(name)));
+                if let Some(id) = g.bar.get(i).copied() {
+                    press(g, Press::Ability(id));
                 }
             }
             Action::TargetNext | Action::TargetPrevious | Action::TargetNearest => {
@@ -3397,10 +3718,11 @@ fn step(
             },
         ));
     }
-    let attack_aim = aim_for(g, ability(BASIC_ATTACK));
+    let basic = g.basic;
+    let attack_aim = aim_for(g, basic);
     let ready = g
         .world
-        .check_aim(PLAYER, ability(BASIC_ATTACK), attack_aim)
+        .check_aim(PLAYER, basic, attack_aim)
         .is_ok();
     // A button press this tick goes first; the held attack waits for the next GCD.
     let pressed_use = intents.iter().any(|(_, i)| matches!(i, Intent::Use { .. }));
@@ -3408,7 +3730,7 @@ fn step(
         intents.push((
             PLAYER,
             Intent::Use {
-                ability: ability(BASIC_ATTACK),
+                ability: basic,
                 aim: attack_aim,
             },
         ));
@@ -4002,16 +4324,17 @@ fn controls_text(action: bool, pad: bool) -> &'static str {
              LB block, D-pad up rotation, R stick click lock, D-pad L/R targets, RB dodge, View camera"
         }
         (true, false) => {
-            "Keys: WASD move, left mouse hold attack, 1-5 abilities, 6 kick, R rotation, Q or right \
-             mouse block, Tab target, V action camera, Shift dodge. Esc: options"
+            "Keys: WASD move, left mouse hold attack, 1 to 0, minus and equals abilities (the last \
+             one interrupts), R rotation, Q or right mouse block, Tab target, V action camera, \
+             Shift dodge. Esc: options"
         }
         (false, true) => {
             "Pad: L stick move, R stick look, A/B/X/Y abilities (LT, RT, both: more bars), \
              D-pad up rotation, bumpers target. Menu: options (combat style)"
         }
         (false, false) => {
-            "Keys: WASD move, right mouse look, 1-6 abilities (6 kick), Tab target, \
-             R one-button rotation. Esc: options (combat style)"
+            "Keys: WASD move, right mouse look, 1 to 0, minus and equals abilities (the last one \
+             interrupts), Tab target, R one-button rotation. Esc: options (loadout, combat style)"
         }
     }
 }
@@ -4065,10 +4388,10 @@ fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> hud::Model {
 
     let suggestion = g.rotation.next(&w.view(PLAYER));
     let mut slots = Vec::with_capacity(hud::SLOTS);
-    for (i, name) in DEMO_SLOTS.iter().enumerate() {
+    for (i, id) in g.bar.iter().take(hud::SLOTS - 1).enumerate() {
         slots.push(slot_model(
             g,
-            ability(name),
+            *id,
             Action::Slot {
                 bar: 0,
                 slot: i as u8,
@@ -4076,12 +4399,7 @@ fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> hud::Model {
             suggestion,
         ));
     }
-    slots.push(slot_model(
-        g,
-        ability(BASIC_ATTACK),
-        Action::Attack,
-        suggestion,
-    ));
+    slots.push(slot_model(g, g.basic, Action::Attack, suggestion));
     m.slots = slots;
     m.threats = threats(w);
     m.log = g.log.iter().rev().take(6).rev().cloned().collect();

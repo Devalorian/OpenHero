@@ -30,6 +30,15 @@ pub fn collect(install: &Install, id: &str) -> Result<Report, String> {
         .into_iter()
         .map(|problem| format!("room not read: {problem}"))
         .collect();
+    if player.is_none() {
+        let named: Vec<String> = area
+            .paths
+            .iter()
+            .filter(|p| !p.points.is_empty())
+            .map(|p| format!("{} ({} points)", p.name, p.points.len()))
+            .collect();
+        notes.push(format!("its paths: {}", named.join(", ")));
+    }
     let catalog = PrototypeCatalog::new(install);
     let source = InstallSource {
         catalog: &catalog,

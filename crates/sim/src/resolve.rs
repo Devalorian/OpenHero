@@ -129,7 +129,8 @@ pub fn armour_reduction(rating: i64, level: i64) -> i32 {
 /// An ability's direct damage before the attack roll, from its numbers in
 /// the game's data (`fmt_swtor::gom::known::Damage`): the commonly cited
 /// formula, (coefficient x bonus damage + standard-health share x standard
-/// health) x (1 + amount modifier). Standard health is a per-level table and
+/// health) x (1 + amount modifier), where a modifier of -1 or below leaves
+/// the share unscaled. Standard health is a per-level table and
 /// bonus damage comes from the attacker's stats. `roll` picks between the
 /// share's minimum and maximum, 0..=1000. [verify] the formula and its
 /// rounding against the game.
@@ -144,8 +145,32 @@ pub fn ability_damage(
 ) -> Centi {
     let share = standard_health_min
         + (standard_health_max - standard_health_min) * (roll.clamp(0, 1000) as f32 / 1000.0);
-    let raw = (coefficient * bonus_damage + share * standard_health) * (1.0 + amount_modifier);
+    // The amount modifier scales the weapon's own damage. At -1 or below it
+    // removes the weapon's part entirely: NPC attacks are written that way
+    // (Hilt Strike and Rifle Shot carry -1 with a standard-health share),
+    // and their damage is then the share alone, unscaled.
+    let scale = if amount_modifier <= -1.0 {
+        1.0
+    } else {
+        1.0 + amount_modifier
+    };
+    let raw = (coefficient * bonus_damage + share * standard_health) * scale;
     (raw * 100.0).round() as Centi
+}
+
+#[cfg(test)]
+mod ability_damage_tests {
+    use super::*;
+
+    #[test]
+    fn an_amount_modifier_of_minus_one_keeps_the_share() {
+        // Hilt Strike: coefficient 1, share 0.09..0.115, modifier -1.
+        let low = ability_damage(1.0, 0.09, 0.115, -1.0, 0.0, 10_000.0, 0);
+        let high = ability_damage(1.0, 0.09, 0.115, -1.0, 0.0, 10_000.0, 1000);
+        assert_eq!((low, high), (90_000, 115_000));
+        // Slash: modifier 0.08 scales the whole hit.
+        assert_eq!(ability_damage(1.66, 0.1, 0.1, 0.08, 0.0, 10_000.0, 0), 108_000);
+    }
 }
 
 /// An ability's healing before the roll, from its numbers in the game's

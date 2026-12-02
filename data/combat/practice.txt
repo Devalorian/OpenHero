@@ -1,0 +1,23 @@
+# The numbers a practice fight is played at.
+#
+# The abilities, their cooldowns, costs, ranges, cast and channel times, and
+# their damage shares all come from the install. What the install has not
+# been read for yet is set here: the level everyone fights at, and how much
+# health the player and each rank of enemy has. These are [verify] settings,
+# not game content. Edit them and start the area again.
+
+# Everyone fights at this level. The standard damage table is read at it.
+level 75
+
+# The player's health: the level 75 curve's 52,295 at 900 Endurance.
+player_health 52295
+
+# An enemy's health by its rank. An enemy's rank comes from its record's
+# toughness: 3 is standard, 4 strong, 5 elite, 6 to 10 champion and 11 or
+# more a boss.
+weak 20000
+standard 40000
+strong 80000
+elite 160000
+champion 320000
+boss 640000

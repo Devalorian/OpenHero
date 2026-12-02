@@ -151,8 +151,9 @@ impl PrototypeCatalog {
         Self::build(install, false)
     }
 
-    /// As [`new`](Self::new), and also indexes `abl` names and the `epp`
-    /// effect scripts abilities name, for the ability reader
+    /// As [`new`](Self::new), and also indexes `abl` names, the `epp`
+    /// effect scripts abilities name, and the ability packages (`apc`, `apn`
+    /// and `class`) that list them, for the ability reader
     /// ([`crate::abilities`]) and the action reader ([`crate::actions`]),
     /// which are the callers that look them up by name. The walk is the same; only the ability names are
     /// extra, so a run that does not read abilities pays nothing for them.
@@ -232,7 +233,7 @@ impl PrototypeCatalog {
                 let wanted = matches!(
                     node.kind(),
                     "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv" | "stg"
-                ) || (abilities && matches!(node.kind(), "abl" | "epp"))
+                ) || (abilities && matches!(node.kind(), "abl" | "epp" | "apc" | "apn" | "class"))
                     || !node.name.contains('.');
                 if !wanted {
                     continue;

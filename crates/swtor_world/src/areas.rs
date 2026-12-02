@@ -181,6 +181,55 @@ pub fn hidden_material(name: &str) -> bool {
     stem.ends_with("_hidden")
 }
 
+/// The spawners a warzone or arena starts a team at, in the order a
+/// Republic player is placed by: the Republic's respawn, the Empire's, then
+/// any test seed point. Warzones and arenas have no arrival path; their
+/// teams start at these.
+pub const TEAM_STARTS: [&str; 3] = ["republic_respawn", "empire_respawn", "seed_point"];
+
+/// Gives an area with no arrival path one at its first team start spawner
+/// ([`TEAM_STARTS`]), so a warzone or an arena can be played. Returns the
+/// spawner's name when a path was added, and `None` when the area already
+/// had an arrival or has no team start.
+pub fn add_team_start(area: &mut Area, spawners: &[crate::spawners::Spawner]) -> Option<String> {
+    if area.arrival().is_some() {
+        return None;
+    }
+    let start = TEAM_STARTS
+        .iter()
+        .find_map(|name| spawners.iter().find(|s| s.name.eq_ignore_ascii_case(name)))?;
+    area.paths.push(area::Path {
+        id: 0,
+        name: "arrival".to_string(),
+        fqn: String::new(),
+        color: [0.0; 4],
+        circular: false,
+        smooth: false,
+        points: vec![area::PathPoint {
+            id: 0,
+            position: start.position.map(|m| m / GR2_TO_METRES),
+            rotation: [0.0; 3],
+        }],
+    });
+    Some(start.name.clone())
+}
+
+/// Where a warzone's practice foes wait: the seed point nearest the middle
+/// of the two teams' respawns, in metres. `None` when the area has no pair
+/// of respawns.
+pub fn warzone_middle(spawners: &[crate::spawners::Spawner]) -> Option<[f32; 3]> {
+    let find = |name: &str| spawners.iter().find(|s| s.name.eq_ignore_ascii_case(name));
+    let (a, b) = (find("republic_respawn")?, find("empire_respawn")?);
+    let middle: [f32; 3] = std::array::from_fn(|i| (a.position[i] + b.position[i]) / 2.0);
+    let distance = |p: [f32; 3]| (0..3).map(|i| (p[i] - middle[i]).powi(2)).sum::<f32>();
+    spawners
+        .iter()
+        .filter(|s| s.name.eq_ignore_ascii_case("seed_point"))
+        .map(|s| s.position)
+        .min_by(|p, q| distance(*p).total_cmp(&distance(*q)))
+        .or(Some(middle))
+}
+
 /// Whether an area can replace the practice arena: it needs a readable
 /// area and an arrival path with at least one point. Missing area data
 /// leaves the practice arena in place.

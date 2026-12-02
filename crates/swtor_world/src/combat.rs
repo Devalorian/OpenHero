@@ -273,6 +273,20 @@ pub fn worked(
         .at(kind, key, level)
         .ok_or_else(|| format!("{} has no key {key} at level {level}", object))?
         as f32;
+    // A weapon attack (action 8) gives no standard-health share: its base is
+    // the weapon's own damage, which nothing reads yet. Abilities that give
+    // both carry a share a tenth of their coefficient (Slash: 1.66 and
+    // 0.166), so that tenth stands in for the weapon's part ([verify] against
+    // a tooltip).
+    let mut action = action;
+    if action.standard_health_min == 0.0
+        && action.standard_health_max == 0.0
+        && action.coefficient > 0.0
+        && kind == Kind::Damage
+    {
+        action.standard_health_min = action.coefficient / 10.0;
+        action.standard_health_max = action.coefficient / 10.0;
+    }
     let at = |roll: i32| -> Centi {
         match kind {
             Kind::Damage => sim::resolve::ability_damage(

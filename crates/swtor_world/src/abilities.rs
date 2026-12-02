@@ -65,6 +65,41 @@ impl Ability {
         }
     }
 
+    /// An ability with what its effect records add. An ability's record
+    /// lists its effects by id (`ablEffectIDs`), and on most of the classes'
+    /// abilities the damage, the heal, the duration and the target areas
+    /// are on those effects rather than on the ability's own record. Each
+    /// effect the source can read adds its damage and healing actions, and
+    /// fills any part of the metadata the record left empty. An effect that
+    /// cannot be read is skipped.
+    pub fn with_effects(mut self, source: &dyn PrototypeSource) -> Ability {
+        let kinds = known::ActionKinds::default();
+        for id in self.numbers.effect_ids.clone() {
+            let Ok(fields) = source.fields_by_id(id) else {
+                continue;
+            };
+            let effects = known::effects(&fields.fields, &kinds);
+            self.damage.extend(effects.damage);
+            self.heal.extend(effects.heal);
+            let meta = known::effect_meta(&fields.fields);
+            let own = &mut self.meta;
+            own.duration_ms = own.duration_ms.or(meta.duration_ms);
+            own.tick_interval_ms = own.tick_interval_ms.or(meta.tick_interval_ms);
+            own.gcd_ms = own.gcd_ms.or(meta.gcd_ms);
+            own.slot_type = own.slot_type.or(meta.slot_type);
+            own.max_charges = own.max_charges.or(meta.max_charges);
+            own.action_point_gain += meta.action_point_gain;
+            own.has_stun |= meta.has_stun;
+            own.has_stealth |= meta.has_stealth;
+            own.movement_speed_percent = own.movement_speed_percent.or(meta.movement_speed_percent);
+            if own.spell_type == known::SpellType::None {
+                own.spell_type = meta.spell_type;
+            }
+            own.areas.extend(meta.areas);
+        }
+        self
+    }
+
     pub fn cooldown_ms(&self) -> Option<u32> {
         self.numbers
             .cooldown_seconds
@@ -146,7 +181,9 @@ impl Catalog {
         let mut unread = Vec::new();
         for name in names {
             match source.fields_by_name(name) {
-                Ok(fields) => abilities.push(Ability::from_record(name, &fields)),
+                Ok(fields) => {
+                    abilities.push(Ability::from_record(name, &fields).with_effects(source))
+                }
                 Err(error) => unread.push((name.clone(), error)),
             }
         }
@@ -253,12 +290,14 @@ pub fn find(
     if spec.len() == 16
         && let Ok(id) = u64::from_str_radix(spec, 16)
     {
+        let source = crate::catalog::InstallSource { catalog, install };
         let (name, fields) = catalog.fields_and_name_by_id(install, id)?;
-        return Ok(Ability::from_record(&name, &fields));
+        return Ok(Ability::from_record(&name, &fields).with_effects(&source));
     }
+    let source = crate::catalog::InstallSource { catalog, install };
     if spec.contains('.') {
         let fields = catalog.fields_by_name(install, spec)?;
-        return Ok(Ability::from_record(spec, &fields));
+        return Ok(Ability::from_record(spec, &fields).with_effects(&source));
     }
     let found: Vec<String> = catalog
         .names_ending_with(spec)
@@ -269,7 +308,7 @@ pub fn find(
         [] => Err(format!("no ability named {spec}")),
         [one] => {
             let fields = catalog.fields_by_name(install, one)?;
-            Ok(Ability::from_record(one, &fields))
+            Ok(Ability::from_record(one, &fields).with_effects(&source))
         }
         many => Err(format!(
             "{spec} names {} abilities: {}",

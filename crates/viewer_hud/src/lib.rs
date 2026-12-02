@@ -28,8 +28,8 @@ use viewer::options::{ROWS, SubtitleStyle};
 
 pub mod uiart;
 
-/// Six bar abilities and the basic attack.
-pub const SLOTS: usize = 7;
+/// Twelve bar abilities and the basic attack.
+pub const SLOTS: usize = 13;
 
 /// Room for options' header, rows and note.
 pub const MENU_ROWS: usize = ROWS.len() + 4;

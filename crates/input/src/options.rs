@@ -18,6 +18,11 @@ pub enum Row {
     /// Opens the character creator, where the player makes their own
     /// character's face and body.
     CharacterCreator,
+    /// The class whose weapon and abilities the player fights with: one of
+    /// [`LOADOUTS`].
+    Loadout,
+    /// Whether hair, skirts and robes move with physics or hold the pose.
+    ClothPhysics,
     /// Restart in the bounty hunter's ship interior (a test scene).
     TestArea,
     MouseSpeed,
@@ -42,6 +47,8 @@ pub const ROWS: &[Row] = &[
     Row::Style,
     Row::PlayerModel,
     Row::CharacterCreator,
+    Row::Loadout,
+    Row::ClothPhysics,
     Row::TestArea,
     Row::MouseSpeed,
     Row::StickSpeed,
@@ -81,6 +88,73 @@ pub const ROWS: &[Row] = &[
 
 const fn slot(bar: u8, slot: u8) -> Action {
     Action::Slot { bar, slot }
+}
+
+/// The class loadouts the player can fight with: the name the settings file
+/// keeps, and the name the options screen shows. The Jedi Knight fights with
+/// a lightsaber and the Trooper with a blaster rifle.
+pub const LOADOUTS: [(&str, &str); 2] = [("jedi_knight", "Jedi Knight"), ("trooper", "Trooper")];
+
+/// The play settings the options screen changes and `gameplay.txt` keeps:
+/// the class loadout and whether hair and cloth move with physics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gameplay {
+    /// Index into [`LOADOUTS`].
+    pub loadout: usize,
+    /// Hair, skirts and robes move with physics when this is on.
+    pub cloth_physics: bool,
+}
+
+impl Default for Gameplay {
+    fn default() -> Self {
+        Self {
+            loadout: 0,
+            cloth_physics: true,
+        }
+    }
+}
+
+impl Gameplay {
+    /// The loadout's settings name, such as `jedi_knight`.
+    pub fn loadout_key(self) -> &'static str {
+        LOADOUTS[self.loadout.min(LOADOUTS.len() - 1)].0
+    }
+
+    /// The loadout's name on screen, such as "Jedi Knight".
+    pub fn loadout_name(self) -> &'static str {
+        LOADOUTS[self.loadout.min(LOADOUTS.len() - 1)].1
+    }
+
+    /// One line per setting, for the `gameplay.txt` file.
+    pub fn to_text(self) -> String {
+        format!(
+            "loadout {}\ncloth_physics {}\n",
+            self.loadout_key(),
+            u8::from(self.cloth_physics)
+        )
+    }
+
+    /// Reads what [`Gameplay::to_text`] writes. A missing or unknown value
+    /// keeps the default.
+    pub fn from_text(text: &str) -> Self {
+        let mut out = Self::default();
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let (Some(key), Some(value)) = (words.next(), words.next()) else {
+                continue;
+            };
+            match key {
+                "loadout" => {
+                    if let Some(i) = LOADOUTS.iter().position(|(k, _)| *k == value) {
+                        out.loadout = i;
+                    }
+                }
+                "cloth_physics" => out.cloth_physics = value == "1" || value == "true",
+                _ => {}
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +272,8 @@ pub struct Menu {
     pub player: usize,
     /// Subtitle placement, size, backing and speaker colour.
     pub subtitle: SubtitleStyle,
+    /// The class loadout and the cloth physics setting.
+    pub gameplay: Gameplay,
 }
 
 /// What a navigation did, for the viewer.
@@ -215,6 +291,11 @@ pub enum Outcome {
     /// The character creator was chosen: the viewer closes this screen
     /// and opens the creator.
     OpenCreator,
+    /// The class loadout changed: the viewer gives the player that class's
+    /// weapon and abilities.
+    LoadoutChanged,
+    /// Hair and cloth physics was turned on or off.
+    ClothChanged,
 }
 
 fn step(v: &mut f32, by: f32, lo: f32, hi: f32) {
@@ -257,6 +338,27 @@ impl Menu {
                     "SWTOR style: the original's combat.".into()
                 };
                 return Outcome::StyleChanged;
+            }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::Loadout => {
+                let n = LOADOUTS.len();
+                self.gameplay.loadout = (self.gameplay.loadout as isize + sign as isize)
+                    .rem_euclid(n as isize) as usize;
+                self.dirty = true;
+                self.note = format!(
+                    "Loadout: {}. The player gets this class's weapon and abilities.",
+                    self.gameplay.loadout_name()
+                );
+                return Outcome::LoadoutChanged;
+            }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::ClothPhysics => {
+                self.gameplay.cloth_physics = !self.gameplay.cloth_physics;
+                self.dirty = true;
+                self.note = if self.gameplay.cloth_physics {
+                    "Hair and cloth move with physics.".into()
+                } else {
+                    "Hair and cloth hold the pose, without physics.".into()
+                };
+                return Outcome::ClothChanged;
             }
             Nav::Left | Nav::Right if ROWS[self.cursor] == Row::PlayerModel => {
                 if self.players.is_empty() {
@@ -303,7 +405,12 @@ impl Menu {
                     self.note =
                         format!("Press a key or pad button for {label} (Esc / Start cancels).");
                 }
-                Row::InvertY | Row::Style | Row::SubtitlesAbove | Row::SpeakerColour => {
+                Row::InvertY
+                | Row::Style
+                | Row::SubtitlesAbove
+                | Row::SpeakerColour
+                | Row::Loadout
+                | Row::ClothPhysics => {
                     return self.nav(Nav::Right, profiles);
                 }
                 Row::PlayerModel if !self.players.is_empty() => {
@@ -383,6 +490,18 @@ impl Menu {
                         .map_or("(none loaded)", String::as_str)
                 ),
                 Row::CharacterCreator => "Character creator      (Enter opens it)".into(),
+                Row::Loadout => format!(
+                    "Loadout                < {} >",
+                    self.gameplay.loadout_name()
+                ),
+                Row::ClothPhysics => format!(
+                    "Hair and cloth physics < {} >",
+                    if self.gameplay.cloth_physics {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ),
                 Row::TestArea => "Test area              < Bounty Hunter ship (restart) >".into(),
                 Row::MouseSpeed => format!(
                     "Mouse sensitivity      < {:.1} >",
@@ -531,6 +650,28 @@ mod tests {
         ROWS.iter()
             .position(|r| matches!(r, Row::Bind(keys, _, _) if *keys == action))
             .expect("an action row")
+    }
+
+    #[test]
+    fn the_play_settings_round_trip_and_the_rows_change_them() {
+        let saved = Gameplay {
+            loadout: 1,
+            cloth_physics: false,
+        };
+        assert_eq!(Gameplay::from_text(&saved.to_text()), saved);
+        assert_eq!(saved.loadout_key(), "trooper");
+        assert_eq!(Gameplay::from_text("loadout nobody\n"), Gameplay::default());
+        let mut p = profiles();
+        let mut menu = Menu::default();
+        menu.cursor = ROWS.iter().position(|r| *r == Row::Loadout).unwrap();
+        assert_eq!(menu.nav(Nav::Right, &mut p), Outcome::LoadoutChanged);
+        assert_eq!(menu.gameplay.loadout_name(), "Trooper");
+        assert_eq!(menu.nav(Nav::Right, &mut p), Outcome::LoadoutChanged);
+        assert_eq!(menu.gameplay.loadout_name(), "Jedi Knight");
+        menu.cursor = ROWS.iter().position(|r| *r == Row::ClothPhysics).unwrap();
+        assert_eq!(menu.nav(Nav::Select, &mut p), Outcome::ClothChanged);
+        assert!(!menu.gameplay.cloth_physics);
+        assert!(menu.dirty);
     }
 
     #[test]

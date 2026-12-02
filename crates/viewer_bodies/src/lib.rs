@@ -2859,9 +2859,9 @@ pub fn animate_skinned_bodies(
         // and turn reach the cloth too. Bevy's column matrix, read as rows,
         // is the solver's row-vector matrix.
         if !body.cloth.is_empty() {
-            let cloth_physics = std::env::var("OPENHERO_CLOTH_PHYSICS")
-                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(true);
+            // The options screen's setting, which `OPENHERO_CLOTH_PHYSICS=0`
+            // sets for one run.
+            let cloth_physics = game.menu.gameplay.cloth_physics;
             let dt = time.delta_secs();
             let placed = global.to_matrix().to_cols_array_2d();
             for run in &mut body.cloth {
