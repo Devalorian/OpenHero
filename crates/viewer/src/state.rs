@@ -1,0 +1,220 @@
+//! The game state the OpenHero program and its plugin crates share: the
+//! sim world with the player's controls and camera, the open conversation,
+//! the area's NPCs, the player's walk through the area's collision, and the
+//! cutscene that holds the actors.
+//!
+//! These types used to live in the program's `main.rs`. They are here so a
+//! plugin crate can read and change them without depending on the program.
+
+use crate::options::Menu;
+use crate::{PLAYER, to_bevy};
+use bevy::prelude::*;
+use input::{Frame, Mapper};
+use play::camera::Rig;
+use play::queue::Queue;
+use play::repeat::Repeater;
+use play::rotation::Priority;
+use play::targeting::Soft;
+use play::{EntityId, Intent};
+use sim::World;
+
+#[derive(Resource)]
+pub struct Game {
+    pub world: World,
+    pub rotation: Priority,
+    pub mapper: Mapper,
+    pub rig: Rig,
+    pub soft: Soft,
+    pub repeat: Repeater,
+    /// A press held for the end of the GCD (`play::queue`).
+    pub queue: Queue,
+    pub queued: Vec<Intent>,
+    /// Sim-space movement this frame, x right / y forward, length ≤ 1.
+    pub movement: (f32, f32),
+    pub frame: Frame,
+    pub facing: f32,
+    /// Whether the sprint toggle is on: the player runs instead of walking.
+    pub sprinting: bool,
+    pub log: Vec<String>,
+    /// The demo tour's caption for the part playing, shown under the title.
+    pub caption: String,
+    /// A conversation being played (`OPENHERO_CNV`), with what the panel
+    /// needs: speakers' names, and each node's line.
+    pub talk: Option<Talk>,
+    /// Practice targets to bring back: (who, when).
+    pub respawn: Vec<(EntityId, u64)>,
+    pub orbit: bool,
+    /// NPC anchors read from the area's spawners.
+    pub npcs: Vec<Npc>,
+    /// What each dressed practice foe is called on the target frame, from
+    /// the record its look comes from.
+    pub foe_names: std::collections::HashMap<EntityId, String>,
+    /// The Interact action was pressed this frame.
+    pub interact: bool,
+    /// The options screen (`crate::options`).
+    pub menu: Menu,
+    /// The character creator is open ([`creator::CreatorScreen`]): its own
+    /// system takes the keys, and the player stands still.
+    pub creating: bool,
+}
+
+/// The area's collision, and the player's capsule in it. With no geometry
+/// (the practice arena, or an area that did not load) the sim's own place is
+/// where the player walks.
+#[derive(Resource, Default)]
+pub struct Walk {
+    pub collision: crate::collision::Collision,
+    pub body: crate::collision::Body,
+    pub motion: crate::collision::Motion,
+    /// Each hostile unit placed in the area walks on its own capsule, the
+    /// same way the player does.
+    pub foes: std::collections::HashMap<EntityId, FoeWalk>,
+}
+
+/// One hostile unit's capsule, and whether it moved on the last tick.
+#[derive(Default, Clone)]
+pub struct FoeWalk {
+    pub motion: crate::collision::Motion,
+    pub moving: bool,
+}
+
+impl Walk {
+    /// The player's feet this frame: the capsule's, or the sim's where there
+    /// is nothing to stand on.
+    pub fn feet(&self, world: &World) -> Option<Vec3> {
+        if self.collision.is_empty() {
+            world.unit(PLAYER).map(|u| to_bevy(u.position))
+        } else {
+            Some(area_to_bevy(self.motion.feet))
+        }
+    }
+
+    /// One tick of walking: the step the sim took, made real by the area.
+    pub fn step(&mut self, delta: Vec3, dt: f32) {
+        let Walk {
+            collision,
+            body,
+            motion,
+            ..
+        } = self;
+        collision.step(body, motion, bevy_to_area(delta), dt);
+    }
+
+    pub fn jump(&mut self) {
+        if self.motion.grounded {
+            self.motion.velocity_y = self.body.jump;
+            self.motion.grounded = false;
+        }
+    }
+}
+
+/// The area's axes are Bevy's own (metres, x right, y up, -z forward); the
+/// collision crate keeps them as its own vectors.
+pub fn area_to_bevy(p: fmt_swtor::math::V3) -> Vec3 {
+    Vec3::new(p.x, p.y, p.z)
+}
+
+pub fn bevy_to_area(v: Vec3) -> fmt_swtor::math::V3 {
+    fmt_swtor::math::V3::new(v.x, v.y, v.z)
+}
+
+/// The area chosen at start-up, after its `area.dat` and arrival path have
+/// both been read. Without it the viewer keeps the practice arena.
+#[derive(Resource)]
+pub struct AreaPlay {
+    pub id: String,
+    pub area: fmt_swtor::area::Area,
+}
+
+/// An NPC anchor from the area data. Its place is in sim centimetres and
+/// `conversation` is the spec its spawner's data links to, when it has one.
+#[derive(Clone)]
+pub struct Npc {
+    pub name: String,
+    pub position: [i32; 3],
+    pub conversation: Option<String>,
+}
+
+/// Live cutscene state for the open conversation: actor snapshots restored
+/// when the conversation closes, the player's current stage pose, and the
+/// resolved primary NPC entity.
+#[derive(Resource, Default)]
+pub struct CutsceneState {
+    pub active: bool,
+    pub conversation: String,
+    pub primary_npc: Option<Entity>,
+    pub player_pose: Option<swtor_world::cutscene::ActorPose>,
+    pub saved_player: Option<([i32; 3], f32)>,
+    pub saved_npcs: std::collections::HashMap<Entity, (Transform, Visibility)>,
+}
+
+/// What the voice player knows about the line being played.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VoiceState {
+    /// The node whose line was last prepared.
+    pub node: Option<i64>,
+    /// Whether its audio is still playing.
+    pub playing: bool,
+    /// The node whose audio has finished since the last check.
+    pub finished: Option<i64>,
+}
+
+pub struct Talk {
+    pub walk: crate::talk::Walk,
+    /// The reply the wheel has focused.
+    pub selected: usize,
+    /// The conversation's name, and its own voice bank if the install has it.
+    pub name: String,
+    pub bank: Option<Vec<u8>>,
+    /// The node last voiced, so each is spoken once.
+    pub voiced: Option<i64>,
+    /// What the voice player knows about the current line, so a line with no
+    /// timeline can move the conversation on when its audio ends.
+    pub voice: VoiceState,
+    /// Seconds the current line has waited with no audio to play.
+    pub unvoiced: f32,
+    /// Set when the player skips ahead to the dialogue wheel on a choice node
+    /// so the current voice line and lip sync stop immediately.
+    pub stop_voice: bool,
+    pub speakers: std::collections::HashMap<u64, String>,
+    /// Full GOM names of speakers, used to match cast entries to area NPCs.
+    pub speaker_fqns: std::collections::HashMap<u64, String>,
+    /// Per node: its spoken line text (shown only with `OPENHERO_CNV_TEXT=1`;
+    /// otherwise a stand-in with the line's number and length).
+    pub lines: std::collections::HashMap<i64, String>,
+    /// Per node: the short dialogue wheel paraphrase from the string table,
+    /// when one is present.
+    pub wheel_lines: std::collections::HashMap<i64, String>,
+    /// The player's class tag (`jedi_knight`, `sith_warrior`, ...), used to
+    /// filter class-specific conversation branches and voice lines.
+    pub class: String,
+    /// Whether the player body uses female voice and FaceFX lines.
+    pub female: bool,
+    /// The timed cutscene director driving stages, cameras, gestures, and fades.
+    pub director: Option<swtor_world::cutscene::Director>,
+    /// Fallback camera from the older single-stage path when no director shot exists.
+    pub film: Option<crate::talk::Camera>,
+    /// The fallback shot playing and the second it started.
+    pub shot: Option<(crate::talk::Shot, f32)>,
+    /// The node whose fallback camera instructions were last applied.
+    pub framed: Option<i64>,
+    /// The spawner the player talked to, whose body speaks its lines.
+    pub npc: Option<String>,
+    /// The node whose face was last started, so each line starts once.
+    pub faced: Option<i64>,
+}
+
+impl Talk {
+    /// Whether the dialogue wheel should be shown right now: on choice nodes,
+    /// SWTOR waits until the NPC's line reaches its final ~0.85 s (or the
+    /// player taps Space to skip ahead to the wheel).
+    pub fn wheel_visible(&self) -> bool {
+        self.walk.is_choice_for(&self.class)
+            && self.director.as_ref().is_none_or(|d| d.wheel_ready())
+    }
+
+    /// Current fullscreen fade-to-black opacity, from 0.0 to 1.0.
+    pub fn fade_alpha(&self) -> f32 {
+        self.director.as_ref().map_or(0.0, |d| d.fade.alpha)
+    }
+}

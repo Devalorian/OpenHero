@@ -89,7 +89,7 @@ use input::{Action, Device, Frame, Mapper, Modifiers, PadAxis, Profile, Source};
 use play::camera::{Mode, Rig};
 use play::queue::{Press, Queue};
 use play::repeat::Repeater;
-use play::rotation::{Priority, ability};
+use play::rotation::ability;
 use play::targeting::{self, Candidate, Soft};
 use play::{AbilityId, Aim, EntityId, Intent};
 use sim::{Defence, Event, Refusal, World};
@@ -386,66 +386,6 @@ fn preset_path() -> std::path::PathBuf {
     ))
 }
 
-#[derive(Resource)]
-struct Game {
-    world: World,
-    rotation: Priority,
-    mapper: Mapper,
-    rig: Rig,
-    soft: Soft,
-    repeat: Repeater,
-    /// A press held for the end of the GCD (`play::queue`).
-    queue: Queue,
-    queued: Vec<Intent>,
-    /// Sim-space movement this frame, x right / y forward, length ≤ 1.
-    movement: (f32, f32),
-    frame: Frame,
-    facing: f32,
-    /// Whether the sprint toggle is on: the player runs instead of walking.
-    sprinting: bool,
-    log: Vec<String>,
-    /// The demo tour's caption for the part playing, shown under the title.
-    caption: String,
-    /// A conversation being played (`OPENHERO_CNV`), with what the panel
-    /// needs: speakers' names, and each node's line.
-    talk: Option<Talk>,
-    /// Practice targets to bring back: (who, when).
-    respawn: Vec<(EntityId, u64)>,
-    orbit: bool,
-    /// NPC anchors read from the area's spawners.
-    npcs: Vec<Npc>,
-    /// What each dressed practice foe is called on the target frame, from
-    /// the record its look comes from.
-    foe_names: std::collections::HashMap<EntityId, String>,
-    /// The Interact action was pressed this frame.
-    interact: bool,
-    /// The options screen (`viewer::options`).
-    menu: Menu,
-    /// The character creator is open ([`creator::CreatorScreen`]): its own
-    /// system takes the keys, and the player stands still.
-    creating: bool,
-}
-
-/// The area's collision, and the player's capsule in it. With no geometry
-/// (the practice arena, or an area that did not load) the sim's own place is
-/// where the player walks.
-#[derive(Resource, Default)]
-struct Walk {
-    collision: viewer::collision::Collision,
-    body: viewer::collision::Body,
-    motion: viewer::collision::Motion,
-    /// Each hostile unit placed in the area walks on its own capsule, the
-    /// same way the player does.
-    foes: std::collections::HashMap<EntityId, FoeWalk>,
-}
-
-/// One hostile unit's capsule, and whether it moved on the last tick.
-#[derive(Default, Clone)]
-struct FoeWalk {
-    motion: viewer::collision::Motion,
-    moving: bool,
-}
-
 /// The looks the area's practice foes wear: melee foes first, then ranged
 /// ones, used in turn. Each record names a humanoid with a weapon, so the
 /// animation driver has a stance to fight in.
@@ -602,46 +542,6 @@ fn place_foes(game: &mut Game, walk: &mut Walk, centre: Vec3) -> Vec<EntityId> {
         placed.push(id);
     }
     placed
-}
-
-impl Walk {
-    /// The player's feet this frame: the capsule's, or the sim's where there
-    /// is nothing to stand on.
-    fn feet(&self, world: &World) -> Option<Vec3> {
-        if self.collision.is_empty() {
-            world.unit(PLAYER).map(|u| to_bevy(u.position))
-        } else {
-            Some(area_to_bevy(self.motion.feet))
-        }
-    }
-
-    /// One tick of walking: the step the sim took, made real by the area.
-    fn step(&mut self, delta: Vec3, dt: f32) {
-        let Walk {
-            collision,
-            body,
-            motion,
-            ..
-        } = self;
-        collision.step(body, motion, bevy_to_area(delta), dt);
-    }
-
-    fn jump(&mut self) {
-        if self.motion.grounded {
-            self.motion.velocity_y = self.body.jump;
-            self.motion.grounded = false;
-        }
-    }
-}
-
-/// The area's axes are Bevy's own (metres, x right, y up, -z forward); the
-/// collision crate keeps them as its own vectors.
-fn area_to_bevy(p: fmt_swtor::math::V3) -> Vec3 {
-    Vec3::new(p.x, p.y, p.z)
-}
-
-fn bevy_to_area(v: Vec3) -> fmt_swtor::math::V3 {
-    fmt_swtor::math::V3::new(v.x, v.y, v.z)
 }
 
 /// Where a combat style's control schemes are saved: keyboard first, pad
@@ -814,23 +714,6 @@ fn name_of(a: AbilityId) -> String {
         .map_or_else(|| format!("{:x}", a.0), |n| n.to_string())
 }
 
-/// The area chosen at start-up, after its `area.dat` and arrival path have
-/// both been read. Without it the viewer keeps the practice arena.
-#[derive(Resource)]
-struct AreaPlay {
-    id: String,
-    area: fmt_swtor::area::Area,
-}
-
-/// An NPC anchor from the area data. Its place is in sim centimetres and
-/// `conversation` is the spec its spawner's data links to, when it has one.
-#[derive(Clone)]
-struct Npc {
-    name: String,
-    position: [i32; 3],
-    conversation: Option<String>,
-}
-
 #[derive(Component)]
 struct AreaNpc;
 
@@ -990,89 +873,18 @@ struct GestureCache {
     >,
 }
 
-/// Live cutscene state for the open conversation: actor snapshots restored
-/// when the conversation closes, the player's current stage pose, and the
-/// resolved primary NPC entity.
-#[derive(Resource, Default)]
-struct CutsceneState {
-    active: bool,
-    conversation: String,
-    primary_npc: Option<Entity>,
-    player_pose: Option<swtor_world::cutscene::ActorPose>,
-    saved_player: Option<([i32; 3], f32)>,
-    saved_npcs: std::collections::HashMap<Entity, (Transform, Visibility)>,
-}
-
 /// Marker component on an active conversation voice-line audio entity so
 /// skipping a line or closing a conversation stops it immediately.
 #[derive(Component)]
 struct VoiceLineAudio;
 
-/// What the voice player knows about the line being played.
-#[derive(Debug, Clone, Copy, Default)]
-struct VoiceState {
-    /// The node whose line was last prepared.
-    node: Option<i64>,
-    /// Whether its audio is still playing.
-    playing: bool,
-    /// The node whose audio has finished since the last check.
-    finished: Option<i64>,
+/// The HUD's view of a conversation. `Talk` lives in the viewer library,
+/// and the HUD is still part of the program, so this stays here as a trait.
+trait TalkScene {
+    fn scene(&self) -> hud::Talk;
 }
 
-struct Talk {
-    walk: viewer::talk::Walk,
-    /// The reply the wheel has focused.
-    selected: usize,
-    /// The conversation's name, and its own voice bank if the install has it.
-    name: String,
-    bank: Option<Vec<u8>>,
-    /// The node last voiced, so each is spoken once.
-    voiced: Option<i64>,
-    /// What the voice player knows about the current line, so a line with no
-    /// timeline can move the conversation on when its audio ends.
-    voice: VoiceState,
-    /// Seconds the current line has waited with no audio to play.
-    unvoiced: f32,
-    /// Set when the player skips ahead to the dialogue wheel on a choice node
-    /// so the current voice line and lip sync stop immediately.
-    stop_voice: bool,
-    speakers: std::collections::HashMap<u64, String>,
-    /// Full GOM names of speakers, used to match cast entries to area NPCs.
-    speaker_fqns: std::collections::HashMap<u64, String>,
-    /// Per node: its spoken line text (shown only with `OPENHERO_CNV_TEXT=1`;
-    /// otherwise a stand-in with the line's number and length).
-    lines: std::collections::HashMap<i64, String>,
-    /// Per node: the short dialogue wheel paraphrase from the string table,
-    /// when one is present.
-    wheel_lines: std::collections::HashMap<i64, String>,
-    /// The player's class tag (`jedi_knight`, `sith_warrior`, ...), used to
-    /// filter class-specific conversation branches and voice lines.
-    class: String,
-    /// Whether the player body uses female voice and FaceFX lines.
-    female: bool,
-    /// The timed cutscene director driving stages, cameras, gestures, and fades.
-    director: Option<swtor_world::cutscene::Director>,
-    /// Fallback camera from the older single-stage path when no director shot exists.
-    film: Option<viewer::talk::Camera>,
-    /// The fallback shot playing and the second it started.
-    shot: Option<(viewer::talk::Shot, f32)>,
-    /// The node whose fallback camera instructions were last applied.
-    framed: Option<i64>,
-    /// The spawner the player talked to, whose body speaks its lines.
-    npc: Option<String>,
-    /// The node whose face was last started, so each line starts once.
-    faced: Option<i64>,
-}
-
-impl Talk {
-    /// Whether the dialogue wheel should be shown right now: on choice nodes,
-    /// SWTOR waits until the NPC's line reaches its final ~0.85 s (or the
-    /// player taps Space to skip ahead to the wheel).
-    fn wheel_visible(&self) -> bool {
-        self.walk.is_choice_for(&self.class)
-            && self.director.as_ref().is_none_or(|d| d.wheel_ready())
-    }
-
+impl TalkScene for Talk {
     /// What the HUD's conversation panel needs, in the same shape.
     fn scene(&self) -> hud::Talk {
         let line = |n: &fmt_swtor::cnv::Node| {
@@ -1142,11 +954,6 @@ impl Talk {
             choices,
             hint,
         }
-    }
-
-    /// Current fullscreen fade-to-black opacity, from 0.0 to 1.0.
-    fn fade_alpha(&self) -> f32 {
-        self.director.as_ref().map_or(0.0, |d| d.fade.alpha)
     }
 }
 

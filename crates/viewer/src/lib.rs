@@ -13,9 +13,11 @@ pub mod materials;
 pub mod model;
 pub mod options;
 pub mod setup;
+pub mod state;
 pub mod talk;
 pub mod tune;
 
+pub use state::*;
 pub use swtor_world::collision;
 
 /// The camera the game is seen through. Room lighting, the HUD and the
