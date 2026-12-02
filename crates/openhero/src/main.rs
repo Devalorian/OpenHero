@@ -193,6 +193,8 @@ fn main() {
     .add_plugins(viewer::display::DisplayPlugin)
     .add_plugins(viewer::colorcube::ColorCubePlugin)
     .add_plugins(viewer::eye::EyePlugin)
+    .add_plugins(viewer::skin::SkinPlugin)
+    .add_plugins(viewer::hair::HairPlugin)
     .add_plugins(viewer::tune::TuningPlugin)
     .add_plugins(StagesPlugin)
     .add_plugins(viewer::drawn::DrawnFramesPlugin)
@@ -1737,11 +1739,33 @@ fn show_area(
                                     }
                                 }
                             });
+                        let head_body_type = by_name
+                            .get(spawner.name.as_str())
+                            .map(|h| h.body_type.as_str());
+                        let npc_anim = match head_body_type {
+                            Some(bt)
+                                if bt.starts_with("bm")
+                                    && animation
+                                        .as_deref()
+                                        .is_some_and(|a| !a.folder.starts_with("bm")) =>
+                            {
+                                None
+                            }
+                            Some(bt)
+                                if bt.starts_with("bf")
+                                    && animation
+                                        .as_deref()
+                                        .is_some_and(|a| !a.folder.starts_with("bf")) =>
+                            {
+                                None
+                            }
+                            _ => animation.clone(),
+                        };
                         spawn_area_npc(
                             &mut commands,
                             &mut meshes,
                             &mut materials,
-                            animation.clone(),
+                            npc_anim,
                             spawner,
                             head,
                         );
@@ -2359,6 +2383,16 @@ fn setup(
                 light_transform(Vec3::new(0.0, 0.35, -1.0)),
                 CharacterRimLight,
             ));
+            commands.spawn((
+                DirectionalLight {
+                    color: Color::srgb(1.0, 0.96, 0.91),
+                    illuminance: 180.0 * light_scale(),
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                light_transform(Vec3::new(0.45, 0.50, 0.72)),
+                viewer_lighting::CharacterKeyLight,
+            ));
         }
         None => {
             commands.spawn((
@@ -2498,7 +2532,13 @@ fn setup(
             TargetMarker,
         ));
     }
-    hud::spawn(&mut commands, &mut images);
+    let art = hud::uiart::load(&mut images);
+    if art.is_empty() {
+        eprintln!("hud: the game's interface pictures were not read; drawing the flat panels");
+    } else {
+        eprintln!("hud: {} interface pictures from the game", art.len());
+    }
+    hud::spawn(&mut commands, &mut images, &art);
     commands.spawn((
         Text::new("+"),
         TextFont {
@@ -2531,7 +2571,17 @@ use viewer::tune::{Lighting, Tunable, Tuned};
 /// cutscene camera's eye during a conversation shot, the player's cutscene
 /// place while a cutscene holds them, and otherwise the player. A cutscene
 /// change of room snaps the lights at once instead of easing them.
-fn light_focus(game: Res<Game>, cutscene: Res<CutsceneState>, mut focus: ResMut<LightFocus>) {
+fn light_focus(
+    game: Res<Game>,
+    cutscene: Res<CutsceneState>,
+    creating: Option<Res<creator::CreatorScreen>>,
+    mut focus: ResMut<LightFocus>,
+    mut studio: ResMut<viewer_lighting::StudioLighting>,
+) {
+    studio.active = creating.is_some();
+    if let Some(screen) = creating.as_deref() {
+        studio.facing = screen.yaw;
+    }
     focus.0 = if let Some(shot) = game
         .talk
         .as_ref()
@@ -3598,9 +3648,13 @@ fn sync(
             0.9
         };
         let at = if u.id == PLAYER {
-            cutscene
-                .player_pose
-                .map_or(feet, |pose| Vec3::from(pose.position))
+            if creating.is_some() {
+                creator::STUDIO_ORIGIN
+            } else {
+                cutscene
+                    .player_pose
+                    .map_or(feet, |pose| Vec3::from(pose.position))
+            }
         } else if let Some(fw) = walk.foes.get(&u.id) {
             area_to_bevy(fw.motion.feet)
         } else {
@@ -3654,7 +3708,7 @@ fn sync(
     let mut fov = 0.0;
     if let Some(screen) = creating.as_deref() {
         if let Ok(mut c) = camera.single_mut() {
-            *c = screen.camera(feet);
+            *c = screen.camera(creator::STUDIO_ORIGIN);
         }
     } else if let Some(shot) = director_shot {
         let turn = viewer::model::bevy_turn(shot.rotation);
@@ -4073,6 +4127,7 @@ fn hud(
     mut border: Query<(&hud::Part, &mut BorderColor)>,
     mut visibility: Query<(&hud::Part, &mut Visibility)>,
     mut colour: Query<(&hud::Part, &mut TextColor)>,
+    mut photos: Query<(&hud::Part, &mut ImageNode)>,
     mut fonts: Query<(&hud::Part, &mut TextFont)>,
     mut reticle: Query<&mut Visibility, (With<Reticle>, Without<hud::Part>)>,
     creating: Option<Res<creator::CreatorScreen>>,
@@ -4096,6 +4151,7 @@ fn hud(
         &mut border,
         &mut visibility,
         &mut colour,
+        &mut photos,
         &mut fonts,
     );
     if let Ok(mut v) = reticle.single_mut() {

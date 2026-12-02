@@ -41,6 +41,13 @@ pub(crate) fn ask_at_start(mut commands: Commands) {
 }
 
 /// The open creator: its model, the preview body and how it is filmed.
+/// Hidden studio room origin, far below any area geometry so the creator
+/// camera and backdrop are never occluded or tinted by the world.
+pub(crate) const STUDIO_ORIGIN: Vec3 = Vec3::new(0.0, -500.0, 0.0);
+
+#[derive(Component)]
+pub(crate) struct CreatorStudio;
+
 #[derive(Resource)]
 pub(crate) struct CreatorScreen {
     pub model: Creator,
@@ -59,7 +66,7 @@ pub(crate) struct CreatorScreen {
     head_height: f32,
     /// Which way the camera looks from, fixed when the screen opens. The
     /// character turns in front of it.
-    yaw: f32,
+    pub(crate) yaw: f32,
     /// The camera's distance, as a share of the view's usual one.
     zoom: f32,
     /// Moves still to play from `OPENHERO_CREATOR_MOVES`, and when the last
@@ -176,6 +183,7 @@ pub(crate) fn update(
     area: Option<Res<AreaMaterials>>,
     mut stores: Stores,
     bodies: Query<(Entity, &Body)>,
+    studio_entities: Query<Entity, With<CreatorStudio>>,
     controls: Controls,
     time: Res<Time>,
 ) {
@@ -189,6 +197,7 @@ pub(crate) fn update(
                 builder.as_deref(),
                 area.as_deref(),
                 &bodies,
+                &mut stores,
                 now,
             );
         }
@@ -229,7 +238,7 @@ pub(crate) fn update(
     match outcome {
         Outcome::Save => {
             save(&mut commands, g, screen, players.as_deref_mut());
-            close(&mut commands, g);
+            close(&mut commands, g, &studio_entities);
         }
         Outcome::Cancel => {
             if let Some(preview) = screen.body.take() {
@@ -241,7 +250,7 @@ pub(crate) fn update(
                     .insert((Body(PLAYER), Visibility::Inherited));
             }
             g.log.push("character creator: cancelled".into());
-            close(&mut commands, g);
+            close(&mut commands, g, &studio_entities);
         }
         _ => {}
     }
@@ -255,6 +264,7 @@ fn open(
     builder: Option<&TestBodyBuilder>,
     area: Option<&AreaMaterials>,
     bodies: &Query<(Entity, &Body)>,
+    stores: &mut Stores,
     now: f32,
 ) {
     let (Some(builder), Some(area)) = (builder, area) else {
@@ -320,6 +330,7 @@ fn open(
     g.movement = (0.0, 0.0);
     g.creating = true;
     g.log.push("character creator: open".into());
+    spawn_studio(commands, stores);
     commands.insert_resource(CreatorScreen {
         model: creator,
         body: None,
@@ -335,8 +346,48 @@ fn open(
     });
 }
 
-fn close(commands: &mut Commands, g: &mut Game) {
+fn spawn_studio(commands: &mut Commands, stores: &mut Stores) {
+    let floor_mat = stores.materials.add(StandardMaterial {
+        base_color: Color::srgb(0.09, 0.12, 0.17),
+        perceptual_roughness: 0.78,
+        reflectance: 0.25,
+        ..default()
+    });
+    let wall_mat = stores.materials.add(StandardMaterial {
+        base_color: Color::srgb(0.08, 0.11, 0.17),
+        perceptual_roughness: 0.92,
+        reflectance: 0.1,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    });
+    let floor_mesh = stores.meshes.add(Cylinder::new(8.0, 0.1));
+    let wall_mesh = stores.meshes.add(Cylinder::new(12.0, 14.0));
+    commands.spawn((
+        CreatorStudio,
+        Mesh3d(floor_mesh),
+        MeshMaterial3d(floor_mat),
+        Transform::from_translation(STUDIO_ORIGIN - Vec3::Y * 0.05),
+        bevy::light::NotShadowCaster,
+    ));
+    commands.spawn((
+        CreatorStudio,
+        Mesh3d(wall_mesh),
+        MeshMaterial3d(wall_mat),
+        Transform::from_translation(STUDIO_ORIGIN + Vec3::Y * 5.0),
+        bevy::light::NotShadowCaster,
+    ));
+}
+
+fn close(
+    commands: &mut Commands,
+    g: &mut Game,
+    studio_entities: &Query<Entity, With<CreatorStudio>>,
+) {
     g.creating = false;
+    for entity in studio_entities {
+        commands.entity(entity).despawn();
+    }
     commands.remove_resource::<CreatorScreen>();
 }
 

@@ -5041,6 +5041,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "physics"
+version = "0.1.0"
+dependencies = [
+ "glam 0.32.1",
+ "rapier3d",
+]
+
+[[package]]
 name = "pin-project"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5285,14 +5293,6 @@ name = "radsort"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "019b4b213425016d7d84a153c4c73afb0946fbb4840e4eece7ba8848b9d6da22"
-
-[[package]]
-name = "ragdoll"
-version = "0.0.0"
-dependencies = [
- "glam 0.32.1",
- "rapier3d",
-]
 
 [[package]]
 name = "rand"
@@ -6146,6 +6146,7 @@ version = "0.1.1"
 dependencies = [
  "fmt_swtor",
  "miniz_oxide 0.9.1",
+ "physics",
  "play",
  "sim",
  "swtor_prep",
@@ -6775,6 +6776,7 @@ dependencies = [
  "bevy",
  "fmt_swtor",
  "swtor_world",
+ "tor_vfs",
  "viewer",
 ]
 

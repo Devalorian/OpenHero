@@ -1,0 +1,154 @@
+# The interface's own pictures, named by eye from the contact sheet.
+#
+# Each line is `name hash`, where the hash is the path hash the archives keep
+# and `tor ui` prints. Names describe the widget the picture is for, because
+# a name is what the HUD asks for. The hashes are content, not places: a
+# patch that moves art keeps its name here.
+#
+# All 130 pictures are named. The four contact sheets behind them were drawn
+# with `tor ui --sheet <page>.ppm --numbered --tile 160 --columns 6 --skip
+# <0, 34, 68, 102> --limit 34`, and each name was read off the cell with that
+# index. A picture may hold one widget or an atlas of many, so a name says
+# what the picture mostly holds rather than how many sprites are cut from it.
+#
+# What a movie asks for is not yet linked to a hash. The Scaleform movies
+# (`tor gfx`) name their pictures as `bwa_uitexture_41.dds` and declare each
+# one's size, but those names are not path hashes of this archive: `tor hash
+# gfx/bwa_uitexture_41.dds` answers a hash no entry carries, and neither does
+# any other spelling tried. So `tor gfx --images` lists the art the movies
+# want, this table names the art the archive holds, and joining the two is
+# still a person's job.
+#
+# `tor ui --check` reads this file against the install and names any hash no
+# picture answers to.
+
+bg.space.nebula 005afae1545a9467
+loading.splash.hutt 015ab88193777a38
+hud.arcs 06b08762665192a4
+overlay.band 0887d00743c22cc4
+icons.effects 08f694899391bf5d
+frame.rounded 09247ae03eb0429c
+map.panel 0a2f83a8cdced424
+bar.strip.purple 0adc4ee3b0ba30e7
+map.tiles 0f3da3df50779462
+icons.mixed 12a95e31bf1090b4
+panel.small.blue 14385f3c25af7d77
+panel.tall.blue 1468af2748973c4a
+strip.wide.icons 14a01b348fb1e2b5
+bar.strip.wide 1b22f7265f5710ad
+icons.ships 1b983fdfe95bbdb7
+panel.vertical.pair 203a23e1a21209cd
+bg.space.stars 20abe2bb4ec770d3
+icons.classes 2161dbded331373e
+panel.tall.dark 242d4d30e7c9139f
+icons.organic 24da00201e5598c8
+glyph.swirl 28727b4eb8c56b2f
+icons.effects.blue 2cedbac4dbaffa83
+bar.strip.metal 2eec36f9c9e2e6af
+map.grid.dark 31fab9020836f72a
+strip.rainbow 321332dba40eb4d8
+panels.mixed 3941734722d323b0
+icons.alert 3b1c2133d5498152
+icons.starburst 3c731c3de6699156
+panels.ship 403d1930d116f09a
+bars.colourful 40a1af942b6d6572
+hud.dial 40beff5184097fe9
+bg.noise.a 41fdd0af854efdd8
+panel.pair.green 42a2913f43b47bfc
+hud.ring.gold 4305405112df9b15
+bg.scene.city 461eec5836fb7442
+icon.ring.core 467976dcfba25b63
+panel.wide.blue 468247136dc2488c
+bars.segments 49ecefbd48e17575
+panels.dark.red 4d286c97a164989a
+panels.corner 4de5fc3397fe6ef0
+bar.strip.canopy 4efc7b1d1d68bdd7
+icons.misc.orange 51c495aafdc1425c
+panel.tall.blue2 544fc536860f1ba4
+hud.ring.segmented 580cb58e3ad5412d
+bg.noise.b 585c8cae1b3204d2
+bg.glow 594de8673e58d70e
+bar.strip.diagonal 5b2999404488eae2
+panels.machine 64be4af877b84dad
+icons.fleet 65f02f93bc754275
+panels.blue.red 69508de17db06280
+icons.fleet.insignia 69fd115536766000
+bg.grid.dark 6a11b481dacbc732
+bg.portrait 6cc5ec0b4db4bedb
+icons.controls 6eee269e4a92aa56
+panel.glow.blue 6f83939453faf5bd
+mask.black 74a43c0244d9da8c
+loading.splash.sith 75562867af617ff5
+map.panel.two 7a93ac26949c24e6
+bar.strip.thin 7dcff5606d7baee0
+panels.dark.pair 7e8d5e2ea4ad21e9
+bg.noise.c 8316b3beb084255a
+panels.wing 87047b4b85c9dec2
+hud.portrait 874e9d234a471dbf
+frame.pill 87ad6ad1401c99c1
+frame.rect.white 8c09d5d9026be091
+bg.planet 8d82bf427b91766f
+bar.glow 8e10ebdc477749af
+icons.trooper 908877be95002bfc
+panel.blue.corner 90ffc3c0328cd932
+bg.leather 917bc0f235cb676b
+icons.coins 9315efad6cb84e56
+mask.cyan 95be6f90e9e1893e
+icons.abilities 978fe0ee5e6b5b24
+bars.hologram 9fa1284ddbec7bb1
+icons.dots a26a3a32be3c8009
+map.panel.device a2f8c42f7fed13ef
+window.frame a54c8ea9aa2c926d
+map.panel.ring a562147180bad315
+icons.guns a57017b24fd72b45
+map.panel.oval a5de046a582e5b57
+overlay.ship a63365cce2836174
+bar.strip.gold a758f29cbb7244b0
+panel.tall.dark2 ac2f968fff2468d5
+overlay.grid acf7bc767aa04087
+logo.oldrepublic acfc989ddc7bf7d4
+object.crate b026940a1b9f96e0
+icon.lock b2260ef66dc31d1f
+hud.ring.blue b316efe42f560da7
+mask.cyan.small b54b10584daa6186
+bg.noise.gold b6878dfe1f896ca6
+frame.slots b75c833ceb2009c2
+icons.ship.holo b85db8bb2cba8270
+icon.warning ba9a4b814db8982f
+panels.tech.imperial bb0d52d9208bcadc
+hud.ring.orange beec48245258c175
+hud.arcs.blue bf209acfd37a366f
+icons.keys bf8dfff6a1827486
+logo.starwars bf8ed76eb5c8e5ae
+icons.people c23f819b41c354db
+bars.buttons c439d3383ecb5bf3
+loading.splash.sith2 caa2334e7f030d55
+bg.sparks cb0d2a4f17a59b92
+panel.glow.square cd57a68a686ef65d
+window.frame.wide ce94106efa5b08d2
+bars.metal cf6366d79f33fc1a
+bars.gear d0630d9016c1f5d3
+panels.blue.dials d371b4bdf55a125f
+hud.ring.gold2 d487100f73dace30
+keys.keypad d49c0ddf219b11be
+bar.strip.thin2 d53d38bad5d560e7
+mask.empty d900e1a0a5f15de2
+icon.claw db01cbffc09444ca
+bg.noise.gold2 db871b7af989a194
+map.panel.red ddd9f0b324055b49
+keys.round de09986b4d0a7b95
+bar.strip.nebula ded1246837f6a121
+mask.empty2 df31cdf53b8f049b
+overlay.holo e024aff32630d583
+icon.cube e2f26227ba063489
+mask.dark e6b9ca7c865ec46f
+bar.strip.green e8484942aa0abdaa
+icons.snow eb8c1749a8410c2e
+fx.beam f1c0fc63c6cf2edd
+bar.strip.green2 f2afd4280271ce59
+bars.colourful2 f37138ebdd31d11b
+window.frame.art f400cebb3f2d8c3a
+plate.grey f78bfe680de43180
+fx.beam.blue f8716674b9a279fe
+panels.gauges fadd5b58bc1c240c
+mask.cyan2 fbefc2f4bd760ea4

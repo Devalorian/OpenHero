@@ -1,0 +1,340 @@
+//! The interface's own pictures, loaded for the HUD.
+//!
+//! `data/ui/pictures.txt` names the art in the game's `main_gfx` archives by
+//! the hash the archive files it under. The HUD asks for a picture by its
+//! name, so the names are the only thing this module needs to know: the table
+//! is compiled in, and the pixels come from the install at start-up.
+//!
+//! `data/ui/sprites.txt` does the same for a *part* of a picture: a rectangle
+//! cut out of it at the coordinates a Scaleform movie draws. The movies place
+//! the interface, so a widget cut this way uses the game's own arithmetic
+//! instead of a guess about where the art sits inside an atlas.
+//!
+//! Nothing is fatal. A machine without an install, a patch that drops a
+//! picture, or art the reader cannot decode leaves that name without a
+//! handle, and the HUD keeps the flat panel it drew before.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::image::Image;
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use fmt_swtor::gfx::Rect;
+use std::collections::HashMap;
+
+/// The pictures the HUD draws whole, by the name the table gives them. Every
+/// one is a whole widget rather than a cut from a larger atlas.
+pub const PICTURES: [&str; 3] = ["window.frame", "frame.slots", "frame.rounded"];
+
+/// The largest side a picture is decoded at. The window chrome is 2048 by
+/// 1024 and is drawn at a few hundred pixels; the rest are small already.
+const MAX_SIDE: u32 = 1024;
+
+/// The interface's pictures and sprites that could be read, by name.
+#[derive(Debug, Default)]
+pub struct Art {
+    pictures: HashMap<&'static str, Handle<Image>>,
+}
+
+impl Art {
+    /// The handle for a picture or a sprite, or none when the install did not
+    /// give one.
+    pub fn get(&self, name: &str) -> Option<Handle<Image>> {
+        self.pictures.get(name).cloned()
+    }
+
+    /// How many of the HUD's pictures and sprites were read.
+    pub fn len(&self) -> usize {
+        self.pictures.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pictures.is_empty()
+    }
+}
+
+/// The shipped name table, compiled in: the release folder carries `data/`,
+/// but a build run from anywhere should still know its own names.
+pub const TABLE: &str = include_str!("../../../data/ui/pictures.txt");
+
+/// The shipped sprite table, compiled in for the same reason.
+pub const SPRITES: &str = include_str!("../../../data/ui/sprites.txt");
+
+/// Read the HUD's pictures and sprites out of the install.
+pub fn load(images: &mut Assets<Image>) -> Art {
+    let mut art = Art::default();
+    let Ok(names) = swtor_world::ui::read_names(TABLE) else {
+        return art;
+    };
+    let Ok(sprites) = read_sprites(SPRITES) else {
+        return art;
+    };
+    let Some(root) = tor_vfs::Install::find() else {
+        return art;
+    };
+    let Ok(install) = tor_vfs::Install::open(&root) else {
+        return art;
+    };
+    for name in PICTURES {
+        let Some(named) = names.iter().find(|named| named.name == name) else {
+            continue;
+        };
+        let Ok(bytes) = install
+            .read_hash(named.hash)
+            .and_then(Result::ok)
+            .ok_or_else(|| "not in the install".to_string())
+            .and_then(|bytes| fmt_swtor::dds::read(&bytes))
+        else {
+            continue;
+        };
+        let picture = fmt_swtor::dds::capped(&bytes, MAX_SIDE);
+        art.pictures.insert(name, texture(images, &picture));
+    }
+    let whole = art.pictures.len();
+    for (name, hash, rect) in sprites {
+        let Ok(picture) = install
+            .read_hash(hash)
+            .and_then(Result::ok)
+            .ok_or_else(|| "not in the install".to_string())
+            .and_then(|bytes| fmt_swtor::dds::read(&bytes))
+        else {
+            continue;
+        };
+        let Some(cut) = crop(&picture, rect) else {
+            continue;
+        };
+        art.pictures.insert(name, texture(images, &cut));
+    }
+    // The counts say whether the HUD is drawing the game's art or the flat
+    // panels it falls back to, which a screenshot alone cannot tell.
+    info!(
+        "ui art: {whole} whole picture(s) and {} sprite cut(s) read",
+        art.pictures.len() - whole
+    );
+    art
+}
+
+/// One sprite table line: the name the HUD asks for, the picture's hash and
+/// the rectangle to cut, in that picture's texels.
+pub fn read_sprites(text: &str) -> Result<Vec<(&str, u64, Rect)>, String> {
+    let mut sprites: Vec<(&str, u64, Rect)> = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let line_number = number + 1;
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.len() != 6 {
+            return Err(format!(
+                "line {line_number}: a sprite is a name, a hash and four numbers"
+            ));
+        }
+        let name = words[0];
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(format!(
+                "line {line_number}: `{name}` holds a character a name should not"
+            ));
+        }
+        if sprites.iter().any(|sprite| sprite.0 == name) {
+            return Err(format!("line {line_number}: `{name}` is named twice"));
+        }
+        let hash = words[1];
+        if hash.len() != 16 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("line {line_number}: `{hash}` is not 16 hex digits"));
+        }
+        let hash = u64::from_str_radix(hash, 16).unwrap_or_default();
+        let mut numbers = [0.0f32; 4];
+        for (slot, word) in numbers.iter_mut().zip(&words[2..]) {
+            let Ok(value) = word.parse::<f32>() else {
+                return Err(format!(
+                    "line {line_number}: `{word}` is not a whole number of texels"
+                ));
+            };
+            *slot = value;
+        }
+        let rect = Rect {
+            x: numbers[0],
+            y: numbers[1],
+            width: numbers[2],
+            height: numbers[3],
+        };
+        if rect.is_empty() {
+            return Err(format!("line {line_number}: `{name}` has no area"));
+        }
+        sprites.push((name, hash, rect));
+    }
+    Ok(sprites)
+}
+
+/// The part of a picture a rectangle covers, in whole texels and clipped to
+/// the picture's edge. A rectangle entirely outside it gives none.
+pub fn crop(picture: &fmt_swtor::dds::Decoded, rect: Rect) -> Option<fmt_swtor::dds::Decoded> {
+    let rect = rect.rounded();
+    let left = rect.x.max(0.0) as u32;
+    let top = rect.y.max(0.0) as u32;
+    let right = (rect.x + rect.width).min(picture.width as f32).max(0.0) as u32;
+    let bottom = (rect.y + rect.height).min(picture.height as f32).max(0.0) as u32;
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let width = right - left;
+    let height = bottom - top;
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in top..bottom {
+        let from = ((y * picture.width + left) * 4) as usize;
+        let to = from + (width * 4) as usize;
+        rgba.extend_from_slice(&picture.rgba[from..to]);
+    }
+    Some(fmt_swtor::dds::Decoded {
+        width,
+        height,
+        rgba,
+    })
+}
+
+fn texture(images: &mut Assets<Image>, picture: &fmt_swtor::dds::Decoded) -> Handle<Image> {
+    images.add(Image::new(
+        Extent3d {
+            width: picture.width,
+            height: picture.height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        picture.rgba.clone(),
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_picture_the_hud_draws_has_a_name() {
+        let names = swtor_world::ui::read_names(TABLE).expect("the shipped table reads");
+        for name in PICTURES {
+            assert!(
+                names.iter().any(|named| named.name == name),
+                "`{name}` is not in data/ui/pictures.txt"
+            );
+        }
+    }
+
+    #[test]
+    fn a_picture_that_was_not_read_has_no_handle() {
+        let art = Art::default();
+        assert!(art.get("window.frame").is_none());
+        assert!(art.is_empty());
+    }
+
+    #[test]
+    fn the_shipped_sprite_table_reads() {
+        let sprites = read_sprites(SPRITES).expect("the shipped table reads");
+        assert!(!sprites.is_empty(), "the shipped table cuts nothing");
+        for (name, _, rect) in &sprites {
+            assert!(
+                !PICTURES.contains(name),
+                "`{name}` is both a whole picture and a sprite"
+            );
+            assert!(!rect.is_empty(), "`{name}` has no area");
+        }
+    }
+
+    #[test]
+    fn a_sprite_line_reads_its_rectangle() {
+        let sprites = read_sprites("slot.frame 321332dba40eb4d8 491 194 28 28\n").unwrap();
+        assert_eq!(
+            sprites,
+            vec![(
+                "slot.frame",
+                0x3213_32db_a40e_b4d8,
+                Rect {
+                    x: 491.0,
+                    y: 194.0,
+                    width: 28.0,
+                    height: 28.0
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn a_sprite_line_with_a_word_missing_is_reported_with_its_line() {
+        let err = read_sprites("slot.frame 321332dba40eb4d8 491 194 28\n").unwrap_err();
+        assert!(err.contains("line 1"), "{err}");
+    }
+
+    #[test]
+    fn two_sprites_cannot_share_a_name() {
+        let err = read_sprites(
+            "a 0000000000000001 0 0 4 4\nb 0000000000000002 0 0 4 4\na 0000000000000003 0 0 4 4\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("named twice"), "{err}");
+    }
+
+    #[test]
+    fn a_crop_takes_the_rectangle_out_of_the_picture() {
+        // A 4 by 3 picture whose red channel counts texels left to right.
+        let mut rgba = Vec::new();
+        for y in 0..3u32 {
+            for x in 0..4u32 {
+                rgba.extend([(y * 4 + x) as u8, 0, 0, 255]);
+            }
+        }
+        let picture = fmt_swtor::dds::Decoded {
+            width: 4,
+            height: 3,
+            rgba,
+        };
+        let cut = crop(
+            &picture,
+            Rect {
+                x: 1.0,
+                y: 1.0,
+                width: 2.0,
+                height: 2.0,
+            },
+        )
+        .expect("the rectangle is inside the picture");
+        assert_eq!((cut.width, cut.height), (2, 2));
+        assert_eq!(&cut.rgba[..8], &[5, 0, 0, 255, 6, 0, 0, 255]);
+        assert_eq!(&cut.rgba[8..], &[9, 0, 0, 255, 10, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_crop_past_the_edge_keeps_what_fits() {
+        let picture = fmt_swtor::dds::Decoded {
+            width: 2,
+            height: 2,
+            rgba: vec![255; 2 * 2 * 4],
+        };
+        let cut = crop(
+            &picture,
+            Rect {
+                x: 1.0,
+                y: 1.0,
+                width: 4.0,
+                height: 4.0,
+            },
+        )
+        .expect("one texel is inside");
+        assert_eq!((cut.width, cut.height), (1, 1));
+        assert!(
+            crop(
+                &picture,
+                Rect {
+                    x: 5.0,
+                    y: 5.0,
+                    width: 2.0,
+                    height: 2.0
+                }
+            )
+            .is_none()
+        );
+    }
+}

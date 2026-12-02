@@ -4,7 +4,7 @@
 //! Ranges are a person's, a little loose: a body thrown down should look
 //! hurt, not broken.
 
-use crate::body::{Group, JointPlan, PartPlan, Plan, Shape, Way};
+use crate::ragdoll::body::{Group, JointPlan, PartPlan, Plan, Shape, Way};
 
 /// A grown body's mass (kg).
 pub const MASS: f32 = 75.0;

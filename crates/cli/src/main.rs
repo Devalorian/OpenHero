@@ -31,7 +31,7 @@ use tor_vfs::{Install, hash};
 /// The commands and the shape of their arguments: `tor --help` prints it on
 /// stdout, a bad command line on stderr.
 fn usage_text() -> &'static str {
-    "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor areas [--all] [--names dict.txt] (every area the install holds, by folder id and the name its data carries, which is the viewer's picker; --all also names the listed ones this install lacks)\n  tor lights <area id> [--json]     (what the area's files carry for lighting: its settings text, its rooms' properties, its models' texture coordinate sets and the material inputs not read yet)\n  tor lights --areas [--names dict.txt] [--json] (the same across every area the install names, each finding once with the areas it appears in; reads model material names only)\n  tor lamps <area id>               (the lights its rooms place: each one's colour, strength, ramp and falloff, and where it hangs; no window)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or a sweep round and up and down; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor arena <area id> [--json]      (where the player enters, and the enemies its spawners post: each spawner, its npc record and anchor, with what could not be read)\n  tor walk <area id> [--steps n] [--heading deg] [--stride m] [--json] (the capsule walks from the arrival point; where it ends up; no window)\n  tor terrain <area id> [--tiles] [--json] (the area's heightmap tiles decoded and placed: samples, triangles, heights and world box; no window)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor outfit <npc.…|npp.…> [--json] (the whole look a record assembles to: each slot's mesh and material from its own art/dynamic index; no window)\n  tor creator [--body bfn] [--species Chiss] (what the character creator offers each body type and species: heads, colours, hair and face paint per part, and the undersuit; no window)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor envmats <area id> [--areas]   (the environment blends an area names, in the order its settings count them, with each one's two textures and numbers; no window)\n  tor ability <abl.…|short name|id> [--json] [--actions] [--fields] (one ability's cooldown, costs, range, animation and damage, from your install; --actions prints every effect action's type and parameters, --fields the record's own fields, id by id)\n  tor combat [<abl.…|short name|id>] [--level n] [--bonus n] [--json] [--definition] (the install's standard damage and healing tables, the key each attacker reads and the alacrity tiers; with an ability, its range and every table key at the level it trains at, so a tooltip settles the key; --definition prints the sim::AbilityDef built from it)\n  tor companions [--json] [--lang en-us] (the companion records your install names, with their on-screen names)\n  tor clips [--folder humanoid/bmanew] [--weapon saber] (which of one animation folder's clips plays each movement and combat role, stance by stance, which roles have none, and the death clips; no window)\n  tor plays <abl.…|short name|id> [--weapon Saber] (what its effect scripts make the caster and the target play: each action, the script trigger that starts it, and the clip, network state or request the humanoid action table gives it; no window)\n  tor motions [--json] [--all] (every animation your install's abilities name, the abilities that play it and the motion bound to it)\n  tor clip <clip.jba|hash|find:name> [--skeleton <skeleton.gr2|hash>] [--json] [--names dict.txt] (a clip's length and rate, how many of the humanoid skeleton's bones it drives, and whether its last frame comes back to its first; no window)\n  tor probe [<area id>] [--preset data/demo/ship.txt] [--cnv <name>] [--out dir] [--names dict.txt] (a session's headless checks in one go: the area, its lighting, materials, an occlusion sweep, the walk, its spawners and coverage, its palette, and the preset's conversation, head and whole look; each report written to <dir>, with the clips the demo will play and its command in index.json; no window)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor face <npc.… | head.gr2 | actor.fxa | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path] [--json] (a head's fc_* bones and the actor's bones it lacks; loose files need no install)\n  tor skin <npc.… | head.gr2> [--json] (a head's vertices mapped onto the body skeleton: the joints they use, the bones it lacks, and the rest pose drawn back; no window)\n  tor cloth <model.gr2> [--skeleton <skeleton.gr2>] [--seconds n] (the particle bones a hair or skirt moves on: their rest places against the mesh, the bone each hangs from, and a short simulation; no window)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor grep <text>                   (every file holding the text, as bytes or UTF-16; reads the whole install, minutes; no window)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
+    "usage:\n  tor hash <path>\n  tor ls [glob-substring] [--names dict.txt]\n  tor extract <path|hash> [--out dir] (copies one file out, for inspection only)\n  tor check                         (every archive table read; patch, version, mod and format-change report)\n  tor gom [name-prefix] [--show name|id] [--all] [--find number] (game objects by name; decodes and checks their fields)\n  tor area <area id>                (an area's rooms, assets and placed instances)\n  tor areas [--all] [--names dict.txt] (every area the install holds, by folder id and the name its data carries, which is the viewer's picker; --all also names the listed ones this install lacks)\n  tor lights <area id> [--json]     (what the area's files carry for lighting: its settings text, its rooms' properties, its models' texture coordinate sets and the material inputs not read yet)\n  tor lights --areas [--names dict.txt] [--json] (the same across every area the install names, each finding once with the areas it appears in; reads model material names only)\n  tor lamps <area id>               (the lights its rooms place: each one's colour, strength, ramp and falloff, and where it hangs; no window)\n  tor materials <area id> [--json] [--budget Mtexels] (its models' materials and maps, priced at the viewer's caps; no window)\n  tor occlusion <area id> [--eye x,y,z] [--look x,y,z] [--fov deg] [--sweep [--step deg]] [--json] (what one frame would hide, which structures cover it and what the pass costs, or a sweep round and up and down; no window)\n  tor spawners <area id> [--json]   (every spawner its rooms place, the record each names, and its anchor)\n  tor arena <area id> [--json]      (where the player enters, and the enemies its spawners post: each spawner, its npc record and anchor, with what could not be read)\n  tor walk <area id> [--steps n] [--heading deg] [--stride m] [--json] (the capsule walks from the arrival point; where it ends up; no window)\n  tor terrain <area id> [--tiles] [--json] (the area's heightmap tiles decoded and placed: samples, triangles, heights and world box; no window)\n  tor coverage <area id> [--json]   (which spawners wear a head, link to a conversation and are voiced)\n  tor outfit <npc.…|npp.…> [--json] (the whole look a record assembles to: each slot's mesh and material from its own art/dynamic index; no window)\n  tor creator [--body bfn] [--species Chiss] (what the character creator offers each body type and species: heads, colours, hair and face paint per part, and the undersuit; no window)\n  tor palette <mat name|path>       (a recolourable material's palette numbers, mask and resulting hue; no window)\n  tor palette --area <area id> [--all] (every recolourable material the area places, one line each; --all to dump each)\n  tor palette --areas [--all] [--names dict.txt] (every named area in the install, and the materials that raise a doubt)\n  tor dds <path>                    (a texture's size, format and whether the reader decodes it)\n  tor ui [hash] [--json] [--sheet file.ppm] [--numbered] [--tile n] [--columns n] [--skip n] [--limit n] [--check] (the interface's own pictures from the main_gfx archives, by hash, or drawn into one contact sheet so a person can name them; --check reads data/ui/pictures.txt against the install; no window)\n  tor gfx [hash|name] [--json] [--images] [--layout] [--link] [--check] (the interface's Scaleform movies from the main_gfx archives: each one's own name, its stage, and the pictures it asks the player for, found by hash or by a part of its name; --images lists every picture once with its size and how many movies ask for it, --layout prints where each movie puts each cut of a picture on its stage and the exported symbol that paints each region, --link joins a picture name to the archive picture when only one picture has the size the movie declares, --check reads every movie and reports the ones that would not read; no window)\n  tor envmats <area id> [--areas]   (the environment blends an area names, in the order its settings count them, with each one's two textures and numbers; no window)\n  tor ability <abl.…|short name|id> [--json] [--actions] [--fields] (one ability's cooldown, costs, range, animation and damage, from your install; --actions prints every effect action's type and parameters, --fields the record's own fields, id by id)\n  tor combat [<abl.…|short name|id>] [--level n] [--bonus n] [--json] [--definition] (the install's standard damage and healing tables, the key each attacker reads and the alacrity tiers; with an ability, its range and every table key at the level it trains at, so a tooltip settles the key; --definition prints the sim::AbilityDef built from it)\n  tor companions [--json] [--lang en-us] (the companion records your install names, with their on-screen names)\n  tor clips [--folder humanoid/bmanew] [--weapon saber] (which of one animation folder's clips plays each movement and combat role, stance by stance, which roles have none, and the death clips; no window)\n  tor plays <abl.…|short name|id> [--weapon Saber] (what its effect scripts make the caster and the target play: each action, the script trigger that starts it, and the clip, network state or request the humanoid action table gives it; no window)\n  tor motions [--json] [--all] (every animation your install's abilities name, the abilities that play it and the motion bound to it)\n  tor clip <clip.jba|hash|find:name> [--skeleton <skeleton.gr2|hash>] [--json] [--names dict.txt] (a clip's length and rate, how many of the humanoid skeleton's bones it drives, and whether its last frame comes back to its first; no window)\n  tor probe [<area id>] [--preset data/demo/ship.txt] [--cnv <name>] [--out dir] [--names dict.txt] (a session's headless checks in one go: the area, its lighting, materials, an occlusion sweep, the walk, its spawners and coverage, its palette, and the preset's conversation, head and whole look; each report written to <dir>, with the clips the demo will play and its command in index.json; no window)\n  tor cnv <cnv name | --check> [--text] [--step n | --at value] (a conversation's nodes, links and camera instructions; its lines with --text)\n  tor face <npc.… | head.gr2 | actor.fxa | bundle.tor[:/path/inside.gr2]> [--actor body|.fxa|bundle.tor:/path] [--json] (a head's fc_* bones and the actor's bones it lacks; loose files need no install)\n  tor skin <npc.… | head.gr2> [--json] (a head's vertices mapped onto the body skeleton: the joints they use, the bones it lacks, and the rest pose drawn back; no window)\n  tor cloth <model.gr2> [--skeleton <skeleton.gr2>] [--seconds n] (the particle bones a hair or skirt moves on: their rest places against the mesh, the bone each hangs from, and a short simulation; no window)\n  tor str <str.table#id | table> [--lang en-us] (one string from your install, or a table's check)\n  tor grep <text>                   (every file holding the text, as bytes or UTF-16; reads the whole install, minutes; no window)\n  tor scan [--names dict.txt]       (kinds of file by magic; runs the format readers on each)\n\nThe install is $OPENHERO_GAME_DIR or the usual Steam folder.\nMods: loose files in $OPENHERO_OVERRIDE or OpenHero's override folder win over the archives.\nA folder there with a mod.txt is a mod package; check lists them in load order."
 }
 
 /// The usage lines that describe one command, for `tor <command> --help`:
@@ -147,6 +147,547 @@ fn clip(install: &mut Install, what: &str, skeleton: &str, as_json: bool, names:
     for line in check.lines() {
         println!("{line}");
     }
+}
+
+/// `tor ui`: the interface's own pictures, from the game's `main_gfx`
+/// archives. Listed by hash, or drawn into one contact sheet, so a person
+/// can look at the game's art and write down which picture is which widget.
+/// The hash is the file's path hash: content, not a place, so a patch that
+/// moves the art keeps the name a table gives it.
+fn ui(
+    install: &Install,
+    only: Option<u64>,
+    json: bool,
+    sheet: Option<&str>,
+    tile: Option<u32>,
+    columns: Option<u32>,
+    skip: Option<usize>,
+    limit: Option<usize>,
+    check: bool,
+    numbered: bool,
+) {
+    let mut textures = swtor_world::ui::textures(install);
+    if check {
+        let path = std::env::var("OPENHERO_UI").unwrap_or_else(|_| swtor_world::ui::TABLE.into());
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            eprintln!("{path}: {e}");
+            std::process::exit(1)
+        });
+        let names = swtor_world::ui::read_names(&text).unwrap_or_else(|e| {
+            eprintln!("{path}: {e}");
+            std::process::exit(1)
+        });
+        let report = swtor_world::ui::check_names(install, &names);
+        println!(
+            "{} named pictures, {} pictures still unnamed",
+            report.matched, report.unnamed
+        );
+        for named in &report.not_in_the_archive {
+            println!(
+                "  {} {:016x}: no picture answers to this hash",
+                named.name, named.hash
+            );
+        }
+        if !report.not_in_the_archive.is_empty() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(hash) = only {
+        textures.retain(|texture| texture.hash == hash);
+        if textures.is_empty() {
+            eprintln!("{hash:016x}: not among the interface's pictures");
+            std::process::exit(1);
+        }
+    }
+    // A sheet is for looking at the pictures, so the movies that place them
+    // are left out of it; the list still names both kinds.
+    if sheet.is_some() {
+        textures.retain(swtor_world::ui::Texture::is_picture);
+    }
+    if let Some(skip) = skip {
+        textures = textures.split_off(skip.min(textures.len()));
+    }
+    if let Some(limit) = limit {
+        textures.truncate(limit);
+    }
+    if let Some(path) = sheet {
+        let tile = tile.unwrap_or(96);
+        let columns = columns.unwrap_or(12);
+        let report = swtor_world::ui::sheet(install, &textures, tile, columns, numbered);
+        if let Err(e) = std::fs::write(path, swtor_world::ui::ppm(&report.sheet)) {
+            eprintln!("{path}: {e}");
+            std::process::exit(1);
+        }
+        println!(
+            "{} pictures, {} drawn, {} by {} texels each -> {path}",
+            textures.len(),
+            report.drawn,
+            report.sheet.width,
+            report.sheet.height
+        );
+        for (hash, reason) in &report.skipped {
+            println!("  {hash:016x} left out: {reason}");
+        }
+        if numbered {
+            for (index, texture) in textures.iter().enumerate() {
+                println!("{index:03} {:02x} {hash:016x}", index, hash = texture.hash);
+            }
+        }
+        return;
+    }
+    if json {
+        let rows: Vec<String> = textures
+            .iter()
+            .map(|texture| {
+                format!(
+                    "{{\"hash\":\"{:016x}\",\"width\":{},\"height\":{},\"format\":{},\"stored\":{},\"archive\":{}}}",
+                    texture.hash,
+                    texture.width,
+                    texture.height,
+                    json::str(&texture.format),
+                    texture.stored,
+                    json::str(&texture.archive)
+                )
+            })
+            .collect();
+        println!(
+            "{{\"count\":{},\"pictures\":[{}]}}",
+            textures.len(),
+            rows.join(",")
+        );
+        return;
+    }
+    println!("{} pictures in the interface archives", textures.len());
+    for texture in &textures {
+        let size = if texture.is_picture() {
+            format!("{}x{}", texture.width, texture.height)
+        } else {
+            "not a picture".to_string()
+        };
+        println!(
+            "{:016x}  {size:>13}  {:>10}  {:>9} B  [{}]",
+            texture.hash, texture.format, texture.stored, texture.archive
+        );
+    }
+}
+
+/// `tor gfx`: the interface's Scaleform movies, from the game's `main_gfx`
+/// archives. A movie names itself in its own tag 1000 and asks for each
+/// picture in tag 1009, so both are read without a name dictionary. The
+/// movies are what place the art, so this is the step between a picture's
+/// hash and a widget on screen.
+fn gfx(
+    install: &Install,
+    which: Option<&str>,
+    json: bool,
+    images: bool,
+    layout: bool,
+    link: bool,
+    check: bool,
+) {
+    let entries: Vec<swtor_world::ui::Texture> = swtor_world::ui::textures(install)
+        .into_iter()
+        .filter(|texture| !texture.is_picture())
+        .collect();
+    let mut movies: Vec<(u64, u64, fmt_swtor::gfx::Movie)> = Vec::new();
+    let mut failed: Vec<(u64, String)> = Vec::new();
+    for entry in &entries {
+        // The archive holds a few entries that are neither a picture nor a
+        // movie; their first bytes say which, before paying to inflate one.
+        let starts_a_movie = install
+            .read_hash_prefix(entry.hash, 4)
+            .and_then(Result::ok)
+            .is_some_and(|header| fmt_swtor::gfx::is_movie(&header));
+        if !starts_a_movie {
+            continue;
+        }
+        let read = install
+            .read_hash(entry.hash)
+            .and_then(Result::ok)
+            .ok_or_else(|| "missing from the install".to_string())
+            .and_then(|bytes| fmt_swtor::gfx::read(&bytes));
+        match read {
+            Ok(movie) => movies.push((entry.hash, entry.stored, movie)),
+            Err(reason) => failed.push((entry.hash, reason)),
+        }
+    }
+    if let Some(which) = which {
+        let wanted = u64::from_str_radix(which.trim_start_matches("0x"), 16).ok();
+        let needle = which.to_ascii_lowercase();
+        movies.retain(|(hash, _, movie)| {
+            wanted == Some(*hash) || movie.name.to_ascii_lowercase().contains(&needle)
+        });
+        if movies.is_empty() {
+            eprintln!("{which}: no movie's name or hash answers to that");
+            std::process::exit(1);
+        }
+    }
+    if images {
+        // Every picture the movies ask for, once, with its size and how many
+        // movies ask for it: the art's own shopping list.
+        let mut asked: std::collections::BTreeMap<&str, (u16, u16, usize)> =
+            std::collections::BTreeMap::new();
+        for (_, _, movie) in &movies {
+            for image in &movie.images {
+                let entry =
+                    asked
+                        .entry(image.file.as_str())
+                        .or_insert((image.width, image.height, 0));
+                entry.2 += 1;
+            }
+        }
+        println!(
+            "{} pictures asked for by {} movies",
+            asked.len(),
+            movies.len()
+        );
+        for (file, (width, height, count)) in asked {
+            println!("{file:<44} {width:>5}x{height:<5} {count:>4} movie(s)");
+        }
+    } else if layout {
+        gfx_layout(&movies);
+    } else if link {
+        gfx_link(install, &movies);
+    } else if json {
+        for (hash, stored, movie) in &movies {
+            let images: Vec<String> = movie
+                .images
+                .iter()
+                .map(|image| {
+                    format!(
+                        "{{\"id\":{},\"file\":{},\"original\":{},\"width\":{},\"height\":{}}}",
+                        image.id,
+                        json::str(&image.file),
+                        json::str(&image.original),
+                        image.width,
+                        image.height
+                    )
+                })
+                .collect();
+            println!(
+                "{{\"hash\":\"{hash:016x}\",\"name\":{},\"version\":{},\"width\":{:.0},\"height\":{:.0},\"fps\":{:.2},\"frames\":{},\"tags\":{},\"trailing\":{},\"stored\":{stored},\"images\":[{}]}}",
+                json::str(&movie.name),
+                movie.version,
+                movie.width,
+                movie.height,
+                movie.fps,
+                movie.frames,
+                movie.tags,
+                movie.trailing,
+                images.join(",")
+            );
+        }
+    } else {
+        println!("{} movies in the interface archives", movies.len());
+        for (hash, stored, movie) in &movies {
+            let name = if movie.name.is_empty() {
+                "(no name)"
+            } else {
+                &movie.name
+            };
+            println!(
+                "{hash:016x}  {name:<38}  {:>9.0}x{:<9.0}  {:>4.0} fps  {:>5} pictures  {:>5} cuts  {:>9} B",
+                movie.width,
+                movie.height,
+                movie.fps,
+                movie.images.len(),
+                movie.cuts.len(),
+                stored
+            );
+        }
+    }
+    if check {
+        let mut names: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for (_, _, movie) in &movies {
+            *names.entry(movie.name.as_str()).or_insert(0) += 1;
+        }
+        let unnamed = names.get("").copied().unwrap_or(0);
+        let repeated: Vec<(&str, usize)> = names
+            .iter()
+            .filter(|(name, count)| !name.is_empty() && **count > 1)
+            .map(|(name, count)| (*name, *count))
+            .collect();
+        println!(
+            "{} movies read, {} would not read",
+            movies.len(),
+            failed.len()
+        );
+        if unnamed > 0 {
+            println!("  {unnamed} movie(s) carry no name");
+        }
+        for (name, count) in &repeated {
+            println!("  `{name}` is the name of {count} movies");
+        }
+        // A picture a shape asks for but no tag defines is already dropped,
+        // so the only check left is that every kept cut lies on its picture.
+        let cuts: usize = movies.iter().map(|(_, _, movie)| movie.cuts.len()).sum();
+        let escaped: usize = movies
+            .iter()
+            .map(|(_, _, movie)| {
+                movie
+                    .cuts
+                    .iter()
+                    .filter(|cut| match movie.image_of(cut) {
+                        Some(image) => {
+                            let width = f32::from(image.width) + 0.01;
+                            let height = f32::from(image.height) + 0.01;
+                            cut.source.x < -0.01
+                                || cut.source.y < -0.01
+                                || cut.source.x + cut.source.width > width
+                                || cut.source.y + cut.source.height > height
+                        }
+                        None => true,
+                    })
+                    .count()
+            })
+            .sum();
+        let blank = movies
+            .iter()
+            .filter(|(_, _, movie)| !movie.images.is_empty() && movie.cuts.is_empty())
+            .count();
+        // A movie's widgets sit on its stage; a cut far outside it means a
+        // placement was misread, not that the movie draws off its own canvas.
+        let adrift: usize = movies
+            .iter()
+            .map(|(_, _, movie)| {
+                movie
+                    .cuts
+                    .iter()
+                    // Art may sit off the canvas on purpose: snow drifts
+                    // past the screen edges and lists scroll past the frame.
+                    // Only a cut four stages away says a matrix is wrong.
+                    .filter(|cut| {
+                        cut.stage.x + cut.stage.width < -4.0 * movie.width - 64.0
+                            || cut.stage.y + cut.stage.height < -4.0 * movie.height - 64.0
+                            || cut.stage.x > 4.0 * movie.width + 64.0
+                            || cut.stage.y > 4.0 * movie.height + 64.0
+                    })
+                    .count()
+            })
+            .sum();
+        // A region is the other half of the same promise: its rectangle must
+        // lie on the picture it names, and that picture must be declared.
+        let regions: usize = movies.iter().map(|(_, _, movie)| movie.regions.len()).sum();
+        let lost: usize = movies
+            .iter()
+            .map(|(_, _, movie)| {
+                movie
+                    .regions
+                    .iter()
+                    .filter(|region| match movie.image_of_region(region) {
+                        Some(image) => {
+                            let width = f32::from(image.width) + 0.01;
+                            let height = f32::from(image.height) + 0.01;
+                            region.source.x < -0.01
+                                || region.source.y < -0.01
+                                || region.source.x + region.source.width > width
+                                || region.source.y + region.source.height > height
+                        }
+                        None => true,
+                    })
+                    .count()
+            })
+            .sum();
+        println!(
+            "  {cuts} cuts, {escaped} outside their picture, {adrift} off their stage, {regions} regions, {lost} regions off their picture, {blank} movie(s) place nothing themselves"
+        );
+        for (_, _, movie) in movies.iter() {
+            for region in &movie.regions {
+                let Some(image) = movie.image_of_region(region) else {
+                    println!(
+                        "  {} measures {} but names picture {} which it does not declare",
+                        movie.name, region.character, region.image
+                    );
+                    break;
+                };
+                if region.source.x < -0.01
+                    || region.source.y < -0.01
+                    || region.source.x + region.source.width > f32::from(image.width) + 0.01
+                    || region.source.y + region.source.height > f32::from(image.height) + 0.01
+                {
+                    println!(
+                        "  {} measures {} at {:.0},{:.0} but its picture is {}x{}",
+                        movie.name,
+                        region.character,
+                        region.source.x,
+                        region.source.y,
+                        image.width,
+                        image.height
+                    );
+                    break;
+                }
+            }
+        }
+        for (hash, reason) in &failed {
+            println!("  {hash:016x}: {reason}");
+        }
+        if !failed.is_empty() || escaped > 0 {
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `tor gfx --layout`: where each movie puts each cut of its pictures. This
+/// is the table the HUD draws from: a cut is a rectangle of an external
+/// picture, and a stage rectangle is where the movie puts it on screen.
+fn gfx_layout(movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
+    // A picture carries the name its art had before packing as well as the
+    // name the player is asked for; both help a person recognise the art.
+    fn picture_label(image: &fmt_swtor::gfx::Image) -> String {
+        if image.original.is_empty() {
+            image.file.clone()
+        } else {
+            format!("{} ({})", image.file, image.original)
+        }
+    }
+
+    let total: usize = movies.iter().map(|(_, _, movie)| movie.cuts.len()).sum();
+    println!("{total} cuts over {} movies", movies.len());
+    for (hash, _, movie) in movies {
+        if movie.cuts.is_empty() && movie.regions.is_empty() {
+            continue;
+        }
+        println!(
+            "\n{hash:016x}  {:<38}  {:.0}x{:.0}",
+            if movie.name.is_empty() {
+                "(no name)"
+            } else {
+                &movie.name
+            },
+            movie.width,
+            movie.height
+        );
+        if movie.cuts.is_empty() {
+            // A library movie draws nothing on its own: the movie that loads
+            // it places these regions by name. Only the rectangles are known.
+            println!(
+                "  nothing placed here; {} regions for whichever movie loads it",
+                movie.regions.len()
+            );
+            for image in &movie.images {
+                let regions: Vec<&fmt_swtor::gfx::Region> = movie
+                    .regions
+                    .iter()
+                    .filter(|region| region.image == image.id)
+                    .collect();
+                if regions.is_empty() {
+                    continue;
+                }
+                println!(
+                    "  {}  {}x{}",
+                    picture_label(image),
+                    image.width,
+                    image.height
+                );
+                for region in regions {
+                    let source = region.source.rounded();
+                    // A library's region belongs to the symbol its shapes sit
+                    // under, which is the only name a caller can ask for: the
+                    // movie that loads it is not written in any file here.
+                    let symbol = movie
+                        .symbol_of(region)
+                        .map_or_else(String::new, |name| format!("   symbol {name}"));
+                    println!(
+                        "    region {:>5.0},{:<5.0} {:>5.0}x{:<5.0}   fill id {}{symbol}",
+                        source.x, source.y, source.width, source.height, region.character
+                    );
+                }
+            }
+            continue;
+        }
+        for image in &movie.images {
+            let cuts: Vec<&fmt_swtor::gfx::Cut> = movie
+                .cuts
+                .iter()
+                .filter(|cut| cut.image == image.id)
+                .collect();
+            if cuts.is_empty() {
+                continue;
+            }
+            println!(
+                "  {}  {}x{}",
+                picture_label(image),
+                image.width,
+                image.height
+            );
+            for cut in cuts {
+                let source = cut.source.rounded();
+                let stage = cut.stage.rounded();
+                println!(
+                    "    stage {:>6.0},{:<6.0} {:>5.0}x{:<5.0}   cut {:>5.0},{:<5.0} {:>5.0}x{:<5.0}",
+                    stage.x,
+                    stage.y,
+                    stage.width,
+                    stage.height,
+                    source.x,
+                    source.y,
+                    source.width,
+                    source.height
+                );
+            }
+        }
+    }
+}
+
+/// `tor gfx --link`: which archive picture each picture name a movie asks for
+/// belongs to.
+///
+/// A movie names its art the way the artist did (`bwa_uitexture_41.dds`), and
+/// the archive files the same art under a hash of a path that none of the
+/// spellings tried so far reproduces. What is left is the size: tag 1009
+/// declares the size the movie expects, and when the interface archives hold
+/// exactly one picture of that size, that picture is the one the movie means.
+/// The link is a fact about this install rather than a rule, which is why the
+/// names that match more than one picture are counted instead of guessed at.
+fn gfx_link(install: &Install, movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
+    use std::collections::BTreeMap;
+
+    let pictures: Vec<swtor_world::ui::Texture> = swtor_world::ui::textures(install)
+        .into_iter()
+        .filter(|texture| texture.is_picture())
+        .collect();
+    let mut by_size: BTreeMap<(u32, u32), Vec<u64>> = BTreeMap::new();
+    for picture in &pictures {
+        by_size
+            .entry((picture.width, picture.height))
+            .or_default()
+            .push(picture.hash);
+    }
+    let names = std::fs::read_to_string(swtor_world::ui::TABLE)
+        .ok()
+        .and_then(|text| swtor_world::ui::read_names(&text).ok())
+        .unwrap_or_default();
+    // One entry a name: the same picture is asked for by many movies and they
+    // agree on its size, so the first one speaks for all of them.
+    let mut asked: BTreeMap<&str, (u16, u16)> = BTreeMap::new();
+    for (_, _, movie) in movies {
+        for image in &movie.images {
+            asked
+                .entry(image.file.as_str())
+                .or_insert((image.width, image.height));
+        }
+    }
+    let mut linked = 0;
+    let mut shared = 0;
+    let mut missing = 0;
+    for (file, (width, height)) in &asked {
+        match by_size.get(&(u32::from(*width), u32::from(*height))) {
+            Some(hashes) if hashes.len() == 1 => {
+                linked += 1;
+                let hash = hashes[0];
+                let name = swtor_world::ui::name_of(&names, hash).unwrap_or("(unnamed)");
+                println!("{file:<28} {width:>5}x{height:<5}  {hash:016x}  {name}");
+            }
+            Some(_) => shared += 1,
+            None => missing += 1,
+        }
+    }
+    println!(
+        "{} picture names asked for by {} movies: {linked} linked by a size only one picture has, {shared} matching more than one picture, {missing} with no picture of that size",
+        asked.len(),
+        movies.len()
+    );
 }
 
 /// `tor dds <path>`: what a texture is, what each cap makes of it, and
@@ -1363,6 +1904,39 @@ fn main() {
         Some("dds") => {
             let path = args.get(1).unwrap_or_else(|| usage());
             dds(&open(flag("--names")), path);
+        }
+        Some("ui") => {
+            let only = args.get(1).filter(|a| !a.starts_with("--")).map(|a| {
+                u64::from_str_radix(a.trim_start_matches("0x"), 16).unwrap_or_else(|_| {
+                    eprintln!("{a}: a picture is named by its 16 hex digits");
+                    std::process::exit(2)
+                })
+            });
+            ui(
+                &open(flag("--names")),
+                only,
+                args.iter().any(|a| a == "--json"),
+                flag("--sheet"),
+                flag("--tile").and_then(|v| v.parse().ok()),
+                flag("--columns").and_then(|v| v.parse().ok()),
+                flag("--skip").and_then(|v| v.parse().ok()),
+                flag("--limit").and_then(|v| v.parse().ok()),
+                args.iter().any(|a| a == "--check"),
+                args.iter().any(|a| a == "--numbered"),
+            );
+        }
+        Some("gfx") => {
+            gfx(
+                &open(flag("--names")),
+                args.get(1)
+                    .filter(|a| !a.starts_with("--"))
+                    .map(String::as_str),
+                args.iter().any(|a| a == "--json"),
+                args.iter().any(|a| a == "--images"),
+                args.iter().any(|a| a == "--layout"),
+                args.iter().any(|a| a == "--link"),
+                args.iter().any(|a| a == "--check"),
+            );
         }
         Some("ability") => {
             let spec = args.get(1).unwrap_or_else(|| usage());

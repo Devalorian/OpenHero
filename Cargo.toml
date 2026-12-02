@@ -21,7 +21,7 @@ sim = { path = "crates/sim" }
 store = { path = "crates/store" }
 movie = { path = "crates/movie" }
 console = { path = "crates/console" }
-ragdoll = { path = "crates/ragdoll" }
+physics = { path = "crates/physics" }
 tuning = { path = "crates/tuning" }
 viewer = { path = "crates/viewer" }
 viewer_lighting = { path = "crates/viewer_lighting" }

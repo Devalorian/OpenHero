@@ -4,7 +4,7 @@
 
 use glam::{Quat, Vec3};
 
-use crate::Frame;
+use crate::ragdoll::Frame;
 
 /// A skeleton in its rest pose (model space, +Z up).
 pub struct Skeleton<'a> {

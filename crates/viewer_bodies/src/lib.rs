@@ -228,6 +228,7 @@ pub struct OutfitPiece {
     pub skin: Option<viewer::model::Skin>,
     pub material: Handle<StandardMaterial>,
     pub is_eye: bool,
+    pub shader: Option<viewer::materials::CharacterShader>,
     /// Where the piece sits under its joint. A weapon turns onto the body's
     /// barrel axis; a blade sits at the hilt's emitter.
     pub transform: Transform,
@@ -434,14 +435,23 @@ pub fn outfit_assets(
         // hand take the character's own skin. Both are read the way the look
         // tool reads them, so an NPC here wears the colours the look tool
         // previews.
-        let part_dye = if part.slot == "hair" {
+        let is_hair_slot = part.slot == "hair"
+            || (part.slot == "facehair"
+                && !part.mesh.to_ascii_lowercase().contains("cyber")
+                && !part
+                    .material
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("cyber"));
+        let part_dye = if is_hair_slot {
             None
         } else {
             dyes.get(&part.slot).copied()
         };
         let eye_dye = dyes.get("eyes").copied();
-        let part_skin = if part.slot == "hair" {
-            // The hair colour paints the hair's map the way skin paints a head's.
+        let part_skin = if is_hair_slot {
+            // The hair colour paints the hair and facial hair maps the way skin paints a head's.
             dyes.get("hair").map(|dye| dye.0)
         } else {
             skin.filter(|_| SKIN_SLOTS.contains(&part.slot.as_str()))
@@ -472,12 +482,14 @@ pub fn outfit_assets(
                     library.at_dressed(install, path, dye, skin_here, face_here, materials, images)
                 })
                 .unwrap_or_else(|| untextured.clone());
+            let shader = library.character_shader(&material);
             pieces.push(OutfitPiece {
                 blade: None,
                 mesh: shape.mesh,
                 skin: shape.skin,
                 material,
                 is_eye,
+                shader,
                 transform: Transform::default(),
             });
         }
@@ -562,6 +574,7 @@ pub fn weapon_assets(
             skin: None,
             material: material.clone(),
             is_eye: false,
+            shader: None,
             transform: Transform::from_rotation(turn),
         })
         .collect();
@@ -603,6 +616,7 @@ pub fn weapon_assets(
                 skin: None,
                 material: glow.clone(),
                 is_eye: false,
+                shader: None,
                 transform: Transform {
                     translation: at + axis * 0.5,
                     rotation: Quat::from_rotation_arc(Vec3::Y, axis),
@@ -800,8 +814,31 @@ pub fn attach_outfit(
                     NotShadowCaster,
                 ))
                 .id();
-            if piece.is_eye {
+            if piece.is_eye
+                || matches!(
+                    piece.shader,
+                    Some(viewer::materials::CharacterShader::Eye)
+                )
+            {
                 commands.entity(drawn).insert(viewer::eye::EyeMesh);
+            } else if let Some(viewer::materials::CharacterShader::Skin {
+                flush_tone,
+                flesh_brightness,
+            }) = piece.shader
+            {
+                commands.entity(drawn).insert(viewer::skin::SkinMesh {
+                    flush_tone,
+                    flesh_brightness,
+                });
+            } else if let Some(viewer::materials::CharacterShader::Hair {
+                rim_width,
+                rim_strength,
+            }) = piece.shader
+            {
+                commands.entity(drawn).insert(viewer::hair::HairMesh {
+                    rim_width,
+                    rim_strength,
+                });
             }
             if let Some((hilt, axis)) = piece.blade {
                 commands
@@ -1522,17 +1559,35 @@ pub fn body_type_set(
     };
     let mut skeleton = None;
     let mut folder = body_type.to_string();
-    for stem in [format!("{body_type}new"), body_type.to_string()] {
+    let gender_fallback = if body_type.starts_with("bm") {
+        Some("bmnnew")
+    } else if body_type.starts_with("bf") {
+        Some("bfnnew")
+    } else {
+        None
+    };
+    let mut stems = vec![format!("{body_type}new"), body_type.to_string()];
+    if let Some(fb) = gender_fallback
+        && !stems.iter().any(|s| s == fb)
+    {
+        stems.push(fb.to_string());
+    }
+    for stem in &stems {
         let path = format!("/resources/art/dynamic/spec/{stem}_skeleton.gr2");
         if let Some(bytes) = read(&path) {
             skeleton = Some(fmt_swtor::gr2::read(&bytes).map_err(|e| format!("{path}: {e}"))?);
-            folder = stem;
+            folder = stem.clone();
             break;
         }
     }
     let skeleton = skeleton.ok_or_else(|| format!("no skeleton for body type {body_type}"))?;
     let clip_path = |name: &str| -> Option<String> {
         swtor_world::clips::choose(clip_names.lines(), &format!("{folder}/{name}"))
+            .or_else(|| {
+                gender_fallback.and_then(|fb| {
+                    swtor_world::clips::choose(clip_names.lines(), &format!("{fb}/{name}"))
+                })
+            })
             .map(str::to_string)
     };
     let load = |path: &str| -> Result<fmt_swtor::jba::Jba, String> {
@@ -2095,11 +2150,18 @@ pub fn lip_sync(
         }) else {
             return;
         };
+        let female = if body.body_type.starts_with("bf") {
+            true
+        } else if body.body_type.starts_with("bm") {
+            false
+        } else {
+            t.female
+        };
         (
             entity,
             body.body_type.clone(),
             "player".to_string(),
-            t.female,
+            female,
         )
     } else {
         let found = cutscene
@@ -2798,8 +2860,8 @@ pub fn animate_skinned_bodies(
         // is the solver's row-vector matrix.
         if !body.cloth.is_empty() {
             let cloth_physics = std::env::var("OPENHERO_CLOTH_PHYSICS")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
             let dt = time.delta_secs();
             let placed = global.to_matrix().to_cols_array_2d();
             for run in &mut body.cloth {

@@ -20,6 +20,7 @@
 //! | `jba` | skeletal animations | bone tracks |
 //! | `facefx` | FaceFX lip sync and face graphs | face bone poses, wrinkle weights |
 //! | `clo` | cloth files (`OLCB`): the particle bones a hair or skirt moves on | rest places, parents, strands |
+//! | `gfx` | Scaleform movies (`CFX`): the interface's widgets | movie names, stage, the pictures each draws |
 
 // Readers written: no game data needed to build or test.
 pub mod aam;
@@ -32,6 +33,7 @@ pub mod cnv;
 pub mod dds;
 pub mod envmat;
 pub mod facefx;
+pub mod gfx;
 pub mod gom;
 pub mod gr2;
 pub mod hms;

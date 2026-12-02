@@ -923,7 +923,11 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    journal and the map. Positions are data, so an imported SWTOR layout
    (§5) is a file. The bars, the options screen, the wheel, the subtitles
    and the area picker exist already; the slice is here because everything
-   after it needs somewhere to be seen and clicked.
+   after it needs somewhere to be seen and clicked. The drawing itself
+   comes from the game: `main_gfx_1.tor` holds 130 DDS pictures (2048 or
+   1024 texels a side, DXT5) and 448 Scaleform movies that place them, and
+   `tor ui` lists every one and draws them into a contact sheet, which is
+   how each picture gets its name in `data/ui/`.
 6. **One fight that ends**: the rest of slice 4's scope. Each combatant's
    hit points, stats and ability list come from its own records instead of
    the encounter's plan, the standard-damage key is settled against one
