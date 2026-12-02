@@ -83,7 +83,6 @@ use bevy::pbr::{DistanceFog, FogFalloff, ScreenSpaceAmbientOcclusion};
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
-use bevy::ui::{RelativeCursorPosition, UiScale};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use input::{Action, Device, Frame, Mapper, Modifiers, PadAxis, Profile, Source};
 use play::camera::{Mode, Rig};
@@ -104,10 +103,11 @@ use viewer_music::*;
 use viewer_bodies::driven;
 use viewer_bodies::*;
 use viewer_talk::*;
+use viewer_hud as hud;
+use viewer_hud::{TalkScene, fit_ui, talk_pointer};
 
 #[cfg(feature = "flash_hud")]
 mod flash;
-mod hud;
 
 fn main() {
     if std::env::args().any(|arg| arg == "--setup") {
@@ -732,85 +732,6 @@ struct AreaProp {
 /// room the player never enters costs no texels.
 #[derive(Component)]
 struct Reveal(String);
-
-/// The HUD's view of a conversation. `Talk` lives in the viewer library,
-/// and the HUD is still part of the program, so this stays here as a trait.
-trait TalkScene {
-    fn scene(&self) -> hud::Talk;
-}
-
-impl TalkScene for Talk {
-    /// What the HUD's conversation panel needs, in the same shape.
-    fn scene(&self) -> hud::Talk {
-        let line = |n: &fmt_swtor::cnv::Node| {
-            self.lines
-                .get(&n.id)
-                .cloned()
-                .unwrap_or_else(|| "(no line)".into())
-        };
-        let Some(n) = self.walk.node() else {
-            return hud::Talk {
-                speaker: String::new(),
-                line: "(the conversation has ended: Esc to close)".into(),
-                choices: Vec::new(),
-                selected: 0,
-                hint: "Esc close".into(),
-            };
-        };
-        let options = self.walk.options_for(&self.class);
-        let show_wheel = self.wheel_visible();
-        let choices: Vec<String> = if show_wheel {
-            options
-                .iter()
-                .map(|o| {
-                    self.wheel_lines
-                        .get(&o.id)
-                        .cloned()
-                        .unwrap_or_else(|| viewer::talk::wheel_text(&line(o)))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        // A silent cinematic beat (such as an intro camera move or fade-in)
-        // has no spoken line and hides the subtitle strip.
-        let silent = n.line.is_none() && choices.is_empty();
-        let speaker = if silent {
-            String::new()
-        } else {
-            match n.speaker {
-                None => "You".to_string(),
-                Some(id) => self
-                    .speakers
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("{id:016x}")),
-            }
-        };
-        let shown_line = if silent { String::new() } else { line(n) };
-        let hint = if !choices.is_empty() {
-            if choices.len() <= 9 {
-                format!(
-                    "1-{} / arrows / click choose   Enter pick   Esc close",
-                    choices.len()
-                )
-            } else {
-                "1-9 / arrows / click choose   Enter pick   Esc close".into()
-            }
-        } else if options.is_empty() {
-            "Space end   Esc close".into()
-        } else {
-            "Space skip   Esc close".into()
-        };
-        hud::Talk {
-            speaker,
-            line: shown_line,
-            selected: self.selected.min(choices.len().saturating_sub(1)),
-            choices,
-            hint,
-        }
-    }
-}
 
 /// `OPENHERO_AREA`: an area's id, its rooms' models read from the install
 /// Read the area and its arrival path before `setup`. Only a valid area
@@ -2586,70 +2507,6 @@ fn animate_materials(
             let offset = Vec2::new((speed.x * elapsed).fract(), (speed.y * elapsed).fract());
             mat.uv_transform = bevy::math::Affine2::from_translation(offset);
         }
-    }
-}
-
-/// The wheel labels are real buttons: hovering moves the focus and a click
-/// picks the reply.
-fn talk_pointer(
-    mut game: ResMut<Game>,
-    choices: Query<(&Interaction, &hud::TalkChoice), Changed<Interaction>>,
-    labels: Query<(&Interaction, &hud::TalkChoice)>,
-    wheel: Query<&RelativeCursorPosition, With<hud::WheelArea>>,
-    mouse: Res<ButtonInput<MouseButton>>,
-) {
-    let Some(t) = &mut game.talk else { return };
-    if !t.wheel_visible() {
-        return;
-    }
-    let count = t.walk.options_for(&t.class).len();
-    let over_label = labels.iter().any(|(i, choice)| {
-        choice.0 < count && matches!(i, Interaction::Hovered | Interaction::Pressed)
-    });
-    for (interaction, choice) in &choices {
-        if !matches!(interaction, Interaction::Hovered | Interaction::Pressed) {
-            continue;
-        }
-        if choice.0 >= count {
-            continue;
-        }
-        t.selected = choice.0;
-        if *interaction == Interaction::Pressed && t.walk.pick_for(&t.class, choice.0) {
-            t.walk.skip_silent_routing(&t.class, t.female);
-            t.selected = 0;
-            break;
-        }
-    }
-    if over_label {
-        return;
-    }
-    // Clicking a wedge away from its label works too.
-    let Some(pointer) = wheel.single().ok().filter(|r| r.cursor_over()) else {
-        return;
-    };
-    let Some(normalized) = pointer.normalized else {
-        return;
-    };
-    let offset = [
-        normalized.x * hud::WHEEL_BOX[0] - hud::WHEEL_HUB[0],
-        normalized.y * hud::WHEEL_BOX[1] - hud::WHEEL_HUB[1],
-    ];
-    if let Some(i) = hud::wheel_reply(offset, count) {
-        t.selected = i;
-        if mouse.just_pressed(MouseButton::Left) && t.walk.pick_for(&t.class, i) {
-            t.walk.skip_silent_routing(&t.class, t.female);
-            t.selected = 0;
-        }
-    }
-}
-
-/// Keep the HUD's proportions on any window shape. The layout is drawn for
-/// 1280×720; `UiScale` scales its pixels without touching its anchors.
-fn fit_ui(window: Query<&Window, With<PrimaryWindow>>, mut scale: ResMut<UiScale>) {
-    let Ok(window) = window.single() else { return };
-    let target = hud::hud_scale(window.width(), window.height());
-    if (scale.0 - target).abs() > 0.001 {
-        scale.0 = target;
     }
 }
 

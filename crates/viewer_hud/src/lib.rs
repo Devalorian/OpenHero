@@ -1,5 +1,5 @@
-//! The viewer's HUD: one model built from the game each frame, and the Bevy
-//! UI that draws it.
+//! The HUD for the OpenHero program: one model built from the game each
+//! frame, and the Bevy UI that draws it.
 //!
 //! Formatting and the model live here so they can be tested without a
 //! window, as `options` and `talk` are. The viewer builds a [`Model`] from
@@ -8,13 +8,19 @@
 //! The HUD shows only what the game already knows: the sim's health,
 //! resource, cooldowns and refusals, the rotation's suggestion, the buffs
 //! and the enemies' casts. It never changes a rule.
+//!
+//! The program still builds the [`Model`] from its game state, because that
+//! gathers abilities, threats and names from many parts of the program.
+//! This crate also scales the UI to the window and turns mouse clicks on
+//! the conversation choices into a picked reply.
 
 use bevy::asset::RenderAssetUsages;
 use bevy::ecs::hierarchy::ChildSpawnerCommands;
 use bevy::image::Image;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use bevy::ui::RelativeCursorPosition;
+use bevy::ui::{RelativeCursorPosition, UiScale};
+use bevy::window::PrimaryWindow;
 use viewer::options::{ROWS, SubtitleStyle};
 
 /// Six bar abilities and the basic attack.
@@ -1201,7 +1207,7 @@ fn picker_frame(p: &mut ChildSpawnerCommands) {
     ))
     .with_children(|f| {
         text(f, Kind::PickerTitle, "", 18.0, white(), Node::default());
-        for i in 0..crate::chooser::ROWS {
+        for i in 0..viewer::chooser::ROWS {
             text(f, Kind::PickerRow(i), "", 13.0, white(), Node::default());
         }
         text(f, Kind::PickerHint, "", 12.0, dim(), Node::default());
@@ -1673,5 +1679,148 @@ mod tests {
         };
         assert_eq!(seconds(slot.cooldown.unwrap().0), "1.5");
         assert_eq!(slot.cost, 3);
+    }
+}
+
+/// The HUD's view of a conversation. `Talk` lives in the viewer library and
+/// the HUD's types live here, so this is a trait the HUD crate adds to it.
+pub trait TalkScene {
+    fn scene(&self) -> Talk;
+}
+
+impl TalkScene for viewer::Talk {
+    /// What the HUD's conversation panel needs, in the same shape.
+    fn scene(&self) -> Talk {
+        let line = |n: &fmt_swtor::cnv::Node| {
+            self.lines
+                .get(&n.id)
+                .cloned()
+                .unwrap_or_else(|| "(no line)".into())
+        };
+        let Some(n) = self.walk.node() else {
+            return Talk {
+                speaker: String::new(),
+                line: "(the conversation has ended: Esc to close)".into(),
+                choices: Vec::new(),
+                selected: 0,
+                hint: "Esc close".into(),
+            };
+        };
+        let options = self.walk.options_for(&self.class);
+        let show_wheel = self.wheel_visible();
+        let choices: Vec<String> = if show_wheel {
+            options
+                .iter()
+                .map(|o| {
+                    self.wheel_lines
+                        .get(&o.id)
+                        .cloned()
+                        .unwrap_or_else(|| viewer::talk::wheel_text(&line(o)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // A silent cinematic beat (such as an intro camera move or fade-in)
+        // has no spoken line and hides the subtitle strip.
+        let silent = n.line.is_none() && choices.is_empty();
+        let speaker = if silent {
+            String::new()
+        } else {
+            match n.speaker {
+                None => "You".to_string(),
+                Some(id) => self
+                    .speakers
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{id:016x}")),
+            }
+        };
+        let shown_line = if silent { String::new() } else { line(n) };
+        let hint = if !choices.is_empty() {
+            if choices.len() <= 9 {
+                format!(
+                    "1-{} / arrows / click choose   Enter pick   Esc close",
+                    choices.len()
+                )
+            } else {
+                "1-9 / arrows / click choose   Enter pick   Esc close".into()
+            }
+        } else if options.is_empty() {
+            "Space end   Esc close".into()
+        } else {
+            "Space skip   Esc close".into()
+        };
+        Talk {
+            speaker,
+            line: shown_line,
+            selected: self.selected.min(choices.len().saturating_sub(1)),
+            choices,
+            hint,
+        }
+    }
+}
+
+/// The wheel labels are real buttons: hovering moves the focus and a click
+/// picks the reply.
+pub fn talk_pointer(
+    mut game: ResMut<viewer::Game>,
+    choices: Query<(&Interaction, &TalkChoice), Changed<Interaction>>,
+    labels: Query<(&Interaction, &TalkChoice)>,
+    wheel: Query<&RelativeCursorPosition, With<WheelArea>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+) {
+    let Some(t) = &mut game.talk else { return };
+    if !t.wheel_visible() {
+        return;
+    }
+    let count = t.walk.options_for(&t.class).len();
+    let over_label = labels.iter().any(|(i, choice)| {
+        choice.0 < count && matches!(i, Interaction::Hovered | Interaction::Pressed)
+    });
+    for (interaction, choice) in &choices {
+        if !matches!(interaction, Interaction::Hovered | Interaction::Pressed) {
+            continue;
+        }
+        if choice.0 >= count {
+            continue;
+        }
+        t.selected = choice.0;
+        if *interaction == Interaction::Pressed && t.walk.pick_for(&t.class, choice.0) {
+            t.walk.skip_silent_routing(&t.class, t.female);
+            t.selected = 0;
+            break;
+        }
+    }
+    if over_label {
+        return;
+    }
+    // Clicking a wedge away from its label works too.
+    let Some(pointer) = wheel.single().ok().filter(|r| r.cursor_over()) else {
+        return;
+    };
+    let Some(normalized) = pointer.normalized else {
+        return;
+    };
+    let offset = [
+        normalized.x * WHEEL_BOX[0] - WHEEL_HUB[0],
+        normalized.y * WHEEL_BOX[1] - WHEEL_HUB[1],
+    ];
+    if let Some(i) = wheel_reply(offset, count) {
+        t.selected = i;
+        if mouse.just_pressed(MouseButton::Left) && t.walk.pick_for(&t.class, i) {
+            t.walk.skip_silent_routing(&t.class, t.female);
+            t.selected = 0;
+        }
+    }
+}
+
+/// Keep the HUD's proportions on any window shape. The layout is drawn for
+/// 1280×720; `UiScale` scales its pixels without touching its anchors.
+pub fn fit_ui(window: Query<&Window, With<PrimaryWindow>>, mut scale: ResMut<UiScale>) {
+    let Ok(window) = window.single() else { return };
+    let target = hud_scale(window.width(), window.height());
+    if (scale.0 - target).abs() > 0.001 {
+        scale.0 = target;
     }
 }

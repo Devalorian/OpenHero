@@ -34,6 +34,7 @@ quick=(
     --config profile.release.package.viewer_music.incremental=true
     --config profile.release.package.viewer_bodies.incremental=true
     --config profile.release.package.viewer_talk.incremental=true
+    --config profile.release.package.viewer_hud.incremental=true
     "$@"
 )
 

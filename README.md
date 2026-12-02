@@ -555,7 +555,8 @@ appearance. The record reader that will wear it at run time is still to come
 | `viewer_music` | area music: zone playlists, cutscene music cues and the quieter music during a conversation |
 | `viewer_bodies` | character bodies: dressing a unit from its appearance, idle and walking blends, aiming and head turns, cutscene gestures, lip sync, and the combat action clips, lightsaber blades and stowed weapons |
 | `viewer_talk` | conversations and cutscenes: opening a conversation, its lines and choices, voice audio, the cutscene stage, actors and camera, and putting everything back when it closes |
-| `openhero` | the `openhero` program: puts `viewer` and its plugin crates together, and still holds the systems not yet moved into a plugin crate |
+| `viewer_hud` | the HUD: the panels, the conversation wheel and the menus, drawn from one model each frame, and the UI scale for the window size |
+| `openhero` | the `openhero` program: puts `viewer` and its plugin crates together, reads input, runs the sim, moves the camera, builds areas and the HUD's model, and orders the systems of every crate |
 
 Some pieces are adapted from [kjk](https://github.com/kjk-engine/kjk) (MIT).
 
