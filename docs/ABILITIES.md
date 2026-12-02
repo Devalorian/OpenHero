@@ -101,8 +101,7 @@ type 91, and type 8 is weapon damage. `ActionKinds` holds those three
 defaults, and an experiment can replace them.
 - **Energy** is `energy_cost` (`ablEnergyCost`, `0x4000_0000_3d2e_421d`), out
 of 100. It is the Trooper's and the Smuggler's resource. An ability that
-costs both Force and energy reports the Force, because that is the number a
-Jedi's bar can pay.
+carries a Force cost and an energy cost both is reported with its Force cost.
 
 These are ours rather than the game's:
 
