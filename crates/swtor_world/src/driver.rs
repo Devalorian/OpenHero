@@ -32,6 +32,13 @@ pub const HARD_LANDING_SPEED: f32 = 9.0;
 /// How long a body stays in the combat stance after its last fight event,
 /// in seconds, before it puts its weapon away.
 pub const COMBAT_LINGER: f32 = 6.0;
+/// How long a body must be in the air without having jumped before it plays
+/// its fall, in seconds. A step down, or the capsule settling as an area
+/// loads, plays nothing.
+pub const FALL_GRACE: f32 = 0.2;
+/// How long a new body ignores the ground, in seconds. The capsule settles
+/// onto the floor while an area loads, and that drop is not a fall.
+pub const SETTLE: f32 = 1.0;
 /// The turn rate (radians a second) above which a standing body plays a
 /// turn-in-place clip.
 pub const TURN_IN_PLACE_RATE: f32 = 1.5;
@@ -254,9 +261,12 @@ fn smoothstep(t: f32) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Air {
     Grounded,
-    /// Off the ground, with the fastest fall seen so far.
+    /// Off the ground, with the fastest fall seen so far, the seconds spent
+    /// off it, and whether a jump or fall clip has started.
     Airborne {
         fastest_fall: f32,
+        time: f32,
+        shown: bool,
     },
 }
 
@@ -325,6 +335,8 @@ pub struct Driver {
     /// A seed for picking among death clips, so each body need not die the
     /// same way.
     seed: u32,
+    /// Seconds since the driver started.
+    age: f32,
 }
 
 impl Driver {
@@ -339,6 +351,7 @@ impl Driver {
             dead: false,
             calm: 0.0,
             seed,
+            age: 0.0,
         }
     }
 
@@ -473,8 +486,9 @@ impl Driver {
     /// Moves the driver on by `dt` seconds and returns the pose to draw.
     pub fn step(&mut self, dt: f32, motion: Motion, sets: &Sets, lengths: &dyn Lengths) -> Pose {
         let dt = dt.clamp(0.0, 0.25);
+        self.age += dt;
         if !self.dead {
-            self.step_air(motion, sets, lengths);
+            self.step_air(dt, motion, sets, lengths);
             self.step_turn(motion, sets, lengths);
             if matches!(self.stance, Stance::Combat(_)) {
                 self.calm += dt;
@@ -509,7 +523,7 @@ impl Driver {
         }
     }
 
-    fn step_air(&mut self, motion: Motion, sets: &Sets, lengths: &dyn Lengths) {
+    fn step_air(&mut self, dt: f32, motion: Motion, sets: &Sets, lengths: &dyn Lengths) {
         let clip = |role: Role| -> Option<ActionClip> {
             let name = sets.clip(self.stance, role)?;
             let mut a = ActionClip::once(name, lengths.length(name)?);
@@ -518,23 +532,52 @@ impl Driver {
             a.blend_out = Some(0.2);
             Some(a)
         };
+        if self.age < SETTLE {
+            self.air = if motion.grounded {
+                Air::Grounded
+            } else {
+                Air::Airborne {
+                    fastest_fall: 0.0,
+                    time: 0.0,
+                    shown: false,
+                }
+            };
+            return;
+        }
         match (self.air, motion.grounded) {
             (Air::Grounded, false) => {
                 let fall = (-motion.vertical_speed).max(0.0);
-                self.air = Air::Airborne { fastest_fall: fall };
-                // A jump starts going up; a walk off a ledge starts falling.
-                let role = if motion.vertical_speed > 0.5 {
-                    Role::JumpStart
-                } else {
-                    Role::Fall
+                // A jump starts going up and plays its take-off at once. A
+                // walk off a ledge waits out the grace before it falls.
+                let jumped = motion.vertical_speed > 0.5;
+                self.air = Air::Airborne {
+                    fastest_fall: fall,
+                    time: 0.0,
+                    shown: jumped,
                 };
-                if let Some(a) = clip(role) {
+                if jumped && let Some(a) = clip(Role::JumpStart) {
                     self.full = Some(Layer::new(&a));
                 }
             }
-            (Air::Airborne { fastest_fall }, false) => {
+            (
+                Air::Airborne {
+                    fastest_fall,
+                    time,
+                    shown,
+                },
+                false,
+            ) => {
                 let fall = fastest_fall.max(-motion.vertical_speed);
-                self.air = Air::Airborne { fastest_fall: fall };
+                let time = time + dt;
+                let shown = shown || time >= FALL_GRACE;
+                self.air = Air::Airborne {
+                    fastest_fall: fall,
+                    time,
+                    shown,
+                };
+                if !shown {
+                    return;
+                }
                 // After the take-off clip, hold the airborne loop.
                 let taking_off = self
                     .full
@@ -557,8 +600,18 @@ impl Driver {
                     }
                 }
             }
-            (Air::Airborne { fastest_fall }, true) => {
+            (
+                Air::Airborne {
+                    fastest_fall,
+                    shown,
+                    ..
+                },
+                true,
+            ) => {
                 self.air = Air::Grounded;
+                if !shown {
+                    return;
+                }
                 let role = if fastest_fall >= HARD_LANDING_SPEED {
                     Role::HardLand
                 } else if motion.moving {
@@ -666,6 +719,13 @@ mod tests {
         Sets::from_clips(&clips(), Weapon::Saber)
     }
 
+    /// A driver that has stood past its settling time.
+    fn settled(weapon: Weapon, s: &Sets) -> Driver {
+        let mut d = Driver::new(weapon, 0);
+        run(&mut d, SETTLE + 0.1, Motion::default(), s);
+        d
+    }
+
     fn run(d: &mut Driver, seconds: f32, motion: Motion, s: &Sets) -> Pose {
         let mut pose = d.step(0.0, motion, s, &lengths);
         let mut t = 0.0;
@@ -679,7 +739,7 @@ mod tests {
     #[test]
     fn a_jump_plays_take_off_air_and_landing() {
         let s = sets();
-        let mut d = Driver::new(Weapon::Saber, 0);
+        let mut d = settled(Weapon::Saber, &s);
         let up = Motion {
             grounded: false,
             vertical_speed: 4.0,
@@ -710,9 +770,39 @@ mod tests {
     }
 
     #[test]
-    fn a_long_fall_lands_hard_and_locks_movement() {
+    fn a_new_body_settling_onto_the_floor_plays_nothing() {
         let s = sets();
         let mut d = Driver::new(Weapon::Saber, 0);
+        let dropping = Motion {
+            grounded: false,
+            vertical_speed: -12.0,
+            ..Motion::default()
+        };
+        let pose = run(&mut d, SETTLE * 0.8, dropping, &s);
+        assert!(pose.full.is_none());
+        let pose = run(&mut d, 0.5, Motion::default(), &s);
+        assert!(pose.full.is_none() && !pose.locked);
+    }
+
+    #[test]
+    fn a_short_drop_plays_nothing() {
+        let s = sets();
+        let mut d = settled(Weapon::Saber, &s);
+        let settling = Motion {
+            grounded: false,
+            vertical_speed: -1.0,
+            ..Motion::default()
+        };
+        let pose = run(&mut d, FALL_GRACE * 0.5, settling, &s);
+        assert!(pose.full.is_none());
+        let pose = run(&mut d, 0.5, Motion::default(), &s);
+        assert!(pose.full.is_none() && pose.upper.is_none());
+    }
+
+    #[test]
+    fn a_long_fall_lands_hard_and_locks_movement() {
+        let s = sets();
+        let mut d = settled(Weapon::Saber, &s);
         let falling = Motion {
             grounded: false,
             vertical_speed: -12.0,
@@ -728,7 +818,7 @@ mod tests {
     #[test]
     fn landing_on_the_move_keeps_the_legs_running() {
         let s = sets();
-        let mut d = Driver::new(Weapon::Saber, 0);
+        let mut d = settled(Weapon::Saber, &s);
         run(
             &mut d,
             0.3,
@@ -755,7 +845,7 @@ mod tests {
     #[test]
     fn an_ability_draws_the_weapon_and_the_body_sheathes_it_later() {
         let s = sets();
-        let mut d = Driver::new(Weapon::Saber, 0);
+        let mut d = settled(Weapon::Saber, &s);
         d.request(Request::EnterCombat, &s, &lengths);
         let pose = run(&mut d, 0.1, Motion::default(), &s);
         assert_eq!(pose.stance, Stance::Combat(Weapon::Saber));
@@ -779,7 +869,7 @@ mod tests {
     #[test]
     fn a_layer_fades_in_and_out() {
         let s = sets();
-        let mut d = Driver::new(Weapon::Saber, 0);
+        let mut d = settled(Weapon::Saber, &s);
         let mut a = ActionClip::once("cb_test", 2.0);
         a.blend_in = Some(0.5);
         a.blend_out = Some(0.5);
@@ -796,7 +886,7 @@ mod tests {
     #[test]
     fn a_looping_cast_plays_until_it_is_stopped() {
         let s = sets();
-        let mut d = Driver::new(Weapon::Saber, 0);
+        let mut d = settled(Weapon::Saber, &s);
         let mut cast = ActionClip::once("cb_test_cast_loop", 1.0);
         cast.looped = true;
         d.request(Request::Action(cast), &s, &lengths);
@@ -811,7 +901,7 @@ mod tests {
     #[test]
     fn a_hit_plays_a_reaction_but_never_cuts_off_an_ability() {
         let s = sets();
-        let mut d = Driver::new(Weapon::Saber, 0);
+        let mut d = settled(Weapon::Saber, &s);
         d.request(Request::EnterCombat, &s, &lengths);
         run(&mut d, 2.0, Motion::default(), &s);
         d.request(Request::Hurt { crit: true }, &s, &lengths);
@@ -831,7 +921,7 @@ mod tests {
     #[test]
     fn a_death_plays_once_holds_and_ignores_the_rest() {
         let s = sets();
-        let mut d = Driver::new(Weapon::Saber, 0);
+        let mut d = settled(Weapon::Saber, &s);
         d.request(
             Request::Die {
                 on_back: true,
@@ -858,7 +948,7 @@ mod tests {
     #[test]
     fn a_standing_turn_plays_the_turn_clip() {
         let s = sets();
-        let mut d = Driver::new(Weapon::Saber, 0);
+        let mut d = settled(Weapon::Saber, &s);
         let turning = Motion {
             turn_rate: 3.0,
             ..Motion::default()
@@ -878,7 +968,7 @@ mod tests {
     #[test]
     fn a_knockdown_gets_back_up() {
         let s = sets();
-        let mut d = Driver::new(Weapon::Saber, 0);
+        let mut d = settled(Weapon::Saber, &s);
         d.request(Request::KnockDown { on_back: true }, &s, &lengths);
         let pose = run(&mut d, 0.5, Motion::default(), &s);
         assert_eq!(pose.full.unwrap().clip, "dg_knockdown");

@@ -86,6 +86,8 @@ use play::rotation::{Priority, ability};
 use play::targeting::{self, Candidate, Soft};
 use play::{AbilityId, Aim, EntityId, Intent};
 use sim::{Defence, Event, Refusal, World};
+
+mod driven;
 use swtor_prep::combat::Refused;
 use swtor_world::occlusion::{Box3, Occluder, Occlusion, Sight, View};
 use viewer::options::{KEYBOARD, Menu, Nav, Outcome, PAD, SubtitleStyle, bound};
@@ -192,6 +194,9 @@ fn main() {
     .insert_resource(new_game(shot.is_some()))
     .insert_resource(LookPreview::from_env())
     .init_resource::<Walk>()
+    .init_resource::<driven::ClipBank>()
+    .init_resource::<driven::Asks>()
+    .init_resource::<driven::PlayerLocked>()
     .init_resource::<ClipClock>()
     .init_resource::<AreaStages>()
     .init_resource::<GestureCache>()
@@ -227,6 +232,7 @@ fn main() {
             cursor,
             spin,
             animate_bodies,
+            attach_drivers,
             animate_skinned_bodies,
             speak,
             step_music,
@@ -4611,6 +4617,36 @@ fn finish_local_pose(
     }
 }
 
+/// Gives each humanoid body that fights (it carries a sim id) its animation
+/// driver. `OPENHERO_DRIVER=0` turns the driver off.
+fn attach_drivers(
+    mut commands: Commands,
+    area: Option<Res<AreaMaterials>>,
+    mut bank: ResMut<driven::ClipBank>,
+    bodies: Query<(Entity, &SkinnedBody, &Body), Without<driven::Driven>>,
+) {
+    let Some(area) = area else {
+        return;
+    };
+    if std::env::var("OPENHERO_DRIVER").is_ok_and(|v| v == "0") {
+        return;
+    }
+    for (entity, body, sim) in &bodies {
+        // Humanoid folders end in `new` (`bfnnew`); creatures have no
+        // weapon stances to drive yet.
+        if !body.set.folder.ends_with("new") {
+            continue;
+        }
+        let weapon = driven::weapon_of(
+            !body.melee_pieces.is_empty(),
+            !body.ranged_pieces.is_empty(),
+        );
+        let driver = driven::Driven::new(&mut bank, &area.install, &body.set, weapon, sim.0.0);
+        commands.entity(entity).insert(driver);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn animate_skinned_bodies(
     time: Res<Time>,
     game: Res<Game>,
@@ -4624,9 +4660,16 @@ fn animate_skinned_bodies(
         &Visibility,
         &Transform,
         &GlobalTransform,
+        Option<&mut driven::Driven>,
     )>,
     mut transforms: Query<&mut Transform, Without<SkinnedBody>>,
+    area: Option<Res<AreaMaterials>>,
+    mut bank: ResMut<driven::ClipBank>,
+    mut asks: ResMut<driven::Asks>,
+    mut locked: ResMut<driven::PlayerLocked>,
+    walk: Res<Walk>,
 ) {
+    let asked: Vec<(EntityId, driven::Ask)> = std::mem::take(&mut asks.0);
     if bodies.is_empty() {
         return;
     }
@@ -4635,7 +4678,7 @@ fn animate_skinned_bodies(
     let mut actor_positions: std::collections::HashMap<Entity, Vec3> =
         std::collections::HashMap::new();
     let mut player_entity: Option<Entity> = None;
-    for (entity, _, sim, visibility, transform, _) in bodies.iter() {
+    for (entity, _, sim, visibility, transform, _, _) in bodies.iter() {
         if matches!(*visibility, Visibility::Hidden) {
             continue;
         }
@@ -4667,7 +4710,7 @@ fn animate_skinned_bodies(
         Vec<Transform>,
         Vec<fmt_swtor::gr2::Mat4>,
     )> = Vec::new();
-    for (entity, mut body, sim, visibility, transform, global) in &mut bodies {
+    for (entity, mut body, sim, visibility, transform, global, mut driven) in &mut bodies {
         // A hidden test body waits its turn; posing it would only cost time.
         if matches!(*visibility, Visibility::Hidden) {
             continue;
@@ -4719,7 +4762,47 @@ fn animate_skinned_bodies(
         body.look_at_yaw += (want_yaw - body.look_at_yaw) * look_k;
         body.look_at_pitch += (want_pitch - body.look_at_pitch) * look_k;
         let has_look_at = body.look_at_yaw.abs() > 1e-4 || body.look_at_pitch.abs() > 1e-4;
-        let set = body.set.clone();
+        // The driver picks the movement set for its stance, and its layers
+        // play over the movement below. Conversations keep the plain set.
+        let install = area.as_deref().map(|a| &a.install);
+        let mut set = body.set.clone();
+        if let (Some(d), Some(install)) = (driven.as_deref_mut(), install)
+            && !in_cutscene
+        {
+            let id = sim.map(|b| b.0);
+            for (who, ask) in &asked {
+                if Some(*who) == id {
+                    d.ask(*ask, &mut bank, install, &body.set);
+                }
+            }
+            let alive = id
+                .and_then(|id| game.world.unit(id))
+                .is_some_and(|u| u.alive());
+            if d.driver.dead() && alive {
+                d.revive(&mut bank, install, &body.set);
+            }
+            let motion = if player {
+                swtor_world::driver::Motion {
+                    moving: game.movement != (0.0, 0.0),
+                    running: game.sprinting,
+                    grounded: walk.collision.is_empty() || walk.motion.grounded,
+                    vertical_speed: if walk.collision.is_empty() {
+                        0.0
+                    } else {
+                        walk.motion.velocity_y
+                    },
+                    turn_rate: 0.0,
+                }
+            } else {
+                swtor_world::driver::Motion::default()
+            };
+            let facing = player.then_some(game.facing);
+            set = d.step(dt, motion, facing, &mut bank, install, &body.set);
+            if player {
+                locked.0 = d.pose.as_ref().is_some_and(|p| p.locked);
+            }
+        }
+        let driving = driven.is_some() && install.is_some() && !in_cutscene;
         let length: f32 = GAITS
             .iter()
             .zip(&body.weights)
@@ -4744,56 +4827,61 @@ fn animate_skinned_bodies(
             let t = t.min(clip.length.max(0.0));
             viewer::model::sample_local(&set.skeleton, clip, bone_map, t)
         };
-        let (gesture_places, gesture_world) = if body.cutscene_anim.is_active() || has_look_at {
-            let mut base = pose_blended_local(&set, &weights, body.phase);
-            // Layer any cutscene standing/sitting posture over the base in local bone space.
-            if let Some(posture) = &body.cutscene_anim.posture {
-                let p_local = sample_clip(&posture.clip, &posture.bone_map, posture.time);
-                viewer::blend::blend_local_masked(&mut base, &p_local, posture.weight, None);
-            }
-            // Crossfade directly from outgoing gesture into incoming gesture
-            // in local bone space so consecutive gestures never snap through idle
-            // or shrink limbs mid-swing.
-            match (&body.cutscene_anim.outgoing, &body.cutscene_anim.gesture) {
-                (Some(out), Some(inc)) => {
-                    let w_out = out.weight.clamp(0.0, 1.0);
-                    let w_in = inc.weight.clamp(0.0, 1.0);
-                    let total = w_out + w_in;
-                    if total > 1e-4 {
-                        let mut combined = sample_clip(&out.clip, &out.bone_map, out.time);
-                        let inc_local = sample_clip(&inc.clip, &inc.bone_map, inc.time);
-                        viewer::blend::blend_local_masked(
-                            &mut combined,
-                            &inc_local,
-                            w_in / total,
-                            None,
-                        );
-                        viewer::blend::blend_local_masked(
-                            &mut base,
-                            &combined,
-                            total.min(1.0),
-                            None,
-                        );
+        let (gesture_places, gesture_world) =
+            if body.cutscene_anim.is_active() || has_look_at || driving {
+                let mut base = pose_blended_local(&set, &weights, body.phase);
+                // Layer any cutscene standing/sitting posture over the base in local bone space.
+                if let Some(posture) = &body.cutscene_anim.posture {
+                    let p_local = sample_clip(&posture.clip, &posture.bone_map, posture.time);
+                    viewer::blend::blend_local_masked(&mut base, &p_local, posture.weight, None);
+                }
+                // Crossfade directly from outgoing gesture into incoming gesture
+                // in local bone space so consecutive gestures never snap through idle
+                // or shrink limbs mid-swing.
+                match (&body.cutscene_anim.outgoing, &body.cutscene_anim.gesture) {
+                    (Some(out), Some(inc)) => {
+                        let w_out = out.weight.clamp(0.0, 1.0);
+                        let w_in = inc.weight.clamp(0.0, 1.0);
+                        let total = w_out + w_in;
+                        if total > 1e-4 {
+                            let mut combined = sample_clip(&out.clip, &out.bone_map, out.time);
+                            let inc_local = sample_clip(&inc.clip, &inc.bone_map, inc.time);
+                            viewer::blend::blend_local_masked(
+                                &mut combined,
+                                &inc_local,
+                                w_in / total,
+                                None,
+                            );
+                            viewer::blend::blend_local_masked(
+                                &mut base,
+                                &combined,
+                                total.min(1.0),
+                                None,
+                            );
+                        }
                     }
+                    (Some(out), None) => {
+                        let out_local = sample_clip(&out.clip, &out.bone_map, out.time);
+                        viewer::blend::blend_local_masked(&mut base, &out_local, out.weight, None);
+                    }
+                    (None, Some(inc)) => {
+                        let inc_local = sample_clip(&inc.clip, &inc.bone_map, inc.time);
+                        viewer::blend::blend_local_masked(&mut base, &inc_local, inc.weight, None);
+                    }
+                    (None, None) => {}
                 }
-                (Some(out), None) => {
-                    let out_local = sample_clip(&out.clip, &out.bone_map, out.time);
-                    viewer::blend::blend_local_masked(&mut base, &out_local, out.weight, None);
+                if driving && let (Some(d), Some(install)) = (driven.as_deref_mut(), install) {
+                    d.apply(&mut base, &mut bank, install, &set);
                 }
-                (None, Some(inc)) => {
-                    let inc_local = sample_clip(&inc.clip, &inc.bone_map, inc.time);
-                    viewer::blend::blend_local_masked(&mut base, &inc_local, inc.weight, None);
-                }
-                (None, None) => {}
-            }
-            body.cutscene_anim.finish_pose(&mut base);
-            let look = has_look_at.then_some((body.look_at_yaw, body.look_at_pitch));
-            let (places, world) = finish_local_pose(&set.skeleton, base, body.aim, look, face_keys);
-            (Some(places), Some(world))
-        } else {
-            body.cutscene_anim.last_pose = None;
-            (None, None)
-        };
+                body.cutscene_anim.finish_pose(&mut base);
+                let look = has_look_at.then_some((body.look_at_yaw, body.look_at_pitch));
+                let (places, world) =
+                    finish_local_pose(&set.skeleton, base, body.aim, look, face_keys);
+                (Some(places), Some(world))
+            } else {
+                body.cutscene_anim.last_pose = None;
+                (None, None)
+            };
         let (places_ref, world_ref): (&[Transform], &[fmt_swtor::gr2::Mat4]) =
             if let (Some(places), Some(world)) = (&gesture_places, &gesture_world) {
                 (places.as_slice(), world.as_slice())
@@ -8521,6 +8609,8 @@ fn step(
     mut walk: ResMut<Walk>,
     time: Res<Time<Fixed>>,
     pending: Option<Res<PendingAreaBuild>>,
+    mut asks: ResMut<driven::Asks>,
+    locked: Res<driven::PlayerLocked>,
 ) {
     if pending.is_some() {
         return;
@@ -8536,7 +8626,8 @@ fn step(
         fire(g, p);
     }
     let mut intents: Vec<(EntityId, Intent)> = g.queued.drain(..).map(|i| (PLAYER, i)).collect();
-    if g.movement != (0.0, 0.0) {
+    // A full-body attack, a hard landing or a death holds the player still.
+    if g.movement != (0.0, 0.0) && !locked.0 {
         intents.push((
             PLAYER,
             Intent::Move {
@@ -8610,6 +8701,7 @@ fn step(
         }
     }
     let now = g.world.now;
+    driven::asks_from_events(&g.world.events, &mut asks);
     for e in g.world.events.clone() {
         let line = match e {
             Event::Used { ability, .. } => format!("used {}", name_of(ability)),
@@ -9693,6 +9785,21 @@ fn scripted(
                 std::f32::consts::FRAC_1_SQRT_2,
             )
         };
+    }
+    // `OPENHERO_SHOT_JUMP=<frame>`: jump on that frame, so a still or a
+    // sequence shows the driver's take-off, air and landing clips.
+    if let Some(at) = std::env::var("OPENHERO_SHOT_JUMP")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        && shot.frame == at
+    {
+        act(
+            g,
+            &Frame {
+                pressed: vec![Action::Jump],
+                ..default()
+            },
+        );
     }
     // `OPENHERO_SHOT_MENU=1`: show the options screen, cursor on a binding.
     if shot.frame == 410 && std::env::var("OPENHERO_SHOT_MENU").is_ok_and(|v| v == "1") {
