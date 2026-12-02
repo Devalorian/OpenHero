@@ -15,6 +15,9 @@ pub enum Row {
     Style,
     /// The player body to show, among the test models the viewer built.
     PlayerModel,
+    /// Opens the character creator, where the player makes their own
+    /// character's face and body.
+    CharacterCreator,
     /// Restart in the bounty hunter's ship interior (a test scene).
     TestArea,
     MouseSpeed,
@@ -38,6 +41,7 @@ pub enum Row {
 pub const ROWS: &[Row] = &[
     Row::Style,
     Row::PlayerModel,
+    Row::CharacterCreator,
     Row::TestArea,
     Row::MouseSpeed,
     Row::StickSpeed,
@@ -208,6 +212,9 @@ pub enum Outcome {
     PlayerChanged,
     /// The test area was chosen: the viewer restarts in it.
     AreaChanged,
+    /// The character creator was chosen: the viewer closes this screen
+    /// and opens the creator.
+    OpenCreator,
 }
 
 fn step(v: &mut f32, by: f32, lo: f32, hi: f32) {
@@ -306,6 +313,10 @@ impl Menu {
                     self.note = "No test player models are loaded (they need an area).".into();
                 }
                 Row::TestArea => return Outcome::AreaChanged,
+                Row::CharacterCreator => {
+                    self.open = false;
+                    return Outcome::OpenCreator;
+                }
                 Row::Reset => {
                     let (keys, pad) = defaults(self.action_style);
                     profiles[KEYBOARD] = keys;
@@ -371,6 +382,7 @@ impl Menu {
                         .get(self.player)
                         .map_or("(none loaded)", String::as_str)
                 ),
+                Row::CharacterCreator => "Character creator      (Enter opens it)".into(),
                 Row::TestArea => "Test area              < Bounty Hunter ship (restart) >".into(),
                 Row::MouseSpeed => format!(
                     "Mouse sensitivity      < {:.1} >",
@@ -685,6 +697,22 @@ mod tests {
         // (the area's placeholder) can be replaced by the first one.
         assert_eq!(m.nav(Nav::Select, &mut p), Outcome::PlayerChanged);
         assert_eq!(m.player, 2);
+    }
+
+    #[test]
+    fn choosing_the_character_creator_closes_the_menu_and_asks_for_it() {
+        let mut menu = Menu {
+            open: true,
+            ..Menu::default()
+        };
+        menu.cursor = ROWS
+            .iter()
+            .position(|r| *r == Row::CharacterCreator)
+            .unwrap();
+        let mut profiles = profiles();
+        assert_eq!(menu.nav(Nav::Left, &mut profiles), Outcome::Stay);
+        assert_eq!(menu.nav(Nav::Select, &mut profiles), Outcome::OpenCreator);
+        assert!(!menu.open);
     }
 
     #[test]
