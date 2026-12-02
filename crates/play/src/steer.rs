@@ -29,6 +29,10 @@ pub struct Rates {
     pub turn: f32,
     /// The share of the run speed kept while moving backward.
     pub backpedal: f32,
+    /// How fast the camera swings back behind a character that moves
+    /// forward or sideways, as a rate a second (0 leaves the camera alone).
+    /// Each second closes this share of the gap, eased.
+    pub follow: f32,
 }
 
 /// What the keys do this frame.
@@ -71,6 +75,13 @@ pub fn steer(
     }
     let side = side.clamp(-1.0, 1.0);
     let forward = keys.forward.clamp(-1.0, 1.0);
+    // Running without a mouse button held swings the camera back behind
+    // the character. A backpedal leaves it, so the player can watch what
+    // they back away from.
+    if !mouse_steer && rates.follow > 0.0 && forward >= 0.0 && (forward != 0.0 || side != 0.0) {
+        let k = 1.0 - (-rates.follow * dt).exp();
+        camera_yaw += wrap(facing - camera_yaw) * k;
+    }
     let movement = local_move(side, forward, rates.backpedal);
     let (s, c) = facing.sin_cos();
     let world = (
@@ -110,6 +121,7 @@ mod tests {
     const RATES: Rates = Rates {
         turn: PI,
         backpedal: 0.6,
+        follow: 0.0,
     };
 
     fn near(a: f32, b: f32) -> bool {
@@ -151,6 +163,32 @@ mod tests {
         // The character turns to the camera (+x), then strafes right (-y).
         assert!(near(s.facing, FRAC_PI_2));
         assert!(near(s.movement.0, 0.0) && near(s.movement.1, -1.0));
+    }
+
+    #[test]
+    fn running_swings_the_camera_behind_but_a_backpedal_does_not() {
+        let rates = Rates {
+            follow: 3.0,
+            ..RATES
+        };
+        let run = Keys {
+            forward: 1.0,
+            ..Keys::default()
+        };
+        let mut yaw = FRAC_PI_2;
+        for _ in 0..120 {
+            yaw = steer(run, false, 0.0, yaw, rates, 1.0 / 60.0).camera_yaw;
+        }
+        assert!(wrap(yaw).abs() < 0.01, "camera at {yaw}");
+        let back = Keys {
+            forward: -1.0,
+            ..Keys::default()
+        };
+        let s = steer(back, false, 0.0, FRAC_PI_2, rates, 0.5);
+        assert!(near(s.camera_yaw, FRAC_PI_2));
+        // Standing still leaves the camera where the player put it.
+        let s = steer(Keys::default(), false, 0.0, FRAC_PI_2, rates, 0.5);
+        assert!(near(s.camera_yaw, FRAC_PI_2));
     }
 
     #[test]

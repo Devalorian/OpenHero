@@ -137,6 +137,10 @@ crate::tunables! {
         /// How much faster the run clip plays at Sprint speed, from 0 (the
         /// clip's own pace) to 1 (as much faster as the player moves).
         sprint_clip_speedup: f32 = 1.0,
+        /// How fast the classic camera swings back behind a running
+        /// character, as a rate a second. 0 leaves the camera where the
+        /// player put it.
+        camera_follow_rate: f32 = 2.0,
     }
 }
 

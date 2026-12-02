@@ -227,7 +227,9 @@ clip never plays on a rifle. `tor plays <ability>` lists an ability's actions
 and what each one asks for, and `tor clips --list <text>` searches the clip
 names.
 
-An ability whose clip comes in parts plays them in a row. Saber Throw plays
+An ability whose clip comes in parts plays them in a row. For a channel,
+the middle part repeats for as long as the channel lasts, and a channel
+that breaks early skips straight to its end part. Saber Throw plays
 its start, loop and end clips, and Blade Barrage its start, middle and end.
 A basic swing or shot picks one of its numbered variants at random each
 time, and never the one it played last. The game holds 8 basic saber
@@ -310,6 +312,12 @@ backpedal at the same slower pace. The turn rate, the backpedal share, the
 Sprint share and the clip speed-up are settings in
 `data/tuning/movement.txt`, which the viewer reads again when it changes.
 The turn rate is a guess until the game's own rate is found.
+
+While the character runs forward or sideways without a mouse button held,
+the classic camera swings back behind it. At the default rate of 2 a second
+it closes about 86% of the gap in one second. A backpedal leaves the camera
+where it is, so the player can watch what they back away from. Setting
+`camera_follow_rate` to 0 turns the swing off.
 
 The chest turns on top of the movement. It aims at the action camera's soft
 target, or at the classic camera's tab target, and otherwise follows the

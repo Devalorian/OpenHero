@@ -1014,6 +1014,12 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
                         println!("ability clips {name} ({weapon}): {}", names.join(", "));
                     }
                     viewer_bodies::driven::set_ability_clips(def.id, clips);
+                    if let Some(swtor_prep::combat::Activation::Channel { interval, ticks }) = def.activation {
+                        viewer_bodies::driven::set_ability_channel(
+                            def.id,
+                            (interval as f32 * ticks.max(1) as f32) / 1000.0,
+                        );
+                    }
                 }
             }
         }
@@ -3940,6 +3946,7 @@ fn steer(g: &mut Game, f: &Frame, dt: f32) {
     let rates = Rates {
         turn: tuned.keyboard_turn_degrees.to_radians(),
         backpedal: tuned.backpedal_share,
+        follow: tuned.camera_follow_rate,
     };
     g.steered = false;
     g.turn_rate = 0.0;

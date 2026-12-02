@@ -20,3 +20,9 @@ sprint_share 1.35
 # How much faster the run clip plays at Sprint speed, from 0 (the clip's
 # own pace) to 1 (as much faster as the player moves).
 sprint_clip_speedup 1.0
+
+# How fast the classic camera swings back behind a character that runs
+# forward or sideways without a mouse button held, as a rate a second. At 2
+# the camera closes about 86% of the gap in one second. 0 leaves the camera
+# where the player put it. A backpedal never swings it.
+camera_follow_rate 2.0

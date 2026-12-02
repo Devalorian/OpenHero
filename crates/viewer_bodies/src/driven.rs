@@ -137,6 +137,8 @@ pub enum Ask {
     Die,
     /// The body is in a fight.
     Fight,
+    /// The body's cast or channel broke off.
+    Stop,
 }
 
 /// How long after the button press a blow lands, in seconds. The target's
@@ -258,6 +260,43 @@ type AbilityClips = Vec<(String, bool)>;
 type ClipTable = HashMap<play::AbilityId, AbilityClips>;
 
 static ABILITY_CLIPS: std::sync::Mutex<Option<ClipTable>> = std::sync::Mutex::new(None);
+
+/// How long each channelled ability runs, in seconds, so the middle part of
+/// its clip repeats for as long as the channel lasts.
+static ABILITY_CHANNELS: std::sync::Mutex<Option<HashMap<play::AbilityId, f32>>> =
+    std::sync::Mutex::new(None);
+
+/// Records how long a channelled ability runs, in seconds.
+pub fn set_ability_channel(id: play::AbilityId, seconds: f32) {
+    if let Ok(mut map) = ABILITY_CHANNELS.lock() {
+        map.get_or_insert_with(Default::default).insert(id, seconds);
+    }
+}
+
+fn ability_channel(id: play::AbilityId) -> Option<f32> {
+    ABILITY_CHANNELS
+        .lock()
+        .ok()
+        .and_then(|map| map.as_ref().and_then(|m| m.get(&id).copied()))
+}
+
+/// A clip's later parts, with the middle part repeated so the whole set
+/// lasts about `channel` seconds (always at least once). `first` is the
+/// length of the first part.
+pub fn fill_channel(
+    first: f32,
+    parts: Vec<(String, f32)>,
+    channel: Option<f32>,
+) -> Vec<(String, f32)> {
+    let (Some(seconds), [middle, end]) = (channel, &parts[..]) else {
+        return parts;
+    };
+    let room = seconds - first - end.1;
+    let repeats = ((room / middle.1.max(0.05)).round() as usize).clamp(1, 40);
+    let mut out = vec![middle.clone(); repeats];
+    out.push(end.clone());
+    out
+}
 
 /// Records the clips an ability's scripts ask for (see [`ABILITY_CLIPS`]).
 pub fn set_ability_clips(id: play::AbilityId, clips: Vec<(String, bool)>) {
@@ -438,6 +477,16 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_repeats_its_middle_part() {
+        let parts = vec![("mid".to_string(), 0.5), ("end".to_string(), 0.5)];
+        let filled = fill_channel(0.5, parts.clone(), Some(3.0));
+        assert_eq!(filled.len(), 5);
+        assert_eq!(filled.last().unwrap().0, "end");
+        assert_eq!(fill_channel(0.5, parts.clone(), None), parts);
+        assert_eq!(fill_channel(0.5, parts, Some(0.2)).len(), 2);
+    }
+
+    #[test]
     fn only_plain_swings_and_shots_have_variants() {
         assert_eq!(variant_family("cb_saber_attack_right_3"), Some("cb_saber_attack_right_"));
         assert_eq!(variant_family("cb_rifle_fire_1"), Some("cb_rifle_fire_"));
@@ -545,6 +594,7 @@ impl Driven {
         let mut lengths = |name: &str| bank.length(install, &folder, &skeleton, name);
         let request = match ask {
             Ask::Fight => Request::EnterCombat,
+            Ask::Stop => Request::StopAction,
             Ask::Hurt { crit } => Request::Hurt { crit },
             Ask::Die => Request::Die {
                 on_back: self.seed.is_multiple_of(2),
@@ -566,10 +616,13 @@ impl Driven {
                 let mut clip = ActionClip::once(&name, length);
                 clip.full_body = full_body;
                 clip.locked = full_body;
-                clip.then = later_parts(&name)
+                let parts: Vec<(String, f32)> = later_parts(&name)
                     .into_iter()
                     .filter_map(|part| part.into_iter().find_map(|n| lengths(&n).map(|l| (n, l))))
                     .collect();
+                let channel = ability_channel(id);
+                clip.channel = channel.is_some() && !parts.is_empty();
+                clip.then = fill_channel(length, parts, channel);
                 Request::Action(clip)
             }
             Ask::Ability(id) => {
@@ -849,6 +902,7 @@ pub fn asks_from_events(events: &[sim::Event], asks: &mut Asks) {
                 asks.0.push((on, Ask::Fight, 0.0));
             }
             Event::Died { who } => asks.0.push((who, Ask::Die, HIT_DELAY)),
+            Event::CastBroken { by, .. } => asks.0.push((by, Ask::Stop, 0.0)),
             _ => {}
         }
     }
