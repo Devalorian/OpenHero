@@ -1184,7 +1184,9 @@ fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
     let mut ordered: Vec<&(sim::AbilityDef, String)> = kit
         .abilities
         .iter()
-        .filter(|(d, _)| kit.bar.contains(&d.id) && d.interrupts == 0)
+        // The one-button rotation leaves the interrupt and the defensive
+        // cooldowns to the player, as SWTOR's own helper does.
+        .filter(|(d, _)| kit.bar.contains(&d.id) && d.interrupts == 0 && d.guard.is_none())
         .collect();
     ordered.sort_by_key(|(d, _)| std::cmp::Reverse(d.damage));
     let mut text = format!("discipline {discipline}\n");
@@ -4279,6 +4281,16 @@ fn step(
                 ..
             } => format!(
                 "#{} STUNNED by {} for {:.1} s",
+                who.0,
+                name_of(ability),
+                until.saturating_sub(now) as f32 / 1000.0
+            ),
+            Event::Guarded {
+                who,
+                ability,
+                until,
+            } => format!(
+                "#{} raised {} for {:.1} s",
                 who.0,
                 name_of(ability),
                 until.saturating_sub(now) as f32 / 1000.0

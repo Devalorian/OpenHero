@@ -127,6 +127,22 @@ pub struct AbilityDef {
     pub stun: Ms,
     /// Slows the target to this percentage of its speed for this many ms.
     pub slow: Option<(u32, Ms)>,
+    /// A guard it puts on its user when used (a defensive cooldown such as
+    /// Saber Ward or Reactive Shield).
+    pub guard: Option<Guard>,
+}
+
+/// A defensive buff on its user: more defence and less damage taken, for a
+/// time. All three numbers are per mille.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Guard {
+    pub ms: Ms,
+    /// Added to the chance to avoid a weapon attack.
+    pub defence: i32,
+    /// Weapon damage taken is cut by this much.
+    pub weapon_cut: i32,
+    /// Force and tech damage taken is cut by this much.
+    pub force_cut: i32,
 }
 
 impl AbilityDef {
@@ -150,6 +166,7 @@ impl AbilityDef {
             interrupts: 0,
             stun: 0,
             slow: None,
+            guard: None,
         }
     }
 
@@ -187,6 +204,8 @@ pub struct Unit {
     pub stunned_until: Ms,
     /// A slow: the percentage of normal speed, and when it ends.
     pub slowed: (u32, Ms),
+    /// A guard on the unit, and when it ends.
+    pub guarded: Option<(Guard, Ms)>,
     /// How an enemy decides what to do (`ai`); `None` for players.
     pub brain: Option<ai::Brain>,
     /// Accuracy, defence, criticals, shields, armour (`resolve`).
@@ -211,6 +230,7 @@ impl Unit {
             staggerable: true,
             stunned_until: 0,
             slowed: (100, 0),
+            guarded: None,
             brain: None,
             stats: if hostile {
                 Stats::STANDARD_ENEMY
@@ -346,6 +366,12 @@ pub enum Event {
         by: EntityId,
         ability: AbilityId,
         percent: u32,
+        until: Ms,
+    },
+    /// A unit raised a guard (a defensive cooldown) on itself.
+    Guarded {
+        who: EntityId,
+        ability: AbilityId,
         until: Ms,
     },
 }
@@ -621,7 +647,15 @@ impl World {
                 Aim::Target(t) => Some(t),
                 _ => self.unit(who).and_then(|u| u.target),
             };
-            let t = t.ok_or(Refusal::NoTarget)?;
+            // As in SWTOR, a heal with no friendly target heals its caster:
+            // with an enemy or nothing targeted, it goes to the caster.
+            let me = self.unit(who);
+            let t = t
+                .filter(|t| {
+                    self.unit(*t)
+                        .is_some_and(|u| u.alive() && me.is_some_and(|me| !me.opposes(u)))
+                })
+                .unwrap_or(who);
             return self.check(who, ability, Some(t)).map(|_| Some(t));
         }
         // Aiming along a direction is the action style's; SWTOR always
@@ -722,6 +756,17 @@ impl World {
             ability,
             at: now,
         });
+        if let Some(g) = def.guard
+            && let Some(u) = self.unit_mut(who)
+        {
+            let until = now + g.ms;
+            u.guarded = Some((g, until));
+            self.events.push(Event::Guarded {
+                who,
+                ability,
+                until,
+            });
+        }
         if def.activation.is_none() {
             self.land(who, &def, target);
         }
@@ -796,7 +841,15 @@ impl World {
             periodic: false,
         };
         let attacker = self.unit(by).map_or(Stats::PLAYER, |u| u.stats);
-        let target = self.unit(t).unwrap().stats;
+        let guard = self
+            .unit(t)
+            .and_then(|u| u.guarded)
+            .filter(|(_, until)| now < *until)
+            .map(|(g, _)| g);
+        let mut target = self.unit(t).unwrap().stats;
+        if let Some(g) = guard {
+            target.defence += g.defence;
+        }
         let (mut amount, critical, shielded) =
             match resolve::resolve(strike, &attacker, &target, &mut self.rng) {
                 Outcome::Defended => {
@@ -821,6 +874,15 @@ impl World {
                     shielded,
                 } => (amount, critical, shielded),
             };
+        // A guard cuts what gets through.
+        if let Some(g) = guard {
+            let cut = if def.attack.is_weapon() {
+                g.weapon_cut
+            } else {
+                g.force_cut
+            };
+            amount = amount * i64::from(1_000 - cut.clamp(0, 1_000)) / 1_000;
+        }
         // Then the action style's block, if on.
         let blocked = self.unit(t).unwrap().blocking && def.defence != Defence::Unblockable;
         if blocked {
@@ -973,6 +1035,9 @@ impl World {
             eat(u.staggered_until as i64);
             eat(u.stunned_until as i64);
             eat(i64::from(u.slowed.0) ^ (u.slowed.1 as i64));
+            eat(u.guarded.map_or(-1, |(g, until)| {
+                (until as i64) ^ i64::from(g.defence) ^ (i64::from(g.weapon_cut) << 16)
+            }));
             eat(u.target.map_or(-1, |t| t.0 as i64));
         }
         for b in &self.buffs.running {

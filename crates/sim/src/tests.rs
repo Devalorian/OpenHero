@@ -719,15 +719,51 @@ fn a_heal_reaches_an_ally_but_not_an_enemy() {
     w.step(&[(ME, aim(ally))]);
     assert_eq!(w.unit(ally).unwrap().hp, 45_000);
     run(&mut w, GCD);
+    // Aimed at an enemy, it heals the caster instead, as in SWTOR.
+    w.unit_mut(ME).unwrap().hp = 90_000;
     w.step(&[(ME, aim(FOE))]);
-    assert!(matches!(
-        w.events[0],
-        Event::Refused {
-            why: Refusal::NoTarget,
-            ..
-        }
-    ));
+    assert!(
+        w.events
+            .iter()
+            .any(|e| matches!(e, Event::Healed { on, .. } if *on == ME))
+    );
+    assert_eq!(w.unit(ME).unwrap().hp, 95_000);
     assert_eq!(w.unit(FOE).unwrap().hp, 50_000);
+}
+
+#[test]
+fn a_guard_adds_defence_and_cuts_damage_until_it_ends() {
+    let mut w = world();
+    let mut ward = AbilityDef::instant(ability("t.ward"), 0, 0);
+    ward.on_gcd = false;
+    ward.guard = Some(Guard {
+        ms: 5_000,
+        defence: 0,
+        weapon_cut: 250,
+        force_cut: 0,
+    });
+    w.abilities.push(ward);
+    let events = use_(&mut w, "t.ward");
+    assert!(events.iter().any(|e| matches!(e, Event::Guarded { who, .. } if *who == ME)));
+    // The foe's strike lands for 75% while the guard lasts.
+    let hit = |w: &mut World| {
+        let before = w.unit(ME).unwrap().hp;
+        w.unit_mut(FOE).unwrap().target = Some(ME);
+        w.step(&[(
+            FOE,
+            Intent::Use {
+                ability: ability("t.builder"),
+                aim: Aim::Target(ME),
+            },
+        )]);
+        before - w.unit(ME).unwrap().hp
+    };
+    run(&mut w, GCD);
+    let guarded = hit(&mut w);
+    run(&mut w, 5_000);
+    let open = hit(&mut w);
+    assert!(open > 0);
+    assert_eq!(guarded, open * 3 / 4);
 }
 
 #[test]

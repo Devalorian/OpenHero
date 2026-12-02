@@ -48,9 +48,53 @@ pub struct Ability {
     pub controls: Controls,
 }
 
+/// What a self buff does while it lasts, from its effects' stat modifiers
+/// and damage absorb, as swtor-dx12-emu reads them (`SelfAbilityRules.kt`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Guard {
+    /// How long it lasts, in milliseconds.
+    pub ms: u32,
+    /// Melee and ranged defence added (the smaller of the two, as the
+    /// emulator takes it), as a fraction.
+    pub defence: f32,
+    /// Weapon damage taken is cut by this fraction (kinetic and energy).
+    pub weapon_reduction: f32,
+    /// Force and tech damage taken is cut by this fraction (elemental and
+    /// internal).
+    pub force_reduction: f32,
+    /// The absorb amount its record holds (not used by the sim yet).
+    pub absorb: f32,
+}
+
+impl Guard {
+    fn from_meta(meta: &known::EffectMeta, ms: u32) -> Option<Guard> {
+        let stat = |id: i64| {
+            meta.stat_mods
+                .iter()
+                .filter(|(s, _)| *s == id)
+                .map(|(_, v)| *v)
+                .fold(0.0f32, f32::max)
+        };
+        let guard = Guard {
+            ms,
+            defence: stat(known::STAT_MELEE_DEFENCE).min(stat(known::STAT_RANGED_DEFENCE)),
+            weapon_reduction: stat(known::STAT_KINETIC_REDUCTION)
+                .max(stat(known::STAT_ENERGY_REDUCTION)),
+            force_reduction: stat(known::STAT_ELEMENTAL_REDUCTION)
+                .max(stat(known::STAT_INTERNAL_REDUCTION)),
+            absorb: meta.absorb.unwrap_or(0.0),
+        };
+        let any = guard.defence > 0.0
+            || guard.weapon_reduction > 0.0
+            || guard.force_reduction > 0.0
+            || guard.absorb > 0.0;
+        any.then_some(guard)
+    }
+}
+
 /// The crowd control an ability's effects put on their target: a stun
 /// (action 6) or a slow (action 16 below 100% speed), each lasting its
-/// effect's duration.
+/// effect's duration, and a self buff's guard.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Controls {
     /// How long the target cannot act or move, in milliseconds.
@@ -58,6 +102,8 @@ pub struct Controls {
     /// The target's speed as a percentage of normal, and for how many
     /// milliseconds.
     pub slow: Option<(u32, u32)>,
+    /// A self buff's defence and damage reduction, while it lasts.
+    pub guard: Option<Guard>,
 }
 
 /// The scripts an effect's appearance actions name (action 3, string 8), in
@@ -139,6 +185,9 @@ impl Ability {
                     && self.controls.slow.is_none()
                 {
                     self.controls.slow = Some((percent.round() as u32, ms));
+                }
+                if self.controls.guard.is_none() {
+                    self.controls.guard = Guard::from_meta(&meta, ms);
                 }
             }
             let own = &mut self.meta;

@@ -237,6 +237,17 @@ swings (`cb_saber_attack_right_1` to `_8`) and 3 rifle shots
 (`cb_rifle_fire_1` to `_3`). Special moves such as
 `cb_saber_sp2_attack_right_12` are each their own move and do not vary.
 
+Defensive cooldowns work. An ability whose effects raise defence or cut
+damage taken puts a guard on its user for the effect's duration. The
+reader takes the numbers from the effects' stat modifiers and damage absorb,
+as swtor-dx12-emu reads them. Saber Ward gives 50% more defence and 25% less
+Force and tech damage for 12 seconds. Reactive Shield cuts all damage taken
+by 25% for 12 seconds, and Adrenaline Rush by 30% for 8 seconds. Up to 2
+self-only defensives go on the bar after the attacks, and the one-button
+rotation leaves them to the player. Passives (`ablIsPassive`) never go on
+the bar. A heal used with an enemy or nothing targeted heals its caster, as
+in SWTOR.
+
 The practice foes stand in pairs, and both foes in a pair join the fight
 together. The pairs stand about 15 metres apart where the floor has room,
 so the player can take one pair at a time.

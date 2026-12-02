@@ -330,6 +330,10 @@ fn build(
 /// How many attacks the player's bar holds. The keyboard bar has 12 slots,
 /// and the twelfth is kept for the interrupt.
 pub const BAR_ATTACKS: usize = 11;
+/// At most this many self-only defensive cooldowns (Saber Ward, Reactive
+/// Shield) share those slots, so the bar keeps most of its attacks. This
+/// is our choice.
+pub const BAR_DEFENSIVES: usize = 2;
 
 /// The player's kit for a class: its packages' striking abilities, ordered
 /// by the level they are learned at, up to [`BAR_ATTACKS`] of them, then the
@@ -381,25 +385,44 @@ pub fn player_kit(
             .map(|(id, why)| format!("{id:016x}: {why}")),
     );
     read.sort_by_key(|(a, e)| (e.level.unwrap_or(0), a.name.clone()));
+    let (mut attacks, mut defensives) = (vec![], vec![]);
     for (a, _) in &read {
         let is_basic = a.name == kit.basic;
         let is_interrupt = a.name == kit.interrupt;
-        if !(is_basic || is_interrupt || loadout::strikes(a)) {
+        // A defensive cooldown (Saber Ward, Reactive Shield) goes on the
+        // bar too, though it strikes nothing.
+        let guards = a.numbers.max_range_metres.unwrap_or(0.0) <= 0.0
+            && a.controls
+                .guard
+                .and_then(crate::combat::sim_guard)
+                .is_some();
+        if !(is_basic || is_interrupt || loadout::strikes(a) || guards) || a.numbers.passive {
             continue;
         }
         match build(a, tables, keys, caster, is_interrupt) {
             Ok(def) => {
                 let id = def.id;
+                let striking = def.guard.is_none() || loadout::strikes(a);
                 out.abilities.push((def, a.name.clone()));
                 if is_basic {
                     out.basic = Some(id);
-                } else if !is_interrupt && out.bar.len() < BAR_ATTACKS {
-                    out.bar.push(id);
+                } else if is_interrupt {
+                } else if striking {
+                    attacks.push(id);
+                } else {
+                    defensives.push(id);
                 }
             }
             Err(error) => out.problems.push(format!("{}: {error}", a.name)),
         }
     }
+    // The attacks first, by level, then the defensive cooldowns. When the
+    // bar is short of room, a defensive takes the place of the
+    // highest-level attack.
+    defensives.truncate(BAR_DEFENSIVES);
+    attacks.truncate(BAR_ATTACKS - defensives.len());
+    out.bar.extend(attacks);
+    out.bar.extend(defensives);
     // The interrupt goes last on the bar, where a player looks for it.
     if let Some((def, _)) = out.abilities.iter().find(|(_, n)| n == kit.interrupt) {
         out.bar.push(def.id);

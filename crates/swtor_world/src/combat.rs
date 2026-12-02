@@ -464,6 +464,7 @@ pub fn definition(
         .slow
         .map(|(percent, ms)| (percent, u64::from(ms)));
     def.interruptible = shape.interruptible && shape.activation.is_some();
+    def.guard = a.controls.guard.and_then(sim_guard);
     if a.meta.action_point_gain > 0.0 {
         def.builds = (a.meta.action_point_gain * 100.0).round() as Centi;
     }
@@ -511,6 +512,26 @@ pub fn definition(
         });
     }
     Ok(def)
+}
+
+/// The longest guard the sim plays, in milliseconds. A longer one (an
+/// hour-long class buff such as Force Might) is left out.
+pub const GUARD_LONGEST_MS: u32 = 60_000;
+
+/// A record's guard as the sim plays it, in per mille. The absorb amount
+/// cuts Force and tech damage, because the emulator reads Saber Ward's
+/// absorb from a trigger on Force and tech attacks ([verify]).
+pub fn sim_guard(g: crate::abilities::Guard) -> Option<sim::Guard> {
+    if g.ms == 0 || g.ms > GUARD_LONGEST_MS {
+        return None;
+    }
+    let per_mille = |f: f32| (f.clamp(0.0, 1.0) * 1000.0).round() as i32;
+    Some(sim::Guard {
+        ms: u64::from(g.ms),
+        defence: per_mille(g.defence),
+        weapon_cut: per_mille(g.weapon_reduction),
+        force_cut: per_mille(g.force_reduction.max(g.absorb)),
+    })
 }
 
 /// Builds a [`sim::AbilityDef`] using the cast, channel, and GCD shape derived

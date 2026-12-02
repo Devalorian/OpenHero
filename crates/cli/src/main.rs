@@ -784,11 +784,13 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
                 "basic"
             } else if def.interrupts > 0 {
                 "interrupt"
-            } else {
+            } else if kit.bar.contains(&def.id) {
                 "bar"
+            } else {
+                "spare"
             };
             println!(
-                "  {:<9} {:<24} damage {:>7}, range {:>4} cm, cooldown {:>5} ms, cost {:>4}, builds {:>4}, {:?}{}",
+                "  {:<9} {:<24} damage {:>7}, range {:>4} cm, cooldown {:>5} ms, cost {:>4}, builds {:>4}, {:?}{}{}",
                 role,
                 arsenal::display_name(name),
                 def.damage / 100,
@@ -798,6 +800,13 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
                 def.builds,
                 def.activation,
                 if def.on_gcd { "" } else { ", off the GCD" },
+                def.guard.map_or(String::new(), |g| format!(
+                    ", guard {:.1} s: defence +{}%, weapon damage -{}%, Force and tech damage -{}%",
+                    g.ms as f32 / 1000.0,
+                    g.defence as f32 / 10.0,
+                    g.weapon_cut as f32 / 10.0,
+                    g.force_cut as f32 / 10.0
+                )),
             );
         }
         for problem in &kit.problems {
@@ -884,6 +893,16 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
                 }
                 if let Some((what, amount)) = a.cost() {
                     extra.push_str(&format!(", costs {amount} {what}"));
+                }
+                if let Some(g) = a.controls.guard {
+                    extra.push_str(&format!(
+                        ", guards {:.1} s (defence +{}, weapon damage -{}, Force and tech damage -{}, absorb {})",
+                        g.ms as f32 / 1000.0,
+                        g.defence,
+                        g.weapon_reduction,
+                        g.force_reduction,
+                        g.absorb
+                    ));
                 }
                 if let Some(threshold) = e.health_threshold.filter(|t| *t > 0) {
                     extra.push_str(&format!(", from {threshold}% health"));

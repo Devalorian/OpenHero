@@ -18,6 +18,11 @@ pub const ABILITY_FIELDS: &[(u64, &str, &str)] = &[
         "seconds (float); negative falls back to effGCD",
     ),
     (0x4000_0000_3d2e_41ff, "cooldown", "seconds (float)"),
+    (
+        0x4000_0000_3d2e_41ef,
+        "is_passive",
+        "bool: a passive, never pressed (swtor-dx12-emu GomFields ablIsPassive)",
+    ),
     (0x4000_0000_3d2e_4219, "casting_time", "seconds (float)"),
     (0x4000_0000_3d2e_421a, "channeling_time", "seconds (float)"),
     (0x4000_0000_3d2e_421c, "force_cost", "Force points (float)"),
@@ -107,6 +112,8 @@ pub struct Ability {
     pub force_cost: Option<f32>,
     /// Energy, out of a pool of 100 (Stockstrike costs 15).
     pub energy_cost: Option<f32>,
+    /// A passive: it is never pressed.
+    pub passive: bool,
     pub action_point_cost: Option<f32>,
     pub min_range_metres: Option<f32>,
     pub max_range_metres: Option<f32>,
@@ -144,6 +151,7 @@ impl Ability {
                 (Some("channeling_time"), Value::Float(v)) => a.channeling_seconds = Some(*v),
                 (Some("force_cost"), Value::Float(v)) => a.force_cost = Some(*v),
                 (Some("energy_cost"), Value::Float(v)) => a.energy_cost = Some(*v),
+                (Some("is_passive"), Value::Bool(v)) => a.passive = *v,
                 (Some("action_point_cost"), Value::Float(v)) => a.action_point_cost = Some(*v),
                 (Some("min_range"), Value::Float(v)) => a.min_range_metres = Some(*v * 10.0),
                 (Some("max_range"), Value::Float(v)) => a.max_range_metres = Some(*v * 10.0),
@@ -244,6 +252,18 @@ pub const ACTION_HEAL: i64 = 12;
 pub const ACTION_ACTION_POINT_GAIN: i64 = 14;
 pub const ACTION_MOVEMENT_SPEED: i64 = 16;
 pub const ACTION_BECOME_STEALTHED: i64 = 29;
+/// `effAction_AbsorbDamage`: a shield that soaks damage; float 5 holds
+/// its amount (swtor-dx12-emu `SelfAbilityRules.kt`).
+pub const ACTION_ABSORB_DAMAGE: i64 = 30;
+/// The stats a stat modifier (action 2, int 6) names, from swtor-dx12-emu's
+/// `PlayerMitigation.kt`: kinetic, energy, elemental and internal damage
+/// reduction, then melee and ranged defence.
+pub const STAT_KINETIC_REDUCTION: i64 = 21;
+pub const STAT_ENERGY_REDUCTION: i64 = 22;
+pub const STAT_ELEMENTAL_REDUCTION: i64 = 23;
+pub const STAT_INTERNAL_REDUCTION: i64 = 24;
+pub const STAT_MELEE_DEFENCE: i64 = 115;
+pub const STAT_RANGED_DEFENCE: i64 = 121;
 pub const ACTION_DAMAGE: i64 = 91;
 
 /// Action and target-filter parameter keys.
@@ -390,6 +410,11 @@ pub struct EffectMeta {
     pub movement_speed_percent: Option<f32>,
     pub spell_type: SpellType,
     pub areas: Vec<AreaShape>,
+    /// What its stat modifiers (action 2) add, by stat id (int 6), with
+    /// the value float 3 holds.
+    pub stat_mods: Vec<(i64, f32)>,
+    /// The amount its damage absorb (action 30, float 5) holds.
+    pub absorb: Option<f32>,
 }
 
 /// Every action in a decoded object (an ability's rank), in order, whichever
@@ -601,6 +626,18 @@ pub fn effect_meta(fields: &[Field]) -> EffectMeta {
         match action.kind {
             ACTION_STUN => meta.has_stun = true,
             ACTION_BECOME_STEALTHED => meta.has_stealth = true,
+            ACTION_STAT_MODIFIER => {
+                if let (Some(stat), Some(value)) =
+                    (action.int(PARAM_STAT_ID), action.float(PARAM_AMOUNT))
+                {
+                    meta.stat_mods.push((stat, value));
+                }
+            }
+            ACTION_ABSORB_DAMAGE => {
+                if let Some(amount) = action.float(PARAM_MULTIPLIER) {
+                    meta.absorb = Some(meta.absorb.unwrap_or(0.0).max(amount));
+                }
+            }
             ACTION_ACTION_POINT_GAIN => {
                 if let Some(gain) = action.float(PARAM_AMOUNT) {
                     meta.action_point_gain += gain;
