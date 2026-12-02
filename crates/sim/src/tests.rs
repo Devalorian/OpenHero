@@ -729,3 +729,64 @@ fn a_heal_reaches_an_ally_but_not_an_enemy() {
     ));
     assert_eq!(w.unit(FOE).unwrap().hp, 50_000);
 }
+
+#[test]
+fn breaking_a_channel_by_moving_releases_the_global_cooldown() {
+    let mut w = world();
+    let mut chan = AbilityDef::instant(ability("t.channel"), 1_000, 3_000);
+    chan.activation = Some(Activation::Channel {
+        interval: 1_000,
+        ticks: 3,
+    });
+    w.abilities.push(chan);
+    use_(&mut w, "t.channel");
+    assert!(w.unit(ME).unwrap().gcd_until > w.now);
+    w.step(&[(ME, Intent::Move { x: 1.0, y: 0.0 })]);
+    assert!(
+        w.events
+            .iter()
+            .any(|e| matches!(e, Event::CastBroken { .. }))
+    );
+    assert!(
+        w.unit(ME).unwrap().gcd_until <= w.now,
+        "ending a channel early should release the GCD"
+    );
+}
+
+#[test]
+fn encounter_group_aggro_pulls_peers_and_waits_for_pull_delay() {
+    let mut w = world();
+    let peer = EntityId(3);
+    w.units.push(Unit::new(peer, 50_000, [2_500, 0, 0], true));
+    // FOE is within 800 cm of ME, while peer is 2500 cm away (outside its own aggro radius)
+    // but shares encounter group 7.
+    w.unit_mut(FOE).unwrap().position = [300, 0, 0];
+    w.unit_mut(FOE).unwrap().brain = Some(ai::Brain::swtor(
+        [300, 0, 0],
+        vec![ability("t.builder")],
+        400,
+        800,
+        Some(7),
+    ));
+    w.unit_mut(peer).unwrap().brain = Some(ai::Brain::swtor(
+        [2_500, 0, 0],
+        vec![ability("t.builder")],
+        400,
+        800,
+        Some(7),
+    ));
+    w.step(&[]);
+    assert_eq!(w.unit(FOE).unwrap().target, Some(ME));
+    assert_eq!(
+        w.unit(peer).unwrap().target,
+        Some(ME),
+        "encounter group peer should pull with FOE"
+    );
+    // During the 750 ms pull delay, FOE has not attacked yet.
+    let hp_before = w.unit(ME).unwrap().hp;
+    run(&mut w, 500);
+    assert_eq!(w.unit(ME).unwrap().hp, hp_before);
+    // After 750 ms, FOE lands its first strike.
+    run(&mut w, 400);
+    assert!(w.unit(ME).unwrap().hp < hp_before);
+}

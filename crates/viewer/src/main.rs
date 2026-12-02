@@ -8774,9 +8774,19 @@ fn step(
         g.facing = targeting::face_yaw(to(me.position), to(t.position));
     }
     let jumping = intents.iter().any(|(_, i)| matches!(i, Intent::Jump));
-    // Walking is half the sim's full speed; the sprint toggle uses all of it.
+    // SWTOR Sprint adds +35% speed out of combat and suspends back to base run
+    // speed while any living hostile enemy has the player engaged.
+    let in_combat = g
+        .world
+        .units
+        .iter()
+        .any(|u| u.hostile && u.alive() && u.target == Some(PLAYER));
     if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
-        me.speed = if g.sprinting { 18 } else { 9 };
+        me.speed = if g.sprinting && !in_combat {
+            sim::SPRINT_SPEED
+        } else {
+            sim::BASE_RUN_SPEED
+        };
     }
     g.world.step(&intents);
     // The sim moves the player in the plane; the area decides how much of
