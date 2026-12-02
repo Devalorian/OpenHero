@@ -167,13 +167,6 @@ pub struct ClassKit {
     /// The advanced class's disciplines, in the order the options screen
     /// offers them.
     pub disciplines: &'static [Discipline],
-    /// The free attack held on the attack button.
-    pub basic: &'static str,
-    /// The basic attack's name on screen. Its record name is an internal
-    /// one (`strike_optimize`), so the game's own name is written here.
-    pub basic_label: &'static str,
-    /// The class's interrupt, which has no damage of its own.
-    pub interrupt: &'static str,
     pub weapon: Weapon,
 }
 
@@ -226,9 +219,6 @@ pub const CLASS_KITS: [ClassKit; 2] = [
         base: "apc.jedi_knight.base",
         package: "apc.jedi_knight.guardian.base",
         disciplines: JEDI_KNIGHT_DISCIPLINES,
-        basic: "abl.flurry.jedi_knight.strike_optimize",
-        basic_label: "Saber Strike",
-        interrupt: "abl.jedi_knight.force_kick",
         weapon: Weapon::Lightsaber,
     },
     ClassKit {
@@ -236,9 +226,6 @@ pub const CLASS_KITS: [ClassKit; 2] = [
         base: "apc.trooper.base",
         package: "apc.trooper.specialist.base",
         disciplines: TROOPER_DISCIPLINES,
-        basic: "abl.trooper.hammer_shot",
-        basic_label: "Hammer Shot",
-        interrupt: "abl.trooper.riot_strike",
         weapon: Weapon::BlasterRifle,
     },
 ];
@@ -261,6 +248,11 @@ pub struct Kit {
     pub bar: Vec<AbilityId>,
     /// The basic attack, when the kit has one.
     pub basic: Option<AbilityId>,
+    /// The interrupt, when the kit has one.
+    pub interrupt: Option<AbilityId>,
+    /// Where each ability's on-screen name is (see
+    /// [`crate::abilities::english_names`]).
+    pub name_refs: Vec<(AbilityId, (String, u64))>,
     /// For an enemy: each bar ability's chance to be used, in percent, in
     /// bar order.
     pub chances: Vec<u32>,
@@ -385,10 +377,12 @@ pub fn player_kit(
             .map(|(id, why)| format!("{id:016x}: {why}")),
     );
     read.sort_by_key(|(a, e)| (e.level.unwrap_or(0), a.name.clone()));
+    let basic = basic_attack(read.iter().map(|(a, _)| a)).map(|a| a.name.clone());
+    let interrupt = interrupt_of(read.iter().map(|(a, _)| a)).map(|a| a.name.clone());
     let (mut attacks, mut defensives) = (vec![], vec![]);
     for (a, _) in &read {
-        let is_basic = a.name == kit.basic;
-        let is_interrupt = a.name == kit.interrupt;
+        let is_basic = Some(&a.name) == basic.as_ref();
+        let is_interrupt = Some(&a.name) == interrupt.as_ref();
         // A defensive cooldown (Saber Ward, Reactive Shield) goes on the
         // bar too, though it strikes nothing.
         let guards = a.numbers.max_range_metres.unwrap_or(0.0) <= 0.0
@@ -404,9 +398,13 @@ pub fn player_kit(
                 let id = def.id;
                 let striking = def.guard.is_none() || loadout::strikes(a);
                 out.abilities.push((def, a.name.clone()));
+                if let Some(r) = &a.name_ref {
+                    out.name_refs.push((id, r.clone()));
+                }
                 if is_basic {
                     out.basic = Some(id);
                 } else if is_interrupt {
+                    out.interrupt = Some(id);
                 } else if striking {
                     attacks.push(id);
                 } else {
@@ -424,10 +422,44 @@ pub fn player_kit(
     out.bar.extend(attacks);
     out.bar.extend(defensives);
     // The interrupt goes last on the bar, where a player looks for it.
-    if let Some((def, _)) = out.abilities.iter().find(|(_, n)| n == kit.interrupt) {
-        out.bar.push(def.id);
+    if let Some(id) = out.interrupt {
+        out.bar.push(id);
     }
     out
+}
+
+/// The basic attack among a class's abilities, in package order: the
+/// first free attack with no cooldown and no cast, preferring the game's
+/// own `abl.flurry.` basic attacks. The Jedi Knight's is Strike Optimize
+/// (Saber Strike on screen), and the Trooper's is Hammer Shot.
+pub fn basic_attack<'a>(abilities: impl Iterator<Item = &'a Ability> + Clone) -> Option<&'a Ability> {
+    let free = |a: &&Ability| {
+        loadout::strikes(a)
+            && !a.numbers.passive
+            && a.cost().is_none()
+            && a.cooldown_ms().unwrap_or(0) == 0
+            && a.numbers.casting_seconds.unwrap_or(0.0) <= 0.0
+            && a.numbers.channeling_seconds.unwrap_or(0.0) <= 0.0
+    };
+    abilities
+        .clone()
+        .filter(free)
+        .find(|a| a.name.starts_with("abl.flurry."))
+        .or_else(|| abilities.filter(free).next())
+}
+
+/// The class's interrupt: the first ability whose effects break a cast
+/// (action 25), that deals no damage of its own and reaches a target.
+/// Force Leap also interrupts, but it is an attack, and Recharge and
+/// Reload breaks only its own channel. The Jedi Knight's is Force Kick,
+/// and the Trooper's is Riot Strike.
+pub fn interrupt_of<'a>(mut abilities: impl Iterator<Item = &'a Ability>) -> Option<&'a Ability> {
+    abilities.find(|a| {
+        a.meta.interrupts
+            && !a.numbers.passive
+            && a.damage.is_empty()
+            && a.numbers.max_range_metres.unwrap_or(0.0) > 0.0
+    })
 }
 
 /// An enemy's kit from its `npc.…` record: its package's striking
@@ -465,12 +497,15 @@ pub fn npc_kit(
     // starves them (swtor-dx12-emu's `CachedPopulation.rotation`).
     read.sort_by_key(|(a, e)| (-e.priority.unwrap_or(0), e.chance_percent(), a.name.clone()));
     for (a, entry) in read.iter().filter(|(a, _)| loadout::strikes(a)) {
-        match build(a, tables, keys, caster, false) {
+        match build(a, tables, keys, caster, a.meta.interrupts) {
             Ok(mut def) => {
                 def.damage = def.damage * practice.npc_damage_percent / 100;
                 out.bar.push(def.id);
                 out.chances.push(entry.chance_percent());
                 out.thresholds.push(threshold_of(entry));
+                if let Some(r) = &a.name_ref {
+                    out.name_refs.push((def.id, r.clone()));
+                }
                 out.abilities.push((def, a.name.clone()));
             }
             Err(error) => out.problems.push(format!("{}: {error}", a.name)),

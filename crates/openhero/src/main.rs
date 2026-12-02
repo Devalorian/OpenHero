@@ -870,6 +870,18 @@ fn new_game(scripted: bool) -> Game {
 static ABILITY_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
     std::sync::Mutex::new(None);
 
+/// The game's own English name for each ability read, filled once by
+/// [`arm`]. A name missing here falls back to the record name, tidied.
+static GAME_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
+    std::sync::Mutex::new(None);
+
+fn game_name(id: AbilityId) -> Option<String> {
+    GAME_NAMES
+        .lock()
+        .ok()
+        .and_then(|names| names.as_ref().and_then(|n| n.get(&id).cloned()))
+}
+
 fn remember_name(id: AbilityId, label: String) {
     if let Ok(mut names) = ABILITY_NAMES.lock() {
         names.get_or_insert_with(Default::default).insert(id, label);
@@ -985,6 +997,16 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
             }
             Err(error) => game.log.push(format!("abilities: {record}: {error}")),
         }
+    }
+    // The game's own names for every ability, from its string table.
+    let refs: Vec<_> = player
+        .values()
+        .chain(foes.values().map(|(kit, _, _)| kit))
+        .flat_map(|kit| kit.name_refs.iter().cloned())
+        .collect();
+    let named = swtor_world::abilities::english_names(&install, &refs);
+    if let Ok(mut names) = GAME_NAMES.lock() {
+        *names = Some(named);
     }
     // Each ability's own clips, from its effect scripts.
     let mut clipped = 0;
@@ -1136,7 +1158,10 @@ fn network_action_clips(action: &str) -> Vec<String> {
 /// Adds a kit's abilities to the world, once each, and remembers their names.
 fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
     for (def, name) in &kit.abilities {
-        remember_name(def.id, swtor_world::arsenal::display_name(name));
+        remember_name(
+            def.id,
+            game_name(def.id).unwrap_or_else(|| swtor_world::arsenal::display_name(name)),
+        );
         if world.ability(def.id).is_none() {
             world.abilities.push(def.clone());
         }
@@ -1165,7 +1190,6 @@ fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
     add_kit(&mut g.world, kit);
     g.bar = kit.bar.clone();
     g.basic = kit.basic.unwrap_or(kit.bar[0]);
-    remember_name(g.basic, class.basic_label.to_string());
     g.player_weapons = Some(weapon_record(class.weapon).to_string());
     let now = g.world.now;
     if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {

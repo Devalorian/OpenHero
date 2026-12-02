@@ -36,6 +36,9 @@ pub struct Ability {
     pub numbers: known::Ability,
     /// Its direct-damage actions, in the order its rank holds them.
     pub damage: Vec<Damage>,
+    /// Where its on-screen name is: a string table (`str.abl`) and an id
+    /// whose variant 0 is the name. See [`english_name`].
+    pub name_ref: Option<(String, u64)>,
     /// Its healing actions (action 12 by default), in the order its rank holds them.
     pub heal: Vec<Damage>,
     /// Extra combat metadata (duration, tick interval, GCD, resource gain,
@@ -137,6 +140,7 @@ impl Ability {
             id: play::rotation::ability(name),
             name: name.to_string(),
             numbers: known::Ability::from_fields(fields),
+            name_ref: fmt_swtor::cnv::string_ref(&fields.fields).map(|(table, id)| (table, id)),
             damage: effects.damage,
             heal: effects.heal,
             meta: known::effect_meta(&fields.fields),
@@ -201,6 +205,8 @@ impl Ability {
             own.max_charges = own.max_charges.or(meta.max_charges);
             own.action_point_gain += meta.action_point_gain;
             own.has_stun |= meta.has_stun;
+            own.interrupts |= meta.interrupts;
+            own.to_target |= meta.to_target;
             own.has_stealth |= meta.has_stealth;
             own.movement_speed_percent = own.movement_speed_percent.or(meta.movement_speed_percent);
             if own.spell_type == known::SpellType::None {
@@ -762,4 +768,43 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The English names of abilities from the install's string tables, by
+/// their [`Ability::name_ref`]. Each table is read once. A name is the id's
+/// variant 0 (variant 1 is the description, 257 a refusal message).
+pub fn english_names(
+    install: &tor_vfs::Install,
+    refs: &[(play::AbilityId, (String, u64))],
+) -> std::collections::HashMap<play::AbilityId, String> {
+    use fmt_swtor::stb;
+    let mut out = std::collections::HashMap::new();
+    let mut tables: Vec<&str> = refs.iter().map(|(_, (t, _))| t.as_str()).collect();
+    tables.sort();
+    tables.dedup();
+    for table in tables {
+        // `str.abl` is the file `/resources/en-us/str/abl.stb`.
+        let short = table.strip_prefix("str.").unwrap_or(table);
+        let Some(Ok(bytes)) = install.read(&stb::path("en-us", short)) else {
+            continue;
+        };
+        let Ok(entries) = stb::read(&bytes) else {
+            continue;
+        };
+        for (id, (t, string)) in refs.iter().filter(|(_, (t, _))| t == table) {
+            let _ = t;
+            let name_id = string & !0xffff_ffff;
+            let found = stb::lookup(&entries, name_id);
+            if let Some(name) = found
+                .iter()
+                .find(|e| e.id == name_id)
+                .or_else(|| found.first())
+                .map(|e| e.text.to_string())
+                .filter(|n| !n.is_empty())
+            {
+                out.insert(*id, name);
+            }
+        }
+    }
+    out
 }

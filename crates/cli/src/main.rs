@@ -779,6 +779,7 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
             )
         };
         println!("{spec} ({rank}) at level {}:", practice.level);
+        let names = swtor_world::abilities::english_names(install, &kit.name_refs);
         for (def, name) in &kit.abilities {
             let role = if Some(def.id) == kit.basic {
                 "basic"
@@ -792,7 +793,7 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
             println!(
                 "  {:<9} {:<24} damage {:>7}, range {:>4} cm, cooldown {:>5} ms, cost {:>4}, builds {:>4}, {:?}{}{}",
                 role,
-                arsenal::display_name(name),
+                names.get(&def.id).cloned().unwrap_or_else(|| arsenal::display_name(name)),
                 def.damage / 100,
                 def.range,
                 def.cooldown,
