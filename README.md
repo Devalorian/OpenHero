@@ -75,7 +75,7 @@ Together the fifteen slices come to 26%.
 | 6 | **One fight that ends** | `███░░░░░░░░░░░░░░░░░` 15% | Each enemy fights with the abilities its own record gives it, and its health follows its rank. Still to do: hit points and stats read from the records in place of the practice settings, the standard-damage key settled against one tooltip, and a fight that can be lost. |
 | 7 | **A mission that advances** | `██░░░░░░░░░░░░░░░░░░` 10% | The mission reader holds branches, steps and tasks, worked out on the ship droid's quest. Still to do: a mission read into the journal, a kill that completes a step, and a conversation's start node following the mission's state. |
 | 8 | **Gear and the character sheet** | `██░░░░░░░░░░░░░░░░░░` 10% | The stat sheet turns ratings into bonus damage, healing and the level 50 and 75 curves. Still to do: items read from the install, equip slots, credits, a vendor, and worn gear feeding the sheet. |
-| 9 | **The class's own abilities** | `████░░░░░░░░░░░░░░░░` 20% | The class's ability package is read, with each ability's effects, and the bar is filled from it for a Jedi Knight Guardian or a Trooper Vanguard. Still to do: the other advanced classes, experience and level, training, the effects beyond damage (stuns, slows, buffs and heals), the Trooper's energy costs, and each ability's own animation. |
+| 9 | **The class's own abilities** | `████░░░░░░░░░░░░░░░░` 20% | The class's ability package is read, with each ability's effects, and the bar is filled from it for a Jedi Knight Guardian or a Trooper Vanguard. The Trooper's energy costs the install's own numbers, an enemy uses its package's priorities and chances, stuns and slows last the duration their effects name, and each ability plays the clip its own script asks for. Still to do: the other advanced classes, experience and level, training, and the effects beyond damage that remain, which are buffs and heals. |
 | 10 | **Two areas and the way between them** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. Place-to-place play waits on a load between areas, a mission step showing and hiding spawners, and a save that survives the trip. |
 | 11 | **The whole Esseles, then the Black Talon** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. It sits on the ten slices above. |
 | 12 | **The starting planet** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. Terrain tiles are read and placed, but no outdoor area has been drawn, so the draw distance and the prop count are unmeasured. |
@@ -83,7 +83,7 @@ Together the fifteen slices come to 26%.
 | 14 | **Companions and groups** | `█░░░░░░░░░░░░░░░░░░░` 5% | Companion records are read from the install and each wears its dressed base look. Still to do: a companion that follows, fights and wears gear, and the group side of combat. |
 | 15 | **The rest of the game** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. |
 
-The piece in hand is combat and movement, which is slices 4, 6 and 9 worked on together. The player now carries a lightsaber or a trooper's blaster rifle, fights with that class's real abilities, and faces enemies that use the abilities their records give them. Next come the abilities' own animations and their effects beyond damage. Slice 5, the interface, stays open alongside it: its first half runs the game's own HUD program, and the rest is the data behind its windows and the art inside them. Slice 6 is the encounter's own plan, which is an NPC's hit points, stats and ability list read from its records. The arena already posts a fight's combatants from an area's own spawners. The standard damage and healing tables, a character's bonus damage and healing, the alacrity tiers, damage over time and threat are all read. The one open guess is which standard-damage key an attacker uses, and that is a setting to check against a single tooltip.
+The piece in hand is combat and movement, which is slices 4, 6 and 9 worked on together. The player now carries a lightsaber or a trooper's blaster rifle and fights with that class's real abilities. Each ability plays the clip its own script asks for. The enemies use the abilities their records give them, in the priority order and with the chance their packages name, and their attacks can stun a target, slow it, or spend the Trooper's energy. Next come the buffs and heals that abilities carry, the other advanced classes, and the fight's own outcome. Slice 5, the interface, stays open alongside it: its first half runs the game's own HUD program, and the rest is the data behind its windows and the art inside them. Slice 6 is the encounter's own plan, which is an NPC's hit points, stats and ability list read from its records. The arena already posts a fight's combatants from an area's own spawners. The standard damage and healing tables, a character's bonus damage and healing, the alacrity tiers, damage over time and threat are all read. The one open guess is which standard-damage key an attacker uses, and that is a setting to check against a single tooltip.
 
 | Classic camera, tab target | Action camera, reticle target |
 |---|---|
@@ -178,16 +178,64 @@ read from the install. The Jedi Knight loadout plays as a Guardian. It
 carries a lightsaber, uses Saber Strike as its basic attack and Force Kick as
 its interrupt, and builds Focus with its attacks. The Trooper loadout plays as
 a Vanguard. It carries a blaster rifle, uses Hammer Shot as its basic attack
-and Riot Strike as its interrupt, and starts with full energy cells. The bar
-holds up to 11 attacks with the interrupt after them. Switch loadouts in
-Options under Loadout; the bar, the resource and the weapon change at once.
+and Riot Strike as its interrupt. The bar holds up to 11 attacks with the
+interrupt after them. Switch loadouts in Options under Loadout; the bar, the
+resource and the weapon change at once.
+
+**The Trooper's energy.** The Trooper spends energy cells where the Jedi
+Knight builds Focus. Each ability's cost is the one its own record carries
+(`ablEnergyCost`), and the sim refuses an ability the pool cannot pay for.
+The pool holds 100 points and comes back faster the more it holds. With the
+practice settings it returns 5 points a second at 60% or more, 3 a second at
+20% or more, and 2 a second below that. The two steps and the three rates
+are settings in `data/combat/practice.txt`.
+
+**Enemies choose by priority and chance.** An enemy reads its ability
+package, and the package gives each ability a priority and a chance to be
+used. The enemy works down the list from the highest priority and uses the
+first ability that is ready, in range and off cooldown. Within one priority
+the chance-gated specials come before the sure attacks, so a basic attack
+never starves them. A chance below 100% is rolled each time that ability
+could be used, and a failed roll passes to the next ability in line. An
+enemy with no attack it always uses also gets the generic NPC basic attack,
+last in line: `abl.flurry.npc.melee` for a swordsman and
+`abl.flurry.npc.ranged` for a rifleman. The priority is
+`ablAbilityDataPriority` and the chance is `ablAbilityDataAIChanceToUse`, both
+read from your install. `tor loadout <npc.…>` prints each ability's level,
+priority, chance, range, cooldown, stun, slow and cost.
+
+**Stuns and slows.** An ability that carries a stun holds its target still
+and silent for the duration its effect names, and it breaks a cast the target
+had started. A slow cuts the target's speed to the percentage its effect
+names, for the same duration. A boss ignores a stun, though a slow still cuts
+its speed. In the practice fights Hilt Strike stuns for 2 seconds, and
+Electrocution and Force Grip stun for 3 seconds, because those are the
+durations their effects carry. `tor loadout` prints a stun or a slow beside
+the ability that has one.
+
+**Each ability plays its own animation.** An ability's effect records name
+the scripts (`epp.…`) it runs, and a script names the actions its caster
+performs. The humanoid action table turns an action into a clip where it has
+one. The rest name a state in an animation network, which is not read yet, so
+the action's own name is offered as a clip name and usually matches
+(`cb_saber_hilt_strike`). A state named SaberSpecial<N>Attack<M> needs no
+line, because it plays `cb_saber_sp<N>_attack_right_<M>`.
+`data/combat/action_clips.txt` names the clips for the rifle actions and the
+other states the rule does not cover. A body plays the first candidate its
+own animation folder holds that fits the weapon it is holding, so a saber
+clip never plays on a rifle. `tor plays <ability>` lists an ability's actions
+and what each one asks for, and `tor clips --list <text>` searches the clip
+names.
 
 The practice foes fight as real enemy records: a Sith Warrior and a Jedi
 Knight from the Foundry flashpoint up close, and a Foundry trooper at range.
 Each uses its own record's abilities, and its health follows its rank. The
-level everyone fights at and the health of the player and of each rank are
-settings in `data/combat/practice.txt`, because no record for them has been
-read yet.
+practice settings put a weak enemy at 40% of a standard enemy's health, a
+strong one at 310%, an elite at 600%, and a champion or a boss at 4,000%.
+The level everyone fights at, the player's health and the standard enemy's
+health are settings in `data/combat/practice.txt` too, because no record for
+them has been read yet. `OPENHERO_FOES_AT_START=1` puts the practice foes
+beside the player instead of in the middle of a warzone, for a quick test.
 
 **A test ground.** The Mandalorian Battle Ring (area 4611686308451564000) is
 a good place to fight. Warzones and arenas have no arrival path, so the
@@ -243,8 +291,10 @@ Open Options and bind Sprint once if Shift does nothing.
 
 The enemies fight back. Ranged ones cast a Force attack (purple): interrupt
 it with Kick or get out of reach. In the action style, melee ones' heavy
-wind-ups (orange) can be blocked to stagger them. The numbers are
-placeholders until the faithful combat model.
+wind-ups (orange) can be blocked to stagger them. Their damage comes from the
+install's own tables. The practice settings set the level, the health of each
+rank and a scale on every enemy hit, and the level and the health numbers are
+placeholders until records are read for them.
 
 Both devices work at once; the on-screen help follows whichever you touched
 last.
@@ -533,6 +583,8 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_CLASS` | The class an NPC's records are read for (a Jedi Knight by default). |
 | `OPENHERO_APPEARANCE` | An `npc.…` or `npp.…` record whose look the stand-in beside the mannequin wears. |
 | `OPENHERO_LOADOUT` | `jedi_knight` or `trooper`: the loadout to start with, in place of the saved one. |
+| `OPENHERO_FOES` | Set it to `0` to load an area without the practice foes. |
+| `OPENHERO_FOES_AT_START` | Set it to `1` and the practice foes wait beside the player rather than in the middle of a warzone. |
 | `OPENHERO_CLOTH_PHYSICS` | `0` turns hair and cloth physics off, and `1` turns them on, in place of the saved setting. |
 | `OPENHERO_PLAYER` | An `npc.…` or `npp.…` record the player wears in an area, skinned to its body type and playing that body type's idle, walk, run and backward clips. The options screen's Player model row switches to Kira Carsen, Vette, Doc or Scourge after the area loads. |
 | `OPENHERO_CLIP`, `OPENHERO_IDLE_CLIP`, `OPENHERO_WALK_CLIP` | A `.jba` clip, or a `find:` name to search for, to play on the mannequin and the placeholder player. Without the idle and walk ones, `OPENHERO_CLIP` is used for both. A dressed player uses its own body type's clips instead. |
@@ -602,7 +654,7 @@ appearance. The record reader that will wear it at run time is still to come
 | `play` | intents, classic and action cameras, tab and reticle targeting, hold-to-attack, one-button rotation |
 | `sim` | the deterministic world: abilities, global cooldown, casts, cooldowns, resources, buffs |
 | `swtor_world` | the install's own world without a window: spawners, appearances, materials and palettes, areas, conversations, model math — shared by `tor` and the viewer |
-| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `gom`, `area`, `lights`, `materials`, `occlusion`, `spawners`, `arena`, `walk`, `terrain`, `coverage`, `outfit`, `palette`, `dds`, `ui`, `gfx`, `ability`, `combat`, `companions`, `motions`, `clip`, `probe`, `cnv`, `face`, `str`, `scan` |
+| `cli` | the `tor` command: `check`, `ls`, `hash`, `extract`, `gom`, `area`, `lights`, `materials`, `occlusion`, `spawners`, `arena`, `walk`, `terrain`, `coverage`, `outfit`, `palette`, `dds`, `ui`, `gfx`, `ability`, `loadout`, `plays`, `clips`, `combat`, `companions`, `motions`, `clip`, `probe`, `cnv`, `face`, `str`, `scan` |
 | `viewer` | what the window is built from (Bevy): device names, sim space in Bevy's, models, materials, looks, the options screen, the tuning files |
 | `viewer_lighting` | room lighting: a room's lighting profile as Bevy lights, eased between rooms, lamp shadows, the rim light and the sky scene |
 | `viewer_music` | area music: zone playlists, cutscene music cues and the quieter music during a conversation |
