@@ -181,6 +181,7 @@ fn main() {
     .add_plugins(viewer::crash::DeviceLostPlugin)
     .add_plugins(viewer::display::DisplayPlugin)
     .add_plugins(viewer::colorcube::ColorCubePlugin)
+    .add_plugins(viewer::eye::EyePlugin)
     .add_systems(Startup, viewer::crash::refuse_software_adapter)
     .add_systems(Update, update_crash_breadcrumbs)
     // Bevy packs every shadow-casting SpotLight into layers of the
@@ -2244,6 +2245,7 @@ struct OutfitPiece {
     /// file has it, on the joint its slot names.
     skin: Option<viewer::model::Skin>,
     material: Handle<StandardMaterial>,
+    is_eye: bool,
     /// Where the piece sits under its joint. A weapon turns onto the body's
     /// barrel axis; a blade sits at the hilt's emitter.
     transform: Transform,
@@ -2465,11 +2467,8 @@ fn outfit_assets(
                 None
             };
             // A head's eyeball group takes the record's eye colour.
-            let dye = if part.slot == "head" && path != part.material.as_deref() {
-                eye_dye
-            } else {
-                part_dye
-            };
+            let is_eye = part.slot == "head" && path != part.material.as_deref();
+            let dye = if is_eye { eye_dye } else { part_dye };
             let material = path
                 .and_then(|path| {
                     // Only the head's own skin wears the face's paint.
@@ -2481,6 +2480,7 @@ fn outfit_assets(
                 mesh: shape.mesh,
                 skin: shape.skin,
                 material,
+                is_eye,
                 transform: Transform::default(),
             });
         }
@@ -2570,6 +2570,7 @@ fn weapon_assets(
             mesh: meshes.add(mesh),
             skin: None,
             material: material.clone(),
+            is_eye: false,
             transform: Transform::from_rotation(turn),
         })
         .collect();
@@ -2609,6 +2610,7 @@ fn weapon_assets(
                 mesh: blade_mesh.clone(),
                 skin: None,
                 material: glow.clone(),
+                is_eye: false,
                 transform: Transform {
                     translation: at + axis * 0.5,
                     rotation: Quat::from_rotation_arc(Vec3::Y, axis),
@@ -2762,6 +2764,9 @@ fn attach_outfit(
                     NotShadowCaster,
                 ))
                 .id();
+            if piece.is_eye {
+                commands.entity(drawn).insert(viewer::eye::EyeMesh);
+            }
             if weapon {
                 if ranged_weapon {
                     ranged_pieces.push(drawn);
