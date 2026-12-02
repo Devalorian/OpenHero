@@ -1,0 +1,25 @@
+# Animation timings for cutscene gestures and the player's aim.
+#
+# Every line is `<name> <value>`. A line that starts with `#` is a comment.
+# The viewer reads this file again within half a second of a change and
+# logs every value that changed. A missing line keeps its built-in value.
+
+# How long a cutscene gesture or posture takes to blend in or out,
+# in seconds.
+gesture_crossfade 0.4
+
+# How long a finished gesture holds its last frame before it lets
+# go, in seconds.
+gesture_hold 1.0
+
+# How long a held gesture takes to fade back to the base pose, in
+# seconds.
+gesture_release 0.7
+
+# How long the pose from before a camera cut takes to fade out, in
+# seconds.
+pose_snapshot 0.35
+
+# How far the player's chest turns toward a target before it stops,
+# in degrees.
+aim_limit_degrees 60.0

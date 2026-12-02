@@ -417,6 +417,36 @@ resolves to: body type, every slot, and the head's files. `<name>` can be the
 last part of a record's name (`jaesadark`), which the probe resolves to the
 full name and lists the candidates when it names more than one.
 
+## Tuning files
+
+Some of the viewer's numbers live in text files in `data/tuning`, so they can
+be changed while the viewer runs. There are four files:
+
+- `lighting.txt` holds how bright the room lights, lamps, cubemaps, bloom and
+  the practice arena are, and how fast lights ease between rooms.
+- `animation.txt` holds the timings of cutscene gestures and how far the
+  player's chest turns to aim.
+- `talk.txt` holds how long a line without voice-over stays up and how near
+  the player must be to start a conversation.
+- `music.txt` holds the music volume, how much quieter it plays during a
+  conversation, and how long it takes to fade.
+
+Every line is a setting's name followed by its value, and a line that starts
+with `#` is a comment. Each file explains each of its settings. The viewer
+checks the files twice a second. When a file changes, the viewer applies the
+new values to the scene that is already running and logs every value that
+changed. A line it cannot read is logged with its line number and keeps its
+built-in value. A missing file or line also keeps the built-in value.
+
+The viewer finds the folder in the working folder first and beside the
+program second, so a release folder needs its own `data/tuning`.
+`OPENHERO_TUNING=<folder>` points the viewer at another folder, which is
+useful for trying values without changing the checked-in files. The older
+environment variables, such as `OPENHERO_LAMP_LIGHT` and
+`OPENHERO_LIGHT_SCALE`, still multiply on top of the file's values.
+`OPENHERO_MUSIC_VOLUME` and `OPENHERO_LAMP_SHADOWS` still win over the file
+when they are set.
+
 ## Environment variables
 
 Every run-time setting has an environment variable, so a check or a demo is

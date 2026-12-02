@@ -1,0 +1,91 @@
+# How the viewer turns a room's lighting profile into Bevy lights.
+#
+# Light levels are calibrated for Bevy's default camera exposure
+# (`EV100 = 9.7`), where 1,000 lux on a white surface facing the light
+# gives about 0.32 linear brightness.
+#
+# Every line is `<name> <value>`. A line that starts with `#` is a comment.
+# The viewer reads this file again within half a second of a change and
+# logs every value that changed. A missing line keeps its built-in value.
+
+# The key light of a room lit by a three-point profile, in lux.
+key_light 1800.0
+
+# The fill light of a three-point profile, in lux.
+fill_light 550.0
+
+# The rim light of a three-point profile, in lux.
+rim_light 350.0
+
+# The upper light a `textured` room's illumination ramp makes, in lux.
+# Such a room has no sun, because the game shades it from its baked
+# ramp and its placed lamps.
+ramp_high_light 250.0
+
+# The lower light a `textured` room's ramp makes, in lux.
+ramp_low_light 110.0
+
+# The light a room's placed lamps add to it from above, in lux per
+# unit of the lamps' mean strength.
+lamp_room_fill 420.0
+
+# The flat ambient fill of a room with no environment cubemap, in
+# candela per square metre.
+ambient_fill 110.0
+
+# The share of the flat ambient fill a room keeps when it has an
+# environment cubemap.
+environment_ambient 0.45
+
+# The strength of a room's environment cubemap. It is divided by the
+# cubemap's mean brightness, so dim cubemaps still light the room.
+environment_light 300.0
+
+# The share of its cubemap an interior room is lit by. Indoors the
+# cubemap is mostly a reflection probe.
+environment_light_interior 0.6
+
+# The camera-facing rim light on characters, in lux, before the
+# room's own rim strength multiplies it.
+character_rim_light 160.0
+
+# How bright one unit of a placed lamp's strength is, in lumens, at
+# an 8-metre reach. It is large because a room's other fill is small.
+lamp_lumens 900000.0
+
+# The angle from a lamp's axis where its cone starts to fade, in
+# radians.
+lamp_inner_angle 0.72
+
+# The angle from a lamp's axis where its cone ends, in radians.
+lamp_outer_angle 1.15
+
+# How many lamps near the camera cast shadows. Each one is a shadow
+# map redrawn every frame. `OPENHERO_LAMP_SHADOWS` overrides it.
+lamp_shadows_near 12
+
+# How near a lamp must be to the camera to cast a shadow, in metres.
+lamp_shadow_reach 30.0
+
+# How far the camera's light clusters reach, in metres.
+cluster_far 250.0
+
+# How fast lights ease toward a new room's levels. Higher is faster;
+# at 2.5 the ease is about two-thirds done after 0.4 seconds.
+room_blend_rate 2.5
+
+# How fast the colour grading fades to a new room's, in fades per
+# second.
+colour_cube_blend_rate 1.4
+
+# Bloom strength per unit of the room's own bloom setting.
+bloom 0.14
+
+# The most bloom any room gets.
+bloom_max 0.45
+
+# The sun of the practice arena, which has no lighting profile, in lux.
+arena_sun 2400.0
+
+# The ambient fill of the practice arena.
+arena_ambient 260.0

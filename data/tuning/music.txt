@@ -1,0 +1,16 @@
+# Area music.
+#
+# Every line is `<name> <value>`. A line that starts with `#` is a comment.
+# The viewer reads this file again within half a second of a change and
+# logs every value that changed. A missing line keeps its built-in value.
+
+# Music volume, from 0 (silent) to 1. `OPENHERO_MUSIC_VOLUME`
+# overrides it.
+volume 0.35
+
+# The share of the volume music keeps while a conversation plays.
+talk_share 0.45
+
+# How long music takes to fade from silent to full volume, in
+# seconds.
+fade_seconds 1.2

@@ -1,0 +1,159 @@
+//! The viewer's sets of settings, one file each in `data/tuning`.
+//!
+//! The defaults here are the values the viewer used before they moved into
+//! files. The environment variables that already scaled some of them
+//! (`OPENHERO_LAMP_LIGHT`, `OPENHERO_LIGHT_SCALE` and the others) still
+//! multiply on top of these values.
+
+crate::tunables! {
+    /// How the viewer turns a room's lighting profile into Bevy lights.
+    ///
+    /// Light levels are calibrated for Bevy's default camera exposure
+    /// (`EV100 = 9.7`), where 1,000 lux on a white surface facing the light
+    /// gives about 0.32 linear brightness.
+    pub struct Lighting in "lighting.txt" {
+        /// The key light of a room lit by a three-point profile, in lux.
+        key_light: f32 = 1_800.0,
+        /// The fill light of a three-point profile, in lux.
+        fill_light: f32 = 550.0,
+        /// The rim light of a three-point profile, in lux.
+        rim_light: f32 = 350.0,
+        /// The upper light a `textured` room's illumination ramp makes, in lux.
+        /// Such a room has no sun, because the game shades it from its baked
+        /// ramp and its placed lamps.
+        ramp_high_light: f32 = 250.0,
+        /// The lower light a `textured` room's ramp makes, in lux.
+        ramp_low_light: f32 = 110.0,
+        /// The light a room's placed lamps add to it from above, in lux per
+        /// unit of the lamps' mean strength.
+        lamp_room_fill: f32 = 420.0,
+        /// The flat ambient fill of a room with no environment cubemap, in
+        /// candela per square metre.
+        ambient_fill: f32 = 110.0,
+        /// The share of the flat ambient fill a room keeps when it has an
+        /// environment cubemap.
+        environment_ambient: f32 = 0.45,
+        /// The strength of a room's environment cubemap. It is divided by the
+        /// cubemap's mean brightness, so dim cubemaps still light the room.
+        environment_light: f32 = 300.0,
+        /// The share of its cubemap an interior room is lit by. Indoors the
+        /// cubemap is mostly a reflection probe.
+        environment_light_interior: f32 = 0.6,
+        /// The camera-facing rim light on characters, in lux, before the
+        /// room's own rim strength multiplies it.
+        character_rim_light: f32 = 160.0,
+        /// How bright one unit of a placed lamp's strength is, in lumens, at
+        /// an 8-metre reach. It is large because a room's other fill is small.
+        lamp_lumens: f32 = 900_000.0,
+        /// The angle from a lamp's axis where its cone starts to fade, in
+        /// radians.
+        lamp_inner_angle: f32 = 0.72,
+        /// The angle from a lamp's axis where its cone ends, in radians.
+        lamp_outer_angle: f32 = 1.15,
+        /// How many lamps near the camera cast shadows. Each one is a shadow
+        /// map redrawn every frame. `OPENHERO_LAMP_SHADOWS` overrides it.
+        lamp_shadows_near: usize = 12,
+        /// How near a lamp must be to the camera to cast a shadow, in metres.
+        lamp_shadow_reach: f32 = 30.0,
+        /// How far the camera's light clusters reach, in metres.
+        cluster_far: f32 = 250.0,
+        /// How fast lights ease toward a new room's levels. Higher is faster;
+        /// at 2.5 the ease is about two-thirds done after 0.4 seconds.
+        room_blend_rate: f32 = 2.5,
+        /// How fast the colour grading fades to a new room's, in fades per
+        /// second.
+        colour_cube_blend_rate: f32 = 1.4,
+        /// Bloom strength per unit of the room's own bloom setting.
+        bloom: f32 = 0.14,
+        /// The most bloom any room gets.
+        bloom_max: f32 = 0.45,
+        /// The sun of the practice arena, which has no lighting profile, in lux.
+        arena_sun: f32 = 2_400.0,
+        /// The ambient fill of the practice arena.
+        arena_ambient: f32 = 260.0,
+    }
+}
+
+crate::tunables! {
+    /// Animation timings for cutscene gestures and the player's aim.
+    pub struct Animation in "animation.txt" {
+        /// How long a cutscene gesture or posture takes to blend in or out,
+        /// in seconds.
+        gesture_crossfade: f32 = 0.4,
+        /// How long a finished gesture holds its last frame before it lets
+        /// go, in seconds.
+        gesture_hold: f32 = 1.0,
+        /// How long a held gesture takes to fade back to the base pose, in
+        /// seconds.
+        gesture_release: f32 = 0.7,
+        /// How long the pose from before a camera cut takes to fade out, in
+        /// seconds.
+        pose_snapshot: f32 = 0.35,
+        /// How far the player's chest turns toward a target before it stops,
+        /// in degrees.
+        aim_limit_degrees: f32 = 60.0,
+    }
+}
+
+crate::tunables! {
+    /// Conversations and interacting with characters.
+    pub struct Talk in "talk.txt" {
+        /// How long a line without voice-over stays up before the
+        /// conversation moves on, in seconds.
+        unvoiced_line_seconds: f32 = 2.0,
+        /// How near the player must be to a character to start a conversation,
+        /// in metres.
+        interact_reach: f32 = 4.0,
+    }
+}
+
+crate::tunables! {
+    /// Area music.
+    pub struct Music in "music.txt" {
+        /// Music volume, from 0 (silent) to 1. `OPENHERO_MUSIC_VOLUME`
+        /// overrides it.
+        volume: f32 = 0.35,
+        /// The share of the volume music keeps while a conversation plays.
+        talk_share: f32 = 0.45,
+        /// How long music takes to fade from silent to full volume, in
+        /// seconds.
+        fade_seconds: f32 = 1.2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Tunable, parse};
+
+    fn checked_in<T: Tunable>() -> (T, String) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/tuning")
+            .join(T::FILE);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} cannot be read: {e}", path.display()));
+        let (values, problems) = parse::<T>(&text);
+        assert!(problems.is_empty(), "{}: {problems:?}", T::FILE);
+        (values, text)
+    }
+
+    /// Every checked-in file reads without a problem and names every setting,
+    /// so the files show everything there is to tune.
+    fn complete<T: Tunable>() {
+        let (_, text) = checked_in::<T>();
+        for key in T::KEYS {
+            let named = text
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(key));
+            assert!(named, "{} does not name `{key}`", T::FILE);
+        }
+    }
+
+    #[test]
+    fn the_checked_in_files_name_every_setting() {
+        complete::<Lighting>();
+        complete::<Animation>();
+        complete::<Talk>();
+        complete::<Music>();
+    }
+}
