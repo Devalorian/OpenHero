@@ -8,6 +8,7 @@ pub mod colorcube;
 pub mod crash;
 pub mod dds;
 pub mod display;
+pub mod eye;
 pub mod materials;
 pub mod model;
 pub mod options;

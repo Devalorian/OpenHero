@@ -48,6 +48,85 @@ fn to_srgb(linear: f32) -> u8 {
     (srgb * 255.0).round() as u8
 }
 
+/// Recolours an `Eye` diffuse texture using its palette mask and `(iris, sclera)` dye.
+///
+/// SWTOR eye palette maps (`_h.dds`) put the unmasked pupil at `(0.5, 0.5)` with
+/// full saturation, which breaks generic palette-offset tinting and desaturates
+/// the iris to grey. The raw eye diffuse (`_d.dds`) also paints the sclera dark
+/// reddish-brown, which turns bloodshot orange-red in linear PBR. This helper
+/// tints the masked iris in linear light to preserve its radial fibre shading
+/// and lifts the unmasked sclera to `dye.1` while keeping the black pupil dark.
+fn recolour_eye(diffuse: &Decoded, mask: &Decoded, dye: Dye) -> Decoded {
+    let mut out = diffuse.clone();
+    let (width, height) = (diffuse.width, diffuse.height);
+    let texels = (width as usize) * (height as usize);
+    if width == 0
+        || height == 0
+        || diffuse.rgba.len() < texels * 4
+        || mask.width == 0
+        || mask.height == 0
+    {
+        return out;
+    }
+    let (iris_rgb, sclera_rgb) = dye;
+    let iris_lin = [
+        to_linear(iris_rgb[0]),
+        to_linear(iris_rgb[1]),
+        to_linear(iris_rgb[2]),
+    ];
+    let iris_max = iris_lin[0].max(iris_lin[1]).max(iris_lin[2]);
+    let iris_scale = 1.0 / iris_max.max(0.30);
+    let iris_tint = [
+        iris_lin[0] * iris_scale,
+        iris_lin[1] * iris_scale,
+        iris_lin[2] * iris_scale,
+    ];
+    for y in 0..height {
+        let my = ((y as u64 * mask.height as u64) / height as u64)
+            .min(mask.height as u64 - 1) as usize;
+        for x in 0..width {
+            let mx = ((x as u64 * mask.width as u64) / width as u64)
+                .min(mask.width as u64 - 1) as usize;
+            let at = ((y * width + x) * 4) as usize;
+            let mat = (my * mask.width as usize + mx) * 4;
+            let amount = if mat < mask.rgba.len() {
+                f32::from(mask.rgba[mat]) / 255.0
+            } else {
+                0.0
+            };
+            let r = diffuse.rgba[at];
+            let g = diffuse.rgba[at + 1];
+            let b = diffuse.rgba[at + 2];
+
+            // Sclera and pupil: lift dark reddish-brown sclera to clean white
+            // while keeping the black pupil dark.
+            let v = (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)) / 255.0;
+            let lifted = if v > 0.02 {
+                (v / 0.36).min(1.0).powf(0.85)
+            } else {
+                v
+            };
+            let sr = f32::from(sclera_rgb[0]) * lifted;
+            let sg = f32::from(sclera_rgb[1]) * lifted;
+            let sb = f32::from(sclera_rgb[2]) * lifted;
+
+            // Iris: preserve radial fibre luminance in linear light, tinted by
+            // the character's eye colour.
+            let lum =
+                0.2126 * to_linear(r) + 0.7152 * to_linear(g) + 0.0722 * to_linear(b);
+            let iris_lum = lum * 1.6;
+            let ir = f32::from(to_srgb(iris_lum * iris_tint[0]));
+            let ig = f32::from(to_srgb(iris_lum * iris_tint[1]));
+            let ib = f32::from(to_srgb(iris_lum * iris_tint[2]));
+
+            out.rgba[at] = (sr * (1.0 - amount) + ir * amount).round().clamp(0.0, 255.0) as u8;
+            out.rgba[at + 1] = (sg * (1.0 - amount) + ig * amount).round().clamp(0.0, 255.0) as u8;
+            out.rgba[at + 2] = (sb * (1.0 - amount) + ib * amount).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
 /// A colour map scaled so that its average becomes `colour`: the skin a
 /// record's colour slot names, over the neutral map the art ships. Scaling
 /// keeps the map's own work (shading, lips, eyes), which painting it flat
@@ -609,6 +688,15 @@ impl Library {
                 }
                 !settings.skin
             });
+        let shader = if material.is(&["HairC"]) {
+            ShaderKind::Hair
+        } else if material.is(&["SkinB"]) {
+            ShaderKind::Skin
+        } else if material.is(&["Eye"]) {
+            ShaderKind::Eye
+        } else {
+            ShaderKind::Other
+        };
         let mut recoloured = false;
         // Read the palette against the diffuse before it is replaced, so a
         // material whose maps are missing keeps the texture's own colours.
@@ -616,7 +704,15 @@ impl Library {
             (Some(diffuse), Some(settings), Some(name)) => {
                 let diffuse = Arc::clone(diffuse);
                 let diffuse_path = mat::full_path(name);
-                self.recoloured(files, &diffuse, settings, &diffuse_path, max_side, dye)
+                self.recoloured(
+                    files,
+                    &diffuse,
+                    settings,
+                    &diffuse_path,
+                    max_side,
+                    dye,
+                    shader == ShaderKind::Eye,
+                )
             }
             _ => None,
         };
@@ -657,15 +753,6 @@ impl Library {
             Alpha::Add
         } else {
             alpha(&look)
-        };
-        let shader = if material.is(&["HairC"]) {
-            ShaderKind::Hair
-        } else if material.is(&["SkinB"]) {
-            ShaderKind::Skin
-        } else if material.is(&["Eye"]) {
-            ShaderKind::Eye
-        } else {
-            ShaderKind::Other
         };
         let flush = material
             .vector::<3>("FlushTone", 0.0)
@@ -808,9 +895,10 @@ impl Library {
         diffuse_path: &str,
         max_side: u32,
         dye: Option<Dye>,
+        is_eye: bool,
     ) -> Option<Arc<Decoded>> {
         let key = format!(
-            "recolour:{max_side}:{:?}:{}",
+            "recolour:{max_side}:{is_eye}:{:?}:{}",
             dye,
             Arc::as_ptr(diffuse) as usize
         );
@@ -841,18 +929,33 @@ impl Library {
         let mask = self.raw(files, &mask, max_side);
         let made = match (palette_map, mask) {
             (palette_map, Some(mask)) => {
-                let palettes = match (dye, palette_map.as_deref()) {
-                    (Some(dye), Some(map)) => Self::dyed_palettes(&settings.palettes, map, dye),
-                    _ => settings.palettes,
+                let recoloured = if is_eye {
+                    if let Some(dye) = dye {
+                        recolour_eye(diffuse, &mask, dye)
+                    } else {
+                        palette::recolour(
+                            diffuse,
+                            &Recolour {
+                                palettes: settings.palettes,
+                                palette_map: palette_map.as_deref(),
+                                mask: &mask,
+                            },
+                        )
+                    }
+                } else {
+                    let palettes = match (dye, palette_map.as_deref()) {
+                        (Some(dye), Some(map)) => Self::dyed_palettes(&settings.palettes, map, dye),
+                        _ => settings.palettes,
+                    };
+                    palette::recolour(
+                        diffuse,
+                        &Recolour {
+                            palettes,
+                            palette_map: palette_map.as_deref(),
+                            mask: &mask,
+                        },
+                    )
                 };
-                let recoloured = palette::recolour(
-                    diffuse,
-                    &Recolour {
-                        palettes,
-                        palette_map: palette_map.as_deref(),
-                        mask: &mask,
-                    },
-                );
                 self.recoloured += 1;
                 Some(Arc::new(recoloured))
             }
