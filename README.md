@@ -276,6 +276,15 @@ OPENHERO_GAME_DIR="/path/to/the/game" cargo run -p cli -- ls .stb --names hashes
 The toolchain is pinned by `rust-toolchain.toml` (1.98.1 with rustfmt and
 clippy); rustup installs it on the first build.
 
+While working on the viewer, `scripts/viewer-quick.sh` builds it in the
+kjk-dev container with incremental compilation turned on for the viewer
+crate only. A small change to the viewer then rebuilds in about 6 to 9
+seconds instead of about 20 to 24. Every other crate, Bevy included, is
+compiled exactly as in a normal release build, so an existing `target-box`
+folder is reused without recompiling anything else. The viewer it builds runs
+a little slower than a normal release build, so the release folder is still
+built with `cargo build --release`.
+
 Before a push, `scripts/ci-local.sh` runs what CI runs — formatting, clippy
 with warnings denied, and every test — and leaves out the viewer's tests where
 the window and audio libraries are not installed, saying so.
