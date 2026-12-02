@@ -1262,8 +1262,13 @@ pub fn dress_unit(
     let mut assets = outfit_assets(
         install, &outfit, &set, skin, &dyes, &face, library, meshes, materials, images,
     );
+    // The player carries the loadout's weapon, not the worn record's.
+    let weapon_record = match (&game.player_weapons, id == PLAYER) {
+        (Some(record), true) => record.clone(),
+        _ => name.to_string(),
+    };
     let weapons = catalog
-        .fields_by_name(install, name)
+        .fields_by_name(install, &weapon_record)
         .ok()
         .map(|record| {
             viewer::appearance::weapon_meshes_for_record(

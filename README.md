@@ -61,7 +61,7 @@ eye, such as a palette's colours or the direction a placement is turned,
 carries a `[verify]` note and stays out of the count until someone has
 looked at it.
 
-Together the fifteen slices come to 24%.
+Together the fifteen slices come to 26%.
 
 `█████░░░░░░░░░░░░░░░`
 
@@ -72,10 +72,10 @@ Together the fifteen slices come to 24%.
 | 3 | **The player character** | `████████████░░░░░░░░` 58% | A dressed player wears a record's whole look from your install, with its skin, hair and eye colours, and plays its body type's idle, walk, run and backward clips, blended as it moves. Cloth moves on its hair and skirt. Still to do: `[verify]` the skin, dye, hair and eye colours, and the player's own appearance choices. |
 | 4 | **One fight on the Esseles** | `██████░░░░░░░░░░░░░░` 30% | A fight resolves. The damage and healing tables, a character's bonus damage, the alacrity tiers, damage over time and threat are read, and the arena posts an area's own spawners as combatants. The fight's outcome is slice 6, so the two slices never count the same work. |
 | 5 | **The interface** | `██████████░░░░░░░░░░` 50% | The bars, the options screen, the dialogue wheel, the subtitles and the area picker are in. The program opens on the area picker, and a picked area loads in the same window behind a loading screen. Set `OPENHERO_FLASH_HUD` and the game's own HUD program runs in place of the viewer's combat panels, drawing the player and target frames where the game's GUI profile puts them. Still to do: portraits and ability icons, the game's own font, the class line and levels, and the data behind casts, buffs, the character sheet, the inventory, the journal and the map. |
-| 6 | **One fight that ends** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. It is the rest of slice 4's scope: each combatant's hit points, stats and abilities from its own records, the standard-damage key settled against one tooltip, and a fight that can be lost. |
+| 6 | **One fight that ends** | `███░░░░░░░░░░░░░░░░░` 15% | Each enemy fights with the abilities its own record gives it, and its health follows its rank. Still to do: hit points and stats read from the records in place of the practice settings, the standard-damage key settled against one tooltip, and a fight that can be lost. |
 | 7 | **A mission that advances** | `██░░░░░░░░░░░░░░░░░░` 10% | The mission reader holds branches, steps and tasks, worked out on the ship droid's quest. Still to do: a mission read into the journal, a kill that completes a step, and a conversation's start node following the mission's state. |
 | 8 | **Gear and the character sheet** | `██░░░░░░░░░░░░░░░░░░` 10% | The stat sheet turns ratings into bonus damage, healing and the level 50 and 75 curves. Still to do: items read from the install, equip slots, credits, a vendor, and worn gear feeding the sheet. |
-| 9 | **The class's own abilities** | `█░░░░░░░░░░░░░░░░░░░` 5% | One ability is read from its own record, with its cooldown, cost, range and damage. Still to do: the class's ability package, experience and level, training, and bars filled from the character's own abilities. |
+| 9 | **The class's own abilities** | `████░░░░░░░░░░░░░░░░` 20% | The class's ability package is read, with each ability's effects, and the bar is filled from it for a Jedi Knight Guardian or a Trooper Vanguard. Still to do: the other advanced classes, experience and level, training, the effects beyond damage (stuns, slows, buffs and heals), the Trooper's energy costs, and each ability's own animation. |
 | 10 | **Two areas and the way between them** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. Place-to-place play waits on a load between areas, a mission step showing and hiding spawners, and a save that survives the trip. |
 | 11 | **The whole Esseles, then the Black Talon** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. It sits on the ten slices above. |
 | 12 | **The starting planet** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. Terrain tiles are read and placed, but no outdoor area has been drawn, so the draw distance and the prop count are unmeasured. |
@@ -83,7 +83,7 @@ Together the fifteen slices come to 24%.
 | 14 | **Companions and groups** | `█░░░░░░░░░░░░░░░░░░░` 5% | Companion records are read from the install and each wears its dressed base look. Still to do: a companion that follows, fights and wears gear, and the group side of combat. |
 | 15 | **The rest of the game** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. |
 
-The piece in hand is combat and movement, which is slices 4, 6 and 9 worked on together. The player gets a lightsaber and a trooper's blaster, the two classes' real abilities in place of the arena's stand-in ones, and enemies that use the abilities their records give them. Slice 5, the interface, stays open alongside it: its first half runs the game's own HUD program, and the rest is the data behind its windows and the art inside them. Slice 6 is the encounter's own plan, which is an NPC's hit points, stats and ability list read from its records. The arena already posts a fight's combatants from an area's own spawners. The standard damage and healing tables, a character's bonus damage and healing, the alacrity tiers, damage over time and threat are all read. The one open guess is which standard-damage key an attacker uses, and that is a setting to check against a single tooltip.
+The piece in hand is combat and movement, which is slices 4, 6 and 9 worked on together. The player now carries a lightsaber or a trooper's blaster rifle, fights with that class's real abilities, and faces enemies that use the abilities their records give them. Next come the abilities' own animations and their effects beyond damage. Slice 5, the interface, stays open alongside it: its first half runs the game's own HUD program, and the rest is the data behind its windows and the art inside them. Slice 6 is the encounter's own plan, which is an NPC's hit points, stats and ability list read from its records. The arena already posts a fight's combatants from an area's own spawners. The standard damage and healing tables, a character's bonus damage and healing, the alacrity tiers, damage over time and threat are all read. The one open guess is which standard-damage key an attacker uses, and that is a setting to check against a single tooltip.
 
 | Classic camera, tab target | Action camera, reticle target |
 |---|---|
@@ -173,11 +173,32 @@ and console scripts (`--cmds`) start in it as well.
 It starts in SWTOR's own style: classic camera, tab targeting, abilities on
 the bars, no block or dodge.
 
+**Loadouts.** In an area, the player fights with a class's real abilities,
+read from the install. The Jedi Knight loadout plays as a Guardian. It
+carries a lightsaber, uses Saber Strike as its basic attack and Force Kick as
+its interrupt, and builds Focus with its attacks. The Trooper loadout plays as
+a Vanguard. It carries a blaster rifle, uses Hammer Shot as its basic attack
+and Riot Strike as its interrupt, and starts with full energy cells. The bar
+holds up to 11 attacks with the interrupt after them. Switch loadouts in
+Options under Loadout; the bar, the resource and the weapon change at once.
+
+The practice foes fight as real enemy records: a Sith Warrior and a Jedi
+Knight from the Foundry flashpoint up close, and a Foundry trooper at range.
+Each uses its own record's abilities, and its health follows its rank. The
+level everyone fights at and the health of the player and of each rank are
+settings in `data/combat/practice.txt`, because no record for them has been
+read yet.
+
+**A test ground.** The Mandalorian Battle Ring (area 4611686308451564000) is
+a good place to fight. Warzones and arenas have no arrival path, so the
+player starts at the Republic team's respawn point and the practice foes wait
+in the middle of the map.
+
 | SWTOR style (default) | Keyboard and mouse | Gamepad |
 |---|---|---|
 | Move / look | WASD, right mouse to look | left stick / right stick |
 | Run (toggle) | Shift | left stick click |
-| Abilities | 1-6 (6 is Kick, an interrupt) | A, B, X, Y; hold LT, RT or both for more bars |
+| Abilities | 1 to 0, minus and equals (the last one is the interrupt) | A, B, X, Y; hold LT, RT or both for more bars |
 | One-button rotation | R | D-pad up |
 | Targets | Tab | bumpers |
 | Options | Esc | Menu |
@@ -228,7 +249,8 @@ placeholders until the faithful combat model.
 Both devices work at once; the on-screen help follows whichever you touched
 last.
 
-**Options** (Esc, or Menu on the pad): combat style, the test player model to
+**Options** (Esc, or Menu on the pad): combat style, the loadout (Jedi
+Knight or Trooper), hair and cloth physics on or off, the test player model to
 wear, a test area that restarts the viewer inside the bounty hunter's ship,
 mouse sensitivity, stick look speed and dead zone, invert look, how
 conversation subtitles are drawn (above the reply wheel or at the bottom,
@@ -510,6 +532,8 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_CNV` | A conversation to start. `OPENHERO_CNV_TEXT=1` shows its lines' text and speakers, and `OPENHERO_QUEST_STEP=<n>` puts the saved quests at step n first. |
 | `OPENHERO_CLASS` | The class an NPC's records are read for (a Jedi Knight by default). |
 | `OPENHERO_APPEARANCE` | An `npc.…` or `npp.…` record whose look the stand-in beside the mannequin wears. |
+| `OPENHERO_LOADOUT` | `jedi_knight` or `trooper`: the loadout to start with, in place of the saved one. |
+| `OPENHERO_CLOTH_PHYSICS` | `0` turns hair and cloth physics off, and `1` turns them on, in place of the saved setting. |
 | `OPENHERO_PLAYER` | An `npc.…` or `npp.…` record the player wears in an area, skinned to its body type and playing that body type's idle, walk, run and backward clips. The options screen's Player model row switches to Kira Carsen, Vette, Doc or Scourge after the area loads. |
 | `OPENHERO_CLIP`, `OPENHERO_IDLE_CLIP`, `OPENHERO_WALK_CLIP` | A `.jba` clip, or a `find:` name to search for, to play on the mannequin and the placeholder player. Without the idle and walk ones, `OPENHERO_CLIP` is used for both. A dressed player uses its own body type's clips instead. |
 | `OPENHERO_SKELETON` | The skeleton the clips are played on, instead of the built-in one. |

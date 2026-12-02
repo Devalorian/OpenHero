@@ -434,6 +434,15 @@ const FOE_LOOKS_MELEE: [&str; 2] = [
 const FOE_LOOKS_RANGED: [&str; 1] =
     ["npc.location.flashpoint.imperial.revan.enemy.foundry_trooper_ranged_v01"];
 
+/// The record whose weapon the player carries for each loadout weapon: the
+/// Foundry Jedi Knight's lightsaber and the Foundry trooper's blaster rifle.
+fn weapon_record(weapon: swtor_world::arsenal::Weapon) -> &'static str {
+    match weapon {
+        swtor_world::arsenal::Weapon::Lightsaber => FOE_LOOKS_MELEE[1],
+        swtor_world::arsenal::Weapon::BlasterRifle => FOE_LOOKS_RANGED[0],
+    }
+}
+
 /// A record's last name part in words: `prison_sith_warrior` becomes
 /// "Prison Sith Warrior", and a version suffix such as `_v01` is dropped.
 fn foe_label(record: &str) -> String {
@@ -773,6 +782,7 @@ fn new_game(scripted: bool) -> Game {
         npcs: vec![],
         foe_names: std::collections::HashMap::new(),
         foe_records: std::collections::HashMap::new(),
+        player_weapons: None,
         bar: DEMO_SLOTS.iter().map(|n| ability(n)).collect(),
         basic: ability(BASIC_ATTACK),
         interact: false,
@@ -939,6 +949,7 @@ fn arm_player(g: &mut Game, armory: &Armory, index: usize) {
     g.basic = kit.basic.unwrap_or(kit.bar[0]);
     let class = swtor_world::arsenal::CLASS_KITS[index.min(swtor_world::arsenal::CLASS_KITS.len() - 1)];
     remember_name(g.basic, class.basic_label.to_string());
+    g.player_weapons = Some(weapon_record(class.weapon).to_string());
     let now = g.world.now;
     if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
         me.max_hp = armory.practice.player_health * 100;
@@ -1025,16 +1036,56 @@ fn arm_foes(g: &mut Game, armory: &Armory) {
     }
 }
 
-/// Swaps the player's loadout when the options screen asks.
-fn swap_loadout(mut commands: Commands, mut game: ResMut<Game>, armory: Option<Res<Armory>>) {
+/// Swaps the player's loadout when the options screen asks: the bar, the
+/// basic attack and the resource, and the weapon in the body's hands. The
+/// body is built again with the new weapon, because a body's parts are made
+/// once when it is dressed.
+#[allow(clippy::too_many_arguments)]
+fn swap_loadout(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    armory: Option<Res<Armory>>,
+    mut players: Option<ResMut<TestPlayers>>,
+    mut builder: Option<ResMut<TestBodyBuilder>>,
+    area: Option<Res<AreaMaterials>>,
+    bodies: Query<(Entity, &Body)>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
     commands.remove_resource::<LoadoutRequest>();
     let index = game.menu.gameplay.loadout;
-    match armory {
-        Some(armory) => arm_player(&mut game, &armory, index),
-        None => game
-            .log
-            .push("loadout: no class loadouts were read from an install".into()),
+    let Some(armory) = armory else {
+        game.log
+            .push("loadout: no class loadouts were read from an install".into());
+        return;
+    };
+    let before = game.player_weapons.clone();
+    arm_player(&mut game, &armory, index);
+    if game.player_weapons == before {
+        return;
     }
+    // Every built test body carries the old weapon, so all are rebuilt when
+    // next shown; the one on screen is rebuilt now.
+    if let Some(players) = players.as_deref_mut() {
+        for slot in &mut players.slots {
+            if let Some(old) = slot.body.take() {
+                commands.entity(old).despawn();
+            }
+        }
+        players.active = None;
+    }
+    switch_test_player(
+        &mut commands,
+        players.as_deref_mut(),
+        builder.as_deref_mut(),
+        area.as_deref(),
+        &bodies,
+        &mut game,
+        &mut meshes,
+        &mut materials,
+        &mut images,
+    );
 }
 
 /// The bounty hunter's ship interior, which the options screen uses as its

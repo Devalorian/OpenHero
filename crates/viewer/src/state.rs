@@ -56,6 +56,10 @@ pub struct Game {
     pub bar: Vec<play::AbilityId>,
     /// The ability the attack button uses.
     pub basic: play::AbilityId,
+    /// The record whose weapons the player's body carries: a Jedi Knight's
+    /// lightsaber or a trooper's blaster rifle, by the chosen loadout. `None`
+    /// keeps the weapons of the record the player wears.
+    pub player_weapons: Option<String>,
     /// The Interact action was pressed this frame.
     pub interact: bool,
     /// The options screen (`crate::options`).
