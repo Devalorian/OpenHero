@@ -157,12 +157,13 @@ pub enum Part {
     Hair,
     HairColour,
     FacialHair,
+    Cybernetics,
     FacePaint,
     Scars,
 }
 
 /// Every part, in the order the screen lists them.
-pub const PARTS: [Part; 9] = [
+pub const PARTS: [Part; 10] = [
     Part::Head,
     Part::SkinColour,
     Part::Complexion,
@@ -170,12 +171,16 @@ pub const PARTS: [Part; 9] = [
     Part::Hair,
     Part::HairColour,
     Part::FacialHair,
+    Part::Cybernetics,
     Part::FacePaint,
     Part::Scars,
 ];
 
 impl Part {
-    /// The appearance slot the part fills, which is also its index folder.
+    /// The appearance slot the part fills. It is also the part's index
+    /// folder, except for implants: their slot is `cybernetics`, and the
+    /// game keeps them in the facial hair index
+    /// ([`fmt_swtor::appearance::index_folder`]).
     pub fn slot(self) -> &'static str {
         match self {
             Part::Head => "head",
@@ -185,6 +190,7 @@ impl Part {
             Part::Hair => "hair",
             Part::HairColour => "haircolor",
             Part::FacialHair => "facehair",
+            Part::Cybernetics => "cybernetics",
             Part::FacePaint => "facepaint",
             Part::Scars => "age",
         }
@@ -200,6 +206,7 @@ impl Part {
             Part::Hair => "Hair",
             Part::HairColour => "Hair colour",
             Part::FacialHair => "Facial hair",
+            Part::Cybernetics => "Cybernetics",
             Part::FacePaint => "Face paint",
             Part::Scars => "Scars",
         }
@@ -235,6 +242,10 @@ pub struct Asset {
     pub materials: Vec<u32>,
     /// A colour's place in the game's colour order (`ColorSortOrder`).
     pub order: Option<u32>,
+    /// The ids of its attachments, the extra models it is built with: a
+    /// ponytail, a beard's chops and goatee, or the pieces of an implant.
+    /// Some assets are made only of these.
+    pub attachments: Vec<u32>,
 }
 
 impl Asset {
@@ -317,6 +328,15 @@ fn asset_of(element: &Element) -> Option<Asset> {
                 .collect()
         })
         .unwrap_or_default();
+    let attachments = element
+        .child("Attachments")
+        .map(|list| {
+            list.children
+                .iter()
+                .filter_map(|a| a.attribute("id")?.trim().parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
     let order = element
         .child("CustomData")
         .and_then(|data| data.child("Data"))
@@ -329,6 +349,7 @@ fn asset_of(element: &Element) -> Option<Asset> {
         races,
         materials,
         order,
+        attachments,
     })
 }
 
@@ -390,6 +411,16 @@ pub fn is_story_asset(name: &str) -> bool {
         .split(['_', '-'])
         .map(|word| word.trim_end_matches(|c: char| c.is_ascii_digit()))
         .any(|word| STORY_NAMES.contains(&word) || NOT_FOR_PLAYERS.contains(&word))
+}
+
+/// Whether a facial hair asset is a cybernetic implant: a word of its name
+/// starts with `cyber` (`facehair_human_non_african_sw_cyber01`). The game
+/// keeps implants in the facial hair index; the creator offers them in a
+/// row of their own, to every species.
+pub fn is_cybernetic(name: &str) -> bool {
+    name.to_ascii_lowercase()
+        .split(['_', '-'])
+        .any(|word| word.starts_with("cyber"))
 }
 
 /// How many assets named for a species a list needs before the creator
@@ -557,7 +588,7 @@ impl Catalog {
         let parts = PARTS
             .iter()
             .map(|part| {
-                let path = format!("resources/art/dynamic/{}/index.xml", part.slot());
+                let path = fmt_swtor::appearance::index_path(part.slot());
                 let xml = match install.read(&path) {
                     Some(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
                     Some(Err(e)) => {
@@ -593,7 +624,16 @@ impl Catalog {
             let mut picked: Vec<usize> = assets
                 .iter()
                 .enumerate()
-                .filter(|(_, a)| a.fits(body) && !is_story_asset(&a.name) && keep(a))
+                .filter(|(_, a)| {
+                    a.fits(body)
+                        && !is_story_asset(&a.name)
+                        && match part {
+                            Part::FacialHair => !is_cybernetic(&a.name),
+                            Part::Cybernetics => is_cybernetic(&a.name),
+                            _ => true,
+                        }
+                        && keep(a)
+                })
                 .map(|(i, _)| i)
                 .collect();
             picked.sort_by(|a, b| {
@@ -643,7 +683,7 @@ pub enum Row {
     Cancel,
 }
 
-pub const ROWS: [Row; 17] = [
+pub const ROWS: [Row; 18] = [
     Row::Body,
     Row::Species,
     Row::Part(Part::Head),
@@ -654,6 +694,7 @@ pub const ROWS: [Row; 17] = [
     Row::Part(Part::Hair),
     Row::Part(Part::HairColour),
     Row::Part(Part::FacialHair),
+    Row::Part(Part::Cybernetics),
     Row::Part(Part::FacePaint),
     Row::Part(Part::Scars),
     Row::Outfit,
@@ -895,6 +936,11 @@ impl Creator {
     /// the head's variant and the outfit stay within their options.
     pub fn randomise(&mut self) {
         for part in PARTS {
+            // Implants are a deliberate choice, so a random face has none.
+            if part == Part::Cybernetics {
+                self.picks[part.position()] = 0;
+                continue;
+            }
             let (options, _) = self.options(part);
             let count = options.len() + usize::from(part.optional());
             if count > 0 {
@@ -949,7 +995,7 @@ impl Creator {
                 slot: part.slot().to_string(),
                 model: asset.id,
                 material,
-                attachments: vec![],
+                attachments: asset.attachments.clone(),
                 hues: vec![],
             });
         }
@@ -1274,6 +1320,57 @@ mod tests {
             "comp_cathar_cc_c01_m",
         ] {
             assert!(!is_story_asset(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn implants_have_their_own_row_for_every_species() {
+        let heads = r#"<Assets>
+  <Asset><ID>13</ID><ArtName>head_chiss_bmn_non_a01</ArtName><Bodytypes><Bodytype>bmn</Bodytype></Bodytypes><Materials><Material id="70" /></Materials></Asset>
+</Assets>"#;
+        let facehair = r#"<Assets>
+  <Asset><ID>60</ID><ArtName>facehair_chiss_non_a01</ArtName><Bodytypes><Bodytype>bmn</Bodytype></Bodytypes><Tags><Tag name="Race" value="chiss" /></Tags>
+    <Attachments><Attachment id="160" name="chops" filename="/art/dynamic/facehair/model/a01_chops.gr2" /><Attachment id="161" name="goatee" filename="/art/dynamic/facehair/model/a01_goatee.gr2" /></Attachments></Asset>
+  <Asset><ID>61</ID><ArtName>facehair_human_caucasian_sm_cyber01</ArtName><Bodytypes><Bodytype>bmn</Bodytype></Bodytypes><Tags><Tag name="Race" value="chiss" /></Tags>
+    <Attachments><Attachment id="162" name="top" filename="/art/dynamic/facehair/model/cyber01_top.gr2" /></Attachments></Asset>
+</Assets>"#;
+        let mut parts = vec![vec![]; PARTS.len()];
+        parts[Part::Head.position()] = read_assets(heads).unwrap();
+        parts[Part::FacialHair.position()] = read_assets(facehair).unwrap();
+        parts[Part::Cybernetics.position()] = read_assets(facehair).unwrap();
+        let mut c = Creator::new(Catalog { parts }, vec![]);
+        c.species = SPECIES.iter().position(|s| s.label == "Chiss").unwrap();
+        c.body = BODY_TYPES.iter().position(|b| b.code == "bmn").unwrap();
+        c.clamp();
+        let ids = |c: &Creator, part: Part| -> Vec<u32> {
+            let (offered, _) = c.options(part);
+            offered
+                .iter()
+                .map(|i| c.catalog.parts[part.position()][*i].id)
+                .collect()
+        };
+        assert_eq!(ids(&c, Part::FacialHair), [60]);
+        assert_eq!(ids(&c, Part::Cybernetics), [61]);
+
+        // A beard and an implant are worn together, each in its own slot,
+        // with every attachment it is built from.
+        c.picks[Part::FacialHair.position()] = 1;
+        c.picks[Part::Cybernetics.position()] = 1;
+        let record = c.record();
+        let slot = |name: &str| record.slots.iter().find(|s| s.slot == name).unwrap();
+        assert_eq!(slot("facehair").model, 60);
+        assert_eq!(slot("facehair").attachments, [160, 161]);
+        assert_eq!(slot("cybernetics").model, 61);
+        assert_eq!(slot("cybernetics").attachments, [162]);
+        c.picks[Part::Cybernetics.position()] = 0;
+        c.load(&record);
+        assert_eq!(c.chosen(Part::Cybernetics).map(|a| a.id), Some(61));
+
+        // A random face never adds implants.
+        for seed in 1..20 {
+            c.reseed(seed);
+            c.randomise();
+            assert!(c.chosen(Part::Cybernetics).is_none());
         }
     }
 

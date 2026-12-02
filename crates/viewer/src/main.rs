@@ -2362,7 +2362,15 @@ fn take_cloth(
 fn is_head_part(slot: &str) -> bool {
     matches!(
         slot,
-        "head" | "face" | "facehair" | "hair" | "eyes" | "eyecolor" | "facepaint" | "complexion"
+        "head"
+            | "face"
+            | "facehair"
+            | "cybernetics"
+            | "hair"
+            | "eyes"
+            | "eyecolor"
+            | "facepaint"
+            | "complexion"
     )
 }
 
@@ -2402,26 +2410,32 @@ fn outfit_assets(
     };
     let mut cloth_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for part in &outfit.parts {
-        let model = match read(&part.mesh)
-            .and_then(|bytes| fmt_swtor::gr2::read(&bytes).map_err(|e| e.to_string()))
-        {
-            Ok(model) => model,
-            Err(e) => {
-                assets.notes.push(format!("{}: {e}", part.slot));
-                continue;
-            }
+        // An implant, and some beards, are only their attachments: their
+        // part has no base model of its own.
+        let mut shapes = if part.mesh.is_empty() {
+            vec![]
+        } else {
+            let model = match read(&part.mesh)
+                .and_then(|bytes| fmt_swtor::gr2::read(&bytes).map_err(|e| e.to_string()))
+            {
+                Ok(model) => model,
+                Err(e) => {
+                    assets.notes.push(format!("{}: {e}", part.slot));
+                    continue;
+                }
+            };
+            take_cloth(
+                &model,
+                &part.mesh,
+                &read,
+                &set.skeleton,
+                &mut cloth_at,
+                &mut assets.cloth_rests,
+                &mut assets.cloth,
+                &mut assets.notes,
+            );
+            skinned_pieces(&model, set, meshes, &cloth_at)
         };
-        take_cloth(
-            &model,
-            &part.mesh,
-            &read,
-            &set.skeleton,
-            &mut cloth_at,
-            &mut assets.cloth_rests,
-            &mut assets.cloth,
-            &mut assets.notes,
-        );
-        let mut shapes = skinned_pieces(&model, set, meshes, &cloth_at);
         for attachment in &part.attachments {
             let Ok(bytes) = read(attachment) else {
                 continue;

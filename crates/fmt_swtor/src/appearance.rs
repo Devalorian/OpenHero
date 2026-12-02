@@ -648,11 +648,22 @@ pub struct Outfit {
     pub unresolved: Vec<String>,
 }
 
+/// The folder under `art/dynamic` that holds a slot's index. It is the
+/// slot's own name, except for `cybernetics`. That is our slot for a
+/// character's implants, which the game keeps in the facial hair index, so
+/// a character can wear implants and facial hair at once.
+pub fn index_folder(slot: &str) -> &str {
+    match slot {
+        "cybernetics" => "facehair",
+        other => other,
+    }
+}
+
 /// Where an install keeps a slot's index. [verify] the folder is the slot's
 /// own name for every slot an appearance names; only `head` is checked
 /// against a real install so far.
 pub fn index_path(slot: &str) -> String {
-    format!("resources/art/dynamic/{slot}/index.xml")
+    format!("resources/art/dynamic/{}/index.xml", index_folder(slot))
 }
 
 /// A look assembled from the indexes the install has: each slot resolved
@@ -665,7 +676,8 @@ pub fn outfit_from(appearance: &Appearance, indexes: &[Index]) -> Outfit {
         ..Default::default()
     };
     for slot in &appearance.slots {
-        let Some(index) = indexes.iter().find(|index| index.slot() == slot.slot) else {
+        let folder = index_folder(&slot.slot);
+        let Some(index) = indexes.iter().find(|index| index.slot() == folder) else {
             outfit.no_index.push(slot.slot.clone());
             continue;
         };
@@ -677,16 +689,30 @@ pub fn outfit_from(appearance: &Appearance, indexes: &[Index]) -> Outfit {
     outfit
 }
 
-/// One slot through one index: its mesh, material and attachments.
+/// One slot through one index: its mesh, material and attachments. Some
+/// models are only their attachments, such as an implant or a beard built
+/// from chops, a goatee and a moustache. Their part's mesh is empty, and a
+/// slot that names none of their attachments cannot be drawn.
 fn part_from(slot: &Slot, index: &Index, body_type: &str) -> Result<Part, String> {
-    let mesh = index
-        .mesh(slot.model)
+    let entry = index
+        .entry(slot.model)
         .ok_or_else(|| format!("model {} is not in its index", slot.model))?;
     let fill = |path: String| for_body_type(&path, body_type);
+    let mesh = if entry.mesh.is_empty() {
+        if slot.attachments.is_empty() {
+            return Err(format!(
+                "model {} is made of attachments, and the slot names none",
+                slot.model
+            ));
+        }
+        String::new()
+    } else {
+        fill(path(&index.folder, &entry.mesh))
+    };
     Ok(Part {
         slot: slot.slot.clone(),
         model: slot.model,
-        mesh: fill(mesh),
+        mesh,
         material: index.material(slot.model, slot.material).map(fill),
         overrides: index
             .overrides(slot.model)
@@ -740,6 +766,7 @@ impl Index {
         let folder = folder.trim_end_matches('/').to_ascii_lowercase();
         let mut found: Vec<IndexEntry> = vec![];
         collect(&root, &mut vec![], &mut found);
+        attachment_only(&root, &mut found);
         let mut entries: Vec<IndexEntry> = vec![];
         for entry in found {
             if !entries.iter().any(|e| e.model == entry.model) {
@@ -785,9 +812,10 @@ impl Index {
         self.folder.rsplit('/').next().unwrap_or(&self.folder)
     }
 
-    /// The install path of a model's mesh.
+    /// The install path of a model's mesh. A model made only of its
+    /// attachments has none.
     pub fn mesh(&self, model: u32) -> Option<String> {
-        let entry = self.entry(model)?;
+        let entry = self.entry(model).filter(|entry| !entry.mesh.is_empty())?;
         Some(path(&self.folder, &entry.mesh))
     }
 
@@ -952,6 +980,48 @@ fn collect<'a>(
         collect(child, ancestors, out);
     }
     ancestors.pop();
+}
+
+/// Every `<Asset>` with an `<ID>`, no base model and at least one
+/// attachment, as an entry with an empty mesh. The game builds an implant,
+/// and some beards, only from attachments, so [`collect`] finds no `.gr2`
+/// for them.
+fn attachment_only(element: &crate::mat::Element, out: &mut Vec<IndexEntry>) {
+    if element.name.eq_ignore_ascii_case("Asset") {
+        let child = |name: &str| {
+            element
+                .children
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(name))
+        };
+        let has_attachments = child("Attachments").is_some_and(|a| {
+            a.children
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case("Attachment"))
+        });
+        if let Some(model) = child("ID").and_then(|id| id.text.trim().parse::<u32>().ok())
+            && has_attachments
+            && !out.iter().any(|entry| entry.model == model)
+        {
+            let mut materials = vec![];
+            material_attributes(element, &mut materials);
+            if materials.is_empty() {
+                materials_below(element, &mut materials);
+            }
+            let mut overrides = vec![];
+            material_overrides(element, &mut overrides);
+            out.push(IndexEntry {
+                model,
+                mesh: String::new(),
+                materials,
+                overrides,
+            });
+        }
+        return;
+    }
+    for child in &element.children {
+        attachment_only(child, out);
+    }
 }
 
 /// Every `<Attachment id="…" filename="…">` below an element: a piece an
@@ -1644,6 +1714,68 @@ mod tests {
             path("resources/art/dynamic/head", "/resources/art/x.mat"),
             "resources/art/x.mat"
         );
+    }
+
+    #[test]
+    fn an_implant_is_drawn_from_its_attachments_in_the_facial_hair_index() {
+        // The live index's shape for an implant: no base model, two
+        // attachments and a material.
+        let xml = r#"<Assets>
+  <Asset><ID>1156343</ID><ArtName>facehair_human_african_sm_cyber01</ArtName><BaseFile />
+    <Attachments>
+      <Attachment id="1159110" name="top" filename="/art/dynamic/facehair/model/facehair_human_[bt]_african_sm_cyber01_top.gr2" />
+      <Attachment id="1159113" name="side" filename="/art/dynamic/facehair/model/facehair_human_[bt]_african_sm_cyber01_side.gr2" />
+    </Attachments>
+    <Materials><Material id="1006900" name="sm cyber01 u" filename="/art/shaders/materials/facehair_human_non_sm_cyber01_u.mat" /></Materials>
+  </Asset>
+  <Asset><ID>1000001</ID><ArtName>facehair_human_non_a01</ArtName><BaseFile>/art/dynamic/facehair/model/facehair_human_[bt]_non_a01.gr2</BaseFile><Attachments /></Asset>
+</Assets>"#;
+        let index = Index::read("resources/art/dynamic/facehair", xml).unwrap();
+        assert_eq!(index.mesh(1156343), None, "an implant has no base model");
+        assert!(index.mesh(1000001).is_some());
+        assert_eq!(index_folder("cybernetics"), "facehair");
+        assert_eq!(
+            index_path("cybernetics"),
+            "resources/art/dynamic/facehair/index.xml"
+        );
+        let slot = |name: &str, model: u32, attachments: Vec<u32>| Slot {
+            slot: name.into(),
+            model,
+            material: None,
+            attachments,
+            hues: vec![],
+        };
+        let appearance = Appearance {
+            body_type: "bmn".into(),
+            slots: vec![
+                slot("cybernetics", 1156343, vec![1159110, 1159113]),
+                slot("facehair", 1000001, vec![]),
+            ],
+        };
+        let outfit = outfit_from(&appearance, std::slice::from_ref(&index));
+        assert!(outfit.unresolved.is_empty(), "{:?}", outfit.unresolved);
+        assert_eq!(outfit.parts.len(), 2, "an implant and a beard together");
+        let implant = &outfit.parts[0];
+        assert_eq!(implant.slot, "cybernetics");
+        assert!(implant.mesh.is_empty());
+        assert_eq!(
+            implant.attachments,
+            [
+                "resources/art/dynamic/facehair/model/facehair_human_bmn_african_sm_cyber01_top.gr2",
+                "resources/art/dynamic/facehair/model/facehair_human_bmn_african_sm_cyber01_side.gr2",
+            ]
+        );
+        assert_eq!(
+            implant.material.as_deref(),
+            Some("resources/art/shaders/materials/facehair_human_non_sm_cyber01_u.mat")
+        );
+        // Without its attachments, an implant cannot be drawn, and says so.
+        let bare = Appearance {
+            body_type: "bmn".into(),
+            slots: vec![slot("cybernetics", 1156343, vec![])],
+        };
+        let outfit = outfit_from(&bare, std::slice::from_ref(&index));
+        assert_eq!(outfit.unresolved.len(), 1);
     }
 
     #[test]
