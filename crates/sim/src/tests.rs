@@ -807,8 +807,16 @@ fn a_stun_holds_the_target_and_breaks_its_cast() {
     )]);
     assert!(w.unit(FOE).unwrap().caster.activating.is_some());
     let events = use_(&mut w, "t.stun");
-    assert!(events.iter().any(|e| matches!(e, Event::Stunned { who, .. } if *who == FOE)));
-    assert!(events.iter().any(|e| matches!(e, Event::CastBroken { by, .. } if *by == FOE)));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Stunned { who, .. } if *who == FOE))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::CastBroken { by, .. } if *by == FOE))
+    );
     let now = w.now;
     assert!(w.unit(FOE).unwrap().staggered(now));
     // A stunned unit does not move.
@@ -839,7 +847,11 @@ fn a_slow_cuts_speed_until_it_ends() {
     w.abilities.push(slow);
     let full = w.unit(FOE).unwrap().speed;
     let events = use_(&mut w, "t.slow");
-    assert!(events.iter().any(|e| matches!(e, Event::Slowed { percent: 50, .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Slowed { percent: 50, .. }))
+    );
     let now = w.now;
     assert_eq!(w.unit(FOE).unwrap().speed_at(now), full / 2);
     run(&mut w, 3_100);

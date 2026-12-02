@@ -72,13 +72,15 @@ pub fn entries(package: &Fields) -> Vec<Entry> {
                 _ => return None,
             };
             let number = |wanted: u64| match value {
-                Value::Object(fields) => fields
-                    .iter()
-                    .find(|f| f.id == wanted)
-                    .and_then(|f| match f.value {
-                        Value::Int(v) | Value::Enum(v) => Some(v),
-                        _ => None,
-                    }),
+                Value::Object(fields) => {
+                    fields
+                        .iter()
+                        .find(|f| f.id == wanted)
+                        .and_then(|f| match f.value {
+                            Value::Int(v) | Value::Enum(v) => Some(v),
+                            _ => None,
+                        })
+                }
                 _ => None,
             };
             Some(Entry {

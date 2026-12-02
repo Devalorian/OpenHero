@@ -349,7 +349,9 @@ impl Install {
             format!("{home}/.local/share/Steam"),
             r"C:\Program Files (x86)\Steam".to_string(),
         ] {
-            let list = Path::new(&steam).join("steamapps").join("libraryfolders.vdf");
+            let list = Path::new(&steam)
+                .join("steamapps")
+                .join("libraryfolders.vdf");
             if let Ok(text) = std::fs::read_to_string(list) {
                 places.extend(steam_libraries(&text).into_iter().map(|library| {
                     library

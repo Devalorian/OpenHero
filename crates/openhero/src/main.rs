@@ -97,13 +97,13 @@ use swtor_prep::combat::Refused;
 use swtor_world::occlusion::{Box3, Occluder, Occlusion, Sight, View};
 use viewer::options::{KEYBOARD, Menu, Nav, Outcome, PAD, SubtitleStyle, bound};
 use viewer::*;
-use viewer_lighting::*;
-use viewer_music::*;
 use viewer_bodies::driven;
 use viewer_bodies::*;
-use viewer_talk::*;
 use viewer_hud as hud;
 use viewer_hud::{HudPlugin, HudSet, TalkScene};
+use viewer_lighting::*;
+use viewer_music::*;
+use viewer_talk::*;
 
 #[cfg(feature = "flash_hud")]
 mod flash;
@@ -323,11 +323,10 @@ fn main() {
     if std::env::args().any(|a| a == "--demo")
         || std::env::var("OPENHERO_DEMO").is_ok_and(|v| v == "1")
     {
-        app.init_resource::<Demo>()
-            .add_systems(
-                Update,
-                demo.in_set(Stage::Input).after(picker).before(read_input),
-            );
+        app.init_resource::<Demo>().add_systems(
+            Update,
+            demo.in_set(Stage::Input).after(picker).before(read_input),
+        );
     }
     if let Some(commands) = cmds {
         app.insert_resource(console::RunFolder(console_run_folder()))
@@ -399,13 +398,20 @@ fn ship_demo() {
 fn apply_defaults() {
     let path = swtor_world::preset::beside_program(std::path::PathBuf::from("data/defaults.txt"));
     if !path.exists() {
-        eprintln!("defaults: {} is missing; using the built-in choices", path.display());
+        eprintln!(
+            "defaults: {} is missing; using the built-in choices",
+            path.display()
+        );
         return;
     }
     match swtor_world::preset::Preset::read(&path) {
         Ok(defaults) => {
             let filled = defaults.fill_environment();
-            eprintln!("defaults: {} ({} setting(s) filled)", path.display(), filled.len());
+            eprintln!(
+                "defaults: {} ({} setting(s) filled)",
+                path.display(),
+                filled.len()
+            );
         }
         Err(error) => eprintln!("defaults: {error}"),
     }
@@ -833,7 +839,10 @@ struct LoadoutRequest;
 #[derive(Resource)]
 struct Armory {
     player: Vec<swtor_world::arsenal::Kit>,
-    foes: std::collections::HashMap<String, (swtor_world::arsenal::Kit, swtor_prep::stats::NpcRank, i32)>,
+    foes: std::collections::HashMap<
+        String,
+        (swtor_world::arsenal::Kit, swtor_prep::stats::NpcRank, i32),
+    >,
     practice: swtor_world::arsenal::Practice,
 }
 
@@ -852,7 +861,8 @@ fn combat_setting(name: &str) -> Option<String> {
 /// no install, the stand-in abilities stay.
 fn arm(mut commands: Commands, mut game: ResMut<Game>) {
     let started = std::time::Instant::now();
-    let Some(install) = tor_vfs::Install::find().and_then(|root| tor_vfs::Install::open(&root).ok())
+    let Some(install) =
+        tor_vfs::Install::find().and_then(|root| tor_vfs::Install::open(&root).ok())
     else {
         game.log
             .push("abilities: no game install, so the stand-in abilities stay".into());
@@ -870,14 +880,15 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
     let keys = combat_setting("standard_keys.txt")
         .and_then(|text| swtor_world::combat::Keys::parse(&text).ok())
         .unwrap_or_default();
-    let practice = match combat_setting("practice.txt").map(|t| swtor_world::arsenal::Practice::parse(&t)) {
-        Some(Ok(practice)) => practice,
-        Some(Err(error)) => {
-            game.log.push(format!("data/combat/practice.txt: {error}"));
-            swtor_world::arsenal::Practice::default()
-        }
-        None => swtor_world::arsenal::Practice::default(),
-    };
+    let practice =
+        match combat_setting("practice.txt").map(|t| swtor_world::arsenal::Practice::parse(&t)) {
+            Some(Ok(practice)) => practice,
+            Some(Err(error)) => {
+                game.log.push(format!("data/combat/practice.txt: {error}"));
+                swtor_world::arsenal::Practice::default()
+            }
+            None => swtor_world::arsenal::Practice::default(),
+        };
     let player: Vec<_> = swtor_world::arsenal::CLASS_KITS
         .iter()
         .map(|kit| swtor_world::arsenal::player_kit(&source, &tables, &keys, *kit, &practice))
@@ -933,7 +944,9 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
                 }
             }
         }
-        Err(error) => game.log.push(format!("abilities: no action table: {error}")),
+        Err(error) => game
+            .log
+            .push(format!("abilities: no action table: {error}")),
     }
     let armory = Armory {
         player,
@@ -945,7 +958,11 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
     arm_foes(&mut game, &armory);
     let line = format!(
         "abilities: {} player abilities and {} foe kits read in {:.1} s; {clipped} name their own clips",
-        armory.player.iter().map(|k| k.abilities.len()).sum::<usize>(),
+        armory
+            .player
+            .iter()
+            .map(|k| k.abilities.len())
+            .sum::<usize>(),
         armory.foes.len(),
         started.elapsed().as_secs_f32()
     );
@@ -972,7 +989,9 @@ fn ability_clips(
     };
     let ability = swtor_world::abilities::Ability::from_record(name, &fields).with_effects(source);
     let mut out: Vec<(String, bool)> = vec![];
-    for script in swtor_world::actions::plays(install, catalog, &ability.scripts, table, Some(weapon)) {
+    for script in
+        swtor_world::actions::plays(install, catalog, &ability.scripts, table, Some(weapon))
+    {
         for played in script.played {
             if played.who != fmt_swtor::gom::epp::Who::Caster || played.overlay {
                 continue;
@@ -981,7 +1000,10 @@ fn ability_clips(
                 .entry
                 .as_ref()
                 .is_some_and(|e| e.full_body || e.locked);
-            let mut candidates = vec![played.clip().map(str::to_string), Some(played.action.clone())];
+            let mut candidates = vec![
+                played.clip().map(str::to_string),
+                Some(played.action.clone()),
+            ];
             candidates.extend(network_action_clips(&played.action).into_iter().map(Some));
             for candidate in candidates.into_iter().flatten() {
                 if !out.iter().any(|(n, _)| *n == candidate) {
@@ -1058,7 +1080,8 @@ fn arm_player(g: &mut Game, armory: &Armory, index: usize) {
     add_kit(&mut g.world, kit);
     g.bar = kit.bar.clone();
     g.basic = kit.basic.unwrap_or(kit.bar[0]);
-    let class = swtor_world::arsenal::CLASS_KITS[index.min(swtor_world::arsenal::CLASS_KITS.len() - 1)];
+    let class =
+        swtor_world::arsenal::CLASS_KITS[index.min(swtor_world::arsenal::CLASS_KITS.len() - 1)];
     remember_name(g.basic, class.basic_label.to_string());
     g.player_weapons = Some(weapon_record(class.weapon).to_string());
     let now = g.world.now;
@@ -1069,7 +1092,9 @@ fn arm_player(g: &mut Game, armory: &Armory, index: usize) {
         // A Trooper's energy starts full at 100 and comes back faster the
         // more of it is left.
         me.resource = match class.weapon {
-            swtor_world::arsenal::Weapon::Lightsaber => swtor_prep::combat::Pool::new(0, 1_200, 0, now),
+            swtor_world::arsenal::Weapon::Lightsaber => {
+                swtor_prep::combat::Pool::new(0, 1_200, 0, now)
+            }
             swtor_world::arsenal::Weapon::BlasterRifle => armory.practice.energy_pool(now),
         };
     }
@@ -1278,7 +1303,10 @@ fn load_area_play(
         && let Ok(spawners) = swtor_world::spawners::area_spawners(&install, &id)
         && let Some(start) = swtor_world::areas::add_team_start(&mut area, &spawners)
     {
-        let line = format!("area {}: no arrival path; the player starts at {start}", area.name);
+        let line = format!(
+            "area {}: no arrival path; the player starts at {start}",
+            area.name
+        );
         println!("{line}");
         game.log.push(line);
     }
@@ -1843,7 +1871,11 @@ fn reveal_area(
     }
     info!(
         "loading screen: area {} after {:.2} s",
-        if shown { "drawn" } else { "not reported as drawn, revealed anyway" },
+        if shown {
+            "drawn"
+        } else {
+            "not reported as drawn, revealed anyway"
+        },
         reveal.since.elapsed().as_secs_f32()
     );
     commands.remove_resource::<RevealArea>();
@@ -2038,7 +2070,9 @@ fn show_area(
                 let middle = middle.filter(|_| std::env::var("OPENHERO_FOES_AT_START").is_err());
                 let (label, centre) = match (&anchor, middle) {
                     (Some((name, at)), _) => (format!("around spawner {name}"), *at),
-                    (None, Some(at)) => ("in the middle of the warzone".to_string(), Vec3::from(at)),
+                    (None, Some(at)) => {
+                        ("in the middle of the warzone".to_string(), Vec3::from(at))
+                    }
                     (None, None) => ("near the arrival point".to_string(), arrival),
                 };
                 // `OPENHERO_FOES=0` keeps the area free of practice foes.
@@ -2690,44 +2724,43 @@ fn setup_base(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
 ) {
-    commands
-        .spawn((
-            Camera3d::default(),
-            // The pass judges props from `play`'s frame, and `tor occlusion`
-            // reads the same one: said out loud rather than left to Bevy's
-            // default, so the two cannot drift.
-            Projection::Perspective(PerspectiveProjection {
-                fov: FOV_Y.to_radians(),
-                far: 10_000.0,
-                ..default()
-            }),
-            // Khronos PBR Neutral keeps colours faithful below 0.8 (unlike
-            // Reinhard, which greyed midtones) and smoothly compresses HDR
-            // highlights and emissive strips into bloom instead of clipping.
-            Tonemapping::KhronosPbrNeutral,
-            DebandDither::Enabled,
-            // SSAO requires MSAA off; FXAA keeps edges smooth at low cost.
-            Msaa::Off,
-            Fxaa::default(),
-            ScreenSpaceAmbientOcclusion::default(),
-            // Bevy builds the light cluster grid from the previous frame's
-            // contents unless it is told otherwise: the far plane follows the
-            // farthest light seen and `dynamic_resizing` follows the index
-            // count. A ship with 121 lamps gives those two rules something to
-            // oscillate over, and the room strobes between two brightnesses a
-            // frame apart. A fixed grid answers the same way every frame.
-            ClusterConfig::FixedZ {
-                total: 4096,
-                z_slices: 24,
-                z_config: ClusterZConfig {
-                    first_slice_depth: 1.0,
-                    far_z_mode: ClusterFarZMode::Constant(tune.cluster_far),
-                },
-                dynamic_resizing: false,
+    commands.spawn((
+        Camera3d::default(),
+        // The pass judges props from `play`'s frame, and `tor occlusion`
+        // reads the same one: said out loud rather than left to Bevy's
+        // default, so the two cannot drift.
+        Projection::Perspective(PerspectiveProjection {
+            fov: FOV_Y.to_radians(),
+            far: 10_000.0,
+            ..default()
+        }),
+        // Khronos PBR Neutral keeps colours faithful below 0.8 (unlike
+        // Reinhard, which greyed midtones) and smoothly compresses HDR
+        // highlights and emissive strips into bloom instead of clipping.
+        Tonemapping::KhronosPbrNeutral,
+        DebandDither::Enabled,
+        // SSAO requires MSAA off; FXAA keeps edges smooth at low cost.
+        Msaa::Off,
+        Fxaa::default(),
+        ScreenSpaceAmbientOcclusion::default(),
+        // Bevy builds the light cluster grid from the previous frame's
+        // contents unless it is told otherwise: the far plane follows the
+        // farthest light seen and `dynamic_resizing` follows the index
+        // count. A ship with 121 lamps gives those two rules something to
+        // oscillate over, and the room strobes between two brightnesses a
+        // frame apart. A fixed grid answers the same way every frame.
+        ClusterConfig::FixedZ {
+            total: 4096,
+            z_slices: 24,
+            z_config: ClusterZConfig {
+                first_slice_depth: 1.0,
+                far_z_mode: ClusterFarZMode::Constant(tune.cluster_far),
             },
-            Transform::from_xyz(0.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
-            MainCamera,
-        ));
+            dynamic_resizing: false,
+        },
+        Transform::from_xyz(0.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
+        MainCamera,
+    ));
     let art = hud::uiart::load(&mut images);
     if art.is_empty() {
         eprintln!("hud: the game's interface pictures were not read; drawing the flat panels");
@@ -3578,7 +3611,6 @@ fn picker(
     }
 }
 
-
 /// Starts a second viewer in the bounty hunter's ship, carrying the chosen
 /// body and class over. The caller exits once this returns true.
 fn spawn_bounty_hunter(g: &mut Game, players: Option<&TestPlayers>) -> bool {
@@ -3886,10 +3918,7 @@ fn step(
     }
     let basic = g.basic;
     let attack_aim = aim_for(g, basic);
-    let ready = g
-        .world
-        .check_aim(PLAYER, basic, attack_aim)
-        .is_ok();
+    let ready = g.world.check_aim(PLAYER, basic, attack_aim).is_ok();
     // A button press this tick goes first; the held attack waits for the next GCD.
     let pressed_use = intents.iter().any(|(_, i)| matches!(i, Intent::Use { .. }));
     if g.repeat.tick(ready && !pressed_use) {
@@ -4049,7 +4078,10 @@ fn step(
             }
             Event::Staggered { who, .. } => format!("#{} STAGGERED", who.0),
             Event::Stunned {
-                who, ability, until, ..
+                who,
+                ability,
+                until,
+                ..
             } => format!(
                 "#{} STUNNED by {} for {:.1} s",
                 who.0,
@@ -5226,5 +5258,4 @@ mod animation_tests {
         assert_eq!(numbered("/tmp/shot.png", 7), "/tmp/shot_007.png");
         assert_eq!(numbered("shot", 12), "shot_012");
     }
-
 }

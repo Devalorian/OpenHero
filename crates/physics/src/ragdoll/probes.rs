@@ -161,7 +161,11 @@ fn part(template: &Template, name: &str) -> usize {
 
 /// Runs `world` for `seconds`, driving `id` to `targets` with `muscles`
 /// when given.
-fn run(world: &mut World, (id, seconds): (crate::ragdoll::Id, f32), drive: Option<(&[Frame], Muscles)>) {
+fn run(
+    world: &mut World,
+    (id, seconds): (crate::ragdoll::Id, f32),
+    drive: Option<(&[Frame], Muscles)>,
+) {
     let steps = (seconds / STEP).round() as u32;
     for step in 0..steps {
         if let Some((targets, muscles)) = drive {

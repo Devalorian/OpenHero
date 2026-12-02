@@ -106,11 +106,7 @@ fn main() {
             // A sample's first 96 bytes: enough to see a header and a version.
             let bytes = i.read_hash_prefix(h, 96).and_then(Result::ok);
             if let Some(bytes) = bytes {
-                k.samples.push((
-                    size,
-                    format!("{h:016x}"),
-                    hex(&bytes),
-                ));
+                k.samples.push((size, format!("{h:016x}"), hex(&bytes)));
             }
         }
     }
@@ -134,13 +130,7 @@ fn main() {
     for (label, k) in &by_count {
         println!(
             "{:>9}  {:>14}  {:>4}..{:<4}  {:>5}  {}  {}",
-            k.count,
-            k.bytes,
-            k.min,
-            k.max,
-            k.compressed,
-            label,
-            ""
+            k.count, k.bytes, k.min, k.max, k.compressed, label, ""
         );
     }
 

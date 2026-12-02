@@ -334,9 +334,22 @@ pub fn update_character_rim(
     focus: Res<LightFocus>,
     studio: Option<Res<StudioLighting>>,
     transition: Option<Res<RoomTransition>>,
-    camera: Query<&Transform, (With<MainCamera>, Without<CharacterRimLight>, Without<CharacterKeyLight>)>,
-    mut rim: Query<(&mut Transform, &mut DirectionalLight), (With<CharacterRimLight>, Without<CharacterKeyLight>)>,
-    mut key: Query<(&mut Transform, &mut DirectionalLight), (With<CharacterKeyLight>, Without<CharacterRimLight>)>,
+    camera: Query<
+        &Transform,
+        (
+            With<MainCamera>,
+            Without<CharacterRimLight>,
+            Without<CharacterKeyLight>,
+        ),
+    >,
+    mut rim: Query<
+        (&mut Transform, &mut DirectionalLight),
+        (With<CharacterRimLight>, Without<CharacterKeyLight>),
+    >,
+    mut key: Query<
+        (&mut Transform, &mut DirectionalLight),
+        (With<CharacterKeyLight>, Without<CharacterRimLight>),
+    >,
 ) {
     let Ok(cam) = camera.single() else { return };
     let studio_active = studio.is_some_and(|s| s.active);
@@ -469,8 +482,7 @@ pub fn update_room_lighting(
             transition.active_zone = None;
         }
         clear_color.0 = Color::srgb(0.03, 0.04, 0.07);
-        if let Ok((cam_entity, mut ambient, _bloom, fog, _cube, cube_params)) =
-            camera.single_mut()
+        if let Ok((cam_entity, mut ambient, _bloom, fog, _cube, cube_params)) = camera.single_mut()
         {
             ambient.color = Color::srgb(0.84, 0.87, 0.94);
             ambient.brightness = 140.0;

@@ -169,7 +169,10 @@ mod ability_damage_tests {
         let high = ability_damage(1.0, 0.09, 0.115, -1.0, 0.0, 10_000.0, 1000);
         assert_eq!((low, high), (90_000, 115_000));
         // Slash: modifier 0.08 scales the whole hit.
-        assert_eq!(ability_damage(1.66, 0.1, 0.1, 0.08, 0.0, 10_000.0, 0), 108_000);
+        assert_eq!(
+            ability_damage(1.66, 0.1, 0.1, 0.08, 0.0, 10_000.0, 0),
+            108_000
+        );
     }
 }
 

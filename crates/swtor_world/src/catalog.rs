@@ -233,7 +233,8 @@ impl PrototypeCatalog {
                 let wanted = matches!(
                     node.kind(),
                     "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv" | "stg"
-                ) || (abilities && matches!(node.kind(), "abl" | "epp" | "apc" | "apn" | "class"))
+                ) || (abilities
+                    && matches!(node.kind(), "abl" | "epp" | "apc" | "apn" | "class"))
                     || !node.name.contains('.');
                 if !wanted {
                     continue;

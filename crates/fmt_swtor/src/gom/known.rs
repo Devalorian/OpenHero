@@ -46,7 +46,11 @@ pub const ABILITY_FIELDS: &[(u64, &str, &str)] = &[
         "target_rule",
         "target rule enum (0 self/untargeted, 2 enemy, 3 friendly, 9 ground AoE, 11 self-movement, 16 special, 21 persistent AoE)",
     ),
-    (0x4000_0000_3d2e_4227, "combat_mode", "weapon/combat mode enum"),
+    (
+        0x4000_0000_3d2e_4227,
+        "combat_mode",
+        "weapon/combat mode enum",
+    ),
     (
         0x4000_0000_3d2e_41fd,
         "animation",

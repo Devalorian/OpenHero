@@ -818,12 +818,20 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool) {
         .iter()
         .filter(|(a, _)| all || loadout::strikes(a))
         .collect();
-    rows.sort_by_key(|(a, e)| (e.level.unwrap_or(0), -e.priority.unwrap_or(0), a.name.clone()));
+    rows.sort_by_key(|(a, e)| {
+        (
+            e.level.unwrap_or(0),
+            -e.priority.unwrap_or(0),
+            a.name.clone(),
+        )
+    });
     for (a, e) in rows {
         let shape = a.derived_shape();
         let activation = match shape.activation {
             None => "instant".to_string(),
-            Some(swtor_prep::combat::Activation::Cast { ms }) => format!("cast {:.1} s", ms as f32 / 1000.0),
+            Some(swtor_prep::combat::Activation::Cast { ms }) => {
+                format!("cast {:.1} s", ms as f32 / 1000.0)
+            }
             Some(swtor_prep::combat::Activation::Channel { interval, ticks }) => {
                 format!("channel {ticks} x {interval} ms")
             }
@@ -834,17 +842,27 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool) {
             e.priority.unwrap_or(0),
             e.chance_percent(),
             a.name,
-            a.numbers.max_range_metres.map_or("-".into(), |m| format!("{m:.0}")),
-            a.cooldown_ms().map_or("0".into(), |ms| format!("{:.1}", ms as f32 / 1000.0)),
+            a.numbers
+                .max_range_metres
+                .map_or("-".into(), |m| format!("{m:.0}")),
+            a.cooldown_ms()
+                .map_or("0".into(), |ms| format!("{:.1}", ms as f32 / 1000.0)),
             a.damage.len(),
-            if loadout::strikes(a) { "" } else { "  (does not strike)" },
+            if loadout::strikes(a) {
+                ""
+            } else {
+                "  (does not strike)"
+            },
             {
                 let mut extra = String::new();
                 if let Some(ms) = a.controls.stun_ms {
                     extra.push_str(&format!(", stuns {:.1} s", ms as f32 / 1000.0));
                 }
                 if let Some((percent, ms)) = a.controls.slow {
-                    extra.push_str(&format!(", slows to {percent}% for {:.1} s", ms as f32 / 1000.0));
+                    extra.push_str(&format!(
+                        ", slows to {percent}% for {:.1} s",
+                        ms as f32 / 1000.0
+                    ));
                 }
                 if let Some((what, amount)) = a.cost() {
                     extra.push_str(&format!(", costs {amount} {what}"));

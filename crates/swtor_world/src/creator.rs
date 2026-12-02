@@ -417,9 +417,28 @@ pub fn is_player_head(name: &str, species: &Species, body: &str) -> bool {
 /// Andronikos Revel are kept, because the assets spell him "andronikus" and
 /// his companion record "andronikos".
 const STORY_NAMES: [&str; 22] = [
-    "andronikos", "andronikus", "doc", "huntmaster", "jace", "jorgan", "kephess", "koth", "lana",
-    "lresso", "mako", "malora", "nadia", "quinn", "qyzen", "revan", "riggs", "senya", "shae",
-    "theron", "torian", "vector",
+    "andronikos",
+    "andronikus",
+    "doc",
+    "huntmaster",
+    "jace",
+    "jorgan",
+    "kephess",
+    "koth",
+    "lana",
+    "lresso",
+    "mako",
+    "malora",
+    "nadia",
+    "quinn",
+    "qyzen",
+    "revan",
+    "riggs",
+    "senya",
+    "shae",
+    "theron",
+    "torian",
+    "vector",
 ];
 
 /// Whether a word of a name marks a child or one of the infected (the
@@ -433,11 +452,9 @@ fn is_child_or_infected(word: &str) -> bool {
 /// Whether an asset belongs to a story character, a child or one of the
 /// infected. These are offered, after the ordinary assets.
 pub fn is_special_asset(name: &str) -> bool {
-    name.to_ascii_lowercase()
-        .split(['_', '-'])
-        .any(|word| {
-            is_child_or_infected(word) || STORY_NAMES.iter().any(|story| word.starts_with(story))
-        })
+    name.to_ascii_lowercase().split(['_', '-']).any(|word| {
+        is_child_or_infected(word) || STORY_NAMES.iter().any(|story| word.starts_with(story))
+    })
 }
 
 /// Whether an asset is not a player's choice: the game's own test assets
@@ -1398,7 +1415,11 @@ mod tests {
             let body = &head[11..14];
             assert!(is_player_head(head, human, body), "{head}");
         }
-        assert!(!is_player_head("head_human_bfn_caucasian_npc01", human, "bfn"));
+        assert!(!is_player_head(
+            "head_human_bfn_caucasian_npc01",
+            human,
+            "bfn"
+        ));
     }
 
     #[test]

@@ -178,8 +178,12 @@ fn main() {
             let mut keys: BTreeMap<String, usize> = BTreeMap::new();
             let sample = family(&i, &located, &order, "210d0a21", 400);
             for (h, _) in &sample {
-                let Some(Ok(b)) = i.read_hash(*h) else { continue };
-                let Ok(text) = std::str::from_utf8(&b) else { continue };
+                let Some(Ok(b)) = i.read_hash(*h) else {
+                    continue;
+                };
+                let Ok(text) = std::str::from_utf8(&b) else {
+                    continue;
+                };
                 for line in text.lines() {
                     let line = line.trim();
                     if let Some(v) = line.strip_prefix("Skeleton=") {
@@ -216,7 +220,9 @@ fn main() {
         "scpt" => {
             let sample = family(&i, &located, &order, "SCPT", 12);
             for (h, size) in &sample {
-                let Some(Ok(b)) = i.read_hash(*h) else { continue };
+                let Some(Ok(b)) = i.read_hash(*h) else {
+                    continue;
+                };
                 let head: Vec<String> = b[..0x28.min(b.len())]
                     .chunks(4)
                     .map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
@@ -227,7 +233,9 @@ fn main() {
         "riff" => {
             let sample = family(&i, &located, &order, "RIFF", 40);
             for (h, size) in &sample {
-                let Some(Ok(b)) = i.read_hash(*h) else { continue };
+                let Some(Ok(b)) = i.read_hash(*h) else {
+                    continue;
+                };
                 let riff_size = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
                 let tag = u16::from_le_bytes([b[20], b[21]]);
                 let channels = u16::from_le_bytes([b[22], b[23]]);
@@ -270,7 +278,9 @@ fn main() {
                     if l.entry.size as usize > MAX_BYTES {
                         continue;
                     }
-                    let Some(Ok(b)) = i.read_hash(*h) else { continue };
+                    let Some(Ok(b)) = i.read_hash(*h) else {
+                        continue;
+                    };
                     tried += 1;
                     let got = verdicts(&b);
                     let key = if got.is_empty() {
@@ -285,9 +295,14 @@ fn main() {
                 } else {
                     covered += count;
                 }
-                let verdicts: Vec<String> =
-                    tally.iter().map(|(k, n)| format!("{k} {n}/{tried}")).collect();
-                lines.push((*count, format!("{label}  count {count}: {}", verdicts.join(", "))));
+                let verdicts: Vec<String> = tally
+                    .iter()
+                    .map(|(k, n)| format!("{k} {n}/{tried}"))
+                    .collect();
+                lines.push((
+                    *count,
+                    format!("{label}  count {count}: {}", verdicts.join(", ")),
+                ));
             }
             lines.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
             for (_, line) in lines {

@@ -85,10 +85,7 @@ fn upgrade_hair_materials(
 ) {
     for (entity, mat, hair) in &query {
         let id = mat.0.id();
-        let key = (
-            id,
-            [hair.rim_width.to_bits(), hair.rim_strength.to_bits()],
-        );
+        let key = (id, [hair.rim_width.to_bits(), hair.rim_strength.to_bits()]);
         let hair_handle = if let Some(cached) = cache.0.get(&key) {
             cached.clone()
         } else if let Some(base) = standard.get(id) {

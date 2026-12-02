@@ -302,9 +302,7 @@ impl Library {
                     out.emissive_texture = Some(tex);
                 }
             }
-            if !is_eye
-                && let Some(roughness) = &resolved.roughness
-            {
+            if !is_eye && let Some(roughness) = &resolved.roughness {
                 out.metallic_roughness_texture = Some(self.image(roughness, images, true));
             }
             if let Some(normal) = &resolved.normal {

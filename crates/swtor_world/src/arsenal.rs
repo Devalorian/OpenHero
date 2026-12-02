@@ -290,8 +290,11 @@ pub fn player_kit(
         bonus_damage: 0.0,
     };
     let (mut read, unread) = loadout::read_package(source, &package);
-    out.problems
-        .extend(unread.into_iter().map(|(id, why)| format!("{id:016x}: {why}")));
+    out.problems.extend(
+        unread
+            .into_iter()
+            .map(|(id, why)| format!("{id:016x}: {why}")),
+    );
     read.sort_by_key(|(a, e)| (e.level.unwrap_or(0), a.name.clone()));
     for (a, _) in &read {
         let is_basic = a.name == kit.basic;
@@ -344,18 +347,15 @@ pub fn npc_kit(
         bonus_damage: 0.0,
     };
     let (mut read, unread) = loadout::read_package(source, &package);
-    out.problems
-        .extend(unread.into_iter().map(|(id, why)| format!("{name}: {id:016x}: {why}")));
+    out.problems.extend(
+        unread
+            .into_iter()
+            .map(|(id, why)| format!("{name}: {id:016x}: {why}")),
+    );
     // Highest priority first. Within one priority the chance-gated
     // specials come before the sure ones, so the basic attack (100%) never
     // starves them (swtor-dx12-emu's `CachedPopulation.rotation`).
-    read.sort_by_key(|(a, e)| {
-        (
-            -e.priority.unwrap_or(0),
-            e.chance_percent(),
-            a.name.clone(),
-        )
-    });
+    read.sort_by_key(|(a, e)| (-e.priority.unwrap_or(0), e.chance_percent(), a.name.clone()));
     for (a, entry) in read.iter().filter(|(a, _)| loadout::strikes(a)) {
         match build(a, tables, keys, caster, false) {
             Ok(mut def) => {
@@ -371,9 +371,9 @@ pub fn npc_kit(
     // generic NPC basic attack, last in line, so it keeps fighting between
     // its chance-gated specials. The Foundry trooper's only attack, Rifle
     // Shot, has a 10% chance.
-    let sure = read
-        .iter()
-        .any(|(a, e)| loadout::strikes(a) && e.priority.unwrap_or(0) == 0 && e.chance_percent() == 100);
+    let sure = read.iter().any(|(a, e)| {
+        loadout::strikes(a) && e.priority.unwrap_or(0) == 0 && e.chance_percent() == 100
+    });
     if !sure {
         let basic = if name.contains("ranged") {
             NPC_RANGED_BASIC
@@ -471,8 +471,14 @@ mod tests {
 
     #[test]
     fn names_read_as_words() {
-        assert_eq!(display_name("abl.jedi_knight.blade_barrage"), "Blade Barrage");
-        assert_eq!(display_name("abl.npc.ability.rifle.rifle_shot"), "Rifle Shot");
+        assert_eq!(
+            display_name("abl.jedi_knight.blade_barrage"),
+            "Blade Barrage"
+        );
+        assert_eq!(
+            display_name("abl.npc.ability.rifle.rifle_shot"),
+            "Rifle Shot"
+        );
     }
 
     #[test]

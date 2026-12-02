@@ -21,7 +21,6 @@ use play::targeting;
 use viewer::tune::Tunable;
 use viewer::*;
 
-
 /// The name the options screen shows for the character made in the
 /// character creator.
 pub const CREATED_LABEL: &str = "Your character";
@@ -814,11 +813,7 @@ pub fn attach_outfit(
                     NotShadowCaster,
                 ))
                 .id();
-            if piece.is_eye
-                || matches!(
-                    piece.shader,
-                    Some(viewer::materials::CharacterShader::Eye)
-                )
+            if piece.is_eye || matches!(piece.shader, Some(viewer::materials::CharacterShader::Eye))
             {
                 commands.entity(drawn).insert(viewer::eye::EyeMesh);
             } else if let Some(viewer::materials::CharacterShader::Skin {
@@ -2162,12 +2157,7 @@ pub fn lip_sync(
         } else {
             t.female
         };
-        (
-            entity,
-            body.body_type.clone(),
-            "player".to_string(),
-            female,
-        )
+        (entity, body.body_type.clone(), "player".to_string(), female)
     } else {
         let found = cutscene
             .primary_npc
@@ -3623,14 +3613,20 @@ mod tests {
         let list = format!("character, {kira}");
         // No saved character yet: the next name in the list.
         assert_eq!(pick_player(&list, Some(saved.clone())), kira);
-        assert_eq!(pick_player("character", Some(saved.clone())), DEFAULT_PLAYER_MODEL);
+        assert_eq!(
+            pick_player("character", Some(saved.clone())),
+            DEFAULT_PLAYER_MODEL
+        );
         assert_eq!(pick_player("character", None), DEFAULT_PLAYER_MODEL);
         std::fs::write(&saved, "key player\nbody bfn\n").unwrap();
         let look = format!("{LOOK_PREFIX}{}", saved.display());
         assert_eq!(pick_player(&list, Some(saved.clone())), look);
         assert_eq!(pick_player("CHARACTER", Some(saved.clone())), look);
         // A record named first wins over the saved character.
-        assert_eq!(pick_player(&format!("{kira},character"), Some(saved.clone())), kira);
+        assert_eq!(
+            pick_player(&format!("{kira},character"), Some(saved.clone())),
+            kira
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

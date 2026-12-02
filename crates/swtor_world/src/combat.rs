@@ -459,7 +459,10 @@ pub fn definition(
     def.on_gcd = shape.on_gcd;
     def.activation = shape.activation;
     def.stun = a.controls.stun_ms.map_or(0, u64::from);
-    def.slow = a.controls.slow.map(|(percent, ms)| (percent, u64::from(ms)));
+    def.slow = a
+        .controls
+        .slow
+        .map(|(percent, ms)| (percent, u64::from(ms)));
     def.interruptible = shape.interruptible && shape.activation.is_some();
     if a.meta.action_point_gain > 0.0 {
         def.builds = (a.meta.action_point_gain * 100.0).round() as Centi;

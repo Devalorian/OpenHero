@@ -82,11 +82,11 @@ fn recolour_eye(diffuse: &Decoded, mask: &Decoded, dye: Dye) -> Decoded {
         iris_lin[2] * iris_scale,
     ];
     for y in 0..height {
-        let my = ((y as u64 * mask.height as u64) / height as u64)
-            .min(mask.height as u64 - 1) as usize;
+        let my =
+            ((y as u64 * mask.height as u64) / height as u64).min(mask.height as u64 - 1) as usize;
         for x in 0..width {
-            let mx = ((x as u64 * mask.width as u64) / width as u64)
-                .min(mask.width as u64 - 1) as usize;
+            let mx =
+                ((x as u64 * mask.width as u64) / width as u64).min(mask.width as u64 - 1) as usize;
             let at = ((y * width + x) * 4) as usize;
             let mat = (my * mask.width as usize + mx) * 4;
             let amount = if mat < mask.rgba.len() {
@@ -112,16 +112,21 @@ fn recolour_eye(diffuse: &Decoded, mask: &Decoded, dye: Dye) -> Decoded {
 
             // Iris: preserve radial fibre luminance in linear light, tinted by
             // the character's eye colour.
-            let lum =
-                0.2126 * to_linear(r) + 0.7152 * to_linear(g) + 0.0722 * to_linear(b);
+            let lum = 0.2126 * to_linear(r) + 0.7152 * to_linear(g) + 0.0722 * to_linear(b);
             let iris_lum = lum * 1.6;
             let ir = f32::from(to_srgb(iris_lum * iris_tint[0]));
             let ig = f32::from(to_srgb(iris_lum * iris_tint[1]));
             let ib = f32::from(to_srgb(iris_lum * iris_tint[2]));
 
-            out.rgba[at] = (sr * (1.0 - amount) + ir * amount).round().clamp(0.0, 255.0) as u8;
-            out.rgba[at + 1] = (sg * (1.0 - amount) + ig * amount).round().clamp(0.0, 255.0) as u8;
-            out.rgba[at + 2] = (sb * (1.0 - amount) + ib * amount).round().clamp(0.0, 255.0) as u8;
+            out.rgba[at] = (sr * (1.0 - amount) + ir * amount)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            out.rgba[at + 1] = (sg * (1.0 - amount) + ig * amount)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            out.rgba[at + 2] = (sb * (1.0 - amount) + ib * amount)
+                .round()
+                .clamp(0.0, 255.0) as u8;
         }
     }
     out
@@ -1315,7 +1320,10 @@ mod tests {
             &[99, 78, 67]
         );
         let clear = one([0, 128, 255, 128]);
-        assert_eq!(painted_face(&skin, None, Some(&clear), None).rgba, skin.rgba);
+        assert_eq!(
+            painted_face(&skin, None, Some(&clear), None).rgba,
+            skin.rgba
+        );
     }
 
     #[test]

@@ -207,8 +207,7 @@ pub(crate) fn update(
     let mut pressed = moves(&controls);
     // A scripted move waits for the preview to catch up with the last one,
     // so a screenshot shows each step.
-    if !screen.script.is_empty() && screen.changed_at.is_none() && now - screen.scripted_at >= 0.6
-    {
+    if !screen.script.is_empty() && screen.changed_at.is_none() && now - screen.scripted_at >= 0.6 {
         pressed.push(screen.script.remove(0));
         screen.scripted_at = now;
     }
@@ -233,7 +232,15 @@ pub(crate) fn update(
         && let (Some(builder), Some(area)) = (builder.as_deref_mut(), area.as_deref())
     {
         screen.changed_at = None;
-        dress(&mut commands, g, screen, builder, area, &mut stores, &bodies);
+        dress(
+            &mut commands,
+            g,
+            screen,
+            builder,
+            area,
+            &mut stores,
+            &bodies,
+        );
     }
     match outcome {
         Outcome::Save => {
@@ -430,7 +437,8 @@ fn turn_and_zoom(g: &mut Game, screen: &mut CreatorScreen, controls: &Controls, 
         turn += controls.motion.delta.x * 0.01;
     }
     let keys = &controls.keys;
-    turn += (keys.pressed(KeyCode::KeyE) as i32 - keys.pressed(KeyCode::KeyQ) as i32) as f32 * 2.0 * dt;
+    turn +=
+        (keys.pressed(KeyCode::KeyE) as i32 - keys.pressed(KeyCode::KeyQ) as i32) as f32 * 2.0 * dt;
     let mut zoom = -controls.scroll.delta.y * 0.08;
     for pad in &controls.pads {
         let x = pad.get(GamepadAxis::RightStickX).unwrap_or(0.0);

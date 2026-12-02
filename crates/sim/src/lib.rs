@@ -898,7 +898,10 @@ impl World {
         });
         if let Some(CastEvent::Broken { ability, .. }) = broken {
             let id = self.abilities[ability as usize].id;
-            self.events.push(Event::CastBroken { by: who, ability: id });
+            self.events.push(Event::CastBroken {
+                by: who,
+                ability: id,
+            });
         }
     }
 

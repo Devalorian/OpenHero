@@ -331,7 +331,10 @@ mod tests {
         sim.step(&rest, &IDENTITY, 1.0 / 120.0);
         let places = sim.joint_places(&rest);
         let at = V3::new(places[0][3][0], places[0][3][1], places[0][3][2]);
-        assert!((at - V3::from_array(sim.pos[0].to_array())).length() < 1e-5, "{at:?}");
+        assert!(
+            (at - V3::from_array(sim.pos[0].to_array())).length() < 1e-5,
+            "{at:?}"
+        );
         assert!((places[0][0][0] - 1.0).abs() < 1e-5, "{:?}", places[0][0]);
         assert!((places[0][2][2] - 1.0).abs() < 1e-5, "{:?}", places[0][2]);
 
@@ -365,7 +368,11 @@ mod tests {
             sim.step(&posed, &IDENTITY, 1.0 / 120.0);
         }
         let target = [pivot.x, 1.7, pivot.z + 0.05];
-        assert!((sim.pos[0] - physics::cloth::Vec3::from_array(target)).length() < 0.02, "{:?}", sim.pos[0]);
+        assert!(
+            (sim.pos[0] - physics::cloth::Vec3::from_array(target)).length() < 0.02,
+            "{:?}",
+            sim.pos[0]
+        );
         assert!(early.length() > 0.0 && early.length() < 0.02, "{early:?}");
     }
 

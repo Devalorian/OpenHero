@@ -235,7 +235,11 @@ pub struct Sim {
 
 impl Sim {
     pub fn new(cloth: Cloth) -> Sim {
-        let pos: Vec<Vec3> = cloth.bones.iter().map(|b| Vec3::from_array(b.rest)).collect();
+        let pos: Vec<Vec3> = cloth
+            .bones
+            .iter()
+            .map(|b| Vec3::from_array(b.rest))
+            .collect();
         let (spring, damping, max_lag) = if cloth.is_hair {
             (260.0, 26.0, 0.25)
         } else {
@@ -287,7 +291,9 @@ impl Sim {
                 );
                 let now_dir = model[i] - now_from;
                 let mut joint = match (
-                    carried_dir.try_normalize().filter(|v| v.length_squared() > 0.0),
+                    carried_dir
+                        .try_normalize()
+                        .filter(|v| v.length_squared() > 0.0),
                     now_dir.try_normalize().filter(|v| v.length_squared() > 0.0),
                 ) {
                     (Some(from), Some(to)) => mul_mat4(&carried, &swing(from, to)),
@@ -424,8 +430,16 @@ impl Sim {
                 for link in &self.cloth.links {
                     let ba = &self.cloth.bones[link.a];
                     let bb = &self.cloth.bones[link.b];
-                    let wa = if ba.pinned { 0.0 } else { (1.0 - ba.hold * 0.8).max(0.05) };
-                    let wb = if bb.pinned { 0.0 } else { (1.0 - bb.hold * 0.8).max(0.05) };
+                    let wa = if ba.pinned {
+                        0.0
+                    } else {
+                        (1.0 - ba.hold * 0.8).max(0.05)
+                    };
+                    let wb = if bb.pinned {
+                        0.0
+                    } else {
+                        (1.0 - bb.hold * 0.8).max(0.05)
+                    };
                     let sum = wa + wb;
                     if sum < 1e-6 {
                         continue;
@@ -489,8 +503,16 @@ impl Sim {
                         }
                         let ba = &self.cloth.bones[link.a];
                         let bb = &self.cloth.bones[link.b];
-                        let wa = if ba.pinned { 0.0 } else { (1.0 - ba.hold * 0.8).max(0.05) };
-                        let wb = if bb.pinned { 0.0 } else { (1.0 - bb.hold * 0.8).max(0.05) };
+                        let wa = if ba.pinned {
+                            0.0
+                        } else {
+                            (1.0 - ba.hold * 0.8).max(0.05)
+                        };
+                        let wb = if bb.pinned {
+                            0.0
+                        } else {
+                            (1.0 - bb.hold * 0.8).max(0.05)
+                        };
                         if wa + wb < 1e-6 {
                             continue;
                         }
@@ -647,6 +669,9 @@ mod tests {
         sim.prev[1] = sim.pos[1];
         sim.step(&posed, &IDENTITY, 1.0 / 60.0);
         let (on_link, _) = closest_segments(sim.pos[0], sim.pos[1], Vec3::ZERO, Vec3::ZERO);
-        assert!(on_link.length() >= 0.095, "link still inside capsule: {on_link:?}");
+        assert!(
+            on_link.length() >= 0.095,
+            "link still inside capsule: {on_link:?}"
+        );
     }
 }
