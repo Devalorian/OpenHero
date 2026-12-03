@@ -1207,6 +1207,31 @@ impl Library {
         decoded
     }
 
+    /// Takes every material, texture and sampler `other` resolved, under the
+    /// keys it used, so work a run did on worker threads is not read or
+    /// decoded again on the main one. The counts and the problems come with
+    /// it, so [`report`](Self::report) still says what the whole run did.
+    pub fn absorb(&mut self, other: &mut Library) {
+        for (key, made) in other.materials.drain() {
+            self.materials.entry(key).or_insert(made);
+        }
+        for (key, made) in other.textures.drain() {
+            self.textures.entry(key).or_insert(made);
+        }
+        for (key, made) in other.samplers.drain() {
+            self.samplers.entry(key).or_insert(made);
+        }
+        self.materials_read += other.materials_read;
+        self.textures_read += other.textures_read;
+        self.texels += other.texels;
+        self.shrunk += other.shrunk;
+        self.recoloured += other.recoloured;
+        self.skin_kept += other.skin_kept;
+        self.palette_missing.append(&mut other.palette_missing);
+        self.missing.append(&mut other.missing);
+        self.failed.append(&mut other.failed);
+    }
+
     /// What the library did, for the run's log: how many materials and
     /// textures it read, what that cost, and what it could not read, so a
     /// wrong path or a changed format is named rather than silently missing.
@@ -1679,6 +1704,49 @@ mod tests {
         }
         text.push_str("</Material>");
         text
+    }
+
+    #[test]
+    fn a_library_takes_what_another_resolved() {
+        let files = Map::new()
+            .file(
+                "resources/art/a.mat",
+                mat("None", &[("DiffuseMap", r"\art\x_d")]),
+            )
+            .file("resources/art/x_d.dds", dds(4, 4, [10, 20, 30, 255]));
+        // A worker thread reads the material, and the library that draws it
+        // takes the work: the same material is neither read nor decoded
+        // again when the look asks for it.
+        let mut worker = Library::default();
+        assert!(
+            worker
+                .capped_maps_dyed(
+                    &files,
+                    "resources/art/a.mat",
+                    HEAD_MAX_SIDE,
+                    Maps::All,
+                    None,
+                )
+                .is_some()
+        );
+        let mut library = Library::default();
+        library.absorb(&mut worker);
+        assert!(
+            library
+                .capped_maps_dyed(
+                    &files,
+                    "resources/art/a.mat",
+                    HEAD_MAX_SIDE,
+                    Maps::All,
+                    None,
+                )
+                .is_some()
+        );
+        assert_eq!(
+            library.textures_read, 1,
+            "the texture was not decoded again"
+        );
+        assert_eq!(library.materials_read, 1, "the material was not read again");
     }
 
     #[test]

@@ -370,6 +370,10 @@ pub fn outfit_assets(
             .map(|bytes| bytes.to_vec())
             .map_err(|e| e.to_string())
     };
+    // `OPENHERO_LOOK_TIMING=1` splits a look's build into its geometry and
+    // its materials, which are the two halves worth cutting differently.
+    let timing = std::env::var("OPENHERO_LOOK_TIMING").is_ok();
+    let (mut mesh_ms, mut material_ms) = (0.0f64, 0.0f64);
     let mut untextured: Option<Handle<StandardMaterial>> = None;
     let mut assets = OutfitAssets {
         parts: vec![],
@@ -403,7 +407,10 @@ pub fn outfit_assets(
                 &mut assets.cloth,
                 &mut assets.notes,
             );
-            skinned_pieces(&model, set, meshes, &cloth_at)
+            let at = std::time::Instant::now();
+            let pieces = skinned_pieces(&model, set, meshes, &cloth_at);
+            mesh_ms += at.elapsed().as_secs_f64() * 1000.0;
+            pieces
         };
         for attachment in &part.attachments {
             let Ok(bytes) = read(attachment) else {
@@ -474,6 +481,7 @@ pub fn outfit_assets(
             // A head's eyeball group takes the record's eye colour.
             let is_eye = part.slot == "head" && path != part.material.as_deref();
             let dye = if is_eye { eye_dye } else { part_dye };
+            let material_at = std::time::Instant::now();
             let material = path
                 .and_then(|path| {
                     // Only the head's own skin wears the face's paint.
@@ -503,6 +511,7 @@ pub fn outfit_assets(
                         })
                         .clone()
                 });
+            material_ms += material_at.elapsed().as_secs_f64() * 1000.0;
             let shader = library.character_shader(&material);
             pieces.push(OutfitPiece {
                 blade: None,
@@ -520,6 +529,9 @@ pub fn outfit_assets(
             slot: part.slot.clone(),
             pieces,
         });
+    }
+    if timing {
+        eprintln!("look build: geometry {mesh_ms:.0} ms, materials {material_ms:.0} ms");
     }
     assets
 }
@@ -968,12 +980,150 @@ pub fn attach_outfit(
 /// its own body type and playing that body type's idle. Answers whether it
 /// drew anything; a reason it did not is put in the log.
 #[allow(clippy::too_many_arguments)]
+/// A spawner's look, read from its record before anything is built: the
+/// parts it wears, the skin and dyes its record names, and the face layers
+/// over its head. Reading it once lets the materials be decoded ahead on
+/// worker threads, which is where most of a look's cost is.
+#[derive(Debug, Clone)]
+pub struct AreaLook {
+    pub outfit: viewer::appearance::Outfit,
+    pub skin: Option<[u8; 3]>,
+    pub dyes: std::collections::HashMap<String, viewer::materials::Dye>,
+    pub face: viewer::appearance::FaceLayers,
+}
+
+impl AreaLook {
+    /// The materials this look will ask for, each with the dye it wears: what
+    /// [`prefetch_look_materials`] can read before the look is built. A
+    /// material's groups can wear different maps (a head's eyes are its
+    /// second group), so each group's choice is named.
+    pub fn material_jobs(&self) -> Vec<(String, Option<viewer::materials::Dye>)> {
+        let mut jobs: Vec<(String, Option<viewer::materials::Dye>)> = Vec::new();
+        for part in &self.outfit.parts {
+            let is_hair_slot = part.slot == "hair"
+                || (part.slot == "facehair"
+                    && !part.mesh.to_ascii_lowercase().contains("cyber")
+                    && !part
+                        .material
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains("cyber"));
+            let part_dye = if is_hair_slot {
+                None
+            } else {
+                self.dyes.get(&part.slot).copied()
+            };
+            let eye_dye = self.dyes.get("eyes").copied();
+            for group in [None, Some(0), Some(1), Some(2), Some(3)] {
+                let Some(path) = viewer::appearance::chosen_material(
+                    group,
+                    &part.overrides,
+                    part.material.as_deref(),
+                ) else {
+                    continue;
+                };
+                let dye = if part.slot == "head" && Some(path) != part.material.as_deref() {
+                    eye_dye
+                } else {
+                    part_dye
+                };
+                if !jobs.iter().any(|(other, had)| other == path && *had == dye) {
+                    jobs.push((path.to_string(), dye));
+                }
+            }
+        }
+        jobs
+    }
+}
+
+/// A spawner's look, read from the record it spawns. The same reading
+/// `dress_area_npc` does, kept so it is done once.
+pub fn read_area_look(
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    spawner: &viewer::model::Spawner,
+) -> Result<AreaLook, String> {
+    let appearance = viewer::appearance::appearance_for_spawner(install, catalog, spawner)?;
+    let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
+    // The colours the record names: the character's own skin, and the dye
+    // its garment slots carry. A missing table leaves the art's own colours.
+    Ok(AreaLook {
+        skin: viewer::appearance::skin_colour(install, &appearance),
+        dyes: viewer::appearance::look_dyes(install, &appearance),
+        face: viewer::appearance::face_layers(install, &appearance),
+        outfit,
+    })
+}
+
+/// Reads the materials `jobs` name on worker threads, each thread with its
+/// own library, and takes what they resolved into `library`, so the look that
+/// asks for them next finds them decoded. Answers how many materials were
+/// read. One look's materials cost about 80 ms a part on one thread, and a
+/// look is eight parts.
+pub fn prefetch_look_materials(
+    install: &tor_vfs::Install,
+    jobs: &[(String, Option<viewer::materials::Dye>)],
+    library: &mut viewer::materials::Library,
+) -> usize {
+    if jobs.is_empty() {
+        return 0;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(4)
+        .min(jobs.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<(swtor_world::materials::Library, usize)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut mine = swtor_world::materials::Library::with_budget(
+                    viewer::materials::TEXEL_BUDGET * 4,
+                );
+                let mut read = 0;
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((path, dye)) = jobs.get(i) else {
+                        break;
+                    };
+                    if mine
+                        .capped_maps_dyed(
+                            install,
+                            path,
+                            viewer::materials::HEAD_MAX_SIDE,
+                            swtor_world::materials::Maps::All,
+                            *dye,
+                        )
+                        .is_some()
+                    {
+                        read += 1;
+                    }
+                }
+                (mine, read)
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    });
+    let mut read = 0;
+    for (mut made, count) in done {
+        library.absorb(&mut made);
+        read += count;
+    }
+    read
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn dress_area_npc(
     commands: &mut Commands,
     game: &mut Game,
     install: &tor_vfs::Install,
     catalog: &viewer::talk::PrototypeCatalog,
     spawner: &viewer::model::Spawner,
+    read: Option<&AreaLook>,
     sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
     clip_names: &mut Option<String>,
     placed: &mut Vec<(String, Vec3, String)>,
@@ -983,19 +1133,34 @@ pub fn dress_area_npc(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) -> bool {
-    let appearance = match viewer::appearance::appearance_for_spawner(install, catalog, spawner) {
-        Ok(appearance) => appearance,
-        Err(e) => {
-            game.log.push(format!("look {}: {e}", spawner.name));
-            return false;
+    // `OPENHERO_LOOK_TIMING=1` names what one look costs, split into reading
+    // its record, building its meshes and materials, and spawning it.
+    let timing = std::env::var("OPENHERO_LOOK_TIMING").is_ok();
+    let started = std::time::Instant::now();
+    // A look the area already read is used as it is; otherwise its record is
+    // read here, which is what a caller that did not prefetch gets.
+    let late;
+    let (outfit, skin, dyes, face) = match read {
+        Some(read) => (&read.outfit, read.skin, &read.dyes, &read.face),
+        None => {
+            let appearance =
+                match viewer::appearance::appearance_for_spawner(install, catalog, spawner) {
+                    Ok(appearance) => appearance,
+                    Err(e) => {
+                        game.log.push(format!("look {}: {e}", spawner.name));
+                        return false;
+                    }
+                };
+            late = AreaLook {
+                outfit: viewer::appearance::outfit_for_appearance(install, &appearance),
+                skin: viewer::appearance::skin_colour(install, &appearance),
+                dyes: viewer::appearance::look_dyes(install, &appearance),
+                face: viewer::appearance::face_layers(install, &appearance),
+            };
+            (&late.outfit, late.skin, &late.dyes, &late.face)
         }
     };
-    let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
-    // The colours the record names: the character's own skin, and the dye
-    // its garment slots carry. A missing table leaves the art's own colours.
-    let skin = viewer::appearance::skin_colour(install, &appearance);
-    let dyes = viewer::appearance::look_dyes(install, &appearance);
-    let face = viewer::appearance::face_layers(install, &appearance);
+    let read_ms = started.elapsed().as_secs_f64() * 1000.0;
     // An area often places one character twice, a spawner for each stage of
     // the story (`kira_carsen` and `kira_carsen_ship`, 10 cm apart), and the
     // game shows only one of them. Drawing both put a second face over the
@@ -1033,9 +1198,11 @@ pub fn dress_area_npc(
     let Some(set) = body_set(install, game, sets, clip_names, &outfit.body_type) else {
         return false;
     };
+    let built_at = std::time::Instant::now();
     let mut assets = outfit_assets(
-        install, &outfit, &set, skin, &dyes, &face, library, meshes, materials, images,
+        install, outfit, &set, skin, dyes, face, library, meshes, materials, images,
     );
+    let build_ms = built_at.elapsed().as_secs_f64() * 1000.0;
     let weapons =
         viewer::appearance::weapon_meshes_for_spawner(install, catalog, spawner, &outfit.body_type);
     for (slot, path, blade) in [
@@ -1105,6 +1272,15 @@ pub fn dress_area_npc(
         false,
         (outfit.body_type.as_str(), Some(spawner.name.as_str())),
     );
+    if timing {
+        eprintln!(
+            "look timing {}: {} parts, record {read_ms:.0} ms, meshes and materials {build_ms:.0} ms, joints and spawn {:.0} ms, {:.0} ms in all",
+            spawner.name,
+            outfit.parts.len(),
+            started.elapsed().as_secs_f64() * 1000.0 - read_ms - build_ms,
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     true
 }
 

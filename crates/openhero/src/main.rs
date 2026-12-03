@@ -974,7 +974,15 @@ struct LoadoutRequest;
 /// practice foes fight as.
 #[derive(Resource)]
 struct Armory {
-    player: std::collections::HashMap<(&'static str, String), swtor_world::arsenal::Kit>,
+    /// The player's kits, built the first time a loadout asks for one.
+    /// Reading every class and discipline took 1.8 s of the launch, and a
+    /// player only ever has one bar.
+    player: std::sync::Mutex<
+        std::collections::HashMap<
+            (&'static str, String),
+            std::sync::Arc<swtor_world::arsenal::Kit>,
+        >,
+    >,
     foes: std::collections::HashMap<
         String,
         (swtor_world::arsenal::Kit, swtor_prep::stats::NpcRank, i32),
@@ -989,6 +997,98 @@ struct Armory {
     catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
 }
 
+impl Armory {
+    /// The player's kit for a class and discipline, read the first time one is
+    /// asked for: its abilities, the string table's names for them, and the
+    /// clips their own effect scripts name. `None` when it was built before.
+    fn player_kit(
+        &self,
+        install: &tor_vfs::Install,
+        class: swtor_world::arsenal::ClassKit,
+        discipline: &str,
+    ) -> Option<std::sync::Arc<swtor_world::arsenal::Kit>> {
+        let key = (class.class, discipline.to_string());
+        if let Ok(kits) = self.player.lock()
+            && let Some(kit) = kits.get(&key)
+        {
+            return Some(kit.clone());
+        }
+        let source = swtor_world::catalog::InstallSource {
+            catalog: &self.catalog,
+            install,
+        };
+        let kit = std::sync::Arc::new(swtor_world::arsenal::player_kit(
+            &source,
+            &self.tables,
+            &self.keys,
+            class,
+            Some(discipline),
+            &self.practice,
+        ));
+        let refs: Vec<_> = kit.name_refs.to_vec();
+        if let Ok(mut names) = GAME_NAMES.lock() {
+            names
+                .get_or_insert_with(Default::default)
+                .extend(swtor_world::abilities::english_names(install, &refs));
+        }
+        if let Some(table) = &self.actions {
+            register_kit_clips(
+                install,
+                &self.catalog,
+                &source,
+                table,
+                &kit,
+                weapon_of(class),
+            );
+        }
+        if let Ok(mut kits) = self.player.lock() {
+            kits.insert(key, kit.clone());
+        }
+        Some(kit)
+    }
+}
+
+/// The action table's weapon value for a class's kit (`Saber`, `Rifle`,
+/// `Pistol`).
+fn weapon_of(class: swtor_world::arsenal::ClassKit) -> &'static str {
+    match class.weapon {
+        swtor_world::arsenal::Weapon::Lightsaber => "Saber",
+        swtor_world::arsenal::Weapon::BlasterRifle => "Rifle",
+        swtor_world::arsenal::Weapon::BlasterPistol => "Pistol",
+    }
+}
+
+/// Registers each of a kit's abilities' own clips, and a channel's length, for
+/// the body driver. Answers how many named a clip.
+fn register_kit_clips(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    source: &swtor_world::catalog::InstallSource,
+    table: &fmt_swtor::aam::ActionTable,
+    kit: &swtor_world::arsenal::Kit,
+    weapon: &str,
+) -> usize {
+    let mut named = 0;
+    for (def, name) in &kit.abilities {
+        let clips = ability_clips(install, catalog, source, table, name, weapon);
+        if !clips.is_empty() {
+            named += 1;
+        }
+        if std::env::var("OPENHERO_DRIVER_LOG").is_ok() {
+            let names: Vec<&str> = clips.iter().map(|(n, _)| n.as_str()).collect();
+            println!("ability clips {name} ({weapon}): {}", names.join(", "));
+        }
+        viewer_bodies::driven::set_ability_clips(def.id, clips);
+        if let Some(swtor_prep::combat::Activation::Channel { interval, ticks }) = def.activation {
+            viewer_bodies::driven::set_ability_channel(
+                def.id,
+                (interval as f32 * ticks.max(1) as f32) / 1000.0,
+            );
+        }
+    }
+    named
+}
+
 /// A file from `data/combat`, found in the working folder or beside the
 /// program.
 fn combat_setting(name: &str) -> Option<String> {
@@ -1000,6 +1100,47 @@ fn combat_setting(name: &str) -> Option<String> {
 
 #[derive(Resource, Clone)]
 struct ParsedAreaCache(std::sync::Arc<swtor_world::areas::ParsedArea>);
+
+/// Named times inside one loading step, printed as one `perf:` line at its
+/// end. A step whose total is surprising then says which phase grew, instead
+/// of leaving it inside the total.
+struct Marks {
+    started: std::time::Instant,
+    last: std::time::Instant,
+    parts: Vec<(&'static str, f64)>,
+}
+
+impl Marks {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            started: now,
+            last: now,
+            parts: Vec::new(),
+        }
+    }
+
+    /// Records the time since the previous mark under this name.
+    fn mark(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        self.parts
+            .push((name, now.duration_since(self.last).as_secs_f64() * 1000.0));
+        self.last = now;
+    }
+
+    fn line(&self, what: &str) -> String {
+        let parts: Vec<String> = self
+            .parts
+            .iter()
+            .map(|(name, ms)| format!("{name} {ms:.0} ms"))
+            .collect();
+        format!(
+            "perf: {what} took {:.0} ms in all ({})",
+            self.started.elapsed().as_secs_f64() * 1000.0,
+            parts.join(", ")
+        )
+    }
+}
 
 fn open_or_shared_install(
     commands: &mut Commands,
@@ -1072,43 +1213,18 @@ fn arm(
             }
             None => swtor_world::arsenal::Practice::default(),
         };
-    let mut player = std::collections::HashMap::new();
-    for class in swtor_world::arsenal::CLASS_KITS.iter() {
-        // The disciplines are the advanced class's packages in the install.
-        let names =
-            catalog.names_starting_with(&format!("apc.{}.{}.", class.class, class.advanced));
-        let disciplines = class.disciplines(&names);
-        let offered: Vec<&str> = input::options::disciplines_of(class.class)
-            .iter()
-            .filter(|d| d.advanced == class.advanced)
-            .map(|d| d.key)
-            .collect();
-        for key in offered.iter().copied() {
-            if !disciplines.iter().any(|d| d == key) {
-                game.log.push(format!(
-                    "abilities: the install has no {} discipline package `{key}`",
-                    class.class
-                ));
-            }
-        }
-        for key in &disciplines {
-            if !offered.iter().any(|k| k == key) {
-                game.log.push(format!(
-                    "abilities: the options screen does not offer the {} discipline `{key}`",
-                    class.class
-                ));
-            }
-            let kit = swtor_world::arsenal::player_kit(
-                &source,
-                &tables,
-                &keys,
-                *class,
-                Some(key),
-                &practice,
-            );
-            player.insert((class.class, key.clone()), kit);
-        }
-    }
+    let mut marks = Marks::new();
+    marks.mark("tables");
+    // The loadout the player has now, and its class. Every other class's kit
+    // is built if the options screen asks for one (`Armory::player_kit`),
+    // because reading them all cost 1.8 s of the launch.
+    let loadout = game.menu.gameplay.loadout;
+    let discipline = game.menu.gameplay.discipline_key();
+    let class = kit_of(
+        input::options::LOADOUTS[loadout.min(input::options::LOADOUTS.len() - 1)].0,
+        &discipline,
+    );
+    marks.mark("player kits");
     let mut foes = std::collections::HashMap::new();
     for record in FOE_LOOKS_MELEE.iter().chain(FOE_LOOKS_RANGED.iter()) {
         match catalog.fields_by_name(&install, record) {
@@ -1128,69 +1244,71 @@ fn arm(
             Err(error) => game.log.push(format!("abilities: {record}: {error}")),
         }
     }
-    // The game's own names for every ability, from its string table.
-    let refs: Vec<_> = player
+    marks.mark("foe kits");
+    // The foes' abilities' names, from the game's string table. The player's
+    // kit reads its own when it is built.
+    let refs: Vec<_> = foes
         .values()
-        .chain(foes.values().map(|(kit, _, _)| kit))
-        .flat_map(|kit| kit.name_refs.iter().cloned())
+        .flat_map(|(kit, _, _)| kit.name_refs.iter().cloned())
         .collect();
     let named = swtor_world::abilities::english_names(&install, &refs);
     if let Ok(mut names) = GAME_NAMES.lock() {
-        *names = Some(named);
+        names.get_or_insert_with(Default::default).extend(named);
     }
-    // Each ability's own clips, from its effect scripts.
-    let mut clipped = 0;
+    marks.mark("names");
+    // Each of the foes' abilities' own clips, from its effect scripts. The
+    // player's kit registers its own when it is built.
     let mut action_table = None;
     match swtor_world::actions::table(&install, swtor_world::actions::HUMANOID_ACTIONS) {
         Ok(table) => {
-            action_table = Some(table.clone());
-            let kits = player
-                .iter()
-                .map(|((class, discipline), kit)| {
-                    let weapon = match kit_of(class, discipline).weapon {
-                        swtor_world::arsenal::Weapon::Lightsaber => "Saber",
-                        swtor_world::arsenal::Weapon::BlasterRifle => "Rifle",
-                        swtor_world::arsenal::Weapon::BlasterPistol => "Pistol",
-                    };
-                    (kit, weapon)
-                })
-                .chain(foes.iter().map(|(record, (kit, _, _))| {
-                    let ranged = FOE_LOOKS_RANGED.contains(&record.as_str());
-                    (kit, if ranged { "Rifle" } else { "Saber" })
-                }));
-            for (kit, weapon) in kits {
-                for (def, name) in &kit.abilities {
-                    let clips = ability_clips(&install, &catalog, &source, &table, name, weapon);
-                    if !clips.is_empty() {
-                        clipped += 1;
-                    }
-                    if std::env::var("OPENHERO_DRIVER_LOG").is_ok() {
-                        let names: Vec<&str> = clips.iter().map(|(n, _)| n.as_str()).collect();
-                        println!("ability clips {name} ({weapon}): {}", names.join(", "));
-                    }
-                    viewer_bodies::driven::set_ability_clips(def.id, clips);
-                    if let Some(swtor_prep::combat::Activation::Channel { interval, ticks }) =
-                        def.activation
-                    {
-                        viewer_bodies::driven::set_ability_channel(
-                            def.id,
-                            (interval as f32 * ticks.max(1) as f32) / 1000.0,
-                        );
-                    }
-                }
+            for (record, (kit, _, _)) in &foes {
+                let weapon = if FOE_LOOKS_RANGED.contains(&record.as_str()) {
+                    "Rifle"
+                } else {
+                    "Saber"
+                };
+                register_kit_clips(&install, &catalog, &source, &table, kit, weapon);
             }
+            action_table = Some(table);
         }
         Err(error) => game
             .log
             .push(format!("abilities: no action table: {error}")),
     }
-    // Each ability's sounds, from its effect scripts.
+    marks.mark("clips");
+    // Every enemy record, for the spawner's list.
+    commands.insert_resource(spawner::EnemyList {
+        records: spawner::enemy_records(&catalog),
+    });
+    let armory = Armory {
+        player: std::sync::Mutex::new(std::collections::HashMap::new()),
+        foes,
+        practice,
+        tables,
+        keys,
+        actions: action_table,
+        catalog,
+    };
+    let source = swtor_world::catalog::InstallSource {
+        catalog: &armory.catalog,
+        install: &install,
+    };
+    // The player's own kit, read now: the fight it is armed for starts before
+    // any options screen is opened.
+    let armed = armory.player_kit(&install, class, &discipline);
+    marks.mark("player kit");
+    // Each ability's sounds, from its effect scripts. Reading the sound files
+    // of every class's kit cost 5 s of the launch, and only the kit in hand
+    // and the foes can play one, so a loadout switch reads its sounds when it
+    // arms them (`swap_loadout`).
     let sound_started = std::time::Instant::now();
     match swtor_world::sfx::SoundBanks::load(&install.root) {
         Ok(banks) => {
             let mut sounds = viewer_music::sfx::AbilitySounds::default();
-            let kits = player.values().chain(foes.values().map(|(kit, _, _)| kit));
-            for kit in kits {
+            if let Some(kit) = &armed {
+                load_kit_sounds(&install, &source, &banks, &mut audio, &mut sounds, kit);
+            }
+            for (kit, _, _) in armory.foes.values() {
                 load_kit_sounds(&install, &source, &banks, &mut audio, &mut sounds, kit);
             }
             let voiced = sounds
@@ -1215,35 +1333,18 @@ fn arm(
         }
         Err(error) => game.log.push(format!("sounds: {error}")),
     }
-    // Every enemy record, for the spawner's list.
-    commands.insert_resource(spawner::EnemyList {
-        records: spawner::enemy_records(&catalog),
-    });
-    let armory = Armory {
-        player,
-        foes,
-        practice,
-        tables,
-        keys,
-        actions: action_table,
-        catalog,
-    };
-    let loadout = game.menu.gameplay.loadout;
-    let discipline = game.menu.gameplay.discipline_key();
-    arm_player(&mut game, &armory, loadout, discipline);
+    marks.mark("sounds");
+    arm_player(&mut game, &armory, &install, loadout, &discipline);
     arm_foes(&mut game, &armory);
     let line = format!(
-        "abilities: {} player abilities and {} foe kits read in {:.1} s; {clipped} name their own clips",
-        armory
-            .player
-            .values()
-            .map(|kit| kit.abilities.len())
-            .sum::<usize>(),
+        "abilities: {} player abilities and {} foe kits read in {:.1} s",
+        armed.as_ref().map_or(0, |kit| kit.abilities.len()),
         armory.foes.len(),
         started.elapsed().as_secs_f32()
     );
     println!("{line}");
     game.log.push(line);
+    info!("{}", marks.line("arm"));
     commands.insert_resource(armory);
 }
 
@@ -1662,10 +1763,16 @@ fn kit_of(class: &str, discipline: &str) -> swtor_world::arsenal::ClassKit {
 /// Gives the player the kit for a class and discipline: its bar, basic
 /// attack, health and resource, and a rotation that uses the bar's hardest
 /// hitters first.
-fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
+fn arm_player(
+    g: &mut Game,
+    armory: &Armory,
+    install: &tor_vfs::Install,
+    loadout: usize,
+    discipline: &str,
+) {
     let loadouts = &input::options::LOADOUTS;
     let class = kit_of(loadouts[loadout.min(loadouts.len() - 1)].0, discipline);
-    let Some(kit) = armory.player.get(&(class.class, discipline.to_string())) else {
+    let Some(kit) = armory.player_kit(install, class, discipline) else {
         g.log
             .push(format!("loadout: no kit for {} {discipline}", class.class));
         return;
@@ -1678,7 +1785,7 @@ fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
             .push("abilities: the class loadout read empty, so the stand-ins stay".into());
         return;
     }
-    add_kit(&mut g.world, kit);
+    add_kit(&mut g.world, &kit);
     g.bar = kit.bar.clone();
     g.basic = kit.basic.unwrap_or(kit.bar[0]);
     if let Ok(mut i) = PLAYER_INTERRUPT.lock() {
@@ -1796,6 +1903,10 @@ fn swap_loadout(
     mut commands: Commands,
     mut game: ResMut<Game>,
     armory: Option<Res<Armory>>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    banks: Option<Res<viewer_music::sfx::SfxBanks>>,
+    mut sounds: Option<ResMut<viewer_music::sfx::AbilitySounds>>,
+    mut audio: ResMut<Assets<AudioSource>>,
     mut players: Option<ResMut<TestPlayers>>,
     mut builder: Option<ResMut<TestBodyBuilder>>,
     area: Option<Res<AreaMaterials>>,
@@ -1812,8 +1923,32 @@ fn swap_loadout(
             .push("loadout: no class loadouts were read from an install".into());
         return;
     };
+    let Some(shared) = shared_install.as_deref() else {
+        game.log
+            .push("loadout: no game install, so the kit cannot be read".into());
+        return;
+    };
+    let install: &tor_vfs::Install = &shared.0;
     let before = game.player_weapons.clone();
-    arm_player(&mut game, &armory, index, discipline);
+    arm_player(&mut game, &armory, install, index, &discipline);
+    // The kit's sounds are read when it is armed. At startup only the kit in
+    // hand and the foes' were read, so a class this run has not played yet
+    // pays for its own sound files here rather than every class paying at the
+    // launch.
+    if let (Some(banks), Some(sounds)) = (banks.as_deref(), sounds.as_deref_mut()) {
+        let banks = &banks.0;
+        let class = kit_of(
+            input::options::LOADOUTS[index.min(input::options::LOADOUTS.len() - 1)].0,
+            &discipline,
+        );
+        if let Some(kit) = armory.player_kit(install, class, &discipline) {
+            let source = swtor_world::catalog::InstallSource {
+                catalog: &armory.catalog,
+                install,
+            };
+            load_kit_sounds(install, &source, banks, &mut audio, sounds, &kit);
+        }
+    }
     if game.player_weapons == before {
         return;
     }
@@ -2513,6 +2648,7 @@ fn show_area(
     mut images: ResMut<Assets<Image>>,
 ) {
     let show_started = std::time::Instant::now();
+    let mut marks = Marks::new();
     let Some(area_play) = area_play else {
         return;
     };
@@ -2850,12 +2986,14 @@ fn show_area(
                     // The same walk `tor coverage` reports: every creature
                     // spawner tried once, and the ones that reach no head
                     // named rather than quietly left as a stand-in.
+                    marks.mark("spawner walk");
                     let resolved = viewer::appearance::creature_heads(
                         &install,
                         &catalog,
                         head_index.as_ref().ok(),
                         &spawners,
                     );
+                    marks.mark("creature heads");
                     for problem in &resolved.unresolved {
                         game.log.push(format!("appearance {problem}"));
                     }
@@ -2898,6 +3036,7 @@ fn show_area(
                         &mut materials,
                         &mut images,
                     );
+                    marks.mark("player look");
                     // The practice foes the area placed wear hostile looks:
                     // melee foes a melee record, ranged foes a ranged one.
                     let foe_ids: Vec<EntityId> = walk.foes.keys().copied().collect();
@@ -2955,7 +3094,40 @@ fn show_area(
                             game.log.push(line);
                         }
                     }
+                    marks.mark("foe looks");
                     look_library.track_upscale = true;
+                    // Each creature spawner's look is read once, and the
+                    // materials they all wear are decoded on worker threads
+                    // before any of them is built: a look's materials cost
+                    // about 80 ms a part on one thread, and a look is eight
+                    // parts.
+                    let mut area_looks: std::collections::HashMap<String, viewer_bodies::AreaLook> =
+                        std::collections::HashMap::new();
+                    for spawner in &spawners {
+                        if spawner.kind != viewer::model::SpawnerKind::Creature {
+                            continue;
+                        }
+                        match viewer_bodies::read_area_look(&install, &catalog, spawner) {
+                            Ok(look) => {
+                                area_looks.insert(spawner.name.clone(), look);
+                            }
+                            Err(e) => game.log.push(format!("look {}: {e}", spawner.name)),
+                        }
+                    }
+                    let jobs: Vec<_> = area_looks
+                        .values()
+                        .flat_map(|look| look.material_jobs())
+                        .collect();
+                    let prefetched =
+                        viewer_bodies::prefetch_look_materials(&install, &jobs, &mut look_library);
+                    marks.mark("look materials");
+                    let line = format!(
+                        "looks: {} read, {prefetched} materials of {} decoded ahead of the dressing",
+                        area_looks.len(),
+                        jobs.len()
+                    );
+                    println!("{line}");
+                    game.log.push(line);
                     let looks = !std::env::var("OPENHERO_NPC_LOOKS").is_ok_and(|v| v == "0");
                     let mut empty_spawners = 0;
                     for spawner in &spawners {
@@ -2973,6 +3145,7 @@ fn show_area(
                                 &install,
                                 &catalog,
                                 spawner,
+                                area_looks.get(&spawner.name),
                                 &mut sets,
                                 &mut clip_names,
                                 &mut placed_looks,
@@ -3061,6 +3234,7 @@ fn show_area(
                             head,
                         );
                     }
+                    marks.mark("npc looks");
                     game.log.push(format!(
                         "appearance: {heads} creature heads from the install, {dressed} of them wearing their whole look"
                     ));
@@ -3143,6 +3317,7 @@ fn show_area(
                 area.name,
                 walk.collision.len()
             ));
+            marks.mark("props and music");
             match swtor_world::cutscene::area_stages(&install, &id) {
                 Ok(stages) => {
                     let msg = format!(
@@ -3156,6 +3331,8 @@ fn show_area(
                 }
                 Err(e) => game.log.push(format!("area {id}: stages: {e}")),
             }
+            marks.mark("stages");
+            info!("{}", marks.line(&format!("show_area({id})")));
             info!(
                 "perf: show_area({id}) total {:.1} ms (models {:.1} ms, collision {:.1} ms, parts {:.1} ms, meshes+tangents {:.1} ms, {} unique models, {} parts)",
                 show_started.elapsed().as_secs_f64() * 1000.0,
@@ -4877,7 +5054,45 @@ enum Pick {
 /// interaction needs one. A session that never touches a quest pays
 /// nothing for the data, and the read happens once.
 #[derive(Resource, Default)]
-struct QuestIndex(Option<swtor_world::quests::Missions>);
+struct QuestIndex {
+    missions: Option<swtor_world::quests::Missions>,
+    /// The install's missions being read on a worker thread, waited for the
+    /// first time one is needed. The read is 2.2 s of the launch, and nothing
+    /// needs it until a mission ticks or a conversation asks for its step.
+    pending: Option<std::sync::Mutex<std::sync::mpsc::Receiver<swtor_world::quests::Missions>>>,
+}
+
+impl QuestIndex {
+    /// The install's missions, waiting for the background read when it has not
+    /// finished. `None` when none was ever started.
+    fn missions(&mut self) -> Option<&swtor_world::quests::Missions> {
+        if self.missions.is_none()
+            && let Some(pending) = self.pending.take()
+            && let Ok(waiting) = pending.into_inner()
+        {
+            self.missions = waiting.recv().ok();
+        }
+        self.missions.as_ref()
+    }
+
+    /// Starts reading the install's missions on a worker thread, once.
+    fn start(
+        &mut self,
+        install: std::sync::Arc<tor_vfs::Install>,
+        catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
+    ) {
+        if self.missions.is_some() || self.pending.is_some() {
+            return;
+        }
+        let (send, waiting) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(swtor_world::quests::Missions::load(
+                &install, &catalog, "en-us",
+            ));
+        });
+        self.pending = Some(std::sync::Mutex::new(waiting));
+    }
+}
 
 /// Read the install's missions while the area's loading screen is up, so a
 /// fight's first kill does not pay for it. The world's own log is read here
@@ -4891,22 +5106,12 @@ fn prepare_missions(
     let (Some(install), Some(catalog)) = (install, catalog) else {
         return;
     };
-    if index.0.is_some() {
-        return;
-    }
-    let started = std::time::Instant::now();
-    index.0 = Some(swtor_world::quests::Missions::load(
-        &install.0,
-        &catalog.0,
-        "en-us",
-    ));
-    info!(
-        "perf: missions read in {:.1} ms",
-        started.elapsed().as_secs_f64() * 1000.0
-    );
+    // The install's missions are read on a worker thread, so the area behind
+    // the loading screen is not waiting on them.
+    index.start(install.0.clone(), catalog.0.clone());
     if game.world.quests.is_empty()
-        && let Some(text) = input::settings_dir()
-            .and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
+        && let Some(text) =
+            input::settings_dir().and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
     {
         let (log, bad) = sim::quests::Log::from_text(&text);
         game.world.quests = log;
@@ -4923,13 +5128,13 @@ fn tick_missions(
     record: &str,
     interaction: bool,
     index: &mut QuestIndex,
-    install: Option<&tor_vfs::Install>,
-    catalog: Option<&swtor_world::catalog::PrototypeCatalog>,
+    install: Option<&std::sync::Arc<tor_vfs::Install>>,
+    catalog: Option<&std::sync::Arc<swtor_world::catalog::PrototypeCatalog>>,
 ) {
     let (Some(install), Some(catalog)) = (install, catalog) else {
         return;
     };
-    if index.0.is_none() {
+    if index.missions.is_none() {
         // The saved log lives beside the settings, as it does for a
         // conversation, and is read here when no conversation opened first.
         if g.world.quests.is_empty()
@@ -4942,11 +5147,16 @@ fn tick_missions(
                 g.log.push(format!("quests.txt: can't read {line:?}"));
             }
         }
-        index.0 = Some(swtor_world::quests::Missions::load(install, catalog, "en-us"));
+        index.start(install.clone(), catalog.clone());
     }
-    let Some(missions) = &index.0 else {
+    let started = std::time::Instant::now();
+    let Some(missions) = index.missions() else {
         return;
     };
+    let waited = started.elapsed().as_secs_f64();
+    if waited > 0.05 {
+        info!("perf: missions waited for {:.1} ms", waited * 1000.0);
+    }
     let changes = if interaction {
         missions.record_interact(&mut g.world.quests, record)
     } else {
@@ -5002,8 +5212,8 @@ fn interact(
         &npc.name,
         true,
         &mut index,
-        shared_install.as_deref().map(|s| s.0.as_ref()),
-        shared_catalog.as_deref().map(|c| c.0.as_ref()),
+        shared_install.as_deref().map(|s| &s.0),
+        shared_catalog.as_deref().map(|c| &c.0),
     );
     open_npc_conversation(&mut game, &npc.name, npc.conversation.as_deref());
 }
@@ -5558,8 +5768,8 @@ fn step(
                         &record,
                         false,
                         &mut index,
-                        shared_install.as_deref().map(|s| s.0.as_ref()),
-                        shared_catalog.as_deref().map(|c| c.0.as_ref()),
+                        shared_install.as_deref().map(|s| &s.0),
+                        shared_catalog.as_deref().map(|c| &c.0),
                     );
                 }
                 if who == PLAYER {

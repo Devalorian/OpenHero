@@ -219,6 +219,10 @@ impl Library {
         if let Some(cached) = self.materials.get(&key) {
             return cached.clone();
         }
+        // `OPENHERO_LOOK_TIMING=1` says how much of a material's cost is the
+        // shared crate's decode and recolour, and how much is the images and
+        // handles made here.
+        let shared_at = std::time::Instant::now();
         let resolved = self.inner.capped_maps_dyed(
             install,
             path,
@@ -226,6 +230,8 @@ impl Library {
             swtor_world::materials::Maps::All,
             dye,
         );
+        let shared_ms = shared_at.elapsed().as_secs_f64() * 1000.0;
+        let viewer_at = std::time::Instant::now();
         let made = resolved.map(|resolved| {
             let [tr, tg, tb, ta] = resolved.tint;
             let gain = if resolved.unlit {
@@ -418,6 +424,13 @@ impl Library {
             }
             handle
         });
+        if std::env::var("OPENHERO_LOOK_TIMING").is_ok() {
+            eprintln!(
+                "material timing {}: shared {shared_ms:.0} ms, viewer {:.0} ms",
+                path.rsplit('/').next().unwrap_or(path),
+                viewer_at.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         self.materials.insert(key, made.clone());
         made
     }
@@ -443,6 +456,13 @@ impl Library {
     /// What character shader, if any, was built for `material`.
     pub fn character_shader(&self, material: &Handle<StandardMaterial>) -> Option<CharacterShader> {
         self.character_shaders.get(&material.id()).copied()
+    }
+
+    /// Takes every material and texture a library on another thread resolved,
+    /// so a look's maps that were decoded in the background are not decoded
+    /// again here.
+    pub fn absorb(&mut self, other: &mut swtor_world::materials::Library) {
+        self.inner.absorb(other);
     }
 
     /// What the library did, for the run's log.
