@@ -88,13 +88,20 @@ the UTF-16 XML group.
 | 22,595 | effect node definitions (`nodeWClasses`) | `fxnode` | not used | 50 |
 | 5,930 | texture sampler state (`.tex`) | `tex` | used for each diffuse's sampler | 100 |
 | 646 | palette definitions | `palette` | used for each garment dye's numbers | 100 |
-| 2,404 | RIFF streams (Wwise Vorbis) | `swtor_prep::read_wem` | not used; the viewer has no music playback | 50 |
+| 2,404 | RIFF streams (Wwise Vorbis) | `swtor_world::music` | used for area playlists and cutscene music, converted to Ogg Vorbis | 100 |
 | 359 | animation export settings | `animsettings` | not used | 50 |
 | 269 | map notes | `mapnotes` | not used; there is no map | 50 |
 | 52 | interface controls | `ui_xml` | not used | 50 |
 | 1,196 | SCPT | `scpt` | header only; the payload is unidentified | 25 |
 | 448 | compressed UI art (CFX) | none | not used; Ruffle cannot load it as it is | 0 |
 | ~50 | client indexes and one-offs | none | not used | 25 |
+
+Terrain is not in the table because it is not a file family. A room
+places each terrain tile as an instance of `\engine\heightmap.hms`, and the
+tile's height grid is a compressed blob inside that instance. The `hms`
+reader decodes the grid and its triangles, and `swtor_world::terrain` lays
+out an area's tiles. In Tython 309 of 310 tiles decode. Only the `tor
+terrain` command uses this today, and the viewer draws no terrain.
 
 Each family the engine reads has its own path, and none of them needed a
 shared loader: `Library::sampler` reads a texture's `.tex`,
@@ -266,7 +273,10 @@ is left:
 4. **Particles.** `fxnode` is read and 1.79 GB of effect graph waits for a
    renderer. This is the largest visual gain left, and it needs the `.prt`
    path data as well as the XML.
-5. **Phases, achievements and the codex.** Missions are read and advance:
+5. **Terrain in the viewer.** The reader and the tile layout work, so this
+   is drawing work and not format work. The viewer needs a mesh per tile
+   and the tile's texture layers.
+6. **Phases, achievements and the codex.** Missions are read and advance:
    a conversation's start node follows the step, a kill or an interaction
    ticks a task, and `tor quest` prints and walks one. What a mission's own
    events run (its Hydra hooks), its rewards and its contacts are not read
