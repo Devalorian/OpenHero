@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 use fmt_swtor::area::Area;
 use fmt_swtor::math::V3;
 use play::camera::{ASPECT, EYE_HEIGHT, FOV_Y, PITCH_LIMIT};
-use swtor_world::areas::{Placed, PlacedPart, area_models, placed_parts};
+use swtor_world::areas::{Placed, PlacedPart, placed_parts};
 use swtor_world::occlusion::{Box3, COLUMNS, Occluder, Occlusion, Sight, View, occluders_in_frame};
+use swtor_world::placeables::area_models_with_placeables;
 use swtor_world::spawners::{GR2_TO_METRES, placement_turn};
 use tor_vfs::Install;
 
@@ -314,7 +315,7 @@ pub fn show(install: &Install, id: &str, ask: Ask) {
             .filter(|degrees| (0.0..=360.0).contains(degrees) && *degrees > 0.0)
             .unwrap_or_else(|| fail(&format!("--step {text}: degrees more than 0, at most 360"))),
     };
-    let (area, placed, problems) = match area_models(install, id) {
+    let (area, placed, problems) = match area_models_with_placeables(install, id) {
         Ok(found) => found,
         Err(e) => fail(&format!("area {id}: {e}")),
     };

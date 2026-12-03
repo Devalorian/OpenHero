@@ -1,0 +1,322 @@
+//! The models that placeable spawners put into an area.
+//!
+//! An area's room files place the fixed scenery. Lockers, terminals, tables,
+//! doors and other usable objects are not in those files. A placeable
+//! spawner (`.spn_p`) stands in the room instead, and the `plc.` record it
+//! spawns names the model in its `plcModel` field. That field holds one of
+//! two things. It is either the path of a `.gr2` model, or the name of a
+//! `dyn.` record. A `dyn.` record lists several visuals, each with its own
+//! offset, turn, scale and the states it shows in. The placeable starts in
+//! the state its `plcdynStartState` field names, so only the visuals of that
+//! state are drawn.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use fmt_swtor::gom::fields::{Fields, Value};
+use fmt_swtor::gr2;
+use fmt_swtor::math::{Quat, V3};
+
+use crate::areas::{Placed, read_model};
+use crate::catalog::{PrototypeSource, as_text, field, object_field, rows, spawned_records_from};
+use crate::spawners::{GR2_TO_METRES, Spawner, SpawnerKind, placement_turn};
+
+/// Field ids of `plc.` and `dyn.` records, named as the field census names
+/// them.
+const PLC_MODEL: u64 = 0x4000_0000_28cf_6280;
+const PLC_START_STATE: u64 = 0x4000_0004_ac42_18f0;
+const DYN_OBJECT_LIST: u64 = 0x4000_0004_950f_607a;
+const DYN_VISUAL: u64 = 0x4000_0004_961d_7511;
+const DYN_POSITION: u64 = 0x4000_0004_950f_6075;
+const DYN_ROTATION: u64 = 0x4000_0004_950f_6076;
+const DYN_SCALE: u64 = 0x4000_0004_950f_6077;
+const DYN_OBJECT_STATES: u64 = 0x4000_0043_b5e2_c372;
+const DYN_STATE_NAMES: u64 = 0x4000_0004_950f_607c;
+
+/// The room name that placeable models carry in [`Placed::room`]. They
+/// belong to no room file.
+pub const PLACEABLE_ROOM: &str = "placeables";
+
+/// One model a placeable shows: its path, and its offset, turn and scale
+/// relative to the spawner. The offset is in the game's 10 m units, as the
+/// record stores it. The knight ship console shows the units: its terminal
+/// sits 0.143 above its podium, which is 1.43 m. The turn is degrees
+/// in the same (pitch, yaw, roll) order as an area instance's rotation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Visual {
+    pub path: String,
+    pub offset: [f32; 3],
+    pub rotation: [f32; 3],
+    pub scale: [f32; 3],
+}
+
+/// The models a `plc.` record shows when it first appears. A record whose
+/// `plcModel` is a model path gives that one model. A record whose
+/// `plcModel` names a `dyn.` record gives the `.gr2` visuals of that record
+/// which show in the start state. Lights, effects and sounds in a `dyn.`
+/// record are left out, because only models are drawn here.
+pub fn placeable_visuals(
+    source: &dyn PrototypeSource,
+    record: &Fields,
+) -> Result<Vec<Visual>, String> {
+    let model = field(record, PLC_MODEL)
+        .and_then(as_text)
+        .filter(|text| !text.is_empty())
+        .ok_or("the record names no model")?;
+    if !model.starts_with("dyn.") {
+        return Ok(vec![Visual {
+            path: model_path(model),
+            offset: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+        }]);
+    }
+    let dynamic = source.fields_by_name(model)?;
+    let start = field(record, PLC_START_STATE)
+        .and_then(as_text)
+        .map(str::to_string)
+        .or_else(|| first_state(&dynamic));
+    let list =
+        field(&dynamic, DYN_OBJECT_LIST).ok_or_else(|| format!("{model} lists no visuals"))?;
+    Ok(rows(list)
+        .into_iter()
+        .filter(|object| shows_in(object, start.as_deref()))
+        .filter_map(|object| {
+            let path = object_field(object, DYN_VISUAL).and_then(as_text)?;
+            path.to_ascii_lowercase().ends_with(".gr2").then(|| ())?;
+            Some(Visual {
+                path: path.to_string(),
+                offset: vec3(object, DYN_POSITION).unwrap_or([0.0; 3]),
+                rotation: vec3(object, DYN_ROTATION).unwrap_or([0.0; 3]),
+                scale: vec3(object, DYN_SCALE).unwrap_or([1.0; 3]),
+            })
+        })
+        .collect())
+}
+
+/// Every model the area's placeable spawners show, placed in the area. A
+/// spawner whose record or model cannot be had is named in the second list.
+pub fn placeable_models(
+    install: &tor_vfs::Install,
+    source: &dyn PrototypeSource,
+    spawners: &[Spawner],
+) -> (Vec<Placed>, Vec<String>) {
+    let mut cache: HashMap<String, Result<Rc<gr2::Model>, String>> = HashMap::new();
+    let (mut placed, mut problems) = (vec![], vec![]);
+    for spawner in spawners.iter().filter(|s| s.kind == SpawnerKind::Placeable) {
+        let records = match spawned_records_from(source, spawner) {
+            Ok(records) => records,
+            Err(problem) => {
+                problems.push(format!("{}: {problem}", spawner.name));
+                continue;
+            }
+        };
+        // A spawner with several rows spawns one of them. The first row
+        // stands for all of them. [verify] how the game picks a row.
+        let Some((record_name, record)) = records.first() else {
+            continue;
+        };
+        let visuals = match placeable_visuals(source, record) {
+            Ok(visuals) => visuals,
+            Err(problem) => {
+                problems.push(format!("{} ({record_name}): {problem}", spawner.name));
+                continue;
+            }
+        };
+        let at = V3::from_array(spawner.position);
+        for visual in visuals {
+            let model = match cache
+                .entry(visual.path.to_ascii_lowercase())
+                .or_insert_with(|| read_model(install, &visual.path))
+                .clone()
+            {
+                Ok(model) => model,
+                Err(problem) => {
+                    problems.push(format!("{} ({record_name}): {problem}", spawner.name));
+                    continue;
+                }
+            };
+            let offset = spawner
+                .rotation
+                .rotate(V3::from_array(visual.offset.map(|x| x * GR2_TO_METRES)));
+            let turn = spawner.rotation * placement_turn(visual.rotation);
+            placed.push(Placed {
+                room: PLACEABLE_ROOM.to_string(),
+                path: visual.path.clone(),
+                position: (at + offset).to_array(),
+                scale: visual.scale,
+                rotation: placement_angles(turn),
+                model,
+            });
+        }
+    }
+    problems.sort();
+    problems.dedup();
+    (placed, problems)
+}
+
+/// An area's room models and its placeables' models together, as the viewer
+/// places them. The `tor` commands that test what the viewer draws or walks
+/// on read the area through this, so they see the same models. A placeable
+/// whose model cannot be had is named among the problems.
+pub fn area_models_with_placeables(
+    install: &tor_vfs::Install,
+    area_id: &str,
+) -> Result<(fmt_swtor::area::Area, Vec<Placed>, Vec<String>), String> {
+    let (area, mut placed, mut problems) = crate::areas::area_models(install, area_id)?;
+    let spawners = crate::spawners::area_spawners(install, area_id)?;
+    let catalog = crate::catalog::PrototypeCatalog::new(install);
+    let source = crate::catalog::InstallSource {
+        catalog: &catalog,
+        install,
+    };
+    let (models, missing) = placeable_models(install, &source, &spawners);
+    placed.extend(models);
+    problems.extend(
+        missing
+            .into_iter()
+            .map(|problem| format!("placeable {problem}")),
+    );
+    Ok((area, placed, problems))
+}
+
+/// Whether a visual shows in a state. A visual with no state list shows in
+/// every state. Otherwise it shows in a state whose entry holds a visual
+/// state number; an empty entry hides it.
+fn shows_in(object: &Value, state: Option<&str>) -> bool {
+    let Some(Value::Map(states)) = object_field(object, DYN_OBJECT_STATES) else {
+        return true;
+    };
+    if states.is_empty() {
+        return true;
+    }
+    let Some(state) = state else {
+        return true;
+    };
+    states.iter().any(|(key, entry)| {
+        as_text(key).is_some_and(|name| name.eq_ignore_ascii_case(state))
+            && matches!(entry, Value::Object(fields) if !fields.is_empty())
+    })
+}
+
+/// The first state a `dyn.` record names, for a placeable record that names
+/// no start state.
+fn first_state(dynamic: &Fields) -> Option<String> {
+    match field(dynamic, DYN_STATE_NAMES)? {
+        Value::Map(entries) => entries
+            .first()
+            .and_then(|(key, _)| as_text(key))
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+fn vec3(object: &Value, id: u64) -> Option<[f32; 3]> {
+    match object_field(object, id)? {
+        Value::Vec3(v) if v.iter().all(|x| x.is_finite()) => Some(*v),
+        _ => None,
+    }
+}
+
+/// A `plcModel` path as a file path. The field sometimes leaves out the
+/// `.gr2` ending.
+fn model_path(model: &str) -> String {
+    if model.to_ascii_lowercase().ends_with(".gr2") {
+        model.to_string()
+    } else {
+        format!("{model}.gr2")
+    }
+}
+
+/// A turn as the (pitch, yaw, roll) degrees that [`placement_turn`] reads,
+/// so it can be stored like an area instance's rotation. `placement_turn`
+/// applies yaw about y, then pitch about x, then roll about z.
+pub fn placement_angles(q: Quat) -> [f32; 3] {
+    let [x, y, z, w] = q.normalized().to_xyzw();
+    // The rotation matrix entries this needs, for column vectors.
+    let m02 = 2.0 * (x * z + w * y);
+    let m12 = 2.0 * (y * z - w * x);
+    let m22 = 1.0 - 2.0 * (x * x + y * y);
+    let m10 = 2.0 * (x * y + w * z);
+    let m11 = 1.0 - 2.0 * (x * x + z * z);
+    let m00 = 1.0 - 2.0 * (y * y + z * z);
+    let m20 = 2.0 * (x * z - w * y);
+    let pitch = (-m12).clamp(-1.0, 1.0).asin();
+    let (yaw, roll) = if m12.abs() < 0.9999 {
+        (m02.atan2(m22), m10.atan2(m11))
+    } else {
+        // Pointing straight up or down, yaw and roll turn about the same
+        // axis. All of the turn goes into yaw, and the first column of the
+        // matrix is then the yaw alone.
+        ((-m20).atan2(m00), 0.0)
+    };
+    [pitch.to_degrees(), yaw.to_degrees(), roll.to_degrees()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fmt_swtor::gom::fields::Field;
+
+    fn object(fields: Vec<(u64, Value)>) -> Value {
+        Value::Object(
+            fields
+                .into_iter()
+                .map(|(id, value)| Field { id, kind: 0, value })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn angles_give_back_the_same_turn() {
+        for angles in [
+            [0.0, 0.0, 0.0],
+            [0.0, -90.0, 0.0],
+            [0.0, 159.0, 0.0],
+            [20.0, 45.0, -30.0],
+            [-60.0, 170.0, 100.0],
+            [10.0, -104.5, 180.0],
+            [90.0, 30.0, 0.0],
+            [-90.0, -120.0, 0.0],
+        ] {
+            let turn = placement_turn(angles);
+            let back = placement_turn(placement_angles(turn));
+            assert!(
+                turn.same_turn(back, 1e-5),
+                "{angles:?} -> {:?}",
+                placement_angles(turn)
+            );
+        }
+    }
+
+    #[test]
+    fn a_visual_shows_only_in_states_that_give_it_a_number() {
+        let states = |normal: bool| {
+            object(vec![(
+                DYN_OBJECT_STATES,
+                Value::Map(vec![
+                    (
+                        Value::Str("normal".into()),
+                        object(if normal {
+                            vec![(0x4000_0004_950f_6072, Value::Int(71))]
+                        } else {
+                            vec![]
+                        }),
+                    ),
+                    (
+                        Value::Str("upgrade".into()),
+                        object(if normal {
+                            vec![]
+                        } else {
+                            vec![(0x4000_0004_950f_6072, Value::Int(71))]
+                        }),
+                    ),
+                ]),
+            )])
+        };
+        assert!(shows_in(&states(true), Some("normal")));
+        assert!(!shows_in(&states(true), Some("upgrade")));
+        assert!(shows_in(&states(false), Some("Upgrade")));
+        assert!(shows_in(&object(vec![]), Some("normal")));
+    }
+}

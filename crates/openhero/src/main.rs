@@ -2453,7 +2453,31 @@ fn show_area(
     };
     match viewer::model::area_models(&install, &id) {
         Err(e) => game.log.push(format!("area {id}: {e}")),
-        Ok((area, placed, problems)) => {
+        Ok((area, mut placed, problems)) => {
+            // The record catalog and the spawner list, read once: the
+            // placeables' models join the room models below, and the
+            // spawner pass further down uses both again.
+            let catalog = viewer::talk::PrototypeCatalog::new(&install);
+            let spawner_list = viewer::model::area_spawners(&install, &id);
+            if let Ok(spawners) = &spawner_list {
+                let source = swtor_world::catalog::InstallSource {
+                    catalog: &catalog,
+                    install: &install,
+                };
+                let (models, missing) =
+                    swtor_world::placeables::placeable_models(&install, &source, spawners);
+                let line = format!(
+                    "area {id}: {} placeable model(s) placed; {} placeable(s) without a model",
+                    models.len(),
+                    missing.len()
+                );
+                println!("{line}");
+                game.log.push(line);
+                for problem in missing {
+                    game.log.push(format!("placeable {problem}"));
+                }
+                placed.extend(models);
+            }
             let sky_anchors = area_lighting
                 .as_ref()
                 .map(|l| l.sky_anchors.clone())
@@ -2594,7 +2618,6 @@ fn show_area(
                     spawned.insert(Reveal(name.clone()));
                 }
             }
-            let spawner_list = viewer::model::area_spawners(&install, &id);
             // The practice foes wait away from the arrival point, so the
             // player walks to the fight: around the spawner
             // `OPENHERO_FOE_ANCHOR` names (part of its name), by default the
@@ -2649,7 +2672,6 @@ fn show_area(
             }
             match spawner_list {
                 Ok(spawners) => {
-                    let catalog = viewer::talk::PrototypeCatalog::new(&install);
                     let mut linked = 0;
                     let mut creatures = 0;
                     let mut placeables = 0;

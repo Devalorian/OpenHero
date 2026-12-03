@@ -8,8 +8,8 @@
 //! step that is too tall all show up here as a number.
 
 use fmt_swtor::math::{Quat, V3};
-use swtor_world::areas::area_models;
 use swtor_world::collision::{Body, Collision, Motion};
+use swtor_world::placeables::area_models_with_placeables;
 use swtor_world::spawners::GR2_TO_METRES;
 use tor_vfs::Install;
 
@@ -133,7 +133,7 @@ pub fn show(install: &Install, ask: &Ask) {
 }
 
 fn run(install: &Install, ask: &Ask) -> Result<Report, String> {
-    let (area, placed, problems) = area_models(install, &ask.id)?;
+    let (area, placed, problems) = area_models_with_placeables(install, &ask.id)?;
     let collision = Collision::from_placed(&placed);
     let Some(point) = area.arrival().and_then(|p| p.points.first()) else {
         return Err(format!("area {}: no arrival point", area.name));

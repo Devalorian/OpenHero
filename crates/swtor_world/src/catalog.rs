@@ -221,7 +221,8 @@ impl PrototypeCatalog {
                 objects_by_id.entry(node.id).or_insert(record);
                 // These are the records asked for by name: the spawner chain,
                 // `hyd` placeable programs, `cnv` (some conversations are in
-                // buckets, not prototypes) and `stg` (a conversation's stage).
+                // buckets, not prototypes), `stg` (a conversation's stage)
+                // and `dyn` (the visuals a placeable's `plcModel` names).
                 // `abl` names are indexed only when the ability reader asked
                 // for them: there are far more of them than of the rest, and
                 // the viewer and the area tools never look one up.
@@ -232,7 +233,7 @@ impl PrototypeCatalog {
                 // whatever the bucket's kind prefix would say.
                 let wanted = matches!(
                     node.kind(),
-                    "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv" | "stg"
+                    "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv" | "stg" | "dyn"
                 ) || (abilities
                     && matches!(node.kind(), "abl" | "epp" | "apc" | "apn" | "class"))
                     || !node.name.contains('.');
