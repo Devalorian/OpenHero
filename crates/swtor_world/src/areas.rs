@@ -66,16 +66,7 @@ pub fn area_models(
             // are different problems, and only the second is ours to fix.
             let model = cache
                 .entry(inst.asset)
-                .or_insert_with(|| {
-                    let file = format!("/resources{}", path.replace('\\', "/"));
-                    match install.read(&file) {
-                        None => Err(format!("not in the install: {path}")),
-                        Some(Err(error)) => Err(format!("{path}: {error}")),
-                        Some(Ok(bytes)) => gr2::read(&bytes)
-                            .map(Rc::new)
-                            .map_err(|error| format!("{path}: could not be read ({error})")),
-                    }
-                })
+                .or_insert_with(|| read_model(install, path))
                 .clone();
             let model = match model {
                 Ok(model) => model,
@@ -98,6 +89,33 @@ pub fn area_models(
     problems.sort();
     problems.dedup();
     Ok((area, placed, problems))
+}
+
+/// A `.gr2` model by its path as an area or a record writes it, with either
+/// slash. A file missing from the install and a file the reader cannot parse
+/// are reported differently, because only the second is ours to fix.
+pub fn read_model(install: &tor_vfs::Install, path: &str) -> Result<Rc<gr2::Model>, String> {
+    let file = format!(
+        "/resources/{}",
+        path.replace('\\', "/").trim_start_matches('/')
+    );
+    match install.read(&file) {
+        None => Err(format!("not in the install: {path}")),
+        Some(Err(error)) => Err(format!("{path}: {error}")),
+        Some(Ok(bytes)) => gr2::read(&bytes)
+            .map(Rc::new)
+            .map_err(|error| format!("{path}: could not be read ({error})")),
+    }
+}
+
+/// Whether a model is a level designer's helper that the game never shows:
+/// a blocking volume, a collision box or a coloured marker block. All of
+/// them live under `art/static/designblockout`. They are still placed, so
+/// walking collides with the blocking volumes, but no part of them is drawn.
+pub fn design_helper(path: &str) -> bool {
+    path.replace('\\', "/")
+        .to_ascii_lowercase()
+        .contains("/art/static/designblockout/")
 }
 
 /// One drawable part of one placed model: where its box sits in the world,
@@ -126,6 +144,9 @@ pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
     let mut solid: HashMap<String, bool> = Default::default();
     let mut out = Vec::new();
     for (at, p) in placed.iter().enumerate() {
+        if design_helper(&p.path) {
+            continue;
+        }
         let turn = placement_turn(p.rotation);
         let mut index = 0;
         for mesh in &p.model.meshes {

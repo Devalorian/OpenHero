@@ -21,9 +21,9 @@ crate::tunables! {
         /// The upper light a `textured` room's illumination ramp makes, in lux.
         /// Such a room has no sun, because the game shades it from its baked
         /// ramp and its placed lamps.
-        ramp_high_light: f32 = 250.0,
+        ramp_high_light: f32 = 12.5,
         /// The lower light a `textured` room's ramp makes, in lux.
-        ramp_low_light: f32 = 110.0,
+        ramp_low_light: f32 = 5.5,
         /// The light a room's placed lamps add to it from above, in lux per
         /// unit of the lamps' mean strength.
         lamp_room_fill: f32 = 420.0,
@@ -38,7 +38,11 @@ crate::tunables! {
         environment_light: f32 = 300.0,
         /// The share of its cubemap an interior room is lit by. Indoors the
         /// cubemap is mostly a reflection probe.
-        environment_light_interior: f32 = 0.6,
+        environment_light_interior: f32 = 0.03,
+        /// The share of the flat ambient fill an interior room keeps. On the
+        /// Jedi Knight's ship the game's walls take their colour from the
+        /// placed lamps, so the neutral fill has to stay small.
+        ambient_interior: f32 = 0.05,
         /// The camera-facing rim light on characters, in lux, before the
         /// room's own rim strength multiplies it.
         character_rim_light: f32 = 160.0,
@@ -47,9 +51,11 @@ crate::tunables! {
         lamp_lumens: f32 = 900_000.0,
         /// The angle from a lamp's axis where its cone starts to fade, in
         /// radians.
-        lamp_inner_angle: f32 = 0.72,
+        lamp_inner_angle: f32 = 1.16,
         /// The angle from a lamp's axis where its cone ends, in radians.
-        lamp_outer_angle: f32 = 1.15,
+        /// The viewer holds it to at most 1.4, because a wider cone breaks
+        /// the lamp's shadow map and makes rooms flicker.
+        lamp_outer_angle: f32 = 1.4,
         /// How many lamps near the camera cast shadows. Each one is a shadow
         /// map redrawn every frame. `OPENHERO_LAMP_SHADOWS` overrides it.
         lamp_shadows_near: usize = 12,
@@ -107,6 +113,16 @@ crate::tunables! {
         /// How near the player must be to a character to start a conversation,
         /// in metres.
         interact_reach: f32 = 4.0,
+        /// How far below each actor's head bone an over-the-shoulder conversation
+        /// shot is measured from, in metres. A larger number puts both the
+        /// camera and the point it looks at lower. The value 0.25 was matched
+        /// to a recording of the game.
+        camera_anchor_drop: f32 = 0.25,
+        /// How much the sideways offset of an over-the-shoulder camera is
+        /// scaled by. A larger number moves the camera further to the side,
+        /// which pushes the listener toward the edge of the frame. The value
+        /// 2 was matched to four shots of a recording of the game.
+        ots_side_scale: f32 = 2.0,
     }
 }
 

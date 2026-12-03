@@ -2052,22 +2052,21 @@ fn load_area_play(
     if !lamps.is_empty() {
         let rooms: std::collections::BTreeSet<&str> =
             lamps.iter().map(|lamp| lamp.room.as_str()).collect();
+        // The warmest lamp is the one whose red most exceeds its blue. Each
+        // channel's own highest value, which this line printed before, came
+        // from different lamps and always read as white.
+        let warmest = lamps
+            .iter()
+            .map(|lamp| lamp.colour)
+            .max_by(|a, b| (a[0] - a[2]).total_cmp(&(b[0] - b[2])))
+            .unwrap_or([1.0; 3]);
         let line = format!(
             "lamps: {} placed in {} rooms; the warmest is {:.2},{:.2},{:.2} and the strongest {:.2}",
             lamps.len(),
             rooms.len(),
-            lamps
-                .iter()
-                .map(|lamp| lamp.colour[0])
-                .fold(0.0f32, f32::max),
-            lamps
-                .iter()
-                .map(|lamp| lamp.colour[1])
-                .fold(0.0f32, f32::max),
-            lamps
-                .iter()
-                .map(|lamp| lamp.colour[2])
-                .fold(0.0f32, f32::max),
+            warmest[0],
+            warmest[1],
+            warmest[2],
             lamps
                 .iter()
                 .map(|lamp| lamp.intensity)
@@ -2454,7 +2453,31 @@ fn show_area(
     };
     match viewer::model::area_models(&install, &id) {
         Err(e) => game.log.push(format!("area {id}: {e}")),
-        Ok((area, placed, problems)) => {
+        Ok((area, mut placed, problems)) => {
+            // The record catalog and the spawner list, read once: the
+            // placeables' models join the room models below, and the
+            // spawner pass further down uses both again.
+            let catalog = viewer::talk::PrototypeCatalog::new(&install);
+            let spawner_list = viewer::model::area_spawners(&install, &id);
+            if let Ok(spawners) = &spawner_list {
+                let source = swtor_world::catalog::InstallSource {
+                    catalog: &catalog,
+                    install: &install,
+                };
+                let (models, missing) =
+                    swtor_world::placeables::placeable_models(&install, &source, spawners);
+                let line = format!(
+                    "area {id}: {} placeable model(s) placed; {} placeable(s) without a model",
+                    models.len(),
+                    missing.len()
+                );
+                println!("{line}");
+                game.log.push(line);
+                for problem in missing {
+                    game.log.push(format!("placeable {problem}"));
+                }
+                placed.extend(models);
+            }
             let sky_anchors = area_lighting
                 .as_ref()
                 .map(|l| l.sky_anchors.clone())
@@ -2467,6 +2490,7 @@ fn show_area(
             let walkable: Vec<&viewer::model::Placed> = placed
                 .iter()
                 .filter(|p| !sky_anchors.contains_key(&p.room.to_ascii_lowercase()))
+                .filter(|p| swtor_world::placeables::blocks_walking(p))
                 .collect();
             // What the player walks on; `tor walk` walks the same geometry.
             let walkable_owned: Vec<viewer::model::Placed> = walkable
@@ -2595,7 +2619,6 @@ fn show_area(
                     spawned.insert(Reveal(name.clone()));
                 }
             }
-            let spawner_list = viewer::model::area_spawners(&install, &id);
             // The practice foes wait away from the arrival point, so the
             // player walks to the fight: around the spawner
             // `OPENHERO_FOE_ANCHOR` names (part of its name), by default the
@@ -2650,7 +2673,6 @@ fn show_area(
             }
             match spawner_list {
                 Ok(spawners) => {
-                    let catalog = viewer::talk::PrototypeCatalog::new(&install);
                     let mut linked = 0;
                     let mut creatures = 0;
                     let mut placeables = 0;
@@ -2805,6 +2827,7 @@ fn show_area(
                     }
                     look_library.track_upscale = true;
                     let looks = !std::env::var("OPENHERO_NPC_LOOKS").is_ok_and(|v| v == "0");
+                    let mut empty_spawners = 0;
                     for spawner in &spawners {
                         if spawner.kind != viewer::model::SpawnerKind::Creature {
                             continue;
@@ -2834,6 +2857,16 @@ fn show_area(
                             heads += 1;
                             continue;
                         }
+                        // A marker spawner that spawns nothing has no body
+                        // in the game, so it gets no stand-in either.
+                        if catalog.spawns_nothing(&install, spawner) {
+                            empty_spawners += 1;
+                            continue;
+                        }
+                        game.log.push(format!(
+                            "stand-in body: {} ({}) could not be dressed",
+                            spawner.name, spawner.fqn
+                        ));
                         let head = by_name
                             .get(spawner.name.as_str())
                             .copied()
@@ -2905,6 +2938,9 @@ fn show_area(
                         "appearance: {} NPCs wear their whole look, skinned and playing their idle; {} more spawners placed one of them again",
                         dressed - aliases.len(),
                         aliases.len()
+                    );
+                    println!(
+                        "appearance: {empty_spawners} marker spawner(s) spawn nothing and are not drawn"
                     );
                     commands.insert_resource(SpeakerAliases(aliases));
                     let mut upscale_pairs = look_library.upscale_pairs;
@@ -3627,8 +3663,16 @@ fn setup(
                     // fill a room rather than spotlights cutting a circle on
                     // the deck. The inner angle keeps the cone's edge from
                     // showing as a ring on the floor.
-                    inner_angle: tune.lamp_inner_angle,
-                    outer_angle: tune.lamp_outer_angle,
+                    inner_angle: viewer_lighting::lamp_cone(
+                        tune.lamp_inner_angle,
+                        tune.lamp_outer_angle,
+                    )
+                    .0,
+                    outer_angle: viewer_lighting::lamp_cone(
+                        tune.lamp_inner_angle,
+                        tune.lamp_outer_angle,
+                    )
+                    .1,
                     radius: 0.15,
                     // A lamp without shadows shines through the bulkhead behind
                     // it and lights the next room, which the game's baked
@@ -5776,11 +5820,39 @@ fn cpu_seconds() -> Option<f32> {
 /// second). Each step picks the next number's reply (1 is the first) at a
 /// choice, and continues a line that has no choice. When the numbers run
 /// out it keeps picking the first reply.
+///
+/// With `OPENHERO_TALK_WAIT=1` as well, the run keeps the conversation's own
+/// timing instead. Lines play to their end and move on by themselves, as they
+/// do for a player, and a reply is picked only after the dialogue wheel has
+/// been showing for 60 frames. A run like this can be compared frame by
+/// frame with a recording of the game.
 fn shot_talk(mut game: ResMut<Game>, mut step: Local<(u32, usize)>) {
     let Ok(text) = std::env::var("OPENHERO_TALK_PICKS") else {
         return;
     };
     let Some(t) = &mut game.talk else { return };
+    if std::env::var_os("OPENHERO_TALK_WAIT").is_some() {
+        if !t.wheel_visible() {
+            step.0 = 0;
+            return;
+        }
+        step.0 += 1;
+        if step.0 < 60 {
+            return;
+        }
+        step.0 = 0;
+        let picks: Vec<usize> = text
+            .split(',')
+            .filter_map(|n| n.trim().parse::<usize>().ok())
+            .collect();
+        let pick = picks.get(step.1).copied().unwrap_or(1).saturating_sub(1);
+        step.1 += 1;
+        if t.walk.pick_for(&t.class, pick) {
+            t.walk.skip_silent_routing(&t.class, t.female);
+        }
+        t.selected = 0;
+        return;
+    }
     step.0 += 1;
     if !step.0.is_multiple_of(90) || t.walk.ended() {
         return;

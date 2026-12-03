@@ -478,6 +478,7 @@ pub fn table_camera_shot(
     partner: ActorPose,
     partner_head: f32,
     reverse_side: bool,
+    ots_side_scale: f32,
 ) -> Option<CameraShot> {
     use crate::camera_table::UNIT_METRES;
     let preset = preset
@@ -497,12 +498,25 @@ pub fn table_camera_shot(
     // The same side as `auto_camera_shot`, which was matched to the game.
     let side = if reverse_side { 1.0 } else { -1.0 };
     let (sx, sz) = (-fz * side, fx * side);
-    let position = rule.position_at(dist)?;
+    let mut position = rule.position_at(dist)?;
+    if preset == "OVER_THE_SHOULDER" {
+        position[0] *= ots_side_scale;
+    }
     let target = rule.target_at(dist)?;
     if position.iter().chain(&target).any(|v| v.abs() > 1.0) {
         return None;
     }
-    let fov = rule.fov_at(dist)?.clamp(10.0, 75.0);
+    // An over-the-shoulder shot takes the table's base field of view, 21.2
+    // degrees, rather than the 13.8 to 15.2 degrees its distance points give.
+    // Four over-the-shoulder shots of the recorded ship droid conversation,
+    // in two rooms and from both sides, match the base value. [verify] the
+    // other shot types' distance points against a recording.
+    let fov = if preset == "OVER_THE_SHOULDER" {
+        rule.fov.or_else(|| rule.fov_at(dist))?
+    } else {
+        rule.fov_at(dist)?
+    }
+    .clamp(10.0, 75.0);
     let head = |pose: ActorPose, height: f32| {
         [pose.position[0], pose.position[1] + height, pose.position[2]]
     };
@@ -872,6 +886,19 @@ pub struct Director {
     /// the viewer measures them on the live bodies.
     pub player_head_height: Option<f32>,
     pub npc_head_height: Option<f32>,
+    /// How far below each head bone an over-the-shoulder shot's offsets are
+    /// measured from, in metres. The table says its offsets start at the
+    /// head bone, but with the measured head bones that camera stood at head
+    /// height and looked about 0.3 m higher than the game's own recording of
+    /// the ship droid's conversation. The viewer sets this from `talk.txt`.
+    /// [verify] which point the game measures from.
+    pub camera_anchor_drop: f32,
+    /// How much the table's sideways offset of an over-the-shoulder camera
+    /// is scaled by. With 2, four over-the-shoulder shots of the recorded
+    /// ship droid conversation match the game. The viewer sets this from
+    /// `talk.txt`. [verify] why the game's camera stands further to the side
+    /// than the table's number says.
+    pub ots_side_scale: f32,
 }
 
 impl Director {
@@ -956,8 +983,16 @@ impl Director {
         } else {
             (self.npc_pose, self.player_pose, false)
         };
-        let player_head = self.player_head_height.unwrap_or(DEFAULT_HEAD_HEIGHT);
-        let npc_head = self.npc_head_height.unwrap_or(DEFAULT_HEAD_HEIGHT);
+        // Only an over-the-shoulder shot is measured from below the heads.
+        // The close-up and medium shots, placed from the speaker's own head,
+        // already framed the face the way the recording does.
+        let drop = if preset.to_ascii_uppercase().contains("OVER_THE_SHOULDER") {
+            self.camera_anchor_drop
+        } else {
+            0.0
+        };
+        let player_head = self.player_head_height.unwrap_or(DEFAULT_HEAD_HEIGHT) - drop;
+        let npc_head = self.npc_head_height.unwrap_or(DEFAULT_HEAD_HEIGHT) - drop;
         let (subject_head, partner_head) = if subject_is_player {
             (player_head, npc_head)
         } else {
@@ -965,7 +1000,18 @@ impl Director {
         };
         self.camera_table
             .as_ref()
-            .and_then(|t| table_camera_shot(t, preset, subject, subject_head, partner, partner_head, rev))
+            .and_then(|t| {
+                table_camera_shot(
+                    t,
+                    preset,
+                    subject,
+                    subject_head,
+                    partner,
+                    partner_head,
+                    rev,
+                    self.ots_side_scale,
+                )
+            })
             .unwrap_or_else(|| auto_camera_shot(preset, subject, partner, rev))
     }
 
@@ -997,6 +1043,8 @@ impl Director {
             camera_table: None,
             player_head_height: None,
             npc_head_height: None,
+            camera_anchor_drop: 0.0,
+            ots_side_scale: 1.0,
         }
     }
 

@@ -32,6 +32,7 @@ pub mod models;
 pub mod music;
 pub mod occlusion;
 pub mod palette;
+pub mod placeables;
 pub mod preset;
 pub mod retarget;
 pub mod sfx;
