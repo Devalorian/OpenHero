@@ -1598,14 +1598,31 @@ pub fn body_type_set(
         }
     }
     let skeleton = skeleton.ok_or_else(|| format!("no skeleton for body type {body_type}"))?;
+    // The folder's own clip library names every clip it holds, including the
+    // folders the hash dictionary's lists leave out (the astromech, the probe
+    // droid). A body type whose folder has another name (`battledroid` plays
+    // `droid/battle`) takes that folder's name, so the clip bank finds it too.
+    let library = swtor_world::clips::body_folder(install, &folder)
+        .or_else(|| swtor_world::clips::body_folder(install, body_type));
+    if let Some(last) = library.as_deref().and_then(|l| l.rsplit('/').next()) {
+        folder = last.to_string();
+    }
+    // The library comes first: its clips always have their bones named. A
+    // clip the lists find in a folder with no library (a boss's own folder)
+    // names none of its bones, and drives nothing.
     let clip_path = |name: &str| -> Option<String> {
-        swtor_world::clips::choose(clip_names.lines(), &format!("{folder}/{name}"))
+        library
+            .as_deref()
+            .and_then(|lib| swtor_world::clips::library_clip(install, lib, name))
             .or_else(|| {
-                gender_fallback.and_then(|fb| {
-                    swtor_world::clips::choose(clip_names.lines(), &format!("{fb}/{name}"))
-                })
+                swtor_world::clips::choose(clip_names.lines(), &format!("{folder}/{name}"))
+                    .or_else(|| {
+                        gender_fallback.and_then(|fb| {
+                            swtor_world::clips::choose(clip_names.lines(), &format!("{fb}/{name}"))
+                        })
+                    })
+                    .map(str::to_string)
             })
-            .map(str::to_string)
     };
     let load = |path: &str| -> Result<fmt_swtor::jba::Jba, String> {
         let mut clip =
@@ -1617,9 +1634,13 @@ pub fn body_type_set(
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             clip.name_bones(&names);
         }
+        // A clip made for longer bones keeps its turns and takes this
+        // skeleton's bone lengths (`swtor_world::retarget`).
+        let bones = viewer::model::match_bones(&skeleton, &clip);
+        swtor_world::retarget::fit_to(&mut clip, &skeleton, &bones);
         Ok(clip)
     };
-    let idle_path = ["cc_stand_idle_1", "idle"]
+    let idle_path = swtor_world::clips::IDLE_NAMES
         .iter()
         .find_map(|name| clip_path(name))
         .ok_or_else(|| format!("no idle clip under {folder}/"))?;
@@ -2977,6 +2998,15 @@ pub fn load_animations(
                 );
             }
         }
+        let bones = viewer::model::match_bones(&skeleton, &clip);
+        let fit = swtor_world::retarget::fit_to(&mut clip, &skeleton, &bones);
+        if !fit.fits() {
+            println!(
+                "clips: {spec}: {} of {} bones were off this skeleton's lengths (ratio {:.2}), \
+                 so the clip keeps its turns and takes the skeleton's lengths",
+                fit.off, fit.driven, fit.length_ratio
+            );
+        }
         Ok::<_, String>(clip)
     };
     let idle = match load_clip(&idle_spec) {
@@ -3611,6 +3641,7 @@ pub fn load_gesture_clip(
             clip.name_bones(&refs);
         }
         let bone_map = viewer::model::match_bones(skeleton, &clip);
+        swtor_world::retarget::fit_to(&mut clip, skeleton, &bone_map);
         if bone_map.iter().any(Option::is_some) {
             loaded = Some((std::sync::Arc::new(clip), bone_map));
             break;

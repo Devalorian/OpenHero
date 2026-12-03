@@ -1,0 +1,111 @@
+# Each body type's animation folder, as its character specification names it
+# (AnimNetworkFolder). Read from the install on 2026-12-03 with
+# `cargo run --release -p cli --example charspecs`.
+#
+# A body type not listed here is looked for under each category by its own
+# name, so only the body types whose folder has another name strictly need a
+# line. Every body type is listed so the table can be checked against a
+# patched install.
+#
+# <body type> <folder under /resources/anim/>
+acklay creature/acklay
+acklaydroid creature/acklaydroid
+assassin humanoid/bmnnew
+astromech droid/astromech
+atst droid/atst
+bantha creature/bantha
+banthaboss creature/banthaboss
+basiliskbuddy creature/basiliskbuddy
+battledroid droid/battle
+battledroidboss droid/battledroidboss
+battlewarbotrakataboss droid/battle_warbot_rakata_boss
+bfanew humanoid/bfanew
+bfbnew humanoid/bfbnew
+bfnnew humanoid/bfnnew
+bfsnew humanoid/bfsnew
+bmanew humanoid/bmanew
+bmfnew humanoid/bmfnew
+bmnnew humanoid/bmnnew
+bmsnew humanoid/bmsnew
+bull creature/bull
+cat creature/cat
+catboss creature/catboss
+chevin npc/chevin
+colicoid creature/colicoid
+colicoiddroid creature/colicoiddroid
+dewback creature/dewback
+dewbackboss creature/dewbackboss
+dino droid/dino
+dog creature/dog
+dragonbat creature/dragonbat
+dwarf npc/dwarf
+dwarf_bone_reduced npc/dwarf_bone_reduced
+eshka npc/eshka
+geonosian npc/geonosian
+gree creature/gree
+greebeast creature/greebeast
+greebeastterror creature/greebeastterror
+greebeastterrorvortex creature/greebeastterrorvortex
+greelarva creature/greelarva
+hovertank creature/hovertank
+hutt npc/hutt
+huttacklaydroid creature/huttacklaydroid
+huttsit npc/huttsit
+ithorian npc/ithorian
+izax droid/izax
+kelldragon creature/kelldragon
+klorslug creature/slug
+klorslugboss creature/slugboss
+lightweighttargetabledummy creature/lightweighttargetabledummy
+lizard creature/veractyl
+manta creature/manta
+mote creature/mote
+mousedroidpet droid/mousedroidpet
+mynock creature/mynock
+petacklay pet/petacklay
+petastromech pet/petastromech
+petbattledroid pet/petbattledroid
+petblurrg pet/petblurrg
+petdinodroid pet/petdinodroid
+petdog pet/petdog
+petdragonbat pet/petdragonbat
+petfightership pet/petfightership
+petfrigateship pet/petfrigateship
+petgonk pet/petgonk
+petgreelarva pet/petgreelarva
+petklorslug pet/petklorslug
+petlizard pet/petlizard
+petmanta pet/petmanta
+petmonkey pet/petmonkey
+petmouse pet/petmouse
+petprobe pet/petprobe
+petprobeinterrogation pet/petprobeinterrogation
+petrakghoul pet/petrakghoul
+petrancor pet/petrancor
+petscoutdroid pet/petscoutdroid
+pettauntaun pet/pettauntaun
+petwraid pet/petwraid
+probe droid/probe
+protocol droid/protocol
+rakghoul creature/rakghoul
+rakghoulboss creature/rakghoulboss
+rakghoulinffemale creature/rakghoulinffemale
+rakghoulinfmale creature/rakghoulinfmale
+rancor creature/rancor
+rancorboss creature/rancorboss
+sporse creature/sporse
+tauntaun creature/tauntaun
+tentacle creature/tentacle
+tentaclecine creature/tentaclecine
+tentaclevortex creature/tentaclevortex
+terentatek creature/terentatek
+terentatekboss creature/terentatekboss
+turretneusmall creature/turretneusmall
+walker droid/walker
+walkerhw droid/walkerhw
+walkerkephess droid/walkerkephess
+wampa creature/wampa
+wampaboss creature/wampaboss
+wampakephess creature/wampakephess
+wraid creature/wraid
+wraidboss creature/wraidboss
