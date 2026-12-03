@@ -909,6 +909,7 @@ fn new_game(scripted: bool) -> Game {
         npcs: vec![],
         foe_names: std::collections::HashMap::new(),
         foe_records: std::collections::HashMap::new(),
+        foe_levels: std::collections::HashMap::new(),
         player_weapons: None,
         bar: DEMO_SLOTS.iter().map(|n| ability(n)).collect(),
         basic: ability(BASIC_ATTACK),
@@ -973,10 +974,7 @@ struct LoadoutRequest;
 #[derive(Resource)]
 struct Armory {
     player: std::collections::HashMap<(&'static str, String), swtor_world::arsenal::Kit>,
-    foes: std::collections::HashMap<
-        String,
-        (swtor_world::arsenal::Kit, swtor_prep::stats::NpcRank, i32),
-    >,
+    foes: std::collections::HashMap<String, (swtor_world::arsenal::NpcFight, i32)>,
     practice: swtor_world::arsenal::Practice,
     /// What an enemy placed later needs for its kit and clips.
     tables: swtor_world::combat::Tables,
@@ -1111,17 +1109,22 @@ fn arm(
     for record in FOE_LOOKS_MELEE.iter().chain(FOE_LOOKS_RANGED.iter()) {
         match catalog.fields_by_name(&install, record) {
             Ok(fields) => {
-                let (kit, rank) =
-                    swtor_world::arsenal::npc_kit(&source, &tables, &keys, &fields, &practice);
+                let fight =
+                    swtor_world::arsenal::npc_fight(&source, &tables, &keys, &fields, &practice);
                 let aggro = fmt_swtor::gom::known::Npc::from_fields(&fields)
                     .aggro_package
                     .as_deref()
                     .and_then(fmt_swtor::gom::known::aggro_radius_metres)
                     .unwrap_or(fmt_swtor::gom::known::STANDARD_AGGRO_RADIUS_METRES);
-                for problem in &kit.problems {
+                for problem in &fight.kit.problems {
                     game.log.push(format!("abilities: {record}: {problem}"));
                 }
-                foes.insert(record.to_string(), (kit, rank, (aggro * 100.0) as i32));
+                game.log.push(format!(
+                    "abilities: {record}: level {}, {} health",
+                    fight.level,
+                    fight.max_hp / 100
+                ));
+                foes.insert(record.to_string(), (fight, (aggro * 100.0) as i32));
             }
             Err(error) => game.log.push(format!("abilities: {record}: {error}")),
         }
@@ -1129,7 +1132,7 @@ fn arm(
     // The game's own names for every ability, from its string table.
     let refs: Vec<_> = player
         .values()
-        .chain(foes.values().map(|(kit, _, _)| kit))
+        .chain(foes.values().map(|(fight, _)| &fight.kit))
         .flat_map(|kit| kit.name_refs.iter().cloned())
         .collect();
     let named = swtor_world::abilities::english_names(&install, &refs);
@@ -1152,9 +1155,9 @@ fn arm(
                     };
                     (kit, weapon)
                 })
-                .chain(foes.iter().map(|(record, (kit, _, _))| {
+                .chain(foes.iter().map(|(record, (fight, _))| {
                     let ranged = FOE_LOOKS_RANGED.contains(&record.as_str());
-                    (kit, if ranged { "Rifle" } else { "Saber" })
+                    (&fight.kit, if ranged { "Rifle" } else { "Saber" })
                 }));
             for (kit, weapon) in kits {
                 for (def, name) in &kit.abilities {
@@ -1187,7 +1190,7 @@ fn arm(
     match swtor_world::sfx::SoundBanks::load(&install.root) {
         Ok(banks) => {
             let mut sounds = viewer_music::sfx::AbilitySounds::default();
-            let kits = player.values().chain(foes.values().map(|(kit, _, _)| kit));
+            let kits = player.values().chain(foes.values().map(|(fight, _)| &fight.kit));
             for kit in kits {
                 load_kit_sounds(&install, &source, &banks, &mut audio, &mut sounds, kit);
             }
@@ -1400,13 +1403,15 @@ fn spawn_enemy(
             return;
         }
     };
-    let (kit, rank) = swtor_world::arsenal::npc_kit(
+    let fight = swtor_world::arsenal::npc_fight(
         &source,
         &armory.tables,
         &armory.keys,
         &fields,
         &armory.practice,
     );
+    let (level, max_hp, rank) = (fight.level, fight.max_hp, fight.rank);
+    let kit = fight.kit;
     if kit.bar.is_empty() {
         g.log.push(format!(
             "spawner: {} has no ability OpenHero can play yet",
@@ -1480,7 +1485,7 @@ fn spawn_enemy(
     step("find a spot");
     let id = spawner::free_id(&g.world);
     let sim_at = viewer::from_bevy(at).map(|x| x.round() as i32);
-    let health = armory.practice.health(rank);
+    let health = max_hp;
     let mut unit = sim::Unit::new(id, health, sim_at, true);
     unit.speed = 12;
     let mut brain = sim::ai::Brain::swtor(
@@ -1538,10 +1543,12 @@ fn spawn_enemy(
     }
     g.foe_records.insert(id, record.clone());
     g.foe_names.insert(id, foe_label(&record));
+    g.foe_levels.insert(id, level);
     g.log.push(format!(
-        "spawned {} ({:?}, {} abilities)",
+        "spawned {} ({:?}, level {level}, {} health, {} abilities)",
         foe_label(&record),
         rank,
+        max_hp / 100,
         kit.bar.len()
     ));
 }
@@ -1757,14 +1764,15 @@ fn arm_foes(g: &mut Game, armory: &Armory) {
             melee_at += 1;
             FOE_LOOKS_MELEE[(melee_at - 1) % FOE_LOOKS_MELEE.len()]
         };
-        let Some((kit, rank, aggro)) = armory.foes.get(record) else {
+        let Some((fight, aggro)) = armory.foes.get(record) else {
             continue;
         };
+        let kit = &fight.kit;
         if kit.bar.is_empty() {
             continue;
         }
         add_kit(&mut g.world, kit);
-        let health = armory.practice.health(*rank);
+        let health = fight.max_hp;
         if let Some(u) = g.world.units.iter_mut().find(|u| u.id == id) {
             let home = u.brain.as_ref().map_or(u.position, |b| b.home);
             let group = u.brain.as_ref().and_then(|b| b.aggro_group);
@@ -1782,6 +1790,7 @@ fn arm_foes(g: &mut Game, armory: &Armory) {
             u.brain = Some(brain);
         }
         g.foe_records.insert(id, record.to_string());
+        g.foe_levels.insert(id, fight.level);
     }
 }
 
@@ -6072,6 +6081,7 @@ fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> hud::Model {
     let target = me.target.and_then(|t| w.unit(t)).filter(|t| t.alive());
     m.target = target.map(|t| hud::Target {
         name: unit_name(t, &g.foe_names),
+        level: g.foe_levels.get(&t.id).copied(),
         hp_percent: percent(t.hp, t.max_hp),
         hp_text: format!("{}%", percent(t.hp, t.max_hp)),
         locked: g.soft.locked,

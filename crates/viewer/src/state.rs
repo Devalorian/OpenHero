@@ -69,6 +69,8 @@ pub struct Game {
     pub foe_names: std::collections::HashMap<EntityId, String>,
     /// The record each practice foe fights and dresses as, by unit.
     pub foe_records: std::collections::HashMap<EntityId, String>,
+    /// The level each foe fights at, from its own record.
+    pub foe_levels: std::collections::HashMap<EntityId, u8>,
     /// The player's ability bar, slot by slot. The stand-in abilities fill
     /// it until the install's class loadout is read.
     pub bar: Vec<play::AbilityId>,

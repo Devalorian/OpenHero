@@ -926,6 +926,7 @@ mod table_tests {
 // --- NPC combat and movement fields ------------------------------------
 
 pub const NPC_MIN_LEVEL: u64 = 0x4000_0000_27bd_a14b;
+pub const NPC_MAX_LEVEL: u64 = 0x4000_0000_27bd_a14c;
 pub const NPC_TOUGHNESS: u64 = 0x4000_0005_618e_c27c;
 pub const NPC_FACTION: u64 = 0x4000_0009_7e10_ebab;
 pub const NPC_CLASS_PACKAGE: u64 = 0x4000_000a_731c_d8c0;
@@ -945,6 +946,9 @@ pub const STANDARD_AGGRO_RADIUS_METRES: f32 = 8.0;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Npc {
     pub min_level: Option<i64>,
+    /// The highest level the record fights at. A record names it on almost
+    /// every NPC in the install.
+    pub max_level: Option<i64>,
     pub toughness: Option<i64>,
     pub faction: Option<u64>,
     pub class_package: Option<u64>,
@@ -961,6 +965,7 @@ impl Npc {
         for field in &f.fields {
             match (field.id, &field.value) {
                 (NPC_MIN_LEVEL, v) => npc.min_level = int_value(v),
+                (NPC_MAX_LEVEL, v) => npc.max_level = int_value(v),
                 (NPC_TOUGHNESS, v) => npc.toughness = int_value(v),
                 (NPC_FACTION, v) => npc.faction = ref_id(v),
                 (NPC_CLASS_PACKAGE, v) => npc.class_package = ref_id(v),
@@ -1016,6 +1021,21 @@ mod combat_movement_tests {
 
     fn fl(id: u64, value: Value) -> Field {
         Field { id, kind: 0, value }
+    }
+
+    #[test]
+    fn an_npc_reads_the_levels_its_record_names() {
+        let fields = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(NPC_MAX_LEVEL, Value::Int(43)),
+                fl(NPC_MIN_LEVEL, Value::Int(40)),
+            ],
+        };
+        let npc = Npc::from_fields(&fields);
+        assert_eq!(npc.max_level, Some(43));
+        assert_eq!(npc.min_level, Some(40));
     }
 
     #[test]

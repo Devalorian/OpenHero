@@ -114,6 +114,8 @@ pub struct Cast {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub name: String,
+    /// The level the enemy fights at, from its own record.
+    pub level: Option<u8>,
     /// 0 to 100.
     pub hp_percent: u32,
     pub hp_text: String,
@@ -1517,7 +1519,15 @@ pub fn apply(
             Kind::PlayerBuffs => model.player_buffs.clone(),
             Kind::TargetName => model.target.as_ref().map_or_else(
                 || "No target".to_string(),
-                |t| format!("{}{}", t.name, if t.locked { "   LOCKED" } else { "" }),
+                |t| {
+                    format!(
+                        "{}{}{}",
+                        t.level
+                            .map_or_else(String::new, |level| format!("Lv {level}   ")),
+                        t.name,
+                        if t.locked { "   LOCKED" } else { "" }
+                    )
+                },
             ),
             Kind::TargetHpText => model
                 .target

@@ -6,13 +6,16 @@
 # here. These are [verify] settings, not game content. Edit them and start the
 # area again.
 
-# Everyone fights at this level. The standard damage table is read at it.
+# The level the player fights at. An enemy fights at the level its own record
+# names, so this is the fallback for a record that names none.
 level 75
 
 # The player's health: the level 75 curve's 52,295 at 900 Endurance.
 player_health 52295
 
-# A standard enemy's health at this level, in whole points.
+# A standard enemy's health, in whole points. An enemy's health comes from
+# the install's own standard table at its level, so this is only the fallback
+# for a level the table does not reach.
 npc_base_health 40000
 
 # Each rank's health as a percentage of the standard enemy's. These are the

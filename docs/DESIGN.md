@@ -1088,13 +1088,21 @@ own UI panels.
 character's bonus damage and healing, the alacrity tiers, damage over time,
 threat and the healing formula are read and tested, and the arena posts an
 area's spawners as combatants. Each enemy fights with the abilities its own
-package gives it, in its priority order. A fight can be lost: a blow that
+package gives it, in its priority order. Its numbers come from its own
+record: the level the record names (`npcMaxLevel`), its rank from its
+toughness, and its health from the install's standard table at that level
+times the rank's measured share (`arsenal::npc_fight`). Its abilities' damage
+is read at that level too, so a level 12 trooper hits as a level 12 trooper
+and not as the practice level. A fight can be lost: a blow that
 takes the player's last health ends the fight, the body plays its death
 clip, and a panel counts down five seconds or takes Space or Enter at once.
 The way back puts the player at the area's entrance with full health, and
-every enemy that had them targeted lets go (`sim::defeat`). Open: the whole
-encounter's plan from each NPC's records, which is its hit points and stats,
-and the standard-damage key.
+every enemy that had them targeted lets go (`sim::defeat`). Open: the
+standard-damage key, and the enemy's accuracy, defence and critical chance.
+No record carries those three: the client keeps 5% dodge and parry constants
+(`cbtMeleeChance`, `cbtRangeChance`) and shield absorb shares beside them on
+one unnamed object, and neither is read yet, so every enemy still fights
+with the one standard set.
 
 **A mission that advances.** `fmt_swtor::qst` reads a mission's title,
 level, flags, branches, steps and tasks. `swtor_world::quests` resolves each
