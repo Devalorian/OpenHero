@@ -37,6 +37,16 @@ const DYN_STATE_NAMES: u64 = 0x4000_0004_950f_607c;
 /// belong to no room file.
 pub const PLACEABLE_ROOM: &str = "placeables";
 
+/// Whether walking collides with a placed model. Placeable models do not.
+/// Doors are placeables, and the game opens a door as the player comes to
+/// it. The viewer does not read door states yet, so a closed door model
+/// would wall the player in. Everything a room file places still collides.
+/// [verify] which placeables block the player in the game, such as tables
+/// and terminals, once door states are read.
+pub fn blocks_walking(placed: &Placed) -> bool {
+    placed.room != PLACEABLE_ROOM
+}
+
 /// One model a placeable shows: its path, and its offset, turn and scale
 /// relative to the spawner. The offset is in the game's 10 m units, as the
 /// record stores it. The knight ship console shows the units: its terminal

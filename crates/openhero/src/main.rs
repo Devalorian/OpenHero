@@ -2490,6 +2490,7 @@ fn show_area(
             let walkable: Vec<&viewer::model::Placed> = placed
                 .iter()
                 .filter(|p| !sky_anchors.contains_key(&p.room.to_ascii_lowercase()))
+                .filter(|p| swtor_world::placeables::blocks_walking(p))
                 .collect();
             // What the player walks on; `tor walk` walks the same geometry.
             let walkable_owned: Vec<viewer::model::Placed> = walkable
@@ -3662,8 +3663,16 @@ fn setup(
                     // fill a room rather than spotlights cutting a circle on
                     // the deck. The inner angle keeps the cone's edge from
                     // showing as a ring on the floor.
-                    inner_angle: tune.lamp_inner_angle,
-                    outer_angle: tune.lamp_outer_angle,
+                    inner_angle: viewer_lighting::lamp_cone(
+                        tune.lamp_inner_angle,
+                        tune.lamp_outer_angle,
+                    )
+                    .0,
+                    outer_angle: viewer_lighting::lamp_cone(
+                        tune.lamp_inner_angle,
+                        tune.lamp_outer_angle,
+                    )
+                    .1,
                     radius: 0.15,
                     // A lamp without shadows shines through the bulkhead behind
                     // it and lights the next room, which the game's baked

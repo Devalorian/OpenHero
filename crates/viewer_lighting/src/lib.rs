@@ -259,8 +259,9 @@ pub fn retune_lights(
     }
     for (lamp, mut light) in &mut lamps {
         light.intensity = tune.lamp_lumens * lamp.strength * lamp_light();
-        light.inner_angle = tune.lamp_inner_angle;
-        light.outer_angle = tune.lamp_outer_angle;
+        let (inner, outer) = lamp_cone(tune.lamp_inner_angle, tune.lamp_outer_angle);
+        light.inner_angle = inner;
+        light.outer_angle = outer;
     }
     for mut sun in &mut suns {
         sun.illuminance = tune.arena_sun * light_scale();
@@ -397,6 +398,22 @@ pub fn environment_share(lighting: &swtor_world::lighting::Lighting) -> f32 {
     } else {
         Lighting::current().environment_light_interior
     }
+}
+
+/// The widest outer angle a lamp's cone may have, in radians (about 80
+/// degrees). A spot light's shadow map covers twice its outer angle, so a
+/// cone of 90 degrees needs a shadow map of 180 degrees, which cannot be
+/// drawn. A lamp with such a cone goes dark whenever it is one of the
+/// lamps given a shadow map, and the set of those lamps changes as the
+/// camera moves, so the room flickers. At 1.4 radians a walk through the
+/// Jedi Knight's ship shows no such change.
+pub const LAMP_OUTER_ANGLE_MAX: f32 = 1.4;
+
+/// A lamp cone's inner and outer angles, with the outer angle held to
+/// [`LAMP_OUTER_ANGLE_MAX`] and the inner angle kept inside the outer one.
+pub fn lamp_cone(inner: f32, outer: f32) -> (f32, f32) {
+    let outer = outer.clamp(0.01, LAMP_OUTER_ANGLE_MAX);
+    (inner.clamp(0.0, outer), outer)
 }
 
 pub fn lamps_to_shadow(mut lamps: Vec<(f32, Entity)>, count: usize, reach: f32) -> Vec<Entity> {
@@ -934,6 +951,13 @@ mod tests {
         assert_eq!(warm, Some(([1.0, 0.5, 0.0], 2.0)));
         let mixed = lamp_fill(&[lamp([0.0, 0.0, 1.0], 1.0), lamp([1.0, 1.0, 1.0], 1.0)]);
         assert_eq!(mixed.map(|(colour, _)| colour), Some([0.5, 0.5, 1.0]));
+    }
+
+    #[test]
+    fn a_lamp_cone_stays_narrow_enough_for_its_shadow_map() {
+        assert_eq!(lamp_cone(1.3, 1.57), (1.3, LAMP_OUTER_ANGLE_MAX));
+        assert_eq!(lamp_cone(1.5, 1.57), (LAMP_OUTER_ANGLE_MAX, LAMP_OUTER_ANGLE_MAX));
+        assert_eq!(lamp_cone(0.72, 1.15), (0.72, 1.15));
     }
 
     #[test]

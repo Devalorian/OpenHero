@@ -134,6 +134,11 @@ pub fn show(install: &Install, ask: &Ask) {
 
 fn run(install: &Install, ask: &Ask) -> Result<Report, String> {
     let (area, placed, problems) = area_models_with_placeables(install, &ask.id)?;
+    let walked: Vec<_> = placed
+        .into_iter()
+        .filter(swtor_world::placeables::blocks_walking)
+        .collect();
+    let placed = walked;
     let collision = Collision::from_placed(&placed);
     let Some(point) = area.arrival().and_then(|p| p.points.first()) else {
         return Err(format!("area {}: no arrival point", area.name));

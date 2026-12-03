@@ -51,9 +51,11 @@ crate::tunables! {
         lamp_lumens: f32 = 900_000.0,
         /// The angle from a lamp's axis where its cone starts to fade, in
         /// radians.
-        lamp_inner_angle: f32 = 1.3,
+        lamp_inner_angle: f32 = 1.16,
         /// The angle from a lamp's axis where its cone ends, in radians.
-        lamp_outer_angle: f32 = 1.57,
+        /// The viewer holds it to at most 1.4, because a wider cone breaks
+        /// the lamp's shadow map and makes rooms flicker.
+        lamp_outer_angle: f32 = 1.4,
         /// How many lamps near the camera cast shadows. Each one is a shadow
         /// map redrawn every frame. `OPENHERO_LAMP_SHADOWS` overrides it.
         lamp_shadows_near: usize = 12,
