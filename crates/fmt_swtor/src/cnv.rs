@@ -73,6 +73,11 @@ pub const ACTOR_PLAYER: i64 = -4_446_954_125_917_094_877;
 pub const ACTOR_PLAYER_2: i64 = -4_446_953_026_405_466_666;
 pub const ACTOR_PLAYER_3: i64 = -4_446_951_926_893_838_455;
 pub const ACTOR_PLAYER_4: i64 = -4_446_950_827_382_210_244;
+/// Companion slots `CC 1` through `CC 4` (FNV-1a 64-bit hashes of `"CC 1"`..`"CC 4"`).
+pub const ACTOR_CC_1: i64 = -5_163_877_678_957_264_968;
+pub const ACTOR_CC_2: i64 = -5_163_874_380_422_380_335;
+pub const ACTOR_CC_3: i64 = -5_163_875_479_934_008_546;
+pub const ACTOR_CC_4: i64 = -5_163_872_181_399_123_913;
 /// Conversation-level stage list, cast map, and stage-group default actor marks.
 pub const STAGES: u64 = 0x4000_0002_c61a_e9a5;
 pub const CAST: u64 = 0x4000_001c_ed10_e6a0;
@@ -238,6 +243,11 @@ fn camera_action(fields: &[Field], via: u64) -> Option<CameraAction> {
     })
 }
 
+fn looks_like_camera_mark_name(s: &str) -> bool {
+    let s = s.trim();
+    looks_like_mark_name(s) && (s.starts_with("CAM") || s.starts_with("AUTO"))
+}
+
 fn camera_values(
     value: &Value,
     name: &mut Option<String>,
@@ -247,7 +257,7 @@ fn camera_values(
     numbers: &mut Vec<f32>,
 ) {
     match value {
-        Value::Str(s) if looks_like_mark_name(s) => {
+        Value::Str(s) if looks_like_camera_mark_name(s) => {
             if name.is_none() {
                 *name = Some(s.trim().to_string());
             }
@@ -321,35 +331,35 @@ pub struct TimelineAction {
 }
 
 impl TimelineAction {
-    /// Reads a float parameter such as `start` or `end` from `params`
-    /// (`start=2.10;`).
-    pub fn param_f32(&self, key: &str) -> Option<f32> {
+    /// Reads a string parameter such as `movetype=Linear;` from `params`.
+    pub fn param_str(&self, key: &str) -> Option<&str> {
         for part in self.params.split(';') {
             let Some((k, v)) = part.split_once('=') else {
                 continue;
             };
             if k.trim().eq_ignore_ascii_case(key) {
-                return v.trim().parse().ok();
+                let v = v.trim();
+                if !v.is_empty() {
+                    return Some(v);
+                }
             }
         }
         None
     }
 
+    /// Reads a float parameter such as `start` or `end` from `params`
+    /// (`start=2.10;`).
+    pub fn param_f32(&self, key: &str) -> Option<f32> {
+        self.param_str(key).and_then(|v| v.parse().ok())
+    }
+
     /// Reads a flag parameter such as `move=True` from `params`.
     pub fn param_bool(&self, key: &str) -> Option<bool> {
-        for part in self.params.split(';') {
-            let Some((k, v)) = part.split_once('=') else {
-                continue;
-            };
-            if k.trim().eq_ignore_ascii_case(key) {
-                return match v.trim().to_ascii_lowercase().as_str() {
-                    "true" => Some(true),
-                    "false" => Some(false),
-                    _ => None,
-                };
-            }
+        match self.param_str(key)?.to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
         }
-        None
     }
 }
 
@@ -378,9 +388,55 @@ pub struct Timeline {
     pub keyframes: Vec<Keyframe>,
 }
 
+/// Returns the faction name (`"republic"` or `"empire"`) for a known SWTOR
+/// base class identifier, or `None` for an unrecognised class string.
+pub fn class_faction(class: &str) -> Option<&'static str> {
+    if class.eq_ignore_ascii_case("jedi_knight")
+        || class.eq_ignore_ascii_case("jedi_wizard")
+        || class.eq_ignore_ascii_case("trooper")
+        || class.eq_ignore_ascii_case("smuggler")
+    {
+        Some("republic")
+    } else if class.eq_ignore_ascii_case("sith_warrior")
+        || class.eq_ignore_ascii_case("sith_sorcerer")
+        || class.eq_ignore_ascii_case("bounty_hunter")
+        || class.eq_ignore_ascii_case("spy")
+    {
+        Some("empire")
+    } else {
+        None
+    }
+}
+
+/// Returns whether a known SWTOR base class primarily uses a melee weapon.
+pub fn class_is_melee(class: &str) -> Option<bool> {
+    if class.eq_ignore_ascii_case("jedi_knight")
+        || class.eq_ignore_ascii_case("jedi_wizard")
+        || class.eq_ignore_ascii_case("sith_warrior")
+        || class.eq_ignore_ascii_case("sith_sorcerer")
+    {
+        Some(true)
+    } else if class.eq_ignore_ascii_case("trooper")
+        || class.eq_ignore_ascii_case("smuggler")
+        || class.eq_ignore_ascii_case("bounty_hunter")
+        || class.eq_ignore_ascii_case("spy")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 impl Timeline {
     /// Whether this track applies to a player of `class` and gender.
     pub fn matches(&self, class: &str, female: bool) -> bool {
+        self.matches_with_weapon(class, female, None)
+    }
+
+    /// Whether this track applies to a player of `class`, gender, and
+    /// optional explicit weapon type (`Some(true)` for melee, `Some(false)`
+    /// for ranged; `None` infers from `class`).
+    pub fn matches_with_weapon(&self, class: &str, female: bool, melee: Option<bool>) -> bool {
         if self.conditions.is_empty() {
             return true;
         }
@@ -390,6 +446,14 @@ impl Timeline {
             } else if c.kind.eq_ignore_ascii_case("Is Gender") {
                 let want_female = c.arg.eq_ignore_ascii_case("female");
                 want_female == female
+            } else if c.kind.eq_ignore_ascii_case("Is Faction") {
+                class_faction(class).is_none_or(|f| c.arg.eq_ignore_ascii_case(f))
+            } else if c.kind.eq_ignore_ascii_case("Is Weapon Type") {
+                match melee.or_else(|| class_is_melee(class)) {
+                    Some(true) => c.arg.eq_ignore_ascii_case("melee"),
+                    Some(false) => c.arg.eq_ignore_ascii_case("ranged"),
+                    None => true,
+                }
             } else {
                 true
             }
@@ -746,7 +810,7 @@ fn parse_timelines(value: Option<&Value>) -> (Vec<Timeline>, usize) {
                 continue;
             };
             let time = match get(kf_fields, KEYFRAME_TIME) {
-                Some(Value::Float(t)) => *t,
+                Some(Value::Float(t)) => t.max(0.0),
                 _ => 0.0,
             };
             let mut actions = Vec::new();
@@ -1518,5 +1582,46 @@ mod tests {
         assert_eq!(tl.keyframes[0].actions[0].kind, "Set Camera");
         assert_eq!(tl.keyframes[0].actions[1].param_f32("start"), Some(0.5));
         assert_eq!(node.duration("trooper", false), Some(2.0));
+    }
+
+    #[test]
+    fn matches_faction_and_weapon_type_conditions() {
+        let rep_tl = Timeline {
+            logic: "and".into(),
+            conditions: vec![TrackCondition {
+                kind: "Is Faction".into(),
+                arg: "republic".into(),
+            }],
+            keyframes: vec![],
+        };
+        assert!(rep_tl.matches("jedi_knight", false));
+        assert!(!rep_tl.matches("sith_warrior", false));
+
+        let melee_tl = Timeline {
+            logic: "and".into(),
+            conditions: vec![TrackCondition {
+                kind: "Is Weapon Type".into(),
+                arg: "melee".into(),
+            }],
+            keyframes: vec![],
+        };
+        assert!(melee_tl.matches("sith_warrior", false));
+        assert!(!melee_tl.matches("trooper", false));
+        assert!(melee_tl.matches_with_weapon("trooper", false, Some(true)));
+    }
+
+    #[test]
+    fn camera_actions_ignore_non_camera_mark_names_and_clamp_negative_times() {
+        assert!(!looks_like_camera_mark_name("po_180"));
+        assert!(!looks_like_camera_mark_name("hyperspace_2"));
+        assert!(!looks_like_camera_mark_name("po_sit_3"));
+        assert!(!looks_like_camera_mark_name("shake_light_50"));
+        assert!(looks_like_camera_mark_name("CAM9"));
+        assert!(looks_like_camera_mark_name("AUTO3"));
+
+        let kf = Value::Object(vec![f(KEYFRAME_TIME, Value::Float(-1.25))]);
+        let track = Value::Object(vec![f(TRACK_KEYFRAMES, Value::List(vec![kf]))]);
+        let (tls, _) = parse_timelines(Some(&Value::List(vec![track])));
+        assert_eq!(tls[0].keyframes[0].time, 0.0);
     }
 }

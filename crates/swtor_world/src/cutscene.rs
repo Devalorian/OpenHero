@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 
 use fmt_swtor::cnv::{
-    ACTOR_LISTENER, ACTOR_PLAYER, ACTOR_PLAYER_2, ACTOR_PLAYER_3, ACTOR_PLAYER_4, ACTOR_SPEAKER,
-    Conversation, Node, TimelineAction,
+    ACTOR_CC_1, ACTOR_CC_2, ACTOR_CC_3, ACTOR_CC_4, ACTOR_LISTENER, ACTOR_PLAYER, ACTOR_PLAYER_2,
+    ACTOR_PLAYER_3, ACTOR_PLAYER_4, ACTOR_SPEAKER, Conversation, Node, TimelineAction,
 };
 use fmt_swtor::math::{Quat, V3};
 use fmt_swtor::stg;
@@ -162,13 +162,81 @@ impl CameraShot {
     }
 }
 
+/// Easing curve for a camera pan channel (`movetype`, `rotatetype`, `fovtype`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Easing {
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+}
+
+impl Easing {
+    fn from_param(s: Option<&str>) -> Self {
+        let Some(s) = s else {
+            return Self::EaseInOut;
+        };
+        match s.trim().to_ascii_lowercase().as_str() {
+            "linear" => Self::Linear,
+            "easein" | "ease_in" | "ease in" => Self::EaseIn,
+            "easeout" | "ease_out" | "ease out" => Self::EaseOut,
+            _ => Self::EaseInOut,
+        }
+    }
+
+    fn apply(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => t,
+            Self::EaseIn => t * t,
+            Self::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
+            Self::EaseInOut => t * t * (3.0 - 2.0 * t),
+        }
+    }
+}
+
 /// Active smooth camera pan between two shots inside a node.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CameraPan {
     from: CameraShot,
     to: CameraShot,
     elapsed: f32,
-    duration: f32,
+    move_duration: f32,
+    move_easing: Easing,
+    rotate_duration: f32,
+    rotate_easing: Easing,
+    fov_duration: f32,
+    fov_easing: Easing,
+}
+
+impl CameraPan {
+    fn max_duration(&self) -> f32 {
+        self.move_duration
+            .max(self.rotate_duration)
+            .max(self.fov_duration)
+    }
+
+    fn sample(&self) -> CameraShot {
+        let channel_t = |dur: f32, easing: Easing| -> f32 {
+            if dur <= 0.01 {
+                1.0
+            } else {
+                easing.apply(self.elapsed / dur)
+            }
+        };
+        let um = channel_t(self.move_duration, self.move_easing);
+        let ur = channel_t(self.rotate_duration, self.rotate_easing);
+        let uf = channel_t(self.fov_duration, self.fov_easing);
+        CameraShot {
+            eye: [
+                self.from.eye[0] + (self.to.eye[0] - self.from.eye[0]) * um,
+                self.from.eye[1] + (self.to.eye[1] - self.from.eye[1]) * um,
+                self.from.eye[2] + (self.to.eye[2] - self.from.eye[2]) * um,
+            ],
+            rotation: self.from.rotation.slerp(self.to.rotation, ur),
+            fov_degrees: self.from.fov_degrees + (self.to.fov_degrees - self.from.fov_degrees) * uf,
+        }
+    }
 }
 
 /// A decoded stage anchored in Bevy world space.
@@ -454,6 +522,8 @@ pub enum ActorTarget {
     /// Another member of the player's group (`PLAYER 2` to `PLAYER 4`), which
     /// the viewer does not draw yet.
     Party(u8),
+    /// A companion slot (`CC 1` to `CC 4`), which the viewer does not draw yet.
+    Companion(u8),
 }
 
 /// Where a cutscene actor should turn its head and neck.
@@ -572,6 +642,15 @@ pub enum CutsceneEvent {
     },
     PlayMusic {
         cue: String,
+    },
+    CameraShake {
+        preset: String,
+        intensity: f32,
+        duration: f32,
+    },
+    HologramMode {
+        target: ActorTarget,
+        enabled: bool,
     },
 }
 
@@ -831,11 +910,11 @@ impl Director {
         self.fade.step(dt);
         if let Some(mut pan) = self.camera_pan {
             pan.elapsed += dt;
-            if pan.elapsed >= pan.duration {
+            if pan.elapsed >= pan.max_duration() {
                 self.shot = Some(pan.to);
                 self.camera_pan = None;
             } else {
-                self.shot = Some(pan.from.lerp(pan.to, pan.elapsed / pan.duration));
+                self.shot = Some(pan.sample());
                 self.camera_pan = Some(pan);
             }
         }
@@ -895,8 +974,15 @@ impl Director {
                             seconds: 0.0,
                         });
                     }
-                    "Set Mark" | "Hide Actor" | "Set Look At" | "Set Posture"
-                    | "Snap To Posture" | "Equip Weapon" | "Hide Helmet" => {
+                    "Set Mark"
+                    | "Hide Actor"
+                    | "Set Look At"
+                    | "Set Target"
+                    | "Set Posture"
+                    | "Snap To Posture"
+                    | "Equip Weapon"
+                    | "Hide Helmet"
+                    | "Change Hologram Mode" => {
                         if let Some(ev) = self.apply_action(action) {
                             events.push(ev);
                         }
@@ -937,6 +1023,18 @@ impl Director {
         if actor_id == ACTOR_PLAYER_4 {
             return ActorTarget::Party(4);
         }
+        if actor_id == ACTOR_CC_1 {
+            return ActorTarget::Companion(1);
+        }
+        if actor_id == ACTOR_CC_2 {
+            return ActorTarget::Companion(2);
+        }
+        if actor_id == ACTOR_CC_3 {
+            return ActorTarget::Companion(3);
+        }
+        if actor_id == ACTOR_CC_4 {
+            return ActorTarget::Companion(4);
+        }
         if actor_id == ACTOR_SPEAKER {
             return if self.speaker_is_player {
                 ActorTarget::Player
@@ -968,19 +1066,59 @@ impl Director {
         ActorTarget::CastNpc(format!("unknown:{actor_id}"))
     }
 
-    fn apply_camera(&mut self, shot: CameraShot, pan_seconds: f32) {
-        if pan_seconds > 0.01
-            && let Some(from) = self.shot
-        {
-            self.camera_pan = Some(CameraPan {
-                from,
-                to: shot,
-                elapsed: 0.0,
-                duration: pan_seconds,
-            });
+    fn apply_camera_pan(&mut self, shot: CameraShot, pan: CameraPan) {
+        if pan.max_duration() > 0.01 && self.shot.is_some() {
+            self.camera_pan = Some(pan);
         } else {
             self.camera_pan = None;
             self.shot = Some(shot);
+        }
+    }
+
+    fn resolve_look_at(&self, arg: &str) -> LookAtTarget {
+        let arg = arg.trim();
+        if arg.is_empty()
+            || arg.eq_ignore_ascii_case("OFF")
+            || arg.eq_ignore_ascii_case("NONE")
+            || arg.eq_ignore_ascii_case("DEFAULT")
+        {
+            LookAtTarget::Off
+        } else if arg.eq_ignore_ascii_case("PLAYER")
+            || arg.eq_ignore_ascii_case("PLAYER 1")
+            || arg.eq_ignore_ascii_case("PC")
+            || arg.eq_ignore_ascii_case("PC1")
+        {
+            LookAtTarget::Actor(ActorTarget::Player)
+        } else if arg.eq_ignore_ascii_case("CC 1") || arg.eq_ignore_ascii_case("COMPANION 1") {
+            LookAtTarget::Actor(ActorTarget::Companion(1))
+        } else if arg.eq_ignore_ascii_case("CC 2") || arg.eq_ignore_ascii_case("COMPANION 2") {
+            LookAtTarget::Actor(ActorTarget::Companion(2))
+        } else if arg.eq_ignore_ascii_case("CC 3") || arg.eq_ignore_ascii_case("COMPANION 3") {
+            LookAtTarget::Actor(ActorTarget::Companion(3))
+        } else if arg.eq_ignore_ascii_case("CC 4") || arg.eq_ignore_ascii_case("COMPANION 4") {
+            LookAtTarget::Actor(ActorTarget::Companion(4))
+        } else if arg.eq_ignore_ascii_case("SPEAKER") {
+            LookAtTarget::Actor(self.resolve_target(ACTOR_SPEAKER))
+        } else if arg.eq_ignore_ascii_case("LISTENER") {
+            LookAtTarget::Actor(self.resolve_target(ACTOR_LISTENER))
+        } else if let Some(primary) = &self.primary_npc_fqn
+            && (arg.eq_ignore_ascii_case(primary)
+                || arg
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(arg)
+                    .replace('_', "")
+                    .eq_ignore_ascii_case(
+                        &primary
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(primary)
+                            .replace('_', ""),
+                    ))
+        {
+            LookAtTarget::Actor(ActorTarget::PrimaryNpc)
+        } else {
+            LookAtTarget::Actor(ActorTarget::CastNpc(arg.to_string()))
         }
     }
 
@@ -999,31 +1137,93 @@ impl Director {
                     .or_else(|| action.param_f32("pan"))
                     .or_else(|| action.param_f32("blend"))
                     .or_else(|| action.param_f32("time"));
-                let carries_move = if action.kind == "Set Camera" {
-                    action.param_bool("move") == Some(true)
-                } else {
-                    true
-                };
-                let pan_seconds = explicit.unwrap_or_else(|| {
-                    if carries_move {
-                        action
-                            .param_f32("cameramoveduration")
-                            .or_else(|| action.param_f32("camerarotateduration"))
-                            .unwrap_or(1.5)
+                let (move_dur, move_ease, rot_dur, rot_ease, fov_dur, fov_ease) =
+                    if let Some(d) = explicit {
+                        (d, Easing::EaseInOut, d, Easing::EaseInOut, d, Easing::EaseInOut)
                     } else {
-                        0.0
+                        let is_set = action.kind == "Set Camera";
+                        let move_on = if is_set {
+                            action.param_bool("move").unwrap_or(false)
+                        } else {
+                            true
+                        };
+                        let rotate_on = if is_set {
+                            action.param_bool("rotate").unwrap_or(move_on)
+                        } else {
+                            true
+                        };
+                        let fov_on = action.param_bool("fovchange").unwrap_or(false);
+                        let m_dur = if move_on {
+                            action
+                                .param_f32("cameramoveduration")
+                                .or_else(|| action.param_f32("camerarotateduration"))
+                                .unwrap_or(1.5)
+                        } else {
+                            0.0
+                        };
+                        let r_dur = if rotate_on {
+                            action
+                                .param_f32("camerarotateduration")
+                                .or_else(|| action.param_f32("cameramoveduration"))
+                                .unwrap_or(1.5)
+                        } else {
+                            0.0
+                        };
+                        let f_dur = if fov_on {
+                            action
+                                .param_f32("camerafovduration")
+                                .unwrap_or_else(|| m_dur.max(r_dur).max(1.5))
+                        } else {
+                            0.0
+                        };
+                        (
+                            m_dur,
+                            Easing::from_param(action.param_str("movetype")),
+                            r_dur,
+                            Easing::from_param(action.param_str("rotatetype")),
+                            f_dur,
+                            Easing::from_param(action.param_str("fovtype")),
+                        )
+                    };
+
+                let apply_overrides = |mut shot: CameraShot| -> CameraShot {
+                    if let Some(dfov) = action.param_f32("overrideFOV") {
+                        shot.fov_degrees = (shot.fov_degrees + dfov).clamp(12.0, 75.0);
                     }
-                });
+                    let rx = action.param_f32("overrideRotationX").unwrap_or(0.0);
+                    let ry = action.param_f32("overrideRotationY").unwrap_or(0.0);
+                    let rz = action.param_f32("overrideRotationZ").unwrap_or(0.0);
+                    if rx != 0.0 || ry != 0.0 || rz != 0.0 {
+                        let delta = placement_turn([rx, ry, rz]);
+                        shot.rotation = turn_product(shot.rotation, delta).normalized();
+                    }
+                    shot
+                };
+
+                let make_pan = |from: CameraShot, to: CameraShot| CameraPan {
+                    from,
+                    to,
+                    elapsed: 0.0,
+                    move_duration: move_dur,
+                    move_easing: move_ease,
+                    rotate_duration: rot_dur,
+                    rotate_easing: rot_ease,
+                    fov_duration: fov_dur,
+                    fov_easing: fov_ease,
+                };
+
                 if action.arg.starts_with("auto.") {
                     let target = self.resolve_target(action.actor);
                     let (subject, partner, rev) = match target {
                         ActorTarget::Player => (self.player_pose, self.npc_pose, true),
                         ActorTarget::PrimaryNpc
                         | ActorTarget::CastNpc(_)
-                        | ActorTarget::Party(_) => (self.npc_pose, self.player_pose, false),
+                        | ActorTarget::Party(_)
+                        | ActorTarget::Companion(_) => (self.npc_pose, self.player_pose, false),
                     };
-                    let shot = auto_camera_shot(&action.arg, subject, partner, rev);
-                    self.apply_camera(shot, pan_seconds);
+                    let shot = apply_overrides(auto_camera_shot(&action.arg, subject, partner, rev));
+                    let from = self.shot.unwrap_or(shot);
+                    self.apply_camera_pan(shot, make_pan(from, shot));
                     let who = if matches!(target, ActorTarget::Player) {
                         "player"
                     } else {
@@ -1035,12 +1235,14 @@ impl Director {
                     });
                 }
                 if let Some((stage_name, mark_name)) = action.arg.split_once(':')
-                    && let Some(shot) = self
+                    && let Some(raw_shot) = self
                         .stage(stage_name)
                         .and_then(|s| s.camera_shot(mark_name))
                 {
+                    let shot = apply_overrides(raw_shot);
                     self.active_stage = Some(stage_name.to_string());
-                    self.apply_camera(shot, pan_seconds);
+                    let from = self.shot.unwrap_or(shot);
+                    self.apply_camera_pan(shot, make_pan(from, shot));
                     let short = stage_name.rsplit('.').next().unwrap_or(stage_name);
                     return Some(CutsceneEvent::Camera {
                         shot,
@@ -1062,7 +1264,9 @@ impl Director {
                         self.npc_pose = pose;
                         self.mark_overridden = true;
                     }
-                    ActorTarget::CastNpc(_) | ActorTarget::Party(_) => {}
+                    ActorTarget::CastNpc(_)
+                    | ActorTarget::Party(_)
+                    | ActorTarget::Companion(_) => {}
                 }
                 self.active_stage = Some(stage_name.to_string());
                 Some(CutsceneEvent::PlaceActor { target, pose })
@@ -1102,66 +1306,33 @@ impl Director {
                     hidden: action_bool(&action.arg, true),
                 })
             }
-            "Set Look At" => {
+            "Set Look At" | "Set Target" => {
                 let target = self.resolve_target(action.actor);
-                let arg = action.arg.trim();
-                let look_at = if arg.is_empty()
-                    || arg.eq_ignore_ascii_case("OFF")
-                    || arg.eq_ignore_ascii_case("NONE")
-                    || arg.eq_ignore_ascii_case("DEFAULT")
-                {
-                    LookAtTarget::Off
-                } else if arg.eq_ignore_ascii_case("PLAYER")
-                    || arg.eq_ignore_ascii_case("PLAYER 1")
-                    || arg.eq_ignore_ascii_case("PC")
-                    || arg.eq_ignore_ascii_case("PC1")
-                {
-                    LookAtTarget::Actor(ActorTarget::Player)
-                } else if arg.eq_ignore_ascii_case("SPEAKER") {
-                    LookAtTarget::Actor(self.resolve_target(ACTOR_SPEAKER))
-                } else if arg.eq_ignore_ascii_case("LISTENER") {
-                    LookAtTarget::Actor(self.resolve_target(ACTOR_LISTENER))
-                } else if let Some(primary) = &self.primary_npc_fqn
-                    && (arg.eq_ignore_ascii_case(primary)
-                        || arg
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or(arg)
-                            .replace('_', "")
-                            .eq_ignore_ascii_case(
-                                &primary
-                                    .rsplit('.')
-                                    .next()
-                                    .unwrap_or(primary)
-                                    .replace('_', ""),
-                            ))
-                {
-                    LookAtTarget::Actor(ActorTarget::PrimaryNpc)
-                } else {
-                    LookAtTarget::Actor(ActorTarget::CastNpc(arg.to_string()))
-                };
+                let look_at = self.resolve_look_at(&action.arg);
                 Some(CutsceneEvent::LookAt { target, look_at })
             }
             "Hide Actor" => {
                 let target = self.resolve_target(action.actor);
-                let hidden = action.arg.eq_ignore_ascii_case("true");
+                let trimmed = action.arg.trim();
+                let hidden = if trimmed.eq_ignore_ascii_case("true") {
+                    true
+                } else if trimmed.eq_ignore_ascii_case("false") {
+                    false
+                } else {
+                    action.flag.unwrap_or(false)
+                };
                 Some(CutsceneEvent::HideActor { target, hidden })
             }
-            "Fade to Black" => {
+            "Fade to Black" | "Fade from Black" => {
+                let to_black = action.kind == "Fade to Black";
                 let seconds = parse_fade_seconds(&action.arg);
-                self.fade.start(true, seconds);
-                Some(CutsceneEvent::Fade {
-                    to_black: true,
-                    seconds,
-                })
-            }
-            "Fade from Black" => {
-                let seconds = parse_fade_seconds(&action.arg);
-                self.fade.start(false, seconds);
-                Some(CutsceneEvent::Fade {
-                    to_black: false,
-                    seconds,
-                })
+                self.fade.start(to_black, seconds);
+                if let Some(start) = action.param_f32("start")
+                    && start > 0.0
+                {
+                    self.fade.step(start);
+                }
+                Some(CutsceneEvent::Fade { to_black, seconds })
             }
             "Play Music" => {
                 let cue = action.arg.trim();
@@ -1173,16 +1344,40 @@ impl Director {
                     })
                 }
             }
+            "Play Camera Shake" => {
+                let preset = action.arg.trim().to_string();
+                let intensity = action.param_f32("intensity").unwrap_or(0.15).max(0.0);
+                let duration = action
+                    .param_f32("duration")
+                    .or_else(|| action.param_f32("time"))
+                    .unwrap_or(0.5)
+                    .max(0.0);
+                Some(CutsceneEvent::CameraShake {
+                    preset,
+                    intensity,
+                    duration,
+                })
+            }
+            "Change Hologram Mode" => {
+                let target = self.resolve_target(action.actor);
+                let enabled = action
+                    .flag
+                    .unwrap_or_else(|| action_bool(&action.arg, true));
+                Some(CutsceneEvent::HologramMode { target, enabled })
+            }
             _ => None,
         }
     }
 }
 
 fn parse_fade_seconds(arg: &str) -> f32 {
-    if arg.trim().eq_ignore_ascii_case("instant") {
+    let trimmed = arg.trim();
+    if trimmed.eq_ignore_ascii_case("instant") {
         0.0
+    } else if trimmed.eq_ignore_ascii_case("in") || trimmed.eq_ignore_ascii_case("out") {
+        0.5
     } else {
-        arg.trim().parse::<f32>().unwrap_or(0.5).max(0.0)
+        trimmed.parse::<f32>().unwrap_or(0.5).max(0.0)
     }
 }
 
@@ -1902,5 +2097,183 @@ mod tests {
         dir.advance(1.0);
         let half = dir.shot.unwrap();
         assert!((half.eye[0] - 5.0).abs() < 1e-2, "got {}", half.eye[0]);
+    }
+
+    #[test]
+    fn camera_pan_respects_linear_easing_fov_and_overrides() {
+        let stage = Stage {
+            marks: vec![
+                mark(
+                    "CAM1",
+                    Kind::Camera,
+                    [0.0, 0.0, 0.0],
+                    Some([0.0, 0.0, 0.0]),
+                    Some(20.0),
+                ),
+                mark(
+                    "CAM2",
+                    Kind::Camera,
+                    [1.0, 0.0, 0.0],
+                    Some([0.0, 0.0, 0.0]),
+                    Some(30.0),
+                ),
+            ],
+            auto_cameras: vec![],
+            numbers: vec![],
+        };
+        let mut stages = HashMap::new();
+        stages.insert(
+            "stg.pan".into(),
+            WorldStage {
+                fqn: "stg.pan".into(),
+                origin: [0.0; 3],
+                rotation: Quat::IDENTITY,
+                stage,
+            },
+        );
+        let node = Node {
+            id: 2,
+            timelines: vec![Timeline {
+                logic: "and".into(),
+                conditions: vec![],
+                keyframes: vec![
+                    Keyframe {
+                        time: 0.0,
+                        actions: vec![TimelineAction {
+                            kind: "Set Camera".into(),
+                            arg: "stg.pan:CAM1".into(),
+                            actor: ACTOR_SPEAKER,
+                            params: String::new(),
+                            flag: None,
+                        }],
+                    },
+                    Keyframe {
+                        time: 0.5,
+                        actions: vec![TimelineAction {
+                            kind: "Set Camera".into(),
+                            arg: "stg.pan:CAM2".into(),
+                            actor: ACTOR_SPEAKER,
+                            params: "move=True;cameramoveduration=4.0;movetype=Linear;rotate=False;fovchange=True;camerafovduration=2.0;fovtype=Linear;overrideFOV=2.0;".into(),
+                            flag: None,
+                        }],
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let mut dir = Director::new(
+            stages,
+            vec![],
+            ActorPose {
+                position: [0.0; 3],
+                facing: [0.0, 0.0, 1.0],
+            },
+            ActorPose {
+                position: [0.0, 0.0, 2.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+            None,
+        );
+        let conversation = Conversation::default();
+        dir.enter_node(&conversation, &node, "jedi_knight", false);
+        dir.advance(0.5);
+        // After 1.0s of pan: linear move is 1/4 = 2.5m; linear fov is 1/2 from 20 -> 32 = 26.0 deg.
+        dir.advance(1.0);
+        let mid = dir.shot.unwrap();
+        assert!((mid.eye[0] - 2.5).abs() < 1e-2, "got {}", mid.eye[0]);
+        assert!((mid.fov_degrees - 26.0).abs() < 1e-2, "got {}", mid.fov_degrees);
+    }
+
+    #[test]
+    fn set_target_cc1_hide_flag_and_fade_in_out_work() {
+        let node = Node {
+            id: 3,
+            speaker: Some(1),
+            timelines: vec![Timeline {
+                logic: "and".into(),
+                conditions: vec![],
+                keyframes: vec![Keyframe {
+                    time: 0.0,
+                    actions: vec![
+                        TimelineAction {
+                            kind: "Set Target".into(),
+                            arg: "CC 1".into(),
+                            actor: ACTOR_SPEAKER,
+                            params: String::new(),
+                            flag: None,
+                        },
+                        TimelineAction {
+                            kind: "Hide Actor".into(),
+                            arg: "_conversation._standing.movement.enters.mv_walk_normal_enter_2".into(),
+                            actor: ACTOR_SPEAKER,
+                            params: String::new(),
+                            flag: Some(true),
+                        },
+                        TimelineAction {
+                            kind: "Fade to Black".into(),
+                            arg: "IN".into(),
+                            actor: 0,
+                            params: "start=0.25;".into(),
+                            flag: None,
+                        },
+                        TimelineAction {
+                            kind: "Play Camera Shake".into(),
+                            arg: "shake_light_50".into(),
+                            actor: 0,
+                            params: String::new(),
+                            flag: None,
+                        },
+                        TimelineAction {
+                            kind: "Change Hologram Mode".into(),
+                            arg: "true".into(),
+                            actor: ACTOR_SPEAKER,
+                            params: String::new(),
+                            flag: None,
+                        },
+                    ],
+                }],
+            }],
+            ..Default::default()
+        };
+        let mut dir = Director::new(
+            HashMap::new(),
+            vec![],
+            ActorPose {
+                position: [0.0; 3],
+                facing: [0.0, 0.0, 1.0],
+            },
+            ActorPose {
+                position: [0.0, 0.0, 2.0],
+                facing: [0.0, 0.0, -1.0],
+            },
+            None,
+        );
+        let events = dir.enter_node(&Conversation::default(), &node, "jedi_knight", false);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CutsceneEvent::LookAt {
+                target: ActorTarget::PrimaryNpc,
+                look_at: LookAtTarget::Actor(ActorTarget::Companion(1)),
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CutsceneEvent::HideActor {
+                target: ActorTarget::PrimaryNpc,
+                hidden: true,
+            }
+        )));
+        assert!((dir.fade.alpha - 0.5).abs() < 1e-4, "got {}", dir.fade.alpha);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CutsceneEvent::CameraShake { preset, .. } if preset == "shake_light_50"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            CutsceneEvent::HologramMode {
+                target: ActorTarget::PrimaryNpc,
+                enabled: true,
+            }
+        )));
     }
 }
