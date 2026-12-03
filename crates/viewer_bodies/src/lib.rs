@@ -1842,6 +1842,20 @@ pub struct ActiveGesture {
     pub looping: bool,
     /// Seconds spent holding the last frame after the clip ended.
     pub held: f32,
+    /// How fast the clip plays: 1 is its own speed.
+    pub speed: f32,
+    /// Seconds into the clip where it stops, when the action gives one.
+    pub stop: Option<f32>,
+    /// Hold the frame at the start time and do not play on.
+    pub freeze: bool,
+    /// Play backwards, from the start time toward the clip's beginning.
+    pub backwards: bool,
+    /// Seconds the clip takes to blend in, when the action gives one.
+    pub blend: Option<f32>,
+    /// Radians the actor turns from its mark while this clip plays.
+    pub turn: f32,
+    /// Metres the actor moves from its mark, along its own x and z.
+    pub offset: Vec2,
 }
 
 impl ActiveGesture {
@@ -1858,7 +1872,78 @@ impl ActiveGesture {
             weight: 0.0,
             looping,
             held: 0.0,
+            speed: 1.0,
+            stop: None,
+            freeze: false,
+            backwards: false,
+            blend: None,
+            turn: 0.0,
+            offset: Vec2::ZERO,
         }
+    }
+
+    /// Takes the playback an animation or posture action asks for.
+    pub fn with_playback(mut self, play: &swtor_world::cutscene::Playback) -> Self {
+        let len = self.clip.length.max(0.01);
+        self.time = play.start.min(len);
+        self.speed = play.speed.max(0.01);
+        self.stop = play.end.map(|e| e.min(len)).filter(|e| *e > self.time);
+        self.freeze = play.freeze;
+        self.backwards = play.backwards;
+        self.blend = play.blend;
+        self.turn = play.rotation.to_radians();
+        self.offset = Vec2::new(play.offset[0], play.offset[1]);
+        self
+    }
+
+    /// The time where the clip's playing part ends: its stop time or its
+    /// length, or its start going backwards.
+    fn end_time(&self) -> f32 {
+        if self.backwards {
+            0.0
+        } else {
+            self.stop.unwrap_or(self.clip.length).max(0.01)
+        }
+    }
+
+    /// Seconds of real time left before the playing part ends. A frozen
+    /// clip has none left: it holds until the next clip replaces it.
+    fn remaining(&self) -> f32 {
+        if self.freeze {
+            return 0.0;
+        }
+        if self.looping {
+            return f32::INFINITY;
+        }
+        (self.end_time() - self.time).abs() / self.speed
+    }
+
+    /// Moves the playhead by `dt` seconds of real time. Returns whether the
+    /// playing part has ended (a frozen or looping clip never ends).
+    fn advance(&mut self, dt: f32) -> bool {
+        if self.freeze {
+            return false;
+        }
+        let step = dt * self.speed;
+        if self.looping {
+            let len = self.stop.unwrap_or(self.clip.length).max(0.01);
+            let t = if self.backwards { self.time - step } else { self.time + step };
+            self.time = t.rem_euclid(len);
+            return false;
+        }
+        let end = self.end_time();
+        if self.backwards {
+            self.time = (self.time - step).max(end);
+            self.time <= end
+        } else {
+            self.time = (self.time + step).min(end);
+            self.time >= end
+        }
+    }
+
+    /// How fast the clip's weight rises, per second.
+    fn blend_rate(&self, default_seconds: f32) -> f32 {
+        1.0 / self.blend.unwrap_or(default_seconds).max(0.01)
     }
 }
 
@@ -1879,6 +1964,11 @@ pub struct CutsceneAnim {
     pub snapshot: Option<(Vec<viewer::model::LocalBone>, f32)>,
     /// Set when a transition happens; the next frame freezes `last_pose`.
     pub capture: bool,
+    /// Radians the actor is turned from its mark now, easing toward the
+    /// showing clip's `rotation`.
+    pub turn: f32,
+    /// Metres the actor is moved from its mark now, along its own x and z.
+    pub offset: Vec2,
 }
 
 impl CutsceneAnim {
@@ -1903,11 +1993,12 @@ impl CutsceneAnim {
         clip: std::sync::Arc<fmt_swtor::jba::Jba>,
         bone_map: Vec<Option<usize>>,
         snap: bool,
+        play: &swtor_world::cutscene::Playback,
     ) {
         if !snap && self.posture.is_some() {
             self.capture = true;
         }
-        let mut next = ActiveGesture::new(clip, bone_map, 0.0, true);
+        let mut next = ActiveGesture::new(clip, bone_map, 0.0, true).with_playback(play);
         if snap {
             next.weight = 1.0;
         }
@@ -1936,12 +2027,21 @@ impl CutsceneAnim {
         }
     }
 
+    /// Fades the outgoing gesture out over the incoming one's blend time.
+    fn hand_over(&mut self) {
+        let blend = self.gesture.as_ref().and_then(|g| g.blend);
+        if let Some(out) = &mut self.outgoing {
+            out.blend = blend;
+        }
+    }
+
     /// Starts a new gesture immediately, crossfading from the active gesture
     /// (or the held last frame of a finished one) instead of from idle.
     pub fn play(&mut self, next: ActiveGesture) {
         self.queue.clear();
         self.retire_current();
         self.gesture = Some(next);
+        self.hand_over();
     }
 
     /// Queues a gesture to start with a crossfade when the active non-looping
@@ -1950,7 +2050,7 @@ impl CutsceneAnim {
     pub fn enqueue(&mut self, next: ActiveGesture) {
         let idle = match &self.gesture {
             None => true,
-            Some(g) => !g.looping && g.time >= g.clip.length.max(0.01),
+            Some(g) => !g.looping && g.remaining() <= 0.0,
         };
         if idle {
             self.play(next);
@@ -1976,7 +2076,7 @@ impl CutsceneAnim {
     /// Advances playheads and blend weights by `dt` seconds.
     pub fn step(&mut self, dt: f32) {
         let tune = viewer::tune::Animation::current();
-        let rate = 1.0 / tune.gesture_crossfade.max(0.01);
+        let crossfade = tune.gesture_crossfade;
         if let Some((_, w)) = &mut self.snapshot {
             *w -= dt / tune.pose_snapshot.max(0.01);
             if *w <= 1e-4 {
@@ -1984,18 +2084,15 @@ impl CutsceneAnim {
             }
         }
         if let Some(posture) = &mut self.posture {
-            let len = posture.clip.length.max(0.01);
-            posture.time = (posture.time + dt) % len;
-            posture.weight = (posture.weight + dt * rate).min(1.0);
+            // A posture loops unless the action freezes it or gives it an end.
+            if posture.advance(dt) {
+                posture.time = posture.end_time();
+            }
+            posture.weight = (posture.weight + dt * posture.blend_rate(crossfade)).min(1.0);
         }
         if let Some(out) = &mut self.outgoing {
-            let len = out.clip.length.max(0.01);
-            if out.looping {
-                out.time = (out.time + dt) % len;
-            } else {
-                out.time = (out.time + dt).min(len);
-            }
-            out.weight = (out.weight - dt * rate).max(0.0);
+            out.advance(dt);
+            out.weight = (out.weight - dt * out.blend_rate(crossfade)).max(0.0);
             if out.weight <= 1e-4 {
                 self.outgoing = None;
             }
@@ -2003,39 +2100,44 @@ impl CutsceneAnim {
         let mut promote_next = false;
         let mut released = false;
         if let Some(gesture) = &mut self.gesture {
-            let len = gesture.clip.length.max(0.01);
-            if gesture.looping {
-                gesture.time = (gesture.time + dt) % len;
-                gesture.weight = (gesture.weight + dt * rate).min(1.0);
+            let ended = gesture.advance(dt);
+            let rate = gesture.blend_rate(crossfade);
+            // The next queued clip starts its blend before this one ends.
+            if !self.queue.is_empty() && gesture.remaining() <= crossfade {
+                promote_next = true;
+            }
+            if ended {
+                // Hold the last frame, then release slowly to the base pose.
+                if !promote_next {
+                    gesture.held += dt;
+                }
+                if gesture.held > tune.gesture_hold {
+                    gesture.weight -= dt / tune.gesture_release.max(0.01);
+                    released = gesture.weight <= 1e-4;
+                }
             } else {
-                gesture.time += dt;
-                if !self.queue.is_empty() && gesture.time >= (len - tune.gesture_crossfade).max(0.0)
-                {
-                    promote_next = true;
-                }
-                if gesture.time >= len {
-                    // Hold the last frame, then release slowly to the base pose.
-                    gesture.time = len;
-                    if !promote_next {
-                        gesture.held += dt;
-                    }
-                    if gesture.held > tune.gesture_hold {
-                        gesture.weight -= dt / tune.gesture_release.max(0.01);
-                        released = gesture.weight <= 1e-4;
-                    }
-                } else {
-                    gesture.weight = (gesture.weight + dt * rate).min(1.0);
-                }
+                gesture.weight = (gesture.weight + dt * rate).min(1.0);
             }
         }
         if promote_next {
             if let Some(next) = self.queue.pop_front() {
                 self.retire_current();
                 self.gesture = Some(next);
+                self.hand_over();
             }
         } else if released {
             self.gesture = None;
         }
+        // The actor's turn and nudge from its mark follow the clip that
+        // shows: the gesture, else the posture.
+        let (turn, offset) = self
+            .gesture
+            .as_ref()
+            .or(self.posture.as_ref())
+            .map_or((0.0, Vec2::ZERO), |g| (g.turn, g.offset));
+        let k = (dt / crossfade.max(0.01)).min(1.0);
+        self.turn += (turn - self.turn) * k;
+        self.offset += (offset - self.offset) * k;
     }
 }
 
@@ -2391,6 +2493,17 @@ pub fn aim_transforms(skeleton: &fmt_swtor::gr2::Model, places: &mut [Transform]
 }
 
 /// Bones that share a cutscene `Set Look At` head turn.
+/// The joint entity of a body's `Head` bone, when its skeleton has one.
+pub fn head_joint(body: &SkinnedBody) -> Option<Entity> {
+    let at = body
+        .set
+        .skeleton
+        .skeleton
+        .iter()
+        .position(|bone| bone.name.eq_ignore_ascii_case("Head"))?;
+    body.joints.get(at).copied()
+}
+
 pub const HEAD_LOOK_CHAIN: [(&str, f32); 3] = [("Neck", 0.25), ("Neck1", 0.25), ("Head", 0.50)];
 
 /// Computes the local yaw and pitch (radians) needed for a `+Z`-facing actor
@@ -2893,16 +3006,41 @@ pub fn animate_skinned_bodies(
                         .zip(now.iter())
                         .map(|(a, b)| a.rotation.angle_between(b.rotation).to_degrees())
                         .fold(0.0f32, f32::max);
+                    // The gesture's playhead and length follow, so speed,
+                    // freeze and playing backwards can be checked.
+                    let (at, len) = body
+                        .cutscene_anim
+                        .gesture
+                        .as_ref()
+                        .map_or((-1.0, 0.0), |g| (g.time, g.clip.length));
                     eprintln!(
-                        "pose: {} {:.2} {:.3}",
+                        "pose: {} {:.2} {:.3} {:.3} {:.2} {:.2}",
                         body.spawner.as_deref().unwrap_or("-"),
                         most,
-                        clock.phase
+                        clock.phase,
+                        at,
+                        len,
+                        body.cutscene_anim.turn.to_degrees()
                     );
                 }
                 let look = has_look_at.then_some((body.look_at_yaw, body.look_at_pitch));
-                let (places, world) =
+                let (mut places, mut world) =
                     finish_local_pose(&set.skeleton, base, body.aim, look, face_keys);
+                // An action can turn the actor a few degrees from its mark,
+                // or nudge it a centimetre or two. Every joint is placed in
+                // the body's own space with Y up, so the whole body turns
+                // about Y.
+                let turn = body.cutscene_anim.turn;
+                let offset = body.cutscene_anim.offset;
+                if turn.abs() > 1e-4 || offset.length_squared() > 1e-8 {
+                    let spin = Quat::from_rotation_y(turn);
+                    let shift = Vec3::new(offset.x, 0.0, offset.y);
+                    for place in places.iter_mut() {
+                        place.translation = spin * place.translation + shift;
+                        place.rotation = spin * place.rotation;
+                    }
+                    world = world_from_transforms(&places);
+                }
                 (Some(places), Some(world))
             } else {
                 body.cutscene_anim.last_pose = None;
@@ -3872,7 +4010,8 @@ mod gait_tests {
         // gesture weight stays at 1.0 across the crossfade (zero snap to idle).
         anim.play(ActiveGesture::new(make_clip(2.0), vec![], 0.0, false));
         assert!(anim.outgoing.is_some());
-        for _ in 0..8 {
+        let steps = (viewer::tune::Animation::current().gesture_crossfade / 0.05).round() as usize;
+        for _ in 0..steps {
             anim.step(0.05);
             let w_out = anim.outgoing.as_ref().map_or(0.0, |g| g.weight);
             let w_in = anim.gesture.as_ref().map_or(0.0, |g| g.weight);
@@ -3881,7 +4020,7 @@ mod gait_tests {
                 "crossfade total weight must stay 1.0, got {w_out} + {w_in}"
             );
         }
-        // After 0.4 s total, outgoing has finished fading out.
+        // After one crossfade, outgoing has finished fading out.
         assert!(anim.outgoing.is_none());
 
         // Queuing a third clip promotes it smoothly as the second nears its end.

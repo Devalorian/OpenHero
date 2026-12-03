@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use fmt_swtor::cnv;
 use fmt_swtor::gom::prototype;
 
+static SHOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn main() {
     let root = tor_vfs::Install::find().expect("no install");
     let i = tor_vfs::Install::open(&root).expect("install");
@@ -29,12 +31,21 @@ fn main() {
         }
         let Some(c) = node.decode().ok().and_then(|f| cnv::read(&f)) else { continue };
         let shown = show.as_deref().is_some_and(|s| node.name.contains(s));
+        // `PARAM_SHOW=<name>` prints up to 40 actions that carry that
+        // parameter, from any conversation, to show what it does.
+        let wanted = std::env::var("PARAM_SHOW").ok();
         for n in &c.nodes {
             for t in &n.timelines {
                 for k in &t.keyframes {
                     for a in &k.actions {
                         if !a.kind.contains("Animation") && !a.kind.contains("Posture") {
                             continue;
+                        }
+                        if let Some(w) = &wanted
+                            && a.params.to_ascii_lowercase().contains(&format!("{}=", w.to_ascii_lowercase()))
+                            && SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40
+                        {
+                            println!("{} node {} t={:.2} actor {} {} {} [{}] flag {:?}", node.name, n.id, k.time, a.actor, a.kind, a.arg, a.params, a.flag);
                         }
                         if shown {
                             println!("{} node {} t={:.2} actor {} {} {} [{}] flag {:?}", node.name, n.id, k.time, a.actor, a.kind, a.arg, a.params, a.flag);

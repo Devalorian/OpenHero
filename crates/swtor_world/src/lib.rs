@@ -9,6 +9,7 @@ pub mod appearance;
 pub mod arealist;
 pub mod areas;
 pub mod arsenal;
+pub mod camera_table;
 pub mod catalog;
 pub mod clips;
 pub mod clipset;

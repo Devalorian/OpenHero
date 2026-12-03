@@ -529,6 +529,7 @@ pub fn film(
         &mut Transform,
         &mut Visibility,
     )>,
+    joints: Query<&GlobalTransform>,
 ) {
     let now = time.elapsed_secs();
     let dt = time.delta_secs().min(0.1);
@@ -684,12 +685,32 @@ pub fn film(
         }
     }
 
+    // Each speaker's head height above its feet, measured on the live body,
+    // so automatic shots frame the face whatever the body's size and pose.
+    let head_height = |e: Entity| -> Option<f32> {
+        let (_, body, _, tr, _) = actors.get(e).ok()?;
+        let head = joints.get(viewer_bodies::head_joint(&body)?).ok()?;
+        let h = head.translation().y - tr.translation.y;
+        (0.3..3.0).contains(&h).then_some(h)
+    };
+    let npc_head = cutscene.primary_npc.and_then(head_height);
+    let player_head = actors
+        .iter()
+        .find(|(_, _, sim, _, vis)| sim.is_some_and(|b| b.0 == PLAYER) && !matches!(**vis, Visibility::Hidden))
+        .and_then(|(e, _, _, _, _)| head_height(e));
+
     // Step the cutscene director and collect timed events for this frame.
     let mut events = Vec::new();
     let mut fallback_log = None;
     {
         let Some(t) = &mut g.talk else { return };
         if let Some(director) = t.director.as_mut() {
+            if npc_head.is_some() {
+                director.npc_head_height = npc_head;
+            }
+            if player_head.is_some() {
+                director.player_head_height = player_head;
+            }
             if let Some(node) = t.walk.node().cloned() {
                 events.extend(director.enter_node(&t.walk.conversation, &node, &t.class, t.female));
                 events.extend(director.advance(dt));
@@ -838,7 +859,12 @@ pub fn film(
                 &skeleton,
                 DIALOGUE_IDLE,
             ) {
-                body.cutscene_anim.set_posture(clip, bone_map, false);
+                body.cutscene_anim.set_posture(
+                    clip,
+                    bone_map,
+                    false,
+                    &swtor_world::cutscene::Playback::default(),
+                );
             }
         }
     }
@@ -854,6 +880,25 @@ pub fn film(
                 );
                 println!("{msg}");
                 g.log.push(msg);
+                // `OPENHERO_POSE_LOG=1`: each visible actor's head height
+                // beside the camera's, to check the shot frames the faces.
+                if std::env::var_os("OPENHERO_POSE_LOG").is_some() {
+                    for (_, body, _, _, vis) in actors.iter() {
+                        if matches!(*vis, Visibility::Hidden) {
+                            continue;
+                        }
+                        if let Some(head) = viewer_bodies::head_joint(&body)
+                            .and_then(|j| joints.get(j).ok())
+                        {
+                            let h = head.translation();
+                            println!(
+                                "cutscene head: {} at [{:.2}, {:.2}, {:.2}]",
+                                body.spawner.as_deref().unwrap_or("player"),
+                                h.x, h.y, h.z
+                            );
+                        }
+                    }
+                }
             }
             swtor_world::cutscene::CutsceneEvent::PlaceActor { target, pose } => match target {
                 swtor_world::cutscene::ActorTarget::Player => {
@@ -889,7 +934,7 @@ pub fn film(
             swtor_world::cutscene::CutsceneEvent::PlayGesture {
                 target,
                 action,
-                start_time,
+                play,
                 looping,
                 queued,
             } => {
@@ -923,7 +968,26 @@ pub fn film(
                         );
                         println!("{msg}");
                         g.log.push(msg);
-                        let next = ActiveGesture::new(clip, bone_map, start_time.max(0.0), looping);
+                        // `OPENHERO_GESTURE_PLAYBACK=<parameters>` (written as an
+                        // action writes them, `speed=0.5;rotation=20;`) plays
+                        // every gesture that way, to test parameters the
+                        // conversations at hand do not use.
+                        let play = match std::env::var("OPENHERO_GESTURE_PLAYBACK") {
+                            Ok(params) => swtor_world::cutscene::Playback::of(
+                                &fmt_swtor::cnv::TimelineAction {
+                                    kind: "Play Animation".into(),
+                                    arg: action.clone(),
+                                    actor: 0,
+                                    params,
+                                    flag: None,
+                                },
+                            ),
+                            Err(_) => play,
+                        };
+                        println!(
+                            "cutscene playback: {who} {action}: {play:?}"
+                        );
+                        let next = ActiveGesture::new(clip, bone_map, 0.0, looping).with_playback(&play);
                         if queued {
                             body.cutscene_anim.enqueue(next);
                         } else {
@@ -936,6 +1000,7 @@ pub fn film(
                 target,
                 posture,
                 snap,
+                play,
             } => {
                 let Some(area) = area.as_deref() else {
                     continue;
@@ -973,7 +1038,7 @@ pub fn film(
                         );
                         println!("{msg}");
                         g.log.push(msg);
-                        body.cutscene_anim.set_posture(clip, bone_map, snap);
+                        body.cutscene_anim.set_posture(clip, bone_map, snap, &play);
                     }
                 }
             }
