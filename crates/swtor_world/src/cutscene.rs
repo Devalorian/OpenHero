@@ -478,6 +478,7 @@ pub fn table_camera_shot(
     partner: ActorPose,
     partner_head: f32,
     reverse_side: bool,
+    ots_side_scale: f32,
 ) -> Option<CameraShot> {
     use crate::camera_table::UNIT_METRES;
     let preset = preset
@@ -497,12 +498,25 @@ pub fn table_camera_shot(
     // The same side as `auto_camera_shot`, which was matched to the game.
     let side = if reverse_side { 1.0 } else { -1.0 };
     let (sx, sz) = (-fz * side, fx * side);
-    let position = rule.position_at(dist)?;
+    let mut position = rule.position_at(dist)?;
+    if preset == "OVER_THE_SHOULDER" {
+        position[0] *= ots_side_scale;
+    }
     let target = rule.target_at(dist)?;
     if position.iter().chain(&target).any(|v| v.abs() > 1.0) {
         return None;
     }
-    let fov = rule.fov_at(dist)?.clamp(10.0, 75.0);
+    // An over-the-shoulder shot takes the table's base field of view, 21.2
+    // degrees, rather than the 13.8 to 15.2 degrees its distance points give.
+    // Four over-the-shoulder shots of the recorded ship droid conversation,
+    // in two rooms and from both sides, match the base value. [verify] the
+    // other shot types' distance points against a recording.
+    let fov = if preset == "OVER_THE_SHOULDER" {
+        rule.fov.or_else(|| rule.fov_at(dist))?
+    } else {
+        rule.fov_at(dist)?
+    }
+    .clamp(10.0, 75.0);
     let head = |pose: ActorPose, height: f32| {
         [pose.position[0], pose.position[1] + height, pose.position[2]]
     };
@@ -879,6 +893,12 @@ pub struct Director {
     /// the ship droid's conversation. The viewer sets this from `talk.txt`.
     /// [verify] which point the game measures from.
     pub camera_anchor_drop: f32,
+    /// How much the table's sideways offset of an over-the-shoulder camera
+    /// is scaled by. With 2, four over-the-shoulder shots of the recorded
+    /// ship droid conversation match the game. The viewer sets this from
+    /// `talk.txt`. [verify] why the game's camera stands further to the side
+    /// than the table's number says.
+    pub ots_side_scale: f32,
 }
 
 impl Director {
@@ -980,7 +1000,18 @@ impl Director {
         };
         self.camera_table
             .as_ref()
-            .and_then(|t| table_camera_shot(t, preset, subject, subject_head, partner, partner_head, rev))
+            .and_then(|t| {
+                table_camera_shot(
+                    t,
+                    preset,
+                    subject,
+                    subject_head,
+                    partner,
+                    partner_head,
+                    rev,
+                    self.ots_side_scale,
+                )
+            })
             .unwrap_or_else(|| auto_camera_shot(preset, subject, partner, rev))
     }
 
@@ -1013,6 +1044,7 @@ impl Director {
             player_head_height: None,
             npc_head_height: None,
             camera_anchor_drop: 0.0,
+            ots_side_scale: 1.0,
         }
     }
 

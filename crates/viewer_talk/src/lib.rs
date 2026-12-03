@@ -712,6 +712,7 @@ pub fn film(
                 director.player_head_height = player_head;
             }
             director.camera_anchor_drop = viewer::tune::Talk::current().camera_anchor_drop;
+            director.ots_side_scale = viewer::tune::Talk::current().ots_side_scale;
             if let Some(node) = t.walk.node().cloned() {
                 events.extend(director.enter_node(&t.walk.conversation, &node, &t.class, t.female));
                 events.extend(director.advance(dt));

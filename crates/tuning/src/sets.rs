@@ -116,6 +116,11 @@ crate::tunables! {
         /// camera and the point it looks at lower. The value 0.25 was matched
         /// to a recording of the game.
         camera_anchor_drop: f32 = 0.25,
+        /// How much the sideways offset of an over-the-shoulder camera is
+        /// scaled by. A larger number moves the camera further to the side,
+        /// which pushes the listener toward the edge of the frame. The value
+        /// 2 was matched to four shots of a recording of the game.
+        ots_side_scale: f32 = 2.0,
     }
 }
 
