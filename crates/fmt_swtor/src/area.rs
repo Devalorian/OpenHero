@@ -141,6 +141,15 @@ impl Area {
             .map(|(_, p)| p.as_str())
     }
 
+    /// Indexes all assets by id for constant-time lookup across large rooms.
+    pub fn asset_map(&self) -> std::collections::HashMap<u64, &str> {
+        let mut map = std::collections::HashMap::with_capacity(self.assets.len());
+        for (id, path) in &self.assets {
+            map.entry(*id).or_insert(path.as_str());
+        }
+        map
+    }
+
     /// The path the game uses to put a player into the area. An exact
     /// `arrival` wins; otherwise the first named arrival path (the class
     /// ships name one per class, for example `Arrival_Jedi_Knight`).

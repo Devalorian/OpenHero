@@ -48,6 +48,9 @@ pub struct PrototypeCatalog {
     /// speakers and the quests it checks are found here, in this same walk,
     /// not by walking the install again when one opens.
     objects_by_id: HashMap<u64, BucketRecord>,
+    /// Decompressed `PBUK` bucket bytes cached across lookups so repeated
+    /// spawner/NPC/conversation queries do not re-decompress the same bucket.
+    bucket_cache: std::sync::Mutex<HashMap<u64, std::sync::Arc<[u8]>>>,
 }
 
 /// Where one field record sits inside its bucket: the bucket entry hash, the
@@ -66,11 +69,22 @@ struct BucketRecord {
 }
 
 impl BucketRecord {
-    fn bucket_bytes(self, install: &tor_vfs::Install) -> Result<Cow<'_, [u8]>, String> {
-        install
+    fn bucket_bytes(
+        self,
+        install: &tor_vfs::Install,
+        cache: &std::sync::Mutex<HashMap<u64, std::sync::Arc<[u8]>>>,
+    ) -> Result<std::sync::Arc<[u8]>, String> {
+        if let Some(bytes) = cache.lock().unwrap().get(&self.bucket).cloned() {
+            return Ok(bytes);
+        }
+        let bytes: std::sync::Arc<[u8]> = install
             .read_hash(self.bucket)
             .ok_or_else(|| "bucket is not in the install".to_string())?
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?
+            .into_owned()
+            .into();
+        cache.lock().unwrap().insert(self.bucket, bytes.clone());
+        Ok(bytes)
     }
 
     /// The record's name, from the bucket's own bytes.
@@ -100,13 +114,21 @@ impl BucketRecord {
         node.decode().map_err(|e| e.to_string())
     }
 
-    fn fields(self, install: &tor_vfs::Install) -> Result<Fields, String> {
-        self.fields_in(&self.bucket_bytes(install)?)
+    fn fields(
+        self,
+        install: &tor_vfs::Install,
+        cache: &std::sync::Mutex<HashMap<u64, std::sync::Arc<[u8]>>>,
+    ) -> Result<Fields, String> {
+        self.fields_in(&self.bucket_bytes(install, cache)?)
     }
 
     /// The record's name and decoded fields, from one read of its bucket.
-    fn object(self, install: &tor_vfs::Install) -> Result<(String, Fields), String> {
-        let bytes = self.bucket_bytes(install)?;
+    fn object(
+        self,
+        install: &tor_vfs::Install,
+        cache: &std::sync::Mutex<HashMap<u64, std::sync::Arc<[u8]>>>,
+    ) -> Result<(String, Fields), String> {
+        let bytes = self.bucket_bytes(install, cache)?;
         Ok((self.name_in(&bytes)?, self.fields_in(&bytes)?))
     }
 }
@@ -165,24 +187,24 @@ impl PrototypeCatalog {
         let mut by_name = HashMap::new();
         let mut bucket_names = HashMap::new();
         let mut objects_by_id = HashMap::new();
-        for (hash, _) in install.iter() {
-            let Some(Ok(head)) = install.read_hash_prefix(*hash, 4) else {
+        for hash in install.sweep_order() {
+            let Some(Ok(head)) = install.read_hash_prefix(hash, 4) else {
                 continue;
             };
             if &head[..] == prototype::MAGIC {
-                let Some(Ok(bytes)) = install.read_hash(*hash) else {
+                let Some(Ok(bytes)) = install.read_hash(hash) else {
                     continue;
                 };
                 let Ok(node) = prototype::read(&bytes) else {
                     continue;
                 };
-                by_name.entry(node.name.to_string()).or_insert(*hash);
+                by_name.entry(node.name.to_string()).or_insert(hash);
                 continue;
             }
             if &head[..] != bucket::MAGIC {
                 continue;
             }
-            let Some(Ok(bytes)) = install.read_hash(*hash) else {
+            let Some(Ok(bytes)) = install.read_hash(hash) else {
                 continue;
             };
             let Ok(nodes) = bucket::read(&bytes) else {
@@ -207,7 +229,7 @@ impl PrototypeCatalog {
                     continue;
                 };
                 let record = BucketRecord {
-                    bucket: *hash,
+                    bucket: hash,
                     raw_at,
                     raw_len,
                     data_at: data_at as u16,
@@ -247,6 +269,7 @@ impl PrototypeCatalog {
             by_name,
             bucket_names,
             objects_by_id,
+            bucket_cache: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -265,7 +288,7 @@ impl PrototypeCatalog {
         self.bucket_names
             .get(name)
             .ok_or_else(|| format!("no object named {name}"))?
-            .fields(install)
+            .fields(install, &self.bucket_cache)
     }
 
     /// A record and its name, by id: from the catalog's buckets, else from
@@ -276,7 +299,7 @@ impl PrototypeCatalog {
         id: u64,
     ) -> Result<(String, Fields), String> {
         if let Some(record) = self.objects_by_id.get(&id) {
-            return record.object(install);
+            return record.object(install, &self.bucket_cache);
         }
         let path = format!("/resources/systemgenerated/prototypes/{id}.node");
         let bytes = install
@@ -327,7 +350,9 @@ impl PrototypeCatalog {
     /// The name of an object the catalog indexed, by id.
     pub fn name_by_id(&self, install: &tor_vfs::Install, id: u64) -> Option<String> {
         let record = *self.objects_by_id.get(&id)?;
-        record.name_in(&record.bucket_bytes(install).ok()?).ok()
+        record
+            .name_in(&record.bucket_bytes(install, &self.bucket_cache).ok()?)
+            .ok()
     }
 
     /// Every indexed record whose name starts with `prefix`, with its decoded

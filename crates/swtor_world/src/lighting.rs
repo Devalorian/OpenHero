@@ -379,6 +379,7 @@ pub fn lamps(files: &dyn Files, area_id: &str) -> Result<Vec<Lamp>, String> {
         .read(&format!("{base}/area.dat"))
         .ok_or("area.dat is not in the install")??;
     let area = area::read_area(&bytes).map_err(|error| error.to_string())?;
+    let assets = area.asset_map();
     let mut out = Vec::new();
     for room in &area.rooms {
         let Some(Ok(bytes)) = files.read(&format!("{base}/{room}.dat")) else {
@@ -388,7 +389,7 @@ pub fn lamps(files: &dyn Files, area_id: &str) -> Result<Vec<Lamp>, String> {
             continue;
         };
         for instance in &instances {
-            let Some(asset) = area.asset(instance.asset) else {
+            let Some(&asset) = assets.get(&instance.asset) else {
                 continue;
             };
             if let Some(lamp) = Lamp::of(room, asset, instance) {
@@ -397,6 +398,26 @@ pub fn lamps(files: &dyn Files, area_id: &str) -> Result<Vec<Lamp>, String> {
         }
     }
     Ok(out)
+}
+
+/// Extracts all placed lamps from an already-parsed area.
+pub fn lamps_from(parsed: &crate::areas::ParsedArea) -> Vec<Lamp> {
+    let assets = parsed.area.asset_map();
+    let mut out = Vec::new();
+    for (room, instances) in &parsed.rooms {
+        let Some(Ok(instances)) = instances else {
+            continue;
+        };
+        for instance in instances {
+            let Some(&asset) = assets.get(&instance.asset) else {
+                continue;
+            };
+            if let Some(lamp) = Lamp::of(room, asset, instance) {
+                out.push(lamp);
+            }
+        }
+    }
+    out
 }
 
 /// The install path an art name points at, as a texture: `art\lights\x` and
@@ -510,29 +531,19 @@ impl RoomZone {
     }
 }
 
-/// Every room in `area_id` that carries a matched lighting profile and placed
-/// geometry, in file order, for dynamic per-room lighting transitions.
-pub fn room_zones(install: &Install, area_id: &str) -> Result<Vec<RoomZone>, String> {
-    let base = format!("/resources/world/areas/{area_id}");
-    let bytes = install
-        .read(&format!("{base}/area.dat"))
-        .ok_or("area.dat is not in the install")?
-        .map_err(|error| error.to_string())?;
-    let area = area::read_area(&bytes).map_err(|error| error.to_string())?;
-    let profiles = profiles_of(&bytes)?;
-    let mapped = rooms_to_profiles(&profiles, &area.rooms);
+/// Builds room zones from an already-parsed area without re-reading `.dat` files.
+pub fn room_zones_from(parsed: &crate::areas::ParsedArea) -> Result<Vec<RoomZone>, String> {
+    let profiles = profiles_of(&parsed.area_bytes)?;
+    let mapped = rooms_to_profiles(&profiles, &parsed.area.rooms);
     let mut zones = Vec::new();
-    for (room, slot) in area.rooms.iter().zip(&mapped) {
+    for ((room, instances), slot) in parsed.rooms.iter().zip(&mapped) {
         let Some(profile) = slot.and_then(|slot| profiles.get(slot)) else {
             continue;
         };
-        let Some(Ok(rbytes)) = install.read(&format!("{base}/{room}.dat")) else {
+        let Some(Ok(instances)) = instances else {
             continue;
         };
-        let Ok(instances) = area::read_room(&rbytes) else {
-            continue;
-        };
-        let Some((min, max)) = props_box(&instances) else {
+        let Some((min, max)) = props_box(instances) else {
             continue;
         };
         zones.push(RoomZone {
@@ -543,6 +554,13 @@ pub fn room_zones(install: &Install, area_id: &str) -> Result<Vec<RoomZone>, Str
         });
     }
     Ok(zones)
+}
+
+/// Every room in `area_id` that carries a matched lighting profile and placed
+/// geometry, in file order, for dynamic per-room lighting transitions.
+pub fn room_zones(install: &Install, area_id: &str) -> Result<Vec<RoomZone>, String> {
+    let parsed = crate::areas::ParsedArea::read(install, area_id)?;
+    room_zones_from(&parsed)
 }
 
 /// Picks the best room zone for a player standing at `point` (metres, game
@@ -566,6 +584,30 @@ pub fn zone_at(zones: &[RoomZone], point: [f32; 3]) -> Option<usize> {
         .enumerate()
         .min_by_key(|(_, zone)| rank(zone))
         .map(|(index, _)| index)
+}
+
+/// Computes a skyscene room's camera anchor from an already-parsed area.
+pub fn sky_anchor_from(parsed: &crate::areas::ParsedArea, room: &str) -> Option<[f32; 3]> {
+    let (_, instances) = parsed
+        .rooms
+        .iter()
+        .find(|(r, _)| r.eq_ignore_ascii_case(room))?;
+    let instances = instances.as_ref()?.as_ref().ok()?;
+    let assets = parsed.area.asset_map();
+    for inst in instances {
+        if let Some(&asset) = assets.get(&inst.asset)
+            && asset.to_ascii_lowercase().ends_with(".cam")
+            && let Some(pos) = inst.position()
+        {
+            return Some(pos.map(|v| v * GR2_TO_METRES));
+        }
+    }
+    let (min, max) = props_box(instances)?;
+    Some([
+        (min[0] + max[0]) * 0.5 * GR2_TO_METRES,
+        (min[1] + max[1]) * 0.5 * GR2_TO_METRES,
+        (min[2] + max[2]) * 0.5 * GR2_TO_METRES,
+    ])
 }
 
 /// The camera anchor of a skyscene room in metres (game axes): the position of
@@ -606,6 +648,49 @@ fn non_empty(text: Option<&str>) -> Option<String> {
 /// light can be tried without walking there. A room whose placed props
 /// surround the arrival point wins; otherwise the nearest room with a
 /// profile does, and failing that the first profile in the file.
+/// Selects the initial lighting profile from an already-parsed area.
+pub fn of_area_from(
+    parsed: &crate::areas::ParsedArea,
+    named: Option<&str>,
+    override_arrival: Option<[f32; 3]>,
+) -> Result<Lighting, String> {
+    let profiles = profiles_of(&parsed.area_bytes)?;
+    if profiles.is_empty() {
+        return Err("its area.dat carries no room lighting profile".into());
+    }
+    let chosen = named
+        .and_then(|name| self::named(&profiles, name))
+        .or_else(|| {
+            let point = override_arrival.or_else(|| {
+                parsed
+                    .area
+                    .arrival()
+                    .and_then(|path| path.points.first())
+                    .map(|path| path.position)
+            });
+            let mapped = rooms_to_profiles(&profiles, &parsed.area.rooms);
+            let mut best: Option<(f32, &Profile)> = None;
+            for ((_, instances), slot) in parsed.rooms.iter().zip(&mapped) {
+                let Some(profile) = slot.and_then(|slot| profiles.get(slot)) else {
+                    continue;
+                };
+                let Some(Ok(instances)) = instances else {
+                    continue;
+                };
+                let Some(bounds) = props_box(instances) else {
+                    continue;
+                };
+                let distance = point.map_or(0.0, |point| distance_to(point, bounds));
+                if best.is_none_or(|(best, _)| distance < best) {
+                    best = Some((distance, profile));
+                }
+            }
+            best.map(|(_, profile)| profile)
+        })
+        .unwrap_or(&profiles[0]);
+    Ok(Lighting::of(chosen))
+}
+
 pub fn of_area(install: &Install, area_id: &str, named: Option<&str>) -> Result<Lighting, String> {
     let base = format!("/resources/world/areas/{area_id}");
     let bytes = install

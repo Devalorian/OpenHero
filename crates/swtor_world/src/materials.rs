@@ -1148,9 +1148,8 @@ impl Library {
             }
             Some(Ok(bytes)) => bytes,
         };
-        match dds::read(&bytes) {
+        match dds::read_capped(&bytes, max_side) {
             Ok(decoded) => {
-                let decoded = dds::capped(&decoded, max_side);
                 let decoded = self.fit(decoded);
                 self.textures_read += 1;
                 Some(decoded)

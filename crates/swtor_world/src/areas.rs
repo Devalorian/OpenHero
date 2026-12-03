@@ -28,26 +28,110 @@ pub struct Placed {
     pub model: Rc<gr2::Model>,
 }
 
+/// An area's `area.dat` and all of its `{room}.dat` files parsed once so
+/// models, spawners, terrain, and lighting do not re-read them.
+pub struct ParsedArea {
+    pub area_id: String,
+    pub area_bytes: Vec<u8>,
+    pub area: Area,
+    pub rooms: Vec<(String, Option<Result<Vec<area::Instance>, String>>)>,
+}
+
+impl ParsedArea {
+    /// Reads `area.dat` and parses every `{room}.dat` in parallel.
+    pub fn read(install: &tor_vfs::Install, area_id: &str) -> Result<Self, String> {
+        let base = format!("/resources/world/areas/{area_id}");
+        let area_bytes = install
+            .read(&format!("{base}/area.dat"))
+            .ok_or("area.dat is not in the install")?
+            .map_err(|e| e.to_string())?
+            .into_owned();
+        let area = area::read_area(&area_bytes).map_err(|e| e.to_string())?;
+        let n = area.rooms.len();
+        let mut slots: Vec<Option<(String, Option<Result<Vec<area::Instance>, String>>)>> =
+            (0..n).map(|_| None).collect();
+        let workers = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4)
+            .min(n.max(1));
+        if workers <= 1 || n <= 2 {
+            for (i, room) in area.rooms.iter().enumerate() {
+                let parsed = match install.read(&format!("{base}/{room}.dat")) {
+                    Some(Ok(bytes)) => Some(area::read_room(&bytes).map_err(|e| e.to_string())),
+                    Some(Err(e)) => Some(Err(e.to_string())),
+                    None => None,
+                };
+                slots[i] = Some((room.clone(), parsed));
+            }
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let per_worker = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    handles.push(scope.spawn(|| {
+                        let mut out = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= n {
+                                break;
+                            }
+                            let room = &area.rooms[i];
+                            let parsed = match install.read(&format!("{base}/{room}.dat")) {
+                                Some(Ok(bytes)) => {
+                                    Some(area::read_room(&bytes).map_err(|e| e.to_string()))
+                                }
+                                Some(Err(e)) => Some(Err(e.to_string())),
+                                None => None,
+                            };
+                            out.push((i, (room.clone(), parsed)));
+                        }
+                        out
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect::<Vec<_>>()
+            });
+            for (i, entry) in per_worker {
+                slots[i] = Some(entry);
+            }
+        }
+        Ok(Self {
+            area_id: area_id.to_string(),
+            area_bytes,
+            area,
+            rooms: slots.into_iter().map(|s| s.expect("room parsed")).collect(),
+        })
+    }
+}
+
 /// An area's placed models, read from the install: every room's instances
 /// whose asset is a `.gr2` the install holds. Models are read once each.
 pub fn area_models(
     install: &tor_vfs::Install,
     area_id: &str,
 ) -> Result<(Area, Vec<Placed>, Vec<String>), String> {
-    let base = format!("/resources/world/areas/{area_id}");
-    let bytes = install
-        .read(&format!("{base}/area.dat"))
-        .ok_or("area.dat is not in the install")?
-        .map_err(|e| e.to_string())?;
-    let area = area::read_area(&bytes).map_err(|e| e.to_string())?;
-    let mut cache: std::collections::HashMap<u64, Result<Rc<gr2::Model>, String>> =
-        Default::default();
+    let parsed = ParsedArea::read(install, area_id)?;
+    area_models_from(install, &parsed)
+}
+
+/// Builds placed models from an already-parsed area, reading unique `.gr2`
+/// files in parallel.
+pub fn area_models_from(
+    install: &tor_vfs::Install,
+    parsed: &ParsedArea,
+) -> Result<(Area, Vec<Placed>, Vec<String>), String> {
+    let area = &parsed.area;
+    let assets = area.asset_map();
+    let mut unique_assets: Vec<(u64, &str)> = Vec::new();
+    let mut seen_assets: std::collections::HashSet<u64> = Default::default();
     let (mut placed, mut problems) = (vec![], vec![]);
-    for room in &area.rooms {
-        let Some(Ok(bytes)) = install.read(&format!("{base}/{room}.dat")) else {
+    for (room, instances) in &parsed.rooms {
+        let Some(instances) = instances else {
             continue;
         };
-        let instances = match area::read_room(&bytes) {
+        let instances = match instances {
             Ok(i) => i,
             Err(e) => {
                 problems.push(format!("{room}: {e}"));
@@ -55,25 +139,82 @@ pub fn area_models(
             }
         };
         for inst in instances {
-            let Some(path) = area.asset(inst.asset) else {
+            let Some(&path) = assets.get(&inst.asset) else {
                 continue;
             };
             if !path.ends_with(".gr2") {
                 continue;
             }
-            // A model that cannot be had keeps the reason why. A file
-            // missing from the install and a file the reader cannot parse
-            // are different problems, and only the second is ours to fix.
-            let model = cache
-                .entry(inst.asset)
-                .or_insert_with(|| read_model(install, path))
-                .clone();
-            let model = match model {
-                Ok(model) => model,
-                Err(problem) => {
-                    problems.push(problem);
+            if seen_assets.insert(inst.asset) {
+                unique_assets.push((inst.asset, path));
+            }
+        }
+    }
+    let mut cache: std::collections::HashMap<u64, Result<Rc<gr2::Model>, String>> =
+        std::collections::HashMap::with_capacity(unique_assets.len());
+    let workers = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(4)
+        .min(unique_assets.len().max(1));
+    if workers <= 1 || unique_assets.len() <= 4 {
+        for (id, path) in unique_assets {
+            cache.insert(id, read_model(install, path));
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let decoded = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(|| {
+                    let mut out = Vec::with_capacity(unique_assets.len() / workers + 1);
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= unique_assets.len() {
+                            break;
+                        }
+                        let (id, path) = unique_assets[i];
+                        let file = format!(
+                            "/resources/{}",
+                            path.replace('\\', "/").trim_start_matches('/')
+                        );
+                        let res = match install.read(&file) {
+                            None => Err(format!("not in the install: {path}")),
+                            Some(Err(error)) => Err(format!("{path}: {error}")),
+                            Some(Ok(bytes)) => gr2::read(&bytes)
+                                .map_err(|error| format!("{path}: could not be read ({error})")),
+                        };
+                        out.push((id, res));
+                    }
+                    out
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect::<Vec<_>>()
+        });
+        for (id, res) in decoded {
+            cache.insert(id, res.map(Rc::new));
+        }
+    }
+    for (room, instances) in &parsed.rooms {
+        let Some(Ok(instances)) = instances else {
+            continue;
+        };
+        for inst in instances {
+            let Some(&path) = assets.get(&inst.asset) else {
+                continue;
+            };
+            if !path.ends_with(".gr2") {
+                continue;
+            }
+            let model = match cache.get(&inst.asset) {
+                Some(Ok(model)) => Rc::clone(model),
+                Some(Err(problem)) => {
+                    problems.push(problem.clone());
                     continue;
                 }
+                None => continue,
             };
             let p = inst.position().unwrap_or([0.0; 3]);
             placed.push(Placed {
@@ -88,7 +229,7 @@ pub fn area_models(
     }
     problems.sort();
     problems.dedup();
-    Ok((area, placed, problems))
+    Ok((area.clone(), placed, problems))
 }
 
 /// A `.gr2` model by its path as an area or a record writes it, with either

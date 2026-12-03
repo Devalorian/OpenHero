@@ -271,7 +271,7 @@ impl Library {
                     match hair {
                         Some(colour) => {
                             let tinted = swtor_world::materials::tinted_hair(diffuse, colour);
-                            image(&tinted, images, false)
+                            into_image(tinted, images, false)
                         }
                         None => self.image(diffuse, images, false),
                     }
@@ -301,7 +301,7 @@ impl Library {
                             }
                             // `SkinPlugin` / `skin.wgsl` applies wrapped subsurface scattering
                             // instead of a flat emissive lift so shadow contrast stays intact.
-                            image(&tinted, images, false)
+                            into_image(tinted, images, false)
                         }
                         None => self.image(diffuse, images, false),
                     }
@@ -359,8 +359,8 @@ impl Library {
                     .and_then(|face| face.scar.as_deref())
                     .and_then(|path| self.inner.texture(install, path, max_side));
                 let n1 = match scar {
-                    Some(scar) => image(
-                        &swtor_world::materials::scarred_normal(normal, &scar),
+                    Some(scar) => into_image(
+                        swtor_world::materials::scarred_normal(normal, &scar),
                         images,
                         true,
                     ),
@@ -488,6 +488,10 @@ pub fn upscale_image_2x(src: &Image) -> Option<Image> {
 /// as numbers (roughness, a normal) are linear. Textures repeat, because a
 /// prop's coordinates tile across its surface.
 fn image(decoded: &Decoded, images: &mut Assets<Image>, linear: bool) -> Handle<Image> {
+    into_image(decoded.clone(), images, linear)
+}
+
+fn into_image(decoded: Decoded, images: &mut Assets<Image>, linear: bool) -> Handle<Image> {
     let format = if linear {
         TextureFormat::Rgba8Unorm
     } else {
@@ -500,7 +504,7 @@ fn image(decoded: &Decoded, images: &mut Assets<Image>, linear: bool) -> Handle<
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        decoded.rgba.clone(),
+        decoded.rgba,
         format,
         RenderAssetUsages::default(),
     );

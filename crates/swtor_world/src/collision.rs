@@ -207,12 +207,68 @@ impl Collision {
     /// [`crate::areas::area_models`]). The viewer and `tor walk` both walk
     /// this, so they walk the same world.
     pub fn from_placed(placed: &[Placed]) -> Self {
-        let mut out = Collision::default();
-        let mut read: HashMap<*const gr2::Model, Vec<Triangle>> = HashMap::default();
+        let refs: Vec<&Placed> = placed.iter().collect();
+        Self::from_placed_refs(&refs)
+    }
+
+    /// Builds collision from placed model references without cloning `Placed`
+    /// structs, extracting triangles from unique models in parallel.
+    pub fn from_placed_refs(placed: &[&Placed]) -> Self {
+        let mut unique: Vec<&gr2::Model> = Vec::new();
+        let mut index_of: HashMap<*const gr2::Model, usize> = HashMap::default();
         for p in placed {
-            let triangles = read
-                .entry(Rc::as_ptr(&p.model))
-                .or_insert_with(|| from_model(&p.model));
+            let ptr = Rc::as_ptr(&p.model);
+            index_of.entry(ptr).or_insert_with(|| {
+                let idx = unique.len();
+                unique.push(&*p.model);
+                idx
+            });
+        }
+        let n = unique.len();
+        let workers = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4)
+            .min(n.max(1));
+        let model_tris: Vec<Vec<Triangle>> = if workers <= 1 || n <= 4 {
+            unique.iter().map(|m| from_model(m)).collect()
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let mut slots: Vec<Option<Vec<Triangle>>> = vec![None; n];
+            let per_worker = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    handles.push(scope.spawn(|| {
+                        let mut out = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= n {
+                                break;
+                            }
+                            out.push((i, from_model(unique[i])));
+                        }
+                        out
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect::<Vec<_>>()
+            });
+            for (i, tris) in per_worker {
+                slots[i] = Some(tris);
+            }
+            slots.into_iter().map(|t| t.expect("triangles")).collect()
+        };
+        let total_tris: usize = placed
+            .iter()
+            .map(|p| model_tris[index_of[&Rc::as_ptr(&p.model)]].len())
+            .sum();
+        let mut out = Collision {
+            solids: Vec::with_capacity(total_tris),
+            cells: HashMap::default(),
+        };
+        for p in placed {
+            let triangles = &model_tris[index_of[&Rc::as_ptr(&p.model)]];
             out.add_placed(
                 triangles.as_slice(),
                 V3::from_array(p.position),

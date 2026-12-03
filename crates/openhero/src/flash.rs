@@ -92,14 +92,25 @@ impl Plugin for FlashHudPlugin {
 
 /// Load `SWTOREuro` from `/resources/gfx/fonts/swtor_fonts.gfx` into Bevy's
 /// font assets so the viewer's own panels match the game's typography.
-fn load_game_ui_font(mut ui_font: ResMut<GameUiFont>, mut fonts: ResMut<Assets<Font>>) {
-    let Some(root) = tor_vfs::Install::find() else {
-        return;
+fn load_game_ui_font(
+    shared: Option<Res<viewer::SharedInstall>>,
+    mut ui_font: ResMut<GameUiFont>,
+    mut fonts: ResMut<Assets<Font>>,
+) {
+    let owned;
+    let install: &tor_vfs::Install = if let Some(shared) = shared.as_deref() {
+        &shared.0
+    } else {
+        let Some(root) = tor_vfs::Install::find() else {
+            return;
+        };
+        let Ok(opened) = tor_vfs::Install::open(&root) else {
+            return;
+        };
+        owned = opened;
+        &owned
     };
-    let Ok(install) = tor_vfs::Install::open(&root) else {
-        return;
-    };
-    match flash_hud::load_game_ttf(&install, "SWTOREuro", false, false) {
+    match flash_hud::load_game_ttf(install, "SWTOREuro", false, false) {
         Ok(bytes) => {
             ui_font.0 = Some(fonts.add(Font::from_bytes(bytes)));
             info!("loaded SWTOREuro from swtor_fonts.gfx for UI text");

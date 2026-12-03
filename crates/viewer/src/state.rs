@@ -248,11 +248,20 @@ impl Talk {
     }
 }
 
+/// One opened game install shared across startup, area loading, audio, and UI.
+#[derive(Resource, Clone)]
+pub struct SharedInstall(pub std::sync::Arc<tor_vfs::Install>);
+
+/// One built prototype/bucket catalog shared between `arm`, `show_area`, and
+/// conversation loading so the install is only scanned once per run.
+#[derive(Resource, Clone)]
+pub struct SharedCatalog(pub std::sync::Arc<swtor_world::catalog::PrototypeCatalog>);
+
 /// An area's install and the materials decoded for it so far, for the props
 /// that come into view after it is assembled.
 #[derive(Resource)]
 pub struct AreaMaterials {
-    pub install: tor_vfs::Install,
+    pub install: std::sync::Arc<tor_vfs::Install>,
     pub library: crate::materials::Library,
     /// What the log line last said, so it is only rewritten when the library
     /// has decoded something new.

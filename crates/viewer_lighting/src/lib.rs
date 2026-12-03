@@ -446,20 +446,38 @@ pub fn shadow_near_lamps(
     camera: Query<&GlobalTransform, With<MainCamera>>,
     lamps: Query<(Entity, &GlobalTransform), With<RoomLamp>>,
     mut lights: Query<(Entity, &mut SpotLight), With<RoomLamp>>,
+    mut distances: Local<Vec<(f32, Entity)>>,
+    mut casters: Local<Vec<Entity>>,
+    mut last_eye: Local<Option<(Vec3, usize)>>,
 ) {
     let Ok(camera) = camera.single() else {
         return;
     };
     let eye = camera.translation();
-    let mut distances: Vec<(f32, Entity)> = Vec::with_capacity(lamps.iter().len());
-    for (entity, transform) in &lamps {
-        distances.push((transform.translation().distance(eye), entity));
+    let lamp_count = lamps.iter().len();
+    if last_eye.is_some_and(|(prev, n)| n == lamp_count && prev.distance_squared(eye) < 0.01) {
+        return;
     }
-    let casters = lamps_to_shadow(
-        distances,
-        lamp_shadow_count(),
-        Lighting::current().lamp_shadow_reach,
-    );
+    *last_eye = Some((eye, lamp_count));
+
+    let count = lamp_shadow_count();
+    let reach = Lighting::current().lamp_shadow_reach;
+    casters.clear();
+    if count > 0 && reach > 0.0 {
+        let reach_sq = reach * reach;
+        distances.clear();
+        for (entity, transform) in &lamps {
+            let d2 = transform.translation().distance_squared(eye);
+            if d2 <= reach_sq {
+                distances.push((d2, entity));
+            }
+        }
+        if distances.len() > count {
+            distances.select_nth_unstable_by(count - 1, |a, b| a.0.total_cmp(&b.0));
+            distances.truncate(count);
+        }
+        casters.extend(distances.iter().map(|&(_, entity)| entity));
+    }
     for (entity, mut light) in &mut lights {
         let wanted = casters.contains(&entity);
         if light.shadow_maps_enabled != wanted {

@@ -101,7 +101,7 @@ pub struct TestSlot {
 /// the install again.
 #[derive(Resource)]
 pub struct TestBodyBuilder {
-    pub catalog: viewer::talk::PrototypeCatalog,
+    pub catalog: std::sync::Arc<viewer::talk::PrototypeCatalog>,
     pub sets: std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
     pub clip_names: Option<String>,
     pub library: viewer::materials::Library,
@@ -370,11 +370,7 @@ pub fn outfit_assets(
             .map(|bytes| bytes.to_vec())
             .map_err(|e| e.to_string())
     };
-    let untextured = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.62, 0.5, 0.44),
-        perceptual_roughness: 0.75,
-        ..default()
-    });
+    let mut untextured: Option<Handle<StandardMaterial>> = None;
     let mut assets = OutfitAssets {
         parts: vec![],
         notes: vec![],
@@ -495,7 +491,17 @@ pub fn outfit_assets(
                         images,
                     )
                 })
-                .unwrap_or_else(|| untextured.clone());
+                .unwrap_or_else(|| {
+                    untextured
+                        .get_or_insert_with(|| {
+                            materials.add(StandardMaterial {
+                                base_color: Color::srgb(0.62, 0.5, 0.44),
+                                perceptual_roughness: 0.75,
+                                ..default()
+                            })
+                        })
+                        .clone()
+                });
             let shader = library.character_shader(&material);
             pieces.push(OutfitPiece {
                 blade: None,

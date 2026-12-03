@@ -51,26 +51,26 @@ pub fn area_spawners_with_problems(
     install: &tor_vfs::Install,
     area_id: &str,
 ) -> Result<(fmt_swtor::area::Area, Vec<Spawner>, Vec<String>), String> {
-    use fmt_swtor::area::{read_area, read_room};
-    let base = format!("/resources/world/areas/{area_id}");
-    let bytes = install
-        .read(&format!("{base}/area.dat"))
-        .ok_or("area.dat is not in the install")?
-        .map_err(|e| e.to_string())?;
-    let area = read_area(&bytes).map_err(|e| e.to_string())?;
+    let parsed = crate::areas::ParsedArea::read(install, area_id)?;
+    Ok(area_spawners_from(&parsed))
+}
+
+/// Builds spawners from an already-parsed area without re-reading `.dat` files.
+pub fn area_spawners_from(
+    parsed: &crate::areas::ParsedArea,
+) -> (fmt_swtor::area::Area, Vec<Spawner>, Vec<String>) {
+    let area = &parsed.area;
+    let assets = area.asset_map();
     let (mut out, mut problems) = (vec![], vec![]);
-    for room in &area.rooms {
-        match install.read(&format!("{base}/{room}.dat")) {
-            Some(Ok(bytes)) => match read_room(&bytes) {
-                Ok(instances) => out.extend(spawners_in_room(&area, &instances)),
-                Err(e) => problems.push(format!("{room}: {e}")),
-            },
+    for (room, instances) in &parsed.rooms {
+        match instances {
+            Some(Ok(instances)) => out.extend(spawners_in_room_with_assets(&assets, instances)),
             Some(Err(e)) => problems.push(format!("{room}: {e}")),
             None => problems.push(format!("{room}: no .dat")),
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
-    Ok((area, out, problems))
+    (area.clone(), out, problems)
 }
 
 /// The spawners one room's instances place. A caller that already has the
@@ -79,11 +79,19 @@ pub fn spawners_in_room(
     area: &fmt_swtor::area::Area,
     instances: &[fmt_swtor::area::Instance],
 ) -> Vec<Spawner> {
+    let assets = area.asset_map();
+    spawners_in_room_with_assets(&assets, instances)
+}
+
+fn spawners_in_room_with_assets(
+    assets: &std::collections::HashMap<u64, &str>,
+    instances: &[fmt_swtor::area::Instance],
+) -> Vec<Spawner> {
     let objects: std::collections::HashMap<u64, &fmt_swtor::area::Instance> =
         instances.iter().map(|i| (i.id, i)).collect();
     let mut out = vec![];
     for inst in instances {
-        let Some(path) = area.asset(inst.asset) else {
+        let Some(&path) = assets.get(&inst.asset) else {
             continue;
         };
         let Some(kind) = spawner_kind(path) else {
@@ -98,7 +106,7 @@ pub fn spawners_in_room(
         let parent_path = inst
             .parent()
             .and_then(|id| objects.get(&id))
-            .and_then(|parent| area.asset(parent.asset));
+            .and_then(|parent| assets.get(&parent.asset).copied());
         let (name, fqn, encounter) = spawner_identity(path, parent_path);
         out.push(Spawner {
             name,

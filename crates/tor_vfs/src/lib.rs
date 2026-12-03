@@ -393,8 +393,41 @@ impl Install {
         let records = match cache::load(root, &paths) {
             Some(records) => records,
             None => {
-                let made: Vec<cache::Record> =
-                    paths.iter().map(|p| cache::parse(root, p)).collect();
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(paths.len().max(1));
+                let made: Vec<cache::Record> = if workers <= 1 {
+                    paths.iter().map(|p| cache::parse(root, p)).collect()
+                } else {
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let mut slots: Vec<Option<cache::Record>> = vec![None; paths.len()];
+                    let per_worker = std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(workers);
+                        for _ in 0..workers {
+                            handles.push(scope.spawn(|| {
+                                let mut out = Vec::new();
+                                loop {
+                                    let i =
+                                        next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if i >= paths.len() {
+                                        break;
+                                    }
+                                    out.push((i, cache::parse(root, &paths[i])));
+                                }
+                                out
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .flat_map(|h| h.join().unwrap_or_default())
+                            .collect::<Vec<_>>()
+                    });
+                    for (i, rec) in per_worker {
+                        slots[i] = Some(rec);
+                    }
+                    slots.into_iter().map(|r| r.expect("parsed")).collect()
+                };
                 // A parse that lost an archive is used now but not kept: it
                 // would hide that archive's files from every later run.
                 if cache::worth_keeping(&made) {
@@ -403,11 +436,18 @@ impl Install {
                 made
             }
         };
+        let total_entries: usize = records
+            .iter()
+            .map(|r| match r {
+                cache::Record::Read { entries, .. } => entries.len(),
+                _ => 0,
+            })
+            .sum();
         let mut me = Install {
             root: root.into(),
             archives: vec![],
             notices: vec![],
-            index: HashMap::new(),
+            index: HashMap::with_capacity(total_entries),
             names: HashMap::new(),
             override_dir: overrides::default_dir(),
             overrides: HashMap::new(),

@@ -61,6 +61,12 @@ pub const SPRITES: &str = include_str!("../../../data/ui/sprites.txt");
 
 /// Read the HUD's pictures and sprites out of the install.
 pub fn load(images: &mut Assets<Image>) -> Art {
+    let install = tor_vfs::Install::find().and_then(|root| tor_vfs::Install::open(&root).ok());
+    load_with_install(install.as_ref(), images)
+}
+
+/// Read the HUD's pictures and sprites from an already-opened install.
+pub fn load_with_install(install: Option<&tor_vfs::Install>, images: &mut Assets<Image>) -> Art {
     let mut art = Art::default();
     let Ok(names) = swtor_world::ui::read_names(TABLE) else {
         return art;
@@ -68,38 +74,36 @@ pub fn load(images: &mut Assets<Image>) -> Art {
     let Ok(sprites) = read_sprites(SPRITES) else {
         return art;
     };
-    let Some(root) = tor_vfs::Install::find() else {
-        return art;
-    };
-    let Ok(install) = tor_vfs::Install::open(&root) else {
+    let Some(install) = install else {
         return art;
     };
     for name in PICTURES {
         let Some(named) = names.iter().find(|named| named.name == name) else {
             continue;
         };
-        let Ok(bytes) = install
+        let Ok(picture) = install
             .read_hash(named.hash)
             .and_then(Result::ok)
             .ok_or_else(|| "not in the install".to_string())
-            .and_then(|bytes| fmt_swtor::dds::read(&bytes))
+            .and_then(|bytes| fmt_swtor::dds::read_capped(&bytes, MAX_SIDE))
         else {
             continue;
         };
-        let picture = fmt_swtor::dds::capped(&bytes, MAX_SIDE);
         art.pictures.insert(name, texture(images, &picture));
     }
     let whole = art.pictures.len();
+    let mut sheets: HashMap<u64, Option<fmt_swtor::dds::Decoded>> = HashMap::new();
     for (name, hash, rect) in sprites {
-        let Ok(picture) = install
-            .read_hash(hash)
-            .and_then(Result::ok)
-            .ok_or_else(|| "not in the install".to_string())
-            .and_then(|bytes| fmt_swtor::dds::read(&bytes))
-        else {
+        let picture = sheets.entry(hash).or_insert_with(|| {
+            install
+                .read_hash(hash)
+                .and_then(Result::ok)
+                .and_then(|bytes| fmt_swtor::dds::read(&bytes).ok())
+        });
+        let Some(picture) = picture.as_ref() else {
             continue;
         };
-        let Some(cut) = crop(&picture, rect) else {
+        let Some(cut) = crop(picture, rect) else {
             continue;
         };
         art.pictures.insert(name, texture(images, &cut));

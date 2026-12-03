@@ -159,6 +159,38 @@ pub fn read(bytes: &[u8]) -> Result<Decoded, String> {
     read_face(bytes, 0)
 }
 
+/// Reads the first face of a `.dds` file at a mip level whose width and height
+/// fit within `max_side`, avoiding decoding and downscaling higher-resolution
+/// mips when the file already carries a mip chain.
+pub fn read_capped(bytes: &[u8], max_side: u32) -> Result<Decoded, String> {
+    let (width, height) = size(bytes)?;
+    let max_side = max_side.max(1);
+    if width <= max_side && height <= max_side {
+        return read_face(bytes, 0);
+    }
+    let layout = Layout::read(bytes)?;
+    let mips = u32_at(bytes, 28).unwrap_or(1).max(1);
+    let mut offset = layout.data_at;
+    for level in 0..mips {
+        let mw = (width >> level).max(1);
+        let mh = (height >> level).max(1);
+        let lbytes = layout.level_bytes(mw, mh);
+        let Some(slice) = bytes.get(offset..offset + lbytes) else {
+            break;
+        };
+        if mw <= max_side && mh <= max_side {
+            return Ok(Decoded {
+                width: mw,
+                height: mh,
+                rgba: layout.decode(slice, mw, mh)?,
+            });
+        }
+        offset += lbytes;
+    }
+    let decoded = read_face(bytes, 0)?;
+    Ok(capped(&decoded, max_side))
+}
+
 /// The cubemap flag in a header's `caps2` word.
 const CUBEMAP: u32 = 0x200;
 

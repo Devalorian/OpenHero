@@ -956,7 +956,7 @@ struct Armory {
     actions: Option<fmt_swtor::aam::ActionTable>,
     /// The catalog with the ability names indexed, which the generic NPC
     /// attacks are looked up by.
-    catalog: swtor_world::catalog::PrototypeCatalog,
+    catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
 }
 
 /// A file from `data/combat`, found in the working folder or beside the
@@ -968,20 +968,60 @@ fn combat_setting(name: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+#[derive(Resource, Clone)]
+struct ParsedAreaCache(std::sync::Arc<swtor_world::areas::ParsedArea>);
+
+fn open_or_shared_install(
+    commands: &mut Commands,
+    shared: Option<&viewer::SharedInstall>,
+) -> Option<std::sync::Arc<tor_vfs::Install>> {
+    if let Some(shared) = shared {
+        return Some(shared.0.clone());
+    }
+    let started = std::time::Instant::now();
+    let root = tor_vfs::Install::find()?;
+    let install = std::sync::Arc::new(tor_vfs::Install::open(&root).ok()?);
+    info!("perf: Install::open took {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+    commands.insert_resource(viewer::SharedInstall(install.clone()));
+    Some(install)
+}
+
+fn build_or_shared_catalog(
+    commands: &mut Commands,
+    shared: Option<&viewer::SharedCatalog>,
+    install: &tor_vfs::Install,
+) -> std::sync::Arc<swtor_world::catalog::PrototypeCatalog> {
+    if let Some(shared) = shared {
+        return shared.0.clone();
+    }
+    let started = std::time::Instant::now();
+    let catalog = std::sync::Arc::new(swtor_world::catalog::PrototypeCatalog::with_abilities(install));
+    info!(
+        "perf: PrototypeCatalog::with_abilities took {:.1} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    commands.insert_resource(viewer::SharedCatalog(catalog.clone()));
+    catalog
+}
+
 /// Reads the fight's abilities from the install: both player class kits and
 /// the practice foes' records, then arms the player with the chosen loadout
 /// and each practice foe with its record's own abilities and health. With
 /// no install, the stand-in abilities stay.
-fn arm(mut commands: Commands, mut game: ResMut<Game>, mut audio: ResMut<Assets<AudioSource>>) {
+fn arm(
+    mut commands: Commands,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
+    mut game: ResMut<Game>,
+    mut audio: ResMut<Assets<AudioSource>>,
+) {
     let started = std::time::Instant::now();
-    let Some(install) =
-        tor_vfs::Install::find().and_then(|root| tor_vfs::Install::open(&root).ok())
-    else {
+    let Some(install) = open_or_shared_install(&mut commands, shared_install.as_deref()) else {
         game.log
             .push("abilities: no game install, so the stand-in abilities stay".into());
         return;
     };
-    let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(&install);
+    let catalog = build_or_shared_catalog(&mut commands, shared_catalog.as_deref(), &install);
     let source = swtor_world::catalog::InstallSource {
         catalog: &catalog,
         install: &install,
@@ -1790,63 +1830,49 @@ struct Reveal(String);
 /// area becomes area play; otherwise `setup` builds the practice arena.
 fn load_area_play(
     mut commands: Commands,
+    shared_install: Option<Res<viewer::SharedInstall>>,
     mut game: ResMut<Game>,
     mut images: ResMut<Assets<Image>>,
     choice: Res<AreaChoice>,
 ) {
+    let started = std::time::Instant::now();
     let AreaChoice::Area(id) = &*choice else {
         return;
     };
     let id = id.trim().to_string();
-    let Some(root) = tor_vfs::Install::find() else {
+    let Some(install) = open_or_shared_install(&mut commands, shared_install.as_deref()) else {
         game.log.push(format!(
             "area {id}: no game install found; using the practice arena"
         ));
         return;
     };
-    let install = match tor_vfs::Install::open(&root) {
-        Ok(i) => i,
+    let parse_started = std::time::Instant::now();
+    let parsed = match swtor_world::areas::ParsedArea::read(&install, &id) {
+        Ok(p) => std::sync::Arc::new(p),
         Err(e) => {
             game.log
                 .push(format!("area {id}: {e}; using the practice arena"));
             return;
         }
     };
-    let path = format!("/resources/world/areas/{id}/area.dat");
-    let bytes = match install.read(&path) {
-        Some(Ok(b)) => b,
-        Some(Err(e)) => {
-            game.log
-                .push(format!("area {id}: {e}; using the practice arena"));
-            return;
-        }
-        None => {
-            game.log.push(format!(
-                "area {id}: area.dat is not in the install; using the practice arena"
-            ));
-            return;
-        }
-    };
-    let mut area = match fmt_swtor::area::read_area(&bytes) {
-        Ok(a) => a,
-        Err(e) => {
-            game.log
-                .push(format!("area {id}: {e}; using the practice arena"));
-            return;
-        }
-    };
+    info!(
+        "perf: ParsedArea::read({id}, {} rooms) took {:.1} ms",
+        parsed.area.rooms.len(),
+        parse_started.elapsed().as_secs_f64() * 1000.0
+    );
+    let mut area = parsed.area.clone();
     // Warzones and arenas have no arrival path: the player starts at the
     // Republic team's respawn instead.
-    if area.arrival().is_none()
-        && let Ok(spawners) = swtor_world::spawners::area_spawners(&install, &id)
-        && let Some(start) = swtor_world::areas::add_team_start(&mut area, &spawners)
-    {
-        let line = format!(
-            "area {}: no arrival path; the player starts at {start}",
-            area.name
-        );
-        println!("{line}");
-        game.log.push(line);
+    if area.arrival().is_none() {
+        let (_, spawners, _) = swtor_world::spawners::area_spawners_from(&parsed);
+        if let Some(start) = swtor_world::areas::add_team_start(&mut area, &spawners) {
+            let line = format!(
+                "area {}: no arrival path; the player starts at {start}",
+                area.name
+            );
+            println!("{line}");
+            game.log.push(line);
+        }
     }
     if !viewer::area_in_play(Some(&area)) {
         game.log.push(format!(
@@ -1859,7 +1885,15 @@ fn load_area_play(
     // The room's own light rig, from the settings text beside its rooms. A
     // room can be tried on its own with `OPENHERO_LIGHT_PROFILE`.
     let profile = std::env::var("OPENHERO_LIGHT_PROFILE").ok();
-    let lighting = match swtor_world::lighting::of_area(&install, &id, profile.as_deref()) {
+    let override_arrival = area
+        .arrival()
+        .and_then(|path| path.points.first())
+        .map(|path| path.position);
+    let lighting = match swtor_world::lighting::of_area_from(
+        &parsed,
+        profile.as_deref(),
+        override_arrival,
+    ) {
         Ok(lighting) => {
             let line = lighting_line(&lighting);
             // The log is drawn on screen, and a still run has no one to read
@@ -1877,13 +1911,7 @@ fn load_area_play(
     };
     // The lights the rooms place, the ramp the room is shaded by, and the
     // cubemap it reflects. Each one is named by the profile the room reads.
-    let lamps = match swtor_world::lighting::lamps(&install, &id) {
-        Ok(lamps) => lamps,
-        Err(error) => {
-            game.log.push(format!("lamps: {error}"));
-            vec![]
-        }
-    };
+    let lamps = swtor_world::lighting::lamps_from(&parsed);
     // Preload room zones, colour cubes, cubemaps, ramps and sky anchors so
     // walking between rooms transitions lighting smoothly without hitching.
     let mut env_cache: std::collections::HashMap<String, Option<(Handle<Image>, f32)>> =
@@ -1901,7 +1929,7 @@ fn load_area_play(
         if let Some(cached) = env_cache.get(&key) {
             return cached.clone();
         }
-        let loaded = match swtor_world::lighting::environment_faces(&install, name) {
+        let loaded = match swtor_world::lighting::environment_faces(&*install, name) {
             Ok((size, faces)) => {
                 let mean = mean_radiance(size, &faces);
                 if announce {
@@ -1931,7 +1959,7 @@ fn load_area_play(
         if let Some(cached) = lut_cache.get(&key) {
             return cached.clone();
         }
-        let loaded = match swtor_world::lighting::color_cube(&install, name) {
+        let loaded = match swtor_world::lighting::color_cube(&*install, name) {
             Ok((size, rgba)) => {
                 if announce {
                     let line = format!("color cube: {name} ({size}x{size}x{size})");
@@ -1955,7 +1983,7 @@ fn load_area_play(
         if let Some(cached) = ramp_cache.get(&key) {
             return cached.clone();
         }
-        let loaded = match swtor_world::lighting::ramp(&install, name) {
+        let loaded = match swtor_world::lighting::ramp(&*install, name) {
             Ok(ramp) => Some(ramp),
             Err(error) => {
                 if announce {
@@ -1986,7 +2014,7 @@ fn load_area_play(
     let raw_zones = if profile.is_some() {
         vec![]
     } else {
-        swtor_world::lighting::room_zones(&install, &id).unwrap_or_default()
+        swtor_world::lighting::room_zones_from(&parsed).unwrap_or_default()
     };
     let mut sky_anchors: std::collections::HashMap<String, Vec3> = Default::default();
     let mut register_sky = |name: &str| {
@@ -1994,7 +2022,7 @@ fn load_area_play(
         if sky_anchors.contains_key(&lower) {
             return;
         }
-        if let Some(anchor) = swtor_world::lighting::sky_anchor(&install, &id, name) {
+        if let Some(anchor) = swtor_world::lighting::sky_anchor_from(&parsed, name) {
             sky_anchors.insert(lower, Vec3::from(anchor));
         }
     };
@@ -2075,6 +2103,11 @@ fn load_area_play(
         println!("{line}");
         game.log.push(line);
     }
+    info!(
+        "perf: load_area_play({id}) took {:.1} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    commands.insert_resource(ParsedAreaCache(parsed));
     commands.insert_resource(AreaPlay { id, area });
     if let Some(lighting) = lighting {
         commands.insert_resource(AreaLighting {
@@ -2121,18 +2154,15 @@ struct Picking;
 /// any map the install holds can be tried without knowing its folder id. The
 /// list is `data/areas.txt`, each id checked against the install, with the
 /// practice arena as its first entry.
-fn open_picker(commands: &mut Commands, g: &mut Game) {
-    let Some(root) = tor_vfs::Install::find() else {
+fn open_picker(
+    commands: &mut Commands,
+    shared_install: Option<&viewer::SharedInstall>,
+    g: &mut Game,
+) {
+    let Some(install) = open_or_shared_install(commands, shared_install) else {
         g.log
             .push("picker: no game install found; using the practice arena".into());
         return;
-    };
-    let install = match tor_vfs::Install::open(&root) {
-        Ok(install) => install,
-        Err(error) => {
-            g.log.push(format!("picker: {error}"));
-            return;
-        }
     };
     let path = swtor_world::arealist::path();
     let listed = match swtor_world::arealist::listed(&path) {
@@ -2208,13 +2238,14 @@ fn start_choice() -> Option<AreaChoice> {
 /// Opens the area picker, or starts loading what the run asked for.
 fn choose_start(
     mut commands: Commands,
+    shared_install: Option<Res<viewer::SharedInstall>>,
     mut game: ResMut<Game>,
     drawn: Res<viewer::drawn::DrawnFrames>,
 ) {
     match start_choice() {
         Some(choice) => begin_load(&mut commands, &drawn, choice, None),
         None => {
-            open_picker(&mut commands, &mut game);
+            open_picker(&mut commands, shared_install.as_deref(), &mut game);
             commands.insert_resource(Picking);
         }
     }
@@ -2426,6 +2457,9 @@ fn reveal_area(
 #[allow(clippy::too_many_arguments)]
 fn show_area(
     mut commands: Commands,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
+    parsed_area: Option<Res<ParsedAreaCache>>,
     mut game: ResMut<Game>,
     area_play: Option<Res<AreaPlay>>,
     area_lighting: Option<Res<AreaLighting>>,
@@ -2435,30 +2469,39 @@ fn show_area(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
+    let show_started = std::time::Instant::now();
     let Some(area_play) = area_play else {
         return;
     };
     let id = area_play.id.clone();
-    let Some(root) = tor_vfs::Install::find() else {
+    let Some(install) = open_or_shared_install(&mut commands, shared_install.as_deref()) else {
         game.log
             .push("area: no game install found; set OPENHERO_GAME_DIR".into());
         return;
     };
-    let install = match tor_vfs::Install::open(&root) {
-        Ok(i) => i,
-        Err(e) => {
-            game.log.push(format!("area: {e}"));
-            return;
-        }
+    let models_started = std::time::Instant::now();
+    let area_models_result = if let Some(parsed) = parsed_area.as_deref()
+        && parsed.0.area_id == id
+    {
+        swtor_world::areas::area_models_from(&install, &parsed.0)
+    } else {
+        viewer::model::area_models(&install, &id)
     };
-    match viewer::model::area_models(&install, &id) {
+    let models_ms = models_started.elapsed().as_secs_f64() * 1000.0;
+    match area_models_result {
         Err(e) => game.log.push(format!("area {id}: {e}")),
         Ok((area, mut placed, problems)) => {
             // The record catalog and the spawner list, read once: the
             // placeables' models join the room models below, and the
             // spawner pass further down uses both again.
-            let catalog = viewer::talk::PrototypeCatalog::new(&install);
-            let spawner_list = viewer::model::area_spawners(&install, &id);
+            let catalog = build_or_shared_catalog(&mut commands, shared_catalog.as_deref(), &install);
+            let spawner_list = if let Some(parsed) = parsed_area.as_deref()
+                && parsed.0.area_id == id
+            {
+                Ok(swtor_world::spawners::area_spawners_from(&parsed.0).1)
+            } else {
+                viewer::model::area_spawners(&install, &id)
+            };
             if let Ok(spawners) = &spawner_list {
                 let source = swtor_world::catalog::InstallSource {
                     catalog: &catalog,
@@ -2486,28 +2529,18 @@ fn show_area(
                 .as_ref()
                 .and_then(|l| l.lighting.skyscene_room.as_deref())
                 .map(str::to_ascii_lowercase);
+            let coll_started = std::time::Instant::now();
             // Exclude skybox rooms from walkable collision geometry.
             let walkable: Vec<&viewer::model::Placed> = placed
                 .iter()
                 .filter(|p| !sky_anchors.contains_key(&p.room.to_ascii_lowercase()))
                 .filter(|p| swtor_world::placeables::blocks_walking(p))
                 .collect();
-            // What the player walks on; `tor walk` walks the same geometry.
-            let walkable_owned: Vec<viewer::model::Placed> = walkable
-                .into_iter()
-                .map(|p| viewer::model::Placed {
-                    room: p.room.clone(),
-                    path: p.path.clone(),
-                    position: p.position,
-                    scale: p.scale,
-                    rotation: p.rotation,
-                    model: p.model.clone(),
-                })
-                .collect();
             let mut walk = Walk {
-                collision: viewer::collision::Collision::from_placed(&walkable_owned),
+                collision: viewer::collision::Collision::from_placed_refs(&walkable),
                 ..Default::default()
             };
+            let coll_ms = coll_started.elapsed().as_secs_f64() * 1000.0;
             let mut arrival_at = None;
             if let Some(point) = area_play.area.arrival().and_then(|p| p.points.first()) {
                 let at = Vec3::from(point.position) * viewer::model::GR2_TO_METRES;
@@ -2529,7 +2562,8 @@ fn show_area(
             // The parts of every placement, decided once in the shared crate:
             // the viewer draws them, `tor occlusion` tests the same boxes, so
             // the report and the run agree part for part.
-            let parts = viewer::model::placed_parts(&install, &placed);
+            let parts_started = std::time::Instant::now();
+            let parts = viewer::model::placed_parts(&*install, &placed);
             let (total, mut solids) = (parts.len(), 0);
             let occlusion = viewer::occlusion_enabled();
             let draw_distance = viewer::draw_distance();
@@ -2537,20 +2571,71 @@ fn show_area(
             let decode_budget = viewer::decode_budget();
             let manage_props = occlusion || draw_distance > 0.0 || prop_budget > 0;
             let defer_materials = occlusion || (manage_props && total > 2000);
-            let mut handles: std::collections::HashMap<
-                *const fmt_swtor::gr2::Model,
-                Vec<Handle<Mesh>>,
-            > = Default::default();
+            // Build Bevy submeshes (including MikkTSpace tangents) in parallel
+            // across unique `.gr2` models before inserting into `Assets<Mesh>`.
+            let mesh_started = std::time::Instant::now();
+            let mut unique_models: Vec<&fmt_swtor::gr2::Model> = Vec::new();
+            let mut model_index: std::collections::HashMap<*const fmt_swtor::gr2::Model, usize> =
+                Default::default();
+            for part in &parts {
+                let model = &placed[part.placement].model;
+                let ptr = std::rc::Rc::as_ptr(model);
+                model_index.entry(ptr).or_insert_with(|| {
+                    let idx = unique_models.len();
+                    unique_models.push(&**model);
+                    idx
+                });
+            }
+            let n_models = unique_models.len();
+            let workers = std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(4)
+                .min(n_models.max(1));
+            let built_submeshes: Vec<Vec<viewer::model::ModelMesh>> =
+                if workers <= 1 || n_models <= 4 {
+                    unique_models
+                        .iter()
+                        .map(|m| viewer::model::submeshes(m))
+                        .collect()
+                } else {
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let mut slots: Vec<Option<Vec<viewer::model::ModelMesh>>> =
+                        (0..n_models).map(|_| None).collect();
+                    let per_worker = std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(workers);
+                        for _ in 0..workers {
+                            handles.push(scope.spawn(|| {
+                                let mut out = Vec::new();
+                                loop {
+                                    let i =
+                                        next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if i >= n_models {
+                                        break;
+                                    }
+                                    out.push((i, viewer::model::submeshes(unique_models[i])));
+                                }
+                                out
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .flat_map(|h| h.join().unwrap_or_default())
+                            .collect::<Vec<_>>()
+                    });
+                    for (i, sub) in per_worker {
+                        slots[i] = Some(sub);
+                    }
+                    slots.into_iter().map(|s| s.expect("submeshes")).collect()
+                };
+            let handles_by_model: Vec<Vec<Handle<Mesh>>> = built_submeshes
+                .into_iter()
+                .map(|sub| sub.into_iter().map(|drawn| meshes.add(drawn.mesh)).collect())
+                .collect();
+            let mesh_ms = mesh_started.elapsed().as_secs_f64() * 1000.0;
+            let parts_ms = parts_started.elapsed().as_secs_f64() * 1000.0 - mesh_ms;
             for part in &parts {
                 let placement = &placed[part.placement];
-                let hs = handles
-                    .entry(std::rc::Rc::as_ptr(&placement.model))
-                    .or_insert_with(|| {
-                        viewer::model::submeshes(&placement.model)
-                            .into_iter()
-                            .map(|drawn| meshes.add(drawn.mesh))
-                            .collect()
-                    });
+                let hs = &handles_by_model[model_index[&std::rc::Rc::as_ptr(&placement.model)]];
                 let room_lower = placement.room.to_ascii_lowercase();
                 if let Some(&anchor) = sky_anchors.get(&room_lower) {
                     let material = part
@@ -3026,6 +3111,16 @@ fn show_area(
                 }
                 Err(e) => game.log.push(format!("area {id}: stages: {e}")),
             }
+            info!(
+                "perf: show_area({id}) total {:.1} ms (models {:.1} ms, collision {:.1} ms, parts {:.1} ms, meshes+tangents {:.1} ms, {} unique models, {} parts)",
+                show_started.elapsed().as_secs_f64() * 1000.0,
+                models_ms,
+                coll_ms,
+                parts_ms,
+                mesh_ms,
+                n_models,
+                total
+            );
             commands.insert_resource(walk);
             commands.insert_resource(AreaMaterials {
                 install,
@@ -3057,6 +3152,7 @@ fn show_area(
 /// could not have covered. The first sight of a prop reads and decodes its
 /// maps then, which is a hitch the other way round pays for every room in
 /// the area whether the player walks into it or not.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn occlude(
     mut commands: Commands,
     mut game: ResMut<Game>,
@@ -3066,6 +3162,12 @@ fn occlude(
     camera: Query<(&Transform, &Projection), With<MainCamera>>,
     mut props: Query<(Entity, &AreaProp, &mut Visibility, Option<&Reveal>)>,
     mut keep: Local<Vec<bool>>,
+    mut boxes: Local<Vec<Box3>>,
+    mut occluder_boxes: Local<Vec<(Box3, Option<Occluder>)>>,
+    mut to_reveal: Local<Vec<(Entity, f32)>>,
+    mut last_view: Local<Option<([f32; 3], [f32; 4], f32, f32, usize)>>,
+    mut had_pending_reveals: Local<bool>,
+    mut last_occluder_count: Local<usize>,
 ) {
     let started = std::time::Instant::now();
     let (Ok((transform, projection)), Some(area)) = (camera.single(), area.as_mut()) else {
@@ -3079,6 +3181,26 @@ fn occlude(
     };
     let eye = transform.translation.to_array();
     let rotation = transform.rotation;
+    let prop_count = props.iter().len();
+    let view_key = (
+        eye,
+        rotation.to_array(),
+        perspective.fov,
+        perspective.aspect_ratio,
+        prop_count,
+    );
+    let camera_unchanged = last_view.is_some_and(|prev| {
+        prev.4 == view_key.4
+            && prev.2 == view_key.2
+            && prev.3 == view_key.3
+            && (Vec3::from_array(prev.0) - transform.translation).length_squared() < 1e-6
+            && Vec4::from_array(prev.1).dot(Vec4::from_array(view_key.1)).abs() > 0.999999
+    });
+    if camera_unchanged && !*had_pending_reveals {
+        return;
+    }
+    *last_view = Some(view_key);
+
     let view = View {
         eye,
         right: (rotation * Vec3::X).to_array(),
@@ -3087,31 +3209,92 @@ fn occlude(
         fov_y: perspective.fov.to_degrees(),
         aspect: perspective.aspect_ratio,
     };
-    let boxes: Vec<Box3> = props.iter().map(|(_, prop, _, _)| prop.bounds).collect();
-    PropBudget {
-        draw_distance: area.draw_distance,
-        max_visible: area.prop_budget,
-    }
-    .select(eye, &boxes, &mut keep);
 
-    let mut grid = area.enabled.then(|| {
-        let mut g = Occlusion::new(view, swtor_world::occlusion::COLUMNS);
-        // Only a prop covering a good part of the frame can hide anything worth
-        // the work, and only the biggest of those are rastered. `tor occlusion`
-        // chooses with the same function, so it names the same structures.
-        let occluder_boxes: Vec<(Box3, Option<Occluder>)> = props
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| keep[*i])
-            .map(|(_, (_, prop, _, _))| (prop.bounds, prop.occluder))
-            .collect();
-        for at in swtor_world::occlusion::occluders_in_frame(&view, &occluder_boxes) {
-            if let Some(occluder) = occluder_boxes[at].1 {
-                g.add(&occluder);
+    to_reveal.clear();
+    let (mut hidden, mut in_view, mut away) = (0, 0, 0);
+    let occluder_count;
+
+    if camera_unchanged {
+        occluder_count = *last_occluder_count;
+        for (entity, prop, visibility, reveal) in &props {
+            match *visibility {
+                Visibility::Hidden => hidden += 1,
+                _ => {
+                    in_view += 1;
+                    if reveal.is_some() {
+                        to_reveal.push((entity, prop.bounds.distance_sq(eye)));
+                    }
+                }
             }
         }
-        g
-    });
+    } else {
+        boxes.clear();
+        boxes.extend(props.iter().map(|(_, prop, _, _)| prop.bounds));
+        PropBudget {
+            draw_distance: area.draw_distance,
+            max_visible: area.prop_budget,
+        }
+        .select(eye, &boxes, &mut keep);
+
+        let mut grid = area.enabled.then(|| {
+            let mut g = Occlusion::new(view, swtor_world::occlusion::COLUMNS);
+            // Only a prop covering a good part of the frame can hide anything worth
+            // the work, and only the biggest of those are rastered. `tor occlusion`
+            // chooses with the same function, so it names the same structures.
+            occluder_boxes.clear();
+            occluder_boxes.extend(
+                props
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| keep[*i])
+                    .map(|(_, (_, prop, _, _))| (prop.bounds, prop.occluder)),
+            );
+            for at in swtor_world::occlusion::occluders_in_frame(&view, &occluder_boxes) {
+                if let Some(occluder) = occluder_boxes[at].1 {
+                    g.add(&occluder);
+                }
+            }
+            g
+        });
+        occluder_count = grid.as_ref().map_or(0, |g| g.occluders());
+        *last_occluder_count = occluder_count;
+
+        for (idx, (entity, prop, mut visibility, reveal)) in props.iter_mut().enumerate() {
+            if !keep[idx] {
+                hidden += 1;
+                if *visibility != Visibility::Hidden {
+                    *visibility = Visibility::Hidden;
+                }
+                continue;
+            }
+            let sight = grid
+                .as_mut()
+                .map_or(Sight::Visible, |g| g.sight(&prop.bounds));
+            match sight {
+                Sight::Hidden => {
+                    hidden += 1;
+                    if *visibility != Visibility::Hidden {
+                        *visibility = Visibility::Hidden;
+                    }
+                }
+                Sight::Visible => {
+                    in_view += 1;
+                    if *visibility != Visibility::Inherited {
+                        *visibility = Visibility::Inherited;
+                    }
+                    if reveal.is_some() {
+                        to_reveal.push((entity, prop.bounds.distance_sq(eye)));
+                    }
+                }
+                Sight::OutOfFrame => {
+                    away += 1;
+                    if *visibility != Visibility::Inherited {
+                        *visibility = Visibility::Inherited;
+                    }
+                }
+            }
+        }
+    }
 
     let AreaMaterials {
         install,
@@ -3124,43 +3307,22 @@ fn occlude(
         last_report,
         ..
     } = &mut **area;
-    let mut to_reveal: Vec<(Entity, f32, String)> = Vec::new();
-    let (mut hidden, mut in_view, mut away) = (0, 0, 0);
-    for (idx, (entity, prop, mut visibility, reveal)) in props.iter_mut().enumerate() {
-        if !keep[idx] {
-            hidden += 1;
-            *visibility = Visibility::Hidden;
-            continue;
-        }
-        let sight = grid
-            .as_mut()
-            .map_or(Sight::Visible, |g| g.sight(&prop.bounds));
-        match sight {
-            Sight::Hidden => {
-                hidden += 1;
-                *visibility = Visibility::Hidden;
-            }
-            Sight::Visible => {
-                in_view += 1;
-                *visibility = Visibility::Inherited;
-                if let Some(Reveal(name)) = reveal {
-                    to_reveal.push((entity, prop.bounds.distance_sq(eye), name.clone()));
-                }
-            }
-            Sight::OutOfFrame => {
-                away += 1;
-                *visibility = Visibility::Inherited;
-            }
-        }
-    }
-    if *decode_budget > 0 && to_reveal.len() > *decode_budget {
+    let remaining_after_budget = *decode_budget > 0 && to_reveal.len() > *decode_budget;
+    if remaining_after_budget {
         to_reveal.select_nth_unstable_by(*decode_budget - 1, |a, b| a.1.total_cmp(&b.1));
         to_reveal.truncate(*decode_budget);
     }
+    *had_pending_reveals = remaining_after_budget;
     let mut decoded = false;
     let mut decoding = std::time::Duration::ZERO;
     let mut decoded_maps = 0;
-    for (entity, _, name) in to_reveal {
+    const FRAME_DECODE_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+    for idx in 0..to_reveal.len() {
+        let entity = to_reveal[idx].0;
+        let Ok((_, _, _, Some(Reveal(name)))) = props.get(entity) else {
+            continue;
+        };
+        let name = name.clone();
         let before = library.textures_read();
         let look = std::time::Instant::now();
         if let Some(material) = library.named(install, &name, &mut materials, &mut images) {
@@ -3170,6 +3332,10 @@ fn occlude(
         decoded_maps += library.textures_read() - before;
         commands.entity(entity).remove::<Reveal>();
         decoded = true;
+        if decoding >= FRAME_DECODE_BUDGET && idx + 1 < to_reveal.len() {
+            *had_pending_reveals = true;
+            break;
+        }
     }
     if decoded && library.textures_read() != *reported {
         *reported = library.textures_read();
@@ -3192,7 +3358,6 @@ fn occlude(
         {
             *counts = now;
             *last_report = started;
-            let occluder_count = grid.as_ref().map_or(0, |g| g.occluders());
             log_line(
                 &mut game,
                 "occlusion: ",
@@ -3357,8 +3522,10 @@ fn spawn_placeable_marker(
 fn setup_base(
     tune: Res<Tuned<Lighting>>,
     mut commands: Commands,
+    shared_install: Option<Res<viewer::SharedInstall>>,
     mut images: ResMut<Assets<Image>>,
 ) {
+    let started = std::time::Instant::now();
     commands.spawn((
         Camera3d::default(),
         // The pass judges props from `play`'s frame, and `tor occlusion`
@@ -3396,7 +3563,12 @@ fn setup_base(
         Transform::from_xyz(0.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
         MainCamera,
     ));
-    let art = hud::uiart::load(&mut images);
+    let install = open_or_shared_install(&mut commands, shared_install.as_deref());
+    let art = hud::uiart::load_with_install(install.as_deref(), &mut images);
+    info!(
+        "perf: setup_base (uiart) took {:.1} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
     if art.is_empty() {
         eprintln!("hud: the game's interface pictures were not read; drawing the flat panels");
     } else {
@@ -5284,11 +5456,14 @@ fn sync(
         // dressed body stays on show while dead, so its death clip and pose
         // can be seen; the shapes vanish as before.
         let shown = u.alive() || skinned.is_some();
-        *vis = if shown && !(u.id == PLAYER && first_person) {
+        let wanted_vis = if shown && !(u.id == PLAYER && first_person) {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         };
+        if *vis != wanted_vis {
+            *vis = wanted_vis;
+        }
     }
     let mut fov = 0.0;
     if let Some(screen) = creating.as_deref() {
@@ -5323,9 +5498,15 @@ fn sync(
         match target {
             Some(u) => {
                 t.translation = to_bevy(u.position) + Vec3::Y * 0.03;
-                *vis = Visibility::Visible;
+                if *vis != Visibility::Visible {
+                    *vis = Visibility::Visible;
+                }
             }
-            None => *vis = Visibility::Hidden,
+            None => {
+                if *vis != Visibility::Hidden {
+                    *vis = Visibility::Hidden;
+                }
+            }
         }
     }
     let placeable_vis = if g.talk.is_some() {
