@@ -455,12 +455,10 @@ pub fn outfit_assets(
             dyes.get(&part.slot).copied()
         };
         let eye_dye = dyes.get("eyes").copied();
-        let part_skin = if is_hair_slot {
-            // The hair colour paints the hair and facial hair maps the way skin paints a head's.
-            dyes.get("hair").map(|dye| dye.0)
-        } else {
-            skin.filter(|_| SKIN_SLOTS.contains(&part.slot.as_str()))
-        };
+        let part_hair = is_hair_slot.then(|| dyes.get("hair").map(|dye| dye.0)).flatten();
+        let part_skin = skin.filter(|_| {
+            SKIN_SLOTS.contains(&part.slot.as_str()) || part.slot == "hair"
+        });
         let mut pieces = Vec::with_capacity(shapes.len());
         for shape in shapes {
             // A model's groups do not all draw alike: a head's eyeballs are
@@ -490,6 +488,7 @@ pub fn outfit_assets(
                         viewer::materials::Dress {
                             dye,
                             skin: skin_here,
+                            hair: part_hair,
                             face: face_here,
                         },
                         materials,

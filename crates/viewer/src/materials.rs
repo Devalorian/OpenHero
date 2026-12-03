@@ -111,6 +111,7 @@ pub struct Library {
 pub struct Dress<'a> {
     pub dye: Option<Dye>,
     pub skin: Option<[u8; 3]>,
+    pub hair: Option<[u8; 3]>,
     pub face: Option<&'a FaceLayers>,
 }
 
@@ -179,6 +180,7 @@ impl Library {
             Dress {
                 dye: None,
                 skin: None,
+                hair: None,
                 face: None,
             },
             materials,
@@ -195,11 +197,16 @@ impl Library {
         materials: &mut Assets<StandardMaterial>,
         images: &mut Assets<Image>,
     ) -> Option<Handle<StandardMaterial>> {
-        let Dress { dye, skin, face } = dress;
+        let Dress {
+            dye,
+            skin,
+            hair,
+            face,
+        } = dress;
         let face = face.filter(|face| !face.is_empty());
         let track = self.track_upscale && max_side == HEAD_MAX_SIDE;
         let key = format!(
-            "{max_side}:{}:{dye:?}:{skin:?}:{face:?}",
+            "{max_side}:{}:{dye:?}:{skin:?}:{hair:?}:{face:?}",
             path.to_ascii_lowercase()
         );
         if let Some(cached) = self.materials.get(&key) {
@@ -250,8 +257,7 @@ impl Library {
                 fog_enabled: !resolved.skydome,
                 ..default()
             };
-            let is_hair = resolved.shader == swtor_world::materials::ShaderKind::Hair
-                || path.to_ascii_lowercase().contains("/hair_");
+            let is_hair = resolved.shader == swtor_world::materials::ShaderKind::Hair;
             let is_skin = resolved.shader == swtor_world::materials::ShaderKind::Skin;
             let is_eye = resolved.shader == swtor_world::materials::ShaderKind::Eye;
             let mut pair = UpscalePair {
@@ -261,38 +267,46 @@ impl Library {
                 normal_2x: None,
             };
             if let Some(diffuse) = &resolved.diffuse {
-                let handle = match skin {
-                    // A head's colour map is painted in one neutral tone and
-                    // the game paints the character's skin over it.
-                    Some(colour) if is_hair => {
-                        let tinted = swtor_world::materials::tinted_hair(diffuse, colour);
-                        image(&tinted, images, false)
-                    }
-                    Some(colour) => {
-                        let mut tinted = swtor_world::materials::tinted_skin(diffuse, colour);
-                        // A face's complexion, scar and makeup are painted
-                        // over its skin: eyebrows, blush, eyeshadow, lips and
-                        // the shading in a scar's grooves.
-                        if let Some(face) = face {
-                            let mut layer = |path: &Option<String>| {
-                                path.as_deref()
-                                    .and_then(|path| self.inner.texture(install, path, max_side))
-                            };
-                            let complexion = layer(&face.complexion);
-                            let scar = layer(&face.scar);
-                            let facepaint = layer(&face.facepaint);
-                            tinted = swtor_world::materials::painted_face(
-                                &tinted,
-                                complexion.as_deref(),
-                                scar.as_deref(),
-                                facepaint.as_deref(),
-                            );
+                let handle = if is_hair {
+                    match hair {
+                        Some(colour) => {
+                            let tinted = swtor_world::materials::tinted_hair(diffuse, colour);
+                            image(&tinted, images, false)
                         }
-                        // `SkinPlugin` / `skin.wgsl` applies wrapped subsurface scattering
-                        // instead of a flat emissive lift so shadow contrast stays intact.
-                        image(&tinted, images, false)
+                        None => self.image(diffuse, images, false),
                     }
-                    None => self.image(diffuse, images, false),
+                } else if is_skin {
+                    match skin {
+                        // A head's colour map is painted in one neutral tone and
+                        // the game paints the character's skin over it.
+                        Some(colour) => {
+                            let mut tinted = swtor_world::materials::tinted_skin(diffuse, colour);
+                            // A face's complexion, scar and makeup are painted
+                            // over its skin: eyebrows, blush, eyeshadow, lips and
+                            // the shading in a scar's grooves.
+                            if let Some(face) = face {
+                                let mut layer = |path: &Option<String>| {
+                                    path.as_deref()
+                                        .and_then(|path| self.inner.texture(install, path, max_side))
+                                };
+                                let complexion = layer(&face.complexion);
+                                let scar = layer(&face.scar);
+                                let facepaint = layer(&face.facepaint);
+                                tinted = swtor_world::materials::painted_face(
+                                    &tinted,
+                                    complexion.as_deref(),
+                                    scar.as_deref(),
+                                    facepaint.as_deref(),
+                                );
+                            }
+                            // `SkinPlugin` / `skin.wgsl` applies wrapped subsurface scattering
+                            // instead of a flat emissive lift so shadow contrast stays intact.
+                            image(&tinted, images, false)
+                        }
+                        None => self.image(diffuse, images, false),
+                    }
+                } else {
+                    self.image(diffuse, images, false)
                 };
                 pair.base_1x = Some(handle.clone());
                 out.base_color_texture = Some(handle);
@@ -309,7 +323,7 @@ impl Library {
                 out.clearcoat_perceptual_roughness = 0.5;
                 out.reflectance = 0.35;
                 out.double_sided = true;
-            } else if is_skin || (skin.is_some() && !is_eye) {
+            } else if is_skin {
                 // Real skin has a lower dielectric F0 than plastic (~0.028)
                 // and a soft oil sheen that catches highlights on the nose
                 // bridge, cheekbones, brow ridges and lips.
@@ -377,7 +391,7 @@ impl Library {
                         rim_strength: resolved.character.rim_strength,
                     },
                 );
-            } else if is_skin || skin.is_some() {
+            } else if is_skin {
                 self.character_shaders.insert(
                     handle.id(),
                     CharacterShader::Skin {

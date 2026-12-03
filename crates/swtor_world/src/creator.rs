@@ -89,7 +89,7 @@ pub struct Species {
 /// The species the creator offers: SWTOR's playable species. Cyborgs are
 /// humans with implants, which are attachments this first creator does not
 /// offer yet.
-pub const SPECIES: [Species; 11] = [
+pub const SPECIES: [Species; 12] = [
     Species {
         label: "Human",
         heads: &["human"],
@@ -144,6 +144,11 @@ pub const SPECIES: [Species; 11] = [
         label: "Nautolan",
         heads: &["nautolan", "pcnautolan"],
         races: &["pcnautolan", "nautolan"],
+    },
+    Species {
+        label: "Alien",
+        heads: &[],
+        races: &["alien"],
     },
 ];
 
@@ -209,6 +214,26 @@ impl Part {
             Part::Cybernetics => "Cybernetics",
             Part::FacePaint => "Face paint",
             Part::Scars => "Scars",
+        }
+    }
+
+    /// The name the screen shows for `species`, using species-appropriate
+    /// terms such as horns, headbands, jewelry, tattoos, or lekku patterns.
+    pub fn label_for(self, species: &Species) -> &'static str {
+        match (self, species.label) {
+            (Part::Hair, "Zabrak") => "Horns",
+            (Part::Hair, "Twi'lek") => "Headband",
+            (Part::Hair, "Togruta") => "Montrals",
+            (Part::FacialHair, "Togruta" | "Nautolan" | "Rattataki" | "Sith Pureblood") => {
+                "Jewelry"
+            }
+            (Part::FacialHair, "Miraluka") => "Mask",
+            (Part::FacePaint, "Togruta") => "Lekku pattern",
+            (Part::FacePaint, "Cathar") => "Fur pattern",
+            (Part::FacePaint, "Nautolan") => "Patterns",
+            (Part::FacePaint, "Twi'lek") => "Lekku / makeup",
+            (Part::FacePaint, "Zabrak" | "Mirialan" | "Rattataki") => "Tattoos",
+            _ => self.label(),
         }
     }
 
@@ -484,6 +509,42 @@ pub fn is_cybernetic(name: &str) -> bool {
         .any(|word| word.starts_with("cyber"))
 }
 
+fn is_alien_head(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("head_") else {
+        return false;
+    };
+    if is_hidden_asset(name) {
+        return false;
+    }
+    let is_playable = SPECIES.iter().any(|sp| {
+        sp.heads
+            .iter()
+            .any(|word| rest.strip_prefix(word).is_some_and(|r| r.starts_with('_')))
+    });
+    let is_bt_prefixed = BODY_TYPES
+        .iter()
+        .any(|bt| rest.strip_prefix(bt.code).is_some_and(|r| r.starts_with('_')));
+    !is_playable && !is_bt_prefixed
+}
+
+fn locate_for_asset(install: &tor_vfs::Install, path: &str, body_types: &[String]) -> bool {
+    if !path.contains("[bt]") && !path.contains("[gen]") {
+        return install.locate(path).is_some();
+    }
+    if body_types.is_empty() {
+        return BODY_TYPES.iter().any(|bt| {
+            install
+                .locate(&fmt_swtor::appearance::for_body_type(path, bt.code))
+                .is_some()
+        });
+    }
+    body_types.iter().any(|bt| {
+        install
+            .locate(&fmt_swtor::appearance::for_body_type(path, bt))
+            .is_some()
+    })
+}
+
 /// How many assets named for a species a list needs before the creator
 /// offers only those.
 const NAMED_ENOUGH: usize = 4;
@@ -691,13 +752,13 @@ impl Catalog {
                         let Some(mesh) = index.mesh(asset.id) else {
                             return false;
                         };
-                        if install.locate(&mesh).is_none() {
+                        if !locate_for_asset(install, &mesh, &asset.body_types) {
                             return false;
                         }
                         asset.materials.retain(|&mat_id| {
                             index
                                 .material(asset.id, Some(mat_id))
-                                .is_some_and(|mat| install.locate(&mat).is_some())
+                                .is_some_and(|mat| locate_for_asset(install, &mat, &asset.body_types))
                         });
                         !asset.materials.is_empty()
                     });
@@ -749,14 +810,22 @@ impl Catalog {
             picked
         };
         if part == Part::Head {
-            let heads = fitting(&|a| is_player_head(&a.name, species, body));
+            let heads = if species.label == "Alien" {
+                fitting(&|a| is_alien_head(&a.name))
+            } else {
+                fitting(&|a| is_player_head(&a.name, species, body))
+            };
             return (heads, true);
         }
         if part == Part::FacialHair && uses_human_base_head(species) {
-            let beards = fitting(&|a| a.names_species(species) || a.names_species(&SPECIES[0]));
+            let beards = fitting(&|a| {
+                a.names_species(species)
+                    || names_word(&a.name, species)
+                    || a.names_species(&SPECIES[0])
+            });
             return (beards, true);
         }
-        let own = fitting(&|a| a.names_species(species));
+        let own = fitting(&|a| a.names_species(species) || names_word(&a.name, species));
         // Tags are generous: a human's skin colour list is tagged for a
         // dozen species. When at least [`NAMED_ENOUGH`] of the tagged assets
         // are named for the species itself (`skincolor_human_…`), only those
@@ -1203,7 +1272,7 @@ impl Creator {
                         None => format!("none  ({} to choose from)", options.len()),
                     };
                     let any = if own { "" } else { "  (any species)" };
-                    format!("{:<14}< {shown} >{any}", part.label())
+                    format!("{:<14}< {shown} >{any}", part.label_for(self.species_now()))
                 }
                 Row::HeadVariant => {
                     let count = self.chosen(Part::Head).map_or(0, |a| a.materials.len());
@@ -1678,5 +1747,37 @@ mod tests {
         assert_eq!(rows[0].male, (11, None));
         assert_eq!(rows[0].female, (12, Some(3)));
         assert_eq!(rows[1].slot, "boot");
+    }
+
+    #[test]
+    fn alien_species_accepts_non_playable_heads_and_rejects_playable_and_npc() {
+        assert!(is_alien_head("head_duros_bmn_non_a01"));
+        assert!(is_alien_head("head_rakata_bma_non_a01"));
+        assert!(is_alien_head("head_rodian_bfa_non_a01"));
+        assert!(!is_alien_head("head_human_bmn_caucasian_a01"));
+        assert!(!is_alien_head("head_bfn_lana_a01"));
+        assert!(!is_alien_head("head_duros_bmn_npc01"));
+    }
+
+    #[test]
+    fn species_labels_and_untagged_name_matches_are_shown() {
+        let togruta = SPECIES.iter().find(|s| s.label == "Togruta").unwrap();
+        let zabrak = SPECIES.iter().find(|s| s.label == "Zabrak").unwrap();
+        let twilek = SPECIES.iter().find(|s| s.label == "Twi'lek").unwrap();
+        assert_eq!(Part::Hair.label_for(zabrak), "Horns");
+        assert_eq!(Part::FacePaint.label_for(zabrak), "Tattoos");
+        assert_eq!(Part::FacialHair.label_for(togruta), "Jewelry");
+        assert_eq!(Part::FacePaint.label_for(togruta), "Lekku pattern");
+        assert_eq!(Part::Hair.label_for(twilek), "Headband");
+
+        let hair = r#"<Assets>
+  <Asset><ID>99</ID><ArtName>hair_twilek_non_a09</ArtName><Bodytypes><Bodytype>bmn</Bodytype></Bodytypes></Asset>
+</Assets>"#;
+        let mut parts = vec![vec![]; PARTS.len()];
+        parts[Part::Hair.position()] = read_assets(hair).unwrap();
+        let catalog = Catalog { parts };
+        let (opts, own) = catalog.options(Part::Hair, "bmn", twilek);
+        assert!(own);
+        assert_eq!(opts.len(), 1);
     }
 }
