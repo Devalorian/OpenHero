@@ -46,6 +46,29 @@ over the view as well, in Ruffle, with every window where the game's GUI
 profile puts it. A model, an area or a clip from your install can still be
 shown on its own.
 
+### Data coverage
+
+The install holds 812,754 files, 726,494 game objects and 156,852 XML
+files. The audit in [`docs/DATA-STATUS.md`](docs/DATA-STATUS.md) counts what
+each reader takes and what the engine then does with it.
+
+| what was counted | share implemented |
+|---|---|
+| File formats, weighted by file count | 95% |
+| Game object kinds, by the fields each kind reads | 16% |
+| Game object fields, by field id | 4% |
+| XML items, by element and attribute | 33% |
+| Overall | 37% |
+
+The format figure is high because textures, models, clips and string tables
+hold most of the files, and the engine reads and draws all of them. The
+object and field figures are low because most records describe systems the
+engine has not built yet: items, conditions, crafting, achievements, phases,
+and the whole effect system. A format that is read but not used scores half,
+so the distance between the two rows is real work rather than a counting
+trick. Weighted by how much data each item carries, the same four rows give
+42%.
+
 ### Milestones
 
 The plan is fifteen vertical slices. Each one is a small piece of the real game
