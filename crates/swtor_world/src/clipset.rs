@@ -455,6 +455,39 @@ pub fn folder_clips(paths: &str, folder: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The clips a body holding `weapon` may defend with, best first, against
+/// an attack that played `attack` (the attacker's clip, when known).
+///
+/// A blade parries a melee blow (`cb_saber_parry_high_right_1`) and
+/// deflects a blaster bolt (`cb_saber_deflect_high_right_1`). Bare hands
+/// parry but cannot deflect, and a gun has no defence clip at all. The
+/// game's parries and deflects are named by direction: high, low, north,
+/// south, east and west. Some attacks are named by direction too
+/// (`cb_saber_attack_east_right`). Such an attack is met by the defence of
+/// the same direction, and any other attack by a high one. [verify] that
+/// the game pairs them this way; the names are the only evidence.
+pub fn defence_clips(weapon: Weapon, attack: Option<&str>, ranged: bool) -> Vec<String> {
+    let token = match weapon {
+        Weapon::Saber | Weapon::DualSaber | Weapon::Staff => weapon.token(),
+        Weapon::Unarmed if !ranged => weapon.token(),
+        _ => return Vec::new(),
+    };
+    let kind = if ranged { "deflect" } else { "parry" };
+    let mut out = Vec::new();
+    let direction = attack.and_then(|clip| {
+        ["north", "south", "east", "west"]
+            .into_iter()
+            .find(|d| clip.contains(&format!("_{d}_")))
+    });
+    if let Some(d) = direction {
+        out.push(format!("cb_{token}_{kind}_{d}_right"));
+        out.push(format!("cb_{token}_{kind}_{d}_right_1"));
+    }
+    out.push(format!("cb_{token}_{kind}_high_right_1"));
+    out.push(format!("cb_{token}_{kind}_low_right_1"));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,5 +598,27 @@ mod tests {
             folder_clips(paths, "humanoid/bmanew"),
             names(&["mv_walk_forward"])
         );
+    }
+
+    #[test]
+    fn a_blade_parries_blows_and_deflects_bolts() {
+        assert_eq!(
+            defence_clips(Weapon::Saber, Some("cb_saber_attack_right_3"), false)[0],
+            "cb_saber_parry_high_right_1"
+        );
+        assert_eq!(
+            defence_clips(Weapon::Staff, Some("cb_rifle_fire_2"), true)[0],
+            "cb_pole_deflect_high_right_1"
+        );
+        assert_eq!(
+            defence_clips(Weapon::DualSaber, Some("cb_saber_attack_east_right"), false)[0],
+            "cb_2saber_parry_east_right"
+        );
+        assert_eq!(
+            defence_clips(Weapon::Unarmed, None, false)[0],
+            "cb_unarmed_parry_high_right_1"
+        );
+        assert!(defence_clips(Weapon::Unarmed, None, true).is_empty());
+        assert!(defence_clips(Weapon::Rifle, None, false).is_empty());
     }
 }

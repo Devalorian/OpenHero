@@ -2735,23 +2735,15 @@ pub fn animate_skinned_bodies(
     mut asks: ResMut<driven::Asks>,
     mut locked: ResMut<driven::PlayerLocked>,
     walk: Res<Walk>,
-    mut waiting: Local<Vec<(EntityId, driven::Ask, f32)>>,
+    mut pending: Local<driven::Pending>,
+    // Each attacker's weapon kind (whether it shoots) and the clip of its
+    // latest ability, which a defender's choice of defence reads.
+    mut attackers: Local<std::collections::HashMap<EntityId, (bool, Option<String>)>>,
     mut bolts: ResMut<driven::Bolts>,
 ) {
     // Asks that wait (a blow's reaction until the swing lands) count down
     // here, and the ones that are due go to their bodies this frame.
-    waiting.extend(std::mem::take(&mut asks.0));
-    let frame = time.delta_secs();
-    let mut asked: Vec<(EntityId, driven::Ask)> = Vec::new();
-    waiting.retain_mut(|(who, ask, wait)| {
-        *wait -= frame;
-        if *wait <= 0.0 {
-            asked.push((*who, *ask));
-            false
-        } else {
-            true
-        }
-    });
+    let asked = pending.due(std::mem::take(&mut asks.0), time.delta_secs());
     if bodies.is_empty() {
         return;
     }
@@ -2850,9 +2842,52 @@ pub fn animate_skinned_bodies(
             && !in_cutscene
         {
             let id = sim.map(|b| b.0);
-            for (who, ask) in &asked {
+            for (who, ask, lands_in) in &asked {
+                if Some(*who) == id
+                    && let driven::Ask::Defend { by } = ask
+                {
+                    let (ranged, attack) = attackers.get(by).cloned().unwrap_or((false, None));
+                    let lands_in = lands_in.unwrap_or(driven::HIT_DELAY);
+                    let chosen = d.defend(
+                        &mut bank,
+                        install,
+                        &body.set,
+                        lands_in,
+                        attack.as_deref(),
+                        ranged,
+                    );
+                    if std::env::var("OPENHERO_DRIVER_LOG").is_ok_and(|v| v == "1") {
+                        match chosen {
+                            Some((clip, after)) => eprintln!(
+                                "defend: #{} meets #{}'s {} with {clip}, starting in {after:.2} s; the blow lands in {lands_in:.2} s",
+                                who.0,
+                                by.0,
+                                attack.as_deref().unwrap_or("attack")
+                            ),
+                            None => eprintln!("defend: #{} has no defence clip", who.0),
+                        }
+                    }
+                    continue;
+                }
                 if Some(*who) == id {
                     d.ask(*ask, &mut bank, install, &body.set);
+                    if matches!(ask, driven::Ask::Ability(_)) {
+                        pending.strike(*who, d.strike);
+                        attackers.insert(*who, (driven::shoots(d.driver.weapon), d.ability_clip.clone()));
+                        if std::env::var("OPENHERO_DRIVER_LOG").is_ok_and(|v| v == "1") {
+                            let clip = d.ability_clip.as_deref().unwrap_or("no clip");
+                            match d.strike {
+                                Some(at) => {
+                                    eprintln!("strike: #{} {clip} lands its blow {at:.2} s in", who.0)
+                                }
+                                None => eprintln!(
+                                    "strike: #{} {clip} lands no blow; reactions wait {:.2} s",
+                                    who.0,
+                                    driven::HIT_DELAY
+                                ),
+                            }
+                        }
+                    }
                     // A gun's shot draws a bolt from the shooter's chest to
                     // the target's.
                     if matches!(ask, driven::Ask::Ability(_))
@@ -2872,7 +2907,20 @@ pub fn animate_skinned_bodies(
                         let from = feet(me) + Vec3::Y * 1.4;
                         let to = feet(them) + Vec3::Y * 1.2;
                         let start = from + (to - from).normalize_or_zero() * 0.6;
-                        bolts.0.push((body.muzzle, start, to));
+                        let fire = d.fire.unwrap_or(0.0);
+                        bolts.0.push((body.muzzle, start, to, fire));
+                        // A shot's blow lands when its bolt arrives, unless
+                        // its clip marks a blow of its own.
+                        if d.strike.is_none() {
+                            let arrives = fire + start.distance(to) / driven::BOLT_SPEED;
+                            pending.strike(*who, Some(arrives));
+                            if std::env::var("OPENHERO_DRIVER_LOG").is_ok_and(|v| v == "1") {
+                                eprintln!(
+                                    "strike: #{} fires {fire:.2} s in; the bolt arrives {arrives:.2} s in",
+                                    who.0
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -4199,6 +4247,7 @@ pub fn fly_bolts(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut look: Local<Option<(Handle<Mesh>, Handle<StandardMaterial>)>>,
+    mut waiting: Local<Vec<(Option<Entity>, Vec3, Vec3, f32)>>,
 ) {
     let (mesh, material) = look
         .get_or_insert_with(|| {
@@ -4213,7 +4262,20 @@ pub fn fly_bolts(
             )
         })
         .clone();
-    for (muzzle, fallback, to) in bolts.0.drain(..) {
+    // A bolt waits for its clip's shot before it leaves the muzzle.
+    waiting.extend(bolts.0.drain(..));
+    let frame = time.delta_secs();
+    let mut due = Vec::new();
+    waiting.retain_mut(|(muzzle, fallback, to, wait)| {
+        *wait -= frame;
+        if *wait <= 0.0 {
+            due.push((*muzzle, *fallback, *to));
+            false
+        } else {
+            true
+        }
+    });
+    for (muzzle, fallback, to) in due {
         // A gun's muzzle where its model marks one; else in front of the
         // shooter's chest.
         let from = muzzle

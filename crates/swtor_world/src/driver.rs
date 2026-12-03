@@ -90,6 +90,9 @@ pub struct ActionClip {
     /// A channel's clips: when the channel stops early, the parts still to
     /// come are dropped and the last one (the end) plays at once.
     pub channel: bool,
+    /// Where in the clip it starts, in seconds. A defence that starts late
+    /// skips its opening so its moment of contact still meets the blow.
+    pub start: f32,
 }
 
 impl ActionClip {
@@ -105,6 +108,7 @@ impl ActionClip {
             blend_out: None,
             then: Vec::new(),
             channel: false,
+            start: 0.0,
         }
     }
 }
@@ -128,6 +132,12 @@ pub enum Request {
     EnterCombat,
     /// The body puts its weapon away now.
     LeaveCombat,
+    /// The body defends against a blow by playing `clip` after `after`
+    /// seconds. The caller picks `after` so that the defence's own moment of
+    /// contact meets the attacker's blow. Like a hit reaction, a defence
+    /// never cuts off the body's own ability, and a knockdown, a death or a
+    /// revival drops a defence that has not started yet.
+    Defend { clip: ActionClip, after: f32 },
 }
 
 /// One clip a layer plays this frame.
@@ -183,7 +193,7 @@ impl Layer {
         Layer {
             clip: a.clip.clone(),
             length: a.length.max(0.001),
-            time: 0.0,
+            time: a.start.clamp(0.0, a.length.max(0.001)),
             looped: a.looped,
             locked: a.locked,
             blend_in: a.blend_in.unwrap_or(DEFAULT_BLEND_IN),
@@ -354,6 +364,8 @@ pub struct Driver {
     seed: u32,
     /// Seconds since the driver started.
     age: f32,
+    /// A defence waiting to start, with the seconds it still waits.
+    defence: Option<(f32, ActionClip)>,
 }
 
 impl Driver {
@@ -369,6 +381,7 @@ impl Driver {
             calm: 0.0,
             seed,
             age: 0.0,
+            defence: None,
         }
     }
 
@@ -428,7 +441,12 @@ impl Driver {
                     self.upper = Some(Layer::new(&a));
                 }
             }
+            Request::Defend { clip, after } => {
+                self.enter_combat(sets, lengths);
+                self.defence = Some((after.max(0.0), clip));
+            }
             Request::Die { on_back, clip } => {
+                self.defence = None;
                 let clip = clip.or_else(|| self.pick_death(sets, on_back));
                 self.dead = true;
                 self.upper = None;
@@ -445,6 +463,7 @@ impl Driver {
                 };
             }
             Request::KnockDown { on_back } => {
+                self.defence = None;
                 self.calm = 0.0;
                 let role = if on_back {
                     Role::GetUpFromBack
@@ -464,6 +483,7 @@ impl Driver {
                 }
             }
             Request::Revive => {
+                self.defence = None;
                 self.dead = false;
                 self.full = None;
                 self.upper = None;
@@ -514,11 +534,37 @@ impl Driver {
         self.stance = Stance::Normal;
     }
 
+    /// Counts a waiting defence down and starts it when it is due. A body
+    /// busy with its own ability, or with a full-body clip such as a
+    /// knockdown, lets the defence go.
+    fn step_defence(&mut self, dt: f32) {
+        let Some((left, _)) = self.defence.as_mut() else {
+            return;
+        };
+        *left -= dt;
+        if *left > 0.0 {
+            return;
+        }
+        let (_, clip) = self.defence.take().unwrap();
+        let busy = self.upper.as_ref().is_some_and(|l| l.leaving.is_none())
+            || self.full.as_ref().is_some_and(|l| l.leaving.is_none());
+        if !busy {
+            self.calm = 0.0;
+            self.upper = Some(Layer::new(&clip));
+        }
+    }
+
+    /// Whether a defence is waiting to start.
+    pub fn defence_waiting(&self) -> bool {
+        self.defence.is_some()
+    }
+
     /// Moves the driver on by `dt` seconds and returns the pose to draw.
     pub fn step(&mut self, dt: f32, motion: Motion, sets: &Sets, lengths: &dyn Lengths) -> Pose {
         let dt = dt.clamp(0.0, 0.25);
         self.age += dt;
         if !self.dead {
+            self.step_defence(dt);
             self.step_air(dt, motion, sets, lengths);
             self.step_turn(motion, sets, lengths);
             if matches!(self.stance, Stance::Combat(_)) {
@@ -703,6 +749,99 @@ impl Driver {
             a.blend_out = Some(0.25);
             self.turn = Some(Layer::new(&a));
         }
+    }
+}
+
+/// How long after the button press a blow lands, in seconds, when the
+/// attacker's clip does not say. That is the case for an attacker with no
+/// body that plays clips, such as a stand-in shape, and for a blow with no
+/// swing, such as damage over time.
+pub const HIT_DELAY: f32 = 0.3;
+
+/// How long an ask waits before its body gets it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Wait<K> {
+    /// A number of seconds. Zero is this frame.
+    Seconds(f32),
+    /// Until the blow of the attacker's clip lands. The target's reaction,
+    /// or its death, waits for the attack clip's `right_weapon_hit` event,
+    /// so it plays when the swing reaches it rather than as the swing
+    /// starts. When the attacker plays no clip with that event, the ask
+    /// waits [`HIT_DELAY`] instead.
+    Strike(K),
+    /// Until the attacker has started its clip, and no longer. The ask is
+    /// then due at once, with the seconds left before the attacker's blow
+    /// lands, so its body can time a defence to meet the blow.
+    Meet(K),
+}
+
+/// Asks waiting for their time, counted down a frame at a time.
+///
+/// An ask that waits for an attacker's blow is settled one frame after it
+/// arrives. By then the attacker's body has taken its ability ask and
+/// noted, through [`Pending::strike`], when its clip's blow lands.
+pub struct Pending<K, A> {
+    waiting: Vec<(K, A, Wait<K>, bool)>,
+    /// When the blow lands for each body that started an ability clip in
+    /// the last frame, in seconds from that clip's start.
+    strikes: std::collections::HashMap<K, Option<f32>>,
+}
+
+impl<K: Copy + Eq + std::hash::Hash, A: Copy> Default for Pending<K, A> {
+    fn default() -> Self {
+        Pending {
+            waiting: Vec::new(),
+            strikes: Default::default(),
+        }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash, A: Copy> Pending<K, A> {
+    /// Notes when the blow of the ability clip `who` just started lands.
+    pub fn strike(&mut self, who: K, at: Option<f32>) {
+        self.strikes.insert(who, at);
+    }
+
+    /// Takes in this frame's asks, counts every wait down by `frame`
+    /// seconds, and returns the asks that are due. An ask that waited with
+    /// [`Wait::Meet`] comes with the seconds left before the attacker's
+    /// blow lands; every other ask comes with `None`.
+    pub fn due(&mut self, new: Vec<(K, A, Wait<K>)>, frame: f32) -> Vec<(K, A, Option<f32>)> {
+        let mut asked = Vec::new();
+        // A blow's wait is settled once the attacker has had a frame to
+        // start its clip. The seconds count from the frame the clip started,
+        // so this frame's time comes off them.
+        let strikes = std::mem::take(&mut self.strikes);
+        let lands = |by: &K| strikes.get(by).copied().flatten().unwrap_or(HIT_DELAY);
+        self.waiting.retain_mut(|(who, ask, wait, seen)| match *wait {
+            Wait::Strike(by) if *seen => {
+                *wait = Wait::Seconds(lands(&by));
+                true
+            }
+            Wait::Meet(by) if *seen => {
+                asked.push((*who, *ask, Some((lands(&by) - frame).max(0.0))));
+                false
+            }
+            _ => true,
+        });
+        self.waiting
+            .extend(new.into_iter().map(|(who, ask, wait)| (who, ask, wait, false)));
+        self.waiting.retain_mut(|(who, ask, wait, seen)| match wait {
+            Wait::Strike(_) | Wait::Meet(_) => {
+                *seen = true;
+                true
+            }
+            Wait::Seconds(left) => {
+                *left -= frame;
+                if *left <= 0.0 {
+                    asked.push((*who, *ask, None));
+                    false
+                } else {
+                    true
+                }
+            }
+        });
+        asked
     }
 }
 
@@ -1047,5 +1186,96 @@ mod tests {
         assert_eq!(full.clip, "dg_getup_back_right_1");
         assert_eq!(full.weight, 1.0, "the get-up follows without a fade");
         assert!(run(&mut d, 1.5, Motion::default(), &s).full.is_none());
+    }
+
+    #[test]
+    fn a_reaction_waits_for_the_attackers_blow() {
+        let mut pending: Pending<u32, &str> = Pending::default();
+        // Frame 1: the hit arrives. The attacker, body 1, starts its swing
+        // this frame, and the swing's blow lands 0.27 s in.
+        assert!(pending.due(vec![(2, "hurt", Wait::Strike(1))], 0.016).is_empty());
+        pending.strike(1, Some(0.27));
+        // Frames 2 on: the reaction counts down from the frame the swing
+        // started, and is due once 0.27 s have passed.
+        let mut waited = 0.0;
+        let mut due = Vec::new();
+        while due.is_empty() && waited < 1.0 {
+            waited += 0.016;
+            due = pending.due(Vec::new(), 0.016);
+        }
+        assert_eq!(due, vec![(2, "hurt", None)]);
+        assert!((waited - 0.272f32).abs() < 0.02, "{waited}");
+    }
+
+    #[test]
+    fn a_blow_with_no_swing_waits_the_plain_delay() {
+        let mut pending: Pending<u32, &str> = Pending::default();
+        assert!(pending
+            .due(vec![(2, "hurt", Wait::Strike(9)), (3, "now", Wait::Seconds(0.0))], 0.016)
+            .contains(&(3, "now", None)));
+        let mut waited = 0.0;
+        let mut due = Vec::new();
+        while due.is_empty() && waited < 1.0 {
+            waited += 0.016;
+            due = pending.due(Vec::new(), 0.016);
+        }
+        assert_eq!(due, vec![(2, "hurt", None)]);
+        assert!((waited - HIT_DELAY).abs() < 0.02, "{waited}");
+        // A clip that lands no blow also leaves the plain delay.
+        pending.due(vec![(4, "hurt", Wait::Strike(5))], 0.016);
+        pending.strike(5, None);
+        let mut waited = 0.0;
+        let mut due = Vec::new();
+        while due.is_empty() && waited < 1.0 {
+            waited += 0.016;
+            due = pending.due(Vec::new(), 0.016);
+        }
+        assert!((waited - HIT_DELAY).abs() < 0.02, "{waited}");
+    }
+
+    #[test]
+    fn a_defence_learns_when_the_blow_lands() {
+        let mut pending: Pending<u32, &str> = Pending::default();
+        // Frame 1: the defended attack arrives, and the attacker starts a
+        // swing whose blow lands 0.27 s in.
+        assert!(pending.due(vec![(2, "defend", Wait::Meet(1))], 0.016).is_empty());
+        pending.strike(1, Some(0.27));
+        // Frame 2: the defence is due at once, with the time left.
+        let due = pending.due(Vec::new(), 0.016);
+        assert_eq!(due.len(), 1);
+        assert_eq!((due[0].0, due[0].1), (2, "defend"));
+        assert!((due[0].2.unwrap() - 0.254).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_defence_starts_after_its_wait_and_never_cuts_an_ability() {
+        let s = sets();
+        let mut d = settled(Weapon::Saber, &s);
+        d.request(Request::EnterCombat, &s, &lengths);
+        run(&mut d, 2.0, Motion::default(), &s);
+        let parry = ActionClip::once("cb_saber_parry_high_right_1", 1.0);
+        d.request(
+            Request::Defend {
+                clip: parry.clone(),
+                after: 0.2,
+            },
+            &s,
+            &lengths,
+        );
+        assert!(d.defence_waiting());
+        let early = run(&mut d, 0.1, Motion::default(), &s);
+        assert!(early.upper.is_none_or(|l| l.clip != "cb_saber_parry_high_right_1"));
+        let later = run(&mut d, 0.2, Motion::default(), &s);
+        assert_eq!(later.upper.unwrap().clip, "cb_saber_parry_high_right_1");
+        // A body in the middle of its own swing lets the defence go.
+        d.request(
+            Request::Action(ActionClip::once("cb_test_swing", 1.0)),
+            &s,
+            &lengths,
+        );
+        d.request(Request::Defend { clip: parry, after: 0.0 }, &s, &lengths);
+        let pose = run(&mut d, 0.1, Motion::default(), &s);
+        assert_eq!(pose.upper.unwrap().clip, "cb_test_swing");
+        assert!(!d.defence_waiting());
     }
 }
