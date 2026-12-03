@@ -79,16 +79,19 @@ crate::tunables! {
     pub struct Animation in "animation.txt" {
         /// How long a cutscene gesture or posture takes to blend in or out,
         /// in seconds.
-        gesture_crossfade: f32 = 0.4,
+        gesture_crossfade: f32 = 0.6,
         /// How long a finished gesture holds its last frame before it lets
         /// go, in seconds.
         gesture_hold: f32 = 1.0,
         /// How long a held gesture takes to fade back to the base pose, in
         /// seconds.
-        gesture_release: f32 = 0.7,
+        gesture_release: f32 = 1.2,
         /// How long the pose from before a camera cut takes to fade out, in
         /// seconds.
         pose_snapshot: f32 = 0.35,
+        /// Whether cutscene blends are eased (1) or change at a steady rate
+        /// (0). Eased blends start and end gently.
+        gesture_ease: f32 = 1.0,
         /// How far the player's chest turns toward a target before it stops,
         /// in degrees.
         aim_limit_degrees: f32 = 60.0,

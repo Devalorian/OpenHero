@@ -2823,10 +2823,18 @@ pub fn animate_skinned_bodies(
         let (gesture_places, gesture_world) =
             if body.cutscene_anim.is_active() || has_look_at || driving {
                 let mut base = pose_blended_local(&set, &weights, body.phase);
+                // Every cutscene weight changes at a steady rate. It is eased
+                // here, so a gesture or posture starts and ends its blend
+                // gently instead of pulling the body back into its idle.
+                let eased = viewer::tune::Animation::current().gesture_ease > 0.5;
+                let ease = |w: f32| {
+                    let w = w.clamp(0.0, 1.0);
+                    if eased { viewer::blend::smoothstep(w) } else { w }
+                };
                 // Layer any cutscene standing/sitting posture over the base in local bone space.
                 if let Some(posture) = &body.cutscene_anim.posture {
                     let p_local = sample_clip(&posture.clip, &posture.bone_map, posture.time);
-                    viewer::blend::blend_local_masked(&mut base, &p_local, posture.weight, None);
+                    viewer::blend::blend_local_masked(&mut base, &p_local, ease(posture.weight), None);
                 }
                 // Crossfade directly from outgoing gesture into incoming gesture
                 // in local bone space so consecutive gestures never snap through idle
@@ -2842,31 +2850,51 @@ pub fn animate_skinned_bodies(
                             viewer::blend::blend_local_masked(
                                 &mut combined,
                                 &inc_local,
-                                w_in / total,
+                                ease(w_in / total),
                                 None,
                             );
                             viewer::blend::blend_local_masked(
                                 &mut base,
                                 &combined,
-                                total.min(1.0),
+                                ease(total.min(1.0)),
                                 None,
                             );
                         }
                     }
                     (Some(out), None) => {
                         let out_local = sample_clip(&out.clip, &out.bone_map, out.time);
-                        viewer::blend::blend_local_masked(&mut base, &out_local, out.weight, None);
+                        viewer::blend::blend_local_masked(&mut base, &out_local, ease(out.weight), None);
                     }
                     (None, Some(inc)) => {
                         let inc_local = sample_clip(&inc.clip, &inc.bone_map, inc.time);
-                        viewer::blend::blend_local_masked(&mut base, &inc_local, inc.weight, None);
+                        viewer::blend::blend_local_masked(&mut base, &inc_local, ease(inc.weight), None);
                     }
                     (None, None) => {}
                 }
                 if driving && let (Some(d), Some(install)) = (driven.as_deref_mut(), install) {
                     d.apply(&mut base, &mut bank, install, &set);
                 }
+                // `OPENHERO_POSE_LOG=1` logs, for each conversation body,
+                // the largest turn any bone makes in one frame, in degrees.
+                // A snap back to the idle shows as a spike.
+                let pose_log = std::env::var("OPENHERO_POSE_LOG").is_ok_and(|v| v == "1");
+                let before = if pose_log { body.cutscene_anim.last_pose.clone() } else { None };
                 body.cutscene_anim.finish_pose(&mut base);
+                if let (Some(last), Some(now)) = (&before, &body.cutscene_anim.last_pose)
+                    && last.len() == now.len()
+                {
+                    let most = last
+                        .iter()
+                        .zip(now.iter())
+                        .map(|(a, b)| a.rotation.angle_between(b.rotation).to_degrees())
+                        .fold(0.0f32, f32::max);
+                    eprintln!(
+                        "pose: {} {:.2} {:.3}",
+                        body.spawner.as_deref().unwrap_or("-"),
+                        most,
+                        clock.phase
+                    );
+                }
                 let look = has_look_at.then_some((body.look_at_yaw, body.look_at_pitch));
                 let (places, world) =
                     finish_local_pose(&set.skeleton, base, body.aim, look, face_keys);
@@ -3631,11 +3659,28 @@ pub fn load_gesture_clip(
     let names_list = clip_names.get_or_insert_with(|| swtor_world::clips::game_clip_names(install));
     let candidates = swtor_world::cutscene::gesture_clip_candidates(action);
     let mut loaded = None;
+    // The folder's own clip library holds clips the lists leave out, such
+    // as the dialogue idle `dl_idle`. Only an exact name is taken from it,
+    // so one gesture never stands in for another.
+    let library = swtor_world::clips::body_folder(install, folder);
+    let library_names = library
+        .as_deref()
+        .map(|l| swtor_world::clips::library_clip_names(install, l))
+        .unwrap_or_default();
     for stem in candidates {
         let query = format!("{folder}/{stem}");
-        let Some(path) = swtor_world::clips::choose(names_list.lines(), &query) else {
+        let listed = swtor_world::clips::choose(names_list.lines(), &query).map(str::to_string);
+        let from_library = || {
+            let lib = library.as_deref()?;
+            library_names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&stem))
+                .then(|| format!("{lib}/{stem}.jba"))
+        };
+        let Some(path) = listed.or_else(from_library) else {
             continue;
         };
+        let path = path.as_str();
         let Some(Ok(bytes)) = install.read(path) else {
             continue;
         };
