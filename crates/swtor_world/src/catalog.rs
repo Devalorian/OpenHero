@@ -58,6 +58,8 @@ pub struct PrototypeCatalog {
 /// field stream's padding; `header_ids` is the record's id count.
 #[derive(Clone, Copy)]
 struct BucketRecord {
+    /// The object's own id, as its bucket names it.
+    id: u64,
     bucket: u64,
     raw_at: u32,
     raw_len: u32,
@@ -229,6 +231,7 @@ impl PrototypeCatalog {
                     continue;
                 };
                 let record = BucketRecord {
+                    id: node.id,
                     bucket: hash,
                     raw_at,
                     raw_len,
@@ -243,8 +246,9 @@ impl PrototypeCatalog {
                 objects_by_id.entry(node.id).or_insert(record);
                 // These are the records asked for by name: the spawner chain,
                 // `hyd` placeable programs, `cnv` (some conversations are in
-                // buckets, not prototypes), `stg` (a conversation's stage)
-                // and `dyn` (the visuals a placeable's `plcModel` names).
+                // buckets, not prototypes), `stg` (a conversation's stage),
+                // `dyn` (the visuals a placeable's `plcModel` names) and
+                // `qst` (the mission reader walks every quest once).
                 // `abl` names are indexed only when the ability reader asked
                 // for them: there are far more of them than of the rest, and
                 // the viewer and the area tools never look one up.
@@ -255,7 +259,7 @@ impl PrototypeCatalog {
                 // whatever the bucket's kind prefix would say.
                 let wanted = matches!(
                     node.kind(),
-                    "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv" | "stg" | "dyn"
+                    "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv" | "stg" | "dyn" | "qst"
                 ) || (abilities
                     && matches!(node.kind(), "abl" | "epp" | "apc" | "apn" | "class"))
                     || !node.name.contains('.');
@@ -347,6 +351,17 @@ impl PrototypeCatalog {
         spawned_records_from(&source, spawner)
     }
 
+    /// The id of an indexed record, by name: a bucket record's own id, or a
+    /// prototype's id from its file.
+    pub fn id_by_name(&self, install: &tor_vfs::Install, name: &str) -> Option<u64> {
+        if let Some(record) = self.bucket_names.get(name) {
+            return Some(record.id);
+        }
+        let hash = self.by_name.get(name)?;
+        let bytes = install.read_hash(*hash).and_then(Result::ok)?;
+        prototype::read(&bytes).ok().map(|node| node.id)
+    }
+
     /// The name of an object the catalog indexed, by id.
     pub fn name_by_id(&self, install: &tor_vfs::Install, id: u64) -> Option<String> {
         let record = *self.objects_by_id.get(&id)?;
@@ -364,20 +379,35 @@ impl PrototypeCatalog {
         install: &tor_vfs::Install,
         prefix: &str,
     ) -> Vec<(String, Fields)> {
+        self.records_starting_with(install, prefix)
+            .into_iter()
+            .map(|(_, name, fields)| (name, fields))
+            .collect()
+    }
+
+    /// As [`fields_starting_with`](Self::fields_starting_with), with each
+    /// record's own id: the mission reader indexes its quests by the id the
+    /// data and the log use.
+    pub fn records_starting_with(
+        &self,
+        install: &tor_vfs::Install,
+        prefix: &str,
+    ) -> Vec<(u64, String, Fields)> {
         let prefix = prefix.to_ascii_lowercase();
         let wanted = |name: &String| name.to_ascii_lowercase().starts_with(&prefix);
         let mut out = Vec::new();
-        for (name, hash) in self.by_name.iter().filter(|(name, _)| wanted(name)) {
+        for (_name, hash) in self.by_name.iter().filter(|(name, _)| wanted(name)) {
             let Some(Ok(bytes)) = install.read_hash(*hash) else {
                 continue;
             };
             let Ok(node) = prototype::read(&bytes) else {
                 continue;
             };
+            let (id, name) = (node.id, node.name.to_string());
             let Ok(fields) = node.decode() else {
                 continue;
             };
-            out.push((name.clone(), fields));
+            out.push((id, name, fields));
         }
         let mut by_bucket: HashMap<u64, Vec<&BucketRecord>> = HashMap::new();
         for (_, record) in self.bucket_names.iter().filter(|(name, _)| wanted(name)) {
@@ -394,10 +424,10 @@ impl PrototypeCatalog {
                 else {
                     continue;
                 };
-                out.push((name, fields));
+                out.push((record.id, name, fields));
             }
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.sort_by(|a, b| a.1.cmp(&b.1));
         out
     }
 

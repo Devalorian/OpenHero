@@ -24,6 +24,7 @@ use tor_vfs::Install;
 /// run cannot drift apart.
 pub use swtor_world::appearance::FaceLayers;
 pub use swtor_world::materials::{Dye, HEAD_MAX_SIDE, PROP_MAX_SIDE, TEXEL_BUDGET, surface};
+use swtor_world::sampler::{Address, Filter, Mip, SamplerSpec};
 
 /// Character shader parameters recorded per `StandardMaterial` so the
 /// viewer's material plugins can upgrade `SkinB`, `HairC`, and `Eye` meshes.
@@ -278,9 +279,9 @@ impl Library {
                     match hair {
                         Some(colour) => {
                             let tinted = swtor_world::materials::tinted_hair(diffuse, colour);
-                            into_image(tinted, images, false)
+                            into_image(tinted, images, false, resolved.sampler)
                         }
-                        None => self.image(diffuse, images, false),
+                        None => self.image(diffuse, images, false, resolved.sampler),
                     }
                 } else if use_skin {
                     match skin {
@@ -308,12 +309,12 @@ impl Library {
                             }
                             // `SkinPlugin` / `skin.wgsl` applies wrapped subsurface scattering
                             // instead of a flat emissive lift so shadow contrast stays intact.
-                            into_image(tinted, images, false)
+                            into_image(tinted, images, false, resolved.sampler)
                         }
-                        None => self.image(diffuse, images, false),
+                        None => self.image(diffuse, images, false, resolved.sampler),
                     }
                 } else {
-                    self.image(diffuse, images, false)
+                    self.image(diffuse, images, false, resolved.sampler)
                 };
                 pair.base_1x = Some(handle.clone());
                 out.base_color_texture = Some(handle);
@@ -357,7 +358,7 @@ impl Library {
                 }
             }
             if !is_eye && let Some(roughness) = &resolved.roughness {
-                out.metallic_roughness_texture = Some(self.image(roughness, images, true));
+                out.metallic_roughness_texture = Some(self.image(roughness, images, true, None));
             }
             if let Some(normal) = &resolved.normal {
                 // A scar's bumps are added to a face's own normal map.
@@ -370,8 +371,9 @@ impl Library {
                         swtor_world::materials::scarred_normal(normal, &scar),
                         images,
                         true,
+                        None,
                     ),
-                    None => self.image(normal, images, true),
+                    None => self.image(normal, images, true, None),
                 };
                 pair.normal_1x = Some(n1.clone());
                 out.normal_map_texture = Some(n1);
@@ -384,7 +386,7 @@ impl Library {
                 // the HDR bloom pass regardless of camera exposure.
                 out.emissive = LinearRgba::rgb(3.2, 3.2, 3.2);
                 out.emissive_exposure_weight = 0.0;
-                out.emissive_texture = Some(self.image(emissive, images, false));
+                out.emissive_texture = Some(self.image(emissive, images, false, None));
             }
             let handle = materials.add(out);
             if is_eye {
@@ -427,12 +429,13 @@ impl Library {
         decoded: &Arc<Decoded>,
         images: &mut Assets<Image>,
         linear: bool,
+        sampler: Option<SamplerSpec>,
     ) -> Handle<Image> {
         let key = (Arc::as_ptr(decoded) as usize, linear);
         if let Some(cached) = self.images.get(&key) {
             return cached.clone();
         }
-        let made = image(decoded, images, linear);
+        let made = image(decoded, images, linear, sampler);
         self.images.insert(key, made.clone());
         made
     }
@@ -494,11 +497,52 @@ pub fn upscale_image_2x(src: &Image) -> Option<Image> {
 /// Decoded pixels as an image. A diffuse is sRGB; the maps a shader reads
 /// as numbers (roughness, a normal) are linear. Textures repeat, because a
 /// prop's coordinates tile across its surface.
-fn image(decoded: &Decoded, images: &mut Assets<Image>, linear: bool) -> Handle<Image> {
-    into_image(decoded.clone(), images, linear)
+fn image(
+    decoded: &Decoded,
+    images: &mut Assets<Image>,
+    linear: bool,
+    sampler: Option<SamplerSpec>,
+) -> Handle<Image> {
+    into_image(decoded.clone(), images, linear, sampler)
 }
 
-fn into_image(decoded: Decoded, images: &mut Assets<Image>, linear: bool) -> Handle<Image> {
+/// The sampler a texture's `.tex` names, in Bevy's terms. A texture with no
+/// `.tex` beside it repeats and filters linearly on both axes, which is what
+/// every texture did before.
+fn sampler_descriptor(spec: Option<SamplerSpec>) -> ImageSamplerDescriptor {
+    let spec = spec.unwrap_or_default();
+    let address = |address: Address| match address {
+        Address::Repeat => ImageAddressMode::Repeat,
+        Address::Clamp => ImageAddressMode::ClampToEdge,
+        Address::Mirror => ImageAddressMode::MirrorRepeat,
+    };
+    let filter = |filter: Filter| match filter {
+        Filter::Nearest => ImageFilterMode::Nearest,
+        Filter::Linear => ImageFilterMode::Linear,
+    };
+    let mipmap_filter = match spec.mip {
+        Mip::None | Mip::Nearest => ImageFilterMode::Nearest,
+        Mip::Linear => ImageFilterMode::Linear,
+    };
+    ImageSamplerDescriptor {
+        address_mode_u: address(spec.u),
+        address_mode_v: address(spec.v),
+        address_mode_w: address(spec.w),
+        mag_filter: filter(spec.mag),
+        min_filter: filter(spec.min),
+        mipmap_filter,
+        // A file that names no mips samples the top level alone.
+        lod_max_clamp: if spec.mip == Mip::None { 0.0 } else { 32.0 },
+        ..default()
+    }
+}
+
+fn into_image(
+    decoded: Decoded,
+    images: &mut Assets<Image>,
+    linear: bool,
+    sampler: Option<SamplerSpec>,
+) -> Handle<Image> {
     let format = if linear {
         TextureFormat::Rgba8Unorm
     } else {
@@ -515,14 +559,7 @@ fn into_image(decoded: Decoded, images: &mut Assets<Image>, linear: bool) -> Han
         format,
         RenderAssetUsages::default(),
     );
-    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::Repeat,
-        address_mode_v: ImageAddressMode::Repeat,
-        mag_filter: ImageFilterMode::Linear,
-        min_filter: ImageFilterMode::Linear,
-        mipmap_filter: ImageFilterMode::Linear,
-        ..default()
-    });
+    image.sampler = ImageSampler::Descriptor(sampler_descriptor(sampler));
     images.add(image)
 }
 

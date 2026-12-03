@@ -93,7 +93,7 @@ eye, such as a palette's colours or the direction a placement is turned,
 carries a `[verify]` note and stays out of the count until someone has
 looked at it.
 
-Together the fifteen slices come to 26%.
+Together the fifteen slices come to 27%.
 
 `█████░░░░░░░░░░░░░░░`
 
@@ -105,7 +105,7 @@ Together the fifteen slices come to 26%.
 | 4 | **One fight on the Esseles** | `██████░░░░░░░░░░░░░░` 30% | A fight resolves. The damage and healing tables, a character's bonus damage, the alacrity tiers, damage over time and threat are read, and the arena posts an area's own spawners as combatants. The fight's outcome is slice 6, so the two slices never count the same work. |
 | 5 | **The interface** | `██████████░░░░░░░░░░` 50% | The bars, the options screen, the dialogue wheel, the subtitles and the area picker are in. The program opens on the area picker, and a picked area loads in the same window behind a loading screen. Set `OPENHERO_FLASH_HUD` and the game's own HUD program runs in place of the viewer's combat panels, drawing the player and target frames where the game's GUI profile puts them. Still to do: portraits and ability icons, the game's own font, the class line and levels, and the data behind casts, buffs, the character sheet, the inventory, the journal and the map. |
 | 6 | **One fight that ends** | `███░░░░░░░░░░░░░░░░░` 15% | Each enemy fights with the abilities its own record gives it, and its health follows its rank. Still to do: hit points and stats read from the records in place of the practice settings, the standard-damage key settled against one tooltip, and a fight that can be lost. |
-| 7 | **A mission that advances** | `██░░░░░░░░░░░░░░░░░░` 10% | The mission reader holds branches, steps and tasks, worked out on the ship droid's quest. Still to do: a mission read into the journal, a kill that completes a step, and a conversation's start node following the mission's state. |
+| 7 | **A mission that advances** | `██████░░░░░░░░░░░░░░` 30% | A mission is read with its title, level, flags and every step's tasks, each task's line comes from the install's string table, and the log moves to the next step when its tasks are done. A kill or an interaction ticks the tasks the record it names carries, and a conversation's start node follows the step. `tor quest` prints a mission and walks one its kills without a window. Still to do: the journal's own screen, rewards and contacts, and spawners that appear and disappear with a step. |
 | 8 | **Gear and the character sheet** | `██░░░░░░░░░░░░░░░░░░` 10% | The stat sheet turns ratings into bonus damage, healing and the level 50 and 75 curves. Still to do: items read from the install, equip slots, credits, a vendor, and worn gear feeding the sheet. |
 | 9 | **The class's own abilities** | `██████░░░░░░░░░░░░░░` 30% | The class's ability package is read, with each ability's effects, and the bar is filled from it for a Jedi Knight Guardian or a Trooper Vanguard. The Trooper's energy costs the install's own numbers, an enemy uses its package's priorities and chances, stuns and slows last the duration their effects name, and each ability plays the clip its own script asks for. Still to do: the other advanced classes, experience and level, training, and the effects beyond damage that remain, which are buffs and heals. |
 | 10 | **Two areas and the way between them** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. Place-to-place play waits on a load between areas, a mission step showing and hiding spawners, and a save that survives the trip. |
@@ -565,12 +565,12 @@ at its anchor, and the Interact action talks to a linked anchor when you are
 close enough. The prototype-name index is built once per area, not once per
 spawner. `OPENHERO_CNV=<conversation name or id>` reports
 where a conversation starts for your saved quest progress (`quests.txt` in the settings folder;
-`OPENHERO_QUEST_STEP=<n>` puts its quests at step n), then plays it:
-number keys pick a choice, Space continues, Esc closes, each line is
+`OPENHERO_QUEST_STEP=<n>` puts its quests at step n), then plays it.
+Number keys pick a choice, Space continues, Esc closes, each line is
 voiced from your install where its conversation has its own voice bank, and
 the camera cuts and pans between the marks of the conversation's own stage. Lines show as
 their number and length unless `OPENHERO_CNV_TEXT=1`, which shows the
-text and the speakers' names from your install. `tor cnv` shows a conversation's whole structure. `tor area <area id>` reads and checks an area's files; `tor lights <area id>`
+text and the speakers' names from your install. A saved quest log has one line per mission: `<mission id in hex> <step>`, with `<task key>:<count>` for each task that ticked, or `done` for a finished mission. A foe that falls, and an NPC the player talks to, tick the tasks the install's own mission data names for that record, and the HUD log says which task finished, which step was reached and when a mission is complete. `tor cnv` shows a conversation's whole structure. `tor quest <qst.…|id>` prints a mission's title, level, flags and every step's tasks with their line, count, tick records and log key; `tor quest --list <text>` finds missions by name or title; `tor quest --tick <record>` shows the tasks a kill or an interaction with that record advances; `tor quest --check` counts what every mission resolved; and `tor quest <mission> --walk [--at n] [--kill <record>]…` takes a mission, applies kills in turn and prints each step it reaches with the saved log. `tor area <area id>` reads and checks an area's files; `tor lights <area id>`
 prints what they carry for lighting — the per-room settings text in
 `area.dat` (section 3, whose layout is not worked out), every property its
 rooms use beyond position, scale, rotation and parent, the texture
