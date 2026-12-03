@@ -18,7 +18,8 @@
 //!   stored x, y, z, w).
 //! - A track map is a list of (rig bone, track) pairs, in any order.
 //! - A folder's clip chunk names each clip, and names the rig and the map
-//!   its tracks use. A clip whose tracks the map fills completely is the
+//!   its tracks use. Kind 4 is an event track, and a clip's record lists the
+//!   event tracks it plays (see [`ClipEvent`]). A clip whose tracks the map fills completely is the
 //!   one this reader keeps; a lower-detail network leaves tracks out, and a
 //!   half-filled map is not the clip.
 //!
@@ -67,6 +68,31 @@ pub const VERSION: u32 = 2;
 const RIGS: u32 = 2;
 const MAPS: u32 = 3;
 const CLIPS: u32 = 1;
+const EVENTS: u32 = 4;
+
+/// One event a clip fires, such as the moment a swing lands
+/// (`right_weapon_hit`) or a foot touches the ground.
+///
+/// An event track (chunk kind 4) starts with its number of events and 28
+/// spare bytes, then gives 12 bytes an event: its start and its length, both
+/// as fractions of the clip's length, and the event's id. The id is one the
+/// body's action table names in its `<events>` list. A clip's record holds,
+/// at 16, how many tracks it plays, and at 24 an offset, counted from that
+/// field, to a list of 12 bytes a track whose first number is the track's
+/// chunk id. A track id of 0 means none. This was checked on the
+/// `bfnnew`, `bmnnew`, `bfsnew`, `acklay` and `probe` folders. Every start
+/// lies between 0 and 1, and all 1,432 saber and gun attacks of `bfnnew`
+/// that land a blow fire event 12, `right_weapon_hit`, between 0.22 and 0.31
+/// of the way through.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipEvent {
+    /// When it starts, as a fraction of the clip's length.
+    pub start: f32,
+    /// How long it lasts, as a fraction of the clip's length.
+    pub length: f32,
+    /// The event's id in the body's action table.
+    pub id: u32,
+}
 
 /// One bone of a rig: its name, its parent, and its bind transform.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,13 +112,15 @@ pub struct Rig {
 
 /// One clip of a folder: the names of the bones its tracks drive, in track
 /// order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Clip {
     /// The clip's file name, with `.jba` on the end.
     pub name: String,
     pub rig: u32,
     pub map: u32,
     pub bones: Vec<String>,
+    /// The events the clip fires, in the order its tracks give them.
+    pub events: Vec<ClipEvent>,
 }
 
 /// A whole network.
@@ -113,6 +141,25 @@ impl Network {
             .iter()
             .find(|clip| clip.name.to_ascii_lowercase() == wanted)
             .map(|clip| clip.bones.as_slice())
+    }
+
+    /// The events a clip fires, by its name with or without `.jba`.
+    pub fn events_for(&self, clip: &str) -> Option<&[ClipEvent]> {
+        let wanted = clip.trim().to_ascii_lowercase();
+        let wanted = wanted.strip_suffix(".jba").unwrap_or(&wanted);
+        self.clips
+            .iter()
+            .find(|clip| clip.name.to_ascii_lowercase() == wanted)
+            .map(|clip| clip.events.as_slice())
+    }
+
+    /// When a clip first fires event `id`, as a fraction of its length.
+    pub fn event_start(&self, clip: &str, id: u32) -> Option<f32> {
+        self.events_for(clip)?
+            .iter()
+            .filter(|event| event.id == id)
+            .map(|event| event.start)
+            .reduce(f32::min)
     }
 }
 
@@ -228,9 +275,17 @@ pub fn read(file: &[u8]) -> Result<Network, Error> {
             maps.insert(*id, map(data)?);
         }
     }
+    let mut tracks = BTreeMap::new();
+    for (kind, id, data) in &chunks {
+        if *kind == EVENTS
+            && let Ok(track) = event_track(data)
+        {
+            tracks.insert(*id, track);
+        }
+    }
     for (kind, _, data) in &chunks {
         if *kind == CLIPS {
-            clips(data, &network.rigs, &maps, &mut network.clips)?;
+            clips(data, &network.rigs, &maps, &tracks, &mut network.clips)?;
         }
     }
     Ok(network)
@@ -296,6 +351,53 @@ fn rig(data: &[u8]) -> Result<Rig, Error> {
     Ok(Rig { bones })
 }
 
+/// One event track's events.
+fn event_track(data: &[u8]) -> Result<Vec<ClipEvent>, Error> {
+    let count = word(data, 0)? as usize;
+    if count > 4096 {
+        return Err(Error::Bad(format!("an event track of {count} events")));
+    }
+    let mut events = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = 0x20 + 12 * i;
+        let start = float(data, at)?;
+        let length = float(data, at + 4)?;
+        if !(start.is_finite() && length.is_finite()) {
+            return Err(Error::Bad(format!("event {i}'s time is not a number")));
+        }
+        events.push(ClipEvent {
+            start,
+            length,
+            id: word(data, at + 8)?,
+        });
+    }
+    Ok(events)
+}
+
+/// The events of the tracks a clip's record lists.
+fn record_events(
+    data: &[u8],
+    record: usize,
+    tracks: &BTreeMap<u32, Vec<ClipEvent>>,
+) -> Result<Vec<ClipEvent>, Error> {
+    let count = word(data, record + 16)? as usize;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if count > 64 {
+        return Err(Error::Bad(format!("a clip of {count} event tracks")));
+    }
+    let list = pointer(data, record + 24, record + 24)?;
+    let mut events = Vec::new();
+    for i in 0..count {
+        let id = word(data, list + 12 * i)?;
+        if let Some(track) = tracks.get(&id) {
+            events.extend_from_slice(track);
+        }
+    }
+    Ok(events)
+}
+
 /// A track map: (rig bone, track) pairs.
 fn map(data: &[u8]) -> Result<Vec<(u16, u16)>, Error> {
     let count = word(data, 0)? as usize;
@@ -325,6 +427,7 @@ fn clips(
     data: &[u8],
     rigs: &BTreeMap<u32, Rig>,
     maps: &BTreeMap<u32, Vec<(u16, u16)>>,
+    tracks: &BTreeMap<u32, Vec<ClipEvent>>,
     out: &mut Vec<Clip>,
 ) -> Result<(), Error> {
     let names = names(data)?;
@@ -385,6 +488,9 @@ fn clips(
                 rig: rig_id,
                 map: word(data, record + 84)?,
                 bones: bones.into_iter().flatten().collect(),
+                // A clip whose event list cannot be read still plays; it
+                // only has no events.
+                events: record_events(data, record, tracks).unwrap_or_default(),
             });
         }
     }
@@ -558,6 +664,59 @@ mod tests {
             1e-6
         ));
         assert!(rig.bones[2].rotation.same_turn(Quat::IDENTITY, 1e-6));
+    }
+
+    /// An event track chunk of (start, length, id) events.
+    fn event_chunk(events: &[(f32, f32, u32)]) -> Vec<u8> {
+        let mut data = vec![0u8; 0x20 + 12 * events.len()];
+        put_u32(&mut data, 0, events.len() as u32);
+        for (i, (start, length, id)) in events.iter().enumerate() {
+            let at = 0x20 + 12 * i;
+            data[at..at + 4].copy_from_slice(&start.to_le_bytes());
+            data[at + 4..at + 8].copy_from_slice(&length.to_le_bytes());
+            put_u32(&mut data, at + 8, *id);
+        }
+        data
+    }
+
+    #[test]
+    fn a_clip_names_the_event_tracks_it_plays() {
+        let mut clips = clips_chunk("cb_saber_attack_right_1", 1, 2);
+        // The record at 0x70 plays two tracks: chunk 9, and an id of 0 for
+        // none. Its list is appended after the names, counted from the
+        // record's own field at 0x70 + 24, as real networks write it.
+        while clips.len() % 4 != 0 {
+            clips.push(0);
+        }
+        let list = clips.len();
+        clips.resize(list + 24, 0);
+        put_u32(&mut clips, list, 9);
+        put_u32(&mut clips, list + 8, 18);
+        put_u32(&mut clips, list + 12, 0);
+        put_u32(&mut clips, list + 20, 18);
+        put_u32(&mut clips, 0x70 + 16, 2);
+        put_u64(&mut clips, 0x70 + 24, (list - (0x70 + 24)) as u64);
+        let mut file = Vec::new();
+        file.extend(MAGIC);
+        file.extend(VERSION.to_le_bytes());
+        chunk(&mut file, RIGS, 1, &rig_chunk(&["Bip01", "Root", "RightHip"]));
+        chunk(&mut file, MAPS, 2, &map_chunk(3));
+        chunk(&mut file, CLIPS, 3, &clips);
+        // The swing's events, as `bfnnew`'s first right-hand swing has them.
+        chunk(
+            &mut file,
+            EVENTS,
+            9,
+            &event_chunk(&[(0.162, 0.038, 18), (0.268, 0.107, 12), (0.5, 0.5, 2)]),
+        );
+        let read_back = read(&file).unwrap();
+        let events = read_back.events_for("cb_saber_attack_right_1.jba").unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1].id, 12);
+        assert_eq!(read_back.event_start("cb_saber_attack_right_1", 12), Some(0.268));
+        assert_eq!(read_back.event_start("cb_saber_attack_right_1", 99), None);
+        // A clip with no tracks has no events, and still reads.
+        assert_eq!(read(&network()).unwrap().events_for("mv_walk_forward"), Some(&[][..]));
     }
 
     #[test]

@@ -238,7 +238,7 @@ impl Talk {
     /// SWTOR waits until the NPC's line reaches its final ~0.85 s (or the
     /// player taps Space to skip ahead to the wheel).
     pub fn wheel_visible(&self) -> bool {
-        self.walk.is_choice_for(&self.class)
+        self.walk.is_choice_for(&self.class, self.female)
             && self.director.as_ref().is_none_or(|d| d.wheel_ready())
     }
 

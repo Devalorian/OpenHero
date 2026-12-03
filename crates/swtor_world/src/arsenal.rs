@@ -152,9 +152,28 @@ pub struct ClassKit {
     /// The advanced class, by its install name. The Vanguard is
     /// `specialist`.
     pub advanced: &'static str,
-    /// The weapon it fights with. This is the one fact the packages do not
-    /// give, so it is set here.
+    /// The weapon it fights with. This is one of two facts the packages do
+    /// not give, so it is set here.
     pub weapon: Weapon,
+    /// The resource its abilities spend or build. This is the other.
+    pub resource: Resource,
+}
+
+/// The resource a class's abilities use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resource {
+    /// The Jedi Knight's Focus and the Sith Warrior's Rage. It starts
+    /// empty, attacks build it, and it holds at most 12 points.
+    Focus,
+    /// The Trooper's, Smuggler's and Imperial Agent's energy, and the
+    /// Bounty Hunter's heat, which plays as the same pool turned around. It
+    /// starts full at 100 points and comes back faster the more of it is
+    /// left.
+    Energy,
+    /// The Jedi Consular's and Sith Inquisitor's Force. It starts full at
+    /// 600 points and comes back at 8 points a second ([verify] both
+    /// numbers against the game).
+    Force,
 }
 
 impl ClassKit {
@@ -204,33 +223,143 @@ pub enum Weapon {
     BlasterPistol,
 }
 
-/// The loadouts the options screen offers, in its order. Each class fights
-/// as the advanced class whose weapon OpenHero can show: the Guardian and
-/// the Juggernaut with one lightsaber, the Vanguard with a blaster rifle
-/// (the Commando carries an assault cannon), and the Powertech with one
-/// blaster pistol (the Mercenary carries two).
-pub const CLASS_KITS: [ClassKit; 4] = [
+/// Every advanced class the options screen offers, two for each class, in
+/// the screen's order. The class and advanced class names are the install's
+/// own package names, so the Imperial Agent is `agent` and the Vanguard is
+/// `specialist`.
+///
+/// Each one fights with the weapon OpenHero can draw that comes nearest to
+/// its own, because the viewer draws one weapon in one hand:
+///
+/// - The Guardian, the Juggernaut, the Sage and the Sorcerer fight with one
+///   lightsaber, as in the game. The Sentinel and the Marauder carry two in
+///   the game, and the Shadow and the Assassin a double-bladed one, so they
+///   show one lightsaber here.
+/// - The Vanguard and the Operative fight with a blaster rifle, as in the
+///   game. The Commando carries an assault cannon and the Sniper a sniper
+///   rifle in the game, so they show a blaster rifle here.
+/// - The Powertech fights with one blaster pistol, as in the game. The
+///   Mercenary and the Gunslinger carry two in the game, and the Scoundrel a
+///   scattergun, so they show one blaster pistol here.
+pub const CLASS_KITS: [ClassKit; 16] = [
     ClassKit {
         class: "jedi_knight",
         advanced: "guardian",
         weapon: Weapon::Lightsaber,
+        resource: Resource::Focus,
+    },
+    ClassKit {
+        class: "jedi_knight",
+        advanced: "sentinel",
+        weapon: Weapon::Lightsaber,
+        resource: Resource::Focus,
     },
     ClassKit {
         class: "trooper",
         advanced: "specialist",
         weapon: Weapon::BlasterRifle,
+        resource: Resource::Energy,
+    },
+    ClassKit {
+        class: "trooper",
+        advanced: "commando",
+        weapon: Weapon::BlasterRifle,
+        resource: Resource::Energy,
     },
     ClassKit {
         class: "sith_warrior",
         advanced: "juggernaut",
         weapon: Weapon::Lightsaber,
+        resource: Resource::Focus,
+    },
+    ClassKit {
+        class: "sith_warrior",
+        advanced: "marauder",
+        weapon: Weapon::Lightsaber,
+        resource: Resource::Focus,
     },
     ClassKit {
         class: "bounty_hunter",
         advanced: "powertech",
         weapon: Weapon::BlasterPistol,
+        resource: Resource::Energy,
+    },
+    ClassKit {
+        class: "bounty_hunter",
+        advanced: "mercenary",
+        weapon: Weapon::BlasterPistol,
+        resource: Resource::Energy,
+    },
+    ClassKit {
+        class: "jedi_consular",
+        advanced: "sage",
+        weapon: Weapon::Lightsaber,
+        resource: Resource::Force,
+    },
+    ClassKit {
+        class: "jedi_consular",
+        advanced: "shadow",
+        weapon: Weapon::Lightsaber,
+        resource: Resource::Force,
+    },
+    ClassKit {
+        class: "smuggler",
+        advanced: "gunslinger",
+        weapon: Weapon::BlasterPistol,
+        resource: Resource::Energy,
+    },
+    ClassKit {
+        class: "smuggler",
+        advanced: "scoundrel",
+        weapon: Weapon::BlasterPistol,
+        resource: Resource::Energy,
+    },
+    ClassKit {
+        class: "sith_inquisitor",
+        advanced: "sorcerer",
+        weapon: Weapon::Lightsaber,
+        resource: Resource::Force,
+    },
+    ClassKit {
+        class: "sith_inquisitor",
+        advanced: "assassin",
+        weapon: Weapon::Lightsaber,
+        resource: Resource::Force,
+    },
+    ClassKit {
+        class: "agent",
+        advanced: "operative",
+        weapon: Weapon::BlasterRifle,
+        resource: Resource::Energy,
+    },
+    ClassKit {
+        class: "agent",
+        advanced: "sniper",
+        weapon: Weapon::BlasterRifle,
+        resource: Resource::Energy,
     },
 ];
+
+/// The kit for a class and one of its advanced classes, or the class's
+/// first advanced class when the second name is unknown.
+pub fn advanced_kit(class: &str, advanced: &str) -> ClassKit {
+    CLASS_KITS
+        .iter()
+        .copied()
+        .find(|k| k.class == class && k.advanced == advanced)
+        .unwrap_or_else(|| class_kit(class))
+}
+
+impl ClassKit {
+    /// Whether the class fights for the Empire. It picks which side's
+    /// weapon the player carries, such as a red or a blue lightsaber.
+    pub fn imperial(self) -> bool {
+        matches!(
+            self.class,
+            "sith_warrior" | "bounty_hunter" | "sith_inquisitor" | "agent"
+        )
+    }
+}
 
 /// The kit for a class key, or the Jedi Knight's when the key is unknown.
 pub fn class_kit(class: &str) -> ClassKit {
@@ -666,6 +795,12 @@ mod tests {
     #[test]
     fn an_unknown_class_gets_the_jedi_knight() {
         assert_eq!(class_kit("trooper").weapon, Weapon::BlasterRifle);
+        assert_eq!(class_kit("jedi_consular").resource, Resource::Force);
+        assert!(class_kit("agent").imperial());
+        assert!(!class_kit("smuggler").imperial());
+        assert_eq!(advanced_kit("agent", "sniper").advanced, "sniper");
+        assert_eq!(advanced_kit("agent", "nobody").advanced, "operative");
+        assert_eq!(class_kit("sith_warrior").advanced, "juggernaut");
         assert_eq!(class_kit("nobody").class, "jedi_knight");
     }
 

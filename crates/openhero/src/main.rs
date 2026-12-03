@@ -459,14 +459,12 @@ const FOE_LOOKS_RANGED: [&str; 1] =
     ["npc.location.flashpoint.imperial.revan.enemy.foundry_trooper_ranged_v01"];
 
 /// The record whose weapon the player carries for each loadout: the Prison
-/// Sith Warrior's lightsaber for the Sith Warrior, the Foundry Jedi
-/// Knight's for the Jedi Knight, the Foundry trooper's blaster rifle, and a
-/// Hutt palace bounty hunter's blaster pistol.
+/// Sith Warrior's lightsaber for an Imperial lightsaber class, the Foundry
+/// Jedi Knight's for a Republic one, the Foundry trooper's blaster rifle,
+/// and a Hutt palace bounty hunter's blaster pistol.
 fn weapon_record(class: swtor_world::arsenal::ClassKit) -> &'static str {
     match class.weapon {
-        swtor_world::arsenal::Weapon::Lightsaber if class.class == "sith_warrior" => {
-            FOE_LOOKS_MELEE[0]
-        }
+        swtor_world::arsenal::Weapon::Lightsaber if class.imperial() => FOE_LOOKS_MELEE[0],
         swtor_world::arsenal::Weapon::Lightsaber => FOE_LOOKS_MELEE[1],
         swtor_world::arsenal::Weapon::BlasterRifle => FOE_LOOKS_RANGED[0],
         swtor_world::arsenal::Weapon::BlasterPistol => PISTOL_LOOK,
@@ -787,10 +785,22 @@ fn load_gameplay() -> input::options::Gameplay {
     if let Ok(v) = std::env::var("OPENHERO_GOD_MODE") {
         gameplay.god_mode = v == "1" || v.eq_ignore_ascii_case("true");
     }
+    if let Ok(v) = std::env::var("OPENHERO_AUTOPLAY") {
+        gameplay.autoplay = v == "1" || v.eq_ignore_ascii_case("true");
+    }
     if let Ok(v) = std::env::var("OPENHERO_LOADOUT")
         && let Some(i) = input::options::LOADOUTS.iter().position(|(k, _)| *k == v)
     {
         gameplay.loadout = i;
+    }
+    // A discipline key picks the advanced class too, such as `watchman`
+    // for the Sentinel.
+    if let Ok(v) = std::env::var("OPENHERO_DISCIPLINE")
+        && let Some(i) = input::options::DISCIPLINES[gameplay.loadout]
+            .iter()
+            .position(|d| d.key == v)
+    {
+        gameplay.discipline = i;
     }
     gameplay
 }
@@ -1048,8 +1058,12 @@ fn arm(
         let names =
             catalog.names_starting_with(&format!("apc.{}.{}.", class.class, class.advanced));
         let disciplines = class.disciplines(&names);
-        let offered = input::options::disciplines_of(class.class);
-        for key in offered.iter().map(|(k, _)| *k) {
+        let offered: Vec<&str> = input::options::disciplines_of(class.class)
+            .iter()
+            .filter(|d| d.advanced == class.advanced)
+            .map(|d| d.key)
+            .collect();
+        for key in offered.iter().copied() {
             if !disciplines.iter().any(|d| d == key) {
                 game.log.push(format!(
                     "abilities: the install has no {} discipline package `{key}`",
@@ -1058,7 +1072,7 @@ fn arm(
             }
         }
         for key in &disciplines {
-            if !offered.iter().any(|(k, _)| k == key) {
+            if !offered.iter().any(|k| k == key) {
                 game.log.push(format!(
                     "abilities: the options screen does not offer the {} discipline `{key}`",
                     class.class
@@ -1112,8 +1126,8 @@ fn arm(
             action_table = Some(table.clone());
             let kits = player
                 .iter()
-                .map(|((class, _), kit)| {
-                    let weapon = match swtor_world::arsenal::class_kit(class).weapon {
+                .map(|((class, discipline), kit)| {
+                    let weapon = match kit_of(class, discipline).weapon {
                         swtor_world::arsenal::Weapon::Lightsaber => "Saber",
                         swtor_world::arsenal::Weapon::BlasterRifle => "Rifle",
                         swtor_world::arsenal::Weapon::BlasterPistol => "Pistol",
@@ -1615,12 +1629,22 @@ fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
     }
 }
 
+/// The advanced class a class's discipline belongs to, as its kit. Each
+/// discipline key belongs to one of the class's two advanced classes.
+fn kit_of(class: &str, discipline: &str) -> swtor_world::arsenal::ClassKit {
+    let advanced = input::options::disciplines_of(class)
+        .iter()
+        .find(|d| d.key == discipline)
+        .map_or("", |d| d.advanced);
+    swtor_world::arsenal::advanced_kit(class, advanced)
+}
+
 /// Gives the player the kit for a class and discipline: its bar, basic
 /// attack, health and resource, and a rotation that uses the bar's hardest
 /// hitters first.
 fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
-    let class =
-        swtor_world::arsenal::CLASS_KITS[loadout.min(swtor_world::arsenal::CLASS_KITS.len() - 1)];
+    let loadouts = &input::options::LOADOUTS;
+    let class = kit_of(loadouts[loadout.min(loadouts.len() - 1)].0, discipline);
     let Some(kit) = armory.player.get(&(class.class, discipline.to_string())) else {
         g.log
             .push(format!("loadout: no kit for {} {discipline}", class.class));
@@ -1647,15 +1671,14 @@ fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
         me.hp = me.max_hp;
         // A Knight's Focus starts empty and is built by attacks, up to 12.
         // A Trooper's energy starts full at 100 and comes back faster the
-        // more of it is left.
-        me.resource = match class.weapon {
-            swtor_world::arsenal::Weapon::Lightsaber => {
-                swtor_prep::combat::Pool::new(0, 1_200, 0, now)
+        // more of it is left. A Consular's Force starts full at 600 and
+        // comes back at 8 a second. The pools count hundredths.
+        me.resource = match class.resource {
+            swtor_world::arsenal::Resource::Focus => swtor_prep::combat::Pool::new(0, 1_200, 0, now),
+            swtor_world::arsenal::Resource::Energy => armory.practice.energy_pool(now),
+            swtor_world::arsenal::Resource::Force => {
+                swtor_prep::combat::Pool::new(60_000, 60_000, 800, now)
             }
-            // A Bounty Hunter's heat is the Trooper's energy turned
-            // around, so it plays as the same pool.
-            swtor_world::arsenal::Weapon::BlasterRifle
-            | swtor_world::arsenal::Weapon::BlasterPistol => armory.practice.energy_pool(now),
         };
     }
     let mut ordered: Vec<&(sim::AbilityDef, String)> = kit
@@ -4447,6 +4470,12 @@ fn menu_input(
             }
             // The cloth step reads the setting from the menu every frame.
             Outcome::ClothChanged => {}
+            // The sim step reads the setting from the menu every tick.
+            Outcome::AutoplayChanged => {
+                if !g.menu.gameplay.autoplay {
+                    g.movement = (0.0, 0.0);
+                }
+            }
             Outcome::GodModeChanged => {
                 let god = g.menu.gameplay.god_mode;
                 if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
@@ -4911,6 +4940,10 @@ fn act(g: &mut Game, f: &Frame) {
 /// camera, so a move toward the camera is a backpedal at its slower pace.
 fn steer(g: &mut Game, f: &Frame, dt: f32) {
     use play::steer::{Rates, local_move, steer as steer_keys};
+    // Autoplay moves and turns the player itself, in the sim step.
+    if g.menu.gameplay.autoplay && g.talk.is_none() {
+        return;
+    }
     let tuned = viewer::tune::Movement::current();
     let rates = Rates {
         turn: tuned.keyboard_turn_degrees.to_radians(),
@@ -5034,6 +5067,39 @@ fn aim(mut game: ResMut<Game>, walk: Res<Walk>) {
     }
 }
 
+/// The Autoplay option's turn: the autopilot (`sim::autopilot`) picks the
+/// player's target, walks the player into reach and uses the ability the
+/// player's rotation suggests, through the same intents the keys make.
+fn autoplay(g: &mut Game, locked: bool) {
+    let suggested = g.rotation.next(&g.world.view(PLAYER));
+    let plan = sim::autopilot::plan(&g.world, PLAYER, suggested, g.basic);
+    let current = g.world.unit(PLAYER).and_then(|u| u.target);
+    if plan.target != current {
+        g.queued.push(Intent::SetTarget(plan.target));
+    }
+    g.movement = match plan.heading {
+        Some(heading) if !locked => heading,
+        _ => (0.0, 0.0),
+    };
+    if let (Some(me), Some(t)) = (
+        g.world.unit(PLAYER),
+        plan.target.and_then(|t| g.world.unit(t)),
+    ) {
+        let to = |p: [i32; 3]| p.map(|v| v as f32);
+        g.facing = targeting::face_yaw(to(me.position), to(t.position));
+        // The classic camera follows the body round.
+        if g.rig.mode == Mode::Classic && !g.orbit {
+            g.rig.yaw = g.facing;
+        }
+    }
+    if let (Some(ability), Some(t)) = (plan.ability, plan.target) {
+        g.queued.push(Intent::Use {
+            ability,
+            aim: Aim::Target(t),
+        });
+    }
+}
+
 /// One sim tick: queued intents, movement, hold-to-attack, respawns.
 fn step(
     mut game: ResMut<Game>,
@@ -5061,6 +5127,9 @@ fn step(
         .collect();
     if let Some(p) = g.queue.ready(now, busy) {
         fire(g, p);
+    }
+    if g.menu.gameplay.autoplay {
+        autoplay(g, locked.0);
     }
     let mut intents: Vec<(EntityId, Intent)> = g.queued.drain(..).map(|i| (PLAYER, i)).collect();
     // A full-body attack, a hard landing or a death holds the player still.
@@ -6028,7 +6097,7 @@ fn shot_talk(mut game: ResMut<Game>, mut step: Local<(u32, usize)>) {
             .collect();
         let pick = picks.get(step.1).copied().unwrap_or(1).saturating_sub(1);
         step.1 += 1;
-        if t.walk.pick_for(&t.class, pick) {
+        if t.walk.pick_for(&t.class, t.female, pick) {
             t.walk.skip_silent_routing(&t.class, t.female);
         }
         t.selected = 0;
@@ -6042,13 +6111,13 @@ fn shot_talk(mut game: ResMut<Game>, mut step: Local<(u32, usize)>) {
         .split(',')
         .filter_map(|n| n.trim().parse::<usize>().ok())
         .collect();
-    if t.walk.is_choice_for(&t.class) {
+    if t.walk.is_choice_for(&t.class, t.female) {
         let pick = picks.get(step.1).copied().unwrap_or(1).saturating_sub(1);
         step.1 += 1;
-        t.walk.pick_for(&t.class, pick);
+        t.walk.pick_for(&t.class, t.female, pick);
         t.walk.skip_silent_routing(&t.class, t.female);
     } else {
-        t.walk.pick_for(&t.class, 0);
+        t.walk.pick_for(&t.class, t.female, 0);
         t.walk.skip_silent_routing(&t.class, t.female);
     }
     t.selected = 0;

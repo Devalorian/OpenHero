@@ -29,6 +29,13 @@ const STANCE_FADE: f32 = 0.3;
 pub struct Loaded {
     pub clip: Jba,
     pub bones: Vec<Option<usize>>,
+    /// When the clip's blow lands, in seconds from its start. This is the
+    /// clip's own `right_weapon_hit` event, from its folder's clip library,
+    /// and it is `None` for a clip that lands no blow.
+    pub strike: Option<f32>,
+    /// When the clip's first shot leaves the gun, in seconds from its
+    /// start. This is the clip's first `right_weapon_fire` event.
+    pub fire: Option<f32>,
 }
 
 /// Clips by animation folder and name, loaded the first time they are asked
@@ -112,10 +119,22 @@ impl ClipBank {
             }
             let bones = viewer::model::match_bones(skeleton, &clip);
             swtor_world::retarget::fit_to(&mut clip, skeleton, &bones);
-            bones
-                .iter()
-                .any(Option::is_some)
-                .then(|| Arc::new(Loaded { clip, bones }))
+            let event = |id: u32| {
+                let (folder, file) = path.rsplit_once('/')?;
+                swtor_world::clips::library(install, folder)?
+                    .event_start(file, id)
+                    .map(|at| at.clamp(0.0, 1.0) * clip.length)
+            };
+            let strike = event(fmt_swtor::aam::RIGHT_WEAPON_HIT);
+            let fire = event(fmt_swtor::aam::RIGHT_WEAPON_FIRE);
+            bones.iter().any(Option::is_some).then(|| {
+                Arc::new(Loaded {
+                    clip,
+                    bones,
+                    strike,
+                    fire,
+                })
+            })
         });
         if loaded.is_none() {
             eprintln!("driver: clip {folder}/{name} could not be loaded");
@@ -156,17 +175,21 @@ pub enum Ask {
     Fight,
     /// The body's cast or channel broke off.
     Stop,
+    /// A blow from `by` is coming. The body parries or deflects in time to
+    /// meet it, through [`Driven::defend`]. `hit` is `None` when the body
+    /// defended against the attack, and whether the blow was critical when
+    /// it landed. A body holding a blade meets an ordinary blow that lands
+    /// with its blade too, the way SWTOR's fighters seldom flinch ([verify]
+    /// against the game). A critical blow, or a blow on a body that cannot
+    /// parry, plays the hit reaction instead.
+    Defend { by: EntityId, hit: Option<bool> },
 }
 
-/// How long after the button press a blow lands, in seconds. The target's
-/// reaction, or its death, waits this long, so it plays when the swing
-/// reaches it rather than as the swing starts. The clip's own strike event
-/// would be better, but where a clip keeps its events is not known yet.
-pub const HIT_DELAY: f32 = 0.3;
+pub use swtor_world::driver::{HIT_DELAY, Wait};
 
-/// The fight's asks this frame, by body, each with the seconds it waits.
+/// The fight's asks this frame, by body, each with how long it waits.
 #[derive(Resource, Default)]
-pub struct Asks(pub Vec<(EntityId, Ask, f32)>);
+pub struct Asks(pub Vec<(EntityId, Ask, Wait<EntityId>)>);
 
 /// How long a lightsaber blade takes to grow out of its hilt, or shrink back
 /// into it, in seconds.
@@ -208,10 +231,12 @@ impl SaberBlade {
     }
 }
 
-/// Blaster bolts to fire this frame: the gun's muzzle point when it has one,
-/// a start to use otherwise, and where the bolt goes, in Bevy's metres.
+/// Blaster bolts to fire: the gun's muzzle point when it has one, a start
+/// to use otherwise, where the bolt goes, in Bevy's metres, and how many
+/// seconds from now it leaves the muzzle (the shooting clip's first
+/// `right_weapon_fire` event).
 #[derive(Resource, Default)]
-pub struct Bolts(pub Vec<(Option<Entity>, Vec3, Vec3)>);
+pub struct Bolts(pub Vec<(Option<Entity>, Vec3, Vec3, f32)>);
 
 /// How fast a drawn blaster bolt flies, in metres a second.
 pub const BOLT_SPEED: f32 = 40.0;
@@ -402,8 +427,10 @@ pub fn stow_socket(weapon: Weapon, off_hand: bool) -> Option<&'static str> {
 
 /// The name shared by a basic attack's numbered variants, when `name` is
 /// one: a plain swing (`cb_saber_attack_right_3`), a plain shot
-/// (`cb_rifle_fire_2`) or a high deflect (`cb_saber_deflect_high_right_2`).
-/// The game holds 8 saber swings, 3 rifle shots and 4 high deflects.
+/// (`cb_rifle_fire_2`), a high deflect (`cb_saber_deflect_high_right_2`) or
+/// a high or low parry (`cb_saber_parry_low_right_3`). The game holds 8
+/// saber swings, 3 rifle shots, 4 high deflects, 5 high parries and 4 low
+/// parries.
 /// Special moves (`cb_saber_sp2_attack_right_12`) are each their own move,
 /// so they give nothing.
 pub fn variant_family(name: &str) -> Option<&str> {
@@ -417,7 +444,10 @@ pub fn variant_family(name: &str) -> Option<&str> {
         return Some(&name[..stem.len() + 1]);
     }
     let (weapon, kind) = rest.split_once('_')?;
-    let plain = matches!(kind, "attack_right" | "fire" | "deflect_high_right");
+    let plain = matches!(
+        kind,
+        "attack_right" | "fire" | "deflect_high_right" | "parry_high_right" | "parry_low_right"
+    );
     (plain && !weapon.is_empty()).then_some(&name[..stem.len() + 1])
 }
 
@@ -597,6 +627,18 @@ pub struct Driven {
     last_variant: Option<String>,
     /// The last line `OPENHERO_DRIVER_LOG=1` printed for this body.
     logged: Option<String>,
+    /// When the blow of the last ability's clip lands, in seconds from the
+    /// clip's start. It is set by every ability ask, and `None` when the
+    /// clip lands no blow.
+    pub strike: Option<f32>,
+    /// When the first shot of the last ability's clip leaves the gun, in
+    /// seconds from the clip's start, or `None` when it fires no shot.
+    pub fire: Option<f32>,
+    /// The clip the last ability ask played, for the log and for the
+    /// defender's choice of defence.
+    pub ability_clip: Option<String>,
+    /// The defence variant played last, so the next one differs.
+    last_defence: Option<String>,
 }
 
 impl Driven {
@@ -632,6 +674,10 @@ impl Driven {
             id: seed,
             last_variant: None,
             logged: None,
+            strike: None,
+            fire: None,
+            ability_clip: None,
+            last_defence: None,
         }
     }
 
@@ -649,8 +695,18 @@ impl Driven {
         // A creature or droid has no upper body to split off, so its
         // attacks play on its whole body.
         let creature = self.sets.creature;
+        // The ability clip this ask plays, whose blow the target waits for.
+        let mut chosen: Option<String> = None;
+        if matches!(ask, Ask::Ability(_)) {
+            self.strike = None;
+            self.fire = None;
+            self.ability_clip = None;
+        }
         let mut lengths = |name: &str| bank.length(install, &folder, &skeleton, name);
         let request = match ask {
+            // A defence needs the attacker's timing, so it goes through
+            // `defend` instead.
+            Ask::Defend { .. } => return,
             Ask::Fight => Request::EnterCombat,
             Ask::Stop => Request::StopAction,
             Ask::Hurt { crit } => Request::Hurt { crit },
@@ -672,6 +728,7 @@ impl Driven {
                     &mut self.seed,
                     &mut self.last_variant,
                 );
+                chosen = Some(name.clone());
                 let mut clip = ActionClip::once(&name, length);
                 clip.full_body = full_body || creature;
                 clip.locked = full_body;
@@ -719,6 +776,7 @@ impl Driven {
                     &mut self.seed,
                     &mut self.last_variant,
                 );
+                chosen = Some(name.clone());
                 let mut clip = ActionClip::once(&name, length);
                 clip.full_body = full_body;
                 clip.locked = full_body;
@@ -753,6 +811,63 @@ impl Driven {
         }
         let known = |name: &str| cache.borrow().get(name).copied().flatten();
         self.driver.request(request, &self.sets, &known);
+        if let Some(name) = chosen {
+            self.ability_clip = Some(name.clone());
+            let loaded = bank.clip(install, &folder, &skeleton, &name);
+            self.strike = loaded.as_ref().and_then(|loaded| loaded.strike);
+            self.fire = loaded.as_ref().and_then(|loaded| loaded.fire);
+        }
+    }
+
+    /// Defends against a blow that lands in `lands_in` seconds. `attack` is
+    /// the attacker's clip, when known, and `ranged` says whether the
+    /// attacker shoots. The defence starts so that its own moment of contact
+    /// (its clip's `right_weapon_hit` event, or 0.3 of the way through when
+    /// it has none) comes as the blow lands. A defence that would need to
+    /// have started already starts at once. Returns the clip chosen and the
+    /// seconds it waits, for the log.
+    #[allow(clippy::too_many_arguments)]
+    pub fn defend(
+        &mut self,
+        bank: &mut ClipBank,
+        install: &tor_vfs::Install,
+        set: &AnimationSet,
+        lands_in: f32,
+        attack: Option<&str>,
+        ranged: bool,
+    ) -> Option<(String, f32)> {
+        if self.driver.dead() {
+            return None;
+        }
+        // Into the fight first, with the draw clip's length known.
+        self.ask(Ask::Fight, bank, install, set);
+        let folder = set.folder.clone();
+        let skeleton = set.skeleton.clone();
+        let present = bank.folder_clips(install, &folder);
+        let mut lengths = |name: &str| bank.length(install, &folder, &skeleton, name);
+        let (name, length) = swtor_world::clipset::defence_clips(self.driver.weapon, attack, ranged)
+            .into_iter()
+            .filter(|name| present.contains(name))
+            .find_map(|name| lengths(&name).map(|length| (name, length)))?;
+        let (name, length) = vary(
+            name,
+            length,
+            &present,
+            &mut lengths,
+            &mut self.seed,
+            &mut self.last_defence,
+        );
+        let contact = bank
+            .clip(install, &folder, &skeleton, &name)
+            .and_then(|loaded| loaded.strike)
+            .unwrap_or(0.3 * length);
+        // Too late to start from the top: skip in instead.
+        let after = (lands_in - contact).max(0.0);
+        let mut clip = ActionClip::once(&name, length);
+        clip.start = (contact - lands_in).max(0.0);
+        let none = |_: &str| None;
+        self.driver.request(Request::Defend { clip, after }, &self.sets, &none);
+        Some((name, after))
     }
 
     /// Brings a dead body back, standing, when the fight revives it.
@@ -951,27 +1066,51 @@ fn build_set(
 }
 
 /// Turns the sim's events into asks for the bodies they name.
+///
+/// A hit's reaction waits for the attacker's blow to land. A death waits for
+/// the blow of the hit that caused it, when that hit is among the same
+/// events, and otherwise for [`HIT_DELAY`].
 pub fn asks_from_events(events: &[sim::Event], asks: &mut Asks) {
     use sim::Event;
+    const NOW: Wait<EntityId> = Wait::Seconds(0.0);
+    // The attacker of each body's latest hit in these events.
+    let mut hit_by: HashMap<EntityId, EntityId> = HashMap::new();
     for e in events {
         match *e {
             Event::Used { by, ability, .. } => {
-                asks.0.push((by, Ask::Ability(ability), 0.0));
+                asks.0.push((by, Ask::Ability(ability), NOW));
             }
             Event::Hit {
                 by, on, critical, ..
             } => {
-                asks.0.push((by, Ask::Fight, 0.0));
-                asks.0.push((on, Ask::Fight, 0.0));
-                asks.0.push((on, Ask::Hurt { crit: critical }, HIT_DELAY));
+                asks.0.push((by, Ask::Fight, NOW));
+                asks.0.push((on, Ask::Fight, NOW));
+                asks.0.push((
+                    on,
+                    Ask::Defend {
+                        by,
+                        hit: Some(critical),
+                    },
+                    Wait::Meet(by),
+                ));
+                hit_by.insert(on, by);
             }
             Event::Blocked { by, on, .. } | Event::Defended { by, on, .. } => {
-                asks.0.push((by, Ask::Fight, 0.0));
-                asks.0.push((on, Ask::Fight, 0.0));
+                asks.0.push((by, Ask::Fight, NOW));
+                asks.0.push((on, Ask::Fight, NOW));
+                asks.0.push((on, Ask::Defend { by, hit: None }, Wait::Meet(by)));
             }
-            Event::Died { who } => asks.0.push((who, Ask::Die, HIT_DELAY)),
-            Event::CastBroken { by, .. } => asks.0.push((by, Ask::Stop, 0.0)),
+            Event::Died { who } => {
+                let wait = hit_by
+                    .get(&who)
+                    .map_or(Wait::Seconds(HIT_DELAY), |by| Wait::Strike(*by));
+                asks.0.push((who, Ask::Die, wait));
+            }
+            Event::CastBroken { by, .. } => asks.0.push((by, Ask::Stop, NOW)),
             _ => {}
         }
     }
 }
+
+/// The fight's asks waiting for their time.
+pub type Pending = swtor_world::driver::Pending<EntityId, Ask>;

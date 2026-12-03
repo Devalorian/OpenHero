@@ -108,6 +108,16 @@ pub const CLASS_REF_SITH_SORCERER: u64 = 0x9267_32e5_5b40_006a;
 pub const CLASS_REF_BOUNTY_HUNTER: u64 = 0x9267_32e5_5b40_006b;
 pub const CLASS_REF_SPY: u64 = 0x9267_32e5_5b40_006c;
 
+/// Gender predicate reference ids seen in `CONDITION_STREAM`, named the same
+/// way as the class ids (`crates/swtor_world/examples/cnv_gender_probe.rs`).
+/// The nodes whose tracks carry an `Is Gender female` condition hold the
+/// female id 657 times and the male id never. The nodes whose tracks carry
+/// an `Is Gender male` condition hold the male id 848 times and the female
+/// id 4 times. Across the install, 6,348 node streams hold the female id
+/// and 8,148 the male id.
+pub const GENDER_REF_FEMALE: u64 = 0x0f74_c2d6_8f49_0065;
+pub const GENDER_REF_MALE: u64 = 0x0f74_c2d6_8f49_0066;
+
 /// Link nodes: a second map whose entries only jump to another node.
 pub const LINKS: u64 = 0x4000_0007_6683_c66e;
 /// Where a link node jumps to.
@@ -512,6 +522,10 @@ pub struct Node {
     /// Class names that this node's condition stream restricts it to. Empty
     /// when no known class predicate is present.
     pub classes: Vec<String>,
+    /// The gender this node's condition stream restricts it to: `Some(true)`
+    /// for female players, `Some(false)` for male players, and `None` when
+    /// the stream names no gender or names both.
+    pub female_only: Option<bool>,
     /// Quest conditions: (quest, its flag, the step ids it must be at).
     pub quests: Vec<QuestCondition>,
     pub plain_start: bool,
@@ -546,6 +560,24 @@ impl Node {
     /// predicates. Nodes with no decoded class predicates allow every class.
     pub fn allows_class(&self, class: &str) -> bool {
         self.classes.is_empty() || self.classes.iter().any(|c| c.eq_ignore_ascii_case(class))
+    }
+
+    /// Whether a player of `class`, female or not, satisfies this node's
+    /// decoded class and gender predicates.
+    ///
+    /// The condition stream is a compiled expression in postfix order, and
+    /// the install holds only 32 shapes of it across its 622,641 streamed
+    /// nodes (`crates/swtor_world/examples/cnv_gender_probe.rs`). A stream
+    /// is a chain of slots joined by 8 ("and"). A filled slot is a predicate
+    /// id followed by 1 and 11 ("is true"), and an empty slot is a lone 1.
+    /// The slots come in a fixed order: an unknown predicate, the gender,
+    /// then the class. A class slot joins several classes with 9 ("or"). No
+    /// shape negates anything, so a node needs all its slots, any one of its
+    /// classes and its one gender, which is how this reads it. The unknown
+    /// predicate (ids `0x0f74_c2d6_8f49_006f`, `..._0070` and a few others,
+    /// on about 3,200 nodes) is not read, so a node it limits is allowed.
+    pub fn allows(&self, class: &str, female: bool) -> bool {
+        self.allows_class(class) && self.female_only.is_none_or(|f| f == female)
     }
 }
 
@@ -881,6 +913,23 @@ fn parse_classes(value: Option<&Value>) -> Vec<String> {
     out
 }
 
+/// The gender a node's condition stream names, when it names exactly one.
+fn parse_gender(value: Option<&Value>) -> Option<bool> {
+    let Some(Value::List(items)) = value else {
+        return None;
+    };
+    let has = |wanted: u64| {
+        items
+            .iter()
+            .any(|item| matches!(item, Value::Ref(id) | Value::Ref2(id) if *id == wanted))
+    };
+    match (has(GENDER_REF_FEMALE), has(GENDER_REF_MALE)) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
 /// A stage reference without a `:mark` suffix. Some records write the mark
 /// into the stage field (`stg.alliance.old_wounds.scene_030_malgus:NPC62`),
 /// and the stage it names is the part before the colon.
@@ -979,6 +1028,7 @@ fn node(fields: &[Field]) -> Option<Node> {
             _ => None,
         },
         classes: parse_classes(get(fields, CONDITION_STREAM)),
+        female_only: parse_gender(get(fields, CONDITION_STREAM)),
         quests,
         special: None,
         plain_start: matches!(get(fields, PLAIN_START), Some(Value::Bool(true))),
@@ -1485,7 +1535,10 @@ mod tests {
         n1.push(f(STAGE_GROUP, Value::Int(99)));
         n1.push(f(
             CONDITION_STREAM,
-            Value::List(vec![Value::Ref(CLASS_REF_JEDI_KNIGHT)]),
+            Value::List(vec![
+                Value::Ref(CLASS_REF_JEDI_KNIGHT),
+                Value::Ref(GENDER_REF_FEMALE),
+            ]),
         ));
         n1.push(f(
             TIMELINES,
@@ -1576,6 +1629,19 @@ mod tests {
         let node = c.node(142).unwrap();
         assert!(node.allows_class("jedi_knight"));
         assert!(!node.allows_class("trooper"));
+        // The stream also limits the node to female players.
+        assert_eq!(node.female_only, Some(true));
+        assert!(node.allows("jedi_knight", true));
+        assert!(!node.allows("jedi_knight", false));
+        assert!(!node.allows("trooper", true));
+        assert_eq!(parse_gender(Some(&Value::List(vec![Value::Ref(GENDER_REF_MALE)]))), Some(false));
+        assert_eq!(
+            parse_gender(Some(&Value::List(vec![
+                Value::Ref(GENDER_REF_MALE),
+                Value::Ref(GENDER_REF_FEMALE)
+            ]))),
+            None
+        );
         assert_eq!(node.other_conditions, 0);
         let tl = node.timeline_for("jedi_knight", false).unwrap();
         assert!((tl.duration() - 7.62).abs() < 1e-4);

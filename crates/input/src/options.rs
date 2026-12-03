@@ -28,6 +28,9 @@ pub enum Row {
     ClothPhysics,
     /// Whether the player takes no damage in combat.
     GodMode,
+    /// Whether a simple AI plays the player's character, so a fight can be
+    /// watched without input.
+    Autoplay,
     /// Opens the enemy list, where any enemy record can be found by name
     /// and placed in front of the player.
     SpawnEnemy,
@@ -65,6 +68,7 @@ pub const ROWS: &[Row] = &[
     Row::Discipline,
     Row::ClothPhysics,
     Row::GodMode,
+    Row::Autoplay,
     Row::SpawnEnemy,
     Row::RemoveEnemies,
     Row::TestArea,
@@ -111,51 +115,352 @@ const fn slot(bar: u8, slot: u8) -> Action {
     Action::Slot { bar, slot }
 }
 
-/// The class loadouts the player can fight with: the name the settings file
-/// keeps, and the name the options screen shows. The Jedi Knight and the
-/// Sith Warrior fight with a lightsaber, the Trooper with a blaster rifle
-/// and the Bounty Hunter with a blaster pistol.
-pub const LOADOUTS: [(&str, &str); 4] = [
+/// The classes the player can fight as: the name the settings file keeps,
+/// which is the install's own package name, and the name the options screen
+/// shows. Each class's two advanced classes are offered through its
+/// disciplines ([`DISCIPLINES`]).
+pub const LOADOUTS: [(&str, &str); 8] = [
     ("jedi_knight", "Jedi Knight"),
     ("trooper", "Trooper"),
     ("sith_warrior", "Sith Warrior"),
     ("bounty_hunter", "Bounty Hunter"),
+    ("jedi_consular", "Jedi Consular"),
+    ("smuggler", "Smuggler"),
+    ("sith_inquisitor", "Sith Inquisitor"),
+    ("agent", "Imperial Agent"),
 ];
 
 /// A class's disciplines as the options screen offers them, or none for an
 /// unknown class.
-pub fn disciplines_of(class: &str) -> &'static [(&'static str, &'static str)] {
+pub fn disciplines_of(class: &str) -> &'static [Discipline] {
     LOADOUTS
         .iter()
         .position(|(k, _)| *k == class)
         .map_or(&[], |i| DISCIPLINES[i])
 }
 
-/// Each class's disciplines, in the order the options screen offers them,
-/// with the settings name and the name on screen. The keys are the names
-/// of the advanced class's discipline packages in the install, which the
-/// viewer checks when it reads them, so the screen can list them before
-/// the install is read.
-pub const DISCIPLINES: [&[(&str, &str)]; 4] = [
+/// One discipline the options screen offers: the advanced class it belongs
+/// to, by its install name and its name on screen, and the discipline, by
+/// its install name and its name on screen. The install calls the Vanguard
+/// `specialist` and the Operative's Medicine discipline `medic`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Discipline {
+    pub advanced: &'static str,
+    pub advanced_name: &'static str,
+    pub key: &'static str,
+    pub name: &'static str,
+}
+
+/// Each class's disciplines, in the order the options screen offers them:
+/// the three of its first advanced class, then the three of its second. The
+/// keys are the names of the advanced classes' discipline packages in the
+/// install, which the viewer checks when it reads them, so the screen can
+/// list them before the install is read. No class has the same discipline
+/// key in both of its advanced classes.
+pub const DISCIPLINES: [&[Discipline]; 8] = [
     &[
-        ("defense", "Defense"),
-        ("focus", "Focus"),
-        ("vigilance", "Vigilance"),
+        Discipline {
+            advanced: "guardian",
+            advanced_name: "Guardian",
+            key: "defense",
+            name: "Defense",
+        },
+        Discipline {
+            advanced: "guardian",
+            advanced_name: "Guardian",
+            key: "focus",
+            name: "Focus",
+        },
+        Discipline {
+            advanced: "guardian",
+            advanced_name: "Guardian",
+            key: "vigilance",
+            name: "Vigilance",
+        },
+        Discipline {
+            advanced: "sentinel",
+            advanced_name: "Sentinel",
+            key: "combat",
+            name: "Combat",
+        },
+        Discipline {
+            advanced: "sentinel",
+            advanced_name: "Sentinel",
+            key: "concentration",
+            name: "Concentration",
+        },
+        Discipline {
+            advanced: "sentinel",
+            advanced_name: "Sentinel",
+            key: "watchman",
+            name: "Watchman",
+        },
     ],
     &[
-        ("plasmatech", "Plasmatech"),
-        ("shield_specialist", "Shield Specialist"),
-        ("tactics", "Tactics"),
+        Discipline {
+            advanced: "specialist",
+            advanced_name: "Vanguard",
+            key: "plasmatech",
+            name: "Plasmatech",
+        },
+        Discipline {
+            advanced: "specialist",
+            advanced_name: "Vanguard",
+            key: "shield_specialist",
+            name: "Shield Specialist",
+        },
+        Discipline {
+            advanced: "specialist",
+            advanced_name: "Vanguard",
+            key: "tactics",
+            name: "Tactics",
+        },
+        Discipline {
+            advanced: "commando",
+            advanced_name: "Commando",
+            key: "assault_specialist",
+            name: "Assault Specialist",
+        },
+        Discipline {
+            advanced: "commando",
+            advanced_name: "Commando",
+            key: "combat_medic",
+            name: "Combat Medic",
+        },
+        Discipline {
+            advanced: "commando",
+            advanced_name: "Commando",
+            key: "gunnery",
+            name: "Gunnery",
+        },
     ],
     &[
-        ("immortal", "Immortal"),
-        ("rage", "Rage"),
-        ("vengeance", "Vengeance"),
+        Discipline {
+            advanced: "juggernaut",
+            advanced_name: "Juggernaut",
+            key: "immortal",
+            name: "Immortal",
+        },
+        Discipline {
+            advanced: "juggernaut",
+            advanced_name: "Juggernaut",
+            key: "rage",
+            name: "Rage",
+        },
+        Discipline {
+            advanced: "juggernaut",
+            advanced_name: "Juggernaut",
+            key: "vengeance",
+            name: "Vengeance",
+        },
+        Discipline {
+            advanced: "marauder",
+            advanced_name: "Marauder",
+            key: "annihilation",
+            name: "Annihilation",
+        },
+        Discipline {
+            advanced: "marauder",
+            advanced_name: "Marauder",
+            key: "carnage",
+            name: "Carnage",
+        },
+        Discipline {
+            advanced: "marauder",
+            advanced_name: "Marauder",
+            key: "fury",
+            name: "Fury",
+        },
     ],
     &[
-        ("advanced_prototype", "Advanced Prototype"),
-        ("pyrotech", "Pyrotech"),
-        ("shield_tech", "Shield Tech"),
+        Discipline {
+            advanced: "powertech",
+            advanced_name: "Powertech",
+            key: "advanced_prototype",
+            name: "Advanced Prototype",
+        },
+        Discipline {
+            advanced: "powertech",
+            advanced_name: "Powertech",
+            key: "pyrotech",
+            name: "Pyrotech",
+        },
+        Discipline {
+            advanced: "powertech",
+            advanced_name: "Powertech",
+            key: "shield_tech",
+            name: "Shield Tech",
+        },
+        Discipline {
+            advanced: "mercenary",
+            advanced_name: "Mercenary",
+            key: "arsenal",
+            name: "Arsenal",
+        },
+        Discipline {
+            advanced: "mercenary",
+            advanced_name: "Mercenary",
+            key: "bodyguard",
+            name: "Bodyguard",
+        },
+        Discipline {
+            advanced: "mercenary",
+            advanced_name: "Mercenary",
+            key: "innovative_ordnance",
+            name: "Innovative Ordnance",
+        },
+    ],
+    &[
+        Discipline {
+            advanced: "sage",
+            advanced_name: "Sage",
+            key: "balance",
+            name: "Balance",
+        },
+        Discipline {
+            advanced: "sage",
+            advanced_name: "Sage",
+            key: "seer",
+            name: "Seer",
+        },
+        Discipline {
+            advanced: "sage",
+            advanced_name: "Sage",
+            key: "telekinetics",
+            name: "Telekinetics",
+        },
+        Discipline {
+            advanced: "shadow",
+            advanced_name: "Shadow",
+            key: "combat",
+            name: "Combat",
+        },
+        Discipline {
+            advanced: "shadow",
+            advanced_name: "Shadow",
+            key: "infiltration",
+            name: "Infiltration",
+        },
+        Discipline {
+            advanced: "shadow",
+            advanced_name: "Shadow",
+            key: "serenity",
+            name: "Serenity",
+        },
+    ],
+    &[
+        Discipline {
+            advanced: "gunslinger",
+            advanced_name: "Gunslinger",
+            key: "dirty_fighting",
+            name: "Dirty Fighting",
+        },
+        Discipline {
+            advanced: "gunslinger",
+            advanced_name: "Gunslinger",
+            key: "saboteur",
+            name: "Saboteur",
+        },
+        Discipline {
+            advanced: "gunslinger",
+            advanced_name: "Gunslinger",
+            key: "sharpshooter",
+            name: "Sharpshooter",
+        },
+        Discipline {
+            advanced: "scoundrel",
+            advanced_name: "Scoundrel",
+            key: "ruffian",
+            name: "Ruffian",
+        },
+        Discipline {
+            advanced: "scoundrel",
+            advanced_name: "Scoundrel",
+            key: "sawbones",
+            name: "Sawbones",
+        },
+        Discipline {
+            advanced: "scoundrel",
+            advanced_name: "Scoundrel",
+            key: "scrapper",
+            name: "Scrapper",
+        },
+    ],
+    &[
+        Discipline {
+            advanced: "sorcerer",
+            advanced_name: "Sorcerer",
+            key: "corruption",
+            name: "Corruption",
+        },
+        Discipline {
+            advanced: "sorcerer",
+            advanced_name: "Sorcerer",
+            key: "lightning",
+            name: "Lightning",
+        },
+        Discipline {
+            advanced: "sorcerer",
+            advanced_name: "Sorcerer",
+            key: "madness",
+            name: "Madness",
+        },
+        Discipline {
+            advanced: "assassin",
+            advanced_name: "Assassin",
+            key: "darkness",
+            name: "Darkness",
+        },
+        Discipline {
+            advanced: "assassin",
+            advanced_name: "Assassin",
+            key: "deception",
+            name: "Deception",
+        },
+        Discipline {
+            advanced: "assassin",
+            advanced_name: "Assassin",
+            key: "hatred",
+            name: "Hatred",
+        },
+    ],
+    &[
+        Discipline {
+            advanced: "operative",
+            advanced_name: "Operative",
+            key: "concealment",
+            name: "Concealment",
+        },
+        Discipline {
+            advanced: "operative",
+            advanced_name: "Operative",
+            key: "lethality",
+            name: "Lethality",
+        },
+        Discipline {
+            advanced: "operative",
+            advanced_name: "Operative",
+            key: "medic",
+            name: "Medicine",
+        },
+        Discipline {
+            advanced: "sniper",
+            advanced_name: "Sniper",
+            key: "engineering",
+            name: "Engineering",
+        },
+        Discipline {
+            advanced: "sniper",
+            advanced_name: "Sniper",
+            key: "marksmanship",
+            name: "Marksmanship",
+        },
+        Discipline {
+            advanced: "sniper",
+            advanced_name: "Sniper",
+            key: "virulence",
+            name: "Virulence",
+        },
     ],
 ];
 
@@ -172,6 +477,9 @@ pub struct Gameplay {
     pub cloth_physics: bool,
     /// When true, the player cannot lose health or die in combat.
     pub god_mode: bool,
+    /// When true, a simple AI picks the player's targets, walks the player
+    /// into reach and uses the player's rotation.
+    pub autoplay: bool,
 }
 
 impl Default for Gameplay {
@@ -181,6 +489,7 @@ impl Default for Gameplay {
             discipline: 0,
             cloth_physics: true,
             god_mode: false,
+            autoplay: false,
         }
     }
 }
@@ -196,26 +505,44 @@ impl Gameplay {
         LOADOUTS[self.loadout.min(LOADOUTS.len() - 1)].1
     }
 
+    /// The chosen discipline.
+    pub fn chosen(self) -> Discipline {
+        let list = DISCIPLINES[self.loadout.min(DISCIPLINES.len() - 1)];
+        list[self.discipline.min(list.len() - 1)]
+    }
+
     /// The chosen discipline's settings name, such as `defense`.
     pub fn discipline_key(self) -> &'static str {
-        let list = DISCIPLINES[self.loadout.min(DISCIPLINES.len() - 1)];
-        list[self.discipline.min(list.len() - 1)].0
+        self.chosen().key
+    }
+
+    /// The chosen discipline's advanced class, by its install name, such as
+    /// `guardian`.
+    pub fn advanced_key(self) -> &'static str {
+        self.chosen().advanced
     }
 
     /// The chosen discipline's name on screen, such as "Shield Specialist".
     pub fn discipline_name(self) -> &'static str {
-        let list = DISCIPLINES[self.loadout.min(DISCIPLINES.len() - 1)];
-        list[self.discipline.min(list.len() - 1)].1
+        self.chosen().name
+    }
+
+    /// The chosen discipline and its advanced class on screen, such as
+    /// "Watchman (Sentinel)".
+    pub fn discipline_label(self) -> String {
+        let d = self.chosen();
+        format!("{} ({})", d.name, d.advanced_name)
     }
 
     /// One line per setting, for the `gameplay.txt` file.
     pub fn to_text(self) -> String {
         format!(
-            "loadout {}\ndiscipline {}\ncloth_physics {}\ngod_mode {}\n",
+            "loadout {}\ndiscipline {}\ncloth_physics {}\ngod_mode {}\nautoplay {}\n",
             self.loadout_key(),
             self.discipline_key(),
             u8::from(self.cloth_physics),
-            u8::from(self.god_mode)
+            u8::from(self.god_mode),
+            u8::from(self.autoplay)
         )
     }
 
@@ -238,12 +565,13 @@ impl Gameplay {
                 "discipline" => discipline = Some(value.to_string()),
                 "cloth_physics" => out.cloth_physics = value == "1" || value == "true",
                 "god_mode" => out.god_mode = value == "1" || value == "true",
+                "autoplay" => out.autoplay = value == "1" || value == "true",
                 _ => {}
             }
         }
         if let Some(key) = discipline {
             let list = DISCIPLINES[out.loadout.min(DISCIPLINES.len() - 1)];
-            if let Some(i) = list.iter().position(|(k, _)| *k == key) {
+            if let Some(i) = list.iter().position(|d| d.key == key) {
                 out.discipline = i;
             }
         }
@@ -406,6 +734,8 @@ pub enum Outcome {
     ClothChanged,
     /// Player god mode was turned on or off.
     GodModeChanged,
+    /// The player's autoplay was turned on or off.
+    AutoplayChanged,
     /// The enemy list was chosen: the viewer closes this screen and opens
     /// it.
     OpenSpawner,
@@ -473,8 +803,8 @@ impl Menu {
                     .rem_euclid(n as isize) as usize;
                 self.dirty = true;
                 self.note = format!(
-                    "Discipline: {}. Its own abilities join the bar.",
-                    self.gameplay.discipline_name()
+                    "Discipline: {}. Its abilities and its advanced class's abilities make up the bar.",
+                    self.gameplay.discipline_label()
                 );
                 return Outcome::LoadoutChanged;
             }
@@ -497,6 +827,16 @@ impl Menu {
                     "God mode off: the player takes normal damage.".into()
                 };
                 return Outcome::GodModeChanged;
+            }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::Autoplay => {
+                self.gameplay.autoplay = !self.gameplay.autoplay;
+                self.dirty = true;
+                self.note = if self.gameplay.autoplay {
+                    "Autoplay on: the player's character fights on its own.".into()
+                } else {
+                    "Autoplay off: you control the player's character.".into()
+                };
+                return Outcome::AutoplayChanged;
             }
             Nav::Left | Nav::Right if ROWS[self.cursor] == Row::PlayerModel => {
                 if self.players.is_empty() {
@@ -566,6 +906,7 @@ impl Menu {
                 | Row::Loadout
                 | Row::ClothPhysics
                 | Row::GodMode
+                | Row::Autoplay
                 | Row::ConversationSharpen
                 | Row::CharacterUpscale2x => {
                     return self.nav(Nav::Right, profiles);
@@ -663,7 +1004,7 @@ impl Menu {
                 ),
                 Row::Discipline => format!(
                     "Discipline             < {} >",
-                    self.gameplay.discipline_name()
+                    self.gameplay.discipline_label()
                 ),
                 Row::ClothPhysics => format!(
                     "Hair and cloth physics < {} >",
@@ -676,6 +1017,10 @@ impl Menu {
                 Row::GodMode => format!(
                     "God mode (player)      < {} >",
                     if self.gameplay.god_mode { "on" } else { "off" }
+                ),
+                Row::Autoplay => format!(
+                    "Autoplay (player)      < {} >",
+                    if self.gameplay.autoplay { "on" } else { "off" }
                 ),
                 Row::TestArea => "Test area              < Bounty Hunter ship (restart) >".into(),
                 Row::MouseSpeed => format!(
@@ -850,6 +1195,7 @@ mod tests {
             discipline: 2,
             cloth_physics: false,
             god_mode: true,
+            autoplay: true,
         };
         assert_eq!(Gameplay::from_text(&saved.to_text()), saved);
         assert_eq!(saved.loadout_key(), "trooper");
@@ -870,18 +1216,33 @@ mod tests {
         assert_eq!(menu.nav(Nav::Left, &mut p), Outcome::LoadoutChanged);
         assert_eq!(menu.gameplay.loadout_name(), "Jedi Knight");
         assert_eq!(menu.nav(Nav::Left, &mut p), Outcome::LoadoutChanged);
-        assert_eq!(menu.gameplay.loadout_name(), "Bounty Hunter");
+        assert_eq!(menu.gameplay.loadout_name(), "Imperial Agent");
         assert_eq!(menu.nav(Nav::Right, &mut p), Outcome::LoadoutChanged);
         assert_eq!(menu.gameplay.loadout_name(), "Jedi Knight");
         menu.cursor = ROWS.iter().position(|r| *r == Row::Discipline).unwrap();
         assert_eq!(menu.nav(Nav::Right, &mut p), Outcome::LoadoutChanged);
         assert_eq!(menu.gameplay.discipline_name(), "Focus");
+        assert_eq!(menu.gameplay.discipline_label(), "Focus (Guardian)");
+        assert_eq!(menu.gameplay.advanced_key(), "guardian");
+        // The second advanced class's disciplines follow the first's.
+        for _ in 0..4 {
+            menu.nav(Nav::Right, &mut p);
+        }
+        assert_eq!(menu.gameplay.discipline_label(), "Watchman (Sentinel)");
+        assert_eq!(menu.gameplay.advanced_key(), "sentinel");
+        // Six steps go round the list, back to Focus.
+        for _ in 0..2 {
+            menu.nav(Nav::Right, &mut p);
+        }
         menu.cursor = ROWS.iter().position(|r| *r == Row::ClothPhysics).unwrap();
         assert_eq!(menu.nav(Nav::Select, &mut p), Outcome::ClothChanged);
         assert!(!menu.gameplay.cloth_physics);
         menu.cursor = ROWS.iter().position(|r| *r == Row::GodMode).unwrap();
         assert_eq!(menu.nav(Nav::Select, &mut p), Outcome::GodModeChanged);
         assert!(menu.gameplay.god_mode);
+        menu.cursor = ROWS.iter().position(|r| *r == Row::Autoplay).unwrap();
+        assert_eq!(menu.nav(Nav::Select, &mut p), Outcome::AutoplayChanged);
+        assert!(menu.gameplay.autoplay);
         assert!(menu.dirty);
     }
 

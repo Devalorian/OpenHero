@@ -24,7 +24,9 @@
 //!
 //! The `<events>` section names the event ids that clips fire while they
 //! play. Id 12 is `right_weapon_hit`, which is the moment a melee strike
-//! lands. Where a clip keeps its events is not known yet.
+//! lands, and id 7 is `right_weapon_fire`, the moment a shot leaves a gun.
+//! A clip's events are kept in its folder's clip library
+//! (`anim_library.mph`), and [`crate::mph`] reads them.
 //!
 //! Some actions name neither a clip nor a state. They send a request
 //! instead (`<rq request="OverlayAction" />`) with an input that picks the
@@ -122,6 +124,10 @@ pub struct Event {
 
 /// The event id a melee strike fires when it lands.
 pub const RIGHT_WEAPON_HIT: u32 = 12;
+
+/// The event id a gun fires when a shot leaves its muzzle. A burst clip
+/// fires it once a shot.
+pub const RIGHT_WEAPON_FIRE: u32 = 7;
 
 /// A whole action table.
 #[derive(Debug, Clone, PartialEq, Default)]

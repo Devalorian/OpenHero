@@ -811,9 +811,17 @@ Agreed next work, in order (what the first vertical slices need first):
      a game record should play the clip its effect script asks for, through
      `swtor_world::actions`. That join is built but not yet used by the
      viewer.
-   - Damage still lands on the button press. The clip's strike event
-     (`right_weapon_hit`) is named in the action table, but where a clip
-     stores its events is not known.
+   - The sim still settles damage on the button press. What the player
+     sees is timed by the clips, which are read from each folder's clip
+     library since 12-03. A target's hit reaction and death wait for the
+     attacker's clip to reach its `right_weapon_hit` event. A shot waits
+     for its clip's first `right_weapon_fire` event and then for the bolt's
+     flight. A defended attack makes the defender parry a blade or deflect
+     a bolt, and the defence starts so that its own `right_weapon_hit`
+     event comes as the blow lands. The parry and deflect clips are named by
+     direction, and a directional attack is met by the defence of the same
+     direction. Whether the game pairs them this way is not verified.
+     Saber locks and paired kill blows are not done.
    - The arena's enemies are stand-in shapes, not skinned bodies, so their
      reactions and deaths are not drawn. Area NPCs do not fight yet.
    - Start and stop clips, the ready stance (weapon out of combat), stride

@@ -4,7 +4,8 @@
 //!
 //! With no clip names it reports the network's chunks, rigs and clip count.
 //! With clip names it prints each clip's bone names in track order, which is
-//! how a 64-bit clip's tracks get named.
+//! how a 64-bit clip's tracks get named, and then the events the clip fires,
+//! each with its start and length as fractions of the clip and its event id.
 
 use fmt_swtor::mph;
 
@@ -38,15 +39,22 @@ fn main() {
         }
         let rig = network.rigs.get(&clip.rig).map_or(0, |rig| rig.bones.len());
         println!(
-            "{}: {} tracks from a rig of {} bones, map {}",
+            "{}: {} tracks from a rig of {} bones, map {}, {} events",
             clip.name,
             clip.bones.len(),
             rig,
-            clip.map
+            clip.map,
+            clip.events.len()
         );
         if !asked.is_empty() {
             for (track, bone) in clip.bones.iter().enumerate() {
                 println!("  {track:>3} {bone}");
+            }
+            for event in &clip.events {
+                println!(
+                    "  event {:>3} at {:.3}, lasting {:.3}",
+                    event.id, event.start, event.length
+                );
             }
         }
     }
