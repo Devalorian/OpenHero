@@ -24,6 +24,7 @@
 
 pub mod ai;
 pub mod autopilot;
+pub mod defeat;
 pub mod demo;
 pub mod quests;
 pub mod resolve;

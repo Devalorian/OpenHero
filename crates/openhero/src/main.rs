@@ -863,6 +863,13 @@ fn new_game(scripted: bool) -> Game {
         // Start beside a target so the scripted fight has something to hit.
         world.units[0].position = [0, 550, 0];
     }
+    // Where the way back puts the player after a defeat, until an area
+    // names its own entrance.
+    let return_to = world
+        .units
+        .iter()
+        .find(|u| u.id == PLAYER)
+        .map_or([0, 0, 0], |u| u.position);
     Game {
         world,
         rotation,
@@ -896,6 +903,8 @@ fn new_game(scripted: bool) -> Game {
         caption: String::new(),
         talk: None,
         respawn: vec![],
+        defeat: None,
+        return_to,
         orbit: false,
         npcs: vec![],
         foe_names: std::collections::HashMap::new(),
@@ -2580,6 +2589,8 @@ fn show_area(
                 if let Some(player) = game.world.units.iter_mut().find(|u| u.id == PLAYER) {
                     player.position = sim;
                 }
+                // The way back after a defeat is the way in.
+                game.return_to = sim;
                 walk.motion.feet = bevy_to_area(at);
                 arrival_at = Some(at);
             }
@@ -5256,6 +5267,7 @@ fn step(
     mut game: ResMut<Game>,
     mut walk: ResMut<Walk>,
     time: Res<Time<Fixed>>,
+    keys: Res<ButtonInput<KeyCode>>,
     pending: Option<Res<PendingAreaBuild>>,
     mut asks: ResMut<driven::Asks>,
     locked: Res<driven::PlayerLocked>,
@@ -5270,6 +5282,8 @@ fn step(
     if g.talk.is_some() {
         return;
     }
+    // A defeated player is out of the fight until the way back opens.
+    let defeated = g.defeat.is_some();
     let (now, busy) = (g.world.now, busy_until(&g.world));
     // Where the sim has the player, to hand the area the step it takes.
     let before = g.world.unit(PLAYER).map(|u| u.position);
@@ -5287,7 +5301,7 @@ fn step(
     }
     let mut intents: Vec<(EntityId, Intent)> = g.queued.drain(..).map(|i| (PLAYER, i)).collect();
     // A full-body attack, a hard landing or a death holds the player still.
-    if g.movement != (0.0, 0.0) && !locked.0 {
+    if g.movement != (0.0, 0.0) && !locked.0 && !defeated {
         intents.push((
             PLAYER,
             Intent::Move {
@@ -5296,12 +5310,17 @@ fn step(
             },
         ));
     }
+    if defeated {
+        // Nothing the player holds reaches the sim while they are down.
+        intents.clear();
+        g.queued.clear();
+    }
     let basic = g.basic;
     let attack_aim = aim_for(g, basic);
     let ready = g.world.check_aim(PLAYER, basic, attack_aim).is_ok();
     // A button press this tick goes first; the held attack waits for the next GCD.
     let pressed_use = intents.iter().any(|(_, i)| matches!(i, Intent::Use { .. }));
-    if g.repeat.tick(ready && !pressed_use) {
+    if g.repeat.tick(ready && !pressed_use && !defeated) {
         intents.push((
             PLAYER,
             Intent::Use {
@@ -5517,7 +5536,13 @@ fn step(
                 format!("#{} INTERRUPTED: {} locked out", who.0, name_of(ability))
             }
             Event::Died { who } => {
-                g.respawn.push((who, now + 5_000));
+                if who == PLAYER {
+                    // The player's defeat is the fight ending: a countdown
+                    // and the way in, rather than the practice respawn.
+                    g.defeat = Some(sim::defeat::Defeat::start(PLAYER, now, g.return_to));
+                } else {
+                    g.respawn.push((who, now + 5_000));
+                }
                 if g.soft.current == Some(who) {
                     g.soft.current = None;
                     g.soft.locked = false;
@@ -5536,13 +5561,23 @@ fn step(
                     );
                 }
                 if who == PLAYER {
-                    "you were defeated: back in 5 s".to_string()
+                    "you were defeated".to_string()
                 } else {
                     format!("#{} defeated", who.0)
                 }
             }
         };
         g.log.push(line);
+    }
+    // A defeated player waits out the countdown, or takes the way back at
+    // once with a key.
+    {
+        let pressed = keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter);
+        if sim::defeat::tick(&mut g.world, &mut g.defeat, pressed) {
+            g.log.push("you came back at the way in".to_string());
+            g.repeat.release();
+            g.queued.clear();
+        }
     }
     let keep = g.log.len().saturating_sub(6);
     g.log.drain(..keep);
@@ -6013,6 +6048,14 @@ fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> hud::Model {
     };
     m.hp_percent = percent(me.hp, me.max_hp);
     m.hp_text = format!("{}%", m.hp_percent);
+    m.defeat = g.defeat.map(|d| hud::Defeat {
+        title: "Defeated".to_string(),
+        line: format!(
+            "You fell in the fight. The way back opens in {:.0} seconds.",
+            (d.remaining(w.now) as f32 / 1000.0).ceil()
+        ),
+        hint: "Space or Enter goes back now.".to_string(),
+    });
     m.resource_percent = percent(me.resource.current, me.resource.max);
     m.resource_text = format!(
         "Resource   {:.0} / {:.0}",

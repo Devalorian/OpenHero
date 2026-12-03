@@ -150,6 +150,15 @@ pub struct PickList {
     pub hint: String,
 }
 
+/// The player's defeat, while it lasts: a title, what happens next and the
+/// keys that take the way back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Defeat {
+    pub title: String,
+    pub line: String,
+    pub hint: String,
+}
+
 /// The character creator's panel: a title, one marked line per row, a note
 /// about the last change and the keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +199,8 @@ pub struct Model {
     pub picker: Option<PickList>,
     /// The character creator, while it is open.
     pub creator: Option<CreatorPanel>,
+    /// The player's defeat, while the way back is still closed.
+    pub defeat: Option<Defeat>,
 }
 
 /// A panel or a piece inside one, so one query can update everything.
@@ -197,6 +208,11 @@ pub struct Model {
 pub enum Kind {
     Combat,
     CutsceneFade,
+    /// The defeat panel, over whichever HUD is drawing.
+    Defeat,
+    DefeatTitle,
+    DefeatLine,
+    DefeatHint,
     Talk,
     Menu,
     Picker,
@@ -692,6 +708,7 @@ pub fn spawn(commands: &mut Commands, images: &mut Assets<Image>, art: &uiart::A
             menu_frame(root, art);
             picker_frame(root);
             creator_frame(root);
+            defeat_frame(root);
         });
 }
 
@@ -1408,6 +1425,39 @@ fn creator_frame(p: &mut ChildSpawnerCommands) {
     });
 }
 
+/// The player's defeat: a small panel in the middle of the screen, over
+/// whichever HUD is drawing, with the way back's countdown.
+fn defeat_frame(p: &mut ChildSpawnerCommands) {
+    p.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(50.0),
+            top: Val::Percent(50.0),
+            width: Val::Px(460.0),
+            margin: UiRect {
+                left: Val::Px(-230.0),
+                top: Val::Px(-84.0),
+                ..default()
+            },
+            padding: UiRect::all(Val::Px(18.0)),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            row_gap: Val::Px(6.0),
+            border: UiRect::all(Val::Px(1.0)),
+            ..default()
+        },
+        panel(),
+        BorderColor::all(gold()),
+        Part(Kind::Defeat),
+        Visibility::Hidden,
+    ))
+    .with_children(|f| {
+        text(f, Kind::DefeatTitle, "", 26.0, gold(), Node::default());
+        text(f, Kind::DefeatLine, "", 14.0, white(), Node::default());
+        text(f, Kind::DefeatHint, "", 11.0, dim(), Node::default());
+    });
+}
+
 /// Draws one frame's model into the entities `spawn` created.
 #[allow(clippy::too_many_arguments)]
 pub fn apply(
@@ -1440,6 +1490,7 @@ pub fn apply(
             Kind::TalkWheelArtSix => wheel && wheel_choices > WHEEL_SIDE,
             Kind::TalkFallback => talk.is_some() && wheel_choices > WHEEL_CHOICES,
             Kind::TalkOption(i) | Kind::TalkNumber(i) => wheel && i < wheel_choices,
+            Kind::Defeat => model.defeat.is_some(),
             Kind::Menu => model.menu.is_some(),
             Kind::Picker => model.picker.is_some(),
             Kind::Creator => model.creator.is_some(),
@@ -1573,6 +1624,18 @@ pub fn apply(
                 .creator
                 .as_ref()
                 .map_or_else(String::new, |c| c.hint.clone()),
+            Kind::DefeatTitle => model
+                .defeat
+                .as_ref()
+                .map_or_else(String::new, |d| d.title.clone()),
+            Kind::DefeatLine => model
+                .defeat
+                .as_ref()
+                .map_or_else(String::new, |d| d.line.clone()),
+            Kind::DefeatHint => model
+                .defeat
+                .as_ref()
+                .map_or_else(String::new, |d| d.hint.clone()),
             _ => continue,
         };
         if t.0 != value {

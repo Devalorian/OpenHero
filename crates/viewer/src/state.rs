@@ -56,6 +56,11 @@ pub struct Game {
     pub talk: Option<Talk>,
     /// Practice targets to bring back: (who, when).
     pub respawn: Vec<(EntityId, u64)>,
+    /// The player's defeat and its countdown, while it lasts (`sim::defeat`).
+    pub defeat: Option<sim::defeat::Defeat>,
+    /// Where the way back puts the player: the area's entrance, or the
+    /// practice arena's starting place.
+    pub return_to: [i32; 3],
     pub orbit: bool,
     /// NPC anchors read from the area's spawners.
     pub npcs: Vec<Npc>,
