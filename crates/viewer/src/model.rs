@@ -630,6 +630,11 @@ pub fn bevy_turn(q: fmt_swtor::math::Quat) -> Quat {
     Quat::from_xyzw(x, y, z, w)
 }
 
+/// Turns a `+Z`-facing character model to face the spawner's `-Z` forward axis.
+pub fn npc_spawn_rotation(q: fmt_swtor::math::Quat) -> Quat {
+    bevy_turn(q) * Quat::from_rotation_y(std::f32::consts::PI)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,5 +970,13 @@ mod tests {
         assert!((fwd - bevy::math::Vec3::X).length() < 1e-5, "{fwd}");
         let none = super::placement_rotation([0.0, 0.0, 0.0]);
         assert!(none.angle_between(bevy::math::Quat::IDENTITY) < 1e-6);
+    }
+
+    #[test]
+    fn npc_spawn_rotation_turns_model_forward_to_spawner_forward() {
+        let spawner_turn = swtor_world::spawners::placement_turn([0.0, 0.0, 0.0]);
+        let npc_rot = super::npc_spawn_rotation(spawner_turn);
+        let facing = npc_rot * bevy::math::Vec3::Z;
+        assert!((facing - bevy::math::Vec3::NEG_Z).length() < 1e-5, "{facing}");
     }
 }

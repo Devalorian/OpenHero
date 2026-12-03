@@ -443,6 +443,7 @@ pub fn lamp_shadow_count() -> usize {
 /// from rooms they cannot see. A shadow map fixes that, and only the nearest
 /// handful are worth one each.
 pub fn shadow_near_lamps(
+    focus: Res<LightFocus>,
     camera: Query<&GlobalTransform, With<MainCamera>>,
     lamps: Query<(Entity, &GlobalTransform), With<RoomLamp>>,
     mut lights: Query<(Entity, &mut SpotLight), With<RoomLamp>>,
@@ -450,10 +451,13 @@ pub fn shadow_near_lamps(
     mut casters: Local<Vec<Entity>>,
     mut last_eye: Local<Option<(Vec3, usize)>>,
 ) {
-    let Ok(camera) = camera.single() else {
+    let eye = if let Some((pos, _)) = focus.0 {
+        pos
+    } else if let Ok(camera) = camera.single() {
+        camera.translation()
+    } else {
         return;
     };
-    let eye = camera.translation();
     let lamp_count = lamps.iter().len();
     if last_eye.is_some_and(|(prev, n)| n == lamp_count && prev.distance_squared(eye) < 0.01) {
         return;

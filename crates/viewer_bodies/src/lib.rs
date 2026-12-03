@@ -825,17 +825,13 @@ pub fn attach_outfit(
         let is_helmet = part.slot == "face";
         let is_head = part.slot == "head";
         for piece in part.pieces {
-            // A character does not cast a lamp's shadow. A lamp's shadow map
-            // covers a whole room, so on a face a centimetre of skin is a few
-            // texels and the hair's own shadow lands on the cheek as blotches.
-            // The game's characters are lit by its baked light, with no
-            // dynamic shadow of their own, so they look closer this way too.
+            // Characters cast shadows from directional lights and nearby lamps
+            // so the player and NPCs ground cleanly on the terrain and decks.
             let drawn = commands
                 .spawn((
                     Mesh3d(piece.mesh),
                     MeshMaterial3d(piece.material),
                     piece.transform,
-                    NotShadowCaster,
                 ))
                 .id();
             if piece.is_eye || matches!(piece.shader, Some(viewer::materials::CharacterShader::Eye))
@@ -1069,7 +1065,7 @@ pub fn dress_area_npc(
     let root = commands
         .spawn((
             Transform::from_translation(Vec3::from(spawner.position))
-                .with_rotation(viewer::model::bevy_turn(spawner.rotation)),
+                .with_rotation(viewer::model::npc_spawn_rotation(spawner.rotation)),
             Visibility::Inherited,
             AreaNpc,
         ))

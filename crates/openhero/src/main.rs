@@ -3421,7 +3421,7 @@ fn spawn_area_npc(
         let root = commands
             .spawn((
                 Transform::from_translation(Vec3::from(spawner.position))
-                    .with_rotation(viewer::model::bevy_turn(spawner.rotation)),
+                    .with_rotation(viewer::model::npc_spawn_rotation(spawner.rotation)),
                 Visibility::Inherited,
                 AreaNpc,
             ))
@@ -3621,6 +3621,20 @@ fn setup_base(
     ));
 }
 
+/// Builds a wider near-cascade configuration for directional lights so shadows
+/// stay solid well past the player instead of thinning or vanishing a few metres
+/// ahead of the third-person camera.
+fn directional_shadow_cascades() -> bevy::light::CascadeShadowConfig {
+    bevy::light::CascadeShadowConfigBuilder {
+        num_cascades: 4,
+        minimum_distance: 0.1,
+        first_cascade_far_bound: 25.0,
+        maximum_distance: 200.0,
+        overlap_proportion: 0.25,
+    }
+    .build()
+}
+
 // Bevy system parameters are resources, not one argument list.
 #[allow(clippy::too_many_arguments)]
 fn setup(
@@ -3785,6 +3799,7 @@ fn setup(
     }
     match &room {
         Some(room) => {
+            let cascade_config = directional_shadow_cascades();
             for (slot, light) in room.lights.iter().enumerate() {
                 commands.spawn((
                     DirectionalLight {
@@ -3793,8 +3808,11 @@ fn setup(
                         // Cast soft shadows from the primary upper light so the
                         // player and companions ground cleanly on the deck.
                         shadow_maps_enabled: light.shadows || slot == 0,
+                        shadow_depth_bias: 0.015,
+                        shadow_normal_bias: 0.6,
                         ..default()
                     },
+                    cascade_config.clone(),
                     light_transform(light.toward),
                     RoomLightSlot(slot),
                 ));
@@ -3831,8 +3849,11 @@ fn setup(
                 DirectionalLight {
                     illuminance: tune.arena_sun * light_scale(),
                     shadow_maps_enabled: true,
+                    shadow_depth_bias: 0.015,
+                    shadow_normal_bias: 0.6,
                     ..default()
                 },
+                directional_shadow_cascades(),
                 Transform::from_xyz(4.0, 10.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
                 ArenaSun,
             ));
@@ -3875,6 +3896,8 @@ fn setup(
                     // turn theirs on, because each one is a shadow map redrawn
                     // every frame.
                     shadow_maps_enabled: false,
+                    shadow_depth_bias: 0.015,
+                    shadow_normal_bias: 0.8,
                     ..default()
                 },
                 Transform::from_translation(Vec3::from(lamp.position)).with_rotation(turn),
