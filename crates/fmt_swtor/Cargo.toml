@@ -10,3 +10,9 @@ publish.workspace = true
 miniz_oxide.workspace = true
 ruzstd.workspace = true
 ww2ogg.workspace = true
+
+# The tests check the tags `swf` writes against the reader Ruffle itself uses,
+# which is the vendored crate rather than a second implementation of the
+# format. It is a build-time check only: nothing shipped depends on it.
+[dev-dependencies]
+swf = { path = "../../third_party/ruffle/swf", default-features = false }

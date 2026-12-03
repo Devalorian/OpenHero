@@ -21,6 +21,7 @@
 //! | `facefx` | FaceFX lip sync and face graphs | face bone poses, wrinkle weights |
 //! | `clo` | cloth files (`OLCB`): the particle bones a hair or skirt moves on | rest places, parents, strands |
 //! | `gfx` | Scaleform movies (`CFX`): the interface's widgets | movie names, stage, the pictures each draws |
+//! | `swf` | plain SWF tags, written: a menu, or an element added to one of the game's movies | a movie the game never had |
 //! | `charspec` | character specifications (`! Character Specification for ...`) | model, anim library, cue list, speeds |
 //! | `fxspec` | particle and FX specifications (`.prt`, `.fxspec`) | dotted properties, nested specs |
 //! | `animsettings` | animation export settings (`[SETTINGS]`) | skeleton and part macros |
@@ -63,6 +64,7 @@ pub mod qst;
 pub mod scpt;
 pub mod stb;
 pub mod stg;
+pub mod swf;
 pub mod tex;
 pub mod ui_xml;
 pub mod wwise;
