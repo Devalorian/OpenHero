@@ -21,7 +21,6 @@ pub mod creator;
 pub mod cutscene;
 pub mod driver;
 pub mod encounter;
-pub mod extras;
 pub mod face;
 pub mod lighting;
 pub mod lights;

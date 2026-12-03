@@ -95,13 +95,12 @@ the UTF-16 XML group.
 | 448 | compressed UI art (CFX) | none | not used; Ruffle cannot load it as it is | 0 |
 | ~50 | client indexes and one-offs | none | not used | 25 |
 
-The engine-level loaders for the spare families are all in
-`crates/swtor_world/src/extras.rs`. That file still has no callers, and
-every function in it is dead code today. Where the engine does read one of
-those families, it takes a second path: `Library::sampler` reads a
-texture's `.tex`, `appearance::dye_palette` reads a garment dye's
-`<Palette>`, and `library_clip` reads a body's clip library. So a format
-can be wired while its own loader in `extras.rs` stays dead.
+Each family the engine reads has its own path, and none of them needed a
+shared loader: `Library::sampler` reads a texture's `.tex`,
+`appearance::dye_palette` reads a garment dye's `<Palette>`, and
+`library_clip` reads a body's clip library. The shared loader file
+`crates/swtor_world/src/extras.rs` therefore had no callers, and this
+branch deletes it rather than leave it to imply one.
 
 A format can also be used without its `fmt_swtor` reader. The Flash HUD
 parses the real GUI profile with its own function, and `sfx.rs` scans
@@ -264,9 +263,9 @@ is left:
 5. **Phases, the rest of `qst`, achievements and the codex.** These unlock
    area phasing, a journal, achievements and codex entries, in that order.
 
-Housekeeping: `crates/swtor_world/src/extras.rs` should gain its first
-caller or be deleted. A second, unused path to the same XML makes a format
-look wired when it is not.
+Housekeeping: `crates/swtor_world/src/extras.rs` is deleted on this branch.
+A second, unused path to the same XML makes a format look wired when it is
+not.
 
 ## Repeating the survey
 
