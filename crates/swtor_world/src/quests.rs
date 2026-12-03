@@ -217,6 +217,17 @@ impl Missions {
         (self.kills_by_name.len(), self.talks_by_name.len())
     }
 
+    /// A task's line, by mission index, step and key.
+    pub fn task_text(&self, mission: usize, step: i64, key: u32) -> Option<&str> {
+        self.by_index(mission)?
+            .step(step)?
+            .tasks
+            .iter()
+            .find(|t| t.key == key)?
+            .text
+            .as_deref()
+    }
+
     /// Take a mission at its first step.
     pub fn take(&self, log: &mut Log, mission: usize) {
         if let Some(m) = self.by_index(mission) {

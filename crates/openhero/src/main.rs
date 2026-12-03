@@ -236,6 +236,7 @@ fn main() {
     .insert_resource(new_game(shot.is_some()))
     .add_systems(Startup, creator::ask_at_start)
     .init_resource::<Walk>()
+    .init_resource::<QuestIndex>()
     // Start-up builds only the camera and the HUD, then opens the area
     // picker or starts loading what the run asked for. The area's own
     // start-up work runs in `AreaStartup` once the loading screen is up.
@@ -4828,10 +4829,84 @@ enum Pick {
     Npc(usize),
 }
 
+/// Every mission the install holds, read the first time a fight or an
+/// interaction needs one. A session that never touches a quest pays
+/// nothing for the data, and the read happens once.
+#[derive(Resource, Default)]
+struct QuestIndex(Option<swtor_world::quests::Missions>);
+
+/// One death or interaction applied to the player's quest log, with a line
+/// for each task finished, step reached or mission completed.
+fn tick_missions(
+    g: &mut Game,
+    record: &str,
+    interaction: bool,
+    index: &mut QuestIndex,
+    install: Option<&tor_vfs::Install>,
+    catalog: Option<&swtor_world::catalog::PrototypeCatalog>,
+) {
+    let (Some(install), Some(catalog)) = (install, catalog) else {
+        return;
+    };
+    if index.0.is_none() {
+        // The saved log lives beside the settings, as it does for a
+        // conversation, and is read here when no conversation opened first.
+        if g.world.quests.is_empty()
+            && let Some(text) = input::settings_dir()
+                .and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
+        {
+            let (log, bad) = sim::quests::Log::from_text(&text);
+            g.world.quests = log;
+            for line in bad {
+                g.log.push(format!("quests.txt: can't read {line:?}"));
+            }
+        }
+        index.0 = Some(swtor_world::quests::Missions::load(install, catalog, "en-us"));
+    }
+    let Some(missions) = &index.0 else {
+        return;
+    };
+    let changes = if interaction {
+        missions.record_interact(&mut g.world.quests, record)
+    } else {
+        missions.record_kill(&mut g.world.quests, record)
+    };
+    for change in changes {
+        let label = |mission| missions.by_index(mission).map_or("?", |m| m.label());
+        let line = match change {
+            swtor_world::quests::Change::Tick {
+                mission,
+                step,
+                key,
+                count,
+                needed,
+            } => {
+                if count < needed {
+                    continue;
+                }
+                let task = missions.task_text(mission, step, key).unwrap_or("(no line)");
+                format!("mission {}: {task}", label(mission))
+            }
+            swtor_world::quests::Change::Advanced { mission, from, to } => {
+                format!("mission {}: step {from} done, now at step {to}", label(mission))
+            }
+            swtor_world::quests::Change::Completed { mission } => {
+                format!("mission {}: complete", label(mission))
+            }
+        };
+        g.log.push(line);
+    }
+}
+
 /// The Interact action opens the nearest spawner's conversation when the
 /// player is close enough. No name is assumed: the area load follows the
 /// spawner -> NPC -> conversation fields and keeps the resulting spec.
-fn interact(mut game: ResMut<Game>) {
+fn interact(
+    mut game: ResMut<Game>,
+    mut index: ResMut<QuestIndex>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
+) {
     if !std::mem::take(&mut game.interact) {
         return;
     }
@@ -4841,6 +4916,14 @@ fn interact(mut game: ResMut<Game>) {
     let Some(npc) = near_npc(&game).cloned() else {
         return;
     };
+    tick_missions(
+        &mut game,
+        &npc.name,
+        true,
+        &mut index,
+        shared_install.as_deref().map(|s| s.0.as_ref()),
+        shared_catalog.as_deref().map(|c| c.0.as_ref()),
+    );
     open_npc_conversation(&mut game, &npc.name, npc.conversation.as_deref());
 }
 
@@ -5108,6 +5191,9 @@ fn step(
     pending: Option<Res<PendingAreaBuild>>,
     mut asks: ResMut<driven::Asks>,
     locked: Res<driven::PlayerLocked>,
+    mut index: ResMut<QuestIndex>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
 ) {
     if pending.is_some() {
         return;
@@ -5367,6 +5453,19 @@ fn step(
                 if g.soft.current == Some(who) {
                     g.soft.current = None;
                     g.soft.locked = false;
+                }
+                // A foe that a mission names advances the player's log.
+                if who != PLAYER
+                    && let Some(record) = g.foe_records.get(&who).cloned()
+                {
+                    tick_missions(
+                        g,
+                        &record,
+                        false,
+                        &mut index,
+                        shared_install.as_deref().map(|s| s.0.as_ref()),
+                        shared_catalog.as_deref().map(|c| c.0.as_ref()),
+                    );
                 }
                 if who == PLAYER {
                     "you were defeated: back in 5 s".to_string()
