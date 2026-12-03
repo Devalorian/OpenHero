@@ -127,6 +127,57 @@ pub struct AbilityDef {
     pub stun: Ms,
     /// Slows the target to this percentage of its speed for this many ms.
     pub slow: Option<(u32, Ms)>,
+    /// A guard it puts on its user when used (a defensive cooldown such as
+    /// Saber Ward or Reactive Shield).
+    pub guard: Option<Guard>,
+    /// The user leaps to its target when it lands (Force Leap).
+    pub leap: bool,
+    /// It pulls its target to just short of the user when it lands
+    /// (Harpoon).
+    pub pull: bool,
+    /// Each landing (each tick of a channel) restores this much of the
+    /// user's maximum health, per mille (Introspection: 70). Such a rest
+    /// cannot start while an enemy is fighting the user.
+    pub regen: i32,
+}
+
+/// How long a leap takes, in ms. This is our choice ([verify]).
+pub const LEAP_MS: Ms = 500;
+/// How far short of its target a leap stops, in cm.
+pub const LEAP_STOP_CM: i32 = 150;
+
+/// A leap under way: from where, to where, and when it started and ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Leap {
+    pub from: [i32; 3],
+    pub to: [i32; 3],
+    pub start: Ms,
+    pub end: Ms,
+}
+
+impl Leap {
+    /// Where the leaper is at `now`: a straight line, eased in and out.
+    pub fn at(&self, now: Ms) -> [i32; 3] {
+        let span = self.end.saturating_sub(self.start).max(1) as f32;
+        let t = (now.saturating_sub(self.start) as f32 / span).clamp(0.0, 1.0);
+        let t = t * t * (3.0 - 2.0 * t);
+        std::array::from_fn(|i| {
+            self.from[i] + ((self.to[i] - self.from[i]) as f32 * t).round() as i32
+        })
+    }
+}
+
+/// A defensive buff on its user: more defence and less damage taken, for a
+/// time. All three numbers are per mille.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Guard {
+    pub ms: Ms,
+    /// Added to the chance to avoid a weapon attack.
+    pub defence: i32,
+    /// Weapon damage taken is cut by this much.
+    pub weapon_cut: i32,
+    /// Force and tech damage taken is cut by this much.
+    pub force_cut: i32,
 }
 
 impl AbilityDef {
@@ -150,6 +201,10 @@ impl AbilityDef {
             interrupts: 0,
             stun: 0,
             slow: None,
+            guard: None,
+            leap: false,
+            pull: false,
+            regen: 0,
         }
     }
 
@@ -187,6 +242,10 @@ pub struct Unit {
     pub stunned_until: Ms,
     /// A slow: the percentage of normal speed, and when it ends.
     pub slowed: (u32, Ms),
+    /// A guard on the unit, and when it ends.
+    pub guarded: Option<(Guard, Ms)>,
+    /// A leap under way. The unit does not move by itself until it lands.
+    pub leaping: Option<Leap>,
     /// How an enemy decides what to do (`ai`); `None` for players.
     pub brain: Option<ai::Brain>,
     /// Accuracy, defence, criticals, shields, armour (`resolve`).
@@ -211,6 +270,8 @@ impl Unit {
             staggerable: true,
             stunned_until: 0,
             slowed: (100, 0),
+            guarded: None,
+            leaping: None,
             brain: None,
             stats: if hostile {
                 Stats::STANDARD_ENEMY
@@ -348,6 +409,12 @@ pub enum Event {
         percent: u32,
         until: Ms,
     },
+    /// A unit raised a guard (a defensive cooldown) on itself.
+    Guarded {
+        who: EntityId,
+        ability: AbilityId,
+        until: Ms,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -408,6 +475,16 @@ impl World {
         self.now += TICK;
         for (who, intent) in intents {
             self.apply(*who, intent);
+        }
+        // Leaps carry their units along.
+        let now = self.now;
+        for u in &mut self.units {
+            if let Some(leap) = u.leaping {
+                u.position = leap.at(now);
+                if now >= leap.end {
+                    u.leaping = None;
+                }
+            }
         }
         // Then every enemy, in a fixed order, through the same rules.
         ai::act(self);
@@ -510,6 +587,7 @@ impl World {
             && (dx, dy) != (0, 0)
             && u.alive()
             && !u.staggered(now)
+            && u.leaping.is_none()
         {
             u.position[0] += dx;
             u.position[1] += dy;
@@ -621,7 +699,15 @@ impl World {
                 Aim::Target(t) => Some(t),
                 _ => self.unit(who).and_then(|u| u.target),
             };
-            let t = t.ok_or(Refusal::NoTarget)?;
+            // As in SWTOR, a heal with no friendly target heals its caster:
+            // with an enemy or nothing targeted, it goes to the caster.
+            let me = self.unit(who);
+            let t = t
+                .filter(|t| {
+                    self.unit(*t)
+                        .is_some_and(|u| u.alive() && me.is_some_and(|me| !me.opposes(u)))
+                })
+                .unwrap_or(who);
             return self.check(who, ability, Some(t)).map(|_| Some(t));
         }
         // Aiming along a direction is the action style's; SWTOR always
@@ -698,6 +784,15 @@ impl World {
     ) -> Result<(), Refusal> {
         let target = self.check_aim(who, ability, aim)?;
         let def = self.ability(ability).unwrap().clone();
+        // A rest (a channel that restores health) waits for the fight to end.
+        if def.regen > 0
+            && self
+                .units
+                .iter()
+                .any(|u| u.alive() && u.target == Some(who) && self.unit(who).is_some_and(|me| me.opposes(u)))
+        {
+            return Err(Refusal::Busy);
+        }
         let idx = slot(self, ability).unwrap();
         let now = self.now;
         let u = self.unit_mut(who).unwrap();
@@ -722,6 +817,17 @@ impl World {
             ability,
             at: now,
         });
+        if let Some(g) = def.guard
+            && let Some(u) = self.unit_mut(who)
+        {
+            let until = now + g.ms;
+            u.guarded = Some((g, until));
+            self.events.push(Event::Guarded {
+                who,
+                ability,
+                until,
+            });
+        }
         if def.activation.is_none() {
             self.land(who, &def, target);
         }
@@ -730,6 +836,21 @@ impl World {
 
     fn land(&mut self, by: EntityId, def: &AbilityDef, target: Option<EntityId>) {
         let now = self.now;
+        if def.regen > 0
+            && let Some(u) = self.unit_mut(by)
+            && u.alive()
+        {
+            let before = u.hp;
+            u.hp = (u.hp + u.max_hp * i64::from(def.regen) / 1_000).min(u.max_hp);
+            let amount = u.hp - before;
+            self.events.push(Event::Healed {
+                by,
+                on: by,
+                ability: def.id,
+                amount,
+                critical: false,
+            });
+        }
         if def.builds > 0
             && let Some(u) = self.unit_mut(by)
         {
@@ -745,6 +866,52 @@ impl World {
             }
             return;
         };
+        // A pull brings the target to just short of the user.
+        if def.pull
+            && let (Some(to), Some(from)) = (
+                self.unit(by).map(|u| u.position),
+                self.unit(t).map(|u| u.position),
+            )
+        {
+            let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+            let length = isqrt(d.iter().map(|v| (*v as i64).pow(2)).sum::<i64>()) as i32;
+            if length > LEAP_STOP_CM {
+                let keep = length - LEAP_STOP_CM;
+                let end: [i32; 3] =
+                    std::array::from_fn(|i| from[i] + (d[i] as i64 * keep as i64 / length as i64) as i32);
+                if let Some(u) = self.unit_mut(t) {
+                    u.leaping = Some(Leap {
+                        from,
+                        to: end,
+                        start: now,
+                        end: now + LEAP_MS,
+                    });
+                }
+            }
+        }
+        // A leap carries the user to just short of its target.
+        if def.leap
+            && let (Some(from), Some(to)) = (
+                self.unit(by).map(|u| u.position),
+                self.unit(t).map(|u| u.position),
+            )
+        {
+            let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+            let length = isqrt(d.iter().map(|v| (*v as i64).pow(2)).sum::<i64>()) as i32;
+            if length > LEAP_STOP_CM {
+                let keep = length - LEAP_STOP_CM;
+                let end: [i32; 3] =
+                    std::array::from_fn(|i| from[i] + (d[i] as i64 * keep as i64 / length as i64) as i32);
+                if let Some(u) = self.unit_mut(by) {
+                    u.leaping = Some(Leap {
+                        from,
+                        to: end,
+                        start: now,
+                        end: now + LEAP_MS,
+                    });
+                }
+            }
+        }
         // An interrupt breaks an interruptible cast and locks that ability.
         if def.interrupts > 0
             && let Some(CastEvent::Broken { ability, .. }) = self
@@ -796,7 +963,15 @@ impl World {
             periodic: false,
         };
         let attacker = self.unit(by).map_or(Stats::PLAYER, |u| u.stats);
-        let target = self.unit(t).unwrap().stats;
+        let guard = self
+            .unit(t)
+            .and_then(|u| u.guarded)
+            .filter(|(_, until)| now < *until)
+            .map(|(g, _)| g);
+        let mut target = self.unit(t).unwrap().stats;
+        if let Some(g) = guard {
+            target.defence += g.defence;
+        }
         let (mut amount, critical, shielded) =
             match resolve::resolve(strike, &attacker, &target, &mut self.rng) {
                 Outcome::Defended => {
@@ -821,6 +996,15 @@ impl World {
                     shielded,
                 } => (amount, critical, shielded),
             };
+        // A guard cuts what gets through.
+        if let Some(g) = guard {
+            let cut = if def.attack.is_weapon() {
+                g.weapon_cut
+            } else {
+                g.force_cut
+            };
+            amount = amount * i64::from(1_000 - cut.clamp(0, 1_000)) / 1_000;
+        }
         // Then the action style's block, if on.
         let blocked = self.unit(t).unwrap().blocking && def.defence != Defence::Unblockable;
         if blocked {
@@ -973,6 +1157,10 @@ impl World {
             eat(u.staggered_until as i64);
             eat(u.stunned_until as i64);
             eat(i64::from(u.slowed.0) ^ (u.slowed.1 as i64));
+            eat(u.leaping.map_or(-1, |l| (l.end as i64) ^ i64::from(l.to[0]) ^ i64::from(l.to[1])));
+            eat(u.guarded.map_or(-1, |(g, until)| {
+                (until as i64) ^ i64::from(g.defence) ^ (i64::from(g.weapon_cut) << 16)
+            }));
             eat(u.target.map_or(-1, |t| t.0 as i64));
         }
         for b in &self.buffs.running {

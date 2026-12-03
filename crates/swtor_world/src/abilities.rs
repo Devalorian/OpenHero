@@ -36,6 +36,9 @@ pub struct Ability {
     pub numbers: known::Ability,
     /// Its direct-damage actions, in the order its rank holds them.
     pub damage: Vec<Damage>,
+    /// Where its on-screen name is: a string table (`str.abl`) and an id
+    /// whose variant 0 is the name. See [`english_name`].
+    pub name_ref: Option<(String, u64)>,
     /// Its healing actions (action 12 by default), in the order its rank holds them.
     pub heal: Vec<Damage>,
     /// Extra combat metadata (duration, tick interval, GCD, resource gain,
@@ -48,9 +51,53 @@ pub struct Ability {
     pub controls: Controls,
 }
 
+/// What a self buff does while it lasts, from its effects' stat modifiers
+/// and damage absorb, as swtor-dx12-emu reads them (`SelfAbilityRules.kt`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Guard {
+    /// How long it lasts, in milliseconds.
+    pub ms: u32,
+    /// Melee and ranged defence added (the smaller of the two, as the
+    /// emulator takes it), as a fraction.
+    pub defence: f32,
+    /// Weapon damage taken is cut by this fraction (kinetic and energy).
+    pub weapon_reduction: f32,
+    /// Force and tech damage taken is cut by this fraction (elemental and
+    /// internal).
+    pub force_reduction: f32,
+    /// The absorb amount its record holds (not used by the sim yet).
+    pub absorb: f32,
+}
+
+impl Guard {
+    fn from_meta(meta: &known::EffectMeta, ms: u32) -> Option<Guard> {
+        let stat = |id: i64| {
+            meta.stat_mods
+                .iter()
+                .filter(|(s, _)| *s == id)
+                .map(|(_, v)| *v)
+                .fold(0.0f32, f32::max)
+        };
+        let guard = Guard {
+            ms,
+            defence: stat(known::STAT_MELEE_DEFENCE).min(stat(known::STAT_RANGED_DEFENCE)),
+            weapon_reduction: stat(known::STAT_KINETIC_REDUCTION)
+                .max(stat(known::STAT_ENERGY_REDUCTION)),
+            force_reduction: stat(known::STAT_ELEMENTAL_REDUCTION)
+                .max(stat(known::STAT_INTERNAL_REDUCTION)),
+            absorb: meta.absorb.unwrap_or(0.0),
+        };
+        let any = guard.defence > 0.0
+            || guard.weapon_reduction > 0.0
+            || guard.force_reduction > 0.0
+            || guard.absorb > 0.0;
+        any.then_some(guard)
+    }
+}
+
 /// The crowd control an ability's effects put on their target: a stun
 /// (action 6) or a slow (action 16 below 100% speed), each lasting its
-/// effect's duration.
+/// effect's duration, and a self buff's guard.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Controls {
     /// How long the target cannot act or move, in milliseconds.
@@ -58,6 +105,10 @@ pub struct Controls {
     /// The target's speed as a percentage of normal, and for how many
     /// milliseconds.
     pub slow: Option<(u32, u32)>,
+    /// A self buff's defence and damage reduction, while it lasts.
+    pub guard: Option<Guard>,
+    /// The caster goes to its target (a leap or a charge).
+    pub to_target: bool,
 }
 
 /// The scripts an effect's appearance actions name (action 3, string 8), in
@@ -89,6 +140,7 @@ impl Ability {
             id: play::rotation::ability(name),
             name: name.to_string(),
             numbers: known::Ability::from_fields(fields),
+            name_ref: fmt_swtor::cnv::string_ref(&fields.fields).map(|(table, id)| (table, id)),
             damage: effects.damage,
             heal: effects.heal,
             meta: known::effect_meta(&fields.fields),
@@ -122,6 +174,7 @@ impl Ability {
             self.damage.extend(effects.damage);
             self.heal.extend(effects.heal);
             let meta = known::effect_meta(&fields.fields);
+            self.controls.to_target |= meta.to_target;
             for name in appearance_scripts(&fields.fields) {
                 if !self.scripts.contains(&name) {
                     self.scripts.push(name);
@@ -140,6 +193,9 @@ impl Ability {
                 {
                     self.controls.slow = Some((percent.round() as u32, ms));
                 }
+                if self.controls.guard.is_none() {
+                    self.controls.guard = Guard::from_meta(&meta, ms);
+                }
             }
             let own = &mut self.meta;
             own.duration_ms = own.duration_ms.or(meta.duration_ms);
@@ -149,6 +205,11 @@ impl Ability {
             own.max_charges = own.max_charges.or(meta.max_charges);
             own.action_point_gain += meta.action_point_gain;
             own.has_stun |= meta.has_stun;
+            own.interrupts |= meta.interrupts;
+            own.pulls |= meta.pulls;
+            own.regen_share = own.regen_share.or(meta.regen_share);
+            own.restore = own.restore.or(meta.restore);
+            own.to_target |= meta.to_target;
             own.has_stealth |= meta.has_stealth;
             own.movement_speed_percent = own.movement_speed_percent.or(meta.movement_speed_percent);
             if own.spell_type == known::SpellType::None {
@@ -710,4 +771,43 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The English names of abilities from the install's string tables, by
+/// their [`Ability::name_ref`]. Each table is read once. A name is the id's
+/// variant 0 (variant 1 is the description, 257 a refusal message).
+pub fn english_names(
+    install: &tor_vfs::Install,
+    refs: &[(play::AbilityId, (String, u64))],
+) -> std::collections::HashMap<play::AbilityId, String> {
+    use fmt_swtor::stb;
+    let mut out = std::collections::HashMap::new();
+    let mut tables: Vec<&str> = refs.iter().map(|(_, (t, _))| t.as_str()).collect();
+    tables.sort();
+    tables.dedup();
+    for table in tables {
+        // `str.abl` is the file `/resources/en-us/str/abl.stb`.
+        let short = table.strip_prefix("str.").unwrap_or(table);
+        let Some(Ok(bytes)) = install.read(&stb::path("en-us", short)) else {
+            continue;
+        };
+        let Ok(entries) = stb::read(&bytes) else {
+            continue;
+        };
+        for (id, (t, string)) in refs.iter().filter(|(_, (t, _))| t == table) {
+            let _ = t;
+            let name_id = string & !0xffff_ffff;
+            let found = stb::lookup(&entries, name_id);
+            if let Some(name) = found
+                .iter()
+                .find(|e| e.id == name_id)
+                .or_else(|| found.first())
+                .map(|e| e.text.to_string())
+                .filter(|n| !n.is_empty())
+            {
+                out.insert(*id, name);
+            }
+        }
+    }
+    out
 }

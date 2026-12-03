@@ -137,6 +137,8 @@ pub enum Ask {
     Die,
     /// The body is in a fight.
     Fight,
+    /// The body's cast or channel broke off.
+    Stop,
 }
 
 /// How long after the button press a blow lands, in seconds. The target's
@@ -259,6 +261,43 @@ type ClipTable = HashMap<play::AbilityId, AbilityClips>;
 
 static ABILITY_CLIPS: std::sync::Mutex<Option<ClipTable>> = std::sync::Mutex::new(None);
 
+/// How long each channelled ability runs, in seconds, so the middle part of
+/// its clip repeats for as long as the channel lasts.
+static ABILITY_CHANNELS: std::sync::Mutex<Option<HashMap<play::AbilityId, f32>>> =
+    std::sync::Mutex::new(None);
+
+/// Records how long a channelled ability runs, in seconds.
+pub fn set_ability_channel(id: play::AbilityId, seconds: f32) {
+    if let Ok(mut map) = ABILITY_CHANNELS.lock() {
+        map.get_or_insert_with(Default::default).insert(id, seconds);
+    }
+}
+
+fn ability_channel(id: play::AbilityId) -> Option<f32> {
+    ABILITY_CHANNELS
+        .lock()
+        .ok()
+        .and_then(|map| map.as_ref().and_then(|m| m.get(&id).copied()))
+}
+
+/// A clip's later parts, with the middle part repeated so the whole set
+/// lasts about `channel` seconds (always at least once). `first` is the
+/// length of the first part.
+pub fn fill_channel(
+    first: f32,
+    parts: Vec<(String, f32)>,
+    channel: Option<f32>,
+) -> Vec<(String, f32)> {
+    let (Some(seconds), [middle, end]) = (channel, &parts[..]) else {
+        return parts;
+    };
+    let room = seconds - first - end.1;
+    let repeats = ((room / middle.1.max(0.05)).round() as usize).clamp(1, 40);
+    let mut out = vec![middle.clone(); repeats];
+    out.push(end.clone());
+    out
+}
+
 /// Records the clips an ability's scripts ask for (see [`ABILITY_CLIPS`]).
 pub fn set_ability_clips(id: play::AbilityId, clips: Vec<(String, bool)>) {
     if let Ok(mut map) = ABILITY_CLIPS.lock() {
@@ -344,9 +383,135 @@ pub fn stow_socket(weapon: Weapon, off_hand: bool) -> Option<&'static str> {
     })
 }
 
+/// The name shared by a basic attack's numbered variants, when `name` is
+/// one: a plain swing (`cb_saber_attack_right_3`), a plain shot
+/// (`cb_rifle_fire_2`) or a high deflect (`cb_saber_deflect_high_right_2`).
+/// The game holds 8 saber swings, 3 rifle shots and 4 high deflects.
+/// Special moves (`cb_saber_sp2_attack_right_12`) are each their own move,
+/// so they give nothing.
+pub fn variant_family(name: &str) -> Option<&str> {
+    let (stem, number) = name.rsplit_once('_')?;
+    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let rest = stem.strip_prefix("cb_")?;
+    let (weapon, kind) = rest.split_once('_')?;
+    let plain = matches!(kind, "attack_right" | "fire" | "deflect_high_right");
+    (plain && !weapon.is_empty()).then_some(&name[..stem.len() + 1])
+}
+
+/// Swaps a basic attack's clip for one of its variants at random, never the
+/// one played last, the way the game cycles its basic swings. Any other
+/// clip is kept.
+fn vary(
+    name: String,
+    length: f32,
+    lengths: &mut impl FnMut(&str) -> Option<f32>,
+    seed: &mut u32,
+    last: &mut Option<String>,
+) -> (String, f32) {
+    let Some(family) = variant_family(&name) else {
+        return (name, length);
+    };
+    // The variants are numbered from 1 with no gaps, so the first number
+    // the folder lacks ends the search (and asks the bank for no clip that
+    // is not there).
+    let mut variants: Vec<(String, f32)> = vec![];
+    for n in 1..=12 {
+        let clip = format!("{family}{n}");
+        let Some(l) = lengths(&clip) else { break };
+        if Some(&clip) != last.as_ref() {
+            variants.push((clip, l));
+        }
+    }
+    if variants.is_empty() {
+        return (name, length);
+    }
+    *seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+    let pick = variants[((*seed >> 16) as usize) % variants.len()].clone();
+    *last = Some(pick.0.clone());
+    pick
+}
+
+/// The names the later clips of a set may have, after `first`. A start
+/// is followed by its middle part (`mid` or `loop`) and then its end, and a
+/// middle part by its end. Each inner list holds the names to try for one
+/// part, in order. `cb_saber_blade_barrage_start_01` gives
+/// `[[..._mid_01, ..._loop_01], [..._end_01]]`. A name that is no part of a
+/// set gives nothing.
+pub fn later_parts(first: &str) -> Vec<Vec<String>> {
+    for token in ["start", "mid", "loop"] {
+        let marker = format!("_{token}");
+        let Some(at) = first.rfind(&marker) else {
+            continue;
+        };
+        let (head, tail) = (&first[..at], &first[at + marker.len()..]);
+        // The token must end there, or be followed by its number.
+        if !(tail.is_empty() || tail.starts_with('_')) {
+            continue;
+        }
+        let name = |part: &str| format!("{head}_{part}{tail}");
+        let end = vec![name("end")];
+        return if token == "start" {
+            vec![vec![name("mid"), name("loop")], end]
+        } else {
+            vec![end]
+        };
+    }
+    vec![]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_clip_names_its_middle_and_end() {
+        assert_eq!(
+            later_parts("cb_saber_blade_barrage_start_01"),
+            vec![
+                vec![
+                    "cb_saber_blade_barrage_mid_01".to_string(),
+                    "cb_saber_blade_barrage_loop_01".to_string()
+                ],
+                vec!["cb_saber_blade_barrage_end_01".to_string()],
+            ]
+        );
+        assert_eq!(later_parts("cb_saber_throw_start")[1], vec!["cb_saber_throw_end".to_string()]);
+        assert_eq!(later_parts("cb_saber_throw_loop"), vec![vec!["cb_saber_throw_end".to_string()]]);
+        assert!(later_parts("cb_saber_hilt_strike").is_empty());
+        assert!(later_parts("cb_saber_startle").is_empty());
+    }
+
+    #[test]
+    fn a_channel_repeats_its_middle_part() {
+        let parts = vec![("mid".to_string(), 0.5), ("end".to_string(), 0.5)];
+        let filled = fill_channel(0.5, parts.clone(), Some(3.0));
+        assert_eq!(filled.len(), 5);
+        assert_eq!(filled.last().unwrap().0, "end");
+        assert_eq!(fill_channel(0.5, parts.clone(), None), parts);
+        assert_eq!(fill_channel(0.5, parts, Some(0.2)).len(), 2);
+    }
+
+    #[test]
+    fn only_plain_swings_and_shots_have_variants() {
+        assert_eq!(variant_family("cb_saber_attack_right_3"), Some("cb_saber_attack_right_"));
+        assert_eq!(variant_family("cb_rifle_fire_1"), Some("cb_rifle_fire_"));
+        assert_eq!(
+            variant_family("cb_saber_deflect_high_right_1"),
+            Some("cb_saber_deflect_high_right_")
+        );
+        assert_eq!(variant_family("cb_saber_sp2_attack_right_12"), None);
+        assert_eq!(variant_family("cb_rifle_fire_big_1"), None);
+        assert_eq!(variant_family("cb_saber_hilt_strike"), None);
+    }
+
+    #[test]
+    fn a_clip_fits_its_weapon_or_names_none() {
+        assert!(clip_fits("cb_saber_force_sweep", Weapon::Saber));
+        assert!(!clip_fits("cb_rifle_fire_1", Weapon::Saber));
+        assert!(clip_fits("fp_force_push_1", Weapon::Rifle));
+    }
 
     #[test]
     fn a_weapons_kind_comes_from_its_model_name() {
@@ -392,6 +557,8 @@ pub struct Driven {
     seed: u32,
     /// The sim id the body stands for, for the log.
     id: u32,
+    /// The basic attack variant played last, so the next one differs.
+    last_variant: Option<String>,
     /// The last line `OPENHERO_DRIVER_LOG=1` printed for this body.
     logged: Option<String>,
 }
@@ -420,6 +587,7 @@ impl Driven {
             pose: None,
             seed,
             id: seed,
+            last_variant: None,
             logged: None,
         }
     }
@@ -437,6 +605,7 @@ impl Driven {
         let mut lengths = |name: &str| bank.length(install, &folder, &skeleton, name);
         let request = match ask {
             Ask::Fight => Request::EnterCombat,
+            Ask::Stop => Request::StopAction,
             Ask::Hurt { crit } => Request::Hurt { crit },
             Ask::Die => Request::Die {
                 on_back: self.seed.is_multiple_of(2),
@@ -446,10 +615,25 @@ impl Driven {
                 if let Some((name, full_body, length)) =
                     pick_clip(&ability_clips(id), self.driver.weapon, &mut lengths) =>
             {
-                // The ability's own clip, from its effect scripts.
+                // The ability's own clip, from its effect scripts. A clip
+                // that is the start of a set plays its middle and end after.
+                let (name, length) = vary(
+                    name,
+                    length,
+                    &mut lengths,
+                    &mut self.seed,
+                    &mut self.last_variant,
+                );
                 let mut clip = ActionClip::once(&name, length);
                 clip.full_body = full_body;
                 clip.locked = full_body;
+                let parts: Vec<(String, f32)> = later_parts(&name)
+                    .into_iter()
+                    .filter_map(|part| part.into_iter().find_map(|n| lengths(&n).map(|l| (n, l))))
+                    .collect();
+                let channel = ability_channel(id);
+                clip.channel = channel.is_some() && !parts.is_empty();
+                clip.then = fill_channel(length, parts, channel);
                 Request::Action(clip)
             }
             Ask::Ability(id) => {
@@ -471,6 +655,13 @@ impl Driven {
                 let Some(length) = lengths(&name) else {
                     return;
                 };
+                let (name, length) = vary(
+                    name,
+                    length,
+                    &mut lengths,
+                    &mut self.seed,
+                    &mut self.last_variant,
+                );
                 let mut clip = ActionClip::once(&name, length);
                 clip.full_body = full_body;
                 clip.locked = full_body;
@@ -722,6 +913,7 @@ pub fn asks_from_events(events: &[sim::Event], asks: &mut Asks) {
                 asks.0.push((on, Ask::Fight, 0.0));
             }
             Event::Died { who } => asks.0.push((who, Ask::Die, HIT_DELAY)),
+            Event::CastBroken { by, .. } => asks.0.push((by, Ask::Stop, 0.0)),
             _ => {}
         }
     }

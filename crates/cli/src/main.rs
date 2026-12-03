@@ -769,7 +769,9 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
             }
         } else {
             let class = arsenal::class_kit(spec);
-            let chosen = discipline.or_else(|| class.disciplines.first().map(|d| d.key));
+            let names = catalog.names_starting_with(&format!("apc.{}.{}.", class.class, class.advanced));
+            let disciplines = class.disciplines(&names);
+            let chosen = discipline.or_else(|| disciplines.first().map(String::as_str));
             (
                 arsenal::player_kit(&source, &tables, &keys, class, chosen, &practice),
                 match chosen {
@@ -779,18 +781,21 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
             )
         };
         println!("{spec} ({rank}) at level {}:", practice.level);
+        let names = swtor_world::abilities::english_names(install, &kit.name_refs);
         for (def, name) in &kit.abilities {
             let role = if Some(def.id) == kit.basic {
                 "basic"
             } else if def.interrupts > 0 {
                 "interrupt"
-            } else {
+            } else if kit.bar.contains(&def.id) {
                 "bar"
+            } else {
+                "spare"
             };
             println!(
-                "  {:<9} {:<24} damage {:>7}, range {:>4} cm, cooldown {:>5} ms, cost {:>4}, builds {:>4}, {:?}{}",
+                "  {:<9} {:<24} damage {:>7}, range {:>4} cm, cooldown {:>5} ms, cost {:>4}, builds {:>4}, {:?}{}{}",
                 role,
-                arsenal::display_name(name),
+                names.get(&def.id).cloned().unwrap_or_else(|| arsenal::display_name(name)),
                 def.damage / 100,
                 def.range,
                 def.cooldown,
@@ -798,6 +803,13 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
                 def.builds,
                 def.activation,
                 if def.on_gcd { "" } else { ", off the GCD" },
+                def.guard.map_or(String::new(), |g| format!(
+                    ", guard {:.1} s: defence +{}%, weapon damage -{}%, Force and tech damage -{}%",
+                    g.ms as f32 / 1000.0,
+                    g.defence as f32 / 10.0,
+                    g.weapon_cut as f32 / 10.0,
+                    g.force_cut as f32 / 10.0
+                )),
             );
         }
         for problem in &kit.problems {
@@ -884,6 +896,19 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
                 }
                 if let Some((what, amount)) = a.cost() {
                     extra.push_str(&format!(", costs {amount} {what}"));
+                }
+                if a.controls.to_target {
+                    extra.push_str(", goes to its target");
+                }
+                if let Some(g) = a.controls.guard {
+                    extra.push_str(&format!(
+                        ", guards {:.1} s (defence +{}, weapon damage -{}, Force and tech damage -{}, absorb {})",
+                        g.ms as f32 / 1000.0,
+                        g.defence,
+                        g.weapon_reduction,
+                        g.force_reduction,
+                        g.absorb
+                    ));
                 }
                 if let Some(threshold) = e.health_threshold.filter(|t| *t > 0) {
                     extra.push_str(&format!(", from {threshold}% health"));
@@ -1044,6 +1069,32 @@ fn ability(install: &Install, spec: &str, as_json: bool, print_actions: bool, wi
     }
     if print_actions || with_fields {
         record_fields(install, &catalog, &a.name, print_actions, with_fields);
+    }
+    if print_actions {
+        // The effect records hold most of an ability's actions.
+        use swtor_world::catalog::PrototypeSource;
+        let source = swtor_world::catalog::InstallSource {
+            install,
+            catalog: &catalog,
+        };
+        for id in &a.numbers.effect_ids {
+            let Ok((name, fields)) = source.fields_and_name_by_id(*id) else {
+                continue;
+            };
+            let meta = fmt_swtor::gom::known::effect_meta(&fields.fields);
+            println!("  effect {name} ({id:016x}), duration {:?} ms", meta.duration_ms);
+            for action in fmt_swtor::gom::known::actions(&fields.fields) {
+                let ints: Vec<String> = action.ints.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                let floats: Vec<String> =
+                    action.floats.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                println!(
+                    "    type {}: ints [{}] floats [{}]",
+                    action.kind,
+                    ints.join(" "),
+                    floats.join(" ")
+                );
+            }
+        }
     }
 }
 
@@ -2184,6 +2235,22 @@ fn main() {
                 flag("--weapon"),
                 flag("--list"),
             );
+        }
+        Some("weapons") => {
+            // The weapon meshes each named NPC record carries.
+            let install = open(flag("--names"));
+            let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(&install);
+            for name in args.iter().skip(1).filter(|a| !a.starts_with("--")) {
+                match catalog.fields_by_name(&install, name) {
+                    Ok(record) => {
+                        let w = swtor_world::appearance::weapon_meshes_for_record(
+                            &install, &catalog, &record, "bmf",
+                        );
+                        println!("{name}: melee {:?}, ranged {:?}", w.melee, w.ranged);
+                    }
+                    Err(error) => println!("{name}: {error}"),
+                }
+            }
         }
         Some("grep") => {
             let text = args.get(1).unwrap_or_else(|| usage());

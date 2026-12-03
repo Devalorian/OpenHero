@@ -10,7 +10,7 @@ use std::ops::Deref;
 use tuning::{Report, Watched};
 
 pub use tuning::Tunable;
-pub use tuning::sets::{Animation, Lighting, Music, Talk};
+pub use tuning::sets::{Animation, Lighting, Movement, Music, Talk};
 
 /// How often the files are checked for changes, in seconds.
 const CHECK_EVERY: f32 = 0.5;
@@ -39,6 +39,7 @@ impl Plugin for TuningPlugin {
         add::<Animation>(app, &folder);
         add::<Talk>(app, &folder);
         add::<Music>(app, &folder);
+        add::<Movement>(app, &folder);
     }
 }
 

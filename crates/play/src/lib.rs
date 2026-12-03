@@ -16,6 +16,7 @@ pub mod motion;
 pub mod queue;
 pub mod repeat;
 pub mod rotation;
+pub mod steer;
 pub mod targeting;
 
 /// An ability's id, as the GOM names it (`abl.*`); kept as a hash so a

@@ -174,13 +174,22 @@ It starts in SWTOR's own style: classic camera, tab targeting, abilities on
 the bars, no block or dodge.
 
 **Loadouts.** In an area, the player fights with a class's real abilities,
-read from the install. The Jedi Knight loadout plays as a Guardian. It
-carries a lightsaber, uses Saber Strike as its basic attack and Force Kick as
-its interrupt, and builds Focus with its attacks. The Trooper loadout plays as
-a Vanguard. It carries a blaster rifle, uses Hammer Shot as its basic attack
-and Riot Strike as its interrupt. The bar holds up to 11 attacks with the
-interrupt after them. Switch loadouts in Options under Loadout; the bar, the
-resource and the weapon change at once.
+read from the install. Four loadouts are offered:
+
+| Loadout | Fights as | Weapon | Basic attack | Interrupt | Resource |
+|---|---|---|---|---|---|
+| Jedi Knight | Guardian | lightsaber | Strike | Force Kick | Focus, built by attacks |
+| Trooper | Vanguard | blaster rifle | Hammer Shot | Riot Strike | energy |
+| Sith Warrior | Juggernaut | lightsaber | Assault | Disruption | Rage, built by attacks |
+| Bounty Hunter | Powertech | blaster pistol | Rapid Shots | Quell | heat, played as energy |
+
+Each loadout names only its class, its advanced class and its weapon. The
+packages come from the install's names: `apc.<class>.base`,
+`apc.<class>.<advanced>.base`, and one package per discipline. The viewer
+logs any discipline the options screen offers that the install lacks, or
+the other way round. The bar holds up to 11 attacks with the interrupt after
+them. Switch loadouts in Options under Loadout; the bar, the resource and
+the weapon change at once.
 
 **The Trooper's energy.** The Trooper spends energy cells where the Jedi
 Knight builds Focus. Each ability's cost is the one its own record carries
@@ -227,6 +236,64 @@ clip never plays on a rifle. `tor plays <ability>` lists an ability's actions
 and what each one asks for, and `tor clips --list <text>` searches the clip
 names.
 
+An ability whose clip comes in parts plays them in a row. For a channel,
+the middle part repeats for as long as the channel lasts, and a channel
+that breaks early skips straight to its end part. Saber Throw plays
+its start, loop and end clips, and Blade Barrage its start, middle and end.
+A basic swing or shot picks one of its numbered variants at random each
+time, and never the one it played last. The game holds 8 basic saber
+swings (`cb_saber_attack_right_1` to `_8`) and 3 rifle shots
+(`cb_rifle_fire_1` to `_3`). Special moves such as
+`cb_saber_sp2_attack_right_12` are each their own move and do not vary.
+
+Defensive cooldowns work. An ability whose effects raise defence or cut
+damage taken puts a guard on its user for the effect's duration. The
+reader takes the numbers from the effects' stat modifiers and damage absorb,
+as swtor-dx12-emu reads them. Saber Ward gives 50% more defence and 25% less
+Force and tech damage for 12 seconds. Reactive Shield cuts all damage taken
+by 25% for 12 seconds, and Adrenaline Rush by 30% for 8 seconds. The defensives go on the bar after the attacks, and the one-button
+rotation leaves them to the player. Passives (`ablIsPassive`) never go on
+the bar. A heal used with an enemy or nothing targeted heals its caster, as
+in SWTOR.
+
+Force Leap carries its user to the target. Its effect record holds a
+go-to-target action (action 20 or 51), and the sim moves the user along a
+straight line to 1.5 metres short of the target over half a second, eased
+in and out. The user cannot move by itself during the leap. The half
+second is our choice. Ravage's Deflect plays one of the saber's 4 high
+deflect clips at random.
+
+**Abilities come from the game data.** Each class names only its ability
+packages, its disciplines' packages and its weapon. Everything else is read
+from the install: which abilities the class has, their numbers and effects,
+their animations and their English names (from the `str.abl` string table).
+The basic attack is the first free striking ability with no cooldown and no
+cast, preferring the game's `abl.flurry.` basics. The interrupt is the first
+ability whose effects break a cast, that deals no damage and reaches a
+target. These effect actions are played:
+
+| Action | What it does in OpenHero |
+|---|---|
+| 2, stat modifier | defence and damage reduction while a guard lasts |
+| 6, stun | the target cannot act or move |
+| 12, heal | heals the target, or the caster without a friendly target |
+| 16, movement speed | a slow below 100% |
+| 20 and 51, to target | the user leaps to the target (Force Leap) |
+| 22 and 70, restore | gives back Force or energy (Recharge Cells: 30) |
+| 25, interrupt | breaks the target's cast |
+| 30, absorb | cuts Force and tech damage while a guard lasts |
+| 33, regenerate health | a rest: 7% of maximum health a second, out of combat only |
+| 36, to caster | pulls the target to the user (Harpoon) |
+
+The taunt (action 11) changes nothing while the player fights alone. The
+purge in Resolute and Tenacity is not played, because the removal action
+(13) does not say which effects it removes. Up to 3 self-only abilities go
+on the bar, the rest first.
+
+The practice foes stand in pairs, and both foes in a pair join the fight
+together. The pairs stand about 15 metres apart where the floor has room,
+so the player can take one pair at a time.
+
 The practice foes fight as real enemy records: a Sith Warrior and a Jedi
 Knight from the Foundry flashpoint up close, and a Foundry trooper at range.
 Each uses its own record's abilities, and its health follows its rank. The
@@ -244,12 +311,19 @@ in the middle of the map.
 
 | SWTOR style (default) | Keyboard and mouse | Gamepad |
 |---|---|---|
-| Move / look | WASD, right mouse to look | left stick / right stick |
-| Run (toggle) | Shift | left stick click |
+| Move | W and S move, A and D turn, Q and E strafe | left stick |
+| Look | right mouse (A and D strafe while it is held) | right stick |
+| Sprint (toggle) | Shift | left stick click |
+| Walk (toggle) | Z | |
 | Abilities | 1 to 0, minus and equals (the last one is the interrupt) | A, B, X, Y; hold LT, RT or both for more bars |
 | One-button rotation | R | D-pad up |
-| Targets | Tab | bumpers |
+| Targets | Tab, or left click on an enemy, NPC or interactable | bumpers |
 | Options | Esc | Menu |
+
+A left click in the classic camera picks whatever is under the cursor,
+within about 2.5 degrees of it, nearest first. An enemy or another unit
+becomes the target. An NPC or an interactable becomes the one Interact (F)
+talks to while it is within reach, ahead of the nearest one.
 
 **Action style** (opt-in, in Options under Combat style) adds what SWTOR
 doesn't have: an action camera, attacks aimed where you look (they can
@@ -272,12 +346,36 @@ centimetres each way.
 
 Movement is blended rather than switched. The direction blends the forward,
 backward and side clips, so a diagonal is half forward and half sideways.
-The sprint toggle blends each walk clip into its run clip. Every clip is
+The walk toggle blends each run clip into its walk clip. Every clip is
 sampled at the same fraction of its own length, which keeps the feet in step
 while the lengths differ, and a change of direction or speed eases over 0.18
-seconds. In the classic camera the character turns to face the way it moves,
-so only the action camera strafes. Backward movement in the action camera
-plays the backward clip.
+seconds.
+
+The keys steer the way SWTOR's do. The player runs by default. In the
+classic camera, W and S move the character along the way it faces, not the
+way the camera looks. A and D turn the character at 180 degrees a second,
+and the camera turns with it. A standing turn plays the turn-in-place clip.
+While the right mouse button is held, the character turns to face where the
+camera looks, and A and D strafe instead. Q and E always strafe, except in
+the action style, where Q is the block key. A gamepad stick still moves
+relative to the camera, and the character turns to the way it goes.
+
+Moving backward, straight or at a slant, goes at 60% of the run speed. The
+humanoid character specification gives a back speed of 0.36 against a run
+speed of 0.6, which is where the 60% comes from. Sprint makes the player 35%
+faster out of combat, which is the Sprint ability's own multiplier, and the
+run clip plays faster by the same share so the feet keep up. In the action
+camera the character faces the camera, so a move toward the camera is a
+backpedal at the same slower pace. The turn rate, the backpedal share, the
+Sprint share and the clip speed-up are settings in
+`data/tuning/movement.txt`, which the viewer reads again when it changes.
+The turn rate is a guess until the game's own rate is found.
+
+While the character runs forward or sideways without a mouse button held,
+the classic camera swings back behind it. At the default rate of 2 a second
+it closes about 86% of the gap in one second. A backpedal leaves the camera
+where it is, so the player can watch what they back away from. Setting
+`camera_follow_rate` to 0 turns the swing off.
 
 The chest turns on top of the movement. It aims at the action camera's soft
 target, or at the classic camera's tab target, and otherwise follows the
@@ -300,7 +398,7 @@ Both devices work at once; the on-screen help follows whichever you touched
 last.
 
 **Options** (Esc, or Menu on the pad): combat style, the loadout (Jedi
-Knight or Trooper), hair and cloth physics on or off, the test player model to
+Knight, Trooper, Sith Warrior or Bounty Hunter), hair and cloth physics on or off, the test player model to
 wear, a test area that restarts the viewer inside the bounty hunter's ship,
 mouse sensitivity, stick look speed and dead zone, invert look, how
 conversation subtitles are drawn (above the reply wheel or at the bottom,
@@ -595,7 +693,7 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_LAMP_LIGHT` | A multiplier on the lights an area places in its rooms, so their share of the light can be tried without a build. |
 | `OPENHERO_ENV_LIGHT` | A multiplier on the area's environment map, which lights and reflects in the room it belongs to. |
 | `OPENHERO_MODEL` | A `.gr2` model (a path or a 16-hex hash) to show on a stand, checker-textured. |
-| `OPENHERO_SHOT` | A PNG path: run a short scripted fight, save a screenshot and exit. `OPENHERO_SHOT_ACTION=1` uses the action style, `OPENHERO_SHOT_MENU=1` leaves the options screen open at the end, `OPENHERO_SHOT_WALK=1` holds the player walking away from the camera, `OPENHERO_SHOT_RUN=1` does the same with the sprint toggle on, `OPENHERO_SHOT_BACK=1` holds the player moving toward the camera for the backward clip, `OPENHERO_SHOT_STRAFE=1` walks out of the doorway and then strafes right, and `OPENHERO_SHOT_DIAGONAL=1` walks out and then moves forward and right at once. `OPENHERO_SHOT_JUMP=<frame>` makes the player jump on that frame. `OPENHERO_AIM=<degrees>` forces the player's chest turn, for seeing the aim layer without a hostile target. |
+| `OPENHERO_SHOT` | A PNG path: run a short scripted fight, save a screenshot and exit. `OPENHERO_SHOT_ACTION=1` uses the action style, `OPENHERO_SHOT_MENU=1` leaves the options screen open at the end, `OPENHERO_SHOT_WALK=1` holds the player walking away from the camera, `OPENHERO_SHOT_RUN=1` does the same with the sprint toggle on, `OPENHERO_SHOT_BACK=1` holds the player moving toward the camera for the backward clip, `OPENHERO_SHOT_STRAFE=1` walks out of the doorway and then strafes right, and `OPENHERO_SHOT_DIAGONAL=1` walks out and then moves forward and right at once. `OPENHERO_SHOT_JUMP=<frame>` makes the player jump on that frame. `OPENHERO_SHOT_KEYS="<forward> <turn> <strafe>"` holds the classic camera's steering keys, each from -1 to 1, so `"-1 0 0"` backpedals and `"1 1 0"` runs in a circle to the right. `OPENHERO_STEER_LOG=1` logs the facing, the camera yaw, the movement and the position every frame. `OPENHERO_AIM=<degrees>` forces the player's chest turn, for seeing the aim layer without a hostile target. |
 | `OPENHERO_DRIVER` | Set it to `0` to turn the animation driver off. Bodies then play only their idle, walk, run and backward clips, as before the driver existed. |
 | `OPENHERO_DRIVER_LOG` | Set it to `1` and each body that runs the animation driver prints its stance and the clips on its layers whenever they change. |
 

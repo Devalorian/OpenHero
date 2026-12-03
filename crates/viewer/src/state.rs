@@ -33,8 +33,21 @@ pub struct Game {
     pub movement: (f32, f32),
     pub frame: Frame,
     pub facing: f32,
-    /// Whether the sprint toggle is on: the player runs instead of walking.
+    /// Whether the Sprint toggle is on. Out of combat it makes the player
+    /// run faster (`data/tuning/movement.txt`).
     pub sprinting: bool,
+    /// Whether the walk toggle is on. The player runs unless it is.
+    pub walking: bool,
+    /// The movement keys held this frame, for the classic camera's
+    /// keyboard steering (`play::steer`). They are zero in the action
+    /// camera, where the keys move relative to the camera.
+    pub steer_keys: play::steer::Keys,
+    /// Whether the keyboard steered the player this frame, so the facing
+    /// is already set and does not follow the movement.
+    pub steered: bool,
+    /// How fast the player turned this frame, in radians a second, positive
+    /// to the left. A standing turn plays the turn-in-place clip.
+    pub turn_rate: f32,
     pub log: Vec<String>,
     /// The demo tour's caption for the part playing, shown under the title.
     pub caption: String,
@@ -62,6 +75,9 @@ pub struct Game {
     pub player_weapons: Option<String>,
     /// The Interact action was pressed this frame.
     pub interact: bool,
+    /// The NPC or interactable the player clicked, by its place in `npcs`.
+    /// Interact talks to it, when it is in reach, before the nearest one.
+    pub picked_npc: Option<usize>,
     /// The options screen (`crate::options`).
     pub menu: Menu,
     /// The character creator is open ([`creator::CreatorScreen`]): its own

@@ -140,41 +140,60 @@ pub fn rank_of_toughness(toughness: Option<i64>) -> NpcRank {
     }
 }
 
-/// One of an advanced class's disciplines, with the package its trade
-/// abilities are listed in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Discipline {
-    /// The settings name, which matches the options screen's
-    /// `input::options::DISCIPLINES` entry.
-    pub key: &'static str,
-    /// The package that lists its abilities, such as
-    /// `apc.jedi_knight.guardian.defense`.
-    pub package: &'static str,
-}
-
-/// What the player can pick in the options: the class's key, the packages its
-/// bar is read from, its disciplines, its basic attack, its interrupt, and
-/// its weapon.
+/// A loadout the player can fight with: a class and the advanced class it
+/// fights as. Everything else is read from the install's package names:
+/// `apc.<class>.base` is the class's shared package,
+/// `apc.<class>.<advanced>.base` the advanced class's, and every other
+/// `apc.<class>.<advanced>.<name>` package, except `utility` and the
+/// `_mods` path tiers, is one of its disciplines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClassKit {
     pub class: &'static str,
-    /// The class's shared package, `apc.<class>.base`. Its marked abilities
-    /// are the ones both advanced classes get.
-    pub base: &'static str,
-    /// The advanced class's base package, so the bar holds that advanced
-    /// class's weapon attacks. It is read after [`ClassKit::base`].
-    pub package: &'static str,
-    /// The advanced class's disciplines, in the order the options screen
-    /// offers them.
-    pub disciplines: &'static [Discipline],
-    /// The free attack held on the attack button.
-    pub basic: &'static str,
-    /// The basic attack's name on screen. Its record name is an internal
-    /// one (`strike_optimize`), so the game's own name is written here.
-    pub basic_label: &'static str,
-    /// The class's interrupt, which has no damage of its own.
-    pub interrupt: &'static str,
+    /// The advanced class, by its install name. The Vanguard is
+    /// `specialist`.
+    pub advanced: &'static str,
+    /// The weapon it fights with. This is the one fact the packages do not
+    /// give, so it is set here.
     pub weapon: Weapon,
+}
+
+impl ClassKit {
+    /// The class's shared package. Its marked abilities are the ones both
+    /// advanced classes get.
+    pub fn base(self) -> String {
+        format!("apc.{}.base", self.class)
+    }
+
+    /// The advanced class's base package, read after [`ClassKit::base`].
+    pub fn package(self) -> String {
+        format!("apc.{}.{}.base", self.class, self.advanced)
+    }
+
+    /// The package a discipline's abilities are listed in.
+    pub fn discipline_package(self, key: &str) -> String {
+        format!("apc.{}.{}.{key}", self.class, self.advanced)
+    }
+
+    /// The advanced class's disciplines, in name order, from the package
+    /// names in `names` (all names, or those starting with
+    /// `apc.<class>.<advanced>.`).
+    pub fn disciplines(self, names: &[String]) -> Vec<String> {
+        let prefix = format!("apc.{}.{}.", self.class, self.advanced);
+        let mut out: Vec<String> = names
+            .iter()
+            .filter_map(|n| n.strip_prefix(&prefix))
+            .filter(|rest| {
+                !rest.contains('.')
+                    && !rest.ends_with("_mods")
+                    && *rest != "base"
+                    && *rest != "utility"
+            })
+            .map(str::to_string)
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
 }
 
 /// The weapon a loadout fights with.
@@ -182,64 +201,34 @@ pub struct ClassKit {
 pub enum Weapon {
     Lightsaber,
     BlasterRifle,
+    BlasterPistol,
 }
 
-/// The Guardian's disciplines, whose trade abilities join the bar.
-const JEDI_KNIGHT_DISCIPLINES: &[Discipline] = &[
-    Discipline {
-        key: "defense",
-        package: "apc.jedi_knight.guardian.defense",
-    },
-    Discipline {
-        key: "focus",
-        package: "apc.jedi_knight.guardian.focus",
-    },
-    Discipline {
-        key: "vigilance",
-        package: "apc.jedi_knight.guardian.vigilance",
-    },
-];
-
-/// The Vanguard's disciplines, which the install calls `specialist`.
-const TROOPER_DISCIPLINES: &[Discipline] = &[
-    Discipline {
-        key: "plasmatech",
-        package: "apc.trooper.specialist.plasmatech",
-    },
-    Discipline {
-        key: "shield_specialist",
-        package: "apc.trooper.specialist.shield_specialist",
-    },
-    Discipline {
-        key: "tactics",
-        package: "apc.trooper.specialist.tactics",
-    },
-];
-
-/// The two loadouts the options screen offers. The Jedi Knight fights as a
-/// Guardian with a lightsaber. The Trooper fights as a Vanguard, whose
-/// package is `specialist` in the install, because the Vanguard carries a
-/// blaster rifle where the Commando carries an assault cannon.
-pub const CLASS_KITS: [ClassKit; 2] = [
+/// The loadouts the options screen offers, in its order. Each class fights
+/// as the advanced class whose weapon OpenHero can show: the Guardian and
+/// the Juggernaut with one lightsaber, the Vanguard with a blaster rifle
+/// (the Commando carries an assault cannon), and the Powertech with one
+/// blaster pistol (the Mercenary carries two).
+pub const CLASS_KITS: [ClassKit; 4] = [
     ClassKit {
         class: "jedi_knight",
-        base: "apc.jedi_knight.base",
-        package: "apc.jedi_knight.guardian.base",
-        disciplines: JEDI_KNIGHT_DISCIPLINES,
-        basic: "abl.flurry.jedi_knight.strike_optimize",
-        basic_label: "Saber Strike",
-        interrupt: "abl.jedi_knight.force_kick",
+        advanced: "guardian",
         weapon: Weapon::Lightsaber,
     },
     ClassKit {
         class: "trooper",
-        base: "apc.trooper.base",
-        package: "apc.trooper.specialist.base",
-        disciplines: TROOPER_DISCIPLINES,
-        basic: "abl.trooper.hammer_shot",
-        basic_label: "Hammer Shot",
-        interrupt: "abl.trooper.riot_strike",
+        advanced: "specialist",
         weapon: Weapon::BlasterRifle,
+    },
+    ClassKit {
+        class: "sith_warrior",
+        advanced: "juggernaut",
+        weapon: Weapon::Lightsaber,
+    },
+    ClassKit {
+        class: "bounty_hunter",
+        advanced: "powertech",
+        weapon: Weapon::BlasterPistol,
     },
 ];
 
@@ -261,6 +250,11 @@ pub struct Kit {
     pub bar: Vec<AbilityId>,
     /// The basic attack, when the kit has one.
     pub basic: Option<AbilityId>,
+    /// The interrupt, when the kit has one.
+    pub interrupt: Option<AbilityId>,
+    /// Where each ability's on-screen name is (see
+    /// [`crate::abilities::english_names`]).
+    pub name_refs: Vec<(AbilityId, (String, u64))>,
     /// For an enemy: each bar ability's chance to be used, in percent, in
     /// bar order.
     pub chances: Vec<u32>,
@@ -330,6 +324,10 @@ fn build(
 /// How many attacks the player's bar holds. The keyboard bar has 12 slots,
 /// and the twelfth is kept for the interrupt.
 pub const BAR_ATTACKS: usize = 11;
+/// At most this many self-only abilities (the rest, then defensive
+/// cooldowns such as Saber Ward) share those slots, so the bar keeps most
+/// of its attacks. This is our choice.
+pub const BAR_DEFENSIVES: usize = 3;
 
 /// The player's kit for a class: its packages' striking abilities, ordered
 /// by the level they are learned at, up to [`BAR_ATTACKS`] of them, then the
@@ -337,8 +335,9 @@ pub const BAR_ATTACKS: usize = 11;
 ///
 /// The class's shared package is read first, the advanced class's second and
 /// the discipline's third. An ability several list is kept once, at the level
-/// its marked entry gives. `discipline` names one of [`ClassKit::disciplines`]
-/// by key; `None` reads the class and advanced class packages only.
+/// its marked entry gives. `discipline` names one of the advanced class's
+/// disciplines (see [`ClassKit::disciplines`]); `None` reads the class and
+/// advanced class packages only.
 pub fn player_kit(
     source: &dyn PrototypeSource,
     tables: &Tables,
@@ -349,21 +348,17 @@ pub fn player_kit(
 ) -> Kit {
     let mut out = Kit::default();
     let mut packages = vec![];
-    for name in [kit.base, kit.package] {
-        match source.fields_by_name(name) {
+    for name in [kit.base(), kit.package()] {
+        match source.fields_by_name(&name) {
             Ok(fields) => packages.push(fields),
             Err(error) => out.problems.push(format!("{name}: {error}")),
         }
     }
     if let Some(key) = discipline {
-        match kit.disciplines.iter().find(|d| d.key == key) {
-            Some(found) => match source.fields_by_name(found.package) {
-                Ok(fields) => packages.push(fields),
-                Err(error) => out.problems.push(format!("{}: {error}", found.package)),
-            },
-            None => out
-                .problems
-                .push(format!("{} has no discipline `{key}`", kit.class)),
+        let name = kit.discipline_package(key);
+        match source.fields_by_name(&name) {
+            Ok(fields) => packages.push(fields),
+            Err(error) => out.problems.push(format!("{name}: {error}")),
         }
     }
     if packages.is_empty() {
@@ -381,30 +376,106 @@ pub fn player_kit(
             .map(|(id, why)| format!("{id:016x}: {why}")),
     );
     read.sort_by_key(|(a, e)| (e.level.unwrap_or(0), a.name.clone()));
+    let basic = basic_attack(read.iter().map(|(a, _)| a)).map(|a| a.name.clone());
+    let interrupt = interrupt_of(read.iter().map(|(a, _)| a)).map(|a| a.name.clone());
+    let (mut attacks, mut defensives) = (vec![], vec![]);
     for (a, _) in &read {
-        let is_basic = a.name == kit.basic;
-        let is_interrupt = a.name == kit.interrupt;
-        if !(is_basic || is_interrupt || loadout::strikes(a)) {
+        let is_basic = Some(&a.name) == basic.as_ref();
+        let is_interrupt = Some(&a.name) == interrupt.as_ref();
+        // A self-only ability that guards, rests or restores the resource
+        // (Saber Ward, Introspection, Recharge Cells) goes on the bar too,
+        // though it strikes nothing.
+        let guards = a.numbers.max_range_metres.unwrap_or(0.0) <= 0.0
+            && (a.controls
+                .guard
+                .and_then(crate::combat::sim_guard)
+                .is_some()
+                || a.meta.regen_share.is_some()
+                || a.meta.restore.is_some());
+        if !(is_basic || is_interrupt || loadout::strikes(a) || guards) || a.numbers.passive {
             continue;
         }
         match build(a, tables, keys, caster, is_interrupt) {
             Ok(def) => {
                 let id = def.id;
+                let striking = !guards || loadout::strikes(a);
                 out.abilities.push((def, a.name.clone()));
+                if let Some(r) = &a.name_ref {
+                    out.name_refs.push((id, r.clone()));
+                }
                 if is_basic {
                     out.basic = Some(id);
-                } else if !is_interrupt && out.bar.len() < BAR_ATTACKS {
-                    out.bar.push(id);
+                } else if is_interrupt {
+                    out.interrupt = Some(id);
+                } else if striking {
+                    attacks.push(id);
+                } else if a.meta.regen_share.is_some() {
+                    // The rest first: a player reaches for it after every fight.
+                    defensives.insert(0, id);
+                } else {
+                    defensives.push(id);
                 }
             }
             Err(error) => out.problems.push(format!("{}: {error}", a.name)),
         }
     }
+    // The attacks first, by level, then the defensive cooldowns. When the
+    // bar is short of room, a defensive takes the place of the
+    // highest-level attack.
+    defensives.truncate(BAR_DEFENSIVES);
+    attacks.truncate(BAR_ATTACKS - defensives.len());
+    out.bar.extend(attacks);
+    out.bar.extend(defensives);
     // The interrupt goes last on the bar, where a player looks for it.
-    if let Some((def, _)) = out.abilities.iter().find(|(_, n)| n == kit.interrupt) {
-        out.bar.push(def.id);
+    if let Some(id) = out.interrupt {
+        out.bar.push(id);
     }
     out
+}
+
+/// The basic attack among a class's abilities, in package order: the
+/// first free attack with no cooldown and no cast, preferring the game's
+/// own `abl.flurry.` basic attacks. The Jedi Knight's is Strike Optimize
+/// (Saber Strike on screen), and the Trooper's is Hammer Shot.
+pub fn basic_attack<'a>(abilities: impl Iterator<Item = &'a Ability> + Clone) -> Option<&'a Ability> {
+    let free = |a: &&Ability| {
+        loadout::strikes(a)
+            && !a.numbers.passive
+            && a.cost().is_none()
+            && a.cooldown_ms().unwrap_or(0) == 0
+            && a.numbers.casting_seconds.unwrap_or(0.0) <= 0.0
+            && a.numbers.channeling_seconds.unwrap_or(0.0) <= 0.0
+    };
+    abilities
+        .clone()
+        .filter(free)
+        .find(|a| a.name.starts_with("abl.flurry."))
+        .or_else(|| abilities.filter(free).next())
+}
+
+/// Whether an ability helps only its user: a self-only guard (Saber Ward)
+/// or a heal with no range. Enemies use these as well as their attacks.
+pub fn self_help(a: &Ability) -> bool {
+    a.numbers.max_range_metres.unwrap_or(0.0) <= 0.0
+        && (a.controls.guard.and_then(crate::combat::sim_guard).is_some() || !a.heal.is_empty())
+}
+
+/// The health percentage at which an enemy starts using a guard or a heal
+/// whose package entry sets no threshold. This is our choice.
+pub const NPC_SELF_HELP_THRESHOLD: u32 = 70;
+
+/// The class's interrupt: the first ability whose effects break a cast
+/// (action 25), that deals no damage of its own and reaches a target.
+/// Force Leap also interrupts, but it is an attack, and Recharge and
+/// Reload breaks only its own channel. The Jedi Knight's is Force Kick,
+/// and the Trooper's is Riot Strike.
+pub fn interrupt_of<'a>(mut abilities: impl Iterator<Item = &'a Ability>) -> Option<&'a Ability> {
+    abilities.find(|a| {
+        a.meta.interrupts
+            && !a.numbers.passive
+            && a.damage.is_empty()
+            && a.numbers.max_range_metres.unwrap_or(0.0) > 0.0
+    })
 }
 
 /// An enemy's kit from its `npc.…` record: its package's striking
@@ -441,13 +512,25 @@ pub fn npc_kit(
     // specials come before the sure ones, so the basic attack (100%) never
     // starves them (swtor-dx12-emu's `CachedPopulation.rotation`).
     read.sort_by_key(|(a, e)| (-e.priority.unwrap_or(0), e.chance_percent(), a.name.clone()));
-    for (a, entry) in read.iter().filter(|(a, _)| loadout::strikes(a)) {
-        match build(a, tables, keys, caster, false) {
+    for (a, entry) in read
+        .iter()
+        .filter(|(a, _)| loadout::strikes(a) || (self_help(a) && !a.numbers.passive))
+    {
+        match build(a, tables, keys, caster, a.meta.interrupts) {
             Ok(mut def) => {
                 def.damage = def.damage * practice.npc_damage_percent / 100;
                 out.bar.push(def.id);
                 out.chances.push(entry.chance_percent());
-                out.thresholds.push(threshold_of(entry));
+                // A guard or a heal with no threshold of its own waits until
+                // the enemy is hurt, so it is not spent at the pull.
+                let threshold = match threshold_of(entry) {
+                    0 if !loadout::strikes(a) => NPC_SELF_HELP_THRESHOLD,
+                    t => t,
+                };
+                out.thresholds.push(threshold);
+                if let Some(r) = &a.name_ref {
+                    out.name_refs.push((def.id, r.clone()));
+                }
                 out.abilities.push((def, a.name.clone()));
             }
             Err(error) => out.problems.push(format!("{}: {error}", a.name)),
@@ -587,16 +670,26 @@ mod tests {
     }
 
     #[test]
-    fn each_class_lists_its_disciplines_in_the_options_order() {
+    fn disciplines_come_from_the_package_names() {
+        let names: Vec<String> = [
+            "apc.jedi_knight.base",
+            "apc.jedi_knight.guardian.base",
+            "apc.jedi_knight.guardian.vigilance",
+            "apc.jedi_knight.guardian.defense",
+            "apc.jedi_knight.guardian.defense_mods",
+            "apc.jedi_knight.guardian.utility",
+            "apc.jedi_knight.guardian.focus",
+            "apc.jedi_knight.sentinel.combat",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         let knight = class_kit("jedi_knight");
-        let keys: Vec<&str> = knight.disciplines.iter().map(|d| d.key).collect();
-        assert_eq!(keys, vec!["defense", "focus", "vigilance"]);
+        assert_eq!(knight.disciplines(&names), vec!["defense", "focus", "vigilance"]);
+        assert_eq!(knight.package(), "apc.jedi_knight.guardian.base");
         assert_eq!(
-            knight.disciplines[0].package,
+            knight.discipline_package("defense"),
             "apc.jedi_knight.guardian.defense"
         );
-        let trooper = class_kit("trooper");
-        let keys: Vec<&str> = trooper.disciplines.iter().map(|d| d.key).collect();
-        assert_eq!(keys, vec!["plasmatech", "shield_specialist", "tactics"]);
     }
 }

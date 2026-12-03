@@ -271,7 +271,7 @@ fn main() {
     )
     .add_systems(
         Update,
-        (picker, read_input, creator::update, interact, aim)
+        (picker, read_input, click_target, creator::update, interact, aim)
             .chain()
             .in_set(Stage::Input),
     )
@@ -440,14 +440,23 @@ const FOE_LOOKS_MELEE: [&str; 2] = [
 const FOE_LOOKS_RANGED: [&str; 1] =
     ["npc.location.flashpoint.imperial.revan.enemy.foundry_trooper_ranged_v01"];
 
-/// The record whose weapon the player carries for each loadout weapon: the
-/// Foundry Jedi Knight's lightsaber and the Foundry trooper's blaster rifle.
-fn weapon_record(weapon: swtor_world::arsenal::Weapon) -> &'static str {
-    match weapon {
+/// The record whose weapon the player carries for each loadout: the Prison
+/// Sith Warrior's lightsaber for the Sith Warrior, the Foundry Jedi
+/// Knight's for the Jedi Knight, the Foundry trooper's blaster rifle, and a
+/// Hutt palace bounty hunter's blaster pistol.
+fn weapon_record(class: swtor_world::arsenal::ClassKit) -> &'static str {
+    match class.weapon {
+        swtor_world::arsenal::Weapon::Lightsaber if class.class == "sith_warrior" => {
+            FOE_LOOKS_MELEE[0]
+        }
         swtor_world::arsenal::Weapon::Lightsaber => FOE_LOOKS_MELEE[1],
         swtor_world::arsenal::Weapon::BlasterRifle => FOE_LOOKS_RANGED[0],
+        swtor_world::arsenal::Weapon::BlasterPistol => PISTOL_LOOK,
     }
 }
+
+/// A record that carries a blaster pistol, for the Bounty Hunter.
+const PISTOL_LOOK: &str = "npc.location.flashpoint.raid.hutt_palace.enemy.difficulty_1.boss_bounty_hunter_1";
 
 /// A record's last name part in words: `prison_sith_warrior` becomes
 /// "Prison Sith Warrior", and a version suffix such as `_v01` is dropped.
@@ -532,11 +541,60 @@ fn walkable_spots(walk: &Walk, arrival: Vec3) -> Vec<(Vec3, usize)> {
     found
 }
 
+/// How many practice foes stand together and pull as one encounter group,
+/// as SWTOR's enemies come in small groups. This is our choice.
+const FOE_GROUP_SIZE: usize = 2;
+/// How far apart the practice foes' groups stand, in metres, when the floor
+/// has room. A gap this wide lets the player pull one group at a time.
+const FOE_GROUP_GAP: f32 = 15.0;
+
+/// Picks a spot for each of `count` foes from `spots`, in groups of
+/// [`FOE_GROUP_SIZE`]. A group's first foe stands at least `gap` metres
+/// from every other group's first foe, and the rest of the group stand
+/// within 6 metres of it. Every foe stands at least 2.5 metres from the
+/// centre and from every other foe. When the floor has no room for the gap,
+/// the gap shrinks, down to 2.5 metres, which is one tight cluster.
+fn group_spots(spots: &[Vec3], centre: Vec3, count: usize, gap: f32) -> Vec<Vec3> {
+    let free = |at: Vec3, taken: &[Vec3]| {
+        at.distance(centre) >= 2.5 && taken.iter().all(|s| s.distance(at) >= 2.5)
+    };
+    let mut gap = gap;
+    loop {
+        let mut taken: Vec<Vec3> = vec![];
+        let mut leaders: Vec<Vec3> = vec![];
+        while taken.len() < count {
+            let Some(&leader) = spots
+                .iter()
+                .find(|&&at| free(at, &taken) && leaders.iter().all(|l| l.distance(at) >= gap))
+            else {
+                break;
+            };
+            leaders.push(leader);
+            taken.push(leader);
+            for _ in 1..FOE_GROUP_SIZE {
+                if taken.len() == count {
+                    break;
+                }
+                if let Some(&near) = spots
+                    .iter()
+                    .find(|&&at| free(at, &taken) && at.distance(leader) <= 6.0)
+                {
+                    taken.push(near);
+                }
+            }
+        }
+        if taken.len() == count || gap <= 2.5 {
+            return taken;
+        }
+        gap = (gap * 0.75).max(2.5);
+    }
+}
+
 /// Moves the fight's hostile units to floor near `centre`, each on its own
-/// capsule, and makes that spot the place they return to. Foes stand at
-/// least 2.5 metres from the centre and from each other, nearest hops
-/// first. Returns the ids placed. A unit with no free spot
-/// stays where it was.
+/// capsule, and makes that spot the place they return to. The foes stand
+/// in groups of [`FOE_GROUP_SIZE`] (see [`group_spots`]), and each group is
+/// an encounter group, so its members pull together. Returns the ids placed.
+/// A unit with no free spot leaves the fight.
 fn place_foes(game: &mut Game, walk: &mut Walk, centre: Vec3) -> Vec<EntityId> {
     // Melee and ranged foes take turns at the nearest spots, so a short
     // corridor still gets both kinds.
@@ -560,26 +618,23 @@ fn place_foes(game: &mut Game, walk: &mut Walk, centre: Vec3) -> Vec<EntityId> {
         hostile.extend(melee.get(i));
         hostile.extend(shooters.get(i));
     }
-    let mut spots: Vec<Vec3> = vec![];
-    for (at, _) in walkable_spots(walk, centre) {
-        if spots.len() == hostile.len() {
-            break;
-        }
-        if at.distance(centre) >= 2.5 && spots.iter().all(|s| s.distance(at) >= 2.5) {
-            spots.push(at);
-        }
-    }
+    let floor: Vec<Vec3> = walkable_spots(walk, centre)
+        .into_iter()
+        .map(|(at, _)| at)
+        .collect();
+    let spots = group_spots(&floor, centre, hostile.len(), FOE_GROUP_GAP);
     // A foe with no spot would fight from inside a wall, out of sight, so
     // it leaves the fight instead.
     let unplaced: Vec<EntityId> = hostile.iter().skip(spots.len()).copied().collect();
     game.world.units.retain(|u| !unplaced.contains(&u.id));
     let mut placed = vec![];
-    for (id, at) in hostile.into_iter().zip(spots) {
+    for (i, (id, at)) in hostile.into_iter().zip(spots).enumerate() {
         let sim = viewer::from_bevy(at).map(|x| x.round() as i32);
         if let Some(u) = game.world.units.iter_mut().find(|u| u.id == id) {
             u.position = sim;
             if let Some(brain) = u.brain.as_mut() {
                 brain.home = sim;
+                brain.aggro_group = Some((i / FOE_GROUP_SIZE) as u32 + 1);
             }
         }
         walk.foes.insert(
@@ -593,6 +648,16 @@ fn place_foes(game: &mut Game, walk: &mut Walk, centre: Vec3) -> Vec<EntityId> {
             },
         );
         placed.push(id);
+    }
+    if std::env::var("OPENHERO_DRIVER_LOG").is_ok() {
+        for u in game.world.units.iter().filter(|u| u.hostile) {
+            if let Some(b) = &u.brain {
+                println!(
+                    "foe #{} at {:?} group {:?} pull radius {} cm",
+                    u.id.0, u.position, b.aggro_group, b.aggro
+                );
+            }
+        }
     }
     placed
 }
@@ -783,6 +848,11 @@ fn new_game(scripted: bool) -> Game {
         frame: Frame::default(),
         facing: 0.0,
         sprinting: false,
+        walking: false,
+        steer_keys: Default::default(),
+        picked_npc: None,
+        steered: false,
+        turn_rate: 0.0,
         log,
         caption: String::new(),
         talk: None,
@@ -809,6 +879,18 @@ fn new_game(scripted: bool) -> Game {
 /// and the bar can name a real ability.
 static ABILITY_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
     std::sync::Mutex::new(None);
+
+/// The game's own English name for each ability read, filled once by
+/// [`arm`]. A name missing here falls back to the record name, tidied.
+static GAME_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
+    std::sync::Mutex::new(None);
+
+fn game_name(id: AbilityId) -> Option<String> {
+    GAME_NAMES
+        .lock()
+        .ok()
+        .and_then(|names| names.as_ref().and_then(|n| n.get(&id).cloned()))
+}
 
 fn remember_name(id: AbilityId, label: String) {
     if let Ok(mut names) = ABILITY_NAMES.lock() {
@@ -842,7 +924,7 @@ struct LoadoutRequest;
 /// practice foes fight as.
 #[derive(Resource)]
 struct Armory {
-    player: std::collections::HashMap<(&'static str, &'static str), swtor_world::arsenal::Kit>,
+    player: std::collections::HashMap<(&'static str, String), swtor_world::arsenal::Kit>,
     foes: std::collections::HashMap<
         String,
         (swtor_world::arsenal::Kit, swtor_prep::stats::NpcRank, i32),
@@ -895,16 +977,34 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
         };
     let mut player = std::collections::HashMap::new();
     for class in swtor_world::arsenal::CLASS_KITS.iter() {
-        for discipline in class.disciplines {
+        // The disciplines are the advanced class's packages in the install.
+        let names = catalog.names_starting_with(&format!("apc.{}.{}.", class.class, class.advanced));
+        let disciplines = class.disciplines(&names);
+        let offered = input::options::disciplines_of(class.class);
+        for key in offered.iter().map(|(k, _)| *k) {
+            if !disciplines.iter().any(|d| d == key) {
+                game.log.push(format!(
+                    "abilities: the install has no {} discipline package `{key}`",
+                    class.class
+                ));
+            }
+        }
+        for key in &disciplines {
+            if !offered.iter().any(|(k, _)| k == key) {
+                game.log.push(format!(
+                    "abilities: the options screen does not offer the {} discipline `{key}`",
+                    class.class
+                ));
+            }
             let kit = swtor_world::arsenal::player_kit(
                 &source,
                 &tables,
                 &keys,
                 *class,
-                Some(discipline.key),
+                Some(key),
                 &practice,
             );
-            player.insert((class.class, discipline.key), kit);
+            player.insert((class.class, key.clone()), kit);
         }
     }
     let mut foes = std::collections::HashMap::new();
@@ -926,6 +1026,16 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
             Err(error) => game.log.push(format!("abilities: {record}: {error}")),
         }
     }
+    // The game's own names for every ability, from its string table.
+    let refs: Vec<_> = player
+        .values()
+        .chain(foes.values().map(|(kit, _, _)| kit))
+        .flat_map(|kit| kit.name_refs.iter().cloned())
+        .collect();
+    let named = swtor_world::abilities::english_names(&install, &refs);
+    if let Ok(mut names) = GAME_NAMES.lock() {
+        *names = Some(named);
+    }
     // Each ability's own clips, from its effect scripts.
     let mut clipped = 0;
     match swtor_world::actions::table(&install, swtor_world::actions::HUMANOID_ACTIONS) {
@@ -936,6 +1046,7 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
                     let weapon = match swtor_world::arsenal::class_kit(class).weapon {
                         swtor_world::arsenal::Weapon::Lightsaber => "Saber",
                         swtor_world::arsenal::Weapon::BlasterRifle => "Rifle",
+                        swtor_world::arsenal::Weapon::BlasterPistol => "Pistol",
                     };
                     (kit, weapon)
                 })
@@ -954,6 +1065,12 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
                         println!("ability clips {name} ({weapon}): {}", names.join(", "));
                     }
                     viewer_bodies::driven::set_ability_clips(def.id, clips);
+                    if let Some(swtor_prep::combat::Activation::Channel { interval, ticks }) = def.activation {
+                        viewer_bodies::driven::set_ability_channel(
+                            def.id,
+                            (interval as f32 * ticks.max(1) as f32) / 1000.0,
+                        );
+                    }
                 }
             }
         }
@@ -1070,7 +1187,10 @@ fn network_action_clips(action: &str) -> Vec<String> {
 /// Adds a kit's abilities to the world, once each, and remembers their names.
 fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
     for (def, name) in &kit.abilities {
-        remember_name(def.id, swtor_world::arsenal::display_name(name));
+        remember_name(
+            def.id,
+            game_name(def.id).unwrap_or_else(|| swtor_world::arsenal::display_name(name)),
+        );
         if world.ability(def.id).is_none() {
             world.abilities.push(def.clone());
         }
@@ -1083,7 +1203,7 @@ fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
 fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
     let class =
         swtor_world::arsenal::CLASS_KITS[loadout.min(swtor_world::arsenal::CLASS_KITS.len() - 1)];
-    let Some(kit) = armory.player.get(&(class.class, discipline)) else {
+    let Some(kit) = armory.player.get(&(class.class, discipline.to_string())) else {
         g.log
             .push(format!("loadout: no kit for {} {discipline}", class.class));
         return;
@@ -1099,8 +1219,10 @@ fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
     add_kit(&mut g.world, kit);
     g.bar = kit.bar.clone();
     g.basic = kit.basic.unwrap_or(kit.bar[0]);
-    remember_name(g.basic, class.basic_label.to_string());
-    g.player_weapons = Some(weapon_record(class.weapon).to_string());
+    if let Ok(mut i) = PLAYER_INTERRUPT.lock() {
+        *i = kit.interrupt;
+    }
+    g.player_weapons = Some(weapon_record(class).to_string());
     let now = g.world.now;
     if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
         me.max_hp = armory.practice.player_health * 100;
@@ -1112,13 +1234,24 @@ fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
             swtor_world::arsenal::Weapon::Lightsaber => {
                 swtor_prep::combat::Pool::new(0, 1_200, 0, now)
             }
-            swtor_world::arsenal::Weapon::BlasterRifle => armory.practice.energy_pool(now),
+            // A Bounty Hunter's heat is the Trooper's energy turned
+            // around, so it plays as the same pool.
+            swtor_world::arsenal::Weapon::BlasterRifle
+            | swtor_world::arsenal::Weapon::BlasterPistol => armory.practice.energy_pool(now),
         };
     }
     let mut ordered: Vec<&(sim::AbilityDef, String)> = kit
         .abilities
         .iter()
-        .filter(|(d, _)| kit.bar.contains(&d.id) && d.interrupts == 0)
+        // The one-button rotation leaves the interrupt and the defensive
+        // cooldowns to the player, as SWTOR's own helper does.
+        .filter(|(d, _)| {
+            kit.bar.contains(&d.id)
+                && d.interrupts == 0
+                && d.guard.is_none()
+                && d.regen == 0
+                && !(d.damage == 0 && d.builds > 0 && d.range == 0)
+        })
         .collect();
     ordered.sort_by_key(|(d, _)| std::cmp::Reverse(d.damage));
     let mut text = format!("discipline {discipline}\n");
@@ -1175,6 +1308,7 @@ fn arm_foes(g: &mut Game, armory: &Armory) {
         let health = armory.practice.health(*rank);
         if let Some(u) = g.world.units.iter_mut().find(|u| u.id == id) {
             let home = u.brain.as_ref().map_or(u.position, |b| b.home);
+            let group = u.brain.as_ref().and_then(|b| b.aggro_group);
             u.max_hp = health;
             u.hp = health;
             let mut brain = sim::ai::Brain::swtor(
@@ -1182,7 +1316,7 @@ fn arm_foes(g: &mut Game, armory: &Armory) {
                 kit.bar.clone(),
                 swtor_world::arsenal::reach(kit),
                 *aggro,
-                None,
+                group,
             );
             brain.chances = kit.chances.clone();
             brain.thresholds = kit.thresholds.clone();
@@ -2156,6 +2290,7 @@ fn show_area(
                         }
                     }
                     game.npcs = npcs;
+                    game.picked_npc = None;
                     let animation = animation
                         .as_ref()
                         .map(|set| std::sync::Arc::new((**set).clone()));
@@ -3296,10 +3431,43 @@ fn read_input(
     }
     let axis =
         |a: KeyCode, b: KeyCode| keys.pressed(b) as i32 as f32 - keys.pressed(a) as i32 as f32;
-    g.mapper.key_movement(
-        axis(KeyCode::KeyA, KeyCode::KeyD),
-        axis(KeyCode::KeyS, KeyCode::KeyW),
-    );
+    // In the classic camera the keys steer the way SWTOR's do (`play::steer`):
+    // W and S move along the facing, A and D turn, and Q and E strafe. Q is
+    // the block key in the action style, so it strafes only in the classic
+    // style.
+    if g.rig.mode == Mode::Classic {
+        g.steer_keys = play::steer::Keys {
+            forward: axis(KeyCode::KeyS, KeyCode::KeyW),
+            turn: axis(KeyCode::KeyA, KeyCode::KeyD),
+            strafe: if g.world.rules.action {
+                0.0
+            } else {
+                axis(KeyCode::KeyQ, KeyCode::KeyE)
+            },
+        };
+        // `OPENHERO_SHOT_KEYS="<forward> <turn> <strafe>"` holds the keys for
+        // a test run without a keyboard, such as "-1 0 0" for a backpedal.
+        if let Ok(held) = std::env::var("OPENHERO_SHOT_KEYS") {
+            let v: Vec<f32> = held
+                .split_whitespace()
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            if let [forward, turn, strafe] = v[..] {
+                g.steer_keys = play::steer::Keys {
+                    forward,
+                    turn,
+                    strafe,
+                };
+            }
+        }
+        g.mapper.key_movement(0.0, 0.0);
+    } else {
+        g.steer_keys = play::steer::Keys::default();
+        g.mapper.key_movement(
+            axis(KeyCode::KeyA, KeyCode::KeyD),
+            axis(KeyCode::KeyS, KeyCode::KeyW),
+        );
+    }
     if motion.delta != Vec2::ZERO {
         g.mapper.mouse_motion(motion.delta.x, motion.delta.y);
     }
@@ -3334,6 +3502,7 @@ fn read_input(
     g.orbit = mouse.pressed(MouseButton::Right);
     let frame = g.mapper.finish(time.delta_secs());
     act(g, &frame);
+    steer(g, &frame, time.delta_secs());
     g.frame = frame;
     if g.menu.open {
         // The menu takes over: let go of everything held (running,
@@ -3716,6 +3885,19 @@ fn near_npc(g: &Game) -> Option<&Npc> {
     let me = g.world.unit(PLAYER)?;
     // The sim counts in centimetres.
     let reach = (viewer::tune::Talk::current().interact_reach * 100.0) as i64;
+    let within = |n: &Npc| {
+        let d2: i64 = (0..3)
+            .map(|i| (i64::from(n.position[i]) - i64::from(me.position[i])).pow(2))
+            .sum();
+        d2 <= reach * reach
+    };
+    // The one the player clicked goes first, when it is in reach.
+    if let Some(n) = g.picked_npc.and_then(|i| g.npcs.get(i))
+        && n.conversation.is_some()
+        && within(n)
+    {
+        return Some(n);
+    }
     g.npcs
         .iter()
         .filter(|n| n.conversation.is_some())
@@ -3728,6 +3910,89 @@ fn near_npc(g: &Game) -> Option<&Npc> {
         })
         .min_by_key(|(d2, _)| *d2)
         .map(|(_, n)| n)
+}
+
+/// How far from the cursor's ray a click still picks something, in
+/// radians (about 2.5 degrees). This is our choice.
+const CLICK_PICK_ANGLE: f32 = 0.045;
+
+/// A left click in the classic camera targets what is under the cursor, as
+/// in SWTOR: an enemy or another unit becomes the target, and an NPC or an
+/// interactable becomes the one Interact talks to. The action camera's
+/// left button attacks, so it picks nothing there.
+fn click_target(
+    mut game: ResMut<Game>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    walk: Res<Walk>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    camera: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+) {
+    let g = &mut *game;
+    if !mouse.just_pressed(MouseButton::Left)
+        || g.rig.mode != Mode::Classic
+        || g.menu.open
+        || g.talk.is_some()
+        || g.creating
+    {
+        return;
+    }
+    let (Ok(window), Ok((camera, at))) = (windows.single(), camera.single()) else {
+        return;
+    };
+    let Some(cursor) = window.cursor_position() else {
+        return;
+    };
+    let Ok(ray) = camera.viewport_to_world(at, cursor) else {
+        return;
+    };
+    let (origin, dir) = (ray.origin, Vec3::from(ray.direction));
+    // How far off the ray a point is, as an angle, and how far along it.
+    let score = |p: Vec3| {
+        let to = p - origin;
+        let along = to.dot(dir);
+        (along > 0.0).then(|| (to.angle_between(dir), along))
+    };
+    let chest = Vec3::Y * 1.0;
+    let mut best: Option<(f32, f32, Pick)> = None;
+    let mut offer = |p: Vec3, pick: Pick| {
+        if let Some((angle, along)) = score(p)
+            && angle <= CLICK_PICK_ANGLE
+            && best.as_ref().is_none_or(|(_, d, _)| along < *d)
+        {
+            best = Some((angle, along, pick));
+        }
+    };
+    for u in g.world.units.iter().filter(|u| u.alive() && u.id != PLAYER) {
+        let feet = walk
+            .foes
+            .get(&u.id)
+            .map_or_else(|| to_bevy(u.position), |fw| area_to_bevy(fw.motion.feet));
+        offer(feet + chest, Pick::Unit(u.id));
+    }
+    for (i, n) in g.npcs.iter().enumerate() {
+        offer(to_bevy(n.position) + chest, Pick::Npc(i));
+    }
+    match best.map(|(_, _, pick)| pick) {
+        Some(Pick::Unit(id)) => {
+            g.soft.current = Some(id);
+            g.queued.push(Intent::SetTarget(Some(id)));
+        }
+        Some(Pick::Npc(i)) => {
+            g.picked_npc = Some(i);
+            if let Some(n) = g.npcs.get(i) {
+                let line = format!("targeted {}", n.name);
+                g.log.push(line);
+            }
+        }
+        None => {}
+    }
+}
+
+/// What a click picked.
+#[derive(Clone, Copy)]
+enum Pick {
+    Unit(EntityId),
+    Npc(usize),
 }
 
 /// The Interact action opens the nearest spawner's conversation when the
@@ -3797,6 +4062,10 @@ fn act(g: &mut Game, f: &Frame) {
                 g.queued.push(Intent::Dodge { x, y });
             }
             Action::Jump => g.queued.push(Intent::Jump),
+            Action::Walk => {
+                g.walking = !g.walking;
+                g.log.push(if g.walking { "walk on" } else { "walk off" }.into());
+            }
             Action::Sprint => {
                 g.sprinting = !g.sprinting;
                 g.log.push(
@@ -3828,7 +4097,44 @@ fn act(g: &mut Game, f: &Frame) {
     }
     let from_pad = f.last_device == Device::Gamepad;
     g.rig.look(f.look.0, f.look.1, g.orbit, from_pad);
-    g.movement = camera_relative(f.movement.0, f.movement.1, g.rig.yaw);
+}
+
+/// Turns this frame's movement input into the player's movement, facing and
+/// camera yaw. A gamepad stick moves relative to the camera, and the body
+/// turns to where it goes. The keys in the classic camera steer the way
+/// SWTOR's do (`play::steer`). In the action camera the body faces the
+/// camera, so a move toward the camera is a backpedal at its slower pace.
+fn steer(g: &mut Game, f: &Frame, dt: f32) {
+    use play::steer::{Rates, local_move, steer as steer_keys};
+    let tuned = viewer::tune::Movement::current();
+    let rates = Rates {
+        turn: tuned.keyboard_turn_degrees.to_radians(),
+        backpedal: tuned.backpedal_share,
+        follow: tuned.camera_follow_rate,
+    };
+    g.steered = false;
+    g.turn_rate = 0.0;
+    let from_pad = f.last_device == Device::Gamepad && f.movement != (0.0, 0.0);
+    if g.rig.mode == Mode::Classic && !from_pad {
+        let s = steer_keys(g.steer_keys, g.orbit, g.facing, g.rig.yaw, rates, dt);
+        g.facing = s.facing;
+        g.rig.yaw = s.camera_yaw;
+        g.movement = s.movement;
+        g.turn_rate = s.turn_rate;
+        g.steered = true;
+        if std::env::var("OPENHERO_STEER_LOG").is_ok_and(|v| v == "1") {
+            let at = g.world.unit(PLAYER).map(|u| u.position);
+            info!(
+                "steer: facing {:.2} camera {:.2} movement ({:.2}, {:.2}) turn {:.2} at {at:?}",
+                g.facing, g.rig.yaw, g.movement.0, g.movement.1, g.turn_rate
+            );
+        }
+    } else if g.rig.mode == Mode::Action {
+        let (x, y) = local_move(f.movement.0, f.movement.1, rates.backpedal);
+        g.movement = camera_relative(x, y, g.rig.yaw);
+    } else {
+        g.movement = camera_relative(f.movement.0, f.movement.1, g.rig.yaw);
+    }
 }
 
 /// When the player is next free to use an ability on the GCD: the end of
@@ -4002,8 +4308,11 @@ fn step(
         if me.god_mode && me.hp < me.max_hp {
             me.hp = me.max_hp;
         }
-        me.speed = if g.sprinting && !in_combat {
-            sim::SPRINT_SPEED
+        let sprint = viewer::tune::Movement::current().sprint_share;
+        me.speed = if g.walking {
+            sim::WALK_SPEED
+        } else if g.sprinting && !in_combat {
+            (sim::BASE_RUN_SPEED as f32 * sprint).round() as i32
         } else {
             sim::BASE_RUN_SPEED
         };
@@ -4138,6 +4447,16 @@ fn step(
                 name_of(ability),
                 until.saturating_sub(now) as f32 / 1000.0
             ),
+            Event::Guarded {
+                who,
+                ability,
+                until,
+            } => format!(
+                "#{} raised {} for {:.1} s",
+                who.0,
+                name_of(ability),
+                until.saturating_sub(now) as f32 / 1000.0
+            ),
             Event::Slowed {
                 who,
                 ability,
@@ -4225,7 +4544,7 @@ fn sync(
 ) {
     let g = &mut *game;
     let moving = g.movement != (0.0, 0.0);
-    if g.talk.is_none() {
+    if g.talk.is_none() && !g.steered {
         if g.rig.character_follows(moving) && g.rig.mode == Mode::Action {
             g.facing = g.rig.yaw;
         } else if moving {
@@ -4415,6 +4734,9 @@ fn state(w: &World, u: &sim::Unit) -> State {
     }
 }
 
+/// The player's interrupt, which the danger warning names.
+static PLAYER_INTERRUPT: std::sync::Mutex<Option<AbilityId>> = std::sync::Mutex::new(None);
+
 /// Enemies about to land something on the player, and the answer to each.
 fn threats(w: &World) -> Vec<String> {
     w.units
@@ -4424,10 +4746,17 @@ fn threats(w: &World) -> Vec<String> {
             let a = u.caster.activating?;
             let d = w.abilities.get(a.ability as usize)?;
             let answer = match (w.rules.action, d.defence) {
-                (_, _) if d.interruptible => "INTERRUPT (Kick) or get away",
-                (true, Defence::Staggers) => "BLOCK to stagger it",
-                (true, Defence::Blockable) => "block",
-                _ => "get out of reach",
+                (_, _) if d.interruptible => {
+                    let kick = PLAYER_INTERRUPT
+                        .lock()
+                        .ok()
+                        .and_then(|i| *i)
+                        .map_or_else(|| "the interrupt".to_string(), name_of);
+                    format!("INTERRUPT ({kick}) or get away")
+                }
+                (true, Defence::Staggers) => "BLOCK to stagger it".into(),
+                (true, Defence::Blockable) => "block".into(),
+                _ => "get out of reach".into(),
             };
             Some(format!(
                 "!! #{} {} {}%  -> {answer}",
@@ -4601,8 +4930,9 @@ fn controls_text(action: bool, pad: bool) -> &'static str {
              D-pad up rotation, bumpers target. Menu: options (combat style)"
         }
         (false, false) => {
-            "Keys: WASD move, right mouse look, 1 to 0, minus and equals abilities (the last one \
-             interrupts), Tab target, R one-button rotation. Esc: options (loadout, combat style)"
+            "Keys: W and S move, A and D turn (strafe with right mouse held), Q and E strafe, \
+             right mouse look, Shift sprint, Z walk, 1 to 0, minus and equals abilities (the last \
+             one interrupts), Tab or left click target, R one-button rotation. Esc: options (loadout, combat style)"
         }
     }
 }

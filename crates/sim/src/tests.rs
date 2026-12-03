@@ -719,15 +719,68 @@ fn a_heal_reaches_an_ally_but_not_an_enemy() {
     w.step(&[(ME, aim(ally))]);
     assert_eq!(w.unit(ally).unwrap().hp, 45_000);
     run(&mut w, GCD);
+    // Aimed at an enemy, it heals the caster instead, as in SWTOR.
+    w.unit_mut(ME).unwrap().hp = 90_000;
     w.step(&[(ME, aim(FOE))]);
-    assert!(matches!(
-        w.events[0],
-        Event::Refused {
-            why: Refusal::NoTarget,
-            ..
-        }
-    ));
+    assert!(
+        w.events
+            .iter()
+            .any(|e| matches!(e, Event::Healed { on, .. } if *on == ME))
+    );
+    assert_eq!(w.unit(ME).unwrap().hp, 95_000);
     assert_eq!(w.unit(FOE).unwrap().hp, 50_000);
+}
+
+#[test]
+fn a_leap_carries_its_user_to_the_target() {
+    let mut w = world();
+    let mut leap = AbilityDef::instant(ability("t.leap"), 100, 3_000);
+    leap.leap = true;
+    w.abilities.push(leap);
+    w.unit_mut(FOE).unwrap().position = [0, 2_000, 0];
+    use_(&mut w, "t.leap");
+    assert!(w.unit(ME).unwrap().leaping.is_some());
+    // Moving does nothing while in the air.
+    w.move_by(ME, 50, 0);
+    run(&mut w, LEAP_MS + TICK);
+    let me = w.unit(ME).unwrap();
+    assert!(me.leaping.is_none());
+    assert_eq!(me.position, [0, 2_000 - LEAP_STOP_CM, 0]);
+}
+
+#[test]
+fn a_guard_adds_defence_and_cuts_damage_until_it_ends() {
+    let mut w = world();
+    let mut ward = AbilityDef::instant(ability("t.ward"), 0, 0);
+    ward.on_gcd = false;
+    ward.guard = Some(Guard {
+        ms: 5_000,
+        defence: 0,
+        weapon_cut: 250,
+        force_cut: 0,
+    });
+    w.abilities.push(ward);
+    let events = use_(&mut w, "t.ward");
+    assert!(events.iter().any(|e| matches!(e, Event::Guarded { who, .. } if *who == ME)));
+    // The foe's strike lands for 75% while the guard lasts.
+    let hit = |w: &mut World| {
+        let before = w.unit(ME).unwrap().hp;
+        w.unit_mut(FOE).unwrap().target = Some(ME);
+        w.step(&[(
+            FOE,
+            Intent::Use {
+                ability: ability("t.builder"),
+                aim: Aim::Target(ME),
+            },
+        )]);
+        before - w.unit(ME).unwrap().hp
+    };
+    run(&mut w, GCD);
+    let guarded = hit(&mut w);
+    run(&mut w, 5_000);
+    let open = hit(&mut w);
+    assert!(open > 0);
+    assert_eq!(guarded, open * 3 / 4);
 }
 
 #[test]
@@ -902,4 +955,32 @@ fn a_unit_with_god_mode_takes_no_damage() {
     )]);
     assert_eq!(w.unit(ME).unwrap().hp, start_hp);
     assert!(w.unit(ME).unwrap().alive());
+}
+
+#[test]
+fn a_rest_heals_out_of_combat_only() {
+    let mut w = world();
+    let mut rest = AbilityDef::instant(ability("t.rest"), 0, 0);
+    rest.regen = 70;
+    w.abilities.push(rest);
+    w.unit_mut(ME).unwrap().hp = 50_000;
+    // The foe is fighting the player, so the rest waits.
+    w.unit_mut(FOE).unwrap().target = Some(ME);
+    let events = use_(&mut w, "t.rest");
+    assert!(matches!(events[0], Event::Refused { why: Refusal::Busy, .. }));
+    w.unit_mut(FOE).unwrap().target = None;
+    use_(&mut w, "t.rest");
+    assert_eq!(w.unit(ME).unwrap().hp, 57_000);
+}
+
+#[test]
+fn a_pull_brings_the_target_to_the_user() {
+    let mut w = world();
+    let mut pull = AbilityDef::instant(ability("t.pull"), 100, 3_000);
+    pull.pull = true;
+    w.abilities.push(pull);
+    w.unit_mut(FOE).unwrap().position = [0, 2_000, 0];
+    use_(&mut w, "t.pull");
+    run(&mut w, LEAP_MS + TICK);
+    assert_eq!(w.unit(FOE).unwrap().position, [0, LEAP_STOP_CM, 0]);
 }
