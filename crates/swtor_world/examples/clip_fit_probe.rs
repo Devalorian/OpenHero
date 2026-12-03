@@ -48,7 +48,14 @@ fn main() {
         return;
     }
     for query in &args[1..] {
-        let Some(path) = swtor_world::clips::choose(names.lines(), query) else {
+        // A full install path is taken as it is; anything else is looked
+        // up in the hash dictionary's clip lists.
+        let path = if query.starts_with('/') {
+            Some(query.as_str())
+        } else {
+            swtor_world::clips::choose(names.lines(), query)
+        };
+        let Some(path) = path else {
             println!("{query}: no clip");
             continue;
         };
@@ -74,7 +81,7 @@ fn main() {
                 .sqrt();
             let len = (rest[0].powi(2) + rest[1].powi(2) + rest[2].powi(2)).sqrt();
             let tl = (t.x * t.x + t.y * t.y + t.z * t.z).sqrt();
-            off.push((d, bone.name.clone(), len, tl));
+            off.push((d, format!("{}{}", bone.name, if clip.bones[c].moves { " [keys]" } else { "" }), len, tl));
         }
         off.sort_by(|a, b| b.0.total_cmp(&a.0));
         println!("{path}: {driven} bones driven");

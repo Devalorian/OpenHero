@@ -26,6 +26,14 @@ pub const OFF_BY: f32 = 0.002;
 /// crouch.
 pub const HIP: &str = "Root";
 
+/// How far the off bones' lengths may differ from the skeleton's, as a
+/// share, before a clip is retargeted. 0.05 is 5%.
+pub const SAME_LENGTH: f32 = 0.05;
+
+/// On a skeleton with no leg chain, how many times longer or shorter the
+/// off bones must be before a clip is retargeted.
+pub const GROSS: f32 = 1.5;
+
 /// The bone the leg's length is measured down to.
 pub const ANKLE: &str = "LeftAnkle";
 
@@ -49,12 +57,44 @@ pub struct Fit {
     /// summed rest lengths, leaving out the hip and its siblings (the camera
     /// and nameplate markers). 1.0 when no bone is off.
     pub length_ratio: f32,
+    /// The off bones' summed clip lengths over their summed rest lengths,
+    /// leaving out the hip and its siblings. A clip whose bones sit off rest
+    /// but are not longer or shorter (the astromech's parts start at other
+    /// offsets) is near 1.0 here, and is left alone.
+    pub off_length_ratio: f32,
+    /// Whether the skeleton has a leg chain from the hip to [`ANKLE`]. A
+    /// humanoid-shaped body plays clips shared from other skeletons. A
+    /// skeleton without one (droids, most creatures) plays clips made for
+    /// it, whose parts may start away from rest on purpose.
+    pub has_leg: bool,
 }
 
 impl Fit {
     /// Whether the clip can play as it is.
+    ///
+    /// It fits when few bones are off ([`MOST_OFF`]), or when the off bones
+    /// are no more than [`SAME_LENGTH`] longer or shorter. On a skeleton with
+    /// no leg chain it also fits unless the off bones are more than
+    /// [`GROSS`] times longer or shorter. On a skeleton with a leg chain it
+    /// also fits when the legs fit and the off bones are shorter: the
+    /// astromech's idle starts with its tools and guns pulled in, which is
+    /// animation, not another rig. A clip from a bigger skeleton has longer
+    /// bones: the bfn folder's shared clips are about 1.2 times longer in
+    /// the shoulders and arms while the legs are within 3%.
     pub fn fits(&self) -> bool {
-        self.driven == 0 || (self.off as f32) <= MOST_OFF * self.driven as f32
+        if self.driven == 0 || (self.off as f32) <= MOST_OFF * self.driven as f32 {
+            return true;
+        }
+        let r = self.off_length_ratio;
+        if (r - 1.0).abs() <= SAME_LENGTH {
+            return true;
+        }
+        if !self.has_leg {
+            return r < GROSS && r > 1.0 / GROSS;
+        }
+        // The legs fit, and the off bones are shorter: parts the clip pulls
+        // in (the astromech's tools and guns), not a bigger skeleton's clip.
+        (self.length_ratio - 1.0).abs() <= SAME_LENGTH && r < 1.0
     }
 }
 
@@ -100,15 +140,15 @@ pub fn measure(clip: &Jba, skeleton: &Model, map: &[Option<usize>]) -> Fit {
         }
     }
     let weighted = if rest_sum > EMPTY { clip_sum / rest_sum } else { 1.0 };
-    let length_ratio = if off == 0 {
-        1.0
-    } else {
-        leg_ratio(clip, skeleton, map).unwrap_or(weighted)
-    };
+    let leg = leg_ratio(clip, skeleton, map);
+    let has_leg = leg.is_some();
+    let length_ratio = if off == 0 { 1.0 } else { leg.unwrap_or(weighted) };
     Fit {
         driven,
         off,
         length_ratio,
+        off_length_ratio: weighted,
+        has_leg,
     }
 }
 

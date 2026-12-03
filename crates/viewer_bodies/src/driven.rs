@@ -71,6 +71,15 @@ impl ClipBank {
                     .insert((folder.to_string(), name.to_string()), path.to_string());
             }
         }
+        // The folder's own clip library names the clips the lists leave out.
+        if let Some(library) = swtor_world::clips::body_folder(install, folder) {
+            for name in swtor_world::clips::library_clip_names(install, &library) {
+                if clips.insert(name.clone()) {
+                    self.paths
+                        .insert((folder.to_string(), name.clone()), format!("{library}/{name}.jba"));
+                }
+            }
+        }
         let clips = Arc::new(clips);
         self.folders.insert(folder.to_string(), clips.clone());
         clips

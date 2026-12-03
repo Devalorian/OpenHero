@@ -138,21 +138,66 @@ at their normal height. The user has not looked at it in a window yet.
 Still worth checking: whether any clip's own bone movement (not its rest
 lengths) was meant to stretch, such as a squash in a creature's attack.
 
-## Open problem 2: non-humanoid NPCs and enemies
+## Creature and droid bodies
 
-Not started beyond the measurements above. The spawner refuses any enemy
-that cannot be dressed, and the log says so. Planned order:
+Worked on the branch `stretch-fix` on 3 December 2026. 85 of the 92
+non-humanoid body types now dress and play an idle, a walk and a run.
 
-1. Find where the install names the creature and droid clips that the
-   animation lists do not, starting with the astromech (it has a skeleton
-   and no clips in the lists) and the probe droid.
-2. Dress one droid and one creature: a whole-body model on its own
-   skeleton, idling.
-3. Give them their movement and combat clips through the same driver the
-   humanoids use. Their folders name clips differently (for example
-   `po_crate_sit_idle_01` and `cc_stand_idle_1` in the dwarf folder), so
-   the clip roles need a per-folder table.
+### Where the clips are named
 
-Step 4 of the data-driven abilities, reading the animation networks, ties
-in here: the networks are what pick a body's clip for each action, and
-creatures depend on them more than humanoids.
+The hash dictionary's clip lists name only some animation folders. The
+astromech's 143 clips and the probe droid's 116 are in the install, but in
+no list. Each folder's own clip library (`anim_library.mph`) names every
+clip the folder holds, and gives each clip's bone names. So the library is
+the source, and the lists are the fallback.
+
+The folder a body type uses comes from its character specification
+(`AnimNetworkFolder`). `cargo run --release -p cli --example charspecs`
+finds all 357 specifications by sweeping the install, in about 7 minutes.
+Their file paths are not known, so they cannot be read directly. The
+non-humanoid and humanoid rows are kept in `data/anim/bodies.txt`, which the
+program builds in. Six body types use a folder with another name:
+`battledroid` uses `droid/battle`, `klorslug` uses `creature/slug`, `lizard`
+uses `creature/veractyl` and `assassin` uses `humanoid/bmnnew`, for example.
+A body type the table does not list is looked for by its own name under
+`creature`, `droid`, `npc`, `pet` and `humanoid`. A boss with no library of
+its own (`banthaboss`, `catboss`, `wraidboss`) uses its base creature's.
+
+### Picking the clips
+
+`swtor_world::clips::library_clip` matches a name whole, then a name ending
+in `_<name>`, then any name holding it. The idle is tried as
+`cc_stand_idle_1`, `dl_idle` (which finds `astro_dl_idle` and
+`probe_dl_idle`), `ex_idle_1`, then anything with "idle". Every folder has
+`mv_walk_forward`, `mv_run_forward`, `mv_walk_back` and `mv_run_back`.
+
+`creature_sets_probe` checks every body type in the table without a
+window, and prints which clips it would play and how many bones they drive.
+
+Seen in the viewer on the ship: the three astromechs (T7-01, Ramjet and the
+legacy vendor) stand on their own legs, and a spawned probe droid boss
+hovers, plays its own idle and attacks.
+
+### The retarget rule for droids
+
+The astromech's idle starts with its tools and guns pulled in. Those bones
+are shorter than rest, which is animation and not another rig. A clip is
+therefore retargeted only when its off bones are longer than the skeleton's,
+or when its legs differ by more than 5%, or (on a skeleton with no leg
+chain) when its bones are more than 1.5 times longer or shorter. See
+`swtor_world::retarget::Fit::fits`.
+
+### Still open
+
+- 7 body types have no clip library anywhere in the install: `eshka`,
+  `huttsit`, `mote`, `mousedroidpet`, `sporse`, `walker` and `walkerhw`.
+  The lists name clips for `eshka`, `walker` and `walkerhw`, but those clips
+  store no bone names, so they drive nothing. The 32-bit clips, which store
+  their names, would cover them.
+- Combat clips for creatures. The clip bank now finds every clip in a
+  creature's library, but the driver's roles are named for humanoids
+  (`cb_<weapon>_attack_...`). Creature folders name theirs `cb_attack_1`,
+  `cb_ready_1`, `dg_death_1` and so on, so a per-folder role table is next.
+- The animation networks (step 4 of the data-driven abilities) pick a
+  body's clip for each action, and creatures depend on them more than
+  humanoids do.

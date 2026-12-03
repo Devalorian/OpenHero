@@ -468,32 +468,154 @@ pub fn network_names(install: &Install, clip_path: &str) -> Option<Vec<String>> 
     if !path.starts_with('/') || file.is_empty() {
         return None;
     }
-    // Every clip of a folder shares the folder's library, and reading and
-    // parsing it took about 83 ms. Without this cache, a body entering
-    // combat read it again for each of its 45 or so combat clips.
+    library(install, folder)?.bones_for(file).map(<[String]>::to_vec)
+}
+
+/// A folder's clip library (`<folder>/anim_library.mph`), read once and kept.
+/// `folder` is an install path with no slash at the end, such as
+/// `/resources/anim/droid/astromech`.
+///
+/// Every clip of a folder shares the folder's library, and reading and
+/// parsing it took about 83 ms. Without this cache, a body entering combat
+/// read it again for each of its 45 or so combat clips.
+pub fn library(install: &Install, folder: &str) -> Option<std::sync::Arc<fmt_swtor::mph::Network>> {
     static LIBRARIES: std::sync::Mutex<
         Option<std::collections::HashMap<String, Option<std::sync::Arc<fmt_swtor::mph::Network>>>>,
     > = std::sync::Mutex::new(None);
+    let folder = folder.trim_end_matches('/');
     let cached = LIBRARIES
         .lock()
         .ok()
         .and_then(|held| held.as_ref().and_then(|m| m.get(folder).cloned()));
-    let network = match cached {
-        Some(found) => found,
-        None => {
-            let read = match install.read(&format!("{folder}/anim_library.mph")) {
-                Some(Ok(bytes)) => fmt_swtor::mph::read(&bytes).ok().map(std::sync::Arc::new),
-                _ => None,
-            };
-            if let Ok(mut held) = LIBRARIES.lock() {
-                held.get_or_insert_with(std::collections::HashMap::new)
-                    .insert(folder.to_string(), read.clone());
-            }
-            read
-        }
+    if let Some(found) = cached {
+        return found;
+    }
+    let read = match install.read(&format!("{folder}/anim_library.mph")) {
+        Some(Ok(bytes)) => fmt_swtor::mph::read(&bytes).ok().map(std::sync::Arc::new),
+        _ => None,
     };
-    network?.bones_for(file).map(<[String]>::to_vec)
+    if let Ok(mut held) = LIBRARIES.lock() {
+        held.get_or_insert_with(std::collections::HashMap::new)
+            .insert(folder.to_string(), read.clone());
+    }
+    read
 }
+
+/// Each body type's animation folder, from the character specifications
+/// (`data/anim/bodies.txt`).
+const BODY_FOLDERS: &str = include_str!("../../../data/anim/bodies.txt");
+
+/// Every (body type, folder under `/resources/anim/`) the table lists.
+pub fn body_table() -> Vec<(String, String)> {
+    BODY_FOLDERS
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_once(' '))
+        .map(|(b, f)| (b.to_string(), f.trim().to_string()))
+        .collect()
+}
+
+/// The categories a body type's folder is looked for under when the table
+/// does not list it, in order.
+pub const ANIM_CATEGORIES: &[&str] = &["creature", "droid", "npc", "pet", "humanoid"];
+
+/// The folder that holds a body type's clips, such as
+/// `/resources/anim/droid/battle` for `battledroid`.
+///
+/// The table of character specifications is asked first, because six body
+/// types use a folder with another name. Otherwise the body type's own name
+/// is tried under each of [`ANIM_CATEGORIES`]. A folder counts only when its
+/// clip library is in the install.
+///
+/// The hash dictionary's clip lists name only some folders: the astromech's
+/// 143 clips and the probe droid's 116 are in the install but in no list.
+/// A folder's own library names all of its clips, so it is the source used
+/// for any folder the lists miss.
+pub fn body_folder(install: &Install, body_type: &str) -> Option<String> {
+    let body_type = body_type.trim().to_ascii_lowercase();
+    let listed = BODY_FOLDERS
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_once(' '))
+        .find(|(b, _)| *b == body_type)
+        .map(|(_, f)| format!("/resources/anim/{}", f.trim()));
+    let guesses = ANIM_CATEGORIES
+        .iter()
+        .map(|c| format!("/resources/anim/{c}/{body_type}"));
+    let found = listed
+        .into_iter()
+        .chain(guesses)
+        .find(|folder| library(install, folder).is_some());
+    // A boss whose own folder has no library (`banthaboss`, `catboss`)
+    // plays its base creature's clips, which name the same bones.
+    found.or_else(|| {
+        let base = body_type.strip_suffix("boss").filter(|b| !b.is_empty())?;
+        body_folder(install, base)
+    })
+}
+
+/// The order a clip name is matched in a folder's library: the name itself,
+/// then a name ending in `_<wanted>` (the astromech's idle is
+/// `astro_dl_idle` where the acklay's is `dl_idle`), then any name holding
+/// it. Within each step the shortest name comes first.
+pub fn library_matches<'a>(names: &'a [String], wanted: &str) -> Vec<&'a str> {
+    let wanted = wanted.trim().to_ascii_lowercase();
+    let wanted = wanted.strip_suffix(".jba").unwrap_or(&wanted).to_string();
+    let suffix = format!("_{wanted}");
+    let mut steps: [Vec<&str>; 3] = [vec![], vec![], vec![]];
+    for name in names {
+        let lower = name.to_ascii_lowercase();
+        let bare = lower.strip_suffix(".jba").unwrap_or(&lower);
+        let step = if bare == wanted {
+            0
+        } else if bare.ends_with(&suffix) {
+            1
+        } else if bare.contains(&wanted) {
+            2
+        } else {
+            continue;
+        };
+        steps[step].push(name.as_str());
+    }
+    steps
+        .into_iter()
+        .flat_map(|mut v| {
+            v.sort_by_key(|n| (n.len(), n.to_string()));
+            v
+        })
+        .collect()
+}
+
+/// A clip of `folder` by name, as an install path, from the folder's own
+/// library ([`library_matches`]). Only a clip file that is in the install
+/// counts: a library can name clips the install leaves out.
+pub fn library_clip(install: &Install, folder: &str, wanted: &str) -> Option<String> {
+    let network = library(install, folder)?;
+    let names: Vec<String> = network.clips.iter().map(|c| c.name.clone()).collect();
+    library_matches(&names, wanted).into_iter().find_map(|name| {
+        let file = if name.ends_with(".jba") { name.to_string() } else { format!("{name}.jba") };
+        let path = format!("{}/{file}", folder.trim_end_matches('/'));
+        matches!(install.read_prefix(&path, 4), Some(Ok(_))).then_some(path)
+    })
+}
+
+/// The bare names of every clip a folder's library names.
+pub fn library_clip_names(install: &Install, folder: &str) -> Vec<String> {
+    library(install, folder)
+        .map(|n| {
+            n.clips
+                .iter()
+                .map(|c| c.name.trim_end_matches(".jba").to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The idle names tried for a body, in order. Humanoids have
+/// `cc_stand_idle_1`; creatures and droids name theirs `dl_idle`,
+/// `astro_dl_idle` or `probe_dl_idle`; `ex_idle_1` is the fidget every
+/// folder has.
+pub const IDLE_NAMES: &[&str] = &["cc_stand_idle_1", "dl_idle", "ex_idle_1", "idle"];
 
 /// [`network_names`] for a caller that holds only a path: it finds and opens
 /// the install itself.
@@ -845,5 +967,26 @@ mod tests {
         let missing = "/resources/anim/humanoid/bfnnew/no_such_clip.jba";
         assert!(readable_clip(b"JAWB".to_vec(), missing, Some(&dir)).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_library_name_is_matched_whole_then_by_ending_then_anywhere() {
+        let names: Vec<String> = ["dl_death_idle", "astro_dl_idle", "dl_idle_long", "ex_idle_1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            library_matches(&names, "dl_idle"),
+            vec!["astro_dl_idle", "dl_idle_long"]
+        );
+        let exact: Vec<String> = vec!["dl_idle".into(), "astro_dl_idle".into()];
+        assert_eq!(library_matches(&exact, "dl_idle")[0], "dl_idle");
+    }
+
+    #[test]
+    fn the_body_table_lists_the_folders_with_other_names() {
+        let lines: Vec<&str> = BODY_FOLDERS.lines().filter(|l| !l.starts_with('#')).collect();
+        assert!(lines.contains(&"battledroid droid/battle"), "{lines:?}");
+        assert!(lines.contains(&"lizard creature/veractyl"));
     }
 }
