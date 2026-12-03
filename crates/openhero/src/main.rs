@@ -5866,12 +5866,15 @@ fn flash_feed(g: &Game) -> flash::Feed {
         resource: (u.resource.current as f64 / 100.0).round(),
         max_resource: (u.resource.max as f64 / 100.0).round(),
         npc: u.id != PLAYER,
-        // An empty string reaches the HUD as null, which it prints; a space
-        // leaves the line blank until the viewer knows the class.
-        class: if u.hostile {
+        // The line under the name. The player's is the advanced class of
+        // the discipline chosen in the play settings, as the game shows it.
+        // An ally has none yet, and a blank string leaves the line empty.
+        class: if u.id == PLAYER {
+            g.menu.gameplay.chosen().advanced_name.into()
+        } else if u.hostile {
             "Enemy".into()
         } else {
-            " ".into()
+            String::new()
         },
         distance,
     };

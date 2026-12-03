@@ -156,13 +156,37 @@ impl Value {
     }
 
     pub fn into_avm1<'gc>(self, activation: &mut Avm1Activation<'_, 'gc>) -> Avm1Value<'gc> {
+        self.into_avm1_with(activation, true)
+    }
+
+    /// The value as Scaleform's Invoke and SetVariable hand it to a movie,
+    /// with every string kept as it is. Flash Player's ExternalInterface
+    /// turns a blank string into "null" for movies before SWF 9, and
+    /// [`Value::into_avm1`] copies that. Scaleform has no such rule, so a
+    /// game that clears a text line by sending "" or " " would otherwise
+    /// print "null" in it. (OpenHero patch.)
+    pub fn into_avm1_direct<'gc>(
+        self,
+        activation: &mut Avm1Activation<'_, 'gc>,
+    ) -> Avm1Value<'gc> {
+        self.into_avm1_with(activation, false)
+    }
+
+    fn into_avm1_with<'gc>(
+        self,
+        activation: &mut Avm1Activation<'_, 'gc>,
+        blank_is_null: bool,
+    ) -> Avm1Value<'gc> {
         match self {
             Value::Undefined => Avm1Value::Undefined,
             Value::Null => Avm1Value::Null,
             Value::Bool(value) => Avm1Value::Bool(value),
             Value::Number(value) => Avm1Value::Number(value),
             Value::String(value) => {
-                let value = if activation.swf_version() < 9 && value.trim().is_empty() {
+                let value = if blank_is_null
+                    && activation.swf_version() < 9
+                    && value.trim().is_empty()
+                {
                     Cow::Borrowed("null")
                 } else {
                     Cow::Owned(value)
@@ -177,7 +201,7 @@ impl Value {
                 );
                 for (key, value) in values {
                     let key = AvmString::new_utf8(activation.gc(), key);
-                    let _ = object.set(key, value.into_avm1(activation), activation);
+                    let _ = object.set(key, value.into_avm1_with(activation, blank_is_null), activation);
                 }
                 object.into()
             }
@@ -185,7 +209,7 @@ impl Value {
                 .with(
                     values
                         .iter()
-                        .map(|value| value.to_owned().into_avm1(activation)),
+                        .map(|value| value.to_owned().into_avm1_with(activation, blank_is_null)),
                 )
                 .into(),
         }
@@ -470,7 +494,7 @@ pub fn call_avm1_path(
     let object = avm1_object_at_path(&mut activation, path)?;
     let args: Vec<Avm1Value> = args
         .into_iter()
-        .map(|v| v.into_avm1(&mut activation))
+        .map(|v| v.into_avm1_direct(&mut activation))
         .collect();
     let name = AvmString::new_utf8(activation.gc(), method);
     let result = object
@@ -503,7 +527,7 @@ pub fn set_avm1_path(
     let Some(object) = avm1_object_at_path(&mut activation, path) else {
         return false;
     };
-    let value = value.into_avm1(&mut activation);
+    let value = value.into_avm1_direct(&mut activation);
     let name = AvmString::new_utf8(activation.gc(), name);
     object.set(name, value, &mut activation).is_ok()
 }
