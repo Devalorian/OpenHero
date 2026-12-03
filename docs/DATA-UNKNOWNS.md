@@ -304,6 +304,135 @@ archives. These are the notes and markers a player sees on the map.
 `<createControlType class=... inheritFrom=...>`, the interface's control
 definitions, in `swtor_main_gamedata_1.tor`.
 
+## Fields inside the files
+
+The sections above sort whole files. This section goes one level down, to
+the fields inside the data files, and was measured on 2026-12-03. Two survey
+programs did the reading, and their reports are in `docs/census/`:
+
+```
+OPENHERO_GAME_DIR=<install> cargo run --release -p cli --example fields -- \
+    <swtor-dx12-emu GomFields.kt> <OpenHero checkout> <output folder>
+OPENHERO_GAME_DIR=<install> cargo run --release -p cli --example xmlfields -- \
+    <OpenHero checkout> <output folder>
+```
+
+The first reads every game object in about 20 seconds. The second reads
+every XML file in about 9 minutes. Each one also writes a CSV file with every
+field, and those files are not committed.
+
+A field counts as "mentioned" when its id (for game objects) or its name (for
+XML) appears in OpenHero's source or data. This is a loose test. A mentioned
+field may still be read only in part, and a field that a reader takes by its
+position would not count.
+
+### Game objects
+
+The survey read all 726,494 game objects. It found 3,904 different field ids,
+counting the fields nested inside lists, maps and embedded objects.
+
+| fields | uses | what we know |
+|---|---|---|
+| 155 | 29,117,322 | mentioned by OpenHero |
+| 3,641 | 54,245,305 | named in the swtor-dx12-emu field list, but not mentioned by OpenHero |
+| 108 | 97,825 | no name and not mentioned |
+
+So almost nothing is truly unknown. The emu's list of 11,911 field names
+covers 97% of the fields the install uses. The real gap is the 3,641 named
+fields that OpenHero does not read yet. `docs/census/fields-by-kind.txt`
+lists them for each kind of object, most used first, with sample values.
+
+The 108 fields with no name are small. 87 of them sit in single tables, used
+once each. The ones that matter are these:
+
+- `4000004932daa370` is on every one of the 81,329 spawners. It is a map, and
+  it always holds 5 entries.
+- `40000045908ae8d2` is a flag that is true on 9,373 missions.
+- `4000004bb8dc9941` is an empty map on 3,243 achievements.
+- `40000044b704dfd0` is an empty list on all 1,210 `tal` objects.
+- The 35 `chase` objects carry 10 unnamed numbers. They look like tuning for
+  a chase camera or a chase sequence.
+
+930 objects did not decode. 817 of them are path objects (`pth`), which is a
+third of the 2,460 in the install, so the decoder is missing a value type that
+paths use. The rest are 54 abilities, 19 conditions, 19 `dynamic` objects, 15
+missions and 6 tables.
+
+Some fields of the integer type hold numbers near the 64-bit limit. Examples
+are `spnSpawnDelay`, `spnAggroRespawnDelay` and `npcItemsPackage`. They are
+probably ids or hashes stored as integers, not counts or times. This is not
+checked yet.
+
+Named fields that OpenHero does not read, and which the next pieces of work
+need:
+
+- Body and animation. `npcIdleAnimationClass` is on 31,422 NPCs and has 24
+  values, such as "Creature - Default", "Droid - Assassin" and "Humanoid -
+  ...". `npcTemplateVisualDataScaleAdjustment` scales 54,463 NPCs, from 0.01
+  to 40. `npcTemplateVisualDataSpecieScale` and `chrNonPlayerCharacterSpec`
+  are on every NPC. `npcCombatCreatureType` has three values. The spawners'
+  `spnIdleAnimationIndices` and `spnEntryAnimation` pick idles and entrances.
+- Sound. `nppMovementSoundsetOverride` names a movement sound set, such as
+  "humanoid", "droid_probe" or "droid_huge". `nppSoundPackage` names a voice
+  set, and `nppArmorSoundsetOverride` an armour sound.
+- A fight that ends. `npcMaxLevel`, `npcLevelOffset`,
+  `npcLevelScalingMinLevel`, `npcLevelScalingMaxLevel` and
+  `npcLevelScalingByDifficulty` set an NPC's level. `npcAggressive` says
+  whether it attacks first. Encounters carry `spnEncounterAggroDelayMin` and
+  `...Max`, and the music they play (`spnEncounterMusicCombatMain` and
+  `...Success`).
+- Abilities. The effect records' parameter maps (`effBoolParams`,
+  `effTimeIntervalParams`, `effFunctionTags` and the rest) and their
+  conditions (`effConditionName`) are on 86,552 effects and are not read.
+
+### XML files
+
+The survey read 156,852 XML files, in 24 kinds by their root element. One file
+over 4 MB was skipped.
+
+| kind | files | items | mentioned |
+|---|---|---|---|
+| `TextureObject` (sampler settings) | 85,373 | 15 | 1 |
+| `Material` | 26,958 | 17 | 8 |
+| `nodeWClasses` (effect specifications) | 22,595 | 439 | 22 |
+| `Appearance` (ability effect scripts) | 20,655 | 120 | 14 |
+| `Palette` | 696 | 14 | 10 |
+| map notes (root `v`) | 269 | 3 | 3 |
+| `aam` (animation action maps) | 76 | 95 | 70 |
+| `createControlType` (interface controls) | 52 | 664 | 318 |
+| `GUIProfile` | 5 | 1,408 | 482 |
+
+An item is an element, written with its parent as `Parent/Element`, or an
+attribute, written as `Element@attribute`.
+
+Two kinds matter most.
+
+- The 20,655 `Appearance` files are the ability effect scripts in XML form.
+  There are exactly as many of them as there are `epp` game objects. Each
+  action names the caster's and the target's animation (`casterAnim`,
+  `targetAnim`), the part of the clip to play (`casterClipStart`,
+  `casterClipEnd`), the animation network's inputs (`casterInputs`, such as
+  "SniperMode=on"), the effect to play (`fxSpecString`) and the bone it
+  hangs on (`casterBone`). OpenHero reads the game-object form of these
+  scripts, and only some of these items.
+- The 22,595 effect specifications store each field as `<f name='...'>`
+  inside one `marshalData` element. Every specification holds the same
+  component lists: emitters, lights, sounds, 3D sounds, models, model
+  faders, attachers, transformers, transform arcs, zaps and projectors, and
+  in a few files lightning, followers, flares, mirrors and animation
+  commands. An emitter's `_fxResourceName` names its particle file (`.prt`).
+  This is the effect system, and OpenHero reads none of it.
+
+`docs/census/xml-report.txt` lists the most common unmentioned items of every
+kind with two sample values each.
+
+### Binary formats with holes
+
+This pass did not add a field-level survey of the binary formats. Their
+known holes are listed in "Read, with holes" above and in each reader's own
+notes. Examples are the `PINF` and `PBCK` header bytes, the three unknown
+string table variants, and the cloth file's flag word.
+
 ## Read, with holes
 
 - Textures. A sample of 7,626, every fortieth entry, found DXT1 (2,322),

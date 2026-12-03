@@ -1,0 +1,713 @@
+Game objects read: 726494. Objects that failed to decode: 930. Distinct field ids: 3904.
+
+Decode failures by kind: {"abl": 54, "cnd": 19, "dynamic": 19, "pth": 817, "qst": 15, "table": 6}
+
+Fields by what we know about them (fields, total uses):
+  no name and not mentioned (true unknowns): 108 fields, 97825 uses
+  named by the emu, not mentioned by OpenHero: 3641 fields, 54245305 uses
+  mentioned by OpenHero: 155 fields, 29117322 uses
+
+Per object kind (objects; fields used; mentioned; named only; unknown):
+  abl       144065 objects;   147 fields;   40 mentioned;   107 named only;     0 unknown
+  itm       131396 objects;    97 fields;    5 mentioned;    92 named only;     0 unknown
+  spn        81329 objects;    50 fields;    3 mentioned;    46 named only;     1 unknown
+  ipp        63190 objects;    14 fields;    6 mentioned;     8 named only;     0 unknown
+  npc        54464 objects;    75 fields;   16 mentioned;    59 named only;     0 unknown
+  hyd        34823 objects;    45 fields;   17 mentioned;    28 named only;     0 unknown
+  plc        23309 objects;    54 fields;    5 mentioned;    49 named only;     0 unknown
+  npp        21581 objects;    19 fields;    8 mentioned;    11 named only;     0 unknown
+  epp        20655 objects;    24 fields;    7 mentioned;    17 named only;     0 unknown
+  cnd        20153 objects;   113 fields;    3 mentioned;   110 named only;     0 unknown
+  schem      17764 objects;    35 fields;    0 mentioned;    35 named only;     0 unknown
+  mpn        15953 objects;    23 fields;    3 mentioned;    20 named only;     0 unknown
+  dyn        13698 objects;    30 fields;    0 mentioned;    30 named only;     0 unknown
+  enc        12201 objects;    25 fields;    1 mentioned;    21 named only;     3 unknown
+  cnv        10752 objects;   162 fields;   42 mentioned;   120 named only;     0 unknown
+  qst         9463 objects;   221 fields;   10 mentioned;   208 named only;     3 unknown
+  stg         7991 objects;    40 fields;   16 mentioned;    24 named only;     0 unknown
+  ach         7539 objects;    45 fields;    3 mentioned;    41 named only;     1 unknown
+  cos         7146 objects;    12 fields;    3 mentioned;     9 named only;     0 unknown
+  apn         4840 objects;    14 fields;    9 mentioned;     5 named only;     0 unknown
+  dec         4615 objects;    26 fields;    0 mentioned;    26 named only;     0 unknown
+  cdx         3963 objects;    14 fields;    3 mentioned;    11 named only;     0 unknown
+  pth         2460 objects;     8 fields;    0 mentioned;     8 named only;     0 unknown
+  phs         2172 objects;    33 fields;    0 mentioned;    33 named only;     0 unknown
+  class       2120 objects;    27 fields;    3 mentioned;    24 named only;     0 unknown
+  apc         1749 objects;    28 fields;   11 mentioned;    16 named only;     1 unknown
+  tal         1210 objects;    25 fields;    3 mentioned;    21 named only;     1 unknown
+  dynamic     1152 objects;    13 fields;    0 mentioned;    13 named only;     0 unknown
+  table        846 objects;  2285 fields;    3 mentioned;  2195 named only;    87 unknown
+  tax          625 objects;    11 fields;    0 mentioned;    11 named only;     0 unknown
+  world        445 objects;    38 fields;    3 mentioned;    35 named only;     0 unknown
+  emt          361 objects;    23 fields;    0 mentioned;    23 named only;     0 unknown
+  lky          219 objects;    11 fields;    3 mentioned;     8 named only;     0 unknown
+  pcs          214 objects;    21 fields;    7 mentioned;    14 named only;     0 unknown
+  nco          187 objects;    24 fields;    3 mentioned;    21 named only;     0 unknown
+  mrp          174 objects;    26 fields;    0 mentioned;    26 named only;     0 unknown
+  spvp         143 objects;    60 fields;    0 mentioned;    59 named only;     1 unknown
+  svy           78 objects;    18 fields;    3 mentioned;    15 named only;     0 unknown
+  dth           68 objects;     4 fields;    0 mentioned;     4 named only;     0 unknown
+  dis           48 objects;    17 fields;    0 mentioned;    17 named only;     0 unknown
+  cam           44 objects;    12 fields;    8 mentioned;     4 named only;     0 unknown
+  chase         35 objects;    19 fields;    0 mentioned;     9 named only;    10 unknown
+  pkg           33 objects;     3 fields;    0 mentioned;     3 named only;     0 unknown
+  ami           19 objects;    20 fields;    0 mentioned;    20 named only;     0 unknown
+  apt           18 objects;    39 fields;    0 mentioned;    39 named only;     0 unknown
+  rdd           18 objects;    32 fields;    3 mentioned;    29 named only;     0 unknown
+  magazine_gunship_capacity_scs      10 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  magazine_gunship_power_scs      10 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  magazine_gunship_regen_scs      10 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_gunship_capacity_scs      10 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_gunship_regen_delay_scs      10 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_gunship_regen_rate_scs      10 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  armor_scout_dmg_reduction_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  armor_scout_evasion_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  armor_scout_hull_str_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  capacitor_scout_pweapon_dmg_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  capacitor_scout_pweapon_range_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  capacitor_scout_pweapon_rof_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  capacitor_striker_pweapon_dmg_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  capacitor_striker_pweapon_range_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  capacitor_striker_pweapon_rof_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  magazine_bomber_capacity_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  magazine_bomber_power_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  magazine_bomber_regen_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_bomber_capacity_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_bomber_regen_delay_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_bomber_regen_rate_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sensor_gunship_comm_range_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sensor_gunship_dampening_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sensor_gunship_range_scs       8 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  armor_bomber_dmg_reduction_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  armor_bomber_evasion_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  armor_bomber_hull_str_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  capacitor_gunship_pweapon_dmg_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  capacitor_gunship_pweapon_range_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  capacitor_gunship_pweapon_rof_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  cpt            6 objects;     4 fields;    0 mentioned;     4 named only;     0 unknown
+  magazine_striker_capacity_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  magazine_striker_lockon_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  magazine_striker_power_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  magazine_striker_regen_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_scout_capacity_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_scout_regen_delay_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_scout_regen_rate_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_striker_capacity_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_striker_regen_delay_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_striker_regen_rate_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sensor_bomber_comm_range_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sensor_bomber_dampening_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sensor_bomber_range_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_scout_power_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_scout_regen_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_scout_speed_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_scout_turn_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_striker_power_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_striker_regen_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_striker_speed_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_striker_turn_scs       6 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  death          5 objects;     2 fields;    0 mentioned;     2 named only;     0 unknown
+  freelook       5 objects;     6 fields;    0 mentioned;     6 named only;     0 unknown
+  locked         5 objects;     1 fields;    0 mentioned;     1 named only;     0 unknown
+  padlock        5 objects;     2 fields;    0 mentioned;     2 named only;     0 unknown
+  sniper         5 objects;     1 fields;    0 mentioned;     1 named only;     0 unknown
+  sys_imp_gunship_sweap_swap_scs       5 objects;    14 fields;    1 mentioned;    13 named only;     0 unknown
+  sys_rep_gunship_sweap_swap_scs       5 objects;    14 fields;    1 mentioned;    13 named only;     0 unknown
+  armor_gunship_dmg_reduction_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  armor_gunship_evasion_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  armor_gunship_hull_str_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  armor_infiltrator_dmg_reduction_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  armor_infiltrator_evasion_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  armor_infiltrator_hull_str_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  armor_striker_dmg_reduction_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  armor_striker_evasion_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  armor_striker_hull_str_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  capacitor_infiltrator_pweapon_dmg_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  capacitor_infiltrator_pweapon_range_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  capacitor_infiltrator_pweapon_rof_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  magazine_infiltrator_capacity_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  magazine_infiltrator_power_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  magazine_infiltrator_regen_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_infiltrator_capacity_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_infiltrator_regen_delay_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  reactor_infiltrator_regen_rate_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sensor_infiltrator_comm_range_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sensor_infiltrator_dampening_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sensor_infiltrator_range_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sensor_scout_comm_range_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sensor_scout_dampening_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sensor_scout_range_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_infiltrator_power_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_infiltrator_regen_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_infiltrator_speed_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_infiltrator_turn_scs       4 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_imp_bomber_interdiction_drive_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_bomber_xfer_shields_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_gunship_interdiction_drive_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_infiltrator_koiogran_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_imp_infiltrator_power_dive_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_imp_infiltrator_retro_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_imp_scout_koiogran_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_scout_power_dive_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_striker_koiogran_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_bomber_interdiction_drive_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_bomber_xfer_shields_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_gunship_interdiction_drive_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_infiltrator_koiogran_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_rep_infiltrator_power_dive_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_rep_infiltrator_retro_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_rep_scout_koiogran_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_scout_power_dive_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_striker_koiogran_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_bomber_heavy_laser_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_bomber_laser_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_bomber_light_laser_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_infiltrator_burst_laser_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  pweap_imp_scout_light_laser_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_scout_rapid_fire_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_striker_quad_laser_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_bomber_heavy_laser_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_bomber_laser_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_bomber_light_laser_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_infiltrator_burst_laser_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  pweap_rep_scout_light_laser_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_scout_rapid_fire_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_striker_quad_laser_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sc             3 objects;     4 fields;    0 mentioned;     4 named only;     0 unknown
+  shield_imp_bomber_overcharged_shield_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_gunship_directional_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_gunship_feedback_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_gunship_fortress_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_infiltrator_cloaking_device_scs       3 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  shield_imp_scout_distortion_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_striker_charged_plating_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_striker_directional_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_striker_feedback_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_bomber_overcharged_shield_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_gunship_directional_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_gunship_feedback_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_gunship_fortress_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_infiltrator_cloaking_device_scs       3 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  shield_rep_scout_distortion_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_striker_charged_plating_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_striker_directional_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_striker_feedback_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sweap_imp_bomber_proton_torp_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_gunship_railgun_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_striker_proton_torp_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_bomber_proton_torp_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_gunship_railgun_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_striker_proton_torp_scs       3 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sys_imp_infiltrator_jamming_field_scs       3 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  sys_imp_infiltrator_mimic_scs       3 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  sys_imp_scout_targeting_telemetry_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_infiltrator_jamming_field_scs       3 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  sys_rep_infiltrator_mimic_scs       3 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  sys_rep_scout_targeting_telemetry_scs       3 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  tl             3 objects;     8 fields;    0 mentioned;     8 named only;     0 unknown
+  capacitor_bomber_pweapon_dmg_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  capacitor_bomber_pweapon_range_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  capacitor_bomber_pweapon_rof_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_imp_gunship_barrel_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_gunship_rotational_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_gunship_xfer_weapons_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_infiltrator_interdiction_drive_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_imp_infiltrator_xfer_weapons_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_imp_scout_barrel_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_scout_smugglers_drift_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_striker_barrel_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_striker_xfer_shields_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_striker_xfer_weapons_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_gunship_barrel_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_gunship_rotational_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_gunship_xfer_weapons_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_infiltrator_interdiction_drive_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_rep_infiltrator_xfer_weapons_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_rep_scout_barrel_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_scout_smugglers_drift_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_striker_barrel_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_striker_xfer_shields_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_striker_xfer_weapons_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  magazine_bomber_lockon_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  pweap_imp_gunship_burst_laser_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_gunship_laser_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_gunship_light_laser_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_infiltrator_light_laser_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  pweap_imp_scout_laser_cannon_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_striker_heavy_laser_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_striker_light_laser_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_gunship_burst_laser_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_gunship_laser_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_gunship_light_laser_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_infiltrator_light_laser_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  pweap_rep_scout_laser_cannon_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_striker_heavy_laser_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_striker_light_laser_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sensor_striker_comm_range_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sensor_striker_dampening_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sensor_striker_range_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_bomber_charged_plating_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_bomber_shield_projector_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_gunship_distortion_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_infiltrator_cloak_projector_scs       2 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  shield_imp_infiltrator_combat_cloaking_scs       2 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  shield_imp_premium_artillery_gunship_feedback_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_premium_artillery_gunship_fortress_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_scout_quick_charge_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_striker_quick_charge_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_bomber_charged_plating_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_bomber_shield_projector_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_gunship_distortion_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_infiltrator_cloak_projector_scs       2 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  shield_rep_infiltrator_combat_cloaking_scs       2 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  shield_rep_premium_artillery_gunship_feedback_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_premium_artillery_gunship_fortress_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_scout_quick_charge_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_striker_quick_charge_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sweap_imp_bomber_concussion_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_bomber_seeker_mine_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_gunship_plasma_railgun_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_infiltrator_ion_burst_scs       2 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  sweap_imp_infiltrator_plasma_lance_scs       2 objects;    13 fields;    1 mentioned;    12 named only;     0 unknown
+  sweap_imp_scout_rocket_pods_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_scout_target_tracker_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_scout_thermite_torpedo_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_striker_cluster_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_striker_concussion_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_striker_emp_missile_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_striker_ion_missile_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_bomber_concussion_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_bomber_seeker_mine_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_gunship_plasma_railgun_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_infiltrator_ion_burst_scs       2 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  sweap_rep_infiltrator_plasma_lance_scs       2 objects;    13 fields;    1 mentioned;    12 named only;     0 unknown
+  sweap_rep_scout_rocket_pods_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_scout_target_tracker_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_scout_thermite_torpedo_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_striker_cluster_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_striker_concussion_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_striker_emp_missile_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_striker_ion_missile_scs       2 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sys_imp_bomber_concussion_mine_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_bomber_interdictor_drone_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_bomber_ion_mine_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_infiltrator_decoy_beacon_scs       2 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  sys_imp_infiltrator_remote_slicing_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_scout_boost_recharge_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_scout_sensor_beacon_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_striker_pweap_swap_scs       2 objects;    14 fields;    1 mentioned;    13 named only;     0 unknown
+  sys_premium_battle_scout_blaster_overcharge_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_premium_battle_scout_boost_recharge_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_premium_battle_scout_targeting_telemetry_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_premium_drone_controller_bomber_interdictor_drone_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_premium_drone_controller_bomber_missile_drone_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_premium_drone_controller_bomber_sniper_drone_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_bomber_concussion_mine_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_bomber_interdictor_drone_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_bomber_ion_mine_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_infiltrator_decoy_beacon_scs       2 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  sys_rep_infiltrator_remote_slicing_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_scout_boost_recharge_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_scout_sensor_beacon_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_striker_pweap_swap_scs       2 objects;    14 fields;    1 mentioned;    13 named only;     0 unknown
+  thruster_bomber_power_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_bomber_regen_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_bomber_speed_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_bomber_turn_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_gunship_power_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_gunship_regen_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_gunship_speed_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  thruster_gunship_turn_scs       2 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_imp_bomber_power_dive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_bomber_xfer_hyper_beacon_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_gunship_koiogran_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_gunship_power_dive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_gunship_retro_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_infiltrator_xfer_shields_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_imp_premium_artillery_gunship_barrel_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_artillery_gunship_interdiction_drive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_artillery_gunship_rotational_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_artillery_gunship_xfer_weapons_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_battle_scout_barrel_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_battle_scout_koiogran_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_battle_scout_power_dive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_battle_scout_retro_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_drone_controller_bomber_interdiction_drive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_drone_controller_bomber_xfer_shields_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_fighter_striker_barrel_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_fighter_striker_koiogran_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_fighter_striker_retro_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_fighter_striker_xfer_weapons_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_skirmisher_gunship_barrel_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_skirmisher_gunship_interdiction_drive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_skirmisher_gunship_rotational_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_premium_skirmisher_gunship_xfer_weapons_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_scout_interdiction_drive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_scout_retro_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_striker_interdiction_drive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_striker_power_dive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_imp_striker_retro_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_bomber_power_dive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_bomber_xfer_hyper_beacon_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_gunship_koiogran_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_gunship_power_dive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_gunship_retro_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_infiltrator_xfer_shields_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  eng_rep_premium_artillery_gunship_barrel_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_artillery_gunship_interdiction_drive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_artillery_gunship_rotational_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_artillery_gunship_xfer_weapons_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_battle_scout_barrel_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_battle_scout_koiogran_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_battle_scout_power_dive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_battle_scout_retro_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_drone_controller_bomber_interdiction_drive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_drone_controller_bomber_xfer_shields_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_fighter_striker_barrel_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_fighter_striker_koiogran_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_fighter_striker_retro_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_fighter_striker_xfer_weapons_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_skirmisher_gunship_barrel_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_skirmisher_gunship_interdiction_drive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_skirmisher_gunship_rotational_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_premium_skirmisher_gunship_xfer_weapons_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_scout_interdiction_drive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_scout_retro_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_striker_interdiction_drive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_striker_power_dive_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  eng_rep_striker_retro_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_bomber_quad_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_gunship_heavy_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_infiltrator_mag_cannon_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  pweap_imp_infiltrator_rapid_fire_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  pweap_imp_premium_artillery_gunship_heavy_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_premium_artillery_gunship_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_premium_battle_scout_burst_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_premium_battle_scout_light_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_premium_battle_scout_quad_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_premium_battle_scout_rapid_fire_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_premium_drone_controller_bomber_heavy_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_premium_drone_controller_bomber_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_premium_drone_controller_bomber_light_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_premium_fighter_striker_heavy_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_premium_fighter_striker_ion_cannon_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_premium_fighter_striker_quad_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_premium_fighter_striker_rapid_fire_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_premium_skirmisher_gunship_burst_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_premium_skirmisher_gunship_light_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_scout_burst_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_scout_quad_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_striker_command_rapid_fire_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_striker_ion_cannon_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_imp_striker_rapid_fire_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_bomber_quad_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_gunship_heavy_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_infiltrator_mag_cannon_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  pweap_rep_infiltrator_rapid_fire_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  pweap_rep_premium_artillery_gunship_heavy_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_premium_artillery_gunship_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_premium_battle_scout_burst_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_premium_battle_scout_light_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_premium_battle_scout_quad_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_premium_battle_scout_rapid_fire_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_premium_drone_controller_bomber_heavy_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_premium_drone_controller_bomber_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_premium_drone_controller_bomber_light_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_premium_fighter_striker_heavy_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_premium_fighter_striker_ion_cannon_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_premium_fighter_striker_quad_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_premium_fighter_striker_rapid_fire_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_premium_skirmisher_gunship_burst_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_premium_skirmisher_gunship_light_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_scout_burst_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_scout_quad_laser_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_striker_command_rapid_fire_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_striker_ion_cannon_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  pweap_rep_striker_rapid_fire_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  shield_imp_bomber_directional_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_bomber_repair_drone_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_premium_battle_scout_directional_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_premium_battle_scout_distortion_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_premium_battle_scout_quick_charge_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_premium_drone_controller_bomber_overcharged_shield_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_premium_drone_controller_bomber_repair_drone_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_premium_drone_controller_bomber_shield_projector_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_premium_fighter_striker_charged_plating_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_premium_fighter_striker_directional_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_premium_fighter_striker_quick_charge_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_premium_skirmisher_gunship_distortion_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_scout_directional_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_scout_repair_drone_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_scout_shield_projector_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_scout_xfer_engines_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_imp_striker_shield_projector_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_bomber_directional_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_bomber_repair_drone_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_premium_battle_scout_directional_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_premium_battle_scout_distortion_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_premium_battle_scout_quick_charge_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_premium_drone_controller_bomber_overcharged_shield_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_premium_drone_controller_bomber_repair_drone_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_premium_drone_controller_bomber_shield_projector_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_premium_fighter_striker_charged_plating_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_premium_fighter_striker_directional_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_premium_fighter_striker_quick_charge_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_premium_skirmisher_gunship_distortion_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_scout_directional_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_scout_repair_drone_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_scout_shield_projector_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_scout_xfer_engines_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  shield_rep_striker_shield_projector_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  spc            1 objects;     5 fields;    0 mentioned;     5 named only;     0 unknown
+  sweap_imp_bomber_cluster_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_bomber_seismic_mine_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_gunship_cluster_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_gunship_emp_missile_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_gunship_interdiction_missile_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_gunship_ion_railgun_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_gunship_proton_torp_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_gunship_thermite_torpedo_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_infiltrator_cluster_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sweap_imp_infiltrator_graviton_charge_scs       1 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  sweap_imp_infiltrator_hull_charge_scs       1 objects;    13 fields;    1 mentioned;    12 named only;     0 unknown
+  sweap_imp_premium_artillery_gunship_plasma_railgun_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_artillery_gunship_proton_torp_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_artillery_gunship_railgun_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_artillery_gunship_thermite_torpedo_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_battle_scout_cluster_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_battle_scout_rocket_pods_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_battle_scout_target_tracker_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_drone_controller_bomber_concussion_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_drone_controller_bomber_proton_torp_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_drone_controller_bomber_seeker_mine_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_fighter_striker_cluster_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_fighter_striker_concussion_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_fighter_striker_proton_torp_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_skirmisher_gunship_ion_railgun_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_skirmisher_gunship_plasma_railgun_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_premium_skirmisher_gunship_railgun_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_scout_cluster_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_scout_emp_missile_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_scout_ion_missile_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_imp_striker_thermite_torpedo_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_bomber_cluster_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_bomber_seismic_mine_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_gunship_cluster_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_gunship_emp_missile_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_gunship_interdiction_missile_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_gunship_ion_railgun_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_gunship_proton_torp_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_gunship_thermite_torpedo_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_infiltrator_cluster_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sweap_rep_infiltrator_graviton_charge_scs       1 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  sweap_rep_infiltrator_hull_charge_scs       1 objects;    13 fields;    1 mentioned;    12 named only;     0 unknown
+  sweap_rep_premium_artillery_gunship_plasma_railgun_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_artillery_gunship_proton_torp_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_artillery_gunship_railgun_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_artillery_gunship_thermite_torpedo_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_battle_scout_cluster_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_battle_scout_rocket_pods_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_battle_scout_target_tracker_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_drone_controller_bomber_concussion_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_drone_controller_bomber_proton_torp_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_drone_controller_bomber_seeker_mine_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_fighter_striker_cluster_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_fighter_striker_concussion_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_fighter_striker_proton_torp_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_skirmisher_gunship_ion_railgun_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_skirmisher_gunship_plasma_railgun_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_premium_skirmisher_gunship_railgun_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_scout_cluster_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_scout_emp_missile_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_scout_ion_missile_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sweap_rep_striker_thermite_torpedo_scs       1 objects;    16 fields;    1 mentioned;    15 named only;     0 unknown
+  sys_imp_bomber_emp_field_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_bomber_interdiction_mine_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_bomber_missile_drone_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_bomber_sniper_drone_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_infiltrator_sensor_shadows_scs       1 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  sys_imp_scout_aoe_boost_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_scout_aoe_offense_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_scout_blaster_overcharge_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_scout_emp_field_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_striker_aoe_defense_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_striker_aoe_offense_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_striker_remote_slicing_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_imp_striker_sweap_swap_scs       1 objects;    14 fields;    1 mentioned;    13 named only;     0 unknown
+  sys_rep_bomber_emp_field_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_bomber_interdiction_mine_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_bomber_missile_drone_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_bomber_sniper_drone_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_infiltrator_sensor_shadows_scs       1 objects;    12 fields;    1 mentioned;    11 named only;     0 unknown
+  sys_rep_scout_aoe_boost_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_scout_aoe_offense_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_scout_blaster_overcharge_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_scout_emp_field_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_striker_aoe_defense_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_striker_aoe_offense_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_striker_remote_slicing_scs       1 objects;    15 fields;    1 mentioned;    14 named only;     0 unknown
+  sys_rep_striker_sweap_swap_scs       1 objects;    14 fields;    1 mentioned;    13 named only;     0 unknown
+
+The 80 most used fields with no name that OpenHero does not mention:
+  4000004932daa370 -                                          81329 obj  map          [spn 81329]  1 values: map[5]
+  40000045908ae8d2 -                                           9373 obj  bool         [qst 9373]  1 values: true
+  4000004bb8dc9941 -                                           3243 obj  map          [ach 3243]  1 values: map[0]
+  40000044b704dfd0 -                                           1210 obj  list         [tal 1210]  1 values: list[0]
+  4000004be323a876 -                                            135 obj  bool         [enc 135]  1 values: true
+  400003d3834751e1 -                                            117 obj  int          [qst 117]  1 values: 1
+  40000042b699fb76 -                                             74 obj  bool         [apc 74]  1 values: true
+  400000412fbfb111 -                                             54 obj  float        [spvp 54]  8 values, 0.25..0.75: 0.33333334 | 0.75 | 0.44444445
+  40000044badbff8b -                                             41 obj  list         [qst 41]  7 values: list[5] | list[7] | list[6]
+  4000004ce7bda1bc -                                             35 obj  float        [chase 35]  3 values, 0.4000000059604645..0.800000011920929: 0.8 | 0.7 | 0.4
+  4000004ce7bda1bd -                                             35 obj  float        [chase 35]  2 values, 0.4000000059604645..2.5: 2.5 | 0.4
+  4000004ce7bda1be -                                             35 obj  float        [chase 35]  2 values, 1..5: 5 | 1
+  4000004ce7bda1bf -                                             35 obj  float        [chase 35]  2 values, 0.20000000298023224..0.800000011920929: 0.8 | 0.2
+  4000004ce7bda1c0 -                                             35 obj  float        [chase 35]  2 values, 2.5..3: 2.5 | 3
+  4000004ce7bda1c1 -                                             35 obj  float        [chase 35]  2 values, 5..6: 5 | 6
+  4000004ce7bda1c2 -                                             35 obj  float        [chase 35]  1 values: 0.2
+  4000004ce7bda1c3 -                                             35 obj  float        [chase 35]  1 values: 0.2
+  4000004ceed100af -                                             35 obj  float        [chase 35]  1 values: 0.2
+  4000004ceed100b0 -                                             35 obj  float        [chase 35]  2 values, 0.5..0.75: 0.75 | 0.5
+  400000459f857171 -                                             25 obj  enum         [enc 25]  2 values, 2..3: enum 3 | enum 2
+  400003d359d0d932 -                                              3 obj  bool         [enc 3]  1 values: true
+  4000000d37e9a07e -                                              1 obj  int          [table 1]  1 values: 2
+  4000000d37e9a081 -                                              1 obj  int          [table 1]  1 values: 100
+  4000000ec8ced122 -                                              1 obj  float        [table 1]  1 values: 15
+  40000036349d0e90 -                                              1 obj  float        [table 1]  1 values: 12
+  40000036cdb84f0b -                                              1 obj  int          [table 1]  1 values: 120
+  4000003d378d4c81 -                                              1 obj  time         [table 1]  1 values: time 10000
+  400000407e9467f2 -                                              1 obj  float        [table 1]  1 values: 1
+  400000407e9467fa -                                              1 obj  float        [table 1]  1 values: 1500
+  40000040f9d43997 -                                              1 obj  float        [table 1]  1 values: 0.5
+  400000412fecdb94 -                                              1 obj  time         [table 1]  1 values: time 1500
+  400000412fecdb95 -                                              1 obj  time         [table 1]  1 values: time 1000
+  400000414399efc0 -                                              1 obj  float        [table 1]  3 values, 600..90000000: 900 | 90000000 | 600
+  400000414399efc2 -                                              1 obj  int          [table 1]  3 values, 1..10: 1 | 10 | 5
+  40000041443dd0e0 -                                              1 obj  float        [table 1]  1 values: 2
+  40000041443e9430 -                                              1 obj  float        [table 1]  1 values: 20
+  400000414eeccd27 -                                              1 obj  float        [table 1]  1 values: 0.15
+  40000041594767d1 -                                              1 obj  float        [table 1]  1 values: 0.5
+  40000041594767d2 -                                              1 obj  float        [table 1]  1 values: 0.75
+  40000041594767d5 -                                              1 obj  float        [table 1]  1 values: 0.9
+  400000415947dd02 -                                              1 obj  float        [table 1]  1 values: 0.25
+  400000415d2a9570 -                                              1 obj  float        [table 1]  1 values: -0.25
+  400000415e4f667a -                                              1 obj  int          [table 1]  1 values: 1
+  400000415e4f667b -                                              1 obj  int          [table 1]  1 values: 119
+  400000415e4f667c -                                              1 obj  int          [table 1]  1 values: 765
+  4000004169c31236 -                                              1 obj  float        [table 1]  1 values: 0.3
+  4000004169c31237 -                                              1 obj  float        [table 1]  1 values: 0.6
+  4000004169c31238 -                                              1 obj  float        [table 1]  1 values: 0.1
+  400000417013e471 -                                              1 obj  float        [table 1]  3 values, 5..30: 10 | 5 | 30
+  40000041783f1c02 -                                              1 obj  float        [table 1]  1 values: 0.3
+  40000041796880d3 -                                              1 obj  float        [table 1]  1 values: 1
+  40000041796880d4 -                                              1 obj  float        [table 1]  1 values: 10
+  40000041796880d6 -                                              1 obj  float        [table 1]  1 values: 50
+  4000004199525da0 -                                              1 obj  list         [table 1]  1 values: list[1]
+  400000419c929410 -                                              1 obj  int          [table 1]  1 values: 50
+  400000419c929412 -                                              1 obj  list         [table 1]  1 values: list[4]
+  400000419c929413 -                                              1 obj  list         [table 1]  1 values: list[4]
+  400000419c929414 -                                              1 obj  list         [table 1]  1 values: list[4]
+  400000419c929415 -                                              1 obj  list         [table 1]  1 values: list[4]
+  400000419c929416 -                                              1 obj  list         [table 1]  1 values: list[2]
+  400000419c929417 -                                              1 obj  list         [table 1]  1 values: list[2]
+  400000419c929418 -                                              1 obj  list         [table 1]  1 values: list[2]
+  400000419c929419 -                                              1 obj  list         [table 1]  1 values: list[2]
+  400000419c92941a -                                              1 obj  list         [table 1]  1 values: list[2]
+  400000419c92941b -                                              1 obj  list         [table 1]  1 values: list[1]
+  400000419c92941c -                                              1 obj  list         [table 1]  1 values: list[2]
+  400000419c92941e -                                              1 obj  list         [table 1]  1 values: list[2]
+  400000419c92941f -                                              1 obj  list         [table 1]  1 values: list[2]
+  400000419c929421 -                                              1 obj  list         [table 1]  1 values: list[1]
+  400000419d4ac080 -                                              1 obj  float        [table 1]  1 values: 50
+  40000041ad80fd70 -                                              1 obj  ref          [table 1]  1 values: ref e17c755caa59bce6
+  40000041ad80fd72 -                                              1 obj  ref          [table 1]  1 values: ref 8c67868dbaa7346d
+  40000041bd489a10 -                                              1 obj  int          [table 1]  1 values: 120
+  40000041c7d95ff5 -                                              1 obj  float        [table 1]  1 values: 30
+  40000041c92f5306 -                                              1 obj  list         [table 1]  1 values: list[3]
+  40000041c92f5307 -                                              1 obj  list         [table 1]  1 values: list[2]
+  40000041c92f5308 -                                              1 obj  list         [table 1]  1 values: list[2]
+  40000042dd30d352 -                                              1 obj  int          [table 1]  1 values: 600
+  40000042e00fb051 -                                              1 obj  int          [table 1]  1 values: 10
+  40000042eeb736f1 -                                              1 obj  int          [table 1]  1 values: 10
+
+The 80 most used fields the emu names that OpenHero does not mention:
+  400000490b57e470 strLocalizedTextRetrieverExpectedVersionByVariant  313714 obj  map          [itm 131396, npc 54464, abl 35294, +14 kinds]  2 values: map[1] | map[0]
+  400000490b57e471 strLocalizedTextRetrieverDesignModeTextByVariant  313714 obj  map          [itm 131396, npc 54464, abl 35294, +14 kinds]  1 values: map[0]
+  4000000028cf666a utlTemplateId                             197613 obj  string       [spn 81329, ipp 63189, plc 23309, +3 kinds]  >64 values: "spn.qtr.1x4.raid.asation.enemy.trash.rui"... | "ipp.class.tro.bis.rdps1.t5x1.head" | "spn.location.coruscant.vendor.plaza.comp"...
+  40000002ae773353 itmStackCount                             131396 obj  int          [itm 131396]  1 values: 1
+  40000002c7c48e7a itmSlotTypes                              131396 obj  list         [itm 131396]  9 values: list[5] | list[7] | list[6]
+  4000000ab30b6c77 itmNameEncoded                            131396 obj  string       [itm 131396]  >64 values: "str.itm#3068268801687552" | "str.test.itm#2155120099852288" | "str.itm#4255483661647872"
+  4000001cf0708c60 itmTypeBitSet                             131396 obj  int          [itm 131396]  >64 values, 16384..201867300: 201342980 | 17802 | 34620873
+  4000004c8cb3b551 itmEquipSlotOverride                      131396 obj  enum         [itm 131396]  1 values: enum 33
+  400000366a01949d itmGenderRequired                         131389 obj  enum         [itm 131389]  2 values, 2..3: enum 3 | enum 2
+  40000002c7c48e76 itmIcon                                   131005 obj  string       [itm 131005]  >64 values: "beryllius" | "saber.sithlow02.a01_v01" | "ipp.custom.command.spy.a02_c04.head"
+  40000002c7c48e7d itmBaseQuality                            123009 obj  enum         [itm 123009]  8 values, 2..9: enum 5 | enum 4 | enum 3
+  40000002c7c48e7f itmBindingRule                            120419 obj  enum         [itm 120419]  5 values, 2..6: enum 2 | enum 4 | enum 3
+  4000004f191f29c8 itmEffectiveRating                        118233 obj  int          [itm 118233]  >64 values, 1..390: 134 | 32 | 270
+  40000002c7c48e7c itmBaseLevel                              117254 obj  int          [itm 117254]  >64 values, 1..183: 55 | 10 | 132
+  40000002c7c48e8e itmValue                                  114231 obj  int          [itm 114231]  >64 values, 1..456161: 111 | 135 | 638
+  40000004e251d1c6 effInitializers                           108717 obj  list         [abl 108717]  14 values: list[1] | list[0] | list[3]
+  4000000a1d6b491c effAbilitySpec                            108717 obj  ref          [abl 108717]  >64 values: ref e000a581df59c214 | ref e000bbabf93b9997 | ref e0006723e4d09b9a
+  4000004c8cbfea50 effPostfixElements                        108717 obj  list         [abl 108717]  15 values: list[0] | list[1] | list[3]
+  4000003d23a7ea4f itmAuctionCategory                        107915 obj  int          [itm 107915]  18 values, 1..25: 13 | 5 | 22
+  4000003d23a7ea50 itmAuctionSubcategory                     105870 obj  int          [itm 105870]  >64 values, 1..107: 19 | 50 | 78
+  400003d2a9eaf0f2 itmRepairValueMultiplier                   92213 obj  float        [itm 92213]  2 values, 1..1.149999976158142: 1 | 1.15
+  40000002c7c48e80 itmMinimumLevel                            90233 obj  int          [itm 90233]  >64 values, 1..80: 10 | 75 | 80
+  400000410f505109 itmBaseRating                              88401 obj  int          [itm 88401]  >64 values, 1..390: 134 | 32 | 270
+  40000007d852e84f prfDisassembleCategory                     86834 obj  enum         [itm 86834]  54 values, 2..88: enum 59 | enum 86 | enum 60
+  40000004e251d1d3 effBoolParams                              86552 obj  map          [abl 86552]  9 values: map[0] | map[1] | map[3]
+  40000004e251d1d7 effFunctionTags                            86552 obj  map          [abl 86552]  16 values: map[1] | map[0] | map[3]
+  40000004e27e11d1 effTimeIntervalParams                      86552 obj  map          [abl 86552]  4 values: map[0] | map[2] | map[1]
+  40000006183ef1e8 effFloatListParams                         86552 obj  map          [abl 86552]  2 values: map[0] | map[2]
+  400000078c989d91 effIntListParams                           86552 obj  map          [abl 86552]  3 values: map[0] | map[1] | map[2]
+  40000040b4ed1090 effIdListParams                            86552 obj  map          [abl 86552]  2 values: map[0] | map[1]
+  4000004c65bd7ee0 effTagExclusions                           86552 obj  map          [abl 86552]  6 values: map[0] | map[1] | map[2]
+  4000004ddc9f9a89 effIdLookupListParams                      86552 obj  map          [abl 86552]  2 values: map[0] | map[1]
+  4000004ef70dd988 effIntLookupListParams                     86552 obj  map          [abl 86552]  2 values: map[0] | map[1]
+  40000007ee6dc8c7 itmEnhancementCategory                     85551 obj  enum         [itm 85551]  5 values, 2..6: enum 2 | enum 3 | enum 4
+  400000164512e6c1 itmEnhancementSlots                        85551 obj  list         [itm 85551]  1 values: list[6]
+  4000002f55809161 itmEnhancementDefaults                     85551 obj  list         [itm 85551]  1 values: list[6]
+  4000000886e13073 itmEnhancementSubCategory                  85540 obj  enum         [itm 85540]  22 values, 2..26: enum 2 | enum 11 | enum 8
+  400000110e163b87 appAppearanceSlotRandomWeight              84832 obj  int          [ipp 63190, npp 21430, pcs 212]  12 values, 1..100: 3 | 20 | 50
+  4000000031d37823 spnSpawnerType                             81329 obj  string       [spn 81329]  4 values: "creature" | "placeable" | "list"
+  4000000031d37b8f spnIsNonFarmable                           81329 obj  bool         [spn 81329]  1 values: true
+  40000002996ed537 spnMaxLivePerGroupSize                     81329 obj  list         [spn 81329]  1 values: list[4]
+  40000002996ed567 spnCountPerGroupSize                       81329 obj  list         [spn 81329]  1 values: list[4]
+  40000002996ed56b spnLimitPerGroupSize                       81329 obj  list         [spn 81329]  1 values: list[4]
+  400000029eebcf39 spnSecondaryDispenseEvent                  81329 obj  string       [spn 81329]  2 values: "timer" | "spent"
+  4000000b15aa9dbb spnDispenseTimerPerGroupSize               81329 obj  list         [spn 81329]  1 values: list[4]
+  4000000b15ac2499 spnSecondaryDispenseTimerPerGroupSize      81329 obj  list         [spn 81329]  1 values: list[4]
+  4000000b15aa9dbc spnSpawnDelay                              81315 obj  int          [spn 81315]  28 values, -8382170770659401000..8543670009586351000: -5808608550200435537 | -3695842428434349961 | -3695854523062260282
+  4000000e5c3db5f1 spnChanceWeightsPerEntity                  81052 obj  list         [spn 81052]  21 values: list[1] | list[2] | list[0]
+  4000000b15ac2498 spnAggroRespawnDelay                       80903 obj  int          [spn 80903]  13 values, -8382170770659401000..8543670009586351000: -2144315716685032277 | -5808608550200435537 | 6429759812948499246
+  40000002aa610b70 spnPathList                                80300 obj  list         [spn 80300]  7 values: list[0] | list[1] | list[2]
+  4000000e5c3db5f0 spnChanceTotal                             80300 obj  int          [spn 80300]  29 values, 1..100: 1 | 100 | 2
+  40000040727d7741 spnIdleAnimationIndices                    80286 obj  list         [spn 80286]  20 values: list[1] | list[2] | list[3]
+  40000002c7c48e75 itmSoundType                               76749 obj  string       [itm 76749]  >64 values: "weapon.melee.lightsaber16" | "armor.leather" | "weapon.ranged.blaster.normal10"
+  40000005da8c9272 spnNpcPathSpeed                            75343 obj  enum         [spn 75343]  2 values, 2..3: enum 3 | enum 2
+  40000002c7c48e86 itmMaxDurability                           69128 obj  int          [itm 69128]  22 values, 1..300: 200 | 120 | 100
+  40000010b9f780e7 itmDurability                              69128 obj  float        [itm 69128]  1 values: 1
+  40000000293dbe27 spnAutoStart                               65220 obj  bool         [spn 65220]  1 values: true
+  40000004e251d1d0 effInitializerName                         61917 obj  enum         [abl 61917]  32 values, 2..34: enum 19 | enum 6 | enum 3
+  40000003cf4008a8 ippColorScheme                             61769 obj  int          [ipp 61769]  >64 values, 1001088..3417979: 1378927 | 2728555 | 1005796
+  4000000a731cd8bf npcTemplateVisualDataAppearance            61589 obj  ref          [npc 54453, cos 7136]  >64 values: ref e00023163305dbe5 | ref e0009165b8fb78fa | ref e000cad9ae83fdc0
+  40000007ee6dc8cc itmHasAppearanceSlot                       61210 obj  bool         [itm 61210]  1 values: true
+  40000004a4faffdd itmEquipModStats                           59823 obj  map          [itm 59823]  6 values: map[4] | map[2] | map[3]
+  40000040e7478982 effFunctionId                              58566 obj  ref          [abl 58566]  >64 values: ref 000d693600000104 | ref 0011601900000131 | ref 000c3fc600000101
+  40000004e251d1cd effConditionName                           58565 obj  enum         [abl 58565]  >64 values, 2..97: enum 6 | enum 2 | enum 3
+  40000040e71f8f23 effPostfixElementId                        58565 obj  ref          [abl 58565]  >64 values: ref 000d693600000104 | ref 0011601900000131 | ref 000c3fc600000101
+  4000001134607a88 effConditionFailureStringId                58557 obj  int          [abl 58557]  >64 values, 620395141005572..5005659829436696: 3774855346389251 | 4890735094530352 | 3447819356602624
+  4000000c084c9198 effIsInstant                               57598 obj  bool         [abl 57598]  1 values: true
+  4000004053270142 spnChanceMappingToEntityIndex              56406 obj  list         [spn 56406]  16 values: list[1] | list[2] | list[0]
+  4000004bf242d0a7 spnSpawnChances                            56406 obj  list         [spn 56406]  7 values: list[1] | list[2] | list[4]
+  4000000027bda14c npcMaxLevel                                54464 obj  int          [npc 54464]  >64 values, 1..80: 60 | 34 | 43
+  400000082cfbe218 npcHasVisualData                           54464 obj  bool         [npc 54464]  1 values: true
+  4000000a4e63e821 chrNonPlayerCharacterSpec                  54464 obj  ref          [npc 54464]  >64 values: ref e000006034f8723a | ref e000064d06458fb5 | ref e00009c36d2ab413
+  400000082de6de5a npcTemplateVisualDataScaleAdjustment       54463 obj  float        [npc 54463]  >64 values, 0.009999999776482582..40: 1 | 0.6 | 1.3
+  40000007ee70d684 npcCoverPackage                            54313 obj  string       [npc 54313]  3 values: "pkg.cover.npc.regular" | "pkg.cover.none" | "pkg.cover.companion"
+  40000042956d8c70 npcLootPackages                            54265 obj  list         [npc 54265]  7 values: list[1] | list[5] | list[2]
+  4000000f9c1eb267 npcCombatCreatureType                      54059 obj  enum         [npc 54059]  3 values, 2..4: enum 4 | enum 2 | enum 3
+  40000004dda27a71 npcAppearanceOverride                      53685 obj  enum         [npc 53685]  3 values, 2..4: enum 3 | enum 4 | enum 2
+  4000000f3bba9abc npcParentSpecId                            52518 obj  ref          [npc 52518]  >64 values: ref e0003b561674931f | ref e000483bbc6ec48a | ref e000de2dcffca805
+  4000004053270141 spnDefaultSpawnChanceIndex                 52004 obj  int          [spn 52004]  1 values: 1
+  40000048a2f999a6 itmArmorSpec                               51782 obj  int          [itm 51782]  9 values, -8622546409652943000..6944519570668593000: -335583520315957829 | 589686270506543030 | 5763611092890301551
