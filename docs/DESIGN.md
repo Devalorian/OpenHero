@@ -1085,10 +1085,13 @@ the Flash HUD, and `SWTOREuro` is encoded to TrueType in memory for Bevy's
 own UI panels.
 
 Menus are the next piece of the interface and have their own design:
-[`docs/UI-MENUS.md`](UI-MENUS.md) works out building one from the game's own
-cuts, fonts, colours and profile, and adding an element to a movie the game
-already ships. Its tag writer is in `fmt_swtor::swf` and is tested; the menu
-loader and the click plumbing are not built.
+[`docs/UI-PARTS.md`](UI-PARTS.md) works out drawing one from the interface's
+own pictures, composed by Bevy's UI with no Scaleform player, and
+[`docs/UI-SETTINGS.md`](UI-SETTINGS.md) is the first window on it. For adding an
+element to a window the game already draws, [`docs/UI-MENUS.md`](UI-MENUS.md)
+works out the movie writer — `fmt_swtor::swf`, tested — because there the game's
+movie is the only statement of where the parts sit. Nothing loads a menu or
+answers a click yet.
 
 **One fight that ends.** The standard damage and healing tables, a
 character's bonus damage and healing, the alacrity tiers, damage over time,
