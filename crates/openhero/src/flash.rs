@@ -38,7 +38,27 @@ pub struct Unit {
     pub class: String,
     /// Metres from the player; only a target has one.
     pub distance: Option<f64>,
+    /// The cast or channel under way, for the cast bar.
+    pub cast: Option<Cast>,
 }
+
+/// A cast or channel under way.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Cast {
+    /// The ability's number on the HUD (see [`Slot::id`]).
+    pub ability: u32,
+    pub name: String,
+    /// The icon's file name in `/resources/gfx/icons/`.
+    pub icon: String,
+    /// When it fills or its channel ends, in sim ms.
+    pub ends: i64,
+    /// Its whole length, in ms.
+    pub length: i64,
+    pub channel: bool,
+}
+
+/// The HUD's cast outcome for a cast that stopped (`CBT_OUTCOME_STOP_CAST`).
+const CAST_STOPPED: f64 = 2.0;
 
 /// What the viewer wants the HUD to show this frame.
 #[derive(Resource, Debug, Clone, PartialEq, Default)]
@@ -282,7 +302,7 @@ fn send(mut overlay: ResMut<Overlay>, feed: Res<Feed>) {
                 vec![Value::Number(PLAYER_ID), Value::Number(2.0)],
             );
         }
-        send_unit(thread, PLAYER_ID, player, before.player.as_ref());
+        send_unit(thread, PLAYER_ID, player, before.player.as_ref(), feed.clock);
     }
     let target_id = |u: &Unit| TARGET_BASE + u.sim_id as f64;
     match (&feed.target, &before.target) {
@@ -292,7 +312,7 @@ fn send(mut overlay: ResMut<Overlay>, feed: Res<Feed>) {
                 thread.invoke("onChangedTargetId", vec![Value::Number(target_id(target))]);
             }
             let old = old.as_ref().filter(|_| !changed_target);
-            send_unit(thread, target_id(target), target, old);
+            send_unit(thread, target_id(target), target, old, feed.clock);
             if let Some(d) = target.distance
                 && old
                     .and_then(|o| o.distance)
@@ -401,7 +421,7 @@ fn send_bar(thread: &HudThread, bar: &[Slot]) {
 }
 
 /// One unit's fields, each sent only when it differs from `old`.
-fn send_unit(thread: &HudThread, id: f64, unit: &Unit, old: Option<&Unit>) {
+fn send_unit(thread: &HudThread, id: f64, unit: &Unit, old: Option<&Unit>, clock: Clock) {
     let n = Value::Number;
     let differs = |f: &dyn Fn(&Unit) -> f64| old.is_none_or(|o| f(o) != f(unit));
     if old.is_none_or(|o| o.name != unit.name) {
@@ -415,6 +435,29 @@ fn send_unit(thread: &HudThread, id: f64, unit: &Unit, old: Option<&Unit>) {
             "setCharacterClass",
             vec![n(id), Value::String(unit.class.clone())],
         );
+    }
+    let old_cast = old.and_then(|o| o.cast.as_ref());
+    if unit.cast.as_ref() != old_cast {
+        if let Some(c) = old_cast {
+            thread.invoke(
+                "setCharacterCastState",
+                vec![n(id), n(f64::from(c.ability)), n(CAST_STOPPED)],
+            );
+        }
+        if let Some(c) = &unit.cast {
+            thread.invoke(
+                "setCharacterCast",
+                vec![
+                    n(id),
+                    n(f64::from(c.ability)),
+                    Value::String(c.name.clone()),
+                    Value::String(c.icon.clone()),
+                    n(c.length as f64 / 1000.0),
+                    n((c.ends - clock.0).max(0) as f64 / 1000.0),
+                    Value::Bool(c.channel),
+                ],
+            );
+        }
     }
     if old.is_none_or(|o| o.npc != unit.npc) {
         thread.invoke("setCharacterIsNPC", vec![n(id), Value::Bool(unit.npc)]);

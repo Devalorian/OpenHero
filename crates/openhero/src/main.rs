@@ -5898,6 +5898,20 @@ fn flash_feed(g: &Game) -> flash::Feed {
             String::new()
         },
         distance,
+        cast: u.caster.activating.as_ref().and_then(|a| {
+            let def = w.abilities.get(a.ability as usize)?;
+            Some(flash::Cast {
+                ability: (def.id.0 as u32).max(1),
+                name: name_of(def.id),
+                icon: icon_of(def.id).unwrap_or_default(),
+                ends: a.ends as i64,
+                length: (a.ends - a.started) as i64,
+                channel: matches!(
+                    a.activation,
+                    swtor_prep::combat::Activation::Channel { .. }
+                ),
+            })
+        }),
     };
     let target = me
         .target
