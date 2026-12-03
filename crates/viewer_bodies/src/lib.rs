@@ -2539,8 +2539,8 @@ pub fn finish_local_pose(
     }
 }
 
-/// Gives each humanoid body that fights (it carries a sim id) its animation
-/// driver. `OPENHERO_DRIVER=0` turns the driver off.
+/// Gives each humanoid, creature or droid body that fights (it carries a sim
+/// id) its animation driver. `OPENHERO_DRIVER=0` turns the driver off.
 pub fn attach_drivers(
     mut commands: Commands,
     area: Option<Res<AreaMaterials>>,
@@ -2554,12 +2554,21 @@ pub fn attach_drivers(
         return;
     }
     for (entity, body, sim) in &bodies {
-        // Humanoid folders end in `new` (`bfnnew`); creatures have no
-        // weapon stances to drive yet.
-        if !body.set.folder.ends_with("new") {
+        // Humanoid folders end in `new` (`bfnnew`). A creature's or droid's
+        // folder names its combat clips `cb_ready_<n>` and `cb_attack_<n>`,
+        // and it fights with no weapon. Other bodies (the protocol droid,
+        // the dwarf) have no combat clips of their own.
+        let humanoid = body.set.folder.ends_with("new");
+        let creature = !humanoid
+            && swtor_world::clipset::is_creature(&bank.folder_clips(&area.install, &body.set.folder));
+        if !humanoid && !creature {
             continue;
         }
-        let weapon = body.weapon.unwrap_or(swtor_world::clipset::Weapon::Unarmed);
+        let weapon = if creature {
+            swtor_world::clipset::Weapon::Unarmed
+        } else {
+            body.weapon.unwrap_or(swtor_world::clipset::Weapon::Unarmed)
+        };
         let mut driver = driven::Driven::new(&mut bank, &area.install, &body.set, weapon, sim.0.0);
         // `OPENHERO_SHOT_COMBAT=1` starts the player with the weapon drawn,
         // for stills of the combat stance with no foe about.
