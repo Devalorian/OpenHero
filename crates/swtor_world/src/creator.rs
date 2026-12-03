@@ -549,22 +549,6 @@ fn locate_for_asset(install: &tor_vfs::Install, path: &str, body_types: &[String
 /// offers only those.
 const NAMED_ENOUGH: usize = 4;
 
-/// Whether `species` shares the human base head shape and can wear human
-/// beard models without clipping.
-fn uses_human_base_head(species: &Species) -> bool {
-    matches!(
-        species.label,
-        "Human"
-            | "Zabrak"
-            | "Mirialan"
-            | "Miraluka"
-            | "Rattataki"
-            | "Chiss"
-            | "Sith Pureblood"
-            | "Twi'lek"
-    )
-}
-
 /// Whether an asset's name has one of the species' words as a whole word
 /// (`comp_twilek_non_c01_f` for a Twi'lek).
 fn names_word(name: &str, species: &Species) -> bool {
@@ -817,14 +801,6 @@ impl Catalog {
             };
             return (heads, true);
         }
-        if part == Part::FacialHair && uses_human_base_head(species) {
-            let beards = fitting(&|a| {
-                a.names_species(species)
-                    || names_word(&a.name, species)
-                    || a.names_species(&SPECIES[0])
-            });
-            return (beards, true);
-        }
         let own = fitting(&|a| a.names_species(species) || names_word(&a.name, species));
         // Tags are generous: a human's skin colour list is tagged for a
         // dozen species. When at least [`NAMED_ENOUGH`] of the tagged assets
@@ -840,7 +816,11 @@ impl Catalog {
             return (named, true);
         }
         if own.is_empty() {
-            (fitting(&|_| true), false)
+            if species.label == "Alien" {
+                (fitting(&|_| true), false)
+            } else {
+                (vec![], true)
+            }
         } else {
             (own, true)
         }
@@ -933,6 +913,13 @@ pub struct Creator {
     pub cursor: usize,
     pub note: String,
     seed: u64,
+    /// Face picks and variant at the last clean state (open or race swap),
+    /// used to detect whether the player made face changes before switching
+    /// races.
+    face_baseline: ([usize; PARTS.len()], usize),
+    /// A pending race change waiting for confirmation when the player has
+    /// unsaved face customizations.
+    pub pending_species: Option<usize>,
 }
 
 impl Creator {
@@ -952,14 +939,52 @@ impl Creator {
             cursor: 0,
             note: String::new(),
             seed: 0x9e37_79b9_7f4a_7c15,
+            face_baseline: ([0; PARTS.len()], 0),
+            pending_species: None,
         };
+        creator.reset_face();
+        creator
+    }
+
+    /// Resets all face customizations to the default face for the current
+    /// body type and species.
+    fn reset_face(&mut self) {
+        self.picks = [0; PARTS.len()];
         // Mandatory parts start on their first option; optional ones on
         // "none", except hair and complexion, which every face has.
         for part in [Part::Hair, Part::Complexion] {
-            creator.picks[part.position()] = 1;
+            self.picks[part.position()] = 1;
         }
-        creator.clamp();
-        creator
+        self.variant = 0;
+        self.clamp();
+        self.face_baseline = (self.picks, self.variant);
+    }
+
+    /// Whether any face part or head variant has changed since the creator
+    /// opened or last switched races.
+    pub fn has_face_changes(&self) -> bool {
+        (self.picks, self.variant) != self.face_baseline
+    }
+
+    fn species_prompt(target: usize) -> String {
+        format!(
+            "Changing race to {} will reset your face customizations. \
+             Press Enter (or A) to confirm, or Esc (or B) to cancel.",
+            SPECIES[target].label
+        )
+    }
+
+    fn apply_species(&mut self, next: usize) {
+        self.species = next;
+        self.pending_species = None;
+        self.reset_face();
+        if self.options(Part::Head).0.is_empty() {
+            self.note = format!(
+                "The install has no player heads for a {} {}.",
+                self.species_now().label,
+                self.body_type().label.to_lowercase()
+            );
+        }
     }
 
     pub fn body_type(&self) -> &BodyType {
@@ -1038,6 +1063,31 @@ impl Creator {
             Move::Right => 1,
             _ => 0,
         };
+        if let Some(target) = self.pending_species {
+            match m {
+                Move::Select => {
+                    self.note.clear();
+                    self.apply_species(target);
+                    return Outcome::Changed;
+                }
+                Move::Back | Move::Up | Move::Down => {
+                    self.pending_species = None;
+                    self.note.clear();
+                    return Outcome::Stay;
+                }
+                Move::Left | Move::Right => {
+                    let next = (target as isize + by).rem_euclid(SPECIES.len() as isize) as usize;
+                    if next == self.species {
+                        self.pending_species = None;
+                        self.note.clear();
+                    } else {
+                        self.pending_species = Some(next);
+                        self.note = Self::species_prompt(next);
+                    }
+                    return Outcome::Stay;
+                }
+            }
+        }
         let row = ROWS[self.cursor];
         match m {
             Move::Up => {
@@ -1070,8 +1120,18 @@ impl Creator {
                     (self.body as isize + by).rem_euclid(BODY_TYPES.len() as isize) as usize;
             }
             Row::Species => {
-                self.species =
+                let next =
                     (self.species as isize + by).rem_euclid(SPECIES.len() as isize) as usize;
+                if next == self.species {
+                    return Outcome::Stay;
+                }
+                if self.has_face_changes() {
+                    self.pending_species = Some(next);
+                    self.note = Self::species_prompt(next);
+                    return Outcome::Stay;
+                }
+                self.apply_species(next);
+                return Outcome::Changed;
             }
             Row::Part(part) => self.step_part(part, by),
             Row::HeadVariant => {
@@ -1245,6 +1305,8 @@ impl Creator {
             self.outfit = at;
         }
         self.clamp();
+        self.face_baseline = (self.picks, self.variant);
+        self.pending_species = None;
     }
 
     /// The screen as text lines, the cursor's row marked with `>`.
@@ -1418,10 +1480,14 @@ mod tests {
     }
 
     #[test]
-    fn a_part_with_nothing_for_the_species_offers_the_whole_body_type() {
+    fn main_races_only_offer_their_own_options_and_alien_keeps_fallback() {
         let catalog = catalog();
         let cathar = SPECIES.iter().find(|s| s.label == "Cathar").unwrap();
         let (hair, own) = catalog.options(Part::Hair, "bmn", cathar);
+        assert!(hair.is_empty());
+        assert!(own);
+        let alien = SPECIES.iter().find(|s| s.label == "Alien").unwrap();
+        let (hair, own) = catalog.options(Part::Hair, "bmn", alien);
         assert_eq!(hair.len(), 2);
         assert!(!own);
         let (hair, own) = catalog.options(Part::Hair, "bmn", chiss());
@@ -1587,7 +1653,7 @@ mod tests {
         let mut c = Creator::new(catalog(), outfits);
         c.species = SPECIES.iter().position(|s| s.label == "Chiss").unwrap();
         c.body = BODY_TYPES.iter().position(|b| b.code == "bfn").unwrap();
-        c.clamp();
+        c.reset_face();
         c
     }
 
@@ -1630,20 +1696,50 @@ mod tests {
     }
 
     #[test]
-    fn changing_species_keeps_picks_inside_the_new_lists() {
+    fn changing_species_resets_to_default_and_prompts_when_face_changed() {
         let mut c = creator();
-        c.picks[Part::Head.position()] = 1;
         c.cursor = ROWS.iter().position(|r| *r == Row::Species).unwrap();
-        // Chiss -> Sith Pureblood: no heads in the test catalog.
-        c.nav(Move::Right);
+
+        // Without face changes, swapping race switches immediately and resets to default.
+        assert_eq!(c.nav(Move::Right), Outcome::Changed);
+        assert_eq!(c.species_now().label, "Sith Pureblood");
         assert!(c.chosen(Part::Head).is_none());
         assert!(c.note.contains("no player heads"), "{}", c.note);
-        c.nav(Move::Left);
-        assert_eq!(
-            c.chosen(Part::Head).unwrap().id,
-            10,
-            "clamped to the only head left"
-        );
+
+        // Swapping back to Chiss starts at Chiss's default face.
+        assert_eq!(c.nav(Move::Left), Outcome::Changed);
+        assert_eq!(c.species_now().label, "Chiss");
+        assert_eq!(c.chosen(Part::Head).unwrap().id, 10);
+        assert_eq!(c.chosen(Part::Hair).unwrap().id, 20);
+
+        // After making face changes, swapping race warns before resetting.
+        c.picks[Part::Head.position()] = 1;
+        c.picks[Part::Hair.position()] = 0;
+        c.variant = 1;
+        assert!(c.has_face_changes());
+        assert_eq!(c.nav(Move::Right), Outcome::Stay);
+        assert_eq!(c.species_now().label, "Chiss");
+        assert!(c.note.contains("reset your face customizations"), "{}", c.note);
+
+        // Cancelling keeps the current race and customizations.
+        assert_eq!(c.nav(Move::Back), Outcome::Stay);
+        assert_eq!(c.species_now().label, "Chiss");
+        assert_eq!(c.chosen(Part::Head).unwrap().id, 11);
+        assert!(c.chosen(Part::Hair).is_none());
+        assert_eq!(c.variant, 1);
+
+        // Confirming switches race and clears all face customizations back to default.
+        assert_eq!(c.nav(Move::Right), Outcome::Stay);
+        assert_eq!(c.nav(Move::Select), Outcome::Changed);
+        assert_eq!(c.species_now().label, "Sith Pureblood");
+        assert!(!c.has_face_changes());
+        assert_eq!(c.variant, 0);
+
+        assert_eq!(c.nav(Move::Left), Outcome::Changed);
+        assert_eq!(c.species_now().label, "Chiss");
+        assert_eq!(c.chosen(Part::Head).unwrap().id, 10);
+        assert_eq!(c.chosen(Part::Hair).unwrap().id, 20);
+        assert_eq!(c.variant, 0);
     }
 
     #[test]

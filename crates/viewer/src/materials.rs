@@ -113,6 +113,10 @@ pub struct Dress<'a> {
     pub skin: Option<[u8; 3]>,
     pub hair: Option<[u8; 3]>,
     pub face: Option<&'a FaceLayers>,
+    /// When true (for the `hair` slot, which holds both hair/horns and
+    /// headbands/masks), skin tinting and shading only apply if the material
+    /// itself uses the `SkinB` shader.
+    pub skin_by_shader: bool,
 }
 
 impl Library {
@@ -182,6 +186,7 @@ impl Library {
                 skin: None,
                 hair: None,
                 face: None,
+                skin_by_shader: false,
             },
             materials,
             images,
@@ -202,11 +207,12 @@ impl Library {
             skin,
             hair,
             face,
+            skin_by_shader,
         } = dress;
         let face = face.filter(|face| !face.is_empty());
         let track = self.track_upscale && max_side == HEAD_MAX_SIDE;
         let key = format!(
-            "{max_side}:{}:{dye:?}:{skin:?}:{hair:?}:{face:?}",
+            "{max_side}:{}:{dye:?}:{skin:?}:{hair:?}:{face:?}:{skin_by_shader}",
             path.to_ascii_lowercase()
         );
         if let Some(cached) = self.materials.get(&key) {
@@ -260,6 +266,7 @@ impl Library {
             let is_hair = resolved.shader == swtor_world::materials::ShaderKind::Hair;
             let is_skin = resolved.shader == swtor_world::materials::ShaderKind::Skin;
             let is_eye = resolved.shader == swtor_world::materials::ShaderKind::Eye;
+            let use_skin = is_skin || (!skin_by_shader && skin.is_some() && !is_hair && !is_eye);
             let mut pair = UpscalePair {
                 base_1x: None,
                 base_2x: None,
@@ -275,7 +282,7 @@ impl Library {
                         }
                         None => self.image(diffuse, images, false),
                     }
-                } else if is_skin {
+                } else if use_skin {
                     match skin {
                         // A head's colour map is painted in one neutral tone and
                         // the game paints the character's skin over it.
@@ -323,7 +330,7 @@ impl Library {
                 out.clearcoat_perceptual_roughness = 0.5;
                 out.reflectance = 0.35;
                 out.double_sided = true;
-            } else if is_skin {
+            } else if use_skin {
                 // Real skin has a lower dielectric F0 than plastic (~0.028)
                 // and a soft oil sheen that catches highlights on the nose
                 // bridge, cheekbones, brow ridges and lips.
@@ -391,7 +398,7 @@ impl Library {
                         rim_strength: resolved.character.rim_strength,
                     },
                 );
-            } else if is_skin {
+            } else if use_skin {
                 self.character_shaders.insert(
                     handle.id(),
                     CharacterShader::Skin {

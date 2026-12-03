@@ -486,6 +486,7 @@ pub fn outfit_assets(
                             skin: skin_here,
                             hair: part_hair,
                             face: face_here,
+                            skin_by_shader: part.slot == "hair",
                         },
                         materials,
                         images,
