@@ -73,6 +73,32 @@ impl Element {
     }
 }
 
+/// Decodes UTF-16LE (with BOM) or UTF-8 (with or without BOM) bytes to text.
+pub fn decode_text(bytes: &[u8]) -> Result<String, MatError> {
+    if bytes.starts_with(&[0xff, 0xfe]) {
+        let body = &bytes[2..];
+        if !body.len().is_multiple_of(2) {
+            return Err(MatError("a UTF-16 file has an odd length".into()));
+        }
+        let units: Vec<u16> = body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|unit| u16::from_le_bytes(*unit))
+            .collect();
+        return String::from_utf16(&units)
+            .map_err(|_| MatError("a UTF-16 file is not valid text".into()));
+    }
+    let utf8 = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    String::from_utf8(utf8.to_vec())
+        .map_err(|_| MatError("a file is neither UTF-16 nor UTF-8".into()))
+}
+
+/// Decodes raw XML bytes (UTF-8 or UTF-16LE) and parses the root element.
+pub fn read_xml_bytes(bytes: &[u8]) -> Result<Element, MatError> {
+    read_xml(&decode_text(bytes)?)
+}
+
 /// Reads an XML document into its root element. It understands elements,
 /// text, the five named entities and numeric character references,
 /// comments, CDATA sections, processing instructions (`<?xml ... ?>`) and

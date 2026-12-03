@@ -301,3 +301,29 @@ fn rejects_what_it_doesnt_know() {
     stream.extend([0, 0xFF]);
     assert!(matches!(decode(&stream, 0, 0), Err(Error::Value { .. })));
 }
+
+#[test]
+fn decodes_empty_stream_d0_and_types_15_and_18() {
+    assert!(decode(&[], 168, 0).unwrap().fields.is_empty());
+    assert!(decode(&[0, 0, 0], 85, 0).unwrap().fields.is_empty());
+
+    // class=1, 3 fields: (1, 0x15, 42), (2, 2, 0xd0), (3, 0x18, object(1 field: id 1, int 7))
+    let stream = [
+        1, 3, // class=1, 3 fields
+        1, 0x15, 42, // field 1: type 0x15, value 42
+        1, 2, 0xd0, // field 2: type 2, lead 0xd0
+        1, 0x18, 3, 1, 1, 2, 7, // field 3: type 0x18, marker 3, 1 field (id 1, int 7)
+    ];
+    let decoded = decode(&stream, 0, 0).unwrap();
+    assert_eq!(decoded.fields.len(), 3);
+    assert_eq!(decoded.fields[0].value, Value::Time(42));
+    assert_eq!(decoded.fields[1].value, Value::Int(0));
+    assert_eq!(
+        decoded.fields[2].value,
+        Value::Object(vec![Field {
+            id: 1,
+            kind: 2,
+            value: Value::Int(7),
+        }])
+    );
+}

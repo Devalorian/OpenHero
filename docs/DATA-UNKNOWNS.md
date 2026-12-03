@@ -4,6 +4,13 @@ A census of every file in the Steam install, measured on 2026-12-02 against
 the readers in `fmt_swtor`. The install is 101 archives under `Assets/`,
 holding 812,754 files. Unpacked, they come to 111.99 GB.
 
+> **Update (2026-12-03, branch `data-readers`):** All 930 GOM object decode
+> failures are now resolved (0 failures across all 726,494 objects), and
+> `fmt_swtor` plus `swtor_world::extras` now include readers for `charspec`,
+> `fxspec`, `animsettings`, `tex`, `palette`, `fxnode`, `appearance_xml`,
+> `mapnotes`, `ui_xml`, `SDEF`, and `SCPT` headers (encrypted `SCPT` bytecode
+> payloads remain unread).
+
 The census answers one question. Which of those 812,754 files can one of our
 readers take, and which cannot? Everything a reader cannot take is listed
 below with what it holds, so the next session starts from facts rather than
@@ -353,10 +360,11 @@ once each. The ones that matter are these:
 - The 35 `chase` objects carry 10 unnamed numbers. They look like tuning for
   a chase camera or a chase sequence.
 
-930 objects did not decode. 817 of them are path objects (`pth`), which is a
-third of the 2,460 in the install, so the decoder is missing a value type that
-paths use. The rest are 54 abilities, 19 conditions, 19 `dynamic` objects, 15
-missions and 6 tables.
+930 objects did not decode in the initial 2026-12-03 pass (817 `pth`, 54 `abl`,
+19 `cnd`, 19 `dynamic`, 15 `qst`, 6 `table`). On branch `data-readers`,
+handling empty field streams, the `0xd0` number lead, field type `0x15`, and
+field type `0x18` resolved all 930 failures, leaving 0 decode failures across
+all 726,494 game objects.
 
 Some fields of the integer type hold numbers near the 64-bit limit. Examples
 are `spnSpawnDelay`, `spnAggroRespawnDelay` and `npcItemsPackage`. They are
