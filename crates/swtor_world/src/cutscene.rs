@@ -872,6 +872,13 @@ pub struct Director {
     /// the viewer measures them on the live bodies.
     pub player_head_height: Option<f32>,
     pub npc_head_height: Option<f32>,
+    /// How far below each head bone an over-the-shoulder shot's offsets are
+    /// measured from, in metres. The table says its offsets start at the
+    /// head bone, but with the measured head bones that camera stood at head
+    /// height and looked about 0.3 m higher than the game's own recording of
+    /// the ship droid's conversation. The viewer sets this from `talk.txt`.
+    /// [verify] which point the game measures from.
+    pub camera_anchor_drop: f32,
 }
 
 impl Director {
@@ -956,8 +963,16 @@ impl Director {
         } else {
             (self.npc_pose, self.player_pose, false)
         };
-        let player_head = self.player_head_height.unwrap_or(DEFAULT_HEAD_HEIGHT);
-        let npc_head = self.npc_head_height.unwrap_or(DEFAULT_HEAD_HEIGHT);
+        // Only an over-the-shoulder shot is measured from below the heads.
+        // The close-up and medium shots, placed from the speaker's own head,
+        // already framed the face the way the recording does.
+        let drop = if preset.to_ascii_uppercase().contains("OVER_THE_SHOULDER") {
+            self.camera_anchor_drop
+        } else {
+            0.0
+        };
+        let player_head = self.player_head_height.unwrap_or(DEFAULT_HEAD_HEIGHT) - drop;
+        let npc_head = self.npc_head_height.unwrap_or(DEFAULT_HEAD_HEIGHT) - drop;
         let (subject_head, partner_head) = if subject_is_player {
             (player_head, npc_head)
         } else {
@@ -997,6 +1012,7 @@ impl Director {
             camera_table: None,
             player_head_height: None,
             npc_head_height: None,
+            camera_anchor_drop: 0.0,
         }
     }
 

@@ -636,7 +636,13 @@ pub fn update_room_lighting(
     }
 
     // Smoothly blend ambient fill.
+    let interior_share = if target.zone.lighting.outdoor {
+        1.0
+    } else {
+        tune.ambient_interior
+    };
     let target_ambient_brightness = ambient_light()
+        * interior_share
         * if target.environment.is_some() {
             target.room.brightness * tune.environment_ambient
         } else {

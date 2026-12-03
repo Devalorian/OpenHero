@@ -11,3 +11,9 @@ unvoiced_line_seconds 2.0
 # How near the player must be to a character to start a conversation,
 # in metres.
 interact_reach 4.0
+
+# How far below each actor's head bone an over-the-shoulder conversation
+# shot is measured from, in metres. A larger number puts both the
+# camera and the point it looks at lower. The value 0.25 was matched
+# to a recording of the game.
+camera_anchor_drop 0.25

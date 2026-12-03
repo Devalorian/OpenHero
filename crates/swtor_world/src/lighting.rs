@@ -659,21 +659,48 @@ fn room_profile<'a>(
     best.map(|(_, profile)| profile)
 }
 
-/// The box every placed position in a room falls in. Instance positions are
-/// relative to their parent, so this is the room's rough extent rather than
-/// its walls.
+/// The box most of a room's placed positions fall in, in the area's own
+/// space. It is the room's rough extent rather than its walls.
+///
+/// Three things keep the box to the room itself:
+///
+/// - An instance's position is relative to its parent, so each one is carried
+///   up its parent chain first.
+/// - An instance placed at exactly the origin is left out. A room's shell
+///   models stand there, with their vertices already in the area's space.
+///   Counting them stretched every room's box to reach the origin, and on the
+///   Jedi Knight's ship a camera on the main stairs was judged to be in the
+///   captain's quarters.
+/// - The box spans the middle 90% of the positions on each axis. A room can
+///   place a few things far away, such as the commons' one placement 141 m
+///   out, and one of them would otherwise make the room larger than the rooms
+///   around it.
 fn props_box(instances: &[area::Instance]) -> Option<([f32; 3], [f32; 3])> {
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    let mut found = false;
-    for position in instances.iter().filter_map(area::Instance::position) {
-        found = true;
-        for axis in 0..3 {
-            min[axis] = min[axis].min(position[axis]);
-            max[axis] = max[axis].max(position[axis]);
-        }
+    let objects: std::collections::HashMap<u64, &area::Instance> =
+        instances.iter().map(|inst| (inst.id, inst)).collect();
+    let positions: Vec<[f32; 3]> = instances
+        .iter()
+        .filter(|inst| inst.position().is_some())
+        .filter_map(|inst| {
+            crate::spawners::world_transform(&objects, inst.id).map(|(at, _)| [at.x, at.y, at.z])
+        })
+        .filter(|at| *at != [0.0; 3] && at.iter().all(|v| v.is_finite()))
+        .collect();
+    if positions.is_empty() {
+        return None;
     }
-    found.then_some((min, max))
+    let mut min = [0.0; 3];
+    let mut max = [0.0; 3];
+    for axis in 0..3 {
+        let mut values: Vec<f32> = positions.iter().map(|p| p[axis]).collect();
+        values.sort_by(f32::total_cmp);
+        let last = values.len() - 1;
+        let low = (last as f32 * 0.05).round() as usize;
+        let high = (last as f32 * 0.95).round() as usize;
+        min[axis] = values[low];
+        max[axis] = values[high];
+    }
+    Some((min, max))
 }
 
 /// How far a point is from a box, zero when it is inside.

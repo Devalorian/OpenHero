@@ -2052,22 +2052,21 @@ fn load_area_play(
     if !lamps.is_empty() {
         let rooms: std::collections::BTreeSet<&str> =
             lamps.iter().map(|lamp| lamp.room.as_str()).collect();
+        // The warmest lamp is the one whose red most exceeds its blue. Each
+        // channel's own highest value, which this line printed before, came
+        // from different lamps and always read as white.
+        let warmest = lamps
+            .iter()
+            .map(|lamp| lamp.colour)
+            .max_by(|a, b| (a[0] - a[2]).total_cmp(&(b[0] - b[2])))
+            .unwrap_or([1.0; 3]);
         let line = format!(
             "lamps: {} placed in {} rooms; the warmest is {:.2},{:.2},{:.2} and the strongest {:.2}",
             lamps.len(),
             rooms.len(),
-            lamps
-                .iter()
-                .map(|lamp| lamp.colour[0])
-                .fold(0.0f32, f32::max),
-            lamps
-                .iter()
-                .map(|lamp| lamp.colour[1])
-                .fold(0.0f32, f32::max),
-            lamps
-                .iter()
-                .map(|lamp| lamp.colour[2])
-                .fold(0.0f32, f32::max),
+            warmest[0],
+            warmest[1],
+            warmest[2],
             lamps
                 .iter()
                 .map(|lamp| lamp.intensity)
@@ -5776,11 +5775,39 @@ fn cpu_seconds() -> Option<f32> {
 /// second). Each step picks the next number's reply (1 is the first) at a
 /// choice, and continues a line that has no choice. When the numbers run
 /// out it keeps picking the first reply.
+///
+/// With `OPENHERO_TALK_WAIT=1` as well, the run keeps the conversation's own
+/// timing instead. Lines play to their end and move on by themselves, as they
+/// do for a player, and a reply is picked only after the dialogue wheel has
+/// been showing for 60 frames. A run like this can be compared frame by
+/// frame with a recording of the game.
 fn shot_talk(mut game: ResMut<Game>, mut step: Local<(u32, usize)>) {
     let Ok(text) = std::env::var("OPENHERO_TALK_PICKS") else {
         return;
     };
     let Some(t) = &mut game.talk else { return };
+    if std::env::var_os("OPENHERO_TALK_WAIT").is_some() {
+        if !t.wheel_visible() {
+            step.0 = 0;
+            return;
+        }
+        step.0 += 1;
+        if step.0 < 60 {
+            return;
+        }
+        step.0 = 0;
+        let picks: Vec<usize> = text
+            .split(',')
+            .filter_map(|n| n.trim().parse::<usize>().ok())
+            .collect();
+        let pick = picks.get(step.1).copied().unwrap_or(1).saturating_sub(1);
+        step.1 += 1;
+        if t.walk.pick_for(&t.class, pick) {
+            t.walk.skip_silent_routing(&t.class, t.female);
+        }
+        t.selected = 0;
+        return;
+    }
     step.0 += 1;
     if !step.0.is_multiple_of(90) || t.walk.ended() {
         return;
