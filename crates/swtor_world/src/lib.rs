@@ -33,6 +33,7 @@ pub mod occlusion;
 pub mod palette;
 pub mod placeables;
 pub mod preset;
+pub mod quests;
 pub mod retarget;
 pub mod sampler;
 pub mod sfx;

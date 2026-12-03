@@ -1,0 +1,630 @@
+//! Missions without a window: every `qst.` record read once, its title and
+//! each task's line from the English `str.qst` table, the records a kill or
+//! an interaction ticks, and the step the log moves to when every task on
+//! the current one is done.
+//!
+//! The viewer and the `tor` command both read missions through this module,
+//! so what a command reports is what a fight would tick.
+
+use fmt_swtor::qst::{self, Quest};
+use fmt_swtor::stb;
+use sim::quests::Log;
+use std::collections::HashMap;
+
+use crate::catalog::PrototypeCatalog;
+
+/// One task of a step, with its line already resolved.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MissionTask {
+    /// Its number within the step (`qstTaskId`).
+    pub number: i64,
+    /// Its key in the log ([`qst::task_key`]).
+    pub key: u32,
+    pub text: Option<String>,
+    pub state: Option<i64>,
+    /// How many objects complete it.
+    pub count: i64,
+    /// The records whose death ticks it, and those an interaction ticks.
+    pub kills: Vec<u64>,
+    pub talks: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MissionStep {
+    pub branch: i64,
+    pub number: i64,
+    pub tasks: Vec<MissionTask>,
+}
+
+/// One mission, as the journal and a report see it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Mission {
+    pub id: u64,
+    /// Its internal name (`qst.…`).
+    pub name: String,
+    /// Its on-screen title, in the run's language.
+    pub title: Option<String>,
+    pub level: Option<i64>,
+    pub min_level: Option<i64>,
+    pub class_quest: bool,
+    pub bonus: bool,
+    pub repeatable: bool,
+    pub steps: Vec<MissionStep>,
+}
+
+impl Mission {
+    /// The title when the install has one, else the internal name.
+    pub fn label(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.name)
+    }
+
+    pub fn step(&self, number: i64) -> Option<&MissionStep> {
+        self.steps.iter().find(|s| s.number == number)
+    }
+
+    /// Every task of the step.
+    pub fn tasks_at(&self, number: i64) -> &[MissionTask] {
+        self.step(number).map_or(&[], |s| s.tasks.as_slice())
+    }
+
+    /// The step after `number` in the same branch, if any. A branch holds
+    /// one path through the mission, and two branches are alternatives
+    /// rather than a sequence, so a step never leads into another branch.
+    pub fn next_step(&self, number: i64) -> Option<i64> {
+        let at = self.steps.iter().position(|s| s.number == number)?;
+        let branch = self.steps[at].branch;
+        self.steps[at + 1..]
+            .iter()
+            .find(|s| s.branch == branch)
+            .map(|s| s.number)
+    }
+}
+
+/// One thing a kill or an interaction does to a mission's log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// A task's count rose.
+    Tick {
+        mission: usize,
+        step: i64,
+        key: u32,
+        count: i64,
+        needed: i64,
+    },
+    /// Every task of the step was done, and the mission moved on.
+    Advanced { mission: usize, from: i64, to: i64 },
+    /// The mission's last step was done.
+    Completed { mission: usize },
+}
+
+/// A place where one record's death or interaction counts towards a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Objective {
+    pub mission: usize,
+    pub step: i64,
+    pub key: u32,
+    pub count: i64,
+}
+
+/// Every mission the install holds, and the records that tick them.
+#[derive(Debug, Default)]
+pub struct Missions {
+    missions: Vec<Mission>,
+    by_name: HashMap<String, usize>,
+    kills_by_name: HashMap<String, Vec<Objective>>,
+    talks_by_name: HashMap<String, Vec<Objective>>,
+    kills_by_id: HashMap<u64, Vec<Objective>>,
+    talks_by_id: HashMap<u64, Vec<Objective>>,
+    /// Records whose fields did not decode, or held no branch list.
+    pub unreadable: usize,
+    /// Quests whose title the string table did not hold.
+    pub untitled: usize,
+    /// Tasks whose line the string table did not hold.
+    pub unlettered: usize,
+}
+
+impl Missions {
+    pub fn len(&self) -> usize {
+        self.missions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.missions.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Mission> {
+        self.missions.iter()
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Mission> {
+        self.missions.iter().find(|m| m.id == id)
+    }
+
+    pub fn by_index(&self, index: usize) -> Option<&Mission> {
+        self.missions.get(index)
+    }
+
+    /// A mission by 16-hex-digit id, exact name, then the shortest name it
+    /// names uniquely, and finally a title.
+    pub fn find(&self, spec: &str) -> Option<&Mission> {
+        let spec = spec.trim();
+        if spec.len() == 16
+            && let Ok(id) = u64::from_str_radix(spec, 16)
+            && let Some(mission) = self.get(id)
+        {
+            return Some(mission);
+        }
+        if let Some(index) = self.by_name.get(spec) {
+            return self.by_index(*index);
+        }
+        let lower = spec.to_ascii_lowercase();
+        let suffix: Vec<&Mission> = self
+            .missions
+            .iter()
+            .filter(|m| {
+                m.name
+                    .to_ascii_lowercase()
+                    .strip_suffix(&lower)
+                    .is_some_and(|head| head.ends_with('.') || head.is_empty())
+            })
+            .collect();
+        if suffix.len() == 1 {
+            return suffix.first().copied();
+        }
+        self.missions.iter().find(|m| {
+            m.title
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(spec) || t.starts_with(spec))
+        })
+    }
+
+    /// Every mission whose name or title holds `text`, ignoring case.
+    pub fn search(&self, text: &str) -> Vec<&Mission> {
+        let lower = text.to_ascii_lowercase();
+        self.missions
+            .iter()
+            .filter(|m| {
+                m.name.to_ascii_lowercase().contains(&lower)
+                    || m.title
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&lower))
+            })
+            .collect()
+    }
+
+    /// The objectives a record's death ticks.
+    pub fn kills(&self, record: &str) -> &[Objective] {
+        self.kills_by_name.get(record).map_or(&[], Vec::as_slice)
+    }
+
+    /// The objectives a record's death ticks, by record id.
+    pub fn kills_by_id(&self, id: u64) -> &[Objective] {
+        self.kills_by_id.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// The objectives an interaction with a record ticks.
+    pub fn talks(&self, record: &str) -> &[Objective] {
+        self.talks_by_name.get(record).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn talks_by_id(&self, id: u64) -> &[Objective] {
+        self.talks_by_id.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// How many distinct records a kill ticks, and how many an interaction
+    /// ticks.
+    pub fn objective_records(&self) -> (usize, usize) {
+        (self.kills_by_name.len(), self.talks_by_name.len())
+    }
+
+    /// Take a mission at its first step.
+    pub fn take(&self, log: &mut Log, mission: usize) {
+        if let Some(m) = self.by_index(mission) {
+            log.take(m.id);
+        }
+    }
+
+    /// A mission's death ticks `record` counts towards.
+    pub fn record_kill(&self, log: &mut Log, record: &str) -> Vec<Change> {
+        self.tick(log, self.kills(record))
+    }
+
+    pub fn record_kill_by_id(&self, log: &mut Log, id: u64) -> Vec<Change> {
+        self.tick(log, self.kills_by_id(id))
+    }
+
+    /// A mission's interaction ticks `record` counts towards.
+    pub fn record_interact(&self, log: &mut Log, record: &str) -> Vec<Change> {
+        self.tick(log, self.talks(record))
+    }
+
+    pub fn record_interact_by_id(&self, log: &mut Log, id: u64) -> Vec<Change> {
+        self.tick(log, self.talks_by_id(id))
+    }
+
+    fn tick(&self, log: &mut Log, objectives: &[Objective]) -> Vec<Change> {
+        let mut changes = vec![];
+        // One event completes at most one step of a mission: a record that
+        // names a task on two steps must not tick the second one as well.
+        let mut moved: Vec<usize> = vec![];
+        for objective in objectives {
+            if moved.contains(&objective.mission) {
+                continue;
+            }
+            let Some(mission) = self.by_index(objective.mission) else {
+                continue;
+            };
+            if log.step(mission.id) != Some(objective.step) {
+                continue;
+            }
+            let count = log.add_task(mission.id, objective.key, 1);
+            changes.push(Change::Tick {
+                mission: objective.mission,
+                step: objective.step,
+                key: objective.key,
+                count,
+                needed: objective.count,
+            });
+            let advanced = self.advance(log, objective.mission);
+            if !advanced.is_empty() {
+                moved.push(objective.mission);
+            }
+            changes.extend(advanced);
+        }
+        changes
+    }
+
+    /// Move a held mission on when every task of the step it is at is done,
+    /// and finish it when its last step is.
+    pub fn advance(&self, log: &mut Log, mission: usize) -> Vec<Change> {
+        let Some(m) = self.by_index(mission) else {
+            return vec![];
+        };
+        let Some(step) = log.step(m.id) else {
+            return vec![];
+        };
+        if !self.step_done(log, m, step) {
+            return vec![];
+        }
+        match m.next_step(step) {
+            Some(next) => {
+                log.set_step(m.id, next);
+                vec![Change::Advanced {
+                    mission,
+                    from: step,
+                    to: next,
+                }]
+            }
+            None => {
+                log.finish(m.id);
+                vec![Change::Completed { mission }]
+            }
+        }
+    }
+
+    /// Whether every task of `step` has its count. A step with no tasks is
+    /// not done by this test; nothing would ever tick it.
+    fn step_done(&self, log: &Log, mission: &Mission, step: i64) -> bool {
+        let tasks = mission.tasks_at(step);
+        !tasks.is_empty()
+            && tasks
+                .iter()
+                .all(|t| log.task_count(mission.id, t.key) >= t.count)
+    }
+
+    /// Every mission in the install, read from the catalog's one walk.
+    pub fn load(install: &tor_vfs::Install, catalog: &PrototypeCatalog, lang: &str) -> Self {
+        let strings = string_table(install, lang);
+        let mut out = Missions::default();
+        for (id, name, fields) in catalog.records_starting_with(install, "qst.") {
+            let Some(quest) = qst::read(&fields) else {
+                out.unreadable += 1;
+                continue;
+            };
+            let mission = out.mission(id, name, quest, &strings);
+            out.missions.push(mission);
+        }
+        out.missions.sort_by(|a, b| a.name.cmp(&b.name));
+        for (i, m) in out.missions.iter().enumerate() {
+            out.by_name.insert(m.name.clone(), i);
+        }
+        out.reindex(install, catalog);
+        out
+    }
+
+    fn mission(&mut self, id: u64, name: String, quest: Quest, strings: &Table) -> Mission {
+        let title = quest.title.and_then(|s| strings.get(s));
+        if title.is_none() {
+            self.untitled += 1;
+        }
+        let mut steps = vec![];
+        for (branch, step) in quest.steps() {
+            let tasks = step
+                .tasks
+                .iter()
+                .map(|t| {
+                    if let Some(id) = t.text
+                        && strings.get(id).is_none()
+                    {
+                        self.unlettered += 1;
+                    }
+                    MissionTask {
+                        number: t.number,
+                        key: qst::task_key(branch.number, step.number, t.number),
+                        text: t.text.and_then(|s| strings.get(s)),
+                        state: t.state,
+                        count: t.count,
+                        kills: t.objects.clone(),
+                        talks: t.interacts.clone(),
+                    }
+                })
+                .collect();
+            steps.push(MissionStep {
+                branch: branch.number,
+                number: step.number,
+                tasks,
+            });
+        }
+        Mission {
+            id,
+            name,
+            title,
+            level: quest.level,
+            min_level: quest.min_level,
+            class_quest: quest.class_quest,
+            bonus: quest.bonus,
+            repeatable: quest.repeatable,
+            steps,
+        }
+    }
+
+    /// Fill both indexes, once the missions are in their final order. A
+    /// caller that holds a record's id (game data) and one that holds its
+    /// name (the viewer's combatants do) each find its objectives.
+    fn reindex(&mut self, install: &tor_vfs::Install, catalog: &PrototypeCatalog) {
+        let mut by_name: (
+            HashMap<String, Vec<Objective>>,
+            HashMap<String, Vec<Objective>>,
+        ) = Default::default();
+        let mut by_id: (HashMap<u64, Vec<Objective>>, HashMap<u64, Vec<Objective>>) =
+            Default::default();
+        for (index, mission) in self.missions.iter().enumerate() {
+            for step in &mission.steps {
+                for task in &step.tasks {
+                    let objective = Objective {
+                        mission: index,
+                        step: step.number,
+                        key: task.key,
+                        count: task.count,
+                    };
+                    for (records, names, ids) in [
+                        (&task.kills, &mut by_name.0, &mut by_id.0),
+                        (&task.talks, &mut by_name.1, &mut by_id.1),
+                    ] {
+                        for record in records {
+                            ids.entry(*record).or_default().push(objective);
+                            if let Some(name) = catalog.name_by_id(install, *record) {
+                                names.entry(name).or_default().push(objective);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.kills_by_name = by_name.0;
+        self.talks_by_name = by_name.1;
+        self.kills_by_id = by_id.0;
+        self.talks_by_id = by_id.1;
+    }
+}
+
+/// The `str.qst` table, keyed both ways a string id can arrive: exactly,
+/// and by the page its high half names (a reference may carry a variant
+/// the table does not).
+#[derive(Default)]
+struct Table {
+    exact: HashMap<u64, String>,
+    page: HashMap<u32, String>,
+}
+
+impl Table {
+    fn get(&self, id: u64) -> Option<String> {
+        self.exact
+            .get(&id)
+            .or_else(|| self.page.get(&((id >> 32) as u32)))
+            .cloned()
+    }
+}
+
+fn string_table(install: &tor_vfs::Install, lang: &str) -> Table {
+    let mut table = Table::default();
+    let path = stb::path(lang, "qst");
+    let Some(Ok(bytes)) = install.read(&path) else {
+        return table;
+    };
+    let Ok(entries) = stb::read(&bytes) else {
+        return table;
+    };
+    for entry in entries {
+        table
+            .page
+            .entry((entry.id >> 32) as u32)
+            .or_insert_with(|| entry.text.to_string());
+        table.exact.insert(entry.id, entry.text.to_string());
+    }
+    table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fmt_swtor::qst::task_key;
+
+    fn mission(id: u64, name: &str, steps: &[(i64, &[(i64, i64, &[u64])])]) -> Mission {
+        Mission {
+            id,
+            name: name.into(),
+            title: Some(name.to_uppercase()),
+            steps: steps
+                .iter()
+                .map(|(number, tasks)| MissionStep {
+                    branch: 1,
+                    number: *number,
+                    tasks: tasks
+                        .iter()
+                        .map(|(task, count, kills)| MissionTask {
+                            number: *task,
+                            key: task_key(1, *number, *task),
+                            count: *count,
+                            kills: kills.to_vec(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn catalog_with(missions: Vec<Mission>) -> Missions {
+        let mut out = Missions {
+            missions,
+            ..Default::default()
+        };
+        for (index, mission) in out.missions.iter().enumerate() {
+            for step in &mission.steps {
+                for task in &step.tasks {
+                    let objective = Objective {
+                        mission: index,
+                        step: step.number,
+                        key: task.key,
+                        count: task.count,
+                    };
+                    for record in &task.kills {
+                        out.kills_by_id.entry(*record).or_default().push(objective);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    const Q: u64 = 0xe000_0000_0000_00aa;
+    const K: u64 = 0xe000_0000_0000_0011;
+
+    #[test]
+    fn a_kill_ticks_the_task_only_while_the_mission_is_at_its_step() {
+        let missions = catalog_with(vec![mission(Q, "qst.test", &[(1, &[(1, 2, &[K])])])]);
+        let mut log = Log::default();
+        assert!(
+            missions.record_kill_by_id(&mut log, K).is_empty(),
+            "not held"
+        );
+        log.take(Q);
+        let changes = missions.record_kill_by_id(&mut log, K);
+        assert_eq!(
+            changes,
+            [Change::Tick {
+                mission: 0,
+                step: 1,
+                key: task_key(1, 1, 1),
+                count: 1,
+                needed: 2
+            }]
+        );
+        assert_eq!(log.step(Q), Some(1));
+        let changes = missions.record_kill_by_id(&mut log, K);
+        assert_eq!(
+            changes.last(),
+            Some(&Change::Completed { mission: 0 }),
+            "the last step done finishes the mission"
+        );
+        assert_eq!(log.progress(Q), Some(sim::quests::Progress::Done));
+        assert!(missions.record_kill_by_id(&mut log, K).is_empty(), "done");
+    }
+
+    #[test]
+    fn a_step_advances_only_when_all_of_its_tasks_are_done() {
+        let other = 0xe000_0000_0000_0022;
+        let third = 0xe000_0000_0000_0033;
+        let missions = catalog_with(vec![mission(
+            Q,
+            "qst.test",
+            &[
+                (1, &[(1, 1, &[K]), (2, 1, &[other])]),
+                (2, &[(1, 1, &[third])]),
+            ],
+        )]);
+        let mut log = Log::default();
+        log.take(Q);
+        assert_eq!(
+            missions.record_kill_by_id(&mut log, K),
+            [Change::Tick {
+                mission: 0,
+                step: 1,
+                key: task_key(1, 1, 1),
+                count: 1,
+                needed: 1
+            }]
+        );
+        assert_eq!(log.step(Q), Some(1), "the second task is still open");
+        let changes = missions.record_kill_by_id(&mut log, other);
+        assert!(changes.contains(&Change::Advanced {
+            mission: 0,
+            from: 1,
+            to: 2
+        }));
+        assert_eq!(log.step(Q), Some(2));
+        assert_eq!(
+            missions.record_kill_by_id(&mut log, K),
+            [],
+            "step 1's tasks no longer tick"
+        );
+        assert_eq!(
+            missions.record_kill_by_id(&mut log, other),
+            [],
+            "the record that finished step 1 does not tick step 2 in the same event"
+        );
+        assert_eq!(
+            missions.record_kill_by_id(&mut log, third),
+            [
+                Change::Tick {
+                    mission: 0,
+                    step: 2,
+                    key: task_key(1, 2, 1),
+                    count: 1,
+                    needed: 1
+                },
+                Change::Completed { mission: 0 }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_record_name_finds_its_objectives() {
+        let missions = catalog_with(vec![mission(Q, "qst.test", &[(1, &[(1, 1, &[K])])])]);
+        assert_eq!(missions.kills_by_id(K).len(), 1);
+        assert!(missions.kills("npc.test.guard").is_empty());
+        assert!(missions.kills_by_id(0).is_empty());
+    }
+
+    #[test]
+    fn a_mission_is_found_by_id_name_suffix_or_title() {
+        let missions = catalog_with(vec![mission(Q, "qst.location.test.joyride", &[])]);
+        assert_eq!(
+            missions.find("e0000000000000aa").map(|m| m.name.clone()),
+            Some("qst.location.test.joyride".into())
+        );
+        assert_eq!(
+            missions.find("qst.location.test.joyride").map(|m| m.id),
+            Some(Q)
+        );
+        assert_eq!(missions.find("joyride").map(|m| m.id), Some(Q));
+        assert_eq!(
+            missions.find("QST.LOCATION.TEST.JOYRIDE").map(|m| m.id),
+            Some(Q)
+        );
+        assert!(missions.search("joy").len() == 1);
+        assert!(missions.find("nothing").is_none());
+    }
+}
