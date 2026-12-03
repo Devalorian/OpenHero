@@ -235,6 +235,6 @@ pub fn remove_enemies(
     if let Some(me) = game.world.units.iter_mut().find(|u| u.id == viewer::PLAYER) {
         me.target = None;
     }
-    game.log.push(format!("spawner: {} enemies removed", gone.len()));
+    game.log
+        .push(format!("spawner: {} enemies removed", gone.len()));
 }
-

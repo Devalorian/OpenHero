@@ -468,14 +468,31 @@ pub fn network_names(install: &Install, clip_path: &str) -> Option<Vec<String>> 
     if !path.starts_with('/') || file.is_empty() {
         return None;
     }
-    let bytes = match install.read(&format!("{folder}/anim_library.mph")) {
-        Some(Ok(bytes)) => bytes,
-        _ => return None,
+    // Every clip of a folder shares the folder's library, and reading and
+    // parsing it took about 83 ms. Without this cache, a body entering
+    // combat read it again for each of its 45 or so combat clips.
+    static LIBRARIES: std::sync::Mutex<
+        Option<std::collections::HashMap<String, Option<std::sync::Arc<fmt_swtor::mph::Network>>>>,
+    > = std::sync::Mutex::new(None);
+    let cached = LIBRARIES
+        .lock()
+        .ok()
+        .and_then(|held| held.as_ref().and_then(|m| m.get(folder).cloned()));
+    let network = match cached {
+        Some(found) => found,
+        None => {
+            let read = match install.read(&format!("{folder}/anim_library.mph")) {
+                Some(Ok(bytes)) => fmt_swtor::mph::read(&bytes).ok().map(std::sync::Arc::new),
+                _ => None,
+            };
+            if let Ok(mut held) = LIBRARIES.lock() {
+                held.get_or_insert_with(std::collections::HashMap::new)
+                    .insert(folder.to_string(), read.clone());
+            }
+            read
+        }
     };
-    fmt_swtor::mph::read(&bytes)
-        .ok()?
-        .bones_for(file)
-        .map(<[String]>::to_vec)
+    network?.bones_for(file).map(<[String]>::to_vec)
 }
 
 /// [`network_names`] for a caller that holds only a path: it finds and opens

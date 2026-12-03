@@ -285,6 +285,7 @@ fn main() {
             .in_set(Stage::Input),
     )
     .add_systems(Update, (sync, occlude).chain().in_set(Stage::World))
+    .add_systems(Last, log_hitches.run_if(|| viewer_bodies::hitch_log()))
     .add_systems(
         Update,
         (spawn_enemy, spawner::remove_enemies)
@@ -471,7 +472,8 @@ fn weapon_record(class: swtor_world::arsenal::ClassKit) -> &'static str {
 }
 
 /// A record that carries a blaster pistol, for the Bounty Hunter.
-const PISTOL_LOOK: &str = "npc.location.flashpoint.raid.hutt_palace.enemy.difficulty_1.boss_bounty_hunter_1";
+const PISTOL_LOOK: &str =
+    "npc.location.flashpoint.raid.hutt_palace.enemy.difficulty_1.boss_bounty_hunter_1";
 
 /// A record's last name part in words: `prison_sith_warrior` becomes
 /// "Prison Sith Warrior", and a version suffix such as `_v01` is dropped.
@@ -968,11 +970,7 @@ fn combat_setting(name: &str) -> Option<String> {
 /// the practice foes' records, then arms the player with the chosen loadout
 /// and each practice foe with its record's own abilities and health. With
 /// no install, the stand-in abilities stay.
-fn arm(
-    mut commands: Commands,
-    mut game: ResMut<Game>,
-    mut audio: ResMut<Assets<AudioSource>>,
-) {
+fn arm(mut commands: Commands, mut game: ResMut<Game>, mut audio: ResMut<Assets<AudioSource>>) {
     let started = std::time::Instant::now();
     let Some(install) =
         tor_vfs::Install::find().and_then(|root| tor_vfs::Install::open(&root).ok())
@@ -1005,7 +1003,8 @@ fn arm(
     let mut player = std::collections::HashMap::new();
     for class in swtor_world::arsenal::CLASS_KITS.iter() {
         // The disciplines are the advanced class's packages in the install.
-        let names = catalog.names_starting_with(&format!("apc.{}.{}.", class.class, class.advanced));
+        let names =
+            catalog.names_starting_with(&format!("apc.{}.{}.", class.class, class.advanced));
         let disciplines = class.disciplines(&names);
         let offered = input::options::disciplines_of(class.class);
         for key in offered.iter().map(|(k, _)| *k) {
@@ -1094,7 +1093,9 @@ fn arm(
                         println!("ability clips {name} ({weapon}): {}", names.join(", "));
                     }
                     viewer_bodies::driven::set_ability_clips(def.id, clips);
-                    if let Some(swtor_prep::combat::Activation::Channel { interval, ticks }) = def.activation {
+                    if let Some(swtor_prep::combat::Activation::Channel { interval, ticks }) =
+                        def.activation
+                    {
                         viewer_bodies::driven::set_ability_channel(
                             def.id,
                             (interval as f32 * ticks.max(1) as f32) / 1000.0,
@@ -1125,7 +1126,11 @@ fn arm(
                 "sounds: {voiced} abilities have sounds, {} sound files read in {:.1} s{}",
                 sounds.files.values().filter(|h| h.is_some()).count(),
                 sound_started.elapsed().as_secs_f32(),
-                if sounds.failed > 0 { format!(", {} could not be read", sounds.failed) } else { String::new() }
+                if sounds.failed > 0 {
+                    format!(", {} could not be read", sounds.failed)
+                } else {
+                    String::new()
+                }
             );
             println!("{line}");
             game.log.push(line);
@@ -1252,6 +1257,23 @@ fn load_kit_sounds(
     }
 }
 
+/// With `OPENHERO_HITCHES=1`, logs every frame that took longer than 40 ms,
+/// with the frame number and what the fight was doing.
+fn log_hitches(time: Res<Time<Real>>, game: Res<Game>, mut frame: Local<u64>) {
+    *frame += 1;
+    let ms = time.delta_secs_f64() * 1000.0;
+    if ms > 40.0 && *frame > 5 {
+        let me = game.world.units.iter().find(|u| u.id == viewer::PLAYER);
+        eprintln!(
+            "hitch: frame {} took {:.0} ms (player has a target: {}, sim time {} ms)",
+            *frame,
+            ms,
+            me.is_some_and(|u| u.target.is_some()),
+            game.world.now,
+        );
+    }
+}
+
 /// Places the enemy the spawner asked for in front of the player: its kit
 /// from its record, its clips and sounds, and its look. An enemy that cannot
 /// be dressed (OpenHero dresses humanoids only so far) is not placed.
@@ -1287,6 +1309,16 @@ fn spawn_enemy(
         catalog: &armory.catalog,
         install,
     };
+    let mut lap = std::time::Instant::now();
+    let mut step = |what: &str| {
+        if viewer_bodies::hitch_log() {
+            eprintln!(
+                "hitch: spawn {what} took {:.0} ms",
+                lap.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        lap = std::time::Instant::now();
+    };
     let fields = match armory.catalog.fields_by_name(install, &record) {
         Ok(f) => f,
         Err(e) => {
@@ -1314,6 +1346,7 @@ fn spawn_enemy(
         .and_then(fmt_swtor::gom::known::aggro_radius_metres)
         .unwrap_or(fmt_swtor::gom::known::STANDARD_AGGRO_RADIUS_METRES);
     // Names, clips and sounds for its abilities.
+    step("kit");
     let english = swtor_world::abilities::english_names(install, &kit.name_refs);
     for (def, name) in &kit.abilities {
         let label = english
@@ -1322,6 +1355,7 @@ fn spawn_enemy(
             .unwrap_or_else(|| swtor_world::arsenal::display_name(name));
         remember_name(def.id, label);
     }
+    step("names");
     let weapons =
         viewer::appearance::weapon_meshes_for_record(install, &builder.catalog, &fields, "bmf");
     let weapon = match (&weapons.melee, &weapons.ranged) {
@@ -1339,23 +1373,37 @@ fn spawn_enemy(
         }
     }
     if let Some(banks) = &banks {
+        step("clips");
         load_kit_sounds(install, &source, &banks.0, &mut audio, &mut sounds, &kit);
     }
     add_kit(&mut g.world, &kit);
+    step("sounds");
     // A walkable spot 4 to 12 metres from the player, or 5 metres ahead.
-    let feet = walk
-        .feet(&g.world)
-        .unwrap_or_else(|| g.world.unit(PLAYER).map_or(Vec3::ZERO, |u| to_bevy(u.position)));
+    let feet = walk.feet(&g.world).unwrap_or_else(|| {
+        g.world
+            .unit(PLAYER)
+            .map_or(Vec3::ZERO, |u| to_bevy(u.position))
+    });
     let ahead = Vec3::new(-g.rig.yaw.sin(), 0.0, -g.rig.yaw.cos());
-    let at = walkable_spots(walk, feet)
-        .into_iter()
-        .map(|(at, _)| at)
-        .filter(|at| (4.0..=12.0).contains(&at.distance(feet)))
-        .max_by(|a, b| {
-            let score = |p: &Vec3| (*p - feet).normalize_or_zero().dot(ahead);
-            score(a).total_cmp(&score(b))
+    // Walk straight out from the player in 16 directions, the camera's own
+    // first, and take the first spot reached. A full flood of the floor
+    // (walkable_spots) took about a second, as each probe is 45 capsule steps.
+    let mut directions: Vec<Vec3> = (0..16)
+        .map(|k| {
+            let angle = k as f32 * std::f32::consts::TAU / 16.0;
+            Vec3::new(angle.sin(), 0.0, -angle.cos())
+        })
+        .collect();
+    directions.sort_by(|a, b| b.dot(ahead).total_cmp(&a.dot(ahead)));
+    let at = directions
+        .iter()
+        .flat_map(|dir| [6.0, 9.0, 4.5].map(|d| (*dir, d)))
+        .find_map(|(dir, distance)| {
+            probe_walk(&walk.collision, &walk.body, feet, dir, distance)
+                .filter(|at| (4.0..=12.0).contains(&at.distance(feet)))
         })
         .unwrap_or(feet + ahead * 5.0);
+    step("find a spot");
     let id = spawner::free_id(&g.world);
     let sim_at = viewer::from_bevy(at).map(|x| x.round() as i32);
     let health = armory.practice.health(rank);
@@ -1382,25 +1430,29 @@ fn spawn_enemy(
             moving: false,
         },
     );
-    let dressed = match viewer::appearance::appearance_for_record(install, &builder.catalog, &record)
-    {
-        Ok(appearance) => dress_unit(
-            &mut commands,
-            g,
-            install,
-            &builder.catalog,
-            &mut builder.sets,
-            &mut builder.clip_names,
-            &mut builder.library,
-            &mut meshes,
-            &mut materials,
-            &mut images,
-            &record,
-            &appearance,
-            id,
-        ),
-        Err(_) => None,
-    };
+    let dressed =
+        match viewer::appearance::appearance_for_record(install, &builder.catalog, &record) {
+            Ok(appearance) => {
+                step("read the look");
+                dress_unit(
+                    &mut commands,
+                    g,
+                    install,
+                    &builder.catalog,
+                    &mut builder.sets,
+                    &mut builder.clip_names,
+                    &mut builder.library,
+                    &mut meshes,
+                    &mut materials,
+                    &mut images,
+                    &record,
+                    &appearance,
+                    id,
+                )
+            }
+            Err(_) => None,
+        };
+    step("dress");
     if dressed.is_none() {
         g.world.units.retain(|u| u.id != id);
         walk.foes.remove(&id);
@@ -1459,7 +1511,11 @@ fn ability_sounds(
                     continue;
                 }
                 let sets = banks.event(&event);
-                if on_hit { hit.extend(sets) } else { used.extend(sets) }
+                if on_hit {
+                    hit.extend(sets)
+                } else {
+                    used.extend(sets)
+                }
             }
         }
     }
@@ -2563,7 +2619,8 @@ fn show_area(
                 // foes for a quick test.
                 let practice = std::env::var("OPENHERO_PRACTICE_FOES").is_ok_and(|v| v == "1")
                     || std::env::var("OPENHERO_FOES_AT_START").is_ok();
-                let placed = if !practice || std::env::var("OPENHERO_FOES").is_ok_and(|v| v == "0") {
+                let placed = if !practice || std::env::var("OPENHERO_FOES").is_ok_and(|v| v == "0")
+                {
                     game.world.units.retain(|u| !u.hostile);
                     vec![]
                 } else {
@@ -4397,7 +4454,8 @@ fn act(g: &mut Game, f: &Frame) {
             Action::Jump => g.queued.push(Intent::Jump),
             Action::Walk => {
                 g.walking = !g.walking;
-                g.log.push(if g.walking { "walk on" } else { "walk off" }.into());
+                g.log
+                    .push(if g.walking { "walk on" } else { "walk off" }.into());
             }
             Action::Sprint => {
                 g.sprinting = !g.sprinting;
