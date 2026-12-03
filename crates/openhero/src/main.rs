@@ -851,6 +851,7 @@ fn new_game(scripted: bool) -> Game {
         walking: false,
         steer_keys: Default::default(),
         picked_npc: None,
+        sound_cues: vec![],
         steered: false,
         turn_rate: 0.0,
         log,
@@ -945,7 +946,11 @@ fn combat_setting(name: &str) -> Option<String> {
 /// the practice foes' records, then arms the player with the chosen loadout
 /// and each practice foe with its record's own abilities and health. With
 /// no install, the stand-in abilities stay.
-fn arm(mut commands: Commands, mut game: ResMut<Game>) {
+fn arm(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut audio: ResMut<Assets<AudioSource>>,
+) {
     let started = std::time::Instant::now();
     let Some(install) =
         tor_vfs::Install::find().and_then(|root| tor_vfs::Install::open(&root).ok())
@@ -1078,6 +1083,63 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
             .log
             .push(format!("abilities: no action table: {error}")),
     }
+    // Each ability's sounds, from its effect scripts.
+    let sound_started = std::time::Instant::now();
+    match swtor_world::sfx::SoundBanks::load(&install.root) {
+        Ok(banks) => {
+            let mut handles: std::collections::HashMap<
+                swtor_world::sfx::SoundRef,
+                Option<Handle<AudioSource>>,
+            > = Default::default();
+            let mut sounds = viewer_music::sfx::AbilitySounds::default();
+            let (mut voiced, mut failed) = (0, 0);
+            let kits = player.values().chain(foes.values().map(|(kit, _, _)| kit));
+            for kit in kits {
+                for (def, name) in &kit.abilities {
+                    if sounds.by_ability.contains_key(&def.id) {
+                        continue;
+                    }
+                    let (used, hit) = ability_sounds(&install, &catalog, &source, name, &banks);
+                    let mut to_handles = |sets: Vec<Vec<swtor_world::sfx::SoundRef>>| {
+                        sets.into_iter()
+                            .map(|set| {
+                                set.into_iter()
+                                    .filter_map(|s| {
+                                        handles
+                                            .entry(s)
+                                            .or_insert_with(|| match banks.ogg(&install, s) {
+                                                Ok(ogg) => Some(audio.add(AudioSource { bytes: ogg.into() })),
+                                                Err(_) => {
+                                                    failed += 1;
+                                                    None
+                                                }
+                                            })
+                                            .clone()
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .filter(|c| !c.is_empty())
+                            .collect::<Vec<_>>()
+                    };
+                    let (used, hit) = (to_handles(used), to_handles(hit));
+                    if !used.is_empty() || !hit.is_empty() {
+                        voiced += 1;
+                    }
+                    sounds.by_ability.insert(def.id, (used, hit));
+                }
+            }
+            let line = format!(
+                "sounds: {voiced} abilities have sounds, {} sound files read in {:.1} s{}",
+                handles.values().filter(|h| h.is_some()).count(),
+                sound_started.elapsed().as_secs_f32(),
+                if failed > 0 { format!(", {failed} could not be read") } else { String::new() }
+            );
+            println!("{line}");
+            game.log.push(line);
+            commands.insert_resource(sounds);
+        }
+        Err(error) => game.log.push(format!("sounds: {error}")),
+    }
     let armory = Armory {
         player,
         foes,
@@ -1144,6 +1206,52 @@ fn ability_clips(
         }
     }
     out
+}
+
+/// An ability's sounds, as the sound banks name them: those played when it
+/// is used and those played when it hits (see `swtor_world::sfx`). Each
+/// inner list is one sound's random variants.
+fn ability_sounds(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    source: &swtor_world::catalog::InstallSource,
+    name: &str,
+    banks: &swtor_world::sfx::SoundBanks,
+) -> (
+    Vec<Vec<swtor_world::sfx::SoundRef>>,
+    Vec<Vec<swtor_world::sfx::SoundRef>>,
+) {
+    let (mut used, mut hit) = (vec![], vec![]);
+    let Ok(fields) = catalog.fields_by_name(install, name) else {
+        return (used, hit);
+    };
+    // The ability's own scripts run on the caster when it is used. Its
+    // effects' scripts (Cryo Grenade's `target`) run when it lands, so their
+    // sounds play on the hit.
+    let own = fmt_swtor::gom::epp::ability_scripts(&fields.fields);
+    let scripts = swtor_world::abilities::Ability::from_record(name, &fields)
+        .with_effects(source)
+        .scripts;
+    let mut seen = std::collections::HashSet::new();
+    for script in scripts {
+        let Ok(fields) = catalog.fields_by_name(install, &script) else {
+            continue;
+        };
+        let landing = !own.contains(&script);
+        for fx in fmt_swtor::gom::epp::read(&fields.fields).effects {
+            let on_hit = landing || swtor_world::sfx::plays_on_hit(fx.trigger);
+            for event in swtor_world::sfx::effect_sounds(install, &fx) {
+                // The same event in two scripts (Force Leap's charged and
+                // uncharged copies) plays once.
+                if !seen.insert((event.to_ascii_lowercase(), on_hit)) {
+                    continue;
+                }
+                let sets = banks.event(&event);
+                if on_hit { hit.extend(sets) } else { used.extend(sets) }
+            }
+        }
+    }
+    (used, hit)
 }
 
 /// Clips for an action the table sends to an animation network (see
@@ -4380,6 +4488,22 @@ fn step(
     }
     let now = g.world.now;
     driven::asks_from_events(&g.world.events, &mut asks);
+    for e in &g.world.events {
+        let cue = match *e {
+            Event::Used { by, ability, .. } => Some((by, ability, false)),
+            Event::Hit { on, ability, .. } => Some((on, ability, true)),
+            _ => None,
+        };
+        if let Some((who, ability, on_hit)) = cue
+            && let Some(u) = g.world.unit(who)
+        {
+            g.sound_cues.push(viewer::SoundCue {
+                ability,
+                on_hit,
+                at: u.position,
+            });
+        }
+    }
     for e in g.world.events.clone() {
         let line = match e {
             Event::Used { ability, .. } => format!("used {}", name_of(ability)),

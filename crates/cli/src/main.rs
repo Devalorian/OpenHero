@@ -1575,6 +1575,16 @@ fn plays(install: &Install, spec: &str, weapon: Option<&str>) {
         if s.played.is_empty() {
             println!("    plays no action");
         }
+        for fx in &s.effects {
+            let when = match fx.trigger {
+                None => "at the start".to_string(),
+                Some(t) => format!("on script trigger {t}"),
+            };
+            match fx.sound() {
+                Some(event) => println!("    sound {event} {when} (step {})", fx.step),
+                None => println!("    effect {} {when} (step {})", fx.fx, fx.step),
+            }
+        }
         for p in &s.played {
             let who = match p.who {
                 fmt_swtor::gom::epp::Who::Caster => "caster",
@@ -2235,6 +2245,55 @@ fn main() {
                 flag("--weapon"),
                 flag("--list"),
             );
+        }
+        Some("sounds") => {
+            // An ability's sounds: each effect's events, what they resolve
+            // to, and, with --out <dir>, the sounds written as .ogg files.
+            let spec = args.get(1).unwrap_or_else(|| usage());
+            let install = open(flag("--names"));
+            let catalog = swtor_world::catalog::PrototypeCatalog::with_abilities(&install);
+            let started = std::time::Instant::now();
+            let banks = match swtor_world::sfx::SoundBanks::load(&install.root) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1)
+                }
+            };
+            println!("{} events read in {:.1} s", banks.event_count(), started.elapsed().as_secs_f32());
+            let a = match swtor_world::abilities::find(&install, &catalog, spec) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1)
+                }
+            };
+            let out = flag("--out").map(std::path::PathBuf::from);
+            for script in &a.scripts {
+                let Ok(fields) = catalog.fields_by_name(&install, script) else { continue };
+                println!("  {script}");
+                for fx in fmt_swtor::gom::epp::read(&fields.fields).effects {
+                    let when = if swtor_world::sfx::plays_on_hit(fx.trigger) { "on the hit" } else { "when used" };
+                    for event in swtor_world::sfx::effect_sounds(&install, &fx) {
+                        let sets = banks.event(&event);
+                        println!("    {event} ({when}): {} sounds, choices {:?}", sets.len(), sets.iter().map(Vec::len).collect::<Vec<_>>());
+                        for (i, set) in sets.iter().enumerate() {
+                            for (j, s) in set.iter().enumerate() {
+                                match banks.ogg(&install, *s) {
+                                    Ok(ogg) => {
+                                        if let Some(dir) = &out {
+                                            let _ = std::fs::create_dir_all(dir);
+                                            let _ = std::fs::write(dir.join(format!("{event}_{i}_{j}.ogg")), &ogg);
+                                        }
+                                        if j == 0 { println!("      {} bytes of Ogg (source {}, bank {}, stream {})", ogg.len(), s.source, s.media_bank, s.stream_type); }
+                                    }
+                                    Err(e) => println!("      source {} (bank {}, stream {}): {e}", s.source, s.media_bank, s.stream_type),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         Some("weapons") => {
             // The weapon meshes each named NPC record carries.

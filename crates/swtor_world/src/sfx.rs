@@ -1,0 +1,374 @@
+//! Ability and weapon sounds: from an effect script's sound names to Ogg
+//! Vorbis bytes.
+//!
+//! An ability's effect scripts (`epp.…`) start effects. Some name a Wwise
+//! event outright, through the `audio_ability_general_dummy` effect and its
+//! `@audio` parameter (`Play_ability_jediknight_forceleap_force`). Others
+//! name an effect file (`/resources/art/fx/fxspec/<name>.fxspec`) whose
+//! sound list names the event in `_fxResourceName`
+//! (`play_weapon_melee_righthand_swing_normal`).
+//!
+//! The events sit in the logic banks of `swtor_main_bnk_audiodata_1.tor`
+//! (155 banks, 27,096 events). Their file names are not known, so the
+//! archive is read whole, which takes about a second. One event leads to its
+//! sounds like this, as read from Force Leap's and Vicious Slash's events:
+//!
+//! - An event (object kind 4) holds a count and its action ids.
+//! - An action (kind 3) has its type in byte 1; type 4 plays, and bytes 2
+//!   to 5 name what it plays.
+//! - A random container (kind 5) picks one of its children each time. A
+//!   switch container (kind 6) is played here as its first child, and a
+//!   layer container (kind 9) plays all of them. Children are found as the
+//!   ids of the bank's sounds and containers that the container's bytes
+//!   hold.
+//! - A sound (kind 2) holds its codec (`0x00040001`, Vorbis) at byte 0, its
+//!   stream type at 4, its source id at 8, the id of the media bank that
+//!   holds it at 12, and its offset and length in that bank at 16 and 20.
+//!
+//! The media banks are in `swtor_main_bnk_audio_1.tor` (10 banks) and the
+//! area banks' archives (see [`MEDIA_ARCHIVES`]). A sound
+//! not in a media bank is looked for in `/resources/bnk2/streamed/`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use fmt_swtor::wwise;
+
+use crate::music::fnv1_32;
+
+/// The archives holding the logic banks, under the install's `Assets`.
+pub const LOGIC_ARCHIVES: [&str; 3] = [
+    "swtor_main_bnk_audiodata_1.tor",
+    "swtor_main_bnk_location_1.tor",
+    "swtor_main_bnk_zed_1.tor",
+];
+/// The archives holding media banks. Most ability sounds are in the first;
+/// some are in the area banks' archives.
+pub const MEDIA_ARCHIVES: [&str; 4] = [
+    "swtor_main_bnk_audio_1.tor",
+    "swtor_main_bnk_location_1.tor",
+    "swtor_main_bnk_location_b_1.tor",
+    "swtor_main_bnk_zed_1.tor",
+];
+
+/// One sound's bytes, where they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SoundRef {
+    pub source: u32,
+    pub media_bank: u32,
+    pub stream_type: u32,
+}
+
+/// What a node of an event's tree does.
+#[derive(Debug, Clone, PartialEq)]
+enum Node {
+    Sound(SoundRef),
+    /// Plays one child, picked at random.
+    OneOf(Vec<u32>),
+    /// Plays every child.
+    All(Vec<u32>),
+}
+
+/// The events of the logic banks, and the media banks' sounds.
+pub struct SoundBanks {
+    /// Event id to the ids its play actions name.
+    events: HashMap<u32, Vec<u32>>,
+    nodes: HashMap<u32, Node>,
+    media: Vec<memmap2::Mmap>,
+    /// Media bank id to its archive (an index into `media`) and entry, and
+    /// that bank's sound ids to where their bytes are, read when first
+    /// needed.
+    media_entries: HashMap<u32, (usize, tor_vfs::myp::Entry)>,
+    media_index: std::sync::Mutex<HashMap<u32, HashMap<u32, (usize, usize)>>>,
+}
+
+impl SoundBanks {
+    /// Reads every logic bank's events and the media banks' list.
+    pub fn load(install_root: &Path) -> Result<Self, String> {
+        let assets = install_root.join("Assets");
+        let mut out = SoundBanks {
+            events: HashMap::new(),
+            nodes: HashMap::new(),
+            media: vec![],
+            media_entries: HashMap::new(),
+            media_index: Default::default(),
+        };
+        for name in LOGIC_ARCHIVES {
+            let path = assets.join(name);
+            let Ok(bytes) = tor_vfs::myp::map(&path) else {
+                continue;
+            };
+            let entries = tor_vfs::myp::entries(&bytes).map_err(|e| format!("{name}: {e}"))?;
+            for e in &entries {
+                if !is_bank(&bytes, e) {
+                    continue;
+                }
+                let Ok(data) = tor_vfs::myp::read(&bytes, e) else {
+                    continue;
+                };
+                out.add_logic_bank(&data);
+            }
+        }
+        for name in MEDIA_ARCHIVES {
+            let path: PathBuf = assets.join(name);
+            let Ok(media) = tor_vfs::myp::map(&path) else {
+                continue;
+            };
+            let Ok(entries) = tor_vfs::myp::entries(&media) else {
+                continue;
+            };
+            let at = out.media.len();
+            for e in entries {
+                if !is_bank(&media, &e) {
+                    continue;
+                }
+                // The bank id is the second word of the header chunk.
+                if let Ok(head) = tor_vfs::myp::read_prefix(&media, &e, 16)
+                    && head.len() >= 16
+                {
+                    let id = u32::from_le_bytes(head[12..16].try_into().unwrap());
+                    out.media_entries.entry(id).or_insert((at, e));
+                }
+            }
+            out.media.push(media);
+        }
+        if out.media.is_empty() {
+            return Err("no media bank archive could be opened".into());
+        }
+        Ok(out)
+    }
+
+    /// How many events were read.
+    pub fn event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    fn add_logic_bank(&mut self, data: &[u8]) {
+        let Ok(bank) = wwise::read_bank(data) else {
+            return;
+        };
+        let kinds: HashMap<u32, u32> = bank.objects.iter().map(|o| (o.id, o.kind)).collect();
+        let mut plays: HashMap<u32, u32> = HashMap::new();
+        for o in bank.objects_of(3) {
+            let s = &data[o.offset..o.offset + o.len];
+            if s.len() >= 6 && s[1] == 0x04 {
+                plays.insert(o.id, u32::from_le_bytes(s[2..6].try_into().unwrap()));
+            }
+        }
+        for o in bank.objects_of(4) {
+            let s = &data[o.offset..o.offset + o.len];
+            if s.len() < 4 {
+                continue;
+            }
+            let count = u32::from_le_bytes(s[0..4].try_into().unwrap()) as usize;
+            let targets: Vec<u32> = (0..count)
+                .filter_map(|i| s.get(4 + i * 4..8 + i * 4))
+                .filter_map(|w| plays.get(&u32::from_le_bytes(w.try_into().unwrap())).copied())
+                .collect();
+            if !targets.is_empty() {
+                self.events.entry(o.id).or_insert(targets);
+            }
+        }
+        for o in &bank.objects {
+            let s = &data[o.offset..o.offset + o.len];
+            let node = match o.kind {
+                2 if s.len() >= 16 => Node::Sound(SoundRef {
+                    stream_type: u32::from_le_bytes(s[4..8].try_into().unwrap()),
+                    source: u32::from_le_bytes(s[8..12].try_into().unwrap()),
+                    media_bank: u32::from_le_bytes(s[12..16].try_into().unwrap()),
+                }),
+                5 | 6 | 9 => {
+                    let mut children = vec![];
+                    for pos in 0..s.len().saturating_sub(3) {
+                        let v = u32::from_le_bytes(s[pos..pos + 4].try_into().unwrap());
+                        if v != o.id
+                            && matches!(kinds.get(&v), Some(2 | 5 | 6 | 9))
+                            && !children.contains(&v)
+                        {
+                            children.push(v);
+                        }
+                    }
+                    match o.kind {
+                        5 => Node::OneOf(children),
+                        6 => Node::OneOf(children.into_iter().take(1).collect()),
+                        _ => Node::All(children),
+                    }
+                }
+                _ => continue,
+            };
+            self.nodes.entry(o.id).or_insert(node);
+        }
+    }
+
+    /// Every set of choices an event plays: each inner list is one sound
+    /// to play, of which one is picked at random.
+    pub fn event(&self, name: &str) -> Vec<Vec<SoundRef>> {
+        let Some(targets) = self.events.get(&fnv1_32(name)) else {
+            return vec![];
+        };
+        let mut out = vec![];
+        for t in targets {
+            self.walk(*t, 0, &mut out);
+        }
+        out
+    }
+
+    fn walk(&self, id: u32, depth: usize, out: &mut Vec<Vec<SoundRef>>) {
+        if depth > 8 {
+            return;
+        }
+        match self.nodes.get(&id) {
+            Some(Node::Sound(s)) => out.push(vec![*s]),
+            Some(Node::OneOf(children)) => {
+                // Each child that is itself one sound is a choice; a child
+                // that plays more is flattened to its first sound.
+                let mut choices = vec![];
+                for c in children {
+                    let mut inner = vec![];
+                    self.walk(*c, depth + 1, &mut inner);
+                    if let Some(first) = inner.into_iter().flatten().next() {
+                        choices.push(first);
+                    }
+                }
+                if !choices.is_empty() {
+                    out.push(choices);
+                }
+            }
+            Some(Node::All(children)) => {
+                for c in children {
+                    self.walk(*c, depth + 1, out);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// A sound's bytes as Ogg Vorbis.
+    pub fn ogg(&self, install: &tor_vfs::Install, s: SoundRef) -> Result<Vec<u8>, String> {
+        if let Some(wem) = self.media_wem(s)? {
+            return wwise::to_ogg(&wem);
+        }
+        let path = format!("/resources/bnk2/streamed/{}.wem", s.source);
+        match install.read(&path) {
+            Some(Ok(wem)) => wwise::to_ogg(&wem),
+            Some(Err(e)) => Err(format!("{path}: {e}")),
+            None => Err(format!(
+                "sound {} is in no media bank and not streamed",
+                s.source
+            )),
+        }
+    }
+
+    fn media_wem(&self, s: SoundRef) -> Result<Option<Vec<u8>>, String> {
+        let Some((at, entry)) = self.media_entries.get(&s.media_bank) else {
+            return Ok(None);
+        };
+        let media = &self.media[*at];
+        let data = tor_vfs::myp::read(media, entry).map_err(|e| e.to_string())?;
+        let mut index = self.media_index.lock().map_err(|e| e.to_string())?;
+        if !index.contains_key(&s.media_bank) {
+            let bank = wwise::read_bank(&data).map_err(|e| e.to_string())?;
+            // The reader's offsets already count from the start of the file.
+            let map: HashMap<u32, (usize, usize)> = bank
+                .embedded
+                .iter()
+                .map(|e| (e.id, (e.offset, e.len)))
+                .collect();
+            index.insert(s.media_bank, map);
+        }
+        let Some(&(at, len)) = index.get(&s.media_bank).and_then(|m| m.get(&s.source)) else {
+            return Ok(None);
+        };
+        Ok(data.get(at..at + len).map(<[u8]>::to_vec))
+    }
+}
+
+fn is_bank(bytes: &[u8], e: &tor_vfs::myp::Entry) -> bool {
+    tor_vfs::myp::read_prefix(bytes, e, 4).is_ok_and(|h| &h[..] == b"BKHD")
+}
+
+/// The Wwise events an effect file's sound list names (`_fxResourceName`).
+/// The file is UTF-16 text, or UTF-8 in a few.
+pub fn fxspec_sounds(install: &tor_vfs::Install, fx: &str) -> Vec<String> {
+    let path = format!("/resources/art/fx/fxspec/{}.fxspec", fx.trim_start_matches('/'));
+    let Some(Ok(bytes)) = install.read(&path) else {
+        return vec![];
+    };
+    let text = if bytes.len() >= 2 && bytes[1] == 0 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let mut out = vec![];
+    // Each sound sits in its own `<e>` element, with `_fxWhenToStart`
+    // saying when it starts. Only those that start with the effect
+    // (`ONFXSTART`) are kept: Cryo Grenade's unfreeze sound waits for the
+    // effect to stop.
+    for element in text.split("<e>") {
+        let element = element.split("</e>").next().unwrap_or("");
+        let value = |name: &str| {
+            let tag = format!("name='{name}'>");
+            element
+                .find(&tag)
+                .map(|at| element[at + tag.len()..].split('<').next().unwrap_or("").trim())
+        };
+        if value("_fxWhenToStart").is_some_and(|w| !w.eq_ignore_ascii_case("ONFXSTART")) {
+            continue;
+        }
+        let Some(resource) = value("_fxResourceName") else {
+            continue;
+        };
+        // The field also names particle files, and a looping sound as its
+        // play and stop events (`Play_…_castloop,Stop_…_castloop`). Only
+        // play events are kept; a loop plays once.
+        for part in resource.split(',').map(str::trim) {
+            let is_event = part.len() > 5
+                && part[..5].eq_ignore_ascii_case("play_")
+                && !part.contains(['\\', '/', '.']);
+            if is_event && !out.iter().any(|v: &String| v == part) {
+                out.push(part.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// When a script's sound plays, by its step's trigger. Trigger 12 is the
+/// hit in every script read (Force Leap, Slash), 49 is Force Leap's landing
+/// and 65 Slash's second hit. The rest, such as the swings on 18 and 64,
+/// are played when the ability is used. This split is read from those two
+/// scripts, not from a table of triggers.
+pub fn plays_on_hit(trigger: Option<u32>) -> bool {
+    matches!(trigger, Some(12 | 49 | 65))
+}
+
+/// The sound events an effect script's effect plays: its own `@audio`
+/// event, or the events in its effect file's sound list. Particle effects
+/// carry sound lists too (Force Stasis's does).
+pub fn effect_sounds(install: &tor_vfs::Install, fx: &fmt_swtor::gom::epp::PlayFx) -> Vec<String> {
+    if let Some(event) = fx.sound() {
+        return vec![event.to_string()];
+    }
+    let base = fx.fx.rsplit('/').next().unwrap_or(&fx.fx);
+    // A bare number names no file.
+    if base == fmt_swtor::gom::epp::SOUND_FX || base.chars().all(|c| c.is_ascii_digit()) {
+        return vec![];
+    }
+    fxspec_sounds(install, &fx.fx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hit_triggers_play_on_the_hit() {
+        assert!(plays_on_hit(Some(12)));
+        assert!(!plays_on_hit(Some(18)));
+        assert!(!plays_on_hit(None));
+    }
+}

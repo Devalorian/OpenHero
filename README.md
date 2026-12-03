@@ -263,6 +263,21 @@ in and out. The user cannot move by itself during the leap. The half
 second is our choice. Ravage's Deflect plays one of the saber's 4 high
 deflect clips at random.
 
+**Ability sounds.** Abilities play the game's own sounds. Each ability's
+effect scripts name Wwise sound events, either outright or through the
+sound lists of the effect files they start. The program reads the sound
+banks when it reads the abilities, which adds about 3.5 seconds, and picks
+one of each sound's variants at random every time. The sounds from a step
+that runs on the hit, and those from the scripts the ability's effects run
+on its target, play when the ability hits. The rest play when it is used.
+`effects_volume` and `effects_reach` in `data/tuning/music.txt` set the
+volume and how far away a sound fades to silence. `tor sounds <ability>`
+lists an ability's sounds, and `--out <folder>` writes them as `.ogg` files.
+
+Particle effects are not shown yet. A sound that an effect file starts on
+one of its own sub-effects, such as Cryo Grenade's unfreeze, plays at once
+instead of when its sub-effect starts.
+
 **Abilities come from the game data.** Each class names only its ability
 packages, its disciplines' packages and its weapon. Everything else is read
 from the install: which abilities the class has, their numbers and effects,

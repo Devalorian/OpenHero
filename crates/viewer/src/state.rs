@@ -78,6 +78,8 @@ pub struct Game {
     /// The NPC or interactable the player clicked, by its place in `npcs`.
     /// Interact talks to it, when it is in reach, before the nearest one.
     pub picked_npc: Option<usize>,
+    /// Ability sounds to play this frame, which the audio stage takes.
+    pub sound_cues: Vec<SoundCue>,
     /// The options screen (`crate::options`).
     pub menu: Menu,
     /// The character creator is open ([`creator::CreatorScreen`]): its own
@@ -271,3 +273,12 @@ pub struct AreaMaterials {
 /// Placed cutscene `.stg` instances read from the active area's rooms.
 #[derive(Resource, Default)]
 pub struct AreaStages(pub Vec<swtor_world::cutscene::PlacedStage>);
+
+/// An ability sound to play: the ability, whether it is the hit's sounds or
+/// the use's, and where, in area centimetres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SoundCue {
+    pub ability: play::AbilityId,
+    pub on_hit: bool,
+    pub at: [i32; 3],
+}
