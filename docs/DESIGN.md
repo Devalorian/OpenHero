@@ -944,12 +944,13 @@ brought SWTOR data into KJK; here each slice also builds what draws it.
    tooltip (`tor combat <ability>`), and the fight can be lost, with death
    and a way back. A fight you cannot lose has not been proved.
 7. **A mission that advances**: the mission graph (`fmt_swtor::qst`, whose
-   branches, steps and tasks are read) joined to the rest of the world. A
-   conversation takes a mission, a kill completes a step through the hook
-   its `ON DEATH` hash names, the next conversation starts at the node the
-   mission's state asks for, and the journal shows the step. The viewer's
-   log is our own `quests.txt` today, and this slice replaces it with the
-   game's own records.
+   branches, steps and tasks are read, with each task's line, count and the
+   records it names) joined to the rest of the world. A conversation takes
+   a mission, a kill or an interaction ticks a step's task through the
+   records the task names, the next conversation starts at the node the
+   mission's state asks for, and the log moves to the next step when every
+   task on it is done. The saved log is our own `quests.txt`, written with
+   the game's own mission ids and task keys.
 8. **Gear and the character sheet**: items read from the install and worn
    in slots, their ratings through `swtor_prep::stats` into the numbers a
    fight uses, and the sheet showing the result. Credits and one vendor
@@ -1091,12 +1092,20 @@ package gives it, in its priority order. Open: the whole encounter's plan
 from each NPC's records, which is its hit points and stats, the
 standard-damage key, and defeat and a way back.
 
-**A mission that advances.** `fmt_swtor::qst` reads a mission's branches,
-steps and tasks, and `sim::quests` keeps a log in the world's own hash, so a
-save carries it as text. The ship droid's quest is worked out: its main
-conversation node waits for step 11. Open: the kill hook, the step changes
-to spawners, the journal's text from the string tables, and a line's own
-objective selector.
+**A mission that advances.** `fmt_swtor::qst` reads a mission's title,
+level, flags, branches, steps and tasks. `swtor_world::quests` resolves each
+task's line from `str.qst` and indexes both the record ids and the record
+names a kill or an interaction ticks. `sim::quests` keeps the step and a
+count per task in the world's own hash, so a save carries them as text. A
+step moves on when every task on it is done, and a mission's last step in
+its branch finishes it. The viewer ticks a task when a foe it names falls
+or an NPC it names is spoken to, and the HUD log says what finished. A
+conversation's start node follows the step, which the ship droid's quest
+shows at step 11. `tor quest` prints a mission, lists missions by name or
+title, names the tasks a record ticks, and walks a mission's kills into a
+log without a window. Open: the Hydra hooks a mission runs on its own
+events, rewards and contacts, the step changes to spawners, and the
+journal's own screen.
 
 **Gear and the character sheet.** `swtor_prep::stats` turns ratings into the
 sheet the damage and healing formulas take. Open: item records, equip

@@ -8,7 +8,8 @@ overall figure.
 It is an interpretation of two surveys made on 2026-12-03 and checked
 against the code at `f3e3a98`, on the `data-implementation` branch. That
 branch reads each texture's sampler state, which the first survey found
-missing. The surveys are `docs/census/fields-report.txt`
+missing. The `qst` row is checked again at `c55b0f2`, where the mission
+reader takes thirty of that kind's fields instead of ten. The surveys are `docs/census/fields-report.txt`
 and `docs/census/xml-report.txt`, with the per-kind field lists in
 `docs/census/fields-by-kind.txt`. The whole-file census is
 `docs/DATA-UNKNOWNS.md`.
@@ -129,7 +130,7 @@ the census's count of that kind's fields mentioned in OpenHero.
 | `dyn` | 13,698 | 30 | 0 | 0 | not used |
 | `enc` | 12,201 | 25 | 1 | 4 | partly; aggro and music unread |
 | `cnv` | 10,752 | 162 | 42 | 26 | used for the conversation system |
-| `qst` | 9,463 | 221 | 10 | 5 | partly; branches and steps only |
+| `qst` | 9,463 | 221 | 30 | 14 | used for missions: title, level, steps, tasks and objectives |
 | `stg` | 7,991 | 40 | 16 | 40 | used for cutscene stages |
 | `ach` | 7,539 | 45 | 3 | 7 | not used |
 | `cos` | 7,146 | 12 | 3 | 25 | not used; costume variants |
@@ -173,6 +174,11 @@ The survey found 3,904 distinct field ids and read all 726,494 objects.
 | 155 | mentioned by OpenHero, 29,117,322 uses | 4 |
 | 3,641 | named by the emu's field list, read by nothing, 54,245,305 uses | 0 |
 | 108 | no name at all, 97,825 uses | 0 |
+
+The rows are the survey's own counts, and they add up to the 3,904 distinct
+fields it found. OpenHero names 175 field ids today, twenty more than the
+survey saw, because the mission reader takes twenty more `qst` fields. The
+field figure stays at 4%.
 
 Weighted by how often a field is read, 35% of all field reads are fields we
 mention. The rest is the gap.
@@ -260,8 +266,12 @@ is left:
 4. **Particles.** `fxnode` is read and 1.79 GB of effect graph waits for a
    renderer. This is the largest visual gain left, and it needs the `.prt`
    path data as well as the XML.
-5. **Phases, the rest of `qst`, achievements and the codex.** These unlock
-   area phasing, a journal, achievements and codex entries, in that order.
+5. **Phases, achievements and the codex.** Missions are read and advance:
+   a conversation's start node follows the step, a kill or an interaction
+   ticks a task, and `tor quest` prints and walks one. What a mission's own
+   events run (its Hydra hooks), its rewards and its contacts are not read
+   for use. Area phases (`phs`), achievements (`ach`) and the codex
+   (`cdx`) wait on a journal and its screen, which another session builds.
 
 Housekeeping: `crates/swtor_world/src/extras.rs` is deleted on this branch.
 A second, unused path to the same XML makes a format look wired when it is
