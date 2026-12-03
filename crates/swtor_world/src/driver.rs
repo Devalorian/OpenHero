@@ -186,6 +186,9 @@ struct Layer {
     then: std::collections::VecDeque<(String, f32)>,
     /// Whether a stop skips to the last part (a channel's end).
     channel: bool,
+    /// Whether a defence may cut it off: a hit reaction, a defence or the
+    /// weapon's draw. The body's own abilities may not be cut off.
+    yields: bool,
 }
 
 impl Layer {
@@ -202,6 +205,7 @@ impl Layer {
             holds: false,
             then: a.then.iter().cloned().collect(),
             channel: a.channel,
+            yields: false,
         }
     }
 
@@ -366,6 +370,10 @@ pub struct Driver {
     age: f32,
     /// A defence waiting to start, with the seconds it still waits.
     defence: Option<(f32, ActionClip)>,
+    /// Each defence that came due since the caller last took this list:
+    /// its clip, and whether it started (`false` when the body was busy with
+    /// its own ability and let it go).
+    pub defences: Vec<(String, bool)>,
 }
 
 impl Driver {
@@ -382,6 +390,7 @@ impl Driver {
             seed,
             age: 0.0,
             defence: None,
+            defences: Vec::new(),
         }
     }
 
@@ -438,7 +447,9 @@ impl Driver {
                 // A reaction never cuts off the body's own ability.
                 let busy = self.upper.as_ref().is_some_and(|l| l.leaving.is_none());
                 if !busy && let Some(a) = one_shot(role, self.stance) {
-                    self.upper = Some(Layer::new(&a));
+                    let mut layer = Layer::new(&a);
+                    layer.yields = true;
+                    self.upper = Some(layer);
                 }
             }
             Request::Defend { clip, after } => {
@@ -518,7 +529,9 @@ impl Driver {
             && let Some(length) = lengths.length(clip)
             && self.upper.is_none()
         {
-            self.upper = Some(Layer::new(&ActionClip::once(clip, length)));
+            let mut layer = Layer::new(&ActionClip::once(clip, length));
+            layer.yields = true;
+            self.upper = Some(layer);
         }
     }
 
@@ -536,7 +549,8 @@ impl Driver {
 
     /// Counts a waiting defence down and starts it when it is due. A body
     /// busy with its own ability, or with a full-body clip such as a
-    /// knockdown, lets the defence go.
+    /// knockdown, lets the defence go. A hit reaction, an earlier defence or
+    /// the weapon's draw gives way to it.
     fn step_defence(&mut self, dt: f32) {
         let Some((left, _)) = self.defence.as_mut() else {
             return;
@@ -546,12 +560,15 @@ impl Driver {
             return;
         }
         let (_, clip) = self.defence.take().unwrap();
-        let busy = self.upper.as_ref().is_some_and(|l| l.leaving.is_none())
-            || self.full.as_ref().is_some_and(|l| l.leaving.is_none());
-        if !busy {
+        let busy = |l: &Option<Layer>| l.as_ref().is_some_and(|l| l.leaving.is_none() && !l.yields);
+        let free = !busy(&self.upper) && !busy(&self.full);
+        if free {
             self.calm = 0.0;
-            self.upper = Some(Layer::new(&clip));
+            let mut layer = Layer::new(&clip);
+            layer.yields = true;
+            self.upper = Some(layer);
         }
+        self.defences.push((clip.clip.clone(), free));
     }
 
     /// Whether a defence is waiting to start.
@@ -1277,5 +1294,25 @@ mod tests {
         let pose = run(&mut d, 0.1, Motion::default(), &s);
         assert_eq!(pose.upper.unwrap().clip, "cb_test_swing");
         assert!(!d.defence_waiting());
+    }
+
+    #[test]
+    fn a_defence_cuts_off_a_hit_reaction_and_reports_itself() {
+        let s = sets();
+        let mut d = settled(Weapon::Saber, &s);
+        d.request(Request::EnterCombat, &s, &lengths);
+        run(&mut d, 2.0, Motion::default(), &s);
+        d.request(Request::Hurt { crit: false }, &s, &lengths);
+        let hurt = run(&mut d, 0.05, Motion::default(), &s).upper.map(|l| l.clip);
+        let parry = ActionClip::once("cb_saber_parry_high_right_1", 1.0);
+        d.request(Request::Defend { clip: parry, after: 0.0 }, &s, &lengths);
+        let pose = run(&mut d, 0.05, Motion::default(), &s);
+        if hurt.is_some() {
+            assert_eq!(pose.upper.unwrap().clip, "cb_saber_parry_high_right_1");
+        }
+        assert_eq!(
+            d.defences,
+            vec![("cb_saber_parry_high_right_1".to_string(), true)]
+        );
     }
 }

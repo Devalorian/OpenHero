@@ -1880,7 +1880,7 @@ impl TalkScene for viewer::Talk {
                 hint: "Esc close".into(),
             };
         };
-        let options = self.walk.options_for(&self.class);
+        let options = self.walk.options_for(&self.class, self.female);
         let show_wheel = self.wheel_visible();
         let choices: Vec<String> = if show_wheel {
             options
@@ -1948,7 +1948,7 @@ pub fn talk_pointer(
     if !t.wheel_visible() {
         return;
     }
-    let count = t.walk.options_for(&t.class).len();
+    let count = t.walk.options_for(&t.class, t.female).len();
     let over_label = labels.iter().any(|(i, choice)| {
         choice.0 < count && matches!(i, Interaction::Hovered | Interaction::Pressed)
     });
@@ -1960,7 +1960,7 @@ pub fn talk_pointer(
             continue;
         }
         t.selected = choice.0;
-        if *interaction == Interaction::Pressed && t.walk.pick_for(&t.class, choice.0) {
+        if *interaction == Interaction::Pressed && t.walk.pick_for(&t.class, t.female, choice.0) {
             t.walk.skip_silent_routing(&t.class, t.female);
             t.selected = 0;
             break;
@@ -1982,7 +1982,7 @@ pub fn talk_pointer(
     ];
     if let Some(i) = wheel_reply(offset, count) {
         t.selected = i;
-        if mouse.just_pressed(MouseButton::Left) && t.walk.pick_for(&t.class, i) {
+        if mouse.just_pressed(MouseButton::Left) && t.walk.pick_for(&t.class, t.female, i) {
             t.walk.skip_silent_routing(&t.class, t.female);
             t.selected = 0;
         }

@@ -459,14 +459,12 @@ const FOE_LOOKS_RANGED: [&str; 1] =
     ["npc.location.flashpoint.imperial.revan.enemy.foundry_trooper_ranged_v01"];
 
 /// The record whose weapon the player carries for each loadout: the Prison
-/// Sith Warrior's lightsaber for the Sith Warrior, the Foundry Jedi
-/// Knight's for the Jedi Knight, the Foundry trooper's blaster rifle, and a
-/// Hutt palace bounty hunter's blaster pistol.
+/// Sith Warrior's lightsaber for an Imperial lightsaber class, the Foundry
+/// Jedi Knight's for a Republic one, the Foundry trooper's blaster rifle,
+/// and a Hutt palace bounty hunter's blaster pistol.
 fn weapon_record(class: swtor_world::arsenal::ClassKit) -> &'static str {
     match class.weapon {
-        swtor_world::arsenal::Weapon::Lightsaber if class.class == "sith_warrior" => {
-            FOE_LOOKS_MELEE[0]
-        }
+        swtor_world::arsenal::Weapon::Lightsaber if class.imperial() => FOE_LOOKS_MELEE[0],
         swtor_world::arsenal::Weapon::Lightsaber => FOE_LOOKS_MELEE[1],
         swtor_world::arsenal::Weapon::BlasterRifle => FOE_LOOKS_RANGED[0],
         swtor_world::arsenal::Weapon::BlasterPistol => PISTOL_LOOK,
@@ -795,6 +793,15 @@ fn load_gameplay() -> input::options::Gameplay {
     {
         gameplay.loadout = i;
     }
+    // A discipline key picks the advanced class too, such as `watchman`
+    // for the Sentinel.
+    if let Ok(v) = std::env::var("OPENHERO_DISCIPLINE")
+        && let Some(i) = input::options::DISCIPLINES[gameplay.loadout]
+            .iter()
+            .position(|d| d.key == v)
+    {
+        gameplay.discipline = i;
+    }
     gameplay
 }
 
@@ -1011,8 +1018,12 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>, mut audio: ResMut<Assets<
         let names =
             catalog.names_starting_with(&format!("apc.{}.{}.", class.class, class.advanced));
         let disciplines = class.disciplines(&names);
-        let offered = input::options::disciplines_of(class.class);
-        for key in offered.iter().map(|(k, _)| *k) {
+        let offered: Vec<&str> = input::options::disciplines_of(class.class)
+            .iter()
+            .filter(|d| d.advanced == class.advanced)
+            .map(|d| d.key)
+            .collect();
+        for key in offered.iter().copied() {
             if !disciplines.iter().any(|d| d == key) {
                 game.log.push(format!(
                     "abilities: the install has no {} discipline package `{key}`",
@@ -1021,7 +1032,7 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>, mut audio: ResMut<Assets<
             }
         }
         for key in &disciplines {
-            if !offered.iter().any(|(k, _)| k == key) {
+            if !offered.iter().any(|k| k == key) {
                 game.log.push(format!(
                     "abilities: the options screen does not offer the {} discipline `{key}`",
                     class.class
@@ -1075,8 +1086,8 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>, mut audio: ResMut<Assets<
             action_table = Some(table.clone());
             let kits = player
                 .iter()
-                .map(|((class, _), kit)| {
-                    let weapon = match swtor_world::arsenal::class_kit(class).weapon {
+                .map(|((class, discipline), kit)| {
+                    let weapon = match kit_of(class, discipline).weapon {
                         swtor_world::arsenal::Weapon::Lightsaber => "Saber",
                         swtor_world::arsenal::Weapon::BlasterRifle => "Rifle",
                         swtor_world::arsenal::Weapon::BlasterPistol => "Pistol",
@@ -1578,12 +1589,22 @@ fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
     }
 }
 
+/// The advanced class a class's discipline belongs to, as its kit. Each
+/// discipline key belongs to one of the class's two advanced classes.
+fn kit_of(class: &str, discipline: &str) -> swtor_world::arsenal::ClassKit {
+    let advanced = input::options::disciplines_of(class)
+        .iter()
+        .find(|d| d.key == discipline)
+        .map_or("", |d| d.advanced);
+    swtor_world::arsenal::advanced_kit(class, advanced)
+}
+
 /// Gives the player the kit for a class and discipline: its bar, basic
 /// attack, health and resource, and a rotation that uses the bar's hardest
 /// hitters first.
 fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
-    let class =
-        swtor_world::arsenal::CLASS_KITS[loadout.min(swtor_world::arsenal::CLASS_KITS.len() - 1)];
+    let loadouts = &input::options::LOADOUTS;
+    let class = kit_of(loadouts[loadout.min(loadouts.len() - 1)].0, discipline);
     let Some(kit) = armory.player.get(&(class.class, discipline.to_string())) else {
         g.log
             .push(format!("loadout: no kit for {} {discipline}", class.class));
@@ -1610,15 +1631,14 @@ fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
         me.hp = me.max_hp;
         // A Knight's Focus starts empty and is built by attacks, up to 12.
         // A Trooper's energy starts full at 100 and comes back faster the
-        // more of it is left.
-        me.resource = match class.weapon {
-            swtor_world::arsenal::Weapon::Lightsaber => {
-                swtor_prep::combat::Pool::new(0, 1_200, 0, now)
+        // more of it is left. A Consular's Force starts full at 600 and
+        // comes back at 8 a second. The pools count hundredths.
+        me.resource = match class.resource {
+            swtor_world::arsenal::Resource::Focus => swtor_prep::combat::Pool::new(0, 1_200, 0, now),
+            swtor_world::arsenal::Resource::Energy => armory.practice.energy_pool(now),
+            swtor_world::arsenal::Resource::Force => {
+                swtor_prep::combat::Pool::new(60_000, 60_000, 800, now)
             }
-            // A Bounty Hunter's heat is the Trooper's energy turned
-            // around, so it plays as the same pool.
-            swtor_world::arsenal::Weapon::BlasterRifle
-            | swtor_world::arsenal::Weapon::BlasterPistol => armory.practice.energy_pool(now),
         };
     }
     let mut ordered: Vec<&(sim::AbilityDef, String)> = kit
@@ -5896,7 +5916,7 @@ fn shot_talk(mut game: ResMut<Game>, mut step: Local<(u32, usize)>) {
             .collect();
         let pick = picks.get(step.1).copied().unwrap_or(1).saturating_sub(1);
         step.1 += 1;
-        if t.walk.pick_for(&t.class, pick) {
+        if t.walk.pick_for(&t.class, t.female, pick) {
             t.walk.skip_silent_routing(&t.class, t.female);
         }
         t.selected = 0;
@@ -5910,13 +5930,13 @@ fn shot_talk(mut game: ResMut<Game>, mut step: Local<(u32, usize)>) {
         .split(',')
         .filter_map(|n| n.trim().parse::<usize>().ok())
         .collect();
-    if t.walk.is_choice_for(&t.class) {
+    if t.walk.is_choice_for(&t.class, t.female) {
         let pick = picks.get(step.1).copied().unwrap_or(1).saturating_sub(1);
         step.1 += 1;
-        t.walk.pick_for(&t.class, pick);
+        t.walk.pick_for(&t.class, t.female, pick);
         t.walk.skip_silent_routing(&t.class, t.female);
     } else {
-        t.walk.pick_for(&t.class, 0);
+        t.walk.pick_for(&t.class, t.female, 0);
         t.walk.skip_silent_routing(&t.class, t.female);
     }
     t.selected = 0;

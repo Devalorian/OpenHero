@@ -2736,9 +2736,10 @@ pub fn animate_skinned_bodies(
     mut locked: ResMut<driven::PlayerLocked>,
     walk: Res<Walk>,
     mut pending: Local<driven::Pending>,
-    // Each attacker's weapon kind (whether it shoots) and the clip of its
-    // latest ability, which a defender's choice of defence reads.
-    mut attackers: Local<std::collections::HashMap<EntityId, (bool, Option<String>)>>,
+    // Each attacker's weapon kind (whether it shoots), the clip of its
+    // latest ability, and whether that clip strikes with the weapon (it has
+    // a blow or a shot), which a defender's choice of defence reads.
+    mut attackers: Local<std::collections::HashMap<EntityId, (bool, Option<String>, bool)>>,
     mut bolts: ResMut<driven::Bolts>,
 ) {
     // Asks that wait (a blow's reaction until the swing lands) count down
@@ -2844,27 +2845,45 @@ pub fn animate_skinned_bodies(
             let id = sim.map(|b| b.0);
             for (who, ask, lands_in) in &asked {
                 if Some(*who) == id
-                    && let driven::Ask::Defend { by } = ask
+                    && let driven::Ask::Defend { by, hit } = *ask
                 {
-                    let (ranged, attack) = attackers.get(by).cloned().unwrap_or((false, None));
+                    let (ranged, attack, weapon_blow) =
+                        attackers.get(&by).cloned().unwrap_or((false, None, true));
                     let lands_in = lands_in.unwrap_or(driven::HIT_DELAY);
-                    let chosen = d.defend(
-                        &mut bank,
-                        install,
-                        &body.set,
-                        lands_in,
-                        attack.as_deref(),
-                        ranged,
-                    );
+                    // A critical blow always shows, and so does a Force or
+                    // tech attack, which has no blade or bolt to meet. Any
+                    // other blow is met by the blade when the body has a
+                    // defence to play.
+                    let chosen = if hit == Some(true) || !weapon_blow {
+                        None
+                    } else {
+                        d.defend(
+                            &mut bank,
+                            install,
+                            &body.set,
+                            lands_in,
+                            attack.as_deref(),
+                            ranged,
+                        )
+                    };
+                    if chosen.is_none()
+                        && let Some(crit) = hit
+                    {
+                        asks.0.push((*who, driven::Ask::Hurt { crit }, driven::Wait::Seconds(lands_in)));
+                    }
                     if std::env::var("OPENHERO_DRIVER_LOG").is_ok_and(|v| v == "1") {
                         match chosen {
                             Some((clip, after)) => eprintln!(
-                                "defend: #{} meets #{}'s {} with {clip}, starting in {after:.2} s; the blow lands in {lands_in:.2} s",
+                                "defend: #{} meets #{}'s {} with {clip}, starting in {after:.2} s; the blow lands in {lands_in:.2} s{}",
                                 who.0,
                                 by.0,
-                                attack.as_deref().unwrap_or("attack")
+                                attack.as_deref().unwrap_or("attack"),
+                                if hit.is_some() { " (it lands)" } else { " (defended)" }
                             ),
-                            None => eprintln!("defend: #{} has no defence clip", who.0),
+                            None => eprintln!(
+                                "defend: #{} takes #{}'s blow with a hit reaction",
+                                who.0, by.0
+                            ),
                         }
                     }
                     continue;
@@ -2873,7 +2892,19 @@ pub fn animate_skinned_bodies(
                     d.ask(*ask, &mut bank, install, &body.set);
                     if matches!(ask, driven::Ask::Ability(_)) {
                         pending.strike(*who, d.strike);
-                        attackers.insert(*who, (driven::shoots(d.driver.weapon), d.ability_clip.clone()));
+                        attackers.insert(
+                            *who,
+                            (
+                                driven::shoots(d.driver.weapon),
+                                d.ability_clip.clone(),
+                                // A gun's fire clip is a shot even when it marks no
+                                // firing frame (`cb_rifle_fire_2` marks none).
+                                d.strike.is_some()
+                                    || d.fire.is_some()
+                                    || (driven::shoots(d.driver.weapon)
+                                        && d.ability_clip.as_deref().is_some_and(|c| c.contains("_fire"))),
+                            ),
+                        );
                         if std::env::var("OPENHERO_DRIVER_LOG").is_ok_and(|v| v == "1") {
                             let clip = d.ability_clip.as_deref().unwrap_or("no clip");
                             match d.strike {
@@ -2951,6 +2982,18 @@ pub fn animate_skinned_bodies(
             };
             let facing = player.then_some(game.facing);
             set = d.step(dt, motion, facing, &mut bank, install, &body.set);
+            // What each due defence did, for the log.
+            let done = std::mem::take(&mut d.driver.defences);
+            if !done.is_empty() && std::env::var("OPENHERO_DRIVER_LOG").is_ok_and(|v| v == "1") {
+                for (clip, played) in done {
+                    let me = sim.map_or(0, |b| b.0.0);
+                    if played {
+                        eprintln!("parry: #{me} plays {clip}");
+                    } else {
+                        eprintln!("parry: #{me} is busy with its own ability and lets {clip} go");
+                    }
+                }
+            }
             if player {
                 locked.0 = d.pose.as_ref().is_some_and(|p| p.locked);
             }

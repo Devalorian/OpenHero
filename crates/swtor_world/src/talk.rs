@@ -100,15 +100,16 @@ impl Walk {
         o.len() > 1 || o.iter().any(|n| n.speaker.is_none() && n.line.is_some())
     }
 
-    /// Follow-on nodes that a player of `class` may enter. If none carry a
-    /// matching class predicate, falls back to all follow-on nodes so a
-    /// conversation never stalls.
-    pub fn options_for(&self, class: &str) -> Vec<&fmt_swtor::cnv::Node> {
+    /// Follow-on nodes that a player of `class` and gender may enter. A
+    /// node can be limited to some classes and to one gender. If none of the
+    /// nodes is allowed, all of them are offered, so a conversation never
+    /// stalls.
+    pub fn options_for(&self, class: &str, female: bool) -> Vec<&fmt_swtor::cnv::Node> {
         let all = self.options();
         let filtered: Vec<&fmt_swtor::cnv::Node> = all
             .iter()
             .copied()
-            .filter(|n| n.allows_class(class))
+            .filter(|n| n.allows(class, female))
             .collect();
         if filtered.is_empty() { all } else { filtered }
     }
@@ -117,16 +118,16 @@ impl Walk {
     /// `class`: at least one eligible follow-on node is a spoken player line.
     /// Multiple NPC-spoken branches are automatic engine branches, not wheel
     /// choices.
-    pub fn is_choice_for(&self, class: &str) -> bool {
-        self.options_for(class)
+    pub fn is_choice_for(&self, class: &str, female: bool) -> bool {
+        self.options_for(class, female)
             .iter()
             .any(|n| n.speaker.is_none() && n.line.is_some())
     }
 
     /// Follow option `i` (0-based) among the `class`-eligible options, ending
     /// the conversation when there are none.
-    pub fn pick_for(&mut self, class: &str, i: usize) -> bool {
-        let options = self.options_for(class);
+    pub fn pick_for(&mut self, class: &str, female: bool, i: usize) -> bool {
+        let options = self.options_for(class, female);
         if options.is_empty() {
             self.at = None;
             return true;
@@ -149,14 +150,14 @@ impl Walk {
             let Some(node) = self.node() else { break };
             let has_line = node.line.is_some();
             let has_beat = node.duration(class, female).is_some();
-            if has_line || has_beat || self.is_choice_for(class) {
+            if has_line || has_beat || self.is_choice_for(class, female) {
                 break;
             }
-            let next_id = self.options_for(class).first().map(|n| n.id);
+            let next_id = self.options_for(class, female).first().map(|n| n.id);
             match next_id {
                 Some(id) if Some(id) != self.at => self.at = Some(id),
                 _ => {
-                    if self.options_for(class).is_empty() {
+                    if self.options_for(class, female).is_empty() {
                         self.at = None;
                     }
                     break;

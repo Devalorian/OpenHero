@@ -731,10 +731,10 @@ pub fn film(
                             t.unvoiced >= viewer::tune::Talk::current().unvoiced_line_seconds;
                     }
                 }
-                if !t.walk.is_choice_for(&t.class)
+                if !t.walk.is_choice_for(&t.class, t.female)
                     && line_done
-                    && !t.walk.options_for(&t.class).is_empty()
-                    && t.walk.pick_for(&t.class, 0)
+                    && !t.walk.options_for(&t.class, t.female).is_empty()
+                    && t.walk.pick_for(&t.class, t.female, 0)
                 {
                     t.voice.finished = None;
                     t.unvoiced = 0.0;
@@ -1208,7 +1208,7 @@ pub fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>, pads: &Query<&Gamep
     ];
     let mut closed = false;
     if t.wheel_visible() {
-        let count = t.walk.options_for(&t.class).len();
+        let count = t.walk.options_for(&t.class, t.female).len();
         let mut step = 0isize;
         if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::ArrowLeft) {
             step -= 1;
@@ -1238,7 +1238,7 @@ pub fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>, pads: &Query<&Gamep
             t.selected = (t.selected as isize + step).rem_euclid(count as isize) as usize;
         }
         if let Some(i) = pick
-            && t.walk.pick_for(&t.class, i)
+            && t.walk.pick_for(&t.class, t.female, i)
         {
             t.walk.skip_silent_routing(&t.class, t.female);
             t.selected = 0;
@@ -1255,7 +1255,7 @@ pub fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>, pads: &Query<&Gamep
             }
         }
         if next && !t.walk.ended() {
-            if t.walk.is_choice_for(&t.class) {
+            if t.walk.is_choice_for(&t.class, t.female) {
                 // On a choice node whose NPC line is still playing, Space
                 // skips straight to the end of the line so the reaction shot
                 // and dialogue wheel appear immediately.
@@ -1264,7 +1264,7 @@ pub fn talk_input(t: &mut Talk, keys: &ButtonInput<KeyCode>, pads: &Query<&Gamep
                 }
                 t.stop_voice = true;
             } else {
-                t.walk.pick_for(&t.class, 0);
+                t.walk.pick_for(&t.class, t.female, 0);
                 t.walk.skip_silent_routing(&t.class, t.female);
                 t.selected = 0;
             }

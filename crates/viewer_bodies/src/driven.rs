@@ -175,9 +175,14 @@ pub enum Ask {
     Fight,
     /// The body's cast or channel broke off.
     Stop,
-    /// The body defended against an attack by `by`. The body parries or
-    /// deflects in time to meet the blow, through [`Driven::defend`].
-    Defend { by: EntityId },
+    /// A blow from `by` is coming. The body parries or deflects in time to
+    /// meet it, through [`Driven::defend`]. `hit` is `None` when the body
+    /// defended against the attack, and whether the blow was critical when
+    /// it landed. A body holding a blade meets an ordinary blow that lands
+    /// with its blade too, the way SWTOR's fighters seldom flinch ([verify]
+    /// against the game). A critical blow, or a blow on a body that cannot
+    /// parry, plays the hit reaction instead.
+    Defend { by: EntityId, hit: Option<bool> },
 }
 
 pub use swtor_world::driver::{HIT_DELAY, Wait};
@@ -1080,13 +1085,20 @@ pub fn asks_from_events(events: &[sim::Event], asks: &mut Asks) {
             } => {
                 asks.0.push((by, Ask::Fight, NOW));
                 asks.0.push((on, Ask::Fight, NOW));
-                asks.0.push((on, Ask::Hurt { crit: critical }, Wait::Strike(by)));
+                asks.0.push((
+                    on,
+                    Ask::Defend {
+                        by,
+                        hit: Some(critical),
+                    },
+                    Wait::Meet(by),
+                ));
                 hit_by.insert(on, by);
             }
             Event::Blocked { by, on, .. } | Event::Defended { by, on, .. } => {
                 asks.0.push((by, Ask::Fight, NOW));
                 asks.0.push((on, Ask::Fight, NOW));
-                asks.0.push((on, Ask::Defend { by }, Wait::Meet(by)));
+                asks.0.push((on, Ask::Defend { by, hit: None }, Wait::Meet(by)));
             }
             Event::Died { who } => {
                 let wait = hit_by
