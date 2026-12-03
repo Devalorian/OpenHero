@@ -22,7 +22,7 @@ use bevy::ecs::hierarchy::ChildSpawnerCommands;
 use bevy::image::Image;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use bevy::ui::{RelativeCursorPosition, UiScale};
+use bevy::ui::{Overflow, RelativeCursorPosition, UiScale};
 use bevy::window::PrimaryWindow;
 use viewer::options::{ROWS, SubtitleStyle};
 
@@ -180,6 +180,11 @@ pub struct Model {
     pub resource_percent: u32,
     pub resource_text: String,
     pub player_buffs: String,
+    /// The player's face, rendered by the program. The disc stays rounded and
+    /// empty until the program has drawn one.
+    pub player_portrait: Option<Handle<Image>>,
+    /// The target's face, likewise.
+    pub target_portrait: Option<Handle<Image>>,
     pub target: Option<Target>,
     pub cast: Option<Cast>,
     pub state: String,
@@ -231,6 +236,10 @@ pub enum Kind {
     PlayerResFill,
     PlayerResText,
     PlayerBuffs,
+    /// The player's face, rendered by the program into the disc.
+    PlayerPortrait,
+    /// The target's face, likewise.
+    TargetPortrait,
     TargetPanel,
     TargetName,
     TargetHpFill,
@@ -531,22 +540,51 @@ fn docked(width: f32, left: Val, margin_left: f32, bottom: f32) -> Node {
     }
 }
 
-/// The round disc the game puts the player's and the target's face in. The
-/// face itself is the game's own render, which this viewer does not make
-/// yet, so the disc is empty and framed in the game's gold.
-fn portrait(parent: &mut ChildSpawnerCommands) {
-    parent.spawn((
-        Node {
-            width: Val::Px(72.0),
-            height: Val::Px(72.0),
-            border: UiRect::all(Val::Px(2.0)),
-            border_radius: BorderRadius::all(Val::Px(36.0)),
-            flex_shrink: 0.0,
-            ..default()
-        },
-        BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.95)),
-        BorderColor::all(Color::srgb(0.72, 0.62, 0.32)),
-    ));
+/// The round disc the game puts the player's and the target's face in, and
+/// the face the program renders into it. The disc is clipped to a circle, so
+/// a square render shows as the game's round portrait.
+fn portrait(parent: &mut ChildSpawnerCommands, kind: Kind) {
+    parent
+        .spawn((
+            Node {
+                width: Val::Px(72.0),
+                height: Val::Px(72.0),
+                border: UiRect::all(Val::Px(2.0)),
+                border_radius: BorderRadius::all(Val::Px(36.0)),
+                overflow: Overflow::clip(),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.95)),
+            BorderColor::all(Color::srgb(0.72, 0.62, 0.32)),
+        ))
+        .with_children(|disc| {
+            // Hidden until the program has a face to put in it.
+            disc.spawn((
+                ImageNode {
+                    image_mode: NodeImageMode::Stretch,
+                    ..default()
+                },
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                Part(kind),
+                Visibility::Hidden,
+            ));
+        });
+}
+
+/// Put a rendered face into its disc. A frame with no face hides the image
+/// through its `Visibility`, so the disc keeps its dark background.
+fn set_portrait(photo: &mut ImageNode, face: &Option<Handle<Image>>) {
+    let Some(face) = face else {
+        return;
+    };
+    if photo.image != *face {
+        photo.image = face.clone();
+    }
 }
 
 const WHEEL_SIZE: u32 = 256;
@@ -728,7 +766,7 @@ fn player_frame(p: &mut ChildSpawnerCommands, art: &uiart::Art) {
             ..default()
         })
         .with_children(|row| {
-            portrait(row);
+            portrait(row, Kind::PlayerPortrait);
             row.spawn(Node {
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(2.0),
@@ -833,7 +871,7 @@ fn target_frame(p: &mut ChildSpawnerCommands, art: &uiart::Art) {
                     },
                 );
             });
-            portrait(row);
+            portrait(row, Kind::TargetPortrait);
         });
     });
 }
@@ -1494,6 +1532,8 @@ pub fn apply(
             Kind::Menu => model.menu.is_some(),
             Kind::Picker => model.picker.is_some(),
             Kind::Creator => model.creator.is_some(),
+            Kind::PlayerPortrait => combat && model.player_portrait.is_some(),
+            Kind::TargetPortrait => model.target.is_some() && model.target_portrait.is_some(),
             Kind::TargetPanel => model.target.is_some(),
             Kind::CastPanel => model.cast.is_some(),
             Kind::TargetCastPanel => model.target.as_ref().is_some_and(|t| t.cast.is_some()),
@@ -1741,15 +1781,19 @@ pub fn apply(
     }
 
     for (part, mut photo) in photos.iter_mut() {
-        let Kind::SlotArt(i) = part.0 else {
-            continue;
-        };
-        let tint = model
-            .slots
-            .get(i)
-            .map_or(Color::WHITE, |s| slot_tint(s.state, s.suggested));
-        if photo.color != tint {
-            photo.color = tint;
+        match part.0 {
+            Kind::SlotArt(i) => {
+                let tint = model
+                    .slots
+                    .get(i)
+                    .map_or(Color::WHITE, |s| slot_tint(s.state, s.suggested));
+                if photo.color != tint {
+                    photo.color = tint;
+                }
+            }
+            Kind::PlayerPortrait => set_portrait(&mut photo, &model.player_portrait),
+            Kind::TargetPortrait => set_portrait(&mut photo, &model.target_portrait),
+            _ => {}
         }
     }
 

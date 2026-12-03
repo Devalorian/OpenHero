@@ -93,6 +93,7 @@ use play::{AbilityId, Aim, EntityId, Intent};
 use sim::{Defence, Event, Refusal, World};
 
 mod creator;
+mod portrait;
 mod spawner;
 use swtor_prep::combat::Refused;
 use swtor_world::occlusion::{Box3, Occluder, Occlusion, PropBudget, Sight, View};
@@ -212,6 +213,7 @@ fn main() {
     .add_plugins(BodiesPlugin)
     .add_plugins(TalkPlugin)
     .add_plugins(HudPlugin)
+    .add_plugins(portrait::PortraitPlugin)
     .add_systems(
         Update,
         light_focus.in_set(Stage::Lighting).before(LightingSet),
@@ -6182,6 +6184,7 @@ fn hud(
     mut photos: Query<(&hud::Part, &mut ImageNode)>,
     mut fonts: Query<(&hud::Part, &mut TextFont)>,
     mut reticle: Query<&mut Visibility, (With<Reticle>, Without<hud::Part>)>,
+    portraits: Res<portrait::Portraits>,
     creating: Option<Res<creator::CreatorScreen>>,
     enemy_picker: Option<Res<spawner::EnemyPicker>>,
     #[cfg(feature = "flash_hud")] feed: Option<ResMut<flash::Feed>>,
@@ -6195,6 +6198,7 @@ fn hud(
         }
     }
     let mut model = build_hud(g, picker.as_deref());
+    portrait::faces(&portraits, &mut model);
     if let Some(enemies) = enemy_picker.as_deref() {
         model.picker = Some(spawner::pick_list(enemies));
     }
