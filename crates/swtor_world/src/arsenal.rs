@@ -382,8 +382,6 @@ pub fn player_kit(
     for (a, _) in &read {
         let is_basic = Some(&a.name) == basic.as_ref();
         let is_interrupt = Some(&a.name) == interrupt.as_ref();
-        // A defensive cooldown (Saber Ward, Reactive Shield) goes on the
-        // bar too, though it strikes nothing.
         // A self-only ability that guards, rests or restores the resource
         // (Saber Ward, Introspection, Recharge Cells) goes on the bar too,
         // though it strikes nothing.
@@ -455,6 +453,17 @@ pub fn basic_attack<'a>(abilities: impl Iterator<Item = &'a Ability> + Clone) ->
         .or_else(|| abilities.filter(free).next())
 }
 
+/// Whether an ability helps only its user: a self-only guard (Saber Ward)
+/// or a heal with no range. Enemies use these as well as their attacks.
+pub fn self_help(a: &Ability) -> bool {
+    a.numbers.max_range_metres.unwrap_or(0.0) <= 0.0
+        && (a.controls.guard.and_then(crate::combat::sim_guard).is_some() || !a.heal.is_empty())
+}
+
+/// The health percentage at which an enemy starts using a guard or a heal
+/// whose package entry sets no threshold. This is our choice.
+pub const NPC_SELF_HELP_THRESHOLD: u32 = 70;
+
 /// The class's interrupt: the first ability whose effects break a cast
 /// (action 25), that deals no damage of its own and reaches a target.
 /// Force Leap also interrupts, but it is an attack, and Recharge and
@@ -503,13 +512,22 @@ pub fn npc_kit(
     // specials come before the sure ones, so the basic attack (100%) never
     // starves them (swtor-dx12-emu's `CachedPopulation.rotation`).
     read.sort_by_key(|(a, e)| (-e.priority.unwrap_or(0), e.chance_percent(), a.name.clone()));
-    for (a, entry) in read.iter().filter(|(a, _)| loadout::strikes(a)) {
+    for (a, entry) in read
+        .iter()
+        .filter(|(a, _)| loadout::strikes(a) || (self_help(a) && !a.numbers.passive))
+    {
         match build(a, tables, keys, caster, a.meta.interrupts) {
             Ok(mut def) => {
                 def.damage = def.damage * practice.npc_damage_percent / 100;
                 out.bar.push(def.id);
                 out.chances.push(entry.chance_percent());
-                out.thresholds.push(threshold_of(entry));
+                // A guard or a heal with no threshold of its own waits until
+                // the enemy is hurt, so it is not spent at the pull.
+                let threshold = match threshold_of(entry) {
+                    0 if !loadout::strikes(a) => NPC_SELF_HELP_THRESHOLD,
+                    t => t,
+                };
+                out.thresholds.push(threshold);
                 if let Some(r) = &a.name_ref {
                     out.name_refs.push((def.id, r.clone()));
                 }
