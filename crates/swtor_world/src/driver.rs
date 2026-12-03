@@ -303,6 +303,9 @@ pub struct Sets {
     pub deaths: Vec<String>,
     pub death_pose_back: Option<String>,
     pub death_pose_front: Option<String>,
+    /// Whether the clips follow the creature and droid naming (see
+    /// [`crate::clipset::is_creature`]).
+    pub creature: bool,
 }
 
 impl Sets {
@@ -316,6 +319,7 @@ impl Sets {
             deaths: deaths(clips),
             death_pose_back: death_pose(clips, true),
             death_pose_front: death_pose(clips, false),
+            creature: crate::clipset::is_creature(clips),
         }
     }
 

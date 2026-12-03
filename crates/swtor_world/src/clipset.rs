@@ -210,7 +210,7 @@ fn candidates(stance: Stance, role: Role) -> Vec<String> {
         Stance::Normal => (
             None,
             match role {
-                Idle => &["cc_stand_idle", "mv_walk_stop_wait_idle"],
+                Idle => &["cc_stand_idle", "mv_walk_stop_wait_idle", "dl_idle", "ex_idle"],
                 WalkForward => &["mv_walk_forward"],
                 WalkBack => &["mv_walk_back"],
                 RunForward => &["mv_run_forward"],
@@ -230,11 +230,13 @@ fn candidates(stance: Stance, role: Role) -> Vec<String> {
                 RunJumpLand => &["mv_run_jump_end"],
                 Fall => &["mv_fall"],
                 HardLand => &["mv_hard_land"],
-                Hurt => &["dg_normal", "dg_right"],
-                HurtCrit => &["dg_unarmed_crit_damage_right"],
-                Knockdown => &["dg_knockdown"],
-                GetUpFromBack => &["dg_getup_back_right"],
-                GetUpFromFront => &["dg_getup_front_right"],
+                // The creature and droid names come last: `dg_damage_1`,
+                // `dg_knock_down` and `dg_getup_1`.
+                Hurt => &["dg_normal", "dg_right", "dg_damage"],
+                HurtCrit => &["dg_unarmed_crit_damage_right", "dg_crit_damage"],
+                Knockdown => &["dg_knockdown", "dg_knock_down"],
+                GetUpFromBack => &["dg_getup_back_right", "dg_getup"],
+                GetUpFromFront => &["dg_getup_front_right", "dg_getup"],
                 Draw | Sheathe | Parry | Attack | Special1 | Special2 | Special3 | Kick
                 | Charge | ForcePush | ForceLightning => &[],
             },
@@ -280,6 +282,7 @@ fn candidates(stance: Stance, role: Role) -> Vec<String> {
                     "cb_{s}_idle",
                     "cb_{s}_idle_knight",
                     "cb_knight_{s}_idle",
+                    "cb_ready",
                 ],
                 // A single saber moves with the generic combat clips
                 // (`mv_cb_walk_forward`), so they are every weapon's last
@@ -292,43 +295,66 @@ fn candidates(stance: Stance, role: Role) -> Vec<String> {
                     "mv_cb_{s}_turn_ccw_90_right",
                     "mv_cb_{s}_turn_ccw_90",
                     "mv_cb_turn_ccw_90_right",
+                    "mv_cb_turn_ccw_90",
                 ],
                 TurnRight => &[
                     "mv_cb_{s}_turn_cw_90_right",
                     "mv_cb_{s}_turn_cw_90",
                     "mv_cb_turn_cw_90_right",
+                    "mv_cb_turn_cw_90",
                 ],
                 Draw => &[
                     "cb_{s}_normal_to_combat",
                     "cb_{s}_normal_to_combat_2",
                     "mv_cb_{s}_normal_to_combat",
+                    "cb_enter",
                 ],
-                Sheathe => &["cb_{s}_combat_to_normal", "mv_cb_{s}_combat_to_normal"],
+                Sheathe => &[
+                    "cb_{s}_combat_to_normal",
+                    "mv_cb_{s}_combat_to_normal",
+                    "cb_exit",
+                ],
                 Parry => &["cb_{s}_parry_north_right", "cb_knight_{s}_parry"],
-                Hurt => &["dg_{s}_2h_damage", "dg_{s}", "dg_normal"],
-                HurtCrit => &["dg_{s}_crit_damage_right", "dg_unarmed_crit_damage_right"],
-                Attack => &["cb_{s}_attack_right", "cb_{s}_fire", "cb_{s}_attack"],
+                Hurt => &["dg_{s}_2h_damage", "dg_{s}", "dg_normal", "dg_damage"],
+                HurtCrit => &[
+                    "dg_{s}_crit_damage_right",
+                    "dg_unarmed_crit_damage_right",
+                    "dg_crit_damage",
+                ],
+                // Creatures and droids attack with `cb_attack_<n>` (1, 2, 4,
+                // 5 and 6 in every folder), `cb_sp_attack_<n>` (1 and 2) and
+                // `cb_crit_attack_<n>` (1 and 2), whatever their weapon.
+                Attack => &[
+                    "cb_{s}_attack_right",
+                    "cb_{s}_fire",
+                    "cb_{s}_attack",
+                    "cb_attack",
+                ],
                 Special1 => &[
                     "cb_{s}_sp1_attack_right",
                     "cb_{s}_fire_big",
                     "cb_{s}_crit_attack_right",
+                    "cb_sp_attack",
                 ],
                 Special2 => &[
                     "cb_{s}_sp2_attack_right",
                     "cb_{s}_fire_big_2",
                     "cb_{s}_crit_attack",
+                    "cb_sp_attack_2",
                 ],
                 Special3 => &[
                     "cb_{s}_sp3_attack_right",
                     "cb_{s}_crit_attack",
                     "cb_{s}_kill_attack_right",
+                    "cb_crit_attack",
                 ],
                 Kick => &[
                     "cb_{s}_kick_attack_right",
                     "cb_{s}_attack",
                     "cb_unarmed_attack_right",
+                    "cb_crit_attack_2",
                 ],
-                Charge => &["cb_{s}_charge", "cb_{s}_dash_attack"],
+                Charge => &["cb_{s}_charge", "cb_{s}_dash_attack", "cb_attack_lunge"],
                 ForcePush => &["fp_force_push", "fp_force_project"],
                 ForceLightning => &["fp_1h_elect_instant_right"],
                 _ => &[],
@@ -407,6 +433,14 @@ pub fn death_pose(clips: &BTreeSet<String>, on_back: bool) -> Option<String> {
     clips.contains(name).then(|| name.to_string())
 }
 
+/// Whether a folder's clips follow the creature and droid naming:
+/// `cb_ready_<n>` for the combat idle and `cb_attack_<n>` for the attacks.
+/// Such a body plays its attacks and reactions on its whole body, because
+/// it has no upper body to split off the way a humanoid does.
+pub fn is_creature(clips: &BTreeSet<String>) -> bool {
+    clips.contains("cb_ready_1") && clips.contains("cb_attack_1")
+}
+
 /// The bare names of the clips under one animation folder (`humanoid/bmanew`),
 /// from the install's clip paths, one a line, as
 /// [`crate::clips::game_clip_names`] gives them.
@@ -479,6 +513,47 @@ mod tests {
             Some("dg_death_back_pose")
         );
         assert_eq!(death_pose(&clips, false), None);
+    }
+
+    #[test]
+    fn a_creature_folder_fills_the_combat_roles_with_its_own_names() {
+        let clips = names(&[
+            "mv_walk_forward",
+            "cb_ready_1",
+            "cb_enter",
+            "cb_exit",
+            "cb_attack_1",
+            "cb_attack_2",
+            "cb_sp_attack_1",
+            "cb_sp_attack_2",
+            "cb_crit_attack_1",
+            "cb_crit_attack_2",
+            "dg_damage_1",
+            "dg_crit_damage_1",
+            "dg_knock_down",
+            "dg_getup_1",
+            "mv_cb_turn_cw_90",
+            "dg_death_1",
+            "dg_death_pose_1",
+        ]);
+        assert!(is_creature(&clips));
+        let combat = clip_set(&clips, Stance::Combat(Weapon::Unarmed));
+        assert_eq!(combat.get(Role::Idle), Some("cb_ready_1"));
+        assert_eq!(combat.get(Role::Draw), Some("cb_enter"));
+        assert_eq!(combat.get(Role::Sheathe), Some("cb_exit"));
+        assert_eq!(combat.get(Role::Attack), Some("cb_attack_1"));
+        assert_eq!(combat.get(Role::Special1), Some("cb_sp_attack_1"));
+        assert_eq!(combat.get(Role::Special2), Some("cb_sp_attack_2"));
+        assert_eq!(combat.get(Role::Special3), Some("cb_crit_attack_1"));
+        assert_eq!(combat.get(Role::Kick), Some("cb_crit_attack_2"));
+        assert_eq!(combat.get(Role::Hurt), Some("dg_damage_1"));
+        assert_eq!(combat.get(Role::HurtCrit), Some("dg_crit_damage_1"));
+        assert_eq!(combat.get(Role::TurnRight), Some("mv_cb_turn_cw_90"));
+        let normal = clip_set(&clips, Stance::Normal);
+        assert_eq!(normal.get(Role::Knockdown), Some("dg_knock_down"));
+        assert_eq!(normal.get(Role::GetUpFromBack), Some("dg_getup_1"));
+        assert_eq!(deaths(&clips), vec!["dg_death_1"]);
+        assert!(!is_creature(&names(&["cc_stand_idle_1", "cb_saber_attack_right_1"])));
     }
 
     #[test]

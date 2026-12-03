@@ -447,6 +447,9 @@ pub fn speak(
     }
 }
 
+/// The clip a conversation actor stands in between gestures.
+const DIALOGUE_IDLE: &str = "dl_idle";
+
 /// Restores player and NPC transforms, visibility, and gestures after a
 /// cutscene closes.
 pub fn restore_cutscene(
@@ -796,6 +799,50 @@ pub fn film(
         }
     };
 
+    // Every actor in the conversation stands in the dialogue idle
+    // (`dl_idle`) while it holds no other posture. The conversation gestures
+    // start and end in that pose: 15 of Kira's 16 are within 0.2 degrees of
+    // it, and 26 degrees from the standing idle the body has outside a
+    // conversation. Without it, each gesture ends by pulling the body over
+    // to a pose the gesture was not made for.
+    if let Some(area) = area.as_deref() {
+        let mut cast: Vec<Entity> = cutscene.saved_npcs.keys().copied().collect();
+        cast.extend(cutscene.primary_npc);
+        cast.extend(
+            actors
+                .iter()
+                .filter(|(_, _, sim, _, vis)| {
+                    sim.is_some_and(|b| b.0 == PLAYER) && !matches!(**vis, Visibility::Hidden)
+                })
+                .map(|(e, _, _, _, _)| e),
+        );
+        for entity in cast {
+            let Ok((_, mut body, _, _, _)) = actors.get_mut(entity) else {
+                continue;
+            };
+            if body.cutscene_anim.posture.is_some() {
+                continue;
+            }
+            let folder = body.set.folder.clone();
+            let skeleton = body.set.skeleton.clone();
+            let mut local_names = None;
+            let names_ref = builder
+                .as_deref_mut()
+                .map(|b| &mut b.clip_names)
+                .unwrap_or(&mut local_names);
+            if let Some((clip, bone_map)) = load_gesture_clip(
+                &mut gestures,
+                &area.install,
+                names_ref,
+                &folder,
+                &skeleton,
+                DIALOGUE_IDLE,
+            ) {
+                body.cutscene_anim.set_posture(clip, bone_map, false);
+            }
+        }
+    }
+
     // Apply cutscene events to actors, camera log, and gestures.
     for event in events {
         match event {
@@ -898,14 +945,10 @@ pub fn film(
                 };
                 if let Ok((_, mut body, _, _, _)) = actors.get_mut(entity) {
                     let who = body.spawner.clone().unwrap_or_else(|| "player".into());
+                    // "Normal" is the dialogue idle, the pose the gestures
+                    // start and end in. A body without one stands normally.
                     let action = match posture {
-                        swtor_world::cutscene::Posture::Normal => {
-                            body.cutscene_anim.clear_posture();
-                            let msg = format!("cutscene posture: {who} -> normal");
-                            println!("{msg}");
-                            g.log.push(msg);
-                            continue;
-                        }
+                        swtor_world::cutscene::Posture::Normal => DIALOGUE_IDLE.to_string(),
                         swtor_world::cutscene::Posture::Clip(name) => name,
                     };
                     let folder = body.set.folder.clone();

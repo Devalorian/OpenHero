@@ -412,6 +412,10 @@ pub fn variant_family(name: &str) -> Option<&str> {
         return None;
     }
     let rest = stem.strip_prefix("cb_")?;
+    // A creature's or droid's plain attack (`cb_attack_4`) names no weapon.
+    if rest == "attack" {
+        return Some(&name[..stem.len() + 1]);
+    }
     let (weapon, kind) = rest.split_once('_')?;
     let plain = matches!(kind, "attack_right" | "fire" | "deflect_high_right");
     (plain && !weapon.is_empty()).then_some(&name[..stem.len() + 1])
@@ -423,6 +427,7 @@ pub fn variant_family(name: &str) -> Option<&str> {
 fn vary(
     name: String,
     length: f32,
+    present: &BTreeSet<String>,
     lengths: &mut impl FnMut(&str) -> Option<f32>,
     seed: &mut u32,
     last: &mut Option<String>,
@@ -430,13 +435,16 @@ fn vary(
     let Some(family) = variant_family(&name) else {
         return (name, length);
     };
-    // The variants are numbered from 1 with no gaps, so the first number
-    // the folder lacks ends the search (and asks the bank for no clip that
-    // is not there).
+    // The humanoid variants are numbered from 1 with no gaps. The creature
+    // attacks skip a number (1, 2, 4, 5 and 6), so every number is tried,
+    // and only the clips the folder holds are asked of the bank.
     let mut variants: Vec<(String, f32)> = vec![];
     for n in 1..=12 {
         let clip = format!("{family}{n}");
-        let Some(l) = lengths(&clip) else { break };
+        if !present.contains(&clip) {
+            continue;
+        }
+        let Some(l) = lengths(&clip) else { continue };
         if Some(&clip) != last.as_ref() {
             variants.push((clip, l));
         }
@@ -530,6 +538,8 @@ mod tests {
         assert_eq!(variant_family("cb_saber_sp2_attack_right_12"), None);
         assert_eq!(variant_family("cb_rifle_fire_big_1"), None);
         assert_eq!(variant_family("cb_saber_hilt_strike"), None);
+        assert_eq!(variant_family("cb_attack_4"), Some("cb_attack_"));
+        assert_eq!(variant_family("cb_sp_attack_2"), None);
     }
 
     #[test]
@@ -600,7 +610,14 @@ impl Driven {
     ) -> Self {
         let clips = bank.folder_clips(install, &set.folder);
         let sets = Sets::from_clips(&clips, weapon);
-        let upper_mask = viewer::blend::BoneMask::UpperBody.resolve(&set.skeleton);
+        // A creature's or droid's reactions play on its whole body: a
+        // rancor or an acklay has a spine bone, but no upper body that
+        // moves on its own over walking legs.
+        let upper_mask = if sets.creature {
+            None
+        } else {
+            viewer::blend::BoneMask::UpperBody.resolve(&set.skeleton)
+        };
         Driven {
             driver: Driver::new(weapon, seed),
             sets: Arc::new(sets),
@@ -628,6 +645,10 @@ impl Driven {
     ) {
         let folder = set.folder.clone();
         let skeleton = set.skeleton.clone();
+        let present = bank.folder_clips(install, &folder);
+        // A creature or droid has no upper body to split off, so its
+        // attacks play on its whole body.
+        let creature = self.sets.creature;
         let mut lengths = |name: &str| bank.length(install, &folder, &skeleton, name);
         let request = match ask {
             Ask::Fight => Request::EnterCombat,
@@ -646,12 +667,13 @@ impl Driven {
                 let (name, length) = vary(
                     name,
                     length,
+                    &present,
                     &mut lengths,
                     &mut self.seed,
                     &mut self.last_variant,
                 );
                 let mut clip = ActionClip::once(&name, length);
-                clip.full_body = full_body;
+                clip.full_body = full_body || creature;
                 clip.locked = full_body;
                 let parts: Vec<(String, f32)> = later_parts(&name)
                     .into_iter()
@@ -675,15 +697,24 @@ impl Driven {
                     full_body = false;
                 }
                 let stance = Stance::Combat(self.driver.weapon);
-                let Some(name) = self.sets.clip(stance, role).map(str::to_string) else {
+                // A role the body has no clip for (a creature has no Force
+                // powers) plays the plain attack.
+                let Some(name) = self
+                    .sets
+                    .clip(stance, role)
+                    .or_else(|| self.sets.clip(stance, Role::Attack))
+                    .map(str::to_string)
+                else {
                     return;
                 };
+                full_body |= creature;
                 let Some(length) = lengths(&name) else {
                     return;
                 };
                 let (name, length) = vary(
                     name,
                     length,
+                    &present,
                     &mut lengths,
                     &mut self.seed,
                     &mut self.last_variant,
