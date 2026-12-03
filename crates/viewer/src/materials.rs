@@ -38,6 +38,7 @@ pub enum CharacterShader {
         rim_strength: f32,
     },
     Eye,
+    Garment,
 }
 
 /// Computes the blended flush tone for a `SkinB` material from its `.mat`
@@ -75,6 +76,16 @@ fn skin_scatter_emissive(
     LinearRgba::new(tint.x * strength, tint.y * strength, tint.z * strength, 1.0)
 }
 
+/// 1x and 2x image handles for a character material so conversations can swap
+/// to 2x upscaled textures and restore 1x when the conversation ends.
+#[derive(Clone)]
+pub struct UpscalePair {
+    pub base_1x: Option<Handle<Image>>,
+    pub base_2x: Option<Handle<Image>>,
+    pub normal_1x: Option<Handle<Image>>,
+    pub normal_2x: Option<Handle<Image>>,
+}
+
 /// The handles one run has made: each material and each image once, by the
 /// file and cap it came from.
 #[derive(Default)]
@@ -85,6 +96,11 @@ pub struct Library {
     images: HashMap<(usize, bool), Handle<Image>>,
     /// Materials with `AnimatedUV` scroll speeds, updated each frame.
     pub animated: Vec<(Handle<StandardMaterial>, Vec2)>,
+    /// Track 1x image handles for `HEAD_MAX_SIDE` character materials so
+    /// conversations and the character creator can lazily upscale them 2x on demand.
+    pub track_upscale: bool,
+    /// Pairs of 1x and (lazily populated) 2x image handles for character materials.
+    pub upscale_pairs: Vec<UpscalePair>,
 }
 
 /// What a record paints on a material beyond its own maps: the garment's
@@ -180,6 +196,7 @@ impl Library {
     ) -> Option<Handle<StandardMaterial>> {
         let Dress { dye, skin, face } = dress;
         let face = face.filter(|face| !face.is_empty());
+        let track = self.track_upscale && max_side == HEAD_MAX_SIDE;
         let key = format!(
             "{max_side}:{}:{dye:?}:{skin:?}:{face:?}",
             path.to_ascii_lowercase()
@@ -236,6 +253,12 @@ impl Library {
                 || path.to_ascii_lowercase().contains("/hair_");
             let is_skin = resolved.shader == swtor_world::materials::ShaderKind::Skin;
             let is_eye = resolved.shader == swtor_world::materials::ShaderKind::Eye;
+            let mut pair = UpscalePair {
+                base_1x: None,
+                base_2x: None,
+                normal_1x: None,
+                normal_2x: None,
+            };
             if let Some(diffuse) = &resolved.diffuse {
                 let handle = match skin {
                     // A head's colour map is painted in one neutral tone and
@@ -275,6 +298,7 @@ impl Library {
                     }
                     None => self.image(diffuse, images, false),
                 };
+                pair.base_1x = Some(handle.clone());
                 out.base_color_texture = Some(handle);
             }
             if out.base_color_texture.is_none() {
@@ -330,14 +354,19 @@ impl Library {
                     .filter(|_| skin.is_some() && !is_hair && !is_eye)
                     .and_then(|face| face.scar.as_deref())
                     .and_then(|path| self.inner.texture(install, path, max_side));
-                out.normal_map_texture = Some(match scar {
+                let n1 = match scar {
                     Some(scar) => image(
                         &swtor_world::materials::scarred_normal(normal, &scar),
                         images,
                         true,
                     ),
                     None => self.image(normal, images, true),
-                });
+                };
+                pair.normal_1x = Some(n1.clone());
+                out.normal_map_texture = Some(n1);
+            }
+            if track && (pair.base_1x.is_some() || pair.normal_1x.is_some()) {
+                self.upscale_pairs.push(pair);
             }
             if let Some(emissive) = &resolved.emissive {
                 // Emissive strips, ceiling light panels and consoles glow into
@@ -358,6 +387,11 @@ impl Library {
                         rim_strength: resolved.character.rim_strength,
                     },
                 );
+            } else if max_side == HEAD_MAX_SIDE && !(is_skin || skin.is_some()) {
+                // Skin keeps the standard material settings main went back
+                // to on 12-02 (7663f24), so only clothing takes this shader.
+                self.character_shaders
+                    .insert(handle.id(), CharacterShader::Garment);
             }
             if let Some(scroll) = resolved.uv_scroll {
                 self.animated
@@ -402,6 +436,42 @@ impl Library {
     pub fn textures_read(&self) -> usize {
         self.inner.textures_read
     }
+}
+
+/// Upscales a 2D RGBA8 Bevy [`Image`] 2x on the CPU using Hybrid 2x xBRZ,
+/// preserving its `TextureFormat` and sampler. Returns `None` if the image
+/// has no CPU pixel data or is already at or above `UPSCALE_MAX_SIDE`.
+pub fn upscale_image_2x(src: &Image) -> Option<Image> {
+    let w = src.width();
+    let h = src.height();
+    if w >= swtor_world::materials::UPSCALE_MAX_SIDE
+        || h >= swtor_world::materials::UPSCALE_MAX_SIDE
+    {
+        return None;
+    }
+    let data = src.data.as_ref()?;
+    let decoded = Decoded {
+        width: w,
+        height: h,
+        rgba: data.clone(),
+    };
+    let up = swtor_world::materials::upscale_2x_deposterize(&decoded);
+    if up.width == w && up.height == h {
+        return None;
+    }
+    let mut out = Image::new(
+        Extent3d {
+            width: up.width,
+            height: up.height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        up.rgba,
+        src.texture_descriptor.format,
+        RenderAssetUsages::default(),
+    );
+    out.sampler = src.sampler.clone();
+    Some(out)
 }
 
 /// Decoded pixels as an image. A diffuse is sRGB; the maps a shader reads

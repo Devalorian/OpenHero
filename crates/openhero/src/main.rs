@@ -203,6 +203,7 @@ fn main() {
     .add_plugins(viewer::eye::EyePlugin)
     .add_plugins(viewer::skin::SkinPlugin)
     .add_plugins(viewer::hair::HairPlugin)
+    .add_plugins(viewer::garment::GarmentPlugin)
     .add_plugins(viewer::tune::TuningPlugin)
     .add_plugins(StagesPlugin)
     .add_plugins(viewer::drawn::DrawnFramesPlugin)
@@ -223,6 +224,7 @@ fn main() {
             .after(MusicSet)
             .after(lip_sync),
     )
+    .add_systems(Update, sync_character_texture_options)
     // Bevy packs every shadow-casting SpotLight into layers of the
     // `directional_light_shadow_map_texture` 2D array. At the default 2048 px
     // each layer costs 16 MB, so room transitions that reallocate 24+ layers
@@ -2732,6 +2734,7 @@ fn show_area(
                     let mut look_library = viewer::materials::Library::with_budget(
                         viewer::materials::TEXEL_BUDGET * 4,
                     );
+                    look_library.track_upscale = false;
                     let test_library = dress_env_player(
                         &mut commands,
                         &mut game,
@@ -2800,6 +2803,7 @@ fn show_area(
                             game.log.push(line);
                         }
                     }
+                    look_library.track_upscale = true;
                     let looks = !std::env::var("OPENHERO_NPC_LOOKS").is_ok_and(|v| v == "0");
                     for spawner in &spawners {
                         if spawner.kind != viewer::model::SpawnerKind::Creature {
@@ -2903,6 +2907,9 @@ fn show_area(
                         aliases.len()
                     );
                     commands.insert_resource(SpeakerAliases(aliases));
+                    let mut upscale_pairs = look_library.upscale_pairs;
+                    upscale_pairs.extend(test_library.upscale_pairs.iter().cloned());
+                    commands.insert_resource(CharacterUpscalePairs(upscale_pairs));
                     if music_enabled() {
                         match swtor_world::music::MusicBank::load(&install) {
                             Ok(bank) => {
@@ -3732,6 +3739,150 @@ fn setup(
 /// `data/tuning/lighting.txt` (`viewer::tune::Lighting`), so they can be
 /// changed while the viewer runs.
 use viewer::tune::{Lighting, Tunable, Tuned};
+
+/// Pairs of 1x and 2x texture handles for the player and NPCs so conversations
+/// can swap in 2x upscaled textures and restore 1x when the conversation ends.
+#[derive(Resource, Default)]
+struct CharacterUpscalePairs(Vec<viewer::materials::UpscalePair>);
+
+fn swap_pair(
+    mat: &mut StandardMaterial,
+    pair: &viewer::materials::UpscalePair,
+    to_2x: bool,
+) -> bool {
+    let mut changed = false;
+    if let (Some(h1), Some(h2)) = (&pair.base_1x, &pair.base_2x)
+        && let Some(tex) = &mut mat.base_color_texture
+    {
+        let (from, to) = if to_2x { (h1, h2) } else { (h2, h1) };
+        if *tex == *from {
+            *tex = to.clone();
+            changed = true;
+        }
+    }
+    if let (Some(n1), Some(n2)) = (&pair.normal_1x, &pair.normal_2x)
+        && let Some(tex) = &mut mat.normal_map_texture
+    {
+        let (from, to) = if to_2x { (n1, n2) } else { (n2, n1) };
+        if *tex == *from {
+            *tex = to.clone();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Updates the opt-in conversation CAS sharpen uniform and 2x texture swaps
+/// across player and NPC materials when entering or leaving conversations.
+#[allow(clippy::too_many_arguments)]
+fn sync_character_texture_options(
+    game: Res<Game>,
+    mut builder: Option<ResMut<TestBodyBuilder>>,
+    mut creator: Option<ResMut<creator::CreatorScreen>>,
+    mut pairs: Option<ResMut<CharacterUpscalePairs>>,
+    mut images: ResMut<Assets<Image>>,
+    mut standard: ResMut<Assets<StandardMaterial>>,
+    mut skins: ResMut<Assets<viewer::skin::SkinMaterial>>,
+    mut hairs: ResMut<Assets<viewer::hair::HairMaterial>>,
+    mut garments: ResMut<Assets<viewer::garment::GarmentMaterial>>,
+    mut upscaled_cache: Local<std::collections::HashMap<AssetId<Image>, Handle<Image>>>,
+    mut last_sharpen: Local<Option<f32>>,
+    mut last_upscale: Local<Option<bool>>,
+) {
+    if let Some(builder) = builder.as_deref_mut()
+        && !builder.library.upscale_pairs.is_empty()
+        && let Some(pairs) = pairs.as_deref_mut()
+    {
+        pairs.0.append(&mut builder.library.upscale_pairs);
+        *last_upscale = None;
+    }
+    if let Some(creator) = creator.as_deref_mut()
+        && !creator.library.upscale_pairs.is_empty()
+        && let Some(pairs) = pairs.as_deref_mut()
+    {
+        pairs.0.append(&mut creator.library.upscale_pairs);
+        *last_upscale = None;
+    }
+
+    let in_closeup = game.talk.is_some() || game.creating;
+    let sharpen_on = (in_closeup && game.menu.subtitle.conversation_sharpen)
+        || std::env::var_os("OPENHERO_CHAR_SHARPEN").is_some_and(|v| v == "1");
+    let target = if sharpen_on { 0.65 } else { 0.0 };
+    if *last_sharpen != Some(target) || skins.is_changed() || hairs.is_changed() || garments.is_changed() {
+        *last_sharpen = Some(target);
+        for (_, mat) in skins.iter_mut() {
+            mat.extension.sharpen = target;
+        }
+        for (_, mat) in hairs.iter_mut() {
+            mat.extension.sharpen = target;
+        }
+        for (_, mat) in garments.iter_mut() {
+            mat.extension.sharpen = target;
+        }
+    }
+
+    let upscale_active = (in_closeup && game.menu.subtitle.character_upscale_2x)
+        || std::env::var_os("OPENHERO_CHAR_UPSCALE").is_some_and(|v| v == "1");
+    if let Some(pairs) = pairs.as_deref_mut()
+        && (*last_upscale != Some(upscale_active) || skins.is_changed() || hairs.is_changed() || garments.is_changed())
+    {
+        if upscale_active {
+            let mut ensure_2x = |h1: &Handle<Image>| -> Option<Handle<Image>> {
+                if let Some(cached) = upscaled_cache.get(&h1.id()) {
+                    return Some(cached.clone());
+                }
+                let src = images.get(h1)?;
+                let up = viewer::materials::upscale_image_2x(src)?;
+                let h2 = images.add(up);
+                upscaled_cache.insert(h1.id(), h2.clone());
+                Some(h2)
+            };
+            for pair in &mut pairs.0 {
+                if pair.base_2x.is_none()
+                    && let Some(h1) = &pair.base_1x
+                {
+                    pair.base_2x = ensure_2x(h1);
+                }
+                if pair.normal_2x.is_none()
+                    && let Some(n1) = &pair.normal_1x
+                {
+                    pair.normal_2x = ensure_2x(n1);
+                }
+            }
+        }
+        let changed_mode = *last_upscale != Some(upscale_active);
+        *last_upscale = Some(upscale_active);
+        let mut swapped = 0usize;
+        for pair in &pairs.0 {
+            for (_, mat) in standard.iter_mut() {
+                if swap_pair(mat, pair, upscale_active) {
+                    swapped += 1;
+                }
+            }
+            for (_, mat) in skins.iter_mut() {
+                if swap_pair(&mut mat.base, pair, upscale_active) {
+                    swapped += 1;
+                }
+            }
+            for (_, mat) in hairs.iter_mut() {
+                if swap_pair(&mut mat.base, pair, upscale_active) {
+                    swapped += 1;
+                }
+            }
+            for (_, mat) in garments.iter_mut() {
+                if swap_pair(&mut mat.base, pair, upscale_active) {
+                    swapped += 1;
+                }
+            }
+        }
+        if changed_mode && swapped > 0 {
+            println!(
+                "character 2x upscale: swapped {swapped} texture(s) to {}",
+                if upscale_active { "2x" } else { "1x" }
+            );
+        }
+    }
+}
 
 /// Tells the room lighting where to judge the room from this frame: the
 /// cutscene camera's eye during a conversation shot, the player's cutscene

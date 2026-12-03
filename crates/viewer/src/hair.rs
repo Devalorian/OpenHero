@@ -18,7 +18,7 @@ pub type HairMaterial = ExtendedMaterial<StandardMaterial, HairMaterialExt>;
 pub struct HairMaterialUniform {
     pub rim_width: f32,
     pub rim_strength: f32,
-    pub _pad0: f32,
+    pub sharpen: f32,
     pub _pad1: f32,
 }
 
@@ -27,7 +27,7 @@ pub struct HairMaterialUniform {
 pub struct HairMaterialExt {
     pub rim_width: f32,
     pub rim_strength: f32,
-    pub _pad0: f32,
+    pub sharpen: f32,
     pub _pad1: f32,
 }
 
@@ -36,7 +36,7 @@ impl From<&HairMaterialExt> for HairMaterialUniform {
         Self {
             rim_width: ext.rim_width,
             rim_strength: ext.rim_strength,
-            _pad0: 0.0,
+            sharpen: ext.sharpen,
             _pad1: 0.0,
         }
     }
@@ -94,7 +94,7 @@ fn upgrade_hair_materials(
                 extension: HairMaterialExt {
                     rim_width: hair.rim_width,
                     rim_strength: hair.rim_strength,
-                    _pad0: 0.0,
+                    sharpen: 0.0,
                     _pad1: 0.0,
                 },
             });

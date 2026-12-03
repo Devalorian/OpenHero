@@ -853,6 +853,11 @@ pub fn attach_outfit(
                     rim_width,
                     rim_strength,
                 });
+            } else if matches!(
+                piece.shader,
+                Some(viewer::materials::CharacterShader::Garment)
+            ) {
+                commands.entity(drawn).insert(viewer::garment::GarmentMesh);
             }
             if let Some((hilt, axis)) = piece.blade {
                 commands
@@ -1430,6 +1435,7 @@ pub fn dress_env_player(
         }
     }
     let mut library = viewer::materials::Library::with_budget(viewer::materials::TEXEL_BUDGET);
+    library.track_upscale = true;
     let mut active = None;
     if let Some(name) = &from_env
         && let Some(entity) = dress_player(
