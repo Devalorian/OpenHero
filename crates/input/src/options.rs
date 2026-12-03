@@ -971,6 +971,105 @@ impl Menu {
         true
     }
 
+    /// One row as the window draws it: the label on the left and the value
+    /// to its right, without the marks the text panel adds. [`Menu::lines`]
+    /// pads the label to 22 columns and wraps the value, so the two cannot
+    /// disagree about what a row says.
+    ///
+    /// # Panics
+    ///
+    /// Past the end of [`ROWS`], which only a bad cursor can be.
+    pub fn row_text(&self, row: usize, profiles: &[Profile]) -> (String, String) {
+        let on_off = |on: bool| if on { "on" } else { "off" };
+        match &ROWS[row] {
+            Row::Style => (
+                "Combat style".into(),
+                if self.action_style {
+                    "Action (opt-in)"
+                } else {
+                    "SWTOR (original)"
+                }
+                .into(),
+            ),
+            Row::PlayerModel => (
+                "Player model".into(),
+                self.players
+                    .get(self.player)
+                    .map_or("(none loaded)", String::as_str)
+                    .into(),
+            ),
+            Row::CharacterCreator => ("Character creator".into(), "Enter opens it".into()),
+            Row::SpawnEnemy => ("Spawn an enemy".into(), "Enter opens the list".into()),
+            Row::RemoveEnemies => ("Remove all enemies".into(), "Enter".into()),
+            Row::Loadout => ("Loadout".into(), self.gameplay.loadout_name().into()),
+            Row::Discipline => ("Discipline".into(), self.gameplay.discipline_label()),
+            Row::ClothPhysics => (
+                "Hair and cloth physics".into(),
+                on_off(self.gameplay.cloth_physics).into(),
+            ),
+            Row::GodMode => (
+                "God mode (player)".into(),
+                on_off(self.gameplay.god_mode).into(),
+            ),
+            Row::Autoplay => (
+                "Autoplay (player)".into(),
+                on_off(self.gameplay.autoplay).into(),
+            ),
+            Row::TestArea => ("Test area".into(), "Bounty Hunter ship (restart)".into()),
+            Row::MouseSpeed => (
+                "Mouse sensitivity".into(),
+                format!("{:.1}", profiles[KEYBOARD].mouse_speed),
+            ),
+            Row::StickSpeed => (
+                "Stick look speed".into(),
+                format!("{:.2}", profiles[PAD].look_speed),
+            ),
+            Row::DeadZone => (
+                "Stick dead zone".into(),
+                format!("{:.2}", profiles[PAD].dead_zone),
+            ),
+            Row::InvertY => (
+                "Invert look up/down".into(),
+                on_off(profiles[KEYBOARD].invert_y).into(),
+            ),
+            Row::SubtitlesAbove => (
+                "Subtitles".into(),
+                if self.subtitle.above {
+                    "above wheel"
+                } else {
+                    "bottom"
+                }
+                .into(),
+            ),
+            Row::SubtitleSize => (
+                "Subtitle size".into(),
+                format!("{:.1}x", self.subtitle.scale),
+            ),
+            Row::SubtitleBackground => (
+                "Subtitle background".into(),
+                format!("{:.0}%", self.subtitle.background * 100.0),
+            ),
+            Row::SpeakerColour => ("Speaker colour".into(), self.subtitle.speaker_name().into()),
+            Row::ConversationSharpen => (
+                "Conversation sharpen".into(),
+                on_off(self.subtitle.conversation_sharpen).into(),
+            ),
+            Row::CharacterUpscale2x => (
+                "Character 2x upscale".into(),
+                on_off(self.subtitle.character_upscale_2x).into(),
+            ),
+            Row::Bind(keys, pad, label) => (
+                label.to_string(),
+                format!(
+                    "keys: {:<22} pad: {}",
+                    bound(&profiles[KEYBOARD], *keys),
+                    bound(&profiles[PAD], *pad)
+                ),
+            ),
+            Row::Reset => ("Reset controls to defaults".into(), String::new()),
+        }
+    }
+
     /// The screen as text lines, the cursor marked.
     pub fn lines(&self, profiles: &[Profile]) -> Vec<String> {
         let mut out = vec![
@@ -980,108 +1079,14 @@ impl Menu {
         ];
         for (i, row) in ROWS.iter().enumerate() {
             let mark = if i == self.cursor { ">" } else { " " };
+            let (label, value) = self.row_text(i, profiles);
             let text = match row {
-                Row::Style => format!(
-                    "Combat style           < {} >",
-                    if self.action_style {
-                        "Action (opt-in)"
-                    } else {
-                        "SWTOR (original)"
-                    }
-                ),
-                Row::PlayerModel => format!(
-                    "Player model           < {} >",
-                    self.players
-                        .get(self.player)
-                        .map_or("(none loaded)", String::as_str)
-                ),
-                Row::CharacterCreator => "Character creator      (Enter opens it)".into(),
-                Row::SpawnEnemy => "Spawn an enemy         (Enter opens the list)".into(),
-                Row::RemoveEnemies => "Remove all enemies     (Enter)".into(),
-                Row::Loadout => format!(
-                    "Loadout                < {} >",
-                    self.gameplay.loadout_name()
-                ),
-                Row::Discipline => format!(
-                    "Discipline             < {} >",
-                    self.gameplay.discipline_label()
-                ),
-                Row::ClothPhysics => format!(
-                    "Hair and cloth physics < {} >",
-                    if self.gameplay.cloth_physics {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                ),
-                Row::GodMode => format!(
-                    "God mode (player)      < {} >",
-                    if self.gameplay.god_mode { "on" } else { "off" }
-                ),
-                Row::Autoplay => format!(
-                    "Autoplay (player)      < {} >",
-                    if self.gameplay.autoplay { "on" } else { "off" }
-                ),
-                Row::TestArea => "Test area              < Bounty Hunter ship (restart) >".into(),
-                Row::MouseSpeed => format!(
-                    "Mouse sensitivity      < {:.1} >",
-                    profiles[KEYBOARD].mouse_speed
-                ),
-                Row::StickSpeed => {
-                    format!("Stick look speed       < {:.2} >", profiles[PAD].look_speed)
+                Row::Reset => label,
+                Row::CharacterCreator | Row::SpawnEnemy | Row::RemoveEnemies => {
+                    format!("{label:<22} ({value})")
                 }
-                Row::DeadZone => {
-                    format!("Stick dead zone        < {:.2} >", profiles[PAD].dead_zone)
-                }
-                Row::InvertY => format!(
-                    "Invert look up/down    < {} >",
-                    if profiles[KEYBOARD].invert_y {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                ),
-                Row::SubtitlesAbove => format!(
-                    "Subtitles              < {} >",
-                    if self.subtitle.above {
-                        "above wheel"
-                    } else {
-                        "bottom"
-                    }
-                ),
-                Row::SubtitleSize => {
-                    format!("Subtitle size          < {:.1}x >", self.subtitle.scale)
-                }
-                Row::SubtitleBackground => format!(
-                    "Subtitle background    < {:.0}% >",
-                    self.subtitle.background * 100.0
-                ),
-                Row::SpeakerColour => format!(
-                    "Speaker colour         < {} >",
-                    self.subtitle.speaker_name()
-                ),
-                Row::ConversationSharpen => format!(
-                    "Conversation sharpen   < {} >",
-                    if self.subtitle.conversation_sharpen {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                ),
-                Row::CharacterUpscale2x => format!(
-                    "Character 2x upscale   < {} >",
-                    if self.subtitle.character_upscale_2x {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                ),
-                Row::Bind(keys, pad, label) => format!(
-                    "{label:<22} keys: {:<22} pad: {}",
-                    bound(&profiles[KEYBOARD], *keys),
-                    bound(&profiles[PAD], *pad)
-                ),
-                Row::Reset => "Reset controls to defaults".into(),
+                Row::Bind(..) => format!("{label:<22} {value}"),
+                _ => format!("{label:<22} < {value} >"),
             };
             out.push(format!("{mark} {text}"));
         }
@@ -1244,6 +1249,43 @@ mod tests {
         assert_eq!(menu.nav(Nav::Select, &mut p), Outcome::AutoplayChanged);
         assert!(menu.gameplay.autoplay);
         assert!(menu.dirty);
+    }
+
+    #[test]
+    fn every_row_shows_its_label_and_its_value() {
+        let profiles = profiles();
+        let mut changed = Menu {
+            action_style: true,
+            players: vec!["Doc".into()],
+            note: "God mode on.".into(),
+            awaiting: Some(0),
+            ..Menu::default()
+        };
+        changed.subtitle.above = false;
+        changed.subtitle.scale = 1.4;
+        changed.gameplay.cloth_physics = true;
+        for menu in [Menu::default(), changed] {
+            let lines = menu.lines(&profiles);
+            assert_eq!(
+                lines.len(),
+                2 + ROWS.len() + 2,
+                "a row per line, then the note"
+            );
+            for (i, row) in ROWS.iter().enumerate() {
+                let (label, value) = menu.row_text(i, &profiles);
+                let line = &lines[2 + i];
+                assert!(
+                    line.contains(&label),
+                    "{row:?}: {line:?} does not show the label {label:?}"
+                );
+                if !value.is_empty() {
+                    assert!(
+                        line.contains(&value),
+                        "{row:?}: {line:?} does not show the value {value:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

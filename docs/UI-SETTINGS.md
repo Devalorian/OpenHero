@@ -129,15 +129,17 @@ writes each row's `Text`, its tint and its page's visibility. Nothing is
 respawning per frame, and no row's rectangle is recomputed by hand — flex
 layout owns it.
 
-The label and the value want to be two `Text`s inside the row, not one:
+The label and the value are two `Text`s inside the row, not one, and the model
+already splits them:
 
 ```rust
-// input, new: beside `lines()`, which stays for the text panel and the tests.
-pub fn row_text(&self, i: usize, profiles: &[Profile]) -> (String, String);
+// input: one row's two halves, without the marks the text panel adds.
+pub fn row_text(&self, row: usize, profiles: &[Profile]) -> (String, String);
 ```
 
-`lines()` becomes the two halves joined with the columns it already pads to, so
-there is one formatter and the old output keeps its tests. Splitting the
+`lines()` is built on it — it pads the label to 22 columns and adds the `< >`
+and `(Enter …)` marks — so the panel and the window cannot disagree about what
+a row says, and a test checks both halves appear for every row. Splitting the
 formatted line in the viewer instead would be a guess about column widths.
 
 ## 5. Input
@@ -239,21 +241,21 @@ the last of them to move.
 
 ## 9. Build order
 
+The model step is in: `Menu::row_text` returns each row's two halves and
+`lines()` is built on it, with a test that both appear for every row.
+
 Steps 1 and 2 of [`docs/UI-PARTS.md`](UI-PARTS.md) §10 (the slice table, and
-one sliced image as `menu_frame`'s backdrop) come first, because this screen
+one sliced image as `menu_frame`'s backdrop) come next, because this screen
 needs them. Then:
 
-1. **`Menu::row_text`.** Split each row into a label and a value, keep `lines()`
-   on top of it, and add a test that the two agree (the old formatted line
-   contains both halves). No window, no art.
-2. **A plate per row, the cursor's tinted.** Check: one screenshot, then the
+1. **A plate per row, the cursor's tinted.** Check: one screenshot, then the
    same with the cursor moved twice.
-3. **Pages and the tab strip.** `Display::None` per page, `Nav::Up`/`Down` at a
+2. **Pages and the tab strip.** `Display::None` per page, `Nav::Up`/`Down` at a
    page's edge moving on. Check: four screenshots, one per page.
-4. **The mouse.** Rows as `Button`s, clicks to `nav`, `RelativeCursorPosition`
+3. **The mouse.** Rows as `Button`s, clicks to `nav`, `RelativeCursorPosition`
    for the wheel. Check: a click changes a value, a click on a binding row
    starts capture, and the key path still works afterwards.
-5. **The debug page.** The two environment variables as resources first, then
+4. **The debug page.** The two environment variables as resources first, then
    the command-queue rows, then one live readout. Check: `tor`-free, each row's
    effect visible in the log, and the readout changing without a hitch.
 
