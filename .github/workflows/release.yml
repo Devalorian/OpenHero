@@ -39,6 +39,7 @@ jobs:
         shell: bash
         run: |
           dir="openhero-${{ matrix.target }}"
+          mkdir -p "$dir"
           cp "target/release/openhero${{ matrix.exe }}" "target/release/tor${{ matrix.exe }}" "$dir/"
           # Every data file the binaries read at run time: the control
           # schemes and rotation template, and the demo presets
