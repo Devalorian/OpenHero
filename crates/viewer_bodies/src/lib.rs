@@ -1617,6 +1617,10 @@ pub fn body_type_set(
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             clip.name_bones(&names);
         }
+        // A clip made for longer bones keeps its turns and takes this
+        // skeleton's bone lengths (`swtor_world::retarget`).
+        let bones = viewer::model::match_bones(&skeleton, &clip);
+        swtor_world::retarget::fit_to(&mut clip, &skeleton, &bones);
         Ok(clip)
     };
     let idle_path = ["cc_stand_idle_1", "idle"]
@@ -2977,6 +2981,15 @@ pub fn load_animations(
                 );
             }
         }
+        let bones = viewer::model::match_bones(&skeleton, &clip);
+        let fit = swtor_world::retarget::fit_to(&mut clip, &skeleton, &bones);
+        if !fit.fits() {
+            println!(
+                "clips: {spec}: {} of {} bones were off this skeleton's lengths (ratio {:.2}), \
+                 so the clip keeps its turns and takes the skeleton's lengths",
+                fit.off, fit.driven, fit.length_ratio
+            );
+        }
         Ok::<_, String>(clip)
     };
     let idle = match load_clip(&idle_spec) {
@@ -3611,6 +3624,7 @@ pub fn load_gesture_clip(
             clip.name_bones(&refs);
         }
         let bone_map = viewer::model::match_bones(skeleton, &clip);
+        swtor_world::retarget::fit_to(&mut clip, skeleton, &bone_map);
         if bone_map.iter().any(Option::is_some) {
             loaded = Some((std::sync::Arc::new(clip), bone_map));
             break;

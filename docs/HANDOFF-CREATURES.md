@@ -84,70 +84,59 @@ Build them with
   therefore not the whole set of creature animations. Finding where the
   rest are named is the first step for non-humanoids.
 
-## Open problem 1: stretched NPCs in conversations
+## Fixed: stretched NPCs in conversations
 
-The user reported that Kira Carsen and Treek distort in conversations.
-Both are reproduced with the ship demo:
-`OPENHERO_DEMO_SHIP=1 OPENHERO_TALK_TO=kira_carsen` (or
-`treek_rep_updated`), with a screenshot at frame 500.
+The user reported that Kira Carsen and Treek distort in conversations. Both
+had the same cause, and both are fixed on the branch `stretch-fix`
+(3 December 2026).
 
-### Treek (cause found)
+### The cause
 
-Treek's look is body type `dwarf`, one part (`dwarf_ewok_a02.gr2`). The
-viewer plays the `npc/dwarf` clips on `spec/dwarf_skeleton.gr2`.
-`clip_fit_probe` shows that those clips do not fit that skeleton:
+Many clips in the install carry bone positions made for a bigger
+skeleton than the one they play on. The viewer used the clip's positions
+for every bone, so the body took on the clip's bone lengths.
 
-- the dwarf idle (`cc_stand_idle_1`) places the knees and ankles 34 cm from
-  where the skeleton has them, on bones only 2 to 3 cm long at rest;
-- it raises the root 70 cm, on a root whose rest offset is 5 cm.
+`clip_fit_probe <skeleton> --folder <animation folder>` measures a whole
+folder. On the 2026 install:
 
-The dwarf clips seem to carry human-sized bone positions. The game must
-use only their turns, with the skeleton's own bone lengths. The planned
-fix is to retarget a clip that does not fit its skeleton, once, when the
-clip is loaded:
+- In `npc/dwarf`, 3,877 of 4,317 clips do not fit the dwarf skeleton. Their
+  legs are 2.30 times the dwarf's, so they are human clips. 440 clips were
+  made for the dwarf, such as `mv_walk_forward`. The idle
+  `cc_stand_idle_1` is one of the human ones, which is why Treek stood on
+  stretched legs about twice his height.
+- In `humanoid/bfnnew`, 2,099 of 5,160 clips do not fit the bfn skeleton.
+  They are about 1.2 times longer in the shoulders and arms and 3% longer in
+  the legs, which looks like the male skeleton's lengths. Kira's
+  conversation gesture `dl_2hand_04` is one of them. Her neck and head sat
+  too high above her collar.
+- In `humanoid/bmnnew`, 5,956 of 5,990 clips fit.
 
-1. Check the fit when a clip is loaded: compare each driven bone's
-   position at time 0 with the skeleton's rest position. Humanoid clips on
-   their own skeleton are within about 1 cm, so they are left alone.
-2. For a clip that does not fit, keep its turns, but replace every bone's
-   position with the skeleton's rest position, except the root.
-3. Scale the root's movement by the skeleton's hip height over the clip's
-   hip height, measured once per folder from its idle.
+So the game must play a clip's turns on the skeleton's own bone lengths.
 
-The clips load in three places, and all three would need this:
-`ClipBank::clip` in `viewer_bodies/src/driven.rs`, `body_type_set` and
-`load_gesture_clip` in `viewer_bodies/src/lib.rs`.
+### The fix
 
-### Kira (cause not found yet)
+`swtor_world::retarget` measures a clip against its skeleton when the clip
+loads. A clip fits when no more than 20% of the bones it drives sit more
+than 2 cm from their rest offset. A clip that does not fit keeps its
+turns. Each bone goes to the skeleton's rest offset, and keeps its own
+movement through the clip, scaled down. The hip bone (`Root`) is scaled as a
+whole, so its height fits the skeleton and a crouch stays a crouch. The
+scale is the leg's length from the hip to `LeftAnkle` in the clip over the
+skeleton's. A skeleton without that chain uses the off bones' summed
+lengths instead.
 
-While Kira speaks in her own conversation, her head tilts back with the
-chin up and the jaw open, and her neck looks stretched. The following were
-measured and are not the cause:
+The viewer calls it in the four places it loads clips: `ClipBank::clip`
+in `viewer_bodies/src/driven.rs`, and `body_type_set`, `load_gesture_clip`
+and the player's preset clips in `viewer_bodies/src/lib.rs`.
 
-- Her body type is bfn. Her gestures (`dl_2hand_04`,
-  `cd_turn_180_normal_ccw_1`) come from `humanoid/bfnnew/` and fit her
-  skeleton within about 1 cm.
-- Her face keys (`bfn_base.fxa`, node 534) move each face bone by less
-  than 1 mm and turn none by more than 17 degrees from rest.
-- The conversation head turn (`head_look_angles`) is 0 for both her and
-  the player in that scene.
-- A gesture replaces the idle pose; it is not added on top of it.
+Checked with the ship demo at frame 500
+(`OPENHERO_DEMO_SHIP=1 OPENHERO_TALK_TO=treek_rep_updated` or
+`kira_carsen`), against the release build of 2 December. Treek stands at
+an Ewok's height and the camera frames his face. Kira's neck and head sit
+at their normal height. The user has not looked at it in a window yet.
 
-The next test was about to run: one capture with the face animation off
-and one with the gestures off, to see which of the two makes the stretch.
-That needs two temporary switches around `face_keys` and the gesture
-branch in the body pose system in `viewer_bodies/src/lib.rs`. The switches
-were taken out again before the merge.
-
-Two other leads are worth checking:
-
-- the head-look turn is applied in the clip's own space, which faces the
-  opposite way from the world, so an up or down tilt would come out
-  reversed (it is 0 in this scene, so it does not explain this case);
-- the player's preset still names bfn clips and the bfn skeleton
-  (`data/defaults.txt`, `data/demo/ship.txt`). A saved character of
-  another body type is dressed with its own set, as the log shows for the
-  user's bmn character, but the preset lines should name no body type.
+Still worth checking: whether any clip's own bone movement (not its rest
+lengths) was meant to stretch, such as a squash in a creature's attack.
 
 ## Open problem 2: non-humanoid NPCs and enemies
 

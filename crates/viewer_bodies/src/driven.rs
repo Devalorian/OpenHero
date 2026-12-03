@@ -102,6 +102,7 @@ impl ClipBank {
                 clip.name_bones(&refs);
             }
             let bones = viewer::model::match_bones(skeleton, &clip);
+            swtor_world::retarget::fit_to(&mut clip, skeleton, &bones);
             bones
                 .iter()
                 .any(Option::is_some)
