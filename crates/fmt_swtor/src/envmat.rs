@@ -40,7 +40,7 @@
 //! Yavin, 3 for Tatooine and 4 for Nar Shaddaa, which is that order, and
 //! its interiors read 0, which is the blank.
 
-use crate::mat::{MatError, read_xml};
+use crate::mat::{MatError, decode_text, read_xml};
 
 /// One surface's environment blend.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -61,7 +61,7 @@ pub struct Environment {
 impl Environment {
     /// Reads the file, whichever of the two encodings it uses.
     pub fn read(bytes: &[u8]) -> Result<Environment, MatError> {
-        Environment::parse(&decode(bytes)?)
+        Environment::parse(&decode_text(bytes)?)
     }
 
     /// Reads the document once it is text.
@@ -138,7 +138,7 @@ fn is_name_byte(b: u8) -> bool {
 
 /// A `.tex` path as written, turned into the install's own spelling: forward
 /// slashes, and under `/resources`.
-fn archive_path(written: &str) -> Option<String> {
+pub(crate) fn archive_path(written: &str) -> Option<String> {
     let slashed = written.trim().replace('\\', "/");
     let trimmed = slashed.trim_start_matches('/');
     if trimmed.is_empty() {
@@ -168,26 +168,6 @@ fn read_four(text: &str) -> Option<[String; 4]> {
         ]),
         _ => None,
     }
-}
-
-/// The bytes as text: UTF-16LE with a byte order mark, or UTF-8.
-fn decode(bytes: &[u8]) -> Result<String, MatError> {
-    if bytes.starts_with(&[0xff, 0xfe]) {
-        let body = &bytes[2..];
-        if !body.len().is_multiple_of(2) {
-            return Err(MatError("a UTF-16 file has an odd length".into()));
-        }
-        let units: Vec<u16> = body
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|unit| u16::from_le_bytes(*unit))
-            .collect();
-        return String::from_utf16(&units)
-            .map_err(|_| MatError("a UTF-16 file is not valid text".into()));
-    }
-    String::from_utf8(bytes.to_vec())
-        .map_err(|_| MatError("a file is neither UTF-16 nor UTF-8".into()))
 }
 
 /// The pixels of a blend map: the `.tex` sampler's name with `.dds`.

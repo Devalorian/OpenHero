@@ -36,6 +36,7 @@ use super::Error;
 
 pub const PINF_MAGIC: &[u8; 4] = b"PINF";
 pub const PBCK_MAGIC: &[u8; 4] = b"PBCK";
+pub const SDEF_MAGIC: &[u8; 4] = b"SDEF";
 
 /// `PINF`'s records start after this many bytes.
 const PINF_RECORDS_AT: usize = 12;
@@ -44,8 +45,10 @@ const RECORD_SIZE: usize = 10;
 /// The byte that starts every record.
 const RECORD_MARKER: u8 = 0xcf;
 
-/// `PBCK`'s names start after this many bytes.
+/// `PBCK` and `SDEF` headers are 11 bytes.
 const PBCK_NAMES_AT: usize = 11;
+const SDEF_RECORDS_AT: usize = 11;
+const SDEF_RECORD_SIZE: usize = 16;
 
 /// The kind of a standalone prototype file.
 pub const PROTOTYPE: u8 = 1;
@@ -118,6 +121,38 @@ pub fn bucket_path(name: &str) -> String {
 /// Where a prototype's own file sits. The name is the id in decimal.
 pub fn prototype_path(id: u64) -> String {
     format!("/resources/systemgenerated/prototypes/{id}.node")
+}
+
+/// One script definition record from `SDEF`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptDef {
+    pub script_id: u64,
+    pub hash: u32,
+    pub kind: u8,
+}
+
+/// Reads all 16-byte script definition records from `SDEF`.
+pub fn scripts(file: &[u8]) -> Result<Vec<ScriptDef>, Error> {
+    if file.get(..4) != Some(SDEF_MAGIC) {
+        return Err(Error::BadMagic("SDEF"));
+    }
+    let mut out = Vec::new();
+    let mut at = SDEF_RECORDS_AT;
+    while at + SDEF_RECORD_SIZE <= file.len() {
+        let r = &file[at..at + SDEF_RECORD_SIZE];
+        if r[0] != RECORD_MARKER {
+            break;
+        }
+        let script_id = u64::from_be_bytes(r[1..9].try_into().unwrap());
+        let hash = u32::from_le_bytes(r[11..15].try_into().unwrap());
+        out.push(ScriptDef {
+            script_id,
+            hash,
+            kind: r[15],
+        });
+        at += SDEF_RECORD_SIZE;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

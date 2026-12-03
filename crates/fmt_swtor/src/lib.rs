@@ -21,27 +21,48 @@
 //! | `facefx` | FaceFX lip sync and face graphs | face bone poses, wrinkle weights |
 //! | `clo` | cloth files (`OLCB`): the particle bones a hair or skirt moves on | rest places, parents, strands |
 //! | `gfx` | Scaleform movies (`CFX`): the interface's widgets | movie names, stage, the pictures each draws |
+//! | `charspec` | character specifications (`! Character Specification for ...`) | model, anim library, cue list, speeds |
+//! | `fxspec` | particle and FX specifications (`.prt`, `.fxspec`) | dotted properties, nested specs |
+//! | `animsettings` | animation export settings (`[SETTINGS]`) | skeleton and part macros |
+//! | `tex` | texture sampler state (`<TextureObject>`) | wrap/clamp, filters, LOD bias, alpha |
+//! | `palette` | dye and palette definitions (`<Palette>`) | hue, saturation, brightness, specular |
+//! | `envmat` | environment blend materials (`<EnvironmentMaterial>`) | blend maps, crevice flag, blend params |
+//! | `fxnode` | effect node definitions (`<nodeWClasses>`) | classes, resources, attach bones |
+//! | `appearance_xml` | ability effect scripts XML (`<Appearance>`) | caster/target anims, clip bounds, FX |
+//! | `mapnotes` | area map notes (`<v><k>mapNotes</k>`) | positions, rotations, map tags |
+//! | `ui_xml` | UI control types and GUI profiles | control inheritance and layouts |
+//! | `scpt` | compiled HeroScript headers (`SCPT`) | script id, encryption flag, payload |
 
 // Readers written: no game data needed to build or test.
 pub mod aam;
 pub mod acb;
 pub mod amx;
+pub mod animsettings;
 pub mod appearance;
+pub mod appearance_xml;
 pub mod area;
+pub mod charspec;
 pub mod clo;
 pub mod cnv;
 pub mod dds;
 pub mod envmat;
 pub mod facefx;
+pub mod fxnode;
+pub mod fxspec;
 pub mod gfx;
 pub mod gom;
 pub mod gr2;
 pub mod hms;
 pub mod jba;
+pub mod mapnotes;
 pub mod mat;
 pub mod math;
 pub mod mph;
+pub mod palette;
 pub mod qst;
+pub mod scpt;
 pub mod stb;
 pub mod stg;
+pub mod tex;
+pub mod ui_xml;
 pub mod wwise;

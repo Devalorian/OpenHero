@@ -54,6 +54,27 @@ fn verdicts(b: &[u8]) -> Vec<&'static str> {
     if fmt_swtor::wwise::read_bank(b).is_ok() {
         got.push("wwise-bank");
     }
+    if fmt_swtor::wwise::read_wem(b).is_ok() {
+        got.push("wwise-wem");
+    }
+    if fmt_swtor::gfx::read(b).is_ok() {
+        got.push("gfx");
+    }
+    if fmt_swtor::scpt::read(b).is_ok() {
+        got.push("scpt");
+    }
+    if fmt_swtor::gom::pack::objects(b).is_ok() {
+        got.push("gom-pinf");
+    }
+    if fmt_swtor::gom::pack::buckets(b).is_ok() {
+        got.push("gom-pbck");
+    }
+    if fmt_swtor::gom::pack::scripts(b).is_ok() {
+        got.push("gom-sdef");
+    }
+    if fmt_swtor::gom::schema::read(b).is_ok() {
+        got.push("gom-schema");
+    }
     if fmt_swtor::amx::clips(b).is_ok() {
         got.push("amx");
     }
@@ -81,8 +102,41 @@ fn verdicts(b: &[u8]) -> Vec<&'static str> {
     if fmt_swtor::aam::is_action_table(b) {
         got.push("aam");
     }
+    if fmt_swtor::charspec::read(b).is_ok() {
+        got.push("charspec");
+    }
+    if fmt_swtor::fxspec::read(b).is_ok() {
+        got.push("fxspec");
+    }
+    if fmt_swtor::animsettings::read(b).is_ok() {
+        got.push("animsettings");
+    }
     if b.starts_with(b"\xff\xfe<\0") || b.starts_with(b"<\0") {
         got.push("text-utf16");
+        if fmt_swtor::envmat::Environment::read(b).is_ok() {
+            got.push("envmat");
+        }
+        if fmt_swtor::fxnode::read(b).is_ok() {
+            got.push("fxnode");
+        }
+        if fmt_swtor::appearance_xml::read(b).is_ok() {
+            got.push("appearance-xml");
+        }
+        if fmt_swtor::tex::read(b).is_ok() {
+            got.push("tex");
+        }
+        if fmt_swtor::palette::read(b).is_ok() {
+            got.push("palette");
+        }
+        if fmt_swtor::mapnotes::read(b).is_ok() {
+            got.push("mapnotes");
+        }
+        if fmt_swtor::ui_xml::read_control_type(b).is_ok() {
+            got.push("ui-control");
+        }
+        if fmt_swtor::ui_xml::read_gui_profile(b).is_ok() {
+            got.push("ui-profile");
+        }
     } else if (b.starts_with(b"\xef\xbb\xbf") || b.starts_with(b"<"))
         && std::str::from_utf8(b).is_ok()
     {
@@ -91,6 +145,24 @@ fn verdicts(b: &[u8]) -> Vec<&'static str> {
             && fmt_swtor::mat::read_xml(text).is_ok()
         {
             got.push("mat");
+        }
+        if fmt_swtor::tex::read(b).is_ok() {
+            got.push("tex");
+        }
+        if fmt_swtor::palette::read(b).is_ok() {
+            got.push("palette");
+        }
+        if fmt_swtor::envmat::Environment::read(b).is_ok() {
+            got.push("envmat");
+        }
+        if fmt_swtor::mapnotes::read(b).is_ok() {
+            got.push("mapnotes");
+        }
+        if fmt_swtor::ui_xml::read_control_type(b).is_ok() {
+            got.push("ui-control");
+        }
+        if fmt_swtor::ui_xml::read_gui_profile(b).is_ok() {
+            got.push("ui-profile");
         }
     }
     got

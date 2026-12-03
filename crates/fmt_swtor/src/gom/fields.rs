@@ -94,6 +94,7 @@ impl R<'_> {
             0..=0xbf => return Ok((false, lead as u64)),
             0xc0..=0xc7 => (true, (lead - 0xbf) as usize),
             0xc8..=0xcf => (false, (lead - 0xc7) as usize),
+            0xd0 => return Ok((false, 0)),
             _ => {
                 return Err(Error::Value {
                     at,
@@ -161,7 +162,7 @@ impl R<'_> {
                 }
                 Value::Map(entries)
             }
-            9 => {
+            9 | 0x18 => {
                 let _marker = self.byte()?;
                 Value::Object(self.fields()?)
             }
@@ -171,7 +172,7 @@ impl R<'_> {
                 let x = |i: usize| f32::from_le_bytes(f[i..i + 4].try_into().unwrap());
                 Value::Vec3([x(0), x(4), x(8)])
             }
-            0x14 => Value::Time(self.signed()?),
+            0x14 | 0x15 => Value::Time(self.signed()?),
             other => {
                 return Err(Error::Value {
                     at: self.at - 1,
@@ -266,6 +267,13 @@ pub fn decode(stream: &[u8], data_at: usize, header_ids: usize) -> Result<Fields
     let mut ids = Vec::with_capacity(header_ids);
     for _ in 0..header_ids {
         ids.push(u64::from_le_bytes(r.take(8)?.try_into().unwrap()));
+    }
+    if r.at >= stream.len() {
+        return Ok(Fields {
+            header_ids: ids,
+            class: 0,
+            fields: Vec::new(),
+        });
     }
     let class = r.signed()?;
     let fields = r.fields()?;

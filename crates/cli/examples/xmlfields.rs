@@ -47,8 +47,8 @@ fn text(bytes: &[u8]) -> Option<String> {
 }
 
 fn looks_xml(head: &[u8]) -> bool {
-    // UTF-16 with a byte-order mark, or without one ("<" then a zero).
-    head.starts_with(&[0xff, 0xfe])
+    // UTF-16 with a byte-order mark ("<" then a zero), or without one.
+    head.starts_with(&[0xff, 0xfe, b'<', 0])
         || head.starts_with(&[b'<', 0])
         || head.starts_with(&[0xef, 0xbb, 0xbf, b'<'])
         || head.starts_with(b"<?xm")
