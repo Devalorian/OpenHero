@@ -6,7 +6,9 @@ what the reader returns. It also gives a percentage for each item and an
 overall figure.
 
 It is an interpretation of two surveys made on 2026-12-03 and checked
-against the code at `f414184`. The surveys are `docs/census/fields-report.txt`
+against the code at `f3e3a98`, on the `data-implementation` branch. That
+branch reads each texture's sampler state, which the first survey found
+missing. The surveys are `docs/census/fields-report.txt`
 and `docs/census/xml-report.txt`, with the per-kind field lists in
 `docs/census/fields-by-kind.txt`. The whole-file census is
 `docs/DATA-UNKNOWNS.md`.
@@ -79,11 +81,12 @@ the UTF-16 XML group.
 | 997 | game object buckets | `gom::bucket` | used for every record outside conversations | 100 |
 | 849 | Wwise banks | `wwise` | used for sound effects and music | 100 |
 | 5 | GUI profiles | `flash_hud::parse_profile` | used by the Flash HUD | 100 |
-| 43,360 | XML, UTF-16 | `appearance_xml`, `ui_xml`, `envmat`, `fxnode` | not used; effect scripts arrive through GOM `epp` | 50 |
-| 37,190 | particle and character specifications | `fxspec`, `charspec` | not used; no particle is drawn and no spec is read | 50 |
+| 43,360 | XML, UTF-16 | `appearance_xml`, `ui_xml`, `fxnode` | not used; effect scripts arrive through GOM `epp`, and `envmat` only through `tor` reports | 50 |
+| 36,833 | particle specifications (`.prt`, `.fxspec`) | `fxspec` | not used; effect sounds are found by scanning the text | 50 |
+| 357 | character specifications | `charspec` | used for each body type's animation folder | 100 |
 | 22,595 | effect node definitions (`nodeWClasses`) | `fxnode` | not used | 50 |
-| 5,930 | texture sampler state (`.tex`) | `tex` | not used; every texture samples the same way | 50 |
-| 646 | palette definitions | `palette` | not used; dyes derive their own numbers | 50 |
+| 5,930 | texture sampler state (`.tex`) | `tex` | used for each diffuse's sampler | 100 |
+| 646 | palette definitions | `palette` | used for each garment dye's numbers | 100 |
 | 2,404 | RIFF streams (Wwise Vorbis) | `swtor_prep::read_wem` | not used; the viewer has no music playback | 50 |
 | 359 | animation export settings | `animsettings` | not used | 50 |
 | 269 | map notes | `mapnotes` | not used; there is no map | 50 |
@@ -93,9 +96,12 @@ the UTF-16 XML group.
 | ~50 | client indexes and one-offs | none | not used | 25 |
 
 The engine-level loaders for the spare families are all in
-`crates/swtor_world/src/extras.rs`. That file has no callers. Every
-function in it is dead code today, so a reader existing in `fmt_swtor` and
-a loader existing in `swtor_world` still means nothing reaches the viewer.
+`crates/swtor_world/src/extras.rs`. That file still has no callers, and
+every function in it is dead code today. Where the engine does read one of
+those families, it takes a second path: `Library::sampler` reads a
+texture's `.tex`, `appearance::dye_palette` reads a garment dye's
+`<Palette>`, and `library_clip` reads a body's clip library. So a format
+can be wired while its own loader in `extras.rs` stays dead.
 
 A format can also be used without its `fmt_swtor` reader. The Flash HUD
 parses the real GUI profile with its own function, and `sfx.rs` scans
@@ -241,25 +247,21 @@ items. The XML form is read by `appearance_xml` and used by nothing.
 
 ## What to wire next
 
-1. **Character specifications.** `charspec` already reads the model,
-   animation library, cue list, body type and four movement speeds. Wiring
-   it into body resolution closes the droid and creature gap from the data
-   side instead of from a folder scan.
-2. **Items and item appearances.** `itm` and `ipp` are the largest unread
+Character specifications, sampler state and dye palettes are wired. What
+is left:
+
+1. **Items and item appearances.** `itm` and `ipp` are the largest unread
    kinds and they block equipment, loot, stats and gear looks. The GOM
    decoder already takes both, so this is a field map and a stat model.
-3. **Conditions.** Twenty thousand `cnd` objects gate conversation choices
+2. **Conditions.** Twenty thousand `cnd` objects gate conversation choices
    and quests. Without them a conversation looks right and branches wrong.
-4. **Sampler state and palette definitions.** `tex` says which textures
-   clamp, what bias they need and whether they carry alpha. `palette`
-   carries the numbers the dye shader wants instead of the mean-colour
-   approximation.
-5. **Environment materials.** Fifty-one files, already read, and they are
-   the missing second layer over floors and walls.
-6. **Particles.** `fxspec` and `fxnode` are read and 1.79 GB of effect graph
-   waits for a renderer. This is the largest visual gain left, and it needs
-   the `.prt` path data as well as the XML.
-7. **Phases, the rest of `qst`, achievements and the codex.** These unlock
+3. **Environment materials as a drawn layer.** Fifty-one files describe the
+   second layer over floors and walls. The `tor` command reads them and the
+   viewer draws neither layer.
+4. **Particles.** `fxnode` is read and 1.79 GB of effect graph waits for a
+   renderer. This is the largest visual gain left, and it needs the `.prt`
+   path data as well as the XML.
+5. **Phases, the rest of `qst`, achievements and the codex.** These unlock
    area phasing, a journal, achievements and codex entries, in that order.
 
 Housekeeping: `crates/swtor_world/src/extras.rs` should gain its first
