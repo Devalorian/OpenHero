@@ -95,7 +95,7 @@ use sim::{Defence, Event, Refusal, World};
 mod creator;
 mod spawner;
 use swtor_prep::combat::Refused;
-use swtor_world::occlusion::{Box3, Occluder, Occlusion, Sight, View};
+use swtor_world::occlusion::{Box3, Occluder, Occlusion, PropBudget, Sight, View};
 use viewer::options::{KEYBOARD, Menu, Nav, Outcome, PAD, SubtitleStyle, bound};
 use viewer::*;
 use viewer_bodies::driven;
@@ -2506,6 +2506,11 @@ fn show_area(
             let parts = viewer::model::placed_parts(&install, &placed);
             let (total, mut solids) = (parts.len(), 0);
             let occlusion = viewer::occlusion_enabled();
+            let draw_distance = viewer::draw_distance();
+            let prop_budget = viewer::prop_budget();
+            let decode_budget = viewer::decode_budget();
+            let manage_props = occlusion || draw_distance > 0.0 || prop_budget > 0;
+            let defer_materials = occlusion || (manage_props && total > 2000);
             let mut handles: std::collections::HashMap<
                 *const fmt_swtor::gr2::Model,
                 Vec<Handle<Mesh>>,
@@ -2553,9 +2558,8 @@ fn show_area(
                 let transform = Transform::from_translation(Vec3::from(placement.position))
                     .with_rotation(viewer::model::placement_rotation(placement.rotation))
                     .with_scale(Vec3::from(placement.scale));
-                if !occlusion {
-                    // The pass off: drawn and decoded as the area is built,
-                    // exactly as it was before the pass existed.
+                if !manage_props {
+                    // Culling and occlusion both off: draw and decode everything up front.
                     let material = part
                         .material
                         .as_deref()
@@ -2568,16 +2572,24 @@ fn show_area(
                     ));
                     continue;
                 }
+                let material = if defer_materials {
+                    grey.clone()
+                } else {
+                    part.material
+                        .as_deref()
+                        .and_then(|name| library.named(&install, name, &mut materials, &mut images))
+                        .unwrap_or_else(|| grey.clone())
+                };
                 let mut spawned = commands.spawn((
                     Mesh3d(hs[part.index].clone()),
-                    MeshMaterial3d(grey.clone()),
+                    MeshMaterial3d(material),
                     transform,
                     AreaProp {
                         bounds: part.bounds,
                         occluder: part.occluder,
                     },
                 ));
-                if let Some(name) = &part.material {
+                if defer_materials && let Some(name) = &part.material {
                     spawned.insert(Reveal(name.clone()));
                 }
             }
@@ -2977,6 +2989,9 @@ fn show_area(
                 library,
                 reported: 0,
                 enabled: occlusion,
+                draw_distance,
+                prop_budget,
+                decode_budget,
                 counts: (0, 0, 0),
                 cost: viewer::PassCost::default(),
                 last_report: std::time::Instant::now(),
@@ -3007,54 +3022,77 @@ fn occlude(
     mut images: ResMut<Assets<Image>>,
     camera: Query<(&Transform, &Projection), With<MainCamera>>,
     mut props: Query<(Entity, &AreaProp, &mut Visibility, Option<&Reveal>)>,
+    mut keep: Local<Vec<bool>>,
 ) {
     let started = std::time::Instant::now();
     let (Ok((transform, projection)), Some(area)) = (camera.single(), area.as_mut()) else {
         return;
     };
-    if !area.enabled {
+    if !area.enabled && area.draw_distance <= 0.0 && area.prop_budget == 0 {
         return;
     }
     let Projection::Perspective(perspective) = projection else {
         return;
     };
+    let eye = transform.translation.to_array();
     let rotation = transform.rotation;
     let view = View {
-        eye: transform.translation.to_array(),
+        eye,
         right: (rotation * Vec3::X).to_array(),
         up: (rotation * Vec3::Y).to_array(),
         forward: (rotation * Vec3::NEG_Z).to_array(),
         fov_y: perspective.fov.to_degrees(),
         aspect: perspective.aspect_ratio,
     };
-    let mut grid = Occlusion::new(view, swtor_world::occlusion::COLUMNS);
-    // Only a prop covering a good part of the frame can hide anything worth
-    // the work, and only the biggest of those are rastered. `tor occlusion`
-    // chooses with the same function, so it names the same structures.
-    let boxes: Vec<(Box3, Option<Occluder>)> = props
-        .iter()
-        .map(|(_, prop, _, _)| (prop.bounds, prop.occluder))
-        .collect();
-    for at in swtor_world::occlusion::occluders_in_frame(&view, &boxes) {
-        if let Some(occluder) = boxes[at].1 {
-            grid.add(&occluder);
-        }
+    let boxes: Vec<Box3> = props.iter().map(|(_, prop, _, _)| prop.bounds).collect();
+    PropBudget {
+        draw_distance: area.draw_distance,
+        max_visible: area.prop_budget,
     }
+    .select(eye, &boxes, &mut keep);
+
+    let mut grid = area.enabled.then(|| {
+        let mut g = Occlusion::new(view, swtor_world::occlusion::COLUMNS);
+        // Only a prop covering a good part of the frame can hide anything worth
+        // the work, and only the biggest of those are rastered. `tor occlusion`
+        // chooses with the same function, so it names the same structures.
+        let occluder_boxes: Vec<(Box3, Option<Occluder>)> = props
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keep[*i])
+            .map(|(_, (_, prop, _, _))| (prop.bounds, prop.occluder))
+            .collect();
+        for at in swtor_world::occlusion::occluders_in_frame(&view, &occluder_boxes) {
+            if let Some(occluder) = occluder_boxes[at].1 {
+                g.add(&occluder);
+            }
+        }
+        g
+    });
+
     let AreaMaterials {
         install,
         library,
         reported,
+        enabled,
+        decode_budget,
         counts,
         cost,
         last_report,
         ..
     } = &mut **area;
-    let mut decoded = false;
-    let mut decoding = std::time::Duration::ZERO;
-    let mut decoded_maps = 0;
+    let mut to_reveal: Vec<(Entity, f32, String)> = Vec::new();
     let (mut hidden, mut in_view, mut away) = (0, 0, 0);
-    for (entity, prop, mut visibility, reveal) in &mut props {
-        match grid.sight(&prop.bounds) {
+    for (idx, (entity, prop, mut visibility, reveal)) in props.iter_mut().enumerate() {
+        if !keep[idx] {
+            hidden += 1;
+            *visibility = Visibility::Hidden;
+            continue;
+        }
+        let sight = grid
+            .as_mut()
+            .map_or(Sight::Visible, |g| g.sight(&prop.bounds));
+        match sight {
             Sight::Hidden => {
                 hidden += 1;
                 *visibility = Visibility::Hidden;
@@ -3063,19 +3101,7 @@ fn occlude(
                 in_view += 1;
                 *visibility = Visibility::Inherited;
                 if let Some(Reveal(name)) = reveal {
-                    // What the look costs and what it decoded, so a hitch at
-                    // a room's first sight has a figure in the log.
-                    let before = library.textures_read();
-                    let look = std::time::Instant::now();
-                    if let Some(material) =
-                        library.named(install, name, &mut materials, &mut images)
-                    {
-                        commands.entity(entity).insert(MeshMaterial3d(material));
-                    }
-                    decoding += look.elapsed();
-                    decoded_maps += library.textures_read() - before;
-                    commands.entity(entity).remove::<Reveal>();
-                    decoded = true;
+                    to_reveal.push((entity, prop.bounds.distance_sq(eye), name.clone()));
                 }
             }
             Sight::OutOfFrame => {
@@ -3084,31 +3110,52 @@ fn occlude(
             }
         }
     }
+    if *decode_budget > 0 && to_reveal.len() > *decode_budget {
+        to_reveal.select_nth_unstable_by(*decode_budget - 1, |a, b| a.1.total_cmp(&b.1));
+        to_reveal.truncate(*decode_budget);
+    }
+    let mut decoded = false;
+    let mut decoding = std::time::Duration::ZERO;
+    let mut decoded_maps = 0;
+    for (entity, _, name) in to_reveal {
+        let before = library.textures_read();
+        let look = std::time::Instant::now();
+        if let Some(material) = library.named(install, &name, &mut materials, &mut images) {
+            commands.entity(entity).insert(MeshMaterial3d(material));
+        }
+        decoding += look.elapsed();
+        decoded_maps += library.textures_read() - before;
+        commands.entity(entity).remove::<Reveal>();
+        decoded = true;
+    }
     if decoded && library.textures_read() != *reported {
         *reported = library.textures_read();
         log_line(&mut game, "materials: ", library.report());
     }
-    // Everything the frame took but the decoding is the pass itself.
-    let pass = started.elapsed().saturating_sub(decoding);
-    cost.sample(pass.as_secs_f32() * 1000.0);
-    if decoded_maps > 0 {
-        cost.decoded(decoded_maps, decoding.as_secs_f64() * 1000.0);
-    }
-    // The line is rewritten when the counts change, when a look decoded
-    // something, and twice a second besides, so the cost can be read while
-    // playing without a new string every frame.
-    let now = (hidden, in_view, away);
-    if now != *counts
-        || decoded_maps > 0
-        || started.duration_since(*last_report).as_secs_f32() >= 0.5
-    {
-        *counts = now;
-        *last_report = started;
-        log_line(
-            &mut game,
-            "occlusion: ",
-            cost.line(hidden, in_view, away, grid.occluders()),
-        );
+    if *enabled {
+        // Everything the frame took but the decoding is the pass itself.
+        let pass = started.elapsed().saturating_sub(decoding);
+        cost.sample(pass.as_secs_f32() * 1000.0);
+        if decoded_maps > 0 {
+            cost.decoded(decoded_maps, decoding.as_secs_f64() * 1000.0);
+        }
+        // The line is rewritten when the counts change, when a look decoded
+        // something, and twice a second besides, so the cost can be read while
+        // playing without a new string every frame.
+        let now = (hidden, in_view, away);
+        if now != *counts
+            || decoded_maps > 0
+            || started.duration_since(*last_report).as_secs_f32() >= 0.5
+        {
+            *counts = now;
+            *last_report = started;
+            let occluder_count = grid.as_ref().map_or(0, |g| g.occluders());
+            log_line(
+                &mut game,
+                "occlusion: ",
+                cost.line(hidden, in_view, away, occluder_count),
+            );
+        }
     }
 }
 

@@ -183,6 +183,61 @@ pub fn occlusion_enabled() -> bool {
     occlusion_on(std::env::var("OPENHERO_OCCLUSION").ok().as_deref())
 }
 
+/// Default maximum draw distance in metres for placed area props.
+pub const DEFAULT_DRAW_DISTANCE: f32 = 250.0;
+/// Default maximum number of placed props kept visible in one frame.
+pub const DEFAULT_PROP_BUDGET: usize = 4000;
+/// Default maximum number of deferred prop materials decoded per frame.
+pub const DEFAULT_DECODE_BUDGET: usize = 32;
+
+/// Parses `OPENHERO_DRAW_DISTANCE` (metres); `"0"`, `"off"`, or non-positive
+/// values disable distance culling.
+pub fn draw_distance_from(value: Option<&str>) -> f32 {
+    match value.map(str::trim) {
+        None | Some("") => DEFAULT_DRAW_DISTANCE,
+        Some(v) if v.eq_ignore_ascii_case("off") => 0.0,
+        Some(v) => v
+            .parse::<f32>()
+            .ok()
+            .filter(|d| d.is_finite())
+            .map(|d| d.max(0.0))
+            .unwrap_or(DEFAULT_DRAW_DISTANCE),
+    }
+}
+
+/// Draw distance in metres from `OPENHERO_DRAW_DISTANCE`.
+pub fn draw_distance() -> f32 {
+    draw_distance_from(std::env::var("OPENHERO_DRAW_DISTANCE").ok().as_deref())
+}
+
+fn parse_budget(value: Option<&str>, default: usize) -> usize {
+    match value.map(str::trim) {
+        None | Some("") => default,
+        Some(v) if v.eq_ignore_ascii_case("off") => 0,
+        Some(v) => v.parse::<usize>().unwrap_or(default),
+    }
+}
+
+/// Parses `OPENHERO_PROP_BUDGET`; `"0"` or `"off"` disables the cap.
+pub fn prop_budget_from(value: Option<&str>) -> usize {
+    parse_budget(value, DEFAULT_PROP_BUDGET)
+}
+
+/// Maximum visible props per frame from `OPENHERO_PROP_BUDGET`.
+pub fn prop_budget() -> usize {
+    prop_budget_from(std::env::var("OPENHERO_PROP_BUDGET").ok().as_deref())
+}
+
+/// Parses `OPENHERO_DECODE_BUDGET`; `"0"` or `"off"` disables the per-frame cap.
+pub fn decode_budget_from(value: Option<&str>) -> usize {
+    parse_budget(value, DEFAULT_DECODE_BUDGET)
+}
+
+/// Maximum deferred prop materials decoded per frame from `OPENHERO_DECODE_BUDGET`.
+pub fn decode_budget() -> usize {
+    decode_budget_from(std::env::var("OPENHERO_DECODE_BUDGET").ok().as_deref())
+}
+
 /// What the occlusion pass has cost this run, for its log line: what the
 /// pass itself takes each frame, and what decoding a prop's maps takes when
 /// the frame first comes to see it.
@@ -366,5 +421,19 @@ mod tests {
             line.contains("15 maps decoded in 2 looks, 34.7 ms in all (last 4.3 ms)"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn draw_distance_and_budgets_parse_defaults_and_off() {
+        assert_eq!(draw_distance_from(None), DEFAULT_DRAW_DISTANCE);
+        assert_eq!(draw_distance_from(Some("off")), 0.0);
+        assert_eq!(draw_distance_from(Some("0")), 0.0);
+        assert_eq!(draw_distance_from(Some("180")), 180.0);
+        assert_eq!(prop_budget_from(None), DEFAULT_PROP_BUDGET);
+        assert_eq!(prop_budget_from(Some("off")), 0);
+        assert_eq!(prop_budget_from(Some("2500")), 2500);
+        assert_eq!(decode_budget_from(None), DEFAULT_DECODE_BUDGET);
+        assert_eq!(decode_budget_from(Some("0")), 0);
+        assert_eq!(decode_budget_from(Some("16")), 16);
     }
 }

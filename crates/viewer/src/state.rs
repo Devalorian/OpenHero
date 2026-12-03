@@ -259,6 +259,12 @@ pub struct AreaMaterials {
     pub reported: usize,
     /// Whether the occlusion pass runs: only `OPENHERO_OCCLUSION=1` turns it on.
     pub enabled: bool,
+    /// Maximum draw distance in metres for placed props (0 disables).
+    pub draw_distance: f32,
+    /// Maximum number of placed props kept visible in one frame (0 disables).
+    pub prop_budget: usize,
+    /// Maximum deferred prop materials decoded per frame (0 disables).
+    pub decode_budget: usize,
     /// What the pass last made of the frame — hidden, in view, off frame —
     /// so its log line is only rewritten when the count changes.
     pub counts: (usize, usize, usize),

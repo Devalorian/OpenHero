@@ -117,6 +117,18 @@ impl Box3 {
         (0..3).all(|i| p[i] >= self.min[i] && p[i] <= self.max[i])
     }
 
+    /// Squared distance in metres from `point` to the nearest point on or
+    /// inside the box (`0.0` when `point` is inside).
+    pub fn distance_sq(&self, point: [f32; 3]) -> f32 {
+        let mut sum = 0.0;
+        for i in 0..3 {
+            let clamped = point[i].clamp(self.min[i], self.max[i]);
+            let d = point[i] - clamped;
+            sum += d * d;
+        }
+        sum
+    }
+
     /// The eight corners, ordered by bit 0 for x, bit 1 for y, bit 2 for z.
     pub fn corners(&self) -> [[f32; 3]; 8] {
         let mut out = [[0.0; 3]; 8];
@@ -149,6 +161,47 @@ impl Box3 {
             (at + turn.rotate(p)).to_array()
         }))
         .unwrap_or(*local)
+    }
+}
+
+/// Distance and prop-count limits for an area's placed props.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PropBudget {
+    /// Maximum distance in metres from the camera to the nearest point of a
+    /// prop's bounding box. Zero or negative disables distance culling.
+    pub draw_distance: f32,
+    /// Maximum number of props kept visible in one frame. Zero disables the cap.
+    pub max_visible: usize,
+}
+
+impl PropBudget {
+    /// Marks which of `boxes` stay within `draw_distance` and `max_visible`,
+    /// keeping the closest props when `max_visible` is exceeded.
+    pub fn select(&self, eye: [f32; 3], boxes: &[Box3], keep: &mut Vec<bool>) {
+        keep.clear();
+        keep.resize(boxes.len(), false);
+        let max_dist_sq = if self.draw_distance > 0.0 {
+            Some(self.draw_distance * self.draw_distance)
+        } else {
+            None
+        };
+        let mut in_range: Vec<(usize, f32)> = Vec::new();
+        for (i, b) in boxes.iter().enumerate() {
+            let d2 = b.distance_sq(eye);
+            if max_dist_sq.is_some_and(|limit| d2 > limit) {
+                continue;
+            }
+            keep[i] = true;
+            if self.max_visible > 0 {
+                in_range.push((i, d2));
+            }
+        }
+        if self.max_visible > 0 && in_range.len() > self.max_visible {
+            in_range.select_nth_unstable_by(self.max_visible - 1, |a, b| a.1.total_cmp(&b.1));
+            for &(idx, _) in &in_range[self.max_visible..] {
+                keep[idx] = false;
+            }
+        }
     }
 }
 
@@ -958,5 +1011,38 @@ mod tests {
         assert!(hit.is_some_and(|t| (t - 4.0).abs() < 1e-4), "{hit:?}");
         assert_eq!(occluder.hit([0.0; 3], [0.0, 0.0, 1.0]), None);
         assert_eq!(occluder.hit([9.0; 3], [0.0, 0.0, -1.0]), None);
+    }
+
+    #[test]
+    fn box_distance_sq_is_zero_inside_and_nearest_point_outside() {
+        let b = Box3::new([-1.0, 0.0, -2.0], [3.0, 4.0, 2.0]);
+        assert_eq!(b.distance_sq([0.0, 2.0, 0.0]), 0.0);
+        assert_eq!(b.distance_sq([6.0, 2.0, 0.0]), 9.0);
+        assert_eq!(b.distance_sq([-4.0, 8.0, 2.0]), 9.0 + 16.0);
+    }
+
+    #[test]
+    fn prop_budget_culls_beyond_draw_distance_and_caps_closest() {
+        let boxes = [
+            boxed([0.0, 0.0, -10.0], [1.0; 3]),  // dist 9
+            boxed([0.0, 0.0, -50.0], [1.0; 3]),  // dist 49
+            boxed([0.0, 0.0, -20.0], [1.0; 3]),  // dist 19
+            boxed([0.0, 0.0, -120.0], [1.0; 3]), // dist 119 (beyond 100 m)
+        ];
+        let mut keep = Vec::new();
+        PropBudget {
+            draw_distance: 100.0,
+            max_visible: 2,
+        }
+        .select([0.0; 3], &boxes, &mut keep);
+        assert_eq!(keep, vec![true, false, true, false]);
+
+        // Disabling the cap keeps everything inside draw_distance.
+        PropBudget {
+            draw_distance: 100.0,
+            max_visible: 0,
+        }
+        .select([0.0; 3], &boxes, &mut keep);
+        assert_eq!(keep, vec![true, true, true, false]);
     }
 }
