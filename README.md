@@ -69,6 +69,15 @@ so the distance between the two rows is real work rather than a counting
 trick. Weighted by how much data each item carries, the same four rows give
 42%.
 
+The last pass of the audit read three more things from the install. Each
+texture's sampler state comes from the `.tex` file beside it, each garment
+dye's numbers come from its `<Palette>` file, and each body type's animation
+folder comes from its character specification. What is left is items and
+their appearances, the conditions that gate conversations and quests,
+environment materials drawn as a second layer, particles, and the phases,
+achievements and codex behind a journal. The report names each of those
+with its record kind and how many the install holds.
+
 ### Milestones
 
 The plan is fifteen vertical slices. Each one is a small piece of the real game
