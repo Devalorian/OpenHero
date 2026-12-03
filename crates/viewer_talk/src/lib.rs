@@ -769,9 +769,10 @@ pub fn film(
                 })
                 .map(|(e, _, _, _, _)| e),
             swtor_world::cutscene::ActorTarget::PrimaryNpc => primary,
-            // A group member the area does not place; there is nothing to
-            // move yet.
-            swtor_world::cutscene::ActorTarget::Party(_) => None,
+            // A group or companion member the area does not place; there is
+            // nothing to move yet.
+            swtor_world::cutscene::ActorTarget::Party(_)
+            | swtor_world::cutscene::ActorTarget::Companion(_) => None,
             swtor_world::cutscene::ActorTarget::CastNpc(fqn) => {
                 let norm = |s: &str| -> String {
                     s.chars()
@@ -1062,6 +1063,19 @@ pub fn film(
             }
             swtor_world::cutscene::CutsceneEvent::PlayMusic { cue } => {
                 music.pending_cue = Some(cue);
+            }
+            swtor_world::cutscene::CutsceneEvent::CameraShake {
+                preset,
+                intensity,
+                duration,
+            } => {
+                g.log.push(format!(
+                    "cutscene camera shake: {preset} ({intensity:.2}, {duration:.2} s)"
+                ));
+            }
+            swtor_world::cutscene::CutsceneEvent::HologramMode { target, enabled } => {
+                g.log
+                    .push(format!("cutscene hologram: {target:?} -> {enabled}"));
             }
         }
     }

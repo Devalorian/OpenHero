@@ -33,10 +33,13 @@ const HANDLED_ACTIONS: &[&str] = &[
     "Set Posture",
     "Snap To Posture",
     "Set Look At",
+    "Set Target",
     "Hide Actor",
     "Fade to Black",
     "Fade from Black",
     "Play Music",
+    "Play Camera Shake",
+    "Change Hologram Mode",
     "Move Camera To Mark",
     "Equip Weapon",
     "Hide Helmet",
@@ -46,7 +49,7 @@ const HANDLED_ACTIONS: &[&str] = &[
 const CAMERA_ACTIONS: &[&str] = &["Set Camera", "Move Camera", "Pan Camera", "Blend Camera"];
 
 /// The track condition kinds `Timeline::matches` understands.
-const HANDLED_CONDITIONS: &[&str] = &["Is Class", "Is Gender"];
+const HANDLED_CONDITIONS: &[&str] = &["Is Class", "Is Gender", "Is Faction", "Is Weapon Type"];
 
 /// The class predicate references `cnv::parse_classes` maps to a class name.
 const CLASS_REFS: &[(u64, &str)] = &[
@@ -393,6 +396,14 @@ fn raw_walk(fields: &[Field], report: &mut Report, c: &Conversation, name: &str)
                         *report.slots.entry("player 3".into()).or_default() += 1;
                     } else if a.actor == cnv::ACTOR_PLAYER_4 {
                         *report.slots.entry("player 4".into()).or_default() += 1;
+                    } else if a.actor == cnv::ACTOR_CC_1 {
+                        *report.slots.entry("cc 1".into()).or_default() += 1;
+                    } else if a.actor == cnv::ACTOR_CC_2 {
+                        *report.slots.entry("cc 2".into()).or_default() += 1;
+                    } else if a.actor == cnv::ACTOR_CC_3 {
+                        *report.slots.entry("cc 3".into()).or_default() += 1;
+                    } else if a.actor == cnv::ACTOR_CC_4 {
+                        *report.slots.entry("cc 4".into()).or_default() += 1;
                     } else if a.actor == cnv::ACTOR_SPEAKER {
                         *report.slots.entry("speaker".into()).or_default() += 1;
                     } else if a.actor == cnv::ACTOR_LISTENER {
