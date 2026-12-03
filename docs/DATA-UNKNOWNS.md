@@ -76,7 +76,8 @@ writing down so no one chases them again.
 
 ## No reader at all
 
-These 41,647 files are the whole of what no reader touches.
+These files are what no reader touched in the first census. The 448
+Scaleform movies below are now read, which leaves 41,199.
 
 ### Particle and character specifications (37,190 files, 52 MB)
 
@@ -155,18 +156,22 @@ The version pair says what family the file belongs to. `PINF`, `PBCK` and
 data containers rather than a stray. Guessing further than that is not
 useful until its coding is identified.
 
-### Compressed UI art (448 files, 12 MB)
+### Scaleform interface movies (448 files, 12 MB)
 
-`CFX` followed by a version byte, a 32-bit length, and a zlib stream. Four
-versions exist, which are 8, 9, 10 and 11. All 448 sit in
-`swtor_main_gfx_1.tor`. The decompressed payload begins with what looks
-like a scene description and then holds XMP metadata that names "Adobe
-Flash Professional CS5", with entry names such as `arena_generic_overlay`.
-So these are the interface's vector and Flash-derived art in SWTOR's own
-container, and they are not SWF, so Ruffle cannot load them as they are.
+This section was wrong in the first census, and these files are read. Each
+is `CFX` followed by a version byte, a 32-bit length, and a zlib stream.
+Four versions exist, which are 8, 9, 10 and 11. All 448 sit in
+`swtor_main_gfx_1.tor`, at `/resources/gfx/gfx_production/<name>.gfx`.
+They are Scaleform movies, which are SWF with ActionScript 2 and a few
+tags of Scaleform's own. Tag 1008 cuts a picture out of one of the 130
+texture sheets `bwa_uitexture_<n>.dds`.
+
+`fmt_swtor::gfx` reads a movie's pictures, regions and exported symbols.
+`flash_hud::convert` turns tag 1008 into plain bitmaps and drops the
+Scaleform-only tags, and Ruffle then plays the result as the Flash HUD.
 
 The same archive holds four plain `CWS` files, which are zlib-compressed
-SWF, and one `GFX` file. Those are the ones a Flash runtime can take.
+SWF, and one `GFX` file.
 
 ### Animation export settings (359 files, 101 KB)
 

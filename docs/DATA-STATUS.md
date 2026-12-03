@@ -93,7 +93,7 @@ the UTF-16 XML group.
 | 269 | map notes | `mapnotes` | not used; there is no map | 50 |
 | 52 | interface controls | `ui_xml` | not used | 50 |
 | 1,196 | SCPT | `scpt` | header only; the payload is unidentified | 25 |
-| 448 | compressed UI art (CFX) | none | not used; Ruffle cannot load it as it is | 0 |
+| 448 | Scaleform interface movies (CFX) | `gfx`, `flash_hud::convert` | used by the Flash HUD, converted to plain SWF with their texture regions cut out | 100 |
 | ~50 | client indexes and one-offs | none | not used | 25 |
 
 Terrain is not in the table because it is not a file family. A room
