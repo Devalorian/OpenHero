@@ -838,7 +838,12 @@ pub fn film(
                 &skeleton,
                 DIALOGUE_IDLE,
             ) {
-                body.cutscene_anim.set_posture(clip, bone_map, false);
+                body.cutscene_anim.set_posture(
+                    clip,
+                    bone_map,
+                    false,
+                    &swtor_world::cutscene::Playback::default(),
+                );
             }
         }
     }
@@ -889,7 +894,7 @@ pub fn film(
             swtor_world::cutscene::CutsceneEvent::PlayGesture {
                 target,
                 action,
-                start_time,
+                play,
                 looping,
                 queued,
             } => {
@@ -923,7 +928,26 @@ pub fn film(
                         );
                         println!("{msg}");
                         g.log.push(msg);
-                        let next = ActiveGesture::new(clip, bone_map, start_time.max(0.0), looping);
+                        // `OPENHERO_GESTURE_PLAYBACK=<parameters>` (written as an
+                        // action writes them, `speed=0.5;rotation=20;`) plays
+                        // every gesture that way, to test parameters the
+                        // conversations at hand do not use.
+                        let play = match std::env::var("OPENHERO_GESTURE_PLAYBACK") {
+                            Ok(params) => swtor_world::cutscene::Playback::of(
+                                &fmt_swtor::cnv::TimelineAction {
+                                    kind: "Play Animation".into(),
+                                    arg: action.clone(),
+                                    actor: 0,
+                                    params,
+                                    flag: None,
+                                },
+                            ),
+                            Err(_) => play,
+                        };
+                        println!(
+                            "cutscene playback: {who} {action}: {play:?}"
+                        );
+                        let next = ActiveGesture::new(clip, bone_map, 0.0, looping).with_playback(&play);
                         if queued {
                             body.cutscene_anim.enqueue(next);
                         } else {
@@ -936,6 +960,7 @@ pub fn film(
                 target,
                 posture,
                 snap,
+                play,
             } => {
                 let Some(area) = area.as_deref() else {
                     continue;
@@ -973,7 +998,7 @@ pub fn film(
                         );
                         println!("{msg}");
                         g.log.push(msg);
-                        body.cutscene_anim.set_posture(clip, bone_map, snap);
+                        body.cutscene_anim.set_posture(clip, bone_map, snap, &play);
                     }
                 }
             }

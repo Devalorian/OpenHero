@@ -556,6 +556,79 @@ pub fn posture_action(action: &str) -> Posture {
     }
 }
 
+/// How an animation or posture action plays its clip, from the action's
+/// parameters (`start=0.40;end=100.00;speed=0.8500;blendTime=0.00;`).
+///
+/// Across every conversation in the install, the parameters on these actions
+/// are `start` (80,000 actions), `blendTime` (54,000), `speed` (41,000),
+/// `end` (9,400), `rotation` (5,100), `freeze` (3,400) and `playBackwards`
+/// (880). `Snap To Posture` also has `overridePositionX`,
+/// `overridePositionZ` and `overrideRotationY` on 3 actions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Playback {
+    /// Seconds into the clip where it starts.
+    pub start: f32,
+    /// Seconds into the clip where it stops, when the action gives one. The
+    /// value is often past the clip's end (`end=100.00`), which means the
+    /// clip's own end.
+    pub end: Option<f32>,
+    /// How fast the clip plays: 1 is its own speed. Most actions slow their
+    /// gestures down, to 0.7 or 0.8.
+    pub speed: f32,
+    /// Seconds the clip takes to blend in, when the action gives more than
+    /// 0. Of the 54,000 actions with a `blendTime`, 48,000 give 0, so 0 is
+    /// taken to mean the usual blend.
+    pub blend: Option<f32>,
+    /// The actor holds the single frame at `start` and does not play on
+    /// (`freeze=true`). Death poses and a held Force push use it.
+    pub freeze: bool,
+    /// The clip plays backwards from `start` (`playBackwards=true`).
+    pub backwards: bool,
+    /// Degrees the actor turns from its mark while the action plays
+    /// (`rotation`, from -27 to 18 in practice). Positive turns to the
+    /// actor's left, as a positive yaw does.
+    pub rotation: f32,
+    /// Metres the actor moves from its mark, along its own right and its own
+    /// facing (`overridePositionX`, `overridePositionZ`).
+    pub offset: [f32; 2],
+}
+
+impl Default for Playback {
+    fn default() -> Self {
+        Playback {
+            start: 0.0,
+            end: None,
+            speed: 1.0,
+            blend: None,
+            freeze: false,
+            backwards: false,
+            rotation: 0.0,
+            offset: [0.0, 0.0],
+        }
+    }
+}
+
+impl Playback {
+    /// The playback an action's parameters ask for.
+    pub fn of(action: &fmt_swtor::cnv::TimelineAction) -> Self {
+        let speed = action.param_f32("speed").filter(|s| *s > 0.0).unwrap_or(1.0);
+        Playback {
+            start: action.param_f32("start").unwrap_or(0.0).max(0.0),
+            end: action.param_f32("end").filter(|e| *e > 0.0),
+            speed,
+            blend: action.param_f32("blendTime").filter(|b| *b > 0.0),
+            freeze: action.param_bool("freeze").unwrap_or(false),
+            backwards: action.param_bool("playBackwards").unwrap_or(false),
+            rotation: action.param_f32("rotation").unwrap_or(0.0)
+                + action.param_f32("overrideRotationY").unwrap_or(0.0),
+            offset: [
+                action.param_f32("overridePositionX").unwrap_or(0.0),
+                action.param_f32("overridePositionZ").unwrap_or(0.0),
+            ],
+        }
+    }
+}
+
 /// A weapon a `Equip Weapon` action asks the actor to hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Weapon {
@@ -610,7 +683,8 @@ pub enum CutsceneEvent {
     PlayGesture {
         target: ActorTarget,
         action: String,
-        start_time: f32,
+        /// How the clip plays: where it starts and stops, how fast, and so on.
+        play: Playback,
         looping: bool,
         queued: bool,
     },
@@ -619,6 +693,8 @@ pub enum CutsceneEvent {
         posture: Posture,
         /// `Snap To Posture` applies the pose without a crossfade.
         snap: bool,
+        /// How the posture's clip plays.
+        play: Playback,
     },
     EquipWeapon {
         target: ActorTarget,
@@ -1273,13 +1349,12 @@ impl Director {
             }
             "Play Animation" | "Queue Animation" => {
                 let target = self.resolve_target(action.actor);
-                let start_time = action.param_f32("start").unwrap_or(0.0);
                 let looping = action.flag.unwrap_or(false);
                 let queued = action.kind == "Queue Animation";
                 Some(CutsceneEvent::PlayGesture {
                     target,
                     action: action.arg.clone(),
-                    start_time,
+                    play: Playback::of(action),
                     looping,
                     queued,
                 })
@@ -1290,6 +1365,7 @@ impl Director {
                     target,
                     posture: posture_action(&action.arg),
                     snap: action.kind == "Snap To Posture",
+                    play: Playback::of(action),
                 })
             }
             "Equip Weapon" => {
@@ -1994,6 +2070,7 @@ mod tests {
                 target: ActorTarget::PrimaryNpc,
                 posture: Posture::Normal,
                 snap: false,
+                ..
             }
         )));
         assert!(events.iter().any(|e| matches!(
@@ -2002,8 +2079,36 @@ mod tests {
                 target: ActorTarget::Player,
                 posture: Posture::Clip(name),
                 snap: true,
+                ..
             } if name.as_str() == "po_kneel"
         )));
+    }
+
+    #[test]
+    fn an_animation_action_reads_every_playback_parameter() {
+        let action = |params: &str| fmt_swtor::cnv::TimelineAction {
+            kind: "Play Animation".into(),
+            arg: "_conversation._standing.body.dl_mourn_2".into(),
+            actor: 0,
+            params: params.into(),
+            flag: None,
+        };
+        let p = Playback::of(&action(
+            "start=3.75;end=100.00;speed=1.1000;blendTime=0.50;rotation=-15.00;playBackwards=true;freeze=true;",
+        ));
+        assert_eq!(p.start, 3.75);
+        assert_eq!(p.end, Some(100.0));
+        assert!((p.speed - 1.1).abs() < 1e-5);
+        assert_eq!(p.blend, Some(0.5));
+        assert_eq!(p.rotation, -15.0);
+        assert!(p.backwards && p.freeze);
+        // A zero blend means the usual blend, and no parameters mean the
+        // clip plays once from its start at its own speed.
+        assert_eq!(Playback::of(&action("blendTime=0.00;")).blend, None);
+        assert_eq!(Playback::of(&action("")), Playback::default());
+        let snap = Playback::of(&action("overridePositionX=0.015;overridePositionZ=0.02;overrideRotationY=-2;"));
+        assert_eq!(snap.offset, [0.015, 0.02]);
+        assert_eq!(snap.rotation, -2.0);
     }
 
     /// The install names its pans `Move Camera To Mark` and gives them a
