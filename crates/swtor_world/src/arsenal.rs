@@ -490,19 +490,23 @@ pub fn npc_kit(
     let mut out = Kit::default();
     let record = known::Npc::from_fields(npc);
     let rank = rank_of_toughness(record.toughness);
-    let (name, package) = match loadout::npc_package(source, npc) {
-        Ok(found) => found,
-        Err(error) => {
-            out.problems.push(error);
-            return (out, rank);
-        }
-    };
     let caster = Caster {
         attacker: Attacker::Rank(rank),
         level: practice.level,
         bonus_damage: 0.0,
     };
-    let (mut read, unread) = loadout::read_package(source, &package);
+    // An NPC with no ability package (a civilian, a creature) still fights
+    // with the generic NPC basic attack added below.
+    let (name, mut read, unread) = match loadout::npc_package(source, npc) {
+        Ok((name, package)) => {
+            let (read, unread) = loadout::read_package(source, &package);
+            (name, read, unread)
+        }
+        Err(error) => {
+            out.problems.push(error);
+            (String::new(), vec![], vec![])
+        }
+    };
     out.problems.extend(
         unread
             .into_iter()

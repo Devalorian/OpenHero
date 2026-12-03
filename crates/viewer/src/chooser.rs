@@ -138,14 +138,19 @@ impl Picker {
         )
     }
 
-    /// Keeps only the areas whose name holds the filter, ignoring case, and
-    /// puts the cursor back on the first one.
+    /// Keeps only the areas whose name holds every word of the filter, in
+    /// any order and ignoring case, and puts the cursor back on the first
+    /// one. "sith warrior" finds "Prison Sith Warrior".
     fn refilter(&mut self) {
         let needle = self.filter.to_lowercase();
+        let words: Vec<&str> = needle.split_whitespace().collect();
         self.rows = self
             .all
             .iter()
-            .filter(|area| area.name.to_lowercase().contains(&needle))
+            .filter(|area| {
+                let name = area.name.to_lowercase();
+                words.iter().all(|w| name.contains(w))
+            })
             .cloned()
             .collect();
         self.selected = 0;

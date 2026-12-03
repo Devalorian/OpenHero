@@ -6,6 +6,8 @@
 //! conversation is open. The volume and fade times come from
 //! `data/tuning/music.txt`, and `OPENHERO_MUSIC=0` turns music off.
 
+pub mod sfx;
+
 use bevy::audio::{AudioSink, AudioSinkPlayback};
 use bevy::prelude::*;
 use viewer::tune::Tunable;
@@ -23,7 +25,8 @@ impl Plugin for MusicPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MusicPlayer>()
             .configure_sets(Update, MusicSet.in_set(viewer::Stage::Audio))
-            .add_systems(Update, step_music.in_set(MusicSet));
+            .init_resource::<sfx::AbilitySounds>()
+            .add_systems(Update, (step_music, sfx::play_ability_sounds).in_set(MusicSet));
     }
 }
 

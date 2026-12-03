@@ -6145,6 +6145,7 @@ name = "swtor_world"
 version = "0.1.1"
 dependencies = [
  "fmt_swtor",
+ "memmap2",
  "miniz_oxide 0.9.1",
  "physics",
  "play",
@@ -6795,6 +6796,7 @@ name = "viewer_music"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "play",
  "swtor_world",
  "tuning",
  "viewer",

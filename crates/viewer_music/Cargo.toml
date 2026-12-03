@@ -9,5 +9,6 @@ publish.workspace = true
 [dependencies]
 bevy.workspace = true
 swtor_world.workspace = true
+play.workspace = true
 tuning.workspace = true
 viewer.workspace = true

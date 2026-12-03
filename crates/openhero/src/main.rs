@@ -93,6 +93,7 @@ use play::{AbilityId, Aim, EntityId, Intent};
 use sim::{Defence, Event, Refusal, World};
 
 mod creator;
+mod spawner;
 use swtor_prep::combat::Refused;
 use swtor_world::occlusion::{Box3, Occluder, Occlusion, Sight, View};
 use viewer::options::{KEYBOARD, Menu, Nav, Outcome, PAD, SubtitleStyle, bound};
@@ -271,11 +272,25 @@ fn main() {
     )
     .add_systems(
         Update,
-        (picker, read_input, click_target, creator::update, interact, aim)
+        (
+            picker,
+            spawner::keys,
+            read_input,
+            click_target,
+            creator::update,
+            interact,
+            aim,
+        )
             .chain()
             .in_set(Stage::Input),
     )
     .add_systems(Update, (sync, occlude).chain().in_set(Stage::World))
+    .add_systems(
+        Update,
+        (spawn_enemy, spawner::remove_enemies)
+            .in_set(Stage::World)
+            .before(sync),
+    )
     .add_systems(
         Update,
         swap_loadout
@@ -851,6 +866,7 @@ fn new_game(scripted: bool) -> Game {
         walking: false,
         steer_keys: Default::default(),
         picked_npc: None,
+        sound_cues: vec![],
         steered: false,
         turn_rate: 0.0,
         log,
@@ -930,6 +946,13 @@ struct Armory {
         (swtor_world::arsenal::Kit, swtor_prep::stats::NpcRank, i32),
     >,
     practice: swtor_world::arsenal::Practice,
+    /// What an enemy placed later needs for its kit and clips.
+    tables: swtor_world::combat::Tables,
+    keys: swtor_world::combat::Keys,
+    actions: Option<fmt_swtor::aam::ActionTable>,
+    /// The catalog with the ability names indexed, which the generic NPC
+    /// attacks are looked up by.
+    catalog: swtor_world::catalog::PrototypeCatalog,
 }
 
 /// A file from `data/combat`, found in the working folder or beside the
@@ -945,7 +968,11 @@ fn combat_setting(name: &str) -> Option<String> {
 /// the practice foes' records, then arms the player with the chosen loadout
 /// and each practice foe with its record's own abilities and health. With
 /// no install, the stand-in abilities stay.
-fn arm(mut commands: Commands, mut game: ResMut<Game>) {
+fn arm(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut audio: ResMut<Assets<AudioSource>>,
+) {
     let started = std::time::Instant::now();
     let Some(install) =
         tor_vfs::Install::find().and_then(|root| tor_vfs::Install::open(&root).ok())
@@ -1038,8 +1065,10 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
     }
     // Each ability's own clips, from its effect scripts.
     let mut clipped = 0;
+    let mut action_table = None;
     match swtor_world::actions::table(&install, swtor_world::actions::HUMANOID_ACTIONS) {
         Ok(table) => {
+            action_table = Some(table.clone());
             let kits = player
                 .iter()
                 .map(|((class, _), kit)| {
@@ -1078,10 +1107,45 @@ fn arm(mut commands: Commands, mut game: ResMut<Game>) {
             .log
             .push(format!("abilities: no action table: {error}")),
     }
+    // Each ability's sounds, from its effect scripts.
+    let sound_started = std::time::Instant::now();
+    match swtor_world::sfx::SoundBanks::load(&install.root) {
+        Ok(banks) => {
+            let mut sounds = viewer_music::sfx::AbilitySounds::default();
+            let kits = player.values().chain(foes.values().map(|(kit, _, _)| kit));
+            for kit in kits {
+                load_kit_sounds(&install, &source, &banks, &mut audio, &mut sounds, kit);
+            }
+            let voiced = sounds
+                .by_ability
+                .values()
+                .filter(|(u, h)| !u.is_empty() || !h.is_empty())
+                .count();
+            let line = format!(
+                "sounds: {voiced} abilities have sounds, {} sound files read in {:.1} s{}",
+                sounds.files.values().filter(|h| h.is_some()).count(),
+                sound_started.elapsed().as_secs_f32(),
+                if sounds.failed > 0 { format!(", {} could not be read", sounds.failed) } else { String::new() }
+            );
+            println!("{line}");
+            game.log.push(line);
+            commands.insert_resource(sounds);
+            commands.insert_resource(viewer_music::sfx::SfxBanks(banks));
+        }
+        Err(error) => game.log.push(format!("sounds: {error}")),
+    }
+    // Every enemy record, for the spawner's list.
+    commands.insert_resource(spawner::EnemyList {
+        records: spawner::enemy_records(&catalog),
+    });
     let armory = Armory {
         player,
         foes,
         practice,
+        tables,
+        keys,
+        actions: action_table,
+        catalog,
     };
     let loadout = game.menu.gameplay.loadout;
     let discipline = game.menu.gameplay.discipline_key();
@@ -1144,6 +1208,262 @@ fn ability_clips(
         }
     }
     out
+}
+
+/// Reads the sounds of every ability in `kit` that has none yet, turning
+/// each sound file into an audio asset once.
+fn load_kit_sounds(
+    install: &tor_vfs::Install,
+    source: &swtor_world::catalog::InstallSource,
+    banks: &swtor_world::sfx::SoundBanks,
+    audio: &mut Assets<AudioSource>,
+    sounds: &mut viewer_music::sfx::AbilitySounds,
+    kit: &swtor_world::arsenal::Kit,
+) {
+    for (def, name) in &kit.abilities {
+        if sounds.by_ability.contains_key(&def.id) {
+            continue;
+        }
+        let (used, hit) = ability_sounds(install, source.catalog, source, name, banks);
+        let mut to_handles = |sets: Vec<Vec<swtor_world::sfx::SoundRef>>| {
+            sets.into_iter()
+                .map(|set| {
+                    set.into_iter()
+                        .filter_map(|s| {
+                            if !sounds.files.contains_key(&s) {
+                                let handle = match banks.ogg(install, s) {
+                                    Ok(ogg) => Some(audio.add(AudioSource { bytes: ogg.into() })),
+                                    Err(_) => {
+                                        sounds.failed += 1;
+                                        None
+                                    }
+                                };
+                                sounds.files.insert(s, handle);
+                            }
+                            sounds.files[&s].clone()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let (used, hit) = (to_handles(used), to_handles(hit));
+        sounds.by_ability.insert(def.id, (used, hit));
+    }
+}
+
+/// Places the enemy the spawner asked for in front of the player: its kit
+/// from its record, its clips and sounds, and its look. An enemy that cannot
+/// be dressed (OpenHero dresses humanoids only so far) is not placed.
+#[allow(clippy::too_many_arguments)]
+fn spawn_enemy(
+    mut commands: Commands,
+    request: Option<Res<spawner::SpawnRequest>>,
+    mut game: ResMut<Game>,
+    armory: Option<Res<Armory>>,
+    area: Option<Res<AreaMaterials>>,
+    mut builder: Option<ResMut<TestBodyBuilder>>,
+    mut walk: Option<ResMut<Walk>>,
+    banks: Option<Res<viewer_music::sfx::SfxBanks>>,
+    mut sounds: ResMut<viewer_music::sfx::AbilitySounds>,
+    mut audio: ResMut<Assets<AudioSource>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let Some(request) = request else { return };
+    commands.remove_resource::<spawner::SpawnRequest>();
+    let record = request.0.clone();
+    let g = &mut *game;
+    let (Some(armory), Some(area), Some(builder), Some(walk)) =
+        (armory, area, builder.as_deref_mut(), walk.as_deref_mut())
+    else {
+        g.log
+            .push("spawner: enemies can be placed only once an area is loaded".into());
+        return;
+    };
+    let install = &area.install;
+    let source = swtor_world::catalog::InstallSource {
+        catalog: &armory.catalog,
+        install,
+    };
+    let fields = match armory.catalog.fields_by_name(install, &record) {
+        Ok(f) => f,
+        Err(e) => {
+            g.log.push(format!("spawner: {record}: {e}"));
+            return;
+        }
+    };
+    let (kit, rank) = swtor_world::arsenal::npc_kit(
+        &source,
+        &armory.tables,
+        &armory.keys,
+        &fields,
+        &armory.practice,
+    );
+    if kit.bar.is_empty() {
+        g.log.push(format!(
+            "spawner: {} has no ability OpenHero can play yet",
+            foe_label(&record)
+        ));
+        return;
+    }
+    let aggro = fmt_swtor::gom::known::Npc::from_fields(&fields)
+        .aggro_package
+        .as_deref()
+        .and_then(fmt_swtor::gom::known::aggro_radius_metres)
+        .unwrap_or(fmt_swtor::gom::known::STANDARD_AGGRO_RADIUS_METRES);
+    // Names, clips and sounds for its abilities.
+    let english = swtor_world::abilities::english_names(install, &kit.name_refs);
+    for (def, name) in &kit.abilities {
+        let label = english
+            .get(&def.id)
+            .cloned()
+            .unwrap_or_else(|| swtor_world::arsenal::display_name(name));
+        remember_name(def.id, label);
+    }
+    let weapons =
+        viewer::appearance::weapon_meshes_for_record(install, &builder.catalog, &fields, "bmf");
+    let weapon = match (&weapons.melee, &weapons.ranged) {
+        (Some(_), _) => "Saber",
+        (None, Some(path)) if path.contains("rifle") => "Rifle",
+        (None, Some(_)) => "Pistol",
+        (None, None) => "Saber",
+    };
+    if let Some(table) = &armory.actions {
+        for (def, name) in &kit.abilities {
+            let clips = ability_clips(install, &armory.catalog, &source, table, name, weapon);
+            if !clips.is_empty() {
+                viewer_bodies::driven::set_ability_clips(def.id, clips);
+            }
+        }
+    }
+    if let Some(banks) = &banks {
+        load_kit_sounds(install, &source, &banks.0, &mut audio, &mut sounds, &kit);
+    }
+    add_kit(&mut g.world, &kit);
+    // A walkable spot 4 to 12 metres from the player, or 5 metres ahead.
+    let feet = walk
+        .feet(&g.world)
+        .unwrap_or_else(|| g.world.unit(PLAYER).map_or(Vec3::ZERO, |u| to_bevy(u.position)));
+    let ahead = Vec3::new(-g.rig.yaw.sin(), 0.0, -g.rig.yaw.cos());
+    let at = walkable_spots(walk, feet)
+        .into_iter()
+        .map(|(at, _)| at)
+        .filter(|at| (4.0..=12.0).contains(&at.distance(feet)))
+        .max_by(|a, b| {
+            let score = |p: &Vec3| (*p - feet).normalize_or_zero().dot(ahead);
+            score(a).total_cmp(&score(b))
+        })
+        .unwrap_or(feet + ahead * 5.0);
+    let id = spawner::free_id(&g.world);
+    let sim_at = viewer::from_bevy(at).map(|x| x.round() as i32);
+    let health = armory.practice.health(rank);
+    let mut unit = sim::Unit::new(id, health, sim_at, true);
+    unit.speed = 12;
+    let mut brain = sim::ai::Brain::swtor(
+        sim_at,
+        kit.bar.clone(),
+        swtor_world::arsenal::reach(&kit),
+        (aggro * 100.0) as i32,
+        None,
+    );
+    brain.chances = kit.chances.clone();
+    brain.thresholds = kit.thresholds.clone();
+    unit.brain = Some(brain);
+    g.world.units.push(unit);
+    walk.foes.insert(
+        id,
+        FoeWalk {
+            motion: viewer::collision::Motion {
+                feet: bevy_to_area(at),
+                ..Default::default()
+            },
+            moving: false,
+        },
+    );
+    let dressed = match viewer::appearance::appearance_for_record(install, &builder.catalog, &record)
+    {
+        Ok(appearance) => dress_unit(
+            &mut commands,
+            g,
+            install,
+            &builder.catalog,
+            &mut builder.sets,
+            &mut builder.clip_names,
+            &mut builder.library,
+            &mut meshes,
+            &mut materials,
+            &mut images,
+            &record,
+            &appearance,
+            id,
+        ),
+        Err(_) => None,
+    };
+    if dressed.is_none() {
+        g.world.units.retain(|u| u.id != id);
+        walk.foes.remove(&id);
+        g.log.push(format!(
+            "spawner: {} could not be dressed (only humanoids can be shown so far)",
+            foe_label(&record)
+        ));
+        return;
+    }
+    g.foe_records.insert(id, record.clone());
+    g.foe_names.insert(id, foe_label(&record));
+    g.log.push(format!(
+        "spawned {} ({:?}, {} abilities)",
+        foe_label(&record),
+        rank,
+        kit.bar.len()
+    ));
+}
+
+/// An ability's sounds, as the sound banks name them: those played when it
+/// is used and those played when it hits (see `swtor_world::sfx`). Each
+/// inner list is one sound's random variants.
+fn ability_sounds(
+    install: &tor_vfs::Install,
+    catalog: &swtor_world::catalog::PrototypeCatalog,
+    source: &swtor_world::catalog::InstallSource,
+    name: &str,
+    banks: &swtor_world::sfx::SoundBanks,
+) -> (
+    Vec<Vec<swtor_world::sfx::SoundRef>>,
+    Vec<Vec<swtor_world::sfx::SoundRef>>,
+) {
+    let (mut used, mut hit) = (vec![], vec![]);
+    let Ok(fields) = catalog.fields_by_name(install, name) else {
+        return (used, hit);
+    };
+    // The ability's own scripts run on the caster when it is used. Its
+    // effects' scripts (Cryo Grenade's `target`) run when it lands, so their
+    // sounds play on the hit.
+    let own = fmt_swtor::gom::epp::ability_scripts(&fields.fields);
+    let scripts = swtor_world::abilities::Ability::from_record(name, &fields)
+        .with_effects(source)
+        .scripts;
+    let mut seen = std::collections::HashSet::new();
+    for script in scripts {
+        let Ok(fields) = catalog.fields_by_name(install, &script) else {
+            continue;
+        };
+        let landing = !own.contains(&script);
+        for fx in fmt_swtor::gom::epp::read(&fields.fields).effects {
+            let on_hit = landing || swtor_world::sfx::plays_on_hit(fx.trigger);
+            for event in swtor_world::sfx::effect_sounds(install, &fx) {
+                // The same event in two scripts (Force Leap's charged and
+                // uncharged copies) plays once.
+                if !seen.insert((event.to_ascii_lowercase(), on_hit)) {
+                    continue;
+                }
+                let sets = banks.event(&event);
+                if on_hit { hit.extend(sets) } else { used.extend(sets) }
+            }
+        }
+    }
+    (used, hit)
 }
 
 /// Clips for an action the table sends to an animation network (see
@@ -2237,8 +2557,13 @@ fn show_area(
                     }
                     (None, None) => ("near the arrival point".to_string(), arrival),
                 };
-                // `OPENHERO_FOES=0` keeps the area free of practice foes.
-                let placed = if std::env::var("OPENHERO_FOES").is_ok_and(|v| v == "0") {
+                // The area starts free of enemies; the options screen's
+                // spawner places them. `OPENHERO_PRACTICE_FOES=1` (or
+                // `OPENHERO_FOES_AT_START=1`) brings back the old practice
+                // foes for a quick test.
+                let practice = std::env::var("OPENHERO_PRACTICE_FOES").is_ok_and(|v| v == "1")
+                    || std::env::var("OPENHERO_FOES_AT_START").is_ok();
+                let placed = if !practice || std::env::var("OPENHERO_FOES").is_ok_and(|v| v == "0") {
                     game.world.units.retain(|u| !u.hostile);
                     vec![]
                 } else {
@@ -3641,6 +3966,14 @@ fn menu_input(
                 commands.insert_resource(creator::CreatorRequest);
                 return;
             }
+            Outcome::OpenSpawner => {
+                close_menu(g);
+                commands.insert_resource(spawner::OpenRequest);
+                return;
+            }
+            Outcome::RemoveEnemies => {
+                commands.insert_resource(spawner::RemoveRequest);
+            }
             // The cloth step reads the setting from the menu every frame.
             Outcome::ClothChanged => {}
             Outcome::GodModeChanged => {
@@ -4380,6 +4713,22 @@ fn step(
     }
     let now = g.world.now;
     driven::asks_from_events(&g.world.events, &mut asks);
+    for e in &g.world.events {
+        let cue = match *e {
+            Event::Used { by, ability, .. } => Some((by, ability, false)),
+            Event::Hit { on, ability, .. } => Some((on, ability, true)),
+            _ => None,
+        };
+        if let Some((who, ability, on_hit)) = cue
+            && let Some(u) = g.world.unit(who)
+        {
+            g.sound_cues.push(viewer::SoundCue {
+                ability,
+                on_hit,
+                at: u.position,
+            });
+        }
+    }
     for e in g.world.events.clone() {
         let line = match e {
             Event::Used { ability, .. } => format!("used {}", name_of(ability)),
@@ -5074,6 +5423,7 @@ fn hud(
     mut fonts: Query<(&hud::Part, &mut TextFont)>,
     mut reticle: Query<&mut Visibility, (With<Reticle>, Without<hud::Part>)>,
     creating: Option<Res<creator::CreatorScreen>>,
+    enemy_picker: Option<Res<spawner::EnemyPicker>>,
     #[cfg(feature = "flash_hud")] feed: Option<ResMut<flash::Feed>>,
 ) {
     let g = &*game;
@@ -5085,6 +5435,9 @@ fn hud(
         }
     }
     let mut model = build_hud(g, picker.as_deref());
+    if let Some(enemies) = enemy_picker.as_deref() {
+        model.picker = Some(spawner::pick_list(enemies));
+    }
     model.creator = creating.as_deref().map(creator::CreatorScreen::panel);
     hud::apply(
         &model,

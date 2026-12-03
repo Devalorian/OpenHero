@@ -118,6 +118,11 @@ crate::tunables! {
         /// How long music takes to fade from silent to full volume, in
         /// seconds.
         fade_seconds: f32 = 1.2,
+        /// Ability and weapon sound volume, from 0 (silent) to 1, for a
+        /// sound right beside the camera.
+        effects_volume: f32 = 0.7,
+        /// How far away, in metres, an ability's sound fades to silence.
+        effects_reach: f32 = 40.0,
     }
 }
 

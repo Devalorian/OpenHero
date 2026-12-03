@@ -130,9 +130,15 @@ fn tag_text(tag: [u8; 4]) -> String {
 /// A Wwise Vorbis `.wem` as standard Ogg Vorbis, checked as it is made.
 /// Tries the standard codebooks, then aoTuV's, and keeps the first output
 /// that validates.
+///
+/// The check also refuses a sound where more than a tenth of the samples
+/// in a packet sit at full scale. Loud impact sounds (lightsaber hits) are
+/// clipped that way on purpose, so output that decodes but fails only that
+/// test is kept when no codebook passes outright.
 pub fn to_ogg(wem: &[u8]) -> Result<Vec<u8>, String> {
     use ww2ogg::{CodebookLibrary, WwiseRiffVorbis};
     let mut last = String::from("no codebooks to try");
+    let mut clipped: Option<Vec<u8>> = None;
     for books in [
         CodebookLibrary::default_codebooks,
         CodebookLibrary::aotuv_codebooks,
@@ -143,10 +149,15 @@ pub fn to_ogg(wem: &[u8]) -> Result<Vec<u8>, String> {
             .and_then(|mut c| c.generate_ogg(&mut out));
         match made.and_then(|_| ww2ogg::validate(&out)) {
             Ok(_) => return Ok(out),
-            Err(e) => last = e.to_string(),
+            Err(e) => {
+                last = e.to_string();
+                if last.contains("invalid samples") && clipped.is_none() {
+                    clipped = Some(out);
+                }
+            }
         }
     }
-    Err(last)
+    clipped.ok_or(last)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

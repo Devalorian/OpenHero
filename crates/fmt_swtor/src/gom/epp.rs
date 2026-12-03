@@ -45,6 +45,19 @@ pub const COMMAND_STRINGS: u64 = 0x4000_0006_efa6_aeda;
 
 /// The command kind that plays an action.
 pub const PLAY_ACTION: i64 = 5;
+/// The command kind that starts an effect (`.fxspec`): particles, or a
+/// sound through the `audio_ability_general_dummy` effect, whose `@audio`
+/// parameter names a Wwise event such as
+/// `Play_ability_jediknight_forceleap_force`. Read from Force Leap's script.
+pub const PLAY_FX: i64 = 6;
+/// The string key of the effect's name, such as
+/// `abilities/all/all_dynamic_hilt_flares`.
+pub const KEY_FX: i64 = 21;
+/// The key of the effect's parameters: a list of name and value strings
+/// in turn, such as `@Stop_Delay`, `0:00:00.75`.
+pub const KEY_FX_PARAMS: i64 = 31;
+/// The effect that only plays a sound.
+pub const SOUND_FX: &str = "audio_ability_general_dummy";
 /// The string key of an action a body plays outright.
 pub const KEY_ACTION: i64 = 11;
 /// The string key of an overlay reaction (damage, critical damage).
@@ -84,10 +97,37 @@ pub struct PlayAction {
     pub float_87: Option<f32>,
 }
 
+/// One effect a script starts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayFx {
+    /// The effect's name, such as `abilities/all/all_dynamic_sparks_thin`.
+    pub fx: String,
+    /// Its parameters as name and value pairs, such as
+    /// (`@audio`, `Play_damage_lightsaber_impale`).
+    pub params: Vec<(String, String)>,
+    /// The step it sits in, counted from 1.
+    pub step: usize,
+    /// The trigger number that starts its step, or `None` for step 1.
+    pub trigger: Option<u32>,
+}
+
+impl PlayFx {
+    /// The Wwise event the effect plays, when it names one.
+    pub fn sound(&self) -> Option<&str> {
+        self.params
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("@audio"))
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.is_empty())
+    }
+}
+
 /// What an effect script plays, in step order.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Script {
     pub actions: Vec<PlayAction>,
+    /// The effects it starts (particles and sounds).
+    pub effects: Vec<PlayFx>,
     /// The trigger map: trigger number and the step numbers it starts.
     pub triggers: Vec<(u32, Vec<usize>)>,
     /// How many steps the script has.
@@ -169,13 +209,25 @@ pub fn read(fields: &[Field]) -> Script {
             let Value::Object(c) = command else {
                 continue;
             };
-            if field(c, COMMAND_KIND).and_then(key) != Some(PLAY_ACTION) {
-                continue;
-            }
+            let kind = field(c, COMMAND_KIND).and_then(key);
             let text = |k| match map_get(c, COMMAND_STRINGS, k) {
                 Some(Value::Str(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
                 _ => None,
             };
+            if kind == Some(PLAY_FX) {
+                if let Some(fx) = text(KEY_FX) {
+                    script.effects.push(PlayFx {
+                        fx,
+                        params: fx_params(c),
+                        step: number,
+                        trigger: None,
+                    });
+                }
+                continue;
+            }
+            if kind != Some(PLAY_ACTION) {
+                continue;
+            }
             let (action, overlay) = match (text(KEY_ACTION), text(KEY_OVERLAY)) {
                 (Some(a), _) => (a, false),
                 (None, Some(o)) => (o, true),
@@ -200,6 +252,12 @@ pub fn read(fields: &[Field]) -> Script {
         }
     }
     let triggers = script.triggers.clone();
+    for fx in &mut script.effects {
+        fx.trigger = triggers
+            .iter()
+            .find(|(_, steps)| steps.contains(&fx.step))
+            .map(|(trigger, _)| *trigger);
+    }
     for action in &mut script.actions {
         action.trigger = triggers
             .iter()
@@ -207,6 +265,37 @@ pub fn read(fields: &[Field]) -> Script {
             .map(|(trigger, _)| *trigger);
     }
     script
+}
+
+/// An effect command's parameters: the list under [`KEY_FX_PARAMS`] in any
+/// of its maps, read as name and value pairs.
+fn fx_params(c: &[Field]) -> Vec<(String, String)> {
+    for f in c {
+        let Value::Map(entries) = &f.value else {
+            continue;
+        };
+        for (k, v) in entries {
+            if key(k) != Some(KEY_FX_PARAMS) {
+                continue;
+            }
+            let Value::List(items) = v else {
+                continue;
+            };
+            let words: Vec<String> = items
+                .iter()
+                .filter_map(|i| match i {
+                    Value::Str(s) => Some(s.trim().to_string()),
+                    _ => None,
+                })
+                .collect();
+            return words
+                .chunks(2)
+                .filter(|p| p.len() == 2)
+                .map(|p| (p[0].clone(), p[1].clone()))
+                .collect();
+        }
+    }
+    vec![]
 }
 
 /// The effect scripts an ability record names, in the order of their keys.

@@ -263,6 +263,21 @@ in and out. The user cannot move by itself during the leap. The half
 second is our choice. Ravage's Deflect plays one of the saber's 4 high
 deflect clips at random.
 
+**Ability sounds.** Abilities play the game's own sounds. Each ability's
+effect scripts name Wwise sound events, either outright or through the
+sound lists of the effect files they start. The program reads the sound
+banks when it reads the abilities, which adds about 3.5 seconds, and picks
+one of each sound's variants at random every time. The sounds from a step
+that runs on the hit, and those from the scripts the ability's effects run
+on its target, play when the ability hits. The rest play when it is used.
+`effects_volume` and `effects_reach` in `data/tuning/music.txt` set the
+volume and how far away a sound fades to silence. `tor sounds <ability>`
+lists an ability's sounds, and `--out <folder>` writes them as `.ogg` files.
+
+Particle effects are not shown yet. A sound that an effect file starts on
+one of its own sub-effects, such as Cryo Grenade's unfreeze, plays at once
+instead of when its sub-effect starts.
+
 **Abilities come from the game data.** Each class names only its ability
 packages, its disciplines' packages and its weapon. Everything else is read
 from the install: which abilities the class has, their numbers and effects,
@@ -289,6 +304,18 @@ The taunt (action 11) changes nothing while the player fights alone. The
 purge in Resolute and Tenacity is not played, because the removal action
 (13) does not say which effects it removes. Up to 3 self-only abilities go
 on the bar, the rest first.
+
+**Enemy spawner.** An area now starts with no enemies. Options (Esc) has a
+"Spawn an enemy" row that opens a list of every enemy record in the install,
+which is every `npc.` record with an `enemy` part in its name. Type any words
+of the enemy's name or of where it appears, in any order, to narrow the list.
+Up and Down move, and Enter places the chosen enemy 4 to 12 metres from the
+player, with its own abilities, look, weapon, clips and sounds. The list
+stays open, so Enter can place several. Esc clears the typed words, and a
+second Esc closes the list. An enemy whose record names no ability package
+fights with the game's generic NPC attack. An enemy that is not a humanoid
+(a droid, a creature) cannot be shown yet, so it is not placed, and the log
+says so. "Remove all enemies" in Options takes every enemy out.
 
 The practice foes stand in pairs, and both foes in a pair join the fight
 together. The pairs stand about 15 metres apart where the floor has room,
@@ -681,6 +708,8 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_CLASS` | The class an NPC's records are read for (a Jedi Knight by default). |
 | `OPENHERO_APPEARANCE` | An `npc.…` or `npp.…` record whose look the stand-in beside the mannequin wears. |
 | `OPENHERO_LOADOUT` | `jedi_knight` or `trooper`: the loadout to start with, in place of the saved one. |
+| `OPENHERO_PRACTICE_FOES` | Set it to `1` to bring back the old practice foes when an area loads. |
+| `OPENHERO_SPAWN` | Words of an enemy record: a test run places the first enemy whose record holds them all, 120 frames after start. `OPENHERO_SPAWN_EVERY=<frames>` places another every so many frames. |
 | `OPENHERO_FOES` | Set it to `0` to load an area without the practice foes. |
 | `OPENHERO_FOES_AT_START` | Set it to `1` and the practice foes wait beside the player rather than in the middle of a warzone. |
 | `OPENHERO_CLOTH_PHYSICS` | `0` turns hair and cloth physics off, and `1` turns them on, in place of the saved setting. |

@@ -61,6 +61,8 @@ pub struct ScriptPlays {
     /// What went wrong reading the script, if anything.
     pub error: Option<String>,
     pub played: Vec<Played>,
+    /// The effects it starts: particles, and sounds named by Wwise event.
+    pub effects: Vec<epp::PlayFx>,
 }
 
 /// What each of `scripts` plays, resolved through `table`. `weapon` picks
@@ -75,15 +77,20 @@ pub fn plays(
     scripts
         .iter()
         .map(|name| match catalog.fields_by_name(install, name) {
-            Ok(fields) => ScriptPlays {
-                script: name.clone(),
-                error: None,
-                played: join(&epp::read(&fields.fields), table, weapon),
-            },
+            Ok(fields) => {
+                let script = epp::read(&fields.fields);
+                ScriptPlays {
+                    script: name.clone(),
+                    error: None,
+                    played: join(&script, table, weapon),
+                    effects: script.effects,
+                }
+            }
             Err(e) => ScriptPlays {
                 script: name.clone(),
                 error: Some(e),
                 played: vec![],
+                effects: vec![],
             },
         })
         .collect()
