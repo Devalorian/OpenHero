@@ -787,6 +787,9 @@ fn load_gameplay() -> input::options::Gameplay {
     if let Ok(v) = std::env::var("OPENHERO_GOD_MODE") {
         gameplay.god_mode = v == "1" || v.eq_ignore_ascii_case("true");
     }
+    if let Ok(v) = std::env::var("OPENHERO_AUTOPLAY") {
+        gameplay.autoplay = v == "1" || v.eq_ignore_ascii_case("true");
+    }
     if let Ok(v) = std::env::var("OPENHERO_LOADOUT")
         && let Some(i) = input::options::LOADOUTS.iter().position(|(k, _)| *k == v)
     {
@@ -4275,6 +4278,12 @@ fn menu_input(
             }
             // The cloth step reads the setting from the menu every frame.
             Outcome::ClothChanged => {}
+            // The sim step reads the setting from the menu every tick.
+            Outcome::AutoplayChanged => {
+                if !g.menu.gameplay.autoplay {
+                    g.movement = (0.0, 0.0);
+                }
+            }
             Outcome::GodModeChanged => {
                 let god = g.menu.gameplay.god_mode;
                 if let Some(me) = g.world.units.iter_mut().find(|u| u.id == PLAYER) {
@@ -4739,6 +4748,10 @@ fn act(g: &mut Game, f: &Frame) {
 /// camera, so a move toward the camera is a backpedal at its slower pace.
 fn steer(g: &mut Game, f: &Frame, dt: f32) {
     use play::steer::{Rates, local_move, steer as steer_keys};
+    // Autoplay moves and turns the player itself, in the sim step.
+    if g.menu.gameplay.autoplay && g.talk.is_none() {
+        return;
+    }
     let tuned = viewer::tune::Movement::current();
     let rates = Rates {
         turn: tuned.keyboard_turn_degrees.to_radians(),
@@ -4862,6 +4875,39 @@ fn aim(mut game: ResMut<Game>, walk: Res<Walk>) {
     }
 }
 
+/// The Autoplay option's turn: the autopilot (`sim::autopilot`) picks the
+/// player's target, walks the player into reach and uses the ability the
+/// player's rotation suggests, through the same intents the keys make.
+fn autoplay(g: &mut Game, locked: bool) {
+    let suggested = g.rotation.next(&g.world.view(PLAYER));
+    let plan = sim::autopilot::plan(&g.world, PLAYER, suggested, g.basic);
+    let current = g.world.unit(PLAYER).and_then(|u| u.target);
+    if plan.target != current {
+        g.queued.push(Intent::SetTarget(plan.target));
+    }
+    g.movement = match plan.heading {
+        Some(heading) if !locked => heading,
+        _ => (0.0, 0.0),
+    };
+    if let (Some(me), Some(t)) = (
+        g.world.unit(PLAYER),
+        plan.target.and_then(|t| g.world.unit(t)),
+    ) {
+        let to = |p: [i32; 3]| p.map(|v| v as f32);
+        g.facing = targeting::face_yaw(to(me.position), to(t.position));
+        // The classic camera follows the body round.
+        if g.rig.mode == Mode::Classic && !g.orbit {
+            g.rig.yaw = g.facing;
+        }
+    }
+    if let (Some(ability), Some(t)) = (plan.ability, plan.target) {
+        g.queued.push(Intent::Use {
+            ability,
+            aim: Aim::Target(t),
+        });
+    }
+}
+
 /// One sim tick: queued intents, movement, hold-to-attack, respawns.
 fn step(
     mut game: ResMut<Game>,
@@ -4889,6 +4935,9 @@ fn step(
         .collect();
     if let Some(p) = g.queue.ready(now, busy) {
         fire(g, p);
+    }
+    if g.menu.gameplay.autoplay {
+        autoplay(g, locked.0);
     }
     let mut intents: Vec<(EntityId, Intent)> = g.queued.drain(..).map(|i| (PLAYER, i)).collect();
     // A full-body attack, a hard landing or a death holds the player still.

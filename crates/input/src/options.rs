@@ -28,6 +28,9 @@ pub enum Row {
     ClothPhysics,
     /// Whether the player takes no damage in combat.
     GodMode,
+    /// Whether a simple AI plays the player's character, so a fight can be
+    /// watched without input.
+    Autoplay,
     /// Opens the enemy list, where any enemy record can be found by name
     /// and placed in front of the player.
     SpawnEnemy,
@@ -65,6 +68,7 @@ pub const ROWS: &[Row] = &[
     Row::Discipline,
     Row::ClothPhysics,
     Row::GodMode,
+    Row::Autoplay,
     Row::SpawnEnemy,
     Row::RemoveEnemies,
     Row::TestArea,
@@ -172,6 +176,9 @@ pub struct Gameplay {
     pub cloth_physics: bool,
     /// When true, the player cannot lose health or die in combat.
     pub god_mode: bool,
+    /// When true, a simple AI picks the player's targets, walks the player
+    /// into reach and uses the player's rotation.
+    pub autoplay: bool,
 }
 
 impl Default for Gameplay {
@@ -181,6 +188,7 @@ impl Default for Gameplay {
             discipline: 0,
             cloth_physics: true,
             god_mode: false,
+            autoplay: false,
         }
     }
 }
@@ -211,11 +219,12 @@ impl Gameplay {
     /// One line per setting, for the `gameplay.txt` file.
     pub fn to_text(self) -> String {
         format!(
-            "loadout {}\ndiscipline {}\ncloth_physics {}\ngod_mode {}\n",
+            "loadout {}\ndiscipline {}\ncloth_physics {}\ngod_mode {}\nautoplay {}\n",
             self.loadout_key(),
             self.discipline_key(),
             u8::from(self.cloth_physics),
-            u8::from(self.god_mode)
+            u8::from(self.god_mode),
+            u8::from(self.autoplay)
         )
     }
 
@@ -238,6 +247,7 @@ impl Gameplay {
                 "discipline" => discipline = Some(value.to_string()),
                 "cloth_physics" => out.cloth_physics = value == "1" || value == "true",
                 "god_mode" => out.god_mode = value == "1" || value == "true",
+                "autoplay" => out.autoplay = value == "1" || value == "true",
                 _ => {}
             }
         }
@@ -406,6 +416,8 @@ pub enum Outcome {
     ClothChanged,
     /// Player god mode was turned on or off.
     GodModeChanged,
+    /// The player's autoplay was turned on or off.
+    AutoplayChanged,
     /// The enemy list was chosen: the viewer closes this screen and opens
     /// it.
     OpenSpawner,
@@ -498,6 +510,16 @@ impl Menu {
                 };
                 return Outcome::GodModeChanged;
             }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::Autoplay => {
+                self.gameplay.autoplay = !self.gameplay.autoplay;
+                self.dirty = true;
+                self.note = if self.gameplay.autoplay {
+                    "Autoplay on: the player's character fights on its own.".into()
+                } else {
+                    "Autoplay off: you control the player's character.".into()
+                };
+                return Outcome::AutoplayChanged;
+            }
             Nav::Left | Nav::Right if ROWS[self.cursor] == Row::PlayerModel => {
                 if self.players.is_empty() {
                     self.note = "No test player models are loaded (they need an area).".into();
@@ -566,6 +588,7 @@ impl Menu {
                 | Row::Loadout
                 | Row::ClothPhysics
                 | Row::GodMode
+                | Row::Autoplay
                 | Row::ConversationSharpen
                 | Row::CharacterUpscale2x => {
                     return self.nav(Nav::Right, profiles);
@@ -676,6 +699,10 @@ impl Menu {
                 Row::GodMode => format!(
                     "God mode (player)      < {} >",
                     if self.gameplay.god_mode { "on" } else { "off" }
+                ),
+                Row::Autoplay => format!(
+                    "Autoplay (player)      < {} >",
+                    if self.gameplay.autoplay { "on" } else { "off" }
                 ),
                 Row::TestArea => "Test area              < Bounty Hunter ship (restart) >".into(),
                 Row::MouseSpeed => format!(
@@ -850,6 +877,7 @@ mod tests {
             discipline: 2,
             cloth_physics: false,
             god_mode: true,
+            autoplay: true,
         };
         assert_eq!(Gameplay::from_text(&saved.to_text()), saved);
         assert_eq!(saved.loadout_key(), "trooper");
@@ -882,6 +910,9 @@ mod tests {
         menu.cursor = ROWS.iter().position(|r| *r == Row::GodMode).unwrap();
         assert_eq!(menu.nav(Nav::Select, &mut p), Outcome::GodModeChanged);
         assert!(menu.gameplay.god_mode);
+        menu.cursor = ROWS.iter().position(|r| *r == Row::Autoplay).unwrap();
+        assert_eq!(menu.nav(Nav::Select, &mut p), Outcome::AutoplayChanged);
+        assert!(menu.gameplay.autoplay);
         assert!(menu.dirty);
     }
 
