@@ -243,7 +243,15 @@ fn main() {
     .add_systems(Startup, (setup_base, choose_start).chain())
     .add_systems(
         AreaStartup,
-        (load_animations, load_area_play, arm, setup, show_model).chain(),
+        (
+            load_animations,
+            load_area_play,
+            arm,
+            prepare_missions,
+            setup,
+            show_model,
+        )
+            .chain(),
     )
     // The area's start-up work runs first in the loading stage, then the
     // area build, then the system that takes the loading screen away. The
@@ -4834,6 +4842,43 @@ enum Pick {
 /// nothing for the data, and the read happens once.
 #[derive(Resource, Default)]
 struct QuestIndex(Option<swtor_world::quests::Missions>);
+
+/// Read the install's missions while the area's loading screen is up, so a
+/// fight's first kill does not pay for it. The world's own log is read here
+/// too, because a mission's step is what a conversation's start asks for.
+fn prepare_missions(
+    mut index: ResMut<QuestIndex>,
+    mut game: ResMut<Game>,
+    install: Option<Res<viewer::SharedInstall>>,
+    catalog: Option<Res<viewer::SharedCatalog>>,
+) {
+    let (Some(install), Some(catalog)) = (install, catalog) else {
+        return;
+    };
+    if index.0.is_some() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    index.0 = Some(swtor_world::quests::Missions::load(
+        &install.0,
+        &catalog.0,
+        "en-us",
+    ));
+    info!(
+        "perf: missions read in {:.1} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    if game.world.quests.is_empty()
+        && let Some(text) = input::settings_dir()
+            .and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
+    {
+        let (log, bad) = sim::quests::Log::from_text(&text);
+        game.world.quests = log;
+        for line in bad {
+            game.log.push(format!("quests.txt: can't read {line:?}"));
+        }
+    }
+}
 
 /// One death or interaction applied to the player's quest log, with a line
 /// for each task finished, step reached or mission completed.
