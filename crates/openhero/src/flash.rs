@@ -47,7 +47,37 @@ pub struct Feed {
     pub target: Option<Unit>,
     /// The player's main bar, slot 1 first.
     pub bar: Vec<Slot>,
+    /// This frame's main-bar key changes, as (slot counted from 1, held
+    /// down). They are sent every frame they appear, not only on change.
+    pub keys: Vec<(u8, bool)>,
+    /// The bar's running cooldowns: (timer id, ready again at, whole length),
+    /// in sim ms.
+    pub cooldowns: Vec<(u32, i64, i64)>,
+    /// The player's global cooldown while it runs: (ends at, whole length),
+    /// in sim ms.
+    pub gcd: Option<(i64, i64)>,
+    /// The sim's time this frame, in ms. It turns the times above into
+    /// wall-clock ends. It never makes two feeds differ, so a feed that only
+    /// moved on in time is not sent again.
+    pub clock: Clock,
 }
+
+/// The sim's time, in ms, ignored when feeds are compared.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Clock(pub i64);
+
+impl PartialEq for Clock {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// The HUD's number for the main bar (`QUICKBAR_MAIN_INDEX`).
+const MAIN_BAR: f64 = 1.0;
+
+/// The HUD's timer type for an ability's cooldown
+/// (`TMRTIMERTYPE_ABILITYCOOLDOWN`).
+const TIMER_ABILITY_COOLDOWN: f64 = 2.0;
 
 /// One ability on the player's bar.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -59,6 +89,9 @@ pub struct Slot {
     pub icon: String,
     /// The name its tooltip shows.
     pub name: String,
+    /// The global cooldown it triggers, in seconds, or 0 for an ability
+    /// off the global cooldown.
+    pub gcd: f64,
 }
 
 /// The HUD's type number for an ability slot (`ICONBUTTONID_TYPE_ABILITY`).
@@ -221,6 +254,20 @@ fn resize(mut overlay: ResMut<Overlay>, windows: Query<&Window, With<PrimaryWind
 
 /// Send the HUD what changed since the last frame.
 fn send(mut overlay: ResMut<Overlay>, feed: Res<Feed>) {
+    // A key press is an event, not a state: the same press on two frames
+    // in a row is two presses, so keys skip the comparison below.
+    if feed.is_changed() {
+        for &(slot, down) in &feed.keys {
+            overlay.thread.invoke(
+                "onPlayerQuickslotInputEvent",
+                vec![
+                    Value::Number(MAIN_BAR),
+                    Value::Number(f64::from(slot)),
+                    Value::Bool(down),
+                ],
+            );
+        }
+    }
     if *feed == overlay.sent {
         return;
     }
@@ -260,6 +307,58 @@ fn send(mut overlay: ResMut<Overlay>, feed: Res<Feed>) {
     if feed.bar != before.bar {
         send_bar(thread, &feed.bar);
     }
+    // A sim time in ms turns into a wall-clock end, the sim running at
+    // real speed.
+    let timer = |ends: i64, length: i64| flash_hud::game::Timer {
+        ends: std::time::Instant::now()
+            + std::time::Duration::from_millis((ends - feed.clock.0).max(0) as u64),
+        duration: length as f64 / 1000.0,
+    };
+    if feed.cooldowns != before.cooldowns {
+        for &(id, ends, length) in &feed.cooldowns {
+            if !before.cooldowns.contains(&(id, ends, length)) {
+                let t = timer(ends, length);
+                thread.set_timer(id, Some(t));
+                // The HUD's timers learn of a cooldown from the game, which
+                // calls this with the time left and the whole length.
+                thread.invoke_function(
+                    "updatePlayerAbilityTimers",
+                    vec![
+                        Value::Number(f64::from(id)),
+                        Value::Number(TIMER_ABILITY_COOLDOWN),
+                        Value::Number(t.remaining()),
+                        Value::Number(t.duration),
+                    ],
+                );
+            }
+        }
+        for &(id, _, length) in &before.cooldowns {
+            if !feed.cooldowns.iter().any(|c| c.0 == id) {
+                thread.set_timer(id, None);
+                thread.invoke_function(
+                    "updatePlayerAbilityTimers",
+                    vec![
+                        Value::Number(f64::from(id)),
+                        Value::Number(TIMER_ABILITY_COOLDOWN),
+                        Value::Number(0.0),
+                        Value::Number(length as f64 / 1000.0),
+                    ],
+                );
+            }
+        }
+    }
+    if feed.gcd != before.gcd {
+        match feed.gcd {
+            Some((ends, length)) => {
+                thread.set_gcd(Some(timer(ends, length)));
+                thread.invoke(
+                    "setGlobalCooldownTime",
+                    vec![Value::Number(length as f64 / 1000.0)],
+                );
+            }
+            None => thread.set_gcd(None),
+        }
+    }
     overlay.sent = feed.clone();
 }
 
@@ -276,6 +375,7 @@ fn send_bar(thread: &HudThread, bar: &[Slot]) {
             flash_hud::game::Ability {
                 icon: slot.icon.clone(),
                 name: slot.name.clone(),
+                gcd: slot.gcd,
             },
         );
         thread.invoke(
@@ -286,7 +386,7 @@ fn send_bar(thread: &HudThread, bar: &[Slot]) {
                 n(f64::from(slot.id)), // abilityID
                 n(0.0),                // rangeEnum: in range
                 Value::Bool(false),    // isInUse
-                n(0.0),                // timerID
+                n(f64::from(slot.id)), // timerID: the ability's own
                 n(0.0),                // timerChargeID
                 n(0.0),                // quantity
                 n(0.0),                // maxQuantity

@@ -23,7 +23,10 @@ pub struct Frame {
 
 enum Command {
     Invoke(String, Vec<Value>),
+    Function(String, Vec<Value>),
     Ability(u32, crate::game::Ability),
+    Timer(u32, Option<crate::game::Timer>),
+    Gcd(Option<crate::game::Timer>),
     Resize(u32, u32),
     Stop,
 }
@@ -95,6 +98,24 @@ impl HudThread {
         let _ = self.commands.send(Command::Ability(id, ability));
     }
 
+    /// Start, restart or end (`None`) cooldown timer `id`.
+    pub fn set_timer(&self, id: u32, timer: Option<crate::game::Timer>) {
+        let _ = self.commands.send(Command::Timer(id, timer));
+    }
+
+    /// Start or end the player's global cooldown, as the HUD's timers see
+    /// it. The `setGlobalCooldownTime` event that starts the sweep is sent
+    /// separately.
+    pub fn set_gcd(&self, timer: Option<crate::game::Timer>) {
+        let _ = self.commands.send(Command::Gcd(timer));
+    }
+
+    /// Call one of the HUD's own game functions directly (see
+    /// [`FlashHud::invoke_function`]).
+    pub fn invoke_function(&self, name: &str, args: Vec<Value>) {
+        let _ = self.commands.send(Command::Function(name.to_string(), args));
+    }
+
     /// Lay the HUD out for a new window size.
     pub fn resize(&self, width: u32, height: u32) {
         let _ = self.commands.send(Command::Resize(width, height));
@@ -135,7 +156,10 @@ fn run(
         loop {
             match commands.try_recv() {
                 Ok(Command::Invoke(name, args)) => hud.invoke(&name, args),
+                Ok(Command::Function(name, args)) => hud.invoke_function(&name, args),
                 Ok(Command::Ability(id, ability)) => hud.set_ability(id, ability),
+                Ok(Command::Timer(id, timer)) => hud.game().set_timer(id, timer),
+                Ok(Command::Gcd(timer)) => hud.game().set_gcd(timer),
                 Ok(Command::Resize(w, h)) => hud.resize(w, h),
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,

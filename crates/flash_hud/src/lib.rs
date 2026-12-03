@@ -23,7 +23,7 @@ pub mod thread;
 pub mod ttf;
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -69,6 +69,8 @@ pub fn load_game_ttf(
 const PROFILE_MANAGER: &str = "as.UI.Managers.GUIProfileManager.GUIProfileManager";
 /// The HUD's event hub: `dispatchInvokeEvent(name, [args])`.
 const INVOKES: &str = "api.invokes";
+/// The HUD's `InvokeFunctions` object: the functions the game calls by name.
+const INVOKE_FUNCTIONS: &str = "api.invokes.invokeFunctions";
 /// Frames to wait after the last component loads before the profile is
 /// replayed. The HUD builds its window layouts in the frame after the load
 /// completes.
@@ -91,10 +93,13 @@ struct Bridge {
     colours: Option<Vec<String>>,
     to_load: Option<u32>,
     loaded: u32,
+    /// How often the HUD has made each call, by name, for checks.
+    calls: HashMap<String, u32>,
 }
 
 impl Bridge {
     fn answer(&mut self, name: &str, args: &[Value]) -> Value {
+        *self.calls.entry(name.to_string()).or_default() += 1;
         let number = |i: usize| match args.get(i) {
             Some(Value::Number(n)) => Some(*n),
             _ => None,
@@ -121,6 +126,24 @@ impl Bridge {
             "getsAbilityName" => number(0)
                 .and_then(|id| self.game.ability(id as u32))
                 .map_or(Value::Undefined, |a| Value::String(a.name)),
+            "getsAbilityGlobalCooldownDuration" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.gcd)),
+            // Cooldowns, in seconds, by the timer id a slot was given. The
+            // HUD draws the sweep from time left over the whole length.
+            "getsCooldownTimeRemaining" => Value::Number(
+                number(0)
+                    .and_then(|id| self.game.timer(id as u32))
+                    .map_or(0.0, |t| t.remaining()),
+            ),
+            "getsCooldownDuration" => Value::Number(
+                number(0)
+                    .and_then(|id| self.game.timer(id as u32))
+                    .map_or(0.0, |t| t.duration),
+            ),
+            "getsGCDTimeRemaining" => {
+                Value::Number(self.game.gcd().map_or(0.0, |t| t.remaining()))
+            }
             "cmdLocalizedString" => match (args.first(), number(1)) {
                 (Some(Value::String(table)), Some(id)) => self
                     .game
@@ -208,7 +231,9 @@ pub struct FlashHud {
     bridge: Rc<RefCell<Bridge>>,
     game: Arc<GameData>,
     stage: Stage,
-    queued: VecDeque<(String, Vec<Value>)>,
+    /// Game calls made before the HUD was ready: (is a direct function
+    /// call, name, arguments). They run in order once it is.
+    queued: VecDeque<(bool, String, Vec<Value>)>,
     width: u32,
     height: u32,
 }
@@ -251,6 +276,7 @@ impl FlashHud {
             colours: None,
             to_load: None,
             loaded: 0,
+            calls: HashMap::new(),
         }));
         let player = PlayerBuilder::new()
             .with_renderer(renderer)
@@ -310,8 +336,12 @@ impl FlashHud {
             Stage::Loading if self.bridge.borrow().all_loaded() => Stage::Settling(0),
             Stage::Settling(n) if n >= SETTLE_FRAMES * 4 => {
                 self.apply_profile("default");
-                while let Some((name, args)) = self.queued.pop_front() {
-                    self.dispatch(&name, args);
+                while let Some((direct, name, args)) = self.queued.pop_front() {
+                    if direct {
+                        self.call(INVOKE_FUNCTIONS, &name, args);
+                    } else {
+                        self.dispatch(&name, args);
+                    }
                 }
                 Stage::Ready
             }
@@ -347,13 +377,39 @@ impl FlashHud {
         self.game.set_ability(id, ability);
     }
 
+    /// Every call the HUD has made to the game so far, with how often, most
+    /// frequent first. For checks and logs.
+    pub fn calls(&self) -> Vec<(String, u32)> {
+        let mut out: Vec<_> = self
+            .bridge
+            .borrow()
+            .calls
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        out
+    }
+
     /// Send the HUD one game event, such as `setCharacterHealth` with a unit
     /// id and a number. Events sent before the HUD is ready wait for it.
     pub fn invoke(&mut self, name: &str, args: Vec<Value>) {
         if self.stage == Stage::Ready {
             self.dispatch(name, args);
         } else {
-            self.queued.push_back((name.to_string(), args));
+            self.queued.push_back((false, name.to_string(), args));
+        }
+    }
+
+    /// Call one of the HUD's own game functions directly, such as
+    /// `updatePlayerAbilityTimers`. Most of them only pass their arguments
+    /// on as an event, which [`FlashHud::invoke`] does, but a few act
+    /// themselves. Calls made before the HUD is ready wait for it.
+    pub fn invoke_function(&mut self, name: &str, args: Vec<Value>) {
+        if self.stage == Stage::Ready {
+            self.call(INVOKE_FUNCTIONS, name, args);
+        } else {
+            self.queued.push_back((true, name.to_string(), args));
         }
     }
 
@@ -380,6 +436,16 @@ impl FlashHud {
         };
         player.mutate_with_update_context(|ctx| {
             ruffle_core::external::set_avm1_path(ctx, path, name, value)
+        })
+    }
+
+    /// Read `name` on the object at `path` as text, for checks. A movie
+    /// clip comes back as its target path. `None` when the object is not
+    /// there.
+    pub fn get(&mut self, path: &str, name: &str) -> Option<String> {
+        let mut player = self.player.lock().ok()?;
+        player.mutate_with_update_context(|ctx| {
+            ruffle_core::external::get_avm1_path(ctx, path, name)
         })
     }
 

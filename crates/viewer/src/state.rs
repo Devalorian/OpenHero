@@ -67,6 +67,9 @@ pub struct Game {
     /// The player's ability bar, slot by slot. The stand-in abilities fill
     /// it until the install's class loadout is read.
     pub bar: Vec<play::AbilityId>,
+    /// This frame's main-bar key changes, as (slot counted from 1, held
+    /// down). The SWTOR HUD plays its press and release from them.
+    pub bar_keys: Vec<(u8, bool)>,
     /// The ability the attack button uses.
     pub basic: play::AbilityId,
     /// The record whose weapons the player's body carries: a Jedi Knight's

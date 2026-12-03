@@ -902,6 +902,7 @@ fn new_game(scripted: bool) -> Game {
         foe_records: std::collections::HashMap::new(),
         player_weapons: None,
         bar: DEMO_SLOTS.iter().map(|n| ability(n)).collect(),
+        bar_keys: Vec::new(),
         basic: ability(BASIC_ATTACK),
         interact: false,
         creating: false,
@@ -5012,6 +5013,7 @@ fn interact(
 
 /// A frame's actions, as intents and camera changes.
 fn act(g: &mut Game, f: &Frame) {
+    g.bar_keys.clear();
     for a in &f.pressed {
         match *a {
             // The action camera belongs to the action style.
@@ -5027,6 +5029,9 @@ fn act(g: &mut Game, f: &Frame) {
                 } else {
                     bar as usize * 4 + slot as usize
                 };
+                if bar == 0 {
+                    g.bar_keys.push((slot + 1, true));
+                }
                 if let Some(id) = g.bar.get(i).copied() {
                     press(g, Press::Ability(id));
                 }
@@ -5089,6 +5094,7 @@ fn act(g: &mut Game, f: &Frame) {
         match *a {
             Action::Attack => g.repeat.release(),
             Action::Block => g.queued.push(Intent::Block(false)),
+            Action::Slot { bar: 0, slot } => g.bar_keys.push((slot + 1, false)),
             _ => {}
         }
     }
@@ -5910,12 +5916,29 @@ fn flash_feed(g: &Game) -> flash::Feed {
             id: (a.0 as u32).max(1),
             icon: icon_of(a).unwrap_or_default(),
             name: name_of(a),
+            gcd: match w.ability(a) {
+                Some(def) if def.on_gcd => sim::GCD as f64 / 1000.0,
+                _ => 0.0,
+            },
         })
         .collect();
     flash::Feed {
         player: Some(unit(me, None)),
         target,
         bar,
+        keys: g.bar_keys.clone(),
+        cooldowns: g
+            .bar
+            .iter()
+            .filter_map(|&a| {
+                let (ends, length) = w.cooldown_of(PLAYER, a)?;
+                Some(((a.0 as u32).max(1), ends as i64, length as i64))
+            })
+            .collect(),
+        gcd: w
+            .gcd_of(PLAYER)
+            .map(|(ends, length)| (ends as i64, length as i64)),
+        clock: flash::Clock(w.now as i64),
     }
 }
 

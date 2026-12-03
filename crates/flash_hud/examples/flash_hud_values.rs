@@ -45,6 +45,7 @@ fn main() -> Result<(), String> {
         flash_hud::game::Ability {
             icon: "forceleap".into(),
             name: "Force Leap".into(),
+            gcd: 1.5,
         },
     );
     hud.invoke("onChangedQuickSlot", vec![n(0.0), Value::Null]);
@@ -56,7 +57,7 @@ fn main() -> Result<(), String> {
             n(7.0),
             n(0.0),
             Value::Bool(false),
-            n(0.0),
+            n(7.0),
             n(0.0),
             n(0.0),
             n(0.0),
@@ -72,11 +73,56 @@ fn main() -> Result<(), String> {
     for _ in 0..(seconds * 60.0) as u32 {
         hud.tick(step);
     }
+    // Press slot 1 and start its 15 s cooldown and a 1.5 s global cooldown,
+    // as the viewer does when the ability fires.
+    let now = std::time::Instant::now();
+    hud.invoke("onPlayerQuickslotInputEvent", vec![n(1.0), n(1.0), Value::Bool(true)]);
+    hud.game().set_timer(
+        7,
+        Some(flash_hud::game::Timer {
+            ends: now + Duration::from_secs(15),
+            duration: 15.0,
+        }),
+    );
+    hud.game().set_gcd(Some(flash_hud::game::Timer {
+        ends: now + Duration::from_millis(1500),
+        duration: 1.5,
+    }));
+    hud.invoke("setGlobalCooldownTime", vec![n(1.5)]);
+    // The game tells the HUD's timers that a cooldown started (type 2 is
+    // an ability cooldown), with its time left and whole length.
+    hud.invoke_function("updatePlayerAbilityTimers", vec![n(7.0), n(2.0), n(15.0), n(15.0)]);
+    for _ in 0..30 {
+        hud.tick(step);
+    }
+    hud.invoke("onPlayerQuickslotInputEvent", vec![n(1.0), n(1.0), Value::Bool(false)]);
+    for _ in 0..30 {
+        hud.tick(step);
+    }
     println!("stage after {seconds} s: {:?}", hud.stage());
     println!("sent class {class:?} and level {level}");
     let path = format!("{DATA}.{PLAYER}");
     for getter in ["__get__name", "__get__className", "__get__level", "__get__maxHealth"] {
         println!("{getter}: {:?}", hud.call(&path, getter, vec![]));
+    }
+    // Whether slot 1's timer has a listener, and what the HUD's timer
+    // function returned when called directly.
+    println!(
+        "listeners for timer 7: {:?}",
+        hud.get("as.Timers.m_abilityListeners.7.2", "length")
+    );
+    println!(
+        "direct call: {:?}",
+        hud.call(
+            "api.invokes.invokeFunctions",
+            "updatePlayerAbilityTimers",
+            vec![n(7.0), n(2.0), n(14.0), n(15.0)]
+        )
+    );
+    for (name, count) in hud.calls() {
+        if name.contains("ooldown") || name.contains("GCD") || name.starts_with("cmd") && !name.starts_with("cmdGui") && !name.starts_with("cmdLocal") {
+            println!("call {name}: {count}");
+        }
     }
     for (address, size) in hud.game().asked_images() {
         println!("asked for {address}: {size:?}");

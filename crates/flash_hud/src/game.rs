@@ -54,6 +54,26 @@ pub struct GameData {
     images: Mutex<HashMap<String, Option<Arc<Image>>>>,
     /// The abilities the host has put on the HUD, by the id it gave each.
     abilities: Mutex<HashMap<u32, Ability>>,
+    /// Running cooldowns by timer id: when each ends, and its whole length.
+    timers: Mutex<HashMap<u32, Timer>>,
+    /// The player's global cooldown while it runs.
+    gcd: Mutex<Option<Timer>>,
+}
+
+/// A running timer: when it ends, and its whole length in seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Timer {
+    pub ends: std::time::Instant,
+    pub duration: f64,
+}
+
+impl Timer {
+    /// Seconds left, never below 0.
+    pub fn remaining(&self) -> f64 {
+        self.ends
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs_f64()
+    }
 }
 
 /// One ability as the HUD asks about it.
@@ -64,6 +84,10 @@ pub struct Ability {
     pub icon: String,
     /// The name shown in its tooltip.
     pub name: String,
+    /// The global cooldown it triggers, in seconds; 0 when it is off the
+    /// global cooldown. A slot shows the global cooldown's sweep only when
+    /// this is above 0.
+    pub gcd: f64,
 }
 
 /// A picture for the HUD, in straight-alpha RGBA8.
@@ -84,6 +108,8 @@ impl GameData {
             strings: Mutex::default(),
             images: Mutex::default(),
             abilities: Mutex::default(),
+            timers: Mutex::default(),
+            gcd: Mutex::default(),
         })
     }
 
@@ -211,6 +237,40 @@ impl GameData {
         if let Ok(mut abilities) = self.abilities.lock() {
             abilities.insert(id, ability);
         }
+    }
+
+    /// Start, restart or end (`None`) the cooldown timer `id`. The HUD asks
+    /// for its time left every frame while a slot shows it.
+    pub fn set_timer(&self, id: u32, timer: Option<Timer>) {
+        if let Ok(mut timers) = self.timers.lock() {
+            match timer {
+                Some(t) => {
+                    timers.insert(id, t);
+                }
+                None => {
+                    timers.remove(&id);
+                }
+            }
+        }
+    }
+
+    /// The cooldown timer `id`, while it runs.
+    pub fn timer(&self, id: u32) -> Option<Timer> {
+        let t = *self.timers.lock().ok()?.get(&id)?;
+        (t.remaining() > 0.0).then_some(t)
+    }
+
+    /// Start or end the player's global cooldown.
+    pub fn set_gcd(&self, timer: Option<Timer>) {
+        if let Ok(mut gcd) = self.gcd.lock() {
+            *gcd = timer;
+        }
+    }
+
+    /// The player's global cooldown, while it runs.
+    pub fn gcd(&self) -> Option<Timer> {
+        let t = (*self.gcd.lock().ok()?)?;
+        (t.remaining() > 0.0).then_some(t)
     }
 
     /// The ability the host put on the HUD under `id`.
