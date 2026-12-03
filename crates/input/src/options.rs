@@ -28,6 +28,11 @@ pub enum Row {
     ClothPhysics,
     /// Whether the player takes no damage in combat.
     GodMode,
+    /// Opens the enemy list, where any enemy record can be found by name
+    /// and placed in front of the player.
+    SpawnEnemy,
+    /// Takes every enemy out of the area.
+    RemoveEnemies,
     /// Restart in the bounty hunter's ship interior (a test scene).
     TestArea,
     MouseSpeed,
@@ -56,6 +61,8 @@ pub const ROWS: &[Row] = &[
     Row::Discipline,
     Row::ClothPhysics,
     Row::GodMode,
+    Row::SpawnEnemy,
+    Row::RemoveEnemies,
     Row::TestArea,
     Row::MouseSpeed,
     Row::StickSpeed,
@@ -379,6 +386,11 @@ pub enum Outcome {
     ClothChanged,
     /// Player god mode was turned on or off.
     GodModeChanged,
+    /// The enemy list was chosen: the viewer closes this screen and opens
+    /// it.
+    OpenSpawner,
+    /// Every enemy is to leave the area.
+    RemoveEnemies,
 }
 
 fn step(v: &mut f32, by: f32, lo: f32, hi: f32) {
@@ -531,6 +543,14 @@ impl Menu {
                     self.open = false;
                     return Outcome::OpenCreator;
                 }
+                Row::SpawnEnemy => {
+                    self.open = false;
+                    return Outcome::OpenSpawner;
+                }
+                Row::RemoveEnemies => {
+                    self.note = "Every enemy has left the area.".into();
+                    return Outcome::RemoveEnemies;
+                }
                 Row::Reset => {
                     let (keys, pad) = defaults(self.action_style);
                     profiles[KEYBOARD] = keys;
@@ -597,6 +617,8 @@ impl Menu {
                         .map_or("(none loaded)", String::as_str)
                 ),
                 Row::CharacterCreator => "Character creator      (Enter opens it)".into(),
+                Row::SpawnEnemy => "Spawn an enemy         (Enter opens the list)".into(),
+                Row::RemoveEnemies => "Remove all enemies     (Enter)".into(),
                 Row::Loadout => format!(
                     "Loadout                < {} >",
                     self.gameplay.loadout_name()

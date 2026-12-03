@@ -19,7 +19,15 @@ pub type Choices = Vec<Handle<AudioSource>>;
 pub struct AbilitySounds {
     /// The sounds played when the ability is used, and when it hits.
     pub by_ability: std::collections::HashMap<play::AbilityId, (Vec<Choices>, Vec<Choices>)>,
+    /// Each sound file already read, or `None` when it could not be.
+    pub files: std::collections::HashMap<swtor_world::sfx::SoundRef, Option<Handle<AudioSource>>>,
+    /// How many sound files could not be read.
+    pub failed: usize,
 }
+
+/// The sound banks, kept so an enemy placed later gets its sounds too.
+#[derive(Resource)]
+pub struct SfxBanks(pub swtor_world::sfx::SoundBanks);
 
 /// Marks a playing ability sound.
 #[derive(Component)]
