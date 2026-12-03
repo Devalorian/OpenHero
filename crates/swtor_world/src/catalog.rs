@@ -302,6 +302,15 @@ impl PrototypeCatalog {
         spawner_fields_from(&source, spawner)
     }
 
+    /// Whether a spawner spawns nothing (see [`spawns_nothing_from`]).
+    pub fn spawns_nothing(&self, install: &tor_vfs::Install, spawner: &Spawner) -> bool {
+        let source = InstallSource {
+            catalog: self,
+            install,
+        };
+        spawns_nothing_from(&source, spawner)
+    }
+
     /// The records a spawner spawns, by name (see [`spawned_records_from`]).
     pub fn spawned_records(
         &self,
@@ -615,6 +624,30 @@ pub fn spawned_records_from(
         });
     }
     Ok(out)
+}
+
+/// Whether a spawner spawns nothing at all: its record reads, and none of
+/// its rows names a record of its kind. The game keeps such spawners as
+/// markers. The path generator's `seed_point` spawners are one example, and
+/// their record calls them dummies. Nothing stands at such a spawner, so
+/// nothing should be drawn there. A spawner whose record cannot be read is
+/// not counted as empty, because its rows are unknown.
+pub fn spawns_nothing_from(source: &dyn PrototypeSource, spawner: &Spawner) -> bool {
+    let Ok(spawner_fields) = spawner_fields_from(source, spawner) else {
+        return false;
+    };
+    let prefix = match spawner.kind {
+        SpawnerKind::Creature => "npc.",
+        SpawnerKind::Placeable => "plc.",
+    };
+    let Some(list) = field(&spawner_fields, SPAWNER_ROWS) else {
+        return true;
+    };
+    !rows(list).into_iter().any(|row| {
+        object_field(row, SPAWNED_FQN)
+            .and_then(as_text)
+            .is_some_and(|name| name.starts_with(prefix))
+    })
 }
 
 pub fn conversation_spec_for_spawner_from(

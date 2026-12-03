@@ -2826,6 +2826,7 @@ fn show_area(
                     }
                     look_library.track_upscale = true;
                     let looks = !std::env::var("OPENHERO_NPC_LOOKS").is_ok_and(|v| v == "0");
+                    let mut empty_spawners = 0;
                     for spawner in &spawners {
                         if spawner.kind != viewer::model::SpawnerKind::Creature {
                             continue;
@@ -2855,6 +2856,16 @@ fn show_area(
                             heads += 1;
                             continue;
                         }
+                        // A marker spawner that spawns nothing has no body
+                        // in the game, so it gets no stand-in either.
+                        if catalog.spawns_nothing(&install, spawner) {
+                            empty_spawners += 1;
+                            continue;
+                        }
+                        game.log.push(format!(
+                            "stand-in body: {} ({}) could not be dressed",
+                            spawner.name, spawner.fqn
+                        ));
                         let head = by_name
                             .get(spawner.name.as_str())
                             .copied()
@@ -2926,6 +2937,9 @@ fn show_area(
                         "appearance: {} NPCs wear their whole look, skinned and playing their idle; {} more spawners placed one of them again",
                         dressed - aliases.len(),
                         aliases.len()
+                    );
+                    println!(
+                        "appearance: {empty_spawners} marker spawner(s) spawn nothing and are not drawn"
                     );
                     commands.insert_resource(SpeakerAliases(aliases));
                     let mut upscale_pairs = look_library.upscale_pairs;
