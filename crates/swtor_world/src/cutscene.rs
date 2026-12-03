@@ -459,6 +459,77 @@ pub fn auto_camera_shot(
     }
 }
 
+/// The height of a humanoid's head bone above its feet, in metres, for an
+/// actor whose live head is not known. Kira Carsen's and a human player's
+/// measure 1.73 m.
+pub const DEFAULT_HEAD_HEIGHT: f32 = 1.73;
+
+/// Frames an `auto.<TYPE>` shot the way the game's camera table
+/// (`cnvcameratable`) does: from the actors' head bones, with the table's
+/// field of view for the distance between them. `subject_head` and
+/// `partner_head` are each head's height above its actor's feet. Returns
+/// `None` when the table has no rule for the preset, or when a rule's offset
+/// is longer than 10 m, which only a typo in the table gives.
+pub fn table_camera_shot(
+    table: &crate::camera_table::CameraTable,
+    preset: &str,
+    subject: ActorPose,
+    subject_head: f32,
+    partner: ActorPose,
+    partner_head: f32,
+    reverse_side: bool,
+) -> Option<CameraShot> {
+    use crate::camera_table::UNIT_METRES;
+    let preset = preset
+        .trim()
+        .strip_prefix("auto.")
+        .unwrap_or(preset.trim())
+        .to_ascii_uppercase();
+    let rule = table.rule_for_preset(&preset)?;
+    let dx = partner.position[0] - subject.position[0];
+    let dz = partner.position[2] - subject.position[2];
+    let dist = (dx * dx + dz * dz).sqrt();
+    let (fx, fz) = if dist > 0.25 {
+        (dx / dist, dz / dist)
+    } else {
+        (subject.facing[0], subject.facing[2])
+    };
+    // The same side as `auto_camera_shot`, which was matched to the game.
+    let side = if reverse_side { 1.0 } else { -1.0 };
+    let (sx, sz) = (-fz * side, fx * side);
+    let position = rule.position_at(dist)?;
+    let target = rule.target_at(dist)?;
+    if position.iter().chain(&target).any(|v| v.abs() > 1.0) {
+        return None;
+    }
+    let fov = rule.fov_at(dist)?.clamp(10.0, 75.0);
+    let head = |pose: ActorPose, height: f32| {
+        [pose.position[0], pose.position[1] + height, pose.position[2]]
+    };
+    // An offset from `anchor`: across (`v[0]`), down (`v[1]`) and toward the
+    // other actor (`v[2]`), along `forward` and `across`.
+    let place = |anchor: [f32; 3], forward: (f32, f32), across: (f32, f32), v: [f32; 3]| {
+        [
+            anchor[0] + (across.0 * v[0] + forward.0 * v[2]) * UNIT_METRES,
+            anchor[1] - v[1] * UNIT_METRES,
+            anchor[2] + (across.1 * v[0] + forward.1 * v[2]) * UNIT_METRES,
+        ]
+    };
+    let speaker = head(subject, subject_head);
+    let eye = if preset == "OVER_THE_SHOULDER" {
+        // Placed from the listener's head, facing the speaker.
+        place(head(partner, partner_head), (-fx, -fz), (-sx, -sz), position)
+    } else {
+        place(speaker, (fx, fz), (sx, sz), position)
+    };
+    let look = place(speaker, (fx, fz), (sx, sz), target);
+    Some(CameraShot {
+        eye,
+        rotation: look_rotation(eye, look),
+        fov_degrees: fov,
+    })
+}
+
 /// Turns a cutscene `Play Animation` action argument such as
 /// `_conversation._standing.hand.dl_2hand_10`, `robodirector.dl_righthand_16`,
 /// or `creature.ProtocolDroid.ConversationRightHandUp` into ordered `.jba`
@@ -794,6 +865,13 @@ pub struct Director {
     speaker_is_player: bool,
     cast: Vec<(i64, String)>,
     primary_npc_fqn: Option<String>,
+    /// The game's conversation camera table, which frames `auto.<TYPE>`
+    /// shots. Without it the hand-tuned `auto_camera_shot` frames them.
+    pub camera_table: Option<crate::camera_table::CameraTable>,
+    /// The player's and the primary NPC's head heights above their feet, as
+    /// the viewer measures them on the live bodies.
+    pub player_head_height: Option<f32>,
+    pub npc_head_height: Option<f32>,
 }
 
 impl Director {
@@ -855,13 +933,40 @@ impl Director {
             };
             stages.insert(full_name.to_ascii_lowercase(), world);
         }
-        Self::new(
+        let camera_table = catalog
+            .fields_by_name(install, "cnvcameratable")
+            .ok()
+            .and_then(|f| crate::camera_table::CameraTable::from_fields(&f.fields));
+        let mut director = Self::new(
             stages,
             conversation.cast.clone(),
             player_pose,
             npc_pose,
             primary_npc_fqn,
-        )
+        );
+        director.camera_table = camera_table;
+        director
+    }
+
+    /// Frames an `auto.<TYPE>` shot on `subject`, from the camera table when
+    /// it has a rule for the shot, else with `auto_camera_shot`.
+    fn auto_shot(&self, preset: &str, subject_is_player: bool) -> CameraShot {
+        let (subject, partner, rev) = if subject_is_player {
+            (self.player_pose, self.npc_pose, true)
+        } else {
+            (self.npc_pose, self.player_pose, false)
+        };
+        let player_head = self.player_head_height.unwrap_or(DEFAULT_HEAD_HEIGHT);
+        let npc_head = self.npc_head_height.unwrap_or(DEFAULT_HEAD_HEIGHT);
+        let (subject_head, partner_head) = if subject_is_player {
+            (player_head, npc_head)
+        } else {
+            (npc_head, player_head)
+        };
+        self.camera_table
+            .as_ref()
+            .and_then(|t| table_camera_shot(t, preset, subject, subject_head, partner, partner_head, rev))
+            .unwrap_or_else(|| auto_camera_shot(preset, subject, partner, rev))
     }
 
     pub fn new(
@@ -889,6 +994,9 @@ impl Director {
             speaker_is_player: false,
             cast,
             primary_npc_fqn,
+            camera_table: None,
+            player_head_height: None,
+            npc_head_height: None,
         }
     }
 
@@ -962,12 +1070,7 @@ impl Director {
 
         // If a spoken line has no camera cut yet, frame the speaker automatically.
         if self.shot.is_none() && node.line.is_some() {
-            let (subject, partner, rev) = if self.speaker_is_player {
-                (self.player_pose, self.npc_pose, true)
-            } else {
-                (self.npc_pose, self.player_pose, false)
-            };
-            let shot = auto_camera_shot("OVER_THE_SHOULDER", subject, partner, rev);
+            let shot = self.auto_shot("OVER_THE_SHOULDER", self.speaker_is_player);
             self.shot = Some(shot);
             events.push(CutsceneEvent::Camera {
                 shot,
@@ -1290,14 +1393,8 @@ impl Director {
 
                 if action.arg.starts_with("auto.") {
                     let target = self.resolve_target(action.actor);
-                    let (subject, partner, rev) = match target {
-                        ActorTarget::Player => (self.player_pose, self.npc_pose, true),
-                        ActorTarget::PrimaryNpc
-                        | ActorTarget::CastNpc(_)
-                        | ActorTarget::Party(_)
-                        | ActorTarget::Companion(_) => (self.npc_pose, self.player_pose, false),
-                    };
-                    let shot = apply_overrides(auto_camera_shot(&action.arg, subject, partner, rev));
+                    let is_player = matches!(target, ActorTarget::Player);
+                    let shot = apply_overrides(self.auto_shot(&action.arg, is_player));
                     let from = self.shot.unwrap_or(shot);
                     self.apply_camera_pan(shot, make_pan(from, shot));
                     let who = if matches!(target, ActorTarget::Player) {

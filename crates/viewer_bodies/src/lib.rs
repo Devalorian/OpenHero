@@ -2494,6 +2494,17 @@ pub fn aim_transforms(skeleton: &fmt_swtor::gr2::Model, places: &mut [Transform]
 }
 
 /// Bones that share a cutscene `Set Look At` head turn.
+/// The joint entity of a body's `Head` bone, when its skeleton has one.
+pub fn head_joint(body: &SkinnedBody) -> Option<Entity> {
+    let at = body
+        .set
+        .skeleton
+        .skeleton
+        .iter()
+        .position(|bone| bone.name.eq_ignore_ascii_case("Head"))?;
+    body.joints.get(at).copied()
+}
+
 pub const HEAD_LOOK_CHAIN: [(&str, f32); 3] = [("Neck", 0.25), ("Neck1", 0.25), ("Head", 0.50)];
 
 /// Computes the local yaw and pitch (radians) needed for a `+Z`-facing actor

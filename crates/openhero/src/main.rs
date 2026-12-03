@@ -6222,17 +6222,27 @@ fn scripted(
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(0);
-    if shot.frame >= shot.at && (sequence == 0 || shot.frame < shot.at + sequence) {
+    // `OPENHERO_SHOT_STEP=k` keeps only every k-th frame of the sequence, so
+    // n stills cover n times k frames, such as every shot of a conversation.
+    let step: u32 = std::env::var("OPENHERO_SHOT_STEP")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let span = sequence * step;
+    if shot.frame >= shot.at
+        && (sequence == 0 || (shot.frame < shot.at + span && (shot.frame - shot.at).is_multiple_of(step)))
+    {
         let path = if sequence == 0 {
             shot.path.clone()
         } else {
-            numbered(&shot.path, shot.frame - shot.at)
+            numbered(&shot.path, (shot.frame - shot.at) / step)
         };
         commands
             .spawn(Screenshot::primary_window())
             .observe(save_to_disk(path));
     }
-    let last = if sequence == 0 { 40 } else { sequence + 2 };
+    let last = if sequence == 0 { 40 } else { span + 2 };
     if shot.frame == shot.at + last {
         exit.write(AppExit::Success);
     }
