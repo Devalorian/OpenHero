@@ -45,7 +45,24 @@ pub struct Unit {
 pub struct Feed {
     pub player: Option<Unit>,
     pub target: Option<Unit>,
+    /// The player's main bar, slot 1 first.
+    pub bar: Vec<Slot>,
 }
+
+/// One ability on the player's bar.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Slot {
+    /// The number the HUD knows the ability by. Any number works, as long
+    /// as it is whole, above 0 and the same for the same ability.
+    pub id: u32,
+    /// The icon's file name in `/resources/gfx/icons/`, such as `forceleap`.
+    pub icon: String,
+    /// The name its tooltip shows.
+    pub name: String,
+}
+
+/// The HUD's type number for an ability slot (`ICONBUTTONID_TYPE_ABILITY`).
+const SLOT_ABILITY: f64 = 1.0;
 
 /// Orders the HUD's systems after the viewer fills the feed.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -240,7 +257,47 @@ fn send(mut overlay: ResMut<Overlay>, feed: Res<Feed>) {
         (None, Some(_)) => thread.invoke("onChangedTargetId", vec![Value::Number(0.0)]),
         (None, None) => {}
     }
+    if feed.bar != before.bar {
+        send_bar(thread, &feed.bar);
+    }
     overlay.sent = feed.clone();
+}
+
+/// Fill the main bar: empty every slot, then send each ability with the
+/// fields `IconButtonIdAbility.update` takes, in its order. The HUD asks for
+/// the icon and the name by the slot's id, so those go first.
+fn send_bar(thread: &HudThread, bar: &[Slot]) {
+    let n = Value::Number;
+    // Slot 0, or no type, empties every slot of every bar.
+    thread.invoke("onChangedQuickSlot", vec![n(0.0), Value::Null]);
+    for (i, slot) in bar.iter().enumerate() {
+        thread.set_ability(
+            slot.id,
+            flash_hud::game::Ability {
+                icon: slot.icon.clone(),
+                name: slot.name.clone(),
+            },
+        );
+        thread.invoke(
+            "onChangedQuickSlot",
+            vec![
+                n(i as f64 + 1.0),
+                n(SLOT_ABILITY),
+                n(f64::from(slot.id)), // abilityID
+                n(0.0),                // rangeEnum: in range
+                Value::Bool(false),    // isInUse
+                n(0.0),                // timerID
+                n(0.0),                // timerChargeID
+                n(0.0),                // quantity
+                n(0.0),                // maxQuantity
+                n(0.0),                // containerID
+                n(1.0),                // rank
+                Value::Bool(false),    // isQueued
+                Value::Bool(false),    // isAutoCastOn
+                n(PLAYER_ID),          // abilityOwner
+            ],
+        );
+    }
 }
 
 /// One unit's fields, each sent only when it differs from `old`.

@@ -112,6 +112,15 @@ impl Bridge {
                 self.loaded += 1;
                 Value::Undefined
             }
+            // An ability on a bar, by the id the host gave it in
+            // `onChangedQuickSlot`. Its icon is a file name in
+            // /resources/gfx/icons/.
+            "getsAbilityIcon" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Undefined, |a| Value::String(a.icon)),
+            "getsAbilityName" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Undefined, |a| Value::String(a.name)),
             "cmdLocalizedString" => match (args.first(), number(1)) {
                 (Some(Value::String(table)), Some(id)) => self
                     .game
@@ -332,6 +341,12 @@ impl FlashHud {
         }
     }
 
+    /// Put an ability on the HUD under `id`, so its icon and name can be
+    /// asked for when a slot shows it.
+    pub fn set_ability(&self, id: u32, ability: game::Ability) {
+        self.game.set_ability(id, ability);
+    }
+
     /// Send the HUD one game event, such as `setCharacterHealth` with a unit
     /// id and a number. Events sent before the HUD is ready wait for it.
     pub fn invoke(&mut self, name: &str, args: Vec<Value>) {
@@ -451,8 +466,8 @@ fn movie_folder() -> Result<std::path::PathBuf, String> {
     dir.canonicalize().map_err(|e| e.to_string())
 }
 
-/// Ruffle's two process-wide hooks: movies served from the install, and the
-/// `loc:` text translator. They can be set once per process.
+/// Ruffle's process-wide hooks: movies served from the install, the `loc:`
+/// text translator, and `img://` pictures. They can be set once per process.
 fn install_hooks(game: &Arc<GameData>) -> Result<(), String> {
     ruffle_core::loader::SCALEFORM_LOAD_ORDER.store(true, std::sync::atomic::Ordering::Relaxed);
     let files = game.clone();
@@ -463,7 +478,17 @@ fn install_hooks(game: &Arc<GameData>) -> Result<(), String> {
     }));
     let translated = ruffle_core::external::TEXT_TRANSLATOR
         .set(Box::new(move |text| translator.translate(text)));
-    if served.is_err() || translated.is_err() {
+    let pictures = game.clone();
+    let pictured = ruffle_core::external::IMAGE_PROVIDER.set(Box::new(move |address| {
+        pictures
+            .image(address)
+            .map(|image| ruffle_core::external::HostImage {
+                width: image.width,
+                height: image.height,
+                rgba: image.rgba.clone(),
+            })
+    }));
+    if served.is_err() || translated.is_err() || pictured.is_err() {
         return Err("a flash HUD already runs in this process".into());
     }
     Ok(())

@@ -384,6 +384,9 @@ pub struct Kit {
     /// Where each ability's on-screen name is (see
     /// [`crate::abilities::english_names`]).
     pub name_refs: Vec<(AbilityId, (String, u64))>,
+    /// Each ability's icon: a file name in `/resources/gfx/icons/`, without
+    /// `.dds`, from the record's `ablIconSpec`.
+    pub icons: Vec<(AbilityId, String)>,
     /// For an enemy: each bar ability's chance to be used, in percent, in
     /// bar order.
     pub chances: Vec<u32>,
@@ -533,6 +536,9 @@ pub fn player_kit(
                 if let Some(r) = &a.name_ref {
                     out.name_refs.push((id, r.clone()));
                 }
+                if let Some(icon) = &a.numbers.animation {
+                    out.icons.push((id, icon.clone()));
+                }
                 if is_basic {
                     out.basic = Some(id);
                 } else if is_interrupt {
@@ -671,6 +677,9 @@ pub fn npc_kit(
                 out.thresholds.push(threshold);
                 if let Some(r) = &a.name_ref {
                     out.name_refs.push((def.id, r.clone()));
+                }
+                if let Some(icon) = &a.numbers.animation {
+                    out.icons.push((def.id, icon.clone()));
                 }
                 out.abilities.push((def, a.name.clone()));
             }

@@ -23,6 +23,7 @@ pub struct Frame {
 
 enum Command {
     Invoke(String, Vec<Value>),
+    Ability(u32, crate::game::Ability),
     Resize(u32, u32),
     Stop,
 }
@@ -89,6 +90,11 @@ impl HudThread {
         let _ = self.commands.send(Command::Invoke(name.to_string(), args));
     }
 
+    /// Put an ability on the HUD under `id`, before the event that shows it.
+    pub fn set_ability(&self, id: u32, ability: crate::game::Ability) {
+        let _ = self.commands.send(Command::Ability(id, ability));
+    }
+
     /// Lay the HUD out for a new window size.
     pub fn resize(&self, width: u32, height: u32) {
         let _ = self.commands.send(Command::Resize(width, height));
@@ -129,6 +135,7 @@ fn run(
         loop {
             match commands.try_recv() {
                 Ok(Command::Invoke(name, args)) => hud.invoke(&name, args),
+                Ok(Command::Ability(id, ability)) => hud.set_ability(id, ability),
                 Ok(Command::Resize(w, h)) => hud.resize(w, h),
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,

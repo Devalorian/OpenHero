@@ -924,6 +924,18 @@ static ABILITY_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityI
 static GAME_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
     std::sync::Mutex::new(None);
 
+/// Each read ability's icon, a file name in `/resources/gfx/icons/`, filled
+/// by [`add_kit`] for the SWTOR HUD's bar.
+static ABILITY_ICONS: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
+    std::sync::Mutex::new(None);
+
+fn icon_of(id: AbilityId) -> Option<String> {
+    ABILITY_ICONS
+        .lock()
+        .ok()
+        .and_then(|icons| icons.as_ref().and_then(|i| i.get(&id).cloned()))
+}
+
 fn game_name(id: AbilityId) -> Option<String> {
     GAME_NAMES
         .lock()
@@ -1627,6 +1639,9 @@ fn network_action_clips(action: &str) -> Vec<String> {
 
 /// Adds a kit's abilities to the world, once each, and remembers their names.
 fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
+    if let Ok(mut icons) = ABILITY_ICONS.lock() {
+        icons.get_or_insert_with(Default::default).extend(kit.icons.iter().cloned());
+    }
     for (def, name) in &kit.abilities {
         remember_name(
             def.id,
@@ -5883,9 +5898,24 @@ fn flash_feed(g: &Game) -> flash::Feed {
         .and_then(|t| w.unit(t))
         .filter(|t| t.alive())
         .map(|t| unit(t, Some(f64::from(hud::distance(me.position, t.position)))));
+    // The HUD knows each ability by a small whole number. The low half of
+    // its install id is whole, above 0 for any real ability, and stays the
+    // same for the same ability.
+    let bar = g
+        .bar
+        .iter()
+        // An ability with no icon keeps its slot, so the slots after it
+        // still match their keys.
+        .map(|&a| flash::Slot {
+            id: (a.0 as u32).max(1),
+            icon: icon_of(a).unwrap_or_default(),
+            name: name_of(a),
+        })
+        .collect();
     flash::Feed {
         player: Some(unit(me, None)),
         target,
+        bar,
     }
 }
 

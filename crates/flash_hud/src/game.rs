@@ -50,6 +50,28 @@ pub struct GameData {
     pictures: Mutex<HashMap<String, Option<Arc<Picture>>>>,
     movies: Mutex<HashMap<String, Option<Arc<Vec<u8>>>>>,
     strings: Mutex<HashMap<String, Option<HashMap<u32, String>>>>,
+    /// Pictures served to `BitmapData.loadBitmap`, by their `img://` address.
+    images: Mutex<HashMap<String, Option<Arc<Image>>>>,
+    /// The abilities the host has put on the HUD, by the id it gave each.
+    abilities: Mutex<HashMap<u32, Ability>>,
+}
+
+/// One ability as the HUD asks about it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ability {
+    /// The icon's file name in `/resources/gfx/icons/`, without `.dds`,
+    /// such as `forceleap`. It is the ability record's `ablIconSpec`.
+    pub icon: String,
+    /// The name shown in its tooltip.
+    pub name: String,
+}
+
+/// A picture for the HUD, in straight-alpha RGBA8.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 impl GameData {
@@ -60,6 +82,8 @@ impl GameData {
             pictures: Mutex::default(),
             movies: Mutex::default(),
             strings: Mutex::default(),
+            images: Mutex::default(),
+            abilities: Mutex::default(),
         })
     }
 
@@ -130,6 +154,68 @@ impl GameData {
             });
         self.pictures.lock().ok()?.insert(name, decoded.clone());
         decoded
+    }
+
+    /// The picture for a Scaleform image address. The address
+    /// `img://gfx/icons/forceleap.dds:62,62` is the file
+    /// `/resources/gfx/icons/forceleap.dds`, scaled to 62 by 62 pixels. With
+    /// no size, the picture keeps its own. Render targets (`img://rtt_...`)
+    /// are not files and are not served yet.
+    pub fn image(&self, address: &str) -> Option<Arc<Image>> {
+        if let Some(found) = self.images.lock().ok()?.get(address) {
+            return found.clone();
+        }
+        let made = self.load_image(address).map(Arc::new);
+        self.images
+            .lock()
+            .ok()?
+            .insert(address.to_string(), made.clone());
+        made
+    }
+
+    /// Every `img://` address the HUD has asked for so far, with the size
+    /// served, or `None` when nothing could be served. For checks and logs.
+    pub fn asked_images(&self) -> Vec<(String, Option<(u32, u32)>)> {
+        let Ok(images) = self.images.lock() else {
+            return vec![];
+        };
+        let mut out: Vec<_> = images
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_ref().map(|i| (i.width, i.height))))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn load_image(&self, address: &str) -> Option<Image> {
+        let (path, size) = parse_image_address(address)?;
+        if path.starts_with("rtt_") {
+            return None;
+        }
+        let bytes = self.read(&format!("/resources/{path}"))?;
+        let decoded = fmt_swtor::dds::read(&bytes).ok()?;
+        let image = Image {
+            width: decoded.width,
+            height: decoded.height,
+            rgba: decoded.rgba,
+        };
+        Some(match size {
+            Some((w, h)) if (w, h) != (image.width, image.height) => resize(&image, w, h),
+            _ => image,
+        })
+    }
+
+    /// Put an ability on the HUD under `id`, the number the host sends in
+    /// `onChangedQuickSlot`. The HUD then asks for its icon and name by it.
+    pub fn set_ability(&self, id: u32, ability: Ability) {
+        if let Ok(mut abilities) = self.abilities.lock() {
+            abilities.insert(id, ability);
+        }
+    }
+
+    /// The ability the host put on the HUD under `id`.
+    pub fn ability(&self, id: u32) -> Option<Ability> {
+        self.abilities.lock().ok()?.get(&id).cloned()
     }
 
     /// An interface string: entry `id` of `str/gui/<table>.stb`. The GUI
@@ -356,5 +442,102 @@ mod tests {
                 },
             ]
         );
+    }
+}
+
+/// Split a Scaleform image address into its path under `/resources/` and
+/// its size: `img://gfx/icons/a.dds:62,62` is `gfx/icons/a.dds` at 62 by 62.
+/// The path is lower-cased, as the archives hash it.
+pub fn parse_image_address(address: &str) -> Option<(String, Option<(u32, u32)>)> {
+    let rest = address.strip_prefix("img://")?;
+    let (path, size) = match rest.rsplit_once(':') {
+        Some((path, size)) => {
+            let (w, h) = size.split_once(',')?;
+            let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+            (path, (w > 0 && h > 0 && w <= 4096 && h <= 4096).then_some((w, h)))
+        }
+        None => (rest, None),
+    };
+    let path = path.trim_start_matches('/').replace('\\', "/").to_ascii_lowercase();
+    (!path.is_empty()).then_some((path, size))
+}
+
+/// Scale a picture to `width` by `height` with bilinear filtering. Colour
+/// is weighted by alpha, so a transparent edge does not bleed dark.
+pub fn resize(image: &Image, width: u32, height: u32) -> Image {
+    let (sw, sh) = (image.width as usize, image.height as usize);
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    if sw == 0 || sh == 0 {
+        return Image { width, height, rgba };
+    }
+    let texel = |x: usize, y: usize| -> [f32; 4] {
+        let i = (y * sw + x) * 4;
+        let a = f32::from(image.rgba[i + 3]) / 255.0;
+        [
+            f32::from(image.rgba[i]) * a,
+            f32::from(image.rgba[i + 1]) * a,
+            f32::from(image.rgba[i + 2]) * a,
+            a,
+        ]
+    };
+    for y in 0..height as usize {
+        let fy = ((y as f32 + 0.5) * sh as f32 / height as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let (y0, ty) = (fy.floor() as usize, fy.fract());
+        let y1 = (y0 + 1).min(sh - 1);
+        for x in 0..width as usize {
+            let fx =
+                ((x as f32 + 0.5) * sw as f32 / width as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let (x0, tx) = (fx.floor() as usize, fx.fract());
+            let x1 = (x0 + 1).min(sw - 1);
+            let (a, b, c, d) = (texel(x0, y0), texel(x1, y0), texel(x0, y1), texel(x1, y1));
+            let mut out = [0f32; 4];
+            for k in 0..4 {
+                let top = a[k] + (b[k] - a[k]) * tx;
+                let bottom = c[k] + (d[k] - c[k]) * tx;
+                out[k] = top + (bottom - top) * ty;
+            }
+            let o = (y * width as usize + x) * 4;
+            let alpha = out[3];
+            for k in 0..3 {
+                rgba[o + k] = if alpha > 0.0 {
+                    (out[k] / alpha).round().clamp(0.0, 255.0) as u8
+                } else {
+                    0
+                };
+            }
+            rgba[o + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Image { width, height, rgba }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn image_address_splits_into_path_and_size() {
+        assert_eq!(
+            parse_image_address("img://gfx/icons/ForceLeap.dds:62,62"),
+            Some(("gfx/icons/forceleap.dds".into(), Some((62, 62))))
+        );
+        assert_eq!(
+            parse_image_address("img://rtt_uitarget"),
+            Some(("rtt_uitarget".into(), None))
+        );
+        assert_eq!(parse_image_address("gfx/icons/a.dds"), None);
+        assert_eq!(parse_image_address("img://"), None);
+    }
+
+    #[test]
+    fn resize_keeps_a_flat_colour_and_its_size() {
+        let image = Image {
+            width: 2,
+            height: 2,
+            rgba: [10, 20, 30, 255].repeat(4),
+        };
+        let out = resize(&image, 5, 3);
+        assert_eq!((out.width, out.height, out.rgba.len()), (5, 3, 60));
+        assert!(out.rgba.chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
     }
 }

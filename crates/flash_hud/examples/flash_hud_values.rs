@@ -7,7 +7,8 @@
 //! `as.UI.Managers.CharacterDataManager.m_characterData`, keyed by the id the
 //! game gave it. This reads the name, class and level back through their
 //! getters, so a value that went missing on the way in shows here as
-//! `None` or `Null`. The install is $OPENHERO_GAME_DIR or the usual Steam
+//! `None` or `Null`. It also puts Force Leap in slot 1 and lists every
+//! picture the HUD asked for. The install is $OPENHERO_GAME_DIR or the usual Steam
 //! folder.
 
 use std::time::Duration;
@@ -38,6 +39,34 @@ fn main() -> Result<(), String> {
     hud.invoke("setCharacterLevel", vec![n(PLAYER), n(level)]);
     hud.invoke("setCharacterMaxHealth", vec![n(PLAYER), n(850.0)]);
     hud.invoke("setCharacterHealth", vec![n(PLAYER), n(850.0)]);
+    // One ability in slot 1, as the viewer sends its bar.
+    hud.set_ability(
+        7,
+        flash_hud::game::Ability {
+            icon: "forceleap".into(),
+            name: "Force Leap".into(),
+        },
+    );
+    hud.invoke("onChangedQuickSlot", vec![n(0.0), Value::Null]);
+    hud.invoke(
+        "onChangedQuickSlot",
+        vec![
+            n(1.0),
+            n(1.0),
+            n(7.0),
+            n(0.0),
+            Value::Bool(false),
+            n(0.0),
+            n(0.0),
+            n(0.0),
+            n(0.0),
+            n(0.0),
+            n(1.0),
+            Value::Bool(false),
+            Value::Bool(false),
+            n(PLAYER),
+        ],
+    );
 
     let step = Duration::from_secs_f32(1.0 / 60.0);
     for _ in 0..(seconds * 60.0) as u32 {
@@ -48,6 +77,9 @@ fn main() -> Result<(), String> {
     let path = format!("{DATA}.{PLAYER}");
     for getter in ["__get__name", "__get__className", "__get__level", "__get__maxHealth"] {
         println!("{getter}: {:?}", hud.call(&path, getter, vec![]));
+    }
+    for (address, size) in hud.game().asked_images() {
+        println!("asked for {address}: {size:?}");
     }
     Ok(())
 }

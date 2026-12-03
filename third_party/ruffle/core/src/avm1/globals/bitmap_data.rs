@@ -1310,6 +1310,32 @@ fn load_bitmap<'gc>(
         .unwrap_or(&Value::Undefined)
         .coerce_to_string(activation)?;
 
+    // OpenHero patch: Scaleform loads `img://` pictures from the host, such
+    // as the game's icons and portraits, and not from the movie's library.
+    if let Some(image) = crate::external::host_image(&name.to_utf8_lossy()) {
+        let pixels = image
+            .rgba
+            .chunks_exact(4)
+            .map(|p| {
+                crate::bitmap::bitmap_data::Color::rgba(p[0], p[1], p[2], p[3])
+                    .to_premultiplied_alpha(true)
+            })
+            .collect();
+        let bitmap_data = BitmapData::new_with_pixels(
+            activation.context.gc_context,
+            image.width,
+            image.height,
+            true,
+            pixels,
+        );
+        return Ok(new_bitmap_data(
+            this.get_local_stored(istr!("prototype"), activation),
+            bitmap_data,
+            activation,
+        )
+        .into());
+    }
+
     let library = &*activation.context.library;
 
     let movie = <DisplayObject as crate::display_object::TDisplayObject>::movie(

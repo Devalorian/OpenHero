@@ -600,6 +600,37 @@ pub fn get_avm1_path(context: &mut UpdateContext<'_>, path: &str, name: &str) ->
     })
 }
 
+/// A picture the host hands a movie: `width` by `height` pixels of RGBA8,
+/// row by row from the top, with alpha not premultiplied. (OpenHero patch.)
+pub struct HostImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// The image source a host can install, as Scaleform's image loader: it is
+/// given every `BitmapData.loadBitmap` name that starts with `img://`, such
+/// as `img://gfx/icons/forceleap.dds:62,62`, and returns the picture, or
+/// `None` to leave the call to the movie's own library. SWTOR loads ability
+/// icons and portraits this way. (OpenHero patch.)
+pub static IMAGE_PROVIDER: std::sync::OnceLock<
+    Box<dyn Fn(&str) -> Option<HostImage> + Send + Sync>,
+> = std::sync::OnceLock::new();
+
+/// Ask the installed image source for `name`, when one is installed and
+/// the name is an `img://` address.
+pub fn host_image(name: &str) -> Option<HostImage> {
+    if !name.starts_with("img://") {
+        return None;
+    }
+    let provider = IMAGE_PROVIDER.get()?;
+    provider(name).filter(|image| {
+        image.width > 0
+            && image.height > 0
+            && image.rgba.len() == (image.width * image.height * 4) as usize
+    })
+}
+
 /// The text translator a host can install, as Scaleform's Translator: it is
 /// given every text a text field is set to and returns a replacement, or
 /// `None` to keep the text. SWTOR writes `loc:<id>:<table>` keys this way.
