@@ -88,6 +88,7 @@ impl ClipBank {
         if let Some(hit) = self.clips.get(&key) {
             return hit.clone();
         }
+        let started = std::time::Instant::now();
         self.folder_clips(install, folder);
         let loaded = self.paths.get(&key).and_then(|path| {
             let bytes = match install.read(path) {
@@ -108,6 +109,12 @@ impl ClipBank {
         });
         if loaded.is_none() {
             eprintln!("driver: clip {folder}/{name} could not be loaded");
+        }
+        if crate::hitch_log() {
+            eprintln!(
+                "hitch: clip {folder}/{name} read in {:.1} ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            );
         }
         self.clips.insert(key, loaded.clone());
         loaded
@@ -477,8 +484,14 @@ mod tests {
                 vec!["cb_saber_blade_barrage_end_01".to_string()],
             ]
         );
-        assert_eq!(later_parts("cb_saber_throw_start")[1], vec!["cb_saber_throw_end".to_string()]);
-        assert_eq!(later_parts("cb_saber_throw_loop"), vec![vec!["cb_saber_throw_end".to_string()]]);
+        assert_eq!(
+            later_parts("cb_saber_throw_start")[1],
+            vec!["cb_saber_throw_end".to_string()]
+        );
+        assert_eq!(
+            later_parts("cb_saber_throw_loop"),
+            vec![vec!["cb_saber_throw_end".to_string()]]
+        );
         assert!(later_parts("cb_saber_hilt_strike").is_empty());
         assert!(later_parts("cb_saber_startle").is_empty());
     }
@@ -495,7 +508,10 @@ mod tests {
 
     #[test]
     fn only_plain_swings_and_shots_have_variants() {
-        assert_eq!(variant_family("cb_saber_attack_right_3"), Some("cb_saber_attack_right_"));
+        assert_eq!(
+            variant_family("cb_saber_attack_right_3"),
+            Some("cb_saber_attack_right_")
+        );
         assert_eq!(variant_family("cb_rifle_fire_1"), Some("cb_rifle_fire_"));
         assert_eq!(
             variant_family("cb_saber_deflect_high_right_1"),

@@ -14,15 +14,28 @@ fn main() {
     let entries = tor_vfs::myp::entries(&bytes).expect("entries");
     let (mut banks, mut events) = (0, 0);
     for e in &entries {
-        let Ok(head) = tor_vfs::myp::read_prefix(&bytes, e, 4) else { continue };
+        let Ok(head) = tor_vfs::myp::read_prefix(&bytes, e, 4) else {
+            continue;
+        };
         if &head[..] != b"BKHD" {
             continue;
         }
-        let Ok(data) = tor_vfs::myp::read(&bytes, e) else { continue };
-        let Ok(bank) = wwise::read_bank(&data) else { continue };
+        let Ok(data) = tor_vfs::myp::read(&bytes, e) else {
+            continue;
+        };
+        let Ok(bank) = wwise::read_bank(&data) else {
+            continue;
+        };
         banks += 1;
         if std::env::var_os("LIST_BANKS").is_some() {
-            println!("bank {} entry {:016x} size {} embedded {} objects {}", bank.id, e.hash, data.len(), bank.embedded.len(), bank.objects.len());
+            println!(
+                "bank {} entry {:016x} size {} embedded {} objects {}",
+                bank.id,
+                e.hash,
+                data.len(),
+                bank.embedded.len(),
+                bank.objects.len()
+            );
         }
         let kinds = bank.objects.iter().fold([0usize; 32], |mut k, o| {
             if (o.kind as usize) < 32 {
@@ -40,7 +53,11 @@ fn main() {
                     bank.id,
                     data.len(),
                     bank.embedded.len(),
-                    kinds.iter().enumerate().filter(|(_, n)| **n > 0).collect::<Vec<_>>()
+                    kinds
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, n)| **n > 0)
+                        .collect::<Vec<_>>()
                 );
             }
         }

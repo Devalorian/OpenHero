@@ -163,7 +163,11 @@ impl SoundBanks {
             let count = u32::from_le_bytes(s[0..4].try_into().unwrap()) as usize;
             let targets: Vec<u32> = (0..count)
                 .filter_map(|i| s.get(4 + i * 4..8 + i * 4))
-                .filter_map(|w| plays.get(&u32::from_le_bytes(w.try_into().unwrap())).copied())
+                .filter_map(|w| {
+                    plays
+                        .get(&u32::from_le_bytes(w.try_into().unwrap()))
+                        .copied()
+                })
                 .collect();
             if !targets.is_empty() {
                 self.events.entry(o.id).or_insert(targets);
@@ -290,7 +294,10 @@ fn is_bank(bytes: &[u8], e: &tor_vfs::myp::Entry) -> bool {
 /// The Wwise events an effect file's sound list names (`_fxResourceName`).
 /// The file is UTF-16 text, or UTF-8 in a few.
 pub fn fxspec_sounds(install: &tor_vfs::Install, fx: &str) -> Vec<String> {
-    let path = format!("/resources/art/fx/fxspec/{}.fxspec", fx.trim_start_matches('/'));
+    let path = format!(
+        "/resources/art/fx/fxspec/{}.fxspec",
+        fx.trim_start_matches('/')
+    );
     let Some(Ok(bytes)) = install.read(&path) else {
         return vec![];
     };
@@ -312,9 +319,13 @@ pub fn fxspec_sounds(install: &tor_vfs::Install, fx: &str) -> Vec<String> {
         let element = element.split("</e>").next().unwrap_or("");
         let value = |name: &str| {
             let tag = format!("name='{name}'>");
-            element
-                .find(&tag)
-                .map(|at| element[at + tag.len()..].split('<').next().unwrap_or("").trim())
+            element.find(&tag).map(|at| {
+                element[at + tag.len()..]
+                    .split('<')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+            })
         };
         if value("_fxWhenToStart").is_some_and(|w| !w.eq_ignore_ascii_case("ONFXSTART")) {
             continue;

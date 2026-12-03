@@ -386,7 +386,8 @@ pub fn player_kit(
         // (Saber Ward, Introspection, Recharge Cells) goes on the bar too,
         // though it strikes nothing.
         let guards = a.numbers.max_range_metres.unwrap_or(0.0) <= 0.0
-            && (a.controls
+            && (a
+                .controls
                 .guard
                 .and_then(crate::combat::sim_guard)
                 .is_some()
@@ -437,7 +438,9 @@ pub fn player_kit(
 /// first free attack with no cooldown and no cast, preferring the game's
 /// own `abl.flurry.` basic attacks. The Jedi Knight's is Strike Optimize
 /// (Saber Strike on screen), and the Trooper's is Hammer Shot.
-pub fn basic_attack<'a>(abilities: impl Iterator<Item = &'a Ability> + Clone) -> Option<&'a Ability> {
+pub fn basic_attack<'a>(
+    abilities: impl Iterator<Item = &'a Ability> + Clone,
+) -> Option<&'a Ability> {
     let free = |a: &&Ability| {
         loadout::strikes(a)
             && !a.numbers.passive
@@ -457,7 +460,12 @@ pub fn basic_attack<'a>(abilities: impl Iterator<Item = &'a Ability> + Clone) ->
 /// or a heal with no range. Enemies use these as well as their attacks.
 pub fn self_help(a: &Ability) -> bool {
     a.numbers.max_range_metres.unwrap_or(0.0) <= 0.0
-        && (a.controls.guard.and_then(crate::combat::sim_guard).is_some() || !a.heal.is_empty())
+        && (a
+            .controls
+            .guard
+            .and_then(crate::combat::sim_guard)
+            .is_some()
+            || !a.heal.is_empty())
 }
 
 /// The health percentage at which an enemy starts using a guard or a heal
@@ -689,7 +697,10 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         let knight = class_kit("jedi_knight");
-        assert_eq!(knight.disciplines(&names), vec!["defense", "focus", "vigilance"]);
+        assert_eq!(
+            knight.disciplines(&names),
+            vec!["defense", "focus", "vigilance"]
+        );
         assert_eq!(knight.package(), "apc.jedi_knight.guardian.base");
         assert_eq!(
             knight.discipline_package("defense"),

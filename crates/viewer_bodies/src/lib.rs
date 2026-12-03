@@ -2771,8 +2771,7 @@ pub fn animate_skinned_bodies(
             // `data/tuning/movement.txt` gives, so the feet keep up.
             let pace = game.world.unit(PLAYER).map_or(1.0, |u| {
                 let ratio = u.speed_at(game.world.now) as f32 / sim::BASE_RUN_SPEED as f32;
-                1.0 + (ratio - 1.0).max(0.0)
-                    * viewer::tune::Movement::current().sprint_clip_speedup
+                1.0 + (ratio - 1.0).max(0.0) * viewer::tune::Movement::current().sprint_clip_speedup
             });
             body.phase = (body.phase + dt * pace / length) % 1.0;
         } else {
@@ -4061,4 +4060,11 @@ pub fn spin(time: Res<Time>, mut shown: Query<&mut Transform, With<Spin>>) {
     for mut t in &mut shown {
         t.rotate_y(time.delta_secs() * 0.6);
     }
+}
+
+/// `OPENHERO_HITCHES=1` logs each clip read and each slow frame, which is
+/// how a stall is found rather than guessed at.
+pub fn hitch_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OPENHERO_HITCHES").is_ok_and(|v| v == "1"))
 }

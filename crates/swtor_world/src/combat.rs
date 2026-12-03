@@ -467,7 +467,10 @@ pub fn definition(
     def.guard = a.controls.guard.and_then(sim_guard);
     def.leap = a.controls.to_target;
     def.pull = a.meta.pulls;
-    def.regen = a.meta.regen_share.map_or(0, |s| (s.clamp(0.0, 1.0) * 1000.0).round() as i32);
+    def.regen = a
+        .meta
+        .regen_share
+        .map_or(0, |s| (s.clamp(0.0, 1.0) * 1000.0).round() as i32);
     // An ability that restores its user's resource (Recharge Cells) gives
     // it back when it lands, as a builder does.
     if let Some(amount) = a.meta.restore {
