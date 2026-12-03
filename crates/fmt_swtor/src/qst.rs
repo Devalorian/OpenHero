@@ -1,4 +1,5 @@
-//! Quests (`qst.` game objects): their branches, steps and tasks.
+//! Quests (`qst.` game objects): their title, level, rewards, branches,
+//! steps and tasks.
 //!
 //! A quest holds a list of branches; a branch a list of numbered steps; a
 //! step a list of tasks. Each task carries a state value
@@ -8,23 +9,93 @@
 //! step of that quest holding the value its condition names. Most values
 //! are particular to one step; a few repeat across steps and quests
 //! (likely shared placeholders). Worked out on that quest.
+//!
+//! The names in brackets below are the ones the emu's field list gives.
+//! Checked against the install on 2026-12-03 with `tor gom --show` on
+//! `qst.location.open_world.imperial.act_1.bounty_hunter.the_mandilorian_killer`
+//! and `qst.location.hoth.bonus.republic.area.taking_inventory`.
+//!
+//! Two fields carry string ids rather than text: the quest's title
+//! (`qstQuestDefinitionGUID`, whose low half is 0) and each task's line
+//! (`qstTaskStringid`). Both resolve in `str.qst`: the title of the
+//! Mandalorian Killer quest is entry 88, and its first task's line is
+//! entry 1003, "Use Your Ship's Holoterminal". [`crate::stb::lookup`] takes
+//! the whole id, and matches every entry sharing its high half.
 
 use crate::gom::fields::{Field, Fields, Value};
 
 pub const BRANCHES: u64 = 0x4000_0005_05a2_a6d3;
 pub const BRANCH_NUMBER: u64 = 0x4000_0000_308a_97a4;
+/// A branch that ends the quest early (`qstBranchIsAlternateEnding`).
+pub const BRANCH_ALTERNATE_ENDING: u64 = 0x4000_0001_c755_bdc0;
 pub const STEPS: u64 = 0x4000_0005_05a2_a6d1;
 pub const STEP_NUMBER: u64 = 0x4000_0000_308a_9b02;
 pub const TASKS: u64 = 0x4000_0005_05a2_a6d0;
-/// A task's own id: the quest's id shifted 16 bits up, plus an index.
+
+/// The quest's internal name (`qstQuestDefinitionName`), the same text as
+/// the record's own name.
+pub const NAME: u64 = 0x4000_0000_2afe_1a38;
+/// The quest's on-screen title, as a string id in `str.qst`
+/// (`qstQuestDefinitionGUID`; its low half is 0).
+pub const TITLE: u64 = 0x4000_0000_2c1f_e412;
+/// The level the quest is offered at (`qstXpLevel`).
+pub const LEVEL: u64 = 0x4000_0000_ad6e_051c;
+/// The level a player must be to take it (`qstReqMinLevel`).
+pub const MIN_LEVEL: u64 = 0x4000_0000_2b8c_1cef;
+pub const DIFFICULTY: u64 = 0x4000_0000_b0e9_baf2;
+pub const CLASS_QUEST: u64 = 0x4000_004f_ea7d_8f4;
+pub const BONUS_QUEST: u64 = 0x4000_001d_2170_560;
+pub const REPEATABLE: u64 = 0x4000_0000_2c98_4a81;
+/// Whether the quest can be failed, and how long it has (`qstFailTime`,
+/// whose unit is not known).
+pub const CAN_FAIL: u64 = 0x4000_0000_2b8c_1d8c;
+pub const FAIL_TIME: u64 = 0x4000_0000_2b8c_1d8e;
+pub const ABANDONABLE: u64 = 0x4000_0018_9575_bff1;
+pub const CREDITS: u64 = 0x4000_000b_8c27_905a;
+/// The journal category's name, as a string id (`qstCategoryDisplayName`).
+pub const CATEGORY: u64 = 0x4000_0035_0898_6660;
+/// The quest's codex entry, as a codex id (`qstMissionIcon`).
+pub const ICON: u64 = 0x4000_0029_e459_61b0;
+pub const HIDDEN: u64 = 0x4000_003b_dd6f_0f3;
+
+/// A task's own number within its step (`qstTaskId`), 1 to 18 seen.
+pub const TASK_NUMBER: u64 = 0x4000_0000_4c85_bfc6;
+/// The task's line, as a string id in `str.qst` (`qstTaskStringid`).
+pub const TASK_TEXT: u64 = 0x4000_0000_2b8c_1db4;
+/// The item the task tracks, when it tracks one (`qstTaskTrackingItemId`).
+/// The emu's list of names gives the old name for this id; the record it
+/// points at is the quest's own id with a low-half index, not an item.
 pub const TASK_ID: u64 = 0x4000_0030_7860_fc01;
 /// The state value conversations test.
 pub const TASK_STATE: u64 = 0x4000_0041_6428_7098;
+/// How many of the task's objects count (`qstTaskCountMax`).
+pub const TASK_COUNT: u64 = 0x4000_0000_5086_14f0;
+pub const TASK_MAX_COUNT: u64 = 0x4000_0000_2afe_250d;
+/// The task's variable name (`qstVariableName`), such as `_b1_s1_t1`.
+pub const TASK_VARIABLE: u64 = 0x4000_0000_2ade_c3c7;
+/// The records a kill ticks: creature or placeable ids, as map keys
+/// (`qstTaskObjects_2`).
+pub const TASK_OBJECTS: u64 = 0x4000_0049_6ef4_d6a0;
+/// The records an interaction ticks, as map keys
+/// (`qstTaskInteractionObjects`).
+pub const TASK_INTERACTS: u64 = 0x4000_0042_3de4_2f90;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Task {
+    /// Its number within the step (`qstTaskId`), from 1.
+    pub number: i64,
+    /// The item record this task tracks (`qstTaskTrackingItemId`).
     pub id: Option<u64>,
+    /// Its line in `str.qst` (`qstTaskStringid`).
+    pub text: Option<u64>,
     pub state: Option<i64>,
+    /// How many objects count as one completion; 1 when the record leaves
+    /// it out.
+    pub count: i64,
+    pub variable: Option<String>,
+    /// The records a kill ticks, then those an interaction ticks.
+    pub objects: Vec<u64>,
+    pub interacts: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -36,35 +107,66 @@ pub struct Step {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Branch {
     pub number: i64,
+    /// Whether reaching this branch ends the quest (`qstBranchIsAlternateEnding`).
+    pub alternate_ending: bool,
     pub steps: Vec<Step>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Quest {
+    pub name: Option<String>,
+    pub title: Option<u64>,
+    pub level: Option<i64>,
+    pub min_level: Option<i64>,
+    pub difficulty: Option<i64>,
+    pub class_quest: bool,
+    pub bonus: bool,
+    pub repeatable: bool,
+    pub can_fail: bool,
+    pub fail_time: Option<i64>,
+    pub abandonable: bool,
+    pub credits: Option<i64>,
+    pub category: Option<u64>,
+    pub icon: Option<String>,
+    pub hidden: bool,
     pub branches: Vec<Branch>,
 }
 
 impl Quest {
-    /// Every step, branch by branch.
-    pub fn steps(&self) -> impl Iterator<Item = &Step> {
-        self.branches.iter().flat_map(|b| &b.steps)
+    /// Every step, branch by branch, with its branch's number.
+    pub fn steps(&self) -> impl Iterator<Item = (&Branch, &Step)> {
+        self.branches
+            .iter()
+            .flat_map(|b| b.steps.iter().map(move |s| (b, s)))
+    }
+
+    /// Every task in the quest.
+    pub fn tasks(&self) -> impl Iterator<Item = (&Branch, &Step, &Task)> {
+        self.steps()
+            .flat_map(|(b, s)| s.tasks.iter().map(move |t| (b, s, t)))
     }
 
     /// Whether any task of the quest carries `state`.
     pub fn has_state(&self, state: i64) -> bool {
-        self.steps()
-            .flat_map(|s| &s.tasks)
-            .any(|t| t.state == Some(state))
+        self.tasks().any(|(_, _, t)| t.state == Some(state))
     }
 
     /// The state values of step `number` (first branch that has it): what
     /// a conversation sees while the quest is at that step.
     pub fn states_at(&self, number: i64) -> Vec<i64> {
         self.steps()
-            .find(|s| s.number == number)
-            .map(|s| s.tasks.iter().filter_map(|t| t.state).collect())
+            .find(|(_, s)| s.number == number)
+            .map(|(_, s)| s.tasks.iter().filter_map(|t| t.state).collect())
             .unwrap_or_default()
     }
+}
+
+/// A task's key in a quest log: its branch, its step and its number, packed
+/// so that steps of 1,023 or fewer fit. The log stores counts by this key
+/// ([`crate::qst::Task`] itself is data, not state).
+pub fn task_key(branch: i64, step: i64, number: i64) -> u32 {
+    let part = |n: i64| (n.clamp(0, 0x3ff) as u32) & 0x3ff;
+    part(branch) << 20 | part(step) << 10 | part(number)
 }
 
 fn get(fields: &[Field], id: u64) -> Option<&Value> {
@@ -84,8 +186,65 @@ fn objects(v: Option<&Value>) -> impl Iterator<Item = &Vec<Field>> {
 
 fn int(v: Option<&Value>) -> Option<i64> {
     match v {
-        Some(Value::Int(i)) => Some(*i),
+        Some(Value::Int(i) | Value::Enum(i)) => Some(*i),
         _ => None,
+    }
+}
+
+fn flag(v: Option<&Value>) -> bool {
+    matches!(v, Some(Value::Bool(true)))
+}
+
+fn text(v: Option<&Value>) -> Option<String> {
+    match v {
+        Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// A string id, as the low 32 bits name in the table its high half picks.
+fn string_id(v: Option<&Value>) -> Option<u64> {
+    match v {
+        Some(Value::Int(i)) if *i > 0 => Some(*i as u64),
+        _ => None,
+    }
+}
+
+fn ref_id(v: Option<&Value>) -> Option<u64> {
+    match v {
+        Some(Value::Ref(id) | Value::Ref2(id)) if *id != 0 => Some(*id),
+        _ => None,
+    }
+}
+
+/// The record ids a map holds as its keys.
+fn map_keys(v: Option<&Value>) -> Vec<u64> {
+    let entries = match v {
+        Some(Value::Map(entries)) => entries,
+        _ => return vec![],
+    };
+    let mut ids: Vec<u64> = entries
+        .iter()
+        .filter_map(|(key, _)| ref_id(Some(key)))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn task(fields: &[Field]) -> Task {
+    Task {
+        number: int(get(fields, TASK_NUMBER)).unwrap_or(0),
+        id: ref_id(get(fields, TASK_ID)),
+        text: string_id(get(fields, TASK_TEXT)),
+        state: int(get(fields, TASK_STATE)),
+        count: int(get(fields, TASK_COUNT))
+            .or_else(|| int(get(fields, TASK_MAX_COUNT)))
+            .filter(|n| *n > 0)
+            .unwrap_or(1),
+        variable: text(get(fields, TASK_VARIABLE)),
+        objects: map_keys(get(fields, TASK_OBJECTS)),
+        interacts: map_keys(get(fields, TASK_INTERACTS)),
     }
 }
 
@@ -96,23 +255,33 @@ pub fn read(fields: &Fields) -> Option<Quest> {
     let branches = objects(get(&fields.fields, BRANCHES))
         .map(|b| Branch {
             number: int(get(b, BRANCH_NUMBER)).unwrap_or(0),
+            alternate_ending: flag(get(b, BRANCH_ALTERNATE_ENDING)),
             steps: objects(get(b, STEPS))
                 .map(|s| Step {
                     number: int(get(s, STEP_NUMBER)).unwrap_or(0),
-                    tasks: objects(get(s, TASKS))
-                        .map(|t| Task {
-                            id: match get(t, TASK_ID) {
-                                Some(Value::Ref(r) | Value::Ref2(r)) => Some(*r),
-                                _ => None,
-                            },
-                            state: int(get(t, TASK_STATE)),
-                        })
-                        .collect(),
+                    tasks: objects(get(s, TASKS)).map(|t| task(t)).collect(),
                 })
                 .collect(),
         })
         .collect();
-    Some(Quest { branches })
+    Some(Quest {
+        name: text(get(&fields.fields, NAME)),
+        title: string_id(get(&fields.fields, TITLE)),
+        level: int(get(&fields.fields, LEVEL)),
+        min_level: int(get(&fields.fields, MIN_LEVEL)),
+        difficulty: int(get(&fields.fields, DIFFICULTY)),
+        class_quest: flag(get(&fields.fields, CLASS_QUEST)),
+        bonus: flag(get(&fields.fields, BONUS_QUEST)),
+        repeatable: flag(get(&fields.fields, REPEATABLE)),
+        can_fail: flag(get(&fields.fields, CAN_FAIL)),
+        fail_time: int(get(&fields.fields, FAIL_TIME)),
+        abandonable: flag(get(&fields.fields, ABANDONABLE)),
+        credits: int(get(&fields.fields, CREDITS)),
+        category: string_id(get(&fields.fields, CATEGORY)),
+        icon: text(get(&fields.fields, ICON)),
+        hidden: flag(get(&fields.fields, HIDDEN)),
+        branches,
+    })
 }
 
 #[cfg(test)]
@@ -129,33 +298,99 @@ mod tests {
             f(
                 TASKS,
                 Value::List(vec![Value::Object(vec![
+                    f(TASK_NUMBER, Value::Int(1)),
                     f(TASK_ID, Value::Ref(0xabcd_0000 + number as u64)),
                     f(TASK_STATE, Value::Int(state)),
+                    f(TASK_TEXT, Value::Int(0x179d2_0000_03eb)),
+                    f(TASK_COUNT, Value::Int(3)),
+                    f(
+                        TASK_OBJECTS,
+                        Value::Map(vec![(Value::Ref(0xaa), Value::Object(vec![]))]),
+                    ),
+                    f(
+                        TASK_INTERACTS,
+                        Value::Map(vec![(Value::Ref(0xbb), Value::Bool(true))]),
+                    ),
                 ])]),
             ),
         ])
     }
 
-    #[test]
-    fn reads_branches_steps_and_task_states() {
-        let fields = Fields {
+    fn quest() -> Fields {
+        Fields {
             header_ids: vec![],
             class: 0,
-            fields: vec![f(
-                BRANCHES,
-                Value::List(vec![Value::Object(vec![
-                    f(BRANCH_NUMBER, Value::Int(1)),
-                    f(STEPS, Value::List(vec![step(1, 100), step(2, 200)])),
-                ])]),
-            )],
-        };
-        let q = read(&fields).unwrap();
+            fields: vec![
+                f(NAME, Value::Str("qst.test".into())),
+                f(TITLE, Value::Int(0x179d2_0000_0000)),
+                f(LEVEL, Value::Int(32)),
+                f(MIN_LEVEL, Value::Int(30)),
+                f(CLASS_QUEST, Value::Bool(true)),
+                f(REPEATABLE, Value::Bool(true)),
+                f(CREDITS, Value::Int(1500)),
+                f(ICON, Value::Str("cdx.test".into())),
+                f(
+                    BRANCHES,
+                    Value::List(vec![Value::Object(vec![
+                        f(BRANCH_NUMBER, Value::Int(1)),
+                        f(STEPS, Value::List(vec![step(1, 100), step(2, 200)])),
+                    ])]),
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn reads_branches_steps_and_task_states() {
+        let q = read(&quest()).unwrap();
         assert_eq!(q.branches.len(), 1);
-        assert_eq!(q.steps().map(|s| s.number).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(q.steps().map(|(_, s)| s.number).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(q.states_at(2), [200]);
         assert!(q.states_at(3).is_empty());
         assert!(q.has_state(100) && !q.has_state(300));
         assert_eq!(q.branches[0].steps[0].tasks[0].id, Some(0xabcd_0001));
+    }
+
+    #[test]
+    fn reads_the_quest_s_own_fields_and_a_task_s_line_and_targets() {
+        let q = read(&quest()).unwrap();
+        assert_eq!(q.name.as_deref(), Some("qst.test"));
+        assert_eq!(q.title, Some(0x179d2_0000_0000));
+        assert_eq!((q.level, q.min_level), (Some(32), Some(30)));
+        assert!(q.class_quest && q.repeatable);
+        assert_eq!(q.credits, Some(1500));
+        assert_eq!(q.icon.as_deref(), Some("cdx.test"));
+        let (_, _, t) = q.tasks().next().unwrap();
+        assert_eq!((t.number, t.text, t.count), (1, Some(0x179d2_0000_03eb), 3));
+        assert_eq!(t.objects, [0xaa]);
+        assert_eq!(t.interacts, [0xbb]);
+        assert_eq!(task_key(1, 2, 3), 1 << 20 | 2 << 10 | 3);
+    }
+
+    #[test]
+    fn a_task_without_a_count_needs_one_object() {
+        let mut fields = quest();
+        let Value::List(branches) = &mut fields.fields[8].value else {
+            panic!("the test builds a branch list")
+        };
+        let Value::Object(branch) = &mut branches[0] else {
+            panic!("a branch is an object")
+        };
+        let Value::List(steps) = &mut branch[1].value else {
+            panic!("a branch holds a step list")
+        };
+        let Value::Object(step) = &mut steps[0] else {
+            panic!("a step is an object")
+        };
+        let Value::List(tasks) = &mut step[1].value else {
+            panic!("a step holds a task list")
+        };
+        let Value::Object(task) = &mut tasks[0] else {
+            panic!("a task is an object")
+        };
+        task.retain(|f| f.id != TASK_COUNT);
+        let q = read(&fields).unwrap();
+        assert_eq!(q.tasks().next().unwrap().2.count, 1);
     }
 
     #[test]

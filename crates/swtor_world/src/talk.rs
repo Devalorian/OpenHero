@@ -1189,15 +1189,17 @@ mod tests {
         let step = |number, state| Step {
             number,
             tasks: vec![Task {
-                id: None,
                 state: Some(state),
+                ..Default::default()
             }],
         };
         let quest = Quest {
             branches: vec![Branch {
                 number: 1,
                 steps: vec![step(1, 10), step(2, 20)],
+                ..Default::default()
             }],
+            ..Default::default()
         };
         let conv = Conversation {
             nodes: vec![
