@@ -19,6 +19,7 @@ use fmt_swtor::dds::{self, Decoded};
 use fmt_swtor::mat::{self, Material, SurfacePalette, SurfaceRecolour};
 
 use crate::palette::{self, Recolour};
+use crate::sampler::{self, SamplerSpec};
 
 /// A garment's dye: the primary and the secondary colour a record names with
 /// its two hue ids, as the sRGB colours the game shows for them, and the
@@ -570,6 +571,10 @@ pub struct Resolved {
     /// in the install keeps the diffuse's own colours and says so in the
     /// report.
     pub recolour: bool,
+    /// How its colour map is sampled, from the `.tex` beside it. `None` when
+    /// the install has no `.tex` there, and the map then repeats and filters
+    /// linearly on both axes the way every texture did before.
+    pub sampler: Option<SamplerSpec>,
 }
 
 /// One run's resolved materials and decoded textures, by file and cap, so a
@@ -578,6 +583,10 @@ pub struct Resolved {
 pub struct Library {
     materials: HashMap<String, Option<Arc<Resolved>>>,
     textures: HashMap<String, Option<Arc<Decoded>>>,
+    /// The sampler state each texture's `.tex` names, by its `.dds` path. A
+    /// texture with no `.tex` beside it, or one that cannot be read, is
+    /// remembered as none, so a run looks for a missing file once.
+    samplers: HashMap<String, Option<SamplerSpec>>,
     /// Materials read this run.
     pub materials_read: usize,
     /// Textures decoded this run.
@@ -609,6 +618,7 @@ impl Default for Library {
         Library {
             materials: HashMap::new(),
             textures: HashMap::new(),
+            samplers: HashMap::new(),
             materials_read: 0,
             textures_read: 0,
             texels: 0,
@@ -642,6 +652,22 @@ impl Library {
             budget,
             ..Library::default()
         }
+    }
+
+    /// The sampler state `dds_path`'s own `.tex` names. `None` when the
+    /// install has no `.tex` beside the texture, or it cannot be read, and the
+    /// texture then samples the way the viewer's default does.
+    pub fn sampler(&mut self, files: &dyn Files, dds_path: &str) -> Option<SamplerSpec> {
+        if let Some(cached) = self.samplers.get(dds_path) {
+            return *cached;
+        }
+        let made = sampler::sampler_path(dds_path).and_then(|path| {
+            let bytes = files.read(&path)?.ok()?;
+            let texture = fmt_swtor::tex::read(&bytes).ok()?;
+            Some(sampler::sampler_of(&texture))
+        });
+        self.samplers.insert(dds_path.to_string(), made);
+        made
     }
 
     /// The material a model names, at a prop's cap. `None` when the name
@@ -767,6 +793,11 @@ impl Library {
                 .flatten();
             self.diffuse(files, diffuse, opacity.as_deref(), max_side)
         });
+        // The sampler comes from the `.tex` beside the diffuse, and the maps
+        // beside it share its sampler in the install.
+        let sampler = material
+            .diffuse()
+            .and_then(|diffuse| self.sampler(files, &mat::full_path(diffuse)));
         let uses_reflection = material.uses_reflection();
         let reflection_intensity = material.reflection_intensity();
         let roughness = all
@@ -896,6 +927,7 @@ impl Library {
             unlit: look.glows,
             skydome: is_skydome,
             recolour: recoloured,
+            sampler,
         }))
     }
 

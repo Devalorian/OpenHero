@@ -35,6 +35,7 @@ pub mod palette;
 pub mod placeables;
 pub mod preset;
 pub mod retarget;
+pub mod sampler;
 pub mod sfx;
 pub mod skin;
 pub mod spawners;
