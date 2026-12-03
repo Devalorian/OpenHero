@@ -27,6 +27,7 @@ enum Command {
     Ability(u32, crate::game::Ability),
     Timer(u32, Option<crate::game::Timer>),
     Gcd(Option<crate::game::Timer>),
+    Mouse(crate::Mouse),
     Resize(u32, u32),
     Stop,
 }
@@ -36,6 +37,8 @@ pub struct HudThread {
     commands: Sender<Command>,
     latest: Arc<Mutex<Option<Frame>>>,
     status: Arc<Mutex<Status>>,
+    /// Commands the HUD sent for the host, oldest first.
+    outbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -64,13 +67,14 @@ impl HudThread {
         let (commands, receiver) = channel();
         let latest = Arc::new(Mutex::new(None));
         let status = Arc::new(Mutex::new(Status::default()));
-        let (slot, report) = (latest.clone(), status.clone());
+        let outbox = Arc::new(Mutex::new(Vec::new()));
+        let (slot, report, mail) = (latest.clone(), status.clone(), outbox.clone());
         let handle = std::thread::Builder::new()
             .name("flash hud".into())
             .spawn(move || {
                 let hud = open().and_then(|install| FlashHud::new(install, width, height));
                 match hud {
-                    Ok(hud) => run(hud, receiver, slot, report),
+                    Ok(hud) => run(hud, receiver, slot, report, mail),
                     Err(error) => {
                         eprintln!("flash hud: {error}");
                         if let Ok(mut s) = report.lock() {
@@ -84,6 +88,7 @@ impl HudThread {
             commands,
             latest,
             status,
+            outbox,
             handle,
         }
     }
@@ -116,6 +121,20 @@ impl HudThread {
         let _ = self.commands.send(Command::Function(name.to_string(), args));
     }
 
+    /// Pass mouse input to the HUD.
+    pub fn mouse(&self, input: crate::Mouse) {
+        let _ = self.commands.send(Command::Mouse(input));
+    }
+
+    /// The commands the HUD sent for the host since the last call, oldest
+    /// first, such as `cmdAbilityActivate` when a slot is clicked.
+    pub fn take_commands(&self) -> Vec<(String, Vec<Value>)> {
+        self.outbox
+            .lock()
+            .map(|mut o| std::mem::take(&mut *o))
+            .unwrap_or_default()
+    }
+
     /// Lay the HUD out for a new window size.
     pub fn resize(&self, width: u32, height: u32) {
         let _ = self.commands.send(Command::Resize(width, height));
@@ -145,6 +164,7 @@ fn run(
     commands: Receiver<Command>,
     latest: Arc<Mutex<Option<Frame>>>,
     status: Arc<Mutex<Status>>,
+    outbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
 ) {
     let mut last_tick = Instant::now();
     let mut last_frame = Instant::now() - FRAME_INTERVAL;
@@ -160,6 +180,7 @@ fn run(
                 Ok(Command::Ability(id, ability)) => hud.set_ability(id, ability),
                 Ok(Command::Timer(id, timer)) => hud.game().set_timer(id, timer),
                 Ok(Command::Gcd(timer)) => hud.game().set_gcd(timer),
+                Ok(Command::Mouse(input)) => hud.mouse(input),
                 Ok(Command::Resize(w, h)) => hud.resize(w, h),
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,
@@ -171,6 +192,12 @@ fn run(
         let dt = (now - last_tick).min(Duration::from_millis(250));
         last_tick = now;
         hud.tick(dt);
+        let sent = hud.take_commands();
+        if !sent.is_empty()
+            && let Ok(mut o) = outbox.lock()
+        {
+            o.extend(sent);
+        }
         tick_total += now.elapsed();
         ticks += 1;
 

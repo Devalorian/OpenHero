@@ -70,6 +70,13 @@ pub struct Game {
     /// This frame's main-bar key changes, as (slot counted from 1, held
     /// down). The SWTOR HUD plays its press and release from them.
     pub bar_keys: Vec<(u8, bool)>,
+    /// Whether the cursor is over a visible part of the SWTOR HUD, or a
+    /// mouse button that went down there is still held. While it is, mouse
+    /// clicks belong to the HUD and not to the world.
+    pub hud_pointer: bool,
+    /// Main-bar slots the player clicked on the SWTOR HUD since the last
+    /// frame, counted from 0.
+    pub hud_clicks: Vec<u8>,
     /// The ability the attack button uses.
     pub basic: play::AbilityId,
     /// The record whose weapons the player's body carries: a Jedi Knight's

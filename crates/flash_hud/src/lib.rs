@@ -95,11 +95,37 @@ struct Bridge {
     loaded: u32,
     /// How often the HUD has made each call, by name, for checks.
     calls: HashMap<String, u32>,
+    /// Commands for the host to act on, oldest first (see [`FORWARDED`]).
+    commands: Vec<(String, Vec<Value>)>,
+}
+
+/// The commands the HUD sends that the host acts on. The HUD makes many
+/// more, such as `cmdPlaySound`, which nothing answers yet.
+///
+/// A bar slot sends `cmdUseQckLink` with the slot number the game gave it in
+/// `onChangedQuickSlot` when the player clicks it. `cmdAbilityActivate`
+/// (ability, caster, target) comes from other windows, such as the
+/// ability list.
+pub const FORWARDED: &[&str] = &["cmdUseQckLink", "cmdAbilityActivate"];
+
+/// Mouse input for the HUD, in pixels from the HUD's top left corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mouse {
+    Move { x: f64, y: f64 },
+    Down { x: f64, y: f64, right: bool },
+    Up { x: f64, y: f64, right: bool },
+    /// Wheel lines, up positive.
+    Wheel(f64),
+    /// The cursor left the HUD's window, or was hidden for mouse look.
+    Leave,
 }
 
 impl Bridge {
     fn answer(&mut self, name: &str, args: &[Value]) -> Value {
         *self.calls.entry(name.to_string()).or_default() += 1;
+        if FORWARDED.contains(&name) {
+            self.commands.push((name.to_string(), args.to_vec()));
+        }
         let number = |i: usize| match args.get(i) {
             Some(Value::Number(n)) => Some(*n),
             _ => None,
@@ -277,6 +303,7 @@ impl FlashHud {
             to_load: None,
             loaded: 0,
             calls: HashMap::new(),
+            commands: Vec::new(),
         }));
         let player = PlayerBuilder::new()
             .with_renderer(renderer)
@@ -375,6 +402,39 @@ impl FlashHud {
     /// asked for when a slot shows it.
     pub fn set_ability(&self, id: u32, ability: game::Ability) {
         self.game.set_ability(id, ability);
+    }
+
+    /// Pass mouse input to the HUD, so its buttons hover, press and click.
+    pub fn mouse(&mut self, input: Mouse) {
+        use ruffle_core::events::{MouseButton, MouseWheelDelta, PlayerEvent};
+        let button = |right: bool| if right { MouseButton::Right } else { MouseButton::Left };
+        let event = match input {
+            Mouse::Move { x, y } => PlayerEvent::MouseMove { x, y },
+            Mouse::Down { x, y, right } => PlayerEvent::MouseDown {
+                x,
+                y,
+                button: button(right),
+                index: None,
+            },
+            Mouse::Up { x, y, right } => PlayerEvent::MouseUp {
+                x,
+                y,
+                button: button(right),
+            },
+            Mouse::Wheel(lines) => PlayerEvent::MouseWheel {
+                delta: MouseWheelDelta::Lines(lines),
+            },
+            Mouse::Leave => PlayerEvent::MouseLeave,
+        };
+        if let Ok(mut player) = self.player.lock() {
+            player.handle_event(event);
+        }
+    }
+
+    /// The commands the HUD sent since the last call that the host acts
+    /// on, such as `cmdAbilityActivate` when a slot is clicked.
+    pub fn take_commands(&mut self) -> Vec<(String, Vec<Value>)> {
+        std::mem::take(&mut self.bridge.borrow_mut().commands)
     }
 
     /// Every call the HUD has made to the game so far, with how often, most

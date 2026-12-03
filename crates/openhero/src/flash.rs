@@ -131,6 +131,11 @@ struct Overlay {
     reported: bool,
     /// When the HUD's cost was last written to the log.
     logged: Option<std::time::Instant>,
+    /// The cursor's last position sent to the HUD, in HUD pixels.
+    cursor: Option<(f64, f64)>,
+    /// A mouse button went down on the HUD and is still held, so the HUD
+    /// keeps the mouse until it comes up, as when dragging.
+    held: bool,
 }
 
 #[derive(Component)]
@@ -151,6 +156,12 @@ impl Plugin for FlashHudPlugin {
         }
         app.init_resource::<Feed>()
             .add_systems(Startup, start)
+            .add_systems(
+                PreUpdate,
+                pointer
+                    .after(bevy::input::InputSystems)
+                    .run_if(resource_exists::<Overlay>),
+            )
             .add_systems(
                 Update,
                 (resize, send, show, hide_own_combat_panels, step_aside)
@@ -247,7 +258,94 @@ fn start(
         shown: false,
         reported: false,
         logged: None,
+        cursor: None,
+        held: false,
     });
+}
+
+/// Below this alpha (of 255) a HUD pixel counts as see-through, so a click
+/// there reaches the world.
+const SOLID_ALPHA: u8 = 16;
+
+/// Passes the mouse to the SWTOR HUD and takes back what the HUD sent.
+///
+/// The cursor counts as over the HUD where the HUD's last drawn frame is
+/// not see-through. While it is, or while a button that went down there is
+/// held, the HUD gets the clicks and the wheel, and `Game::hud_pointer`
+/// tells the viewer's own mouse handling to leave them alone. The HUD
+/// always gets the cursor's moves, so its buttons can light up and go dark.
+/// While the cursor is hidden for mouse look, the HUD is told it left.
+fn pointer(
+    mut overlay: ResMut<Overlay>,
+    mut game: ResMut<crate::Game>,
+    images: Res<Assets<Image>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    wheel: Res<bevy::input::mouse::AccumulatedMouseScroll>,
+    windows: Query<(&Window, &bevy::window::CursorOptions), With<PrimaryWindow>>,
+) {
+    let o = &mut *overlay;
+    // Slot clicks the HUD sent back, as main-bar slots counted from 0.
+    for (name, args) in o.thread.take_commands() {
+        let first = args.first().and_then(|v| match v {
+            Value::Number(n) => Some(*n),
+            _ => None,
+        });
+        match (name.as_str(), first) {
+            ("cmdUseQckLink", Some(n)) if (1.0..=12.0).contains(&n) => {
+                game.hud_clicks.push(n as u8 - 1)
+            }
+            _ => debug!("SWTOR HUD sent {name} {args:?}, which nothing answers yet"),
+        }
+    }
+    let Ok((window, cursor)) = windows.single() else {
+        return;
+    };
+    let scale = f64::from(window.scale_factor());
+    let at = window
+        .cursor_position()
+        .filter(|_| cursor.visible && o.shown)
+        .map(|p| (f64::from(p.x) * scale, f64::from(p.y) * scale));
+    let Some((x, y)) = at else {
+        if o.cursor.take().is_some() {
+            o.thread.mouse(flash_hud::Mouse::Leave);
+        }
+        o.held = false;
+        game.hud_pointer = false;
+        return;
+    };
+    if o.cursor != Some((x, y)) {
+        o.thread.mouse(flash_hud::Mouse::Move { x, y });
+        o.cursor = Some((x, y));
+    }
+    let solid = images.get(&o.image).is_some_and(|image| {
+        let (w, h) = (image.width() as usize, image.height() as usize);
+        let (px, py) = (x as usize, y as usize);
+        px < w
+            && py < h
+            && image
+                .data
+                .as_ref()
+                .and_then(|d| d.get((py * w + px) * 4 + 3))
+                .is_some_and(|&a| a >= SOLID_ALPHA)
+    });
+    let over = solid || o.held;
+    for (button, right) in [(MouseButton::Left, false), (MouseButton::Right, true)] {
+        if over && mouse.just_pressed(button) {
+            o.thread.mouse(flash_hud::Mouse::Down { x, y, right });
+            o.held = true;
+        }
+        if o.held && mouse.just_released(button) {
+            o.thread.mouse(flash_hud::Mouse::Up { x, y, right });
+        }
+    }
+    if over && wheel.delta.y != 0.0 {
+        o.thread.mouse(flash_hud::Mouse::Wheel(f64::from(wheel.delta.y)));
+    }
+    // The world gets the mouse back once every button is up.
+    game.hud_pointer = over;
+    if !mouse.pressed(MouseButton::Left) && !mouse.pressed(MouseButton::Right) {
+        o.held = false;
+    }
 }
 
 fn blank(width: u32, height: u32) -> Image {

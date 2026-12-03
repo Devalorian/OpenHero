@@ -903,6 +903,8 @@ fn new_game(scripted: bool) -> Game {
         player_weapons: None,
         bar: DEMO_SLOTS.iter().map(|n| ability(n)).collect(),
         bar_keys: Vec::new(),
+        hud_pointer: false,
+        hud_clicks: Vec::new(),
         basic: ability(BASIC_ATTACK),
         interact: false,
         creating: false,
@@ -4289,7 +4291,8 @@ fn read_input(
         (MouseButton::Right, 1),
         (MouseButton::Middle, 2),
     ] {
-        if mouse.just_pressed(b) {
+        // A click on the SWTOR HUD is the HUD's, not an attack or a turn.
+        if mouse.just_pressed(b) && !g.hud_pointer {
             g.mapper.press(Source::Mouse(i));
         }
         if mouse.just_released(b) {
@@ -4366,9 +4369,16 @@ fn read_input(
             pad.get(GamepadButton::RightTrigger2).unwrap_or(0.0),
         );
     }
-    g.orbit = mouse.pressed(MouseButton::Right);
+    g.orbit = mouse.pressed(MouseButton::Right) && !g.hud_pointer;
     let frame = g.mapper.finish(time.delta_secs());
     act(g, &frame);
+    // A slot clicked on the SWTOR HUD fires like its key. The HUD already
+    // played the press, so it is not sent back as a key.
+    for slot in std::mem::take(&mut g.hud_clicks) {
+        if let Some(id) = g.bar.get(slot as usize).copied() {
+            press(g, Press::Ability(id));
+        }
+    }
     steer(g, &frame, time.delta_secs());
     g.frame = frame;
     if g.menu.open {
@@ -4810,6 +4820,7 @@ fn click_target(
 ) {
     let g = &mut *game;
     if !mouse.just_pressed(MouseButton::Left)
+        || g.hud_pointer
         || g.rig.mode != Mode::Classic
         || g.menu.open
         || g.talk.is_some()
