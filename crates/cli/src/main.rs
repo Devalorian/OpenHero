@@ -367,6 +367,7 @@ fn gfx(
     images: bool,
     layout: bool,
     link: bool,
+    imports: bool,
     check: bool,
 ) {
     let entries: Vec<swtor_world::ui::Texture> = swtor_world::ui::textures(install)
@@ -432,6 +433,8 @@ fn gfx(
         gfx_layout(&movies);
     } else if link {
         gfx_link(install, &movies);
+    } else if imports {
+        gfx_imports(&movies);
     } else if json {
         for (hash, stored, movie) in &movies {
             let images: Vec<String> = movie
@@ -730,6 +733,35 @@ fn gfx_layout(movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
 /// the archive holds it. A name whose path is not in the archive falls back to
 /// the size: tag 1009 declares the size the movie expects, and when the
 /// pictures hold exactly one of that size, that picture is the one meant.
+/// Every library a movie borrows clips from, and the names it borrows them as.
+/// A HUD element movie holds no window of its own: it names its parts and
+/// imports the rest, so this is what the HUD's code has to place.
+fn gfx_imports(movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
+    let borrowers: Vec<&(u64, u64, fmt_swtor::gfx::Movie)> = movies
+        .iter()
+        .filter(|(_, _, movie)| !movie.imports.is_empty())
+        .collect();
+    println!(
+        "{} of {} movies borrow clips from another",
+        borrowers.len(),
+        movies.len()
+    );
+    for (hash, _, movie) in borrowers {
+        let name = if movie.name.is_empty() {
+            "(no name)"
+        } else {
+            &movie.name
+        };
+        println!("\n{hash:016x}  {name}");
+        for import in &movie.imports {
+            println!("  {}", import.movie);
+            for (id, symbol) in &import.symbols {
+                println!("    {id:>5}  {symbol}");
+            }
+        }
+    }
+}
+
 fn gfx_link(install: &Install, movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
     use std::collections::BTreeMap;
 
@@ -2370,6 +2402,7 @@ fn main() {
                 args.iter().any(|a| a == "--images"),
                 args.iter().any(|a| a == "--layout"),
                 args.iter().any(|a| a == "--link"),
+                args.iter().any(|a| a == "--imports"),
                 args.iter().any(|a| a == "--check"),
             );
         }

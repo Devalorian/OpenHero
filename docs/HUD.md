@@ -139,14 +139,30 @@ part. Every profile element name appears in the movie's strings, from
 `RaidFrames`, `CompanionBar`, `TemporaryAbilityBar` and `utilityBar`, so the
 code is driven by the same profile this reader reads.
 
-`ui_hud` imports only `bwaui_treeview` and `bwaui_gridview` symbols. The unit
-frame pieces come from the element movies instead, and `bwaui_party` shows how:
-it imports `bwaui_bars` twice, as `health` and as `energyStyles`, plus
-`bwaui_portrait` as `PortraitMC`, `bwaui_textBox` as `ConversionTextbox` and
-`bwaui_effectstray` as `EffectsTray`. It names its own parts `mc_bg`,
+`tor gfx <movie> --imports` lists what a movie borrows: the library, then the
+name each clip is placed by. Across the install 313 of 448 movies borrow at
+least one clip. `ui_hud` borrows eight, and seven of them are interface parts
+it uses itself: `contextBG`, `ContextMenu`, `ContextMenuLeaf` and
+`ContextMenuLeafStyleToolTip` from `bwaui_treeview`, `PullDownGridView` and
+`PullDownViewCell` from `bwaui_gridview`, `Nameplate` from
+`bwaui_nameplate_component`, and `tooltipObject` from `bwaui_tooltip`.
+
+The unit frame pieces come from the element movies instead, and `bwaui_party`
+shows how: it imports `bwaui_bars` twice, as `health` and as `energyStyles`,
+plus `bwaui_portrait` as `PortraitMC`, `bwaui_textBox` as `ConversionTextbox`
+and `bwaui_effectstray` as `EffectsTray`. `bwaui_targetoftarget` borrows the
+same four libraries, `bwaui_castbar` takes `cast` from `bwaui_bars`, and
+`bwaui_player_effect_tray` takes only `EffectsTray`. The party movie names its
+own parts `mc_bg`,
 `mc_portrait`, `mc_portraitLoader`, `mc_health`, `mc_companion`,
 `mc_playerHitBox`, `mc_companionHitBox` and `mc_treatment`, and carries the
 state names `radar`, `friendly`, `combat`, `enemy_alive` and `target_dead`.
+
+The import tags in this install are not laid out as Adobe's spec has them.
+Each tag carries one clip, and writes two counted fields of one before the
+clip's id and name; the spec writes no counted fields and puts the id after the
+name. The reader tries the written layout first and falls back to the spec's
+when the written one does not use up the tag.
 
 So the sprite that goes where is chosen by the HUD's ActionScript, not by any
 movie timeline, and the pieces it places are the named clips of the element
