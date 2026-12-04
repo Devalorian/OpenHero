@@ -19,7 +19,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use fmt_swtor::fxspec::Curve;
 use play::{AbilityId, EntityId};
 use swtor_world::fx::{
-    AttachTarget, EmitterShape, FxTrigger, ModelBlend, OrientationAxis, ResolvedArc,
+    AttachTarget, EmitterShape, FxTimerType, FxTrigger, ModelBlend, OrientationAxis, ResolvedArc,
     ResolvedDummy, ResolvedEmitter, ResolvedFx, ResolvedLight, ResolvedLightning, ResolvedModel,
     ResolvedModelFader, ResolvedProjector, ResolvedSubFxSpawner, ResolvedTransformer,
 };
@@ -559,6 +559,7 @@ pub struct FxInstance {
     ground_pos: Option<Vec3>,
     age: f32,
     tick_accum: f32,
+    oneshot_fired: bool,
     start_delay: f32,
     started: bool,
     stopping: bool,
@@ -650,6 +651,8 @@ pub struct FxBillboard {
     anim_speed: f32,
     additive: bool,
     src_one: bool,
+    soft_depth: f32,
+    ground_y: f32,
     material: Handle<StandardMaterial>,
 }
 
@@ -720,6 +723,7 @@ pub struct FxContinuousEmitter {
     link_children: bool,
     tint: [f32; 3],
     base_pos: Vec3,
+    ground_y: f32,
     body_rot: Quat,
     offset_vec: Vec3,
     texture: Handle<Image>,
@@ -753,10 +757,81 @@ pub struct FxTrail {
     min_duration: f32,
     decay: f32,
     width: f32,
+    secondary_width: f32,
     caster: Entity,
     follow: Entity,
     is_blade: bool,
     samples: Vec<(Vec3, Vec3, f32)>,
+    secondary_samples: Vec<(Vec3, Vec3, f32)>,
+}
+
+/// Maps an RGB weapon crystal colour to the nearest SWTOR `.Texture_<Color>` bucket.
+fn classify_weapon_color(rgb: [f32; 3]) -> &'static str {
+    const PALETTE: [(&str, [f32; 3]); 7] = [
+        ("red", [1.0, 0.1, 0.1]),
+        ("orange", [1.0, 0.5, 0.05]),
+        ("yellow", [1.0, 0.95, 0.1]),
+        ("green", [0.1, 1.0, 0.15]),
+        ("blue", [0.1, 0.4, 1.0]),
+        ("purple", [0.65, 0.15, 1.0]),
+        ("white", [0.95, 0.95, 0.95]),
+    ];
+    let mut best = "white";
+    let mut best_d2 = f32::MAX;
+    for (name, p) in PALETTE {
+        let dr = rgb[0] - p[0];
+        let dg = rgb[1] - p[1];
+        let db = rgb[2] - p[2];
+        let d2 = dr * dr + dg * dg + db * db;
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = name;
+        }
+    }
+    best
+}
+
+/// Selects the emitter's texture and RGB tint for `.SpecifyTexturePerWeaponColor`
+/// and `.UseWeaponColor` / `.WeaponColor_*`.
+fn resolve_emitter_texture_and_tint<'a>(
+    e: &'a ResolvedEmitter,
+    blade_rgb: Option<[f32; 3]>,
+) -> (Option<&'a str>, [f32; 3]) {
+    let bucket = blade_rgb.map(classify_weapon_color);
+    let mut matched_per_color_tex = false;
+    let tex_path = if !e.weapon_color_textures.is_empty() {
+        let picked = bucket
+            .and_then(|b| e.weapon_color_textures.iter().find(|(k, _)| k == b))
+            .or_else(|| {
+                e.weapon_color_textures
+                    .iter()
+                    .find(|(k, _)| k == "white" || k == "blue")
+            })
+            .or_else(|| e.weapon_color_textures.first())
+            .map(|(_, p)| p.as_str());
+        if picked.is_some() {
+            matched_per_color_tex = true;
+            picked
+        } else {
+            e.texture.as_deref()
+        }
+    } else {
+        e.texture.as_deref()
+    };
+    let tint = if e.use_weapon_color {
+        if let Some(b) = bucket
+            && let Some((_, c)) = e.weapon_color_tints.iter().find(|(k, _)| k == b)
+        {
+            [c[0], c[1], c[2]]
+        } else if matched_per_color_tex {
+            [1.0, 1.0, 1.0]
+        } else {
+            blade_rgb.unwrap_or([1.0, 1.0, 1.0])
+        }
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+    (tex_path, tint)
 }
 
 fn is_weapon_bone(bone: &str) -> bool {
@@ -1177,6 +1252,7 @@ pub fn spawn_fx(
                 ground_pos: cue.ground_pos,
                 age: 0.0,
                 tick_accum: 0.0,
+                oneshot_fired: false,
                 start_delay,
                 started,
                 stopping: false,
@@ -1293,12 +1369,51 @@ pub fn step_fx_instances(
             }
         }
 
-        // Emit periodic `ONFXTICK` events for multi-tick storm / AoE graphs.
-        let tick_period = inst.channel.map(|(_, i)| i.clamp(0.25, 1.0)).unwrap_or(0.5);
-        inst.tick_accum += dt;
-        if inst.tick_accum >= tick_period {
-            inst.tick_accum -= tick_period;
-            inst.events.push(FxEvent::Tick);
+        // Emit `ONFXTICK` events driven by `_fxMasterGroup` (`_fxTimerType`,
+        // `_fxFireRate`, `_fxControlScript`) or active channel ticks.
+        let ctrl = inst.spec.master_control_script.as_deref().unwrap_or("");
+        let ctrl_rate = match ctrl {
+            "LightsaberSparks" => Some(0.1),
+            "Hatred" | "effFxControlScript" => Some(0.5),
+            _ => None,
+        };
+        let authored_rate = if inst.spec.master_fire_rate > 0.0 {
+            Some(inst.spec.master_fire_rate.clamp(0.08, 5.0))
+        } else {
+            ctrl_rate
+        };
+        match inst.spec.master_timer_type {
+            FxTimerType::OneShot if inst.channel.is_none() => {
+                if !inst.oneshot_fired
+                    && let Some(rate) = authored_rate
+                    && inst.age >= rate
+                {
+                    inst.oneshot_fired = true;
+                    inst.events.push(FxEvent::Tick);
+                }
+            }
+            FxTimerType::Ticker => {
+                let tick_period = authored_rate
+                    .or_else(|| inst.channel.map(|(_, i)| i.clamp(0.25, 1.0)))
+                    .unwrap_or(0.5);
+                inst.tick_accum += dt;
+                if inst.tick_accum >= tick_period {
+                    inst.tick_accum -= tick_period;
+                    inst.events.push(FxEvent::Tick);
+                }
+            }
+            _ => {
+                let tick_period = inst
+                    .channel
+                    .map(|(_, i)| i.clamp(0.25, 1.0))
+                    .or(ctrl_rate)
+                    .unwrap_or(0.5);
+                inst.tick_accum += dt;
+                if inst.tick_accum >= tick_period {
+                    inst.tick_accum -= tick_period;
+                    inst.events.push(FxEvent::Tick);
+                }
+            }
         }
 
         // Check group timeouts.
@@ -2639,19 +2754,25 @@ fn spawn_emitter_node(
                     .unwrap_or([0.5, 0.85, 1.0]);
                 (b, true, c)
             }
-            None => (joint, false, [1.0, 1.0, 1.0]),
+            None => {
+                let fallback_c = children
+                    .iter_descendants(caster_entity)
+                    .find_map(|c| blades.get(c).ok().map(|sb| sb.color))
+                    .unwrap_or([1.0, 1.0, 1.0]);
+                (joint, false, fallback_c)
+            }
         };
         let Some(tex) = cache.texture_opt(e.trail_texture.as_deref(), None, install, images) else {
             return;
         };
         let tc = e.trail_color;
-        let use_blade_tint = is_blade || e.use_weapon_color;
+        let use_blade_tint = is_blade || e.use_weapon_color || is_weapon_bone(&e.attach_bone);
         let mat = materials.add(StandardMaterial {
             base_color: Color::srgba(
-                if use_blade_tint { tc[0] * blade_color[0] } else { tc[0] } * e.bloom_boost,
-                if use_blade_tint { tc[1] * blade_color[1] } else { tc[1] } * e.bloom_boost,
-                if use_blade_tint { tc[2] * blade_color[2] } else { tc[2] } * e.bloom_boost,
-                (tc[3] * 0.75).clamp(0.25, 1.0),
+                if use_blade_tint { tc[0] * blade_color[0] } else { tc[0] },
+                if use_blade_tint { tc[1] * blade_color[1] } else { tc[1] },
+                if use_blade_tint { tc[2] * blade_color[2] } else { tc[2] },
+                (tc[3] * 0.45).clamp(0.15, 0.65),
             ),
             base_color_texture: Some(tex),
             emissive: LinearRgba::BLACK,
@@ -2672,10 +2793,16 @@ fn spawn_emitter_node(
                 min_duration: 0.25,
                 decay: e.trail_decay,
                 width: e.trail_width,
+                secondary_width: if e.do_secondary_trail && !is_blade {
+                    e.secondary_trail_width
+                } else {
+                    0.0
+                },
                 caster: caster_entity,
                 follow,
                 is_blade,
                 samples: Vec::new(),
+                secondary_samples: Vec::new(),
             },
         ));
         return;
@@ -2686,21 +2813,31 @@ fn spawn_emitter_node(
     {
         return;
     }
-    if e.texture
-        .as_deref()
-        .is_some_and(|t| t.ends_with("/black.dds"))
-    {
+    let blade_rgb = if e.use_weapon_color || !e.weapon_color_textures.is_empty() {
+        bodies
+            .iter()
+            .find(|(_, b, _, _)| b.0 == inst.caster)
+            .and_then(|(body_ent, _, _, _)| {
+                children
+                    .iter_descendants(body_ent)
+                    .find_map(|c| blades.get(c).ok().map(|sb| sb.color))
+            })
+    } else {
+        None
+    };
+    let (resolved_tex_path, weapon_tint) = resolve_emitter_texture_and_tint(e, blade_rgb);
+    if resolved_tex_path.is_some_and(|t| t.ends_with("/black.dds")) {
         return;
     }
     let tex = if e.mask_texture.is_some() && e.hue_ramp.is_none() {
         cache.texture_masked(
-            e.texture.as_deref(),
+            resolved_tex_path,
             e.mask_texture.as_deref(),
             install,
             images,
         )
     } else {
-        cache.texture_opt(e.texture.as_deref(), e.hue_ramp.as_ref(), install, images)
+        cache.texture_opt(resolved_tex_path, e.hue_ramp.as_ref(), install, images)
     };
     let Some(tex) = tex else {
         return;
@@ -2748,19 +2885,13 @@ fn spawn_emitter_node(
     if lifespan >= 4.0 {
         return;
     }
-    let weapon_tint = if e.use_weapon_color {
+    let ground_y = inst.ground_pos.map(|g| g.y).unwrap_or_else(|| {
         bodies
             .iter()
             .find(|(_, b, _, _)| b.0 == inst.caster)
-            .and_then(|(body_ent, _, _, _)| {
-                children
-                    .iter_descendants(body_ent)
-                    .find_map(|c| blades.get(c).ok().map(|sb| sb.color))
-            })
-            .unwrap_or([1.0, 1.0, 1.0])
-    } else {
-        [1.0, 1.0, 1.0]
-    };
+            .map(|(_, _, _, xf)| xf.translation().y)
+            .unwrap_or(pos.y)
+    });
     let base_rot = body_rot * rot_deg_yxz(e.rotation);
     let c0 = e.color.sample(0.0);
     let alpha_mode = if e.additive {
@@ -2801,6 +2932,7 @@ fn spawn_emitter_node(
             uv_transform,
             unlit: true,
             alpha_mode,
+            depth_bias: if e.soft_particle_depth > 0.0 { 0.02 } else { 0.0 },
             cull_mode: None,
             ..default()
         });
@@ -2871,6 +3003,8 @@ fn spawn_emitter_node(
                 anim_speed: e.anim_speed,
                 additive: e.additive,
                 src_one: e.src_one,
+                soft_depth: e.soft_particle_depth,
+                ground_y,
                 material: mat,
             },
         ));
@@ -2908,6 +3042,7 @@ fn spawn_emitter_node(
                 link_children: e.link_children,
                 tint: weapon_tint,
                 base_pos: pos,
+                ground_y,
                 body_rot,
                 offset_vec,
                 texture: tex,
@@ -2953,6 +3088,7 @@ fn spawn_sub_fx_instance(
         ground_pos: Some(anchor),
         age: 0.0,
         tick_accum: 0.0,
+        oneshot_fired: false,
         start_delay: 0.0,
         started: true,
         stopping: false,
@@ -3469,6 +3605,7 @@ fn spawn_lightning_node(
     else {
         return;
     };
+    let same_actor_target = inst.target.is_none() || inst.target == Some(inst.caster);
     let Some((to, to_entity)) = zap
         .dest_node
         .as_deref()
@@ -3477,6 +3614,21 @@ fn spawn_lightning_node(
             resolve_node_world(inst, n, places).map(|(p, _)| (p, ent))
         })
         .or_else(|| {
+            // If an explicit dest_node was named (e.g. a projectile dummy) and
+            // is not alive, never fall back to the caster's own feet.
+            if zap.dest_node.is_some()
+                && (zap.dest_target == AttachTarget::Caster || same_actor_target)
+            {
+                return None;
+            }
+            // Avoid tethering a caster-muzzle lightning arc straight down to
+            // the caster's own root/feet when self-targeted with no dest bone.
+            if zap.source_target == AttachTarget::Caster
+                && (zap.dest_target == AttachTarget::Caster || same_actor_target)
+                && zap.dest_bone.is_empty()
+            {
+                return None;
+            }
             find_attach(
                 zap.dest_target,
                 &zap.dest_bone,
@@ -3686,6 +3838,8 @@ pub fn step_fx(
                         anim_speed: 0.0,
                         additive: db.additive,
                         src_one: false,
+                        soft_depth: 0.0,
+                        ground_y: tf.translation.y,
                         material: mat,
                     },
                 ));
@@ -3753,20 +3907,29 @@ pub fn step_fx(
         let c = b.color.sample(t);
         let elapsed = b.age - b.delay;
         if let Some(mut mat) = materials.get_mut(&b.material) {
+            let mut soft_fade = 1.0f32;
+            if b.soft_depth > 0.0 {
+                let floor_dist = (tf.translation.y - b.ground_y).max(0.0);
+                soft_fade *= (floor_dist / b.soft_depth).clamp(0.2, 1.0);
+                if let Some(cam) = cam_pos {
+                    let cam_dist = (cam - tf.translation).length();
+                    soft_fade *= (cam_dist / (b.soft_depth * 2.0)).clamp(0.0, 1.0);
+                }
+            }
             let r = c[0] * b.tint[0] * b.bloom_boost;
             let g = c[1] * b.tint[1] * b.bloom_boost;
             let bl = c[2] * b.tint[2] * b.bloom_boost;
             if b.additive {
                 if b.src_one {
-                    let life_fade = (1.0 - t * 0.65).clamp(0.0, 1.0);
+                    let life_fade = (1.0 - t * 0.65).clamp(0.0, 1.0) * soft_fade;
                     mat.base_color =
                         Color::srgba(r * life_fade, g * life_fade, bl * life_fade, 1.0);
                 } else {
-                    let fade = (c[3] * (1.0 - t * 0.5)).clamp(0.0, 1.0);
+                    let fade = (c[3] * (1.0 - t * 0.5) * soft_fade).clamp(0.0, 1.0);
                     mat.base_color = Color::srgba(r, g, bl, fade);
                 }
             } else {
-                mat.base_color = Color::srgba(r, g, bl, c[3]);
+                mat.base_color = Color::srgba(r, g, bl, (c[3] * soft_fade).clamp(0.0, 1.0));
             }
             mat.uv_transform = flipbook_uv(
                 b.grid,
@@ -3996,6 +4159,8 @@ pub fn step_fx(
                     anim_speed: e.anim_speed,
                     additive: e.additive,
                     src_one: e.src_one,
+                    soft_depth: e.soft_particle_depth,
+                    ground_y: ce.ground_y,
                     material: mat,
                 },
             ));
@@ -4038,36 +4203,50 @@ pub fn step_fx(
         {
             let (base, tip) = if trail.is_blade {
                 let c = xf.translation();
-                let half = (trail.width * 0.5).clamp(0.35, 0.85);
+                let half = (trail.width * 0.5).clamp(0.32, 0.52);
                 let up = *xf.up() * half;
                 (c - up, c + up)
             } else {
                 let b = xf.translation();
-                let half = (trail.width * 0.5).max(0.06);
+                let half = (trail.width * 0.5).clamp(0.05, 0.25);
                 (b - *xf.up() * half, b + *xf.up() * half)
             };
             trail.samples.push((base, tip, age));
+            if trail.secondary_width > 0.0 {
+                let c = xf.translation();
+                let half_sec = (trail.secondary_width * 0.5).max(0.04);
+                let right = *xf.right() * half_sec;
+                trail.secondary_samples.push((c - right, c + right, age));
+            }
         }
         let cutoff = age - trail.decay;
         trail.samples.retain(|(_, _, t)| *t >= cutoff);
+        trail.secondary_samples.retain(|(_, _, t)| *t >= cutoff);
         if !swinging && trail.samples.len() < 2 {
             commands.entity(entity).try_despawn();
             continue;
         }
         let n = trail.samples.len();
         if n >= 2 {
-            let mut positions = Vec::with_capacity(n * 2);
-            let mut normals = Vec::with_capacity(n * 2);
-            let mut uvs = Vec::with_capacity(n * 2);
-            let mut indices = Vec::with_capacity((n - 1) * 6);
+            let has_sec = trail.secondary_samples.len() == n;
+            let total_verts = if has_sec { n * 4 } else { n * 2 };
+            let total_idx = if has_sec { (n - 1) * 12 } else { (n - 1) * 6 };
+            let mut positions = Vec::with_capacity(total_verts);
+            let mut normals = Vec::with_capacity(total_verts);
+            let mut uvs = Vec::with_capacity(total_verts);
+            let mut colors = Vec::with_capacity(total_verts);
+            let mut indices = Vec::with_capacity(total_idx);
             for (i, &(base, tip, _)) in trail.samples.iter().enumerate() {
                 let u = i as f32 / (n - 1) as f32;
+                let fade = u.powf(1.6);
                 positions.push(base.to_array());
                 positions.push(tip.to_array());
                 normals.push([0.0, 1.0, 0.0]);
                 normals.push([0.0, 1.0, 0.0]);
                 uvs.push([u, 1.0]);
                 uvs.push([u, 0.0]);
+                colors.push([fade, fade, fade, fade]);
+                colors.push([fade, fade, fade, fade]);
             }
             for i in 0..(n - 1) as u32 {
                 let a = i * 2;
@@ -4076,6 +4255,28 @@ pub fn step_fx(
                 let d = a + 3;
                 indices.extend_from_slice(&[a, b, c, b, d, c]);
             }
+            if has_sec {
+                let base_v = (n * 2) as u32;
+                for (i, &(sbase, stip, _)) in trail.secondary_samples.iter().enumerate() {
+                    let u = i as f32 / (n - 1) as f32;
+                    let fade = u.powf(1.6);
+                    positions.push(sbase.to_array());
+                    positions.push(stip.to_array());
+                    normals.push([1.0, 0.0, 0.0]);
+                    normals.push([1.0, 0.0, 0.0]);
+                    uvs.push([u, 1.0]);
+                    uvs.push([u, 0.0]);
+                    colors.push([fade, fade, fade, fade]);
+                    colors.push([fade, fade, fade, fade]);
+                }
+                for i in 0..(n - 1) as u32 {
+                    let a = base_v + i * 2;
+                    let b = a + 1;
+                    let c = a + 2;
+                    let d = a + 3;
+                    indices.extend_from_slice(&[a, b, c, b, d, c]);
+                }
+            }
             let mut new_mesh = Mesh::new(
                 bevy::mesh::PrimitiveTopology::TriangleList,
                 default(),
@@ -4083,6 +4284,7 @@ pub fn step_fx(
             new_mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
             new_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
             new_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+            new_mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
             new_mesh.insert_indices(bevy::mesh::Indices::U32(indices));
             if let Some(mesh3d) = mesh3d_opt {
                 if let Some(mut existing) = meshes.get_mut(&mesh3d.0) {

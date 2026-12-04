@@ -221,6 +221,11 @@ pub struct ResolvedEmitter {
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub bloom_boost: f32,
     pub use_weapon_color: bool,
+    /// Per-crystal-color texture overrides when `.SpecifyTexturePerWeaponColor=true`
+    /// (pairs of lowercase color name `"red"`, `"blue"`, etc. and normalized `.dds` path).
+    pub weapon_color_textures: Vec<(String, String)>,
+    /// Per-crystal-color RGBA tints from `.WeaponColor_*` when `.UseWeaponColor=true`.
+    pub weapon_color_tints: Vec<(String, [f32; 4])>,
     pub use_chase_target: bool,
     pub trajectory: [f32; 3],
     pub motion: Option<Curve<[f32; 3]>>,
@@ -242,10 +247,14 @@ pub struct ResolvedEmitter {
     pub start_frame: f32,
     pub anim_speed: f32,
     pub do_trail: bool,
+    pub do_secondary_trail: bool,
     pub trail_texture: Option<String>,
     pub trail_decay: f32,
     pub trail_color: [f32; 4],
     pub trail_width: f32,
+    pub secondary_trail_width: f32,
+    /// Soft-particle intersection fade distance in metres (from `.SoftParticle_MaxDepth`).
+    pub soft_particle_depth: f32,
     pub group_timeout: f32,
     pub transformer: Option<ResolvedTransformer>,
 }
@@ -457,12 +466,24 @@ pub struct ResolvedLightning {
     pub color: Curve<[f32; 4]>,
 }
 
+/// Master group timer mode from `_fxMasterGroup._fxTimerType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FxTimerType {
+    #[default]
+    NeverFire,
+    OneShot,
+    Ticker,
+}
+
 /// All visual components and scene-graph rules resolved from one `.fxspec` file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ResolvedFx {
     pub name: String,
     pub master_name: String,
     pub master_timeout: f32,
+    pub master_timer_type: FxTimerType,
+    pub master_fire_rate: f32,
+    pub master_control_script: Option<String>,
     /// Extra delay before the whole effect starts (from `epp` `@fxStartDelay`
     /// or a clip's `anim_library.mph` event timestamp).
     pub instance_start_delay: f32,
@@ -789,6 +810,8 @@ pub fn resolve_projectile_fallback(
         hue_ramp: None,
         bloom_boost: 1.6,
         use_weapon_color: false,
+        weapon_color_textures: Vec::new(),
+        weapon_color_tints: Vec::new(),
         use_chase_target: false,
         trajectory: [0.0; 3],
         motion: None,
@@ -810,10 +833,13 @@ pub fn resolve_projectile_fallback(
         start_frame: 0.0,
         anim_speed: 0.0,
         do_trail: false,
+        do_secondary_trail: false,
         trail_texture: None,
         trail_decay: 0.2,
         trail_color: tint,
         trail_width: 0.12,
+        secondary_trail_width: 0.0,
+        soft_particle_depth: 0.0,
         group_timeout: 1.2,
         transformer: None,
     });
@@ -950,6 +976,61 @@ fn parse_trajectory(raw: &str) -> [f32; 3] {
         (vals[1] * FX_TO_METRES).clamp(-25.0, 25.0),
         (vals[2] * FX_TO_METRES).clamp(-25.0, 25.0),
     ]
+}
+
+fn parse_trail_vertex_span(raw1: Option<&str>, raw2: Option<&str>, default_w: f32) -> f32 {
+    fn parse_v(s: &str) -> Option<([f32; 3], [f32; 3])> {
+        let inner = s.trim().strip_prefix('(')?.strip_suffix(')')?;
+        let mut mids = [0.0f32; 3];
+        let mut spans = [0.0f32; 3];
+        let mut idx = 0usize;
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (i, ch) in inner.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 && idx < 2 => {
+                    if let Some(r) = fxspec::parse_range(&inner[start..i]) {
+                        mids[idx] = r.midpoint();
+                        spans[idx] = (r.max - r.min).abs();
+                    }
+                    idx += 1;
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if idx < 3
+            && let Some(r) = fxspec::parse_range(&inner[start..])
+        {
+            mids[idx] = r.midpoint();
+            spans[idx] = (r.max - r.min).abs();
+        }
+        Some((mids, spans))
+    }
+    match (raw1.and_then(parse_v), raw2.and_then(parse_v)) {
+        (Some((m1, s1)), Some((m2, s2))) => {
+            let dx = m2[0] - m1[0];
+            let dy = m2[1] - m1[1];
+            let dz = m2[2] - m1[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist > 1e-4 {
+                (dist * FX_TO_METRES).clamp(0.04, 2.0)
+            } else {
+                let span = (s1[0].max(s2[0]).powi(2)
+                    + s1[1].max(s2[1]).powi(2)
+                    + s1[2].max(s2[2]).powi(2))
+                .sqrt();
+                if span > 1e-4 {
+                    (span * FX_TO_METRES).clamp(0.04, 2.0)
+                } else {
+                    default_w
+                }
+            }
+        }
+        _ => default_w,
+    }
 }
 
 fn parse_emitter_shape(raw: Option<&str>) -> EmitterShape {
@@ -1206,10 +1287,19 @@ where
         .map(|a| (a.asset_name.as_str(), a))
         .collect();
 
+    let master_timer_type = match xml.master_timer_type.trim().to_ascii_uppercase().as_str() {
+        "ONESHOT" => FxTimerType::OneShot,
+        "TICKER" => FxTimerType::Ticker,
+        _ => FxTimerType::NeverFire,
+    };
     let mut out = ResolvedFx {
         name: fx_name.to_string(),
         master_name: xml.master_name.clone(),
         master_timeout: xml.master_timeout,
+        master_timer_type,
+        master_fire_rate: xml.master_fire_rate,
+        master_control_script: (!xml.master_control_script.is_empty())
+            .then(|| xml.master_control_script.clone()),
         ..Default::default()
     };
 
@@ -1522,8 +1612,36 @@ where
             .map(|r| r.midpoint().clamp(0.05, 5.0))
             .unwrap_or(0.25);
 
+        let specify_weapon_tex = prop(particle, ".SpecifyTexturePerWeaponColor")
+            .or_else(|| prop(&emitter_prt, ".SpecifyTexturePerWeaponColor"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let mut weapon_color_textures = Vec::new();
+        if specify_weapon_tex {
+            for (color_name, key) in [
+                ("red", ".Texture_Red"),
+                ("orange", ".Texture_Orange"),
+                ("yellow", ".Texture_Yellow"),
+                ("green", ".Texture_Green"),
+                ("blue", ".Texture_Blue"),
+                ("purple", ".Texture_Purple"),
+                ("white", ".Texture_White"),
+            ] {
+                if let Some(p) = prop(particle, key)
+                    .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"))
+                {
+                    weapon_color_textures.push((color_name.to_string(), p));
+                }
+            }
+        }
         let texture = prop(particle, ".TextureName")
-            .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"));
+            .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"))
+            .or_else(|| {
+                weapon_color_textures
+                    .iter()
+                    .find(|(k, _)| k == "white" || k == "blue")
+                    .or_else(|| weapon_color_textures.first())
+                    .map(|(_, p)| p.clone())
+            });
         let mask_texture = prop(particle, ".TextureName2")
             .filter(|s| {
                 let lower = s.to_ascii_lowercase();
@@ -1609,6 +1727,22 @@ where
         let use_weapon_color = prop(particle, ".UseWeaponColor")
             .or_else(|| prop(&emitter_prt, ".UseWeaponColor"))
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let mut weapon_color_tints = Vec::new();
+        if use_weapon_color {
+            for (color_name, key) in [
+                ("red", ".WeaponColor_Red"),
+                ("orange", ".WeaponColor_Orange"),
+                ("yellow", ".WeaponColor_Yellow"),
+                ("green", ".WeaponColor_Green"),
+                ("blue", ".WeaponColor_Blue"),
+                ("purple", ".WeaponColor_Purple"),
+                ("white", ".WeaponColor_White"),
+            ] {
+                if let Some(c) = prop(particle, key).and_then(fxspec::parse_color) {
+                    weapon_color_tints.push((color_name.to_string(), c));
+                }
+            }
+        }
         let use_chase_target = prop(particle, ".UseChaseTarget")
             .or_else(|| prop(&emitter_prt, ".UseChaseTarget"))
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
@@ -1744,6 +1878,9 @@ where
 
         let do_trail = prop(particle, ".DoTrail")
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let do_secondary_trail = do_trail
+            && prop(particle, ".DoSecondaryTrail")
+                .is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let trail_texture = prop(particle, ".TrailTexture")
             .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"));
         let trail_decay = prop(particle, ".TrailDecay")
@@ -1766,18 +1903,25 @@ where
             trail_base[2] * trail_tint[2],
             (trail_base[3] * trail_tint[3]).max(0.35),
         ];
-        let trail_width = match (
-            prop(particle, ".TrailVertex1").and_then(fxspec::parse_vec3),
-            prop(particle, ".TrailVertex2").and_then(fxspec::parse_vec3),
-        ) {
-            (Some(v1), Some(v2)) => {
-                let dx = v2[0] - v1[0];
-                let dy = v2[1] - v1[1];
-                let dz = v2[2] - v1[2];
-                ((dx * dx + dy * dy + dz * dz).sqrt() * FX_TO_METRES).clamp(0.04, 2.0)
-            }
-            _ => 0.14,
+        let trail_width = parse_trail_vertex_span(
+            prop(particle, ".TrailVertex1"),
+            prop(particle, ".TrailVertex2"),
+            0.14,
+        );
+        let secondary_trail_width = if do_secondary_trail {
+            parse_trail_vertex_span(
+                prop(particle, ".SecondaryTrailVertex1"),
+                prop(particle, ".SecondaryTrailVertex2"),
+                trail_width,
+            )
+        } else {
+            0.0
         };
+        let soft_particle_depth = prop(particle, ".SoftParticle_MaxDepth")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| *v > 0.0)
+            .map(|v| (v * FX_TO_METRES).clamp(0.05, 2.0))
+            .unwrap_or(0.0);
 
         let group_timeout = group_timeouts
             .get(e.owner_name.as_str())
@@ -1827,6 +1971,8 @@ where
             hue_ramp,
             bloom_boost,
             use_weapon_color,
+            weapon_color_textures,
+            weapon_color_tints,
             use_chase_target,
             trajectory,
             motion,
@@ -1848,10 +1994,13 @@ where
             start_frame,
             anim_speed,
             do_trail,
+            do_secondary_trail,
             trail_texture,
             trail_decay,
             trail_color,
             trail_width,
+            secondary_trail_width,
+            soft_particle_depth,
             group_timeout,
             transformer,
         });

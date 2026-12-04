@@ -724,6 +724,9 @@ pub struct FxSpecXml {
     pub display_name: String,
     pub master_name: String,
     pub master_timeout: f32,
+    pub master_timer_type: String,
+    pub master_fire_rate: f32,
+    pub master_control_script: String,
     pub emitters: Vec<FxEmitter>,
     pub lights: Vec<FxLight>,
     pub lightning: Vec<FxLightning>,
@@ -884,6 +887,15 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                     .get("_fxTimeOut")
                     .and_then(|s| parse_duration(s))
                     .unwrap_or(0.0);
+                out.master_timer_type = str_field(&m, "_fxTimerType");
+                out.master_fire_rate = m
+                    .get("_fxFireRate")
+                    .and_then(|s| parse_duration(s))
+                    .unwrap_or(0.0);
+                let ctrl = str_field(&m, "_fxControlScript");
+                if !ctrl.is_empty() && !ctrl.eq_ignore_ascii_case("testingSkippyOKtodelete") {
+                    out.master_control_script = ctrl;
+                }
             }
             "_fxProjectorList" => {
                 for e in &field.children {
