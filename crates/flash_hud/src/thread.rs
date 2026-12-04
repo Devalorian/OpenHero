@@ -6,7 +6,7 @@
 //! events and window sizes, and takes the newest finished frame whenever it
 //! draws. A frame the host never took is simply replaced by the next one.
 
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,8 @@ enum Command {
     Scale(f64),
     Options(crate::OpenHeroOptions),
     Menubar(crate::menubar::MenubarConfig),
+    Dialog(crate::dialog::DialogState),
+    DialogSkip(bool),
     Resize(u32, u32),
     Stop,
 }
@@ -40,6 +42,7 @@ enum Command {
 pub struct HudThread {
     commands: Sender<Command>,
     latest: Arc<Mutex<Option<Frame>>>,
+    recycle: Arc<Mutex<Option<Vec<u8>>>>,
     status: Arc<Mutex<Status>>,
     prefs_dock: Arc<Mutex<crate::PrefsDockState>>,
     /// Commands the HUD sent for the host, oldest first.
@@ -69,13 +72,26 @@ impl HudThread {
         width: u32,
         height: u32,
     ) -> Self {
+        Self::start_with_fonts(open, width, height, None)
+    }
+
+    /// Start the HUD, reusing pre-converted `swtor_fonts` SWF bytes when
+    /// available so `swtor_fonts.gfx` is only converted once at startup.
+    pub fn start_with_fonts(
+        open: impl FnOnce() -> Result<tor_vfs::Install, String> + Send + 'static,
+        width: u32,
+        height: u32,
+        font_swf: Option<Vec<u8>>,
+    ) -> Self {
         let (commands, receiver) = channel();
         let latest = Arc::new(Mutex::new(None));
+        let recycle = Arc::new(Mutex::new(None));
         let status = Arc::new(Mutex::new(Status::default()));
         let prefs_dock = Arc::new(Mutex::new(crate::PrefsDockState::default()));
         let outbox = Arc::new(Mutex::new(Vec::new()));
-        let (slot, report, dock_slot, mail) = (
+        let (slot, pool, report, dock_slot, mail) = (
             latest.clone(),
+            recycle.clone(),
             status.clone(),
             prefs_dock.clone(),
             outbox.clone(),
@@ -83,9 +99,10 @@ impl HudThread {
         let handle = std::thread::Builder::new()
             .name("flash hud".into())
             .spawn(move || {
-                let hud = open().and_then(|install| FlashHud::new(install, width, height));
+                let hud = open()
+                    .and_then(|install| FlashHud::new_with_fonts(install, width, height, font_swf));
                 match hud {
-                    Ok(hud) => run(hud, receiver, slot, report, dock_slot, mail),
+                    Ok(hud) => run(hud, receiver, slot, pool, report, dock_slot, mail),
                     Err(error) => {
                         eprintln!("flash hud: {error}");
                         if let Ok(mut s) = report.lock() {
@@ -98,6 +115,7 @@ impl HudThread {
         Self {
             commands,
             latest,
+            recycle,
             status,
             prefs_dock,
             outbox,
@@ -160,6 +178,16 @@ impl HudThread {
         let _ = self.commands.send(Command::Menubar(config));
     }
 
+    /// Push conversation dialog state (subtitles, choices, timer, status).
+    pub fn set_dialog(&self, state: crate::dialog::DialogState) {
+        let _ = self.commands.send(Command::Dialog(state));
+    }
+
+    /// Forward a conversation skip key press/release (`onConvoSkip`).
+    pub fn skip_dialog(&self, down: bool) {
+        let _ = self.commands.send(Command::DialogSkip(down));
+    }
+
     /// Latest `PreferencesWindow` dock state (`OpenHero -> Menubar` page + rect).
     pub fn prefs_dock(&self) -> crate::PrefsDockState {
         self.prefs_dock.lock().map(|d| *d).unwrap_or_default()
@@ -184,6 +212,14 @@ impl HudThread {
         self.latest.lock().ok()?.take()
     }
 
+    /// Return a consumed frame's pixel buffer so the HUD thread can reuse it
+    /// without reallocating on the next render.
+    pub fn recycle_buffer(&self, buf: Vec<u8>) {
+        if let Ok(mut pool) = self.recycle.lock() {
+            *pool = Some(buf);
+        }
+    }
+
     pub fn status(&self) -> Status {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -202,6 +238,7 @@ fn run(
     mut hud: FlashHud,
     commands: Receiver<Command>,
     latest: Arc<Mutex<Option<Frame>>>,
+    recycle: Arc<Mutex<Option<Vec<u8>>>>,
     status: Arc<Mutex<Status>>,
     prefs_dock: Arc<Mutex<crate::PrefsDockState>>,
     outbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
@@ -212,77 +249,147 @@ fn run(
     let (mut tick_total, mut render_total, mut ticks, mut renders) =
         (Duration::ZERO, Duration::ZERO, 0u32, 0u32);
     let mut window_start = Instant::now();
+    let mut last_dock_poll = Instant::now() - Duration::from_secs(1);
+    let mut dock_open = false;
     let mut pending_menubar: Option<crate::menubar::MenubarConfig> = None;
+    let mut dialog_state = crate::dialog::DialogState::default();
+    let mut queued_cmd: Option<Command> = None;
     loop {
+        let mut discrete_event = false;
+        let mut first = queued_cmd.take();
         loop {
-            match commands.try_recv() {
-                Ok(Command::Invoke(name, args)) => hud.invoke(&name, args),
-                Ok(Command::Function(name, args)) => hud.invoke_function(&name, args),
+            let cmd = match first.take() {
+                Some(c) => Ok(c),
+                None => commands.try_recv(),
+            };
+            match cmd {
+                Ok(Command::Invoke(name, args)) => {
+                    hud.invoke(&name, args);
+                    discrete_event = true;
+                }
+                Ok(Command::Function(name, args)) => {
+                    hud.invoke_function(&name, args);
+                    discrete_event = true;
+                }
                 Ok(Command::Ability(id, ability)) => hud.set_ability(id, ability),
-                Ok(Command::Timer(id, timer)) => hud.game().set_timer(id, timer),
-                Ok(Command::Gcd(timer)) => hud.game().set_gcd(timer),
-                Ok(Command::Mouse(input)) => hud.mouse(input),
+                Ok(Command::Timer(id, timer)) => {
+                    hud.game().set_timer(id, timer);
+                    discrete_event = true;
+                }
+                Ok(Command::Gcd(timer)) => {
+                    hud.game().set_gcd(timer);
+                    discrete_event = true;
+                }
+                Ok(Command::Mouse(input)) => {
+                    if !matches!(input, crate::Mouse::Move { .. }) {
+                        discrete_event = true;
+                    }
+                    hud.mouse(input);
+                }
                 Ok(Command::Profile(xml)) => {
                     hud.apply_profile("default");
                     if let Some(xml) = xml {
                         hud.apply_profile_xml(&xml);
                     }
+                    discrete_event = true;
                 }
-                Ok(Command::Scale(scale)) => hud.set_global_scale(scale),
-                Ok(Command::Options(opts)) => hud.set_options(opts),
+                Ok(Command::Scale(scale)) => {
+                    hud.set_global_scale(scale);
+                    discrete_event = true;
+                }
+                Ok(Command::Options(opts)) => {
+                    hud.set_options(opts);
+                    discrete_event = true;
+                }
                 Ok(Command::Menubar(cfg)) => {
                     if !hud.apply_menubar(&cfg) {
                         pending_menubar = Some(cfg);
                     } else {
                         pending_menubar = None;
                     }
+                    discrete_event = true;
                 }
-                Ok(Command::Resize(w, h)) => hud.resize(w, h),
+                Ok(Command::Dialog(next)) => {
+                    hud.apply_dialog(&dialog_state, &next);
+                    dialog_state = next;
+                    discrete_event = true;
+                }
+                Ok(Command::DialogSkip(down)) => {
+                    hud.invoke("onConvoSkip", vec![Value::Bool(down)]);
+                    discrete_event = true;
+                }
+                Ok(Command::Resize(w, h)) => {
+                    hud.resize(w, h);
+                    discrete_event = true;
+                }
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,
             }
         }
 
         let now = Instant::now();
-        // A long stall, such as a debugger pause, is not replayed in full.
-        let dt = (now - last_tick).min(Duration::from_millis(250));
-        last_tick = now;
-        hud.tick(dt);
-        if hud.stage() == Stage::Ready {
-            if let Some(cfg) = pending_menubar.take()
-                && !hud.apply_menubar(&cfg)
+        let elapsed = now - last_tick;
+        // During loading/settling, tick immediately; once Ready, run on a
+        // 60 Hz cadence or immediately when a discrete event arrives so
+        // high-frequency Mouse::Move events do not saturate ActionScript.
+        if hud.stage() != Stage::Ready || discrete_event || elapsed >= FRAME_INTERVAL {
+            // A long stall, such as a debugger pause, is not replayed in full.
+            let dt = elapsed.min(Duration::from_millis(250));
+            last_tick = now;
+            hud.tick(dt);
+            if hud.stage() == Stage::Ready {
+                if let Some(cfg) = pending_menubar.take()
+                    && !hud.apply_menubar(&cfg)
+                {
+                    pending_menubar = Some(cfg);
+                }
+                if dock_open || discrete_event || last_dock_poll.elapsed() >= Duration::from_millis(150)
+                {
+                    let dock = hud.prefs_dock_state();
+                    dock_open = dock.open;
+                    last_dock_poll = now;
+                    if let Ok(mut d) = prefs_dock.lock() {
+                        *d = dock;
+                    }
+                }
+            }
+            let sent = hud.take_commands();
+            if !sent.is_empty()
+                && let Ok(mut o) = outbox.lock()
             {
-                pending_menubar = Some(cfg);
+                o.extend(sent);
             }
-            let dock = hud.prefs_dock_state();
-            if let Ok(mut d) = prefs_dock.lock() {
-                *d = dock;
-            }
+            tick_total += now.elapsed();
+            ticks += 1;
         }
-        let sent = hud.take_commands();
-        if !sent.is_empty()
-            && let Ok(mut o) = outbox.lock()
-        {
-            o.extend(sent);
-        }
-        tick_total += now.elapsed();
-        ticks += 1;
 
         if hud.stage() == Stage::Ready && last_frame.elapsed() >= FRAME_INTERVAL {
             let started = Instant::now();
-            if let Some((width, height, rgba)) = hud.render() {
+            let mut rgba = recycle
+                .lock()
+                .ok()
+                .and_then(|mut p| p.take())
+                .unwrap_or_default();
+            if let Some((width, height)) = hud.render_into(&mut rgba, false) {
                 number += 1;
-                if let Ok(mut slot) = latest.lock() {
-                    *slot = Some(Frame {
+                if let Ok(mut slot) = latest.lock()
+                    && let Some(prev) = slot.replace(Frame {
                         width,
                         height,
                         rgba,
                         number,
-                    });
+                    })
+                    && let Ok(mut pool) = recycle.lock()
+                {
+                    *pool = Some(prev.rgba);
                 }
+                render_total += started.elapsed();
+                renders += 1;
+            } else if let Ok(mut pool) = recycle.lock()
+                && pool.is_none()
+            {
+                *pool = Some(rgba);
             }
-            render_total += started.elapsed();
-            renders += 1;
             last_frame = Instant::now();
         }
 
@@ -296,10 +403,16 @@ fn run(
             window_start = Instant::now();
         }
 
-        // Sleep until the next movie frame is due, at most a frame interval.
-        let wait = hud.time_til_next_frame().min(FRAME_INTERVAL);
-        if wait > Duration::from_millis(1) {
-            std::thread::sleep(wait);
+        // While Ready, wait until the next 60 Hz tick, waking early on any command.
+        if hud.stage() == Stage::Ready {
+            let wait = FRAME_INTERVAL.saturating_sub(last_tick.elapsed());
+            if wait > Duration::from_millis(1) {
+                match commands.recv_timeout(wait) {
+                    Ok(cmd) => queued_cmd = Some(cmd),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
         }
     }
 }

@@ -369,7 +369,7 @@ pub fn clear_interval<'gc>(
         .unwrap_or(&Value::Undefined)
         .coerce_to_i32(activation)?;
     if !activation.context.timers.remove_timer_by_id(id) {
-        tracing::info!("clearInterval: Timer {} does not exist", id);
+        tracing::debug!("clearInterval: Timer {} does not exist", id);
     }
 
     Ok(Value::Undefined)

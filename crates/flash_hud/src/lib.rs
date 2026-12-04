@@ -18,6 +18,7 @@
 //! reads that texture back as RGBA for the host to show over its own frame.
 
 pub mod convert;
+pub mod dialog;
 pub mod game;
 pub mod menubar;
 pub mod thread;
@@ -50,6 +51,24 @@ pub use game::{FONT_LIBRARY, GameData, OptionValue, ProfileOption};
 pub use thread::{Frame, HudThread, Status};
 
 /// Read SWTOR's shared font library from `install` and encode the named face
+/// (such as `"SWTOREuro"`) as TrueType (`.ttf`) bytes for Bevy's UI, returning
+/// both the extracted `.ttf` bytes and the converted `swtor_fonts` SWF bytes.
+pub fn load_game_ttf_and_swf(
+    install: &tor_vfs::Install,
+    family: &str,
+    bold: bool,
+    italic: bool,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let raw = install
+        .read(FONT_LIBRARY)
+        .ok_or_else(|| format!("{FONT_LIBRARY} is not in the install"))?
+        .map_err(|e| format!("{FONT_LIBRARY} did not read: {e}"))?;
+    let (swf, _) = convert::convert(&raw, |_| None)?;
+    let ttf = ttf::extract_ttf(&swf, family, bold, italic)?;
+    Ok((ttf, swf))
+}
+
+/// Read SWTOR's shared font library from `install` and encode the named face
 /// (such as `"SWTOREuro"`) as TrueType (`.ttf`) bytes for Bevy's UI.
 pub fn load_game_ttf(
     install: &tor_vfs::Install,
@@ -57,12 +76,7 @@ pub fn load_game_ttf(
     bold: bool,
     italic: bool,
 ) -> Result<Vec<u8>, String> {
-    let raw = install
-        .read(FONT_LIBRARY)
-        .ok_or_else(|| format!("{FONT_LIBRARY} is not in the install"))?
-        .map_err(|e| format!("{FONT_LIBRARY} did not read: {e}"))?;
-    let (swf, _) = convert::convert(&raw, |_| None)?;
-    ttf::extract_ttf(&swf, family, bold, italic)
+    load_game_ttf_and_swf(install, family, bold, italic).map(|(ttf, _)| ttf)
 }
 
 /// Where the HUD's code keeps the profile manager whose
@@ -568,6 +582,7 @@ struct Bridge {
     game: Arc<GameData>,
     options: OpenHeroOptions,
     colours: Option<Vec<String>>,
+    in_conversation: bool,
     to_load: Option<u32>,
     loaded: u32,
     /// How often the HUD has made each call, by name, for checks.
@@ -590,6 +605,9 @@ pub const FORWARDED: &[&str] = &[
     "cmdOptionPreChangeCallback",
     "OnCancelChangeOptionValues",
     "cmdOpenHeroMenubarSelect",
+    "cmdConversationChoiceRequest",
+    "cmdCommitConversationRequest",
+    "cmdConversationSkip",
     "cmdPlaySound",
 ];
 
@@ -632,6 +650,7 @@ impl Bridge {
                 Value::List(colours.iter().cloned().map(Value::String).collect())
             }
             "guiIsPreferencesWindowEnabled" => Value::Bool(true),
+            "getsInConversation" => Value::Bool(self.in_conversation),
             "getsOptionDescriptionData" => option_description_data(&self.game, &self.options),
             "cmdGuiNumberOfComponentsToLoad" => {
                 self.to_load = number(0).map(|n| n as u32);
@@ -684,6 +703,10 @@ impl Bridge {
                 Some(n) if n.is_finite() => Value::String(group_thousands(n)),
                 _ => Value::Undefined,
             },
+            "getsKeyCodeLocalizedName" => match number(0).map(|n| n as u32) {
+                Some(0) | None => Value::String(String::new()),
+                Some(code) => Value::String(key_code_name(code)),
+            },
             _ => Value::Undefined,
         }
     }
@@ -704,6 +727,18 @@ fn group_thousands(n: f64) -> String {
         out.push(c);
     }
     if n < 0.0 { format!("-{out}") } else { out }
+}
+
+/// Display label for a non-zero SWTOR key code (returns empty when unbound or
+/// unrecognized so quickslots never render `"UNDEFINED"`).
+fn key_code_name(code: u32) -> String {
+    match code {
+        0x30..=0x39 | 0x41..=0x5A => (code as u8 as char).to_string(),
+        0x70..=0x7B => format!("F{}", code - 0x6F),
+        0xBD => "-".to_string(),
+        0xBB => "=".to_string(),
+        _ => String::new(),
+    }
 }
 
 struct Game(Rc<RefCell<Bridge>>);
@@ -756,6 +791,7 @@ pub struct FlashHud {
     /// Game calls made before the HUD was ready: (is a direct function
     /// call, name, arguments). They run in order once it is.
     queued: VecDeque<(bool, String, Vec<Value>)>,
+    pending_dialog: Option<(dialog::DialogState, u8)>,
     width: u32,
     height: u32,
 }
@@ -763,6 +799,15 @@ pub struct FlashHud {
 impl FlashHud {
     /// Start the HUD on its own GPU device, `width` by `height` pixels.
     pub fn new(install: tor_vfs::Install, width: u32, height: u32) -> Result<Self, String> {
+        Self::new_with_fonts(install, width, height, None)
+    }
+
+    pub fn new_with_fonts(
+        install: tor_vfs::Install,
+        width: u32,
+        height: u32,
+        font_swf: Option<Vec<u8>>,
+    ) -> Result<Self, String> {
         let game = GameData::new(install);
         install_hooks(&game)?;
 
@@ -797,6 +842,7 @@ impl FlashHud {
             game: game.clone(),
             options: OpenHeroOptions::default(),
             colours: None,
+            in_conversation: false,
             to_load: None,
             loaded: 0,
             calls: HashMap::new(),
@@ -817,7 +863,7 @@ impl FlashHud {
         {
             let mut guard = player.lock().map_err(|_| "the HUD player is poisoned")?;
             guard.set_window_mode("transparent");
-            if let Some(swf_bytes) = game.font_library() {
+            if let Some(swf_bytes) = font_swf.or_else(|| game.font_library()) {
                 match register_font_library(&mut guard, &swf_bytes) {
                     Ok(count) => eprintln!("flash hud: registered {count} fonts from swtor_fonts"),
                     Err(error) => eprintln!("flash hud: swtor_fonts did not load: {error}"),
@@ -832,6 +878,7 @@ impl FlashHud {
             game,
             stage: Stage::Loading,
             queued: VecDeque::new(),
+            pending_dialog: None,
             width,
             height,
         })
@@ -870,16 +917,140 @@ impl FlashHud {
                         self.dispatch(&name, args);
                     }
                 }
+                if let Ok(mut player) = self.player.lock() {
+                    player.mutate_with_update_context(
+                        ruffle_core::external::install_localize_with_tokens,
+                    );
+                }
+                self.game.clear_startup_caches();
                 Stage::Ready
             }
             Stage::Settling(n) => Stage::Settling(n + 1),
             other => other,
         };
+        if let Some((state, wait)) = self.pending_dialog.take() {
+            if wait == 0 {
+                let empty = dialog::DialogState {
+                    active: true,
+                    cnv_type: state.cnv_type,
+                    ..dialog::DialogState::default()
+                };
+                self.apply_dialog(&empty, &state);
+            } else {
+                self.pending_dialog = Some((state, wait - 1));
+            }
+        }
     }
 
     /// Replay a GUI profile, as the game's `loadGUIProfile` does.
     pub fn apply_profile(&mut self, name: &str) {
         self.apply_profile_options(self.game.profile(name));
+    }
+
+    /// Push conversation state changes into SWTOR's `ConversationState`,
+    /// `ConversationSubtitles`, and `ConversationResponse` movies.
+    pub fn apply_dialog(&mut self, prev: &dialog::DialogState, next: &dialog::DialogState) {
+        self.bridge.borrow_mut().in_conversation = next.active;
+        if next.active && (!prev.active || prev.cnv_type != next.cnv_type) {
+            self.invoke(
+                "onConversationStart",
+                vec![Value::Number(f64::from(next.cnv_type as u8))],
+            );
+            // ConversationSubtitles / ConversationResponse load their SWFs on
+            // ConversationState.onEnterState; replay once they are awake.
+            self.pending_dialog = Some((next.clone(), 4));
+            return;
+        } else if !next.active && prev.active {
+            self.pending_dialog = None;
+            if let Ok(mut player) = self.player.lock() {
+                player.mutate_with_update_context(|ctx| {
+                    ruffle_core::external::set_conversation_response_visible(ctx, false);
+                });
+            }
+            self.invoke("onConversationSubtitleHide", vec![]);
+            self.invoke("onConversationEnd", vec![]);
+            return;
+        }
+        if self.pending_dialog.is_some() {
+            self.pending_dialog = Some((next.clone(), 1));
+            return;
+        }
+        if !next.active {
+            return;
+        }
+
+        if prev.subtitle_color != next.subtitle_color || !prev.active {
+            self.invoke(
+                "onConversationSubtitleColorChange",
+                vec![Value::String(next.subtitle_color.clone())],
+            );
+        }
+        if prev.subtitle_bg_color != next.subtitle_bg_color || !prev.active {
+            self.invoke(
+                "onConversationSubtitleBackgroundColorChange",
+                vec![Value::String(next.subtitle_bg_color.clone())],
+            );
+        }
+        if (prev.subtitle_bg_alpha - next.subtitle_bg_alpha).abs() > 0.001 || !prev.active {
+            self.invoke(
+                "onConversationAlphaBackgroundChange",
+                vec![Value::Number(next.subtitle_bg_alpha)],
+            );
+        }
+
+        if !prev.active || prev.speaker != next.speaker || prev.subtitle != next.subtitle {
+            if next.subtitle.is_empty() && next.speaker.is_empty() {
+                self.invoke("onConversationSubtitleHide", vec![]);
+            } else {
+                self.invoke(
+                    "onConversationSubtitleShow",
+                    vec![
+                        Value::String(next.speaker.clone()),
+                        Value::String(next.subtitle.clone()),
+                    ],
+                );
+            }
+        }
+
+        if !prev.active || prev.status != next.status || prev.player_id != next.player_id {
+            self.invoke(
+                "onConversationUpdateMemberPortraits",
+                vec![
+                    Value::Number(next.player_id),
+                    Value::Number(f64::from(next.status as u8)),
+                ],
+            );
+        }
+
+        if !prev.active
+            || prev.node_id != next.node_id
+            || prev.choices != next.choices
+            || prev.send_immediately != next.send_immediately
+        {
+            if let Some(args) =
+                dialog::build_choices_args(next.node_id, &next.choices, next.send_immediately)
+            {
+                if let Ok(mut player) = self.player.lock() {
+                    player.mutate_with_update_context(|ctx| {
+                        ruffle_core::external::set_conversation_response_visible(ctx, true);
+                    });
+                }
+                self.invoke("onConversationChoicesShow", args);
+                if next.timer_seconds > 0.0 {
+                    self.invoke(
+                        "onConversationChoicesStartTimer",
+                        vec![
+                            Value::Number(next.node_id as f64),
+                            Value::Number(next.timer_seconds),
+                        ],
+                    );
+                }
+            } else if let Ok(mut player) = self.player.lock() {
+                player.mutate_with_update_context(|ctx| {
+                    ruffle_core::external::set_conversation_response_visible(ctx, false);
+                });
+            }
+        }
     }
 
     /// Replay a saved GUI profile XML string.
@@ -1108,16 +1279,26 @@ impl FlashHud {
         }
     }
 
-    /// Draw the HUD and read it back: width, height and straight RGBA rows.
-    pub fn render(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+    /// Draw the HUD and read it back into `out`, returning `(width, height)`.
+    /// Returns `None` when Ruffle's stage has not changed since the last draw.
+    pub fn render_into(&mut self, out: &mut Vec<u8>, premultiplied: bool) -> Option<(u32, u32)> {
         let mut player = self.player.lock().ok()?;
+        if !player.needs_render() {
+            return None;
+        }
         player.render();
         let renderer = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(
             player.renderer_mut(),
         )?;
-        let image = renderer.capture_frame()?;
-        let (w, h) = (image.width(), image.height());
-        Some((w, h, image.into_raw()))
+        renderer.capture_frame_into(out, premultiplied)
+    }
+
+    /// Draw the HUD and read it back: width, height and straight RGBA rows.
+    /// Returns `None` when Ruffle's stage has not changed since the last draw.
+    pub fn render(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        let (w, h) = self.render_into(&mut out, false)?;
+        Some((w, h, out))
     }
 }
 
@@ -1358,5 +1539,117 @@ mod tests {
                 println!("CALL {k}: {v}");
             }
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_dialog_tree() {
+        use ruffle_core::display_object::{
+            BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer,
+        };
+        let root = std::path::Path::new(
+            "/run/media/system/SSD2/Games/Steamlibrary/steamapps/common/Star Wars - The Old Republic",
+        );
+        let install = tor_vfs::Install::open(root).unwrap();
+        let mut hud = FlashHud::new(install, 2240, 1260).unwrap();
+        let dt = std::time::Duration::from_secs_f64(1.0 / 30.0);
+        for _ in 0..150 {
+            hud.tick(dt);
+            if matches!(hud.stage(), Stage::Ready) {
+                break;
+            }
+        }
+        let prev = dialog::DialogState::default();
+        let next = dialog::DialogState {
+            active: true,
+            cnv_type: dialog::ConversationType::Standard,
+            player_id: 1.0,
+            node_id: 10,
+            speaker: "C2-N2".into(),
+            subtitle: "Master! Welcome back to the ship!".into(),
+            choices: vec![
+                dialog::DialogChoice {
+                    node_id: 11,
+                    text: "Good to be back.".into(),
+                    index: 1,
+                    force_reward: dialog::ForceRewardType::LightSide,
+                    disabled: false,
+                    transaction: false,
+                },
+                dialog::DialogChoice {
+                    node_id: 12,
+                    text: "Quiet, droid.".into(),
+                    index: 2,
+                    force_reward: dialog::ForceRewardType::DarkSide,
+                    disabled: false,
+                    transaction: false,
+                },
+            ],
+            send_immediately: true,
+            timer_seconds: 0.0,
+            status: dialog::ConversationStatus::ShowingChoices,
+            ..dialog::DialogState::default()
+        };
+        hud.apply_dialog(&prev, &next);
+        for _ in 0..15 {
+            hud.tick(dt);
+        }
+        let mut p = hud.player.lock().unwrap();
+        p.mutate_with_update_context(|ctx| {
+            fn walk<'gc>(d: DisplayObject<'gc>, depth: usize, inside: bool) {
+                let name = d.name().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+                let interesting = inside
+                    || name == "ConversationSubtitles"
+                    || name == "ConversationResponse";
+                if interesting {
+                    let b = d.world_bounds(BoundsMode::Engine);
+                    let txt = d
+                        .as_edit_text()
+                        .map(|et| format!(" text={:?} autosize={:?}", et.text(), et.autosize()))
+                        .unwrap_or_default();
+                    println!(
+                        "{}{} vis={} alpha={:.2} bounds=({:.0},{:.0})..({:.0},{:.0}){}",
+                        "  ".repeat(depth),
+                        name,
+                        d.visible(),
+                        d.alpha(),
+                        b.x_min.to_pixels(),
+                        b.y_min.to_pixels(),
+                        b.x_max.to_pixels(),
+                        b.y_max.to_pixels(),
+                        txt,
+                    );
+                }
+                if depth < 8
+                    && let Some(c) = d.as_container()
+                {
+                    for ch in c.iter_render_list() {
+                        walk(ch, depth + 1, interesting);
+                    }
+                }
+            }
+            walk(ctx.stage.into(), 0, false);
+        });
+        drop(p);
+        if let Some((w, h, rgba)) = hud.render() {
+            let _ = image::save_buffer(
+                "/tmp/dialog_check.png",
+                &rgba,
+                w,
+                h,
+                image::ColorType::Rgba8,
+            );
+            println!("SAVED /tmp/dialog_check.png ({w}x{h})");
+        }
+    }
+
+    #[test]
+    fn key_code_names_cover_unbound_and_basic_keys() {
+        assert_eq!(key_code_name(0), "");
+        assert_eq!(key_code_name(0x31), "1");
+        assert_eq!(key_code_name(0x41), "A");
+        assert_eq!(key_code_name(0x70), "F1");
+        assert_eq!(key_code_name(0xBD), "-");
+        assert_eq!(key_code_name(0xBB), "=");
     }
 }

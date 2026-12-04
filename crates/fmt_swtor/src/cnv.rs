@@ -139,6 +139,19 @@ pub const LINE_TABLE: u64 = 0x4000_0011_5ce8_7489;
 pub const POSTURE: u64 = 0x4000_0004_572c_2d11;
 /// Node holocom mode (`cnvHolocomScale`, for example `"Non-Holocom"`, `"Phone Booth (holopad)"`, `"Force Ghost"`).
 pub const HOLOCOM_SCALE: u64 = 0x4000_0005_dfa8_4076;
+/// Top-level conversation presentation style (`client.gom` enum
+/// `0x4000004553812580`: `2` = Standard, `3` = KOTOR / Classic, `4` = Comlink).
+pub const CONVERSATION_TYPE: u64 = 0x4000_0045_5381_2581;
+/// Alignment reward on a player choice node (`client.gom` enum
+/// `0x4000000e8e2f1a19`: `1` = None, `2` = Light Side, `3` = Dark Side).
+pub const FORCE_REWARD: u64 = 0x4000_000e_a744_d62a;
+/// Transaction cost (`bf1`) and reward (`bf2`) objects on a player choice node.
+/// Each holds optional credit amount, item ref->count map, and companion ref->influence map.
+pub const TRANSACTION_COST: u64 = 0x4000_0042_946e_6bf1;
+pub const TRANSACTION_REWARD: u64 = 0x4000_0042_946e_6bf2;
+pub const TRANSACTION_CREDITS: u64 = 0x4000_0042_946e_6bfb;
+pub const TRANSACTION_ITEMS: u64 = 0x4000_0042_9a7b_a580;
+pub const TRANSACTION_INFLUENCE: u64 = 0x4000_0042_9a7b_a581;
 
 /// The numbers taken as a camera mark's number, when an instruction gives a
 /// number instead of a name.
@@ -506,6 +519,45 @@ pub struct StageGroup {
     pub npcs: Vec<(u64, StageMarkRef)>,
 }
 
+/// Presentation style of a conversation (`CONVERSATION_TYPE` / `client.gom`
+/// enum `0x4000004553812580`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConversationType {
+    /// Standard voiced cinematic conversation (`Enum(2)`).
+    #[default]
+    Standard,
+    /// KOTOR / Classic letterboxed conversation (`Enum(3)`).
+    Kotor,
+    /// Comlink / terminal conversation (`Enum(4)`).
+    Comlink,
+}
+
+/// Alignment reward granted by a player choice node (`FORCE_REWARD` /
+/// `client.gom` enum `0x4000000e8e2f1a19`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForceReward {
+    #[default]
+    None,
+    LightSide,
+    DarkSide,
+}
+
+/// Credits, items, or companion influence spent or granted by a choice node.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Transaction {
+    pub credits: i64,
+    /// `(item_prototype_id, quantity)`.
+    pub items: Vec<(u64, i64)>,
+    /// `(companion_prototype_id, influence_amount)`.
+    pub influence: Vec<(u64, i64)>,
+}
+
+impl Transaction {
+    pub fn is_empty(&self) -> bool {
+        self.credits == 0 && self.items.is_empty() && self.influence.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Node {
     pub id: i64,
@@ -517,6 +569,12 @@ pub struct Node {
     pub sound: Option<i64>,
     /// The string table (`str.cnv...`) and the string's id in it.
     pub line: Option<(String, u64)>,
+    /// Light Side or Dark Side alignment reward for picking this choice.
+    pub force_reward: ForceReward,
+    /// Credits, items, or influence spent by picking this choice.
+    pub transaction_cost: Option<Transaction>,
+    /// Credits, items, or influence granted by picking this choice.
+    pub transaction_reward: Option<Transaction>,
     /// The camera instructions this node's line carries (legacy shape scan).
     pub camera: Vec<CameraAction>,
     /// Cinematic timeline tracks decoded from `TIMELINES`.
@@ -587,6 +645,12 @@ impl Node {
     pub fn allows(&self, class: &str, female: bool) -> bool {
         self.allows_class(class) && self.female_only.is_none_or(|f| f == female)
     }
+
+    /// Whether picking this choice involves spending or receiving credits,
+    /// items, or companion influence.
+    pub fn has_transaction(&self) -> bool {
+        self.transaction_cost.is_some() || self.transaction_reward.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -598,6 +662,8 @@ pub struct QuestCondition {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Conversation {
+    /// Presentation style (`Standard`, `Kotor`, `Comlink`).
+    pub cnv_type: ConversationType,
     /// In node number order.
     pub nodes: Vec<Node>,
     /// Link nodes: (number, the node it jumps to), in number order.
@@ -1005,11 +1071,49 @@ fn parse_stage_groups(fields: &[Field]) -> Vec<StageGroup> {
     groups
 }
 
+fn parse_ref_int_map(value: Option<&Value>) -> Vec<(u64, i64)> {
+    let Some(Value::Map(entries)) = value else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(k, v)| match (k, v) {
+            (Value::Ref(id) | Value::Ref2(id), Value::Int(n)) => Some((*id, *n)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn parse_transaction(value: Option<&Value>) -> Option<Transaction> {
+    let Some(Value::Object(fields)) = value else {
+        return None;
+    };
+    let credits = match get(fields, TRANSACTION_CREDITS) {
+        Some(Value::Int(c)) => *c,
+        _ => 0,
+    };
+    let items = parse_ref_int_map(get(fields, TRANSACTION_ITEMS));
+    let influence = parse_ref_int_map(get(fields, TRANSACTION_INFLUENCE));
+    let tx = Transaction {
+        credits,
+        items,
+        influence,
+    };
+    (!tx.is_empty()).then_some(tx)
+}
+
 fn node(fields: &[Field]) -> Option<Node> {
     let Some(Value::Int(id)) = get(fields, NODE_ID) else {
         return None;
     };
     let line = string_ref(fields);
+    let force_reward = match get(fields, FORCE_REWARD) {
+        Some(Value::Enum(2)) => ForceReward::LightSide,
+        Some(Value::Enum(3)) => ForceReward::DarkSide,
+        _ => ForceReward::None,
+    };
+    let transaction_cost = parse_transaction(get(fields, TRANSACTION_COST));
+    let transaction_reward = parse_transaction(get(fields, TRANSACTION_REWARD));
     let mut quests: Vec<QuestCondition> = vec![];
     if let Some(Value::Map(m)) = get(fields, QUEST_FLAG) {
         for (k, v) in m {
@@ -1068,6 +1172,9 @@ fn node(fields: &[Field]) -> Option<Node> {
             Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
             _ => None,
         },
+        force_reward,
+        transaction_cost,
+        transaction_reward,
     })
 }
 
@@ -1167,7 +1274,13 @@ pub fn read(fields: &Fields) -> Option<Conversation> {
         }
         camera.extend(actions_under(top));
     }
+    let cnv_type = match get(&fields.fields, CONVERSATION_TYPE) {
+        Some(Value::Enum(3)) => ConversationType::Kotor,
+        Some(Value::Enum(4)) => ConversationType::Comlink,
+        _ => ConversationType::Standard,
+    };
     Some(Conversation {
+        cnv_type,
         nodes,
         links,
         root,
@@ -1705,5 +1818,63 @@ mod tests {
         let track = Value::Object(vec![f(TRACK_KEYFRAMES, Value::List(vec![kf]))]);
         let (tls, _) = parse_timelines(Some(&Value::List(vec![track])));
         assert_eq!(tls[0].keyframes[0].time, 0.0);
+    }
+
+    #[test]
+    fn decodes_conversation_type_force_reward_and_transactions() {
+        let light_node = Value::Object(vec![
+            f(NODE_ID, Value::Int(1)),
+            f(NEXT, Value::List(vec![])),
+            f(FORCE_REWARD, Value::Enum(2)),
+        ]);
+        let dark_tx_node = Value::Object(vec![
+            f(NODE_ID, Value::Int(2)),
+            f(NEXT, Value::List(vec![])),
+            f(FORCE_REWARD, Value::Enum(3)),
+            f(
+                TRANSACTION_COST,
+                Value::Object(vec![
+                    f(TRANSACTION_CREDITS, Value::Int(6750)),
+                    f(
+                        TRANSACTION_ITEMS,
+                        Value::Map(vec![(Value::Ref(0xe000_0000_0000_0010), Value::Int(50))]),
+                    ),
+                ]),
+            ),
+            f(
+                TRANSACTION_REWARD,
+                Value::Object(vec![f(
+                    TRANSACTION_INFLUENCE,
+                    Value::Map(vec![(Value::Ref(0xe000_0000_0000_0020), Value::Int(3500))]),
+                )]),
+            ),
+        ]);
+        let fields = Fields {
+            class: 0,
+            header_ids: vec![],
+            fields: vec![
+                f(CONVERSATION_TYPE, Value::Enum(3)),
+                f(
+                    NODES,
+                    Value::Map(vec![
+                        (Value::Int(1), light_node),
+                        (Value::Int(2), dark_tx_node),
+                    ]),
+                ),
+            ],
+        };
+        let cnv = read(&fields).expect("conversation");
+        assert_eq!(cnv.cnv_type, ConversationType::Kotor);
+        let n1 = cnv.node(1).unwrap();
+        assert_eq!(n1.force_reward, ForceReward::LightSide);
+        assert!(!n1.has_transaction());
+        let n2 = cnv.node(2).unwrap();
+        assert_eq!(n2.force_reward, ForceReward::DarkSide);
+        assert!(n2.has_transaction());
+        let cost = n2.transaction_cost.as_ref().unwrap();
+        assert_eq!(cost.credits, 6750);
+        assert_eq!(cost.items, vec![(0xe000_0000_0000_0010, 50)]);
+        let reward = n2.transaction_reward.as_ref().unwrap();
+        assert_eq!(reward.influence, vec![(0xe000_0000_0000_0020, 3500)]);
     }
 }

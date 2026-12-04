@@ -214,6 +214,21 @@ impl WgpuRenderBackend<crate::target::TextureTarget> {
             None
         }
     }
+
+    pub fn capture_frame_into(&self, out: &mut Vec<u8>, premultiplied: bool) -> Option<(u32, u32)> {
+        use crate::utils::buffer_into_vec;
+        let buffer = self.target.buffer.as_ref()?;
+        let (buffer, dimensions) = buffer.buffer.inner();
+        buffer_into_vec(
+            &self.descriptors.device,
+            buffer,
+            dimensions,
+            None,
+            out,
+            premultiplied,
+        );
+        Some((self.target.size.width, self.target.size.height))
+    }
 }
 
 impl<T: RenderTarget> WgpuRenderBackend<T> {

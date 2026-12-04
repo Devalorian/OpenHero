@@ -5,7 +5,8 @@
 //! changed, as the game's own events. The newest frame the HUD drew is copied
 //! into an image that covers the window, behind the viewer's own panels.
 //!
-//! The HUD is off unless `OPENHERO_FLASH_HUD` is set. While it is on and
+//! The HUD is on by default when the `flash_hud` feature is built, and can be
+//! disabled with `OPENHERO_FLASH_HUD=0`. While it is on and
 //! ready, the viewer's own combat panels are hidden, so the two do not draw
 //! over each other. Conversations, menus and the area picker stay the
 //! viewer's own.
@@ -18,6 +19,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::window::PrimaryWindow;
 use flash_hud::{HudThread, Value};
+use viewer_hud::TalkScene as _;
 
 use crate::hud;
 
@@ -154,16 +156,23 @@ struct Overlay {
     dock_open: bool,
     /// Last OpenHero options snapshot pushed to `HudThread`.
     last_options: Option<flash_hud::OpenHeroOptions>,
+    /// Last conversation state pushed to `HudThread`.
+    last_dialog: flash_hud::dialog::DialogState,
 }
 
 fn all_disciplines() -> Vec<String> {
-    let mut out = Vec::new();
-    for (i, (_, class_name)) in input::options::LOADOUTS.iter().enumerate() {
-        for d in input::options::DISCIPLINES[i] {
-            out.push(format!("{class_name}: {} ({})", d.name, d.advanced_name));
-        }
-    }
-    out
+    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut out = Vec::new();
+            for (i, (_, class_name)) in input::options::LOADOUTS.iter().enumerate() {
+                for d in input::options::DISCIPLINES[i] {
+                    out.push(format!("{class_name}: {} ({})", d.name, d.advanced_name));
+                }
+            }
+            out
+        })
+        .clone()
 }
 
 fn current_discipline_label(g: &crate::Game) -> String {
@@ -172,6 +181,89 @@ fn current_discipline_label(g: &crate::Game) -> String {
         g.menu.gameplay.loadout_name(),
         g.menu.gameplay.discipline_label()
     )
+}
+
+fn build_dialog(g: &crate::Game) -> flash_hud::dialog::DialogState {
+    use flash_hud::dialog::{
+        ConversationStatus, ConversationType, DialogChoice, DialogState, ForceRewardType,
+    };
+    let subtitle_color = match g.menu.subtitle.speaker_name() {
+        "Gold" => "F2CC59",
+        "White" => "FFFFFF",
+        "Cyan" => "7AD8FF",
+        _ => "96E3FF",
+    }
+    .to_string();
+    let subtitle_bg_alpha = f64::from(g.menu.subtitle.background) * 100.0;
+    let Some(t) = g.talk.as_ref() else {
+        return DialogState {
+            subtitle_color,
+            subtitle_bg_alpha,
+            ..DialogState::default()
+        };
+    };
+    let cnv_type = match t.walk.conversation.cnv_type {
+        fmt_swtor::cnv::ConversationType::Standard => ConversationType::Standard,
+        fmt_swtor::cnv::ConversationType::Kotor => ConversationType::Expanded,
+        fmt_swtor::cnv::ConversationType::Comlink => ConversationType::Comlink,
+    };
+    let Some(n) = t.walk.node() else {
+        return DialogState {
+            active: true,
+            cnv_type,
+            player_id: PLAYER_ID,
+            status: ConversationStatus::Finished,
+            subtitle_color,
+            subtitle_bg_alpha,
+            ..DialogState::default()
+        };
+    };
+    let scene = t.scene();
+    let choices: Vec<DialogChoice> = if t.wheel_visible() {
+        t.walk
+            .options_for(&t.class, t.female)
+            .iter()
+            .enumerate()
+            .map(|(i, o)| DialogChoice {
+                node_id: o.id,
+                text: scene.choices.get(i).cloned().unwrap_or_default(),
+                index: (i + 1) as i32,
+                force_reward: match o.force_reward {
+                    fmt_swtor::cnv::ForceReward::None => ForceRewardType::None,
+                    fmt_swtor::cnv::ForceReward::LightSide => ForceRewardType::LightSide,
+                    fmt_swtor::cnv::ForceReward::DarkSide => ForceRewardType::DarkSide,
+                },
+                disabled: false,
+                transaction: o.has_transaction(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let status = if !choices.is_empty() {
+        ConversationStatus::ShowingChoices
+    } else if t.walk.ended() {
+        ConversationStatus::Finished
+    } else {
+        ConversationStatus::PlayingNode
+    };
+    DialogState {
+        active: true,
+        cnv_type,
+        player_id: PLAYER_ID,
+        node_id: n.id,
+        speaker: scene.speaker,
+        subtitle: scene.line,
+        choices,
+        send_immediately: true,
+        // onConversationChoicesStartTimer is the multiplayer group-roll countdown
+        // (it hides the wheel when it reaches 0); solo conversations have no timer.
+        timer_seconds: 0.0,
+        status,
+        subtitle_color,
+        subtitle_bg_color: "000000".to_string(),
+        subtitle_bg_alpha,
+    }
 }
 
 fn build_options(g: &crate::Game) -> flash_hud::OpenHeroOptions {
@@ -217,19 +309,25 @@ struct OverlayNode;
 #[derive(Resource, Default)]
 struct GameUiFont(Option<Handle<Font>>);
 
+#[derive(Resource, Default)]
+struct FontLibrarySwf(Option<Vec<u8>>);
+
 pub struct FlashHudPlugin;
 
 impl Plugin for FlashHudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<GameUiFont>()
+            .init_resource::<FontLibrarySwf>()
             .add_systems(Startup, load_game_ui_font)
             .add_systems(PostUpdate, apply_game_ui_font);
-        if std::env::var_os("OPENHERO_FLASH_HUD").is_none() {
+        if std::env::var("OPENHERO_FLASH_HUD")
+            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        {
             return;
         }
         app.init_resource::<Feed>()
             .init_resource::<menubar_ui::MenubarState>()
-            .add_systems(Startup, start)
+            .add_systems(Startup, start.after(load_game_ui_font))
             .add_systems(
                 PreUpdate,
                 pointer
@@ -250,6 +348,7 @@ impl Plugin for FlashHudPlugin {
 fn load_game_ui_font(
     shared: Option<Res<viewer::SharedInstall>>,
     mut ui_font: ResMut<GameUiFont>,
+    mut font_swf: ResMut<FontLibrarySwf>,
     mut fonts: ResMut<Assets<Font>>,
 ) {
     let owned;
@@ -265,9 +364,10 @@ fn load_game_ui_font(
         owned = opened;
         &owned
     };
-    match flash_hud::load_game_ttf(install, "SWTOREuro", false, false) {
-        Ok(bytes) => {
+    match flash_hud::load_game_ttf_and_swf(install, "SWTOREuro", false, false) {
+        Ok((bytes, swf)) => {
             ui_font.0 = Some(fonts.add(Font::from_bytes(bytes)));
+            font_swf.0 = Some(swf);
             info!("loaded SWTOREuro from swtor_fonts.gfx for UI text");
         }
         Err(error) => warn!("could not extract SWTOREuro for UI text: {error}"),
@@ -299,16 +399,18 @@ fn start(
     mut images: ResMut<Assets<Image>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut game: ResMut<crate::Game>,
+    mut font_swf: ResMut<FontLibrarySwf>,
 ) {
     game.flash_hud = true;
     let size = window_size(&windows);
-    let thread = HudThread::start(
+    let thread = HudThread::start_with_fonts(
         || {
             let root = tor_vfs::Install::find().ok_or("no SWTOR install found")?;
             tor_vfs::Install::open(&root).map_err(|e| e.to_string())
         },
         size.0,
         size.1,
+        font_swf.0.take(),
     );
     let saved_scale = game.menu.hud_scale_value();
     if (saved_scale - 1.0).abs() > 0.001 {
@@ -348,6 +450,7 @@ fn start(
         prefs_open: false,
         dock_open: false,
         last_options: None,
+        last_dialog: flash_hud::dialog::DialogState::default(),
     });
 }
 
@@ -378,6 +481,14 @@ fn pointer(
     if overlay.last_options.as_ref() != Some(&opts) {
         overlay.thread.set_options(opts.clone());
         overlay.last_options = Some(opts);
+    }
+    let dialog = build_dialog(&game);
+    if overlay.last_dialog != dialog {
+        overlay.thread.set_dialog(dialog.clone());
+        overlay.last_dialog = dialog;
+    }
+    if game.talk.is_some() && keys.just_pressed(KeyCode::Space) {
+        overlay.thread.skip_dialog(true);
     }
     if keys.just_pressed(KeyCode::F10) {
         game.flash_prefs_open = !game.flash_prefs_open;
@@ -599,6 +710,30 @@ fn pointer(
             ("OnCancelChangeOptionValues", _) => {
                 o.prefs_open = false;
                 game.flash_prefs_open = false;
+            }
+            ("cmdConversationChoiceRequest" | "cmdCommitConversationRequest", _) => {
+                let choice_idx = args.get(1).and_then(|v| match v {
+                    Value::Number(n) => Some(*n as usize),
+                    _ => None,
+                });
+                if let (Some(t), Some(idx)) = (game.talk.as_mut(), choice_idx)
+                    && idx >= 1
+                    && t.walk.pick_for(&t.class, t.female, idx - 1)
+                {
+                    t.walk.skip_silent_routing(&t.class, t.female);
+                    t.selected = 0;
+                    t.stop_voice = true;
+                }
+            }
+            ("cmdConversationSkip", _) => {
+                if let Some(t) = game.talk.as_mut()
+                    && !t.wheel_visible()
+                {
+                    t.stop_voice = true;
+                    if t.walk.pick_for(&t.class, t.female, 0) {
+                        t.walk.skip_silent_routing(&t.class, t.female);
+                    }
+                }
             }
             ("cmdOpenHeroMenubarSelect", _) => {
                 let id = match args.first() {
@@ -978,8 +1113,8 @@ fn show(
         warn!("SWTOR HUD did not start: {error}");
         overlay.reported = true;
     }
-    // The HUD's cost, once a minute, so a slow HUD shows in the log.
-    if overlay.shown && overlay.logged.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+    // The HUD's cost, every 15 seconds, so a slow HUD shows in the log.
+    if overlay.shown && overlay.logged.is_none_or(|t| t.elapsed().as_secs() >= 15) {
         info!(
             "SWTOR HUD costs {:.1} ms a step and {:.1} ms a drawn frame, on its own thread",
             status.tick_ms, status.render_ms
@@ -994,8 +1129,10 @@ fn show(
         .get(&handle)
         .is_some_and(|i| i.width() == frame.width && i.height() == frame.height);
     if fits {
-        if let Some(mut image) = images.get_mut(&handle) {
-            image.data = Some(frame.rgba);
+        if let Some(mut image) = images.get_mut(&handle)
+            && let Some(old) = image.data.replace(frame.rgba)
+        {
+            overlay.thread.recycle_buffer(old);
         }
     } else {
         let mut image = blank(frame.width, frame.height);

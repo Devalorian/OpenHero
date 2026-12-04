@@ -6633,7 +6633,11 @@ fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> hud::Model {
     if !quests.is_empty() {
         m.status.push(format!("Quests: {}", quests.join(", ")));
     }
-    m.talk = g.talk.as_ref().map(Talk::scene);
+    m.talk = if g.flash_hud {
+        None
+    } else {
+        g.talk.as_ref().map(Talk::scene)
+    };
     m.fade_alpha = g.talk.as_ref().map_or(0.0, Talk::fade_alpha);
     m.subtitle = g.menu.subtitle;
     m.menu = g.menu.open.then(|| hud::Menu {

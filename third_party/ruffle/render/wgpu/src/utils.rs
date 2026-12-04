@@ -156,6 +156,30 @@ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
 }
 
 #[cfg(not(target_family = "wasm"))]
+pub fn buffer_into_vec(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    dimensions: &BufferDimensions,
+    index: Option<wgpu::SubmissionIndex>,
+    out: &mut Vec<u8>,
+    premultiplied: bool,
+) {
+    capture_image(device, buffer, dimensions, index, |rgba, _buffer_width| {
+        let needed = dimensions.height * dimensions.unpadded_bytes_per_row;
+        out.clear();
+        if out.capacity() < needed {
+            out.reserve(needed - out.capacity());
+        }
+        for chunk in rgba.chunks(dimensions.padded_bytes_per_row as usize) {
+            out.extend_from_slice(&chunk[..dimensions.unpadded_bytes_per_row]);
+        }
+        if !premultiplied {
+            ruffle_render::utils::unmultiply_alpha_rgba(out);
+        }
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub fn buffer_to_image(
     device: &wgpu::Device,
     buffer: &wgpu::Buffer,

@@ -855,6 +855,99 @@ pub fn prefs_dock_state(context: &mut UpdateContext<'_>) -> PrefsDockState {
     }
 }
 
+fn localize_with_tokens_fn<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    let table = args
+        .first()
+        .and_then(|v| v.coerce_to_string(activation).ok())
+        .map(|s| s.to_utf8_lossy().into_owned())
+        .unwrap_or_default();
+    let id = args
+        .get(1)
+        .and_then(|v| v.coerce_to_f64(activation).ok())
+        .map(|n| n as u64)
+        .unwrap_or(0);
+    let key = format!("loc:{id}:{table}");
+    let mut text = TEXT_TRANSLATOR
+        .get()
+        .and_then(|f| f(&key))
+        .unwrap_or_else(|| {
+            args.get(2)
+                .and_then(|v| v.coerce_to_string(activation).ok())
+                .map(|s| s.to_utf8_lossy().into_owned())
+                .unwrap_or_default()
+        });
+    for (i, arg) in args.iter().skip(2).enumerate() {
+        if let Ok(tok) = arg.coerce_to_string(activation) {
+            let needle = format!("<<{}>>", i + 1);
+            text = text.replace(&needle, &tok.to_utf8_lossy());
+        }
+    }
+    Ok(Avm1Value::String(AvmString::new_utf8(
+        activation.gc(),
+        text,
+    )))
+}
+
+/// Bind SWTOR's `as.Localize.localizeStringWithTokens` (which is an empty stub
+/// in `ui_hud.swf`, normally replaced by the C++ engine) to `TEXT_TRANSLATOR`.
+pub fn install_localize_with_tokens(context: &mut UpdateContext<'_>) {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[InstallLocalizeWithTokens]"),
+        base_clip,
+    );
+    let Some(loc) = avm1_object_at_path(&mut activation, "as.Localize") else {
+        return;
+    };
+    let fn_key = AvmString::new_utf8(activation.gc(), "Function");
+    let fn_proto = activation.resolve_prototype([fn_key]);
+    let cb = crate::avm1::FunctionObject::native(localize_with_tokens_fn).build(
+        activation.strings(),
+        fn_proto,
+        None,
+    );
+    let key = AvmString::new_utf8(activation.gc(), "localizeStringWithTokens");
+    let _ = loc.set(key, Avm1Value::Object(cb), &mut activation);
+}
+
+/// Show or hide `ConversationResponse`'s root movie clip so the reply wheel is
+/// only visible while choices are active.
+pub fn set_conversation_response_visible(context: &mut UpdateContext<'_>, visible: bool) {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[ConversationResponseVisible]"),
+        base_clip,
+    );
+    let Some(cls) = avm1_object_at_path(
+        &mut activation,
+        "as.UI.Window.Conversation.ConversationResponse",
+    ) else {
+        return;
+    };
+    let inst_k = AvmString::new_utf8(activation.gc(), "m_conversationResponse");
+    if let Ok(inst_v) = cls.get(inst_k, &mut activation)
+        && let Some(inst) = inst_v.coerce_to_object(&mut activation).ok().flatten()
+    {
+        let mc_k = AvmString::new_utf8(activation.gc(), "m_movieClip");
+        if let Ok(mc_v) = inst.get(mc_k, &mut activation)
+            && let Some(mc) = mc_v.coerce_to_object(&mut activation).ok().flatten()
+            && let Some(d) = mc.as_display_object()
+        {
+            d.set_visible(activation.context, visible);
+        }
+    }
+}
+
 pub struct MenubarEntrySpec {
     pub id: String,
     pub label: String,

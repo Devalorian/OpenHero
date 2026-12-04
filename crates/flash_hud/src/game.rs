@@ -182,6 +182,19 @@ impl GameData {
         decoded
     }
 
+    /// Release decoded texture atlases and converted movie buffers once the
+    /// initial HUD movies are loaded. Ability icons stay cached in `images`.
+    pub fn clear_startup_caches(&self) {
+        if let Ok(mut pictures) = self.pictures.lock() {
+            pictures.clear();
+            pictures.shrink_to_fit();
+        }
+        if let Ok(mut movies) = self.movies.lock() {
+            movies.clear();
+            movies.shrink_to_fit();
+        }
+    }
+
     /// The picture for a Scaleform image address. The address
     /// `img://gfx/icons/forceleap.dds:62,62` is the file
     /// `/resources/gfx/icons/forceleap.dds`, scaled to 62 by 62 pixels. With
