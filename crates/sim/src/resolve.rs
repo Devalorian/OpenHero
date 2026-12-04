@@ -94,11 +94,14 @@ impl Stats {
         bonus_healing: 0,
     };
 
-    /// A standard enemy. [verify] 10% defence against weapon attacks (why
-    /// players aim for 110% accuracy), 100% accuracy.
+    /// A standard enemy: 100% accuracy and the install's own avoidance, 5%
+    /// against a weapon attack. Both numbers come from the client rather
+    /// than from a guess: `cbtMeleeChance` and `cbtRangeChance` in
+    /// `cbtShieldPerLevel` hold 0.05 at every level and every shield tier. No
+    /// NPC record names a shield, so the shield chance stays 0 here.
     pub const STANDARD_ENEMY: Stats = Stats {
         accuracy: 1000,
-        defence: 100,
+        defence: 50,
         resist: 0,
         crit: 50,
         surge: 500,
@@ -351,8 +354,9 @@ mod tests {
                 Outcome::Hit { .. }
             )
         });
-        assert!((880..=920).contains(&landed), "{landed}");
-        // 110% accuracy cancels 10% defence.
+        // The install's avoidance is 5%, so 95% of weapon attacks land.
+        assert!((935..=965).contains(&landed), "{landed}");
+        // 105% accuracy cancels 5% defence, and more never hurts.
         let sharp = Stats {
             accuracy: 1100,
             ..Stats::PLAYER

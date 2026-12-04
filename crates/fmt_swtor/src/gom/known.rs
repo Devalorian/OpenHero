@@ -863,9 +863,195 @@ impl StandardTable {
     }
 }
 
+/// The object holding the per-level shield table, and the field that carries
+/// it. Its four stats (`focus`, `generator`, `shield` and `shield_force`, as
+/// `cbtArmorTablePrototype` names them) each hold seven tiers, and each tier
+/// maps a level to that level's numbers. Only the two shield stats carry a
+/// chance and an absorb; the other two carry a rating and nothing else.
+pub const SHIELD_TABLE: &str = "cbtShieldPerLevel";
+pub const SHIELD_STAT_MAP: u64 = 0x4000_001c_f070_8c68;
+pub const SHIELD_MELEE_CHANCE: u64 = 0x4000_001c_f070_8c63;
+pub const SHIELD_RANGE_CHANCE: u64 = 0x4000_001c_f070_8c64;
+pub const SHIELD_RANGE_ABSORB: u64 = 0x4000_001c_f070_8c65;
+pub const SHIELD_MELEE_ABSORB: u64 = 0x4000_001c_f070_8c66;
+
+/// What a shield of one tier does: how often an attack is avoided, and how
+/// much of a shielded hit it absorbs. Both are shares of one, so 0.05 is 5%.
+///
+/// The install holds the same chances at every level, 5% against melee and
+/// 5% against ranged. The tier sets the absorb: 15% for the first, 18% for
+/// the second, 20% for the rest.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ShieldTier {
+    pub melee_chance: f32,
+    pub range_chance: f32,
+    pub melee_absorb: f32,
+    pub range_absorb: f32,
+}
+
+/// The install's shields, by tier, lowest first.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShieldTable {
+    pub tiers: Vec<(i64, ShieldTier)>,
+}
+
+impl ShieldTable {
+    /// Reads the tiers out of `cbtShieldPerLevel`'s fields. A tier that
+    /// carries no chance — the `focus` and `generator` stats — is skipped,
+    /// and the two shield stats agree on a tier's numbers, so it is kept
+    /// once.
+    pub fn from_fields(f: &Fields) -> Self {
+        let Some(field) = f.fields.iter().find(|field| field.id == SHIELD_STAT_MAP) else {
+            return ShieldTable::default();
+        };
+        let Value::Map(stats) = &field.value else {
+            return ShieldTable::default();
+        };
+        let mut tiers: Vec<(i64, ShieldTier)> = Vec::new();
+        for (_, stat) in stats {
+            let Value::Map(tier_maps) = stat else {
+                continue;
+            };
+            for (tier, levels) in tier_maps {
+                let (Value::Int(tier) | Value::Enum(tier)) = tier else {
+                    continue;
+                };
+                let Value::Map(levels) = levels else {
+                    continue;
+                };
+                // Every level of a tier holds the same numbers, so the first
+                // row that carries them is the tier's.
+                let row = levels.iter().find_map(|(_, row)| match row {
+                    Value::Object(fields) => ShieldTier::from_fields(fields),
+                    _ => None,
+                });
+                let Some(row) = row else { continue };
+                if !tiers.iter().any(|(key, _)| key == tier) {
+                    tiers.push((*tier, row));
+                }
+            }
+        }
+        tiers.sort_by_key(|(tier, _)| *tier);
+        ShieldTable { tiers }
+    }
+
+    /// The lowest tier's numbers, which is what a fighter whose record names
+    /// no shield of its own is given.
+    pub fn first(&self) -> Option<ShieldTier> {
+        self.tiers.first().map(|(_, row)| *row)
+    }
+
+    /// One tier's numbers by the tier key the table uses (1 is lowest).
+    pub fn tier(&self, tier: i64) -> Option<ShieldTier> {
+        self.tiers
+            .iter()
+            .find(|(key, _)| *key == tier)
+            .map(|(_, row)| *row)
+    }
+}
+
+impl ShieldTier {
+    fn from_fields(fields: &[Field]) -> Option<ShieldTier> {
+        let get = |id: u64| {
+            fields
+                .iter()
+                .find(|field| field.id == id)
+                .and_then(|field| match field.value {
+                    Value::Float(x) => Some(x),
+                    _ => None,
+                })
+        };
+        Some(ShieldTier {
+            melee_chance: get(SHIELD_MELEE_CHANCE)?,
+            range_chance: get(SHIELD_RANGE_CHANCE)?,
+            melee_absorb: get(SHIELD_MELEE_ABSORB)?,
+            range_absorb: get(SHIELD_RANGE_ABSORB)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod table_tests {
     use super::*;
+
+    #[test]
+    fn the_shield_table_reads_its_tiers() {
+        let row = |chance: f32, absorb: f32| {
+            Value::Object(vec![
+                Field {
+                    id: SHIELD_MELEE_CHANCE,
+                    kind: 4,
+                    value: Value::Float(chance),
+                },
+                Field {
+                    id: SHIELD_RANGE_CHANCE,
+                    kind: 4,
+                    value: Value::Float(chance),
+                },
+                Field {
+                    id: SHIELD_MELEE_ABSORB,
+                    kind: 4,
+                    value: Value::Float(absorb),
+                },
+                Field {
+                    id: SHIELD_RANGE_ABSORB,
+                    kind: 4,
+                    value: Value::Float(absorb),
+                },
+            ])
+        };
+        // A tier maps a level to that level's row; every level holds the
+        // same numbers, as the install's own table does.
+        let tier = |absorb: f32| {
+            Value::Map(vec![
+                (Value::Int(1), row(0.05, absorb)),
+                (Value::Int(50), row(0.05, absorb)),
+            ])
+        };
+        let f = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: SHIELD_STAT_MAP,
+                kind: 8,
+                value: Value::Map(vec![
+                    (
+                        Value::Int(-3325415850905959312),
+                        Value::Map(vec![
+                            (Value::Int(2), tier(0.18)),
+                            (Value::Int(1), tier(0.15)),
+                        ]),
+                    ),
+                    (
+                        // `focus` carries a rating and no chance, so it adds
+                        // no tier.
+                        Value::Int(3927728356064183411),
+                        Value::Map(vec![(
+                            Value::Int(1),
+                            Value::Object(vec![Field {
+                                id: 1,
+                                kind: 4,
+                                value: Value::Float(42.0),
+                            }]),
+                        )]),
+                    ),
+                ]),
+            }],
+        };
+        let t = ShieldTable::from_fields(&f);
+        assert_eq!(t.tiers.len(), 2);
+        assert_eq!(t.tier(2).unwrap().melee_absorb, 0.18);
+        assert_eq!(t.tier(2).unwrap().range_absorb, 0.18);
+        assert_eq!(t.first().unwrap().melee_absorb, 0.15, "the lowest tier first");
+        assert_eq!(t.first().unwrap().melee_chance, 0.05);
+        assert_eq!(t.tier(3), None);
+        let empty = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![],
+        };
+        assert_eq!(ShieldTable::from_fields(&empty).tiers.len(), 0);
+    }
 
     #[test]
     fn reads_a_standard_table() {

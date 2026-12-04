@@ -1416,6 +1416,26 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: b
             );
         }
     }
+    // The install's shields: how often a hit is avoided, and how much of a
+    // shielded hit each tier absorbs.
+    match tables.shield.first() {
+        Some(row) => {
+            let tiers: Vec<String> = tables
+                .shield
+                .tiers
+                .iter()
+                .map(|(tier, row)| format!("tier {tier} {:.0}%", row.melee_absorb * 100.0))
+                .collect();
+            println!(
+                "shields ({}): a hit is avoided {:.0}% of the time against melee and {:.0}% against ranged; a shielded hit absorbs {} (tier: share)",
+                fmt_swtor::gom::known::SHIELD_TABLE,
+                row.melee_chance * 100.0,
+                row.range_chance * 100.0,
+                tiers.join(", ")
+            );
+        }
+        None => println!("shields ({}): not read", fmt_swtor::gom::known::SHIELD_TABLE),
+    }
     println!(
         "attacker keys: player {}, {} (a [verify] setting: data/combat/standard_keys.txt, or $OPENHERO_STANDARD_KEYS)",
         keys.key(Attacker::Player),

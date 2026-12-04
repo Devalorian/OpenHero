@@ -503,7 +503,7 @@ fn faithful_rules_by_default() {
     )));
 }
 
-/// With SWTOR's base numbers, about one weapon attack in ten misses a
+/// With SWTOR's base numbers, about one weapon attack in twenty misses a
 /// standard enemy, and a Force attack never does.
 #[test]
 fn faithful_rolls_against_a_standard_enemy() {
@@ -546,8 +546,8 @@ fn faithful_rolls_against_a_standard_enemy() {
         }
     }
     assert!(
-        (150..=250).contains(&defended),
-        "about 10% of 2000 swings: {defended}"
+        (60..=140).contains(&defended),
+        "about 5% of 2000 swings: {defended}"
     );
     assert_eq!(resisted, 0, "no resist chance without a buff");
     assert!(

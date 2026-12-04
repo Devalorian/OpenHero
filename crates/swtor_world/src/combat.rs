@@ -43,11 +43,14 @@ impl Kind {
     }
 }
 
-/// The install's standard damage and healing tables.
+/// The install's standard damage and healing tables, and its shields.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tables {
     pub damage: StandardTable,
     pub healing: StandardTable,
+    /// Each shield tier's avoidance and absorb, from `cbtShieldPerLevel`
+    /// (`known::ShieldTable`).
+    pub shield: known::ShieldTable,
 }
 
 /// One table, or nothing with the reason it was not read.
@@ -68,7 +71,21 @@ impl Tables {
         let mut problems = Vec::new();
         let damage = table(source, Kind::Damage, &mut problems);
         let healing = table(source, Kind::Healing, &mut problems);
-        (Tables { damage, healing }, problems)
+        let shield = match source.fields_by_name(known::SHIELD_TABLE) {
+            Ok(fields) => known::ShieldTable::from_fields(&fields),
+            Err(error) => {
+                problems.push(format!("{}: {error}", known::SHIELD_TABLE));
+                known::ShieldTable::default()
+            }
+        };
+        (
+            Tables {
+                damage,
+                healing,
+                shield,
+            },
+            problems,
+        )
     }
 
     /// The amount for `key` at `level`, from one of the tables.
@@ -600,6 +617,48 @@ mod tests {
         }
     }
 
+    /// One shield tier as the install stores it: a stat, then a tier, then a
+    /// level, then the row of numbers.
+    fn shield_fields(absorb: f32) -> Fields {
+        let row = Value::Object(vec![
+            Field {
+                id: known::SHIELD_MELEE_CHANCE,
+                kind: 4,
+                value: Value::Float(0.05),
+            },
+            Field {
+                id: known::SHIELD_RANGE_CHANCE,
+                kind: 4,
+                value: Value::Float(0.05),
+            },
+            Field {
+                id: known::SHIELD_MELEE_ABSORB,
+                kind: 4,
+                value: Value::Float(absorb),
+            },
+            Field {
+                id: known::SHIELD_RANGE_ABSORB,
+                kind: 4,
+                value: Value::Float(absorb),
+            },
+        ]);
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: known::SHIELD_STAT_MAP,
+                kind: 8,
+                value: Value::Map(vec![(
+                    Value::Int(-3325415850905959312),
+                    Value::Map(vec![(
+                        Value::Int(1),
+                        Value::Map(vec![(Value::Int(50), row)]),
+                    )]),
+                )]),
+            }],
+        }
+    }
+
     fn fixture() -> Fixture {
         Fixture(HashMap::from([
             (
@@ -610,6 +669,7 @@ mod tests {
                 known::STANDARD_HEALING.to_string(),
                 table_fields(&[(3, 150), (7, 300)]),
             ),
+            (known::SHIELD_TABLE.to_string(), shield_fields(0.15)),
         ]))
     }
 
@@ -673,15 +733,22 @@ mod tests {
         assert_eq!(tables.at(Kind::Damage, 3, 2), Some(200));
         assert_eq!(tables.at(Kind::Healing, 7, 5), Some(1_500));
         assert_eq!(tables.at(Kind::Damage, 9, 2), None);
+        let row = tables.shield.first().expect("a shield tier");
+        assert_eq!(row.melee_chance, 0.05);
+        assert_eq!(row.range_chance, 0.05);
+        assert_eq!(row.melee_absorb, 0.15);
+        assert_eq!(row.range_absorb, 0.15);
     }
 
     #[test]
     fn a_missing_table_is_named_not_guessed() {
         let empty = Fixture(HashMap::new());
         let (tables, problems) = Tables::read(&empty);
-        assert_eq!(problems.len(), 2);
+        assert_eq!(problems.len(), 3);
         assert!(problems[0].contains(known::STANDARD_DAMAGE));
+        assert!(problems[2].contains(known::SHIELD_TABLE));
         assert!(tables.keys().is_empty());
+        assert!(tables.shield.tiers.is_empty());
     }
 
     #[test]

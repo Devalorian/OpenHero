@@ -1108,12 +1108,13 @@ and not as the practice level. A fight can be lost: a blow that
 takes the player's last health ends the fight, the body plays its death
 clip, and a panel counts down five seconds or takes Space or Enter at once.
 The way back puts the player at the area's entrance with full health, and
-every enemy that had them targeted lets go (`sim::defeat`). Open: the
-standard-damage key, and the enemy's accuracy, defence and critical chance.
-No record carries those three: the client keeps 5% dodge and parry constants
-(`cbtMeleeChance`, `cbtRangeChance`) and shield absorb shares beside them on
-one unnamed object, and neither is read yet, so every enemy still fights
-with the one standard set.
+every enemy that had them targeted lets go (`sim::defeat`). The avoidance an
+enemy rolls against is read as well. `cbtShieldPerLevel` holds, under both
+shield stats and at every level, 5% for a melee attack and 5% for a ranged
+one, and a shield that absorbs 15%, 18% or 20% of a shielded hit by tier
+(`known::ShieldTable`). No NPC record names a shield, so an enemy's shield
+chance stays nought. Open: the standard-damage key, and the enemy's accuracy
+and critical chance, which no field found so far carries.
 
 **A mission that advances.** `fmt_swtor::qst` reads a mission's title,
 level, flags, branches, steps and tasks. `swtor_world::quests` resolves each
