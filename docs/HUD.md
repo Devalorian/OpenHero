@@ -154,3 +154,26 @@ interface.png`, which is a reference and not a source.
    viewer already tracks.
 4. Target frame and cast bars.
 5. Compare each element against the Ruffle HUD, which draws the real movie.
+
+## What the live layout uses
+
+The settings folder holds `he3000_<character>_PlayerGUIState.ini` for each
+character, and its `GUI_Current_Profile` names the layout in force. For this
+character that name is "Craigers Bancenth 3", so that file, and not the shipped
+default, is the layout to match.
+
+Twelve of its elements are switched off. Among them are `PlayerPortrait`,
+`QuickBar1`, `QuickBar3` to `QuickBar6`, `TargetOfTarget` and its cast bar, and
+the three party target frames. Two things follow for the HUD:
+
+- `QuickBar2` takes `QuickBar1`'s place. It is the only action bar that is on,
+  it sits on anchor 8 with y -22, which is where the first bar's -23 holds, and
+  it is where this character's abilities are.
+- Nothing replaces `PlayerPortrait`. The player's frame is hidden outright,
+  and the operations frame is on at anchor 3, -6 and 90, so the player's health
+  is read there.
+
+A native HUD that matches the file would therefore draw no player frame, which
+is the faithful reading and probably not what the viewer wants to show by
+default. The element table needs its own switch for that, rather than trusting
+the profile alone.
