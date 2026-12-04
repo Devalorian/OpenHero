@@ -431,18 +431,18 @@ pub fn parse_color_curve(raw: &str) -> Option<Curve<[f32; 4]>> {
 /// stripping leading `/`, `resources/`, or `art/` variants as needed).
 pub fn normalize_fx_path(raw: &str, default_dir: &str) -> Option<String> {
     let trimmed = raw.trim().replace('\\', "/");
-    let clean = trimmed.trim_start_matches('/');
+    let clean = trimmed.trim_start_matches('/').to_ascii_lowercase();
     if clean.is_empty() {
         return None;
     }
     if clean.starts_with("resources/") {
         Some(format!("/{clean}"))
-    } else if clean.starts_with("art/") || clean.starts_with("Engine/") {
+    } else if clean.starts_with("art/") || clean.starts_with("engine/") {
         Some(format!("/resources/{clean}"))
     } else {
         Some(format!(
             "{}/{}",
-            default_dir.trim_end_matches('/'),
+            default_dir.trim_end_matches('/').to_ascii_lowercase(),
             clean
         ))
     }

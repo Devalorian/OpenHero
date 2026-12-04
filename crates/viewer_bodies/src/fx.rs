@@ -21,7 +21,7 @@ use play::{AbilityId, EntityId};
 use swtor_world::fx::{
     AttachTarget, EmitterShape, FxTrigger, ModelBlend, OrientationAxis, ResolvedArc,
     ResolvedDummy, ResolvedEmitter, ResolvedFx, ResolvedLight, ResolvedLightning, ResolvedModel,
-    ResolvedModelFader, ResolvedProjector, ResolvedTransformer,
+    ResolvedModelFader, ResolvedProjector, ResolvedSubFxSpawner, ResolvedTransformer,
 };
 use viewer::state::SharedInstall;
 
@@ -327,6 +327,7 @@ enum FxEvent {
     TargetComplete(String),
     Stopped(String),
     TimedOut(String),
+    Tick,
 }
 
 #[derive(Clone, Debug)]
@@ -336,6 +337,7 @@ enum ActionKind {
     StartModel(usize),
     StartProjector(usize),
     StartEmitter(usize),
+    StartSubFxSpawner(usize),
     StartLight(usize),
     StartLightning(usize),
     StartAttacher(usize),
@@ -354,6 +356,7 @@ impl ActionKind {
             ActionKind::StartModel(_) => 2,
             ActionKind::StartProjector(_) => 3,
             ActionKind::StartEmitter(_) => 4,
+            ActionKind::StartSubFxSpawner(_) => 4,
             ActionKind::StartLight(_) => 5,
             ActionKind::StartLightning(_) => 6,
             ActionKind::StartAttacher(_) => 7,
@@ -414,7 +417,9 @@ pub struct FxInstance {
     ability: AbilityId,
     on_hit: bool,
     channel: Option<(f32, f32)>,
+    anchor_override: Option<Vec3>,
     age: f32,
+    tick_accum: f32,
     start_delay: f32,
     started: bool,
     max_age: f32,
@@ -440,6 +445,7 @@ pub struct FxBillboard {
     delay: f32,
     lifespan: f32,
     velocity: Vec3,
+    buoyancy: f32,
     follow: Option<Entity>,
     follow_offset: Vec3,
     lie_flat: bool,
@@ -519,6 +525,24 @@ pub struct FxContinuousEmitter {
     offset_vec: Vec3,
     texture: Handle<Image>,
     quad: Handle<Mesh>,
+    seq: u32,
+}
+
+/// A periodic nested `.fxspec` spawner (e.g. Force Storm sky-to-ground lightning
+/// strikes or Mortar Volley shells distributed across an AoE radius).
+#[derive(Component)]
+pub struct FxSubSpawner {
+    caster_id: EntityId,
+    target: Option<EntityId>,
+    ability: AbilityId,
+    is_channel: bool,
+    age: f32,
+    duration: f32,
+    interval: f32,
+    accum: f32,
+    center: Vec3,
+    radius: [f32; 3],
+    sub_fx: Arc<ResolvedFx>,
     seq: u32,
 }
 
@@ -743,6 +767,7 @@ fn trigger_matches(
         (FxTrigger::OnFxTimeout, FxEvent::TimedOut(src)) => {
             target_name.is_empty() || src.eq_ignore_ascii_case(target_name)
         }
+        (FxTrigger::OnFxTick, FxEvent::Tick) => true,
         _ => false,
     }
 }
@@ -780,6 +805,7 @@ pub fn spawn_fx(
     mut instances: Query<(Entity, &mut FxInstance)>,
     beams: Query<(Entity, &FxBeam)>,
     cont_emitters: Query<(Entity, &FxContinuousEmitter)>,
+    sub_spawners: Query<(Entity, &FxSubSpawner)>,
 ) {
     if !stops.0.is_empty() {
         for (caster, ability) in stops.0.drain(..) {
@@ -806,6 +832,14 @@ pub fn spawn_fx(
                 if ce.caster_id == caster
                     && ce.is_channel
                     && ability.is_none_or(|a| a == ce.ability)
+                {
+                    commands.entity(ent).try_despawn();
+                }
+            }
+            for (ent, sp) in &sub_spawners {
+                if sp.caster_id == caster
+                    && sp.is_channel
+                    && ability.is_none_or(|a| a == sp.ability)
                 {
                     commands.entity(ent).try_despawn();
                 }
@@ -854,7 +888,9 @@ pub fn spawn_fx(
                 ability: cue.ability,
                 on_hit: cue.on_hit,
                 channel,
+                anchor_override: None,
                 age: 0.0,
+                tick_accum: 0.0,
                 start_delay,
                 started,
                 max_age,
@@ -919,6 +955,14 @@ pub fn step_fx_instances(
             }
             commands.entity(inst_entity).despawn();
             continue;
+        }
+
+        // Emit periodic `ONFXTICK` events for multi-tick storm / AoE graphs.
+        let tick_period = inst.channel.map(|(_, i)| i.clamp(0.25, 1.0)).unwrap_or(0.5);
+        inst.tick_accum += dt;
+        if inst.tick_accum >= tick_period {
+            inst.tick_accum -= tick_period;
+            inst.events.push(FxEvent::Tick);
         }
 
         // Check group timeouts.
@@ -1241,6 +1285,41 @@ pub fn step_fx_instances(
                         });
                     }
                 }
+                for (i, sp) in spec.sub_spawners.iter().enumerate() {
+                    let key = format!("sub:{i}");
+                    if !inst.fired.contains(&key)
+                        && trigger_matches(
+                            sp.when_to_start,
+                            &sp.start_fx_name,
+                            &sp.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.fired.insert(key);
+                        inst.pending.push(PendingAction {
+                            fire_at: now + sp.start_delay,
+                            kind: ActionKind::StartSubFxSpawner(i),
+                        });
+                    }
+                    if sp.when_to_stop != FxTrigger::Never
+                        && !sp.name.is_empty()
+                        && trigger_matches(
+                            sp.when_to_stop,
+                            &sp.stop_fx_name,
+                            &sp.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.pending.push(PendingAction {
+                            fire_at: now + sp.stop_delay,
+                            kind: ActionKind::StopNode(sp.name.clone()),
+                        });
+                    }
+                }
                 for (i, p) in spec.projectors.iter().enumerate() {
                     let key = format!("prj:{i}");
                     if !inst.fired.contains(&key)
@@ -1488,6 +1567,15 @@ pub fn step_fx_instances(
                             &blades,
                         );
                     }
+                    ActionKind::StartSubFxSpawner(i) => {
+                        spawn_sub_fx_spawner(
+                            &mut commands,
+                            &mut inst,
+                            &spec.sub_spawners[i],
+                            &bodies,
+                            &places,
+                        );
+                    }
                     ActionKind::StartProjector(i) => {
                         spawn_projector_node(
                             &mut commands,
@@ -1707,6 +1795,16 @@ fn spawn_dummy_node(
             wp,
             wr,
         )
+    } else if let Some(anchor) = inst.anchor_override {
+        let wp = anchor + Vec3::from_array(d.offset);
+        let wr = rot_deg_yxz(d.rotation);
+        (
+            Transform::from_translation(wp)
+                .with_rotation(wr)
+                .with_scale(Vec3::from_array(d.scale)),
+            wp,
+            wr,
+        )
     } else {
         let Some((pos, joint_ent, _, body_rot)) = find_attach(
             d.start_loc,
@@ -1818,6 +1916,15 @@ fn spawn_model_node(
         (
             Transform::from_translation(Vec3::from_array(m.local_offset))
                 .with_rotation(rot_deg_yxz(m.local_rotation))
+                .with_scale(Vec3::from_array(m.scale)),
+            Quat::IDENTITY,
+        )
+    } else if let Some(anchor) = inst.anchor_override {
+        let wp = anchor + Vec3::from_array(m.offset);
+        let wr = rot_deg_yxz(m.rotation);
+        (
+            Transform::from_translation(wp)
+                .with_rotation(wr)
                 .with_scale(Vec3::from_array(m.scale)),
             Quat::IDENTITY,
         )
@@ -2082,6 +2189,8 @@ fn spawn_emitter_node(
         && let Some((ppos, prot)) = resolve_node_world(inst, parent_name, places)
     {
         (ppos, parent_ent, prot, prot * Vec3::from_array(e.local_offset))
+    } else if let Some(anchor) = inst.anchor_override {
+        (anchor, None, Quat::IDENTITY, Vec3::from_array(e.offset))
     } else {
         let Some((pos, follow_ent, _, body_rot)) = find_attach(
             e.attach_target,
@@ -2169,6 +2278,7 @@ fn spawn_emitter_node(
                 delay: 0.0,
                 lifespan,
                 velocity: body_rot * (Vec3::from_array(e.trajectory) + shape_vel),
+                buoyancy: e.buoyancy,
                 follow,
                 follow_offset: offset_vec + body_rot * spread,
                 lie_flat: e.lie_flat,
@@ -2225,6 +2335,131 @@ fn spawn_emitter_node(
     }
 }
 
+fn spawn_sub_fx_instance(
+    commands: &mut Commands,
+    sub_fx: Arc<ResolvedFx>,
+    caster: EntityId,
+    target: Option<EntityId>,
+    ability: AbilityId,
+    anchor: Vec3,
+) {
+    let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let run_time = if sub_fx.master_timeout > 0.0 {
+        sub_fx.master_timeout.clamp(0.5, 4.0)
+    } else {
+        1.5
+    };
+    let debris_picks = build_debris_picks(&sub_fx, seed);
+    let mut initial_events = vec![FxEvent::FxStart];
+    if !sub_fx.master_name.is_empty() {
+        initial_events.push(FxEvent::Started(sub_fx.master_name.clone()));
+    }
+    commands.spawn(FxInstance {
+        spec: sub_fx,
+        caster,
+        target,
+        ability,
+        on_hit: false,
+        channel: None,
+        anchor_override: Some(anchor),
+        age: 0.0,
+        tick_accum: 0.0,
+        start_delay: 0.0,
+        started: true,
+        max_age: run_time,
+        nodes: HashMap::new(),
+        node_world: HashMap::new(),
+        node_materials: HashMap::new(),
+        fired: HashSet::new(),
+        events: initial_events,
+        group_timeouts: Vec::new(),
+        pending: Vec::new(),
+        movers: Vec::new(),
+        transformers: Vec::new(),
+        arcs: Vec::new(),
+        faders: Vec::new(),
+        owned: Vec::new(),
+        debris_picks,
+    });
+}
+
+fn random_in_radius(center: Vec3, radius: [f32; 3], seq: u32) -> Vec3 {
+    let h1 = ((seq.wrapping_mul(2654435761)) as f32) / u32::MAX as f32;
+    let h2 = ((seq.wrapping_mul(2246822519) ^ 0x9e37_79b9) as f32) / u32::MAX as f32;
+    let angle = h1 * std::f32::consts::TAU;
+    let dist = h2.sqrt();
+    let rx = radius[0].min(8.0);
+    let rz = radius[2].min(8.0);
+    Vec3::new(
+        center.x + angle.cos() * dist * rx,
+        center.y,
+        center.z + angle.sin() * dist * rz,
+    )
+}
+
+fn spawn_sub_fx_spawner(
+    commands: &mut Commands,
+    inst: &mut FxInstance,
+    sp: &ResolvedSubFxSpawner,
+    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    places: &Query<&GlobalTransform>,
+) {
+    if !sp.name.is_empty() {
+        inst.events.push(FxEvent::Started(sp.name.clone()));
+    }
+    let Some((center, _, _, _)) = find_attach(
+        AttachTarget::Target,
+        "root",
+        inst.caster,
+        inst.target,
+        bodies,
+        places,
+    ) else {
+        return;
+    };
+    let sub_fx = Arc::new((*sp.sub_fx).clone());
+    let first_seq = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let first_pos = random_in_radius(center, sp.radius, first_seq);
+    spawn_sub_fx_instance(
+        commands,
+        sub_fx.clone(),
+        inst.caster,
+        inst.target,
+        inst.ability,
+        first_pos,
+    );
+    let is_continuous = sp.emit_frequency > 0.0 && sp.emit_frequency < 1.5;
+    if is_continuous {
+        let duration = if let Some((chan_dur, _)) = inst.channel {
+            chan_dur.clamp(0.5, 16.0)
+        } else if sp.group_timeout > 0.0 {
+            sp.group_timeout.clamp(0.5, 6.0)
+        } else {
+            2.5
+        };
+        let ent = commands
+            .spawn(FxSubSpawner {
+                caster_id: inst.caster,
+                target: inst.target,
+                ability: inst.ability,
+                is_channel: inst.channel.is_some(),
+                age: 0.0,
+                duration,
+                interval: sp.emit_frequency.clamp(0.12, 1.0),
+                accum: 0.0,
+                center,
+                radius: sp.radius,
+                sub_fx,
+                seq: first_seq.wrapping_add(1),
+            })
+            .id();
+        inst.owned.push(ent);
+        if !sp.name.is_empty() {
+            inst.nodes.insert(sp.name.to_ascii_lowercase(), ent);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_projector_node(
     commands: &mut Commands,
@@ -2260,6 +2495,8 @@ fn spawn_projector_node(
         && let Some((pp, pr)) = resolve_node_world(inst, parent_name, places)
     {
         (pp, pr, pr * Vec3::from_array(p.local_offset))
+    } else if let Some(anchor) = inst.anchor_override {
+        (anchor, Quat::IDENTITY, Vec3::from_array(p.offset))
     } else {
         let Some((pos, _, _, body_rot)) = find_attach(
             p.attach_target,
@@ -2287,16 +2524,21 @@ fn spawn_projector_node(
         cull_mode: None,
         ..default()
     });
-    let ground_y = find_attach(
-        p.attach_target,
-        "root",
-        inst.caster,
-        inst.target,
-        bodies,
-        places,
-    )
-    .map(|(rp, _, _, _)| rp.y)
-    .unwrap_or(pos.y);
+    let ground_y = inst
+        .anchor_override
+        .map(|a| a.y)
+        .or_else(|| {
+            find_attach(
+                p.attach_target,
+                "root",
+                inst.caster,
+                inst.target,
+                bodies,
+                places,
+            )
+            .map(|(rp, _, _, _)| rp.y)
+        })
+        .unwrap_or(pos.y);
     let base_pos = Vec3::new(pos.x + offset.x, ground_y + 0.04, pos.z + offset.z);
     let base_rot =
         body_rot * rot_deg_yxz(p.rotation) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
@@ -2347,15 +2589,20 @@ fn spawn_light_node(
     bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) {
-    let Some((pos, _, _, _)) = find_attach(
-        l.attach_target,
-        &l.attach_bone,
-        inst.caster,
-        inst.target,
-        bodies,
-        places,
-    ) else {
-        return;
+    let pos = if let Some(anchor) = inst.anchor_override {
+        anchor + Vec3::Y * 0.5
+    } else {
+        let Some((pos, _, _, _)) = find_attach(
+            l.attach_target,
+            &l.attach_bone,
+            inst.caster,
+            inst.target,
+            bodies,
+            places,
+        ) else {
+            return;
+        };
+        pos
     };
     let lumens = (l.intensity * 600.0).clamp(50.0, 4000.0);
     let ent = commands
@@ -2589,6 +2836,7 @@ pub fn step_fx(
     mut lights: Query<(Entity, &mut FxPointLight, &mut PointLight)>,
     mut beams: Query<(Entity, &mut FxBeam, &Mesh3d)>,
     mut cont_emitters: Query<(Entity, &mut FxContinuousEmitter)>,
+    mut sub_spawners: Query<(Entity, &mut FxSubSpawner)>,
     mut trails: Query<(Entity, &mut FxTrail, Option<&Mesh3d>)>,
 ) {
     let dt = time.delta_secs();
@@ -2605,6 +2853,7 @@ pub fn step_fx(
             commands.entity(entity).despawn();
             continue;
         }
+        b.velocity.y += b.buoyancy * dt;
         if let Some(target) = b.follow
             && let Ok(xf) = places.get(target)
         {
@@ -2808,6 +3057,7 @@ pub fn step_fx(
                     delay: 0.0,
                     lifespan: e.lifespan.clamp(0.1, 1.2),
                     velocity: ce.body_rot * (Vec3::from_array(e.trajectory) + shape_vel),
+                    buoyancy: e.buoyancy,
                     follow: None,
                     follow_offset: Vec3::ZERO,
                     lie_flat: e.lie_flat,
@@ -2825,6 +3075,29 @@ pub fn step_fx(
                 },
             ));
         }
+    }
+
+    for (entity, mut sp) in &mut sub_spawners {
+        sp.age += dt;
+        if sp.age >= sp.duration {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        sp.accum += dt;
+        if sp.accum < sp.interval {
+            continue;
+        }
+        sp.accum -= sp.interval;
+        sp.seq = sp.seq.wrapping_add(1);
+        let spot = random_in_radius(sp.center, sp.radius, sp.seq);
+        spawn_sub_fx_instance(
+            &mut commands,
+            sp.sub_fx.clone(),
+            sp.caster_id,
+            sp.target,
+            sp.ability,
+            spot,
+        );
     }
 
     for (entity, mut trail, mesh3d_opt) in &mut trails {

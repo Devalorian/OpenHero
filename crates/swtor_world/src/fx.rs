@@ -157,6 +157,27 @@ pub struct ResolvedModelFader {
     pub ease_out: bool,
 }
 
+/// A periodic sub-`.fxspec` spawner from a `.prt` with `.ParticleType=FXSPEC`
+/// or `.DoChildEmitter=true` pointing at a nested `.EmitFXSpec` (e.g. Force Storm
+/// sky-to-ground lightning strikes across an AoE radius).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedSubFxSpawner {
+    pub name: String,
+    pub owner_name: String,
+    pub attach_target: AttachTarget,
+    pub attach_bone: String,
+    pub attach_to_node: Option<String>,
+    pub when_to_start: FxTrigger,
+    pub start_fx_name: String,
+    pub when_to_stop: FxTrigger,
+    pub stop_fx_name: String,
+    pub start_delay: f32,
+    pub stop_delay: f32,
+    pub emit_frequency: f32,
+    pub radius: [f32; 3],
+    pub group_timeout: f32,
+    pub sub_fx: Box<ResolvedFx>,
+}
 /// A resolved billboard particle burst or emitter from `_fxEmitterList`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedEmitter {
@@ -197,6 +218,7 @@ pub struct ResolvedEmitter {
     pub color: Curve<[f32; 4]>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub trajectory: [f32; 3],
+    pub buoyancy: f32,
     pub shape: EmitterShape,
     pub emitter_radius: [f32; 3],
     pub initial_speed: f32,
@@ -382,6 +404,7 @@ pub struct ResolvedFx {
     pub arcs: Vec<ResolvedArc>,
     pub attachers: Vec<ResolvedAttacher>,
     pub model_faders: Vec<ResolvedModelFader>,
+    pub sub_spawners: Vec<ResolvedSubFxSpawner>,
 }
 
 impl ResolvedFx {
@@ -812,6 +835,31 @@ where
     fxspec::read(&bytes).ok()
 }
 
+/// Follows `.EmitSpec` / `.DoChildEmitter` chains up to 4 levels deep to find
+/// a nested `.ParticleType=FXSPEC` `.EmitFXSpec` reference (used by Force Storm,
+/// Mortar Volley, Orbital Strike, and other bombardment AoEs).
+fn find_nested_fxspec<F>(prt: &FxSpec, depth: usize, read_file: &mut F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    if depth > 4 {
+        return None;
+    }
+    if prop(prt, ".ParticleType").is_some_and(|t| t.eq_ignore_ascii_case("FXSPEC"))
+        && let Some(sub) = prop(prt, ".EmitFXSpec")
+    {
+        return Some(sub.to_string());
+    }
+    let follow = prop(prt, ".DoChildEmitter").is_some_and(|s| s.eq_ignore_ascii_case("true"))
+        || prop(prt, ".ParticleType").is_some_and(|t| t.eq_ignore_ascii_case("BASIC_EMITTER"));
+    if follow && let Some(next_path) = prop(prt, ".EmitSpec")
+        && let Some(next_prt) = read_prt(next_path, read_file)
+    {
+        return find_nested_fxspec(&next_prt, depth + 1, read_file);
+    }
+    None
+}
+
 fn resolve_xml<F>(
     fx_name: &str,
     default_target: AttachTarget,
@@ -1024,22 +1072,46 @@ where
         let Some(emitter_prt) = emitter_prt else {
             continue;
         };
-        let ptype = prop(&emitter_prt, ".ParticleType").unwrap_or("");
-        if ptype.eq_ignore_ascii_case("FXSPEC") {
-            if let Some(sub) = prop(&emitter_prt, ".EmitFXSpec")
-                && let Some(nested) = resolve_recursive(sub, default_target, depth + 1, read_file)
+        if let Some(sub_name) = find_nested_fxspec(&emitter_prt, 0, read_file) {
+            let sub_target = if default_target == AttachTarget::Target
+                || e.attach_to.eq_ignore_ascii_case("TARGET")
             {
-                out.groups.extend(nested.groups);
-                out.dummies.extend(nested.dummies);
-                out.emitters.extend(nested.emitters);
-                out.models.extend(nested.models);
-                out.projectors.extend(nested.projectors);
-                out.lights.extend(nested.lights);
-                out.lightning.extend(nested.lightning);
-                out.transformers.extend(nested.transformers);
-                out.arcs.extend(nested.arcs);
-                out.attachers.extend(nested.attachers);
-                out.model_faders.extend(nested.model_faders);
+                AttachTarget::Target
+            } else {
+                attach_target
+            };
+            if let Some(nested) = resolve_recursive(&sub_name, sub_target, depth + 1, read_file) {
+                let emit_frequency = prop(&emitter_prt, ".EmitFrequency")
+                    .and_then(fxspec::parse_range)
+                    .map(|r| r.midpoint().max(0.0))
+                    .unwrap_or(0.0);
+                let radius = prop(&emitter_prt, ".EmitterRadius")
+                    .and_then(fxspec::parse_vec3)
+                    .or_else(|| prop(&emitter_prt, ".EllipsoidRadii").and_then(fxspec::parse_vec3))
+                    .or_else(|| prop(&emitter_prt, ".BoxSize").and_then(fxspec::parse_vec3))
+                    .map(|r| mul_scale3(r, FX_TO_METRES))
+                    .unwrap_or([0.0; 3]);
+                let group_timeout = group_timeouts
+                    .get(e.owner_name.as_str())
+                    .copied()
+                    .unwrap_or(xml.master_timeout);
+                out.sub_spawners.push(ResolvedSubFxSpawner {
+                    name: e.name.clone(),
+                    owner_name: e.owner_name.clone(),
+                    attach_target: sub_target,
+                    attach_bone,
+                    attach_to_node,
+                    when_to_start,
+                    start_fx_name: e.start_fx_name.clone(),
+                    when_to_stop,
+                    stop_fx_name: e.stop_fx_name.clone(),
+                    start_delay: e.start_delay,
+                    stop_delay: e.stop_delay,
+                    emit_frequency,
+                    radius,
+                    group_timeout,
+                    sub_fx: Box::new(nested),
+                });
             }
             continue;
         }
@@ -1186,6 +1258,10 @@ where
         let trajectory = prop(particle, ".Trajectory")
             .map(parse_trajectory)
             .unwrap_or([0.0; 3]);
+        let buoyancy = prop(particle, ".Buoyancy")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().clamp(-10.0, 10.0))
+            .unwrap_or(0.0);
         let shape = parse_emitter_shape(prop(&emitter_prt, ".EmitterShape"));
         let emitter_radius = prop(&emitter_prt, ".EmitterRadius")
             .and_then(fxspec::parse_vec3)
@@ -1278,6 +1354,7 @@ where
             color,
             hue_ramp,
             trajectory,
+            buoyancy,
             shape,
             emitter_radius,
             initial_speed,
