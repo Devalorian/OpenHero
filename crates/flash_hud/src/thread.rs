@@ -30,6 +30,7 @@ enum Command {
     Mouse(crate::Mouse),
     Profile(Option<String>),
     Scale(f64),
+    Options(crate::OpenHeroOptions),
     Resize(u32, u32),
     Stop,
 }
@@ -140,6 +141,11 @@ impl HudThread {
         let _ = self.commands.send(Command::Scale(scale));
     }
 
+    /// Update the OpenHero option values shown in `PreferencesWindow`.
+    pub fn set_options(&self, options: crate::OpenHeroOptions) {
+        let _ = self.commands.send(Command::Options(options));
+    }
+
     /// The commands the HUD sent for the host since the last call, oldest
     /// first, such as `cmdAbilityActivate` when a slot is clicked.
     pub fn take_commands(&self) -> Vec<(String, Vec<Value>)> {
@@ -202,6 +208,7 @@ fn run(
                     }
                 }
                 Ok(Command::Scale(scale)) => hud.set_global_scale(scale),
+                Ok(Command::Options(opts)) => hud.set_options(opts),
                 Ok(Command::Resize(w, h)) => hud.resize(w, h),
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,

@@ -6,7 +6,7 @@
 #![allow(clippy::get_first)]
 
 #[macro_use]
-mod display_object;
+pub mod display_object;
 pub use display_object::{StageAlign, StageDisplayState, StageScaleMode};
 
 #[macro_use]

@@ -2283,7 +2283,7 @@ impl<'gc> MovieClip<'gc> {
         Ok(())
     }
 
-    fn enabled(self, context: &mut UpdateContext<'gc>) -> bool {
+    pub fn enabled(self, context: &mut UpdateContext<'gc>) -> bool {
         if !self.movie().is_action_script_3() {
             self.get_avm1_boolean_property(istr!(context, "enabled"), context, |_| true)
         } else {
@@ -3146,34 +3146,12 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
                         if child.hit_test_shape(context, point, HitTestOptions::MOUSE_PICK) {
                             return result;
                         } else {
-                            if result.is_some() {
-                return result;
-            }
-            if self.mouse_enabled()
-                && require_button_mode
-                && self.is_button_mode(context)
-                && !self.has_press_handler(context)
-                && self.hit_test_shape(context, point, options)
-            {
-                return Some(this);
-            }
-            result = None;
+                            result = None;
                         }
                     }
                 } else if result.is_none() {
                     if let Some(child) = child.as_interactive() {
-                        if result.is_some() {
-                return result;
-            }
-            if self.mouse_enabled()
-                && require_button_mode
-                && self.is_button_mode(context)
-                && !self.has_press_handler(context)
-                && self.hit_test_shape(context, point, options)
-            {
-                return Some(this);
-            }
-            result = if !child.as_displayobject().movie().is_action_script_3() {
+                        result = if !child.as_displayobject().movie().is_action_script_3() {
                             child.mouse_pick_avm1(context, point, require_button_mode)
                         } else {
                             let avm2_result =
@@ -3188,18 +3166,7 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
                         && self.mouse_enabled()
                         && child.hit_test_shape(context, point, options)
                     {
-                        if result.is_some() {
-                return result;
-            }
-            if self.mouse_enabled()
-                && require_button_mode
-                && self.is_button_mode(context)
-                && !self.has_press_handler(context)
-                && self.hit_test_shape(context, point, options)
-            {
-                return Some(this);
-            }
-            result = Some(this);
+                        result = Some(this);
                     }
 
                     if result.is_some() {
@@ -3210,6 +3177,14 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
 
             if result.is_some() {
                 return result;
+            }
+            if self.mouse_enabled()
+                && require_button_mode
+                && self.is_button_mode(context)
+                && !self.has_press_handler(context)
+                && self.hit_test_shape(context, point, options)
+            {
+                return Some(this);
             }
 
             // Check drawing, because this selects the current clip, it must have mouse enabled

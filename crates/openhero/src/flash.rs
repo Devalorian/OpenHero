@@ -147,6 +147,63 @@ struct Overlay {
     held: bool,
     /// Whether SWTOR's `PreferencesWindow` is currently open (toggled by F10).
     prefs_open: bool,
+    /// Last OpenHero options snapshot pushed to `HudThread`.
+    last_options: Option<flash_hud::OpenHeroOptions>,
+}
+
+fn all_disciplines() -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, (_, class_name)) in input::options::LOADOUTS.iter().enumerate() {
+        for d in input::options::DISCIPLINES[i] {
+            out.push(format!("{class_name}: {} ({})", d.name, d.advanced_name));
+        }
+    }
+    out
+}
+
+fn current_discipline_label(g: &crate::Game) -> String {
+    format!(
+        "{}: {}",
+        g.menu.gameplay.loadout_name(),
+        g.menu.gameplay.discipline_label()
+    )
+}
+
+fn build_options(g: &crate::Game) -> flash_hud::OpenHeroOptions {
+    let kb = &g.mapper.profiles[input::options::KEYBOARD];
+    let pad = &g.mapper.profiles[input::options::PAD];
+    flash_hud::OpenHeroOptions {
+        hud_layout: g.menu.hud_layout_name().to_string(),
+        hud_scale: f64::from(g.menu.hud_scale_value()),
+        combat_style: if g.menu.action_style {
+            "Action".to_string()
+        } else {
+            "Classic".to_string()
+        },
+        loadout: g.menu.gameplay.loadout_name().to_string(),
+        disciplines: all_disciplines(),
+        discipline: current_discipline_label(g),
+        player_models: g.menu.players.clone(),
+        player_model: g
+            .menu
+            .players
+            .get(g.menu.player)
+            .cloned()
+            .unwrap_or_default(),
+        god_mode: g.menu.gameplay.god_mode,
+        autoplay: g.menu.gameplay.autoplay,
+        cloth_physics: g.menu.gameplay.cloth_physics,
+        mouse_speed: f64::from(kb.mouse_speed),
+        stick_speed: f64::from(pad.look_speed),
+        dead_zone: f64::from(pad.dead_zone),
+        invert_y: kb.invert_y,
+        subtitles_above: g.menu.subtitle.above,
+        subtitle_scale: f64::from(g.menu.subtitle.scale),
+        subtitle_bg: f64::from(g.menu.subtitle.background),
+        speaker_colour: g.menu.subtitle.speaker_name().to_string(),
+        cnv_sharpen: g.menu.subtitle.conversation_sharpen,
+        char_upscale: g.menu.subtitle.character_upscale_2x,
+    }
 }
 
 #[derive(Component)]
@@ -278,6 +335,7 @@ fn start(
         cursor: None,
         held: false,
         prefs_open: false,
+        last_options: None,
     });
 }
 
@@ -304,6 +362,11 @@ fn pointer(
     windows: Query<(&Window, &bevy::window::CursorOptions), With<PrimaryWindow>>,
     profiles: Option<Res<SavedProfiles>>,
 ) {
+    let opts = build_options(&game);
+    if overlay.last_options.as_ref() != Some(&opts) {
+        overlay.thread.set_options(opts.clone());
+        overlay.last_options = Some(opts);
+    }
     if keys.just_pressed(KeyCode::F10) {
         game.flash_prefs_open = !game.flash_prefs_open;
     }
@@ -348,6 +411,9 @@ fn pointer(
                 };
                 match id {
                     "openhero_hud_layout" => {
+                        if let Some(idx) = game.menu.hud_profiles.iter().position(|n| n == val) {
+                            game.menu.hud_profile = idx;
+                        }
                         let xml = profiles
                             .as_deref()
                             .and_then(|p| p.0.iter().find(|item| item.name == val))
@@ -356,6 +422,7 @@ fn pointer(
                     }
                     "openhero_hud_scale" => {
                         if let Ok(s) = val.parse::<f64>() {
+                            game.menu.hud_scale = s as f32;
                             o.thread.set_scale(s);
                         }
                     }
@@ -395,6 +462,63 @@ fn pointer(
                             game.menu.gameplay.discipline = 0;
                             commands.insert_resource(crate::LoadoutRequest);
                         }
+                    }
+                    "openhero_discipline" => {
+                        'found: for (li, (_, class_name)) in
+                            input::options::LOADOUTS.iter().enumerate()
+                        {
+                            for (di, d) in input::options::DISCIPLINES[li].iter().enumerate() {
+                                if format!("{class_name}: {} ({})", d.name, d.advanced_name) == val
+                                {
+                                    game.menu.gameplay.loadout = li;
+                                    game.menu.gameplay.discipline = di;
+                                    commands.insert_resource(crate::LoadoutRequest);
+                                    break 'found;
+                                }
+                            }
+                        }
+                    }
+                    "openhero_player_model" => {
+                        if let Some(idx) = game.menu.players.iter().position(|m| m == val) {
+                            game.menu.player = idx;
+                            commands.insert_resource(crate::PlayerModelRequest);
+                        }
+                    }
+                    "openhero_char_creator" => {
+                        o.prefs_open = false;
+                        game.flash_prefs_open = false;
+                        o.thread.invoke(
+                            "onChangedPreferencesWindowEnabled",
+                            vec![Value::Bool(false)],
+                        );
+                        commands.insert_resource(crate::creator::CreatorRequest);
+                    }
+                    "openhero_spawn_enemy" => {
+                        o.prefs_open = false;
+                        game.flash_prefs_open = false;
+                        o.thread.invoke(
+                            "onChangedPreferencesWindowEnabled",
+                            vec![Value::Bool(false)],
+                        );
+                        commands.insert_resource(crate::spawner::OpenRequest);
+                    }
+                    "openhero_remove_enemies" => {
+                        commands.insert_resource(crate::spawner::RemoveRequest);
+                    }
+                    "openhero_test_area" => {
+                        o.prefs_open = false;
+                        game.flash_prefs_open = false;
+                        o.thread.invoke(
+                            "onChangedPreferencesWindowEnabled",
+                            vec![Value::Bool(false)],
+                        );
+                        commands.insert_resource(crate::TestAreaRequest);
+                    }
+                    "openhero_reset_controls" => {
+                        let (kb, pad) = input::options::defaults(game.menu.action_style);
+                        game.mapper.profiles[input::options::KEYBOARD] = kb;
+                        game.mapper.profiles[input::options::PAD] = pad;
+                        crate::save_profiles(&mut game);
                     }
                     "openhero_mouse_speed" => {
                         if let Ok(v) = val.parse::<f32>() {

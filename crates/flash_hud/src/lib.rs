@@ -71,9 +71,64 @@ const PROFILE_MANAGER: &str = "as.UI.Managers.GUIProfileManager.GUIProfileManage
 const INVOKES: &str = "api.invokes";
 /// The HUD's `InvokeFunctions` object: the functions the game calls by name.
 const INVOKE_FUNCTIONS: &str = "api.invokes.invokeFunctions";
+/// Live OpenHero option values mirrored into SWTOR's `PreferencesWindow`
+/// `OpenHero` tab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenHeroOptions {
+    pub hud_layout: String,
+    pub hud_scale: f64,
+    pub combat_style: String,
+    pub loadout: String,
+    pub disciplines: Vec<String>,
+    pub discipline: String,
+    pub player_models: Vec<String>,
+    pub player_model: String,
+    pub god_mode: bool,
+    pub autoplay: bool,
+    pub cloth_physics: bool,
+    pub mouse_speed: f64,
+    pub stick_speed: f64,
+    pub dead_zone: f64,
+    pub invert_y: bool,
+    pub subtitles_above: bool,
+    pub subtitle_scale: f64,
+    pub subtitle_bg: f64,
+    pub speaker_colour: String,
+    pub cnv_sharpen: bool,
+    pub char_upscale: bool,
+}
+
+impl Default for OpenHeroOptions {
+    fn default() -> Self {
+        Self {
+            hud_layout: String::new(),
+            hud_scale: 1.0,
+            combat_style: "Classic".to_string(),
+            loadout: "Jedi Knight".to_string(),
+            disciplines: Vec::new(),
+            discipline: String::new(),
+            player_models: Vec::new(),
+            player_model: String::new(),
+            god_mode: false,
+            autoplay: false,
+            cloth_physics: true,
+            mouse_speed: 1.0,
+            stick_speed: 2.5,
+            dead_zone: 0.15,
+            invert_y: false,
+            subtitles_above: true,
+            subtitle_scale: 1.0,
+            subtitle_bg: 0.0,
+            speaker_colour: "gold".to_string(),
+            cnv_sharpen: false,
+            char_upscale: false,
+        }
+    }
+}
+
 /// Builds the flat option stream for `PreferencesWindow.parseOptionData`,
 /// injecting an `OpenHero` tab with our testing controls.
-fn option_description_data(game: &GameData) -> Value {
+fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -> Value {
     let mut layouts = vec!["Default".to_string()];
     let mut active_layout = "Default".to_string();
     if let Some(root) = game.install_root() {
@@ -81,7 +136,9 @@ fn option_description_data(game: &GameData) -> Value {
         for p in &profiles {
             layouts.push(p.name.clone());
         }
-        if let Some(cur) = current
+        if !opts.hud_layout.is_empty() && layouts.iter().any(|n| n == &opts.hud_layout) {
+            active_layout = opts.hud_layout.clone();
+        } else if let Some(cur) = current
             && layouts.iter().any(|n| n == &cur)
         {
             active_layout = cur;
@@ -105,8 +162,8 @@ fn option_description_data(game: &GameData) -> Value {
         out.push(Value::String("OpenHero".to_string()));
         out.push(Value::String(tip.to_string()));
         out.push(Value::String(name.to_string()));
-        out.push(Value::String(String::new()));
-        out.push(Value::String(String::new()));
+        out.push(Value::Null);
+        out.push(Value::Null);
         out.push(Value::Bool(true));
         out.push(Value::Bool(true));
         out.push(Value::Number(0.0));
@@ -117,11 +174,12 @@ fn option_description_data(game: &GameData) -> Value {
                      id: &str,
                      name: &str,
                      tip: &str,
-                     default_val: bool| {
+                     default_val: bool,
+                     current_val: bool| {
         push_common(out, count, 1.0, page, id, name, tip);
         out.push(Value::Bool(default_val));
-        out.push(Value::Bool(default_val));
-        out.push(Value::Bool(default_val));
+        out.push(Value::Bool(current_val));
+        out.push(Value::Bool(current_val));
     };
     let push_float = |out: &mut Vec<Value>,
                       count: &mut usize,
@@ -130,13 +188,14 @@ fn option_description_data(game: &GameData) -> Value {
                       name: &str,
                       tip: &str,
                       default_val: f64,
+                      current_val: f64,
                       min_val: f64,
                       max_val: f64,
                       step: f64| {
         push_common(out, count, 2.0, page, id, name, tip);
         out.push(Value::Number(default_val));
-        out.push(Value::Number(default_val));
-        out.push(Value::Number(default_val));
+        out.push(Value::Number(current_val));
+        out.push(Value::Number(current_val));
         out.push(Value::Number(min_val));
         out.push(Value::Number(max_val));
         out.push(Value::Number(step));
@@ -181,6 +240,7 @@ fn option_description_data(game: &GameData) -> Value {
         "HUD Scale",
         "GlobalScale for the SWTOR HUD (0.50 to 1.50).",
         1.0,
+        opts.hud_scale.clamp(0.5, 1.5),
         0.5,
         1.5,
         0.05,
@@ -193,7 +253,7 @@ fn option_description_data(game: &GameData) -> Value {
         "Combat Style",
         "Classic SWTOR combat or opt-in Action style.",
         "Classic",
-        "Classic",
+        &opts.combat_style,
         &["Classic", "Action"],
     );
     push_enum(
@@ -204,7 +264,7 @@ fn option_description_data(game: &GameData) -> Value {
         "Class Loadout",
         "Switch the player's class weapon and ability bar.",
         "Jedi Knight",
-        "Jedi Knight",
+        &opts.loadout,
         &[
             "Jedi Knight",
             "Trooper",
@@ -216,6 +276,44 @@ fn option_description_data(game: &GameData) -> Value {
             "Imperial Agent",
         ],
     );
+    if !opts.disciplines.is_empty() {
+        let disc_refs: Vec<&str> = opts.disciplines.iter().map(String::as_str).collect();
+        let cur_disc = if opts.disciplines.iter().any(|d| d == &opts.discipline) {
+            opts.discipline.as_str()
+        } else {
+            disc_refs[0]
+        };
+        push_enum(
+            &mut out,
+            &mut count,
+            "Testing",
+            "openhero_discipline",
+            "Discipline",
+            "Switch the player's discipline and advanced class.",
+            disc_refs[0],
+            cur_disc,
+            &disc_refs,
+        );
+    }
+    if !opts.player_models.is_empty() {
+        let model_refs: Vec<&str> = opts.player_models.iter().map(String::as_str).collect();
+        let cur_model = if opts.player_models.iter().any(|m| m == &opts.player_model) {
+            opts.player_model.as_str()
+        } else {
+            model_refs[0]
+        };
+        push_enum(
+            &mut out,
+            &mut count,
+            "Testing",
+            "openhero_player_model",
+            "Player Model",
+            "Switch the player character body model.",
+            model_refs[0],
+            cur_model,
+            &model_refs,
+        );
+    }
     push_bool(
         &mut out,
         &mut count,
@@ -224,6 +322,7 @@ fn option_description_data(game: &GameData) -> Value {
         "God Mode",
         "Player takes no damage in combat.",
         false,
+        opts.god_mode,
     );
     push_bool(
         &mut out,
@@ -233,6 +332,7 @@ fn option_description_data(game: &GameData) -> Value {
         "Autoplay",
         "Simple AI fights on the player's behalf.",
         false,
+        opts.autoplay,
     );
     push_bool(
         &mut out,
@@ -242,6 +342,57 @@ fn option_description_data(game: &GameData) -> Value {
         "Hair and Cloth Physics",
         "Move hair, skirts, and robes with physics.",
         true,
+        opts.cloth_physics,
+    );
+    push_bool(
+        &mut out,
+        &mut count,
+        "Testing",
+        "openhero_char_creator",
+        "Open Character Creator",
+        "Close preferences and open the character creator screen.",
+        false,
+        false,
+    );
+    push_bool(
+        &mut out,
+        &mut count,
+        "Testing",
+        "openhero_spawn_enemy",
+        "Spawn an Enemy",
+        "Close preferences and open the enemy spawner list.",
+        false,
+        false,
+    );
+    push_bool(
+        &mut out,
+        &mut count,
+        "Testing",
+        "openhero_remove_enemies",
+        "Remove All Enemies",
+        "Remove every spawned enemy from the area.",
+        false,
+        false,
+    );
+    push_bool(
+        &mut out,
+        &mut count,
+        "Testing",
+        "openhero_test_area",
+        "Bounty Hunter Ship (Restart)",
+        "Restart in the Bounty Hunter ship interior test area.",
+        false,
+        false,
+    );
+    push_bool(
+        &mut out,
+        &mut count,
+        "Testing",
+        "openhero_reset_controls",
+        "Reset Controls to Defaults",
+        "Restore keyboard and gamepad bindings to defaults.",
+        false,
+        false,
     );
 
     // Camera & Controls page
@@ -253,6 +404,7 @@ fn option_description_data(game: &GameData) -> Value {
         "Mouse Sensitivity",
         "Mouse look sensitivity (0.1 to 5.0).",
         1.0,
+        opts.mouse_speed.clamp(0.1, 5.0),
         0.1,
         5.0,
         0.1,
@@ -265,6 +417,7 @@ fn option_description_data(game: &GameData) -> Value {
         "Stick Look Speed",
         "Gamepad right-stick look speed (0.5 to 8.0).",
         2.5,
+        opts.stick_speed.clamp(0.5, 8.0),
         0.5,
         8.0,
         0.25,
@@ -277,6 +430,7 @@ fn option_description_data(game: &GameData) -> Value {
         "Stick Dead Zone",
         "Gamepad stick dead zone (0.0 to 0.5).",
         0.15,
+        opts.dead_zone.clamp(0.0, 0.5),
         0.0,
         0.5,
         0.01,
@@ -289,6 +443,7 @@ fn option_description_data(game: &GameData) -> Value {
         "Invert Look Y",
         "Invert vertical camera look.",
         false,
+        opts.invert_y,
     );
 
     // Subtitles & Visuals page
@@ -299,7 +454,8 @@ fn option_description_data(game: &GameData) -> Value {
         "openhero_subtitles_above",
         "Subtitles Above Wheel",
         "Show conversation subtitles above the reply wheel.",
-        false,
+        true,
+        opts.subtitles_above,
     );
     push_float(
         &mut out,
@@ -309,6 +465,7 @@ fn option_description_data(game: &GameData) -> Value {
         "Subtitle Size",
         "Conversation subtitle text scale (0.8 to 1.6).",
         1.0,
+        opts.subtitle_scale.clamp(0.8, 1.6),
         0.8,
         1.6,
         0.1,
@@ -321,6 +478,7 @@ fn option_description_data(game: &GameData) -> Value {
         "Subtitle Background",
         "Opacity of the subtitle backing (0.0 to 0.8).",
         0.0,
+        opts.subtitle_bg.clamp(0.0, 0.8),
         0.0,
         0.8,
         0.05,
@@ -333,7 +491,7 @@ fn option_description_data(game: &GameData) -> Value {
         "Speaker Colour",
         "Colour used for the speaker name in subtitles.",
         "gold",
-        "gold",
+        &opts.speaker_colour,
         &["gold", "white", "cyan", "amber"],
     );
     push_bool(
@@ -344,6 +502,7 @@ fn option_description_data(game: &GameData) -> Value {
         "Conversation Sharpen",
         "Apply contrast adaptive sharpening during conversations.",
         false,
+        opts.cnv_sharpen,
     );
     push_bool(
         &mut out,
@@ -353,6 +512,7 @@ fn option_description_data(game: &GameData) -> Value {
         "Character 2x Upscale",
         "CPU-side 2x character texture upscaling.",
         false,
+        opts.char_upscale,
     );
 
     out[0] = Value::Number(count as f64);
@@ -393,6 +553,7 @@ pub enum Stage {
 /// The game's side of the HUD's calls, shared with the external interface.
 struct Bridge {
     game: Arc<GameData>,
+    options: OpenHeroOptions,
     colours: Option<Vec<String>>,
     to_load: Option<u32>,
     loaded: u32,
@@ -457,7 +618,7 @@ impl Bridge {
                 Value::List(colours.iter().cloned().map(Value::String).collect())
             }
             "guiIsPreferencesWindowEnabled" => Value::Bool(true),
-            "getsOptionDescriptionData" => option_description_data(&self.game),
+            "getsOptionDescriptionData" => option_description_data(&self.game, &self.options),
             "cmdGuiNumberOfComponentsToLoad" => {
                 self.to_load = number(0).map(|n| n as u32);
                 Value::Undefined
@@ -620,6 +781,7 @@ impl FlashHud {
 
         let bridge = Rc::new(RefCell::new(Bridge {
             game: game.clone(),
+            options: OpenHeroOptions::default(),
             colours: None,
             to_load: None,
             loaded: 0,
@@ -723,6 +885,11 @@ impl FlashHud {
                 Value::Bool(false),
             ],
         );
+    }
+
+    /// Update the OpenHero option values shown in `PreferencesWindow`.
+    pub fn set_options(&mut self, options: OpenHeroOptions) {
+        self.bridge.borrow_mut().options = options;
     }
 
     fn apply_profile_options(&mut self, options: Vec<game::ProfileOption>) {
@@ -986,7 +1153,9 @@ mod tests {
     #[test]
     #[ignore]
     fn dump_prefs_tree() {
-        use ruffle_core::display_object::{BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer};
+        use ruffle_core::display_object::{
+            BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer,
+        };
         let root = std::path::Path::new("/run/media/system/SSD2/Games/Steamlibrary/steamapps/common/Star Wars - The Old Republic");
         let install = tor_vfs::Install::open(root).unwrap();
         let mut hud = FlashHud::new(install, 2240, 1260).unwrap();
@@ -1006,7 +1175,7 @@ mod tests {
             let mut p = hud.player.lock().unwrap();
             p.mutate_with_update_context(|ctx| {
                 fn find_scroll<'gc>(d: DisplayObject<'gc>) -> Option<DisplayObject<'gc>> {
-                    if d.name().is_some_and(|n| n == "mc_pageScrollArea") {
+                    if d.name().is_some_and(|n| *n == *b"mc_pageScrollArea") {
                         return Some(d);
                     }
                     if let Some(c) = d.as_container() {
@@ -1028,16 +1197,17 @@ mod tests {
                     let b = d.world_bounds(BoundsMode::Engine);
                     let name = d.name().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
                     let path = format!("{prefix}.{name}");
-                    let (bm, hp) = d.as_movie_clip().map_or((false, false), |m| {
-                        (m.is_button_mode(ctx), m.has_press_handler(ctx))
+                    let (bm, hp, fbm) = d.as_movie_clip().map_or((false, false, false), |m| {
+                        (m.is_button_mode(ctx), m.has_press_handler(ctx), m.forced_button_mode())
                     });
                     println!(
-                        "{}{} vis={} bm={} hp={} bounds=({:.0},{:.0})..({:.0},{:.0})",
+                        "{}{} vis={} bm={} hp={} fbm={} bounds=({:.0},{:.0})..({:.0},{:.0})",
                         "  ".repeat(depth),
                         name,
                         d.visible(),
                         bm,
                         hp,
+                        fbm,
                         b.x_min.to_pixels(),
                         b.y_min.to_pixels(),
                         b.x_max.to_pixels(),
@@ -1059,7 +1229,52 @@ mod tests {
                     }
                 }
                 if let Some(scroll) = find_scroll(ctx.stage.into()) {
+                    let mut chain = Vec::new();
+                    let mut cur = Some(scroll);
+                    while let Some(c) = cur {
+                        chain.push(c.name().map(|n| n.to_string()).unwrap_or_else(|| "?".into()));
+                        cur = c.parent();
+                    }
+                    chain.reverse();
+                    println!("SCROLL CHAIN: {}", chain.join("."));
+                    println!(
+                        "SCROLL masker={:?}",
+                        scroll.masker().map(|m| (
+                            m.name().map(|n| n.to_string()),
+                            m.visible(),
+                            m.world_bounds(BoundsMode::Engine)
+                        ))
+                    );
+                    let mut post_targets: Vec<(String, f64, f64)> = Vec::new();
+                    if let Some(parent) = scroll.parent() {
+                        println!("PARENT: {:?}", parent.name());
+                        if let Some(pc) = parent.as_container() {
+                            for ch in pc.iter_render_list() {
+                                let b = ch.world_bounds(BoundsMode::Engine);
+                                let name = ch.name().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+                                let (bm, hp) = ch.as_movie_clip().map_or((false, false), |m| {
+                                    (m.is_button_mode(ctx), m.has_press_handler(ctx))
+                                });
+                                println!(
+                                    "  SIBLING {name} vis={} bm={bm} hp={hp} bounds=({:.0},{:.0})..({:.0},{:.0})",
+                                    ch.visible(),
+                                    b.x_min.to_pixels(),
+                                    b.y_min.to_pixels(),
+                                    b.x_max.to_pixels(),
+                                    b.y_max.to_pixels()
+                                );
+                                if name == "mc_applyButton" || name == "mc_okButton" {
+                                    post_targets.push((
+                                        format!("PARENT.{name}"),
+                                        (b.x_min.to_pixels() + b.x_max.to_pixels()) * 0.5,
+                                        (b.y_min.to_pixels() + b.y_max.to_pixels()) * 0.5,
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     dump(ctx, scroll, 0, "", &mut targets);
+                    targets.extend(post_targets);
                 } else {
                     println!("mc_pageScrollArea NOT FOUND");
                 }

@@ -312,6 +312,20 @@ fn main() {
     )
     .add_systems(
         Update,
+        swap_player_model
+            .run_if(resource_exists::<PlayerModelRequest>)
+            .in_set(Stage::World)
+            .before(sync),
+    )
+    .add_systems(
+        Update,
+        restart_test_area
+            .run_if(resource_exists::<TestAreaRequest>)
+            .in_set(Stage::World)
+            .before(sync),
+    )
+    .add_systems(
+        Update,
         (hud, cursor).chain().in_set(Stage::Hud).after(HudSet),
     )
     .add_systems(
@@ -756,7 +770,7 @@ fn save_subtitles(g: &mut Game) {
     g.log.push(format!("subtitles saved to {}", path.display()));
 }
 
-fn save_profiles(g: &mut Game) {
+pub(crate) fn save_profiles(g: &mut Game) {
     let Some(paths) = profile_paths(g.world.rules.action) else {
         return;
     };
@@ -973,6 +987,14 @@ fn name_of(a: AbilityId) -> String {
 /// loadout the options screen chose.
 #[derive(Resource)]
 pub(crate) struct LoadoutRequest;
+
+/// Asks for the player's body model to be swapped to `g.menu.player`.
+#[derive(Resource)]
+pub(crate) struct PlayerModelRequest;
+
+/// Asks for the viewer to restart in the Bounty Hunter ship test area.
+#[derive(Resource)]
+pub(crate) struct TestAreaRequest;
 
 /// The abilities read from the install for this fight: the player's kit for
 /// each class and discipline, keyed by the class's settings name and the
@@ -4580,6 +4602,44 @@ fn menu_input(
             }
             Outcome::Stay => {}
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swap_player_model(
+    mut commands: Commands,
+    mut players: Option<ResMut<TestPlayers>>,
+    mut builder: Option<ResMut<TestBodyBuilder>>,
+    area: Option<Res<AreaMaterials>>,
+    bodies: Query<(Entity, &Body)>,
+    mut game: ResMut<Game>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    commands.remove_resource::<PlayerModelRequest>();
+    switch_test_player(
+        &mut commands,
+        players.as_deref_mut(),
+        builder.as_deref_mut(),
+        area.as_deref(),
+        &bodies,
+        &mut game,
+        &mut meshes,
+        &mut materials,
+        &mut images,
+    );
+}
+
+fn restart_test_area(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    players: Option<Res<TestPlayers>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    commands.remove_resource::<TestAreaRequest>();
+    if spawn_bounty_hunter(&mut game, players.as_deref()) {
+        exit.write(AppExit::Success);
     }
 }
 
