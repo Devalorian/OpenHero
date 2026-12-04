@@ -472,6 +472,10 @@ pub struct Element {
     pub scale: f32,
     pub alpha: f32,
     pub enabled: bool,
+    /// Every other number the element carries, in the order the file gives
+    /// them. A unit frame's own geometry lives here: the operations frame
+    /// keeps its columns, its groups and its health size this way.
+    pub numbers: Vec<(String, f32)>,
 }
 
 impl Element {
@@ -530,6 +534,7 @@ impl Element {
             scale: 1.0,
             alpha: 100.0,
             enabled: true,
+            numbers: Vec::new(),
         }
     }
 }
@@ -589,7 +594,18 @@ pub fn read_profile(text: &str) -> Result<Vec<Element>, String> {
             .split([' ', '/'])
             .next()
             .unwrap_or_default();
-        if !matches!(
+        // A tag with no Value is a flag the element sets, and nothing to read.
+        let Some(value) = line
+            .split_once("Value=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(value, _)| value)
+        else {
+            continue;
+        };
+        // A field this reader places the element with, or any other number the
+        // element keeps for itself. A word where a number belongs is an error
+        // only for the six, because a colour or a name is a word by design.
+        let placed = matches!(
             key,
             "anchorXOffset"
                 | "anchorOffsetX"
@@ -603,17 +619,15 @@ pub fn read_profile(text: &str) -> Result<Vec<Element>, String> {
                 | "scale"
                 | "alpha"
                 | "enabled"
-        ) {
+        );
+        let Ok(value) = value.parse::<f32>() else {
+            if placed {
+                return Err(format!(
+                    "line {line_number}: `{key}` is `{value}`, not a number"
+                ));
+            }
             continue;
-        }
-        let value = line
-            .split_once("Value=\"")
-            .and_then(|(_, rest)| rest.split_once('"'))
-            .map(|(value, _)| value)
-            .ok_or_else(|| format!("line {line_number}: `{key}` has no Value"))?;
-        let value: f32 = value
-            .parse()
-            .map_err(|_| format!("line {line_number}: `{key}` is `{value}`, not a number"))?;
+        };
         // The profile spells the offsets two ways: a unit frame says
         // `anchorXOffset`, a chat panel says `anchorOffsetX`.
         match key {
@@ -625,7 +639,7 @@ pub fn read_profile(text: &str) -> Result<Vec<Element>, String> {
             "scale" => element.scale = value,
             "alpha" => element.alpha = value,
             "enabled" => element.enabled = value != 0.0,
-            _ => {}
+            _ => element.numbers.push((key.to_string(), value)),
         }
     }
     if let Some(element) = open {

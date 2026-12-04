@@ -177,3 +177,40 @@ A native HUD that matches the file would therefore draw no player frame, which
 is the faithful reading and probably not what the viewer wants to show by
 default. The element table needs its own switch for that, rather than trusting
 the profile alone.
+
+## The operations frame
+
+The live layout reads the player's health from the operations frame, so its own
+numbers matter. The profile keeps them on the element rather than in the six
+fields that place it, and `tor ui --profile RaidFrames` prints them:
+
+| field | value | what it says |
+| --- | --- | --- |
+| anchor | 3, -6, 90 | the top left corner, 6 pixels outside the edge, 90 down |
+| NumPerRow | 3 | three members to a row |
+| GroupsVisible | 6 | six groups, so eighteen members at once |
+| HealthWidth, HealthHeight | 102, 4 | the health bar is a thin line, not a framed bar |
+| ShowHealth | 0 | no health number, the bar alone |
+| BuffScale, DebuffScale | 0.22 | buffs and debuffs at a fifth of their size |
+| PartySpacing | 0 | the slots sit against each other |
+| ShowOnlyCleansableDebuffs | 0 | every debuff is shown |
+
+The movie that draws it is `bwaui_raid_window`, a 550x400 stage with 234 cuts.
+Its slots step 100 pixels across, at stage x of 2, 102 and 202, and 30 pixels
+down, at stage y of 1, 31, 61 and 91. There are 25 of them, so a 5 by 5 grid
+covers every member this build can draw.
+
+One slot is built from a 89x45 background cut from a 49x45 piece, a 84x16
+health strip, a 46x19 name plate, 17x20 and 18x20 icon cuts, a 22x22 class
+icon, a 62x34 role mark and 8x8 cells for the buffs and debuffs. The art comes
+from atlases 3, 6, 7, 8, 17, 18, 19, 35, 54 and 79, each of which resolves by
+its path.
+
+One number does not fit yet: the profile's health bar is 102 wide, while the
+slot's art is 89 wide and the pitch is 100. That reads as the bar spanning the
+slot's pitch rather than its art, but it is unverified until the frame is drawn.
+
+The single party frame is a different movie, `bwaui_party`, with a 256x86
+background, a 189x72 bar and a 128x127 portrait cut. In the live layout
+`PartyFrame1` sits at the bottom left with y -247, which is 247 pixels above the
+bottom edge, with the role shown and buffs at 0.35.

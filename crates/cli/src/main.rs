@@ -162,6 +162,7 @@ struct UiOptions {
     check: bool,
     numbered: bool,
     profile: bool,
+    element: Option<String>,
 }
 
 /// `tor ui`: the interface's own pictures, from the game's `main_gfx`
@@ -181,6 +182,7 @@ fn ui(install: &Install, options: UiOptions) {
         check,
         numbered,
         profile,
+        element,
     } = options;
     if profile {
         // A saved layout, such as the game keeps for each character, can be
@@ -199,8 +201,17 @@ fn ui(install: &Install, options: UiOptions) {
         };
         match read {
             Ok(elements) => {
-                println!("{} HUD elements in {from}", elements.len());
-                for element in &elements {
+                let wanted = element.is_some();
+                let shown: Vec<&swtor_world::ui::Element> = elements
+                    .iter()
+                    .filter(|one| {
+                        element
+                            .as_deref()
+                            .is_none_or(|word| one.name.eq_ignore_ascii_case(word))
+                    })
+                    .collect();
+                println!("{} HUD elements in {from}", shown.len());
+                for element in &shown {
                     // The size is there for the panels that carry one, and 0 for
                     // the elements that take their size from their own art.
                     let size = if element.width > 0.0 || element.height > 0.0 {
@@ -222,6 +233,13 @@ fn ui(install: &Install, options: UiOptions) {
                         element.scale,
                         if element.enabled { "" } else { "  (off)" }
                     );
+                    // Named one element, so every number it keeps is shown:
+                    // this is where a frame's own geometry is.
+                    if wanted {
+                        for (field, number) in &element.numbers {
+                            println!("      {field} {number}");
+                        }
+                    }
                 }
             }
             Err(error) => {
@@ -2298,12 +2316,18 @@ fn main() {
             dds(&open(flag("--names")), path);
         }
         Some("ui") => {
-            let only = args.get(1).filter(|a| !a.starts_with("--")).map(|a| {
+            // With --profile the first word names an element, not a picture.
+            let profiles = args.iter().any(|a| a == "--profile");
+            let only = if profiles {
+                None
+            } else {
+                args.get(1).filter(|a| !a.starts_with("--")).map(|a| {
                 u64::from_str_radix(a.trim_start_matches("0x"), 16).unwrap_or_else(|_| {
                     eprintln!("{a}: a picture is named by its 16 hex digits");
                     std::process::exit(2)
                 })
-            });
+                })
+            };
             ui(
                 &open(flag("--names")),
                 UiOptions {
@@ -2317,6 +2341,15 @@ fn main() {
                     check: args.iter().any(|a| a == "--check"),
                     numbered: args.iter().any(|a| a == "--numbered"),
                     profile: args.iter().any(|a| a == "--profile"),
+                    // The first word that is not a flag names the element.
+                    element: if profiles {
+                        args.iter()
+                            .skip(1)
+                            .find(|word| !word.starts_with("--"))
+                            .cloned()
+                    } else {
+                        None
+                    },
                 },
             );
         }
