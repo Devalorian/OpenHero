@@ -20,6 +20,7 @@ pub mod skin;
 pub mod stages;
 pub mod state;
 pub mod talk;
+pub mod terrain;
 pub mod tune;
 
 pub use stages::{Stage, StagesPlugin};

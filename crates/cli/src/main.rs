@@ -2425,6 +2425,41 @@ fn main() {
                 },
             );
         }
+        Some("classes") => {
+            let install = open(flag("--names"));
+            let lang = flag("--lang").unwrap_or("en-us");
+            let catalog = swtor_world::catalog::PrototypeCatalog::new(&install);
+            let roster = swtor_world::classes::ClassRoster::load(&install, &catalog, lang);
+            println!(
+                "{} base classes, {} advanced classes, {} disciplines:",
+                roster.base_classes.len(),
+                roster.advanced_classes.len(),
+                roster.disciplines.len()
+            );
+            for c in &roster.base_classes {
+                println!("  class {:<15} {}", c.key, c.display_name);
+                for a in roster
+                    .advanced_classes
+                    .iter()
+                    .filter(|a| a.story_class_id == c.id)
+                {
+                    println!("    adv {:<13} {}", a.key, a.display_name);
+                }
+            }
+        }
+        Some("species") => {
+            let install = open(flag("--names"));
+            let catalog = swtor_world::catalog::PrototypeCatalog::new(&install);
+            match swtor_world::creator::species_table(&install, &catalog) {
+                Some(table) => {
+                    println!("{} species:", table.entries.len());
+                    for s in &table.entries {
+                        println!("  {:<22} scale {:.2}", s.name, s.scale);
+                    }
+                }
+                None => eprintln!("chrSpeciesScalePrototype not found in install"),
+            }
+        }
         Some("coverage") => {
             let id = args.get(1).unwrap_or_else(|| usage());
             content::show(
