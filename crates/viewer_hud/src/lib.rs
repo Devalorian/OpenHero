@@ -34,6 +34,12 @@ pub const SLOTS: usize = 13;
 /// Room for options' header, rows and note.
 pub const MENU_ROWS: usize = ROWS.len() + 4;
 
+/// The rows the options window shows at once. The list is paged rather than
+/// scrolled, so every row can be reached on any screen: at the HUD's scale a
+/// 4K screen shows a little over two thirds of the window's rows, and the
+/// header keeps its place above the page.
+pub const MENU_PAGE: usize = 16;
+
 /// SWTOR's wheel has three wedges. OpenHero mirrors another three on the far
 /// side, Mass Effect style, for conversations with more replies.
 pub const WHEEL_SIDE: usize = 3;
@@ -280,6 +286,16 @@ pub enum Kind {
     TalkOptions,
     TalkHint,
     MenuRow(usize),
+    /// The game's cell behind a settings row.
+    MenuRowPlate(usize),
+    /// The game's button plate, drawn behind the row the cursor is on.
+    MenuRowButton(usize),
+    /// The tab's point at the left of the cursor's row.
+    MenuRowMark(usize),
+    /// A row's own node, shown only while it is on the current page.
+    MenuRowFrame(usize),
+    /// The line under the rows saying which of them are on this page.
+    MenuPage,
 }
 
 #[derive(Component, Clone, Copy, Debug)]
@@ -402,6 +418,15 @@ fn slot_tint(state: SlotState, suggested: bool) -> Color {
     }
 }
 
+/// A menu row without the `>` the text panel puts in front of the cursor:
+/// the window draws the game's own point there instead. The mark stays on the
+/// row the model built, because that is how the rest of the HUD tells which
+/// row is the cursor's.
+fn unmark(row: &str) -> String {
+    row.strip_prefix('>')
+        .map_or_else(|| row.to_string(), |rest| rest.trim_start().to_string())
+}
+
 fn text(
     parent: &mut ChildSpawnerCommands,
     kind: Kind,
@@ -497,17 +522,18 @@ fn bar(
         });
 }
 
-/// A picture stretched across the whole of its parent, drawn before the
-/// text that follows it. A panel with no art keeps the flat colour it had.
-fn backdrop(parent: &mut ChildSpawnerCommands, art: Option<Handle<Image>>, tint: Color) {
-    let Some(image) = art else {
+/// A picture across the whole of its parent, drawn before the text that
+/// follows it, nine-sliced when the table gives it insets. A panel with no
+/// art keeps the flat colour it had.
+fn backdrop(parent: &mut ChildSpawnerCommands, art: &uiart::Art, name: &str, tint: Color) {
+    let Some(image) = art.get(name) else {
         return;
     };
     parent.spawn((
         ImageNode {
             image,
             color: tint,
-            image_mode: NodeImageMode::Stretch,
+            image_mode: art.mode(name),
             ..default()
         },
         Node {
@@ -759,7 +785,7 @@ fn player_frame(p: &mut ChildSpawnerCommands, art: &uiart::Art) {
         BorderColor::all(edge()),
     ))
     .with_children(|f| {
-        backdrop(f, art.get("frame.slots"), Color::WHITE);
+        backdrop(f, art, "frame.slots", Color::WHITE);
         f.spawn(Node {
             width: Val::Percent(100.0),
             flex_direction: FlexDirection::Row,
@@ -813,7 +839,7 @@ fn target_frame(p: &mut ChildSpawnerCommands, art: &uiart::Art) {
         Visibility::Hidden,
     ))
     .with_children(|f| {
-        backdrop(f, art.get("frame.slots"), Color::WHITE);
+        backdrop(f, art, "frame.slots", Color::WHITE);
         f.spawn(Node {
             width: Val::Percent(100.0),
             flex_direction: FlexDirection::Row,
@@ -1376,23 +1402,106 @@ fn menu_frame(p: &mut ChildSpawnerCommands, art: &uiart::Art) {
             padding: UiRect::all(Val::Px(18.0)),
             flex_direction: FlexDirection::Column,
             row_gap: Val::Px(2.0),
-            border: UiRect::all(Val::Px(1.0)),
+            // The window is as tall as its rows and never taller than the
+            // screen; what does not fit is on the next page, not off the
+            // bottom edge.
+            max_height: Val::Percent(90.0),
+            overflow: Overflow::clip(),
             ..default()
         },
         panel(),
-        BorderColor::all(Color::srgba(0.7, 0.8, 0.95, 0.6)),
         Part(Kind::Menu),
         Visibility::Hidden,
     ))
     .with_children(|f| {
-        backdrop(
-            f,
-            art.get("window.frame"),
-            Color::srgba(1.0, 1.0, 1.0, 0.92),
-        );
-        for i in 0..MENU_ROWS {
-            text(f, Kind::MenuRow(i), "", 13.0, white(), Node::default());
+        // The window's body is the plate the game stretches across a whole
+        // window: nine-sliced, so the corners keep their curve at any size.
+        backdrop(f, art, "window.body", Color::srgba(1.0, 1.0, 1.0, 0.6));
+        // The header stays where it is; the rows under it page with the
+        // cursor, so the keys that move the cursor are never paged away.
+        menu_row(f, art, 0);
+        for i in 1..MENU_ROWS {
+            menu_row(f, art, i);
         }
+        text(f, Kind::MenuPage, "", 11.0, dim(), Node::default());
+    });
+}
+
+/// One row of the settings window: the game's own cell behind it, its button
+/// plate behind the row the cursor is on, and the tab's point at the left of
+/// that row. The text keeps the middle, so a row with nothing to say draws
+/// nothing at all.
+fn menu_row(p: &mut ChildSpawnerCommands, art: &uiart::Art, i: usize) {
+    p.spawn((
+        Node {
+            width: Val::Percent(100.0),
+            min_height: Val::Px(20.0),
+            align_items: AlignItems::Center,
+            padding: UiRect {
+                left: Val::Px(18.0),
+                right: Val::Px(6.0),
+                ..default()
+            },
+            ..default()
+        },
+        Part(Kind::MenuRowFrame(i)),
+    ))
+    .with_children(|row| {
+        let plates = [
+            (
+                "row.grid",
+                Kind::MenuRowPlate(i),
+                Color::srgba(0.82, 0.88, 1.0, 0.10),
+            ),
+            (
+                "btn.frame",
+                Kind::MenuRowButton(i),
+                Color::srgba(0.62, 0.52, 0.26, 0.38),
+            ),
+        ];
+        for (name, kind, tint) in plates {
+            let Some(image) = art.get(name) else {
+                continue;
+            };
+            row.spawn((
+                ImageNode {
+                    image,
+                    color: tint,
+                    image_mode: art.mode(name),
+                    ..default()
+                },
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(0.0),
+                    top: Val::Px(0.0),
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                Part(kind),
+                Visibility::Hidden,
+            ));
+        }
+        if let Some(image) = art.get("tab.point") {
+            row.spawn((
+                ImageNode {
+                    image,
+                    color: gold(),
+                    ..default()
+                },
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(2.0),
+                    top: Val::Px(4.0),
+                    width: Val::Px(12.0),
+                    height: Val::Px(12.0),
+                    ..default()
+                },
+                Part(Kind::MenuRowMark(i)),
+                Visibility::Hidden,
+            ));
+        }
+        text(row, Kind::MenuRow(i), "", 13.0, white(), Node::default());
     });
 }
 
@@ -1519,6 +1628,18 @@ pub fn apply(
     let wheel_choices = talk.map_or(0, |t| t.choices.len());
     let wheel = (1..=WHEEL_CHOICES).contains(&wheel_choices);
     let selected = talk.map_or(usize::MAX, |t| t.selected);
+    // The options window's page. The cursor's row decides which rows are on
+    // it, and the header above them keeps its place on every page.
+    let menu_rows: &[String] = model.menu.as_ref().map_or(&[], |m| m.rows.as_slice());
+    let menu_cursor = menu_rows
+        .iter()
+        .position(|row| row.starts_with('>'))
+        .unwrap_or(usize::MAX);
+    let page_top = if menu_cursor >= 1 {
+        1 + ((menu_cursor - 1) / MENU_PAGE) * MENU_PAGE
+    } else {
+        1
+    };
     for (part, mut v) in visibility.iter_mut() {
         let show = match part.0 {
             Kind::Combat => combat,
@@ -1532,6 +1653,19 @@ pub fn apply(
             Kind::TalkOption(i) | Kind::TalkNumber(i) => wheel && i < wheel_choices,
             Kind::Defeat => model.defeat.is_some(),
             Kind::Menu => model.menu.is_some(),
+            Kind::MenuRowPlate(i) => model
+                .menu
+                .as_ref()
+                .and_then(|m| m.rows.get(i))
+                .is_some_and(|row| !unmark(row).trim().is_empty()),
+            Kind::MenuRowButton(i) | Kind::MenuRowMark(i) => model
+                .menu
+                .as_ref()
+                .and_then(|m| m.rows.get(i))
+                .is_some_and(|row| row.starts_with('>')),
+            Kind::MenuRowFrame(i) => {
+                i == 0 || (i >= page_top && i < page_top + MENU_PAGE)
+            }
             Kind::Picker => model.picker.is_some(),
             Kind::Creator => model.creator.is_some(),
             Kind::PlayerPortrait => combat && model.player_portrait.is_some(),
@@ -1640,8 +1774,17 @@ pub fn apply(
                 .menu
                 .as_ref()
                 .and_then(|m| m.rows.get(i))
-                .cloned()
-                .unwrap_or_default(),
+                .map_or_else(String::new, |row| unmark(row)),
+            Kind::MenuPage => {
+                let total = menu_rows.len().saturating_sub(1);
+                if total <= MENU_PAGE {
+                    String::new()
+                } else {
+                    let first = page_top.min(total);
+                    let last = (page_top + MENU_PAGE - 1).min(total);
+                    format!("rows {first} to {last} of {total}")
+                }
+            }
             Kind::PickerTitle => model
                 .picker
                 .as_ref()
@@ -1694,6 +1837,20 @@ pub fn apply(
     }
 
     for (part, mut n) in node.iter_mut() {
+        // A row that is not on the current page takes no room at all, so the
+        // rows under it move up rather than being clipped.
+        if let Kind::MenuRowFrame(i) = part.0 {
+            let on_page = i == 0 || (i >= page_top && i < page_top + MENU_PAGE);
+            let display = if on_page {
+                Display::Flex
+            } else {
+                Display::None
+            };
+            if n.display != display {
+                n.display = display;
+            }
+            continue;
+        }
         // Keep the dialogue wheel low at the bottom of the screen like SWTOR
         // when subtitles sit above it, and lift it above the subtitle strip
         // when the player places subtitles at the bottom.

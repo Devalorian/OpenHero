@@ -10,6 +10,11 @@
 //! the interface, so a widget cut this way uses the game's own arithmetic
 //! instead of a guess about where the art sits inside an atlas.
 //!
+//! `data/ui/slices.txt` says how far in from each edge a picture or a cut
+//! stops being its own corner. A name with insets is drawn nine-sliced, so a
+//! 27 texel window body or a 28 texel button keeps its corners at any size;
+//! a name without them is stretched, as before.
+//!
 //! Nothing is fatal. A machine without an install, a patch that drops a
 //! picture, or art the reader cannot decode leaves that name without a
 //! handle, and the HUD keeps the flat panel it drew before.
@@ -18,6 +23,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::image::Image;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::sprite::{BorderRect, SliceScaleMode, TextureSlicer};
 use fmt_swtor::gfx::Rect;
 use std::collections::HashMap;
 
@@ -33,6 +39,7 @@ const MAX_SIDE: u32 = 1024;
 #[derive(Debug, Default)]
 pub struct Art {
     pictures: HashMap<&'static str, Handle<Image>>,
+    slices: HashMap<&'static str, Slice>,
 }
 
 impl Art {
@@ -40,6 +47,33 @@ impl Art {
     /// give one.
     pub fn get(&self, name: &str) -> Option<Handle<Image>> {
         self.pictures.get(name).cloned()
+    }
+
+    /// The nine-slice insets a name was given, if it has any.
+    pub fn slice(&self, name: &str) -> Option<Slice> {
+        self.slices.get(name).copied()
+    }
+
+    /// How an image of this name should be drawn: nine-sliced when the table
+    /// has insets for it, stretched otherwise. A widget that keeps its
+    /// corners is the whole point of the table, so this is the only place a
+    /// widget asks and the only place the answer can differ.
+    pub fn mode(&self, name: &str) -> NodeImageMode {
+        let Some(slice) = self.slice(name) else {
+            return NodeImageMode::Stretch;
+        };
+        NodeImageMode::Sliced(TextureSlicer {
+            border: slice.border(),
+            center_scale_mode: SliceScaleMode::Stretch,
+            sides_scale_mode: if slice.tile {
+                SliceScaleMode::Tile {
+                    stretch_value: 1.0,
+                }
+            } else {
+                SliceScaleMode::Stretch
+            },
+            max_corner_scale: 1.0,
+        })
     }
 
     /// How many of the HUD's pictures and sprites were read.
@@ -59,6 +93,41 @@ pub const TABLE: &str = include_str!("../../../data/ui/pictures.txt");
 /// The shipped sprite table, compiled in for the same reason.
 pub const SPRITES: &str = include_str!("../../../data/ui/sprites.txt");
 
+/// The shipped slice table, compiled in for the same reason.
+pub const SLICES: &str = include_str!("../../../data/ui/slices.txt");
+
+/// How far in from each edge a picture's own art stops, so a widget can be
+/// any size with its corners unchanged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Slice {
+    /// Insets from the left, right, top and bottom edges, in the decoded
+    /// picture's texels.
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+    /// The sides repeat rather than stretch, for art drawn as a pattern.
+    pub tile: bool,
+}
+
+impl Slice {
+    /// These insets as Bevy's own border, which is a minimum corner and a
+    /// maximum one rather than four sides.
+    pub fn border(self) -> BorderRect {
+        BorderRect {
+            min_inset: Vec2::new(self.left, self.top),
+            max_inset: Vec2::new(self.right, self.bottom),
+        }
+    }
+
+    /// Whether the insets leave something to stretch in a picture of this
+    /// size. Insets that meet or cross would ask Bevy to slice a corner out
+    /// of nothing.
+    pub fn fits(self, width: u32, height: u32) -> bool {
+        self.left + self.right < width as f32 && self.top + self.bottom < height as f32
+    }
+}
+
 /// Read the HUD's pictures and sprites out of the install.
 pub fn load(images: &mut Assets<Image>) -> Art {
     let install = tor_vfs::Install::find().and_then(|root| tor_vfs::Install::open(&root).ok());
@@ -77,6 +146,9 @@ pub fn load_with_install(install: Option<&tor_vfs::Install>, images: &mut Assets
     let Some(install) = install else {
         return art;
     };
+    // Every picture's size, so a slice row can be checked against the art it
+    // claims to slice before it is used.
+    let mut sizes: HashMap<&'static str, (u32, u32)> = HashMap::new();
     for name in PICTURES {
         let Some(named) = names.iter().find(|named| named.name == name) else {
             continue;
@@ -89,6 +161,7 @@ pub fn load_with_install(install: Option<&tor_vfs::Install>, images: &mut Assets
         else {
             continue;
         };
+        sizes.insert(name, (picture.width, picture.height));
         art.pictures.insert(name, texture(images, &picture));
     }
     let whole = art.pictures.len();
@@ -106,12 +179,29 @@ pub fn load_with_install(install: Option<&tor_vfs::Install>, images: &mut Assets
         let Some(cut) = crop(picture, rect) else {
             continue;
         };
+        sizes.insert(name, (cut.width, cut.height));
         art.pictures.insert(name, texture(images, &cut));
+    }
+    let mut kept = 0usize;
+    for (name, slice) in read_slices(SLICES).unwrap_or_default() {
+        let Some(&(width, height)) = sizes.get(name) else {
+            continue;
+        };
+        if !slice.fits(width, height) {
+            warn!(
+                "ui art: `{name}` is {width} by {height} and its insets \
+                 {},{}/{},{} leave nothing to stretch",
+                slice.left, slice.right, slice.top, slice.bottom
+            );
+            continue;
+        }
+        art.slices.insert(name, slice);
+        kept += 1;
     }
     // The counts say whether the HUD is drawing the game's art or the flat
     // panels it falls back to, which a screenshot alone cannot tell.
     info!(
-        "ui art: {whole} whole picture(s) and {} sprite cut(s) read",
+        "ui art: {whole} whole picture(s), {} sprite cut(s) and {kept} nine-slice(s) read",
         art.pictures.len() - whole
     );
     art
@@ -171,6 +261,74 @@ pub fn read_sprites(text: &str) -> Result<Vec<(&str, u64, Rect)>, String> {
         sprites.push((name, hash, rect));
     }
     Ok(sprites)
+}
+
+/// One slice table line: a picture or a sprite's name, and how far in from
+/// each edge its own art stops. Read the way [`read_sprites`] reads its own
+/// table: a comment starts at `#`, a bad line is reported with its number
+/// and never skipped, and a name used twice is an error rather than the
+/// second line winning.
+pub fn read_slices(text: &str) -> Result<Vec<(&str, Slice)>, String> {
+    let mut slices: Vec<(&str, Slice)> = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let line_number = number + 1;
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.len() != 5 && words.len() != 6 {
+            return Err(format!(
+                "line {line_number}: a slice is a name, four insets and an optional `tile`"
+            ));
+        }
+        let name = words[0];
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(format!(
+                "line {line_number}: `{name}` holds a character a name should not"
+            ));
+        }
+        if slices.iter().any(|(other, _)| *other == name) {
+            return Err(format!("line {line_number}: `{name}` is named twice"));
+        }
+        let mut insets = [0.0f32; 4];
+        for (slot, word) in insets.iter_mut().zip(&words[1..5]) {
+            let Ok(value) = word.parse::<f32>() else {
+                return Err(format!(
+                    "line {line_number}: `{word}` is not a number of texels"
+                ));
+            };
+            if !(value >= 0.0) || !value.is_finite() {
+                return Err(format!(
+                    "line {line_number}: `{word}` is not a number of texels"
+                ));
+            }
+            *slot = value;
+        }
+        let tile = match words.get(5) {
+            None => false,
+            Some(&"tile") => true,
+            Some(other) => {
+                return Err(format!(
+                    "line {line_number}: `{other}` is not the word `tile`"
+                ));
+            }
+        };
+        slices.push((
+            name,
+            Slice {
+                left: insets[0],
+                right: insets[1],
+                top: insets[2],
+                bottom: insets[3],
+                tile,
+            },
+        ));
+    }
+    Ok(slices)
 }
 
 /// The part of a picture a rectangle covers, in whole texels and clipped to
@@ -245,6 +403,77 @@ mod tests {
                 "`{name}` is both a whole picture and a sprite"
             );
             assert!(!rect.is_empty(), "`{name}` has no area");
+        }
+    }
+
+    #[test]
+    fn a_slice_line_reads_its_insets() {
+        let slices = read_slices("window.body 9 8 7 6\nbtn.frame 3 3 3 3 tile  # a comment\n").unwrap();
+        assert_eq!(
+            slices,
+            vec![
+                (
+                    "window.body",
+                    Slice {
+                        left: 9.0,
+                        right: 8.0,
+                        top: 7.0,
+                        bottom: 6.0,
+                        tile: false
+                    }
+                ),
+                (
+                    "btn.frame",
+                    Slice {
+                        left: 3.0,
+                        right: 3.0,
+                        top: 3.0,
+                        bottom: 3.0,
+                        tile: true
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_slice_line_with_a_number_missing_is_reported_with_its_line() {
+        let err = read_slices("window.body 9 9 9\n").unwrap_err();
+        assert!(err.contains("line 1"), "{err}");
+        let err = read_slices("window.body -9 9 9 9\n").unwrap_err();
+        assert!(err.contains("not a number of texels"), "{err}");
+    }
+
+    #[test]
+    fn insets_must_leave_something_to_stretch() {
+        let slice = Slice {
+            left: 20.0,
+            right: 20.0,
+            top: 4.0,
+            bottom: 4.0,
+            tile: false,
+        };
+        assert!(slice.fits(84, 28));
+        assert!(!slice.fits(40, 28), "the left and right insets meet");
+        assert!(!slice.fits(84, 8), "the top and bottom insets meet");
+    }
+
+    #[test]
+    fn the_shipped_slice_table_names_art_the_hud_loads() {
+        let pictures = swtor_world::ui::read_names(TABLE).expect("the shipped table reads");
+        let sprites = read_sprites(SPRITES).expect("the shipped table reads");
+        let slices = read_slices(SLICES).expect("the shipped slice table reads");
+        assert!(!slices.is_empty(), "the shipped slice table slices nothing");
+        for (name, slice) in &slices {
+            assert!(
+                PICTURES.contains(name) || sprites.iter().any(|(sprite, ..)| sprite == name)
+                    || pictures.iter().any(|named| named.name == *name),
+                "`{name}` is sliced but not loaded"
+            );
+            assert!(
+                slice.left > 0.0 || slice.top > 0.0,
+                "`{name}` has an inset of nothing on two sides"
+            );
         }
     }
 

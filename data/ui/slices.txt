@@ -1,0 +1,32 @@
+# The interface's nine-slice insets, in texels of the picture as the HUD
+# loads it.
+#
+# Each line is `name left right top bottom [tile]`. The name is a picture
+# from `pictures.txt` or a cut from `sprites.txt`, and the four numbers say
+# how far in from each edge the art stops being its own corner. Bevy keeps
+# the four corners as they are drawn and stretches what lies between them,
+# so a 27 by 27 cut can become a 660 by 620 window with its ornament intact.
+#
+# The numbers were read from the shipped art's alpha channel, edge by edge:
+# the inset is where the alpha stops being the border's own value and starts
+# being the inside. They are in the decoded picture's texels, which is what
+# Bevy holds: `dds::read_capped` halves anything over 1024 texels a side and
+# the widget atlas is 1024 by 512, so it arrives at its own size.
+#
+# `tile` after the four numbers makes the sides repeat rather than stretch,
+# for art whose edge is a pattern; the middle always stretches. No row uses
+# it yet.
+
+# The body of a window: `bwaui_alliance_window` stretches this 27 by 27 cut
+# to 519 by 708, so the game itself treats it as a nine-slice plate.
+window.body   9 9 9 9
+
+# A list row: the hollow cell `LeaderboardShortDataGridItem` draws, and the
+# solid bar `bwaui_layout_log_story` draws a log line in.
+row.grid      4 4 4 4
+row.strip     6 6 6 6
+
+# Buttons: the plate `bwaui_character_server_select_buttonbar` draws its
+# buttons from, and the three-slot frame `btnWithIcon` names.
+btn.frame     9 9 9 9
+btn.icon.frame 9 9 9 9

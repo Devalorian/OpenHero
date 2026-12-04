@@ -58,8 +58,18 @@ statement of how to cut it up.
   the archive stores it under. `tor ui --check` reads the table against the
   install.
 - `data/ui/sprites.txt` holds cuts: `name hash x y width height`, a rectangle
-  in the picture's own texels. One line today, `slot.frame`, the rounded frame
-  the ability slots draw.
+  in the picture's own texels. `tor gfx <movie> --layout` gives the rectangles
+  and `tor gfx --link` the picture they belong to, so every cut below is one
+  the game itself draws. The table names a window body (629,254 27×27, which
+  `bwaui_alliance_window` stretches across 519 by 708), a row cell and a row
+  bar, a button plate and the three-slot button frame, a pulldown face and the
+  pointed tab. `slot.frame` is still the rounded frame the ability slots draw.
+- `data/ui/slices.txt` holds nine-slice insets: `name left right top bottom
+  [tile]`, in the decoded picture's own texels. A name with a row there is
+  drawn by `NodeImageMode::Sliced`, so a 27-texel window body or a 28-texel
+  button keeps its corners at any size; a name without one is stretched, as
+  before. The numbers were read from each picture's alpha channel, edge by
+  edge, not guessed.
 - `viewer_hud::uiart` decodes a named picture (`dds::read_capped`, at most 1024
   a side), crops a sprite's rectangle out of it (`crop`), and hands Bevy an
   `Image`. A missing name is not fatal: `art.get` answers none and the widget
@@ -188,23 +198,32 @@ want another picture behind the same widget.
 ```
 # data/ui/slices.txt
 # name left right top bottom [tile]
-window.frame   28 28 24 24
-window.frame.wide 20 20 18 18
-menu.plate     9 9 9 9
+window.body   9 9 9 9
+row.grid      4 4 4 4
+row.strip     6 6 6 6
+btn.frame     9 9 9 9
+btn.icon.frame 9 9 9 9
 ```
 
 Four numbers in that order, because a person measuring a frame reads the
 sides, and the two `Vec2`s are a detail of Bevy's type: `left` and `top` are
 `min_inset`, `right` and `bottom` are `max_inset`.
 
+Those five rows are what the settings window draws today. `window.body` is the
+27 by 27 cut the game stretches across a whole window; the two row plates are
+the cell and the bar the game draws list lines with; the button plates are the
+one the character-select button bar uses and the `btnWithIcon` frame. The
+window's rows, the plate behind the cursor's row and the point beside it all
+come from these tables, and a missing name falls back to the flat panel.
+
 `tile` asks for `SliceScaleMode::Tile { stretch_value: 1.0 }` on the sides
 instead of a stretch, for art whose edge is a repeating pattern (`bar.strip.*`,
 `panels.machine`); the centre is always stretched. The reader mirrors
 `read_sprites`: a comment starts at `#`, a name is letters, digits, `.`, `_` or
-`-`, a bad line is reported with its number and never skipped. One test per
-namespace keeps the two tables honest: every `slices.txt` name must be a name
-`PICTURES` loads, and every inset must be smaller than the decoded picture it
-slices.
+`-`, a bad line is reported with its number and never skipped. The loader
+refuses a row whose insets meet inside the art it names, and one test per
+namespace keeps the tables honest: every `slices.txt` name must be a picture
+or a sprite the HUD loads.
 
 The rest is Bevy's own layout. An entity with a `Node` and an `ImageNode` is an
 image: give it `width`/`height` or let flex size it. Put `Text` children in it
@@ -229,8 +248,7 @@ is a change inside that function, not a new subsystem:
   talk wheel already works this way (`Interaction` per choice,
   `RelativeCursorPosition` for the wheel), so this is the project's own idiom
   rather than a new dependency.
-- Paging: `Display::None` on the pages that are not shown, and
-  `Overflow::clip` on the window so a long page cannot paint outside it.
+- Paging: `Display::None` on the pages that are not shown, and `Overflow::clip` on the window so a long page cannot paint outside it. That is what the settings window does now: `MENU_PAGE` rows at a time, the page chosen by the cursor's row, the header pinned above it, and a line under the last row saying which rows are showing. The window is content-sized up to 90% of the screen, so no list of bindings can run off the bottom edge. The flat panel's one-pixel border is gone from that window, because with the art behind it the only thing it added was a pale line round the art.
 - A click calls the same `Menu::nav`/`Menu::capture` the keys call. The model
   does not know a mouse exists, and every debug and scripted path is unchanged.
 
@@ -293,14 +311,14 @@ are `tor ui --edges` and one screenshot away.
 
 ## 10. Build order
 
-1. **`data/ui/slices.txt` and its reader.** A `read_slices` beside
-   `read_sprites`, the table shipped empty but for `window.frame` with a
-   provisional inset, and tests for the line format and for insets larger than
-   the picture. No drawing.
-2. **One sliced image.** `menu_frame`'s backdrop becomes a sliced `window.frame`
-   at the same rectangle, with the rows still text over it. Check: a
-   screenshot at two window sizes; the corners are the art's and the middle
-   stretches.
+1. **`data/ui/slices.txt` and its reader.** Done: `read_slices` sits beside
+   `read_sprites`, the table ships with five rows measured from the art's
+   alpha, and tests cover the line format and insets that leave nothing to
+   stretch.
+2. **One sliced image.** Done: `menu_frame`'s backdrop is now `window.body`,
+   the plate the game itself stretches across a window, drawn nine-sliced.
+   Check: a screenshot at two window sizes; the corners are the art's and the
+   middle stretches. Not yet seen in a window.
 3. **Row plates.** A plate behind each row, the cursor's tinted. Check: the
    same screenshot, plus one with the cursor moved.
 4. **Tabs and pages.** `Display::None` per page, the tab strip drawn from two
@@ -309,10 +327,12 @@ are `tor ui --edges` and one screenshot away.
 5. **The mouse.** Rows as `Button`s, `Interaction` → `nav`, wheel scrolling
    from `RelativeCursorPosition`. Check: a click changes a value, a click on a
    binding row starts capture, and the key path still works afterwards.
-6. **A cut from the widget atlas.** One `sprites.txt` row from a `--layout`
-   rectangle (the `PullDown` arrow is the obvious first), drawn as an arrow on
-   the steppers. Check: the crop exists, the arrow is the game's, and a missing
-   row falls back to `<` and `>`.
+6. **Cuts from the widget atlas.** Done for the settings window: seven rows,
+   every one a rectangle `tor gfx --layout` prints for `bwa_uitexture_41.dds`.
+   Each row of the window now has the game's cell behind it, the button plate
+   behind the cursor's row, and the tab's point at its left, with the `>` the
+   text panel adds trimmed off so the two do not both mark the same row.
+   Check: the window, at one size, with the cursor moved. Not yet seen.
 7. **The palette.** `GameData::colour_table` read once at start-up, by name, and
    the HUD's hardcoded `white`/`gold`/`dim` replaced where the game has a
    better answer. Check: the log names the entries it found, and the screen

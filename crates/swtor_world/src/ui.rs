@@ -53,10 +53,25 @@ impl Texture {
 
 /// Whether an archive holds the interface's art. `main_gfx_1.tor` and any
 /// numbered sibling do; the area, art and animation archives do not.
+///
+/// The installs disagree about the spelling. An older one kept the art in
+/// `main_gfx_1.tor` under `swtor/retailclient`, and the current one keeps it
+/// in `swtor_main_gfx_assets_1.tor` under `Assets`, so the test is for the
+/// archive's family rather than for the start of its name: the words
+/// `main_gfx` between underscores, with any platform or language prefix
+/// (`swtor_`, `swtor_en-us_`) before them.
 pub fn is_ui_archive(path: &std::path::Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.to_ascii_lowercase().starts_with(ARCHIVE))
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let stem = name.strip_suffix(".tor").unwrap_or(&name);
+    // `main_gfx` is a word of its own, so `swtor_main_gfx_assets_1` answers
+    // and `swtor_main_art_area_all_misc_1` does not.
+    stem.split('_')
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|pair| pair == ["main", "gfx"])
 }
 
 /// A header is 128 bytes, and the format's FourCC sits inside it. Reading
@@ -504,6 +519,26 @@ mod tests {
         )));
         assert!(!is_ui_archive(std::path::Path::new(
             "/game/Assets/swtor_main_anim_1.tor"
+        )));
+    }
+
+    #[test]
+    fn the_assets_install_names_its_gfx_archive_differently() {
+        // The current install spells it `swtor_main_gfx_assets_1.tor`, the
+        // one archive the game keeps its interface art in.
+        assert!(is_ui_archive(std::path::Path::new(
+            "/game/Assets/swtor_main_gfx_assets_1.tor"
+        )));
+        assert!(is_ui_archive(std::path::Path::new(
+            "/game/Assets/swtor_en-us_main_gfx_1.tor"
+        )));
+        // The words alone are not enough: `main` and `gfx` must sit beside
+        // each other, so a `main_` archive that holds something else is out.
+        assert!(!is_ui_archive(std::path::Path::new(
+            "/game/Assets/swtor_main_gfxness_1.tor"
+        )));
+        assert!(!is_ui_archive(std::path::Path::new(
+            "/game/Assets/swtor_main_art_gfx_1.tor"
         )));
     }
 
