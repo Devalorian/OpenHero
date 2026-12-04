@@ -1115,9 +1115,13 @@ one, and a shield that absorbs 15%, 18% or 20% of a shielded hit by tier
 (`known::ShieldTable`). The same row holds the tech and Force chances, also
 5%, so an enemy resists one attack in twenty of either kind. No NPC record
 names a shield, so an enemy's shield chance stays nought. The client holds
-no accuracy or critical chance for an NPC at all: the two fields whose names
+no accuracy or critical chance for an NPC at all. The two fields whose names
 suggest them (`cbtCritCount`, `cbtResistCount`) are carried by no object in
-this install, and a class record's stats package is not in the object store.
+this install. A class record names four packages, and only the ability one
+resolves to an object: the stats, attribute and pool packages are keys whose
+data is not shipped. No bucket holds a record without a name, and the
+client's name table does not know those keys, so nothing hides them. The
+server owns those numbers.
 Open: the standard-damage key, and those two numbers, which an enemy still
 takes from the one standard set.
 
