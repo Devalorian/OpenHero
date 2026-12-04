@@ -254,6 +254,25 @@ fn item_ref(fields: &[Field], id: u64) -> Option<u64> {
         })
 }
 
+/// Resolves an `itm.*` record's `ipp.*` item appearance prototype (preferring
+/// a class-specific `itmAppearanceSpecByPlayerClass` entry when `class_id` is
+/// supplied) and returns its decoded [`fmt_swtor::gom::known::ItemAppearanceRecord`].
+pub fn item_appearance_for_item(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    item_id: u64,
+    class_id: Option<u64>,
+) -> Option<(String, fmt_swtor::gom::known::ItemAppearanceRecord)> {
+    let (_, item_fields) = catalog.fields_and_name_by_id(install, item_id).ok()?;
+    let item = fmt_swtor::gom::known::ItemRecord::from_fields(&item_fields);
+    let ipp_id = item.appearance_for_class(class_id)?;
+    let (ipp_name, ipp_fields) = catalog.fields_and_name_by_id(install, ipp_id).ok()?;
+    Some((
+        ipp_name,
+        fmt_swtor::gom::known::ItemAppearanceRecord::from_fields(&ipp_fields),
+    ))
+}
+
 /// The mesh path an item names, if the install has it. The item's
 /// `cbtWeaponAppearanceSpec` field is tried first; only when that is absent
 /// or missing from the install are the item's remaining string fields tried.

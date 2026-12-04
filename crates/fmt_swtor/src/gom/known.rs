@@ -1705,6 +1705,7 @@ pub fn weapon_colour_defs(f: &Fields) -> Vec<WeaponColourDef> {
 
 pub const ITM_SOUND_TYPE: u64 = 0x4000_0002_c7c4_8e75;
 pub const CBT_WEAPON_APPEARANCE_SPEC: u64 = 0x4000_0003_82d7_cac6;
+pub const ITM_APPEARANCE_SPEC_BY_CLASS: u64 = 0x4000_0010_36f1_a231;
 pub const ITM_APPEARANCE_SPEC: u64 = 0x4000_0010_36f1_a232;
 pub const CBT_WEAPON_SPEC: u64 = 0x4000_0027_8630_6130;
 
@@ -1712,6 +1713,9 @@ pub const CBT_WEAPON_SPEC: u64 = 0x4000_0027_8630_6130;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ItemRecord {
     pub appearance_spec: Option<u64>,
+    /// Per-player-class `ipp.*` overrides (`itmAppearanceSpecByPlayerClass`),
+    /// stored as `(class_ref_id, ipp_ref_id)` pairs.
+    pub appearance_by_class: Vec<(u64, u64)>,
     pub weapon_spec: Option<u64>,
     pub weapon_appearance_spec: Option<String>,
     pub sound_type: Option<String>,
@@ -1723,12 +1727,172 @@ impl ItemRecord {
         for field in &f.fields {
             match (field.id, &field.value) {
                 (ITM_APPEARANCE_SPEC, v) => out.appearance_spec = ref_id(v),
+                (ITM_APPEARANCE_SPEC_BY_CLASS, Value::Map(entries)) => {
+                    for (k, v) in entries {
+                        if let (Some(cls), Some(ipp)) = (ref_id(k), ref_id(v)) {
+                            out.appearance_by_class.push((cls, ipp));
+                        }
+                    }
+                }
                 (CBT_WEAPON_SPEC, v) => out.weapon_spec = ref_id(v),
                 (CBT_WEAPON_APPEARANCE_SPEC, Value::Str(s)) => {
                     out.weapon_appearance_spec = Some(s.clone())
                 }
                 (ITM_SOUND_TYPE, Value::Str(s)) => out.sound_type = Some(s.clone()),
                 _ => {}
+            }
+        }
+        out
+    }
+
+    /// Returns the `ipp.*` reference for `class_id` when a class-specific
+    /// override exists, otherwise the default `appearance_spec`.
+    pub fn appearance_for_class(&self, class_id: Option<u64>) -> Option<u64> {
+        if let Some(cls) = class_id
+            && let Some((_, ipp)) = self.appearance_by_class.iter().find(|(c, _)| *c == cls)
+        {
+            return Some(*ipp);
+        }
+        self.appearance_spec
+    }
+}
+
+// --- Item appearance records (`ipp.*`) ---------------------------------
+
+pub const IPP_COLOR_SCHEME: u64 = 0x4000_0003_cf40_08a8;
+pub const IPP_VO_SOUND_TYPE_OVERRIDE: u64 = 0x4000_0034_ed7f_2542;
+pub const IPP_FX_SPEC: u64 = 0x4000_0044_5ce4_8461;
+pub const IPP_FX_DEFAULT_COLOR: u64 = 0x4000_0044_5ce4_8462;
+
+/// Metadata decoded from an `ipp.*` item appearance prototype.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemAppearanceRecord {
+    pub color_scheme: Option<i64>,
+    pub vo_sound_type_override: Option<String>,
+    pub fx_spec: Option<String>,
+    pub fx_default_color: Option<String>,
+}
+
+impl ItemAppearanceRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (IPP_COLOR_SCHEME, v) => out.color_scheme = int_value(v),
+                (IPP_VO_SOUND_TYPE_OVERRIDE, Value::Str(s)) => {
+                    out.vo_sound_type_override = Some(s.clone())
+                }
+                (IPP_FX_SPEC, Value::Str(s)) => out.fx_spec = Some(s.clone()),
+                (IPP_FX_DEFAULT_COLOR, Value::Str(s)) => out.fx_default_color = Some(s.clone()),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+// --- Condition records (`cnd.*`) ---------------------------------------
+
+pub const CND_LOGIC: u64 = 0x4000_0042_9e35_2b11;
+pub const CND_NEGATE: u64 = 0x4000_0042_9d89_a8d0;
+pub const CND_CONDITIONS: u64 = 0x4000_004e_04ee_5c1e;
+pub const CND_CONDITION_TYPE: u64 = 0x4000_004e_04ee_5c20;
+pub const CND_OF_CLASS_CLASSES: u64 = 0x4000_0042_9f09_b928;
+pub const CND_OF_CLASS_ADV_CLASSES: u64 = 0x4000_0044_bee2_e1c1;
+pub const CND_OF_FACTION: u64 = 0x4000_0042_9f09_b924;
+pub const CND_DISCIPLINE_ID: u64 = 0x4000_0043_3a9c_8930;
+pub const CND_NESTED_CONDITIONAL_ID: u64 = 0x4000_0042_a978_c630;
+pub const CND_HAS_ITEMS: u64 = 0x4000_0042_b0d2_f220;
+pub const CND_HAS_ITEMS_EQUIPPED: u64 = 0x4000_004e_0ea6_c359;
+pub const CND_TARGET_LEVEL: u64 = 0x4000_004e_6364_5611;
+pub const CND_LEVEL_OP: u64 = 0x4000_004e_6364_561a;
+pub const CND_ACHIEVEMENT_ID: u64 = 0x4000_004e_6364_561e;
+pub const CND_SUMMONED_COMPANION_ID: u64 = 0x4000_004e_2b65_7779;
+pub const CND_AREA_ID: u64 = 0x4000_004f_2fb0_c04b;
+pub const CND_ABILITY_ID: u64 = 0x4000_004f_63c9_8b09;
+
+/// One clause inside a `cnd.*` condition object's `cndConditions` list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConditionClause {
+    pub condition_type: Option<i64>,
+    pub negate: bool,
+    pub classes: Vec<u64>,
+    pub advanced_classes: Vec<u64>,
+    pub discipline_id: Option<u64>,
+    pub faction: Option<i64>,
+    pub target_level: Option<i64>,
+    pub level_op: Option<i64>,
+    pub area_id: Option<u64>,
+    pub summoned_companion_id: Option<u64>,
+    pub nested_conditional_id: Option<u64>,
+    pub achievement_id: Option<u64>,
+    pub ability_id: Option<u64>,
+    pub items: Vec<u64>,
+    pub items_equipped_only: bool,
+}
+
+impl ConditionClause {
+    fn from_slice(fields: &[Field]) -> Self {
+        let mut out = Self::default();
+        for field in fields {
+            match (field.id, &field.value) {
+                (CND_CONDITION_TYPE, v) => out.condition_type = int_value(v),
+                (CND_NEGATE, Value::Bool(b)) => out.negate = *b,
+                (CND_OF_CLASS_CLASSES, Value::Map(entries)) => {
+                    out.classes = entries.iter().filter_map(|(k, _)| ref_id(k)).collect();
+                }
+                (CND_OF_CLASS_ADV_CLASSES, Value::Map(entries)) => {
+                    out.advanced_classes = entries.iter().filter_map(|(k, _)| ref_id(k)).collect();
+                }
+                (CND_DISCIPLINE_ID, v) => out.discipline_id = ref_id(v),
+                (CND_OF_FACTION, v) => out.faction = int_value(v),
+                (CND_TARGET_LEVEL, v) => out.target_level = int_value(v),
+                (CND_LEVEL_OP, v) => out.level_op = int_value(v),
+                (CND_AREA_ID, v) => out.area_id = ref_id(v),
+                (CND_SUMMONED_COMPANION_ID, v) => out.summoned_companion_id = ref_id(v),
+                (CND_NESTED_CONDITIONAL_ID, v) => out.nested_conditional_id = ref_id(v),
+                (CND_ACHIEVEMENT_ID, v) => out.achievement_id = ref_id(v),
+                (CND_ABILITY_ID, v) => out.ability_id = ref_id(v),
+                (CND_HAS_ITEMS, Value::Map(entries)) => {
+                    out.items = entries.iter().filter_map(|(k, _)| ref_id(k)).collect();
+                }
+                (CND_HAS_ITEMS_EQUIPPED, Value::Bool(b)) => out.items_equipped_only = *b,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Decoded `cnd.*` condition tree (`cndLogic`, `cndNegate`, and `cndConditions`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConditionRecord {
+    pub logic: Option<i64>,
+    pub negate: bool,
+    pub clauses: Vec<ConditionClause>,
+}
+
+impl ConditionRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (CND_LOGIC, v) => out.logic = int_value(v),
+                (CND_NEGATE, Value::Bool(b)) => out.negate = *b,
+                (CND_CONDITIONS, Value::List(items)) => {
+                    for item in items {
+                        if let Value::Object(inner) = item {
+                            out.clauses.push(ConditionClause::from_slice(inner));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if out.clauses.is_empty() {
+            let single = ConditionClause::from_slice(&f.fields);
+            if single.condition_type.is_some() {
+                out.clauses.push(single);
             }
         }
         out
@@ -2244,5 +2408,54 @@ mod combat_movement_tests {
         assert_eq!(world.map_name.as_deref(), Some("tython"));
         assert!(world.mount_allowed);
         assert!(!world.is_heroic);
+
+        let item = ItemRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(ITM_APPEARANCE_SPEC, Value::Ref(100)),
+                fl(
+                    ITM_APPEARANCE_SPEC_BY_CLASS,
+                    Value::Map(vec![(Value::Ref(7), Value::Ref(200))]),
+                ),
+            ],
+        });
+        assert_eq!(item.appearance_for_class(Some(7)), Some(200));
+        assert_eq!(item.appearance_for_class(Some(8)), Some(100));
+
+        let ipp = ItemAppearanceRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(IPP_COLOR_SCHEME, Value::Int(1378927)),
+                fl(IPP_VO_SOUND_TYPE_OVERRIDE, Value::Str("helmet.standard03".into())),
+                fl(IPP_FX_DEFAULT_COLOR, Value::Str("PURPLE".into())),
+            ],
+        });
+        assert_eq!(ipp.color_scheme, Some(1378927));
+        assert_eq!(ipp.vo_sound_type_override.as_deref(), Some("helmet.standard03"));
+        assert_eq!(ipp.fx_default_color.as_deref(), Some("PURPLE"));
+
+        let cnd = ConditionRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(CND_LOGIC, Value::Enum(2)),
+                fl(CND_NEGATE, Value::Bool(false)),
+                fl(
+                    CND_CONDITIONS,
+                    Value::List(vec![Value::Object(vec![
+                        fl(CND_CONDITION_TYPE, Value::Enum(5)),
+                        fl(CND_TARGET_LEVEL, Value::Int(50)),
+                        fl(CND_LEVEL_OP, Value::Enum(4)),
+                        fl(CND_AREA_ID, Value::Ref(999)),
+                    ])]),
+                ),
+            ],
+        });
+        assert_eq!(cnd.logic, Some(2));
+        assert_eq!(cnd.clauses.len(), 1);
+        assert_eq!(cnd.clauses[0].target_level, Some(50));
+        assert_eq!(cnd.clauses[0].area_id, Some(999));
     }
 }
