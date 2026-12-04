@@ -615,6 +615,12 @@ struct Bridge {
     /// Pending GUI profile options edited via SWTOR's Interface Editor:
     /// `(bucket, option) -> serialized value`.
     profile_edits: std::collections::BTreeMap<(String, String), String>,
+    /// GUI option changes queued by `_root.setGUIOption` to echo back via
+    /// `GUIProfileManager.handleGUIOptionChange` (SWTOR's `setGUIOption` relies
+    /// on the C++ host echoing every change back into Flash).
+    pending_gui_options: Vec<(String, String, Value)>,
+    /// Profile name saved via `_root.saveGUIProfile` to notify Flash.
+    pending_profile_saved: Option<String>,
     /// Profile name requested by `_root.loadGUIProfile(name)` to replay.
     pending_profile_load: Option<String>,
     to_load: Option<u32>,
@@ -911,6 +917,8 @@ impl Bridge {
                     };
                     self.profile_edits
                         .insert((bucket.clone(), opt.clone()), s);
+                    self.pending_gui_options
+                        .push((bucket.clone(), opt.clone(), val.clone()));
                 }
                 Value::Number(0.0)
             }
@@ -922,7 +930,10 @@ impl Bridge {
                 let _ = std::fs::create_dir_all(&dir);
                 let xml = serialize_profile_xml(&self.profile_edits);
                 match std::fs::write(dir.join(format!("{name}.xml")), xml) {
-                    Ok(()) => Value::Number(0.0), // GUI_PROFILE_OK
+                    Ok(()) => {
+                        self.pending_profile_saved = Some(name.clone());
+                        Value::Number(0.0) // GUI_PROFILE_OK
+                    }
                     Err(_) => Value::Number(3.0), // GUI_PROFILE_FILE_ERROR
                 }
             }
@@ -1134,6 +1145,8 @@ impl FlashHud {
             colours: None,
             in_conversation: false,
             profile_edits: std::collections::BTreeMap::new(),
+            pending_gui_options: Vec::new(),
+            pending_profile_saved: None,
             pending_profile_load: None,
             to_load: None,
             loaded: 0,
@@ -1198,6 +1211,12 @@ impl FlashHud {
         self.stage = match self.stage {
             Stage::Loading if self.bridge.borrow().all_loaded() => Stage::Settling(0),
             Stage::Settling(n) if n >= SETTLE_FRAMES * 4 => {
+                if let Ok(mut player) = self.player.lock() {
+                    player.mutate_with_update_context(|ctx| {
+                        ruffle_core::external::install_localize_with_tokens(ctx);
+                        ruffle_core::external::install_layout_editor_hooks(ctx);
+                    });
+                }
                 self.apply_profile("default");
                 if let Some(xml) = initial_profile_xml(&self.game) {
                     self.apply_profile_xml(&xml);
@@ -1208,12 +1227,6 @@ impl FlashHud {
                     } else {
                         self.dispatch(&name, args);
                     }
-                }
-                if let Ok(mut player) = self.player.lock() {
-                    player.mutate_with_update_context(|ctx| {
-                        ruffle_core::external::install_localize_with_tokens(ctx);
-                        ruffle_core::external::install_layout_editor_hooks(ctx);
-                    });
                 }
                 self.game.clear_startup_caches();
                 Stage::Ready
@@ -1226,6 +1239,28 @@ impl FlashHud {
                 player.mutate_with_update_context(
                     ruffle_core::external::reveal_loaded_panel_windows,
                 );
+            }
+            let pending_opts: Vec<_> = self
+                .bridge
+                .borrow_mut()
+                .pending_gui_options
+                .drain(..)
+                .collect();
+            for (bucket, opt, val) in pending_opts {
+                self.call(
+                    PROFILE_MANAGER,
+                    "handleGUIOptionChange",
+                    vec![
+                        Value::String(bucket),
+                        Value::String(opt),
+                        val,
+                        Value::Bool(false),
+                    ],
+                );
+            }
+            let pending_saved = self.bridge.borrow_mut().pending_profile_saved.take();
+            if let Some(name) = pending_saved {
+                self.invoke("onChangedGUIProfileName", vec![Value::String(name)]);
             }
             let pending_load = self.bridge.borrow_mut().pending_profile_load.take();
             if let Some(name) = pending_load {
@@ -1258,6 +1293,11 @@ impl FlashHud {
     pub fn apply_profile(&mut self, name: &str) {
         self.bridge.borrow_mut().profile_edits.clear();
         self.apply_profile_options(self.game.profile(name));
+        if let Ok(mut player) = self.player.lock() {
+            player.mutate_with_update_context(|ctx| {
+                ruffle_core::external::set_current_gui_profile_name(ctx, name);
+            });
+        }
         self.invoke(
             "onChangedGUIProfileName",
             vec![Value::String(name.to_string())],
@@ -1597,6 +1637,18 @@ impl FlashHud {
             .collect();
         if !updated.is_empty() {
             self.invoke("onUpdateQuests", updated);
+        }
+    }
+
+    /// Replay all currently active missions via `onAddQuests` so a newly
+    /// opened `LogWindow` receives the full list.
+    pub fn replay_missions(&mut self, owner_id: f64) {
+        let missions = self.game.missions();
+        if !missions.is_empty() {
+            self.invoke(
+                "onAddQuests",
+                panels::build_add_quests_args(owner_id, &missions),
+            );
         }
     }
 

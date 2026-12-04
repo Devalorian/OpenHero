@@ -1046,8 +1046,19 @@ fn root_delete_gui_profile<'gc>(
     forward_root_native(act, "openhero_deleteGUIProfile", args)
 }
 
+fn root_get_timer_ext<'gc>(
+    _activation: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    _args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as f64;
+    Ok(Avm1Value::Number(ms))
+}
+
 /// Bind SWTOR's six native `_root.*` GUI profile functions used by
-/// `GUIProfileManager` and the Interface Editor (`LayoutManager` / `LayoutWindow`).
+/// `GUIProfileManager` and the Interface Editor (`LayoutManager` / `LayoutWindow`),
+/// plus `_root.localizeStringWithTokens` and `_root.getTimerExt`.
 pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
     let Some(base_clip) = context.stage.root_clip() else {
         return;
@@ -1067,13 +1078,15 @@ pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
         Avm1Object<'gc>,
         &[Avm1Value<'gc>],
     ) -> Result<Avm1Value<'gc>, Avm1Error<'gc>>;
-    let bindings: [(&str, NativeFn); 6] = [
+    let bindings: [(&str, NativeFn); 8] = [
         ("enumerateProfiles", root_enumerate_profiles),
         ("profileExist", root_profile_exist),
         ("setGUIOption", root_set_gui_option),
         ("saveGUIProfile", root_save_gui_profile),
         ("loadGUIProfile", root_load_gui_profile),
         ("deleteGUIProfile", root_delete_gui_profile),
+        ("localizeStringWithTokens", localize_with_tokens_fn),
+        ("getTimerExt", root_get_timer_ext),
     ];
     for (name, f) in bindings {
         let cb = crate::avm1::FunctionObject::native(f).build(
@@ -1092,6 +1105,9 @@ pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
 pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
     use crate::display_object::{BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer};
     fn walk<'gc>(ctx: &mut UpdateContext<'gc>, d: DisplayObject<'gc>, depth: usize) {
+        if depth > 0 && !d.visible() {
+            return;
+        }
         if let Some(name) = d.name() {
             let s = name.to_utf8_lossy();
             if s == "window" && depth >= 4 && d.alpha() < 0.01 {
@@ -1113,6 +1129,27 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
     }
     let stage: DisplayObject<'_> = context.stage.into();
     walk(context, stage, 0);
+}
+
+/// Set `as.UI.Managers.GUIProfileManager.GUIProfileManager.m_currentProfileName`
+/// so `EditLayoutWindow` displays the active profile name instead of `undefined`.
+pub fn set_current_gui_profile_name(context: &mut UpdateContext<'_>, name: &str) {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[SetGuiProfileName]"),
+        base_clip,
+    );
+    if let Some(mgr) = avm1_object_at_path(
+        &mut activation,
+        "as.UI.Managers.GUIProfileManager.GUIProfileManager",
+    ) {
+        let key = AvmString::new_utf8(activation.gc(), "m_currentProfileName");
+        let val = Avm1Value::String(AvmString::new_utf8(activation.gc(), name));
+        let _ = mgr.set(key, val, &mut activation);
+    }
 }
 
 /// Show or hide `ConversationResponse`'s root movie clip so the reply wheel is

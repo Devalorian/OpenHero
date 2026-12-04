@@ -197,6 +197,10 @@ impl<'gc> MovieLibrary<'gc> {
         self.imported_assets.insert(name, id);
     }
 
+    pub fn clear_imports(&mut self) {
+        self.imported_assets.clear();
+    }
+
     /// Instantiates the library item with the given character ID into a display object.
     /// The object must then be post-instantiated before being used.
     pub fn instantiate_by_id(

@@ -180,6 +180,13 @@ pub(crate) struct Overlay {
     panel_sync_due: Option<std::time::Instant>,
 }
 
+impl Overlay {
+    pub(crate) fn schedule_panel_sync(&mut self) {
+        self.panel_sync_due =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
+    }
+}
+
 fn all_disciplines() -> Vec<String> {
     static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     CACHE
@@ -1433,26 +1440,11 @@ fn sync_panels(
             overlay
                 .thread
                 .invoke("setInventoryMaxCapacity", vec![Value::Number(80.0)]);
-            overlay
-                .thread
-                .invoke("setPlayerMoney", vec![Value::Number(0.0)]);
-            overlay.thread.invoke(
-                "onChangedPlayerDamageStat",
-                vec![Value::String("Mastery".into()), Value::Number(f64::from(level * 12))],
-            );
             overlay.thread.invoke(
                 "onChangedPlayerSurvivabilityStat",
                 vec![Value::String("Health".into()), Value::Number(me.max_hp as f64)],
             );
-            overlay.thread.invoke(
-                "onChangedPlayerSupportStat",
-                vec![Value::String("Presence".into()), Value::Number(f64::from(level * 8))],
-            );
-            overlay.thread.invoke(
-                "onChangedPlayerItemRankStat",
-                vec![Value::String("Item Rating".into()), Value::Number(f64::from(level * 4))],
-            );
-            overlay.thread.invoke(
+            overlay.thread.invoke_function(
                 "setAbilityTabNames",
                 vec![
                     Value::Number(1.0),
@@ -1483,12 +1475,9 @@ fn sync_panels(
             if !ability_args.is_empty() {
                 overlay
                     .thread
-                    .invoke("onChangedPlayerAbilities", ability_args);
+                    .invoke_function("onChangedPlayerAbilities", ability_args);
             }
-            if !overlay.last_missions.is_empty() {
-                let ms = overlay.last_missions.clone();
-                overlay.thread.set_missions(PLAYER_ID, ms);
-            }
+            overlay.thread.replay_missions(PLAYER_ID);
         }
     }
 }

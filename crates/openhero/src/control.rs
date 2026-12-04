@@ -462,7 +462,7 @@ fn poll_control(
     quest_index: Option<Res<QuestIndex>>,
     enemy_list: Option<Res<spawner::EnemyList>>,
     picker_res: Option<Res<viewer::chooser::Picker>>,
-    #[cfg(feature = "flash_hud")] overlay: Option<Res<flash::Overlay>>,
+    #[cfg(feature = "flash_hud")] mut overlay: Option<ResMut<flash::Overlay>>,
     area_load: Option<Res<AreaLoad>>,
     picking: Option<Res<Picking>>,
     mut exit: MessageWriter<AppExit>,
@@ -841,7 +841,7 @@ fn poll_control(
             "ui_inspect" => {
                 #[cfg(feature = "flash_hud")]
                 {
-                    let Some(o) = overlay.as_deref() else {
+                    let Some(o) = overlay.as_deref_mut() else {
                         let _ = req.reply.send(json!({
                             "ok": false,
                             "error": "flash_hud overlay is not active",
@@ -889,7 +889,7 @@ fn poll_control(
             "ui_click" => {
                 #[cfg(feature = "flash_hud")]
                 {
-                    let Some(o) = overlay.as_deref() else {
+                    let Some(o) = overlay.as_deref_mut() else {
                         let _ = req.reply.send(json!({
                             "ok": false,
                             "error": "flash_hud overlay is not active",
@@ -953,7 +953,7 @@ fn poll_control(
             "ui_panel" => {
                 #[cfg(feature = "flash_hud")]
                 {
-                    let Some(o) = overlay.as_deref() else {
+                    let Some(o) = overlay.as_deref_mut() else {
                         let _ = req.reply.send(json!({
                             "ok": false,
                             "error": "flash_hud overlay is not active",
@@ -1023,6 +1023,9 @@ fn poll_control(
                         _ => false,
                     };
                     if ok {
+                        if open {
+                            o.schedule_panel_sync();
+                        }
                         let _ = req.reply.send(json!({ "ok": true, "panel": panel, "open": open }));
                     } else {
                         let _ = req.reply.send(json!({

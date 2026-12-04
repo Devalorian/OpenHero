@@ -27,6 +27,7 @@ enum Command {
     Ability(u32, crate::game::Ability),
     DynamicImage(String, crate::game::Image),
     Missions(f64, Vec<crate::panels::MissionEntry>),
+    ReplayMissions(f64),
     MapInfo(crate::panels::MapInfo),
     CharSheet(crate::panels::CharacterSheetInfo),
     Item(crate::panels::ItemEntry),
@@ -149,6 +150,11 @@ impl HudThread {
     /// Push the active mission list to `MissionTracker` and `LogWindow`.
     pub fn set_missions(&self, owner_id: f64, missions: Vec<crate::panels::MissionEntry>) {
         let _ = self.commands.send(Command::Missions(owner_id, missions));
+    }
+
+    /// Replay all currently active missions to a newly opened `LogWindow`.
+    pub fn replay_missions(&self, owner_id: f64) {
+        let _ = self.commands.send(Command::ReplayMissions(owner_id));
     }
 
     /// Update current area name/id/map metadata for `HudWorldMap`.
@@ -320,6 +326,10 @@ fn run(
                 }
                 Ok(Command::Missions(owner, missions)) => {
                     hud.set_missions(owner, missions);
+                    discrete_event = true;
+                }
+                Ok(Command::ReplayMissions(owner)) => {
+                    hud.replay_missions(owner);
                     discrete_event = true;
                 }
                 Ok(Command::MapInfo(info)) => {
