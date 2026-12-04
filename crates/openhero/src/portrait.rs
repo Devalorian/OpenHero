@@ -165,26 +165,37 @@ fn start(
 }
 
 /// Puts every mesh under a `Body` (head, hair, eyes, horns, armor, weapons)
-/// on the portrait layer as well as layer 0.
+/// on the portrait layer as well as layer 0, and re-arms the portrait snapshot
+/// whenever new meshes finish attaching to the player or target body.
 fn mark_pieces(
     mut commands: Commands,
-    bodies: Query<Entity, With<Body>>,
+    mut snap: ResMut<SnapshotState>,
+    bodies: Query<(Entity, &Body)>,
     children: Query<&Children>,
     meshes: Query<Entity, (With<Mesh3d>, Without<RenderLayers>)>,
 ) {
     let layers = RenderLayers::from_layers(&[0, PORTRAIT_LAYER]);
     let mut stack = Vec::new();
-    for root in &bodies {
+    for (root, body) in &bodies {
+        let mut added = false;
         stack.clear();
         stack.push(root);
         while let Some(e) = stack.pop() {
             if meshes.get(e).is_ok() {
                 commands.entity(e).insert(layers.clone());
+                added = true;
             }
             if let Ok(ch) = children.get(e) {
                 for child in ch.iter() {
                     stack.push(child);
                 }
+            }
+        }
+        if added {
+            if body.0 == viewer::PLAYER {
+                snap.player_frames_left = snap.player_frames_left.max(6);
+            } else if snap.target_entity == Some(root) {
+                snap.target_frames_left = snap.target_frames_left.max(6);
             }
         }
     }

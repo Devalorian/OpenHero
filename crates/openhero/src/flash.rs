@@ -174,16 +174,19 @@ pub(crate) struct Overlay {
     inventory_open: bool,
     mission_log_open: bool,
     abilities_open: bool,
+    map_open: bool,
     layout_editor_open: bool,
     inventory_init_sent: bool,
-    /// Scheduled panel-data replay after a lazy panel SWF is toggled open.
+    /// Scheduled panel-data replay timestamps after a lazy panel SWF opens.
     panel_sync_due: Option<std::time::Instant>,
+    panel_sync_follow_up: Option<std::time::Instant>,
 }
 
 impl Overlay {
     pub(crate) fn schedule_panel_sync(&mut self) {
-        self.panel_sync_due =
-            Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
+        let now = std::time::Instant::now();
+        self.panel_sync_due = Some(now + std::time::Duration::from_millis(350));
+        self.panel_sync_follow_up = Some(now + std::time::Duration::from_millis(1200));
     }
 }
 
@@ -585,9 +588,11 @@ fn start(
         inventory_open: false,
         mission_log_open: false,
         abilities_open: false,
+        map_open: false,
         layout_editor_open: false,
         inventory_init_sent: false,
         panel_sync_due: None,
+        panel_sync_follow_up: None,
     });
 }
 
@@ -654,8 +659,7 @@ fn pointer(
     };
     if free_keys {
         let schedule_sync = |overlay: &mut Overlay| {
-            overlay.panel_sync_due =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
+            overlay.schedule_panel_sync();
         };
         if keys.just_pressed(KeyCode::KeyC) {
             overlay.char_sheet_open = !overlay.char_sheet_open;
@@ -688,8 +692,13 @@ fn pointer(
             }
         }
         if action_just_pressed(input::Action::Map) {
-            overlay.thread.invoke("toggleHudMap", vec![]);
-            schedule_sync(&mut overlay);
+            overlay.map_open = !overlay.map_open;
+            overlay
+                .thread
+                .invoke("showWorldMap", vec![Value::Bool(overlay.map_open)]);
+            if overlay.map_open {
+                schedule_sync(&mut overlay);
+            }
         }
         if keys.just_pressed(KeyCode::KeyP) {
             overlay.abilities_open = !overlay.abilities_open;
@@ -1379,8 +1388,19 @@ fn sync_panels(
     };
     let area_changed = overlay.last_map_info != map_info;
     if area_changed {
+        let zone_name = map_info.area_name.clone();
+        let area_id = map_info.area_id.clone();
         overlay.thread.set_map_info(map_info.clone());
         overlay.last_map_info = map_info;
+        overlay.thread.invoke(
+            "setZoneName",
+            vec![Value::String(zone_name), Value::Bool(false)],
+        );
+        overlay.thread.invoke(
+            "setCurrentMapID",
+            vec![Value::String(area_id.clone())],
+        );
+        overlay.thread.invoke("setLocalMapID", vec![Value::String(area_id)]);
     }
 
     let player_feet = walk
@@ -1391,11 +1411,16 @@ fn sync_panels(
                 .map_or(Vec3::ZERO, |u| viewer::to_bevy(u.position))
         });
     let pos = (player_feet.x.round() as i32, (-player_feet.z).round() as i32);
+    let pos_y = player_feet.y.round() as i32;
     if area_changed || overlay.last_pos != Some(pos) {
         overlay.last_pos = Some(pos);
-        overlay.thread.invoke(
+        overlay.thread.invoke_function(
             "setPlayerPosition",
-            vec![Value::Number(f64::from(pos.0)), Value::Number(f64::from(pos.1))],
+            vec![
+                Value::Number(f64::from(pos.0)),
+                Value::Number(f64::from(pos_y)),
+                Value::Number(f64::from(pos.1)),
+            ],
         );
         let minimap = render_minimap(&game, &walk, player_feet);
         overlay
@@ -1428,18 +1453,55 @@ fn sync_panels(
         }
 
         // 5. Delayed panel-data replay after a lazy panel SWF loads and
-        //    registers its invoke listeners.
-        let due = overlay
-            .panel_sync_due
-            .is_some_and(|t| std::time::Instant::now() >= t);
-        if due {
+        //    registers its invoke listeners (two pulses so nested child panels
+        //    such as CharacterSheet -> Inventory also receive data).
+        let now = std::time::Instant::now();
+        let mut due = false;
+        if overlay.panel_sync_due.is_some_and(|t| now >= t) {
             overlay.panel_sync_due = None;
+            due = true;
+        }
+        if overlay.panel_sync_follow_up.is_some_and(|t| now >= t) {
+            overlay.panel_sync_follow_up = None;
+            due = true;
+        }
+        if due {
+            overlay.thread.invoke(
+                "setZoneName",
+                vec![
+                    Value::String(overlay.last_map_info.area_name.clone()),
+                    Value::Bool(false),
+                ],
+            );
+            overlay.thread.invoke(
+                "setCurrentMapID",
+                vec![Value::String(overlay.last_map_info.area_id.clone())],
+            );
+            overlay.thread.invoke(
+                "setLocalMapID",
+                vec![Value::String(overlay.last_map_info.area_id.clone())],
+            );
+            overlay.thread.invoke_function(
+                "setPlayerPosition",
+                vec![
+                    Value::Number(f64::from(pos.0)),
+                    Value::Number(f64::from(pos_y)),
+                    Value::Number(f64::from(pos.1)),
+                ],
+            );
             overlay
                 .thread
                 .invoke("setInventoryCapacity", vec![Value::Number(80.0)]);
             overlay
                 .thread
                 .invoke("setInventoryMaxCapacity", vec![Value::Number(80.0)]);
+            overlay.thread.invoke(
+                "setQuestCapacity",
+                vec![Value::Number(overlay.last_missions.len() as f64)],
+            );
+            overlay
+                .thread
+                .invoke("setQuestMaxCapacity", vec![Value::Number(25.0)]);
             overlay.thread.invoke(
                 "onChangedPlayerSurvivabilityStat",
                 vec![Value::String("Health".into()), Value::Number(me.max_hp as f64)],

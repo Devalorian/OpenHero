@@ -792,7 +792,7 @@ impl Bridge {
                     .map_or(Value::Undefined, Value::String),
                 _ => Value::Undefined,
             },
-            "cmdLocalizedFormatFloat" => match number(0) {
+            "cmdLocalizedFormatFloat" | "cmdLocalizedFormatFloatWithPlacement" => match number(0) {
                 Some(n) if n.is_finite() => {
                     let places = number(1).unwrap_or(2.0).clamp(0.0, 6.0) as usize;
                     Value::String(format!("{n:.places$}"))
@@ -801,14 +801,36 @@ impl Bridge {
             },
             "cmdLocalizedFormatIntegerWithPlacement" => match number(0) {
                 Some(n) if n.is_finite() => Value::String(group_thousands(n)),
-                _ => Value::Undefined,
+                _ => match args.first() {
+                    Some(Value::String(s)) => Value::String(s.clone()),
+                    _ => Value::String(String::new()),
+                },
             },
+            "cmdLocalizedStringWithClock" => {
+                let hours = number(0).unwrap_or(0.0).clamp(0.0, 23.0) as u32;
+                let mins = number(1).unwrap_or(0.0).clamp(0.0, 59.0) as u32;
+                let fmt = number(2).unwrap_or(1.0) as i32;
+                if fmt == 1 {
+                    let (h12, ampm) = match hours {
+                        0 => (12, "AM"),
+                        1..=11 => (hours, "AM"),
+                        12 => (12, "PM"),
+                        _ => (hours - 12, "PM"),
+                    };
+                    Value::String(format!("{h12}:{mins:02} {ampm}"))
+                } else {
+                    Value::String(format!("{hours:02}:{mins:02}"))
+                }
+            }
             "getsKeyCodeLocalizedName" => match number(0).map(|n| n as u32) {
                 Some(0) | None => Value::String(String::new()),
                 Some(code) => Value::String(key_code_name(code)),
             },
             // Mission Tracker & Mission Log (`as.GetsGeneral` / `MissionsDataProvider`).
-            "getsQuestUpdatedCount" => Value::Number(self.game.missions().len() as f64),
+            "getsQuestUpdatedCount" => Value::List(vec![
+                Value::Number(self.game.missions().len() as f64),
+                Value::Number(25.0),
+            ]),
             "getsQuestTracked" => number(0)
                 .and_then(|id| self.game.mission(id as u32))
                 .map_or(Value::Bool(false), |m| Value::Bool(m.is_tracked)),
@@ -819,7 +841,7 @@ impl Bridge {
             "getsQuestCanReset" => Value::Bool(false),
             "getsQuestRelativeDifficulty" => Value::Number(0.0),
             "getsQuestTimer" => Value::Number(0.0),
-            // World Map (`HudWorldMap.getMapInfoText`).
+            // World Map (`HudWorldMap.getMapInfoText` / `getMapPageName`).
             "getsDebugCurrentMapInfo" => {
                 let info = self.game.map_info();
                 Value::List(vec![
@@ -827,6 +849,9 @@ impl Bridge {
                     Value::String(info.area_id),
                     Value::String(info.map_name),
                 ])
+            }
+            "getsWorldMapPageNameWithInstance" | "getsAreaDisplayName" => {
+                Value::String(self.game.map_info().area_name)
             }
             // Character Sheet & Portrait level tooltips.
             "getsCharacterPortraitLevelTooltip" => {
@@ -844,6 +869,68 @@ impl Bridge {
             "getsCharacterSheetItemRatingTooltip" => {
                 Value::String(self.game.char_sheet().item_rating_tooltip)
             }
+            "getsPlayerActiveLoadoutName" | "getsOriginClassName" => {
+                Value::String(self.options.loadout.clone())
+            }
+            "getsPlayerDamageStat" => Value::List(vec![
+                Value::String("DAMAGE".into()),
+                Value::String(String::new()),
+            ]),
+            "getsPlayerSurvivabilityStat" => Value::List(vec![
+                Value::String("SURVIVABILITY".into()),
+                Value::String(String::new()),
+            ]),
+            "getsPlayerSupportStat" => Value::List(vec![
+                Value::String("SUPPORT".into()),
+                Value::String(String::new()),
+            ]),
+            "getsPlayerItemRankStat" => Value::List(vec![
+                Value::String("ITEM RATING".into()),
+                Value::String(String::new()),
+            ]),
+            "getsCanMakeOutfitModifications" => Value::Bool(true),
+            "getsIsCompanionActive" => Value::Bool(false),
+            "getsPlayerEquipmentSlotInfo" => {
+                // Flat 5-tuples `(slotNum, slotType, tooltip, icon, appearanceType)`
+                // matching `GearPanel.setChildVars` (`nSlotOffset = 1`, `nNumEquipment = 15`):
+                // WEAPON: 7, 8; ARMOR: 14, 4, 13, 12, 9, 11, 10; ACCESSORY: 1, 2, 3, 15, 5, 6.
+                let slots: [(f64, &str, &str); 15] = [
+                    (1.0, "Ear", "slot_ear"),
+                    (2.0, "Implant", "slot_implant"),
+                    (3.0, "Implant", "slot_implant"),
+                    (4.0, "Wrists", "slot_wrists"),
+                    (5.0, "Relic", "slot_relic"),
+                    (6.0, "Relic", "slot_relic"),
+                    (7.0, "Main Hand", "slot_weapon_main"),
+                    (8.0, "Offhand", "slot_focus"),
+                    (9.0, "Feet", "slot_feet"),
+                    (10.0, "Legs", "slot_legs"),
+                    (11.0, "Waist", "slot_waist"),
+                    (12.0, "Hands", "slot_hands"),
+                    (13.0, "Chest", "slot_chest"),
+                    (14.0, "Head", "slot_head"),
+                    (15.0, "Tactical", "slot_tactical"),
+                ];
+                let mut out = Vec::with_capacity(slots.len() * 5);
+                for (num, tip, icon) in slots {
+                    out.push(Value::Number(num));
+                    out.push(Value::Number(num));
+                    out.push(Value::String(tip.to_string()));
+                    out.push(Value::String(icon.to_string()));
+                    out.push(Value::Number(0.0));
+                }
+                Value::List(out)
+            }
+            "getsPlayerEquipmentSlots" => Value::List(Vec::new()),
+            "GetPlayerCanUseHideHelmet" => Value::Bool(true),
+            "getsVanityHideHelmetPaidPermission" => Value::Bool(true),
+            "getsMailCount" => Value::List(vec![
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(0.0),
+            ]),
+            "getsOnlineFriendCount" => Value::Number(0.0),
+            "getsGuildMemberCounts" => Value::List(vec![Value::Number(0.0), Value::Number(0.0)]),
             // Inventory & Equipment items (`as.GetsItem`).
             "getsItemOwner" => number(0)
                 .and_then(|id| self.game.item(id as u32))

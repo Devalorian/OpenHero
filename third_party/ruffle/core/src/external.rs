@@ -1104,31 +1104,271 @@ pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
 /// waiting for `onWindowConfigForm`.
 pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
     use crate::display_object::{BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer};
-    fn walk<'gc>(ctx: &mut UpdateContext<'gc>, d: DisplayObject<'gc>, depth: usize) {
+    fn walk<'gc>(
+        ctx: &mut UpdateContext<'gc>,
+        d: DisplayObject<'gc>,
+        depth: usize,
+        bars: &mut Vec<Avm1Object<'gc>>,
+        groups: &mut Vec<Avm1Object<'gc>>,
+        swtor_windows: &mut Vec<Avm1Object<'gc>>,
+    ) {
         if depth > 0 && !d.visible() {
             return;
         }
         if let Some(name) = d.name() {
             let s = name.to_utf8_lossy();
-            if s == "window" && depth >= 4 && d.alpha() < 0.01 {
-                let b = d.world_bounds(BoundsMode::Engine);
-                let w = b.x_max.to_pixels() - b.x_min.to_pixels();
-                let h = b.y_max.to_pixels() - b.y_min.to_pixels();
-                if w > 10.0 && h > 10.0 && w < 4000.0 && h < 4000.0 {
-                    d.set_alpha(1.0);
+            if s == "window" && depth >= 4 {
+                if d.alpha() < 0.01 {
+                    let b = d.world_bounds(BoundsMode::Engine);
+                    let w = b.x_max.to_pixels() - b.x_min.to_pixels();
+                    let h = b.y_max.to_pixels() - b.y_min.to_pixels();
+                    if w > 10.0 && h > 10.0 && w < 4000.0 && h < 4000.0 {
+                        d.set_alpha(1.0);
+                    }
+                }
+                if let Avm1Value::Object(win_obj) = d.object1_or_undef() {
+                    swtor_windows.push(win_obj);
+                }
+            }
+            if depth >= 5
+                && let Avm1Value::Object(obj) = d.object1_or_undef()
+            {
+                if s == "btnBar" {
+                    bars.push(obj);
+                } else if s == "panelGroup" {
+                    groups.push(obj);
                 }
             }
         }
-        if depth < 6
+        if depth < 18
             && let Some(c) = d.as_container()
         {
             for ch in c.iter_render_list() {
-                walk(ctx, ch, depth + 1);
+                walk(ctx, ch, depth + 1, bars, groups, swtor_windows);
             }
         }
     }
     let stage: DisplayObject<'_> = context.stage.into();
-    walk(context, stage, 0);
+    let mut bars = Vec::new();
+    let mut groups = Vec::new();
+    let mut swtor_windows = Vec::new();
+    walk(context, stage, 0, &mut bars, &mut groups, &mut swtor_windows);
+    if bars.is_empty() && groups.is_empty() && swtor_windows.is_empty() {
+        return;
+    }
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[ActivatePanelBars]"),
+        base_clip,
+    );
+    // PanelSmallWindow (standalone Inventory / Abilities) lives in
+    // `as.Loader.MainHudLoader.m_mainHudInstance._newWindows`. If `onShown`
+    // ran `invalidateData()` before `window.initialized` became true (or before
+    // `SWTORWindow` installed its `panelSources` property), `window._panelSources`
+    // stays empty. Re-invoke `invalidateData()` once `window.initialized` is true.
+    let init_key = AvmString::new_utf8(activation.gc(), "initialized");
+    let win_flag_key = AvmString::new_utf8(activation.gc(), "_ohPanelSourcesApplied");
+    let win_src_key = AvmString::new_utf8(activation.gc(), "_panelSources");
+    let win_base_key = AvmString::new_utf8(activation.gc(), "_panelBaseSource");
+    let win_set_src_key = AvmString::new_utf8(activation.gc(), "panelSources");
+    let pg_key = AvmString::new_utf8(activation.gc(), "panelGroup");
+    let content_key = AvmString::new_utf8(activation.gc(), "content");
+    // Ensure `window.panelGroup` is bound from `window.content.panelGroup` on
+    // `bwaui_panel_small_window.swf` if `SWTORWindow.configUI` ran before
+    // `content.panelGroup` existed.
+    for win in &swtor_windows {
+        let has_pg = win
+            .get(pg_key, &mut activation)
+            .ok()
+            .and_then(|v| v.as_object(&mut activation))
+            .is_some();
+        if !has_pg
+            && let Some(c) = win
+                .get(content_key, &mut activation)
+                .ok()
+                .and_then(|v| v.as_object(&mut activation))
+            && let Ok(pg_val) = c.get(pg_key, &mut activation)
+            && pg_val.as_object(&mut activation).is_some()
+        {
+            let _ = win.set(pg_key, pg_val, &mut activation);
+        }
+    }
+    if let Some(new_windows) =
+        avm1_object_at_path(&mut activation, "as.Loader.MainHudLoader.m_mainHudInstance._newWindows")
+    {
+        let inv_key = AvmString::new_utf8(activation.gc(), "invalidateData");
+        let loaded_key = AvmString::new_utf8(activation.gc(), "m_loaded");
+        let win_key = AvmString::new_utf8(activation.gc(), "window");
+        let keys = new_windows.get_keys(&mut activation, false);
+        for k in keys {
+            if let Some(w) = new_windows
+                .get(k, &mut activation)
+                .ok()
+                .and_then(|v| v.as_object(&mut activation))
+            {
+                if matches!(w.get(win_flag_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+                    continue;
+                }
+                if !matches!(w.get(loaded_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+                    continue;
+                }
+                let Ok(w_src @ Avm1Value::String(s)) = w.get(win_src_key, &mut activation) else {
+                    continue;
+                };
+                if s.is_empty() {
+                    continue;
+                }
+                if let Some(win) = w
+                    .get(win_key, &mut activation)
+                    .ok()
+                    .and_then(|v| v.as_object(&mut activation))
+                    && matches!(win.get(init_key, &mut activation), Ok(Avm1Value::Bool(true)))
+                {
+                    let has_pg = win
+                        .get(pg_key, &mut activation)
+                        .ok()
+                        .and_then(|v| v.as_object(&mut activation))
+                        .is_some();
+                    if !has_pg
+                        && let Some(c) = win
+                            .get(content_key, &mut activation)
+                            .ok()
+                            .and_then(|v| v.as_object(&mut activation))
+                        && let Ok(pg_val) = c.get(pg_key, &mut activation)
+                        && pg_val.as_object(&mut activation).is_some()
+                    {
+                        let _ = win.set(pg_key, pg_val, &mut activation);
+                    }
+                    let _ = w.set(win_flag_key, Avm1Value::Bool(true), &mut activation);
+                    let _ = w.call_method(
+                        inv_key,
+                        &[],
+                        &mut activation,
+                        crate::avm1::ExecutionReason::Special,
+                    );
+                    let title_key = AvmString::new_utf8(activation.gc(), "_title");
+                    let set_title_key = AvmString::new_utf8(activation.gc(), "setTitle");
+                    if let Ok(title_val @ Avm1Value::String(ts)) = w.get(title_key, &mut activation)
+                        && !ts.is_empty()
+                    {
+                        let _ = w.call_method(
+                            set_title_key,
+                            &[title_val],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        );
+                    }
+                    if let Some(pg) = win
+                        .get(pg_key, &mut activation)
+                        .ok()
+                        .and_then(|v| v.as_object(&mut activation))
+                    {
+                        let pg_empty = !matches!(
+                            pg.get(win_src_key, &mut activation),
+                            Ok(Avm1Value::String(ps)) if !ps.is_empty()
+                        );
+                        if pg_empty {
+                            let _ = pg.set(win_set_src_key, w_src, &mut activation);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for win in swtor_windows {
+        if matches!(win.get(win_flag_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+            continue;
+        }
+        if !matches!(win.get(init_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+            continue;
+        }
+        let has_base = matches!(
+            win.get(win_base_key, &mut activation),
+            Ok(Avm1Value::String(s)) if !s.is_empty()
+        );
+        if has_base {
+            let _ = win.set(win_flag_key, Avm1Value::Bool(true), &mut activation);
+            continue;
+        }
+        if let Ok(src @ Avm1Value::String(s)) = win.get(win_src_key, &mut activation)
+            && !s.is_empty()
+        {
+            let _ = win.set(win_flag_key, Avm1Value::Bool(true), &mut activation);
+            let _ = win.set(win_set_src_key, src, &mut activation);
+        }
+    }
+    let flag_key = AvmString::new_utf8(activation.gc(), "_ohAutoSelected");
+    let rend_key = AvmString::new_utf8(activation.gc(), "renderers");
+    let len_key = AvmString::new_utf8(activation.gc(), "length");
+    let sel_key = AvmString::new_utf8(activation.gc(), "selectedIndex");
+    let raw_sel_key = AvmString::new_utf8(activation.gc(), "_selectedIndex");
+    for bar in bars {
+        if matches!(bar.get(flag_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+            continue;
+        }
+        if let Ok(Avm1Value::Object(rends)) = bar.get(rend_key, &mut activation)
+            && let Ok(len_val) = rends.get(len_key, &mut activation)
+            && let Ok(len) = len_val.coerce_to_i32(&mut activation)
+            && len > 0
+        {
+            let _ = bar.set(flag_key, Avm1Value::Bool(true), &mut activation);
+            let _ = bar.set(raw_sel_key, Avm1Value::Number(-1.0), &mut activation);
+            let _ = bar.set(sel_key, Avm1Value::Number(0.0), &mut activation);
+        }
+    }
+    // Single-source PanelSmallWindow (standalone Inventory / Abilities) has a
+    // hidden btnBar and loads via `panelGroup.rebuildPanelSources()` once
+    // `panelGroup.container` exists.
+    let cur_key = AvmString::new_utf8(activation.gc(), "currentRenderer");
+    let src_key = AvmString::new_utf8(activation.gc(), "_panelSources");
+    let cont_key = AvmString::new_utf8(activation.gc(), "container");
+    let show_bar_key = AvmString::new_utf8(activation.gc(), "_showBtnBar");
+    let rebuild_key = AvmString::new_utf8(activation.gc(), "rebuildPanelSources");
+    for pg in groups {
+        if matches!(pg.get(flag_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+            continue;
+        }
+        if !matches!(pg.get(init_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+            continue;
+        }
+        if pg
+            .get(cur_key, &mut activation)
+            .ok()
+            .and_then(|v| v.as_object(&mut activation))
+            .is_some()
+        {
+            let _ = pg.set(flag_key, Avm1Value::Bool(true), &mut activation);
+            continue;
+        }
+        if matches!(pg.get(show_bar_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+            continue;
+        }
+        if pg
+            .get(cont_key, &mut activation)
+            .ok()
+            .and_then(|v| v.as_object(&mut activation))
+            .is_none()
+        {
+            continue;
+        }
+        let has_sources = match pg.get(src_key, &mut activation) {
+            Ok(Avm1Value::String(s)) => !s.is_empty(),
+            Ok(Avm1Value::Object(_)) => true,
+            _ => false,
+        };
+        if has_sources {
+            let _ = pg.set(flag_key, Avm1Value::Bool(true), &mut activation);
+            let _ = pg.call_method(
+                rebuild_key,
+                &[],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+        }
+    }
 }
 
 /// Set `as.UI.Managers.GUIProfileManager.GUIProfileManager.m_currentProfileName`

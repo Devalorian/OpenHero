@@ -1003,7 +1003,8 @@ fn poll_control(
                             true
                         }
                         "map" | "world_map" => {
-                            o.thread.invoke("toggleHudMap", vec![]);
+                            o.thread
+                                .invoke("showWorldMap", vec![flash_hud::Value::Bool(open)]);
                             true
                         }
                         "abilities" | "ability_page" => {
