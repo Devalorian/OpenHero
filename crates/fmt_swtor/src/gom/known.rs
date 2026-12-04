@@ -1554,6 +1554,40 @@ pub fn area_id_from_world_fields(f: &Fields) -> Option<u64> {
         .and_then(|field| ref_id(&field.value))
 }
 
+// --- Item appearance and weapon fields ---------------------------------
+
+pub const ITM_SOUND_TYPE: u64 = 0x4000_0002_c7c4_8e75;
+pub const CBT_WEAPON_APPEARANCE_SPEC: u64 = 0x4000_0003_82d7_cac6;
+pub const ITM_APPEARANCE_SPEC: u64 = 0x4000_0010_36f1_a232;
+pub const CBT_WEAPON_SPEC: u64 = 0x4000_0027_8630_6130;
+
+/// Equipment appearance and weapon metadata decoded from an `itm.*` record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemRecord {
+    pub appearance_spec: Option<u64>,
+    pub weapon_spec: Option<u64>,
+    pub weapon_appearance_spec: Option<String>,
+    pub sound_type: Option<String>,
+}
+
+impl ItemRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (ITM_APPEARANCE_SPEC, v) => out.appearance_spec = ref_id(v),
+                (CBT_WEAPON_SPEC, v) => out.weapon_spec = ref_id(v),
+                (CBT_WEAPON_APPEARANCE_SPEC, Value::Str(s)) => {
+                    out.weapon_appearance_spec = Some(s.clone())
+                }
+                (ITM_SOUND_TYPE, Value::Str(s)) => out.sound_type = Some(s.clone()),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
 /// Fields decoded from a `class.*` GOM object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClassRecord {

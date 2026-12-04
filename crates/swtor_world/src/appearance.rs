@@ -225,15 +225,24 @@ fn item_ref(fields: &[Field], id: u64) -> Option<u64> {
         })
 }
 
-/// The mesh path an item names, if the install has it. An item's strings are
-/// its material and model names; the model ones are tried as mesh file names
-/// under the weapon model folder, and the first that exists wins.
+/// The mesh path an item names, if the install has it. The item's
+/// `cbtWeaponAppearanceSpec` field is tried first; only when that is absent
+/// or missing from the install are the item's remaining string fields tried.
 pub fn weapon_mesh_from_item(
     install: &tor_vfs::Install,
     catalog: &PrototypeCatalog,
     item: u64,
 ) -> Option<String> {
     let (_, fields) = catalog.fields_and_name_by_id(install, item).ok()?;
+    let rec = fmt_swtor::gom::known::ItemRecord::from_fields(&fields);
+    if let Some(spec) = rec.weapon_appearance_spec {
+        for stem in mesh_stems(&spec) {
+            let path = format!("/resources/art/dynamic/weapon/model/{stem}.gr2");
+            if install.read(&path).is_some() {
+                return Some(path);
+            }
+        }
+    }
     let mut strings = Vec::new();
     for field in &fields.fields {
         collect_strings(&field.value, &mut strings);
