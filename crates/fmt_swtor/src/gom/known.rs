@@ -900,6 +900,47 @@ pub struct ShieldTier {
     pub force_absorb: f32,
 }
 
+/// The install's names for stats, from `modStatData`'s dotted map.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StatNames {
+    /// Stat id and the install's dotted name, sorted by id.
+    pub by_id: Vec<(i64, String)>,
+}
+
+impl StatNames {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut by_id = Vec::new();
+        for field in &f.fields {
+            if field.id != STAT_FQN_MAP {
+                continue;
+            }
+            let Value::Map(entries) = &field.value else {
+                continue;
+            };
+            for (name, id) in entries {
+                let (Value::Str(name), Value::Int(id) | Value::Enum(id)) = (name, id) else {
+                    continue;
+                };
+                by_id.push((*id, (*name).to_string()));
+            }
+        }
+        by_id.sort_by_key(|(id, _)| *id);
+        StatNames { by_id }
+    }
+
+    pub fn get(&self, id: i64) -> Option<&str> {
+        self.by_id
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map(|(_, name)| name.as_str())
+    }
+
+    /// The name without its `stat.` prefix, for reading in a line of text.
+    pub fn short(&self, id: i64) -> Option<&str> {
+        self.get(id)?.strip_prefix("stat.")
+    }
+}
+
 /// The install's shields, by tier, lowest first.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ShieldTable {
@@ -1086,6 +1127,11 @@ impl RatingTable {
 /// The five classes the install's own class records name are resolved by the
 /// caller; this module keeps the ids it is given.
 pub const DERIVED_MAPPING: &str = "modDerivedStatMappingList";
+/// The install's own stat names: `modStatData` holds a map of dotted name to
+/// stat id, 472 entries, such as `stat.rtg.accuracy` and
+/// `stat.cbt.melee.critical_chance`. Nothing here is guessed.
+pub const STAT_DATA: &str = "modStatData";
+pub const STAT_FQN_MAP: u64 = 0x4000_0005_4359_9a10;
 pub const DERIVED_MODIFIERS: &str = "modDerivedStatModifiersList";
 pub const DERIVED_MAP_TABLE: u64 = 0x4000_001c_efa0_4415;
 pub const DERIVED_MAP_TARGET: u64 = 0x4000_001c_efa0_4410;

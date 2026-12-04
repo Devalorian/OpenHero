@@ -1144,10 +1144,35 @@ level 80 a shield rating of 431 reads 2.6% against a 50% cap.
 The percentage is the one number in this slice that is not taken straight
 from the client. Its shape follows the emulator that reads the same two
 objects: `cap * (1 - (1 - 0.01/cap) ^ (rating / (level * coefficient)))`. The
-cap and the coefficient come from the install; the form does not, and no
-number has been checked against the live game yet. Open: the standard-damage
-key, accuracy and critical chance, which an enemy still takes from the one
-standard set, and that formula checked against one character sheet.
+cap and the coefficient come from the install; the form does not.
+
+The form is checked against the numbers the community publishes for level
+80. The install's caps match the published caps for every curve: 30% for
+accuracy, critical chance, alacrity and defence, 50% for shield chance and
+absorption, and 20% for the critical chance that Mastery adds. The install's
+alacrity curve, a 30% cap at a divisor of 3.20, reads 7.5% at 2,173 rating,
+which is the published pair to the decimal. One published pair disagrees:
+2,694 accuracy rating is quoted as 110%, and this curve reads 9.0% there, so
+the accuracy divisor is either not 3.20 in play or that figure carries a
+bonus. The divisors the community gave for level 70 (2.015 for alacrity,
+1.503 for critical chance, and so on) do not match this build's level-70
+rows, which run from 0.78 to 1.25, so they describe an older ruleset and
+cannot check this one.
+
+The install also names its own stats, in `modStatData`: 472 dotted names
+such as `stat.rtg.accuracy` (the accuracy rating) and
+`stat.cbt.melee.glance_chance` (melee shield chance, where the game's
+internal name for a shield is a glance). `known::StatNames` reads them, and
+the sheet's curves are now the install's: `Curves::from_derived` takes a
+class and a level, follows that class's row and falls back to the default
+row under class 0, from which most of the ratings hang. A stat the install
+feeds nowhere keeps the measured set's curve, and no rating feeds Surge in
+this build because 7.0 removed surge rating.
+
+Open: the standard-damage key, accuracy and critical chance, which an enemy
+still takes from the one standard set, the accuracy pair above, and gear
+ratings for the player, which the viewer does not have yet, so the sheet
+shows its bases.
 
 **A mission that advances.** `fmt_swtor::qst` reads a mission's title,
 level, flags, branches, steps and tasks. `swtor_world::quests` resolves each

@@ -57,6 +57,9 @@ pub struct Tables {
     /// The client's own rules for turning a rating into a stat, which is how
     /// the percentage stats get their numbers (`known::DerivedStats`).
     pub derived: known::DerivedStats,
+    /// The install's names for the stats those rules name
+    /// (`known::StatNames`, from `modStatData`).
+    pub names: known::StatNames,
 }
 
 /// One table, or nothing with the reason it was not read.
@@ -104,6 +107,13 @@ impl Tables {
             (Some(mapping), Some(modifiers)) => known::DerivedStats::from_fields(&mapping, &modifiers),
             _ => known::DerivedStats::default(),
         };
+        let names = match source.fields_by_name(known::STAT_DATA) {
+            Ok(fields) => known::StatNames::from_fields(&fields),
+            Err(error) => {
+                problems.push(format!("{}: {error}", known::STAT_DATA));
+                known::StatNames::default()
+            }
+        };
         (
             Tables {
                 damage,
@@ -111,6 +121,7 @@ impl Tables {
                 shield,
                 rating,
                 derived,
+                names,
             },
             problems,
         )
@@ -707,6 +718,27 @@ mod tests {
         }
     }
 
+    fn stat_name_fields() -> Fields {
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: known::STAT_FQN_MAP,
+                kind: 8,
+                value: Value::Map(vec![
+                    (
+                        Value::Str("stat.rtg.accuracy".to_string()),
+                        Value::Enum(154),
+                    ),
+                    (
+                        Value::Str("stat.cbt.melee.critical_chance".to_string()),
+                        Value::Enum(116),
+                    ),
+                ]),
+            }],
+        }
+    }
+
     /// One class, one rating and the two stats it feeds: Mastery to bonus
     /// damage by a plain factor, and a percentage stat by a capped rule.
     fn derived_mapping_fields() -> Fields {
@@ -824,6 +856,7 @@ mod tests {
             (known::RATING_TABLE.to_string(), rating_fields()),
             (known::DERIVED_MAPPING.to_string(), derived_mapping_fields()),
             (known::DERIVED_MODIFIERS.to_string(), derived_modifier_fields()),
+            (known::STAT_DATA.to_string(), stat_name_fields()),
         ]))
     }
 
@@ -916,22 +949,28 @@ mod tests {
         let high = tables.derived.value(2, 1, 100.0).expect("a percentage");
         assert!(low > 0.0 && low < 0.3, "{low}");
         assert!(high > low && high < 0.3, "{high}");
+        // The install's names, without their `stat.` prefix.
+        assert_eq!(tables.names.short(154), Some("rtg.accuracy"));
+        assert_eq!(tables.names.short(116), Some("cbt.melee.critical_chance"));
+        assert_eq!(tables.names.short(999), None);
     }
 
     #[test]
     fn a_missing_table_is_named_not_guessed() {
         let empty = Fixture(HashMap::new());
         let (tables, problems) = Tables::read(&empty);
-        assert_eq!(problems.len(), 6);
+        assert_eq!(problems.len(), 7);
         assert!(problems[0].contains(known::STANDARD_DAMAGE));
         assert!(problems[2].contains(known::SHIELD_TABLE));
         assert!(problems[3].contains(known::RATING_TABLE));
         assert!(problems[4].contains(known::DERIVED_MAPPING));
         assert!(problems[5].contains(known::DERIVED_MODIFIERS));
+        assert!(problems[6].contains(known::STAT_DATA));
         assert!(tables.keys().is_empty());
         assert!(tables.shield.tiers.is_empty());
         assert!(tables.rating.steps.is_empty());
         assert!(tables.derived.links.is_empty());
+        assert!(tables.names.by_id.is_empty());
     }
 
     #[test]

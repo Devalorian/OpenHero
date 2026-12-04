@@ -1457,8 +1457,13 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: b
     {
         let derived = &tables.derived;
         let name = |id: i64| {
-            fmt_swtor::gom::known::DerivedStats::stat_name(id)
+            tables
+                .names
+                .short(id)
                 .map(str::to_string)
+                .or_else(|| {
+                    fmt_swtor::gom::known::DerivedStats::stat_name(id).map(str::to_string)
+                })
                 .unwrap_or_else(|| format!("stat {id}"))
         };
         let sources: std::collections::BTreeSet<i64> =
@@ -1494,6 +1499,52 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: b
                 "derived ({}): not read",
                 fmt_swtor::gom::known::DERIVED_MAPPING
             ),
+        }
+        // The character sheet's curves and its percentages: the install's
+        // own caps and coefficients, for a class it names, with no gear on.
+        if let Some(class) = derived
+            .links
+            .iter()
+            .find(|link| link.source == 255)
+            .or_else(|| derived.links.first())
+            .map(|link| link.class)
+        {
+            let level = 80u8;
+            let curves = swtor_prep::stats::Curves::from_derived(derived, class, level);
+            let show = |curve: swtor_prep::stats::Curve| {
+                format!("{:.0}% at {:.2}", curve.cap * 100.0, curve.divisor)
+            };
+            println!(
+                "curves ({} + {}, level {level}, class {class:016x}): accuracy {}, crit {}, alacrity {}, defence {}, shield {}, absorb {} (cap: share, then the divisor the level's rating is divided by)",
+                fmt_swtor::gom::known::DERIVED_MAPPING,
+                fmt_swtor::gom::known::DERIVED_MODIFIERS,
+                show(curves.accuracy),
+                show(curves.crit),
+                show(curves.alacrity),
+                show(curves.defence),
+                show(curves.shield),
+                show(curves.absorb),
+            );
+            let alacrity = curves.percent(curves.alacrity, 2_173.0, level);
+            println!(
+                "the alacrity curve reads {alacrity:.1}% at 2,173 rating, against the 7.5% the community's level-80 notes give"
+            );
+            let sheet = swtor_prep::stats::sheet(
+                &swtor_prep::stats::Ratings {
+                    level,
+                    ..Default::default()
+                },
+                &curves,
+            );
+            println!(
+                "sheet (level {level}, no gear ratings): accuracy {:.1}%, crit {:.1}%, alacrity {:.1}%, defence {:.1}%, shield {:.1}%, absorb {:.1}%",
+                sheet.accuracy_percent,
+                sheet.crit_percent,
+                sheet.alacrity_percent,
+                sheet.defence_percent,
+                sheet.shield_percent,
+                sheet.absorb_percent,
+            );
         }
     }
     println!(
