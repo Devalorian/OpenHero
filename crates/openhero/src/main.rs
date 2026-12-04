@@ -1540,10 +1540,18 @@ fn ability_clips_and_fx(
     let mut out: Vec<(String, bool)> = vec![];
     let mut fx_use: Vec<swtor_world::fx::ResolvedFx> = Vec::new();
     let mut fx_hit: Vec<swtor_world::fx::ResolvedFx> = Vec::new();
-    let has_mid_range = ability
+    let scripts_lower: Vec<String> = ability
         .scripts
         .iter()
-        .any(|s| s.to_ascii_lowercase().contains("mid_range"));
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let has_mid_range = scripts_lower.iter().any(|s| s.contains("mid_range"));
+    let has_non_double = scripts_lower.iter().any(|s| !s.ends_with("_double"));
+    let has_double = scripts_lower.iter().any(|s| s.ends_with("_double"));
+    let has_real = scripts_lower.iter().any(|s| s.ends_with("_real"));
+    let has_charged = scripts_lower.iter().any(|s| !s.contains("no_charge"));
+    let is_double_weapon = weapon.to_ascii_lowercase().contains("double")
+        || weapon.to_ascii_lowercase().contains("2saber");
     for script in
         swtor_world::actions::plays(install, catalog, &ability.scripts, table, Some(weapon))
     {
@@ -1551,6 +1559,20 @@ fn ability_clips_and_fx(
         if has_mid_range
             && (s_lower.contains("long_range") || s_lower.contains("short_range"))
         {
+            continue;
+        }
+        if has_non_double && has_double {
+            if is_double_weapon && !s_lower.ends_with("_double") && s_lower.contains("cast") {
+                continue;
+            }
+            if !is_double_weapon && s_lower.ends_with("_double") {
+                continue;
+            }
+        }
+        if has_real && s_lower.ends_with("_burst") {
+            continue;
+        }
+        if has_charged && s_lower.contains("no_charge") {
             continue;
         }
         let mut script_clips: Vec<String> = Vec::new();
@@ -1583,6 +1605,12 @@ fn ability_clips_and_fx(
                 continue;
             };
             resolved.apply_params(&fx.params);
+            let map_who = |w: fmt_swtor::gom::epp::Who| match w {
+                fmt_swtor::gom::epp::Who::Caster => swtor_world::fx::AttachTarget::Caster,
+                fmt_swtor::gom::epp::Who::Target => swtor_world::fx::AttachTarget::Target,
+            };
+            resolved.caster_override = fx.fx_caster.map(map_who);
+            resolved.target_override = fx.fx_target.map(map_who);
             let trigger_delays = match fx.trigger {
                 Some(t) if t != 0 && !on_hit => clip_trigger_times(install, &script_clips, t),
                 _ => Vec::new(),
@@ -1590,6 +1618,8 @@ fn ability_clips_and_fx(
             if trigger_delays.is_empty() {
                 if !bucket.iter().any(|r| {
                     r.name.eq_ignore_ascii_case(&resolved.name)
+                        && r.caster_override == resolved.caster_override
+                        && r.target_override == resolved.target_override
                         && (r.instance_start_delay - resolved.instance_start_delay).abs() < 0.02
                 }) {
                     bucket.push(resolved);
@@ -1600,6 +1630,8 @@ fn ability_clips_and_fx(
                     timed.instance_start_delay += delay;
                     if !bucket.iter().any(|r| {
                         r.name.eq_ignore_ascii_case(&timed.name)
+                            && r.caster_override == timed.caster_override
+                            && r.target_override == timed.target_override
                             && (r.instance_start_delay - timed.instance_start_delay).abs() < 0.02
                     }) {
                         bucket.push(timed);

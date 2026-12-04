@@ -284,6 +284,30 @@ pub struct ResolvedArc {
     pub rotate_with_arc: bool,
 }
 
+/// Resolved material slot for a 3D `.gr2` effect model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedModelMaterial {
+    pub material_name: String,
+    pub diffuse_texture: Option<String>,
+    pub mask_texture: Option<String>,
+    pub tint: [f32; 4],
+    pub uv_scroll: [f32; 2],
+    pub blend: ModelBlend,
+}
+
+impl Default for ResolvedModelMaterial {
+    fn default() -> Self {
+        Self {
+            material_name: String::new(),
+            diffuse_texture: None,
+            mask_texture: None,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            uv_scroll: [0.0, 0.0],
+            blend: ModelBlend::Additive,
+        }
+    }
+}
+
 /// A resolved 3D `.gr2` effect model from `_fxModelList` or a `GRANNY` `.prt`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedModel {
@@ -295,6 +319,8 @@ pub struct ResolvedModel {
     pub tint: [f32; 4],
     pub uv_scroll: [f32; 2],
     pub blend: ModelBlend,
+    /// Per-material-slot resolved materials matching `gr2::Model::materials`.
+    pub materials: Vec<ResolvedModelMaterial>,
     pub attach_target: AttachTarget,
     pub attach_bone: String,
     pub attach_to_node: Option<String>,
@@ -314,6 +340,20 @@ pub struct ResolvedModel {
     pub color: Option<Curve<[f32; 4]>>,
     pub transformer: Option<ResolvedTransformer>,
     pub arc: Option<ResolvedArc>,
+}
+
+/// A resolved second decal layer (`_layer1`) on a projector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedProjectorLayer {
+    pub texture: Option<String>,
+    pub hue_ramp: Option<Curve<[f32; 4]>>,
+    pub animated_scale: Option<Curve<[f32; 3]>>,
+    pub color: Curve<[f32; 4]>,
+    pub additive: bool,
+    pub u_scroll: f32,
+    pub v_scroll: f32,
+    pub u_tile: f32,
+    pub v_tile: f32,
 }
 
 /// A resolved surface/ground decal projector from `_fxProjectorList`.
@@ -349,6 +389,7 @@ pub struct ResolvedProjector {
     pub v_tile: f32,
     pub project_on_world: bool,
     pub transformer: Option<ResolvedTransformer>,
+    pub layer1: Option<ResolvedProjectorLayer>,
 }
 
 /// A resolved temporary point light from `_fxLightList`.
@@ -402,6 +443,10 @@ pub struct ResolvedFx {
     /// Extra delay before the whole effect starts (from `epp` `@fxStartDelay`
     /// or a clip's `anim_library.mph` event timestamp).
     pub instance_start_delay: f32,
+    /// Optional `epp` role override for the `.fxspec`'s `CASTER` slot (`Enum(26)`).
+    pub caster_override: Option<AttachTarget>,
+    /// Optional `epp` role override for the `.fxspec`'s `TARGET` slot (`Enum(27)`).
+    pub target_override: Option<AttachTarget>,
     pub groups: Vec<ResolvedGroup>,
     pub dummies: Vec<ResolvedDummy>,
     pub emitters: Vec<ResolvedEmitter>,
@@ -534,7 +579,7 @@ where
 /// Convenience wrapper over [`tor_vfs::Install`].
 pub fn resolve(install: &tor_vfs::Install, fx_name: &str, on_hit: bool) -> Option<ResolvedFx> {
     let base = fx_name.rsplit('/').next().unwrap_or(fx_name);
-    if base.starts_with("audio_") || base.chars().all(|c| c.is_ascii_digit()) {
+    if base.starts_with("audio_") {
         return None;
     }
     let default_target = if on_hit {
@@ -746,26 +791,6 @@ fn find_transformer<'a>(
     Some(resolve_transformer(tr))
 }
 
-struct ModelMaterialInfo {
-    diffuse_texture: Option<String>,
-    mask_texture: Option<String>,
-    tint: [f32; 4],
-    uv_scroll: [f32; 2],
-    blend: ModelBlend,
-}
-
-impl Default for ModelMaterialInfo {
-    fn default() -> Self {
-        Self {
-            diffuse_texture: None,
-            mask_texture: None,
-            tint: [1.0, 1.0, 1.0, 1.0],
-            uv_scroll: [0.0, 0.0],
-            blend: ModelBlend::Additive,
-        }
-    }
-}
-
 fn mat_tex_path(raw: &str) -> String {
     let full = fmt_swtor::mat::full_path(raw);
     if full.starts_with('/') {
@@ -775,16 +800,17 @@ fn mat_tex_path(raw: &str) -> String {
     }
 }
 
-fn model_material_info<F>(gr2_path: &str, read_file: &mut F) -> ModelMaterialInfo
+fn model_materials_info<F>(gr2_path: &str, read_file: &mut F) -> Vec<ResolvedModelMaterial>
 where
     F: FnMut(&str) -> Option<Vec<u8>>,
 {
     let Some(bytes) = read_file(gr2_path) else {
-        return ModelMaterialInfo::default();
+        return Vec::new();
     };
     let Ok(model) = fmt_swtor::gr2::read(&bytes) else {
-        return ModelMaterialInfo::default();
+        return Vec::new();
     };
+    let mut out = Vec::with_capacity(model.materials.len());
     for mat_name in &model.materials {
         let mat_path = format!(
             "/resources/art/shaders/materials/{}.mat",
@@ -821,18 +847,22 @@ where
                 .anim_uv()
                 .map(|a| (a.tint, a.scroll))
                 .unwrap_or(([1.0, 1.0, 1.0, 1.0], [0.0, 0.0]));
-            if tex.is_some() {
-                return ModelMaterialInfo {
-                    diffuse_texture: tex,
-                    mask_texture: mask,
-                    tint,
-                    uv_scroll,
-                    blend,
-                };
-            }
+            out.push(ResolvedModelMaterial {
+                material_name: mat_name.trim().to_string(),
+                diffuse_texture: tex,
+                mask_texture: mask,
+                tint,
+                uv_scroll,
+                blend,
+            });
+        } else {
+            out.push(ResolvedModelMaterial {
+                material_name: mat_name.trim().to_string(),
+                ..Default::default()
+            });
         }
     }
-    ModelMaterialInfo::default()
+    out
 }
 
 fn read_prt<F>(path: &str, read_file: &mut F) -> Option<FxSpec>
@@ -1143,7 +1173,12 @@ where
                 let s3 = prop(particle, ".Scale3D")
                     .and_then(fxspec::parse_vec3)
                     .unwrap_or([1.0; 3]);
-                let mat_info = model_material_info(&norm, read_file);
+                let materials = model_materials_info(&norm, read_file);
+                let primary = materials
+                    .iter()
+                    .find(|mm| mm.diffuse_texture.is_some())
+                    .cloned()
+                    .unwrap_or_default();
                 let transformer =
                     find_transformer(&e.name, &e.attach_to, &anchors, &transformers_by_asset);
                 let arc = arcs_by_asset.get(e.name.as_str()).map(|a| ResolvedArc {
@@ -1161,11 +1196,12 @@ where
                     name: e.name.clone(),
                     owner_name: e.owner_name.clone(),
                     resource: norm,
-                    diffuse_texture: mat_info.diffuse_texture,
-                    mask_texture: mat_info.mask_texture,
-                    tint: mat_info.tint,
-                    uv_scroll: mat_info.uv_scroll,
-                    blend: mat_info.blend,
+                    diffuse_texture: primary.diffuse_texture,
+                    mask_texture: primary.mask_texture,
+                    tint: primary.tint,
+                    uv_scroll: primary.uv_scroll,
+                    blend: primary.blend,
+                    materials,
                     attach_target,
                     attach_bone,
                     attach_to_node,
@@ -1474,7 +1510,12 @@ where
         } else {
             0.8
         };
-        let mat_info = model_material_info(&resource, read_file);
+        let materials = model_materials_info(&resource, read_file);
+        let primary = materials
+            .iter()
+            .find(|mm| mm.diffuse_texture.is_some())
+            .cloned()
+            .unwrap_or_default();
         let transformer =
             find_transformer(&m.name, &m.attach_to, &anchors, &transformers_by_asset);
         let arc = arcs_by_asset.get(m.name.as_str()).map(|a| ResolvedArc {
@@ -1492,11 +1533,12 @@ where
             name: m.name.clone(),
             owner_name: m.owner_name.clone(),
             resource,
-            diffuse_texture: mat_info.diffuse_texture,
-            mask_texture: mat_info.mask_texture,
-            tint: mat_info.tint,
-            uv_scroll: mat_info.uv_scroll,
-            blend: mat_info.blend,
+            diffuse_texture: primary.diffuse_texture,
+            mask_texture: primary.mask_texture,
+            tint: primary.tint,
+            uv_scroll: primary.uv_scroll,
+            blend: primary.blend,
+            materials,
             attach_target,
             attach_bone,
             attach_to_node: internal_attach_node(&m.attach_to),
@@ -1587,6 +1629,27 @@ where
             v_tile: p.v_tile_rate.max(0.01),
             project_on_world: p.project_on_objects || p.project_on_heightmaps,
             transformer,
+            layer1: p.layer1.as_ref().map(|l1| {
+                let tex1 = fxspec::normalize_fx_path(&l1.texture, "/resources/art/fx/texture");
+                let col1 = l1.color.clone().unwrap_or(Curve {
+                    keys: vec![Keyframe {
+                        t: 0.0,
+                        value: [1.0, 1.0, 1.0, 1.0],
+                        interp: Interp::Linear,
+                    }],
+                });
+                ResolvedProjectorLayer {
+                    texture: tex1,
+                    hue_ramp: l1.hue_ramp.clone(),
+                    animated_scale: l1.animated_scale.clone(),
+                    color: col1,
+                    additive: l1.additive,
+                    u_scroll: l1.u_scroll_rate,
+                    v_scroll: l1.v_scroll_rate,
+                    u_tile: l1.u_tile_rate.max(0.01),
+                    v_tile: l1.v_tile_rate.max(0.01),
+                }
+            }),
         });
     }
 

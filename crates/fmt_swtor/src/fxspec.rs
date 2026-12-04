@@ -544,6 +544,21 @@ pub struct FxModel {
     pub color: Option<Curve<[f32; 4]>>,
 }
 
+/// Second decal layer (`_layer1`) on a projector in `_fxProjectorList`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxProjectorLayer {
+    pub texture: String,
+    pub animated_scale: Option<Curve<[f32; 3]>>,
+    pub color: Option<Curve<[f32; 4]>>,
+    pub hue_ramp: Option<Curve<[f32; 4]>>,
+    pub use_hueing: bool,
+    pub additive: bool,
+    pub u_scroll_rate: f32,
+    pub v_scroll_rate: f32,
+    pub u_tile_rate: f32,
+    pub v_tile_rate: f32,
+}
+
 /// A projected decal entry in `_fxProjectorList` inside an `_FxSpec` XML file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxProjector {
@@ -576,6 +591,7 @@ pub struct FxProjector {
     pub v_tile_rate: f32,
     pub project_on_objects: bool,
     pub project_on_heightmaps: bool,
+    pub layer1: Option<FxProjectorLayer>,
 }
 
 /// An animation transformer in `_fxTransformerList`.
@@ -902,6 +918,54 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         project_on_heightmaps: m
                             .get("_fxProjectOnHeightmaps")
                             .is_none_or(|s| s.eq_ignore_ascii_case("true")),
+                        layer1: m
+                            .get("_fxProjectionTexture_layer1")
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(|tex1| {
+                                let use_hue1 = m
+                                    .get("_fxProjectorUseHueing_layer1")
+                                    .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+                                let additive1 = m
+                                    .get("_fxBlendMode_layer1")
+                                    .is_some_and(|s| {
+                                        s.eq_ignore_ascii_case("ADD")
+                                            || s.eq_ignore_ascii_case("ADDITIVE")
+                                    });
+                                FxProjectorLayer {
+                                    texture: tex1.to_string(),
+                                    animated_scale: m
+                                        .get("_fxAnimatedScale_layer1")
+                                        .and_then(|s| parse_vec3_curve(s)),
+                                    color: m
+                                        .get("_fxProjectionColor_layer1")
+                                        .and_then(|s| parse_color_curve(s)),
+                                    hue_ramp: if use_hue1 {
+                                        m.get("_fxProjectorHueRamp_layer1")
+                                            .and_then(|s| parse_color_curve(s))
+                                    } else {
+                                        None
+                                    },
+                                    use_hueing: use_hue1,
+                                    additive: additive1,
+                                    u_scroll_rate: m
+                                        .get("_fxUScrollRate_layer1")
+                                        .and_then(|s| s.parse::<f32>().ok())
+                                        .unwrap_or(0.0),
+                                    v_scroll_rate: m
+                                        .get("_fxVScrollRate_layer1")
+                                        .and_then(|s| s.parse::<f32>().ok())
+                                        .unwrap_or(0.0),
+                                    u_tile_rate: m
+                                        .get("_fxUTileRate_layer1")
+                                        .and_then(|s| s.parse::<f32>().ok())
+                                        .unwrap_or(1.0),
+                                    v_tile_rate: m
+                                        .get("_fxVTileRate_layer1")
+                                        .and_then(|s| s.parse::<f32>().ok())
+                                        .unwrap_or(1.0),
+                                }
+                            }),
                     });
                 }
             }

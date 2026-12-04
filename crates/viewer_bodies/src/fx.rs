@@ -135,7 +135,7 @@ pub struct FxCue {
 #[derive(Resource, Default)]
 pub struct FxTextureCache {
     by_key: HashMap<(String, u64), Option<Handle<Image>>>,
-    models: HashMap<String, Option<Vec<Handle<Mesh>>>>,
+    models: HashMap<String, Option<Vec<(String, Handle<Mesh>)>>>,
     quad: Option<Handle<Mesh>>,
 }
 
@@ -295,7 +295,7 @@ impl FxTextureCache {
         path: &str,
         install: Option<&SharedInstall>,
         meshes: &mut Assets<Mesh>,
-    ) -> Option<Vec<Handle<Mesh>>> {
+    ) -> Option<Vec<(String, Handle<Mesh>)>> {
         if let Some(cached) = self.models.get(path) {
             return cached.clone();
         }
@@ -306,7 +306,7 @@ impl FxTextureCache {
             .map(|model| {
                 viewer::model::meshes(&model)
                     .into_iter()
-                    .map(|(_, m)| meshes.add(m))
+                    .map(|(mat_name, m)| (mat_name, meshes.add(m)))
                     .collect::<Vec<_>>()
             })
             .filter(|v| !v.is_empty());
@@ -453,6 +453,8 @@ struct ActiveFader {
 #[derive(Component)]
 pub struct FxInstance {
     spec: Arc<ResolvedFx>,
+    /// Original ability caster for channel cancellation matching.
+    owner_caster: EntityId,
     caster: EntityId,
     target: Option<EntityId>,
     ability: AbilityId,
@@ -464,6 +466,7 @@ pub struct FxInstance {
     tick_accum: f32,
     start_delay: f32,
     started: bool,
+    stopping: bool,
     max_age: f32,
     nodes: HashMap<String, Entity>,
     node_world: HashMap<String, (Vec3, Quat)>,
@@ -471,6 +474,7 @@ pub struct FxInstance {
     fired: HashSet<String>,
     events: Vec<FxEvent>,
     group_timeouts: Vec<(String, f32)>,
+    node_timeouts: Vec<(String, f32)>,
     pending: Vec<PendingAction>,
     movers: Vec<ActiveMover>,
     transformers: Vec<ActiveTransformer>,
@@ -643,18 +647,56 @@ fn bone_candidates(bone: &str) -> Vec<&str> {
         if lower.starts_with("fx_saber_02") || lower.starts_with("fx_saber02") {
             out.push("LeftWeapon");
             out.push("RightWeapon");
-        } else if lower.starts_with("fx_saber") || lower == "fx_muzzle" {
+        } else if lower.starts_with("fx_saber")
+            || lower.starts_with("fx_muzzle")
+            || lower.starts_with("fx_scope")
+        {
             out.push("RightWeapon");
         } else if lower.contains("right")
-            && (lower.contains("finger") || lower.contains("thumb") || lower.contains("hand"))
+            && (lower.contains("finger")
+                || lower.contains("thumb")
+                || lower.contains("hand")
+                || lower.contains("wrist")
+                || lower.contains("forearm"))
         {
             out.push("vfx_hand_right");
             out.push("RightWeapon");
         } else if lower.contains("left")
-            && (lower.contains("finger") || lower.contains("thumb") || lower.contains("hand"))
+            && (lower.contains("finger")
+                || lower.contains("thumb")
+                || lower.contains("hand")
+                || lower.contains("wrist")
+                || lower.contains("forearm"))
         {
             out.push("vfx_hand_left");
             out.push("LeftWeapon");
+        } else if lower.contains("right") && (lower.contains("thruster") || lower.contains("heel"))
+        {
+            out.push("vfx_jetpack_heel_right");
+            out.push("vfx_jetpack_back");
+            out.push("vfx_foot_right");
+            out.push("Chest");
+        } else if lower.contains("left") && (lower.contains("thruster") || lower.contains("heel")) {
+            out.push("vfx_jetpack_heel_left");
+            out.push("vfx_jetpack_back");
+            out.push("vfx_foot_left");
+            out.push("Chest");
+        } else if lower.contains("thruster")
+            || lower.contains("jetpack")
+            || lower.starts_with("engine_")
+        {
+            out.push("vfx_jetpack_back");
+            out.push("Chest");
+        } else if lower.contains("right")
+            && (lower.contains("foot") || lower.contains("toe") || lower.contains("ankle"))
+        {
+            out.push("vfx_foot_right");
+            out.push("vfx_knee_right");
+        } else if lower.contains("left")
+            && (lower.contains("foot") || lower.contains("toe") || lower.contains("ankle"))
+        {
+            out.push("vfx_foot_left");
+            out.push("vfx_knee_left");
         } else if lower == "rightelbow" {
             out.push("vfx_elbow_right");
         } else if lower == "leftelbow" {
@@ -679,9 +721,19 @@ fn bone_candidates(bone: &str) -> Vec<&str> {
         } else if lower == "vfx_aim01" {
             out.push("vfx_chest");
             out.push("Chest");
-        } else if lower == "head" || lower == "vfx_head" {
+        } else if lower == "head"
+            || lower == "vfx_head"
+            || lower == "neck"
+            || lower == "vfx_neck"
+            || lower.starts_with("fc_eye")
+        {
             out.push("vfx_head");
             out.push("Head");
+            out.push("vfx_neck");
+        } else if lower == "bip01" || lower == "pelvis" || lower == "root" || lower == "fxroot" {
+            out.push("Pelvis");
+            out.push("Bip01");
+            out.push("Root");
         }
     }
     out
@@ -716,7 +768,8 @@ fn find_attach(
         return Some((root_pos, None, body_entity, body_rot));
     }
     if let Some(skinned) = skinned {
-        if bone.eq_ignore_ascii_case("fx_muzzle")
+        let bone_lower = bone.to_ascii_lowercase();
+        if (bone_lower.starts_with("fx_muzzle") || bone_lower.starts_with("fx_scope"))
             && let Some(muzzle) = skinned.muzzle
             && let Ok(xf) = places.get(muzzle)
         {
@@ -865,7 +918,7 @@ pub fn spawn_fx(
     if !stops.0.is_empty() {
         for (caster, ability) in stops.0.drain(..) {
             for (ent, mut inst) in &mut instances {
-                if inst.caster == caster
+                if inst.owner_caster == caster
                     && inst.channel.is_some()
                     && ability.is_none_or(|a| a == inst.ability)
                 {
@@ -954,10 +1007,20 @@ pub fn spawn_fx(
                     initial_events.push(FxEvent::Started(spec.master_name.clone()));
                 }
             }
+            let fx_caster = match spec.caster_override {
+                Some(AttachTarget::Target) => cue.target.unwrap_or(cue.caster),
+                _ => cue.caster,
+            };
+            let fx_target = match spec.target_override {
+                Some(AttachTarget::Caster) => Some(cue.caster),
+                Some(AttachTarget::Target) => cue.target,
+                None => cue.target,
+            };
             commands.spawn(FxInstance {
                 spec,
-                caster: cue.caster,
-                target: cue.target,
+                owner_caster: cue.caster,
+                caster: fx_caster,
+                target: fx_target,
                 ability: cue.ability,
                 on_hit: cue.on_hit,
                 channel: cancellable_channel,
@@ -967,6 +1030,7 @@ pub fn spawn_fx(
                 tick_accum: 0.0,
                 start_delay,
                 started,
+                stopping: false,
                 max_age,
                 nodes: HashMap::new(),
                 node_world: HashMap::new(),
@@ -974,6 +1038,7 @@ pub fn spawn_fx(
                 fired: HashSet::new(),
                 events: initial_events,
                 group_timeouts: Vec::new(),
+                node_timeouts: Vec::new(),
                 pending: Vec::new(),
                 movers: Vec::new(),
                 transformers: Vec::new(),
@@ -984,6 +1049,38 @@ pub fn spawn_fx(
             });
         }
     }
+}
+
+fn is_stop_or_timeout(t: FxTrigger) -> bool {
+    matches!(t, FxTrigger::OnFxStop | FxTrigger::OnFxTimeout)
+}
+
+fn has_unfired_stop_or_timeout(spec: &ResolvedFx, fired: &HashSet<String>) -> bool {
+    spec.groups
+        .iter()
+        .enumerate()
+        .any(|(i, g)| is_stop_or_timeout(g.when_to_start) && !fired.contains(&format!("grp:{i}")))
+        || spec.dummies.iter().enumerate().any(|(i, d)| {
+            is_stop_or_timeout(d.when_to_start) && !fired.contains(&format!("dum:{i}"))
+        })
+        || spec.models.iter().enumerate().any(|(i, m)| {
+            is_stop_or_timeout(m.when_to_start) && !fired.contains(&format!("mod:{i}"))
+        })
+        || spec.emitters.iter().enumerate().any(|(i, e)| {
+            is_stop_or_timeout(e.when_to_start) && !fired.contains(&format!("em:{i}"))
+        })
+        || spec.projectors.iter().enumerate().any(|(i, p)| {
+            is_stop_or_timeout(p.when_to_start) && !fired.contains(&format!("proj:{i}"))
+        })
+        || spec.lights.iter().enumerate().any(|(i, l)| {
+            is_stop_or_timeout(l.when_to_start) && !fired.contains(&format!("lgt:{i}"))
+        })
+        || spec.lightning.iter().enumerate().any(|(i, ln)| {
+            is_stop_or_timeout(ln.when_to_start) && !fired.contains(&format!("ln:{i}"))
+        })
+        || spec.sub_spawners.iter().enumerate().any(|(i, s)| {
+            is_stop_or_timeout(s.when_to_start) && !fired.contains(&format!("sub:{i}"))
+        })
 }
 
 /// Steps all active [`FxInstance`] node graphs (events, dummies, movers,
@@ -1024,11 +1121,19 @@ pub fn step_fx_instances(
             }
         }
         if inst.age >= inst.max_age {
-            for e in inst.owned.drain(..) {
-                commands.entity(e).try_despawn();
+            if !inst.stopping && has_unfired_stop_or_timeout(&inst.spec, &inst.fired) {
+                inst.stopping = true;
+                let master = inst.spec.master_name.clone();
+                inst.events.push(FxEvent::TimedOut(master.clone()));
+                inst.events.push(FxEvent::Stopped(master));
+                inst.max_age = inst.age + 1.5;
+            } else {
+                for e in inst.owned.drain(..) {
+                    commands.entity(e).try_despawn();
+                }
+                commands.entity(inst_entity).try_despawn();
+                continue;
             }
-            commands.entity(inst_entity).try_despawn();
-            continue;
         }
 
         // Emit periodic `ONFXTICK` events for multi-tick storm / AoE graphs.
@@ -1051,7 +1156,24 @@ pub fn step_fx_instances(
             }
         });
         for g in timed_out {
-            inst.events.push(FxEvent::TimedOut(g));
+            inst.events.push(FxEvent::TimedOut(g.clone()));
+            inst.events.push(FxEvent::Stopped(g));
+        }
+
+        // Check timed node expirations so chained `ONFXSTOP` / `ONFXTIMEOUT`
+        // listeners fire when a model, projector, light, beam, or emitter ends.
+        let mut nodes_ended = Vec::new();
+        inst.node_timeouts.retain(|(nname, end_t)| {
+            if now >= *end_t {
+                nodes_ended.push(nname.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for n in nodes_ended {
+            inst.events.push(FxEvent::TimedOut(n.clone()));
+            inst.events.push(FxEvent::Stopped(n));
         }
 
         // Advance projectile movers (`_fxSpeed > 0`).
@@ -1623,6 +1745,10 @@ pub fn step_fx_instances(
                             &bodies,
                             &places,
                         );
+                        let m = &spec.models[i];
+                        if !m.name.is_empty() && m.duration > 0.0 {
+                            inst.node_timeouts.push((m.name.clone(), now + m.duration));
+                        }
                     }
                     ActionKind::StartEmitter(i) => {
                         spawn_emitter_node(
@@ -1640,6 +1766,10 @@ pub fn step_fx_instances(
                             &children,
                             &blades,
                         );
+                        let e = &spec.emitters[i];
+                        if !e.name.is_empty() && e.lifespan > 0.0 {
+                            inst.node_timeouts.push((e.name.clone(), now + e.lifespan));
+                        }
                     }
                     ActionKind::StartSubFxSpawner(i) => {
                         spawn_sub_fx_spawner(
@@ -1663,6 +1793,10 @@ pub fn step_fx_instances(
                             &bodies,
                             &places,
                         );
+                        let p = &spec.projectors[i];
+                        if !p.name.is_empty() && p.duration > 0.0 {
+                            inst.node_timeouts.push((p.name.clone(), now + p.duration));
+                        }
                     }
                     ActionKind::StartLight(i) => {
                         spawn_light_node(
@@ -1672,6 +1806,10 @@ pub fn step_fx_instances(
                             &bodies,
                             &places,
                         );
+                        let l = &spec.lights[i];
+                        if !l.name.is_empty() && l.duration > 0.0 {
+                            inst.node_timeouts.push((l.name.clone(), now + l.duration));
+                        }
                     }
                     ActionKind::StartLightning(i) => {
                         spawn_lightning_node(
@@ -1686,6 +1824,10 @@ pub fn step_fx_instances(
                             &bodies,
                             &places,
                         );
+                        let ln = &spec.lightning[i];
+                        if !ln.name.is_empty() && ln.duration > 0.0 {
+                            inst.node_timeouts.push((ln.name.clone(), now + ln.duration));
+                        }
                     }
                     ActionKind::StartTransformer(i) => {
                         let tr = spec.transformers[i].clone();
@@ -2065,54 +2207,82 @@ fn spawn_model_node(
     let Some(mesh_list) = cache.model_meshes(&m.resource, install, meshes) else {
         return;
     };
-    let tex = cache.texture_masked(
-        m.diffuse_texture.as_deref(),
-        m.mask_texture.as_deref(),
-        install,
-        images,
-    );
-    if tex.is_none() && m.blend != ModelBlend::Opaque {
-        return;
-    }
-
     let c0 = m
         .color
         .as_ref()
         .map(|c| c.sample(0.0))
         .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-    let (alpha_mode, unlit, is_opaque, additive) = match m.blend {
-        ModelBlend::Opaque => (AlphaMode::Opaque, false, true, false),
-        ModelBlend::AlphaBlend => (AlphaMode::Blend, true, false, false),
-        ModelBlend::Additive => (AlphaMode::Add, true, false, true),
+
+    let mut build_mat = |diffuse: Option<&str>,
+                         mask: Option<&str>,
+                         tint: [f32; 4],
+                         blend: ModelBlend|
+     -> Option<(Handle<StandardMaterial>, bool, bool)> {
+        let tex = cache.texture_masked(diffuse, mask, install, images);
+        if tex.is_none() && blend != ModelBlend::Opaque {
+            return None;
+        }
+        let (alpha_mode, unlit, is_opaque, additive) = match blend {
+            ModelBlend::Opaque => (AlphaMode::Opaque, false, true, false),
+            ModelBlend::AlphaBlend => (AlphaMode::Blend, true, false, false),
+            ModelBlend::Additive => (AlphaMode::Add, true, false, true),
+        };
+        let handle = materials.add(StandardMaterial {
+            base_color: Color::srgba(
+                c0[0] * tint[0],
+                c0[1] * tint[1],
+                c0[2] * tint[2],
+                c0[3] * tint[3],
+            ),
+            base_color_texture: tex,
+            emissive: LinearRgba::BLACK,
+            unlit,
+            alpha_mode,
+            cull_mode: if is_opaque {
+                Some(bevy::render::render_resource::Face::Back)
+            } else {
+                None
+            },
+            ..default()
+        });
+        Some((handle, is_opaque, additive))
     };
-    let has_tex = tex.is_some();
-    let mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(
-            c0[0] * m.tint[0],
-            c0[1] * m.tint[1],
-            c0[2] * m.tint[2],
-            c0[3] * m.tint[3],
-        ),
-        base_color_texture: tex,
-        emissive: LinearRgba::BLACK,
-        unlit,
-        alpha_mode,
-        cull_mode: if is_opaque {
-            Some(bevy::render::render_resource::Face::Back)
-        } else {
-            None
-        },
-        ..default()
-    });
+
+    let Some((primary_mat, primary_opaque, primary_additive)) = build_mat(
+        m.diffuse_texture.as_deref(),
+        m.mask_texture.as_deref(),
+        m.tint,
+        m.blend,
+    ) else {
+        return;
+    };
+
+    let slot_mats: Vec<(
+        String,
+        Option<(Handle<StandardMaterial>, [f32; 4], [f32; 2], bool, bool)>,
+    )> = m
+        .materials
+        .iter()
+        .map(|slot| {
+            let built = build_mat(
+                slot.diffuse_texture.as_deref(),
+                slot.mask_texture.as_deref(),
+                slot.tint,
+                slot.blend,
+            )
+            .map(|(h, op, add)| (h, slot.tint, slot.uv_scroll, op, add));
+            (slot.material_name.to_ascii_lowercase(), built)
+        })
+        .collect();
 
     if fx_log_enabled() {
         println!(
-            "fx[{}] model '{}' res={} parent={:?} tex={} blend={:?} pos={:?} scale={:?}",
+            "fx[{}] model '{}' res={} parent={:?} slots={} blend={:?} pos={:?} scale={:?}",
             inst.spec.name,
             m.name,
             m.resource,
             m.attach_to_node,
-            has_tex,
+            slot_mats.len(),
             m.blend,
             tf.translation,
             tf.scale
@@ -2136,31 +2306,60 @@ fn spawn_model_node(
                 v_scroll: m.uv_scroll[1],
                 u_tile: 1.0,
                 v_tile: 1.0,
-                is_opaque,
-                additive,
-                material: mat.clone(),
+                is_opaque: primary_opaque,
+                additive: primary_additive,
+                material: primary_mat.clone(),
             },
         ))
         .id();
     if let Some(parent) = parent_ent {
         commands.entity(parent).add_child(root);
     }
-    for mesh in mesh_list {
-        let child = commands
-            .spawn((
-                Mesh3d(mesh),
-                MeshMaterial3d(mat.clone()),
-                Transform::IDENTITY,
-                NotShadowCaster,
-            ))
-            .id();
+    let mut animated_extra_slots: HashSet<String> = HashSet::new();
+    for (mat_name, mesh) in mesh_list {
+        let mat_key = mat_name.trim().to_ascii_lowercase();
+        let chosen = slot_mats
+            .iter()
+            .find(|(k, _)| *k == mat_key)
+            .and_then(|(_, s)| s.as_ref());
+        let child_mat = chosen
+            .map(|(h, _, _, _, _)| h.clone())
+            .unwrap_or_else(|| primary_mat.clone());
+        let mut child_cmd = commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(child_mat.clone()),
+            Transform::IDENTITY,
+            NotShadowCaster,
+        ));
+        if let Some((_, tint, uv_scroll, is_opaque, additive)) = chosen
+            && animated_extra_slots.insert(mat_key)
+        {
+            child_cmd.insert(FxTimedMesh {
+                age: 0.0,
+                delay: 0.0,
+                duration: m.duration,
+                base_scale: Vec3::ONE,
+                animated_scale: None,
+                fade_out: None,
+                color: m.color.clone(),
+                tint: *tint,
+                u_scroll: uv_scroll[0],
+                v_scroll: uv_scroll[1],
+                u_tile: 1.0,
+                v_tile: 1.0,
+                is_opaque: *is_opaque,
+                additive: *additive,
+                material: child_mat,
+            });
+        }
+        let child = child_cmd.id();
         commands.entity(root).add_child(child);
     }
     inst.owned.push(root);
     if !m.name.is_empty() {
         let key = m.name.to_ascii_lowercase();
         inst.nodes.insert(key.clone(), root);
-        inst.node_materials.insert(key, mat);
+        inst.node_materials.insert(key, primary_mat);
     }
 }
 
@@ -2453,6 +2652,7 @@ fn spawn_sub_fx_instance(
     }
     commands.spawn(FxInstance {
         spec: sub_fx,
+        owner_caster: caster,
         caster,
         target,
         ability,
@@ -2464,6 +2664,7 @@ fn spawn_sub_fx_instance(
         tick_accum: 0.0,
         start_delay: 0.0,
         started: true,
+        stopping: false,
         max_age: run_time,
         nodes: HashMap::new(),
         node_world: HashMap::new(),
@@ -2471,6 +2672,7 @@ fn spawn_sub_fx_instance(
         fired: HashSet::new(),
         events: initial_events,
         group_timeouts: Vec::new(),
+        node_timeouts: Vec::new(),
         pending: Vec::new(),
         movers: Vec::new(),
         transformers: Vec::new(),
@@ -2725,6 +2927,59 @@ fn spawn_projector_node(
     inst.owned.push(ent);
     if !p.name.is_empty() {
         inst.nodes.insert(p.name.to_ascii_lowercase(), ent);
+    }
+    if let Some(l1) = &p.layer1
+        && !l1.texture.as_deref().is_some_and(|t| {
+            let lower = t.to_ascii_lowercase();
+            lower.ends_with("solidwhite_wrap.dds") || lower.ends_with("/white.dds")
+        })
+        && let Some(tex1) =
+            cache.texture_opt(l1.texture.as_deref(), l1.hue_ramp.as_ref(), install, images)
+    {
+        let lc0 = l1.color.sample(0.0);
+        let mat1 = materials.add(StandardMaterial {
+            base_color: Color::srgba(lc0[0], lc0[1], lc0[2], lc0[3]),
+            base_color_texture: Some(tex1),
+            emissive: LinearRgba::BLACK,
+            unlit: true,
+            alpha_mode: if l1.additive {
+                AlphaMode::Add
+            } else {
+                AlphaMode::Blend
+            },
+            cull_mode: None,
+            ..default()
+        });
+        let ent1 = commands
+            .spawn((
+                Mesh3d(quad.clone()),
+                MeshMaterial3d(mat1.clone()),
+                Transform::from_translation(base_pos + Vec3::Y * 0.006)
+                    .with_rotation(base_rot)
+                    .with_scale(base_scale),
+                Visibility::Visible,
+                NotShadowCaster,
+                FxNode,
+                FxTimedMesh {
+                    age: 0.0,
+                    delay: 0.0,
+                    duration: p.duration,
+                    base_scale,
+                    animated_scale: l1.animated_scale.clone().or_else(|| p.animated_scale.clone()),
+                    fade_out: p.fade_out.clone(),
+                    color: Some(l1.color.clone()),
+                    tint: [1.0, 1.0, 1.0, 1.0],
+                    u_scroll: l1.u_scroll,
+                    v_scroll: l1.v_scroll,
+                    u_tile: l1.u_tile,
+                    v_tile: l1.v_tile,
+                    is_opaque: false,
+                    additive: l1.additive,
+                    material: mat1,
+                },
+            ))
+            .id();
+        inst.owned.push(ent1);
     }
 }
 

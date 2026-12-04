@@ -56,6 +56,12 @@ pub const KEY_FX: i64 = 21;
 /// The key of the effect's parameters: a list of name and value strings
 /// in turn, such as `@Stop_Delay`, `0:00:00.75`.
 pub const KEY_FX_PARAMS: i64 = 31;
+/// The int key that maps an effect's `CASTER` slot (`3` = ability caster,
+/// `4` = ability target).
+pub const KEY_FX_CASTER: i64 = 26;
+/// The int key that maps an effect's `TARGET` slot (`3` = ability caster,
+/// `4` = ability target).
+pub const KEY_FX_TARGET: i64 = 27;
 /// The effect that only plays a sound.
 pub const SOUND_FX: &str = "audio_ability_general_dummy";
 /// The string key of an action a body plays outright.
@@ -109,6 +115,12 @@ pub struct PlayFx {
     pub step: usize,
     /// The trigger number that starts its step, or `None` for step 1.
     pub trigger: Option<u32>,
+    /// Override for the `.fxspec`'s `CASTER` slot from `COMMAND_INTS[26]`
+    /// (`3` = caster, `4` = target).
+    pub fx_caster: Option<Who>,
+    /// Override for the `.fxspec`'s `TARGET` slot from `COMMAND_INTS[27]`
+    /// (`3` = caster, `4` = target).
+    pub fx_target: Option<Who>,
 }
 
 impl PlayFx {
@@ -216,11 +228,18 @@ pub fn read(fields: &[Field]) -> Script {
             };
             if kind == Some(PLAY_FX) {
                 if let Some(fx) = text(KEY_FX) {
+                    let fx_role = |k| match map_get(c, COMMAND_INTS, k).and_then(key) {
+                        Some(3) => Some(Who::Caster),
+                        Some(4) => Some(Who::Target),
+                        _ => None,
+                    };
                     script.effects.push(PlayFx {
                         fx,
                         params: fx_params(c),
                         step: number,
                         trigger: None,
+                        fx_caster: fx_role(KEY_FX_CASTER),
+                        fx_target: fx_role(KEY_FX_TARGET),
                     });
                 }
                 continue;
@@ -434,6 +453,29 @@ mod tests {
         assert!(hurt.overlay);
         assert_eq!(hurt.trigger, Some(12));
         assert_eq!(s.trigger_of(2), Some(0));
+    }
+
+    #[test]
+    fn reads_play_fx_caster_and_target_roles() {
+        let fx_cmd = Value::Object(vec![
+            f(COMMAND_KIND, Value::Enum(PLAY_FX)),
+            f(
+                COMMAND_STRINGS,
+                Value::Map(vec![(Value::Enum(KEY_FX), Value::Str("401".into()))]),
+            ),
+            f(
+                COMMAND_INTS,
+                Value::Map(vec![
+                    (Value::Enum(KEY_FX_CASTER), Value::Int(4)),
+                    (Value::Enum(KEY_FX_TARGET), Value::Int(3)),
+                ]),
+            ),
+        ]);
+        let s = read(&[f(STEPS, Value::List(vec![step(vec![fx_cmd])]))]);
+        assert_eq!(s.effects.len(), 1);
+        assert_eq!(s.effects[0].fx, "401");
+        assert_eq!(s.effects[0].fx_caster, Some(Who::Target));
+        assert_eq!(s.effects[0].fx_target, Some(Who::Caster));
     }
 
     #[test]
