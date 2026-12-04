@@ -128,6 +128,7 @@ pub struct FxCue {
     pub target: Option<EntityId>,
     pub ability: AbilityId,
     pub on_hit: bool,
+    pub ground_pos: Option<Vec3>,
 }
 
 /// Cached `.dds` effect textures (including hue-baked and masked variants) and `.gr2` meshes.
@@ -458,6 +459,7 @@ pub struct FxInstance {
     on_hit: bool,
     channel: Option<(f32, f32)>,
     anchor_override: Option<Vec3>,
+    ground_pos: Option<Vec3>,
     age: f32,
     tick_accum: f32,
     start_delay: f32,
@@ -960,6 +962,7 @@ pub fn spawn_fx(
                 on_hit: cue.on_hit,
                 channel: cancellable_channel,
                 anchor_override: None,
+                ground_pos: cue.ground_pos,
                 age: 0.0,
                 tick_accum: 0.0,
                 start_delay,
@@ -2454,6 +2457,7 @@ fn spawn_sub_fx_instance(
         on_hit: false,
         channel: None,
         anchor_override: Some(anchor),
+        ground_pos: Some(anchor),
         age: 0.0,
         tick_accum: 0.0,
         start_delay: 0.0,
@@ -2499,27 +2503,35 @@ fn spawn_sub_fx_spawner(
     if !sp.name.is_empty() {
         inst.events.push(FxEvent::Started(sp.name.clone()));
     }
-    let Some((center, _, _, _)) = find_attach(
+    let center = if let Some(gp) = inst.ground_pos
+        && inst.target.is_none()
+    {
+        gp
+    } else if let Some((pos, _, _, _)) = find_attach(
         AttachTarget::Target,
         "root",
         inst.caster,
         inst.target,
         bodies,
         places,
-    ) else {
+    ) {
+        pos
+    } else {
         return;
     };
     let sub_fx = Arc::new((*sp.sub_fx).clone());
-    let first_seq = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let first_pos = random_in_radius(center, sp.radius, first_seq);
-    spawn_sub_fx_instance(
-        commands,
-        sub_fx.clone(),
-        inst.caster,
-        inst.target,
-        inst.ability,
-        first_pos,
-    );
+    let first_seq = CAST_COUNTER.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+    for k in 0..2u32 {
+        let spot = random_in_radius(center, sp.radius, first_seq.wrapping_add(k));
+        spawn_sub_fx_instance(
+            commands,
+            sub_fx.clone(),
+            inst.caster,
+            inst.target,
+            inst.ability,
+            spot,
+        );
+    }
     let is_continuous = sp.emit_frequency > 0.0 && sp.emit_frequency < 1.5;
     if is_continuous {
         let duration = if let Some((chan_dur, _)) = inst.channel {
@@ -2537,12 +2549,12 @@ fn spawn_sub_fx_spawner(
                 is_channel: inst.channel.is_some(),
                 age: 0.0,
                 duration,
-                interval: sp.emit_frequency.clamp(0.12, 1.0),
+                interval: sp.emit_frequency.clamp(0.10, 0.30),
                 accum: 0.0,
                 center,
                 radius: sp.radius,
                 sub_fx,
-                seq: first_seq.wrapping_add(1),
+                seq: first_seq.wrapping_add(2),
             })
             .id();
         inst.owned.push(ent);
@@ -2568,9 +2580,49 @@ fn spawn_projector_node(
     if !p.name.is_empty() {
         inst.events.push(FxEvent::Started(p.name.clone()));
     }
-    // UVSPACE and character-only projectors paint onto character meshes (rim/hit
-    // flashes using solid white textures) rather than ground decal quads.
+    // UVSPACE and character-only projectors paint rim/hit flashes onto character
+    // meshes rather than ground decal quads. Approximate them with a short-lived
+    // local rim/hit PointLight on the target or caster so armor and skin flash
+    // with the projector's color without spawning a floating horizontal quad.
     if p.projection_shape.eq_ignore_ascii_case("UVSPACE") || !p.project_on_world {
+        if let Some((pos, _, _, _)) = find_attach(
+            p.attach_target,
+            if p.attach_bone.is_empty() {
+                "vfx_aim01"
+            } else {
+                &p.attach_bone
+            },
+            inst.caster,
+            inst.target,
+            bodies,
+            places,
+        ) {
+            let c0 = p.color.sample(0.5);
+            let lumens = 1200.0;
+            let ent = commands
+                .spawn((
+                    PointLight {
+                        color: Color::srgb(c0[0].max(0.1), c0[1].max(0.1), c0[2].max(0.1)),
+                        intensity: lumens,
+                        range: 3.5,
+                        shadow_maps_enabled: false,
+                        ..default()
+                    },
+                    Transform::from_translation(pos + Vec3::Y * 0.15),
+                    FxNode,
+                    FxPointLight {
+                        age: 0.0,
+                        delay: 0.0,
+                        duration: p.duration.clamp(0.12, 0.6),
+                        base_intensity: lumens,
+                    },
+                ))
+                .id();
+            inst.owned.push(ent);
+            if !p.name.is_empty() {
+                inst.nodes.insert(p.name.to_ascii_lowercase(), ent);
+            }
+        }
         return;
     }
     if p.texture.as_deref().is_some_and(|t| {
@@ -2841,12 +2893,21 @@ fn spawn_lightning_node(
     if (to - from).length() < 0.05 {
         return;
     }
-    let tex = cache.texture_opt(zap.texture.as_deref(), None, install, images);
+    let tex = cache.texture_opt(
+        zap.texture.as_deref(),
+        zap.hue_ramp.as_ref(),
+        install,
+        images,
+    );
     let is_smoke = zap
         .texture
         .as_deref()
         .is_some_and(|t| t.to_ascii_lowercase().contains("/smoke/"));
-    let c = zap.color.sample(0.5);
+    let c = if zap.hue_ramp.is_some() {
+        [1.0, 1.0, 1.0, 1.0]
+    } else {
+        zap.color.sample(0.5)
+    };
     let mat = if is_smoke {
         materials.add(StandardMaterial {
             base_color: Color::srgba(c[0], c[1], c[2], (c[3] * 0.25).clamp(0.05, 0.35)),
@@ -2861,7 +2922,11 @@ fn spawn_lightning_node(
         materials.add(StandardMaterial {
             base_color: Color::srgba(c[0], c[1], c[2], c[3]),
             base_color_texture: tex,
-            emissive: LinearRgba::new(c[0] * 3.5, c[1] * 3.5, c[2] * 3.5, 1.0),
+            emissive: if zap.hue_ramp.is_some() {
+                LinearRgba::BLACK
+            } else {
+                LinearRgba::new(c[0] * 3.5, c[1] * 3.5, c[2] * 3.5, 1.0)
+            },
             unlit: true,
             alpha_mode: AlphaMode::Add,
             cull_mode: None,
@@ -2869,7 +2934,7 @@ fn spawn_lightning_node(
         })
     };
     let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let width = (zap.width * 0.35).clamp(0.03, 0.12);
+    let width = (zap.width * 3.0).clamp(0.06, 0.35);
     let beam_duration = if let Some((chan_dur, chan_int)) = inst.channel {
         if inst.on_hit {
             (chan_int + 0.1).max(zap.duration)

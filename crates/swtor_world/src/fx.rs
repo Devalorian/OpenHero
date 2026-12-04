@@ -388,6 +388,7 @@ pub struct ResolvedLightning {
     pub start_delay: f32,
     pub duration: f32,
     pub texture: Option<String>,
+    pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub width: f32,
     pub color: Curve<[f32; 4]>,
 }
@@ -1694,6 +1695,7 @@ where
             start_delay: zap.start_delay,
             duration,
             texture,
+            hue_ramp: zap.hue_ramp.clone(),
             width: (zap.min_width + zap.max_width) * 0.5,
             color,
         });

@@ -1540,9 +1540,19 @@ fn ability_clips_and_fx(
     let mut out: Vec<(String, bool)> = vec![];
     let mut fx_use: Vec<swtor_world::fx::ResolvedFx> = Vec::new();
     let mut fx_hit: Vec<swtor_world::fx::ResolvedFx> = Vec::new();
+    let has_mid_range = ability
+        .scripts
+        .iter()
+        .any(|s| s.to_ascii_lowercase().contains("mid_range"));
     for script in
         swtor_world::actions::plays(install, catalog, &ability.scripts, table, Some(weapon))
     {
+        let s_lower = script.script.to_ascii_lowercase();
+        if has_mid_range
+            && (s_lower.contains("long_range") || s_lower.contains("short_range"))
+        {
+            continue;
+        }
         let mut script_clips: Vec<String> = Vec::new();
         for played in script.played {
             if played.who != fmt_swtor::gom::epp::Who::Caster || played.overlay {
@@ -6014,11 +6024,26 @@ fn step(
             _ => None,
         };
         if let Some((caster, target, ability, on_hit)) = cue {
+            let ground_pos = if caster == PLAYER && target.is_none() {
+                g.world.unit(PLAYER).map(|u| {
+                    let p = to_bevy(u.position);
+                    let dist = if g.rig.pitch < -0.08 {
+                        (2.4 / (-g.rig.pitch).tan()).clamp(3.0, 22.0)
+                    } else {
+                        10.0
+                    };
+                    let dir = Vec3::new(-g.rig.yaw.sin(), 0.0, -g.rig.yaw.cos());
+                    Vec3::new(p.x + dir.x * dist, p.y, p.z + dir.z * dist)
+                })
+            } else {
+                None
+            };
             fx_cues.0.push(viewer_bodies::fx::FxCue {
                 caster,
                 target,
                 ability,
                 on_hit,
+                ground_pos,
             });
             let unit = if on_hit { target.unwrap_or(caster) } else { caster };
             if let Some(u) = g.world.unit(unit) {
