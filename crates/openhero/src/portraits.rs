@@ -11,8 +11,29 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, T
 
 use crate::flash::{Overlay, PLAYER_ID};
 
-const PORTRAIT_SIZE: u32 = 96;
+const PORTRAIT_SIZE: u32 = 128;
 const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Extract tightly packed RGBA rows from a GPU texture readback buffer,
+/// stripping any `wgpu` 256-byte row-pitch padding.
+fn unpack_readback_rgba(data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let row_bytes = (width as usize) * 4;
+    let h = height as usize;
+    let tight = row_bytes * h;
+    if data.len() == tight {
+        return Some(data.to_vec());
+    }
+    let padded_row = row_bytes.next_multiple_of(256);
+    if data.len() >= padded_row * h {
+        let mut out = Vec::with_capacity(tight);
+        for y in 0..h {
+            let start = y * padded_row;
+            out.extend_from_slice(&data[start..start + row_bytes]);
+        }
+        return Some(out);
+    }
+    None
+}
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 pub enum PortraitKind {
@@ -105,15 +126,13 @@ pub fn setup_portraits(mut commands: Commands, mut images: ResMut<Assets<Image>>
     commands.spawn(Readback::texture(player_tex)).observe(
         move |trigger: On<ReadbackComplete>, overlay: Option<Res<Overlay>>| {
             let Some(overlay) = overlay else { return };
-            let data = &trigger.event().data;
-            let expected = (PORTRAIT_SIZE * PORTRAIT_SIZE * 4) as usize;
-            if data.len() == expected {
+            if let Some(rgba) = unpack_readback_rgba(&trigger.event().data, PORTRAIT_SIZE, PORTRAIT_SIZE) {
                 overlay.thread.set_dynamic_image(
                     &player_addr,
                     flash_hud::game::Image {
                         width: PORTRAIT_SIZE,
                         height: PORTRAIT_SIZE,
-                        rgba: data.clone(),
+                        rgba,
                     },
                 );
             }
@@ -123,15 +142,13 @@ pub fn setup_portraits(mut commands: Commands, mut images: ResMut<Assets<Image>>
     commands.spawn(Readback::texture(target_tex)).observe(
         move |trigger: On<ReadbackComplete>, overlay: Option<Res<Overlay>>| {
             let Some(overlay) = overlay else { return };
-            let data = &trigger.event().data;
-            let expected = (PORTRAIT_SIZE * PORTRAIT_SIZE * 4) as usize;
-            if data.len() == expected {
+            if let Some(rgba) = unpack_readback_rgba(&trigger.event().data, PORTRAIT_SIZE, PORTRAIT_SIZE) {
                 overlay.thread.set_dynamic_image(
                     "img://rtt_uitarget",
                     flash_hud::game::Image {
                         width: PORTRAIT_SIZE,
                         height: PORTRAIT_SIZE,
-                        rgba: data.clone(),
+                        rgba,
                     },
                 );
             }

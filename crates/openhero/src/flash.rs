@@ -176,6 +176,8 @@ pub(crate) struct Overlay {
     abilities_open: bool,
     layout_editor_open: bool,
     inventory_init_sent: bool,
+    /// Scheduled panel-data replay after a lazy panel SWF is toggled open.
+    panel_sync_due: Option<std::time::Instant>,
 }
 
 fn all_disciplines() -> Vec<String> {
@@ -578,6 +580,7 @@ fn start(
         abilities_open: false,
         layout_editor_open: false,
         inventory_init_sent: false,
+        panel_sync_due: None,
     });
 }
 
@@ -643,12 +646,19 @@ fn pointer(
         })
     };
     if free_keys {
+        let schedule_sync = |overlay: &mut Overlay| {
+            overlay.panel_sync_due =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
+        };
         if keys.just_pressed(KeyCode::KeyC) {
             overlay.char_sheet_open = !overlay.char_sheet_open;
             overlay.thread.invoke(
                 "onChangedCharacterSheetEnabled",
                 vec![Value::Bool(overlay.char_sheet_open)],
             );
+            if overlay.char_sheet_open {
+                schedule_sync(&mut overlay);
+            }
         }
         if action_just_pressed(input::Action::Inventory) || keys.just_pressed(KeyCode::KeyB) {
             overlay.inventory_open = !overlay.inventory_open;
@@ -656,6 +666,9 @@ fn pointer(
                 "onChangedGuiInventoryEnabled",
                 vec![Value::Bool(overlay.inventory_open)],
             );
+            if overlay.inventory_open {
+                schedule_sync(&mut overlay);
+            }
         }
         if keys.just_pressed(KeyCode::KeyL) {
             overlay.mission_log_open = !overlay.mission_log_open;
@@ -663,9 +676,13 @@ fn pointer(
                 "onChangedMissionLogEnabled",
                 vec![Value::Bool(overlay.mission_log_open)],
             );
+            if overlay.mission_log_open {
+                schedule_sync(&mut overlay);
+            }
         }
         if action_just_pressed(input::Action::Map) {
             overlay.thread.invoke("toggleHudMap", vec![]);
+            schedule_sync(&mut overlay);
         }
         if keys.just_pressed(KeyCode::KeyP) {
             overlay.abilities_open = !overlay.abilities_open;
@@ -673,6 +690,9 @@ fn pointer(
                 "onChangedAbilityPageEnabled",
                 vec![Value::Bool(overlay.abilities_open)],
             );
+            if overlay.abilities_open {
+                schedule_sync(&mut overlay);
+            }
         }
         if keys.just_pressed(KeyCode::F9) {
             overlay.layout_editor_open = !overlay.layout_editor_open;
@@ -916,6 +936,10 @@ fn pointer(
                     "onChangedCharacterSheetEnabled",
                     vec![Value::Bool(o.char_sheet_open)],
                 );
+                if o.char_sheet_open {
+                    o.panel_sync_due =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
+                }
             }
             ("cmdToggleAbilitiesWindow", _) => {
                 o.abilities_open = !o.abilities_open;
@@ -923,8 +947,16 @@ fn pointer(
                     "onChangedAbilityPageEnabled",
                     vec![Value::Bool(o.abilities_open)],
                 );
+                if o.abilities_open {
+                    o.panel_sync_due =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
+                }
             }
-            ("cmdInventoryWindowOpened", _) => o.inventory_open = true,
+            ("cmdInventoryWindowOpened", _) => {
+                o.inventory_open = true;
+                o.panel_sync_due =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
+            }
             ("cmdInventoryWindowClosed", _) => o.inventory_open = false,
             ("cmdConversationChoiceRequest" | "cmdCommitConversationRequest", _) => {
                 let choice_idx = args.get(1).and_then(|v| match v {
@@ -1386,6 +1418,77 @@ fn sync_panels(
         if overlay.last_char_sheet != char_sheet {
             overlay.thread.set_char_sheet(char_sheet.clone());
             overlay.last_char_sheet = char_sheet;
+        }
+
+        // 5. Delayed panel-data replay after a lazy panel SWF loads and
+        //    registers its invoke listeners.
+        let due = overlay
+            .panel_sync_due
+            .is_some_and(|t| std::time::Instant::now() >= t);
+        if due {
+            overlay.panel_sync_due = None;
+            overlay
+                .thread
+                .invoke("setInventoryCapacity", vec![Value::Number(80.0)]);
+            overlay
+                .thread
+                .invoke("setInventoryMaxCapacity", vec![Value::Number(80.0)]);
+            overlay
+                .thread
+                .invoke("setPlayerMoney", vec![Value::Number(0.0)]);
+            overlay.thread.invoke(
+                "onChangedPlayerDamageStat",
+                vec![Value::String("Mastery".into()), Value::Number(f64::from(level * 12))],
+            );
+            overlay.thread.invoke(
+                "onChangedPlayerSurvivabilityStat",
+                vec![Value::String("Health".into()), Value::Number(me.max_hp as f64)],
+            );
+            overlay.thread.invoke(
+                "onChangedPlayerSupportStat",
+                vec![Value::String("Presence".into()), Value::Number(f64::from(level * 8))],
+            );
+            overlay.thread.invoke(
+                "onChangedPlayerItemRankStat",
+                vec![Value::String("Item Rating".into()), Value::Number(f64::from(level * 4))],
+            );
+            overlay.thread.invoke(
+                "setAbilityTabNames",
+                vec![
+                    Value::Number(1.0),
+                    Value::String(loadout.to_string()),
+                    Value::Number(0.0),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ],
+            );
+            let mut ability_args = Vec::with_capacity(feed.bar.len() * 14);
+            for (idx, slot) in feed.bar.iter().enumerate() {
+                ability_args.push(Value::Number(idx as f64));
+                ability_args.push(Value::Number(SLOT_ABILITY));
+                ability_args.push(Value::Number(f64::from(slot.id)));
+                ability_args.push(Value::Number(if slot.in_range { 0.0 } else { 1.0 }));
+                ability_args.push(Value::Bool(false));
+                ability_args.push(Value::Number(f64::from(slot.id)));
+                ability_args.push(Value::Number(0.0));
+                ability_args.push(Value::Number(0.0));
+                ability_args.push(Value::Number(0.0));
+                ability_args.push(Value::Number(0.0));
+                ability_args.push(Value::Number(1.0));
+                ability_args.push(Value::Bool(false));
+                ability_args.push(Value::Bool(false));
+                ability_args.push(Value::Number(PLAYER_ID));
+            }
+            if !ability_args.is_empty() {
+                overlay
+                    .thread
+                    .invoke("onChangedPlayerAbilities", ability_args);
+            }
+            if !overlay.last_missions.is_empty() {
+                let ms = overlay.last_missions.clone();
+                overlay.thread.set_missions(PLAYER_ID, ms);
+            }
         }
     }
 }

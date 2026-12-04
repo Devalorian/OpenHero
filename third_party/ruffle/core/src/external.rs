@@ -438,15 +438,41 @@ impl<'gc> ExternalInterface<'gc> {
         if list.is_empty() {
             return false;
         }
-        let pixels: Vec<crate::bitmap::bitmap_data::Color> = rgba
-            .chunks_exact(4)
-            .map(|p| {
-                crate::bitmap::bitmap_data::Color::rgba(p[0], p[1], p[2], p[3])
-                    .to_premultiplied_alpha(true)
-            })
-            .collect();
         for bmp in list.iter() {
-            bmp.replace_pixels(mc, width, height, pixels.clone());
+            let dst_w = bmp.width();
+            let dst_h = bmp.height();
+            if dst_w == width && dst_h == height {
+                let pixels: Vec<crate::bitmap::bitmap_data::Color> = rgba
+                    .chunks_exact(4)
+                    .map(|p| {
+                        crate::bitmap::bitmap_data::Color::rgba(p[0], p[1], p[2], p[3])
+                            .to_premultiplied_alpha(true)
+                    })
+                    .collect();
+                bmp.replace_pixels(mc, dst_w, dst_h, pixels);
+            } else if dst_w > 0 && dst_h > 0 && width > 0 && height > 0 {
+                let mut pixels = Vec::with_capacity((dst_w * dst_h) as usize);
+                for y in 0..dst_h {
+                    let sy = ((y as u64 * height as u64) / dst_h as u64).min(height as u64 - 1) as usize;
+                    for x in 0..dst_w {
+                        let sx = ((x as u64 * width as u64) / dst_w as u64).min(width as u64 - 1) as usize;
+                        let i = (sy * width as usize + sx) * 4;
+                        let c = if i + 3 < rgba.len() {
+                            crate::bitmap::bitmap_data::Color::rgba(
+                                rgba[i],
+                                rgba[i + 1],
+                                rgba[i + 2],
+                                rgba[i + 3],
+                            )
+                            .to_premultiplied_alpha(true)
+                        } else {
+                            crate::bitmap::bitmap_data::Color::rgba(0, 0, 0, 0)
+                        };
+                        pixels.push(c);
+                    }
+                }
+                bmp.replace_pixels(mc, dst_w, dst_h, pixels);
+            }
         }
         true
     }

@@ -845,19 +845,35 @@ impl Bridge {
             | "getsItemIsReputation"
             | "getsItemCanPreview" => Value::Bool(false),
             "openhero_enumerateProfiles" => {
-                let mut names: Vec<String> = vec!["default".to_string()];
+                // GUIProfileManager.getProfileList expects:
+                // [num_builtin, display0, file0, ..., num_player, pdisplay0, pfile0, ...]
+                let builtin = [("Default", "default")];
+                let mut player: Vec<String> = Vec::new();
                 if let Ok(entries) = std::fs::read_dir(user_profiles_dir()) {
                     for e in entries.flatten() {
                         let p = e.path();
                         if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml"))
                             && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                            && !names.iter().any(|n| n.eq_ignore_ascii_case(stem))
+                            && !builtin.iter().any(|(_, f)| f.eq_ignore_ascii_case(stem))
+                            && !player.iter().any(|n| n.eq_ignore_ascii_case(stem))
                         {
-                            names.push(stem.to_string());
+                            player.push(stem.to_string());
                         }
                     }
                 }
-                Value::List(names.into_iter().map(Value::String).collect())
+                player.sort_by_key(|s| s.to_ascii_lowercase());
+                let mut out: Vec<Value> = Vec::with_capacity(2 + builtin.len() * 2 + player.len() * 2);
+                out.push(Value::Number(builtin.len() as f64));
+                for (display, file) in builtin {
+                    out.push(Value::String(display.to_string()));
+                    out.push(Value::String(file.to_string()));
+                }
+                out.push(Value::Number(player.len() as f64));
+                for stem in player {
+                    out.push(Value::String(stem.clone()));
+                    out.push(Value::String(stem));
+                }
+                Value::List(out)
             }
             "openhero_profileExist" => {
                 let exists = match args.first() {
@@ -1206,6 +1222,7 @@ impl FlashHud {
                 {
                     self.apply_profile("default");
                     self.apply_profile_xml(&xml);
+                    self.invoke("onChangedGUIProfileName", vec![Value::String(name)]);
                 }
             }
         }
@@ -1225,7 +1242,12 @@ impl FlashHud {
 
     /// Replay a GUI profile, as the game's `loadGUIProfile` does.
     pub fn apply_profile(&mut self, name: &str) {
+        self.bridge.borrow_mut().profile_edits.clear();
         self.apply_profile_options(self.game.profile(name));
+        self.invoke(
+            "onChangedGUIProfileName",
+            vec![Value::String(name.to_string())],
+        );
     }
 
     /// Push conversation state changes into SWTOR's `ConversationState`,
@@ -1401,11 +1423,18 @@ impl FlashHud {
 
     fn apply_profile_options(&mut self, options: Vec<game::ProfileOption>) {
         for option in options {
-            let value = match option.value {
-                OptionValue::Bool(b) => Value::Bool(b),
-                OptionValue::Number(n) => Value::Number(n),
-                OptionValue::Text(t) => Value::String(t),
+            let (value, serialized) = match option.value {
+                OptionValue::Bool(b) => (
+                    Value::Bool(b),
+                    if b { "true".to_string() } else { "false".to_string() },
+                ),
+                OptionValue::Number(n) => (Value::Number(n), format!("{n}")),
+                OptionValue::Text(t) => (Value::String(t.clone()), t),
             };
+            self.bridge
+                .borrow_mut()
+                .profile_edits
+                .insert((option.bucket.clone(), option.option.clone()), serialized);
             self.call(
                 PROFILE_MANAGER,
                 "handleGUIOptionChange",
