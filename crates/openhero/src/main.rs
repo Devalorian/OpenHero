@@ -1214,7 +1214,8 @@ fn register_kit_clips(
 ) -> usize {
     let mut named = 0;
     for (def, name) in &kit.abilities {
-        let clips = ability_clips(install, catalog, source, table, name, weapon);
+        let (clips, fx_use, fx_hit) =
+            ability_clips_and_fx(install, catalog, source, table, name, weapon);
         if !clips.is_empty() {
             named += 1;
         }
@@ -1223,11 +1224,33 @@ fn register_kit_clips(
             println!("ability clips {name} ({weapon}): {}", names.join(", "));
         }
         viewer_bodies::driven::set_ability_clips(def.id, clips);
-        if let Some(swtor_prep::combat::Activation::Channel { interval, ticks }) = def.activation {
-            viewer_bodies::driven::set_ability_channel(
-                def.id,
-                (interval as f32 * ticks.max(1) as f32) / 1000.0,
-            );
+        let fx_total = fx_use.len() + fx_hit.len();
+        if fx_total > 0 && std::env::var("OPENHERO_FX_LOG").is_ok() {
+            println!("ability fx {name}: {} use, {} hit", fx_use.len(), fx_hit.len());
+        }
+        viewer_bodies::fx::set_ability_fx(def.id, false, fx_use);
+        viewer_bodies::fx::set_ability_fx(def.id, true, fx_hit);
+        match def.activation {
+            Some(swtor_prep::combat::Activation::Channel { interval, ticks }) => {
+                let dur = (interval as f32 * ticks.max(1) as f32) / 1000.0;
+                let int_s = (interval as f32) / 1000.0;
+                viewer_bodies::driven::set_ability_channel(def.id, dur);
+                viewer_bodies::fx::set_ability_channel(def.id, dur, int_s);
+            }
+            Some(swtor_prep::combat::Activation::Cast { ms }) if ms > 0 => {
+                viewer_bodies::fx::set_ability_cast(def.id, ms as f32 / 1000.0);
+            }
+            _ => {
+                let aura_ms = def
+                    .guard
+                    .map(|g| g.ms)
+                    .or_else(|| def.debuff.map(|(_, ms)| ms))
+                    .or_else(|| def.slow.map(|(_, ms)| ms))
+                    .unwrap_or(def.stun);
+                if aura_ms > 0 {
+                    viewer_bodies::fx::set_ability_buff_duration(def.id, aura_ms as f32 / 1000.0);
+                }
+            }
         }
     }
     named
@@ -1535,22 +1558,128 @@ fn arm(
 /// gives it, then the action's own name (see
 /// `viewer_bodies::driven::set_ability_clips`). `weapon` is the action
 /// table's weapon value (`Saber`, `Rifle`).
-fn ability_clips(
+/// Finds the seconds into a caster animation clip when `trigger_id` fires,
+/// using the humanoid `anim_library.mph` event track and `.jba` clip length.
+fn clip_trigger_times(
+    install: &tor_vfs::Install,
+    clip_candidates: &[String],
+    trigger_id: u32,
+) -> Vec<f32> {
+    let folder = swtor_world::clips::body_folder(install, "bmn")
+        .unwrap_or_else(|| "/resources/anim/humanoid/bmnnew".to_string());
+    let Some(lib) = swtor_world::clips::library(install, &folder) else {
+        return Vec::new();
+    };
+    for clip_name in clip_candidates {
+        let Some(events) = lib.events_for(clip_name) else {
+            continue;
+        };
+        let fracs: Vec<f32> = events
+            .iter()
+            .filter(|ev| ev.id == trigger_id)
+            .map(|ev| ev.start.clamp(0.0, 1.0))
+            .collect();
+        if fracs.is_empty() {
+            continue;
+        }
+        let jba_path = format!("{folder}/{}.jba", clip_name.trim_end_matches(".jba"));
+        let length = install
+            .read(&jba_path)
+            .and_then(Result::ok)
+            .and_then(|bytes| fmt_swtor::jba::read(&bytes).ok())
+            .map(|c| c.length)
+            .unwrap_or(1.0);
+        return fracs.into_iter().map(|f| f * length).collect();
+    }
+    Vec::new()
+}
+
+fn ability_clips_and_fx(
     install: &tor_vfs::Install,
     catalog: &swtor_world::catalog::PrototypeCatalog,
     source: &swtor_world::catalog::InstallSource,
     table: &fmt_swtor::aam::ActionTable,
     name: &str,
     weapon: &str,
-) -> Vec<(String, bool)> {
+) -> (
+    Vec<(String, bool)>,
+    Vec<swtor_world::fx::ResolvedFx>,
+    Vec<swtor_world::fx::ResolvedFx>,
+) {
     let Ok(fields) = catalog.fields_by_name(install, name) else {
-        return vec![];
+        return (vec![], vec![], vec![]);
     };
     let ability = swtor_world::abilities::Ability::from_record(name, &fields).with_effects(source);
     let mut out: Vec<(String, bool)> = vec![];
+    let mut fx_use: Vec<swtor_world::fx::ResolvedFx> = Vec::new();
+    let mut fx_hit: Vec<swtor_world::fx::ResolvedFx> = Vec::new();
+    let scripts_lower: Vec<String> = ability
+        .scripts
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let has_mid_range = scripts_lower.iter().any(|s| s.contains("mid_range"));
+    let has_non_double = scripts_lower.iter().any(|s| !s.ends_with("_double"));
+    let has_double = scripts_lower.iter().any(|s| s.ends_with("_double"));
+    let has_real = scripts_lower.iter().any(|s| s.ends_with("_real"));
+    let has_charged = scripts_lower.iter().any(|s| !s.contains("no_charge"));
+    let has_non_lod = scripts_lower.iter().any(|s| !s.contains("_lod"));
+    let has_non_cell = scripts_lower.iter().any(|s| {
+        !s.contains("armorpiercing")
+            && !s.contains("plasmaclip")
+            && !s.contains("ionclip")
+            && !s.contains("combatsupport")
+            && !s.contains("combat_support")
+            && !s.contains("supercharged")
+    });
+    let has_non_dual_class = scripts_lower
+        .iter()
+        .any(|s| !s.contains("marauder") && !s.contains("sentinel"));
+    let is_double_weapon = weapon.to_ascii_lowercase().contains("double")
+        || weapon.to_ascii_lowercase().contains("2saber");
     for script in
         swtor_world::actions::plays(install, catalog, &ability.scripts, table, Some(weapon))
     {
+        let s_lower = script.script.to_ascii_lowercase();
+        if has_mid_range
+            && (s_lower.contains("long_range") || s_lower.contains("short_range"))
+        {
+            continue;
+        }
+        if has_non_dual_class
+            && !is_double_weapon
+            && (s_lower.contains("marauder") || s_lower.contains("sentinel"))
+        {
+            continue;
+        }
+        if has_non_lod && s_lower.contains("_lod") {
+            continue;
+        }
+        if has_non_cell
+            && (s_lower.contains("armorpiercing")
+                || s_lower.contains("plasmaclip")
+                || s_lower.contains("ionclip")
+                || s_lower.contains("combatsupport")
+                || s_lower.contains("combat_support")
+                || s_lower.contains("supercharged"))
+        {
+            continue;
+        }
+        if has_non_double && has_double {
+            if is_double_weapon && !s_lower.ends_with("_double") && s_lower.contains("cast") {
+                continue;
+            }
+            if !is_double_weapon && s_lower.ends_with("_double") {
+                continue;
+            }
+        }
+        if has_real && s_lower.ends_with("_burst") {
+            continue;
+        }
+        if has_charged && s_lower.contains("no_charge") {
+            continue;
+        }
+        let mut script_clips: Vec<String> = Vec::new();
         for played in script.played {
             if played.who != fmt_swtor::gom::epp::Who::Caster || played.overlay {
                 continue;
@@ -1565,13 +1694,73 @@ fn ability_clips(
             ];
             candidates.extend(network_action_clips(&played.action).into_iter().map(Some));
             for candidate in candidates.into_iter().flatten() {
+                if !script_clips.iter().any(|c| c == &candidate) {
+                    script_clips.push(candidate.clone());
+                }
                 if !out.iter().any(|(n, _)| *n == candidate) {
                     out.push((candidate, full));
                 }
             }
         }
+        for fx in &script.effects {
+            let on_hit = fx.on_projectile_hit || swtor_world::sfx::plays_on_hit(fx.trigger);
+            let bucket = if on_hit { &mut fx_hit } else { &mut fx_use };
+            let Some(mut resolved) = swtor_world::fx::resolve(install, &fx.fx, on_hit).or_else(|| {
+                fx.projectile_speed.map(|spd| {
+                    swtor_world::fx::resolve_projectile_fallback(
+                        &fx.fx,
+                        fx.caster_bone.as_deref().unwrap_or("fx_muzzle"),
+                        fx.target_bone.as_deref().unwrap_or("vfx_aim01"),
+                        spd,
+                        fx.projectile_arc.unwrap_or(0.0),
+                    )
+                })
+            }) else {
+                continue;
+            };
+            resolved.apply_params(&fx.params);
+            resolved.apply_bone_overrides(fx.caster_bone.as_deref(), fx.target_bone.as_deref());
+            let map_who = |w: fmt_swtor::gom::epp::Who| match w {
+                fmt_swtor::gom::epp::Who::Caster => swtor_world::fx::AttachTarget::Caster,
+                fmt_swtor::gom::epp::Who::Target => swtor_world::fx::AttachTarget::Target,
+            };
+            resolved.caster_override = fx.fx_caster.map(map_who);
+            resolved.target_override = fx.fx_target.map(map_who);
+            if fx.on_appearance_end {
+                resolved.instance_start_delay += 0.6;
+            }
+            let trigger_delays = match fx.trigger {
+                Some(t) if t != 0 && !on_hit => clip_trigger_times(install, &script_clips, t),
+                _ => Vec::new(),
+            };
+            if trigger_delays.is_empty() {
+                if !bucket.iter().any(|r| {
+                    r.name.eq_ignore_ascii_case(&resolved.name)
+                        && r.caster_override == resolved.caster_override
+                        && r.target_override == resolved.target_override
+                        && (r.instance_start_delay - resolved.instance_start_delay).abs() < 0.02
+                }) {
+                    bucket.push(resolved);
+                }
+            } else {
+                for delay in trigger_delays {
+                    let mut timed = resolved.clone();
+                    timed.instance_start_delay += delay;
+                    if !bucket.iter().any(|r| {
+                        r.name.eq_ignore_ascii_case(&timed.name)
+                            && r.caster_override == timed.caster_override
+                            && r.target_override == timed.target_override
+                            && (r.instance_start_delay - timed.instance_start_delay).abs() < 0.02
+                    }) {
+                        bucket.push(timed);
+                    }
+                }
+            }
+        }
     }
-    out
+    fx_use.truncate(8);
+    fx_hit.truncate(8);
+    (out, fx_use, fx_hit)
 }
 
 /// Reads the sounds of every ability in `kit` that has none yet, turning
@@ -1948,9 +2137,36 @@ fn spawn_enemy(
     };
     if let Some(table) = &armory.actions {
         for (def, name) in &kit.abilities {
-            let clips = ability_clips(install, &armory.catalog, &source, table, name, weapon);
+            let (clips, fx_use, fx_hit) =
+                ability_clips_and_fx(install, &armory.catalog, &source, table, name, weapon);
             if !clips.is_empty() {
                 viewer_bodies::driven::set_ability_clips(def.id, clips);
+            }
+            viewer_bodies::fx::set_ability_fx(def.id, false, fx_use);
+            viewer_bodies::fx::set_ability_fx(def.id, true, fx_hit);
+            match def.activation {
+                Some(swtor_prep::combat::Activation::Channel { interval, ticks }) => {
+                    let dur = (interval as f32 * ticks.max(1) as f32) / 1000.0;
+                    let int_s = (interval as f32) / 1000.0;
+                    viewer_bodies::fx::set_ability_channel(def.id, dur, int_s);
+                }
+                Some(swtor_prep::combat::Activation::Cast { ms }) if ms > 0 => {
+                    viewer_bodies::fx::set_ability_cast(def.id, ms as f32 / 1000.0);
+                }
+                _ => {
+                    let aura_ms = def
+                        .guard
+                        .map(|g| g.ms)
+                        .or_else(|| def.debuff.map(|(_, ms)| ms))
+                        .or_else(|| def.slow.map(|(_, ms)| ms))
+                        .unwrap_or(def.stun);
+                    if aura_ms > 0 {
+                        viewer_bodies::fx::set_ability_buff_duration(
+                            def.id,
+                            aura_ms as f32 / 1000.0,
+                        );
+                    }
+                }
             }
         }
     }
@@ -6810,6 +7026,8 @@ fn step(
     keys: Res<ButtonInput<KeyCode>>,
     pending: Option<Res<PendingAreaBuild>>,
     mut asks: ResMut<driven::Asks>,
+    mut fx_cues: ResMut<viewer_bodies::fx::FxCues>,
+    mut fx_stops: ResMut<viewer_bodies::fx::FxStops>,
     locked: Res<driven::PlayerLocked>,
     mut index: ResMut<QuestIndex>,
     shared_install: Option<Res<viewer::SharedInstall>>,
@@ -6968,19 +7186,55 @@ fn step(
     let now = g.world.now;
     driven::asks_from_events(&g.world.events, &mut asks);
     for e in &g.world.events {
+        match *e {
+            Event::CastBroken { by, ability } => {
+                fx_stops.0.push((by, Some(ability)));
+            }
+            Event::Died { who } => {
+                fx_stops.0.push((who, None));
+            }
+            _ => {}
+        }
         let cue = match *e {
-            Event::Used { by, ability, .. } => Some((by, ability, false)),
-            Event::Hit { on, ability, .. } => Some((on, ability, true)),
+            Event::Used { by, ability, .. } => {
+                let target = g.world.unit(by).and_then(|u| u.target);
+                Some((by, target, ability, false))
+            }
+            Event::Hit {
+                by, on, ability, ..
+            } => Some((by, Some(on), ability, true)),
             _ => None,
         };
-        if let Some((who, ability, on_hit)) = cue
-            && let Some(u) = g.world.unit(who)
-        {
-            g.sound_cues.push(viewer::SoundCue {
+        if let Some((caster, target, ability, on_hit)) = cue {
+            let ground_pos = if caster == PLAYER && target.is_none() {
+                g.world.unit(PLAYER).map(|u| {
+                    let p = to_bevy(u.position);
+                    let dist = if g.rig.pitch < -0.08 {
+                        (2.4 / (-g.rig.pitch).tan()).clamp(3.0, 22.0)
+                    } else {
+                        10.0
+                    };
+                    let dir = Vec3::new(-g.rig.yaw.sin(), 0.0, -g.rig.yaw.cos());
+                    Vec3::new(p.x + dir.x * dist, p.y, p.z + dir.z * dist)
+                })
+            } else {
+                None
+            };
+            fx_cues.0.push(viewer_bodies::fx::FxCue {
+                caster,
+                target,
                 ability,
                 on_hit,
-                at: u.position,
+                ground_pos,
             });
+            let unit = if on_hit { target.unwrap_or(caster) } else { caster };
+            if let Some(u) = g.world.unit(unit) {
+                g.sound_cues.push(viewer::SoundCue {
+                    ability,
+                    on_hit,
+                    at: u.position,
+                });
+            }
         }
     }
     for e in g.world.events.clone() {
@@ -8241,13 +8495,43 @@ fn scripted(
                     },
                 );
             }
-            if g.world.rules.action {
+            if g.world.rules.action && std::env::var("OPENHERO_SHOT_SLOT").is_err() {
                 g.repeat.press();
             }
         }
         // Block a heavy blow aimed at us, to show the stagger.
         3..=400 if block_heavy_blows(g) => {}
-        3..=400 if shot.frame.is_multiple_of(20) => {
+        25 if std::env::var("OPENHERO_SHOT_SLOT").is_ok() => {
+            act(
+                g,
+                &Frame {
+                    pressed: vec![Action::TargetNearest],
+                    ..default()
+                },
+            );
+        }
+        30 if std::env::var("OPENHERO_SHOT_SLOT").is_ok() => {
+            if let Ok(slot) = std::env::var("OPENHERO_SHOT_SLOT")
+                .unwrap_or_default()
+                .trim()
+                .parse::<usize>()
+                && slot >= 1
+            {
+                act(
+                    g,
+                    &Frame {
+                        pressed: vec![Action::Slot {
+                            bar: 0,
+                            slot: (slot - 1) as u8,
+                        }],
+                        ..default()
+                    },
+                );
+            }
+        }
+        3..=400
+            if std::env::var("OPENHERO_SHOT_SLOT").is_err() && shot.frame.is_multiple_of(20) =>
+        {
             act(
                 g,
                 &Frame {

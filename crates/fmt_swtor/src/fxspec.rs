@@ -6,8 +6,6 @@
 
 use std::collections::BTreeMap;
 
-use crate::mat::decode_text;
-
 /// A parsed particle or FX specification.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FxSpec {
@@ -16,9 +14,26 @@ pub struct FxSpec {
     pub nested_specs: Vec<String>,
 }
 
+fn decode_utf16_or_utf8(bytes: &[u8]) -> Result<String, String> {
+    if bytes.starts_with(&[0xff, 0xfe]) || (bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes[1] == 0) {
+        let body = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes);
+        if !body.len().is_multiple_of(2) {
+            return Err("UTF-16 file has an odd length".into());
+        }
+        let units: Vec<u16> = body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|unit| u16::from_le_bytes(*unit))
+            .collect();
+        return String::from_utf16(&units).map_err(|_| "invalid UTF-16 text".into());
+    }
+    crate::mat::decode_text(bytes).map_err(|e| e.0)
+}
+
 /// Reads a particle or FX specification from raw bytes.
 pub fn read(bytes: &[u8]) -> Result<FxSpec, String> {
-    let text = decode_text(bytes).map_err(|e| e.0)?;
+    let text = decode_utf16_or_utf8(bytes)?;
     parse(&text)
 }
 
@@ -72,6 +87,1072 @@ pub fn parse(text: &str) -> Result<FxSpec, String> {
     Ok(spec)
 }
 
+/// A HeroEngine numeric range (`<min,max,mid,bias>`) or fixed scalar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Range {
+    pub min: f32,
+    pub max: f32,
+    pub mid: f32,
+    pub bias: f32,
+}
+
+impl Range {
+    /// Returns a constant range with all bounds set to `value`.
+    pub const fn fixed(value: f32) -> Self {
+        Self {
+            min: value,
+            max: value,
+            mid: value,
+            bias: 0.0,
+        }
+    }
+
+    /// Returns the midpoint `(min + max) * 0.5`.
+    pub fn midpoint(&self) -> f32 {
+        (self.min + self.max) * 0.5
+    }
+}
+
+/// Interpolation mode for a HeroEngine keyframe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Interp {
+    #[default]
+    Linear,
+    Smooth,
+    Hold,
+}
+
+/// A single keyframe in a HeroEngine `[t:val:interp]` curve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Keyframe<T> {
+    pub t: f32,
+    pub value: T,
+    pub interp: Interp,
+}
+
+/// A HeroEngine curve over normalised time `0.0..=1.0`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Curve<T> {
+    pub keys: Vec<Keyframe<T>>,
+}
+
+impl Curve<f32> {
+    /// Evaluates the scalar curve at normalised time `t` in `0.0..=1.0`.
+    pub fn sample(&self, t: f32) -> f32 {
+        sample_curve(&self.keys, t, |a, b, u| a + (b - a) * u).unwrap_or(0.0)
+    }
+}
+
+impl Curve<[f32; 4]> {
+    /// Evaluates the RGBA colour curve at normalised time `t` in `0.0..=1.0`.
+    pub fn sample(&self, t: f32) -> [f32; 4] {
+        sample_curve(&self.keys, t, |a, b, u| {
+            [
+                a[0] + (b[0] - a[0]) * u,
+                a[1] + (b[1] - a[1]) * u,
+                a[2] + (b[2] - a[2]) * u,
+                a[3] + (b[3] - a[3]) * u,
+            ]
+        })
+        .unwrap_or([1.0, 1.0, 1.0, 1.0])
+    }
+}
+
+fn sample_curve<T: Copy>(
+    keys: &[Keyframe<T>],
+    t: f32,
+    lerp: impl Fn(T, T, f32) -> T,
+) -> Option<T> {
+    let first = keys.first()?;
+    if keys.len() == 1 || t <= first.t {
+        return Some(first.value);
+    }
+    let last = keys.last()?;
+    if t >= last.t {
+        return Some(last.value);
+    }
+    for pair in keys.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if t <= b.t {
+            let span = b.t - a.t;
+            if span <= 0.0 || a.interp == Interp::Hold {
+                return Some(a.value);
+            }
+            let raw_u = ((t - a.t) / span).clamp(0.0, 1.0);
+            let u = match a.interp {
+                Interp::Linear => raw_u,
+                Interp::Smooth => raw_u * raw_u * (3.0 - 2.0 * raw_u),
+                Interp::Hold => 0.0,
+            };
+            return Some(lerp(a.value, b.value, u));
+        }
+    }
+    Some(last.value)
+}
+
+/// Parses a `(x,y,z)` or bare `x,y,z` vector string.
+pub fn parse_vec3(raw: &str) -> Option<[f32; 3]> {
+    let s = raw.trim();
+    let inner = s
+        .strip_prefix('(')
+        .and_then(|v| v.strip_suffix(')'))
+        .unwrap_or(s);
+    let mut parts = inner.split(',').map(|p| p.trim().parse::<f32>().ok());
+    Some([parts.next()??, parts.next()??, parts.next()??])
+}
+
+impl Curve<[f32; 3]> {
+    /// Evaluates the 3D vector curve at normalised time `t` in `0.0..=1.0`.
+    pub fn sample(&self, t: f32) -> [f32; 3] {
+        sample_curve(&self.keys, t, |a, b, u| {
+            [
+                a[0] + (b[0] - a[0]) * u,
+                a[1] + (b[1] - a[1]) * u,
+                a[2] + (b[2] - a[2]) * u,
+            ]
+        })
+        .unwrap_or([1.0, 1.0, 1.0])
+    }
+}
+
+/// Parses a HeroEngine 3D vector curve (`[t:(x,y,z):interp]...`) or plain vector.
+pub fn parse_vec3_curve(raw: &str) -> Option<Curve<[f32; 3]>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.contains('[') {
+        let mut keys = Vec::new();
+        for tok in split_curve_tokens(s) {
+            let mut parts = tok.splitn(3, ':');
+            let t = parts.next()?.trim().parse::<f32>().ok()?;
+            let val = parse_vec3(parts.next()?)?;
+            let interp = parts.next().map(parse_interp).unwrap_or_default();
+            keys.push(Keyframe {
+                t,
+                value: val,
+                interp,
+            });
+        }
+        if !keys.is_empty() {
+            return Some(Curve { keys });
+        }
+    }
+    let v = parse_vec3(s)?;
+    Some(Curve {
+        keys: vec![Keyframe {
+            t: 0.0,
+            value: v,
+            interp: Interp::Linear,
+        }],
+    })
+}
+
+/// Parses a `#r,g,b,a` or `r,g,b,a` colour string.
+pub fn parse_color(raw: &str) -> Option<[f32; 4]> {
+    let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    let mut parts = s.split(',').map(|p| p.trim().parse::<f32>().ok());
+    let r = parts.next()??;
+    let g = parts.next()??;
+    let b = parts.next()??;
+    let a = match parts.next() {
+        Some(v) => v?,
+        None => 1.0,
+    };
+    Some([r, g, b, a])
+}
+
+/// Parses a HeroEngine `H:MM:SS.mmm` duration or plain seconds string.
+pub fn parse_duration(raw: &str) -> Option<f32> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut parts = s.split(':');
+    let first = parts.next()?;
+    let Some(second) = parts.next() else {
+        return first.parse::<f32>().ok();
+    };
+    let hours = first.parse::<f32>().ok()?;
+    let mins = second.parse::<f32>().ok()?;
+    let secs = parts.next().unwrap_or("0").parse::<f32>().ok()?;
+    Some(hours * 3600.0 + mins * 60.0 + secs)
+}
+
+/// Parses a `<min,max,mid,bias>` range or plain scalar float.
+pub fn parse_range(raw: &str) -> Option<Range> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(inner) = s.strip_prefix('<').and_then(|v| v.strip_suffix('>')) {
+        let mut parts = inner.split(',').map(|p| p.trim().parse::<f32>().ok());
+        let min = parts.next()??;
+        let max = parts.next()??;
+        let mid = match parts.next() {
+            Some(v) => v?,
+            None => (min + max) * 0.5,
+        };
+        let bias = match parts.next() {
+            Some(v) => v?,
+            None => 0.0,
+        };
+        return Some(Range {
+            min,
+            max,
+            mid,
+            bias,
+        });
+    }
+    s.parse::<f32>().ok().map(Range::fixed)
+}
+
+fn parse_interp(code: &str) -> Interp {
+    match code.trim().chars().next() {
+        Some('S' | 's') => Interp::Smooth,
+        Some('I' | 'i' | 'O' | 'o') => Interp::Hold,
+        _ => Interp::Linear,
+    }
+}
+
+fn split_curve_tokens(raw: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (i, ch) in raw.char_indices() {
+        match ch {
+            '[' => {
+                if depth == 0 {
+                    start = Some(i + 1);
+                }
+                depth += 1;
+            }
+            ']' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0
+                        && let Some(s) = start.take()
+                    {
+                        out.push(&raw[s..i]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parses a HeroEngine scalar curve (`[t:val:interp]...`), range, or scalar.
+pub fn parse_scalar_curve(raw: &str) -> Option<Curve<f32>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.contains('[') {
+        let mut keys = Vec::new();
+        for tok in split_curve_tokens(s) {
+            let mut parts = tok.splitn(3, ':');
+            let t = parts.next()?.trim().parse::<f32>().ok()?;
+            let val = parts.next()?.trim().parse::<f32>().ok()?;
+            let interp = parts.next().map(parse_interp).unwrap_or_default();
+            keys.push(Keyframe {
+                t,
+                value: val,
+                interp,
+            });
+        }
+        if !keys.is_empty() {
+            return Some(Curve { keys });
+        }
+    }
+    let r = parse_range(s)?;
+    Some(Curve {
+        keys: vec![Keyframe {
+            t: 0.0,
+            value: r.midpoint(),
+            interp: Interp::Linear,
+        }],
+    })
+}
+
+/// Parses a HeroEngine RGBA colour curve (`[t:#r,g,b,a:interp]...`), nested
+/// timeline (`2[0:[0:#...]]`), or flat `#r,g,b,a` colour.
+pub fn parse_color_curve(raw: &str) -> Option<Curve<[f32; 4]>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Nested particle timelines look like `2[0:[0:#...:O][1:#...:O]O:O]...`.
+    let flat = if let Some(idx) = s.find("[[") {
+        let inner = &s[idx + 1..];
+        inner
+    } else if let Some(first_bracket) = s.find('[')
+        && s[first_bracket + 1..].contains('[')
+    {
+        let after = &s[first_bracket + 1..];
+        let inner_start = after.find('[')?;
+        &after[inner_start..]
+    } else {
+        s
+    };
+
+    if flat.contains('[') {
+        let mut keys = Vec::new();
+        for tok in split_curve_tokens(flat) {
+            if tok.contains('[') {
+                continue;
+            }
+            let mut parts = tok.splitn(3, ':');
+            let t = parts.next()?.trim().parse::<f32>().ok()?;
+            let val = parse_color(parts.next()?)?;
+            let interp = parts.next().map(parse_interp).unwrap_or_default();
+            keys.push(Keyframe {
+                t,
+                value: val,
+                interp,
+            });
+        }
+        if !keys.is_empty() {
+            return Some(Curve { keys });
+        }
+    }
+    let c = parse_color(s)?;
+    Some(Curve {
+        keys: vec![Keyframe {
+            t: 0.0,
+            value: c,
+            interp: Interp::Linear,
+        }],
+    })
+}
+
+/// Normalises a `.prt` or texture path from HeroEngine specs (`\` -> `/`,
+/// stripping leading `/`, `resources/`, or `art/` variants as needed).
+pub fn normalize_fx_path(raw: &str, default_dir: &str) -> Option<String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    let clean = trimmed.trim_start_matches('/').to_ascii_lowercase();
+    if clean.is_empty() {
+        return None;
+    }
+    if clean.starts_with("resources/") {
+        Some(format!("/{clean}"))
+    } else if clean.starts_with("art/") || clean.starts_with("engine/") {
+        Some(format!("/resources/{clean}"))
+    } else {
+        Some(format!(
+            "{}/{}",
+            default_dir.trim_end_matches('/').to_ascii_lowercase(),
+            clean
+        ))
+    }
+}
+
+/// An emitter entry in `_fxEmitterList` inside an `_FxSpec` XML file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxEmitter {
+    pub name: String,
+    pub owner_name: String,
+    pub resource: String,
+    pub attach_to: String,
+    pub attach_bone: String,
+    pub target_name: String,
+    pub target_bone_name: String,
+    pub when_to_start: String,
+    pub start_fx_name: String,
+    pub when_to_stop: String,
+    pub stop_fx_name: String,
+    pub start_delay: f32,
+    pub stop_delay: f32,
+    pub speed: f32,
+    pub offset: [f32; 3],
+    pub attach_position: [f32; 3],
+    pub start_loc_offset: [f32; 3],
+    pub rotation: [f32; 3],
+    pub attach_rotation: [f32; 3],
+    pub scale: [f32; 3],
+    pub start_loc: String,
+    pub facing: bool,
+    pub attach_relative: bool,
+    pub tint_color: Option<[f32; 4]>,
+}
+
+/// A point-light entry in `_fxLightList` inside an `_FxSpec` XML file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxLight {
+    pub name: String,
+    pub owner_name: String,
+    pub attach_to: String,
+    pub attach_bone: String,
+    pub when_to_start: String,
+    pub start_fx_name: String,
+    pub when_to_stop: String,
+    pub stop_fx_name: String,
+    pub start_delay: f32,
+    pub stop_delay: f32,
+    pub intensity: Option<Curve<f32>>,
+    pub range: f32,
+    pub color: Option<Curve<[f32; 4]>>,
+    pub start_loc: String,
+}
+
+/// A lightning/arc entry in `_fxLightningList` inside an `_FxSpec` XML file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxLightning {
+    pub name: String,
+    pub owner_name: String,
+    pub attach_to: String,
+    pub attach_bone: String,
+    pub target_name: String,
+    pub when_to_start: String,
+    pub start_fx_name: String,
+    pub when_to_stop: String,
+    pub stop_fx_name: String,
+    pub start_delay: f32,
+    pub stop_delay: f32,
+    pub texture: String,
+    pub min_width: f32,
+    pub max_width: f32,
+    pub color: Option<Curve<[f32; 4]>>,
+    pub hue_ramp: Option<Curve<[f32; 4]>>,
+    pub uv_scroll_rate: Option<Range>,
+}
+
+/// A 3D `.gr2` model entry in `_fxModelList` inside an `_FxSpec` XML file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxModel {
+    pub name: String,
+    pub owner_name: String,
+    pub resource: String,
+    pub attach_to: String,
+    pub attach_bone: String,
+    pub when_to_start: String,
+    pub start_fx_name: String,
+    pub when_to_stop: String,
+    pub stop_fx_name: String,
+    pub start_delay: f32,
+    pub stop_delay: f32,
+    pub fade_in: f32,
+    pub fade_out: f32,
+    pub offset: [f32; 3],
+    pub attach_position: [f32; 3],
+    pub start_loc_offset: [f32; 3],
+    pub rotation: [f32; 3],
+    pub attach_rotation: [f32; 3],
+    pub scale: [f32; 3],
+    pub facing: bool,
+    pub color: Option<Curve<[f32; 4]>>,
+}
+
+/// Second decal layer (`_layer1`) on a projector in `_fxProjectorList`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxProjectorLayer {
+    pub texture: String,
+    pub animated_scale: Option<Curve<[f32; 3]>>,
+    pub color: Option<Curve<[f32; 4]>>,
+    pub hue_ramp: Option<Curve<[f32; 4]>>,
+    pub use_hueing: bool,
+    pub additive: bool,
+    pub u_scroll_rate: f32,
+    pub v_scroll_rate: f32,
+    pub u_tile_rate: f32,
+    pub v_tile_rate: f32,
+}
+
+/// A projected decal entry in `_fxProjectorList` inside an `_FxSpec` XML file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxProjector {
+    pub name: String,
+    pub owner_name: String,
+    pub texture: String,
+    pub attach_to: String,
+    pub attach_bone: String,
+    pub when_to_start: String,
+    pub start_fx_name: String,
+    pub when_to_stop: String,
+    pub stop_fx_name: String,
+    pub start_delay: f32,
+    pub stop_delay: f32,
+    pub offset: [f32; 3],
+    pub attach_position: [f32; 3],
+    pub rotation: [f32; 3],
+    pub attach_rotation: [f32; 3],
+    pub scale: [f32; 3],
+    pub animated_scale: Option<Curve<[f32; 3]>>,
+    pub fade_out: Option<Curve<f32>>,
+    pub color: Option<Curve<[f32; 4]>>,
+    pub hue_ramp: Option<Curve<[f32; 4]>>,
+    pub use_hueing: bool,
+    pub additive: bool,
+    pub projection_shape: String,
+    pub u_scroll_rate: f32,
+    pub v_scroll_rate: f32,
+    pub u_tile_rate: f32,
+    pub v_tile_rate: f32,
+    pub project_on_objects: bool,
+    pub project_on_heightmaps: bool,
+    pub layer1: Option<FxProjectorLayer>,
+}
+
+/// An animation transformer in `_fxTransformerList`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxTransformer {
+    pub name: String,
+    pub owner_name: String,
+    pub asset_name: String,
+    pub when_to_start: String,
+    pub start_fx_name: String,
+    pub start_delay: f32,
+    pub duration: f32,
+    pub repeat_count: u32,
+    pub reverse: bool,
+    pub curve_type: String,
+    pub ignore_position: bool,
+    pub use_offset_position: bool,
+    pub start_position: [f32; 3],
+    pub target_position: [f32; 3],
+    pub offset_position: [f32; 3],
+    pub ignore_rotation: bool,
+    pub use_offset_rotation: bool,
+    pub start_rotation: [f32; 3],
+    pub target_rotation: [f32; 3],
+    pub offset_rotation: [f32; 3],
+    pub ignore_scale: bool,
+    pub use_offset_scale: bool,
+    pub start_scale: [f32; 3],
+    pub target_scale: [f32; 3],
+    pub offset_scale: [f32; 3],
+}
+
+/// A parabolic arc transformer in `_fxTransformArcList`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxTransformArc {
+    pub name: String,
+    pub owner_name: String,
+    pub asset_name: String,
+    pub when_to_start: String,
+    pub start_fx_name: String,
+    pub start_delay: f32,
+    pub duration: f32,
+    pub start_loc: String,
+    pub target_loc: String,
+    pub arc_size: f32,
+    pub rotate_with_arc: bool,
+}
+
+/// A dynamic re-parenting action in `_fxAttacherList`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxAttacher {
+    pub name: String,
+    pub owner_name: String,
+    pub attach_this: String,
+    pub attach_to: String,
+    pub when_to_start: String,
+    pub start_fx_name: String,
+    pub start_delay: f32,
+    pub attach_position: [f32; 3],
+    pub attach_rotation: [f32; 3],
+    pub attach_relative: bool,
+}
+
+/// A model alpha-fader action in `_fxModelFaderList`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxModelFader {
+    pub name: String,
+    pub owner_name: String,
+    pub asset_name: String,
+    pub when_to_start: String,
+    pub start_fx_name: String,
+    pub start_delay: f32,
+    pub duration: f32,
+    pub start: f32,
+    pub target: f32,
+    pub curve_type: String,
+}
+
+/// A lifecycle group in `_fxList` inside an `_FxSpec` XML file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxGroup {
+    pub name: String,
+    pub owner_name: String,
+    pub when_to_start: String,
+    pub start_fx_name: String,
+    pub when_to_stop: String,
+    pub stop_fx_name: String,
+    pub start_delay: f32,
+    pub stop_delay: f32,
+    pub time_out: f32,
+}
+
+/// A sound entry in `_fx3DSoundList` or `_fxSoundList` inside an `_FxSpec`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxSound {
+    pub name: String,
+    pub resource: String,
+    pub when_to_start: String,
+    pub when_to_stop: String,
+    pub start_delay: f32,
+}
+
+/// A homing follower entry in `_fxFollowerList` inside an `_FxSpec`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxFollower {
+    pub name: String,
+    pub owner_name: String,
+    pub attach_to: String,
+    pub attach_bone: String,
+    pub start_loc: String,
+    pub start_loc_bone: String,
+    pub target_name: String,
+    pub target_bone_name: String,
+    pub speed: f32,
+    pub when_to_start: String,
+    pub start_fx_name: String,
+    pub when_to_stop: String,
+    pub stop_fx_name: String,
+    pub start_delay: f32,
+    pub stop_delay: f32,
+    pub offset: [f32; 3],
+    pub rotation: [f32; 3],
+    pub scale: [f32; 3],
+    pub facing: bool,
+}
+
+/// A parsed HeroEngine `_FxSpec` XML file (`/resources/art/fx/fxspec/*.fxspec`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxSpecXml {
+    pub display_name: String,
+    pub master_name: String,
+    pub master_timeout: f32,
+    pub master_timer_type: String,
+    pub master_fire_rate: f32,
+    pub master_control_script: String,
+    pub master_multi_target_chained: bool,
+    pub emitters: Vec<FxEmitter>,
+    pub lights: Vec<FxLight>,
+    pub lightning: Vec<FxLightning>,
+    pub models: Vec<FxModel>,
+    pub projectors: Vec<FxProjector>,
+    pub transformers: Vec<FxTransformer>,
+    pub arcs: Vec<FxTransformArc>,
+    pub attachers: Vec<FxAttacher>,
+    pub model_faders: Vec<FxModelFader>,
+    pub followers: Vec<FxFollower>,
+    pub groups: Vec<FxGroup>,
+    pub sounds: Vec<FxSound>,
+}
+
+fn field_map(el: &crate::mat::Element) -> BTreeMap<&str, &str> {
+    let mut map = BTreeMap::new();
+    for child in &el.children {
+        if child.name.eq_ignore_ascii_case("f")
+            && let Some(name) = child.attribute("name")
+        {
+            map.insert(name, child.text.trim());
+        }
+    }
+    map
+}
+
+fn str_field(map: &BTreeMap<&str, &str>, key: &str) -> String {
+    map.get(key).copied().unwrap_or("").to_string()
+}
+
+/// Reads a HeroEngine `_FxSpec` XML file from UTF-8 or UTF-16LE bytes.
+pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
+    let text = decode_utf16_or_utf8(bytes)?;
+    let root = crate::mat::read_xml(&text).map_err(|e| e.0)?;
+    let node = root
+        .child("marshalData")
+        .and_then(|m| m.child("node"))
+        .ok_or_else(|| "missing marshalData/node in _FxSpec".to_string())?;
+
+    let mut out = FxSpecXml::default();
+    for field in &node.children {
+        if !field.name.eq_ignore_ascii_case("f") {
+            continue;
+        }
+        let Some(fname) = field.attribute("name") else {
+            continue;
+        };
+        match fname {
+            "displayName" => out.display_name = field.text.trim().to_string(),
+            "_fxEmitterList" => {
+                for e in &field.children {
+                    let m = field_map(e);
+                    out.emitters.push(FxEmitter {
+                        name: str_field(&m, "_fxName"),
+                        owner_name: str_field(&m, "_fxOwnerName"),
+                        resource: str_field(&m, "_fxResourceName"),
+                        attach_to: str_field(&m, "_fxAttachTo"),
+                        attach_bone: str_field(&m, "_fxAttachBone"),
+                        target_name: str_field(&m, "_fxTargetName"),
+                        target_bone_name: str_field(&m, "_fxTargetBoneName"),
+                        when_to_start: str_field(&m, "_fxWhenToStart"),
+                        start_fx_name: str_field(&m, "_fxStartFxName"),
+                        when_to_stop: str_field(&m, "_fxWhenToStop"),
+                        stop_fx_name: str_field(&m, "_fxStopFxName"),
+                        start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        speed: m.get("_fxSpeed").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        offset: m.get("_fxOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        attach_position: m.get("_fxAttachPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        start_loc_offset: m.get("_fxStartLocOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        rotation: m.get("_fxRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        attach_rotation: m.get("_fxAttachRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        scale: m.get("_fxScale").and_then(|s| parse_vec3(s)).unwrap_or([1.0; 3]),
+                        start_loc: str_field(&m, "_fxStartLoc"),
+                        facing: m.get("_fxFacing").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        attach_relative: m.get("_fxAttachRelative").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        tint_color: m.get("_fxTintColor").and_then(|s| parse_color(s)),
+                    });
+                }
+            }
+            "_fxLightList" => {
+                for e in &field.children {
+                    let m = field_map(e);
+                    out.lights.push(FxLight {
+                        name: str_field(&m, "_fxName"),
+                        owner_name: str_field(&m, "_fxOwnerName"),
+                        attach_to: str_field(&m, "_fxAttachTo"),
+                        attach_bone: str_field(&m, "_fxAttachBone"),
+                        when_to_start: str_field(&m, "_fxWhenToStart"),
+                        start_fx_name: str_field(&m, "_fxStartFxName"),
+                        when_to_stop: str_field(&m, "_fxWhenToStop"),
+                        stop_fx_name: str_field(&m, "_fxStopFxName"),
+                        start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        intensity: m.get("_fxIntensity").and_then(|s| parse_scalar_curve(s)),
+                        range: m.get("_fxRange").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
+                        color: m.get("_fxColor").and_then(|s| parse_color_curve(s)),
+                        start_loc: str_field(&m, "_fxStartLoc"),
+                    });
+                }
+            }
+            "_fxLightningList" => {
+                for e in &field.children {
+                    let m = field_map(e);
+                    out.lightning.push(FxLightning {
+                        name: str_field(&m, "_fxName"),
+                        owner_name: str_field(&m, "_fxOwnerName"),
+                        attach_to: str_field(&m, "_fxAttachTo"),
+                        attach_bone: str_field(&m, "_fxAttachBone"),
+                        target_name: str_field(&m, "_fxTargetName"),
+                        when_to_start: str_field(&m, "_fxWhenToStart"),
+                        start_fx_name: str_field(&m, "_fxStartFxName"),
+                        when_to_stop: str_field(&m, "_fxWhenToStop"),
+                        stop_fx_name: str_field(&m, "_fxStopFxName"),
+                        start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        texture: str_field(&m, "_fxTextureName"),
+                        min_width: m.get("_fxLightningMinWidth").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.1),
+                        max_width: m.get("_fxLightningMaxWidth").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.2),
+                        color: m.get("_fxLightningLengthColor").and_then(|s| parse_color_curve(s)),
+                        hue_ramp: m.get("_fxTextureHueRamp").and_then(|s| parse_color_curve(s)),
+                        uv_scroll_rate: m.get("_fxUVScrollRate").and_then(|s| parse_range(s)),
+                    });
+                }
+            }
+            "_fxModelList" => {
+                for e in &field.children {
+                    let m = field_map(e);
+                    out.models.push(FxModel {
+                        name: str_field(&m, "_fxName"),
+                        owner_name: str_field(&m, "_fxOwnerName"),
+                        resource: str_field(&m, "_fxResourceName"),
+                        attach_to: str_field(&m, "_fxAttachTo"),
+                        attach_bone: str_field(&m, "_fxAttachBone"),
+                        when_to_start: str_field(&m, "_fxWhenToStart"),
+                        start_fx_name: str_field(&m, "_fxStartFxName"),
+                        when_to_stop: str_field(&m, "_fxWhenToStop"),
+                        stop_fx_name: str_field(&m, "_fxStopFxName"),
+                        start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        fade_in: m.get("_fxFadeInTime").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        fade_out: m.get("_fxFadeOutTime").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        offset: m.get("_fxOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        attach_position: m.get("_fxAttachPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        start_loc_offset: m.get("_fxStartLocOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        rotation: m.get("_fxRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        attach_rotation: m.get("_fxAttachRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        scale: m.get("_fxScale").and_then(|s| parse_vec3(s)).unwrap_or([1.0; 3]),
+                        facing: m.get("_fxFacing").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        color: m.get("_fxDiffuseColor").and_then(|s| parse_color_curve(s)),
+                    });
+                }
+            }
+            "_fxMasterGroup" => {
+                let m = field_map(field);
+                out.master_name = str_field(&m, "_fxName");
+                out.master_timeout = m
+                    .get("_fxTimeOut")
+                    .and_then(|s| parse_duration(s))
+                    .unwrap_or(0.0);
+                out.master_timer_type = str_field(&m, "_fxTimerType");
+                out.master_fire_rate = m
+                    .get("_fxFireRate")
+                    .and_then(|s| parse_duration(s))
+                    .unwrap_or(0.0);
+                let ctrl = str_field(&m, "_fxControlScript");
+                if !ctrl.is_empty() && !ctrl.eq_ignore_ascii_case("testingSkippyOKtodelete") {
+                    out.master_control_script = ctrl;
+                }
+                out.master_multi_target_chained =
+                    str_field(&m, "_fxMultiTargetBehavior").eq_ignore_ascii_case("CHAINED");
+            }
+            "_fxProjectorList" => {
+                for e in &field.children {
+                    let m = field_map(e);
+                    let texture = m
+                        .get("_fxProjectionTexture")
+                        .or_else(|| m.get("_fxTextureName"))
+                        .or_else(|| m.get("_fxDiffuseTexture"))
+                        .copied()
+                        .unwrap_or("")
+                        .to_string();
+                    let use_hueing = m
+                        .get("_fxProjectorUseHueing")
+                        .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+                    out.projectors.push(FxProjector {
+                        name: str_field(&m, "_fxName"),
+                        owner_name: str_field(&m, "_fxOwnerName"),
+                        texture,
+                        attach_to: str_field(&m, "_fxAttachTo"),
+                        attach_bone: str_field(&m, "_fxAttachBone"),
+                        when_to_start: str_field(&m, "_fxWhenToStart"),
+                        start_fx_name: str_field(&m, "_fxStartFxName"),
+                        when_to_stop: str_field(&m, "_fxWhenToStop"),
+                        stop_fx_name: str_field(&m, "_fxStopFxName"),
+                        start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        offset: m.get("_fxOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        attach_position: m.get("_fxAttachPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        rotation: m.get("_fxRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        attach_rotation: m.get("_fxAttachRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        scale: m.get("_fxScale").and_then(|s| parse_vec3(s)).unwrap_or([1.0; 3]),
+                        animated_scale: m.get("_fxAnimatedScale").and_then(|s| parse_vec3_curve(s)),
+                        fade_out: m.get("_fxFadeOut").and_then(|s| parse_scalar_curve(s)),
+                        color: m
+                            .get("_fxProjectionColor")
+                            .or_else(|| m.get("_fxDiffuseColor"))
+                            .and_then(|s| parse_color_curve(s)),
+                        hue_ramp: if use_hueing {
+                            m.get("_fxProjectorHueRamp").and_then(|s| parse_color_curve(s))
+                        } else {
+                            None
+                        },
+                        use_hueing,
+                        additive: m
+                            .get("_fxProjectionType")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("ADDITIVE"))
+                            || m.get("_fxDestBlend")
+                                .is_some_and(|s| s.eq_ignore_ascii_case("D3DBLEND_ONE")),
+                        projection_shape: str_field(&m, "_fxProjectionShape"),
+                        u_scroll_rate: m.get("_fxUScrollRate").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        v_scroll_rate: m.get("_fxVScrollRate").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        u_tile_rate: m.get("_fxUTileRate").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
+                        v_tile_rate: m.get("_fxVTileRate").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
+                        project_on_objects: m
+                            .get("_fxProjectOnObjects")
+                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
+                        project_on_heightmaps: m
+                            .get("_fxProjectOnHeightmaps")
+                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
+                        layer1: m
+                            .get("_fxProjectionTexture_layer1")
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(|tex1| {
+                                let use_hue1 = m
+                                    .get("_fxProjectorUseHueing_layer1")
+                                    .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+                                let additive1 = m
+                                    .get("_fxBlendMode_layer1")
+                                    .is_some_and(|s| {
+                                        s.eq_ignore_ascii_case("ADD")
+                                            || s.eq_ignore_ascii_case("ADDITIVE")
+                                    });
+                                FxProjectorLayer {
+                                    texture: tex1.to_string(),
+                                    animated_scale: m
+                                        .get("_fxAnimatedScale_layer1")
+                                        .and_then(|s| parse_vec3_curve(s)),
+                                    color: m
+                                        .get("_fxProjectionColor_layer1")
+                                        .and_then(|s| parse_color_curve(s)),
+                                    hue_ramp: if use_hue1 {
+                                        m.get("_fxProjectorHueRamp_layer1")
+                                            .and_then(|s| parse_color_curve(s))
+                                    } else {
+                                        None
+                                    },
+                                    use_hueing: use_hue1,
+                                    additive: additive1,
+                                    u_scroll_rate: m
+                                        .get("_fxUScrollRate_layer1")
+                                        .and_then(|s| s.parse::<f32>().ok())
+                                        .unwrap_or(0.0),
+                                    v_scroll_rate: m
+                                        .get("_fxVScrollRate_layer1")
+                                        .and_then(|s| s.parse::<f32>().ok())
+                                        .unwrap_or(0.0),
+                                    u_tile_rate: m
+                                        .get("_fxUTileRate_layer1")
+                                        .and_then(|s| s.parse::<f32>().ok())
+                                        .unwrap_or(1.0),
+                                    v_tile_rate: m
+                                        .get("_fxVTileRate_layer1")
+                                        .and_then(|s| s.parse::<f32>().ok())
+                                        .unwrap_or(1.0),
+                                }
+                            }),
+                    });
+                }
+            }
+            "_fxTransformerList" => {
+                for e in &field.children {
+                    let m = field_map(e);
+                    out.transformers.push(FxTransformer {
+                        name: str_field(&m, "_fxName"),
+                        owner_name: str_field(&m, "_fxOwnerName"),
+                        asset_name: str_field(&m, "_fxAssetName"),
+                        when_to_start: str_field(&m, "_fxWhenToStart"),
+                        start_fx_name: str_field(&m, "_fxStartFxName"),
+                        start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        duration: m.get("_trDuration").and_then(|s| parse_duration(s)).unwrap_or(0.5),
+                        repeat_count: m.get("_trRepeatCount").and_then(|s| s.parse::<u32>().ok()).unwrap_or(1),
+                        reverse: m.get("_trReverse").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        curve_type: str_field(&m, "_trCurveType"),
+                        ignore_position: m.get("_trIgnorePosition").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        use_offset_position: m.get("_trUseOffsetPosition").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        start_position: m.get("_trStartPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        target_position: m.get("_trTargetPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        offset_position: m.get("_trOffsetPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        ignore_rotation: m.get("_trIgnoreRotation").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        use_offset_rotation: m.get("_trUseOffsetRotation").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        start_rotation: m.get("_trStartRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        target_rotation: m.get("_trTargetRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        offset_rotation: m.get("_trOffsetRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        ignore_scale: m.get("_trIgnoreScale").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        use_offset_scale: m.get("_trUseOffsetScale").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        start_scale: m.get("_trStartScale").and_then(|s| parse_vec3(s)).unwrap_or([1.0; 3]),
+                        target_scale: m.get("_trTargetScale").and_then(|s| parse_vec3(s)).unwrap_or([1.0; 3]),
+                        offset_scale: m.get("_trOffsetScale").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                    });
+                }
+            }
+            "_fxTransformArcList" => {
+                for e in &field.children {
+                    let m = field_map(e);
+                    out.arcs.push(FxTransformArc {
+                        name: str_field(&m, "_fxName"),
+                        owner_name: str_field(&m, "_fxOwnerName"),
+                        asset_name: str_field(&m, "_fxAssetName"),
+                        when_to_start: str_field(&m, "_fxWhenToStart"),
+                        start_fx_name: str_field(&m, "_fxStartFxName"),
+                        start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        duration: m.get("_fxDuration").and_then(|s| parse_duration(s)).unwrap_or(0.5),
+                        start_loc: str_field(&m, "_fxStartLoc"),
+                        target_loc: str_field(&m, "_fxTargetLoc"),
+                        arc_size: m.get("_fxArcSize").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        rotate_with_arc: m.get("_fxRotateWithArc").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                    });
+                }
+            }
+            "_fxAttacherList" => {
+                for e in &field.children {
+                    let m = field_map(e);
+                    out.attachers.push(FxAttacher {
+                        name: str_field(&m, "_fxName"),
+                        owner_name: str_field(&m, "_fxOwnerName"),
+                        attach_this: str_field(&m, "_fxAttachThis"),
+                        attach_to: str_field(&m, "_fxAttachTo"),
+                        when_to_start: str_field(&m, "_fxWhenToStart"),
+                        start_fx_name: str_field(&m, "_fxStartFxName"),
+                        start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        attach_position: m.get("_fxAttachPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        attach_rotation: m.get("_fxAttachRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        attach_relative: m.get("_fxAttachRelative").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                    });
+                }
+            }
+            "_fxFollowerList" => {
+                for e in &field.children {
+                    let m = field_map(e);
+                    out.followers.push(FxFollower {
+                        name: str_field(&m, "_fxName"),
+                        owner_name: str_field(&m, "_fxOwnerName"),
+                        attach_to: str_field(&m, "_fxAttachTo"),
+                        attach_bone: str_field(&m, "_fxAttachBone"),
+                        start_loc: str_field(&m, "_fxStartLoc"),
+                        start_loc_bone: str_field(&m, "_fxStartLocBone"),
+                        target_name: str_field(&m, "_fxTargetName"),
+                        target_bone_name: str_field(&m, "_fxTargetBoneName"),
+                        speed: m.get("_fxSpeed").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        when_to_start: str_field(&m, "_fxWhenToStart"),
+                        start_fx_name: str_field(&m, "_fxStartFxName"),
+                        when_to_stop: str_field(&m, "_fxWhenToStop"),
+                        stop_fx_name: str_field(&m, "_fxStopFxName"),
+                        start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        offset: m.get("_fxOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        rotation: m.get("_fxRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        scale: m.get("_fxScale").and_then(|s| parse_vec3(s)).unwrap_or([1.0; 3]),
+                        facing: m.get("_fxFacing").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                    });
+                }
+            }
+            "_fxModelFaderList" => {
+                for e in &field.children {
+                    let m = field_map(e);
+                    out.model_faders.push(FxModelFader {
+                        name: str_field(&m, "_fxName"),
+                        owner_name: str_field(&m, "_fxOwnerName"),
+                        asset_name: str_field(&m, "_fxAssetName"),
+                        when_to_start: str_field(&m, "_fxWhenToStart"),
+                        start_fx_name: str_field(&m, "_fxStartFxName"),
+                        start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        duration: m.get("_mfDuration").and_then(|s| parse_duration(s)).unwrap_or(0.25),
+                        start: m.get("_mfStart").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
+                        target: m.get("_mfTarget").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        curve_type: str_field(&m, "_mfCurveType"),
+                    });
+                }
+            }
+            "_fxList" => {
+                for e in &field.children {
+                    let m = field_map(e);
+                    out.groups.push(FxGroup {
+                        name: str_field(&m, "_fxName"),
+                        owner_name: str_field(&m, "_fxOwnerName"),
+                        when_to_start: str_field(&m, "_fxWhenToStart"),
+                        start_fx_name: str_field(&m, "_fxStartFxName"),
+                        when_to_stop: str_field(&m, "_fxWhenToStop"),
+                        stop_fx_name: str_field(&m, "_fxStopFxName"),
+                        start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        time_out: m.get("_fxTimeOut").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                    });
+                }
+            }
+            "_fx3DSoundList" | "_fxSoundList" => {
+                for e in &field.children {
+                    let m = field_map(e);
+                    out.sounds.push(FxSound {
+                        name: str_field(&m, "_fxName"),
+                        resource: str_field(&m, "_fxResourceName"),
+                        when_to_start: str_field(&m, "_fxWhenToStart"),
+                        when_to_stop: str_field(&m, "_fxWhenToStop"),
+                        start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +1176,76 @@ EmitSpec=fx_smoke.prt
             s.nested_specs,
             vec!["fx_sparks_death.prt".to_string(), "fx_smoke.prt".to_string()]
         );
+    }
+
+    #[test]
+    fn parses_curves_ranges_durations_and_paths() {
+        assert!((parse_duration("0:00:00.080").unwrap() - 0.08).abs() < 1e-6);
+        let r = parse_range("<0.3,0.7,0.5,0.5>").unwrap();
+        assert!((r.min - 0.3).abs() < 1e-6 && (r.max - 0.7).abs() < 1e-6);
+
+        let sc = parse_scalar_curve("[0:1.2:S][1:2.4:L]O").unwrap();
+        assert!((sc.sample(0.0) - 1.2).abs() < 1e-6);
+        assert!((sc.sample(0.5) - 1.8).abs() < 1e-6);
+        assert!((sc.sample(1.0) - 2.4).abs() < 1e-6);
+
+        let cc = parse_color_curve(
+            "2[0:[0:#0.5,0.6,0.8,1:L][1:#0,0,0,0:L]O:O][1:[0:#0,0,0,0:L]]O",
+        )
+        .unwrap();
+        let mid = cc.sample(0.5);
+        assert!((mid[0] - 0.25).abs() < 1e-5 && (mid[3] - 0.5).abs() < 1e-5);
+
+        assert_eq!(
+            normalize_fx_path(r"\art\fx\particles\foo.prt", "/resources/art/fx/particles")
+                .as_deref(),
+            Some("/resources/art/fx/particles/foo.prt")
+        );
+        assert_eq!(
+            normalize_fx_path("foo.prt", "/resources/art/fx/particles").as_deref(),
+            Some("/resources/art/fx/particles/foo.prt")
+        );
+    }
+
+    #[test]
+    fn reads_fxspec_xml_lists() {
+        let xml = r#"<nodeWClasses><classes><class>_FxSpec</class></classes><marshalData><node id='0'>
+            <f name='displayName'>muzzle_test</f>
+            <f name='_fxEmitterList'><e>
+                <f name='_fxName'>flash</f>
+                <f name='_fxResourceName'>\art\fx\particles\muzzle.prt</f>
+                <f name='_fxAttachTo'>TARGET</f>
+                <f name='_fxAttachBone'>fx_muzzle</f>
+                <f name='_fxWhenToStart'>ONFXSTART</f>
+                <f name='_fxWhenToStop'>ONFXSTOP</f>
+                <f name='_fxStartDelay'>0:00:00.000</f>
+                <f name='_fxStopDelay'>0:00:00.000</f>
+                <f name='_fxOffset'>(0,0,0)</f>
+                <f name='_fxScale'>(1,1,1)</f>
+            </e></f>
+            <f name='_fxLightList'><e>
+                <f name='_fxName'>NewLight</f>
+                <f name='_fxAttachTo'>CASTER</f>
+                <f name='_fxAttachBone'>rightweapon</f>
+                <f name='_fxWhenToStart'>ONFXSTART</f>
+                <f name='_fxWhenToStop'>ONFXSTART</f>
+                <f name='_fxStopDelay'>0:00:00.080</f>
+                <f name='_fxIntensity'>&lt;1.0,3.0,.5,-1.0&gt;</f>
+                <f name='_fxRange'>0.5</f>
+            </e></f>
+        </node></marshalData></nodeWClasses>"#;
+        let parsed = read_fxspec_xml(xml.as_bytes()).unwrap();
+        assert_eq!(parsed.display_name, "muzzle_test");
+        assert_eq!(parsed.emitters.len(), 1);
+        assert_eq!(parsed.emitters[0].attach_bone, "fx_muzzle");
+        assert_eq!(parsed.lights.len(), 1);
+        assert!((parsed.lights[0].stop_delay - 0.08).abs() < 1e-6);
+        assert!((parsed.lights[0].range - 0.5).abs() < 1e-6);
+
+        // UTF-16LE without BOM (as shipped in SWTOR .tor archives).
+        let utf16_no_bom: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let parsed16 = read_fxspec_xml(&utf16_no_bom).unwrap();
+        assert_eq!(parsed16.emitters.len(), 1);
+        assert_eq!(parsed16.lights.len(), 1);
     }
 }

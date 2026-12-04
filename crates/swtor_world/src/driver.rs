@@ -402,6 +402,11 @@ impl Driver {
         self.dead
     }
 
+    /// True while a full-body or upper-body attack/action layer is playing.
+    pub fn swinging(&self) -> bool {
+        self.full.is_some() || self.upper.is_some()
+    }
+
     /// Handles one request from the fight.
     pub fn request(&mut self, request: Request, sets: &Sets, lengths: &dyn Lengths) {
         let one_shot = |role: Role, stance: Stance| -> Option<ActionClip> {

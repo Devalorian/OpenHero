@@ -452,6 +452,18 @@ fn check_wait_condition(cond: WaitCondition, game: &Game, loading: bool) -> bool
     }
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct FxInspect<'w, 's> {
+    instances: Query<'w, 's, &'static viewer_bodies::fx::FxInstance>,
+    billboards: Query<'w, 's, (), With<viewer_bodies::fx::FxBillboard>>,
+    meshes: Query<'w, 's, (), With<viewer_bodies::fx::FxTimedMesh>>,
+    lights: Query<'w, 's, (), With<viewer_bodies::fx::FxPointLight>>,
+    beams: Query<'w, 's, (), With<viewer_bodies::fx::FxBeam>>,
+    trails: Query<'w, 's, (), With<viewer_bodies::fx::FxTrail>>,
+    emitters: Query<'w, 's, (), With<viewer_bodies::fx::FxContinuousEmitter>>,
+    spawners: Query<'w, 's, (), With<viewer_bodies::fx::FxSubSpawner>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn poll_control(
     mut commands: Commands,
@@ -465,6 +477,7 @@ fn poll_control(
     #[cfg(feature = "flash_hud")] overlay: Option<Res<flash::Overlay>>,
     area_load: Option<Res<AreaLoad>>,
     picking: Option<Res<Picking>>,
+    fx_inspect: FxInspect,
     mut exit: MessageWriter<AppExit>,
 ) {
     let loading = area_load.is_some() || picking.is_some();
@@ -1252,6 +1265,101 @@ fn poll_control(
                         "error": format!("no matching enemy record for '{query}'"),
                     }));
                 }
+            }
+            "fx_state" => {
+                let instances: Vec<Value> = fx_inspect
+                    .instances
+                    .iter()
+                    .map(|inst| {
+                        json!({
+                            "name": inst.spec_name(),
+                            "age": inst.age(),
+                            "max_age": inst.max_age(),
+                            "caster": inst.caster_id().0,
+                            "target": inst.target_id().map(|t| t.0),
+                            "nodes": inst.node_count(),
+                            "movers": inst.mover_count(),
+                            "stopping": inst.stopping(),
+                            "owned": inst.owned_count(),
+                        })
+                    })
+                    .collect();
+                let _ = req.reply.send(json!({
+                    "ok": true,
+                    "counts": {
+                        "instances": instances.len(),
+                        "billboards": fx_inspect.billboards.iter().count(),
+                        "timed_meshes": fx_inspect.meshes.iter().count(),
+                        "lights": fx_inspect.lights.iter().count(),
+                        "beams": fx_inspect.beams.iter().count(),
+                        "trails": fx_inspect.trails.iter().count(),
+                        "continuous_emitters": fx_inspect.emitters.iter().count(),
+                        "sub_spawners": fx_inspect.spawners.iter().count(),
+                    },
+                    "instances": instances,
+                }));
+            }
+            "set_class" => {
+                let class_q = req
+                    .payload
+                    .get("class")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let disc_q = req
+                    .payload
+                    .get("discipline")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let found = input::options::LOADOUTS
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (key, label))| {
+                        key.eq_ignore_ascii_case(&class_q)
+                            || label.to_ascii_lowercase().contains(&class_q)
+                    });
+                if let Some((idx, (key, label))) = found {
+                    game.menu.gameplay.loadout = idx;
+                    let discs = input::options::disciplines_of(key);
+                    let disc_idx = disc_q
+                        .as_deref()
+                        .and_then(|dq| {
+                            discs.iter().position(|d| {
+                                d.key.eq_ignore_ascii_case(dq)
+                                    || d.name.to_ascii_lowercase().contains(dq)
+                            })
+                        })
+                        .unwrap_or(0);
+                    game.menu.gameplay.discipline = disc_idx;
+                    commands.insert_resource(crate::LoadoutRequest);
+                    let disc_name = discs.get(disc_idx).map(|d| d.key).unwrap_or("");
+                    let _ = req.reply.send(json!({
+                        "ok": true,
+                        "class": key,
+                        "label": label,
+                        "discipline": disc_name,
+                    }));
+                } else {
+                    let available: Vec<&str> =
+                        input::options::LOADOUTS.iter().map(|(k, _)| *k).collect();
+                    let _ = req.reply.send(json!({
+                        "ok": false,
+                        "error": format!("unknown class '{class_q}'"),
+                        "available": available,
+                    }));
+                }
+            }
+            "reset_cooldowns" => {
+                if let Some(p) = game.world.units.iter_mut().find(|u| u.id == viewer::PLAYER) {
+                    p.caster.cooldowns.clear();
+                    p.gcd_until = 0;
+                    p.staggered_until = 0;
+                    p.stunned_until = 0;
+                    p.hp = p.max_hp;
+                    p.resource.current = p.resource.max;
+                }
+                let _ = req.reply.send(json!({ "ok": true }));
             }
             "quit" => {
                 let _ = req.reply.send(json!({ "ok": true }));

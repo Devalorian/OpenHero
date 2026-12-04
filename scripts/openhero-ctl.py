@@ -93,6 +93,13 @@ def main() -> int:
     p_spawn = sub.add_parser("spawn-enemy")
     p_spawn.add_argument("query", nargs="?", default="")
 
+    sub.add_parser("fx-state")
+    sub.add_parser("reset-cooldowns")
+
+    p_class = sub.add_parser("set-class")
+    p_class.add_argument("class_name")
+    p_class.add_argument("--discipline", default=None)
+
     sub.add_parser("ui-state")
 
     p_inspect = sub.add_parser("ui-inspect")
@@ -173,6 +180,14 @@ def main() -> int:
         payload = {"cmd": "screenshot", "path": args.path}
     elif args.cmd == "spawn-enemy":
         payload = {"cmd": "spawn_enemy", "query": args.query}
+    elif args.cmd == "fx-state":
+        payload = {"cmd": "fx_state"}
+    elif args.cmd == "reset-cooldowns":
+        payload = {"cmd": "reset_cooldowns"}
+    elif args.cmd == "set-class":
+        payload = {"cmd": "set_class", "class": args.class_name}
+        if args.discipline is not None:
+            payload["discipline"] = args.discipline
     elif args.cmd == "ui-state":
         payload = {"cmd": "ui_state"}
     elif args.cmd == "ui-inspect":

@@ -34,6 +34,14 @@ use super::fields::{Field, Value};
 pub const STEPS: u64 = 0x4000_0000_e9ae_6b7a;
 /// The field holding a script's trigger map (event id to step numbers).
 pub const TRIGGERS: u64 = 0x4000_0000_e9ae_6b74;
+/// Repeatable trigger map (event id to step numbers).
+pub const TRIGGERS_REPEATABLE: u64 = 0x4000_0001_abe5_0c32;
+/// Projectile-collision trigger map (projectile name to step numbers).
+pub const TRIGGERS_PROJECTILE_COLLIDE: u64 = 0x4000_0001_be54_e580;
+/// Projectile-near trigger map (projectile name to step numbers).
+pub const TRIGGERS_PROJECTILE_NEAR: u64 = 0x4000_0001_be54_e581;
+/// Steps that fire when the appearance script ends.
+pub const TRIGGERS_ON_END: u64 = 0x4000_000e_617f_1d5f;
 /// A step's command list.
 pub const COMMANDS: u64 = 0x4000_0006_efa6_aed2;
 /// A command's kind.
@@ -50,12 +58,37 @@ pub const PLAY_ACTION: i64 = 5;
 /// parameter names a Wwise event such as
 /// `Play_ability_jediknight_forceleap_force`. Read from Force Leap's script.
 pub const PLAY_FX: i64 = 6;
+/// The command kind that launches a projectile from a caster bone toward a
+/// target bone (`Enum(7)` in `epp` scripts).
+pub const LAUNCH_PROJECTILE: i64 = 7;
+/// Dynamic parameter binding list key in string-list and int-list maps.
+pub const KEY_FX_DYN_BIND: i64 = 64;
+/// Projectile float keys: arc height (`49`) and speed (`50`, decametres/s).
+pub const KEY_PROJ_ARC: i64 = 49;
+pub const KEY_PROJ_SPEED: i64 = 50;
+/// Projectile string keys: type/name (`44`), target bone (`46`), source bone (`56`).
+pub const KEY_PROJ_KIND: i64 = 44;
+pub const KEY_PROJ_TARGET_BONE: i64 = 46;
+pub const KEY_PROJ_SOURCE_BONE: i64 = 56;
+/// Projectile int keys: source role (`54`) and target role (`55`).
+pub const KEY_PROJ_CASTER: i64 = 54;
+pub const KEY_PROJ_TARGET: i64 = 55;
 /// The string key of the effect's name, such as
 /// `abilities/all/all_dynamic_hilt_flares`.
 pub const KEY_FX: i64 = 21;
+/// Optional caster attach bone override on a `PlayFx` command.
+pub const KEY_FX_CASTER_BONE: i64 = 22;
+/// Optional target attach bone override on a `PlayFx` command.
+pub const KEY_FX_TARGET_BONE: i64 = 23;
 /// The key of the effect's parameters: a list of name and value strings
 /// in turn, such as `@Stop_Delay`, `0:00:00.75`.
 pub const KEY_FX_PARAMS: i64 = 31;
+/// The int key that maps an effect's `CASTER` slot (`3` = ability caster,
+/// `4` = ability target).
+pub const KEY_FX_CASTER: i64 = 26;
+/// The int key that maps an effect's `TARGET` slot (`3` = ability caster,
+/// `4` = ability target).
+pub const KEY_FX_TARGET: i64 = 27;
 /// The effect that only plays a sound.
 pub const SOUND_FX: &str = "audio_ability_general_dummy";
 /// The string key of an action a body plays outright.
@@ -109,6 +142,26 @@ pub struct PlayFx {
     pub step: usize,
     /// The trigger number that starts its step, or `None` for step 1.
     pub trigger: Option<u32>,
+    /// Override for the `.fxspec`'s `CASTER` slot from `COMMAND_INTS[26]`
+    /// (`3` = caster, `4` = target).
+    pub fx_caster: Option<Who>,
+    /// Override for the `.fxspec`'s `TARGET` slot from `COMMAND_INTS[27]`
+    /// (`3` = caster, `4` = target).
+    pub fx_target: Option<Who>,
+    /// Optional caster attach bone override from `COMMAND_STRINGS[22]`.
+    pub caster_bone: Option<String>,
+    /// Optional target attach bone override from `COMMAND_STRINGS[23]`.
+    pub target_bone: Option<String>,
+    /// True when this step is triggered by projectile collision or proximity.
+    pub on_projectile_hit: bool,
+    /// True when this step is triggered when the appearance script ends.
+    pub on_appearance_end: bool,
+    /// When launched by `COMMAND_KIND = 7` (`LAUNCH_PROJECTILE`), holds the
+    /// projectile speed in HeroEngine units/sec (`Enum(50)`).
+    pub projectile_speed: Option<f32>,
+    /// When launched by `COMMAND_KIND = 7` (`LAUNCH_PROJECTILE`), holds the
+    /// parabolic arc height in HeroEngine units (`Enum(49)`).
+    pub projectile_arc: Option<f32>,
 }
 
 impl PlayFx {
@@ -178,18 +231,50 @@ fn map_get(fields: &[Field], id: u64, k: i64) -> Option<&Value> {
 /// Reads a script's fields.
 pub fn read(fields: &[Field]) -> Script {
     let mut script = Script::default();
-    if let Some(Value::Map(entries)) = field(fields, TRIGGERS) {
-        for (k, v) in entries {
-            let (Some(trigger), Value::List(steps)) = (key(k), v) else {
-                continue;
-            };
-            let steps: Vec<usize> = steps
-                .iter()
-                .filter_map(key)
-                .filter_map(|s| usize::try_from(s).ok())
-                .collect();
-            if let Ok(trigger) = u32::try_from(trigger) {
-                script.triggers.push((trigger, steps));
+    for trig_field in [TRIGGERS, TRIGGERS_REPEATABLE] {
+        if let Some(Value::Map(entries)) = field(fields, trig_field) {
+            for (k, v) in entries {
+                let (Some(trigger), Value::List(steps)) = (key(k), v) else {
+                    continue;
+                };
+                let steps: Vec<usize> = steps
+                    .iter()
+                    .filter_map(key)
+                    .filter_map(|s| usize::try_from(s).ok())
+                    .collect();
+                if let Ok(trigger) = u32::try_from(trigger) {
+                    script.triggers.push((trigger, steps));
+                }
+            }
+        }
+    }
+    let mut proj_hit_steps: Vec<usize> = Vec::new();
+    for proj_field in [TRIGGERS_PROJECTILE_COLLIDE, TRIGGERS_PROJECTILE_NEAR] {
+        if let Some(Value::Map(entries)) = field(fields, proj_field) {
+            for (_, v) in entries {
+                if let Value::List(steps) = v {
+                    for s in steps
+                        .iter()
+                        .filter_map(key)
+                        .filter_map(|s| usize::try_from(s).ok())
+                    {
+                        if !proj_hit_steps.contains(&s) {
+                            proj_hit_steps.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut end_steps: Vec<usize> = Vec::new();
+    if let Some(Value::List(steps)) = field(fields, TRIGGERS_ON_END) {
+        for s in steps
+            .iter()
+            .filter_map(key)
+            .filter_map(|s| usize::try_from(s).ok())
+        {
+            if !end_steps.contains(&s) {
+                end_steps.push(s);
             }
         }
     }
@@ -216,11 +301,57 @@ pub fn read(fields: &[Field]) -> Script {
             };
             if kind == Some(PLAY_FX) {
                 if let Some(fx) = text(KEY_FX) {
+                    let fx_role = |k| match map_get(c, COMMAND_INTS, k).and_then(key) {
+                        Some(3) => Some(Who::Caster),
+                        Some(4) => Some(Who::Target),
+                        _ => None,
+                    };
                     script.effects.push(PlayFx {
                         fx,
                         params: fx_params(c),
                         step: number,
                         trigger: None,
+                        fx_caster: fx_role(KEY_FX_CASTER),
+                        fx_target: fx_role(KEY_FX_TARGET),
+                        caster_bone: text(KEY_FX_CASTER_BONE),
+                        target_bone: text(KEY_FX_TARGET_BONE),
+                        on_projectile_hit: proj_hit_steps.contains(&number),
+                        on_appearance_end: end_steps.contains(&number),
+                        projectile_speed: None,
+                        projectile_arc: None,
+                    });
+                }
+                continue;
+            }
+            if kind == Some(LAUNCH_PROJECTILE) {
+                let fx_name = text(KEY_FX).or_else(|| text(KEY_PROJ_KIND));
+                if let Some(fx) = fx_name {
+                    let fx_role = |k| match map_get(c, COMMAND_INTS, k).and_then(key) {
+                        Some(3) => Some(Who::Caster),
+                        Some(4) => Some(Who::Target),
+                        _ => None,
+                    };
+                    let speed = match map_get(c, COMMAND_FLOATS, KEY_PROJ_SPEED) {
+                        Some(Value::Float(x)) if *x > 0.0 => Some(*x),
+                        _ => None,
+                    };
+                    let arc = match map_get(c, COMMAND_FLOATS, KEY_PROJ_ARC) {
+                        Some(Value::Float(x)) if *x > 0.0 => Some(*x),
+                        _ => None,
+                    };
+                    script.effects.push(PlayFx {
+                        fx,
+                        params: fx_params(c),
+                        step: number,
+                        trigger: None,
+                        fx_caster: fx_role(KEY_PROJ_CASTER),
+                        fx_target: fx_role(KEY_PROJ_TARGET),
+                        caster_bone: text(KEY_PROJ_SOURCE_BONE),
+                        target_bone: text(KEY_PROJ_TARGET_BONE),
+                        on_projectile_hit: proj_hit_steps.contains(&number),
+                        on_appearance_end: end_steps.contains(&number),
+                        projectile_speed: speed,
+                        projectile_arc: arc,
                     });
                 }
                 continue;
@@ -268,40 +399,99 @@ pub fn read(fields: &[Field]) -> Script {
 }
 
 /// An effect command's parameters: the list under [`KEY_FX_PARAMS`] in any
-/// of its maps, read as name and value pairs.
+/// of its maps, read as name and value pairs, plus any dynamic bindings in
+/// [`KEY_FX_DYN_BIND`] (string-list key 64 paired with int-list key 64).
 fn fx_params(c: &[Field]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut bind_names: Vec<String> = Vec::new();
+    let mut bind_ints: Vec<i64> = Vec::new();
     for f in c {
         let Value::Map(entries) = &f.value else {
             continue;
         };
         for (k, v) in entries {
-            if key(k) != Some(KEY_FX_PARAMS) {
-                continue;
+            if key(k) == Some(KEY_FX_PARAMS)
+                && let Value::List(items) = v
+            {
+                let words: Vec<String> = items
+                    .iter()
+                    .filter_map(|i| match i {
+                        Value::Str(s) => Some(s.trim().to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                out.extend(
+                    words
+                        .chunks(2)
+                        .filter(|p| p.len() == 2)
+                        .map(|p| (p[0].clone(), p[1].clone())),
+                );
+            } else if key(k) == Some(KEY_FX_DYN_BIND)
+                && let Value::List(items) = v
+            {
+                for item in items {
+                    match item {
+                        Value::Str(s) if !s.trim().is_empty() => {
+                            bind_names.push(s.trim().to_string())
+                        }
+                        Value::Int(n) | Value::Enum(n) => bind_ints.push(*n),
+                        _ => {}
+                    }
+                }
             }
-            let Value::List(items) = v else {
-                continue;
-            };
-            let words: Vec<String> = items
-                .iter()
-                .filter_map(|i| match i {
-                    Value::Str(s) => Some(s.trim().to_string()),
-                    _ => None,
-                })
-                .collect();
-            return words
-                .chunks(2)
-                .filter(|p| p.len() == 2)
-                .map(|p| (p[0].clone(), p[1].clone()))
-                .collect();
         }
     }
-    vec![]
+    for (name, val) in bind_names.into_iter().zip(bind_ints.into_iter()) {
+        if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&name)) {
+            out.push((name, val.to_string()));
+        }
+    }
+    out
 }
 
-/// The effect scripts an ability record names, in the order of their keys.
-/// The same name can also appear in the ability's actions; it is listed once.
+fn collect_epp_refs(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::Str(s) if s.starts_with("epp.") && !out.contains(s) => {
+            out.push(s.clone());
+        }
+        Value::List(items) => {
+            for i in items {
+                collect_epp_refs(i, out);
+            }
+        }
+        Value::Map(entries) => {
+            for (k, v) in entries {
+                collect_epp_refs(k, out);
+                collect_epp_refs(v, out);
+            }
+        }
+        Value::Object(fields) => {
+            for f in fields {
+                collect_epp_refs(&f.value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The effect scripts an ability record names, in the order of their keys,
+/// plus any channel/cast `epp.*` scripts stored in other ability fields.
 pub fn ability_scripts(fields: &[Field]) -> Vec<String> {
     let mut out = Vec::new();
+    // Channeled abilities store their `channel_loop` script directly in the
+    // ability's fields rather than inside ABILITY_SCRIPTS; put those first so
+    // channel animations and FX lead.
+    let mut extra = Vec::new();
+    for f in fields {
+        if f.id != ABILITY_SCRIPTS {
+            collect_epp_refs(&f.value, &mut extra);
+        }
+    }
+    for name in extra {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
     if let Some(Value::Map(entries)) = field(fields, ABILITY_SCRIPTS) {
         let mut entries: Vec<&(Value, Value)> = entries.iter().collect();
         entries.sort_by_key(|(k, _)| key(k).unwrap_or(i64::MAX));
@@ -395,6 +585,29 @@ mod tests {
         assert!(hurt.overlay);
         assert_eq!(hurt.trigger, Some(12));
         assert_eq!(s.trigger_of(2), Some(0));
+    }
+
+    #[test]
+    fn reads_play_fx_caster_and_target_roles() {
+        let fx_cmd = Value::Object(vec![
+            f(COMMAND_KIND, Value::Enum(PLAY_FX)),
+            f(
+                COMMAND_STRINGS,
+                Value::Map(vec![(Value::Enum(KEY_FX), Value::Str("401".into()))]),
+            ),
+            f(
+                COMMAND_INTS,
+                Value::Map(vec![
+                    (Value::Enum(KEY_FX_CASTER), Value::Int(4)),
+                    (Value::Enum(KEY_FX_TARGET), Value::Int(3)),
+                ]),
+            ),
+        ]);
+        let s = read(&[f(STEPS, Value::List(vec![step(vec![fx_cmd])]))]);
+        assert_eq!(s.effects.len(), 1);
+        assert_eq!(s.effects[0].fx, "401");
+        assert_eq!(s.effects[0].fx_caster, Some(Who::Target));
+        assert_eq!(s.effects[0].fx_target, Some(Who::Caster));
     }
 
     #[test]

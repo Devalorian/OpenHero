@@ -12,6 +12,7 @@
 //! systems in the animation stage, and lip sync in the audio stage.
 
 pub mod driven;
+pub mod fx;
 
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
@@ -30,11 +31,16 @@ pub struct BodiesPlugin;
 
 impl Plugin for BodiesPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(LookPreview::from_env())
+        bevy::asset::embedded_asset!(app, "soft_particle.wgsl");
+        app.add_plugins(MaterialPlugin::<fx::SoftParticleMaterial>::default())
+            .insert_resource(LookPreview::from_env())
             .init_resource::<driven::ClipBank>()
             .init_resource::<driven::Asks>()
             .init_resource::<driven::PlayerLocked>()
             .init_resource::<driven::Bolts>()
+            .init_resource::<fx::FxCues>()
+            .init_resource::<fx::FxStops>()
+            .init_resource::<fx::FxTextureCache>()
             .init_resource::<ClipClock>()
             .init_resource::<GestureCache>()
             .add_systems(
@@ -47,9 +53,17 @@ impl Plugin for BodiesPlugin {
                     saber_blades,
                     stow_weapons,
                     fly_bolts,
+                    fx::spawn_fx,
                 )
                     .chain()
                     .in_set(Stage::Animation),
+            )
+            .add_systems(
+                PostUpdate,
+                (fx::step_fx_instances, fx::step_fx)
+                    .chain()
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
             )
             .add_systems(Update, lip_sync.in_set(Stage::Audio))
             .add_systems(
@@ -240,7 +254,7 @@ impl OutfitMeshCache {
 pub struct OutfitPiece {
     /// For a lightsaber blade: the hilt's emitter and the way the blade
     /// points, under the weapon joint, so the blade can grow out of the hilt.
-    pub blade: Option<(Vec3, Vec3)>,
+    pub blade: Option<(Vec3, Vec3, [f32; 3])>,
     pub mesh: Handle<Mesh>,
     /// `None` for a piece no vertex of which is weighted. It is drawn as the
     /// file has it, on the joint its slot names.
@@ -678,13 +692,43 @@ pub fn weapon_assets(
     // A lightsaber's blade is built by the game, not stored in the hilt. It
     // grows from each `fx_saber` emitter along the emitter's local -Y.
     if let Some(colour) = blade {
-        let glow = materials.add(StandardMaterial {
-            base_color: Color::srgb(colour[0], colour[1], colour[2]),
-            emissive: LinearRgba::rgb(colour[0] * 4.0, colour[1] * 4.0, colour[2] * 4.0),
+        // White-hot HDR core + three stepped additive aura sheaths so the
+        // glow blurs smoothly outward instead of showing a hard edge.
+        let core_glow = materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            emissive: LinearRgba::rgb(
+                8.0 + colour[0] * 6.0,
+                8.0 + colour[1] * 6.0,
+                8.0 + colour[2] * 6.0,
+            ),
             unlit: true,
             ..default()
         });
-        let blade_mesh = meshes.add(Mesh::from(Cylinder::new(0.012, 1.0)));
+        let aura_inner = materials.add(StandardMaterial {
+            base_color: Color::srgba(colour[0], colour[1], colour[2], 0.50),
+            emissive: LinearRgba::rgb(colour[0] * 5.0, colour[1] * 5.0, colour[2] * 5.0),
+            unlit: true,
+            alpha_mode: AlphaMode::Add,
+            ..default()
+        });
+        let aura_mid = materials.add(StandardMaterial {
+            base_color: Color::srgba(colour[0], colour[1], colour[2], 0.20),
+            emissive: LinearRgba::rgb(colour[0] * 2.5, colour[1] * 2.5, colour[2] * 2.5),
+            unlit: true,
+            alpha_mode: AlphaMode::Add,
+            ..default()
+        });
+        let aura_outer = materials.add(StandardMaterial {
+            base_color: Color::srgba(colour[0], colour[1], colour[2], 0.07),
+            emissive: LinearRgba::rgb(colour[0] * 1.0, colour[1] * 1.0, colour[2] * 1.0),
+            unlit: true,
+            alpha_mode: AlphaMode::Add,
+            ..default()
+        });
+        let blade_mesh = meshes.add(Mesh::from(Cylinder::new(0.008, 1.0)));
+        let inner_mesh = meshes.add(Mesh::from(Cylinder::new(0.015, 1.02)));
+        let mid_mesh = meshes.add(Mesh::from(Cylinder::new(0.026, 1.04)));
+        let outer_mesh = meshes.add(Mesh::from(Cylinder::new(0.042, 1.06)));
         for attachment in &model.attachments {
             if attachment.name != "fx_saber" && !attachment.name.starts_with("fx_saber_") {
                 continue;
@@ -707,19 +751,26 @@ pub fn weapon_assets(
                 continue;
             }
             let at = turn * from * viewer::model::GR2_TO_METRES;
-            pieces.push(OutfitPiece {
-                blade: Some((at, axis)),
-                mesh: blade_mesh.clone(),
-                skin: None,
-                material: glow.clone(),
-                is_eye: false,
-                shader: None,
-                transform: Transform {
-                    translation: at + axis * 0.5,
-                    rotation: Quat::from_rotation_arc(Vec3::Y, axis),
-                    scale: Vec3::ONE,
-                },
-            });
+            for (mesh, mat) in [
+                (blade_mesh.clone(), core_glow.clone()),
+                (inner_mesh.clone(), aura_inner.clone()),
+                (mid_mesh.clone(), aura_mid.clone()),
+                (outer_mesh.clone(), aura_outer.clone()),
+            ] {
+                pieces.push(OutfitPiece {
+                    blade: Some((at, axis, colour)),
+                    mesh,
+                    skin: None,
+                    material: mat,
+                    is_eye: false,
+                    shader: None,
+                    transform: Transform {
+                        translation: at + axis * 0.5,
+                        rotation: Quat::from_rotation_arc(Vec3::Y, axis),
+                        scale: Vec3::ONE,
+                    },
+                });
+            }
         }
     }
     if pieces.is_empty() {
@@ -934,10 +985,10 @@ pub fn attach_outfit(
             ) {
                 commands.entity(drawn).insert(viewer::garment::GarmentMesh);
             }
-            if let Some((hilt, axis)) = piece.blade {
+            if let Some((hilt, axis, color)) = piece.blade {
                 commands
                     .entity(drawn)
-                    .insert(driven::SaberBlade::new(hilt, axis));
+                    .insert(driven::SaberBlade::new(hilt, axis, color));
             }
             if weapon {
                 if ranged_weapon {
@@ -3235,12 +3286,11 @@ pub fn animate_skinned_bodies(
                             }
                         }
                     }
-                    // A gun's shot draws a bolt from the shooter's chest to
-                    // the target's.
+                    // A gun's shot draws a bolt from the shooter's muzzle to
+                    // the target, or 15 m forward when firing untargeted.
                     if matches!(ask, driven::Ask::Ability(_))
                         && driven::shoots(d.driver.weapon)
                         && let Some(me) = id.and_then(|id| game.world.unit(id))
-                        && let Some(them) = me.target.and_then(|t| game.world.unit(t))
                     {
                         let feet = |u: &sim::Unit| {
                             if u.id == PLAYER && !walk.collision.is_empty() {
@@ -3252,7 +3302,12 @@ pub fn animate_skinned_bodies(
                             }
                         };
                         let from = feet(me) + Vec3::Y * 1.4;
-                        let to = feet(them) + Vec3::Y * 1.2;
+                        let to = if let Some(them) = me.target.and_then(|t| game.world.unit(t)) {
+                            feet(them) + Vec3::Y * 1.2
+                        } else {
+                            let facing = (transform.rotation * Vec3::Z).normalize_or_zero();
+                            from + facing * 15.0
+                        };
                         let start = from + (to - from).normalize_or_zero() * 0.6;
                         let fire = d.fire.unwrap_or(0.0);
                         bolts.0.push((body.muzzle, start, to, fire));
@@ -4605,17 +4660,42 @@ pub fn fly_bolts(
     places: Query<&GlobalTransform>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut look: Local<Option<(Handle<Mesh>, Handle<StandardMaterial>)>>,
+    mut look: Local<
+        Option<(
+            Handle<Mesh>,
+            Handle<StandardMaterial>,
+            Handle<Mesh>,
+            Handle<StandardMaterial>,
+            Handle<Mesh>,
+            Handle<StandardMaterial>,
+        )>,
+    >,
     mut waiting: Local<Vec<(Option<Entity>, Vec3, Vec3, f32)>>,
 ) {
-    let (mesh, material) = look
+    let (mesh, material, inner_mesh, inner_mat, outer_mesh, outer_mat) = look
         .get_or_insert_with(|| {
             (
-                meshes.add(Mesh::from(Capsule3d::new(0.02, 0.5))),
+                meshes.add(Mesh::from(Capsule3d::new(0.010, 0.55))),
                 materials.add(StandardMaterial {
-                    base_color: Color::srgb(1.0, 0.25, 0.2),
-                    emissive: LinearRgba::rgb(8.0, 1.0, 0.6),
+                    base_color: Color::WHITE,
+                    emissive: LinearRgba::rgb(12.0, 6.0, 4.0),
                     unlit: true,
+                    ..default()
+                }),
+                meshes.add(Mesh::from(Capsule3d::new(0.022, 0.60))),
+                materials.add(StandardMaterial {
+                    base_color: Color::srgba(1.0, 0.25, 0.15, 0.45),
+                    emissive: LinearRgba::rgb(6.0, 0.8, 0.4),
+                    unlit: true,
+                    alpha_mode: AlphaMode::Add,
+                    ..default()
+                }),
+                meshes.add(Mesh::from(Capsule3d::new(0.042, 0.66))),
+                materials.add(StandardMaterial {
+                    base_color: Color::srgba(1.0, 0.15, 0.10, 0.14),
+                    emissive: LinearRgba::rgb(2.0, 0.25, 0.15),
+                    unlit: true,
+                    alpha_mode: AlphaMode::Add,
                     ..default()
                 }),
             )
@@ -4641,17 +4721,30 @@ pub fn fly_bolts(
             .and_then(|m| places.get(m).ok())
             .map_or(fallback, GlobalTransform::translation);
         let way = (to - from).normalize_or_zero();
-        commands.spawn((
-            Mesh3d(mesh.clone()),
-            MeshMaterial3d(material.clone()),
-            Transform::from_translation(from).with_rotation(Quat::from_rotation_arc(Vec3::Y, way)),
-            NotShadowCaster,
-            driven::Bolt {
-                from,
-                to,
-                travelled: 0.0,
-            },
-        ));
+        commands
+            .spawn((
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(material.clone()),
+                Transform::from_translation(from).with_rotation(Quat::from_rotation_arc(Vec3::Y, way)),
+                NotShadowCaster,
+                driven::Bolt {
+                    from,
+                    to,
+                    travelled: 0.0,
+                },
+            ))
+            .with_children(|c| {
+                c.spawn((
+                    Mesh3d(inner_mesh.clone()),
+                    MeshMaterial3d(inner_mat.clone()),
+                    NotShadowCaster,
+                ));
+                c.spawn((
+                    Mesh3d(outer_mesh.clone()),
+                    MeshMaterial3d(outer_mat.clone()),
+                    NotShadowCaster,
+                ));
+            });
     }
     let step = driven::BOLT_SPEED * time.delta_secs();
     for (entity, mut bolt, mut transform) in &mut flying {
