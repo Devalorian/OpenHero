@@ -178,6 +178,27 @@ impl ActionTable {
             .find(|e| e.id == id)
             .map(|e| e.name.as_str())
     }
+
+    /// The id of the event called `name`, matched without regard to case.
+    pub fn event_id(&self, name: &str) -> Option<u32> {
+        self.events
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .map(|e| e.id)
+    }
+
+    /// The event id for `right_weapon_hit` from this table's `<events>`,
+    /// falling back to [`RIGHT_WEAPON_HIT`] when the table omits it.
+    pub fn right_weapon_hit_id(&self) -> u32 {
+        self.event_id("right_weapon_hit").unwrap_or(RIGHT_WEAPON_HIT)
+    }
+
+    /// The event id for `right_weapon_fire` from this table's `<events>`,
+    /// falling back to [`RIGHT_WEAPON_FIRE`] when the table omits it.
+    pub fn right_weapon_fire_id(&self) -> u32 {
+        self.event_id("right_weapon_fire")
+            .unwrap_or(RIGHT_WEAPON_FIRE)
+    }
 }
 
 /// Whether `bytes` look like an action table: XML whose root is `<aam>`.
@@ -379,6 +400,10 @@ mod tests {
         assert_eq!(t.header.blend_in, 0.25);
         assert_eq!(t.header.blend_out, 0.5);
         assert_eq!(t.event_name(RIGHT_WEAPON_HIT), Some("right_weapon_hit"));
+        assert_eq!(t.event_id("right_weapon_hit"), Some(RIGHT_WEAPON_HIT));
+        assert_eq!(t.event_id("RIGHT_WEAPON_HIT"), Some(RIGHT_WEAPON_HIT));
+        assert_eq!(t.right_weapon_hit_id(), RIGHT_WEAPON_HIT);
+        assert_eq!(t.right_weapon_fire_id(), RIGHT_WEAPON_FIRE);
         assert_eq!(t.networks, vec!["net_a.mph", "net_b.mph"]);
         assert!(is_action_table(TABLE.as_bytes()));
         assert!(!is_action_table(b"<?xml version=\"1.0\"?><Material/>"));

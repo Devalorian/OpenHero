@@ -1503,10 +1503,19 @@ pub const NPC_CLASS_PACKAGE: u64 = 0x4000_000a_731c_d8c0;
 pub const NPC_MOVEMENT_PACKAGE: u64 = 0x4000_0007_ee70_d683;
 pub const NPC_WANDER_PACKAGE: u64 = 0x4000_0007_f6b3_b43c;
 pub const NPC_AGGRO_PACKAGE: u64 = 0x4000_0007_f6b3_b43d;
+pub const NPC_AGGRESSIVE: u64 = 0x4000_0008_2cfb_e217;
+pub const NPC_SCALE_ADJUSTMENT: u64 = 0x4000_0008_2de6_de5a;
+pub const NPC_IDLE_ANIMATION_CLASS: u64 = 0x4000_0005_14be_c135;
 pub const CHR_SPEC_MELEE_DISTANCE: u64 = 0x4000_000a_1082_3b5c;
 pub const CHR_ABILITY_PACKAGE: u64 = 0x4000_000a_1d72_ea3a;
 pub const ABL_PACKAGE_ABILITIES_LIST: u64 = 0x4000_0009_f478_7f5b;
 pub const SPN_ENCOUNTER_SPAWNER_IDS_TO_FQNS: u64 = 0x4000_0003_d9a5_2ab9;
+pub const SPN_ENCOUNTER_AGGRO_DELAY_MIN: u64 = 0x4000_000b_1f26_4a1a;
+pub const SPN_ENCOUNTER_AGGRO_DELAY_MAX: u64 = 0x4000_000b_1f26_4a1b;
+pub const SPN_ENCOUNTER_MUSIC_COMBAT_MAIN: u64 = 0x4000_0007_00a1_ed6a;
+pub const SPN_ENCOUNTER_MUSIC_COMBAT_SUCCESS: u64 = 0x4000_0007_00a1_ed6b;
+pub const SPN_ENCOUNTER_MUSIC_COMBAT_INTRO: u64 = 0x4000_0007_00a1_ed68;
+pub const SPN_ENCOUNTER_MAX_ALIVE: u64 = 0x4000_0004_382d_9b19;
 
 /// Standard proximity aggro radius in metres when a `pkg.aggro.*` name does
 /// not spell out an explicit metre distance (0.8 world units = 8 m).
@@ -1527,6 +1536,12 @@ pub struct Npc {
     pub wander_package: Option<String>,
     pub aggro_package: Option<String>,
     pub melee_distance_metres: Option<f32>,
+    /// Whether this NPC initiates combat on sight (`npcAggressive`).
+    pub aggressive: Option<bool>,
+    /// Visual scale multiplier (`npcTemplateVisualDataScaleAdjustment`).
+    pub scale_adjustment: Option<f32>,
+    /// Idle animation class name (`npcIdleAnimationClass`).
+    pub idle_animation_class: Option<String>,
 }
 
 impl Npc {
@@ -1543,6 +1558,11 @@ impl Npc {
                 (NPC_MOVEMENT_PACKAGE, Value::Str(s)) => npc.movement_package = Some(s.clone()),
                 (NPC_WANDER_PACKAGE, Value::Str(s)) => npc.wander_package = Some(s.clone()),
                 (NPC_AGGRO_PACKAGE, Value::Str(s)) => npc.aggro_package = Some(s.clone()),
+                (NPC_AGGRESSIVE, Value::Bool(v)) => npc.aggressive = Some(*v),
+                (NPC_SCALE_ADJUSTMENT, Value::Float(v)) => npc.scale_adjustment = Some(*v),
+                (NPC_IDLE_ANIMATION_CLASS, Value::Str(s)) => {
+                    npc.idle_animation_class = Some(s.clone())
+                }
                 (CHR_SPEC_MELEE_DISTANCE, Value::Float(v)) => {
                     npc.melee_distance_metres = Some(*v * 10.0)
                 }
@@ -1550,6 +1570,64 @@ impl Npc {
             }
         }
         npc
+    }
+}
+
+/// Encounter timing, cap, and music cues read from an `enc.*` prototype record.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Encounter {
+    /// Minimum pull delay in seconds (`spnEncounterAggroDelayMin`).
+    pub aggro_delay_min_secs: Option<f32>,
+    /// Maximum pull delay in seconds (`spnEncounterAggroDelayMax`).
+    pub aggro_delay_max_secs: Option<f32>,
+    /// Maximum simultaneous living units in the encounter (`spnEncounterMaxAlive`).
+    pub max_alive: Option<i64>,
+    /// Combat intro music cue (`spnEncounterMusicCombatIntro`).
+    pub music_combat_intro: Option<String>,
+    /// Main combat music cue (`spnEncounterMusicCombatMain`).
+    pub music_combat_main: Option<String>,
+    /// Combat victory music cue (`spnEncounterMusicCombatSuccess`).
+    pub music_combat_success: Option<String>,
+}
+
+impl Encounter {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut enc = Encounter::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (SPN_ENCOUNTER_AGGRO_DELAY_MIN, Value::Float(v)) => {
+                    enc.aggro_delay_min_secs = Some(*v)
+                }
+                (SPN_ENCOUNTER_AGGRO_DELAY_MAX, Value::Float(v)) => {
+                    enc.aggro_delay_max_secs = Some(*v)
+                }
+                (SPN_ENCOUNTER_MAX_ALIVE, v) => enc.max_alive = int_value(v),
+                (SPN_ENCOUNTER_MUSIC_COMBAT_INTRO, Value::Str(s)) => {
+                    enc.music_combat_intro = Some(s.clone())
+                }
+                (SPN_ENCOUNTER_MUSIC_COMBAT_MAIN, Value::Str(s)) => {
+                    enc.music_combat_main = Some(s.clone())
+                }
+                (SPN_ENCOUNTER_MUSIC_COMBAT_SUCCESS, Value::Str(s)) => {
+                    enc.music_combat_success = Some(s.clone())
+                }
+                _ => {}
+            }
+        }
+        enc
+    }
+
+    /// The encounter's midpoint pull delay in milliseconds when either bound is present.
+    pub fn pull_delay_ms(&self) -> Option<u64> {
+        let secs = match (self.aggro_delay_min_secs, self.aggro_delay_max_secs) {
+            (Some(lo), Some(hi)) => (lo + hi) * 0.5,
+            (Some(v), None) | (None, Some(v)) => v,
+            (None, None) => return None,
+        };
+        if !secs.is_finite() || secs < 0.0 {
+            return None;
+        }
+        Some((secs * 1000.0).round() as u64)
     }
 }
 
@@ -1708,6 +1786,44 @@ mod combat_movement_tests {
         assert_eq!(
             aggro_radius_metres("pkg.aggro.standard"),
             Some(STANDARD_AGGRO_RADIUS_METRES)
+        );
+    }
+
+    #[test]
+    fn reads_npc_extended_and_encounter_fields() {
+        let npc_fields = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(NPC_AGGRESSIVE, Value::Bool(true)),
+                fl(NPC_SCALE_ADJUSTMENT, Value::Float(1.3)),
+                fl(NPC_IDLE_ANIMATION_CLASS, Value::Str("Droid - Assassin".into())),
+            ],
+        };
+        let npc = Npc::from_fields(&npc_fields);
+        assert_eq!(npc.aggressive, Some(true));
+        assert_eq!(npc.scale_adjustment, Some(1.3));
+        assert_eq!(npc.idle_animation_class.as_deref(), Some("Droid - Assassin"));
+
+        let enc_fields = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(SPN_ENCOUNTER_AGGRO_DELAY_MIN, Value::Float(0.2)),
+                fl(SPN_ENCOUNTER_AGGRO_DELAY_MAX, Value::Float(0.8)),
+                fl(SPN_ENCOUNTER_MAX_ALIVE, Value::Int(4)),
+                fl(
+                    SPN_ENCOUNTER_MUSIC_COMBAT_MAIN,
+                    Value::Str("action.highintensity.imperial_07".into()),
+                ),
+            ],
+        };
+        let enc = Encounter::from_fields(&enc_fields);
+        assert_eq!(enc.pull_delay_ms(), Some(500));
+        assert_eq!(enc.max_alive, Some(4));
+        assert_eq!(
+            enc.music_combat_main.as_deref(),
+            Some("action.highintensity.imperial_07")
         );
     }
 }

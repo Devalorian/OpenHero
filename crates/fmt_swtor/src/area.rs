@@ -163,11 +163,58 @@ impl Area {
             .find(|p| p.name.eq_ignore_ascii_case("arrival"))
             .or_else(|| arrivals.into_iter().next())
     }
+
+    /// The arrival path for a specific player class, such as
+    /// `Arrival_Jedi_Knight` or `Arrival_Bounty_Hunter`, falling back to
+    /// [`Area::arrival`] when the area has no class-specific arrival path.
+    pub fn arrival_for_class(&self, class: &str) -> Option<&Path> {
+        let aliases = class_arrival_aliases(class);
+        if !aliases.is_empty() {
+            let found = self.paths.iter().find(|p| {
+                if p.points.is_empty() {
+                    return false;
+                }
+                let lower = p.name.to_ascii_lowercase();
+                let Some(suffix) = lower.strip_prefix("arrival_") else {
+                    return false;
+                };
+                aliases.iter().any(|alias| suffix == *alias || suffix.starts_with(&format!("{alias}_")))
+            });
+            if found.is_some() {
+                return found;
+            }
+        }
+        self.arrival()
+    }
 }
 
 fn is_arrival_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name == "arrival" || name.starts_with("arrival_")
+}
+
+fn class_arrival_aliases(class: &str) -> Vec<String> {
+    let normalized = class.trim().to_ascii_lowercase().replace(' ', "_");
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![normalized.clone()];
+    match normalized.as_str() {
+        "jedi_consular" => out.push("jedi_wizard".into()),
+        "jedi_wizard" => out.push("jedi_consular".into()),
+        "sith_inquisitor" => out.push("sith_sorcerer".into()),
+        "sith_sorcerer" => out.push("sith_inquisitor".into()),
+        "agent" => {
+            out.push("imperial_agent".into());
+            out.push("spy".into());
+        }
+        "spy" => {
+            out.push("agent".into());
+            out.push("imperial_agent".into());
+        }
+        _ => {}
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -637,6 +684,44 @@ mod tests {
             id: 1,
         };
         assert_eq!(a.arrival().unwrap().name, "arrival");
+    }
+
+    #[test]
+    fn arrival_for_class_prefers_matching_class_path() {
+        let path = |name: &str| Path {
+            id: 1,
+            name: name.into(),
+            fqn: String::new(),
+            color: [1.0; 4],
+            circular: false,
+            smooth: false,
+            points: vec![PathPoint {
+                id: 1,
+                position: [0.0; 3],
+                rotation: [0.0; 3],
+            }],
+        };
+        let a = Area {
+            rooms: vec![],
+            assets: vec![],
+            paths: vec![
+                path("Arrival_Jedi_Knight"),
+                path("Arrival_Bounty_Hunter"),
+                path("Arrival_Jedi_Wizard"),
+                path("arrival"),
+            ],
+            name: "test".into(),
+            id: 1,
+        };
+        assert_eq!(
+            a.arrival_for_class("bounty_hunter").unwrap().name,
+            "Arrival_Bounty_Hunter"
+        );
+        assert_eq!(
+            a.arrival_for_class("jedi_consular").unwrap().name,
+            "Arrival_Jedi_Wizard"
+        );
+        assert_eq!(a.arrival_for_class("smuggler").unwrap().name, "arrival");
     }
 
     #[test]

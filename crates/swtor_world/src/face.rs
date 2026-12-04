@@ -251,8 +251,24 @@ pub fn spoken_line(
 
 /// Same as [`spoken_line`], with the player's gender chosen for player-spoken
 /// lines (`_f` when `female` is true, `_m` otherwise).
+/// Reads the FaceFX actor and animation for one spoken conversation line
+/// using the default `"en-us"` locale.
 pub fn spoken_line_for(
     install: &tor_vfs::Install,
+    conversation: &str,
+    node: i64,
+    body_type: &str,
+    class: &str,
+    female: bool,
+) -> Result<SpokenLine, String> {
+    spoken_line_for_lang(install, "en-us", conversation, node, body_type, class, female)
+}
+
+/// Reads the FaceFX actor and animation for one spoken conversation line
+/// using the given install locale (for example `"en-us"`, `"fr-fr"`, `"de-de"`).
+pub fn spoken_line_for_lang(
+    install: &tor_vfs::Install,
+    lang: &str,
     conversation: &str,
     node: i64,
     body_type: &str,
@@ -269,7 +285,7 @@ pub fn spoken_line_for(
         .map_err(|e| format!("{actor_path}: {e}"))?;
     let mut tried = Vec::new();
     let mut found = None;
-    for path in fmt_swtor::cnv::face_anim_paths("en-us", conversation) {
+    for path in fmt_swtor::cnv::face_anim_paths(lang, conversation) {
         match read(&path) {
             Ok(bytes) => {
                 let set =
@@ -284,7 +300,7 @@ pub fn spoken_line_for(
         return Err(format!("no .fxe for {conversation}: {}", tried.join("; ")));
     };
     let wanted = fmt_swtor::cnv::voice_entries(conversation, node, class, female);
-    let bank = fmt_swtor::cnv::voice_bank_path("en-us", conversation);
+    let bank = fmt_swtor::cnv::voice_bank_path(lang, conversation);
     let sound = read(&bank).ok().and_then(|bytes| {
         let sounds = fmt_swtor::acb::read(&bytes).ok()?;
         wanted
