@@ -765,7 +765,7 @@ where
             let blend = if mat.additive() {
                 ModelBlend::Additive
             } else if matches!(mat.alpha_mode, fmt_swtor::mat::AlphaMode::Blend)
-                || mat.uses_emissive()
+                || mat.is(&["AnimatedUV", "EmissiveOnly"])
             {
                 ModelBlend::AlphaBlend
             } else {

@@ -31,7 +31,31 @@ use crate::{Body, SkinnedBody};
 static ABILITY_FX: std::sync::Mutex<Option<HashMap<(AbilityId, bool), Vec<Arc<ResolvedFx>>>>> =
     std::sync::Mutex::new(None);
 
+/// Channel `(duration_secs, interval_secs)` per ability, registered when kits load.
+static ABILITY_CHANNEL: std::sync::Mutex<Option<HashMap<AbilityId, (f32, f32)>>> =
+    std::sync::Mutex::new(None);
+
 static CAST_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Records the channel duration and tick interval for a channeled ability so
+/// loop FX stay alive across the full channel instead of expiring early.
+pub fn set_ability_channel(id: AbilityId, duration_secs: f32, interval_secs: f32) {
+    if duration_secs <= 0.0 {
+        return;
+    }
+    let mut guard = ABILITY_CHANNEL.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert(id, (duration_secs, interval_secs.max(0.25)));
+}
+
+fn ability_channel(id: AbilityId) -> Option<(f32, f32)> {
+    let guard = ABILITY_CHANNEL.lock().unwrap();
+    guard.as_ref().and_then(|m| m.get(&id).copied())
+}
+
+/// Pending stop requests for active channeled FX (on `CastBroken` or `Died`).
+#[derive(Resource, Default)]
+pub struct FxStops(pub Vec<(EntityId, Option<AbilityId>)>);
 
 /// Records the resolved `.fxspec` effects for an ability on use or on hit.
 pub fn set_ability_fx(id: AbilityId, on_hit: bool, fx: Vec<ResolvedFx>) {
@@ -381,6 +405,9 @@ pub struct FxInstance {
     spec: Arc<ResolvedFx>,
     caster: EntityId,
     target: Option<EntityId>,
+    ability: AbilityId,
+    on_hit: bool,
+    channel: Option<(f32, f32)>,
     age: f32,
     start_delay: f32,
     started: bool,
@@ -453,6 +480,9 @@ pub struct FxPointLight {
 /// An active lightning arc strip between two live endpoints.
 #[derive(Component)]
 pub struct FxBeam {
+    caster_id: EntityId,
+    ability: AbilityId,
+    is_channel: bool,
     age: f32,
     duration: f32,
     jolt_timer: f32,
@@ -467,6 +497,9 @@ pub struct FxBeam {
 /// A continuous particle emitter driven by `.EmitFrequency`.
 #[derive(Component)]
 pub struct FxContinuousEmitter {
+    caster_id: EntityId,
+    ability: AbilityId,
+    is_channel: bool,
     age: f32,
     duration: f32,
     interval: f32,
@@ -720,8 +753,47 @@ fn build_debris_picks(spec: &ResolvedFx, seed: u32) -> HashMap<(String, String),
     picks
 }
 
-/// Spawns queued ability visual effects as live [`FxInstance`] node graphs.
-pub fn spawn_fx(mut commands: Commands, mut cues: ResMut<FxCues>) {
+/// Spawns queued ability visual effects as live [`FxInstance`] node graphs,
+/// and cancels active channeled FX when `FxStops` receives a break or death.
+pub fn spawn_fx(
+    mut commands: Commands,
+    mut cues: ResMut<FxCues>,
+    mut stops: ResMut<FxStops>,
+    mut instances: Query<(Entity, &mut FxInstance)>,
+    beams: Query<(Entity, &FxBeam)>,
+    cont_emitters: Query<(Entity, &FxContinuousEmitter)>,
+) {
+    if !stops.0.is_empty() {
+        for (caster, ability) in stops.0.drain(..) {
+            for (ent, mut inst) in &mut instances {
+                if inst.caster == caster
+                    && inst.channel.is_some()
+                    && ability.is_none_or(|a| a == inst.ability)
+                {
+                    for child in inst.owned.drain(..) {
+                        commands.entity(child).try_despawn();
+                    }
+                    commands.entity(ent).try_despawn();
+                }
+            }
+            for (ent, beam) in &beams {
+                if beam.caster_id == caster
+                    && beam.is_channel
+                    && ability.is_none_or(|a| a == beam.ability)
+                {
+                    commands.entity(ent).try_despawn();
+                }
+            }
+            for (ent, ce) in &cont_emitters {
+                if ce.caster_id == caster
+                    && ce.is_channel
+                    && ability.is_none_or(|a| a == ce.ability)
+                {
+                    commands.entity(ent).try_despawn();
+                }
+            }
+        }
+    }
     if cues.0.is_empty() {
         return;
     }
@@ -730,10 +802,19 @@ pub fn spawn_fx(mut commands: Commands, mut cues: ResMut<FxCues>) {
         if specs.is_empty() {
             continue;
         }
+        let channel = ability_channel(cue.ability);
         for spec in specs {
             let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let start_delay = spec.instance_start_delay.max(0.0);
-            let run_time = if spec.master_timeout > 0.0 {
+            let run_time = if let Some((chan_dur, chan_int)) = channel {
+                if cue.on_hit {
+                    chan_int.max(spec.master_timeout).clamp(0.4, 6.0)
+                } else if spec.master_timeout <= 0.0 {
+                    chan_dur.clamp(0.5, 16.0)
+                } else {
+                    spec.master_timeout.clamp(0.5, 6.0)
+                }
+            } else if spec.master_timeout > 0.0 {
                 spec.master_timeout.clamp(0.5, 6.0)
             } else {
                 4.0
@@ -752,6 +833,9 @@ pub fn spawn_fx(mut commands: Commands, mut cues: ResMut<FxCues>) {
                 spec,
                 caster: cue.caster,
                 target: cue.target,
+                ability: cue.ability,
+                on_hit: cue.on_hit,
+                channel,
                 age: 0.0,
                 start_delay,
                 started,
@@ -1376,12 +1460,20 @@ pub fn step_fx_instances(
                         if let (Some(&child_ent), Some(&parent_ent)) =
                             (inst.nodes.get(&child_key), inst.nodes.get(&parent_key))
                         {
+                            let child_world = resolve_node_world(&inst, &child_key, &places);
+                            let parent_world = resolve_node_world(&inst, &parent_key, &places);
                             commands.entity(parent_ent).add_child(child_ent);
-                            if !att.attach_relative
-                                && let Ok(mut tf) = node_transforms.get_mut(child_ent)
-                            {
-                                tf.translation = Vec3::from_array(att.attach_position);
-                                tf.rotation = rot_deg_yxz(att.attach_rotation);
+                            if let Ok(mut tf) = node_transforms.get_mut(child_ent) {
+                                if !att.attach_relative {
+                                    tf.translation = Vec3::from_array(att.attach_position);
+                                    tf.rotation = rot_deg_yxz(att.attach_rotation);
+                                } else if let (Some((cw, cr)), Some((pw, pr))) =
+                                    (child_world, parent_world)
+                                {
+                                    let inv = pr.inverse();
+                                    tf.translation = inv * (cw - pw);
+                                    tf.rotation = inv * cr;
+                                }
                             }
                         }
                     }
@@ -1480,7 +1572,15 @@ fn spawn_dummy_node(
             return;
         };
         let wp = pos + body_rot * Vec3::from_array(d.offset);
-        let wr = body_rot * rot_deg_yxz(d.rotation);
+        let rand_rot = if d.name.to_ascii_lowercase().contains("rand_rotation") {
+            let s = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let yaw = ((s.wrapping_mul(1103515245) & 0xfff) as f32 / 4096.0) * std::f32::consts::TAU;
+            let pitch = 0.6 + (((s.wrapping_mul(2654435761) >> 12) & 0xfff) as f32 / 4096.0) * 1.2;
+            Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0)
+        } else {
+            Quat::IDENTITY
+        };
+        let wr = body_rot * rot_deg_yxz(d.rotation) * rand_rot;
         (
             Transform::from_translation(wp)
                 .with_rotation(wr)
@@ -1900,13 +2000,22 @@ fn spawn_emitter_node(
         ));
     }
     if is_continuous {
-        let emit_dur = if e.group_timeout > 0.0 {
+        let emit_dur = if let Some((chan_dur, chan_int)) = inst.channel {
+            if inst.on_hit {
+                chan_int.clamp(0.4, 4.0)
+            } else {
+                chan_dur.clamp(0.5, 16.0)
+            }
+        } else if e.group_timeout > 0.0 {
             e.group_timeout.clamp(0.2, 2.0)
         } else {
             1.0
         };
         let interval = e.emit_frequency.clamp(0.05, 1.0);
         commands.spawn(FxContinuousEmitter {
+            caster_id: inst.caster,
+            ability: inst.ability,
+            is_channel: inst.channel.is_some(),
             age: 0.0,
             duration: emit_dur,
             interval,
@@ -1985,7 +2094,17 @@ fn spawn_projector_node(
         cull_mode: None,
         ..default()
     });
-    let base_pos = Vec3::new(pos.x + offset.x, pos.y + offset.y + 0.04, pos.z + offset.z);
+    let ground_y = find_attach(
+        p.attach_target,
+        "root",
+        inst.caster,
+        inst.target,
+        bodies,
+        places,
+    )
+    .map(|(rp, _, _, _)| rp.y)
+    .unwrap_or(pos.y);
+    let base_pos = Vec3::new(pos.x + offset.x, ground_y + 0.04, pos.z + offset.z);
     let base_rot =
         body_rot * rot_deg_yxz(p.rotation) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
     let base_scale = Vec3::new(
@@ -2191,18 +2310,45 @@ fn spawn_lightning_node(
         return;
     }
     let tex = cache.texture_opt(zap.texture.as_deref(), None, install, images);
+    let is_smoke = zap
+        .texture
+        .as_deref()
+        .is_some_and(|t| t.to_ascii_lowercase().contains("/smoke/"));
     let c = zap.color.sample(0.5);
-    let mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(c[0], c[1], c[2], c[3]),
-        base_color_texture: tex,
-        emissive: LinearRgba::new(c[0] * 3.5, c[1] * 3.5, c[2] * 3.5, 1.0),
-        unlit: true,
-        alpha_mode: AlphaMode::Add,
-        cull_mode: None,
-        ..default()
-    });
+    let mat = if is_smoke {
+        materials.add(StandardMaterial {
+            base_color: Color::srgba(c[0], c[1], c[2], (c[3] * 0.25).clamp(0.05, 0.35)),
+            base_color_texture: tex,
+            emissive: LinearRgba::BLACK,
+            unlit: true,
+            alpha_mode: AlphaMode::Blend,
+            cull_mode: None,
+            ..default()
+        })
+    } else {
+        materials.add(StandardMaterial {
+            base_color: Color::srgba(c[0], c[1], c[2], c[3]),
+            base_color_texture: tex,
+            emissive: LinearRgba::new(c[0] * 3.5, c[1] * 3.5, c[2] * 3.5, 1.0),
+            unlit: true,
+            alpha_mode: AlphaMode::Add,
+            cull_mode: None,
+            ..default()
+        })
+    };
     let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let width = (zap.width * 0.35).clamp(0.03, 0.12);
+    let beam_duration = if let Some((chan_dur, chan_int)) = inst.channel {
+        if inst.on_hit {
+            (chan_int + 0.1).max(zap.duration)
+        } else if inst.spec.master_timeout <= 0.0 {
+            chan_dur
+        } else {
+            zap.duration.max(0.25)
+        }
+    } else {
+        zap.duration.max(0.25)
+    };
     let beam_mesh = meshes.add(build_lightning_mesh(from, to, width, seed));
     commands.spawn((
         Mesh3d(beam_mesh),
@@ -2210,8 +2356,11 @@ fn spawn_lightning_node(
         Transform::IDENTITY,
         NotShadowCaster,
         FxBeam {
+            caster_id: inst.caster,
+            ability: inst.ability,
+            is_channel: inst.channel.is_some(),
             age: 0.0,
-            duration: zap.duration.max(0.25),
+            duration: beam_duration,
             jolt_timer: 0.0,
             seed,
             width,

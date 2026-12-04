@@ -1158,10 +1158,10 @@ fn register_kit_clips(
         viewer_bodies::fx::set_ability_fx(def.id, false, fx_use);
         viewer_bodies::fx::set_ability_fx(def.id, true, fx_hit);
         if let Some(swtor_prep::combat::Activation::Channel { interval, ticks }) = def.activation {
-            viewer_bodies::driven::set_ability_channel(
-                def.id,
-                (interval as f32 * ticks.max(1) as f32) / 1000.0,
-            );
+            let dur = (interval as f32 * ticks.max(1) as f32) / 1000.0;
+            let int_s = (interval as f32) / 1000.0;
+            viewer_bodies::driven::set_ability_channel(def.id, dur);
+            viewer_bodies::fx::set_ability_channel(def.id, dur, int_s);
         }
     }
     named
@@ -1744,6 +1744,12 @@ fn spawn_enemy(
             }
             viewer_bodies::fx::set_ability_fx(def.id, false, fx_use);
             viewer_bodies::fx::set_ability_fx(def.id, true, fx_hit);
+            if let Some(swtor_prep::combat::Activation::Channel { interval, ticks }) = def.activation
+            {
+                let dur = (interval as f32 * ticks.max(1) as f32) / 1000.0;
+                let int_s = (interval as f32) / 1000.0;
+                viewer_bodies::fx::set_ability_channel(def.id, dur, int_s);
+            }
         }
     }
     if let Some(banks) = &banks {
@@ -5794,6 +5800,7 @@ fn step(
     pending: Option<Res<PendingAreaBuild>>,
     mut asks: ResMut<driven::Asks>,
     mut fx_cues: ResMut<viewer_bodies::fx::FxCues>,
+    mut fx_stops: ResMut<viewer_bodies::fx::FxStops>,
     locked: Res<driven::PlayerLocked>,
     mut index: ResMut<QuestIndex>,
     shared_install: Option<Res<viewer::SharedInstall>>,
@@ -5952,6 +5959,15 @@ fn step(
     let now = g.world.now;
     driven::asks_from_events(&g.world.events, &mut asks);
     for e in &g.world.events {
+        match *e {
+            Event::CastBroken { by, ability } => {
+                fx_stops.0.push((by, Some(ability)));
+            }
+            Event::Died { who } => {
+                fx_stops.0.push((who, None));
+            }
+            _ => {}
+        }
         let cue = match *e {
             Event::Used { by, ability, .. } => {
                 let target = g.world.unit(by).and_then(|u| u.target);

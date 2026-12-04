@@ -37,6 +37,7 @@ impl Plugin for BodiesPlugin {
             .init_resource::<driven::PlayerLocked>()
             .init_resource::<driven::Bolts>()
             .init_resource::<fx::FxCues>()
+            .init_resource::<fx::FxStops>()
             .init_resource::<fx::FxTextureCache>()
             .init_resource::<ClipClock>()
             .init_resource::<GestureCache>()
