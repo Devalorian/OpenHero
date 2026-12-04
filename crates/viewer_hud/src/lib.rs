@@ -70,6 +70,29 @@ pub fn hud_scale(width: f32, height: f32) -> f32 {
     (width / 1280.0).min(height / 720.0).clamp(0.5, 4.0)
 }
 
+/// The screen the GUI profile places its elements on, and the screen the HUD
+/// lays itself out on. Both are 16:9, so an offset or a size the profile gives
+/// is two thirds of its number in the layout, and the HUD's own scaling takes
+/// it the rest of the way to the window.
+pub const PROFILE_SCREEN: (f32, f32) = (1920.0, 1080.0);
+pub const LAYOUT_SCREEN: (f32, f32) = (1280.0, 720.0);
+
+/// A length in the profile's pixels, in the HUD's own layout pixels.
+pub fn profile_scale() -> f32 {
+    LAYOUT_SCREEN.0 / PROFILE_SCREEN.0
+}
+
+/// Where an element the profile places sits in the HUD's layout: its left edge
+/// and the gap under its bottom edge, in layout pixels. The element is centred
+/// on the anchor's x and stands on the anchor's y, so anchor 8 at -245, -41
+/// puts a 342 wide frame half of that to the left of the screen's middle, with
+/// its bottom edge 41 profile pixels above the bottom of the screen.
+pub fn placed(element: &swtor_world::ui::Element, width: f32) -> (f32, f32) {
+    let (x, y) = element.place(PROFILE_SCREEN);
+    let scale = profile_scale();
+    (x * scale - width / 2.0, (PROFILE_SCREEN.1 - y) * scale)
+}
+
 /// What a slot is doing, in the order the HUD colours it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotState {
@@ -474,12 +497,18 @@ fn shadowed(
     ));
 }
 
+/// A bar with the game's own fill. `fill_art` is the strip a movie draws the
+/// bar from, and the tint multiplies it: white leaves the art as drawn, and a
+/// colour is the class resource the bar component paints on at run time. The
+/// strip is drawn at the bar's full width and the fill clips it, so a bar that
+/// is half full shows the strip's left half rather than a squashed whole. A
+/// bar with no art keeps the flat colour it had.
 fn bar(
     parent: &mut ChildSpawnerCommands,
     fill_kind: Kind,
     width: f32,
     height: f32,
-    art: Option<Handle<Image>>,
+    fill_art: Option<(Handle<Image>, Color)>,
 ) {
     parent
         .spawn((
@@ -493,10 +522,24 @@ fn bar(
             BorderColor::all(Color::srgba(0.55, 0.62, 0.72, 0.4)),
         ))
         .with_children(|b| {
-            if let Some(image) = art {
-                b.spawn((
+            b.spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.3, 0.72, 0.36)),
+                Part(fill_kind),
+            ))
+            .with_children(|fill| {
+                let Some((image, tint)) = fill_art else {
+                    return;
+                };
+                fill.spawn((
                     ImageNode {
                         image,
+                        color: tint,
                         image_mode: NodeImageMode::Stretch,
                         ..default()
                     },
@@ -504,21 +547,12 @@ fn bar(
                         position_type: PositionType::Absolute,
                         left: Val::Px(0.0),
                         top: Val::Px(0.0),
-                        width: Val::Percent(100.0),
+                        width: Val::Px(width),
                         height: Val::Percent(100.0),
                         ..default()
                     },
                 ));
-            }
-            b.spawn((
-                Node {
-                    width: Val::Percent(100.0),
-                    height: Val::Percent(100.0),
-                    ..default()
-                },
-                BackgroundColor(Color::srgb(0.3, 0.72, 0.36)),
-                Part(fill_kind),
-            ));
+            });
         });
 }
 
@@ -778,56 +812,181 @@ pub fn spawn(commands: &mut Commands, images: &mut Assets<Image>, art: &uiart::A
         });
 }
 
+/// The player frame's own size in the profile's pixels. The portrait ring the
+/// game draws is 151 by 144, and the bars take 185 more beside it with a 6
+/// pixel gap, so the whole frame is 342 by 144 where the game draws it.
+const FRAME_PROFILE_SIZE: [f32; 2] = [342.0, 144.0];
+const RING_PROFILE_SIZE: [f32; 2] = [151.0, 144.0];
+/// The portrait disc inside that ring, and where the ring leaves it: the
+/// portrait movie draws a 128 by 127 disc 5 pixels in and 7 down from the
+/// ring's own corner.
+const DISC_PROFILE_SIZE: f32 = 128.0;
+const DISC_PROFILE_LEFT: f32 = 5.0;
+const DISC_PROFILE_TOP: f32 = 7.0;
+/// The bars' column, which starts after the ring and the gap and is as wide
+/// as the health fill the bars movie draws.
+const BARS_PROFILE_LEFT: f32 = 157.0;
+const BARS_PROFILE_WIDTH: f32 = 185.0;
+
+/// The player's frame where the GUI profile puts it: the game's portrait ring
+/// with the face the program rendered inside it, and the health and resource
+/// bars beside it, filled with the bars movie's own art.
+///
+/// Anchor 8 is the bottom centre of the screen, so the frame's middle stands
+/// -245 profile pixels left of the screen's middle and its bottom edge 41
+/// above the bottom. The profile places the element whether or not it is
+/// enabled, and this HUD draws it either way, because the saved layout on this
+/// machine hides the frame and reads the player's health from the operations
+/// frame instead.
 fn player_frame(p: &mut ChildSpawnerCommands, art: &uiart::Art) {
-    p.spawn((
-        docked(330.0, Val::Percent(50.0), -450.0, 80.0),
-        panel(),
-        BorderColor::all(edge()),
-    ))
+    // The shipped profile's own place, for a machine with no profile to read.
+    let fallback = swtor_world::ui::Element {
+        name: "PlayerPortrait".to_string(),
+        alignment: 8,
+        x: -245.0,
+        y: -41.0,
+        width: 0.0,
+        height: 0.0,
+        scale: 1.0,
+        alpha: 100.0,
+        enabled: true,
+        numbers: Vec::new(),
+    };
+    let element = art.player_frame().unwrap_or(&fallback);
+    let k = profile_scale();
+    let width = FRAME_PROFILE_SIZE[0] * k;
+    let (left, bottom) = placed(element, width);
+    p.spawn(Node {
+        position_type: PositionType::Absolute,
+        left: Val::Percent(50.0),
+        bottom: Val::Px(bottom),
+        width: Val::Px(width),
+        height: Val::Px(FRAME_PROFILE_SIZE[1] * k),
+        // `placed` counts its left edge from the screen's left edge, and this
+        // node counts from the screen's middle.
+        margin: UiRect {
+            left: Val::Px(left - LAYOUT_SCREEN.0 / 2.0),
+            ..default()
+        },
+        ..default()
+    })
     .with_children(|f| {
-        backdrop(f, art, "frame.slots", Color::WHITE);
+        // The face first, then the ring over its edge, so the game's own metal
+        // frame covers where the square render was clipped to a disc.
+        frame_portrait(
+            f,
+            DISC_PROFILE_SIZE * k,
+            DISC_PROFILE_LEFT * k,
+            DISC_PROFILE_TOP * k,
+        );
+        if let Some(ring) = art.get("frame.portrait") {
+            f.spawn((
+                ImageNode {
+                    image: ring,
+                    image_mode: NodeImageMode::Stretch,
+                    ..default()
+                },
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(0.0),
+                    top: Val::Px(0.0),
+                    width: Val::Px(RING_PROFILE_SIZE[0] * k),
+                    height: Val::Px(RING_PROFILE_SIZE[1] * k),
+                    ..default()
+                },
+            ));
+        }
         f.spawn(Node {
-            width: Val::Percent(100.0),
-            flex_direction: FlexDirection::Row,
-            column_gap: Val::Px(8.0),
-            align_items: AlignItems::Center,
+            position_type: PositionType::Absolute,
+            left: Val::Px(BARS_PROFILE_LEFT * k),
+            top: Val::Px(0.0),
+            width: Val::Px(BARS_PROFILE_WIDTH * k),
+            height: Val::Px(RING_PROFILE_SIZE[1] * k),
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::Center,
+            row_gap: Val::Px(2.0 * k),
             ..default()
         })
-        .with_children(|row| {
-            portrait(row, Kind::PlayerPortrait);
-            row.spawn(Node {
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(2.0),
-                flex_grow: 1.0,
-                min_width: Val::Px(0.0),
-                ..default()
-            })
-            .with_children(|c| {
-                text(c, Kind::PlayerHpText, "You", 15.0, white(), Node::default());
-                bar(c, Kind::PlayerHpFill, 226.0, 14.0, None);
-                text(
-                    c,
-                    Kind::PlayerResText,
-                    "Resource",
-                    11.0,
-                    dim(),
-                    Node::default(),
-                );
-                bar(c, Kind::PlayerResFill, 226.0, 8.0, None);
-                text(
-                    c,
-                    Kind::PlayerBuffs,
-                    "",
-                    10.0,
-                    Color::srgb(0.75, 0.85, 0.95),
-                    Node {
-                        max_width: Val::Px(226.0),
-                        ..default()
-                    },
-                );
-            });
+        .with_children(|c| {
+            text(
+                c,
+                Kind::PlayerHpText,
+                "You",
+                13.0 * k,
+                white(),
+                Node::default(),
+            );
+            bar(
+                c,
+                Kind::PlayerHpFill,
+                BARS_PROFILE_WIDTH * k,
+                16.0 * k,
+                art.get("bar.health").map(|image| (image, Color::WHITE)),
+            );
+            text(
+                c,
+                Kind::PlayerResText,
+                "Resource",
+                11.0 * k,
+                dim(),
+                Node::default(),
+            );
+            bar(
+                c,
+                Kind::PlayerResFill,
+                BARS_PROFILE_WIDTH * k,
+                10.0 * k,
+                art.get("bar.hueable")
+                    .map(|image| (image, Color::srgb(0.35, 0.55, 0.9))),
+            );
+            text(
+                c,
+                Kind::PlayerBuffs,
+                "",
+                10.0 * k,
+                Color::srgb(0.75, 0.85, 0.95),
+                Node {
+                    max_width: Val::Px(BARS_PROFILE_WIDTH * k),
+                    ..default()
+                },
+            );
         });
     });
+}
+
+/// The round portrait inside the player's frame: the face the program drawn
+/// into it, clipped to a circle so a square render shows as the game's round
+/// portrait. The disc is empty, and dark, until there is a face to put in it.
+fn frame_portrait(parent: &mut ChildSpawnerCommands, size: f32, left: f32, top: f32) {
+    parent
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(left),
+                top: Val::Px(top),
+                width: Val::Px(size),
+                height: Val::Px(size),
+                border_radius: BorderRadius::all(Val::Px(size / 2.0)),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.95)),
+        ))
+        .with_children(|disc| {
+            disc.spawn((
+                ImageNode {
+                    image_mode: NodeImageMode::Stretch,
+                    ..default()
+                },
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                Part(Kind::PlayerPortrait),
+                Visibility::Hidden,
+            ));
+        });
 }
 
 fn target_frame(p: &mut ChildSpawnerCommands, art: &uiart::Art) {
@@ -1663,9 +1822,7 @@ pub fn apply(
                 .as_ref()
                 .and_then(|m| m.rows.get(i))
                 .is_some_and(|row| row.starts_with('>')),
-            Kind::MenuRowFrame(i) => {
-                i == 0 || (i >= page_top && i < page_top + MENU_PAGE)
-            }
+            Kind::MenuRowFrame(i) => i == 0 || (i >= page_top && i < page_top + MENU_PAGE),
             Kind::Picker => model.picker.is_some(),
             Kind::Creator => model.creator.is_some(),
             Kind::PlayerPortrait => combat && model.player_portrait.is_some(),
@@ -2079,6 +2236,34 @@ mod tests {
         assert_eq!(hud_scale(3840.0, 2160.0), 3.0);
         assert_eq!(hud_scale(1280.0, 800.0), 1.0);
         assert_eq!(hud_scale(640.0, 360.0), 0.5);
+    }
+
+    #[test]
+    fn a_profile_offset_scales_to_the_layout() {
+        // 1920 by 1080 in the profile is 1280 by 720 on the HUD's own grid.
+        assert!((profile_scale() - 2.0 / 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_player_frame_lands_where_the_profile_says() {
+        let element = swtor_world::ui::Element {
+            name: "PlayerPortrait".to_string(),
+            alignment: 8,
+            x: -245.0,
+            y: -41.0,
+            width: 0.0,
+            height: 0.0,
+            scale: 1.0,
+            alpha: 100.0,
+            enabled: true,
+            numbers: Vec::new(),
+        };
+        // 342 profile pixels wide, so 228 on the layout's grid.
+        let (left, bottom) = placed(&element, 228.0);
+        // The anchor point is 715 across and 1039 down at 1920 by 1080; the
+        // frame is centred on it and stands on the bottom edge.
+        assert!((left - 362.667).abs() < 0.01, "{left}");
+        assert!((bottom - 27.333).abs() < 0.01, "{bottom}");
     }
 
     #[test]

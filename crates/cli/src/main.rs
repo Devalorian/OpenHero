@@ -161,6 +161,8 @@ struct UiOptions {
     limit: Option<usize>,
     check: bool,
     numbered: bool,
+    profile: bool,
+    element: Option<String>,
 }
 
 /// `tor ui`: the interface's own pictures, from the game's `main_gfx`
@@ -179,7 +181,74 @@ fn ui(install: &Install, options: UiOptions) {
         limit,
         check,
         numbered,
+        profile,
+        element,
     } = options;
+    if profile {
+        // A saved layout, such as the game keeps for each character, can be
+        // read instead of the install's own profile: OPENHERO_PROFILE names it.
+        let (read, from) = match std::env::var("OPENHERO_PROFILE") {
+            Ok(path) => (
+                std::fs::read_to_string(&path)
+                    .map_err(|error| format!("{path}: {error}"))
+                    .and_then(|text| swtor_world::ui::read_profile(&text)),
+                path,
+            ),
+            Err(_) => (
+                swtor_world::ui::profile(install),
+                swtor_world::ui::PROFILE.to_string(),
+            ),
+        };
+        match read {
+            Ok(elements) => {
+                let wanted = element.is_some();
+                let shown: Vec<&swtor_world::ui::Element> = elements
+                    .iter()
+                    .filter(|one| {
+                        element
+                            .as_deref()
+                            .is_none_or(|word| one.name.eq_ignore_ascii_case(word))
+                    })
+                    .collect();
+                println!("{} HUD elements in {from}", shown.len());
+                for element in &shown {
+                    // The size is there for the panels that carry one, and 0 for
+                    // the elements that take their size from their own art.
+                    let size = if element.width > 0.0 || element.height > 0.0 {
+                        format!("  {:>5.0}x{:<5.0}", element.width, element.height)
+                    } else {
+                        String::new()
+                    };
+                    // Where the code and the offsets put the element on a
+                    // 1920x1080 screen, so the numbers can be read as a layout.
+                    let (placed_x, placed_y) = element.place((1920.0, 1080.0));
+                    println!(
+                        "{:<26} {:<14} {:>6.1},{:>6.1} -> {:>6.1},{:>6.1}  scale {:.2}{size}{}",
+                        element.name,
+                        element.anchor_name(),
+                        element.x,
+                        element.y,
+                        placed_x,
+                        placed_y,
+                        element.scale,
+                        if element.enabled { "" } else { "  (off)" }
+                    );
+                    // Named one element, so every number it keeps is shown:
+                    // this is where a frame's own geometry is.
+                    if wanted {
+                        for (field, number) in &element.numbers {
+                            println!("      {field} {number}");
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let mut textures = swtor_world::ui::textures(install);
     if check {
         let path = std::env::var("OPENHERO_UI").unwrap_or_else(|_| swtor_world::ui::TABLE.into());
@@ -298,6 +367,7 @@ fn gfx(
     images: bool,
     layout: bool,
     link: bool,
+    imports: bool,
     check: bool,
 ) {
     let entries: Vec<swtor_world::ui::Texture> = swtor_world::ui::textures(install)
@@ -363,6 +433,8 @@ fn gfx(
         gfx_layout(&movies);
     } else if link {
         gfx_link(install, &movies);
+    } else if imports {
+        gfx_imports(&movies);
     } else if json {
         for (hash, stored, movie) in &movies {
             let images: Vec<String> = movie
@@ -559,7 +631,7 @@ fn gfx_layout(movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
     let total: usize = movies.iter().map(|(_, _, movie)| movie.cuts.len()).sum();
     println!("{total} cuts over {} movies", movies.len());
     for (hash, _, movie) in movies {
-        if movie.cuts.is_empty() && movie.regions.is_empty() {
+        if movie.cuts.is_empty() && movie.regions.is_empty() && movie.imports.is_empty() {
             continue;
         }
         println!(
@@ -572,7 +644,36 @@ fn gfx_layout(movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
             movie.width,
             movie.height
         );
+        // A movie that borrows clips is not self-contained: what it shows
+        // comes partly from another library, so the loans are named beside
+        // the cuts with the ids it places them by.
+        let mut libraries: Vec<(&str, Vec<(u16, &str)>)> = Vec::new();
+        for import in &movie.imports {
+            let clips = import
+                .symbols
+                .iter()
+                .map(|(id, name)| (*id, name.as_str()));
+            match libraries
+                .iter_mut()
+                .find(|(library, _)| *library == import.movie.as_str())
+            {
+                Some((_, held)) => held.extend(clips),
+                None => libraries.push((import.movie.as_str(), clips.collect())),
+            }
+        }
+        for (library, clips) in libraries {
+            let listed: Vec<String> = clips
+                .iter()
+                .map(|(id, name)| format!("{name} ({id})"))
+                .collect();
+            println!("  borrows {} from {library}", listed.join(", "));
+        }
         if movie.cuts.is_empty() {
+            // A movie is skipped entirely when it has neither cuts, regions
+            // nor loans to report.
+            if movie.regions.is_empty() {
+                continue;
+            }
             // A library movie draws nothing on its own: the movie that loads
             // it places these regions by name. Only the rectangles are known.
             println!(
@@ -628,8 +729,15 @@ fn gfx_layout(movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
             for cut in cuts {
                 let source = cut.source.rounded();
                 let stage = cut.stage.rounded();
+                // Which sprite places the cut: the movie's own timeline, or
+                // one of the sprites it keeps its separate parts in.
+                let sprite = if cut.sprite == 0 {
+                    "root".to_string()
+                } else {
+                    format!("sprite {}", cut.sprite)
+                };
                 println!(
-                    "    stage {:>6.0},{:<6.0} {:>5.0}x{:<5.0}   cut {:>5.0},{:<5.0} {:>5.0}x{:<5.0}",
+                    "    {sprite:<11} stage {:>6.0},{:<6.0} {:>5.0}x{:<5.0}   cut {:>5.0},{:<5.0} {:>5.0}x{:<5.0}",
                     stage.x,
                     stage.y,
                     stage.width,
@@ -648,12 +756,41 @@ fn gfx_layout(movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
 /// belongs to.
 ///
 /// A movie names its art the way the artist did (`bwa_uitexture_41.dds`), and
-/// the archive files the same art under a hash of a path that none of the
-/// spellings tried so far reproduces. What is left is the size: tag 1009
-/// declares the size the movie expects, and when the interface archives hold
-/// exactly one picture of that size, that picture is the one the movie means.
-/// The link is a fact about this install rather than a rule, which is why the
-/// names that match more than one picture are counted instead of guessed at.
+/// the game loads that art from the interface's art folder, so the archive's
+/// hash of `/resources/gfx/gfx_production/<name>` settles the link for every
+/// atlas: the path `.../bwa_uitexture_41.dds` hashes to 321332dba40eb4d8, and
+/// the archive holds it. A name whose path is not in the archive falls back to
+/// the size: tag 1009 declares the size the movie expects, and when the
+/// pictures hold exactly one of that size, that picture is the one meant.
+/// Every library a movie borrows clips from, and the names it borrows them as.
+/// A HUD element movie holds no window of its own: it names its parts and
+/// imports the rest, so this is what the HUD's code has to place.
+fn gfx_imports(movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
+    let borrowers: Vec<&(u64, u64, fmt_swtor::gfx::Movie)> = movies
+        .iter()
+        .filter(|(_, _, movie)| !movie.imports.is_empty())
+        .collect();
+    println!(
+        "{} of {} movies borrow clips from another",
+        borrowers.len(),
+        movies.len()
+    );
+    for (hash, _, movie) in borrowers {
+        let name = if movie.name.is_empty() {
+            "(no name)"
+        } else {
+            &movie.name
+        };
+        println!("\n{hash:016x}  {name}");
+        for import in &movie.imports {
+            println!("  {}", import.movie);
+            for (id, symbol) in &import.symbols {
+                println!("    {id:>5}  {symbol}");
+            }
+        }
+    }
+}
+
 fn gfx_link(install: &Install, movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
     use std::collections::BTreeMap;
 
@@ -674,31 +811,68 @@ fn gfx_link(install: &Install, movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
         .unwrap_or_default();
     // One entry a name: the same picture is asked for by many movies and they
     // agree on its size, so the first one speaks for all of them.
-    let mut asked: BTreeMap<&str, (u16, u16)> = BTreeMap::new();
-    for (_, _, movie) in movies {
+    // The first movie to ask for a name speaks for all of them, so a name that
+    // does not settle can be tracked back to the movie it was found in.
+    let mut asked: BTreeMap<&str, (u16, u16, u64)> = BTreeMap::new();
+    for (hash, _, movie) in movies {
         for image in &movie.images {
             asked
                 .entry(image.file.as_str())
-                .or_insert((image.width, image.height));
+                .or_insert((image.width, image.height, *hash));
         }
     }
+    // The path the game loads a picture by, hashed: the archive's own key.
+    let by_path = |file: &str| {
+        let path = format!("/resources/gfx/gfx_production/{file}");
+        let hash = tor_vfs::hash::file_hash(&tor_vfs::hash::game_path(&path));
+        install.read_hash_prefix(hash, 4).is_some().then_some(hash)
+    };
     let mut linked = 0;
     let mut shared = 0;
     let mut missing = 0;
-    for (file, (width, height)) in &asked {
+    // The names that did not settle, with the pictures their size leaves open,
+    // so the next attempt starts from the candidates rather than from nothing.
+    let mut open: Vec<(&str, (u16, u16, u64), Vec<u64>)> = Vec::new();
+    for (file, (width, height, asker)) in &asked {
+        if let Some(hash) = by_path(file) {
+            linked += 1;
+            let name = swtor_world::ui::name_of(&names, hash).unwrap_or("(unnamed)");
+            println!("{file:<28} {width:>5}x{height:<5}  {hash:016x}  {name}  (by its path)");
+            continue;
+        }
         match by_size.get(&(u32::from(*width), u32::from(*height))) {
             Some(hashes) if hashes.len() == 1 => {
                 linked += 1;
                 let hash = hashes[0];
                 let name = swtor_world::ui::name_of(&names, hash).unwrap_or("(unnamed)");
-                println!("{file:<28} {width:>5}x{height:<5}  {hash:016x}  {name}");
+                println!("{file:<28} {width:>5}x{height:<5}  {hash:016x}  {name}  (by its size)");
             }
-            Some(_) => shared += 1,
-            None => missing += 1,
+            Some(hashes) => {
+                shared += 1;
+                open.push((file, (*width, *height, *asker), hashes.clone()));
+            }
+            None => {
+                missing += 1;
+                open.push((file, (*width, *height, *asker), Vec::new()));
+            }
+        }
+    }
+    for (file, (width, height, asker), candidates) in &open {
+        if candidates.is_empty() {
+            println!(
+                "{file:<28} {width:>5}x{height:<5}  no picture of that size and no path in the archive, asked for by {asker:016x}"
+            );
+        } else {
+            let listed: Vec<String> = candidates.iter().map(|hash| format!("{hash:016x}")).collect();
+            println!(
+                "{file:<28} {width:>5}x{height:<5}  {} pictures of that size, asked for by {asker:016x}: {}",
+                candidates.len(),
+                listed.join(" ")
+            );
         }
     }
     println!(
-        "{} picture names asked for by {} movies: {linked} linked by a size only one picture has, {shared} matching more than one picture, {missing} with no picture of that size",
+        "{} picture names asked for by {} movies: {linked} linked, {shared} matching more than one picture, {missing} with no picture of that size and no path in the archive",
         asked.len(),
         movies.len()
     );
@@ -2358,12 +2532,18 @@ fn main() {
             dds(&open(flag("--names")), path);
         }
         Some("ui") => {
-            let only = args.get(1).filter(|a| !a.starts_with("--")).map(|a| {
+            // With --profile the first word names an element, not a picture.
+            let profiles = args.iter().any(|a| a == "--profile");
+            let only = if profiles {
+                None
+            } else {
+                args.get(1).filter(|a| !a.starts_with("--")).map(|a| {
                 u64::from_str_radix(a.trim_start_matches("0x"), 16).unwrap_or_else(|_| {
                     eprintln!("{a}: a picture is named by its 16 hex digits");
                     std::process::exit(2)
                 })
-            });
+                })
+            };
             ui(
                 &open(flag("--names")),
                 UiOptions {
@@ -2376,6 +2556,16 @@ fn main() {
                     limit: flag("--limit").and_then(|v| v.parse().ok()),
                     check: args.iter().any(|a| a == "--check"),
                     numbered: args.iter().any(|a| a == "--numbered"),
+                    profile: args.iter().any(|a| a == "--profile"),
+                    // The first word that is not a flag names the element.
+                    element: if profiles {
+                        args.iter()
+                            .skip(1)
+                            .find(|word| !word.starts_with("--"))
+                            .cloned()
+                    } else {
+                        None
+                    },
                 },
             );
         }
@@ -2389,6 +2579,7 @@ fn main() {
                 args.iter().any(|a| a == "--images"),
                 args.iter().any(|a| a == "--layout"),
                 args.iter().any(|a| a == "--link"),
+                args.iter().any(|a| a == "--imports"),
                 args.iter().any(|a| a == "--check"),
             );
         }

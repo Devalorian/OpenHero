@@ -126,6 +126,25 @@ pub struct Cut {
     /// The rectangle the cut fills on the movie's stage, in pixels. Cuts are
     /// listed in the order the movie draws them, the deepest placement last.
     pub stage: Rect,
+    /// The sprite character that places the cut, or 0 when the movie's own
+    /// timeline does. A movie keeps its separate parts in separate sprites, so
+    /// this is what tells one state of a widget from another.
+    pub sprite: u16,
+}
+
+/// One library a movie borrows clips from, from tags 57 and 71: the file the
+/// game loads, and the symbols this movie may place, by the id it places each
+/// with.
+///
+/// A HUD element movie is built this way. `bwaui_party` imports `bwaui_bars`
+/// twice, as `health` and as `energyStyles`, and borrows its portrait as
+/// `PortraitMC` from `bwaui_portrait`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import {
+    /// The library's own name, as the import tag spells it.
+    pub movie: String,
+    /// The clips borrowed from it, each with the id this movie places it by.
+    pub symbols: Vec<(u16, String)>,
 }
 
 /// A movie's header and what it draws.
@@ -148,6 +167,8 @@ pub struct Movie {
     pub symbols: Vec<Symbol>,
     /// Every picture the movie draws, with its cut and its place.
     pub cuts: Vec<Cut>,
+    /// Every library it borrows clips from, in tag order.
+    pub imports: Vec<Import>,
     /// How many tags were read before the end tag.
     pub tags: usize,
     /// The bytes between the end tag and the end of the body.
@@ -230,6 +251,7 @@ pub fn read(bytes: &[u8]) -> Result<Movie, String> {
         regions: Vec::new(),
         symbols: Vec::new(),
         cuts: Vec::new(),
+        imports: Vec::new(),
         tags: 0,
         trailing: 0,
     };
@@ -291,6 +313,11 @@ pub fn read(bytes: &[u8]) -> Result<Movie, String> {
                 }
             }
             56 => exports.extend(exports_tag(tag)),
+            57 | 71 => {
+                if let Some(import) = import_tag(tag, code) {
+                    movie.imports.push(import);
+                }
+            }
             _ => {}
         }
         movie.tags += 1;
@@ -691,7 +718,7 @@ fn cuts(
         images,
     };
     for place in root {
-        flatten(&place, Matrix::IDENTITY, &parts, &mut out, 0);
+        flatten(&place, Matrix::IDENTITY, &parts, &mut out, 0, 0);
     }
     (out, symbols)
 }
@@ -791,7 +818,14 @@ struct Parts<'a> {
 }
 
 /// Walk one placement down to the pictures it draws.
-fn flatten(place: &Place, parent: Matrix, parts: &Parts, out: &mut Vec<Cut>, depth: usize) {
+fn flatten(
+    place: &Place,
+    parent: Matrix,
+    parts: &Parts,
+    out: &mut Vec<Cut>,
+    depth: usize,
+    sprite: u16,
+) {
     if depth > MAX_NESTING {
         return;
     }
@@ -875,14 +909,61 @@ fn flatten(place: &Place, parent: Matrix, parts: &Parts, out: &mut Vec<Cut>, dep
                 image: image.id,
                 source,
                 stage,
+                sprite,
             });
         }
     }
     if let Some(places) = parts.sprites.get(&place.character) {
         for inner in places {
-            flatten(inner, matrix, parts, out, depth + 1);
+            flatten(inner, matrix, parts, out, depth + 1, place.character);
         }
     }
+}
+
+/// One string from a tag, to its terminating zero byte, with the place the
+/// next field starts at.
+fn tag_string(tag: &[u8], at: usize) -> Option<(String, usize)> {
+    let end = tag.get(at..)?.iter().position(|byte| *byte == 0)? + at;
+    let text = String::from_utf8_lossy(tag.get(at..end)?).to_string();
+    Some((text, end + 1))
+}
+
+/// Tags 57 and 71 name a library and the clips this movie borrows from it.
+///
+/// SWTOR's exporter writes both tags the same way: the library's name, two
+/// counted fields of one, then each clip's id before its name, one clip to a
+/// tag. Adobe's spec puts no counted fields in tag 71 and the id after the
+/// name, so that reading is tried when the first does not use up the tag.
+fn import_tag(tag: &[u8], _code: u16) -> Option<Import> {
+    read_import(tag, 2, true).or_else(|| read_import(tag, 0, false))
+}
+
+/// One import tag, read with the counted fields skipped or not and the id
+/// before the name or after it. A reading that leaves bytes over is not the
+/// tag's layout.
+fn read_import(tag: &[u8], skip: usize, id_first: bool) -> Option<Import> {
+    let (movie, mut at) = tag_string(tag, 0)?;
+    at += skip;
+    let count = usize::from(u16_at(tag, at)?);
+    at += 2;
+    let mut symbols = Vec::new();
+    for _ in 0..count {
+        let (id, name) = if id_first {
+            let id = u16_at(tag, at)?;
+            at += 2;
+            let (name, next) = tag_string(tag, at)?;
+            at = next;
+            (id, name)
+        } else {
+            let (name, next) = tag_string(tag, at)?;
+            at = next;
+            let id = u16_at(tag, at)?;
+            at += 2;
+            (id, name)
+        };
+        symbols.push((id, name));
+    }
+    (at == tag.len()).then_some(Import { movie, symbols })
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
@@ -1513,5 +1594,41 @@ mod tests {
                 height: 2.0
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    #[test]
+    fn an_import_tag_names_its_library_and_its_clips() {
+        let mut tag = b"bwaui_bars.swf\0".to_vec();
+        tag.extend([1, 0]); // reserved, then digest
+        tag.extend([2, 0]); // two clips
+        tag.extend([21, 0]);
+        tag.extend(b"health\0");
+        tag.extend([28, 0]);
+        tag.extend(b"energyStyles\0");
+        let import = import_tag(&tag, 57).expect("the tag reads");
+        assert_eq!(import.movie, "bwaui_bars.swf");
+        assert_eq!(
+            import.symbols,
+            vec![
+                (21, "health".to_string()),
+                (28, "energyStyles".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn an_older_import_tag_puts_the_id_after_the_name() {
+        let mut tag = b"bwaui_portrait.swf\0".to_vec();
+        tag.extend([1, 0]);
+        tag.extend(b"PortraitMC\0");
+        tag.extend([26, 0]);
+        let import = import_tag(&tag, 71).expect("the tag reads");
+        assert_eq!(import.movie, "bwaui_portrait.swf");
+        assert_eq!(import.symbols, vec![(26, "PortraitMC".to_string())]);
     }
 }
