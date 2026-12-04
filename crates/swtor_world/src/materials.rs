@@ -21,6 +21,51 @@ use fmt_swtor::mat::{self, Material, SurfacePalette, SurfaceRecolour};
 use crate::palette::{self, Recolour};
 use crate::sampler::{self, SamplerSpec};
 
+/// One resolved second-layer environment blend (`.emt`) for an area, in the
+/// order `area.dat`'s `envmaterial_index` selects it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvironmentBlend {
+    pub name: String,
+    pub crevice_map: bool,
+    pub diffuse_dds: Option<String>,
+    pub normal_dds: Option<String>,
+    pub params1: [f32; 4],
+    pub params2: [f32; 4],
+}
+
+/// Loads an area's ordered list of environment material blends (`.emt`) from
+/// `area.dat` and `/resources/art/shaders/environmentmaterials/<name>.emt`,
+/// along with the `envmaterial_index` values present in `area.dat`.
+pub fn area_environment_blends(
+    install: &tor_vfs::Install,
+    area_id: &str,
+) -> (Vec<EnvironmentBlend>, Vec<usize>) {
+    let path = format!("/resources/world/areas/{area_id}/area.dat");
+    let Some(Ok(dat)) = install.read(&path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let names = fmt_swtor::envmat::names(&dat, |n| {
+        install.read(&fmt_swtor::envmat::path(n)).is_some()
+    });
+    let indices = fmt_swtor::envmat::indices(&dat);
+    let blends = names
+        .into_iter()
+        .filter_map(|name| {
+            let bytes = install.read(&fmt_swtor::envmat::path(&name))?.ok()?;
+            let env = fmt_swtor::envmat::Environment::read(&bytes).ok()?;
+            Some(EnvironmentBlend {
+                name,
+                crevice_map: env.crevice_map,
+                diffuse_dds: env.blend_diffuse_dds(),
+                normal_dds: env.blend_normal_dds(),
+                params1: env.params1_f32().unwrap_or([0.0; 4]),
+                params2: env.params2_f32().unwrap_or([0.0; 4]),
+            })
+        })
+        .collect();
+    (blends, indices)
+}
+
 /// A garment's dye: the primary and the secondary colour a record names with
 /// its two hue ids, as the sRGB colours the game shows for them, and the
 /// numbers the game paints them with when the install has the dye's files.

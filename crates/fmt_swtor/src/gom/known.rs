@@ -1497,16 +1497,737 @@ mod table_tests {
 
 pub const NPC_MIN_LEVEL: u64 = 0x4000_0000_27bd_a14b;
 pub const NPC_MAX_LEVEL: u64 = 0x4000_0000_27bd_a14c;
+pub const NPC_LEVEL_OFFSET: u64 = 0x4000_0003_b975_6bb5;
+pub const NPC_LEVEL_SCALING_MIN: u64 = 0x4000_004e_ca7b_53c9;
+pub const NPC_LEVEL_SCALING_MAX: u64 = 0x4000_004e_ca7b_53ca;
 pub const NPC_TOUGHNESS: u64 = 0x4000_0005_618e_c27c;
 pub const NPC_FACTION: u64 = 0x4000_0009_7e10_ebab;
 pub const NPC_CLASS_PACKAGE: u64 = 0x4000_000a_731c_d8c0;
 pub const NPC_MOVEMENT_PACKAGE: u64 = 0x4000_0007_ee70_d683;
 pub const NPC_WANDER_PACKAGE: u64 = 0x4000_0007_f6b3_b43c;
 pub const NPC_AGGRO_PACKAGE: u64 = 0x4000_0007_f6b3_b43d;
+pub const NPC_AGGRESSIVE: u64 = 0x4000_0008_2cfb_e217;
+pub const NPC_SCALE_ADJUSTMENT: u64 = 0x4000_0008_2de6_de5a;
+pub const NPC_SPECIE_SCALE: u64 = 0x4000_000b_c1a9_60b7;
+pub const NPC_IDLE_ANIMATION_CLASS: u64 = 0x4000_0005_14be_c135;
+
+pub const CHR_SPECIES_SCALE_PROTOTYPE: &str = "chrSpeciesScalePrototype";
+pub const CHR_SPECIES_SCALE_LOOKUP: u64 = 0x4000_000b_c1a9_60b8;
+pub const CHR_SPECIES_NAME_LOOKUP: u64 = 0x4000_000b_c1a9_60b9;
 pub const CHR_SPEC_MELEE_DISTANCE: u64 = 0x4000_000a_1082_3b5c;
 pub const CHR_ABILITY_PACKAGE: u64 = 0x4000_000a_1d72_ea3a;
 pub const ABL_PACKAGE_ABILITIES_LIST: u64 = 0x4000_0009_f478_7f5b;
 pub const SPN_ENCOUNTER_SPAWNER_IDS_TO_FQNS: u64 = 0x4000_0003_d9a5_2ab9;
+pub const SPN_ENCOUNTER_AGGRO_DELAY_MIN: u64 = 0x4000_000b_1f26_4a1a;
+pub const SPN_ENCOUNTER_AGGRO_DELAY_MAX: u64 = 0x4000_000b_1f26_4a1b;
+pub const SPN_ENCOUNTER_MUSIC_COMBAT_MAIN: u64 = 0x4000_0007_00a1_ed6a;
+pub const SPN_ENCOUNTER_MUSIC_COMBAT_SUCCESS: u64 = 0x4000_0007_00a1_ed6b;
+pub const SPN_ENCOUNTER_MUSIC_COMBAT_INTRO: u64 = 0x4000_0007_00a1_ed68;
+pub const SPN_ENCOUNTER_MAX_ALIVE: u64 = 0x4000_0004_382d_9b19;
+
+// --- Player class and discipline fields --------------------------------
+
+pub const CHR_CLASS_DATA_NAME: u64 = 0x4000_0006_a071_4724;
+pub const CHR_CLASS_DATA_NAME_ID: u64 = 0x4000_000a_a98c_b2d7;
+pub const CHR_CLASS_DATA_POOL_PKG_ID: u64 = 0x4000_0042_7551_a394;
+pub const CHR_CLASS_DATA_MOVEMENT_PACKAGE: u64 = 0x4000_0007_ee70_d680;
+pub const CHR_CLASS_DATA_PREFER_RANGED: u64 = 0x4000_0008_2d01_fc99;
+pub const CHR_ADV_CLASS_DATA_NAME_ID: u64 = 0x4000_000a_a98c_b2db;
+pub const CHR_ADV_CLASS_DEFAULT_STORY_CLASS_ID: u64 = 0x4000_0010_520a_4768;
+pub const CHR_ADV_CLASS_DATA_WEAPON_LOCKBOX: u64 = 0x4000_0035_5793_5d10;
+pub const CHR_ADV_CLASS_DATA_ICON: u64 = 0x4000_0041_aacd_2810;
+pub const CHR_ADV_CLASS_DATA_PUBLIC_NAME: u64 = 0x4000_004e_2b4a_ea98;
+pub const CHR_ADV_CLASS_DATA_HEALER: u64 = 0x4000_0108_3133_2741;
+pub const CHR_ADV_CLASS_DATA_TANK: u64 = 0x4000_0108_3133_2742;
+pub const CHR_ADV_CLASS_DATA_DPS: u64 = 0x4000_0108_3133_2743;
+
+pub const DIS_DISCIPLINE_UI_ICON: u64 = 0x4000_0041_fc3c_7a20;
+pub const DIS_DISCIPLINE_ROLE: u64 = 0x4000_004d_7226_ad1b;
+pub const DIS_DISCIPLINE_PACKAGE_NAME: u64 = 0x4000_004f_86c3_668c;
+pub const DIS_DISCIPLINE_TAB_NAME: u64 = 0x4000_004f_86c3_668d;
+pub const DIS_DISCIPLINE_PACKAGE_IDS: u64 = 0x4000_004f_86c3_668e;
+pub const DIS_DISCIPLINE_IS_RANGED: u64 = 0x4000_0044_f527_8d32;
+pub const DIS_DISCIPLINE_USES_TECH: u64 = 0x4000_03d2_4eef_77c0;
+
+// --- World / area map container fields ---------------------------------
+
+pub const MAP_DATA_CONTAINER_AREA_ID: u64 = 0x4000_0008_a797_3662;
+pub const MAP_NAME: u64 = 0x4000_0000_6225_006b;
+pub const MAP_PAGE_MIN_COORD: u64 = 0x4000_0000_6225_006f;
+pub const MAP_PAGE_MAX_COORD: u64 = 0x4000_0000_6225_0070;
+pub const MAP_MOUNT_ALLOWED: u64 = 0x4000_0010_7abb_7447;
+pub const MAP_IS_HEROIC: u64 = 0x4000_001c_eea5_de83;
+
+/// Extracts the 64-bit area id (`mapDataContainerAreaID`) from a `world.*`
+/// GOM object's fields.
+pub fn area_id_from_world_fields(f: &Fields) -> Option<u64> {
+    f.fields
+        .iter()
+        .find(|field| field.id == MAP_DATA_CONTAINER_AREA_ID)
+        .and_then(|field| ref_id(&field.value))
+}
+
+/// Area rules and coordinate bounds decoded from a `world.*` GOM object.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WorldAreaMeta {
+    pub area_id: Option<u64>,
+    pub map_name: Option<String>,
+    pub mount_allowed: bool,
+    pub is_heroic: bool,
+    pub min_coord: Option<[f32; 3]>,
+    pub max_coord: Option<[f32; 3]>,
+}
+
+impl WorldAreaMeta {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (MAP_DATA_CONTAINER_AREA_ID, v) => out.area_id = ref_id(v),
+                (MAP_NAME, Value::Str(s)) => out.map_name = Some(s.clone()),
+                (MAP_MOUNT_ALLOWED, Value::Bool(b)) => out.mount_allowed = *b,
+                (MAP_IS_HEROIC, Value::Bool(b)) => out.is_heroic = *b,
+                (MAP_PAGE_MIN_COORD, Value::Vec3(v)) => out.min_coord = Some(*v),
+                (MAP_PAGE_MAX_COORD, Value::Vec3(v)) => out.max_coord = Some(*v),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+// --- NPC appearance soundsets (`npp.*`) and spawner animations (`spn.*`) -
+
+pub const NPP_SOUND_PACKAGE: u64 = 0x4000_0008_7545_c2fb;
+pub const NPP_MOVEMENT_SOUNDSET_OVERRIDE: u64 = 0x4000_000c_d8c3_6ec8;
+pub const NPP_ARMOR_SOUNDSET_OVERRIDE: u64 = 0x4000_000c_d8c3_6ec9;
+pub const SPN_ENTRY_ANIMATION: u64 = 0x4000_0029_d8fc_e7f9;
+pub const SPN_IDLE_ANIMATION_INDICES: u64 = 0x4000_0040_727d_7741;
+
+/// Voice, armor, and movement soundset overrides decoded from an `npp.*` record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NppSoundsets {
+    pub sound_package: Option<String>,
+    pub armor_soundset: Option<String>,
+    pub movement_soundset: Option<String>,
+}
+
+impl NppSoundsets {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (NPP_SOUND_PACKAGE, Value::Str(s)) => out.sound_package = Some(s.clone()),
+                (NPP_ARMOR_SOUNDSET_OVERRIDE, Value::Str(s)) => {
+                    out.armor_soundset = Some(s.clone())
+                }
+                (NPP_MOVEMENT_SOUNDSET_OVERRIDE, Value::Str(s)) => {
+                    out.movement_soundset = Some(s.clone())
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Idle animation indices and entry animation reference decoded from a `spn.*` record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpawnerAnim {
+    pub idle_indices: Vec<i64>,
+    pub entry_animation: Option<u64>,
+}
+
+impl SpawnerAnim {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (SPN_ENTRY_ANIMATION, v) => out.entry_animation = ref_id(v),
+                (SPN_IDLE_ANIMATION_INDICES, Value::List(items)) => {
+                    out.idle_indices = items.iter().filter_map(int_value).collect();
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+// --- Weapon / appearance colour definitions (`itmAppColorsDefs`) --------
+
+pub const ITM_APP_COLOR_BIT_INDEX: u64 = 0x4000_0041_2624_47b1;
+pub const ITM_APP_COLOR_DEF_WEAPON_COLOR: u64 = 0x4000_004c_9e49_c4ab;
+pub const ITM_APP_COLORS_DEFS: u64 = 0x4000_004c_c32f_6a98;
+
+/// One weapon/crystal colour definition decoded from `itmAppColorsDefs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponColourDef {
+    pub bit_index: i64,
+    pub weapon_color: String,
+}
+
+/// Decodes weapon colour names indexed by `itmAppColorBitIndex` from a GOM
+/// colour definition table holding `itmAppColorsDefs`.
+pub fn weapon_colour_defs(f: &Fields) -> Vec<WeaponColourDef> {
+    let mut out = Vec::new();
+    for field in &f.fields {
+        if field.id != ITM_APP_COLORS_DEFS {
+            continue;
+        }
+        let Value::List(items) = &field.value else {
+            continue;
+        };
+        for item in items {
+            let Value::Object(inner) = item else {
+                continue;
+            };
+            let bit_index = inner
+                .iter()
+                .find(|x| x.id == ITM_APP_COLOR_BIT_INDEX)
+                .and_then(|x| int_value(&x.value));
+            let weapon_color = inner.iter().find_map(|x| match (x.id, &x.value) {
+                (ITM_APP_COLOR_DEF_WEAPON_COLOR, Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            });
+            if let (Some(bit_index), Some(weapon_color)) = (bit_index, weapon_color) {
+                out.push(WeaponColourDef {
+                    bit_index,
+                    weapon_color,
+                });
+            }
+        }
+    }
+    out
+}
+
+// --- Item appearance and weapon fields ---------------------------------
+
+pub const ITM_SOUND_TYPE: u64 = 0x4000_0002_c7c4_8e75;
+pub const CBT_WEAPON_APPEARANCE_SPEC: u64 = 0x4000_0003_82d7_cac6;
+pub const ITM_APPEARANCE_SPEC_BY_CLASS: u64 = 0x4000_0010_36f1_a231;
+pub const ITM_APPEARANCE_SPEC: u64 = 0x4000_0010_36f1_a232;
+pub const CBT_WEAPON_SPEC: u64 = 0x4000_0027_8630_6130;
+
+/// Equipment appearance and weapon metadata decoded from an `itm.*` record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemRecord {
+    pub appearance_spec: Option<u64>,
+    /// Per-player-class `ipp.*` overrides (`itmAppearanceSpecByPlayerClass`),
+    /// stored as `(class_ref_id, ipp_ref_id)` pairs.
+    pub appearance_by_class: Vec<(u64, u64)>,
+    pub weapon_spec: Option<u64>,
+    pub weapon_appearance_spec: Option<String>,
+    pub sound_type: Option<String>,
+}
+
+impl ItemRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (ITM_APPEARANCE_SPEC, v) => out.appearance_spec = ref_id(v),
+                (ITM_APPEARANCE_SPEC_BY_CLASS, Value::Map(entries)) => {
+                    for (k, v) in entries {
+                        if let (Some(cls), Some(ipp)) = (ref_id(k), ref_id(v)) {
+                            out.appearance_by_class.push((cls, ipp));
+                        }
+                    }
+                }
+                (CBT_WEAPON_SPEC, v) => out.weapon_spec = ref_id(v),
+                (CBT_WEAPON_APPEARANCE_SPEC, Value::Str(s)) => {
+                    out.weapon_appearance_spec = Some(s.clone())
+                }
+                (ITM_SOUND_TYPE, Value::Str(s)) => out.sound_type = Some(s.clone()),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Returns the `ipp.*` reference for `class_id` when a class-specific
+    /// override exists, otherwise the default `appearance_spec`.
+    pub fn appearance_for_class(&self, class_id: Option<u64>) -> Option<u64> {
+        if let Some(cls) = class_id
+            && let Some((_, ipp)) = self.appearance_by_class.iter().find(|(c, _)| *c == cls)
+        {
+            return Some(*ipp);
+        }
+        self.appearance_spec
+    }
+}
+
+// --- Item appearance records (`ipp.*`) ---------------------------------
+
+pub const IPP_COLOR_SCHEME: u64 = 0x4000_0003_cf40_08a8;
+pub const IPP_VO_SOUND_TYPE_OVERRIDE: u64 = 0x4000_0034_ed7f_2542;
+pub const IPP_FX_SPEC: u64 = 0x4000_0044_5ce4_8461;
+pub const IPP_FX_DEFAULT_COLOR: u64 = 0x4000_0044_5ce4_8462;
+
+/// Metadata decoded from an `ipp.*` item appearance prototype.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemAppearanceRecord {
+    pub color_scheme: Option<i64>,
+    pub vo_sound_type_override: Option<String>,
+    pub fx_spec: Option<String>,
+    pub fx_default_color: Option<String>,
+}
+
+impl ItemAppearanceRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (IPP_COLOR_SCHEME, v) => out.color_scheme = int_value(v),
+                (IPP_VO_SOUND_TYPE_OVERRIDE, Value::Str(s)) => {
+                    out.vo_sound_type_override = Some(s.clone())
+                }
+                (IPP_FX_SPEC, Value::Str(s)) => out.fx_spec = Some(s.clone()),
+                (IPP_FX_DEFAULT_COLOR, Value::Str(s)) => out.fx_default_color = Some(s.clone()),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+// --- Condition records (`cnd.*`) ---------------------------------------
+
+pub const CND_LOGIC: u64 = 0x4000_0042_9e35_2b11;
+pub const CND_NEGATE: u64 = 0x4000_0042_9d89_a8d0;
+pub const CND_CONDITIONS: u64 = 0x4000_004e_04ee_5c1e;
+pub const CND_CONDITION_TYPE: u64 = 0x4000_004e_04ee_5c20;
+pub const CND_OF_CLASS_CLASSES: u64 = 0x4000_0042_9f09_b928;
+pub const CND_OF_CLASS_ADV_CLASSES: u64 = 0x4000_0044_bee2_e1c1;
+pub const CND_OF_FACTION: u64 = 0x4000_0042_9f09_b924;
+pub const CND_DISCIPLINE_ID: u64 = 0x4000_0043_3a9c_8930;
+pub const CND_NESTED_CONDITIONAL_ID: u64 = 0x4000_0042_a978_c630;
+pub const CND_HAS_ITEMS: u64 = 0x4000_0042_b0d2_f220;
+pub const CND_HAS_ITEMS_EQUIPPED: u64 = 0x4000_004e_0ea6_c359;
+pub const CND_TARGET_LEVEL: u64 = 0x4000_004e_6364_5611;
+pub const CND_LEVEL_OP: u64 = 0x4000_004e_6364_561a;
+pub const CND_ACHIEVEMENT_ID: u64 = 0x4000_004e_6364_561e;
+pub const CND_SUMMONED_COMPANION_ID: u64 = 0x4000_004e_2b65_7779;
+pub const CND_AREA_ID: u64 = 0x4000_004f_2fb0_c04b;
+pub const CND_ABILITY_ID: u64 = 0x4000_004f_63c9_8b09;
+
+/// One clause inside a `cnd.*` condition object's `cndConditions` list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConditionClause {
+    pub condition_type: Option<i64>,
+    pub negate: bool,
+    pub classes: Vec<u64>,
+    pub advanced_classes: Vec<u64>,
+    pub discipline_id: Option<u64>,
+    pub faction: Option<i64>,
+    pub target_level: Option<i64>,
+    pub level_op: Option<i64>,
+    pub area_id: Option<u64>,
+    pub summoned_companion_id: Option<u64>,
+    pub nested_conditional_id: Option<u64>,
+    pub achievement_id: Option<u64>,
+    pub ability_id: Option<u64>,
+    pub items: Vec<u64>,
+    pub items_equipped_only: bool,
+}
+
+impl ConditionClause {
+    fn from_slice(fields: &[Field]) -> Self {
+        let mut out = Self::default();
+        for field in fields {
+            match (field.id, &field.value) {
+                (CND_CONDITION_TYPE, v) => out.condition_type = int_value(v),
+                (CND_NEGATE, Value::Bool(b)) => out.negate = *b,
+                (CND_OF_CLASS_CLASSES, Value::Map(entries)) => {
+                    out.classes = entries.iter().filter_map(|(k, _)| ref_id(k)).collect();
+                }
+                (CND_OF_CLASS_ADV_CLASSES, Value::Map(entries)) => {
+                    out.advanced_classes = entries.iter().filter_map(|(k, _)| ref_id(k)).collect();
+                }
+                (CND_DISCIPLINE_ID, v) => out.discipline_id = ref_id(v),
+                (CND_OF_FACTION, v) => out.faction = int_value(v),
+                (CND_TARGET_LEVEL, v) => out.target_level = int_value(v),
+                (CND_LEVEL_OP, v) => out.level_op = int_value(v),
+                (CND_AREA_ID, v) => out.area_id = ref_id(v),
+                (CND_SUMMONED_COMPANION_ID, v) => out.summoned_companion_id = ref_id(v),
+                (CND_NESTED_CONDITIONAL_ID, v) => out.nested_conditional_id = ref_id(v),
+                (CND_ACHIEVEMENT_ID, v) => out.achievement_id = ref_id(v),
+                (CND_ABILITY_ID, v) => out.ability_id = ref_id(v),
+                (CND_HAS_ITEMS, Value::Map(entries)) => {
+                    out.items = entries.iter().filter_map(|(k, _)| ref_id(k)).collect();
+                }
+                (CND_HAS_ITEMS_EQUIPPED, Value::Bool(b)) => out.items_equipped_only = *b,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Decoded `cnd.*` condition tree (`cndLogic`, `cndNegate`, and `cndConditions`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConditionRecord {
+    pub logic: Option<i64>,
+    pub negate: bool,
+    pub clauses: Vec<ConditionClause>,
+}
+
+impl ConditionRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (CND_LOGIC, v) => out.logic = int_value(v),
+                (CND_NEGATE, Value::Bool(b)) => out.negate = *b,
+                (CND_CONDITIONS, Value::List(items)) => {
+                    for item in items {
+                        if let Value::Object(inner) = item {
+                            out.clauses.push(ConditionClause::from_slice(inner));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if out.clauses.is_empty() {
+            let single = ConditionClause::from_slice(&f.fields);
+            if single.condition_type.is_some() {
+                out.clauses.push(single);
+            }
+        }
+        out
+    }
+}
+
+// --- Emotes (`emt.*`), Patrol paths (`pth.*`), Map notes (`mpn.*`),
+//     Taxi routes (`tax.*`), and Codex (`cdx.*`) ------------------------
+
+pub const CMD_EMOTE_COMMAND: u64 = 0x4000_0005_1d46_4a07;
+pub const CMD_EMOTE_APPEARANCE: u64 = 0x4000_0005_1d46_4a0e;
+pub const CMD_EMOTE_LOOP: u64 = 0x4000_0007_aab9_eef2;
+pub const CMD_EMOTE_COMBAT_ACTIVE: u64 = 0x4000_0018_a392_6bb2;
+pub const CMD_EMOTE_IS_MOOD: u64 = 0x4000_0040_55be_ea30;
+pub const CMD_EMOTE_INDEX: u64 = 0x4000_0044_62aa_2da0;
+pub const CMD_EMOTE_ABILITY: u64 = 0x4000_0048_a665_0028;
+
+/// Decoded `emt.*` emote record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmoteRecord {
+    pub command: Option<String>,
+    pub appearance_epp: Option<String>,
+    pub index: Option<i64>,
+    pub loops: bool,
+    pub combat_active: bool,
+    pub is_mood: bool,
+    pub ability_id: Option<u64>,
+}
+
+impl EmoteRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (CMD_EMOTE_COMMAND, Value::Str(s)) => out.command = Some(s.clone()),
+                (CMD_EMOTE_APPEARANCE, Value::Str(s)) => out.appearance_epp = Some(s.clone()),
+                (CMD_EMOTE_INDEX, v) => out.index = int_value(v),
+                (CMD_EMOTE_LOOP, Value::Bool(b)) => out.loops = *b,
+                (CMD_EMOTE_COMBAT_ACTIVE, Value::Bool(b)) => out.combat_active = *b,
+                (CMD_EMOTE_IS_MOOD, Value::Bool(b)) => out.is_mood = *b,
+                (CMD_EMOTE_ABILITY, v) => out.ability_id = ref_id(v),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+pub const PTH_TRAVERSAL_STYLE: u64 = 0x4000_0002_c8e2_4edf;
+pub const PTH_POINTS_LIST: u64 = 0x4000_0002_c8e2_537b;
+pub const PTH_POINT_ID: u64 = 0x4000_0002_c8e2_5607;
+pub const PTH_POINT_WAIT_ENABLED: u64 = 0x4000_0002_d9d8_a1cf;
+pub const PTH_POINT_WAIT_RADIUS: u64 = 0x4000_0002_d9d8_a238;
+pub const PTH_POINT_WAIT_TIMEOUT: u64 = 0x4000_0002_d9d8_a250;
+pub const PTH_POINT_HYDRA: u64 = 0x4000_000a_4fa1_4a21;
+
+/// One waypoint inside a `pth.*` patrol path.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PatrolPoint {
+    pub point_id: i64,
+    pub wait_enabled: bool,
+    pub wait_radius: Option<f32>,
+    pub wait_timeout: Option<f32>,
+    pub hydra_id: Option<u64>,
+}
+
+/// Decoded `pth.*` NPC patrol path record.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PatrolPathRecord {
+    pub traversal_style: Option<i64>,
+    pub points: Vec<PatrolPoint>,
+}
+
+impl PatrolPathRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (PTH_TRAVERSAL_STYLE, v) => out.traversal_style = int_value(v),
+                (PTH_POINTS_LIST, Value::Map(entries)) => {
+                    for (k, v) in entries {
+                        let Value::Object(inner) = v else {
+                            continue;
+                        };
+                        let mut pt = PatrolPoint {
+                            point_id: int_value(k).unwrap_or(0),
+                            ..Default::default()
+                        };
+                        for pf in inner {
+                            match (pf.id, &pf.value) {
+                                (PTH_POINT_ID, pv) => {
+                                    if let Some(id) = int_value(pv) {
+                                        pt.point_id = id;
+                                    }
+                                }
+                                (PTH_POINT_WAIT_ENABLED, Value::Bool(b)) => pt.wait_enabled = *b,
+                                (PTH_POINT_WAIT_RADIUS, Value::Float(r)) => pt.wait_radius = Some(*r),
+                                (PTH_POINT_WAIT_TIMEOUT, Value::Float(t)) => pt.wait_timeout = Some(*t),
+                                (PTH_POINT_HYDRA, pv) => pt.hydra_id = ref_id(pv),
+                                _ => {}
+                            }
+                        }
+                        out.points.push(pt);
+                    }
+                    out.points.sort_by_key(|p| p.point_id);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+pub const MPN_ICON_ASSET: u64 = 0x4000_0005_7946_402a;
+pub const MPN_DO_NOT_DISPLAY: u64 = 0x4000_0007_d852_e845;
+pub const MPN_ASSET_ID: u64 = 0x4000_0009_5ec2_ff39;
+pub const MPN_MAP_LINK: u64 = 0x4000_001c_e455_7d07;
+pub const MAP_LINK_AREA_ID: u64 = 0x4000_001c_e455_7d03;
+pub const MPN_DO_NOT_DISPLAY_ON_MINIMAP: u64 = 0x4000_0034_e7e4_5c30;
+pub const MPN_VISIBILITY_CONDITION: u64 = 0x4000_0043_9b7e_5300;
+
+/// Decoded `mpn.*` world map note record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MapNoteRecord {
+    pub icon_asset: Option<String>,
+    pub asset_id: Option<i64>,
+    pub link_area_id: Option<u64>,
+    pub visibility_condition: Option<u64>,
+    pub hidden: bool,
+    pub hidden_on_minimap: bool,
+}
+
+impl MapNoteRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (MPN_ICON_ASSET, Value::Str(s)) => out.icon_asset = Some(s.clone()),
+                (MPN_ASSET_ID, v) => out.asset_id = int_value(v),
+                (MAP_LINK_AREA_ID, v) => out.link_area_id = ref_id(v),
+                (MPN_MAP_LINK, Value::Object(inner)) => {
+                    if let Some(id) = inner
+                        .iter()
+                        .find(|x| x.id == MAP_LINK_AREA_ID)
+                        .and_then(|x| ref_id(&x.value))
+                    {
+                        out.link_area_id = Some(id);
+                    }
+                }
+                (MPN_VISIBILITY_CONDITION, v) => out.visibility_condition = ref_id(v),
+                (MPN_DO_NOT_DISPLAY, Value::Bool(b)) => out.hidden = *b,
+                (MPN_DO_NOT_DISPLAY_ON_MINIMAP, Value::Bool(b)) => out.hidden_on_minimap = *b,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+pub const TAX_FACTION: u64 = 0x4000_0009_7ab2_caa6;
+pub const TAX_NAME_ID: u64 = 0x4000_0029_f75a_a580;
+pub const TAX_ROUTES: u64 = 0x4000_0003_b981_a0b3;
+pub const TAX_ROUTE_COST: u64 = 0x4000_0003_b981_a0ad;
+pub const TAX_ROUTE_DESTINATION: u64 = 0x4000_0003_b981_a0af;
+pub const TAX_ROUTE_PATH_IS_REVERSED: u64 = 0x4000_0003_b981_a0b0;
+pub const TAX_ROUTE_PATH: u64 = 0x4000_0003_b981_a0b1;
+pub const TAX_ARRIVAL_POINT: u64 = 0x4000_001c_e68e_2ef0;
+
+/// One flight leg from a `tax.*` taxi terminal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaxiRoute {
+    pub destination_id: Option<u64>,
+    pub path_fqn: Option<String>,
+    pub cost: Option<i64>,
+    pub reversed: bool,
+}
+
+/// Decoded `tax.*` taxi terminal record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaxiRecord {
+    pub faction: Option<i64>,
+    pub name_id: Option<i64>,
+    pub arrival_point: Option<String>,
+    pub routes: Vec<TaxiRoute>,
+}
+
+impl TaxiRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (TAX_FACTION, v) => out.faction = int_value(v),
+                (TAX_NAME_ID, v) => out.name_id = int_value(v),
+                (TAX_ARRIVAL_POINT, Value::Str(s)) => out.arrival_point = Some(s.clone()),
+                (TAX_ROUTES, Value::List(items)) => {
+                    for item in items {
+                        let Value::Object(inner) = item else {
+                            continue;
+                        };
+                        let mut route = TaxiRoute::default();
+                        for rf in inner {
+                            match (rf.id, &rf.value) {
+                                (TAX_ROUTE_DESTINATION, v) => route.destination_id = ref_id(v),
+                                (TAX_ROUTE_PATH, Value::Str(s)) => route.path_fqn = Some(s.clone()),
+                                (TAX_ROUTE_COST, v) => route.cost = int_value(v),
+                                (TAX_ROUTE_PATH_IS_REVERSED, Value::Bool(b)) => route.reversed = *b,
+                                _ => {}
+                            }
+                        }
+                        out.routes.push(route);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+pub const CDX_LEVEL: u64 = 0x4000_0008_2576_39ea;
+pub const CDX_IMAGE: u64 = 0x4000_0008_4901_0a9c;
+pub const CDX_FACTION: u64 = 0x4000_0008_54bd_7ee1;
+pub const CDX_IS_PLANET_CODEX: u64 = 0x4000_000b_5c50_dbda;
+pub const CDX_BIT_INDEX: u64 = 0x4000_002a_1181_97c0;
+
+/// Decoded `cdx.*` codex entry record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexRecord {
+    pub bit_index: Option<i64>,
+    pub faction: Option<i64>,
+    pub level: Option<i64>,
+    pub image: Option<String>,
+    pub is_planet_codex: bool,
+}
+
+impl CodexRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (CDX_BIT_INDEX, v) => out.bit_index = int_value(v),
+                (CDX_FACTION, v) => out.faction = int_value(v),
+                (CDX_LEVEL, v) => out.level = int_value(v),
+                (CDX_IMAGE, Value::Str(s)) => out.image = Some(s.clone()),
+                (CDX_IS_PLANET_CODEX, Value::Bool(b)) => out.is_planet_codex = *b,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Fields decoded from a `class.*` GOM object.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClassRecord {
+    pub name: Option<String>,
+    pub name_id: Option<i64>,
+    pub advanced_name_id: Option<i64>,
+    pub public_name: Option<String>,
+    pub default_story_class_id: Option<u64>,
+    pub pool_package_id: Option<u64>,
+    pub movement_package: Option<String>,
+    pub prefer_ranged: bool,
+    pub weapon_lockbox: Option<String>,
+    pub icon: Option<String>,
+    pub is_tank: bool,
+    pub is_healer: bool,
+    pub is_dps: bool,
+}
+
+impl ClassRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (CHR_CLASS_DATA_NAME, Value::Str(s)) => out.name = Some(s.clone()),
+                (CHR_CLASS_DATA_NAME_ID, v) => out.name_id = int_value(v),
+                (CHR_ADV_CLASS_DATA_NAME_ID, v) => out.advanced_name_id = int_value(v),
+                (CHR_ADV_CLASS_DATA_PUBLIC_NAME, Value::Str(s)) => {
+                    out.public_name = Some(s.clone())
+                }
+                (CHR_ADV_CLASS_DEFAULT_STORY_CLASS_ID, v) => {
+                    out.default_story_class_id = ref_id(v)
+                }
+                (CHR_CLASS_DATA_POOL_PKG_ID, v) => out.pool_package_id = ref_id(v),
+                (CHR_CLASS_DATA_MOVEMENT_PACKAGE, Value::Str(s)) => {
+                    out.movement_package = Some(s.clone())
+                }
+                (CHR_CLASS_DATA_PREFER_RANGED, Value::Bool(b)) => out.prefer_ranged = *b,
+                (CHR_ADV_CLASS_DATA_WEAPON_LOCKBOX, Value::Str(s)) => {
+                    out.weapon_lockbox = Some(s.clone())
+                }
+                (CHR_ADV_CLASS_DATA_ICON, Value::Str(s)) => out.icon = Some(s.clone()),
+                (CHR_ADV_CLASS_DATA_TANK, Value::Bool(b)) => out.is_tank = *b,
+                (CHR_ADV_CLASS_DATA_HEALER, Value::Bool(b)) => out.is_healer = *b,
+                (CHR_ADV_CLASS_DATA_DPS, Value::Bool(b)) => out.is_dps = *b,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Fields decoded from a `dis.*` GOM object.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisciplineRecord {
+    pub name_id: Option<i64>,
+    pub tab_name_id: Option<i64>,
+    pub ui_icon: Option<String>,
+    pub role: Option<i64>,
+    pub package_ids: Vec<u64>,
+    pub is_ranged: bool,
+    pub uses_tech: bool,
+}
+
+impl DisciplineRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (DIS_DISCIPLINE_PACKAGE_NAME, v) => out.name_id = int_value(v),
+                (DIS_DISCIPLINE_TAB_NAME, v) => out.tab_name_id = int_value(v),
+                (DIS_DISCIPLINE_UI_ICON, Value::Str(s)) => out.ui_icon = Some(s.clone()),
+                (DIS_DISCIPLINE_ROLE, v) => out.role = int_value(v),
+                (DIS_DISCIPLINE_IS_RANGED, Value::Bool(b)) => out.is_ranged = *b,
+                (DIS_DISCIPLINE_USES_TECH, Value::Bool(b)) => out.uses_tech = *b,
+                (DIS_DISCIPLINE_PACKAGE_IDS, Value::List(items)) => {
+                    out.package_ids = items.iter().filter_map(ref_id).collect();
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
 
 /// Standard proximity aggro radius in metres when a `pkg.aggro.*` name does
 /// not spell out an explicit metre distance (0.8 world units = 8 m).
@@ -1519,6 +2240,12 @@ pub struct Npc {
     /// The highest level the record fights at. A record names it on almost
     /// every NPC in the install.
     pub max_level: Option<i64>,
+    /// Level offset applied relative to area or player level (`npcLevelOffset`).
+    pub level_offset: Option<i64>,
+    /// Minimum level when dynamic level scaling is active (`npcLevelScalingMinLevel`).
+    pub scaling_min_level: Option<i64>,
+    /// Maximum level when dynamic level scaling is active (`npcLevelScalingMaxLevel`).
+    pub scaling_max_level: Option<i64>,
     pub toughness: Option<i64>,
     pub faction: Option<u64>,
     pub class_package: Option<u64>,
@@ -1527,6 +2254,15 @@ pub struct Npc {
     pub wander_package: Option<String>,
     pub aggro_package: Option<String>,
     pub melee_distance_metres: Option<f32>,
+    /// Whether this NPC initiates combat on sight (`npcAggressive`).
+    pub aggressive: Option<bool>,
+    /// Visual scale multiplier (`npcTemplateVisualDataScaleAdjustment`).
+    pub scale_adjustment: Option<f32>,
+    /// Species scale table key (`npcTemplateVisualDataSpecieScale`), looked up
+    /// in [`SpeciesTable`] (`chrSpeciesScalePrototype`).
+    pub species_scale_id: Option<i64>,
+    /// Idle animation class name (`npcIdleAnimationClass`).
+    pub idle_animation_class: Option<String>,
 }
 
 impl Npc {
@@ -1536,6 +2272,9 @@ impl Npc {
             match (field.id, &field.value) {
                 (NPC_MIN_LEVEL, v) => npc.min_level = int_value(v),
                 (NPC_MAX_LEVEL, v) => npc.max_level = int_value(v),
+                (NPC_LEVEL_OFFSET, v) => npc.level_offset = int_value(v),
+                (NPC_LEVEL_SCALING_MIN, v) => npc.scaling_min_level = int_value(v),
+                (NPC_LEVEL_SCALING_MAX, v) => npc.scaling_max_level = int_value(v),
                 (NPC_TOUGHNESS, v) => npc.toughness = int_value(v),
                 (NPC_FACTION, v) => npc.faction = ref_id(v),
                 (NPC_CLASS_PACKAGE, v) => npc.class_package = ref_id(v),
@@ -1543,6 +2282,12 @@ impl Npc {
                 (NPC_MOVEMENT_PACKAGE, Value::Str(s)) => npc.movement_package = Some(s.clone()),
                 (NPC_WANDER_PACKAGE, Value::Str(s)) => npc.wander_package = Some(s.clone()),
                 (NPC_AGGRO_PACKAGE, Value::Str(s)) => npc.aggro_package = Some(s.clone()),
+                (NPC_AGGRESSIVE, Value::Bool(v)) => npc.aggressive = Some(*v),
+                (NPC_SCALE_ADJUSTMENT, Value::Float(v)) => npc.scale_adjustment = Some(*v),
+                (NPC_SPECIE_SCALE, v) => npc.species_scale_id = int_value(v),
+                (NPC_IDLE_ANIMATION_CLASS, Value::Str(s)) => {
+                    npc.idle_animation_class = Some(s.clone())
+                }
                 (CHR_SPEC_MELEE_DISTANCE, Value::Float(v)) => {
                     npc.melee_distance_metres = Some(*v * 10.0)
                 }
@@ -1553,8 +2298,131 @@ impl Npc {
     }
 }
 
+/// One species entry from `chrSpeciesScalePrototype`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeciesEntry {
+    pub id: i64,
+    pub name: String,
+    pub scale: f32,
+}
+
+/// All species names and visual scale multipliers read from
+/// `chrSpeciesScalePrototype` (`chrSpeciesNameLookup` and `chrSpeciesScaleLookup`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpeciesTable {
+    pub entries: Vec<SpeciesEntry>,
+}
+
+impl SpeciesTable {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut names: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+        let mut scales: std::collections::HashMap<i64, f32> = std::collections::HashMap::new();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (CHR_SPECIES_NAME_LOOKUP, Value::Map(items)) => {
+                    for (k, v) in items {
+                        if let (Some(id), Value::Str(name)) = (int_value(k), v) {
+                            names.insert(id, name.clone());
+                        }
+                    }
+                }
+                (CHR_SPECIES_SCALE_LOOKUP, Value::Map(items)) => {
+                    for (k, v) in items {
+                        if let (Some(id), Value::Float(scale)) = (int_value(k), v) {
+                            scales.insert(id, *scale);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut entries: Vec<SpeciesEntry> = names
+            .into_iter()
+            .map(|(id, name)| SpeciesEntry {
+                id,
+                name,
+                scale: scales.get(&id).copied().unwrap_or(1.0),
+            })
+            .collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Self { entries }
+    }
+
+    pub fn by_id(&self, id: i64) -> Option<&SpeciesEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    pub fn by_name(&self, name: &str) -> Option<&SpeciesEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// Encounter timing, cap, and music cues read from an `enc.*` prototype record.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Encounter {
+    /// Minimum pull delay in seconds (`spnEncounterAggroDelayMin`).
+    pub aggro_delay_min_secs: Option<f32>,
+    /// Maximum pull delay in seconds (`spnEncounterAggroDelayMax`).
+    pub aggro_delay_max_secs: Option<f32>,
+    /// Maximum simultaneous living units in the encounter (`spnEncounterMaxAlive`).
+    pub max_alive: Option<i64>,
+    /// Combat intro music cue (`spnEncounterMusicCombatIntro`).
+    pub music_combat_intro: Option<String>,
+    /// Main combat music cue (`spnEncounterMusicCombatMain`).
+    pub music_combat_main: Option<String>,
+    /// Combat victory music cue (`spnEncounterMusicCombatSuccess`).
+    pub music_combat_success: Option<String>,
+}
+
+impl Encounter {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut enc = Encounter::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (SPN_ENCOUNTER_AGGRO_DELAY_MIN, Value::Float(v)) => {
+                    enc.aggro_delay_min_secs = Some(*v)
+                }
+                (SPN_ENCOUNTER_AGGRO_DELAY_MAX, Value::Float(v)) => {
+                    enc.aggro_delay_max_secs = Some(*v)
+                }
+                (SPN_ENCOUNTER_MAX_ALIVE, v) => enc.max_alive = int_value(v),
+                (SPN_ENCOUNTER_MUSIC_COMBAT_INTRO, Value::Str(s)) => {
+                    enc.music_combat_intro = Some(s.clone())
+                }
+                (SPN_ENCOUNTER_MUSIC_COMBAT_MAIN, Value::Str(s)) => {
+                    enc.music_combat_main = Some(s.clone())
+                }
+                (SPN_ENCOUNTER_MUSIC_COMBAT_SUCCESS, Value::Str(s)) => {
+                    enc.music_combat_success = Some(s.clone())
+                }
+                _ => {}
+            }
+        }
+        enc
+    }
+
+    /// The encounter's midpoint pull delay in milliseconds when either bound is present.
+    pub fn pull_delay_ms(&self) -> Option<u64> {
+        let secs = match (self.aggro_delay_min_secs, self.aggro_delay_max_secs) {
+            (Some(lo), Some(hi)) => (lo + hi) * 0.5,
+            (Some(v), None) | (None, Some(v)) => v,
+            (None, None) => return None,
+        };
+        if !secs.is_finite() || secs < 0.0 {
+            return None;
+        }
+        Some((secs * 1000.0).round() as u64)
+    }
+}
+
 /// Proximity pull radius in metres from an NPC's `pkg.aggro.*` package name,
 /// or `None` when the package never pulls (`no_aggro`, `player`, `companion`).
+///
+/// Verified against the client GOM buckets: `pkg.aggro.*` prototypes do not
+/// ship in the client install (server-side only), so the package name string
+/// on `npc.*` records is the only aggro-radius data available to the client.
 /// Explicit metre suffixes such as `_35_meter` or `_70m` are read directly;
 /// other named packages fall back to [`STANDARD_AGGRO_RADIUS_METRES`].
 pub fn aggro_radius_metres(aggro_package: &str) -> Option<f32> {
@@ -1709,5 +2577,207 @@ mod combat_movement_tests {
             aggro_radius_metres("pkg.aggro.standard"),
             Some(STANDARD_AGGRO_RADIUS_METRES)
         );
+    }
+
+    #[test]
+    fn reads_npc_extended_and_encounter_fields() {
+        let npc_fields = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(NPC_AGGRESSIVE, Value::Bool(true)),
+                fl(NPC_SCALE_ADJUSTMENT, Value::Float(1.3)),
+                fl(NPC_IDLE_ANIMATION_CLASS, Value::Str("Droid - Assassin".into())),
+            ],
+        };
+        let npc = Npc::from_fields(&npc_fields);
+        assert_eq!(npc.aggressive, Some(true));
+        assert_eq!(npc.scale_adjustment, Some(1.3));
+        assert_eq!(npc.idle_animation_class.as_deref(), Some("Droid - Assassin"));
+
+        let enc_fields = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(SPN_ENCOUNTER_AGGRO_DELAY_MIN, Value::Float(0.2)),
+                fl(SPN_ENCOUNTER_AGGRO_DELAY_MAX, Value::Float(0.8)),
+                fl(SPN_ENCOUNTER_MAX_ALIVE, Value::Int(4)),
+                fl(
+                    SPN_ENCOUNTER_MUSIC_COMBAT_MAIN,
+                    Value::Str("action.highintensity.imperial_07".into()),
+                ),
+            ],
+        };
+        let enc = Encounter::from_fields(&enc_fields);
+        assert_eq!(enc.pull_delay_ms(), Some(500));
+        assert_eq!(enc.max_alive, Some(4));
+        assert_eq!(
+            enc.music_combat_main.as_deref(),
+            Some("action.highintensity.imperial_07")
+        );
+
+        let npp = NppSoundsets::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(NPP_SOUND_PACKAGE, Value::Str("human_republic_low_female_01".into())),
+                fl(NPP_ARMOR_SOUNDSET_OVERRIDE, Value::Str("armor_metal".into())),
+                fl(NPP_MOVEMENT_SOUNDSET_OVERRIDE, Value::Str("droid_probe".into())),
+            ],
+        });
+        assert_eq!(npp.sound_package.as_deref(), Some("human_republic_low_female_01"));
+        assert_eq!(npp.armor_soundset.as_deref(), Some("armor_metal"));
+        assert_eq!(npp.movement_soundset.as_deref(), Some("droid_probe"));
+
+        let spn = SpawnerAnim::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(SPN_ENTRY_ANIMATION, Value::Ref(0x1234)),
+                fl(SPN_IDLE_ANIMATION_INDICES, Value::List(vec![Value::Int(2), Value::Int(5)])),
+            ],
+        });
+        assert_eq!(spn.entry_animation, Some(0x1234));
+        assert_eq!(spn.idle_indices, vec![2, 5]);
+
+        let world = WorldAreaMeta::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(MAP_DATA_CONTAINER_AREA_ID, Value::Ref(42)),
+                fl(MAP_NAME, Value::Str("tython".into())),
+                fl(MAP_MOUNT_ALLOWED, Value::Bool(true)),
+                fl(MAP_IS_HEROIC, Value::Bool(false)),
+            ],
+        });
+        assert_eq!(world.area_id, Some(42));
+        assert_eq!(world.map_name.as_deref(), Some("tython"));
+        assert!(world.mount_allowed);
+        assert!(!world.is_heroic);
+
+        let item = ItemRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(ITM_APPEARANCE_SPEC, Value::Ref(100)),
+                fl(
+                    ITM_APPEARANCE_SPEC_BY_CLASS,
+                    Value::Map(vec![(Value::Ref(7), Value::Ref(200))]),
+                ),
+            ],
+        });
+        assert_eq!(item.appearance_for_class(Some(7)), Some(200));
+        assert_eq!(item.appearance_for_class(Some(8)), Some(100));
+
+        let ipp = ItemAppearanceRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(IPP_COLOR_SCHEME, Value::Int(1378927)),
+                fl(IPP_VO_SOUND_TYPE_OVERRIDE, Value::Str("helmet.standard03".into())),
+                fl(IPP_FX_DEFAULT_COLOR, Value::Str("PURPLE".into())),
+            ],
+        });
+        assert_eq!(ipp.color_scheme, Some(1378927));
+        assert_eq!(ipp.vo_sound_type_override.as_deref(), Some("helmet.standard03"));
+        assert_eq!(ipp.fx_default_color.as_deref(), Some("PURPLE"));
+
+        let cnd = ConditionRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(CND_LOGIC, Value::Enum(2)),
+                fl(CND_NEGATE, Value::Bool(false)),
+                fl(
+                    CND_CONDITIONS,
+                    Value::List(vec![Value::Object(vec![
+                        fl(CND_CONDITION_TYPE, Value::Enum(5)),
+                        fl(CND_TARGET_LEVEL, Value::Int(50)),
+                        fl(CND_LEVEL_OP, Value::Enum(4)),
+                        fl(CND_AREA_ID, Value::Ref(999)),
+                    ])]),
+                ),
+            ],
+        });
+        assert_eq!(cnd.logic, Some(2));
+        assert_eq!(cnd.clauses.len(), 1);
+        assert_eq!(cnd.clauses[0].target_level, Some(50));
+        assert_eq!(cnd.clauses[0].area_id, Some(999));
+
+        let emt = EmoteRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(CMD_EMOTE_COMMAND, Value::Str("emt.farewell".into())),
+                fl(CMD_EMOTE_APPEARANCE, Value::Str("epp.emote.farewell".into())),
+                fl(CMD_EMOTE_LOOP, Value::Bool(true)),
+            ],
+        });
+        assert_eq!(emt.command.as_deref(), Some("emt.farewell"));
+        assert_eq!(emt.appearance_epp.as_deref(), Some("epp.emote.farewell"));
+        assert!(emt.loops);
+
+        let pth = PatrolPathRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(PTH_TRAVERSAL_STYLE, Value::Enum(3)),
+                fl(
+                    PTH_POINTS_LIST,
+                    Value::Map(vec![(
+                        Value::Int(2),
+                        Value::Object(vec![
+                            fl(PTH_POINT_ID, Value::Int(2)),
+                            fl(PTH_POINT_WAIT_ENABLED, Value::Bool(true)),
+                            fl(PTH_POINT_WAIT_TIMEOUT, Value::Float(5.0)),
+                        ]),
+                    )]),
+                ),
+            ],
+        });
+        assert_eq!(pth.traversal_style, Some(3));
+        assert_eq!(pth.points.len(), 1);
+        assert!(pth.points[0].wait_enabled);
+
+        let mpn = MapNoteRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(MPN_ICON_ASSET, Value::Str("Wonkavator".into())),
+                fl(
+                    MPN_MAP_LINK,
+                    Value::Object(vec![fl(MAP_LINK_AREA_ID, Value::Ref(77))]),
+                ),
+            ],
+        });
+        assert_eq!(mpn.icon_asset.as_deref(), Some("Wonkavator"));
+        assert_eq!(mpn.link_area_id, Some(77));
+
+        let tax = TaxiRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![fl(
+                TAX_ROUTES,
+                Value::List(vec![Value::Object(vec![
+                    fl(TAX_ROUTE_DESTINATION, Value::Ref(88)),
+                    fl(TAX_ROUTE_PATH, Value::Str("pth.taxi.test".into())),
+                    fl(TAX_ROUTE_COST, Value::Int(300)),
+                ])]),
+            )],
+        });
+        assert_eq!(tax.routes.len(), 1);
+        assert_eq!(tax.routes[0].cost, Some(300));
+
+        let cdx = CodexRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(CDX_BIT_INDEX, Value::Int(392)),
+                fl(CDX_LEVEL, Value::Int(16)),
+                fl(CDX_IS_PLANET_CODEX, Value::Bool(true)),
+            ],
+        });
+        assert_eq!(cdx.bit_index, Some(392));
+        assert!(cdx.is_planet_codex);
     }
 }

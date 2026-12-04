@@ -82,6 +82,48 @@ pub fn catalog(install: &Install, listed: &[Area]) -> Vec<Area> {
             ids.push(id);
         }
     }
+    resolve_ids(install, ids)
+}
+
+/// Discovers every area referenced by `world.*` GOM objects (`mapDataContainerAreaID`)
+/// whose `area.dat` is present in the install, sorted by name.
+pub fn discover_from_gom(
+    install: &Install,
+    gom: &crate::catalog::PrototypeCatalog,
+) -> Vec<Area> {
+    let ids: Vec<String> = gom
+        .records_starting_with(install, "world.")
+        .into_iter()
+        .filter_map(|(_, _, fields)| fmt_swtor::gom::known::area_id_from_world_fields(&fields))
+        .map(|id| id.to_string())
+        .collect();
+    resolve_ids(install, ids)
+}
+
+/// Discovers areas from `world.*` GOM objects and merges any extra ids from
+/// `listed` or a loaded hash dictionary, sorted by name.
+pub fn catalog_with_gom(
+    install: &Install,
+    gom: &crate::catalog::PrototypeCatalog,
+    listed: &[Area],
+) -> Vec<Area> {
+    let mut ids: Vec<String> = listed.iter().map(|area| area.id.clone()).collect();
+    for (_, _, fields) in gom.records_starting_with(install, "world.") {
+        if let Some(id) = fmt_swtor::gom::known::area_id_from_world_fields(&fields) {
+            ids.push(id.to_string());
+        }
+    }
+    for (hash, _) in install.iter() {
+        if let Some(path) = install.name(*hash)
+            && let Some(id) = crate::areas::area_id(path)
+        {
+            ids.push(id);
+        }
+    }
+    resolve_ids(install, ids)
+}
+
+fn resolve_ids(install: &Install, mut ids: Vec<String>) -> Vec<Area> {
     ids.sort();
     ids.dedup();
     let mut out: Vec<Area> = ids.iter().filter_map(|id| read_area(install, id)).collect();
@@ -117,6 +159,17 @@ mod tests {
             }]
         );
         assert_eq!(areas[0].label(), "Republic Fleet (4611686198204660000)");
+    }
+
+    #[test]
+    #[ignore]
+    fn discovers_real_areas_from_gom() {
+        let root = Install::find().expect("no install");
+        let install = Install::open(&root).expect("open install");
+        let gom = crate::catalog::PrototypeCatalog::new(&install);
+        let areas = discover_from_gom(&install, &gom);
+        eprintln!("discovered {} areas from world.* GOM objects", areas.len());
+        assert!(areas.len() > 200, "expected >200 areas, got {}", areas.len());
     }
 
     #[test]

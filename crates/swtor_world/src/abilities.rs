@@ -780,15 +780,25 @@ pub fn english_names(
     install: &tor_vfs::Install,
     refs: &[(play::AbilityId, (String, u64))],
 ) -> std::collections::HashMap<play::AbilityId, String> {
+    localized_names(install, "en-us", refs)
+}
+
+/// Localized names of abilities from the install's string tables in `lang`
+/// (for example `"en-us"`, `"fr-fr"`, `"de-de"`), by their [`Ability::name_ref`].
+pub fn localized_names(
+    install: &tor_vfs::Install,
+    lang: &str,
+    refs: &[(play::AbilityId, (String, u64))],
+) -> std::collections::HashMap<play::AbilityId, String> {
     use fmt_swtor::stb;
     let mut out = std::collections::HashMap::new();
     let mut tables: Vec<&str> = refs.iter().map(|(_, (t, _))| t.as_str()).collect();
     tables.sort();
     tables.dedup();
     for table in tables {
-        // `str.abl` is the file `/resources/en-us/str/abl.stb`.
+        // `str.abl` is the file `/resources/<lang>/str/abl.stb`.
         let short = table.strip_prefix("str.").unwrap_or(table);
-        let Some(Ok(bytes)) = install.read(&stb::path("en-us", short)) else {
+        let Some(Ok(bytes)) = install.read(&stb::path(lang, short)) else {
             continue;
         };
         let Ok(entries) = stb::read(&bytes) else {

@@ -402,11 +402,18 @@ pub fn area_in_play(area: Option<&Area>) -> bool {
 /// What area play mode reports: the rooms read and the arrival path it
 /// chose. Kept separate from the viewer so the choice is testable.
 pub fn area_play_report(area: &Area) -> String {
+    area_play_report_for_class(area, None)
+}
+
+/// Same as [`area_play_report`], preferring a class-specific arrival path
+/// (such as `Arrival_Bounty_Hunter`) when `class` is provided.
+pub fn area_play_report_for_class(area: &Area, class: Option<&str>) -> String {
     let rooms = area.rooms.join(", ");
-    match area
-        .arrival()
-        .and_then(|p| p.points.first().map(|point| (p, point)))
-    {
+    let arrival = match class {
+        Some(c) => area.arrival_for_class(c),
+        None => area.arrival(),
+    };
+    match arrival.and_then(|p| p.points.first().map(|point| (p, point))) {
         Some((path, point)) => {
             let [x, y, z] = point.position;
             format!(

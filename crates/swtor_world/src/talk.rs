@@ -51,10 +51,19 @@ pub struct Walk {
     pub at: Option<i64>,
 }
 
-/// A reply as the wheel shows it: one line, short enough not to run into
-/// the next wedge. SWTOR keeps a separate short option string
-/// (`LocalizedOptionText`); the cnv reader does not decode that field yet,
-/// so this trims the spoken line at a word boundary until it does.
+/// Returns the real `.stb` dialogue-wheel paraphrase when present, falling back
+/// to [`wheel_text`] on the spoken line only when the string table omits a
+/// paraphrase variant.
+pub fn wheel_text_or_paraphrase(paraphrase: Option<&str>, spoken: &str) -> String {
+    if let Some(short) = paraphrase.map(str::trim).filter(|s| !s.is_empty()) {
+        return short.to_string();
+    }
+    wheel_text(spoken)
+}
+
+/// Fallback wheel text when a line's `.stb` entry has no paraphrase variant:
+/// trims the spoken line to one short phrase at a word boundary so it fits in
+/// its wedge.
 pub fn wheel_text(line: &str) -> String {
     const MAX: usize = 32;
     let one_line = line.split_whitespace().collect::<Vec<_>>().join(" ");

@@ -36,20 +36,52 @@ use fmt_swtor::wwise;
 
 use crate::music::fnv1_32;
 
-/// The archives holding the logic banks, under the install's `Assets`.
+/// Fallback logic bank archive names when directory discovery finds none.
 pub const LOGIC_ARCHIVES: [&str; 3] = [
     "swtor_main_bnk_audiodata_1.tor",
     "swtor_main_bnk_location_1.tor",
     "swtor_main_bnk_zed_1.tor",
 ];
-/// The archives holding media banks. Most ability sounds are in the first;
-/// some are in the area banks' archives.
+/// Fallback media bank archive names when directory discovery finds none.
 pub const MEDIA_ARCHIVES: [&str; 4] = [
     "swtor_main_bnk_audio_1.tor",
     "swtor_main_bnk_location_1.tor",
     "swtor_main_bnk_location_b_1.tor",
     "swtor_main_bnk_zed_1.tor",
 ];
+
+fn is_logic_bank_archive(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".tor")
+        && lower.contains("_bnk_")
+        && !lower.contains("_streamed_")
+        && !lower.contains("_audio_")
+}
+
+fn is_media_bank_archive(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".tor")
+        && lower.contains("_bnk_")
+        && !lower.contains("_streamed_")
+        && !lower.contains("_audiodata_")
+}
+
+fn discover_archives(assets: &Path, predicate: fn(&str) -> bool, fallback: &[&str]) -> Vec<String> {
+    let mut found: Vec<String> = std::fs::read_dir(assets)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| predicate(name))
+        .collect();
+    found.sort();
+    if found.is_empty() {
+        fallback.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        found
+    }
+}
 
 /// One sound's bytes, where they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -93,7 +125,8 @@ impl SoundBanks {
             media_entries: HashMap::new(),
             media_index: Default::default(),
         };
-        for name in LOGIC_ARCHIVES {
+        let logic_archives = discover_archives(&assets, is_logic_bank_archive, &LOGIC_ARCHIVES);
+        for name in &logic_archives {
             let path = assets.join(name);
             let Ok(bytes) = tor_vfs::myp::map(&path) else {
                 continue;
@@ -109,7 +142,8 @@ impl SoundBanks {
                 out.add_logic_bank(&data);
             }
         }
-        for name in MEDIA_ARCHIVES {
+        let media_archives = discover_archives(&assets, is_media_bank_archive, &MEDIA_ARCHIVES);
+        for name in &media_archives {
             let path: PathBuf = assets.join(name);
             let Ok(media) = tor_vfs::myp::map(&path) else {
                 continue;
@@ -381,5 +415,17 @@ mod tests {
         assert!(plays_on_hit(Some(12)));
         assert!(!plays_on_hit(Some(18)));
         assert!(!plays_on_hit(None));
+    }
+
+    #[test]
+    fn bank_archive_filters_classify_tor_names() {
+        assert!(is_logic_bank_archive("swtor_main_bnk_audiodata_1.tor"));
+        assert!(is_logic_bank_archive("swtor_main_bnk_location_2.tor"));
+        assert!(!is_logic_bank_archive("swtor_main_bnk_audio_1.tor"));
+        assert!(!is_logic_bank_archive("swtor_main_bnk_streamed_a_1.tor"));
+        assert!(is_media_bank_archive("swtor_main_bnk_audio_1.tor"));
+        assert!(is_media_bank_archive("swtor_main_bnk_location_b_1.tor"));
+        assert!(!is_media_bank_archive("swtor_main_bnk_audiodata_1.tor"));
+        assert!(!is_media_bank_archive("swtor_main_bnk_streamed_a_1.tor"));
     }
 }

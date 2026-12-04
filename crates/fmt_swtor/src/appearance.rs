@@ -47,6 +47,28 @@ pub const SLOT_LIST: u64 = 4611686031694070062;
 /// [`SLOT_TYPES`], and each value is a list of slot entries. An entry may
 /// leave its own slot type out, because the key already gives it.
 pub const SLOT_MAP: u64 = 0x4000_0005_98be_de70;
+/// Reads the `appSlot` enum values from `client.gom` (`DBLB`) in 1-based order,
+/// normalised through [`slot_name`]. Returns `None` if the schema cannot be
+/// parsed or does not define the `appSlot` enum, in which case callers may fall
+/// back to [`SLOT_TYPES`].
+pub fn slot_types_from_schema(schema_bytes: &[u8]) -> Option<Vec<String>> {
+    let records = crate::gom::schema::read(schema_bytes).ok()?;
+    for record in &records {
+        if crate::gom::schema::kind(record) != crate::gom::schema::Kind::Enum {
+            continue;
+        }
+        let Ok(values) = crate::gom::schema::enum_values(record) else {
+            continue;
+        };
+        if values.iter().any(|v| v.eq_ignore_ascii_case("appSlotChest"))
+            && values.iter().any(|v| v.eq_ignore_ascii_case("appSlotBoot"))
+        {
+            return Some(values.into_iter().map(slot_name).collect());
+        }
+    }
+    None
+}
+
 /// The game's slot types in the order of its `appSlot` enum in
 /// `client.gom`, by our names for them (see [`slot_name`]). A slot type
 /// stored as a number is a position in this list, counted from 1. That was
@@ -1218,6 +1240,26 @@ pub fn path(folder: &str, file: &str) -> String {
     }
 }
 
+/// A dynamic-art path with its `[bt]` and `[gen]` placeholders filled in using
+/// an explicit gender flag (for example from a body's `.charspec`), falling
+/// back to body-type prefix inference (`bf` / `bm`) only when `is_female` is
+/// `None`.
+pub fn for_body_type_with_gender(path: &str, body_type: &str, is_female: Option<bool>) -> String {
+    let body_type = body_type.to_ascii_lowercase();
+    let path = path.replace("[bt]", &body_type);
+    let gender = match is_female {
+        Some(true) => Some("f"),
+        Some(false) => Some("m"),
+        None if body_type.starts_with("bf") => Some("f"),
+        None if body_type.starts_with("bm") => Some("m"),
+        None => None,
+    };
+    match gender {
+        Some(letter) => path.replace("[gen]", letter),
+        None => path,
+    }
+}
+
 /// A dynamic-art path with its placeholders filled in. The game writes one
 /// file name for many characters. `[bt]` stands for the body type (`bfn`,
 /// `bmn`, …), as in `boot_naked_[bt]_archetype`. `[gen]` stands for the
@@ -1226,19 +1268,7 @@ pub fn path(folder: &str, file: &str) -> String {
 /// checked on Kira Carsen's appearance: every filled path is in the
 /// install. A body type that is neither leaves `[gen]` as written.
 pub fn for_body_type(path: &str, body_type: &str) -> String {
-    let body_type = body_type.to_ascii_lowercase();
-    let path = path.replace("[bt]", &body_type);
-    let gender = if body_type.starts_with("bf") {
-        Some("f")
-    } else if body_type.starts_with("bm") {
-        Some("m")
-    } else {
-        None
-    };
-    match gender {
-        Some(letter) => path.replace("[gen]", letter),
-        None => path,
-    }
+    for_body_type_with_gender(path, body_type, None)
 }
 
 #[cfg(test)]

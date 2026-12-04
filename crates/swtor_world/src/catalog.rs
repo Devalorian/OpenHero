@@ -259,9 +259,20 @@ impl PrototypeCatalog {
                 // whatever the bucket's kind prefix would say.
                 let wanted = matches!(
                     node.kind(),
-                    "npc" | "npp" | "plc" | "spn" | "enc" | "hyd" | "cnv" | "stg" | "dyn" | "qst"
-                ) || (abilities
-                    && matches!(node.kind(), "abl" | "epp" | "apc" | "apn" | "class"))
+                    "npc"
+                        | "npp"
+                        | "plc"
+                        | "spn"
+                        | "enc"
+                        | "hyd"
+                        | "cnv"
+                        | "stg"
+                        | "dyn"
+                        | "qst"
+                        | "class"
+                        | "dis"
+                        | "world"
+                ) || (abilities && matches!(node.kind(), "abl" | "epp" | "apc" | "apn"))
                     || !node.name.contains('.');
                 if !wanted {
                     continue;

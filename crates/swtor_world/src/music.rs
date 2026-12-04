@@ -402,6 +402,33 @@ fn collect_strings(value: &Value, out: &mut Vec<String>) {
 }
 
 /// Picks authentic zone music for `area_name` by matching against the install's
+/// Resolves a GOM encounter music cue string (such as
+/// `spnEncounterMusicCombatMain` = `"action.highintensity.imperial_07"` or
+/// `"playmusic.eventtheme.planet_fp_manaan_01"`) against `bank`.
+pub fn encounter_music_for_cue(bank: &MusicBank, cue: &str) -> Option<ZoneMusic> {
+    let trimmed = cue.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('.', "_").to_ascii_lowercase();
+    let candidates = if normalized.starts_with("playmusic_") {
+        vec![normalized]
+    } else {
+        vec![format!("playmusic_{normalized}"), normalized]
+    };
+    for ev in candidates {
+        let tracks = bank.resolve_cue(&ev);
+        if !tracks.is_empty() {
+            return Some(ZoneMusic {
+                label: trimmed.to_string(),
+                event: ev,
+                tracks,
+            });
+        }
+    }
+    None
+}
+
 /// `sndAudioRegionsTablePrototype` and falling back to faction/class themes for
 /// player ships and fleet hubs whose table entries are silence guards.
 pub fn zone_music_for_area(

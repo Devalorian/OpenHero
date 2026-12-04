@@ -519,20 +519,62 @@ pub fn body_table() -> Vec<(String, String)> {
 /// does not list it, in order.
 pub const ANIM_CATEGORIES: &[&str] = &["creature", "droid", "npc", "pet", "humanoid"];
 
+/// The character specification (`/resources/art/dynamic/spec/<body_type>.dat`)
+/// for a body type, read once and kept.
+///
+/// The install stores each body type's animation folder (`AnimNetworkFolder`),
+/// action tables (`AnimMetadataFqn`), gender, and movement speeds in this file.
+pub fn character_spec(
+    install: &Install,
+    body_type: &str,
+) -> Option<std::sync::Arc<fmt_swtor::charspec::CharacterSpec>> {
+    static SPECS: std::sync::Mutex<
+        Option<
+            std::collections::HashMap<
+                String,
+                Option<std::sync::Arc<fmt_swtor::charspec::CharacterSpec>>,
+            >,
+        >,
+    > = std::sync::Mutex::new(None);
+    let key = body_type.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    let cached = SPECS
+        .lock()
+        .ok()
+        .and_then(|held| held.as_ref().and_then(|m| m.get(&key).cloned()));
+    if let Some(found) = cached {
+        return found;
+    }
+    let mut candidates = vec![format!("/resources/art/dynamic/spec/{key}.dat")];
+    if !key.ends_with("new") {
+        candidates.push(format!("/resources/art/dynamic/spec/{key}new.dat"));
+    }
+    let read = candidates.into_iter().find_map(|path| {
+        let bytes = install.read(&path)?.ok()?;
+        fmt_swtor::charspec::read(&bytes)
+            .ok()
+            .map(std::sync::Arc::new)
+    });
+    if let Ok(mut held) = SPECS.lock() {
+        held.get_or_insert_with(std::collections::HashMap::new)
+            .insert(key, read.clone());
+    }
+    read
+}
+
 /// The folder that holds a body type's clips, such as
 /// `/resources/anim/droid/battle` for `battledroid`.
 ///
-/// The table of character specifications is asked first, because six body
-/// types use a folder with another name. Otherwise the body type's own name
-/// is tried under each of [`ANIM_CATEGORIES`]. A folder counts only when its
+/// The body type's character specification (`/resources/art/dynamic/spec/<body_type>.dat`)
+/// is read dynamically first. When the spec is missing or lacks a folder with a
+/// clip library, the static fallback table ([`BODY_FOLDERS`]) and category list
+/// ([`ANIM_CATEGORIES`]) are tried in order. A folder counts only when its
 /// clip library is in the install.
-///
-/// The hash dictionary's clip lists name only some folders: the astromech's
-/// 143 clips and the probe droid's 116 are in the install but in no list.
-/// A folder's own library names all of its clips, so it is the source used
-/// for any folder the lists miss.
 pub fn body_folder(install: &Install, body_type: &str) -> Option<String> {
     let body_type = body_type.trim().to_ascii_lowercase();
+    let from_spec = character_spec(install, &body_type).and_then(|s| s.anim_folder_path());
     let listed = BODY_FOLDERS
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
@@ -542,8 +584,9 @@ pub fn body_folder(install: &Install, body_type: &str) -> Option<String> {
     let guesses = ANIM_CATEGORIES
         .iter()
         .map(|c| format!("/resources/anim/{c}/{body_type}"));
-    let found = listed
+    let found = from_spec
         .into_iter()
+        .chain(listed)
         .chain(guesses)
         .find(|folder| library(install, folder).is_some());
     // A boss whose own folder has no library (`banthaboss`, `catboss`)
@@ -988,5 +1031,31 @@ mod tests {
         let lines: Vec<&str> = BODY_FOLDERS.lines().filter(|l| !l.starts_with('#')).collect();
         assert!(lines.contains(&"battledroid droid/battle"), "{lines:?}");
         assert!(lines.contains(&"lizard creature/veractyl"));
+    }
+
+    #[test]
+    #[ignore]
+    fn reads_real_character_specs_from_install() {
+        let root = Install::find().expect("no install");
+        let install = Install::open(&root).expect("open install");
+        let bma = character_spec(&install, "bma").expect("bma spec");
+        assert_eq!(
+            bma.anim_folder_path().as_deref(),
+            Some("/resources/anim/humanoid/bmanew")
+        );
+        assert_eq!(bma.is_female(), Some(false));
+        assert!(bma.is_humanoid());
+        assert_eq!(
+            body_folder(&install, "battledroid").as_deref(),
+            Some("/resources/anim/droid/battle")
+        );
+        let acklay = character_spec(&install, "acklay").expect("acklay spec");
+        assert_eq!(
+            acklay.anim_metadata_paths(),
+            vec![
+                "/resources/anim/creature/am_creature.xml",
+                "/resources/anim/creature/am_acklay.xml",
+            ]
+        );
     }
 }

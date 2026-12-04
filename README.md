@@ -72,11 +72,20 @@ trick. Weighted by how much data each item carries, the same four rows give
 The last pass of the audit read three more things from the install. Each
 texture's sampler state comes from the `.tex` file beside it, each garment
 dye's numbers come from its `<Palette>` file, and each body type's animation
-folder comes from its character specification. What is left is items and
-their appearances, the conditions that gate conversations and quests,
-environment materials drawn as a second layer, particles, and the phases,
-achievements and codex behind a journal. The report names each of those
-with its record kind and how many the install holds.
+folder and action tables now load directly from its character specification
+(`/resources/art/dynamic/spec/<body_type>.dat`). Dynamic GOM decoders now also
+read all 8 base classes, 16 advanced classes, and 48 disciplines (`class.*` and
+`dis.*`), discover playable areas from `world.*` (`mapDataContainerAreaID`),
+read the `appSlot` enum from `client.gom`, decode species names and scales
+(`chrSpeciesScalePrototype`), link items to their `ipp.*` appearances, decode
+`cnd.*` condition trees, and read `emt.*` emotes, `pth.*` patrol paths, `mpn.*`
+map notes, `tax.*` taxi routes, `cdx.*` codex entries, `npp.*` soundset
+overrides, and `spn.*` idle and entry animations. On the animation and rendering
+side, Morpheme `.mph` networks now expose their chunk-0 state paths and control
+parameters, `.emt` environment blends resolve in `envmaterial_index` order, and
+`.hms` terrain tiles build renderer-ready vertex and index buffers. See
+[`docs/HARDCODED-GAMEPLAY-AUDIT.md`](docs/HARDCODED-GAMEPLAY-AUDIT.md) for the
+full tracking audit.
 
 ### Milestones
 

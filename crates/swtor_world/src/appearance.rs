@@ -169,13 +169,22 @@ pub fn weapon_meshes_for_record(
     }
 }
 
-/// The blade colour a lightsaber item names.
+/// The blade colour a lightsaber item names. Checks the item's
+/// `itmAppColorBitIndex` against `saber_colour_by_name` when available, then
+/// falls back to the item's legacy colour enum (`ITEM_COLOUR`).
 fn saber_blade_colour(
     install: &tor_vfs::Install,
     catalog: &PrototypeCatalog,
     item: u64,
 ) -> Option<[f32; 3]> {
     let (_, fields) = catalog.fields_and_name_by_id(install, item).ok()?;
+    if let Some(name) = fields.fields.iter().find_map(|field| match (field.id, &field.value) {
+        (fmt_swtor::gom::known::ITM_APP_COLOR_DEF_WEAPON_COLOR, Value::Str(s)) => Some(s.as_str()),
+        _ => None,
+    }) && let Some(rgb) = saber_colour_from_name(name)
+    {
+        return Some(rgb);
+    }
     let id = fields
         .fields
         .iter()
@@ -186,6 +195,26 @@ fn saber_blade_colour(
             _ => None,
         })?;
     saber_colour(id)
+}
+
+/// Maps a GOM `itmAppColorDefWeaponColor` name (such as `"RED"`, `"BLUE"`,
+/// `"CYAN"`, `"MAGENTA"`, `"WHITE"`, `"SILVER"`, `"MINT_GREEN"`) to an RGB
+/// blade colour.
+pub fn saber_colour_from_name(name: &str) -> Option<[f32; 3]> {
+    let key = name.trim().to_ascii_uppercase();
+    Some(match key.as_str() {
+        "CYAN" | "BLUE_CYAN" | "TEAL" => [0.25, 0.85, 1.0],
+        "RED" | "BLOOD_RED" | "CRIMSON" => [1.0, 0.15, 0.12],
+        "BLUE" | "DERELICT_PURPLE_BLUE" | "FARMHAND_BLUE" => [0.25, 0.45, 1.0],
+        "ORANGE" | "BURNT_ORANGE" | "COPPER" => [1.0, 0.5, 0.12],
+        "YELLOW" | "GOLD" | "AMBER" => [1.0, 0.85, 0.2],
+        "GREEN" | "MINT_GREEN" | "VIRIDIAN" => [0.2, 0.9, 0.3],
+        "PURPLE" | "VIOLET" | "AMETHYST" => [0.65, 0.3, 1.0],
+        "MAGENTA" | "PINK" | "HOT_PINK" => [1.0, 0.25, 0.75],
+        "WHITE" | "SILVER" => [0.95, 0.97, 1.0],
+        "BLACK" | "BLACK_CORE" => [0.15, 0.15, 0.18],
+        _ => return None,
+    })
 }
 
 /// The game's saber colour for a colour id. The ids for red, blue, orange,
@@ -225,15 +254,43 @@ fn item_ref(fields: &[Field], id: u64) -> Option<u64> {
         })
 }
 
-/// The mesh path an item names, if the install has it. An item's strings are
-/// its material and model names; the model ones are tried as mesh file names
-/// under the weapon model folder, and the first that exists wins.
+/// Resolves an `itm.*` record's `ipp.*` item appearance prototype (preferring
+/// a class-specific `itmAppearanceSpecByPlayerClass` entry when `class_id` is
+/// supplied) and returns its decoded [`fmt_swtor::gom::known::ItemAppearanceRecord`].
+pub fn item_appearance_for_item(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    item_id: u64,
+    class_id: Option<u64>,
+) -> Option<(String, fmt_swtor::gom::known::ItemAppearanceRecord)> {
+    let (_, item_fields) = catalog.fields_and_name_by_id(install, item_id).ok()?;
+    let item = fmt_swtor::gom::known::ItemRecord::from_fields(&item_fields);
+    let ipp_id = item.appearance_for_class(class_id)?;
+    let (ipp_name, ipp_fields) = catalog.fields_and_name_by_id(install, ipp_id).ok()?;
+    Some((
+        ipp_name,
+        fmt_swtor::gom::known::ItemAppearanceRecord::from_fields(&ipp_fields),
+    ))
+}
+
+/// The mesh path an item names, if the install has it. The item's
+/// `cbtWeaponAppearanceSpec` field is tried first; only when that is absent
+/// or missing from the install are the item's remaining string fields tried.
 pub fn weapon_mesh_from_item(
     install: &tor_vfs::Install,
     catalog: &PrototypeCatalog,
     item: u64,
 ) -> Option<String> {
     let (_, fields) = catalog.fields_and_name_by_id(install, item).ok()?;
+    let rec = fmt_swtor::gom::known::ItemRecord::from_fields(&fields);
+    if let Some(spec) = rec.weapon_appearance_spec {
+        for stem in mesh_stems(&spec) {
+            let path = format!("/resources/art/dynamic/weapon/model/{stem}.gr2");
+            if install.read(&path).is_some() {
+                return Some(path);
+            }
+        }
+    }
     let mut strings = Vec::new();
     for field in &fields.fields {
         collect_strings(&field.value, &mut strings);

@@ -40,10 +40,36 @@ impl Plugin for TalkPlugin {
 #[derive(Component)]
 pub struct VoiceLineAudio;
 
-/// One string from the install's string tables (English), by reference.
+/// Active install language for dialogue text and voice banks (`OPENHERO_LANG`,
+/// defaulting to `"en-us"`).
+fn active_lang() -> String {
+    std::env::var("OPENHERO_LANG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "en-us".into())
+}
+
+/// Maps a gameplay loadout class key (such as `"jedi_consular"` or `"agent"`)
+/// to SWTOR's internal conversation story-class key (`"jedi_wizard"`, `"spy"`).
+fn conversation_class_for_loadout(loadout: &str) -> &'static str {
+    match loadout {
+        "jedi_knight" => "jedi_knight",
+        "jedi_consular" | "jedi_wizard" => "jedi_wizard",
+        "trooper" => "trooper",
+        "smuggler" => "smuggler",
+        "sith_warrior" => "sith_warrior",
+        "sith_inquisitor" | "sith_sorcerer" => "sith_sorcerer",
+        "bounty_hunter" => "bounty_hunter",
+        "agent" | "spy" => "spy",
+        _ => "jedi_knight",
+    }
+}
+
+/// One string from the install's string tables, by reference.
 pub fn resolve_string(install: &tor_vfs::Install, table: &str, id: u64) -> Option<String> {
+    let lang = active_lang();
     let t = table.strip_prefix("str.").unwrap_or(table);
-    let bytes = install.read(&fmt_swtor::stb::path("en-us", t))?.ok()?;
+    let bytes = install.read(&fmt_swtor::stb::path(&lang, t))?.ok()?;
     let entries = fmt_swtor::stb::read(&bytes).ok()?;
     fmt_swtor::stb::lookup(&entries, id)
         .first()
@@ -61,6 +87,7 @@ pub fn node_lines(
     std::collections::HashMap<i64, String>,
     std::collections::HashMap<i64, String>,
 ) {
+    let lang = active_lang();
     let mut tables: std::collections::HashMap<String, Option<Vec<u8>>> = Default::default();
     let mut spoken_out = std::collections::HashMap::new();
     let mut wheel_out = std::collections::HashMap::new();
@@ -69,7 +96,7 @@ pub fn node_lines(
         let t = table.strip_prefix("str.").unwrap_or(table).to_string();
         let bytes = tables.entry(t.clone()).or_insert_with(|| {
             install
-                .read(&fmt_swtor::stb::path("en-us", &t))
+                .read(&fmt_swtor::stb::path(&lang, &t))
                 .and_then(|b| b.ok())
                 .map(|b| b.to_vec())
         });
@@ -286,8 +313,9 @@ pub fn open_conversation(game: &mut Game, spec: &str) {
                     " (shown with OPENHERO_CNV_TEXT=1)"
                 }
             ));
+            let lang = active_lang();
             let bank = install
-                .read(&fmt_swtor::cnv::voice_bank_path("en-us", &name))
+                .read(&fmt_swtor::cnv::voice_bank_path(&lang, &name))
                 .and_then(|b| b.ok())
                 .map(|b| b.to_vec());
             game.log.push(format!(
@@ -312,7 +340,15 @@ pub fn open_conversation(game: &mut Game, spec: &str) {
                     None
                 }
             };
-            let class = std::env::var("OPENHERO_CLASS").unwrap_or_else(|_| "jedi_knight".into());
+            let loadouts = &input::options::LOADOUTS;
+            let active_loadout = loadouts
+                .get(game.menu.gameplay.loadout)
+                .map(|(key, _)| *key)
+                .unwrap_or("jedi_knight");
+            let class = std::env::var("OPENHERO_CLASS")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| conversation_class_for_loadout(active_loadout).into());
             let female = std::env::var("OPENHERO_FEMALE").is_ok_and(|v| v == "1");
             let mut walk = viewer::talk::Walk::new(c.clone(), id);
             walk.skip_silent_routing(&class, female);
