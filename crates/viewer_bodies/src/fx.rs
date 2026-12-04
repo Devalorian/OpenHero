@@ -274,14 +274,18 @@ impl FxTextureCache {
     }
 }
 
-fn flipbook_uv(grid: [u32; 2], t: f32) -> bevy::math::Affine2 {
+fn flipbook_uv(grid: [u32; 2], texture_number: u32, t: f32) -> bevy::math::Affine2 {
     let cols = grid[0].max(1);
     let rows = grid[1].max(1);
     if cols == 1 && rows == 1 {
         return bevy::math::Affine2::IDENTITY;
     }
     let total = cols * rows;
-    let frame = ((t.clamp(0.0, 0.9999)) * total as f32).floor() as u32;
+    let frame = if texture_number > 0 {
+        (texture_number - 1) % total
+    } else {
+        ((t.clamp(0.0, 0.9999)) * total as f32).floor() as u32
+    };
     let col = frame % cols;
     let row = frame / cols;
     let sx = 1.0 / cols as f32;
@@ -440,12 +444,14 @@ pub struct FxBillboard {
     follow_offset: Vec3,
     lie_flat: bool,
     orientation: OrientationAxis,
+    align_to_trajectory: bool,
     rot_2d: f32,
     delta_rot_2d: f32,
     size: Curve<f32>,
     base_scale: [f32; 2],
     color: Curve<[f32; 4]>,
     grid: [u32; 2],
+    texture_number: u32,
     additive: bool,
     material: Handle<StandardMaterial>,
 }
@@ -615,7 +621,14 @@ fn find_attach(
         AttachTarget::Target => match target_id {
             Some(id) => id,
             None if is_weapon_bone(bone) => caster,
-            None => return None,
+            None => {
+                // Untargeted ground AoE fallback: place 6m ahead of the caster.
+                let (caster_ent, _, _, root_xf) =
+                    bodies.iter().find(|(_, b, _, _)| b.0 == caster)?;
+                let (_, body_rot, root_pos) = root_xf.to_scale_rotation_translation();
+                let forward = (body_rot * Vec3::Z).normalize_or_zero();
+                return Some((root_pos + forward * 6.0, None, caster_ent, body_rot));
+            }
         },
     };
     let (body_entity, _, skinned, root_xf) = bodies.iter().find(|(_, b, _, _)| b.0 == want)?;
@@ -2042,8 +2055,9 @@ fn spawn_emitter_node(
         ));
         return;
     }
-    if e.attach_bone.eq_ignore_ascii_case("fx_saber_01")
-        || e.attach_bone.contains("fx_saber_02")
+    if (e.attach_bone.eq_ignore_ascii_case("fx_saber_01")
+        || e.attach_bone.contains("fx_saber_02"))
+        && e.lifespan >= 1.5
     {
         return;
     }
@@ -2105,11 +2119,11 @@ fn spawn_emitter_node(
     } else {
         AlphaMode::Blend
     };
-    let uv_transform = flipbook_uv(e.grid, 0.0);
+    let uv_transform = flipbook_uv(e.grid, e.texture_number, 0.0);
     let s0 = e.size.sample(0.0).max(0.01);
     let w0 = (e.base_scale[0] * s0 * 10.0 * e.scale[0]).clamp(0.02, 4.0);
     let h0 = (e.base_scale[1] * s0 * 10.0 * e.scale[1]).clamp(0.02, 4.0);
-    let count = e.count.min(6);
+    let count = e.count.min(12);
     for i in 0..count {
         let mat = materials.add(StandardMaterial {
             base_color: Color::srgba(c0[0], c0[1], c0[2], c0[3]),
@@ -2159,12 +2173,14 @@ fn spawn_emitter_node(
                 follow_offset: offset_vec + body_rot * spread,
                 lie_flat: e.lie_flat,
                 orientation: e.orientation,
+                align_to_trajectory: e.align_to_trajectory,
                 rot_2d: e.initial_rot_2d,
                 delta_rot_2d: e.delta_rot_2d,
                 size: e.size.clone(),
                 base_scale: [e.base_scale[0] * e.scale[0], e.base_scale[1] * e.scale[1]],
                 color: e.color.clone(),
                 grid: e.grid,
+                texture_number: e.texture_number,
                 additive: e.additive,
                 material: mat,
             },
@@ -2596,18 +2612,25 @@ pub fn step_fx(
         } else {
             tf.translation += b.velocity * dt;
         }
-        if !b.lie_flat
-            && matches!(b.orientation, OrientationAxis::Xyz | OrientationAxis::Y)
-            && let Some(cam) = cam_pos
-        {
-            let mut look = cam - tf.translation;
-            if b.orientation == OrientationAxis::Y {
-                look.y = 0.0;
-            }
-            let dir = look.normalize_or_zero();
-            if dir.length_squared() > 0.0 {
-                tf.look_to(-dir, Vec3::Y);
-                tf.rotate_local_z(b.rot_2d + b.delta_rot_2d * (b.age - b.delay));
+        if !b.lie_flat && let Some(cam) = cam_pos {
+            if b.align_to_trajectory && b.velocity.length_squared() > 1e-4 {
+                let vel_dir = b.velocity.normalize();
+                let to_cam = (cam - tf.translation).normalize_or_zero();
+                let right = vel_dir.cross(to_cam).normalize_or_zero();
+                if right.length_squared() > 1e-4 {
+                    let forward = right.cross(vel_dir).normalize_or_zero();
+                    tf.rotation = Quat::from_mat3(&Mat3::from_cols(right, vel_dir, forward));
+                }
+            } else if matches!(b.orientation, OrientationAxis::Xyz | OrientationAxis::Y) {
+                let mut look = cam - tf.translation;
+                if b.orientation == OrientationAxis::Y {
+                    look.y = 0.0;
+                }
+                let dir = look.normalize_or_zero();
+                if dir.length_squared() > 0.0 {
+                    tf.look_to(-dir, Vec3::Y);
+                    tf.rotate_local_z(b.rot_2d + b.delta_rot_2d * (b.age - b.delay));
+                }
             }
         }
         let s = b.size.sample(t).max(0.01);
@@ -2622,7 +2645,7 @@ pub fn step_fx(
             } else {
                 mat.base_color = Color::srgba(c[0], c[1], c[2], c[3]);
             }
-            mat.uv_transform = flipbook_uv(b.grid, t);
+            mat.uv_transform = flipbook_uv(b.grid, b.texture_number, t);
         }
     }
 
@@ -2729,7 +2752,7 @@ pub fn step_fx(
             .follow
             .and_then(|f| places.get(f).ok().map(GlobalTransform::translation))
             .unwrap_or(ce.base_pos);
-        let burst = ce.emitter.count.clamp(1, 2);
+        let burst = ce.emitter.count.clamp(1, 4);
         let start_seq = ce.seq;
         ce.seq = ce.seq.wrapping_add(burst);
         let e = &ce.emitter;
@@ -2743,7 +2766,7 @@ pub fn step_fx(
         } else {
             AlphaMode::Blend
         };
-        let uv_transform = flipbook_uv(e.grid, 0.0);
+        let uv_transform = flipbook_uv(e.grid, e.texture_number, 0.0);
         for k in 0..burst {
             let mat = materials.add(StandardMaterial {
                 base_color: Color::srgba(c0[0], c0[1], c0[2], c0[3]),
@@ -2789,12 +2812,14 @@ pub fn step_fx(
                     follow_offset: Vec3::ZERO,
                     lie_flat: e.lie_flat,
                     orientation: e.orientation,
+                    align_to_trajectory: e.align_to_trajectory,
                     rot_2d: e.initial_rot_2d,
                     delta_rot_2d: e.delta_rot_2d,
                     size: e.size.clone(),
                     base_scale: [e.base_scale[0] * e.scale[0], e.base_scale[1] * e.scale[1]],
                     color: e.color.clone(),
                     grid: e.grid,
+                    texture_number: e.texture_number,
                     additive: e.additive,
                     material: mat,
                 },

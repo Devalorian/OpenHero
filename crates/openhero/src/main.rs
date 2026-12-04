@@ -1476,8 +1476,9 @@ fn clip_trigger_times(
     clip_candidates: &[String],
     trigger_id: u32,
 ) -> Vec<f32> {
-    const FOLDER: &str = "/resources/anim/humanoid/bmnnew";
-    let Some(lib) = swtor_world::clips::library(install, FOLDER) else {
+    let folder = swtor_world::clips::body_folder(install, "bmn")
+        .unwrap_or_else(|| "/resources/anim/humanoid/bmnnew".to_string());
+    let Some(lib) = swtor_world::clips::library(install, &folder) else {
         return Vec::new();
     };
     for clip_name in clip_candidates {
@@ -1492,7 +1493,7 @@ fn clip_trigger_times(
         if fracs.is_empty() {
             continue;
         }
-        let jba_path = format!("{FOLDER}/{}.jba", clip_name.trim_end_matches(".jba"));
+        let jba_path = format!("{folder}/{}.jba", clip_name.trim_end_matches(".jba"));
         let length = install
             .read(&jba_path)
             .and_then(Result::ok)
