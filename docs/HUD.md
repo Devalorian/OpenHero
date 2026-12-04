@@ -52,6 +52,50 @@ anything draws them.
 -41, scale 1. Placement belongs to that file, so the native HUD reads it rather
 than hard-coding positions.
 
+### The profile, read
+
+`tor ui --profile` reads that file and prints 172 elements. Each line gives the
+element's name, its anchor code, its x and y offset, its scale, its alpha and
+whether it is enabled.
+
+The anchors the HUD needs are pinned by evidence where two elements are
+symmetric about the centre:
+
+- `PlayerPortrait` is anchor 8 at -245, -41, and `TargetPortrait` is anchor 8 at
+  245, -41. So anchor 8 is the bottom centre of the screen, x runs right from
+  the centre, and y runs up from the bottom edge.
+- `ExperienceBars` is anchor 8 at 0, 0: flush with the bottom edge, under the
+  player's frame.
+- `QuickBar1` is anchor 8 at 0, -23, so the action bar's bottom sits 23 pixels
+  above the screen's bottom.
+- `CombatState` is anchor 8 at -2, -87, `TemporaryAbilityBar` at 0, -195 and
+  `PlayerCastbar` at 0, -270.
+- `PlayerPositiveEffectTray` is anchor 8 at -374.5, -162.8 and
+  `PlayerNegativeEffectTray` at -374.5, -196.1, so the buffs sit left of the
+  player's frame, above its bottom edge.
+
+What is not settled is what the other anchor codes mean. Only 8 is pinned by
+evidence. Reading the codes as a numpad, with 7 bottom left and 9 bottom right,
+fits `MenuBar_v2` at 0, 0 sitting in the bottom left, but that is a reading and
+not a fact, and it should be checked against a screenshot before anything is
+placed by it.
+
+## The player frame
+
+The frame's place is the profile's, and its parts are the game's own cuts:
+
+- The portrait sits inside the frame, and the viewer already draws the face.
+- The health bar's fill is `greenLabeled`, 185x6 on atlas 19 at 514,1011.
+- The resource bar's fill is the class colour: `pvpRed` or `pvpPurple` are
+  262x10 on atlas 16, and `blue_segments_short` is on atlases 61 and 56.
+- The bar frames are `bars.metal`, atlas 9, `cf6366d79f33fc1a`.
+
+The frame's own size is not in the profile, which places an element but does
+not size it, and the bars' authoring sizes come from the regions. The first
+drawing should place the portrait and the two bars at the profile's anchor 8,
+-245, -41, and compare against `OpenHero_Reference/UI References/default
+interface.png`, which is a reference and not a source.
+
 ## Order of work
 
 1. Read `default.xml` into a table of element name to anchor, offset, scale,

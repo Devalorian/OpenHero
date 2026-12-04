@@ -161,6 +161,7 @@ struct UiOptions {
     limit: Option<usize>,
     check: bool,
     numbered: bool,
+    profile: bool,
 }
 
 /// `tor ui`: the interface's own pictures, from the game's `main_gfx`
@@ -179,7 +180,36 @@ fn ui(install: &Install, options: UiOptions) {
         limit,
         check,
         numbered,
+        profile,
     } = options;
+    if profile {
+        match swtor_world::ui::profile(install) {
+            Ok(elements) => {
+                println!(
+                    "{} HUD elements in {}",
+                    elements.len(),
+                    swtor_world::ui::PROFILE
+                );
+                for element in &elements {
+                    println!(
+                        "{:<26} anchor {:>2}  at {:>7.1},{:>7.1}  scale {:.2}  alpha {:.0}{}",
+                        element.name,
+                        element.alignment,
+                        element.x,
+                        element.y,
+                        element.scale,
+                        element.alpha,
+                        if element.enabled { "" } else { "  (off)" }
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let mut textures = swtor_world::ui::textures(install);
     if check {
         let path = std::env::var("OPENHERO_UI").unwrap_or_else(|_| swtor_world::ui::TABLE.into());
@@ -2240,6 +2270,7 @@ fn main() {
                     limit: flag("--limit").and_then(|v| v.parse().ok()),
                     check: args.iter().any(|a| a == "--check"),
                     numbered: args.iter().any(|a| a == "--numbered"),
+                    profile: args.iter().any(|a| a == "--profile"),
                 },
             );
         }

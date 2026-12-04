@@ -451,6 +451,136 @@ pub fn name_of(names: &[Named], hash: u64) -> Option<&str> {
         .map(|named| named.name.as_str())
 }
 
+/// Where the game keeps the GUI profile: one node for every HUD element,
+/// with the anchor, the offset, the scale, the alpha and whether it is
+/// shown. A HUD element's place comes from here rather than from a number
+/// typed into the viewer, so a player's own layout is the layout drawn.
+pub const PROFILE: &str = "/resources/gfx/profiles/default.xml";
+
+/// One HUD element as the profile places it. `alignment` is the game's own
+/// anchor code, where 8 is the bottom centre of the screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Element {
+    pub name: String,
+    pub alignment: u32,
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub alpha: f32,
+    pub enabled: bool,
+}
+
+impl Element {
+    fn blank(name: String) -> Self {
+        Self {
+            name,
+            alignment: 0,
+            x: 0.0,
+            y: 0.0,
+            scale: 1.0,
+            alpha: 100.0,
+            enabled: true,
+        }
+    }
+}
+
+/// Read the GUI profile. Each element is a tag of its own with fields under
+/// it, and the fields this reader takes are the six that place an element on
+/// the screen. The rest, which decide buffs, sorting and flipping, are left
+/// alone for the HUD to ask for when it needs them.
+pub fn read_profile(text: &str) -> Result<Vec<Element>, String> {
+    let mut elements: Vec<Element> = Vec::new();
+    let mut open: Option<Element> = None;
+    for (number, line) in text.lines().enumerate() {
+        let line = line.trim();
+        let line_number = number + 1;
+        if line.is_empty() || line.starts_with("<?") {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("</") {
+            let name = name.trim_end_matches('>');
+            // `</GUIProfile>` closes the file's own root, which is not an
+            // element; anything else closing with nothing open is a fault.
+            if name == "GUIProfile" && open.is_none() {
+                continue;
+            }
+            let Some(element) = open.take() else {
+                return Err(format!(
+                    "line {line_number}: `{name}` closes an element that was not open"
+                ));
+            };
+            if element.name != name {
+                return Err(format!(
+                    "line {line_number}: `{name}` closes `{}`",
+                    element.name
+                ));
+            }
+            elements.push(element);
+            continue;
+        }
+        if !line.contains(' ') {
+            // A bare tag: the element's own name.
+            if let Some(element) = open.take() {
+                return Err(format!(
+                    "line {line_number}: `{}` starts inside `{}`",
+                    line, element.name
+                ));
+            }
+            open = Some(Element::blank(line.trim_matches(['<', '>']).to_string()));
+            continue;
+        }
+        // The root tag, `<GUIProfile Version="5">`, and nothing else, comes
+        // before the first element.
+        let Some(element) = open.as_mut() else {
+            continue;
+        };
+        let key = line
+            .trim_start_matches('<')
+            .split([' ', '/'])
+            .next()
+            .unwrap_or_default();
+        if !matches!(
+            key,
+            "anchorXOffset" | "anchorYOffset" | "anchorAlignment" | "scale" | "alpha" | "enabled"
+        ) {
+            continue;
+        }
+        let value = line
+            .split_once("Value=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(value, _)| value)
+            .ok_or_else(|| format!("line {line_number}: `{key}` has no Value"))?;
+        let value: f32 = value
+            .parse()
+            .map_err(|_| format!("line {line_number}: `{key}` is `{value}`, not a number"))?;
+        match key {
+            "anchorXOffset" => element.x = value,
+            "anchorYOffset" => element.y = value,
+            "anchorAlignment" => element.alignment = value as u32,
+            "scale" => element.scale = value,
+            "alpha" => element.alpha = value,
+            "enabled" => element.enabled = value != 0.0,
+            _ => {}
+        }
+    }
+    if let Some(element) = open {
+        return Err(format!("`{}` is never closed", element.name));
+    }
+    if elements.is_empty() {
+        return Err("the profile has no elements".to_string());
+    }
+    Ok(elements)
+}
+
+/// Read the install's own GUI profile.
+pub fn profile(install: &Install) -> Result<Vec<Element>, String> {
+    let bytes = install
+        .read(PROFILE)
+        .ok_or_else(|| format!("{PROFILE}: not in any archive"))?
+        .map_err(|e| format!("{PROFILE}: {e}"))?;
+    read_profile(&String::from_utf8_lossy(&bytes))
+}
+
 /// What a table makes of an install: the names that are pictures, the ones
 /// no picture answers to, and how many pictures still have no name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -639,5 +769,54 @@ mod naming_tests {
         let names = read_names(include_str!("../../../data/ui/pictures.txt"))
             .expect("the shipped table reads");
         assert!(!names.is_empty(), "the shipped table names nothing");
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    const SAMPLE: &str = "<GUIProfile Version=\"5\">\r\n\t<PlayerPortrait>\r\n\t\t<anchorXOffset Type=\"3\" Value=\"-245.000000\" />\r\n\t\t<anchorAlignment Type=\"3\" Value=\"8.000000\" />\r\n\t\t<anchorYOffset Type=\"3\" Value=\"-41.000000\" />\r\n\t\t<scale Type=\"3\" Value=\"1.000000\" />\r\n\t\t<enabled Type=\"2\" Value=\"0\" />\r\n\t\t<FlipHorizontal Type=\"2\" Value=\"1\" />\r\n\t</PlayerPortrait>\r\n\t<QuickBar1>\r\n\t\t<anchorXOffset Type=\"3\" Value=\"0.000000\" />\r\n\t</QuickBar1>\r\n</GUIProfile>\r\n";
+
+    #[test]
+    fn the_profile_gives_each_element_its_place() {
+        let elements = read_profile(SAMPLE).expect("the sample reads");
+        assert_eq!(elements.len(), 2);
+        let player = &elements[0];
+        assert_eq!(player.name, "PlayerPortrait");
+        assert_eq!(player.alignment, 8);
+        assert!((player.x + 245.0).abs() < 1e-6);
+        assert!((player.y + 41.0).abs() < 1e-6);
+        assert!((player.scale - 1.0).abs() < 1e-6);
+        assert!(!player.enabled, "enabled 0 means the element is off");
+        let bar = &elements[1];
+        assert_eq!(bar.name, "QuickBar1");
+        assert!((bar.scale - 1.0).abs() < 1e-6, "a field left out keeps its default");
+        assert!((bar.alpha - 100.0).abs() < 1e-6);
+        assert!(bar.enabled);
+    }
+
+    #[test]
+    fn a_field_that_should_be_a_number_is_reported_with_its_line() {
+        let text = "<P>\r\n\t<anchorAlignment Type=\"3\" Value=\"8.000000\" />\r\n\t<scale Type=\"3\" Value=\"big\" />\r\n</P>\r\n";
+        let error = read_profile(text).expect_err("a word is not a number");
+        assert!(error.starts_with("line 3:"), "{error}");
+        assert!(error.contains("scale"), "{error}");
+    }
+
+    #[test]
+    fn the_real_profile_names_the_player_frame() {
+        let Some(root) = Install::find() else {
+            return;
+        };
+        let Ok(install) = Install::open(&root) else {
+            return;
+        };
+        let elements = profile(&install).expect("the install has a profile");
+        let player = elements
+            .iter()
+            .find(|element| element.name == "PlayerPortrait")
+            .expect("the profile places the player's frame");
+        assert_eq!(player.alignment, 8);
     }
 }
