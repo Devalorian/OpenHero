@@ -140,8 +140,9 @@ part. Every profile element name appears in the movie's strings, from
 code is driven by the same profile this reader reads.
 
 `tor gfx <movie> --imports` lists what a movie borrows: the library, then the
-name each clip is placed by. Across the install 313 of 448 movies borrow at
-least one clip. `ui_hud` borrows eight, and seven of them are interface parts
+name each clip is placed by. The layout report carries the same loans beside
+the cuts, one line per library, so a movie's own cuts and the clips it borrows
+read together. Across the install 313 of 448 movies borrow at least one clip. `ui_hud` borrows eight, and seven of them are interface parts
 it uses itself: `contextBG`, `ContextMenu`, `ContextMenuLeaf` and
 `ContextMenuLeafStyleToolTip` from `bwaui_treeview`, `PullDownGridView` and
 `PullDownViewCell` from `bwaui_gridview`, `Nameplate` from

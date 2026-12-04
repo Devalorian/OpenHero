@@ -631,7 +631,7 @@ fn gfx_layout(movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
     let total: usize = movies.iter().map(|(_, _, movie)| movie.cuts.len()).sum();
     println!("{total} cuts over {} movies", movies.len());
     for (hash, _, movie) in movies {
-        if movie.cuts.is_empty() && movie.regions.is_empty() {
+        if movie.cuts.is_empty() && movie.regions.is_empty() && movie.imports.is_empty() {
             continue;
         }
         println!(
@@ -644,7 +644,36 @@ fn gfx_layout(movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
             movie.width,
             movie.height
         );
+        // A movie that borrows clips is not self-contained: what it shows
+        // comes partly from another library, so the loans are named beside
+        // the cuts with the ids it places them by.
+        let mut libraries: Vec<(&str, Vec<(u16, &str)>)> = Vec::new();
+        for import in &movie.imports {
+            let clips = import
+                .symbols
+                .iter()
+                .map(|(id, name)| (*id, name.as_str()));
+            match libraries
+                .iter_mut()
+                .find(|(library, _)| *library == import.movie.as_str())
+            {
+                Some((_, held)) => held.extend(clips),
+                None => libraries.push((import.movie.as_str(), clips.collect())),
+            }
+        }
+        for (library, clips) in libraries {
+            let listed: Vec<String> = clips
+                .iter()
+                .map(|(id, name)| format!("{name} ({id})"))
+                .collect();
+            println!("  borrows {} from {library}", listed.join(", "));
+        }
         if movie.cuts.is_empty() {
+            // A movie is skipped entirely when it has neither cuts, regions
+            // nor loans to report.
+            if movie.regions.is_empty() {
+                continue;
+            }
             // A library movie draws nothing on its own: the movie that loads
             // it places these regions by name. Only the rectangles are known.
             println!(
