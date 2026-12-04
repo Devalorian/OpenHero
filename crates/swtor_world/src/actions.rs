@@ -33,6 +33,42 @@ pub fn table(install: &tor_vfs::Install, path: &str) -> Result<ActionTable, Stri
     aam::read(&bytes).map_err(|e| format!("{path}: {e}"))
 }
 
+/// Reads and merges the action tables named by a body type's character
+/// specification (`AnimMetadataFqn`), falling back to [`HUMANOID_ACTIONS`]
+/// when the spec is missing or names no readable action table.
+pub fn table_for_body(install: &tor_vfs::Install, body_type: &str) -> Result<ActionTable, String> {
+    let paths = crate::clips::character_spec(install, body_type)
+        .map(|s| s.anim_metadata_paths())
+        .unwrap_or_default();
+    let mut merged: Option<ActionTable> = None;
+    for path in &paths {
+        if let Ok(next) = table(install, path) {
+            match &mut merged {
+                None => merged = Some(next),
+                Some(base) => merge_tables(base, next),
+            }
+        }
+    }
+    match merged {
+        Some(t) => Ok(t),
+        None => table(install, HUMANOID_ACTIONS),
+    }
+}
+
+fn merge_tables(base: &mut ActionTable, extra: ActionTable) {
+    base.actions.extend(extra.actions);
+    for evt in extra.events {
+        if !base.events.iter().any(|e| e.id == evt.id) {
+            base.events.push(evt);
+        }
+    }
+    for net in extra.networks {
+        if !base.networks.contains(&net) {
+            base.networks.push(net);
+        }
+    }
+}
+
 /// One action an ability's script plays, joined to the table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Played {
