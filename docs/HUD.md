@@ -231,12 +231,29 @@ across and two recessed bar slots to its right. Measured from the art, the
 upper slot runs from row 26 to row 33 and the lower from row 37 to row 44, each
 8 pixels tall, both running out to x 246.
 
-The other two pieces are not drawn where the file puts them, at least not all
-at once. Laid on the frame at their reported places, the plate covers its lower
-half and the portrait disc pokes out below it, which is no party frame. Those
-positions belong to the movie's own nested sprite, so a party frame drawn
-natively wants the frame piece and fills from `bwaui_bars`, with the disc only
-when a member has no portrait image to show.
+The three pieces are not one picture and they are not three states. The layout
+report now names the sprite that places each cut, and the answer is that each
+piece lives in a sprite of its own: the plate in sprite 7, the portrait disc in
+sprite 18, the frame in sprite 25. The movie has one frame, 42 tags, no
+exported names and no script at all, so it is a library of three layer clips
+rather than a window that draws itself.
+
+That also means the stage numbers in the report are positions inside each
+sprite's own timeline, not on a common stage, and they must not be added
+together. Laying the three out at those numbers is what produced a nonsense
+picture; the mistake was the arithmetic, not the art.
+
+`bwaui_raid_window` shows the same pattern more clearly: its slots are built
+from ten layers, each in its own sprite placed once per slot, which is why
+sprite 13, 18, 23, 27, 30, 33, 44, 66 and 7 all appear exactly 25 times, with
+one more sprite placing something once.
+
+So this movie cannot say whether the plate is a hover or an expanded state: it
+has no code, no names and a single frame, and which clip the client shows, and
+when, is decided outside it. What the file does settle is the frame itself,
+its recesses and their measurements, plus the disc for a member with no
+portrait. The plate is a 189 by 72 piece from the `keys.keypad` atlas, a
+hexagonal plate with one slot, and it is not needed to draw the frame.
 
 The recesses are only 8 pixels tall, so the bar fills have to be squeezed into
 them: `greenLabeled` is 185 by 6 and the class-coloured fills on atlas 16 are

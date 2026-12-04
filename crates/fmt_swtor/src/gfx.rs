@@ -126,6 +126,10 @@ pub struct Cut {
     /// The rectangle the cut fills on the movie's stage, in pixels. Cuts are
     /// listed in the order the movie draws them, the deepest placement last.
     pub stage: Rect,
+    /// The sprite character that places the cut, or 0 when the movie's own
+    /// timeline does. A movie keeps its separate parts in separate sprites, so
+    /// this is what tells one state of a widget from another.
+    pub sprite: u16,
 }
 
 /// A movie's header and what it draws.
@@ -691,7 +695,7 @@ fn cuts(
         images,
     };
     for place in root {
-        flatten(&place, Matrix::IDENTITY, &parts, &mut out, 0);
+        flatten(&place, Matrix::IDENTITY, &parts, &mut out, 0, 0);
     }
     (out, symbols)
 }
@@ -791,7 +795,14 @@ struct Parts<'a> {
 }
 
 /// Walk one placement down to the pictures it draws.
-fn flatten(place: &Place, parent: Matrix, parts: &Parts, out: &mut Vec<Cut>, depth: usize) {
+fn flatten(
+    place: &Place,
+    parent: Matrix,
+    parts: &Parts,
+    out: &mut Vec<Cut>,
+    depth: usize,
+    sprite: u16,
+) {
     if depth > MAX_NESTING {
         return;
     }
@@ -875,12 +886,13 @@ fn flatten(place: &Place, parent: Matrix, parts: &Parts, out: &mut Vec<Cut>, dep
                 image: image.id,
                 source,
                 stage,
+                sprite,
             });
         }
     }
     if let Some(places) = parts.sprites.get(&place.character) {
         for inner in places {
-            flatten(inner, matrix, parts, out, depth + 1);
+            flatten(inner, matrix, parts, out, depth + 1, place.character);
         }
     }
 }

@@ -697,8 +697,15 @@ fn gfx_layout(movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
             for cut in cuts {
                 let source = cut.source.rounded();
                 let stage = cut.stage.rounded();
+                // Which sprite places the cut: the movie's own timeline, or
+                // one of the sprites it keeps its separate parts in.
+                let sprite = if cut.sprite == 0 {
+                    "root".to_string()
+                } else {
+                    format!("sprite {}", cut.sprite)
+                };
                 println!(
-                    "    stage {:>6.0},{:<6.0} {:>5.0}x{:<5.0}   cut {:>5.0},{:<5.0} {:>5.0}x{:<5.0}",
+                    "    {sprite:<11} stage {:>6.0},{:<6.0} {:>5.0}x{:<5.0}   cut {:>5.0},{:<5.0} {:>5.0}x{:<5.0}",
                     stage.x,
                     stage.y,
                     stage.width,
