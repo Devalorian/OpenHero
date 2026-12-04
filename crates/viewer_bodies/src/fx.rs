@@ -974,11 +974,14 @@ pub fn step_fx_instances(
             at.age += dt;
             let raw_u = (at.age / at.tr.duration.max(0.01)).clamp(0.0, 1.0);
             let u = eval_ease(raw_u, at.tr.ease_in, at.tr.ease_out);
+            let non_zero = |v: [f32; 3]| v[0].abs() > 1e-4 || v[1].abs() > 1e-4 || v[2].abs() > 1e-4;
             if !at.tr.ignore_position {
                 if at.tr.use_offset_position {
-                    let off = Vec3::from_array(at.tr.offset_position);
-                    tf.translation = at.base_pos + off * u;
-                } else {
+                    if non_zero(at.tr.offset_position) {
+                        let off = Vec3::from_array(at.tr.offset_position);
+                        tf.translation = at.base_pos + off * u;
+                    }
+                } else if non_zero(at.tr.start_position) || non_zero(at.tr.target_position) {
                     let p = Vec3::from_array(at.tr.start_position)
                         .lerp(Vec3::from_array(at.tr.target_position), u);
                     tf.translation = at.base_pos + p;
@@ -986,13 +989,15 @@ pub fn step_fx_instances(
             }
             if !at.tr.ignore_rotation {
                 if at.tr.use_offset_rotation {
-                    let r = [
-                        at.tr.offset_rotation[0] * u,
-                        at.tr.offset_rotation[1] * u,
-                        at.tr.offset_rotation[2] * u,
-                    ];
-                    tf.rotation = at.base_rot * rot_deg_yxz(r);
-                } else {
+                    if non_zero(at.tr.offset_rotation) {
+                        let r = [
+                            at.tr.offset_rotation[0] * u,
+                            at.tr.offset_rotation[1] * u,
+                            at.tr.offset_rotation[2] * u,
+                        ];
+                        tf.rotation = at.base_rot * rot_deg_yxz(r);
+                    }
+                } else if non_zero(at.tr.start_rotation) || non_zero(at.tr.target_rotation) {
                     let r = [
                         at.tr.start_rotation[0]
                             + (at.tr.target_rotation[0] - at.tr.start_rotation[0]) * u,
@@ -1006,9 +1011,11 @@ pub fn step_fx_instances(
             }
             if !at.tr.ignore_scale {
                 if at.tr.use_offset_scale {
-                    let s = Vec3::from_array(at.tr.offset_scale) * u;
-                    tf.scale = (at.base_scale + s).max(Vec3::splat(0.01));
-                } else {
+                    if non_zero(at.tr.offset_scale) {
+                        let s = Vec3::from_array(at.tr.offset_scale) * u;
+                        tf.scale = (at.base_scale + s).max(Vec3::splat(0.01));
+                    }
+                } else if non_zero(at.tr.start_scale) || non_zero(at.tr.target_scale) {
                     let s = Vec3::from_array(at.tr.start_scale)
                         .lerp(Vec3::from_array(at.tr.target_scale), u);
                     tf.scale = (at.base_scale * s).max(Vec3::splat(0.01));
@@ -1473,6 +1480,13 @@ pub fn step_fx_instances(
                                     let inv = pr.inverse();
                                     tf.translation = inv * (cw - pw);
                                     tf.rotation = inv * cr;
+                                }
+                                for at in &mut inst.transformers {
+                                    if at.entity == child_ent {
+                                        at.base_pos = tf.translation;
+                                        at.base_rot = tf.rotation;
+                                        at.base_scale = tf.scale;
+                                    }
                                 }
                             }
                         }
