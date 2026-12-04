@@ -2350,6 +2350,107 @@ impl SchematicRecord {
     }
 }
 
+// --- Talents (`tal.*`), Decorations (`dec.*`), and Costumes (`cos.*`) --
+
+pub const TAL_ICON: u64 = 0x4000_0040_d96e_c4a2;
+pub const TAL_VISIBILITY: u64 = 0x4000_0040_d96e_c4a1;
+pub const TAL_RANK_LIST: u64 = 0x4000_0040_d954_fb09;
+
+/// Decoded `tal.*` talent record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TalentRecord {
+    pub icon: Option<String>,
+    pub visibility: Option<i64>,
+    pub rank_count: usize,
+}
+
+impl TalentRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (TAL_ICON, Value::Str(s)) => out.icon = Some(s.clone()),
+                (TAL_VISIBILITY, v) => out.visibility = int_value(v),
+                (TAL_RANK_LIST, Value::List(items)) => out.rank_count = items.len(),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+pub const DEC_NAME_ID: u64 = 0x4000_004d_7671_2809;
+pub const DEC_ITEM_ID: u64 = 0x4000_004d_7671_280b;
+pub const DEC_MODEL_ID: u64 = 0x4000_004d_7671_280c;
+pub const DEC_STARTING_STATE: u64 = 0x4000_004d_7671_280d;
+pub const DEC_NPC_ANIMATION: u64 = 0x4000_004d_7671_280e;
+pub const DEC_MAX_OWNED: u64 = 0x4000_004d_7671_2810;
+pub const DEC_MAX_PER_ROOM: u64 = 0x4000_004d_7671_2811;
+pub const DEC_FACTION: u64 = 0x4000_004d_7671_2813;
+
+/// Decoded `dec.*` stronghold decoration record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecorationRecord {
+    pub name_id: Option<i64>,
+    pub item_id: Option<u64>,
+    pub model_id: Option<u64>,
+    pub starting_state: Option<String>,
+    pub npc_animation: Option<String>,
+    pub max_owned: Option<i64>,
+    pub max_per_room: Option<i64>,
+    pub faction: Option<i64>,
+}
+
+impl DecorationRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (DEC_NAME_ID, v) => out.name_id = int_value(v),
+                (DEC_ITEM_ID, v) => out.item_id = ref_id(v),
+                (DEC_MODEL_ID, v) => out.model_id = ref_id(v),
+                (DEC_STARTING_STATE, Value::Str(s)) => out.starting_state = Some(s.clone()),
+                (DEC_NPC_ANIMATION, Value::Str(s)) => out.npc_animation = Some(s.clone()),
+                (DEC_MAX_OWNED, v) => out.max_owned = int_value(v),
+                (DEC_MAX_PER_ROOM, v) => out.max_per_room = int_value(v),
+                (DEC_FACTION, v) => out.faction = int_value(v),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+pub const COS_VISUAL_APPEARANCE: u64 = 0x4000_000a_731c_d8bf;
+pub const COS_DEFAULT_ACTIVE: u64 = 0x4000_001a_d90f_6f74;
+pub const COS_SCALE: u64 = 0x4000_001a_f570_c151;
+pub const COS_VISIBILITY_CONDITIONAL: u64 = 0x4000_004e_5004_0248;
+
+/// Decoded `cos.*` NPC/companion costume variant record.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CostumeRecord {
+    pub appearance_id: Option<u64>,
+    pub scale: Option<f32>,
+    pub default_active: bool,
+    pub visibility_conditional: Option<u64>,
+}
+
+impl CostumeRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (COS_VISUAL_APPEARANCE, v) => out.appearance_id = ref_id(v),
+                (COS_SCALE, Value::Float(s)) => out.scale = Some(*s),
+                (COS_DEFAULT_ACTIVE, Value::Bool(b)) => out.default_active = *b,
+                (COS_VISIBILITY_CONDITIONAL, v) => out.visibility_conditional = ref_id(v),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
 /// Fields decoded from a `class.*` GOM object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClassRecord {
@@ -3048,5 +3149,40 @@ mod combat_movement_tests {
         });
         assert_eq!(schem.level_required, Some(440));
         assert_eq!(schem.materials, vec![(888, 4)]);
+
+        let tal = TalentRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(TAL_ICON, Value::Str("abl_sw_ma_relentless".into())),
+                fl(TAL_RANK_LIST, Value::List(vec![Value::Int(1), Value::Int(2)])),
+            ],
+        });
+        assert_eq!(tal.icon.as_deref(), Some("abl_sw_ma_relentless"));
+        assert_eq!(tal.rank_count, 2);
+
+        let dec = DecorationRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(DEC_MODEL_ID, Value::Ref(111)),
+                fl(DEC_MAX_OWNED, Value::Int(10)),
+                fl(DEC_STARTING_STATE, Value::Str("Placed".into())),
+            ],
+        });
+        assert_eq!(dec.model_id, Some(111));
+        assert_eq!(dec.max_owned, Some(10));
+
+        let cos = CostumeRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(COS_VISUAL_APPEARANCE, Value::Ref(222)),
+                fl(COS_SCALE, Value::Float(1.0)),
+                fl(COS_DEFAULT_ACTIVE, Value::Bool(true)),
+            ],
+        });
+        assert_eq!(cos.appearance_id, Some(222));
+        assert!(cos.default_active);
     }
 }

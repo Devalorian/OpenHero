@@ -67,19 +67,29 @@ fn evaluate_depth(
     resolve_nested: &mut impl FnMut(u64) -> Option<ConditionRecord>,
     depth: usize,
 ) -> bool {
-    let is_or = record.logic == Some(3);
+    // Verified against `client.gom` enum `cndLogicEnum` (`0x4000_0042_9e35_2b10`):
+    // 1 (default/omitted) = And, 2 = Or, 3 = Xor.
     let result = if record.clauses.is_empty() {
         true
-    } else if is_or {
-        record
-            .clauses
-            .iter()
-            .any(|c| evaluate_clause(c, ctx, resolve_nested, depth))
     } else {
-        record
-            .clauses
-            .iter()
-            .all(|c| evaluate_clause(c, ctx, resolve_nested, depth))
+        match record.logic {
+            Some(2) => record
+                .clauses
+                .iter()
+                .any(|c| evaluate_clause(c, ctx, resolve_nested, depth)),
+            Some(3) => {
+                record
+                    .clauses
+                    .iter()
+                    .filter(|c| evaluate_clause(c, ctx, resolve_nested, depth))
+                    .count()
+                    == 1
+            }
+            _ => record
+                .clauses
+                .iter()
+                .all(|c| evaluate_clause(c, ctx, resolve_nested, depth)),
+        }
     };
     if record.negate { !result } else { result }
 }
@@ -139,13 +149,16 @@ fn evaluate_clause(
     if clause.negate { !matched } else { matched }
 }
 
-/// Evaluates a `cndLevelOp` comparison (`[verify]` exact enum mapping against
-/// `client.gom`: 2 = EQ, 3 = NE, 4 = LT, 5 = GE, 6 = GT; defaults to GE).
+/// Evaluates a `cndComparison` operator verified against `client.gom`
+/// (`0x4000_004e_0c0f_288a`): 1 = NotEqualTo, 2 = LessThan,
+/// 3 = LessThanOrEqualTo, 4 = EqualTo, 5 = GreaterThanOrEqualTo,
+/// 6 = GreaterThan. Defaults to `>=` when omitted.
 fn compare_level(actual: i64, target: i64, op: Option<i64>) -> bool {
     match op {
-        Some(2) => actual == target,
-        Some(3) => actual != target,
-        Some(4) => actual < target,
+        Some(1) => actual != target,
+        Some(2) => actual < target,
+        Some(3) => actual <= target,
+        Some(4) => actual == target,
         Some(5) => actual >= target,
         Some(6) => actual > target,
         _ => actual >= target,
@@ -166,7 +179,7 @@ mod tests {
             ..Default::default()
         };
         let nested = ConditionRecord {
-            logic: Some(2),
+            logic: Some(1),
             negate: false,
             clauses: vec![ConditionClause {
                 items: vec![500],
@@ -175,7 +188,7 @@ mod tests {
             }],
         };
         let root = ConditionRecord {
-            logic: Some(2),
+            logic: Some(1),
             negate: false,
             clauses: vec![
                 ConditionClause {
@@ -198,13 +211,21 @@ mod tests {
             ..root
         };
         assert!(!evaluate_record(&negated, &ctx, &mut resolver));
+
+        // Verify `cndComparison` enum operators from `client.gom`.
+        assert!(compare_level(50, 49, Some(1)));
+        assert!(compare_level(49, 50, Some(2)));
+        assert!(compare_level(50, 50, Some(3)));
+        assert!(compare_level(50, 50, Some(4)));
+        assert!(compare_level(50, 50, Some(5)));
+        assert!(compare_level(51, 50, Some(6)));
     }
 
     #[test]
     fn guards_against_cyclic_nested_conditions() {
         let ctx = PlayerContext::default();
         let cyclic = ConditionRecord {
-            logic: Some(2),
+            logic: Some(1),
             negate: false,
             clauses: vec![ConditionClause {
                 nested_conditional_id: Some(1),
