@@ -1497,6 +1497,9 @@ mod table_tests {
 
 pub const NPC_MIN_LEVEL: u64 = 0x4000_0000_27bd_a14b;
 pub const NPC_MAX_LEVEL: u64 = 0x4000_0000_27bd_a14c;
+pub const NPC_LEVEL_OFFSET: u64 = 0x4000_0003_b975_6bb5;
+pub const NPC_LEVEL_SCALING_MIN: u64 = 0x4000_004e_ca7b_53c9;
+pub const NPC_LEVEL_SCALING_MAX: u64 = 0x4000_004e_ca7b_53ca;
 pub const NPC_TOUGHNESS: u64 = 0x4000_0005_618e_c27c;
 pub const NPC_FACTION: u64 = 0x4000_0009_7e10_ebab;
 pub const NPC_CLASS_PACKAGE: u64 = 0x4000_000a_731c_d8c0;
@@ -1549,6 +1552,11 @@ pub const DIS_DISCIPLINE_USES_TECH: u64 = 0x4000_03d2_4eef_77c0;
 // --- World / area map container fields ---------------------------------
 
 pub const MAP_DATA_CONTAINER_AREA_ID: u64 = 0x4000_0008_a797_3662;
+pub const MAP_NAME: u64 = 0x4000_0000_6225_006b;
+pub const MAP_PAGE_MIN_COORD: u64 = 0x4000_0000_6225_006f;
+pub const MAP_PAGE_MAX_COORD: u64 = 0x4000_0000_6225_0070;
+pub const MAP_MOUNT_ALLOWED: u64 = 0x4000_0010_7abb_7447;
+pub const MAP_IS_HEROIC: u64 = 0x4000_001c_eea5_de83;
 
 /// Extracts the 64-bit area id (`mapDataContainerAreaID`) from a `world.*`
 /// GOM object's fields.
@@ -1557,6 +1565,140 @@ pub fn area_id_from_world_fields(f: &Fields) -> Option<u64> {
         .iter()
         .find(|field| field.id == MAP_DATA_CONTAINER_AREA_ID)
         .and_then(|field| ref_id(&field.value))
+}
+
+/// Area rules and coordinate bounds decoded from a `world.*` GOM object.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WorldAreaMeta {
+    pub area_id: Option<u64>,
+    pub map_name: Option<String>,
+    pub mount_allowed: bool,
+    pub is_heroic: bool,
+    pub min_coord: Option<[f32; 3]>,
+    pub max_coord: Option<[f32; 3]>,
+}
+
+impl WorldAreaMeta {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (MAP_DATA_CONTAINER_AREA_ID, v) => out.area_id = ref_id(v),
+                (MAP_NAME, Value::Str(s)) => out.map_name = Some(s.clone()),
+                (MAP_MOUNT_ALLOWED, Value::Bool(b)) => out.mount_allowed = *b,
+                (MAP_IS_HEROIC, Value::Bool(b)) => out.is_heroic = *b,
+                (MAP_PAGE_MIN_COORD, Value::Vec3(v)) => out.min_coord = Some(*v),
+                (MAP_PAGE_MAX_COORD, Value::Vec3(v)) => out.max_coord = Some(*v),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+// --- NPC appearance soundsets (`npp.*`) and spawner animations (`spn.*`) -
+
+pub const NPP_SOUND_PACKAGE: u64 = 0x4000_0008_7545_c2fb;
+pub const NPP_MOVEMENT_SOUNDSET_OVERRIDE: u64 = 0x4000_000c_d8c3_6ec8;
+pub const NPP_ARMOR_SOUNDSET_OVERRIDE: u64 = 0x4000_000c_d8c3_6ec9;
+pub const SPN_ENTRY_ANIMATION: u64 = 0x4000_0029_d8fc_e7f9;
+pub const SPN_IDLE_ANIMATION_INDICES: u64 = 0x4000_0040_727d_7741;
+
+/// Voice, armor, and movement soundset overrides decoded from an `npp.*` record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NppSoundsets {
+    pub sound_package: Option<String>,
+    pub armor_soundset: Option<String>,
+    pub movement_soundset: Option<String>,
+}
+
+impl NppSoundsets {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (NPP_SOUND_PACKAGE, Value::Str(s)) => out.sound_package = Some(s.clone()),
+                (NPP_ARMOR_SOUNDSET_OVERRIDE, Value::Str(s)) => {
+                    out.armor_soundset = Some(s.clone())
+                }
+                (NPP_MOVEMENT_SOUNDSET_OVERRIDE, Value::Str(s)) => {
+                    out.movement_soundset = Some(s.clone())
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Idle animation indices and entry animation reference decoded from a `spn.*` record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpawnerAnim {
+    pub idle_indices: Vec<i64>,
+    pub entry_animation: Option<u64>,
+}
+
+impl SpawnerAnim {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (SPN_ENTRY_ANIMATION, v) => out.entry_animation = ref_id(v),
+                (SPN_IDLE_ANIMATION_INDICES, Value::List(items)) => {
+                    out.idle_indices = items.iter().filter_map(int_value).collect();
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+// --- Weapon / appearance colour definitions (`itmAppColorsDefs`) --------
+
+pub const ITM_APP_COLOR_BIT_INDEX: u64 = 0x4000_0041_2624_47b1;
+pub const ITM_APP_COLOR_DEF_WEAPON_COLOR: u64 = 0x4000_004c_9e49_c4ab;
+pub const ITM_APP_COLORS_DEFS: u64 = 0x4000_004c_c32f_6a98;
+
+/// One weapon/crystal colour definition decoded from `itmAppColorsDefs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponColourDef {
+    pub bit_index: i64,
+    pub weapon_color: String,
+}
+
+/// Decodes weapon colour names indexed by `itmAppColorBitIndex` from a GOM
+/// colour definition table holding `itmAppColorsDefs`.
+pub fn weapon_colour_defs(f: &Fields) -> Vec<WeaponColourDef> {
+    let mut out = Vec::new();
+    for field in &f.fields {
+        if field.id != ITM_APP_COLORS_DEFS {
+            continue;
+        }
+        let Value::List(items) = &field.value else {
+            continue;
+        };
+        for item in items {
+            let Value::Object(inner) = item else {
+                continue;
+            };
+            let bit_index = inner
+                .iter()
+                .find(|x| x.id == ITM_APP_COLOR_BIT_INDEX)
+                .and_then(|x| int_value(&x.value));
+            let weapon_color = inner.iter().find_map(|x| match (x.id, &x.value) {
+                (ITM_APP_COLOR_DEF_WEAPON_COLOR, Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            });
+            if let (Some(bit_index), Some(weapon_color)) = (bit_index, weapon_color) {
+                out.push(WeaponColourDef {
+                    bit_index,
+                    weapon_color,
+                });
+            }
+        }
+    }
+    out
 }
 
 // --- Item appearance and weapon fields ---------------------------------
@@ -1688,6 +1830,12 @@ pub struct Npc {
     /// The highest level the record fights at. A record names it on almost
     /// every NPC in the install.
     pub max_level: Option<i64>,
+    /// Level offset applied relative to area or player level (`npcLevelOffset`).
+    pub level_offset: Option<i64>,
+    /// Minimum level when dynamic level scaling is active (`npcLevelScalingMinLevel`).
+    pub scaling_min_level: Option<i64>,
+    /// Maximum level when dynamic level scaling is active (`npcLevelScalingMaxLevel`).
+    pub scaling_max_level: Option<i64>,
     pub toughness: Option<i64>,
     pub faction: Option<u64>,
     pub class_package: Option<u64>,
@@ -1714,6 +1862,9 @@ impl Npc {
             match (field.id, &field.value) {
                 (NPC_MIN_LEVEL, v) => npc.min_level = int_value(v),
                 (NPC_MAX_LEVEL, v) => npc.max_level = int_value(v),
+                (NPC_LEVEL_OFFSET, v) => npc.level_offset = int_value(v),
+                (NPC_LEVEL_SCALING_MIN, v) => npc.scaling_min_level = int_value(v),
+                (NPC_LEVEL_SCALING_MAX, v) => npc.scaling_max_level = int_value(v),
                 (NPC_TOUGHNESS, v) => npc.toughness = int_value(v),
                 (NPC_FACTION, v) => npc.faction = ref_id(v),
                 (NPC_CLASS_PACKAGE, v) => npc.class_package = ref_id(v),
@@ -2054,5 +2205,44 @@ mod combat_movement_tests {
             enc.music_combat_main.as_deref(),
             Some("action.highintensity.imperial_07")
         );
+
+        let npp = NppSoundsets::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(NPP_SOUND_PACKAGE, Value::Str("human_republic_low_female_01".into())),
+                fl(NPP_ARMOR_SOUNDSET_OVERRIDE, Value::Str("armor_metal".into())),
+                fl(NPP_MOVEMENT_SOUNDSET_OVERRIDE, Value::Str("droid_probe".into())),
+            ],
+        });
+        assert_eq!(npp.sound_package.as_deref(), Some("human_republic_low_female_01"));
+        assert_eq!(npp.armor_soundset.as_deref(), Some("armor_metal"));
+        assert_eq!(npp.movement_soundset.as_deref(), Some("droid_probe"));
+
+        let spn = SpawnerAnim::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(SPN_ENTRY_ANIMATION, Value::Ref(0x1234)),
+                fl(SPN_IDLE_ANIMATION_INDICES, Value::List(vec![Value::Int(2), Value::Int(5)])),
+            ],
+        });
+        assert_eq!(spn.entry_animation, Some(0x1234));
+        assert_eq!(spn.idle_indices, vec![2, 5]);
+
+        let world = WorldAreaMeta::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(MAP_DATA_CONTAINER_AREA_ID, Value::Ref(42)),
+                fl(MAP_NAME, Value::Str("tython".into())),
+                fl(MAP_MOUNT_ALLOWED, Value::Bool(true)),
+                fl(MAP_IS_HEROIC, Value::Bool(false)),
+            ],
+        });
+        assert_eq!(world.area_id, Some(42));
+        assert_eq!(world.map_name.as_deref(), Some("tython"));
+        assert!(world.mount_allowed);
+        assert!(!world.is_heroic);
     }
 }

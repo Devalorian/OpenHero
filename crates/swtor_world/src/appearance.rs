@@ -169,13 +169,22 @@ pub fn weapon_meshes_for_record(
     }
 }
 
-/// The blade colour a lightsaber item names.
+/// The blade colour a lightsaber item names. Checks the item's
+/// `itmAppColorBitIndex` against `saber_colour_by_name` when available, then
+/// falls back to the item's legacy colour enum (`ITEM_COLOUR`).
 fn saber_blade_colour(
     install: &tor_vfs::Install,
     catalog: &PrototypeCatalog,
     item: u64,
 ) -> Option<[f32; 3]> {
     let (_, fields) = catalog.fields_and_name_by_id(install, item).ok()?;
+    if let Some(name) = fields.fields.iter().find_map(|field| match (field.id, &field.value) {
+        (fmt_swtor::gom::known::ITM_APP_COLOR_DEF_WEAPON_COLOR, Value::Str(s)) => Some(s.as_str()),
+        _ => None,
+    }) && let Some(rgb) = saber_colour_from_name(name)
+    {
+        return Some(rgb);
+    }
     let id = fields
         .fields
         .iter()
@@ -186,6 +195,26 @@ fn saber_blade_colour(
             _ => None,
         })?;
     saber_colour(id)
+}
+
+/// Maps a GOM `itmAppColorDefWeaponColor` name (such as `"RED"`, `"BLUE"`,
+/// `"CYAN"`, `"MAGENTA"`, `"WHITE"`, `"SILVER"`, `"MINT_GREEN"`) to an RGB
+/// blade colour.
+pub fn saber_colour_from_name(name: &str) -> Option<[f32; 3]> {
+    let key = name.trim().to_ascii_uppercase();
+    Some(match key.as_str() {
+        "CYAN" | "BLUE_CYAN" | "TEAL" => [0.25, 0.85, 1.0],
+        "RED" | "BLOOD_RED" | "CRIMSON" => [1.0, 0.15, 0.12],
+        "BLUE" | "DERELICT_PURPLE_BLUE" | "FARMHAND_BLUE" => [0.25, 0.45, 1.0],
+        "ORANGE" | "BURNT_ORANGE" | "COPPER" => [1.0, 0.5, 0.12],
+        "YELLOW" | "GOLD" | "AMBER" => [1.0, 0.85, 0.2],
+        "GREEN" | "MINT_GREEN" | "VIRIDIAN" => [0.2, 0.9, 0.3],
+        "PURPLE" | "VIOLET" | "AMETHYST" => [0.65, 0.3, 1.0],
+        "MAGENTA" | "PINK" | "HOT_PINK" => [1.0, 0.25, 0.75],
+        "WHITE" | "SILVER" => [0.95, 0.97, 1.0],
+        "BLACK" | "BLACK_CORE" => [0.15, 0.15, 0.18],
+        _ => return None,
+    })
 }
 
 /// The game's saber colour for a colour id. The ids for red, blue, orange,

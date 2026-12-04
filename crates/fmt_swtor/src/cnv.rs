@@ -135,6 +135,10 @@ pub const SOUND: u64 = 0x4000_0004_7332_dbd6;
 pub const LINE: u64 = 0x4000_0013_a787_ee87;
 pub const LINE_STRING: u64 = 0x4000_0011_5ce8_7488;
 pub const LINE_TABLE: u64 = 0x4000_0011_5ce8_7489;
+/// Node posture override (`cnvPosture`, for example `"Normal"`, `"po_use_pda"`, `"po_kneel"`).
+pub const POSTURE: u64 = 0x4000_0004_572c_2d11;
+/// Node holocom mode (`cnvHolocomScale`, for example `"Non-Holocom"`, `"Phone Booth (holopad)"`, `"Force Ghost"`).
+pub const HOLOCOM_SCALE: u64 = 0x4000_0005_dfa8_4076;
 
 /// The numbers taken as a camera mark's number, when an instruction gives a
 /// number instead of a name.
@@ -535,6 +539,10 @@ pub struct Node {
     /// expansions' special nodes), that map's field id; their own fields
     /// are not decoded.
     pub special: Option<u64>,
+    /// Speaker posture override (`cnvPosture`), when specified by the node.
+    pub posture: Option<String>,
+    /// Holocom display mode (`cnvHolocomScale`), when specified by the node.
+    pub holocom_scale: Option<String>,
 }
 
 impl Node {
@@ -1052,6 +1060,14 @@ fn node(fields: &[Field]) -> Option<Node> {
             _ => None,
         },
         line,
+        posture: match get(fields, POSTURE) {
+            Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        },
+        holocom_scale: match get(fields, HOLOCOM_SCALE) {
+            Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        },
     })
 }
 
