@@ -1101,6 +1101,11 @@ impl Menu {
                 "Character 2x upscale".into(),
                 on_off(self.subtitle.character_upscale_2x).into(),
             ),
+            Row::HudLayout => ("HUD layout".into(), self.hud_layout_name().into()),
+            Row::HudScale => (
+                "HUD scale".into(),
+                format!("{:.0}%", self.hud_scale_value() * 100.0),
+            ),
             Row::Bind(keys, pad, label) => (
                 label.to_string(),
                 format!(

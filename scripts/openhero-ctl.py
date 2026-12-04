@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""CLI helper for driving an OpenHero client over its Unix control socket.
+
+Start OpenHero with:
+    OPENHERO_CONTROL_SOCKET=/tmp/openhero.sock ./target-box/release/openhero
+
+Then issue commands:
+    scripts/openhero-ctl.py state
+    scripts/openhero-ctl.py walk-to 12.5 -4.0 --sprint
+    scripts/openhero-ctl.py press interact
+    scripts/openhero-ctl.py talk-choose 1
+    scripts/openhero-ctl.py screenshot /tmp/shot.png
+"""
+
+import argparse
+import json
+import os
+import socket
+import sys
+
+
+def send_command(sock_path: str, payload: dict, timeout: float = 35.0) -> dict:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(sock_path)
+        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        buf = bytearray()
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if b"\n" in chunk:
+                break
+    line = bytes(buf).splitlines()[0].decode("utf-8") if buf else "{}"
+    return json.loads(line)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Control a running OpenHero viewer.")
+    parser.add_argument(
+        "--socket",
+        default=os.environ.get("OPENHERO_CONTROL_SOCKET", "/tmp/openhero.sock"),
+        help="Path to the OpenHero control Unix socket.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("ping")
+    sub.add_parser("state")
+    sub.add_parser("talk-skip")
+    sub.add_parser("talk-close")
+    sub.add_parser("quit")
+
+    p_move = sub.add_parser("move")
+    p_move.add_argument("x", type=float)
+    p_move.add_argument("y", type=float)
+    p_move.add_argument("--ms", type=int, default=500, dest="duration_ms")
+    p_move.add_argument("--sprint", action="store_true", default=None)
+    p_move.add_argument("--walk", action="store_true", default=None)
+    p_move.add_argument("--no-wait", action="store_true")
+
+    p_walk = sub.add_parser("walk-to")
+    p_walk.add_argument("x", type=float)
+    p_walk.add_argument("z", type=float)
+    p_walk.add_argument("--tolerance", type=float, default=1.5)
+    p_walk.add_argument("--timeout-ms", type=int, default=8000)
+    p_walk.add_argument("--sprint", action="store_true", default=None)
+    p_walk.add_argument("--walk", action="store_true", default=None)
+
+    p_look = sub.add_parser("look")
+    p_look.add_argument("--yaw", type=float)
+    p_look.add_argument("--pitch", type=float)
+    p_look.add_argument("--delta-yaw", type=float)
+    p_look.add_argument("--delta-pitch", type=float)
+
+    p_press = sub.add_parser("press")
+    p_press.add_argument("action")
+    p_press.add_argument("--slot", type=int)
+
+    p_choose = sub.add_parser("talk-choose")
+    p_choose.add_argument("choice", type=int)
+
+    p_wait = sub.add_parser("wait")
+    p_wait.add_argument("until")
+    p_wait.add_argument("--timeout-ms", type=int, default=10000)
+
+    p_shot = sub.add_parser("screenshot")
+    p_shot.add_argument("path")
+
+    p_raw = sub.add_parser("raw")
+    p_raw.add_argument("json_str")
+
+    args = parser.parse_args()
+    if args.cmd == "raw":
+        payload = json.loads(args.json_str)
+    elif args.cmd == "move":
+        payload = {
+            "cmd": "move",
+            "x": args.x,
+            "y": args.y,
+            "duration_ms": args.duration_ms,
+            "wait": not args.no_wait,
+        }
+        if args.sprint is not None:
+            payload["sprint"] = args.sprint
+        if args.walk is not None:
+            payload["walk"] = args.walk
+    elif args.cmd == "walk-to":
+        payload = {
+            "cmd": "walk_to",
+            "x": args.x,
+            "z": args.z,
+            "tolerance": args.tolerance,
+            "timeout_ms": args.timeout_ms,
+        }
+        if args.sprint is not None:
+            payload["sprint"] = args.sprint
+        if args.walk is not None:
+            payload["walk"] = args.walk
+    elif args.cmd == "look":
+        payload = {"cmd": "look"}
+        if args.yaw is not None:
+            payload["yaw"] = args.yaw
+        if args.pitch is not None:
+            payload["pitch"] = args.pitch
+        if args.delta_yaw is not None:
+            payload["delta_yaw"] = args.delta_yaw
+        if args.delta_pitch is not None:
+            payload["delta_pitch"] = args.delta_pitch
+    elif args.cmd == "press":
+        payload = {"cmd": "press", "action": args.action}
+        if args.slot is not None:
+            payload["slot"] = args.slot
+    elif args.cmd == "talk-choose":
+        payload = {"cmd": "talk_choose", "choice": args.choice}
+    elif args.cmd == "talk-skip":
+        payload = {"cmd": "talk_skip"}
+    elif args.cmd == "talk-close":
+        payload = {"cmd": "talk_close"}
+    elif args.cmd == "wait":
+        payload = {"cmd": "wait", "until": args.until, "timeout_ms": args.timeout_ms}
+    elif args.cmd == "screenshot":
+        payload = {"cmd": "screenshot", "path": args.path}
+    else:
+        payload = {"cmd": args.cmd}
+
+    resp = send_command(args.socket, payload)
+    print(json.dumps(resp, indent=2))
+    return 0 if resp.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
