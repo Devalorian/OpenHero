@@ -272,7 +272,6 @@ impl PrototypeCatalog {
                         | "class"
                         | "dis"
                         | "world"
-                        | "pkg"
                 ) || (abilities && matches!(node.kind(), "abl" | "epp" | "apc" | "apn"))
                     || !node.name.contains('.');
                 if !wanted {

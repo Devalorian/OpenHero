@@ -152,6 +152,19 @@ pub const SPECIES: [Species; 12] = [
     },
 ];
 
+/// Reads all species names and visual scale multipliers dynamically from the
+/// install's `chrSpeciesScalePrototype` GOM table.
+pub fn species_table(
+    install: &tor_vfs::Install,
+    catalog: &crate::catalog::PrototypeCatalog,
+) -> Option<fmt_swtor::gom::known::SpeciesTable> {
+    let fields = catalog
+        .fields_by_name(install, fmt_swtor::gom::known::CHR_SPECIES_SCALE_PROTOTYPE)
+        .ok()?;
+    let table = fmt_swtor::gom::known::SpeciesTable::from_fields(&fields);
+    (!table.entries.is_empty()).then_some(table)
+}
+
 /// The face parts the creator offers, each one appearance slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Part {

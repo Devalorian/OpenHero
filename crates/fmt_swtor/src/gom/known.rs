@@ -1505,7 +1505,12 @@ pub const NPC_WANDER_PACKAGE: u64 = 0x4000_0007_f6b3_b43c;
 pub const NPC_AGGRO_PACKAGE: u64 = 0x4000_0007_f6b3_b43d;
 pub const NPC_AGGRESSIVE: u64 = 0x4000_0008_2cfb_e217;
 pub const NPC_SCALE_ADJUSTMENT: u64 = 0x4000_0008_2de6_de5a;
+pub const NPC_SPECIE_SCALE: u64 = 0x4000_000b_c1a9_60b7;
 pub const NPC_IDLE_ANIMATION_CLASS: u64 = 0x4000_0005_14be_c135;
+
+pub const CHR_SPECIES_SCALE_PROTOTYPE: &str = "chrSpeciesScalePrototype";
+pub const CHR_SPECIES_SCALE_LOOKUP: u64 = 0x4000_000b_c1a9_60b8;
+pub const CHR_SPECIES_NAME_LOOKUP: u64 = 0x4000_000b_c1a9_60b9;
 pub const CHR_SPEC_MELEE_DISTANCE: u64 = 0x4000_000a_1082_3b5c;
 pub const CHR_ABILITY_PACKAGE: u64 = 0x4000_000a_1d72_ea3a;
 pub const ABL_PACKAGE_ABILITIES_LIST: u64 = 0x4000_0009_f478_7f5b;
@@ -1695,6 +1700,9 @@ pub struct Npc {
     pub aggressive: Option<bool>,
     /// Visual scale multiplier (`npcTemplateVisualDataScaleAdjustment`).
     pub scale_adjustment: Option<f32>,
+    /// Species scale table key (`npcTemplateVisualDataSpecieScale`), looked up
+    /// in [`SpeciesTable`] (`chrSpeciesScalePrototype`).
+    pub species_scale_id: Option<i64>,
     /// Idle animation class name (`npcIdleAnimationClass`).
     pub idle_animation_class: Option<String>,
 }
@@ -1715,6 +1723,7 @@ impl Npc {
                 (NPC_AGGRO_PACKAGE, Value::Str(s)) => npc.aggro_package = Some(s.clone()),
                 (NPC_AGGRESSIVE, Value::Bool(v)) => npc.aggressive = Some(*v),
                 (NPC_SCALE_ADJUSTMENT, Value::Float(v)) => npc.scale_adjustment = Some(*v),
+                (NPC_SPECIE_SCALE, v) => npc.species_scale_id = int_value(v),
                 (NPC_IDLE_ANIMATION_CLASS, Value::Str(s)) => {
                     npc.idle_animation_class = Some(s.clone())
                 }
@@ -1725,6 +1734,67 @@ impl Npc {
             }
         }
         npc
+    }
+}
+
+/// One species entry from `chrSpeciesScalePrototype`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeciesEntry {
+    pub id: i64,
+    pub name: String,
+    pub scale: f32,
+}
+
+/// All species names and visual scale multipliers read from
+/// `chrSpeciesScalePrototype` (`chrSpeciesNameLookup` and `chrSpeciesScaleLookup`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpeciesTable {
+    pub entries: Vec<SpeciesEntry>,
+}
+
+impl SpeciesTable {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut names: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+        let mut scales: std::collections::HashMap<i64, f32> = std::collections::HashMap::new();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (CHR_SPECIES_NAME_LOOKUP, Value::Map(items)) => {
+                    for (k, v) in items {
+                        if let (Some(id), Value::Str(name)) = (int_value(k), v) {
+                            names.insert(id, name.clone());
+                        }
+                    }
+                }
+                (CHR_SPECIES_SCALE_LOOKUP, Value::Map(items)) => {
+                    for (k, v) in items {
+                        if let (Some(id), Value::Float(scale)) = (int_value(k), v) {
+                            scales.insert(id, *scale);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut entries: Vec<SpeciesEntry> = names
+            .into_iter()
+            .map(|(id, name)| SpeciesEntry {
+                id,
+                name,
+                scale: scales.get(&id).copied().unwrap_or(1.0),
+            })
+            .collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Self { entries }
+    }
+
+    pub fn by_id(&self, id: i64) -> Option<&SpeciesEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    pub fn by_name(&self, name: &str) -> Option<&SpeciesEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
     }
 }
 
@@ -1788,6 +1858,10 @@ impl Encounter {
 
 /// Proximity pull radius in metres from an NPC's `pkg.aggro.*` package name,
 /// or `None` when the package never pulls (`no_aggro`, `player`, `companion`).
+///
+/// Verified against the client GOM buckets: `pkg.aggro.*` prototypes do not
+/// ship in the client install (server-side only), so the package name string
+/// on `npc.*` records is the only aggro-radius data available to the client.
 /// Explicit metre suffixes such as `_35_meter` or `_70m` are read directly;
 /// other named packages fall back to [`STANDARD_AGGRO_RADIUS_METRES`].
 pub fn aggro_radius_metres(aggro_package: &str) -> Option<f32> {
