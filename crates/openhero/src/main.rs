@@ -829,7 +829,7 @@ fn save_gameplay(g: &mut Game) {
 
 /// Switches between SWTOR's own combat and the opt-in action style: the
 /// sim's rules, the camera and the controls together.
-fn set_style(g: &mut Game, action: bool, persist: bool) {
+pub(crate) fn set_style(g: &mut Game, action: bool, persist: bool) {
     if std::mem::take(&mut g.menu.dirty) {
         save_profiles(g);
     }
@@ -908,6 +908,8 @@ fn new_game(scripted: bool) -> Game {
         basic: ability(BASIC_ATTACK),
         interact: false,
         creating: false,
+        flash_hud: false,
+        flash_prefs_open: false,
         menu: Menu {
             action_style: action,
             subtitle: load_subtitles(),
@@ -970,7 +972,7 @@ fn name_of(a: AbilityId) -> String {
 /// Asks for the player's weapon and ability bar to be rebuilt for the
 /// loadout the options screen chose.
 #[derive(Resource)]
-struct LoadoutRequest;
+pub(crate) struct LoadoutRequest;
 
 /// The abilities read from the install for this fight: the player's kit for
 /// each class and discipline, keyed by the class's settings name and the
@@ -4401,7 +4403,7 @@ fn read_input(
     }
     steer(g, &frame, time.delta_secs());
     g.frame = frame;
-    if g.menu.open {
+    if g.menu.open || g.flash_prefs_open {
         // The menu takes over: let go of everything held (running,
         // blocking, a held attack) as if each button were released.
         g.mapper.release_all();
@@ -4851,6 +4853,7 @@ fn click_target(
         || g.hud_pointer
         || g.rig.mode != Mode::Classic
         || g.menu.open
+        || g.flash_prefs_open
         || g.talk.is_some()
         || g.creating
     {
@@ -5038,7 +5041,7 @@ fn interact(
     if !std::mem::take(&mut game.interact) {
         return;
     }
-    if game.menu.open || game.talk.is_some() {
+    if game.menu.open || game.flash_prefs_open || game.talk.is_some() {
         return;
     }
     let Some(npc) = near_npc(&game).cloned() else {
@@ -5063,7 +5066,13 @@ fn act(g: &mut Game, f: &Frame) {
             // The action camera belongs to the action style.
             Action::ToggleActionCamera if g.world.rules.action => g.rig.toggle(),
             Action::Interact => g.interact = true,
-            Action::Menu => g.menu.toggle(),
+            Action::Menu => {
+                if g.flash_hud {
+                    g.flash_prefs_open = !g.flash_prefs_open;
+                } else {
+                    g.menu.toggle();
+                }
+            }
             Action::Rotation => press(g, Press::Rotation),
             Action::Attack => g.repeat.press(),
             Action::Slot { bar, slot } => {
@@ -6279,7 +6288,12 @@ fn hud(
         &mut fonts,
     );
     if let Ok(mut v) = reticle.single_mut() {
-        *v = if g.rig.mode == Mode::Action && !g.menu.open && !g.creating && g.talk.is_none() {
+        *v = if g.rig.mode == Mode::Action
+            && !g.menu.open
+            && !g.flash_prefs_open
+            && !g.creating
+            && g.talk.is_none()
+        {
             Visibility::Visible
         } else {
             Visibility::Hidden
@@ -6294,6 +6308,7 @@ fn cursor(game: Res<Game>, mut windows: Query<&mut CursorOptions, With<PrimaryWi
     let grab = game.rig.mode == Mode::Action
         && !game.rig.cursor_free
         && !game.menu.open
+        && !game.flash_prefs_open
         && !game.creating
         && game.talk.is_none();
     let (mode, visible) = if grab {

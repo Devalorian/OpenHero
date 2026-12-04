@@ -71,6 +71,294 @@ const PROFILE_MANAGER: &str = "as.UI.Managers.GUIProfileManager.GUIProfileManage
 const INVOKES: &str = "api.invokes";
 /// The HUD's `InvokeFunctions` object: the functions the game calls by name.
 const INVOKE_FUNCTIONS: &str = "api.invokes.invokeFunctions";
+/// Builds the flat option stream for `PreferencesWindow.parseOptionData`,
+/// injecting an `OpenHero` tab with our testing controls.
+fn option_description_data(game: &GameData) -> Value {
+    let mut layouts = vec!["Default".to_string()];
+    let mut active_layout = "Default".to_string();
+    if let Some(root) = game.install_root() {
+        let (profiles, current) = game::discover_profiles(&root);
+        for p in &profiles {
+            layouts.push(p.name.clone());
+        }
+        if let Some(cur) = current
+            && layouts.iter().any(|n| n == &cur)
+        {
+            active_layout = cur;
+        }
+    }
+
+    let mut out: Vec<Value> = vec![Value::Number(0.0)];
+    let mut count = 0usize;
+    let push_common = |out: &mut Vec<Value>,
+                       count: &mut usize,
+                       kind: f64,
+                       page: &str,
+                       id: &str,
+                       name: &str,
+                       tip: &str| {
+        *count += 1;
+        out.push(Value::Number(kind));
+        out.push(Value::String(id.to_string()));
+        out.push(Value::String(name.to_string()));
+        out.push(Value::String(page.to_string()));
+        out.push(Value::String("OpenHero".to_string()));
+        out.push(Value::String(tip.to_string()));
+        out.push(Value::String(name.to_string()));
+        out.push(Value::String(String::new()));
+        out.push(Value::String(String::new()));
+        out.push(Value::Bool(true));
+        out.push(Value::Bool(true));
+        out.push(Value::Number(0.0));
+    };
+    let push_bool = |out: &mut Vec<Value>,
+                     count: &mut usize,
+                     page: &str,
+                     id: &str,
+                     name: &str,
+                     tip: &str,
+                     default_val: bool| {
+        push_common(out, count, 1.0, page, id, name, tip);
+        out.push(Value::Bool(default_val));
+        out.push(Value::Bool(default_val));
+        out.push(Value::Bool(default_val));
+    };
+    let push_float = |out: &mut Vec<Value>,
+                      count: &mut usize,
+                      page: &str,
+                      id: &str,
+                      name: &str,
+                      tip: &str,
+                      default_val: f64,
+                      min_val: f64,
+                      max_val: f64,
+                      step: f64| {
+        push_common(out, count, 2.0, page, id, name, tip);
+        out.push(Value::Number(default_val));
+        out.push(Value::Number(default_val));
+        out.push(Value::Number(default_val));
+        out.push(Value::Number(min_val));
+        out.push(Value::Number(max_val));
+        out.push(Value::Number(step));
+    };
+    let push_enum = |out: &mut Vec<Value>,
+                     count: &mut usize,
+                     page: &str,
+                     id: &str,
+                     name: &str,
+                     tip: &str,
+                     default_val: &str,
+                     current_val: &str,
+                     items: &[&str]| {
+        push_common(out, count, 4.0, page, id, name, tip);
+        out.push(Value::String(default_val.to_string()));
+        out.push(Value::String(current_val.to_string()));
+        out.push(Value::String(current_val.to_string()));
+        out.push(Value::Number(items.len() as f64));
+        for item in items {
+            out.push(Value::String((*item).to_string()));
+        }
+    };
+
+    // Testing page
+    let layout_refs: Vec<&str> = layouts.iter().map(String::as_str).collect();
+    push_enum(
+        &mut out,
+        &mut count,
+        "Testing",
+        "openhero_hud_layout",
+        "HUD Layout",
+        "Switch between Default and your saved SWTOR GUIProfiles XMLs.",
+        "Default",
+        &active_layout,
+        &layout_refs,
+    );
+    push_float(
+        &mut out,
+        &mut count,
+        "Testing",
+        "openhero_hud_scale",
+        "HUD Scale",
+        "GlobalScale for the SWTOR HUD (0.50 to 1.50).",
+        1.0,
+        0.5,
+        1.5,
+        0.05,
+    );
+    push_enum(
+        &mut out,
+        &mut count,
+        "Testing",
+        "openhero_combat_style",
+        "Combat Style",
+        "Classic SWTOR combat or opt-in Action style.",
+        "Classic",
+        "Classic",
+        &["Classic", "Action"],
+    );
+    push_enum(
+        &mut out,
+        &mut count,
+        "Testing",
+        "openhero_loadout",
+        "Class Loadout",
+        "Switch the player's class weapon and ability bar.",
+        "Jedi Knight",
+        "Jedi Knight",
+        &[
+            "Jedi Knight",
+            "Trooper",
+            "Sith Warrior",
+            "Bounty Hunter",
+            "Jedi Consular",
+            "Smuggler",
+            "Sith Inquisitor",
+            "Imperial Agent",
+        ],
+    );
+    push_bool(
+        &mut out,
+        &mut count,
+        "Testing",
+        "openhero_god_mode",
+        "God Mode",
+        "Player takes no damage in combat.",
+        false,
+    );
+    push_bool(
+        &mut out,
+        &mut count,
+        "Testing",
+        "openhero_autoplay",
+        "Autoplay",
+        "Simple AI fights on the player's behalf.",
+        false,
+    );
+    push_bool(
+        &mut out,
+        &mut count,
+        "Testing",
+        "openhero_cloth_physics",
+        "Hair and Cloth Physics",
+        "Move hair, skirts, and robes with physics.",
+        true,
+    );
+
+    // Camera & Controls page
+    push_float(
+        &mut out,
+        &mut count,
+        "Camera & Controls",
+        "openhero_mouse_speed",
+        "Mouse Sensitivity",
+        "Mouse look sensitivity (0.1 to 5.0).",
+        1.0,
+        0.1,
+        5.0,
+        0.1,
+    );
+    push_float(
+        &mut out,
+        &mut count,
+        "Camera & Controls",
+        "openhero_stick_speed",
+        "Stick Look Speed",
+        "Gamepad right-stick look speed (0.5 to 8.0).",
+        2.5,
+        0.5,
+        8.0,
+        0.25,
+    );
+    push_float(
+        &mut out,
+        &mut count,
+        "Camera & Controls",
+        "openhero_dead_zone",
+        "Stick Dead Zone",
+        "Gamepad stick dead zone (0.0 to 0.5).",
+        0.15,
+        0.0,
+        0.5,
+        0.01,
+    );
+    push_bool(
+        &mut out,
+        &mut count,
+        "Camera & Controls",
+        "openhero_invert_y",
+        "Invert Look Y",
+        "Invert vertical camera look.",
+        false,
+    );
+
+    // Subtitles & Visuals page
+    push_bool(
+        &mut out,
+        &mut count,
+        "Subtitles & Visuals",
+        "openhero_subtitles_above",
+        "Subtitles Above Wheel",
+        "Show conversation subtitles above the reply wheel.",
+        false,
+    );
+    push_float(
+        &mut out,
+        &mut count,
+        "Subtitles & Visuals",
+        "openhero_subtitle_size",
+        "Subtitle Size",
+        "Conversation subtitle text scale (0.8 to 1.6).",
+        1.0,
+        0.8,
+        1.6,
+        0.1,
+    );
+    push_float(
+        &mut out,
+        &mut count,
+        "Subtitles & Visuals",
+        "openhero_subtitle_bg",
+        "Subtitle Background",
+        "Opacity of the subtitle backing (0.0 to 0.8).",
+        0.0,
+        0.0,
+        0.8,
+        0.05,
+    );
+    push_enum(
+        &mut out,
+        &mut count,
+        "Subtitles & Visuals",
+        "openhero_speaker_colour",
+        "Speaker Colour",
+        "Colour used for the speaker name in subtitles.",
+        "gold",
+        "gold",
+        &["gold", "white", "cyan", "amber"],
+    );
+    push_bool(
+        &mut out,
+        &mut count,
+        "Subtitles & Visuals",
+        "openhero_cnv_sharpen",
+        "Conversation Sharpen",
+        "Apply contrast adaptive sharpening during conversations.",
+        false,
+    );
+    push_bool(
+        &mut out,
+        &mut count,
+        "Subtitles & Visuals",
+        "openhero_char_upscale",
+        "Character 2x Upscale",
+        "CPU-side 2x character texture upscaling.",
+        false,
+    );
+
+    out[0] = Value::Number(count as f64);
+    Value::List(out)
+}
+
 /// Reads `OPENHERO_PROFILE` if set, otherwise the active `GUI_Current_Profile`
 /// from SWTOR's `GUIProfiles` folder.
 fn initial_profile_xml(game: &GameData) -> Option<String> {
@@ -121,7 +409,14 @@ struct Bridge {
 /// `onChangedQuickSlot` when the player clicks it. `cmdAbilityActivate`
 /// (ability, caster, target) comes from other windows, such as the
 /// ability list.
-pub const FORWARDED: &[&str] = &["cmdUseQckLink", "cmdAbilityActivate"];
+pub const FORWARDED: &[&str] = &[
+    "cmdUseQckLink",
+    "cmdAbilityActivate",
+    "cmdSetOptionValue",
+    "cmdOptionPreChangeCallback",
+    "OnCancelChangeOptionValues",
+    "cmdPlaySound",
+];
 
 /// Mouse input for the HUD, in pixels from the HUD's top left corner.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -161,6 +456,8 @@ impl Bridge {
                 let colours = self.colours.get_or_insert_with(|| self.game.colour_table());
                 Value::List(colours.iter().cloned().map(Value::String).collect())
             }
+            "guiIsPreferencesWindowEnabled" => Value::Bool(true),
+            "getsOptionDescriptionData" => option_description_data(&self.game),
             "cmdGuiNumberOfComponentsToLoad" => {
                 self.to_load = number(0).map(|n| n as u32);
                 Value::Undefined
@@ -684,5 +981,106 @@ mod tests {
         assert_eq!(group_thousands(1610.0), "1,610");
         assert_eq!(group_thousands(999.0), "999");
         assert_eq!(group_thousands(-1234567.0), "-1,234,567");
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_prefs_tree() {
+        use ruffle_core::display_object::{BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer};
+        let root = std::path::Path::new("/run/media/system/SSD2/Games/Steamlibrary/steamapps/common/Star Wars - The Old Republic");
+        let install = tor_vfs::Install::open(root).unwrap();
+        let mut hud = FlashHud::new(install, 2240, 1260).unwrap();
+        let dt = std::time::Duration::from_secs_f64(1.0 / 30.0);
+        for _ in 0..150 {
+            hud.tick(dt);
+            if matches!(hud.stage(), Stage::Ready) {
+                break;
+            }
+        }
+        hud.invoke("onChangedPreferencesWindowEnabled", vec![Value::Bool(true)]);
+        for _ in 0..15 {
+            hud.tick(dt);
+        }
+        let mut targets: Vec<(String, f64, f64)> = Vec::new();
+        {
+            let mut p = hud.player.lock().unwrap();
+            p.mutate_with_update_context(|ctx| {
+                fn find_scroll<'gc>(d: DisplayObject<'gc>) -> Option<DisplayObject<'gc>> {
+                    if d.name().is_some_and(|n| n == "mc_pageScrollArea") {
+                        return Some(d);
+                    }
+                    if let Some(c) = d.as_container() {
+                        for ch in c.iter_render_list() {
+                            if let Some(found) = find_scroll(ch) {
+                                return Some(found);
+                            }
+                        }
+                    }
+                    None
+                }
+                fn dump<'gc>(
+                    ctx: &mut ruffle_core::context::UpdateContext<'gc>,
+                    d: DisplayObject<'gc>,
+                    depth: usize,
+                    prefix: &str,
+                    targets: &mut Vec<(String, f64, f64)>,
+                ) {
+                    let b = d.world_bounds(BoundsMode::Engine);
+                    let name = d.name().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+                    let path = format!("{prefix}.{name}");
+                    let (bm, hp) = d.as_movie_clip().map_or((false, false), |m| {
+                        (m.is_button_mode(ctx), m.has_press_handler(ctx))
+                    });
+                    println!(
+                        "{}{} vis={} bm={} hp={} bounds=({:.0},{:.0})..({:.0},{:.0})",
+                        "  ".repeat(depth),
+                        name,
+                        d.visible(),
+                        bm,
+                        hp,
+                        b.x_min.to_pixels(),
+                        b.y_min.to_pixels(),
+                        b.x_max.to_pixels(),
+                        b.y_max.to_pixels()
+                    );
+                    if depth == 2 && d.visible() {
+                        targets.push((
+                            path.clone(),
+                            (b.x_min.to_pixels() + b.x_max.to_pixels()) * 0.5,
+                            (b.y_min.to_pixels() + b.y_max.to_pixels()) * 0.5,
+                        ));
+                    }
+                    if depth < 2
+                        && let Some(c) = d.as_container()
+                    {
+                        for ch in c.iter_render_list() {
+                            dump(ctx, ch, depth + 1, &path, targets);
+                        }
+                    }
+                }
+                if let Some(scroll) = find_scroll(ctx.stage.into()) {
+                    dump(ctx, scroll, 0, "", &mut targets);
+                } else {
+                    println!("mc_pageScrollArea NOT FOUND");
+                }
+            });
+        }
+        let _ = hud.take_commands();
+        for (path, x, y) in targets {
+            hud.mouse(Mouse::Move { x, y });
+            hud.tick(dt);
+            hud.mouse(Mouse::Down { x, y, right: false });
+            hud.tick(dt);
+            hud.mouse(Mouse::Up { x, y, right: false });
+            hud.tick(dt);
+            for (name, args) in hud.take_commands() {
+                println!("CLICK {path} ({x:.0},{y:.0}) -> {name} {args:?}");
+            }
+        }
+        for (k, v) in hud.calls() {
+            if k.contains("Option") || k.contains("option") {
+                println!("CALL {k}: {v}");
+            }
+        }
     }
 }

@@ -2368,6 +2368,45 @@ impl<'gc> MovieClip<'gc> {
         self.0.drawing.get().map(|d| d.borrow())
     }
 
+    fn has_any_avm1_handler(
+        self,
+        context: &mut UpdateContext<'gc>,
+        handlers: &[&str],
+    ) -> bool {
+        if self.avm1_parent().is_none() {
+            return false;
+        }
+        let Some(object) = self.0.object1.get() else {
+            return false;
+        };
+        let mut activation = Avm1Activation::from_nothing(
+            context,
+            ActivationIdentifier::root("[Mouse Pick]"),
+            self.avm1_root(),
+        );
+        handlers.iter().copied().any(|handler| {
+            let handler = AvmString::new_utf8(activation.gc(), handler);
+            object.has_property(&mut activation, handler)
+                && !matches!(
+                    object.get(handler, &mut activation),
+                    Ok(crate::avm1::Value::Undefined | crate::avm1::Value::Null)
+                )
+        })
+    }
+
+    pub fn has_press_handler(self, context: &mut UpdateContext<'gc>) -> bool {
+        if self.forced_button_mode()
+            || self.0.clip_event_flags.get().intersects(
+                swf::ClipEventFlag::PRESS
+                    | swf::ClipEventFlag::RELEASE
+                    | swf::ClipEventFlag::RELEASE_OUTSIDE,
+            )
+        {
+            return true;
+        }
+        self.has_any_avm1_handler(context, &["onPress", "onRelease", "onReleaseOutside"])
+    }
+
     pub fn is_button_mode(self, context: &mut UpdateContext<'gc>) -> bool {
         if self.forced_button_mode()
             || self
@@ -2377,24 +2416,8 @@ impl<'gc> MovieClip<'gc> {
                 .intersects(ClipEvent::BUTTON_EVENT_FLAGS)
         {
             true
-        } else if self.avm1_parent().is_none() {
-            false
-        } else if let Some(object) = self.0.object1.get() {
-            let mut activation = Avm1Activation::from_nothing(
-                context,
-                ActivationIdentifier::root("[Mouse Pick]"),
-                self.avm1_root(),
-            );
-
-            ClipEvent::BUTTON_EVENT_METHODS
-                .iter()
-                .copied()
-                .any(|handler| {
-                    let handler = AvmString::new_utf8(activation.gc(), handler);
-                    object.has_property(&mut activation, handler)
-                })
         } else {
-            false
+            self.has_any_avm1_handler(context, &ClipEvent::BUTTON_EVENT_METHODS)
         }
     }
 
@@ -3068,11 +3091,10 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
         if self.visible() {
             let this: InteractiveObject<'gc> = self.into();
 
-            if let Some(masker) = self.masker() {
-                // FIXME - should this really use `SKIP_INVISIBLE`? Avm2 doesn't.
-                if !masker.hit_test_shape(context, point, HitTestOptions::SKIP_INVISIBLE) {
-                    return None;
-                }
+            if let Some(masker) = self.masker()
+                && !masker.hit_test_shape(context, point, HitTestOptions::empty())
+            {
+                return None;
             }
 
             // In AVM2, mouse_enabled should only impact the ability to select the current clip
@@ -3085,19 +3107,9 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
                 // This MovieClip operates in "button mode" if it has a mouse handler,
                 // either via on(..) or via property mc.onRelease, etc.
                 let is_button_mode = self.is_button_mode(context);
+                let check_self_first = !require_button_mode || self.has_press_handler(context);
 
-                if is_button_mode {
-                    // A `hitArea` that currently resolves to a display object
-                    // replaces this clip's own shape for mouse picking, tested
-                    // at its own stage position — even outside this clip's
-                    // bounds or when this clip's transform is degenerate
-                    // (hence before the matrix check below). Non-button-mode
-                    // picks (`require_button_mode == false`: `_droptarget`
-                    // and context-menu selection) resolve the property but
-                    // ignore its value.
-                    // The getter may remove this clip itself; Flash Player
-                    // still returns it from this pick (removal takes effect
-                    // on the next pick).
+                if is_button_mode && check_self_first {
                     let hit_area = self.avm1_hit_area(context).filter(|_| require_button_mode);
                     let hit = match hit_area {
                         Some(area) if !area.avm1_removed() => {
@@ -3134,12 +3146,34 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
                         if child.hit_test_shape(context, point, HitTestOptions::MOUSE_PICK) {
                             return result;
                         } else {
-                            result = None;
+                            if result.is_some() {
+                return result;
+            }
+            if self.mouse_enabled()
+                && require_button_mode
+                && self.is_button_mode(context)
+                && !self.has_press_handler(context)
+                && self.hit_test_shape(context, point, options)
+            {
+                return Some(this);
+            }
+            result = None;
                         }
                     }
                 } else if result.is_none() {
                     if let Some(child) = child.as_interactive() {
-                        result = if !child.as_displayobject().movie().is_action_script_3() {
+                        if result.is_some() {
+                return result;
+            }
+            if self.mouse_enabled()
+                && require_button_mode
+                && self.is_button_mode(context)
+                && !self.has_press_handler(context)
+                && self.hit_test_shape(context, point, options)
+            {
+                return Some(this);
+            }
+            result = if !child.as_displayobject().movie().is_action_script_3() {
                             child.mouse_pick_avm1(context, point, require_button_mode)
                         } else {
                             let avm2_result =
@@ -3154,7 +3188,18 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
                         && self.mouse_enabled()
                         && child.hit_test_shape(context, point, options)
                     {
-                        result = Some(this);
+                        if result.is_some() {
+                return result;
+            }
+            if self.mouse_enabled()
+                && require_button_mode
+                && self.is_button_mode(context)
+                && !self.has_press_handler(context)
+                && self.hit_test_shape(context, point, options)
+            {
+                return Some(this);
+            }
+            result = Some(this);
                     }
 
                     if result.is_some() {

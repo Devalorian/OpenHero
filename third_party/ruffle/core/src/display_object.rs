@@ -1105,7 +1105,7 @@ pub fn render_base<'gc>(
                 use_bitmap_cache: true,
                 stage: context.stage,
             };
-            this.render_self(&mut offscreen_context);
+            render_self_with_scaling_grid(this, &mut offscreen_context);
             offscreen_context.cache_draws.push(BitmapCacheEntry {
                 handle: cache_info.bitmap.handle.clone(),
                 commands: offscreen_context.commands,
@@ -1155,7 +1155,7 @@ pub fn render_base<'gc>(
         apply_standard_mask_and_scroll(
             this,
             context,
-            |context| this.render_self(context),
+            |context| render_self_with_scaling_grid(this, context),
             &options,
         );
     }
@@ -1301,6 +1301,149 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
         // Remove the translation that we pushed
         context.transform_stack.pop();
     }
+}
+
+fn compute_9slice_axis(
+    b0: Twips,
+    b1: Twips,
+    g0: Twips,
+    g1: Twips,
+    scale: f32,
+) -> [(Twips, Twips, f32, Twips); 3] {
+    let g0 = g0.clamp(b0, b1);
+    let g1 = g1.clamp(g0, b1);
+
+    let b0_px = b0.to_pixels();
+    let b1_px = b1.to_pixels();
+    let g0_px = g0.to_pixels();
+    let g1_px = g1.to_pixels();
+
+    let s = scale as f64;
+    let t0 = Twips::from_pixels(b0_px * s);
+    let t3 = Twips::from_pixels(b1_px * s);
+    let total_w = (b1_px - b0_px) * s;
+
+    let left_w = g0_px - b0_px;
+    let center_w = g1_px - g0_px;
+    let right_w = b1_px - g1_px;
+
+    if center_w > 0.0 && total_w >= left_w + right_w {
+        let t1 = Twips::from_pixels(b0_px * s + left_w);
+        let t2 = Twips::from_pixels(b1_px * s - right_w);
+        let center_scale = ((total_w - left_w - right_w) / center_w) as f32;
+        let left_tx = Twips::from_pixels(b0_px * s - b0_px);
+        let center_tx = Twips::from_pixels(b0_px * s + left_w - g0_px * center_scale as f64);
+        let right_tx = Twips::from_pixels(b1_px * s - right_w - g1_px);
+        [
+            (t0, t1, 1.0, left_tx),
+            (t1, t2, center_scale, center_tx),
+            (t2, t3, 1.0, right_tx),
+        ]
+    } else if left_w + right_w > 0.0 {
+        let k = (total_w / (left_w + right_w)) as f32;
+        let t_mid = Twips::from_pixels(b0_px * s + left_w * k as f64);
+        let left_tx = Twips::from_pixels(b0_px * s - b0_px * k as f64);
+        let right_tx = Twips::from_pixels(b0_px * s + left_w * k as f64 - g1_px * k as f64);
+        [
+            (t0, t_mid, k, left_tx),
+            (t_mid, t_mid, 1.0, Twips::ZERO),
+            (t_mid, t3, k, right_tx),
+        ]
+    } else {
+        [
+            (t0, t0, 1.0, Twips::ZERO),
+            (t0, t3, scale, Twips::ZERO),
+            (t3, t3, 1.0, Twips::ZERO),
+        ]
+    }
+}
+
+fn render_self_with_scaling_grid<'gc>(
+    this: DisplayObject<'gc>,
+    context: &mut RenderContext<'_, 'gc>,
+) {
+    let grid = this.scaling_grid();
+    let local_matrix = this.base().matrix();
+    let sx = local_matrix.a;
+    let sy = local_matrix.d;
+    let is_viewstack_sentinel = grid.x_min == Twips::ZERO
+        && grid.y_min == Twips::ZERO
+        && grid.width() <= Twips::from_pixels_i32(1)
+        && grid.height() <= Twips::from_pixels_i32(1);
+    if !grid.is_valid()
+        || is_viewstack_sentinel
+        || grid.width() <= Twips::ZERO
+        || grid.height() <= Twips::ZERO
+        || local_matrix.b != 0.0
+        || local_matrix.c != 0.0
+        || sx <= 0.0
+        || sy <= 0.0
+        || ((sx - 1.0).abs() <= 1e-4 && (sy - 1.0).abs() <= 1e-4)
+    {
+        this.render_self(context);
+        return;
+    }
+
+    let bounds = this.bounds_with_transform(&Matrix::IDENTITY, BoundsMode::Engine);
+    if !bounds.is_valid() || bounds.width() <= Twips::ZERO || bounds.height() <= Twips::ZERO {
+        this.render_self(context);
+        return;
+    }
+
+    let x_slices = compute_9slice_axis(bounds.x_min, bounds.x_max, grid.x_min, grid.x_max, sx);
+    let y_slices = compute_9slice_axis(bounds.y_min, bounds.y_max, grid.y_min, grid.y_max, sy);
+
+    // Cancel `this`'s own (sx, sy) while keeping its (tx, ty) and parent transforms.
+    context.transform_stack.push(&Transform {
+        matrix: Matrix::scale(1.0 / sx, 1.0 / sy),
+        color_transform: Default::default(),
+        perspective_projection: None,
+        tz: 0.0,
+    });
+
+    let base_matrix = context.transform_stack.transform().matrix;
+    for (tx0, tx1, slice_sx, slice_tx) in x_slices {
+        if tx1 <= tx0 {
+            continue;
+        }
+        for (ty0, ty1, slice_sy, slice_ty) in y_slices {
+            if ty1 <= ty0 {
+                continue;
+            }
+            let mask_rect = Rectangle {
+                x_min: tx0,
+                x_max: tx1,
+                y_min: ty0,
+                y_max: ty1,
+            };
+            let mask_mat = base_matrix * Matrix::create_box_from_rectangle(&mask_rect);
+            context.commands.push_mask();
+            context.commands.draw_rect(Color::WHITE, mask_mat);
+            context.commands.activate_mask();
+
+            context.transform_stack.push(&Transform {
+                matrix: Matrix {
+                    a: slice_sx,
+                    b: 0.0,
+                    c: 0.0,
+                    d: slice_sy,
+                    tx: slice_tx,
+                    ty: slice_ty,
+                },
+                color_transform: Default::default(),
+                perspective_projection: None,
+                tz: 0.0,
+            });
+            this.render_self(context);
+            context.transform_stack.pop();
+
+            context.commands.deactivate_mask();
+            context.commands.draw_rect(Color::WHITE, mask_mat);
+            context.commands.pop_mask();
+        }
+    }
+
+    context.transform_stack.pop();
 }
 
 #[enum_trait_object(

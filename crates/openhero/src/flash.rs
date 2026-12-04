@@ -145,6 +145,8 @@ struct Overlay {
     /// A mouse button went down on the HUD and is still held, so the HUD
     /// keeps the mouse until it comes up, as when dragging.
     held: bool,
+    /// Whether SWTOR's `PreferencesWindow` is currently open (toggled by F10).
+    prefs_open: bool,
 }
 
 #[derive(Component)]
@@ -233,7 +235,9 @@ fn start(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    mut game: ResMut<crate::Game>,
 ) {
+    game.flash_hud = true;
     let size = window_size(&windows);
     let thread = HudThread::start(
         || {
@@ -273,6 +277,7 @@ fn start(
         logged: None,
         cursor: None,
         held: false,
+        prefs_open: false,
     });
 }
 
@@ -289,15 +294,28 @@ const SOLID_ALPHA: u8 = 16;
 /// always gets the cursor's moves, so its buttons can light up and go dark.
 /// While the cursor is hidden for mouse look, the HUD is told it left.
 fn pointer(
+    mut commands: Commands,
     mut overlay: ResMut<Overlay>,
     mut game: ResMut<crate::Game>,
     images: Res<Assets<Image>>,
+    keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     wheel: Res<bevy::input::mouse::AccumulatedMouseScroll>,
     windows: Query<(&Window, &bevy::window::CursorOptions), With<PrimaryWindow>>,
+    profiles: Option<Res<SavedProfiles>>,
 ) {
+    if keys.just_pressed(KeyCode::F10) {
+        game.flash_prefs_open = !game.flash_prefs_open;
+    }
+    if overlay.prefs_open != game.flash_prefs_open {
+        overlay.prefs_open = game.flash_prefs_open;
+        overlay.thread.invoke(
+            "onChangedPreferencesWindowEnabled",
+            vec![Value::Bool(overlay.prefs_open)],
+        );
+    }
     let o = &mut *overlay;
-    // Slot clicks the HUD sent back, as main-bar slots counted from 0.
+    // Slot clicks and preference changes the HUD sent back.
     for (name, args) in o.thread.take_commands() {
         let first = args.first().and_then(|v| match v {
             Value::Number(n) => Some(*n),
@@ -306,6 +324,144 @@ fn pointer(
         match (name.as_str(), first) {
             ("cmdUseQckLink", Some(n)) if (1.0..=12.0).contains(&n) => {
                 game.hud_clicks.push(n as u8 - 1)
+            }
+            ("cmdSetOptionValue" | "cmdOptionPreChangeCallback", _) => {
+                let id = match args.first() {
+                    Some(Value::String(s)) => s.as_str(),
+                    _ => "",
+                };
+                let val_buf: String;
+                let val = match args.get(1) {
+                    Some(Value::String(s)) => s.as_str(),
+                    Some(Value::Number(n)) => {
+                        val_buf = n.to_string();
+                        val_buf.as_str()
+                    }
+                    Some(Value::Bool(b)) => {
+                        if *b {
+                            "true"
+                        } else {
+                            "false"
+                        }
+                    }
+                    _ => "",
+                };
+                match id {
+                    "openhero_hud_layout" => {
+                        let xml = profiles
+                            .as_deref()
+                            .and_then(|p| p.0.iter().find(|item| item.name == val))
+                            .and_then(|p| std::fs::read_to_string(&p.path).ok());
+                        o.thread.set_profile(xml);
+                    }
+                    "openhero_hud_scale" => {
+                        if let Ok(s) = val.parse::<f64>() {
+                            o.thread.set_scale(s);
+                        }
+                    }
+                    "openhero_god_mode" => {
+                        let on = val == "true" || val == "1";
+                        game.menu.gameplay.god_mode = on;
+                        if let Some(me) =
+                            game.world.units.iter_mut().find(|u| u.id == viewer::PLAYER)
+                        {
+                            me.god_mode = on;
+                            if on {
+                                me.hp = me.max_hp;
+                            }
+                        }
+                    }
+                    "openhero_autoplay" => {
+                        let on = val == "true" || val == "1";
+                        game.menu.gameplay.autoplay = on;
+                        if !on {
+                            game.movement = (0.0, 0.0);
+                        }
+                    }
+                    "openhero_cloth_physics" => {
+                        game.menu.gameplay.cloth_physics = val == "true" || val == "1";
+                    }
+                    "openhero_combat_style" => {
+                        let action = val == "Action";
+                        game.menu.action_style = action;
+                        crate::set_style(&mut game, action, true);
+                    }
+                    "openhero_loadout" => {
+                        if let Some(idx) = input::options::LOADOUTS
+                            .iter()
+                            .position(|(_, name)| *name == val)
+                        {
+                            game.menu.gameplay.loadout = idx;
+                            game.menu.gameplay.discipline = 0;
+                            commands.insert_resource(crate::LoadoutRequest);
+                        }
+                    }
+                    "openhero_mouse_speed" => {
+                        if let Ok(v) = val.parse::<f32>() {
+                            game.mapper.profiles[input::options::KEYBOARD].mouse_speed =
+                                v.clamp(0.1, 5.0);
+                        }
+                    }
+                    "openhero_stick_speed" => {
+                        if let Ok(v) = val.parse::<f32>() {
+                            game.mapper.profiles[input::options::PAD].look_speed =
+                                v.clamp(0.5, 8.0);
+                        }
+                    }
+                    "openhero_dead_zone" => {
+                        if let Ok(v) = val.parse::<f32>() {
+                            game.mapper.profiles[input::options::PAD].dead_zone =
+                                v.clamp(0.0, 0.5);
+                        }
+                    }
+                    "openhero_invert_y" => {
+                        let on = val == "true" || val == "1";
+                        for p in &mut game.mapper.profiles {
+                            p.invert_y = on;
+                        }
+                    }
+                    "openhero_subtitles_above" => {
+                        game.menu.subtitle.above = val == "true" || val == "1";
+                    }
+                    "openhero_subtitle_size" => {
+                        if let Ok(v) = val.parse::<f32>() {
+                            game.menu.subtitle.scale = v.clamp(0.8, 1.6);
+                        }
+                    }
+                    "openhero_subtitle_bg" => {
+                        if let Ok(v) = val.parse::<f32>() {
+                            game.menu.subtitle.background = v.clamp(0.0, 0.8);
+                        }
+                    }
+                    "openhero_speaker_colour" => {
+                        if let Some(idx) = input::options::SPEAKER_COLOURS
+                            .iter()
+                            .position(|(name, _)| *name == val)
+                        {
+                            game.menu.subtitle.speaker = idx;
+                        }
+                    }
+                    "openhero_cnv_sharpen" => {
+                        game.menu.subtitle.conversation_sharpen = val == "true" || val == "1";
+                    }
+                    "openhero_char_upscale" => {
+                        game.menu.subtitle.character_upscale_2x = val == "true" || val == "1";
+                    }
+                    _ => debug!("SWTOR HUD option {id} = {val}"),
+                }
+            }
+            ("OnCancelChangeOptionValues", _) => {
+                o.prefs_open = false;
+                game.flash_prefs_open = false;
+            }
+            ("cmdPlaySound", _) => {
+                if let Some(Value::String(sound)) = args.first()
+                    && o.prefs_open
+                    && sound.to_ascii_lowercase().contains("close")
+                {
+                    o.prefs_open = false;
+                    game.flash_prefs_open = false;
+                }
             }
             _ => debug!("SWTOR HUD sent {name} {args:?}, which nothing answers yet"),
         }

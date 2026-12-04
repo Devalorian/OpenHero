@@ -325,8 +325,14 @@ impl GameData {
                 if let Ok(id) = tail[..digits].parse::<u32>()
                     && let Some(found) = self.string(table, id)
                 {
-                    out.push_str(&found);
-                    rest = &after[1 + name_len..];
+                    let mut consumed = 1 + name_len;
+                    if after[consumed..].starts_with(":u") {
+                        out.push_str(&found.to_uppercase());
+                        consumed += 2;
+                    } else {
+                        out.push_str(&found);
+                    }
+                    rest = &after[consumed..];
                     continue;
                 }
             }

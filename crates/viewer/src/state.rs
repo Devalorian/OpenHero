@@ -92,6 +92,10 @@ pub struct Game {
     pub sound_cues: Vec<SoundCue>,
     /// The options screen (`crate::options`).
     pub menu: Menu,
+    /// True when the SWTOR Flash HUD is running and owns the Escape menu.
+    pub flash_hud: bool,
+    /// Whether SWTOR's `PreferencesWindow` is currently open.
+    pub flash_prefs_open: bool,
     /// The character creator is open ([`creator::CreatorScreen`]): its own
     /// system takes the keys, and the player stands still.
     pub creating: bool,
