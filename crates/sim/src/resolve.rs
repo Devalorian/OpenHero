@@ -94,15 +94,17 @@ impl Stats {
         bonus_healing: 0,
     };
 
-    /// A standard enemy: 100% accuracy and the install's own avoidance, 5%
-    /// against a weapon attack. Both numbers come from the client rather
-    /// than from a guess: `cbtMeleeChance` and `cbtRangeChance` in
-    /// `cbtShieldPerLevel` hold 0.05 at every level and every shield tier. No
-    /// NPC record names a shield, so the shield chance stays 0 here.
+    /// A standard enemy: 100% accuracy and the install's own avoidance,
+    /// 5% against a weapon attack and 5% against a tech or Force one. Both
+    /// come from the client rather than from a guess: `cbtMeleeChance`,
+    /// `cbtRangeChance`, `cbtTechChance` and `cbtForceChance` in
+    /// `cbtShieldPerLevel` hold 0.05 at every level and every shield tier.
+    /// No NPC record names a shield, so the shield chance stays 0 here, and
+    /// nothing in the install carries a crit chance for an NPC.
     pub const STANDARD_ENEMY: Stats = Stats {
         accuracy: 1000,
         defence: 50,
-        resist: 0,
+        resist: 50,
         crit: 50,
         surge: 500,
         shield: 0,
@@ -378,8 +380,11 @@ mod tests {
             damage: 1000,
             ..Default::default()
         };
+        // Defence alone, so the enemy's own 5% Force resistance does not
+        // stand in for a dodge.
         let dodgy = Stats {
             defence: 900,
+            resist: 0,
             ..Stats::STANDARD_ENEMY
         };
         let landed = rate(2_000, || {

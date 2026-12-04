@@ -641,6 +641,26 @@ mod tests {
                 kind: 4,
                 value: Value::Float(absorb),
             },
+            Field {
+                id: known::SHIELD_TECH_CHANCE,
+                kind: 4,
+                value: Value::Float(0.05),
+            },
+            Field {
+                id: known::SHIELD_FORCE_CHANCE,
+                kind: 4,
+                value: Value::Float(0.05),
+            },
+            Field {
+                id: known::SHIELD_TECH_ABSORB,
+                kind: 4,
+                value: Value::Float(absorb),
+            },
+            Field {
+                id: known::SHIELD_FORCE_ABSORB,
+                kind: 4,
+                value: Value::Float(absorb),
+            },
         ]);
         Fields {
             header_ids: vec![],

@@ -1208,8 +1208,9 @@ fn arm(
                 .map(|(tier, row)| format!("{tier}: {:.0}%", row.melee_absorb * 100.0))
                 .collect();
             game.log.push(format!(
-                "shields: a hit is avoided {:.0}% of the time, and a shielded one absorbs {} of it (tier: share)",
+                "shields: a hit is avoided {:.0}% of the time against melee and ranged and {:.0}% against tech and Force, and a shielded one absorbs {} of it (tier: share)",
                 row.melee_chance * 100.0,
+                row.tech_chance * 100.0,
                 tiers.join(", ")
             ));
         }
@@ -1612,6 +1613,7 @@ fn spawn_enemy(
     // rather than the sim's default.
     if let Some(row) = armory.tables.shield.first() {
         unit.stats.defence = (row.melee_chance * 1000.0).round() as i32;
+        unit.stats.resist = (row.force_chance * 1000.0).round() as i32;
     }
     unit.speed = 12;
     let mut brain = sim::ai::Brain::swtor(

@@ -1112,9 +1112,14 @@ every enemy that had them targeted lets go (`sim::defeat`). The avoidance an
 enemy rolls against is read as well. `cbtShieldPerLevel` holds, under both
 shield stats and at every level, 5% for a melee attack and 5% for a ranged
 one, and a shield that absorbs 15%, 18% or 20% of a shielded hit by tier
-(`known::ShieldTable`). No NPC record names a shield, so an enemy's shield
-chance stays nought. Open: the standard-damage key, and the enemy's accuracy
-and critical chance, which no field found so far carries.
+(`known::ShieldTable`). The same row holds the tech and Force chances, also
+5%, so an enemy resists one attack in twenty of either kind. No NPC record
+names a shield, so an enemy's shield chance stays nought. The client holds
+no accuracy or critical chance for an NPC at all: the two fields whose names
+suggest them (`cbtCritCount`, `cbtResistCount`) are carried by no object in
+this install, and a class record's stats package is not in the object store.
+Open: the standard-damage key, and those two numbers, which an enemy still
+takes from the one standard set.
 
 **A mission that advances.** `fmt_swtor::qst` reads a mission's title,
 level, flags, branches, steps and tasks. `swtor_world::quests` resolves each

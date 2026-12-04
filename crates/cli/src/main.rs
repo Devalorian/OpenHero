@@ -1427,10 +1427,10 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: b
                 .map(|(tier, row)| format!("tier {tier} {:.0}%", row.melee_absorb * 100.0))
                 .collect();
             println!(
-                "shields ({}): a hit is avoided {:.0}% of the time against melee and {:.0}% against ranged; a shielded hit absorbs {} (tier: share)",
+                "shields ({}): a hit is avoided {:.0}% of the time against melee and ranged and {:.0}% against tech and Force; a shielded hit absorbs {} (tier: share)",
                 fmt_swtor::gom::known::SHIELD_TABLE,
                 row.melee_chance * 100.0,
-                row.range_chance * 100.0,
+                row.tech_chance * 100.0,
                 tiers.join(", ")
             );
         }

@@ -874,19 +874,30 @@ pub const SHIELD_MELEE_CHANCE: u64 = 0x4000_001c_f070_8c63;
 pub const SHIELD_RANGE_CHANCE: u64 = 0x4000_001c_f070_8c64;
 pub const SHIELD_RANGE_ABSORB: u64 = 0x4000_001c_f070_8c65;
 pub const SHIELD_MELEE_ABSORB: u64 = 0x4000_001c_f070_8c66;
+/// The same row repeats the four chances and absorptions under older ids,
+/// for a tech attack and a Force attack. They hold the same numbers.
+pub const SHIELD_TECH_CHANCE: u64 = 0x4000_004c_9742_f490;
+pub const SHIELD_TECH_ABSORB: u64 = 0x4000_004c_9742_f491;
+pub const SHIELD_FORCE_CHANCE: u64 = 0x4000_004c_9742_f492;
+pub const SHIELD_FORCE_ABSORB: u64 = 0x4000_004c_9742_f493;
 
-/// What a shield of one tier does: how often an attack is avoided, and how
-/// much of a shielded hit it absorbs. Both are shares of one, so 0.05 is 5%.
+/// What a shield of one tier does: how often an attack of each kind is
+/// avoided, and how much of a shielded hit it absorbs. Every number is a
+/// share of one, so 0.05 is 5%.
 ///
-/// The install holds the same chances at every level, 5% against melee and
-/// 5% against ranged. The tier sets the absorb: 15% for the first, 18% for
-/// the second, 20% for the rest.
+/// The install holds the same chances at every level and under every tier:
+/// 5% against melee, ranged, tech and Force attacks. The tier sets the
+/// absorb: 15% for the first, 18% for the second, 20% for the rest.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ShieldTier {
     pub melee_chance: f32,
     pub range_chance: f32,
+    pub tech_chance: f32,
+    pub force_chance: f32,
     pub melee_absorb: f32,
     pub range_absorb: f32,
+    pub tech_absorb: f32,
+    pub force_absorb: f32,
 }
 
 /// The install's shields, by tier, lowest first.
@@ -964,8 +975,12 @@ impl ShieldTier {
         Some(ShieldTier {
             melee_chance: get(SHIELD_MELEE_CHANCE)?,
             range_chance: get(SHIELD_RANGE_CHANCE)?,
+            tech_chance: get(SHIELD_TECH_CHANCE)?,
+            force_chance: get(SHIELD_FORCE_CHANCE)?,
             melee_absorb: get(SHIELD_MELEE_ABSORB)?,
             range_absorb: get(SHIELD_RANGE_ABSORB)?,
+            tech_absorb: get(SHIELD_TECH_ABSORB)?,
+            force_absorb: get(SHIELD_FORCE_ABSORB)?,
         })
     }
 }
@@ -995,6 +1010,26 @@ mod table_tests {
                 },
                 Field {
                     id: SHIELD_RANGE_ABSORB,
+                    kind: 4,
+                    value: Value::Float(absorb),
+                },
+                Field {
+                    id: SHIELD_TECH_CHANCE,
+                    kind: 4,
+                    value: Value::Float(chance),
+                },
+                Field {
+                    id: SHIELD_FORCE_CHANCE,
+                    kind: 4,
+                    value: Value::Float(chance),
+                },
+                Field {
+                    id: SHIELD_TECH_ABSORB,
+                    kind: 4,
+                    value: Value::Float(absorb),
+                },
+                Field {
+                    id: SHIELD_FORCE_ABSORB,
                     kind: 4,
                     value: Value::Float(absorb),
                 },
@@ -1044,6 +1079,8 @@ mod table_tests {
         assert_eq!(t.tier(2).unwrap().range_absorb, 0.18);
         assert_eq!(t.first().unwrap().melee_absorb, 0.15, "the lowest tier first");
         assert_eq!(t.first().unwrap().melee_chance, 0.05);
+        assert_eq!(t.first().unwrap().tech_chance, 0.05);
+        assert_eq!(t.first().unwrap().force_chance, 0.05);
         assert_eq!(t.tier(3), None);
         let empty = Fields {
             header_ids: vec![],

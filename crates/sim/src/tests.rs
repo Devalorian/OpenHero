@@ -549,7 +549,10 @@ fn faithful_rolls_against_a_standard_enemy() {
         (60..=140).contains(&defended),
         "about 5% of 2000 swings: {defended}"
     );
-    assert_eq!(resisted, 0, "no resist chance without a buff");
+    assert!(
+        (60..=140).contains(&resisted),
+        "about 5% of 2000 zaps: {resisted}"
+    );
     assert!(
         (140..=260).contains(&crits),
         "about 5% of ~3800 hits: {crits}"
