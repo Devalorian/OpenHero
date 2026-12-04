@@ -186,9 +186,9 @@ pub fn occlusion_enabled() -> bool {
 }
 
 /// Default maximum draw distance in metres for placed area props.
-pub const DEFAULT_DRAW_DISTANCE: f32 = 250.0;
+pub const DEFAULT_DRAW_DISTANCE: f32 = 200.0;
 /// Default maximum number of placed props kept visible in one frame.
-pub const DEFAULT_PROP_BUDGET: usize = 4000;
+pub const DEFAULT_PROP_BUDGET: usize = 1000;
 /// Default maximum number of deferred prop materials decoded per frame.
 pub const DEFAULT_DECODE_BUDGET: usize = 32;
 

@@ -298,8 +298,81 @@ fn main() {
             .chain()
             .in_set(Stage::Input),
     )
-    .add_systems(Update, (sync, occlude).chain().in_set(Stage::World))
+    .add_systems(
+        Update,
+        (sync, stream_prop_chunks, occlude, update_terrain_lod, stream_area_npcs)
+            .chain()
+            .in_set(Stage::World),
+    )
     .add_systems(Last, log_hitches.run_if(|| viewer_bodies::hitch_log()))
+    .add_systems(
+        First,
+        stage_mark_start.run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+    )
+    .add_systems(
+        Update,
+        stage_mark_pre
+            .before(Stage::Window)
+            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+    )
+    .add_systems(
+        Update,
+        stage_mark_world
+            .after(Stage::World)
+            .before(Stage::Lighting)
+            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+    )
+    .add_systems(
+        Update,
+        stage_mark_light
+            .after(Stage::Lighting)
+            .before(Stage::Hud)
+            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+    )
+    .add_systems(
+        Update,
+        stage_mark_hud
+            .after(Stage::Hud)
+            .before(Stage::Animation)
+            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+    )
+    .add_systems(
+        Update,
+        stage_mark_anim
+            .after(Stage::Animation)
+            .before(Stage::Audio)
+            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+    )
+    .add_systems(
+        Update,
+        stage_mark_audio
+            .after(Stage::Audio)
+            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+    )
+    .add_systems(
+        PostUpdate,
+        stage_mark_post_xform
+            .after(bevy::transform::TransformSystems::Propagate)
+            .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
+            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+    )
+    .add_systems(
+        PostUpdate,
+        stage_mark_post_vis
+            .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
+            .before(bevy::light::SimulationLightSystems::CheckLightVisibility)
+            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+    )
+    .add_systems(
+        PostUpdate,
+        stage_mark_post_light
+            .after(bevy::light::SimulationLightSystems::CheckLightVisibility)
+            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+    )
+    .add_systems(
+        Last,
+        log_fps.run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+    )
     .add_systems(
         Update,
         (spawn_enemy, spawner::remove_enemies)
@@ -1560,6 +1633,227 @@ fn log_hitches(time: Res<Time<Real>>, game: Res<Game>, mut frame: Local<u64>) {
     }
 }
 
+#[derive(Resource, Default)]
+struct StageTimings {
+    last_end: Option<std::time::Instant>,
+    last_mark: Option<std::time::Instant>,
+    gap_ms: f64,
+    pre_ms: f64,
+    world_ms: f64,
+    anim_ms: f64,
+    light_ms: f64,
+    hud_ms: f64,
+    audio_ms: f64,
+    post_xform_ms: f64,
+    post_vis_ms: f64,
+    post_light_ms: f64,
+    post_ms: f64,
+    samples: u32,
+}
+
+fn stage_mark_start(mut commands: Commands, timings: Option<ResMut<StageTimings>>) {
+    let now = std::time::Instant::now();
+    if let Some(mut t) = timings {
+        if let Some(prev_end) = t.last_end {
+            t.gap_ms += now.duration_since(prev_end).as_secs_f64() * 1000.0;
+        }
+        t.last_mark = Some(now);
+    } else {
+        commands.insert_resource(StageTimings {
+            last_mark: Some(now),
+            ..Default::default()
+        });
+    }
+}
+
+fn stage_mark_pre(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.pre_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+fn stage_mark_world(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.world_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+fn stage_mark_anim(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.anim_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+fn stage_mark_audio(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.audio_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+fn stage_mark_post_xform(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.post_xform_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+fn stage_mark_post_vis(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.post_vis_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+fn stage_mark_post_light(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.post_light_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+fn stage_mark_light(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.light_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+fn stage_mark_hud(mut timings: Option<ResMut<StageTimings>>) {
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.hud_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_mark = Some(now);
+    }
+}
+
+fn log_fps(
+    time: Res<Time<Real>>,
+    props: Query<&Visibility, With<AreaProp>>,
+    chunks: Option<Res<PropChunks>>,
+    terrains: Query<(&TerrainTile, &Visibility)>,
+    lamps: Query<&Visibility, With<viewer_lighting::RoomLamp>>,
+    mut timings: Option<ResMut<StageTimings>>,
+    mut accum: Local<(f64, u32, f64)>,
+) {
+    let dt = time.delta_secs_f64();
+    if dt <= 0.0 {
+        return;
+    }
+    if let Some(t) = timings.as_deref_mut()
+        && let Some(prev) = t.last_mark
+    {
+        let now = std::time::Instant::now();
+        t.post_ms += now.duration_since(prev).as_secs_f64() * 1000.0;
+        t.last_end = Some(now);
+        t.samples += 1;
+    }
+    accum.0 += dt;
+    accum.1 += 1;
+    accum.2 = accum.2.max(dt * 1000.0);
+    if accum.0 >= 1.0 {
+        let fps = accum.1 as f64 / accum.0;
+        let avg_ms = (accum.0 / accum.1 as f64) * 1000.0;
+        let max_ms = accum.2;
+        let mut props_vis = 0usize;
+        let mut props_tot = 0usize;
+        for v in &props {
+            props_tot += 1;
+            if *v != Visibility::Hidden {
+                props_vis += 1;
+            }
+        }
+        let mut terr_vis = 0usize;
+        let mut terr_coarse = 0usize;
+        let mut terr_tot = 0usize;
+        for (t, v) in &terrains {
+            terr_tot += 1;
+            if *v != Visibility::Hidden {
+                terr_vis += 1;
+                if t.using_coarse {
+                    terr_coarse += 1;
+                }
+            }
+        }
+        let mut lamps_vis = 0usize;
+        let mut lamps_tot = 0usize;
+        for v in &lamps {
+            lamps_tot += 1;
+            if *v != Visibility::Hidden {
+                lamps_vis += 1;
+            }
+        }
+        let stage_str = if let Some(t) = timings.as_deref_mut()
+            && t.samples > 0
+        {
+            let n = t.samples as f64;
+            let s = format!(
+                " | gap {:.1} pre {:.1} world {:.1} light {:.1} hud {:.1} anim {:.1} audio {:.1} | pxform {:.1} pvis {:.1} plight {:.1} prest {:.1}ms",
+                t.gap_ms / n,
+                t.pre_ms / n,
+                t.world_ms / n,
+                t.light_ms / n,
+                t.hud_ms / n,
+                t.anim_ms / n,
+                t.audio_ms / n,
+                t.post_xform_ms / n,
+                t.post_vis_ms / n,
+                t.post_light_ms / n,
+                t.post_ms / n,
+            );
+            t.gap_ms = 0.0;
+            t.pre_ms = 0.0;
+            t.world_ms = 0.0;
+            t.anim_ms = 0.0;
+            t.light_ms = 0.0;
+            t.hud_ms = 0.0;
+            t.audio_ms = 0.0;
+            t.post_xform_ms = 0.0;
+            t.post_vis_ms = 0.0;
+            t.post_light_ms = 0.0;
+            t.post_ms = 0.0;
+            t.samples = 0;
+            s
+        } else {
+            String::new()
+        };
+        let streamed = chunks.as_deref().map_or(0, |c| c.total_streamed_props);
+        println!(
+            "fps: {fps:.1} (avg {avg_ms:.1} ms, max {max_ms:.1} ms){stage_str} | props {props_vis}/{props_tot} (streamed {streamed}) | terrain {terr_vis}/{terr_tot} (coarse {terr_coarse}) | lamps {lamps_vis}/{lamps_tot}"
+        );
+        *accum = (0.0, 0, 0.0);
+    }
+}
+
 /// Places the enemy the spawner asked for in front of the player: its kit
 /// from its record, its clips and sounds, and its look. An enemy that cannot
 /// be dressed (OpenHero dresses humanoids only so far) is not placed.
@@ -2124,6 +2418,201 @@ struct TargetMarker;
 struct AreaProp {
     bounds: Box3,
     occluder: Option<Occluder>,
+}
+
+/// XZ cell size in metres for spatial chunk streaming of regular area props.
+const PROP_CHUNK_SIZE: f32 = 80.0;
+
+/// XZ cell size in metres for spatial chunk streaming of large structures
+/// (buildings, cliffs, trees >= 12 m) which stay visible out to 500 m.
+const LARGE_PROP_CHUNK_SIZE: f32 = 200.0;
+
+/// Minimum prop bounding-box diagonal in metres to stream in the wider
+/// large-structure tier instead of the regular 80 m tier.
+const LARGE_PROP_DIAG: f32 = 12.0;
+
+/// Minimum prop bounding-box diagonal in metres to keep permanently spawned
+/// across the whole planet (giant mountains, temples, distant skyline).
+const LANDMARK_PROP_DIAG: f32 = 80.0;
+
+/// Areas with more than this many managed props stream props in XZ chunks
+/// around the camera instead of keeping tens of thousands of hidden entities
+/// in the ECS world.
+const PROP_STREAM_THRESHOLD: usize = 2000;
+
+/// Blueprint for a deferred static area prop stored in [`PropChunks`].
+struct PropBlueprint {
+    mesh: Handle<Mesh>,
+    aabb: Option<bevy::camera::primitives::Aabb>,
+    transform: Transform,
+    bounds: Box3,
+    occluder: Option<Occluder>,
+    material_name: Option<String>,
+    no_shadow_caster: bool,
+}
+
+/// One spatial XZ tier of static area props streamed around the camera.
+struct PropChunkTier {
+    cell_size: f32,
+    load_radius: f32,
+    unload_radius: f32,
+    chunks: std::collections::HashMap<(i32, i32), Vec<PropBlueprint>>,
+    loaded: std::collections::HashMap<(i32, i32), Vec<Entity>>,
+}
+
+/// Two-tier spatial XZ grid of static area props streamed into and out of the
+/// ECS as the camera moves across large hubs and outdoor planets.
+#[derive(Resource)]
+struct PropChunks {
+    regular: PropChunkTier,
+    large: PropChunkTier,
+    grey: Handle<StandardMaterial>,
+    defer_materials: bool,
+    last_eye: Option<Vec2>,
+    total_streamed_props: usize,
+}
+
+fn prop_chunk_key(bounds: &Box3, cell_size: f32) -> (i32, i32) {
+    let cx = 0.5 * (bounds.min[0] + bounds.max[0]);
+    let cz = 0.5 * (bounds.min[2] + bounds.max[2]);
+    (
+        (cx / cell_size).floor() as i32,
+        (cz / cell_size).floor() as i32,
+    )
+}
+
+/// One placed `.hms` terrain tile with a fine (LOD 0) mesh and an optional
+/// coarser LOD mesh for distant outdoor sightlines.
+#[derive(Component)]
+struct TerrainTile {
+    bounds: Box3,
+    fine: Handle<Mesh>,
+    coarse: Option<Handle<Mesh>>,
+    using_coarse: bool,
+}
+
+/// Default distance in metres from the player within which creature spawners
+/// are dressed immediately; spawners further away in large areas stream in as
+/// the player approaches. `OPENHERO_NPC_STREAM_RADIUS=0` or `off` disables
+/// lazy NPC streaming.
+const DEFAULT_NPC_STREAM_RADIUS: f32 = 65.0;
+
+/// Areas with at most this many creature spawners dress all of them up front.
+const NPC_STREAM_THRESHOLD: usize = 40;
+
+fn npc_stream_radius() -> f32 {
+    match std::env::var("OPENHERO_NPC_STREAM_RADIUS")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        None | Some("") => DEFAULT_NPC_STREAM_RADIUS,
+        Some(v) if v.eq_ignore_ascii_case("off") => 0.0,
+        Some(v) => v
+            .parse::<f32>()
+            .ok()
+            .filter(|d| d.is_finite())
+            .map(|d| d.max(0.0))
+            .unwrap_or(DEFAULT_NPC_STREAM_RADIUS),
+    }
+}
+
+/// Default maximum draw distance in metres for outdoor `.hms` terrain tiles.
+/// `OPENHERO_TERRAIN_DISTANCE=0` or `off` disables terrain distance culling.
+const DEFAULT_TERRAIN_DISTANCE: f32 = 900.0;
+
+fn terrain_draw_distance() -> f32 {
+    match std::env::var("OPENHERO_TERRAIN_DISTANCE")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        None | Some("") => DEFAULT_TERRAIN_DISTANCE,
+        Some(v) if v.eq_ignore_ascii_case("off") => 0.0,
+        Some(v) => v
+            .parse::<f32>()
+            .ok()
+            .filter(|d| d.is_finite())
+            .map(|d| d.max(0.0))
+            .unwrap_or(DEFAULT_TERRAIN_DISTANCE),
+    }
+}
+
+/// Deferred creature spawners waiting to be dressed once the player walks
+/// within `stream_radius` metres, keeping initial load time low on large hubs
+/// and planets.
+#[derive(Resource)]
+struct PendingAreaNpcs {
+    install: std::sync::Arc<tor_vfs::Install>,
+    catalog: std::sync::Arc<viewer::talk::PrototypeCatalog>,
+    pending: Vec<viewer::model::Spawner>,
+    stream_radius: f32,
+    looks_enabled: bool,
+    sets: std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: Option<String>,
+    placed_looks: Vec<(String, Vec3, String)>,
+    look_library: viewer::materials::Library,
+    mesh_cache: viewer_bodies::OutfitMeshCache,
+}
+
+/// Builds a tiled ground material for outdoor `.hms` terrain tiles, preferring
+/// the area's first non-blank `.emt` environment blend texture when present
+/// and falling back to an earthy matte surface.
+fn build_terrain_material(
+    install: &tor_vfs::Install,
+    area_id: &str,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> Handle<StandardMaterial> {
+    let (blends, _) = swtor_world::materials::area_environment_blends(install, area_id);
+    for blend in blends {
+        if blend.name.to_ascii_lowercase().contains("blank") {
+            continue;
+        }
+        let Some(diff_path) = blend.diffuse_dds.as_deref() else {
+            continue;
+        };
+        let Some(Ok(bytes)) = install.read(diff_path) else {
+            continue;
+        };
+        let Ok(decoded) = fmt_swtor::dds::read_capped(&bytes, 512) else {
+            continue;
+        };
+        let mut img = Image::new(
+            bevy::render::render_resource::Extent3d {
+                width: decoded.width,
+                height: decoded.height,
+                depth_or_array_layers: 1,
+            },
+            bevy::render::render_resource::TextureDimension::D2,
+            decoded.rgba,
+            bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+            bevy::asset::RenderAssetUsages::default(),
+        );
+        img.sampler = bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
+            address_mode_u: bevy::image::ImageAddressMode::Repeat,
+            address_mode_v: bevy::image::ImageAddressMode::Repeat,
+            mag_filter: bevy::image::ImageFilterMode::Linear,
+            min_filter: bevy::image::ImageFilterMode::Linear,
+            mipmap_filter: bevy::image::ImageFilterMode::Linear,
+            ..default()
+        });
+        let base_color_texture = Some(images.add(img));
+        return materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            base_color_texture,
+            perceptual_roughness: 0.92,
+            reflectance: 0.15,
+            uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(16.0)),
+            ..default()
+        });
+    }
+    materials.add(StandardMaterial {
+        base_color: Color::srgb(0.38, 0.42, 0.30),
+        perceptual_roughness: 0.92,
+        reflectance: 0.15,
+        ..default()
+    })
 }
 
 /// The material a placed prop names, read and decoded the first time the
@@ -2834,17 +3323,162 @@ fn show_area(
                 .as_ref()
                 .and_then(|l| l.lighting.skyscene_room.as_deref())
                 .map(str::to_ascii_lowercase);
+            // Compute drawable parts first so we know which placed models are
+            // purely translucent (such as phase-gate forcefields and energy
+            // barriers) and should not block walking.
+            let parts_started = std::time::Instant::now();
+            let parts = viewer::model::placed_parts(&*install, &placed);
+            let parts_ms = parts_started.elapsed().as_secs_f64() * 1000.0;
+            let mut has_any_part = vec![false; placed.len()];
+            let mut has_solid_part = vec![false; placed.len()];
+            for part in &parts {
+                has_any_part[part.placement] = true;
+                if part.occluder.is_some() {
+                    has_solid_part[part.placement] = true;
+                }
+            }
             let coll_started = std::time::Instant::now();
-            // Exclude skybox rooms from walkable collision geometry.
+            // Exclude skybox rooms, non-blocking placeables, phase barriers,
+            // and purely translucent meshes from walkable collision geometry.
             let walkable: Vec<&viewer::model::Placed> = placed
                 .iter()
-                .filter(|p| !sky_anchors.contains_key(&p.room.to_ascii_lowercase()))
-                .filter(|p| swtor_world::placeables::blocks_walking(p))
+                .enumerate()
+                .filter(|(_, p)| !sky_anchors.contains_key(&p.room.to_ascii_lowercase()))
+                .filter(|(_, p)| swtor_world::placeables::blocks_walking(p))
+                .filter(|(idx, p)| {
+                    // Exclude level-designer blocking volumes (such as story
+                    // phase doorway blockers under `art/static/designblockout`)
+                    // and phase/barrier meshes so the player can freely explore
+                    // out of instanced spawn rooms.
+                    if swtor_world::areas::design_helper(&p.path)
+                        || swtor_world::areas::fade_portal(&p.path)
+                    {
+                        return false;
+                    }
+                    let lower = p.path.to_ascii_lowercase();
+                    if lower.contains("phase")
+                        || lower.contains("barrier")
+                        || lower.contains("forcefield")
+                        || lower.contains("blocker")
+                        || lower.contains("story_gate")
+                    {
+                        return false;
+                    }
+                    // Let players walk through purely translucent meshes such
+                    // as energy curtains and phase walls.
+                    !has_any_part[*idx] || has_solid_part[*idx]
+                })
+                .map(|(_, p)| p)
                 .collect();
             let mut walk = Walk {
                 collision: viewer::collision::Collision::from_placed_refs(&walkable),
                 ..Default::default()
             };
+            // Decode and spawn `.hms` terrain tiles (for outdoor planets such
+            // as Tython) and add them as O(1) heightfield colliders.
+            let terrain_result = if let Some(parsed) = parsed_area.as_deref()
+                && parsed.0.area_id == id
+            {
+                swtor_world::terrain::area_tiles_from(&parsed.0)
+            } else {
+                swtor_world::terrain::area_tiles(&install, &id)
+            };
+            if let Ok((_, terrain_tiles, terrain_problems)) = terrain_result {
+                if !terrain_tiles.is_empty() {
+                    let terrain_started = std::time::Instant::now();
+                    walk.collision.add_terrain_tiles(&terrain_tiles);
+                    let terrain_mat =
+                        build_terrain_material(&install, &id, &mut materials, &mut images);
+                    let n_tiles = terrain_tiles.len();
+                    let t_workers = std::thread::available_parallelism()
+                        .map(|p| p.get())
+                        .unwrap_or(4)
+                        .min(n_tiles.max(1));
+                    let built_tiles: Vec<(Box3, swtor_world::terrain::TerrainMesh, Option<swtor_world::terrain::TerrainMesh>)> =
+                        if t_workers <= 1 || n_tiles <= 4 {
+                            terrain_tiles
+                                .iter()
+                                .filter_map(|t| {
+                                    let (low, high) = t.bounds()?;
+                                    let bounds = Box3::new(low.to_array(), high.to_array());
+                                    let fine = t.to_mesh_lod(0);
+                                    let coarse = (!t.tile.lod_triangles.is_empty())
+                                        .then(|| t.to_mesh_lod(t.tile.lod_triangles.len()));
+                                    Some((bounds, fine, coarse))
+                                })
+                                .collect()
+                        } else {
+                            let next = std::sync::atomic::AtomicUsize::new(0);
+                            std::thread::scope(|scope| {
+                                let mut handles = Vec::with_capacity(t_workers);
+                                for _ in 0..t_workers {
+                                    handles.push(scope.spawn(|| {
+                                        let mut out = Vec::new();
+                                        loop {
+                                            let i = next
+                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            if i >= n_tiles {
+                                                break;
+                                            }
+                                            let t = &terrain_tiles[i];
+                                            if let Some((low, high)) = t.bounds() {
+                                                let bounds =
+                                                    Box3::new(low.to_array(), high.to_array());
+                                                let fine = t.to_mesh_lod(0);
+                                                let coarse = (!t.tile.lod_triangles.is_empty())
+                                                    .then(|| {
+                                                        t.to_mesh_lod(t.tile.lod_triangles.len())
+                                                    });
+                                                out.push((bounds, fine, coarse));
+                                            }
+                                        }
+                                        out
+                                    }));
+                                }
+                                handles
+                                    .into_iter()
+                                    .flat_map(|h| h.join().unwrap_or_default())
+                                    .collect()
+                            })
+                        };
+                    let mut terrain_tris = 0usize;
+                    let spawned_tiles = built_tiles.len();
+                    for (bounds, fine_tm, coarse_tm) in built_tiles {
+                        terrain_tris += fine_tm.indices.len() / 3;
+                        let fine = meshes.add(viewer::terrain::terrain_bevy_mesh(&fine_tm));
+                        let coarse = coarse_tm
+                            .map(|tm| meshes.add(viewer::terrain::terrain_bevy_mesh(&tm)));
+                        let aabb = bevy::camera::primitives::Aabb::from_min_max(
+                            Vec3::from(bounds.min),
+                            Vec3::from(bounds.max),
+                        );
+                        commands.spawn((
+                            Mesh3d(fine.clone()),
+                            MeshMaterial3d(terrain_mat.clone()),
+                            Transform::IDENTITY,
+                            aabb,
+                            bevy::camera::visibility::NoAutoAabb,
+                            TerrainTile {
+                                bounds,
+                                fine,
+                                coarse,
+                                using_coarse: false,
+                            },
+                            // Terrain receives shadows from buildings and
+                            // characters but does not cast 2.4M triangles into
+                            // every directional shadow cascade.
+                            bevy::light::NotShadowCaster,
+                        ));
+                    }
+                    let line = format!(
+                        "terrain: {spawned_tiles} tile(s) placed ({terrain_tris} triangles, {} problem(s)) in {:.1} ms",
+                        terrain_problems.len(),
+                        terrain_started.elapsed().as_secs_f64() * 1000.0
+                    );
+                    println!("{line}");
+                    game.log.push(line);
+                }
+            }
             let coll_ms = coll_started.elapsed().as_secs_f64() * 1000.0;
             let mut arrival_at = None;
             if let Some(point) = area_play.area.arrival().and_then(|p| p.points.first()) {
@@ -2866,11 +3500,7 @@ fn show_area(
             // One library for the whole area, so a texture shared by many
             // placements is decoded once and a missing one is named once.
             let mut library = viewer::materials::Library::default();
-            // The parts of every placement, decided once in the shared crate:
-            // the viewer draws them, `tor occlusion` tests the same boxes, so
-            // the report and the run agree part for part.
-            let parts_started = std::time::Instant::now();
-            let parts = viewer::model::placed_parts(&*install, &placed);
+            // `parts` was already computed above for collision filtering.
             let (total, mut solids) = (parts.len(), 0);
             let occlusion = viewer::occlusion_enabled();
             let draw_distance = viewer::draw_distance();
@@ -2933,34 +3563,80 @@ fn show_area(
                     }
                     slots.into_iter().map(|s| s.expect("submeshes")).collect()
                 };
-            let handles_by_model: Vec<Vec<Handle<Mesh>>> = built_submeshes
-                .into_iter()
-                .map(|sub| {
-                    sub.into_iter()
-                        .map(|drawn| meshes.add(drawn.mesh))
-                        .collect()
-                })
-                .collect();
+            let handles_by_model: Vec<Vec<(Handle<Mesh>, Option<bevy::camera::primitives::Aabb>)>> =
+                built_submeshes
+                    .into_iter()
+                    .map(|sub| {
+                        sub.into_iter()
+                            .map(|drawn| {
+                                let aabb = bevy::camera::primitives::MeshAabb::compute_aabb(&drawn.mesh);
+                                (meshes.add(drawn.mesh), aabb)
+                            })
+                            .collect()
+                    })
+                    .collect();
             let mesh_ms = mesh_started.elapsed().as_secs_f64() * 1000.0;
-            let parts_ms = parts_started.elapsed().as_secs_f64() * 1000.0 - mesh_ms;
+            let use_prop_chunks = manage_props && total > PROP_STREAM_THRESHOLD;
+            let mut prop_chunks: std::collections::HashMap<(i32, i32), Vec<PropBlueprint>> =
+                Default::default();
+            let mut large_prop_chunks: std::collections::HashMap<(i32, i32), Vec<PropBlueprint>> =
+                Default::default();
+            let mut total_streamed_props = 0usize;
             for part in &parts {
                 let placement = &placed[part.placement];
                 let hs = &handles_by_model[model_index[&std::rc::Rc::as_ptr(&placement.model)]];
                 let room_lower = placement.room.to_ascii_lowercase();
                 if let Some(&anchor) = sky_anchors.get(&room_lower) {
-                    let material = part
+                    // Skip skybox parts whose material could not be loaded:
+                    // falling back to an opaque grey material draws a giant
+                    // grey wall right in front of the camera.
+                    let Some(base_mat) = part
                         .material
                         .as_deref()
                         .and_then(|name| library.named(&install, name, &mut materials, &mut images))
-                        .unwrap_or_else(|| grey.clone());
-                    let local_offset = Vec3::from(placement.position) - anchor;
+                    else {
+                        continue;
+                    };
+                    // Skyboxes in SWTOR are pre-lit painted domes/clouds/moons
+                    // and must not be washed out by directional sunlight or
+                    // DistanceFog.
+                    let material = if let Some(mat) = materials.get(&base_mat).cloned() {
+                        if mat.fog_enabled || !mat.unlit {
+                            let mut sky_mat = mat;
+                            sky_mat.fog_enabled = false;
+                            sky_mat.unlit = true;
+                            materials.add(sky_mat)
+                        } else {
+                            base_mat
+                        }
+                    } else {
+                        base_mat
+                    };
+                    // Scale small skyscene rooms (like space-station backdrops
+                    // authored at 20 m radius) outward to ~600 m so they never
+                    // clip through large interiors, while keeping planetary
+                    // sky domes (already hundreds of metres wide) well inside
+                    // the 10,000 m far clip plane.
+                    let raw_offset = Vec3::from(placement.position) - anchor;
+                    let part_extent = raw_offset.length().max(
+                        Vec3::from(part.bounds.max)
+                            .distance(Vec3::from(part.bounds.min))
+                            * 0.5,
+                    );
+                    let sky_scale = if part_extent > 1.0 && part_extent < 400.0 {
+                        (600.0 / part_extent).clamp(1.0, 20.0)
+                    } else {
+                        1.0
+                    };
+                    let local_offset = raw_offset * sky_scale;
                     let visible = active_sky.as_deref() == Some(room_lower.as_str());
-                    commands.spawn((
-                        Mesh3d(hs[part.index].clone()),
+                    let (mesh_handle, mesh_aabb) = &hs[part.index];
+                    let mut sky_ent = commands.spawn((
+                        Mesh3d(mesh_handle.clone()),
                         MeshMaterial3d(material),
                         Transform::from_translation(local_offset)
                             .with_rotation(viewer::model::placement_rotation(placement.rotation))
-                            .with_scale(Vec3::from(placement.scale)),
+                            .with_scale(Vec3::from(placement.scale) * sky_scale),
                         if visible {
                             Visibility::Inherited
                         } else {
@@ -2973,9 +3649,13 @@ fn show_area(
                         bevy::light::NotShadowCaster,
                         bevy::light::NotShadowReceiver,
                     ));
+                    if let Some(aabb) = *mesh_aabb {
+                        sky_ent.insert((aabb, bevy::camera::visibility::NoAutoAabb));
+                    }
                     continue;
                 }
                 solids += usize::from(part.occluder.is_some());
+                let (mesh_handle, mesh_aabb) = &hs[part.index];
                 let transform = Transform::from_translation(Vec3::from(placement.position))
                     .with_rotation(viewer::model::placement_rotation(placement.rotation))
                     .with_scale(Vec3::from(placement.scale));
@@ -2986,11 +3666,40 @@ fn show_area(
                         .as_deref()
                         .and_then(|name| library.named(&install, name, &mut materials, &mut images))
                         .unwrap_or_else(|| grey.clone());
-                    commands.spawn((
-                        Mesh3d(hs[part.index].clone()),
+                    let mut ent = commands.spawn((
+                        Mesh3d(mesh_handle.clone()),
                         MeshMaterial3d(material),
                         transform,
                     ));
+                    if let Some(aabb) = *mesh_aabb {
+                        ent.insert((aabb, bevy::camera::visibility::NoAutoAabb));
+                    }
+                    continue;
+                }
+                let b = &part.bounds;
+                let dx = (b.max[0] - b.min[0]).max(0.0);
+                let dy = (b.max[1] - b.min[1]).max(0.0);
+                let dz = (b.max[2] - b.min[2]).max(0.0);
+                let diag_sq = dx * dx + dy * dy + dz * dz;
+                let no_shadow_caster = diag_sq < 2.5 * 2.5;
+                if use_prop_chunks && diag_sq < LANDMARK_PROP_DIAG * LANDMARK_PROP_DIAG {
+                    let bp = PropBlueprint {
+                        mesh: mesh_handle.clone(),
+                        aabb: *mesh_aabb,
+                        transform,
+                        bounds: part.bounds,
+                        occluder: part.occluder,
+                        material_name: part.material.clone(),
+                        no_shadow_caster,
+                    };
+                    if diag_sq < LARGE_PROP_DIAG * LARGE_PROP_DIAG {
+                        let key = prop_chunk_key(&part.bounds, PROP_CHUNK_SIZE);
+                        prop_chunks.entry(key).or_default().push(bp);
+                    } else {
+                        let key = prop_chunk_key(&part.bounds, LARGE_PROP_CHUNK_SIZE);
+                        large_prop_chunks.entry(key).or_default().push(bp);
+                    }
+                    total_streamed_props += 1;
                     continue;
                 }
                 let material = if defer_materials {
@@ -3002,17 +3711,58 @@ fn show_area(
                         .unwrap_or_else(|| grey.clone())
                 };
                 let mut spawned = commands.spawn((
-                    Mesh3d(hs[part.index].clone()),
+                    Mesh3d(mesh_handle.clone()),
                     MeshMaterial3d(material),
                     transform,
+                    Visibility::Hidden,
                     AreaProp {
                         bounds: part.bounds,
                         occluder: part.occluder,
                     },
                 ));
+                if let Some(aabb) = *mesh_aabb {
+                    spawned.insert((aabb, bevy::camera::visibility::NoAutoAabb));
+                }
+                if no_shadow_caster {
+                    spawned.insert(bevy::light::NotShadowCaster);
+                }
                 if defer_materials && let Some(name) = &part.material {
                     spawned.insert(Reveal(name.clone()));
                 }
+            }
+            if use_prop_chunks && total_streamed_props > 0 {
+                let load_radius = if draw_distance > 0.0 {
+                    draw_distance.max(120.0) + 40.0
+                } else {
+                    240.0
+                };
+                let large_load_radius = if draw_distance > 0.0 {
+                    (draw_distance * 2.5).max(450.0)
+                } else {
+                    500.0
+                };
+                commands.insert_resource(PropChunks {
+                    regular: PropChunkTier {
+                        cell_size: PROP_CHUNK_SIZE,
+                        load_radius,
+                        unload_radius: load_radius + 60.0,
+                        chunks: prop_chunks,
+                        loaded: Default::default(),
+                    },
+                    large: PropChunkTier {
+                        cell_size: LARGE_PROP_CHUNK_SIZE,
+                        load_radius: large_load_radius,
+                        unload_radius: large_load_radius + 100.0,
+                        chunks: large_prop_chunks,
+                        loaded: Default::default(),
+                    },
+                    grey: grey.clone(),
+                    defer_materials,
+                    last_eye: None,
+                    total_streamed_props,
+                });
+            } else {
+                commands.remove_resource::<PropChunks>();
             }
             // The practice foes wait away from the arrival point, so the
             // player walks to the fight: around the spawner
@@ -3225,17 +3975,34 @@ fn show_area(
                     }
                     marks.mark("foe looks");
                     look_library.track_upscale = true;
-                    // Each creature spawner's look is read once, and the
-                    // materials they all wear are decoded on worker threads
-                    // before any of them is built: a look's materials cost
-                    // about 80 ms a part on one thread, and a look is eight
-                    // parts.
+                    // On large hubs and planets with many creature spawners,
+                    // dress only the NPCs near the arrival point up front and
+                    // stream the rest as the player walks toward them.
+                    let stream_radius = npc_stream_radius();
+                    let creature_spawners: Vec<&viewer::model::Spawner> = spawners
+                        .iter()
+                        .filter(|s| s.kind == viewer::model::SpawnerKind::Creature)
+                        .collect();
+                    let use_streaming = stream_radius > 0.0
+                        && arrival_at.is_some()
+                        && creature_spawners.len() > NPC_STREAM_THRESHOLD;
+                    let stream_r2 = stream_radius * stream_radius;
+                    let mut immediate_spawners: Vec<&viewer::model::Spawner> = Vec::new();
+                    let mut deferred_spawners: Vec<viewer::model::Spawner> = Vec::new();
+                    for spawner in creature_spawners {
+                        let near = !use_streaming
+                            || arrival_at.is_none_or(|origin| {
+                                Vec3::from(spawner.position).distance_squared(origin) <= stream_r2
+                            });
+                        if near {
+                            immediate_spawners.push(spawner);
+                        } else {
+                            deferred_spawners.push(spawner.clone());
+                        }
+                    }
                     let mut area_looks: std::collections::HashMap<String, viewer_bodies::AreaLook> =
                         std::collections::HashMap::new();
-                    for spawner in &spawners {
-                        if spawner.kind != viewer::model::SpawnerKind::Creature {
-                            continue;
-                        }
+                    for spawner in &immediate_spawners {
                         match viewer_bodies::read_area_look(&install, &catalog, spawner) {
                             Ok(look) => {
                                 area_looks.insert(spawner.name.clone(), look);
@@ -3251,24 +4018,23 @@ fn show_area(
                         viewer_bodies::prefetch_look_materials(&install, &jobs, &mut look_library);
                     marks.mark("look materials");
                     let line = format!(
-                        "looks: {} read, {prefetched} materials of {} decoded ahead of the dressing",
+                        "looks: {} read ({} deferred for streaming), {prefetched} materials of {} decoded ahead of the dressing",
                         area_looks.len(),
+                        deferred_spawners.len(),
                         jobs.len()
                     );
                     println!("{line}");
                     game.log.push(line);
                     let looks = !std::env::var("OPENHERO_NPC_LOOKS").is_ok_and(|v| v == "0");
+                    let mut mesh_cache = viewer_bodies::OutfitMeshCache::default();
                     let mut empty_spawners = 0;
-                    for spawner in &spawners {
-                        if spawner.kind != viewer::model::SpawnerKind::Creature {
-                            continue;
-                        }
+                    for spawner in &immediate_spawners {
                         // A humanoid whose head resolves wears its whole
                         // look, skinned to its own body type and playing its
                         // idle. Anything that cannot be dressed falls back to
                         // the stand-in below.
                         if looks
-                            && dress_area_npc(
+                            && viewer_bodies::dress_area_npc_cached(
                                 &mut commands,
                                 &mut game,
                                 &install,
@@ -3280,6 +4046,7 @@ fn show_area(
                                 &mut placed_looks,
                                 &mut aliases,
                                 &mut look_library,
+                                &mut mesh_cache,
                                 &mut meshes,
                                 &mut materials,
                                 &mut images,
@@ -3376,9 +4143,23 @@ fn show_area(
                         "appearance: {empty_spawners} marker spawner(s) spawn nothing and are not drawn"
                     );
                     commands.insert_resource(SpeakerAliases(aliases));
-                    let mut upscale_pairs = look_library.upscale_pairs;
+                    let mut upscale_pairs = look_library.upscale_pairs.clone();
                     upscale_pairs.extend(test_library.upscale_pairs.iter().cloned());
                     commands.insert_resource(CharacterUpscalePairs(upscale_pairs));
+                    if !deferred_spawners.is_empty() {
+                        commands.insert_resource(PendingAreaNpcs {
+                            install: install.clone(),
+                            catalog: catalog.clone(),
+                            pending: deferred_spawners,
+                            stream_radius,
+                            looks_enabled: looks,
+                            sets: sets.clone(),
+                            clip_names: clip_names.clone(),
+                            placed_looks,
+                            look_library,
+                            mesh_cache,
+                        });
+                    }
                     if music_enabled() {
                         match swtor_world::music::MusicBank::load(&install) {
                             Ok(bank) => {
@@ -3504,6 +4285,168 @@ fn show_area(
 /// maps then, which is a hitch the other way round pays for every room in
 /// the area whether the player walks into it or not.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+/// Streams one spatial chunk tier into and out of the ECS around `eye`.
+/// Returns `true` if more chunks remain to be streamed on subsequent frames.
+#[allow(clippy::too_many_arguments)]
+fn stream_prop_tier(
+    tier: &mut PropChunkTier,
+    eye: Vec2,
+    initial: bool,
+    grey: &Handle<StandardMaterial>,
+    defer_materials: bool,
+    commands: &mut Commands,
+    area: &mut Option<ResMut<AreaMaterials>>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> bool {
+    let cell = tier.cell_size;
+    let load_r2 = tier.load_radius * tier.load_radius;
+    let unload_r2 = tier.unload_radius * tier.unload_radius;
+    let half_chunk = cell * 0.5;
+    let chunk_dist_sq = |k: (i32, i32)| -> f32 {
+        let cx = k.0 as f32 * cell + half_chunk;
+        let cz = k.1 as f32 * cell + half_chunk;
+        let dx = (eye.x - cx).abs().saturating_sub_f32(half_chunk);
+        let dz = (eye.y - cz).abs().saturating_sub_f32(half_chunk);
+        dx * dx + dz * dz
+    };
+
+    let to_unload: Vec<(i32, i32)> = tier
+        .loaded
+        .keys()
+        .copied()
+        .filter(|&k| chunk_dist_sq(k) > unload_r2)
+        .collect();
+    for key in to_unload {
+        if let Some(entities) = tier.loaded.remove(&key) {
+            for entity in entities {
+                commands.entity(entity).despawn();
+            }
+        }
+    }
+
+    let min_x = ((eye.x - tier.load_radius) / cell).floor() as i32;
+    let max_x = ((eye.x + tier.load_radius) / cell).floor() as i32;
+    let min_z = ((eye.y - tier.load_radius) / cell).floor() as i32;
+    let max_z = ((eye.y + tier.load_radius) / cell).floor() as i32;
+    let mut to_load: Vec<((i32, i32), f32)> = Vec::new();
+    for cx in min_x..=max_x {
+        for cz in min_z..=max_z {
+            let key = (cx, cz);
+            if tier.loaded.contains_key(&key) || !tier.chunks.contains_key(&key) {
+                continue;
+            }
+            let d2 = chunk_dist_sq(key);
+            if d2 <= load_r2 {
+                to_load.push((key, d2));
+            }
+        }
+    }
+    if to_load.is_empty() {
+        return false;
+    }
+    to_load.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let cap = if initial { to_load.len() } else { 4 };
+    let more_pending = to_load.len() > cap;
+    for (key, _) in to_load.into_iter().take(cap) {
+        let Some(blueprints) = tier.chunks.get(&key) else {
+            continue;
+        };
+        let mut entities = Vec::with_capacity(blueprints.len());
+        for bp in blueprints {
+            let material = if defer_materials {
+                grey.clone()
+            } else if let (Some(name), Some(area)) = (&bp.material_name, area.as_deref_mut()) {
+                area.library
+                    .named(&area.install, name, materials, images)
+                    .unwrap_or_else(|| grey.clone())
+            } else {
+                grey.clone()
+            };
+            let mut spawned = commands.spawn((
+                Mesh3d(bp.mesh.clone()),
+                MeshMaterial3d(material),
+                bp.transform,
+                Visibility::Hidden,
+                AreaProp {
+                    bounds: bp.bounds,
+                    occluder: bp.occluder,
+                },
+            ));
+            if let Some(aabb) = bp.aabb {
+                spawned.insert((aabb, bevy::camera::visibility::NoAutoAabb));
+            }
+            if bp.no_shadow_caster {
+                spawned.insert(bevy::light::NotShadowCaster);
+            }
+            if defer_materials && let Some(name) = &bp.material_name {
+                spawned.insert(Reveal(name.clone()));
+            }
+            entities.push(spawned.id());
+        }
+        tier.loaded.insert(key, entities);
+    }
+    more_pending
+}
+
+/// Streams XZ chunks of static area props into and out of the ECS around the
+/// camera so large hubs and outdoor planets keep only nearby props alive.
+fn stream_prop_chunks(
+    mut commands: Commands,
+    camera: Query<&Transform, With<MainCamera>>,
+    mut chunks: Option<ResMut<PropChunks>>,
+    mut area: Option<ResMut<AreaMaterials>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let (Ok(cam), Some(chunks)) = (camera.single(), chunks.as_deref_mut()) else {
+        return;
+    };
+    let eye = Vec2::new(cam.translation.x, cam.translation.z);
+    let initial = chunks.last_eye.is_none();
+    if !initial && chunks.last_eye.is_some_and(|prev| prev.distance_squared(eye) < 64.0) {
+        return;
+    }
+    chunks.last_eye = Some(eye);
+    let grey = chunks.grey.clone();
+    let defer_materials = chunks.defer_materials;
+    let more_regular = stream_prop_tier(
+        &mut chunks.regular,
+        eye,
+        initial,
+        &grey,
+        defer_materials,
+        &mut commands,
+        &mut area,
+        &mut materials,
+        &mut images,
+    );
+    let more_large = stream_prop_tier(
+        &mut chunks.large,
+        eye,
+        initial,
+        &grey,
+        defer_materials,
+        &mut commands,
+        &mut area,
+        &mut materials,
+        &mut images,
+    );
+    if more_regular || more_large {
+        chunks.last_eye = None;
+    }
+}
+
+trait ClampSubF32 {
+    fn saturating_sub_f32(self, rhs: f32) -> f32;
+}
+impl ClampSubF32 for f32 {
+    #[inline]
+    fn saturating_sub_f32(self, rhs: f32) -> f32 {
+        (self - rhs).max(0.0)
+    }
+}
+
 fn occlude(
     mut commands: Commands,
     mut game: ResMut<Game>,
@@ -3544,11 +4487,11 @@ fn occlude(
         prev.4 == view_key.4
             && prev.2 == view_key.2
             && prev.3 == view_key.3
-            && (Vec3::from_array(prev.0) - transform.translation).length_squared() < 1e-6
+            && (Vec3::from_array(prev.0) - transform.translation).length_squared() < 0.25
             && Vec4::from_array(prev.1)
                 .dot(Vec4::from_array(view_key.1))
                 .abs()
-                > 0.999999
+                > 0.999
     });
     if camera_unchanged && !*had_pending_reveals {
         return;
@@ -3718,6 +4661,162 @@ fn occlude(
                 cost.line(hidden, in_view, away, occluder_count),
             );
         }
+    }
+}
+
+/// Switches distant `.hms` terrain tiles to their coarser LOD mesh and hides
+/// tiles beyond the outdoor terrain draw distance.
+fn update_terrain_lod(
+    camera: Query<&Transform, With<MainCamera>>,
+    mut tiles: Query<(&mut TerrainTile, &mut Mesh3d, &mut Visibility)>,
+    mut last_eye: Local<Option<Vec3>>,
+) {
+    let Ok(cam) = camera.single() else {
+        return;
+    };
+    if tiles.is_empty() {
+        return;
+    }
+    let eye = cam.translation;
+    if last_eye.is_some_and(|prev| prev.distance_squared(eye) < 16.0) {
+        return;
+    }
+    *last_eye = Some(eye);
+    let max_dist = terrain_draw_distance();
+    let max_dist_sq = if max_dist > 0.0 {
+        Some(max_dist * max_dist)
+    } else {
+        None
+    };
+    const COARSE_LOD_DIST_SQ: f32 = 100.0 * 100.0;
+    let eye_arr = eye.to_array();
+    for (mut tile, mut mesh, mut vis) in &mut tiles {
+        let d2 = tile.bounds.distance_sq(eye_arr);
+        let visible = max_dist_sq.is_none_or(|limit| d2 <= limit);
+        let wanted_vis = if visible {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *vis != wanted_vis {
+            *vis = wanted_vis;
+        }
+        if !visible {
+            continue;
+        }
+        let want_coarse = d2 > COARSE_LOD_DIST_SQ && tile.coarse.is_some();
+        if want_coarse != tile.using_coarse {
+            if let Some(coarse) = tile.coarse.as_ref().filter(|_| want_coarse) {
+                mesh.0 = coarse.clone();
+            } else {
+                mesh.0 = tile.fine.clone();
+            }
+            tile.using_coarse = want_coarse;
+        }
+    }
+}
+
+/// Streams deferred creature spawners into the scene as the player approaches
+/// them, dressing at most a small budget per frame so large hubs and planets
+/// stay smooth while walking.
+#[allow(clippy::too_many_arguments)]
+fn stream_area_npcs(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    walk: Option<Res<Walk>>,
+    camera: Query<&Transform, With<MainCamera>>,
+    mut pending: Option<ResMut<PendingAreaNpcs>>,
+    mut speaker_aliases: Option<ResMut<SpeakerAliases>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let Some(pending) = pending.as_deref_mut() else {
+        return;
+    };
+    if pending.pending.is_empty() {
+        return;
+    }
+    let origin = if let Some(walk) = walk.as_deref() {
+        viewer::area_to_bevy(walk.motion.feet)
+    } else if let Ok(cam) = camera.single() {
+        cam.translation
+    } else {
+        return;
+    };
+    let r2 = pending.stream_radius * pending.stream_radius;
+    let mut ready_indices: Vec<(usize, f32)> = pending
+        .pending
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, s)| {
+            let d2 = Vec3::from(s.position).distance_squared(origin);
+            (d2 <= r2).then_some((idx, d2))
+        })
+        .collect();
+    if ready_indices.is_empty() {
+        return;
+    }
+    ready_indices.sort_by(|a, b| a.1.total_cmp(&b.1));
+    const MAX_PER_FRAME: usize = 2;
+    const BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
+    let started = std::time::Instant::now();
+    let mut to_remove: Vec<usize> = Vec::new();
+    let mut fallback_aliases = std::collections::HashMap::new();
+    let aliases_map = speaker_aliases
+        .as_deref_mut()
+        .map(|a| &mut a.0)
+        .unwrap_or(&mut fallback_aliases);
+    let PendingAreaNpcs {
+        install,
+        catalog,
+        pending: list,
+        looks_enabled,
+        sets,
+        clip_names,
+        placed_looks,
+        look_library,
+        mesh_cache,
+        ..
+    } = pending;
+    for (idx, _) in ready_indices.into_iter().take(MAX_PER_FRAME) {
+        let spawner = &list[idx];
+        let dressed = *looks_enabled
+            && viewer_bodies::dress_area_npc_cached(
+                &mut commands,
+                &mut game,
+                install,
+                catalog,
+                spawner,
+                None,
+                sets,
+                clip_names,
+                placed_looks,
+                aliases_map,
+                look_library,
+                mesh_cache,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            );
+        if !dressed && !catalog.spawns_nothing(install, spawner) {
+            spawn_area_npc(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                None,
+                spawner,
+                None,
+            );
+        }
+        to_remove.push(idx);
+        if started.elapsed() >= BUDGET {
+            break;
+        }
+    }
+    to_remove.sort_unstable_by(|a, b| b.cmp(a));
+    for idx in to_remove {
+        list.swap_remove(idx);
     }
 }
 
@@ -3957,11 +5056,11 @@ fn setup_base(
 /// ahead of the third-person camera.
 fn directional_shadow_cascades() -> bevy::light::CascadeShadowConfig {
     bevy::light::CascadeShadowConfigBuilder {
-        num_cascades: 4,
+        num_cascades: 2,
         minimum_distance: 0.1,
         first_cascade_far_bound: 25.0,
-        maximum_distance: 200.0,
-        overlap_proportion: 0.25,
+        maximum_distance: 90.0,
+        overlap_proportion: 0.2,
     }
     .build()
 }
@@ -4232,6 +5331,10 @@ fn setup(
                     ..default()
                 },
                 Transform::from_translation(Vec3::from(lamp.position)).with_rotation(turn),
+                // Start hidden so frame 1 does not push hundreds of distant
+                // lamps into Bevy's GPU light clusters; `shadow_near_lamps`
+                // enables the lamps within active reach of the camera.
+                Visibility::Hidden,
                 RoomLamp {
                     strength: lamp.intensity * reach_scale,
                 },
@@ -6155,8 +7258,10 @@ fn sync(
             State::Blocking => Color::srgb(0.7, 0.85, 1.0),
             State::Normal => tint.1,
         };
-        if let Some(mut m) = materials.get_mut(&tint.0)
-            && m.base_color != colour
+        if materials
+            .get(&tint.0)
+            .is_some_and(|m| m.base_color != colour)
+            && let Some(mut m) = materials.get_mut(&tint.0)
         {
             m.base_color = colour;
         }

@@ -317,7 +317,7 @@ pub fn sync_skyscene(
     let Ok(cam) = camera.single() else { return };
     let active = transition.as_ref().and_then(|t| t.active_sky.as_deref());
     for (sky, mut transform, mut vis) in &mut skies {
-        let show = active.is_none_or(|name| name == sky.room);
+        let show = active.is_some_and(|name| name == sky.room);
         *vis = if show {
             Visibility::Inherited
         } else {
@@ -436,7 +436,34 @@ pub fn lamp_shadow_count() -> usize {
         .unwrap_or_else(|| Lighting::current().lamp_shadows_near)
 }
 
-/// Turns shadows on for the lamps nearest the camera and off for the rest.
+/// Default maximum distance in metres from the camera at which placed room
+/// lamps remain active. Beyond this distance (plus each lamp's own range),
+/// lamps are hidden so Bevy's light clustering skips distant rooms.
+pub const DEFAULT_LAMP_ACTIVE_REACH: f32 = 60.0;
+
+/// Maximum distance in metres from the camera at which placed room lamps
+/// remain active. `OPENHERO_LAMP_REACH=0` or `off` disables lamp distance
+/// culling.
+pub fn lamp_active_reach() -> f32 {
+    match std::env::var("OPENHERO_LAMP_REACH").ok().as_deref().map(str::trim) {
+        None | Some("") => DEFAULT_LAMP_ACTIVE_REACH,
+        Some(v) if v.eq_ignore_ascii_case("off") => 0.0,
+        Some(v) => v
+            .parse::<f32>()
+            .ok()
+            .filter(|d| d.is_finite())
+            .map(|d| d.max(0.0))
+            .unwrap_or(DEFAULT_LAMP_ACTIVE_REACH),
+    }
+}
+
+/// Maximum number of placed `RoomLamp` spotlights kept active simultaneously
+/// around the camera so dense hubs never overflow Bevy's GPU light clusters.
+pub const DEFAULT_MAX_ACTIVE_LAMPS: usize = 24;
+
+/// Turns shadows on for the lamps nearest the camera, activates only the
+/// closest `DEFAULT_MAX_ACTIVE_LAMPS` within active reach so light clustering
+/// skips distant rooms, and hides the rest.
 ///
 /// A placed lamp lights in a wide cone, so one in the next room shines through
 /// the bulkhead between them and the room the player stands in picks up light
@@ -445,9 +472,9 @@ pub fn lamp_shadow_count() -> usize {
 pub fn shadow_near_lamps(
     focus: Res<LightFocus>,
     camera: Query<&GlobalTransform, With<MainCamera>>,
-    lamps: Query<(Entity, &GlobalTransform), With<RoomLamp>>,
-    mut lights: Query<(Entity, &mut SpotLight), With<RoomLamp>>,
+    mut lights: Query<(Entity, &GlobalTransform, &mut SpotLight, &mut Visibility), With<RoomLamp>>,
     mut distances: Local<Vec<(f32, Entity)>>,
+    mut active_set: Local<Vec<Entity>>,
     mut casters: Local<Vec<Entity>>,
     mut last_eye: Local<Option<(Vec3, usize)>>,
 ) {
@@ -458,34 +485,58 @@ pub fn shadow_near_lamps(
     } else {
         return;
     };
-    let lamp_count = lamps.iter().len();
-    if last_eye.is_some_and(|(prev, n)| n == lamp_count && prev.distance_squared(eye) < 0.01) {
+    let lamp_count = lights.iter().len();
+    if last_eye.is_some_and(|(prev, n)| n == lamp_count && prev.distance_squared(eye) < 1.0) {
         return;
     }
     *last_eye = Some((eye, lamp_count));
 
     let count = lamp_shadow_count();
     let reach = Lighting::current().lamp_shadow_reach;
+    let active_reach = lamp_active_reach();
+    active_set.clear();
     casters.clear();
+    distances.clear();
+    for (entity, transform, light, _) in &lights {
+        let d2 = transform.translation().distance_squared(eye);
+        let in_active = if active_reach > 0.0 {
+            let limit = active_reach + light.range;
+            d2 <= limit * limit
+        } else {
+            true
+        };
+        if in_active {
+            distances.push((d2, entity));
+        }
+    }
+    distances.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if active_reach > 0.0 && distances.len() > DEFAULT_MAX_ACTIVE_LAMPS {
+        distances.truncate(DEFAULT_MAX_ACTIVE_LAMPS);
+    }
+    active_set.extend(distances.iter().map(|&(_, entity)| entity));
     if count > 0 && reach > 0.0 {
         let reach_sq = reach * reach;
-        distances.clear();
-        for (entity, transform) in &lamps {
-            let d2 = transform.translation().distance_squared(eye);
-            if d2 <= reach_sq {
-                distances.push((d2, entity));
-            }
-        }
-        if distances.len() > count {
-            distances.select_nth_unstable_by(count - 1, |a, b| a.0.total_cmp(&b.0));
-            distances.truncate(count);
-        }
-        casters.extend(distances.iter().map(|&(_, entity)| entity));
+        casters.extend(
+            distances
+                .iter()
+                .filter(|&&(d2, _)| d2 <= reach_sq)
+                .take(count)
+                .map(|&(_, entity)| entity),
+        );
     }
-    for (entity, mut light) in &mut lights {
-        let wanted = casters.contains(&entity);
-        if light.shadow_maps_enabled != wanted {
-            light.shadow_maps_enabled = wanted;
+    for (entity, _, mut light, mut visibility) in &mut lights {
+        let active = active_set.contains(&entity);
+        let wanted_vis = if active {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *visibility != wanted_vis {
+            *visibility = wanted_vis;
+        }
+        let wanted_shadow = active && casters.contains(&entity);
+        if light.shadow_maps_enabled != wanted_shadow {
+            light.shadow_maps_enabled = wanted_shadow;
         }
     }
 }
@@ -589,12 +640,13 @@ pub fn update_room_lighting(
     let Some((pos, snap_cutscene_cut)) = focus.0 else {
         return;
     };
-    let raw_zones: Vec<swtor_world::lighting::RoomZone> =
-        area_lighting.zones.iter().map(|z| z.zone.clone()).collect();
     // Pick the best room zone containing or nearest to the camera, by the same
     // rule the lighting tests pin down: the nearest room, then indoors before
     // outdoors, then the smaller room.
-    let Some(target_idx) = swtor_world::lighting::zone_at(&raw_zones, pos.to_array()) else {
+    let Some(target_idx) = swtor_world::lighting::zone_at_iter(
+        area_lighting.zones.iter().map(|z| &z.zone),
+        pos.to_array(),
+    ) else {
         return;
     };
     let dt = time.delta_secs().min(0.1);
@@ -723,18 +775,42 @@ pub fn update_room_lighting(
     if let Some(mut fog) = fog {
         let c = target.zone.lighting.fog_colour;
         let f_cur = fog.color.to_srgba();
-        let tgt_a = target.zone.lighting.fog_max.clamp(0.0, 1.0);
+        let max_alpha = if target.zone.lighting.outdoor {
+            0.45
+        } else {
+            0.65
+        };
+        let tgt_a = target.zone.lighting.fog_max.clamp(0.0, max_alpha);
         fog.color = Color::srgba(
             f_cur.red + (c[0] - f_cur.red) * alpha,
             f_cur.green + (c[1] - f_cur.green) * alpha,
             f_cur.blue + (c[2] - f_cur.blue) * alpha,
             f_cur.alpha + (tgt_a - f_cur.alpha) * alpha,
         );
+        // Keep fog start/end distances synchronized with the active room zone
+        // (10 m game units) so indoor fog distances never carry over outdoors.
+        // Outdoor planets keep foreground cliffs crisp and fade distant peaks
+        // gently into sky haze.
+        let min_start = if target.zone.lighting.outdoor {
+            120.0
+        } else {
+            15.0
+        };
+        let min_ramp = if target.zone.lighting.outdoor {
+            500.0
+        } else {
+            60.0
+        };
+        let tgt_start = (target.zone.lighting.fog_start * 10.0).max(min_start);
+        let tgt_end = tgt_start + (target.zone.lighting.fog_ramp * 10.0).max(min_ramp);
+        fog.falloff = bevy::pbr::FogFalloff::Linear {
+            start: tgt_start,
+            end: tgt_end,
+        };
     }
 
     // Smoothly adjust clear colour between indoor space and outdoor sky.
-    let dark_sky = !target.zone.lighting.outdoor
-        || (!target.zone.lighting.three_point() && target.zone.lighting.polar > 90.0);
+    let dark_sky = !target.zone.lighting.outdoor;
     let tgt_clear = if dark_sky {
         [0.02, 0.03, 0.05]
     } else {
@@ -891,6 +967,31 @@ pub fn room_light(
                 shadows: false,
             });
         }
+    } else if lighting.outdoor {
+        // Outdoor planets (such as Tython) use `static_light_model = textured`
+        // with a daytime light ramp (`tyt_exterior_lightramp`) and a real sun
+        // direction (`light_azimuth`/`light_polar`). Use the ramp's bright end
+        // as a daylight directional sun and its dark end as sky/bounce fill so
+        // outdoor terrain and ruins are sunlit instead of lit like an indoor
+        // ship corridor.
+        let (low, high) = ramp_ends(ramp, lighting.front);
+        let sun_dir = if toward.y < 0.35 {
+            Vec3::new(toward.x, 0.55, toward.z).normalize_or(Vec3::new(0.4, 0.75, 0.5).normalize())
+        } else {
+            toward.normalize_or(Vec3::new(0.4, 0.75, 0.5).normalize())
+        };
+        lights.push(OneLight {
+            colour: colour(high),
+            illuminance: tune.arena_sun.max(tune.key_light * 2.5) * lighting.intensity,
+            toward: sun_dir,
+            shadows: lighting.shadows,
+        });
+        lights.push(OneLight {
+            colour: colour(low),
+            illuminance: tune.fill_light * 1.4 * lighting.intensity,
+            toward: Vec3::new(-sun_dir.x, 0.45, -sun_dir.z).normalize_or(Vec3::Y),
+            shadows: false,
+        });
     } else {
         // The room's ramp runs from its darkest end to its brightest. Two
         // slightly angled opposing directional lights approximate that ramp

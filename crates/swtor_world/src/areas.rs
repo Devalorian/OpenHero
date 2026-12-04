@@ -249,6 +249,14 @@ pub fn read_model(install: &tor_vfs::Install, path: &str) -> Result<Rc<gr2::Mode
     }
 }
 
+/// Whether a model is a HeroEngine doorway fade-portal (`.../fadeportal/...`)
+/// or an editor-only magenta occluder wall (`.../occluder/...`). Neither is
+/// drawn in game or blocks walking.
+pub fn fade_portal(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    lower.contains("/fadeportal/") || lower.contains("/occluder/")
+}
+
 /// Whether a model is a level designer's helper that the game never shows:
 /// a blocking volume, a collision box or a coloured marker block. All of
 /// them live under `art/static/designblockout`. They are still placed, so
@@ -285,7 +293,7 @@ pub fn placed_parts(files: &dyn Files, placed: &[Placed]) -> Vec<PlacedPart> {
     let mut solid: HashMap<String, bool> = Default::default();
     let mut out = Vec::new();
     for (at, p) in placed.iter().enumerate() {
-        if design_helper(&p.path) {
+        if design_helper(&p.path) || fade_portal(&p.path) {
             continue;
         }
         let turn = placement_turn(p.rotation);

@@ -466,11 +466,11 @@ pub const PROP_MAX_SIDE: u32 = dds::MAX_SIDE;
 /// prop's. Shared with the `tor` command.
 pub const HEAD_MAX_SIDE: u32 = crate::appearance::HEAD_MAX_SIDE;
 
-/// The most texels one run decodes: 64 Mtexels, 256 MB at four bytes each.
-/// A whole ship's props would otherwise decode and upload every map they
-/// name. Past this the rest are decoded smaller rather than left out, so a
+/// The most texels one run decodes: 256 Mtexels, 1 GB at four bytes each.
+/// Large hubs like Carrick Station decode more than 64 Mtexels of prop maps;
+/// past this cap the rest are decoded smaller rather than left out, so a
 /// prop still shows its own colours, just coarser.
-pub const TEXEL_BUDGET: usize = 64 * 1024 * 1024;
+pub const TEXEL_BUDGET: usize = 256 * 1024 * 1024;
 
 /// Where a material's files come from: the player's install in a run, or a
 /// test's own map of paths to bytes.

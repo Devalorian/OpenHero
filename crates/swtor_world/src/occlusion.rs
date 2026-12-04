@@ -167,39 +167,87 @@ impl Box3 {
 /// Distance and prop-count limits for an area's placed props.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PropBudget {
-    /// Maximum distance in metres from the camera to the nearest point of a
-    /// prop's bounding box. Zero or negative disables distance culling.
+    /// Base maximum distance in metres from the camera to the nearest point of
+    /// a medium prop's bounding box. Small clutter culls closer (0.4x) and
+    /// large structures stay visible further out (up to 4x) so outdoor
+    /// landmarks do not pop out while tiny props do not consume the budget.
+    /// Zero or negative disables distance culling.
     pub draw_distance: f32,
     /// Maximum number of props kept visible in one frame. Zero disables the cap.
     pub max_visible: usize,
 }
 
 impl PropBudget {
-    /// Marks which of `boxes` stay within `draw_distance` and `max_visible`,
-    /// keeping the closest props when `max_visible` is exceeded.
+    /// Effective draw distance for one prop bounding box, scaled by its
+    /// diagonal size so small clutter culls earlier and large outdoor
+    /// structures stay visible further away.
+    pub fn effective_distance(&self, b: &Box3) -> f32 {
+        if self.draw_distance <= 0.0 {
+            return 0.0;
+        }
+        let dx = (b.max[0] - b.min[0]).max(0.0);
+        let dy = (b.max[1] - b.min[1]).max(0.0);
+        let dz = (b.max[2] - b.min[2]).max(0.0);
+        let diag = (dx * dx + dy * dy + dz * dz).sqrt();
+        let factor = if diag < 2.0 {
+            0.4
+        } else if diag <= 15.0 {
+            1.0
+        } else {
+            (diag / 15.0).clamp(1.0, 4.0)
+        };
+        self.draw_distance * factor
+    }
+
+    /// Marks which of `boxes` stay within their size-scaled draw distance and
+    /// `max_visible`. Large structural props (bounding-box diagonal >= 12 m,
+    /// such as floors, walls, and buildings) are kept first so small nearby
+    /// clutter never evicts rooms or floors when `max_visible` is tight.
     pub fn select(&self, eye: [f32; 3], boxes: &[Box3], keep: &mut Vec<bool>) {
         keep.clear();
         keep.resize(boxes.len(), false);
-        let max_dist_sq = if self.draw_distance > 0.0 {
-            Some(self.draw_distance * self.draw_distance)
-        } else {
-            None
-        };
-        let mut in_range: Vec<(usize, f32)> = Vec::new();
+        let use_dist = self.draw_distance > 0.0;
+        let mut structures: Vec<(usize, f32)> = Vec::new();
+        let mut props: Vec<(usize, f32)> = Vec::new();
         for (i, b) in boxes.iter().enumerate() {
             let d2 = b.distance_sq(eye);
-            if max_dist_sq.is_some_and(|limit| d2 > limit) {
-                continue;
+            if use_dist {
+                let limit = self.effective_distance(b);
+                if d2 > limit * limit {
+                    continue;
+                }
             }
             keep[i] = true;
             if self.max_visible > 0 {
-                in_range.push((i, d2));
+                let dx = (b.max[0] - b.min[0]).max(0.0);
+                let dy = (b.max[1] - b.min[1]).max(0.0);
+                let dz = (b.max[2] - b.min[2]).max(0.0);
+                let diag_sq = dx * dx + dy * dy + dz * dz;
+                if diag_sq >= 12.0 * 12.0 {
+                    structures.push((i, d2));
+                } else {
+                    props.push((i, d2));
+                }
             }
         }
-        if self.max_visible > 0 && in_range.len() > self.max_visible {
-            in_range.select_nth_unstable_by(self.max_visible - 1, |a, b| a.1.total_cmp(&b.1));
-            for &(idx, _) in &in_range[self.max_visible..] {
-                keep[idx] = false;
+        if self.max_visible > 0 && structures.len() + props.len() > self.max_visible {
+            if structures.len() >= self.max_visible {
+                structures
+                    .select_nth_unstable_by(self.max_visible - 1, |a, b| a.1.total_cmp(&b.1));
+                for &(idx, _) in &structures[self.max_visible..] {
+                    keep[idx] = false;
+                }
+                for &(idx, _) in &props {
+                    keep[idx] = false;
+                }
+            } else {
+                let remaining = self.max_visible - structures.len();
+                if props.len() > remaining {
+                    props.select_nth_unstable_by(remaining - 1, |a, b| a.1.total_cmp(&b.1));
+                    for &(idx, _) in &props[remaining..] {
+                        keep[idx] = false;
+                    }
+                }
             }
         }
     }
@@ -1044,5 +1092,20 @@ mod tests {
         }
         .select([0.0; 3], &boxes, &mut keep);
         assert_eq!(keep, vec![true, true, true, false]);
+    }
+
+    #[test]
+    fn prop_budget_scales_draw_distance_for_small_clutter_and_large_landmarks() {
+        let boxes = [
+            boxed([0.0, 0.0, -60.0], [0.2; 3]),   // small clutter (diag ~0.69 m): 40 m limit
+            boxed([0.0, 0.0, -250.0], [20.0; 3]), // large landmark (diag ~69 m): 400 m limit
+        ];
+        let mut keep = Vec::new();
+        PropBudget {
+            draw_distance: 100.0,
+            max_visible: 0,
+        }
+        .select([0.0; 3], &boxes, &mut keep);
+        assert_eq!(keep, vec![false, true]);
     }
 }

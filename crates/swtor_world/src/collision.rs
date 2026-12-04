@@ -126,30 +126,292 @@ fn greatest(a: V3, b: V3) -> V3 {
     V3::new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z))
 }
 
-/// The side of one cell of [`Collision`]'s grid, in metres.
+/// The side of one cell of [`Collision`]'s fine triangle grid, in metres.
 const CELL: f32 = 2.0;
 
+/// The side of one cell of [`Collision`]'s coarse placed-model grid, in metres.
+const INSTANCE_CELL: f32 = 16.0;
+
+/// One placed model's transform and world AABB on the ground plane, referencing
+/// its shared local-space triangle list in `Collision::models`. Its world
+/// triangles are only expanded on demand when a query enters its bounding box.
+#[derive(Clone, Debug)]
+struct PlacedCollider {
+    min_x: f32,
+    max_x: f32,
+    min_z: f32,
+    max_z: f32,
+    model_idx: u32,
+    origin: V3,
+    turn: Quat,
+    scale: V3,
+}
+
+impl PlacedCollider {
+    fn overlaps_xz(&self, low: (f32, f32), high: (f32, f32)) -> bool {
+        self.max_x >= low.0 && self.min_x <= high.0 && self.max_z >= low.1 && self.min_z <= high.1
+    }
+}
+
+fn instance_cell_of(x: f32, z: f32) -> (i32, i32) {
+    (
+        (x / INSTANCE_CELL).floor() as i32,
+        (z / INSTANCE_CELL).floor() as i32,
+    )
+}
+
+fn local_bounds(triangles: &[Triangle]) -> Option<(V3, V3)> {
+    let first = triangles.first()?;
+    let mut lo = least(first.a, least(first.b, first.c));
+    let mut hi = greatest(first.a, greatest(first.b, first.c));
+    for t in &triangles[1..] {
+        lo = least(lo, least(t.a, least(t.b, t.c)));
+        hi = greatest(hi, greatest(t.a, greatest(t.b, t.c)));
+    }
+    Some((lo, hi))
+}
+
+fn world_aabb_xz(lo: V3, hi: V3, origin: V3, turn: Quat, scale: V3) -> (f32, f32, f32, f32) {
+    let xs = [lo.x, hi.x];
+    let ys = [lo.y, hi.y];
+    let zs = [lo.z, hi.z];
+    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY);
+    for x in xs {
+        for y in ys {
+            for z in zs {
+                let p = origin + turn.rotate(V3::new(x * scale.x, y * scale.y, z * scale.z));
+                min_x = min_x.min(p.x);
+                max_x = max_x.max(p.x);
+                min_z = min_z.min(p.z);
+                max_z = max_z.max(p.z);
+            }
+        }
+    }
+    (min_x, max_x, min_z, max_z)
+}
+
+/// One terrain heightmap tile stored as a compact 64x64 height grid for O(1)
+/// ground and camera queries without inserting millions of terrain triangles
+/// into the prop collision hash map.
+#[derive(Clone, Debug)]
+struct HeightTile {
+    min_x: f32,
+    max_x: f32,
+    min_z: f32,
+    max_z: f32,
+    origin: V3,
+    turn: Quat,
+    inv_turn: Quat,
+    scale: V3,
+    /// Row-major `j * 64 + i` heights in game units (`f32::NAN` when absent).
+    heights: Vec<f32>,
+}
+
+impl HeightTile {
+    fn from_placed(placed: &crate::terrain::PlacedTile) -> Option<Self> {
+        let (low, high) = placed.bounds()?;
+        let side = usize::from(fmt_swtor::hms::GRID_SIDE);
+        let mut heights = vec![f32::NAN; side * side];
+        for s in &placed.tile.samples {
+            let (i, j) = (usize::from(s.i), usize::from(s.j));
+            if i < side && j < side && s.height.is_finite() {
+                heights[j * side + i] = s.height;
+            }
+        }
+        Some(HeightTile {
+            min_x: low.x,
+            max_x: high.x,
+            min_z: low.z,
+            max_z: high.z,
+            origin: V3::from_array(placed.position),
+            turn: placed.turn,
+            inv_turn: placed.turn.inverse(),
+            scale: V3::from_array(placed.scale),
+            heights,
+        })
+    }
+
+    /// Samples world height and surface uprightness (`normal.y.abs()`) under
+    /// `(x, z)`, returning `None` outside this tile's populated cells.
+    fn sample(&self, p: V3) -> Option<(f32, f32)> {
+        if p.x < self.min_x || p.x > self.max_x || p.z < self.min_z || p.z > self.max_z {
+            return None;
+        }
+        if self.scale.x.abs() < 1e-6 || self.scale.z.abs() < 1e-6 {
+            return None;
+        }
+        let step_m = fmt_swtor::hms::SAMPLE_SPACING * GR2_TO_METRES;
+        let rel = self.inv_turn.rotate(p - self.origin);
+        let ux = rel.x / self.scale.x;
+        let uz = rel.z / self.scale.z;
+        let gi = ux / step_m;
+        let gj = uz / step_m;
+        let side = usize::from(fmt_swtor::hms::GRID_SIDE);
+        let max_coord = (side - 1) as f32;
+        if gi < 0.0 || gj < 0.0 || gi > max_coord || gj > max_coord {
+            return None;
+        }
+        let i0 = (gi.floor() as usize).min(side - 2);
+        let j0 = (gj.floor() as usize).min(side - 2);
+        let fi = (gi - i0 as f32).clamp(0.0, 1.0);
+        let fj = (gj - j0 as f32).clamp(0.0, 1.0);
+        let h00 = self.heights[j0 * side + i0];
+        let h10 = self.heights[j0 * side + (i0 + 1)];
+        let h01 = self.heights[(j0 + 1) * side + i0];
+        let h11 = self.heights[(j0 + 1) * side + (i0 + 1)];
+        let (h, dh_di, dh_dj) = if fi + fj <= 1.0 {
+            if !(h00.is_finite() && h10.is_finite() && h01.is_finite()) {
+                return None;
+            }
+            let dh_i = h10 - h00;
+            let dh_j = h01 - h00;
+            (h00 + fi * dh_i + fj * dh_j, dh_i, dh_j)
+        } else {
+            if !(h11.is_finite() && h10.is_finite() && h01.is_finite()) {
+                return None;
+            }
+            let dh_i = h11 - h01;
+            let dh_j = h11 - h10;
+            (
+                h11 + (1.0 - fi) * (h01 - h11) + (1.0 - fj) * (h10 - h11),
+                dh_i,
+                dh_j,
+            )
+        };
+        let local_m = V3::new(
+            ux * self.scale.x,
+            h * GR2_TO_METRES * self.scale.y,
+            uz * self.scale.z,
+        );
+        let world = self.origin + self.turn.rotate(local_m);
+        let dy_dx = (dh_di * GR2_TO_METRES * self.scale.y) / (step_m * self.scale.x);
+        let dy_dz = (dh_dj * GR2_TO_METRES * self.scale.y) / (step_m * self.scale.z);
+        let normal = self
+            .turn
+            .rotate(V3::new(-dy_dx, 1.0, -dy_dz))
+            .normalized()
+            .unwrap_or(V3::Y);
+        Some((world.y, normal.y.abs()))
+    }
+}
+
 /// Everything solid in an area: the triangles of every model placed in it,
-/// in world metres.
+/// plus any terrain heightmap tiles, in world metres.
 ///
 /// A grid of 2 m cells across the ground plane (x and z) lists the triangles
 /// whose bounds reach into each cell, so a query tests only the triangles
 /// near it. The Jedi Knight's ship has 141,774 triangles. Testing all of them
 /// for every query cost about 20 ms of processor time a frame, because the
 /// camera's boom alone asks about 40 times a check.
-#[derive(Clone, Debug, Default)]
-pub struct Collision {
+/// Lazily expanded world triangles for one placed model instance, indexed by a
+/// local 2-metre cell grid whenever the instance has more than 32 triangles so
+/// huge room shells (tens of thousands of triangles) are queried in O(1) per
+/// frame instead of linearly scanned.
+#[derive(Debug)]
+struct InstanceSolids {
     solids: Vec<Solid>,
     cells: HashMap<(i32, i32), Vec<u32>>,
 }
 
+impl InstanceSolids {
+    fn build(tris: &[Triangle], origin: V3, turn: Quat, scale: V3) -> Self {
+        let solids: Vec<Solid> = tris
+            .iter()
+            .filter_map(|t| Solid::new(t.placed(origin, turn, scale)))
+            .collect();
+        let mut cells: HashMap<(i32, i32), Vec<u32>> = HashMap::default();
+        if solids.len() > 32 {
+            for (i, s) in solids.iter().enumerate() {
+                let (x0, z0) = cell_of(s.min.x, s.min.z);
+                let (x1, z1) = cell_of(s.max.x, s.max.z);
+                for x in x0..=x1 {
+                    for z in z0..=z1 {
+                        cells.entry((x, z)).or_default().push(i as u32);
+                    }
+                }
+            }
+        }
+        InstanceSolids { solids, cells }
+    }
+
+    fn collect_near(&self, low: (f32, f32), high: (f32, f32), out: &mut Vec<Solid>) {
+        if self.cells.is_empty() {
+            for s in &self.solids {
+                if s.max.x >= low.0 && s.min.x <= high.0 && s.max.z >= low.1 && s.min.z <= high.1 {
+                    out.push(*s);
+                }
+            }
+            return;
+        }
+        let (x0, z0) = cell_of(low.0, low.1);
+        let (x1, z1) = cell_of(high.0, high.1);
+        let mut found: Vec<u32> = Vec::new();
+        for x in x0..=x1 {
+            for z in z0..=z1 {
+                if let Some(list) = self.cells.get(&(x, z)) {
+                    found.extend_from_slice(list);
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        for i in found {
+            let s = self.solids[i as usize];
+            if s.max.x >= low.0 && s.min.x <= high.0 && s.max.z >= low.1 && s.min.z <= high.1 {
+                out.push(s);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Collision {
+    solids: Vec<Solid>,
+    cells: HashMap<(i32, i32), Vec<u32>>,
+    models: Vec<Vec<Triangle>>,
+    instances: Vec<PlacedCollider>,
+    instance_cells: HashMap<(i32, i32), Vec<u32>>,
+    total_instance_tris: usize,
+    /// Lazily expanded world triangles (with per-instance 2 m cell grids for
+    /// large shells) keyed by `PlacedCollider` index.
+    cached_instances:
+        std::sync::Arc<std::sync::Mutex<HashMap<u32, std::sync::Arc<InstanceSolids>>>>,
+    terrain: Vec<HeightTile>,
+}
+
 impl Collision {
     pub fn is_empty(&self) -> bool {
-        self.solids.is_empty()
+        self.solids.is_empty() && self.instances.is_empty() && self.terrain.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.solids.len()
+        self.solids.len() + self.total_instance_tris
+    }
+
+    pub fn terrain_tile_count(&self) -> usize {
+        self.terrain.len()
+    }
+
+    /// Adds decoded `.hms` terrain tiles as O(1) heightfield colliders.
+    pub fn add_terrain_tiles(&mut self, tiles: &[crate::terrain::PlacedTile]) {
+        for tile in tiles {
+            if let Some(ht) = HeightTile::from_placed(tile) {
+                self.terrain.push(ht);
+            }
+        }
+    }
+
+    fn terrain_height_at(&self, p: V3) -> Option<(f32, f32)> {
+        let mut best: Option<(f32, f32)> = None;
+        for tile in &self.terrain {
+            if let Some((y, upright)) = tile.sample(p)
+                && best.is_none_or(|(by, _)| y > by)
+            {
+                best = Some((y, upright));
+            }
+        }
+        best
     }
 
     pub fn from_triangles(triangles: impl IntoIterator<Item = Triangle>) -> Self {
@@ -175,24 +437,67 @@ impl Collision {
     /// The triangles whose cells reach the box from `low` to `high` on the
     /// ground plane, each once, in the order they were added. That order
     /// keeps a query's answer the same as a test of every triangle.
-    fn near_box(&self, low: (f32, f32), high: (f32, f32)) -> Vec<&Solid> {
-        let (x0, z0) = cell_of(low.0, low.1);
-        let (x1, z1) = cell_of(high.0, high.1);
-        let mut found: Vec<u32> = Vec::new();
-        for x in x0..=x1 {
-            for z in z0..=z1 {
-                if let Some(list) = self.cells.get(&(x, z)) {
-                    found.extend_from_slice(list);
+    fn near_box(&self, low: (f32, f32), high: (f32, f32)) -> Vec<Solid> {
+        let mut out: Vec<Solid> = Vec::new();
+        if !self.solids.is_empty() {
+            let (x0, z0) = cell_of(low.0, low.1);
+            let (x1, z1) = cell_of(high.0, high.1);
+            let mut found: Vec<u32> = Vec::new();
+            for x in x0..=x1 {
+                for z in z0..=z1 {
+                    if let Some(list) = self.cells.get(&(x, z)) {
+                        found.extend_from_slice(list);
+                    }
                 }
             }
+            found.sort_unstable();
+            found.dedup();
+            out.extend(found.iter().map(|&i| self.solids[i as usize]));
         }
-        found.sort_unstable();
-        found.dedup();
-        found.iter().map(|&i| &self.solids[i as usize]).collect()
+        if !self.instances.is_empty() {
+            let (x0, z0) = instance_cell_of(low.0, low.1);
+            let (x1, z1) = instance_cell_of(high.0, high.1);
+            let mut inst_ids: Vec<u32> = Vec::new();
+            for x in x0..=x1 {
+                for z in z0..=z1 {
+                    if let Some(list) = self.instance_cells.get(&(x, z)) {
+                        inst_ids.extend_from_slice(list);
+                    }
+                }
+            }
+            inst_ids.sort_unstable();
+            inst_ids.dedup();
+            for id in inst_ids {
+                let inst = &self.instances[id as usize];
+                if !inst.overlaps_xz(low, high) {
+                    continue;
+                }
+                let solids = self.instance_solids(id);
+                solids.collect_near(low, high, &mut out);
+            }
+        }
+        out
+    }
+
+    fn instance_solids(&self, id: u32) -> std::sync::Arc<InstanceSolids> {
+        if let Some(hit) = self.cached_instances.lock().unwrap().get(&id).cloned() {
+            return hit;
+        }
+        let inst = &self.instances[id as usize];
+        let tris = &self.models[inst.model_idx as usize];
+        let built = InstanceSolids::build(tris, inst.origin, inst.turn, inst.scale);
+        let arc = std::sync::Arc::new(built);
+        let mut cache = self.cached_instances.lock().unwrap();
+        // Bound the lazy cache to keep memory modest during long exploration.
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(id, arc.clone());
+        arc
     }
 
     /// The triangles near a circle of `radius` round `p` on the ground plane.
-    fn near(&self, p: V3, radius: f32) -> Vec<&Solid> {
+    fn near(&self, p: V3, radius: f32) -> Vec<Solid> {
         self.near_box((p.x - radius, p.z - radius), (p.x + radius, p.z + radius))
     }
 
@@ -259,24 +564,50 @@ impl Collision {
             }
             slots.into_iter().map(|t| t.expect("triangles")).collect()
         };
-        let total_tris: usize = placed
-            .iter()
-            .map(|p| model_tris[index_of[&Rc::as_ptr(&p.model)]].len())
-            .sum();
-        let mut out = Collision {
-            solids: Vec::with_capacity(total_tris),
-            cells: HashMap::default(),
-        };
+        let model_bounds: Vec<Option<(V3, V3)>> =
+            model_tris.iter().map(|t| local_bounds(t)).collect();
+        let mut instances = Vec::with_capacity(placed.len());
+        let mut instance_cells: HashMap<(i32, i32), Vec<u32>> = HashMap::default();
+        let mut total_instance_tris = 0usize;
         for p in placed {
-            let triangles = &model_tris[index_of[&Rc::as_ptr(&p.model)]];
-            out.add_placed(
-                triangles.as_slice(),
-                V3::from_array(p.position),
-                placement_turn(p.rotation),
-                V3::from_array(p.scale),
-            );
+            let model_idx = index_of[&Rc::as_ptr(&p.model)];
+            let Some((lo, hi)) = model_bounds[model_idx] else {
+                continue;
+            };
+            let origin = V3::from_array(p.position);
+            let turn = placement_turn(p.rotation);
+            let scale = V3::from_array(p.scale);
+            let (min_x, max_x, min_z, max_z) = world_aabb_xz(lo, hi, origin, turn, scale);
+            let id = instances.len() as u32;
+            let (cx0, cz0) = instance_cell_of(min_x, min_z);
+            let (cx1, cz1) = instance_cell_of(max_x, max_z);
+            for cx in cx0..=cx1 {
+                for cz in cz0..=cz1 {
+                    instance_cells.entry((cx, cz)).or_default().push(id);
+                }
+            }
+            total_instance_tris += model_tris[model_idx].len();
+            instances.push(PlacedCollider {
+                min_x,
+                max_x,
+                min_z,
+                max_z,
+                model_idx: model_idx as u32,
+                origin,
+                turn,
+                scale,
+            });
         }
-        out
+        Collision {
+            solids: Vec::new(),
+            cells: HashMap::default(),
+            models: model_tris,
+            instances,
+            instance_cells,
+            total_instance_tris,
+            cached_instances: Default::default(),
+            terrain: Vec::new(),
+        }
     }
 
     /// One tick for a standing capsule. `horizontal` is the step the body
@@ -286,7 +617,7 @@ impl Collision {
         let dt = dt.clamp(0.0, 0.1);
         motion.feet.x += horizontal.x;
         motion.feet.z += horizontal.z;
-        if self.solids.is_empty() {
+        if self.is_empty() {
             motion.grounded = false;
             return;
         }
@@ -328,7 +659,11 @@ impl Collision {
         );
         let mut t = 0.0;
         while t <= wanted {
-            if blocked(&nearby, focus + back * t, radius) {
+            let probe = focus + back * t;
+            let hit_terrain = self
+                .terrain_height_at(probe)
+                .is_some_and(|(y, _)| probe.y < y + radius);
+            if hit_terrain || blocked(&nearby, probe, radius) {
                 free = (t - stride).max(0.0);
                 break;
             }
@@ -561,6 +896,13 @@ impl Collision {
                 best = Some(y);
             }
         }
+        if let Some((y, upright)) = self.terrain_height_at(feet)
+            && upright >= body.stand
+            && y <= feet.y + body.step + LIP
+            && best.is_none_or(|b| y > b)
+        {
+            best = Some(y);
+        }
         best
     }
 
@@ -625,7 +967,7 @@ fn cell_of(x: f32, z: f32) -> (i32, i32) {
 }
 
 /// Whether a sphere of `radius` at `p` touches any of `solids`.
-fn blocked(solids: &[&Solid], p: V3, radius: f32) -> bool {
+fn blocked(solids: &[Solid], p: V3, radius: f32) -> bool {
     solids
         .iter()
         .any(|s| s.near(p, radius) && (s.tri.closest(p) - p).length() < radius)
@@ -1218,5 +1560,50 @@ mod tests {
             .find_path(&body, V3::new(0.0, 0.0, -4.0), V3::new(0.0, 3.0, 10.0), 1000)
             .expect("path up ramp");
         assert!(path.last().unwrap().y >= 2.5, "should reach upper deck: {path:?}");
+    }
+
+    #[test]
+    fn capsule_lands_and_walks_on_heightfield_terrain_tile() {
+        use fmt_swtor::hms::{Sample, Tile};
+        let mut samples = Vec::new();
+        // Flat 4x4 grid at height 0.5 game units (5.0 metres).
+        for j in 0..4u16 {
+            for i in 0..4u16 {
+                samples.push(Sample {
+                    i,
+                    j,
+                    height: 0.5,
+                    tangent: [1.0, 0.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                });
+            }
+        }
+        let placed = crate::terrain::PlacedTile {
+            room: "outdoor".into(),
+            instance: 1,
+            asset: r"\engine\heightmap.hms".into(),
+            position: [0.0, 0.0, 0.0],
+            turn: Quat::IDENTITY,
+            scale: [1.0, 1.0, 1.0],
+            tile: Tile {
+                samples,
+                triangles: vec![],
+                lod_triangles: vec![],
+                layers: 1,
+                lowest: 0.5,
+                unknown: 0,
+            },
+        };
+        let mut world = Collision::default();
+        world.add_terrain_tiles(&[placed]);
+        assert!(!world.is_empty());
+        assert_eq!(world.terrain_tile_count(), 1);
+        let mut m = Motion {
+            feet: V3::new(3.0, 8.0, 3.0),
+            ..Motion::default()
+        };
+        walk(&world, &mut m, V3::ZERO, 120);
+        assert!(m.grounded, "landed on terrain: {m:?}");
+        assert!((m.feet.y - 5.0).abs() < 0.02, "at terrain height: {m:?}");
     }
 }

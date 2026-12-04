@@ -208,12 +208,32 @@ pub struct OutfitPart {
 
 /// One mesh of a slot before its material is chosen: the Bevy mesh, its
 /// skin, and the model's material group its faces belong to.
+#[derive(Clone)]
 pub struct PieceMesh {
     pub mesh: Handle<Mesh>,
     /// `None` for a piece no vertex of which is weighted. It is drawn as the
     /// file has it, on the joint its slot names.
     pub skin: Option<viewer::model::Skin>,
     pub group: Option<u32>,
+}
+
+/// Shared cache of skinned non-cloth character part meshes, keyed by
+/// `(animation_folder, lowercase_mesh_path)`, so NPCs wearing the same
+/// armour or head reuse the same GPU mesh handle instead of re-reading and
+/// re-skinning the `.gr2` file for every spawner.
+#[derive(Default)]
+pub struct OutfitMeshCache {
+    pieces: std::collections::HashMap<(String, String), Vec<PieceMesh>>,
+}
+
+impl OutfitMeshCache {
+    pub fn len(&self) -> usize {
+        self.pieces.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
 }
 
 /// One mesh of a slot, ready to draw.
@@ -363,6 +383,28 @@ pub fn outfit_assets(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) -> OutfitAssets {
+    let mut cache = OutfitMeshCache::default();
+    outfit_assets_cached(
+        install, outfit, set, skin, dyes, face, library, &mut cache, meshes, materials, images,
+    )
+}
+
+/// Same as [`outfit_assets`], reusing skinned non-cloth part meshes across
+/// NPCs via `mesh_cache`.
+#[allow(clippy::too_many_arguments)]
+pub fn outfit_assets_cached(
+    install: &tor_vfs::Install,
+    outfit: &viewer::appearance::Outfit,
+    set: &AnimationSet,
+    skin: Option<[u8; 3]>,
+    dyes: &std::collections::HashMap<String, viewer::materials::Dye>,
+    face: &viewer::materials::FaceLayers,
+    library: &mut viewer::materials::Library,
+    mesh_cache: &mut OutfitMeshCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> OutfitAssets {
     let read = |path: &str| -> Result<Vec<u8>, String> {
         install
             .read(path)
@@ -388,37 +430,52 @@ pub fn outfit_assets(
         let mut shapes = if part.mesh.is_empty() {
             vec![]
         } else {
-            let model = match read(&part.mesh)
-                .and_then(|bytes| fmt_swtor::gr2::read(&bytes).map_err(|e| e.to_string()))
-            {
-                Ok(model) => model,
-                Err(e) => {
-                    assets.notes.push(format!("{}: {e}", part.slot));
-                    continue;
+            let cache_key = (set.folder.clone(), part.mesh.to_ascii_lowercase());
+            if let Some(cached) = mesh_cache.pieces.get(&cache_key) {
+                cached.clone()
+            } else {
+                let model = match read(&part.mesh)
+                    .and_then(|bytes| fmt_swtor::gr2::read(&bytes).map_err(|e| e.to_string()))
+                {
+                    Ok(model) => model,
+                    Err(e) => {
+                        assets.notes.push(format!("{}: {e}", part.slot));
+                        continue;
+                    }
+                };
+                let is_cloth = model.kind == fmt_swtor::gr2::Kind::Cloth;
+                take_cloth(
+                    &model,
+                    &part.mesh,
+                    &read,
+                    &set.skeleton,
+                    &mut cloth_at,
+                    &mut assets.cloth_rests,
+                    &mut assets.cloth,
+                    &mut assets.notes,
+                );
+                let at = std::time::Instant::now();
+                let pieces = skinned_pieces(&model, set, meshes, &cloth_at);
+                mesh_ms += at.elapsed().as_secs_f64() * 1000.0;
+                if !is_cloth {
+                    mesh_cache.pieces.insert(cache_key, pieces.clone());
                 }
-            };
-            take_cloth(
-                &model,
-                &part.mesh,
-                &read,
-                &set.skeleton,
-                &mut cloth_at,
-                &mut assets.cloth_rests,
-                &mut assets.cloth,
-                &mut assets.notes,
-            );
-            let at = std::time::Instant::now();
-            let pieces = skinned_pieces(&model, set, meshes, &cloth_at);
-            mesh_ms += at.elapsed().as_secs_f64() * 1000.0;
-            pieces
+                pieces
+            }
         };
         for attachment in &part.attachments {
+            let cache_key = (set.folder.clone(), attachment.to_ascii_lowercase());
+            if let Some(cached) = mesh_cache.pieces.get(&cache_key) {
+                shapes.extend(cached.clone());
+                continue;
+            }
             let Ok(bytes) = read(attachment) else {
                 continue;
             };
             let Ok(model) = fmt_swtor::gr2::read(&bytes) else {
                 continue;
             };
+            let is_cloth = model.kind == fmt_swtor::gr2::Kind::Cloth;
             take_cloth(
                 &model,
                 attachment,
@@ -429,7 +486,11 @@ pub fn outfit_assets(
                 &mut assets.cloth,
                 &mut assets.notes,
             );
-            shapes.extend(skinned_pieces(&model, set, meshes, &cloth_at));
+            let pieces = skinned_pieces(&model, set, meshes, &cloth_at);
+            if !is_cloth {
+                mesh_cache.pieces.insert(cache_key, pieces.clone());
+            }
+            shapes.extend(pieces);
         }
         if shapes.is_empty() {
             assets.notes.push(format!(
@@ -1133,6 +1194,46 @@ pub fn dress_area_npc(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) -> bool {
+    let mut mesh_cache = OutfitMeshCache::default();
+    dress_area_npc_cached(
+        commands,
+        game,
+        install,
+        catalog,
+        spawner,
+        read,
+        sets,
+        clip_names,
+        placed,
+        aliases,
+        library,
+        &mut mesh_cache,
+        meshes,
+        materials,
+        images,
+    )
+}
+
+/// Same as [`dress_area_npc`], reusing skinned part meshes across NPCs via
+/// `mesh_cache`.
+#[allow(clippy::too_many_arguments)]
+pub fn dress_area_npc_cached(
+    commands: &mut Commands,
+    game: &mut Game,
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    spawner: &viewer::model::Spawner,
+    read: Option<&AreaLook>,
+    sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: &mut Option<String>,
+    placed: &mut Vec<(String, Vec3, String)>,
+    aliases: &mut std::collections::HashMap<String, String>,
+    library: &mut viewer::materials::Library,
+    mesh_cache: &mut OutfitMeshCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> bool {
     // `OPENHERO_LOOK_TIMING=1` names what one look costs, split into reading
     // its record, building its meshes and materials, and spawning it.
     let timing = std::env::var("OPENHERO_LOOK_TIMING").is_ok();
@@ -1199,8 +1300,8 @@ pub fn dress_area_npc(
         return false;
     };
     let built_at = std::time::Instant::now();
-    let mut assets = outfit_assets(
-        install, outfit, &set, skin, dyes, face, library, meshes, materials, images,
+    let mut assets = outfit_assets_cached(
+        install, outfit, &set, skin, dyes, face, library, mesh_cache, meshes, materials, images,
     );
     let build_ms = built_at.elapsed().as_secs_f64() * 1000.0;
     let weapons =
@@ -2892,6 +2993,29 @@ type PosedBody = (
 /// Pose every skinned piece of a look at the clip clock's own time. The bones
 /// are worked out once a frame and shared, because every piece of a body
 /// hangs from the same skeleton.
+/// Default maximum distance in metres from the player at which non-speaking
+/// NPCs continue posing their skeleton every frame. `OPENHERO_NPC_ANIM_DISTANCE=0`
+/// or `off` disables animation distance culling.
+pub const DEFAULT_NPC_ANIM_DISTANCE: f32 = 80.0;
+
+fn npc_anim_distance_sq() -> Option<f32> {
+    let dist = match std::env::var("OPENHERO_NPC_ANIM_DISTANCE")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        None | Some("") => DEFAULT_NPC_ANIM_DISTANCE,
+        Some(v) if v.eq_ignore_ascii_case("off") => 0.0,
+        Some(v) => v
+            .parse::<f32>()
+            .ok()
+            .filter(|d| d.is_finite())
+            .map(|d| d.max(0.0))
+            .unwrap_or(DEFAULT_NPC_ANIM_DISTANCE),
+    };
+    (dist > 0.0).then_some(dist * dist)
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn animate_skinned_bodies(
     time: Res<Time>,
@@ -2953,6 +3077,8 @@ pub fn animate_skinned_bodies(
         Some(face.line.keys_at(clock.face))
     });
     let speaker = face.as_deref().and_then(|face| face.body);
+    let player_pos = player_entity.and_then(|e| actor_positions.get(&e).copied());
+    let anim_dist_sq = npc_anim_distance_sq();
     // Each body type's skeleton is posed once a frame, and once more for the
     // body that speaks; every body of that type shares the pose.
     let mut posed: Vec<PosedBody> = Vec::new();
@@ -2963,6 +3089,17 @@ pub fn animate_skinned_bodies(
         }
         let player = sim.is_some_and(|body| body.0 == PLAYER);
         let in_cutscene = game.talk.is_some();
+        // Skip per-frame skeleton posing for distant idle NPCs outside cutscenes
+        // so large hubs with hundreds of NPCs do not burn CPU off in other rooms.
+        if !player
+            && !in_cutscene
+            && sim.is_none()
+            && speaker != Some(entity)
+            && let (Some(origin), Some(limit_sq)) = (player_pos, anim_dist_sq)
+            && transform.translation.distance_squared(origin) > limit_sq
+        {
+            continue;
+        }
         let foe_moving = sim
             .and_then(|b| walk.foes.get(&b.0))
             .is_some_and(|fw| fw.moving);

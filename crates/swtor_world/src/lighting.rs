@@ -39,20 +39,51 @@ pub struct Profile {
 impl Profile {
     /// One profile from its name and its setting blob. A blob that does not
     /// open with the tilde marker is not one.
+    ///
+    /// Keys and values are length-prefixed (`len|bytes|`), so a value that
+    /// contains a pipe character (such as a two-colour `static_fog_colors`
+    /// gradient `#near|#far`) must be sliced by its declared byte length rather
+    /// than split on `|`.
     pub fn read(name: &str, blob: &str) -> Option<Profile> {
-        let rest = blob.trim().strip_prefix('~')?;
-        let mut tokens = rest.split('|');
-        tokens.next()?; // the marker's own two numbers
-        tokens.next()?;
+        let mut s = blob.trim().strip_prefix('~')?;
+        // Skip the marker's own two numbers (`0|<field_count>|`).
+        s = s.split_once('|')?.1;
+        s = s.split_once('|')?.1;
         let mut values = BTreeMap::new();
-        while let (Some(key_len), Some(key), Some(value_len), Some(value)) =
-            (tokens.next(), tokens.next(), tokens.next(), tokens.next())
-        {
-            if key_len.is_empty() || key.is_empty() {
+        while !s.is_empty() {
+            let Some((klen_str, rest)) = s.split_once('|') else {
+                break;
+            };
+            if klen_str.trim().parse::<usize>().is_err() {
                 break;
             }
-            let _ = value_len;
+            let Some((key, after_key)) = rest.split_once('|') else {
+                break;
+            };
+            if key.is_empty() {
+                break;
+            }
+            let Some((vlen_str, rest)) = after_key.split_once('|') else {
+                break;
+            };
+            let Ok(vlen) = vlen_str.trim().parse::<usize>() else {
+                break;
+            };
+            let (value, next) = if rest.is_char_boundary(vlen)
+                && rest.len() >= vlen
+                && (rest.len() == vlen || rest.as_bytes()[vlen] == b'|')
+            {
+                (
+                    &rest[..vlen],
+                    rest[vlen..].strip_prefix('|').unwrap_or(""),
+                )
+            } else if let Some((v, tail)) = rest.split_once('|') {
+                (v, tail)
+            } else {
+                (rest, "")
+            };
             values.insert(key.to_string(), value.to_string());
+            s = next;
         }
         if values.is_empty() {
             None
@@ -83,14 +114,27 @@ impl Profile {
         }
     }
 
-    /// One setting as a colour, written `#r,g,b,a` or `#r,g,b`. The alpha is
-    /// dropped, because a light's colour is its red, green and blue.
+    /// One setting as a colour, written `#r,g,b,a` or `#r,g,b`. When a setting
+    /// stores a two-colour gradient `#near|#far` (as `static_fog_colors` does),
+    /// this returns the first colour; use [`Self::last_colour`] for the far
+    /// colour.
     pub fn colour(&self, key: &str) -> Option<[f32; 3]> {
-        let body = self.text(key)?.trim().strip_prefix('#')?;
-        let mut parts = body.split(',');
-        let mut channel = || parts.next()?.trim().parse::<f32>().ok();
-        Some([channel()?, channel()?, channel()?])
+        let raw = self.text(key)?.split('|').next()?;
+        parse_colour(raw)
     }
+
+    /// The last colour in a single or pipe-separated gradient (`#near|#far`).
+    pub fn last_colour(&self, key: &str) -> Option<[f32; 3]> {
+        let raw = self.text(key)?.rsplit('|').next()?;
+        parse_colour(raw)
+    }
+}
+
+fn parse_colour(raw: &str) -> Option<[f32; 3]> {
+    let body = raw.trim().strip_prefix('#')?;
+    let mut parts = body.split(',');
+    let mut channel = || parts.next()?.trim().parse::<f32>().ok();
+    Some([channel()?, channel()?, channel()?])
 }
 
 /// Every room profile an `area.dat` holds, in file order.
@@ -250,7 +294,20 @@ impl Lighting {
             fog_start: profile.number("static_fog_start").unwrap_or(10.0),
             fog_ramp: profile.number("static_fog_ramp").unwrap_or(30.0),
             fog_max: profile.number("static_fog_max").unwrap_or(0.0),
-            fog_colour: profile.colour("static_fog_colors").unwrap_or([1.0; 3]),
+            // Outdoor areas store a near|far fog gradient in `static_fog_colors`
+            // and a sky-matched horizon fog in `static_fog_color_sky`. Using the
+            // far/sky colour avoids tinting distant mountains with indoor or
+            // near-plane shadow fog.
+            fog_colour: if profile.flag("is_outdoor").unwrap_or(false) {
+                profile
+                    .last_colour("static_fog_colors")
+                    .or_else(|| profile.colour("static_fog_color_sky"))
+                    .unwrap_or([0.55, 0.78, 0.95])
+            } else {
+                profile
+                    .last_colour("static_fog_colors")
+                    .unwrap_or([1.0; 3])
+            },
             bloom_intensity: profile.number("bloom_intensity").unwrap_or(1.0),
             emissive_bloom: profile.number("emissive_bloom_intensity").unwrap_or(1.0),
             specular_bloom: profile.number("specular_bloom_intensity").unwrap_or(1.0),
@@ -531,11 +588,17 @@ impl RoomZone {
     }
 }
 
+fn is_backdrop_room(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("sky") || lower == "space"
+}
+
 /// Builds room zones from an already-parsed area without re-reading `.dat` files.
 pub fn room_zones_from(parsed: &crate::areas::ParsedArea) -> Result<Vec<RoomZone>, String> {
     let profiles = profiles_of(&parsed.area_bytes)?;
     let mapped = rooms_to_profiles(&profiles, &parsed.area.rooms);
     let mut zones = Vec::new();
+    let mut backdrop_zones = Vec::new();
     for ((room, instances), slot) in parsed.rooms.iter().zip(&mapped) {
         let Some(profile) = slot.and_then(|slot| profiles.get(slot)) else {
             continue;
@@ -546,12 +609,53 @@ pub fn room_zones_from(parsed: &crate::areas::ParsedArea) -> Result<Vec<RoomZone
         let Some((min, max)) = props_box(instances) else {
             continue;
         };
-        zones.push(RoomZone {
+        let zone = RoomZone {
             room: room.clone(),
             min: min.map(|v| v * GR2_TO_METRES),
             max: max.map(|v| v * GR2_TO_METRES),
             lighting: Lighting::of(profile),
-        });
+        };
+        if is_backdrop_room(room) {
+            backdrop_zones.push(zone);
+        } else {
+            zones.push(zone);
+        }
+    }
+    if zones.is_empty() {
+        return Ok(backdrop_zones);
+    }
+    // Outdoor planets (such as Tython) store their planet-wide daylight
+    // profile (`is_outdoor = true`, typically named `Area`) without a matching
+    // room name. Add it as an area-wide outdoor fallback zone so stepping
+    // outside any interior room transitions to real outdoor daylight instead
+    // of staying on the nearest interior room's profile.
+    if let Some(outdoor_profile) = profiles
+        .iter()
+        .find(|p| p.flag("is_outdoor").unwrap_or(false))
+    {
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for (room, instances) in &parsed.rooms {
+            if is_backdrop_room(room) {
+                continue;
+            }
+            if let Some(Ok(instances)) = instances
+                && let Some((lo, hi)) = props_box(instances)
+            {
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(lo[axis] * GR2_TO_METRES);
+                    max[axis] = max[axis].max(hi[axis] * GR2_TO_METRES);
+                }
+            }
+        }
+        if min[0].is_finite() {
+            zones.push(RoomZone {
+                room: outdoor_profile.name.clone(),
+                min,
+                max,
+                lighting: Lighting::of(outdoor_profile),
+            });
+        }
     }
     Ok(zones)
 }
@@ -571,7 +675,12 @@ pub fn room_zones(install: &Install, area_id: &str) -> Result<Vec<RoomZone>, Str
 /// order matters on a ship: the exterior room's props box encloses the whole
 /// hull, so it is as near as the room the player stands in, and only the
 /// indoor-first rule keeps an interior from being lit by the space outside it.
-pub fn zone_at(zones: &[RoomZone], point: [f32; 3]) -> Option<usize> {
+/// Same as [`zone_at`], taking any iterator of zone references so callers
+/// with wrapper structs do not clone every zone on every frame.
+pub fn zone_at_iter<'a>(
+    zones: impl IntoIterator<Item = &'a RoomZone>,
+    point: [f32; 3],
+) -> Option<usize> {
     let rank = |zone: &RoomZone| {
         (
             (zone.distance(point) * 20.0).round() as i32,
@@ -580,10 +689,14 @@ pub fn zone_at(zones: &[RoomZone], point: [f32; 3]) -> Option<usize> {
         )
     };
     zones
-        .iter()
+        .into_iter()
         .enumerate()
         .min_by_key(|(_, zone)| rank(zone))
         .map(|(index, _)| index)
+}
+
+pub fn zone_at(zones: &[RoomZone], point: [f32; 3]) -> Option<usize> {
+    zone_at_iter(zones.iter(), point)
 }
 
 /// Computes a skyscene room's camera anchor from an already-parsed area.
@@ -658,37 +771,25 @@ pub fn of_area_from(
     if profiles.is_empty() {
         return Err("its area.dat carries no room lighting profile".into());
     }
-    let chosen = named
-        .and_then(|name| self::named(&profiles, name))
-        .or_else(|| {
-            let point = override_arrival.or_else(|| {
-                parsed
-                    .area
-                    .arrival()
-                    .and_then(|path| path.points.first())
-                    .map(|path| path.position)
-            });
-            let mapped = rooms_to_profiles(&profiles, &parsed.area.rooms);
-            let mut best: Option<(f32, &Profile)> = None;
-            for ((_, instances), slot) in parsed.rooms.iter().zip(&mapped) {
-                let Some(profile) = slot.and_then(|slot| profiles.get(slot)) else {
-                    continue;
-                };
-                let Some(Ok(instances)) = instances else {
-                    continue;
-                };
-                let Some(bounds) = props_box(instances) else {
-                    continue;
-                };
-                let distance = point.map_or(0.0, |point| distance_to(point, bounds));
-                if best.is_none_or(|(best, _)| distance < best) {
-                    best = Some((distance, profile));
-                }
-            }
-            best.map(|(_, profile)| profile)
-        })
-        .unwrap_or(&profiles[0]);
-    Ok(Lighting::of(chosen))
+    if let Some(name) = named
+        && let Some(profile) = self::named(&profiles, name)
+    {
+        return Ok(Lighting::of(profile));
+    }
+    let point = override_arrival.or_else(|| {
+        parsed
+            .area
+            .arrival()
+            .and_then(|path| path.points.first())
+            .map(|path| path.position)
+    });
+    if let Some(p) = point
+        && let Ok(zones) = room_zones_from(parsed)
+        && let Some(idx) = zone_at(&zones, p.map(|v| v * GR2_TO_METRES))
+    {
+        return Ok(zones[idx].lighting.clone());
+    }
+    Ok(Lighting::of(&profiles[0]))
 }
 
 pub fn of_area(install: &Install, area_id: &str, named: Option<&str>) -> Result<Lighting, String> {

@@ -144,13 +144,16 @@ impl Sample {
 }
 
 /// A decoded tile: its height samples, the closest level of detail's
-/// triangles, and what the header said.
+/// triangles, optional coarser LOD triangles (levels 1..3), and what the
+/// header said.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tile {
     pub samples: Vec<Sample>,
-    /// Triangles into `samples`, as the file orders them. Which way they
-    /// wind is not checked yet.
+    /// Triangles into `samples` for the closest level of detail (LOD 0).
     pub triangles: Vec<[u16; 3]>,
+    /// Triangles for coarser levels of detail (LOD 1, 2, 3) when present in
+    /// the tile's strip boundaries.
+    pub lod_triangles: Vec<Vec<[u16; 3]>>,
     /// Texture layers the closest level of detail draws.
     pub layers: usize,
     /// The header's f32, the lowest height it claims.
@@ -206,27 +209,39 @@ pub fn read(blob: &[u8]) -> Result<Tile, Error> {
 
     let bounds = strip_bounds(&stream, header.at, index_count);
     let layers = ((bounds.len().saturating_sub(1)) / 4).max(1);
-    let mut seen = BTreeSet::new();
-    let mut triangles = Vec::new();
-    for pair in bounds.windows(2).take(layers) {
-        let (start, end) = (pair[0], pair[1].min(indices.len()));
-        let mut k = start;
-        while k + 2 < end {
-            let triangle = [indices[k], indices[k + 1], indices[k + 2]];
-            if triangle.iter().all(|&v| usize::from(v) < samples.len()) {
-                let mut key = triangle;
-                key.sort_unstable();
-                if seen.insert(key) {
-                    triangles.push(triangle);
+    let extract_lod = |lod: usize| -> Vec<[u16; 3]> {
+        let mut seen = BTreeSet::new();
+        let mut tris = Vec::new();
+        for pair in bounds.windows(2).skip(lod * layers).take(layers) {
+            let (start, end) = (pair[0], pair[1].min(indices.len()));
+            let mut k = start;
+            while k + 2 < end {
+                let triangle = [indices[k], indices[k + 1], indices[k + 2]];
+                if triangle.iter().all(|&v| usize::from(v) < samples.len()) {
+                    let mut key = triangle;
+                    key.sort_unstable();
+                    if seen.insert(key) {
+                        tris.push(triangle);
+                    }
                 }
+                k += 3;
             }
-            k += 3;
+        }
+        tris
+    };
+    let triangles = extract_lod(0);
+    let mut lod_triangles = Vec::new();
+    for lod in 1..4 {
+        let tris = extract_lod(lod);
+        if !tris.is_empty() {
+            lod_triangles.push(tris);
         }
     }
 
     Ok(Tile {
         samples,
         triangles,
+        lod_triangles,
         layers,
         lowest: header.lowest,
         unknown: header.unknown,

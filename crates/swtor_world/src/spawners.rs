@@ -28,6 +28,7 @@ pub struct EncounterSlot {
 /// with its parents', in the same convention as [`placement_turn`].
 /// `fqn` is the record the room names, or the encounter record when
 /// `encounter` is set.
+#[derive(Clone, Debug)]
 pub struct Spawner {
     pub name: String,
     pub path: String,
