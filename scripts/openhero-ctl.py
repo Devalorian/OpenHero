@@ -87,6 +87,9 @@ def main() -> int:
     p_shot = sub.add_parser("screenshot")
     p_shot.add_argument("path")
 
+    p_spawn = sub.add_parser("spawn-enemy")
+    p_spawn.add_argument("query", nargs="?", default="")
+
     p_raw = sub.add_parser("raw")
     p_raw.add_argument("json_str")
 
@@ -141,6 +144,8 @@ def main() -> int:
         payload = {"cmd": "wait", "until": args.until, "timeout_ms": args.timeout_ms}
     elif args.cmd == "screenshot":
         payload = {"cmd": "screenshot", "path": args.path}
+    elif args.cmd == "spawn-enemy":
+        payload = {"cmd": "spawn_enemy", "query": args.query}
     else:
         payload = {"cmd": args.cmd}
 

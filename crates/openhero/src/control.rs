@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use viewer::Stage;
 use viewer_hud::TalkScene as _;
 
-use crate::{AreaLoad, Game, Picking, QuestIndex, Walk, act, name_of};
+use crate::{AreaLoad, Game, Picking, QuestIndex, Walk, act, name_of, spawner};
 
 /// Resolve the control socket path from `--control-socket <path>` or
 /// `OPENHERO_CONTROL_SOCKET`.
@@ -458,6 +458,7 @@ fn poll_control(
     walk: Res<Walk>,
     area: Option<Res<viewer::AreaPlay>>,
     quest_index: Option<Res<QuestIndex>>,
+    enemy_list: Option<Res<spawner::EnemyList>>,
     area_load: Option<Res<AreaLoad>>,
     picking: Option<Res<Picking>>,
     mut exit: MessageWriter<AppExit>,
@@ -512,12 +513,14 @@ fn poll_control(
                     game.movement = (0.0, 0.0);
                     finished = true;
                 } else {
-                    // Forward movement (`movement = (0, 1)`) advances along
-                    // `(-yaw.sin(), 0, -yaw.cos())` in Bevy world space.
-                    let yaw = (-dx).atan2(-dz);
-                    game.rig.yaw = yaw;
-                    game.facing = yaw;
-                    game.movement = (0.0, 1.0);
+                    // `game.movement` is in sim horizontal space (+x = Bevy +x,
+                    // +y = Bevy -z), so steer directly toward `(target_x, target_z)`.
+                    let mx = dx / dist;
+                    let my = -dz / dist;
+                    let facing = mx.atan2(my);
+                    game.facing = facing;
+                    game.rig.yaw = -facing;
+                    game.movement = (mx, my);
                 }
             }
             ActiveTask::Wait {
@@ -853,6 +856,39 @@ fn poll_control(
                     deadline: Instant::now() + Duration::from_secs(5),
                     reply: req.reply,
                 });
+            }
+            "spawn_enemy" => {
+                let query = req
+                    .payload
+                    .get("record")
+                    .or_else(|| req.payload.get("query"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let picked = if !query.is_empty() && query.starts_with("npc.") {
+                    Some(query.to_string())
+                } else if let Some(list) = enemy_list.as_deref() {
+                    if query.is_empty() {
+                        list.records.first().cloned()
+                    } else {
+                        let q = query.to_ascii_lowercase();
+                        list.records
+                            .iter()
+                            .find(|r| r.to_ascii_lowercase().contains(&q))
+                            .cloned()
+                    }
+                } else {
+                    None
+                };
+                if let Some(record) = picked {
+                    commands.insert_resource(spawner::SpawnRequest(record.clone()));
+                    let _ = req.reply.send(json!({ "ok": true, "record": record }));
+                } else {
+                    let _ = req.reply.send(json!({
+                        "ok": false,
+                        "error": format!("no matching enemy record for '{query}'"),
+                    }));
+                }
             }
             "quit" => {
                 let _ = req.reply.send(json!({ "ok": true }));
