@@ -89,6 +89,75 @@ impl Environment {
                 .map(|v| v.map(|n| n.to_string())),
         })
     }
+
+    /// `EnvBlendParams1` parsed as four floats.
+    pub fn params1_f32(&self) -> Option<[f32; 4]> {
+        parse_four_f32(self.params1.as_ref()?)
+    }
+
+    /// `EnvBlendParams2` parsed as four floats.
+    pub fn params2_f32(&self) -> Option<[f32; 4]> {
+        parse_four_f32(self.params2.as_ref()?)
+    }
+
+    /// Archive path to the blend diffuse `.dds` beside `blend_diffuse` (`.tex`).
+    pub fn blend_diffuse_dds(&self) -> Option<String> {
+        self.blend_diffuse.as_deref().map(tex_to_dds)
+    }
+
+    /// Archive path to the blend normal `.dds` beside `blend_normal` (`.tex`).
+    pub fn blend_normal_dds(&self) -> Option<String> {
+        self.blend_normal.as_deref().map(tex_to_dds)
+    }
+}
+
+fn parse_four_f32(raw: &[String; 4]) -> Option<[f32; 4]> {
+    Some([
+        raw[0].parse().ok()?,
+        raw[1].parse().ok()?,
+        raw[2].parse().ok()?,
+        raw[3].parse().ok()?,
+    ])
+}
+
+fn tex_to_dds(path: &str) -> String {
+    if let Some(stem) = path.strip_suffix(".tex") {
+        format!("{stem}.dds")
+    } else {
+        path.to_string()
+    }
+}
+
+/// Every `envmaterial_index` value stored in an `area.dat` settings block, in
+/// appearance order. Each index selects an entry from [`names`].
+pub fn indices(dat: &[u8]) -> Vec<usize> {
+    const KEY: &[u8] = b"envmaterial_index";
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = dat[at..].windows(KEY.len()).position(|w| w == KEY) {
+        let start = at + i + KEY.len();
+        if dat.get(start) == Some(&b'|') {
+            let after_type = start
+                + 1
+                + dat[start + 1..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count()
+                + 1;
+            let digits: String = dat
+                .get(after_type..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .map(|b| *b as char)
+                .collect();
+            if let Ok(idx) = digits.parse::<usize>() {
+                out.push(idx);
+            }
+        }
+        at = start;
+    }
+    out
 }
 
 /// The folder the client names for these files. Its string table carries the
@@ -298,5 +367,17 @@ mod tests {
             Environment::parse(&text).unwrap().blend_diffuse.as_deref(),
             Some("/resources/art/x_d.tex")
         );
+    }
+
+    #[test]
+    fn parses_float_params_dds_paths_and_area_indices() {
+        let env = Environment::parse(SAMPLE).unwrap();
+        assert_eq!(env.params2_f32(), Some([3.0, 4.5, 0.0, 1.0]));
+        assert_eq!(
+            env.blend_diffuse_dds().as_deref(),
+            Some("/resources/art/static/area/all_all/env/texture/all_env_underwater_barnacles_01_d.dds")
+        );
+        let fake_dat = b"foo\0envmaterial_index|3|2|\0bar\0envmaterial_index|3|0|\0";
+        assert_eq!(indices(fake_dat), vec![2, 0]);
     }
 }

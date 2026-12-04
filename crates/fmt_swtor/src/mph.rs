@@ -65,6 +65,7 @@ pub const MAGIC: &[u8; 4] = b"MAWB";
 pub const VERSION: u32 = 2;
 
 /// The kinds of chunk this reader uses.
+const NETWORK_DEF: u32 = 0;
 const RIGS: u32 = 2;
 const MAPS: u32 = 3;
 const CLIPS: u32 = 1;
@@ -128,9 +129,24 @@ pub struct Clip {
 pub struct Network {
     pub rigs: BTreeMap<u32, Rig>,
     pub clips: Vec<Clip>,
+    /// Pipe-separated state and node paths read from chunk kind 0 (`NetworkDef`),
+    /// such as `Reference_Lookat_Melee_Single1|body_yaw` or `CombatSaber|Action|...`.
+    pub states: Vec<String>,
+    /// Control parameter names (`ControlParameters|<name>`) exposed by chunk kind 0.
+    pub control_parameters: Vec<String>,
 }
 
 impl Network {
+    /// Whether this network's `NetworkDef` (chunk 0) defines `state` (case-insensitive).
+    pub fn has_state(&self, state: &str) -> bool {
+        let wanted = state.trim();
+        !wanted.is_empty()
+            && self
+                .states
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(wanted))
+    }
+
     /// The bones a clip's tracks drive, by its name with or without `.jba`.
     pub fn bones_for(&self, clip: &str) -> Option<&[String]> {
         // The network holds the name without the clip's extension, and a
@@ -288,7 +304,60 @@ pub fn read(file: &[u8]) -> Result<Network, Error> {
             clips(data, &network.rigs, &maps, &tracks, &mut network.clips)?;
         }
     }
+    for (kind, _, data) in &chunks {
+        if *kind == NETWORK_DEF {
+            parse_network_def_strings(
+                data,
+                &mut network.states,
+                &mut network.control_parameters,
+            );
+        }
+    }
     Ok(network)
+}
+
+/// Extracts printable Morpheme state/node paths (`A|B|...`) and control
+/// parameters (`ControlParameters|<name>`) from a chunk kind 0 (`NetworkDef`)
+/// payload without duplicating entries.
+fn parse_network_def_strings(
+    data: &[u8],
+    states: &mut Vec<String>,
+    control_parameters: &mut Vec<String>,
+) {
+    let mut cur = Vec::new();
+    for &b in data.iter().chain(std::iter::once(&0u8)) {
+        if (0x20..0x7f).contains(&b) {
+            cur.push(b);
+            continue;
+        }
+        if cur.len() >= 4 && cur.contains(&b'|') {
+            if let Ok(s) = std::str::from_utf8(&cur) {
+                if let Some(param) = s.strip_prefix("ControlParameters|") {
+                    if is_morpheme_ident(param) && !control_parameters.iter().any(|p| p == param) {
+                        control_parameters.push(param.to_string());
+                    }
+                } else if is_morpheme_path(s) && !states.iter().any(|p| p == s) {
+                    states.push(s.to_string());
+                }
+            }
+        }
+        cur.clear();
+    }
+}
+
+fn is_morpheme_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_morpheme_path(s: &str) -> bool {
+    let mut parts = s.split('|');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next().unwrap_or("");
+    !first.is_empty()
+        && !second.is_empty()
+        && s.split('|').all(is_morpheme_ident)
 }
 
 /// One rig's bones.

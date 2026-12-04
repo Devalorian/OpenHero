@@ -132,6 +132,38 @@ pub fn plays(
         .collect()
 }
 
+/// Resolves an action's Morpheme state path (such as
+/// `CombatSaber|Action|Special|Attack|Sp1`) against the `.mph` networks listed
+/// in `table.networks` under `body_folder` (for example
+/// `"/resources/anim/humanoid/bmanew"`). Returns the `.jba` clip names carried
+/// by the matching network's clip chunk, if any network defines that state.
+pub fn resolve_network_clips(
+    install: &tor_vfs::Install,
+    body_folder: &str,
+    table: &ActionTable,
+    state: &str,
+) -> Vec<String> {
+    let folder = body_folder.trim_end_matches('/');
+    let wanted = state.trim();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    for net in &table.networks {
+        let file = net.replace('\\', "/").to_ascii_lowercase();
+        let path = format!("{folder}/{file}");
+        let Some(Ok(bytes)) = install.read(&path) else {
+            continue;
+        };
+        let Ok(parsed) = fmt_swtor::mph::read(&bytes) else {
+            continue;
+        };
+        if parsed.has_state(wanted) {
+            return parsed.clips.into_iter().map(|c| c.name).collect();
+        }
+    }
+    Vec::new()
+}
+
 /// Joins a script's actions to the table's entries.
 pub fn join(script: &epp::Script, table: &ActionTable, weapon: Option<&str>) -> Vec<Played> {
     script
