@@ -11,6 +11,7 @@ pub mod areas;
 pub mod arsenal;
 pub mod camera_table;
 pub mod catalog;
+pub mod classes;
 pub mod clips;
 pub mod clipset;
 pub mod cloth;

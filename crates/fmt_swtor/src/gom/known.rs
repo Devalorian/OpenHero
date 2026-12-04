@@ -1517,6 +1517,114 @@ pub const SPN_ENCOUNTER_MUSIC_COMBAT_SUCCESS: u64 = 0x4000_0007_00a1_ed6b;
 pub const SPN_ENCOUNTER_MUSIC_COMBAT_INTRO: u64 = 0x4000_0007_00a1_ed68;
 pub const SPN_ENCOUNTER_MAX_ALIVE: u64 = 0x4000_0004_382d_9b19;
 
+// --- Player class and discipline fields --------------------------------
+
+pub const CHR_CLASS_DATA_NAME: u64 = 0x4000_0006_a071_4724;
+pub const CHR_CLASS_DATA_NAME_ID: u64 = 0x4000_000a_a98c_b2d7;
+pub const CHR_CLASS_DATA_POOL_PKG_ID: u64 = 0x4000_0042_7551_a394;
+pub const CHR_CLASS_DATA_MOVEMENT_PACKAGE: u64 = 0x4000_0007_ee70_d680;
+pub const CHR_CLASS_DATA_PREFER_RANGED: u64 = 0x4000_0008_2d01_fc99;
+pub const CHR_ADV_CLASS_DATA_NAME_ID: u64 = 0x4000_000a_a98c_b2db;
+pub const CHR_ADV_CLASS_DEFAULT_STORY_CLASS_ID: u64 = 0x4000_0010_520a_4768;
+pub const CHR_ADV_CLASS_DATA_WEAPON_LOCKBOX: u64 = 0x4000_0035_5793_5d10;
+pub const CHR_ADV_CLASS_DATA_ICON: u64 = 0x4000_0041_aacd_2810;
+pub const CHR_ADV_CLASS_DATA_PUBLIC_NAME: u64 = 0x4000_004e_2b4a_ea98;
+pub const CHR_ADV_CLASS_DATA_HEALER: u64 = 0x4000_0108_3133_2741;
+pub const CHR_ADV_CLASS_DATA_TANK: u64 = 0x4000_0108_3133_2742;
+pub const CHR_ADV_CLASS_DATA_DPS: u64 = 0x4000_0108_3133_2743;
+
+pub const DIS_DISCIPLINE_UI_ICON: u64 = 0x4000_0041_fc3c_7a20;
+pub const DIS_DISCIPLINE_ROLE: u64 = 0x4000_004d_7226_ad1b;
+pub const DIS_DISCIPLINE_PACKAGE_NAME: u64 = 0x4000_004f_86c3_668c;
+pub const DIS_DISCIPLINE_TAB_NAME: u64 = 0x4000_004f_86c3_668d;
+pub const DIS_DISCIPLINE_PACKAGE_IDS: u64 = 0x4000_004f_86c3_668e;
+pub const DIS_DISCIPLINE_IS_RANGED: u64 = 0x4000_0044_f527_8d32;
+pub const DIS_DISCIPLINE_USES_TECH: u64 = 0x4000_03d2_4eef_77c0;
+
+/// Fields decoded from a `class.*` GOM object.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClassRecord {
+    pub name: Option<String>,
+    pub name_id: Option<i64>,
+    pub advanced_name_id: Option<i64>,
+    pub public_name: Option<String>,
+    pub default_story_class_id: Option<u64>,
+    pub pool_package_id: Option<u64>,
+    pub movement_package: Option<String>,
+    pub prefer_ranged: bool,
+    pub weapon_lockbox: Option<String>,
+    pub icon: Option<String>,
+    pub is_tank: bool,
+    pub is_healer: bool,
+    pub is_dps: bool,
+}
+
+impl ClassRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (CHR_CLASS_DATA_NAME, Value::Str(s)) => out.name = Some(s.clone()),
+                (CHR_CLASS_DATA_NAME_ID, v) => out.name_id = int_value(v),
+                (CHR_ADV_CLASS_DATA_NAME_ID, v) => out.advanced_name_id = int_value(v),
+                (CHR_ADV_CLASS_DATA_PUBLIC_NAME, Value::Str(s)) => {
+                    out.public_name = Some(s.clone())
+                }
+                (CHR_ADV_CLASS_DEFAULT_STORY_CLASS_ID, v) => {
+                    out.default_story_class_id = ref_id(v)
+                }
+                (CHR_CLASS_DATA_POOL_PKG_ID, v) => out.pool_package_id = ref_id(v),
+                (CHR_CLASS_DATA_MOVEMENT_PACKAGE, Value::Str(s)) => {
+                    out.movement_package = Some(s.clone())
+                }
+                (CHR_CLASS_DATA_PREFER_RANGED, Value::Bool(b)) => out.prefer_ranged = *b,
+                (CHR_ADV_CLASS_DATA_WEAPON_LOCKBOX, Value::Str(s)) => {
+                    out.weapon_lockbox = Some(s.clone())
+                }
+                (CHR_ADV_CLASS_DATA_ICON, Value::Str(s)) => out.icon = Some(s.clone()),
+                (CHR_ADV_CLASS_DATA_TANK, Value::Bool(b)) => out.is_tank = *b,
+                (CHR_ADV_CLASS_DATA_HEALER, Value::Bool(b)) => out.is_healer = *b,
+                (CHR_ADV_CLASS_DATA_DPS, Value::Bool(b)) => out.is_dps = *b,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Fields decoded from a `dis.*` GOM object.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisciplineRecord {
+    pub name_id: Option<i64>,
+    pub tab_name_id: Option<i64>,
+    pub ui_icon: Option<String>,
+    pub role: Option<i64>,
+    pub package_ids: Vec<u64>,
+    pub is_ranged: bool,
+    pub uses_tech: bool,
+}
+
+impl DisciplineRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (DIS_DISCIPLINE_PACKAGE_NAME, v) => out.name_id = int_value(v),
+                (DIS_DISCIPLINE_TAB_NAME, v) => out.tab_name_id = int_value(v),
+                (DIS_DISCIPLINE_UI_ICON, Value::Str(s)) => out.ui_icon = Some(s.clone()),
+                (DIS_DISCIPLINE_ROLE, v) => out.role = int_value(v),
+                (DIS_DISCIPLINE_IS_RANGED, Value::Bool(b)) => out.is_ranged = *b,
+                (DIS_DISCIPLINE_USES_TECH, Value::Bool(b)) => out.uses_tech = *b,
+                (DIS_DISCIPLINE_PACKAGE_IDS, Value::List(items)) => {
+                    out.package_ids = items.iter().filter_map(ref_id).collect();
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
 /// Standard proximity aggro radius in metres when a `pkg.aggro.*` name does
 /// not spell out an explicit metre distance (0.8 world units = 8 m).
 pub const STANDARD_AGGRO_RADIUS_METRES: f32 = 8.0;
