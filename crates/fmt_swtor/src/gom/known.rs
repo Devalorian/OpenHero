@@ -1510,6 +1510,9 @@ pub const NPC_AGGRESSIVE: u64 = 0x4000_0008_2cfb_e217;
 pub const NPC_SCALE_ADJUSTMENT: u64 = 0x4000_0008_2de6_de5a;
 pub const NPC_SPECIE_SCALE: u64 = 0x4000_000b_c1a9_60b7;
 pub const NPC_IDLE_ANIMATION_CLASS: u64 = 0x4000_0005_14be_c135;
+pub const NPC_VENDOR_PACKAGES: u64 = 0x4000_0003_7c4d_e713;
+pub const NPC_VENDOR_REPAIR: u64 = 0x4000_0003_9e3b_34a7;
+pub const NPC_LOOT_PACKAGES: u64 = 0x4000_0042_956d_8c70;
 
 pub const CHR_SPECIES_SCALE_PROTOTYPE: &str = "chrSpeciesScalePrototype";
 pub const CHR_SPECIES_SCALE_LOOKUP: u64 = 0x4000_000b_c1a9_60b8;
@@ -1704,14 +1707,36 @@ pub fn weapon_colour_defs(f: &Fields) -> Vec<WeaponColourDef> {
 // --- Item appearance and weapon fields ---------------------------------
 
 pub const ITM_SOUND_TYPE: u64 = 0x4000_0002_c7c4_8e75;
+pub const ITM_ICON: u64 = 0x4000_0002_c7c4_8e76;
+pub const ITM_SLOT_TYPES: u64 = 0x4000_0002_c7c4_8e7a;
+pub const ITM_BASE_LEVEL: u64 = 0x4000_0002_c7c4_8e7c;
+pub const ITM_BASE_QUALITY: u64 = 0x4000_0002_c7c4_8e7d;
+pub const ITM_BINDING_RULE: u64 = 0x4000_0002_c7c4_8e7f;
+pub const ITM_MINIMUM_LEVEL: u64 = 0x4000_0002_c7c4_8e80;
+pub const ITM_VALUE: u64 = 0x4000_0002_c7c4_8e8e;
+pub const ITM_NAME_ENCODED: u64 = 0x4000_000a_b30b_6c77;
+pub const ITM_SHIELD_SPEC: u64 = 0x4000_001c_f070_8c61;
+pub const ITM_ARMOR_SPEC: u64 = 0x4000_0048_a2f9_99a6;
+pub const ITM_EFFECTIVE_RATING: u64 = 0x4000_004f_191f_29c8;
 pub const CBT_WEAPON_APPEARANCE_SPEC: u64 = 0x4000_0003_82d7_cac6;
 pub const ITM_APPEARANCE_SPEC_BY_CLASS: u64 = 0x4000_0010_36f1_a231;
 pub const ITM_APPEARANCE_SPEC: u64 = 0x4000_0010_36f1_a232;
 pub const CBT_WEAPON_SPEC: u64 = 0x4000_0027_8630_6130;
 
-/// Equipment appearance and weapon metadata decoded from an `itm.*` record.
+/// Equipment appearance, gear metadata, and weapon fields decoded from an `itm.*` record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ItemRecord {
+    pub name_encoded: Option<String>,
+    pub icon: Option<String>,
+    pub slot_types: Vec<i64>,
+    pub base_level: Option<i64>,
+    pub minimum_level: Option<i64>,
+    pub base_quality: Option<i64>,
+    pub binding_rule: Option<i64>,
+    pub value: Option<i64>,
+    pub effective_rating: Option<i64>,
+    pub armor_spec: Option<i64>,
+    pub shield_spec: Option<i64>,
     pub appearance_spec: Option<u64>,
     /// Per-player-class `ipp.*` overrides (`itmAppearanceSpecByPlayerClass`),
     /// stored as `(class_ref_id, ipp_ref_id)` pairs.
@@ -1726,6 +1751,19 @@ impl ItemRecord {
         let mut out = Self::default();
         for field in &f.fields {
             match (field.id, &field.value) {
+                (ITM_NAME_ENCODED, Value::Str(s)) => out.name_encoded = Some(s.clone()),
+                (ITM_ICON, Value::Str(s)) => out.icon = Some(s.clone()),
+                (ITM_SLOT_TYPES, Value::List(items)) => {
+                    out.slot_types = items.iter().filter_map(int_value).collect();
+                }
+                (ITM_BASE_LEVEL, v) => out.base_level = int_value(v),
+                (ITM_MINIMUM_LEVEL, v) => out.minimum_level = int_value(v),
+                (ITM_BASE_QUALITY, v) => out.base_quality = int_value(v),
+                (ITM_BINDING_RULE, v) => out.binding_rule = int_value(v),
+                (ITM_VALUE, v) => out.value = int_value(v),
+                (ITM_EFFECTIVE_RATING, v) => out.effective_rating = int_value(v),
+                (ITM_ARMOR_SPEC, v) => out.armor_spec = int_value(v),
+                (ITM_SHIELD_SPEC, v) => out.shield_spec = int_value(v),
                 (ITM_APPEARANCE_SPEC, v) => out.appearance_spec = ref_id(v),
                 (ITM_APPEARANCE_SPEC_BY_CLASS, Value::Map(entries)) => {
                     for (k, v) in entries {
@@ -2145,6 +2183,173 @@ impl CodexRecord {
     }
 }
 
+// --- Phases (`phs.*`), Contacts (`nco.*`), Achievements (`ach.*`),
+//     and Crafting Schematics (`schem.*`) -------------------------------
+
+pub const PHS_NAME_ID: u64 = 0x4000_000c_5fa2_0568;
+pub const PHS_EXIT_MAP_NOTE_ID: u64 = 0x4000_0003_7f9e_4ac0;
+pub const PHS_EXIT_AREA_ID: u64 = 0x4000_0004_24ed_04cc;
+pub const PHS_IMPLICITLY_PHASED_AREA_ID: u64 = 0x4000_0004_24ed_04cd;
+pub const PHS_ALWAYS_ENTER: u64 = 0x4000_0008_9daa_9fb9;
+pub const PHS_CLASS_REQUIREMENTS: u64 = 0x4000_0010_36f1_a235;
+pub const PHS_REQUIRED_LEVEL: u64 = 0x4000_004c_165d_5dc0;
+pub const PHS_ACCESS_QUEST_IDS: u64 = 0x4000_004e_1580_74a8;
+
+/// Decoded `phs.*` area phase record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PhaseRecord {
+    pub name_id: Option<i64>,
+    pub exit_area_id: Option<u64>,
+    pub exit_map_note_id: Option<u64>,
+    pub implicitly_phased_area_id: Option<u64>,
+    pub always_enter: bool,
+    pub required_level: Option<i64>,
+    pub required_classes: Vec<u64>,
+    pub access_quests: Vec<u64>,
+}
+
+impl PhaseRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (PHS_NAME_ID, v) => out.name_id = int_value(v),
+                (PHS_EXIT_AREA_ID, v) => out.exit_area_id = ref_id(v),
+                (PHS_EXIT_MAP_NOTE_ID, v) => out.exit_map_note_id = ref_id(v),
+                (PHS_IMPLICITLY_PHASED_AREA_ID, v) => out.implicitly_phased_area_id = ref_id(v),
+                (PHS_ALWAYS_ENTER, Value::Bool(b)) => out.always_enter = *b,
+                (PHS_REQUIRED_LEVEL, v) => out.required_level = int_value(v),
+                (PHS_CLASS_REQUIREMENTS, Value::Map(entries)) => {
+                    out.required_classes = entries.iter().filter_map(|(k, _)| ref_id(k)).collect();
+                }
+                (PHS_ACCESS_QUEST_IDS, Value::Map(entries)) => {
+                    out.access_quests = entries.iter().filter_map(|(k, _)| ref_id(k)).collect();
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+pub const CNT_IMAGE: u64 = 0x4000_004e_0305_9ee9;
+pub const CNT_NPC_SPEC: u64 = 0x4000_004e_0305_9eef;
+pub const CNT_MAX_INFLUENCE: u64 = 0x4000_004e_0306_fe78;
+pub const CNT_MAX_INFLUENCE_LEVEL: u64 = 0x4000_004e_287b_01b8;
+pub const CNT_AREA_ID: u64 = 0x4000_0042_94dc_e532;
+pub const CNT_CONDITION_ID: u64 = 0x4000_0042_94dc_e533;
+
+/// Decoded `nco.*` companion / alliance contact influence record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContactRecord {
+    pub npc_spec: Option<u64>,
+    pub image: Option<String>,
+    pub max_influence: Option<i64>,
+    pub max_influence_level: Option<i64>,
+    pub area_id: Option<u64>,
+    pub condition_id: Option<u64>,
+}
+
+impl ContactRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (CNT_NPC_SPEC, v) => out.npc_spec = ref_id(v),
+                (CNT_IMAGE, Value::Str(s)) => out.image = Some(s.clone()),
+                (CNT_MAX_INFLUENCE, v) => out.max_influence = int_value(v),
+                (CNT_MAX_INFLUENCE_LEVEL, v) => out.max_influence_level = int_value(v),
+                (CNT_AREA_ID, v) => out.area_id = ref_id(v),
+                (CNT_CONDITION_ID, v) => out.condition_id = ref_id(v),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+pub const ACH_SPEC_ID: u64 = 0x4000_0044_9a31_b950;
+pub const ACH_IMAGE: u64 = 0x4000_004b_deaa_a362;
+pub const ACH_MAX_COUNTER: u64 = 0x4000_004b_deaa_a366;
+pub const ACH_PREREQ_CONDITIONAL: u64 = 0x4000_0043_c3d0_e520;
+pub const ACH_DISCOVERY_CONDITIONAL: u64 = 0x4000_004f_2af8_8f68;
+pub const ACH_BIT_INDEX: u64 = 0x4000_010e_6926_fa80;
+
+/// Decoded `ach.*` achievement record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AchievementRecord {
+    pub spec_id: Option<u64>,
+    pub bit_index: Option<i64>,
+    pub max_counter: Option<i64>,
+    pub image: Option<String>,
+    pub prerequisite_conditional: Option<u64>,
+    pub discovery_conditional: Option<u64>,
+}
+
+impl AchievementRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (ACH_SPEC_ID, v) => out.spec_id = ref_id(v),
+                (ACH_BIT_INDEX, v) => out.bit_index = int_value(v),
+                (ACH_MAX_COUNTER, v) => out.max_counter = int_value(v),
+                (ACH_IMAGE, Value::Str(s)) => out.image = Some(s.clone()),
+                (ACH_PREREQ_CONDITIONAL, v) => out.prerequisite_conditional = ref_id(v),
+                (ACH_DISCOVERY_CONDITIONAL, v) => out.discovery_conditional = ref_id(v),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+pub const PRF_PROFESSION_LEVEL_REQ: u64 = 0x4000_0005_dbb4_97c6;
+pub const PRF_PROFESSION_REQ: u64 = 0x4000_0005_dbb4_97c7;
+pub const PRF_SCHEMATIC_ITEM_NUMBER: u64 = 0x4000_0005_dfa8_409e;
+pub const PRF_SCHEMATIC_MATERIALS: u64 = 0x4000_0009_9cef_75d5;
+pub const PRF_SCHEMATIC_ITEM_SPEC: u64 = 0x4000_0009_9cef_75d7;
+pub const PRF_TRAINING_COST: u64 = 0x4000_0008_54bd_7f2a;
+pub const PRF_SCHEMATIC_DEPRECATED: u64 = 0x4000_0027_aed5_8d1d;
+
+/// Decoded `schem.*` crafting schematic record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SchematicRecord {
+    pub profession: Option<i64>,
+    pub level_required: Option<i64>,
+    pub output_item: Option<u64>,
+    pub output_count: Option<i64>,
+    /// Required crafting materials as `(item_ref_id, quantity)` pairs.
+    pub materials: Vec<(u64, i64)>,
+    pub training_cost: Option<i64>,
+    pub deprecated: bool,
+}
+
+impl SchematicRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (PRF_PROFESSION_REQ, v) => out.profession = int_value(v),
+                (PRF_PROFESSION_LEVEL_REQ, v) => out.level_required = int_value(v),
+                (PRF_SCHEMATIC_ITEM_SPEC, v) => out.output_item = ref_id(v),
+                (PRF_SCHEMATIC_ITEM_NUMBER, v) => out.output_count = int_value(v),
+                (PRF_SCHEMATIC_MATERIALS, Value::Map(entries)) => {
+                    for (k, v) in entries {
+                        if let (Some(item), Some(qty)) = (ref_id(k), int_value(v)) {
+                            out.materials.push((item, qty));
+                        }
+                    }
+                }
+                (PRF_TRAINING_COST, v) => out.training_cost = int_value(v),
+                (PRF_SCHEMATIC_DEPRECATED, Value::Bool(b)) => out.deprecated = *b,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
 /// Fields decoded from a `class.*` GOM object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClassRecord {
@@ -2263,6 +2468,12 @@ pub struct Npc {
     pub species_scale_id: Option<i64>,
     /// Idle animation class name (`npcIdleAnimationClass`).
     pub idle_animation_class: Option<String>,
+    /// Vendor package references (`npcVendorPackages`).
+    pub vendor_packages: Vec<u64>,
+    /// Whether this NPC offers gear repair (`npcVendorRepair`).
+    pub vendor_repair: bool,
+    /// Loot package references (`npcLootPackages`).
+    pub loot_packages: Vec<u64>,
 }
 
 impl Npc {
@@ -2287,6 +2498,13 @@ impl Npc {
                 (NPC_SPECIE_SCALE, v) => npc.species_scale_id = int_value(v),
                 (NPC_IDLE_ANIMATION_CLASS, Value::Str(s)) => {
                     npc.idle_animation_class = Some(s.clone())
+                }
+                (NPC_VENDOR_PACKAGES, Value::List(items)) => {
+                    npc.vendor_packages = items.iter().filter_map(ref_id).collect();
+                }
+                (NPC_VENDOR_REPAIR, Value::Bool(b)) => npc.vendor_repair = *b,
+                (NPC_LOOT_PACKAGES, Value::List(items)) => {
+                    npc.loot_packages = items.iter().filter_map(ref_id).collect();
                 }
                 (CHR_SPEC_MELEE_DISTANCE, Value::Float(v)) => {
                     npc.melee_distance_metres = Some(*v * 10.0)
@@ -2779,5 +2997,56 @@ mod combat_movement_tests {
         });
         assert_eq!(cdx.bit_index, Some(392));
         assert!(cdx.is_planet_codex);
+
+        let phs = PhaseRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(PHS_EXIT_AREA_ID, Value::Ref(1234)),
+                fl(PHS_REQUIRED_LEVEL, Value::Int(50)),
+                fl(PHS_ALWAYS_ENTER, Value::Bool(true)),
+            ],
+        });
+        assert_eq!(phs.exit_area_id, Some(1234));
+        assert_eq!(phs.required_level, Some(50));
+        assert!(phs.always_enter);
+
+        let cnt = ContactRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(CNT_NPC_SPEC, Value::Ref(555)),
+                fl(CNT_MAX_INFLUENCE, Value::Int(250_000)),
+                fl(CNT_MAX_INFLUENCE_LEVEL, Value::Int(50)),
+            ],
+        });
+        assert_eq!(cnt.npc_spec, Some(555));
+        assert_eq!(cnt.max_influence_level, Some(50));
+
+        let ach = AchievementRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(ACH_BIT_INDEX, Value::Int(4425)),
+                fl(ACH_MAX_COUNTER, Value::Int(100)),
+            ],
+        });
+        assert_eq!(ach.bit_index, Some(4425));
+        assert_eq!(ach.max_counter, Some(100));
+
+        let schem = SchematicRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(PRF_PROFESSION_LEVEL_REQ, Value::Int(440)),
+                fl(PRF_SCHEMATIC_ITEM_SPEC, Value::Ref(777)),
+                fl(
+                    PRF_SCHEMATIC_MATERIALS,
+                    Value::Map(vec![(Value::Ref(888), Value::Int(4))]),
+                ),
+            ],
+        });
+        assert_eq!(schem.level_required, Some(440));
+        assert_eq!(schem.materials, vec![(888, 4)]);
     }
 }

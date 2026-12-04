@@ -77,13 +77,16 @@ folder and action tables now load directly from its character specification
 read all 8 base classes, 16 advanced classes, and 48 disciplines (`class.*` and
 `dis.*`), discover playable areas from `world.*` (`mapDataContainerAreaID`),
 read the `appSlot` enum from `client.gom`, decode species names and scales
-(`chrSpeciesScalePrototype`), link items to their `ipp.*` appearances, decode
-`cnd.*` condition trees, and read `emt.*` emotes, `pth.*` patrol paths, `mpn.*`
-map notes, `tax.*` taxi routes, `cdx.*` codex entries, `npp.*` soundset
-overrides, and `spn.*` idle and entry animations. On the animation and rendering
-side, Morpheme `.mph` networks now expose their chunk-0 state paths and control
-parameters, `.emt` environment blends resolve in `envmaterial_index` order, and
-`.hms` terrain tiles build renderer-ready vertex and index buffers. See
+(`chrSpeciesScalePrototype`), link items to their `ipp.*` appearances and read
+gear, vendor, and loot fields (`itm.*`, `npcVendorPackages`, `npcLootPackages`),
+decode and evaluate `cnd.*` condition trees, and read `emt.*` emotes, `pth.*`
+patrol paths, `mpn.*` map notes, `tax.*` taxi routes, `cdx.*` codex entries,
+`phs.*` area phases, `nco.*` companion contacts, `ach.*` achievements, `schem.*`
+crafting schematics, `npp.*` soundset overrides, and `spn.*` idle and entry
+animations. On the animation and rendering side, Morpheme `.mph` networks now
+expose their chunk-0 state paths and control parameters, `.emt` environment
+blends resolve in `envmaterial_index` order, and `.hms` terrain tiles build
+Bevy-ready vertex and index buffers (`viewer::terrain`). See
 [`docs/HARDCODED-GAMEPLAY-AUDIT.md`](docs/HARDCODED-GAMEPLAY-AUDIT.md) for the
 full tracking audit.
 
