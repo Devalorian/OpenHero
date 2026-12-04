@@ -855,6 +855,7 @@ mod tests {
             healing: Default::default(),
             shield: Default::default(),
             rating: Default::default(),
+            derived: Default::default(),
         };
         let (practice, keys) = (Practice::default(), Keys::default());
         // The standard rank takes the whole row, a strong one 310% of it.

@@ -1133,8 +1133,21 @@ within 2%. The damage list is the same curve at 2.3 times the stat list and
 the healing list at 3.4 times it, at every step. A rating of 100 buys 54 in a
 stat, 124 in bonus damage and 184 in bonus healing; the last step, rating
 418, buys 2150, 4945 and 7310.
-Open: the standard-damage key, and accuracy and critical chance, which an
-enemy still takes from the one standard set.
+The client's own rules for turning a rating into a stat are read too
+(`known::DerivedStats`). `modDerivedStatMappingList` names, for each of 73
+classes, which stats a rating feeds: 124 rows covering 56 rating-to-stat
+pairs. `modDerivedStatModifiersList` holds each of the 17 rules as a row per
+level 1 to 80, either a plain factor, such as Endurance giving fourteen
+health at level 80, or a coefficient with a cap for a percentage stat. At
+level 80 a shield rating of 431 reads 2.6% against a 50% cap.
+
+The percentage is the one number in this slice that is not taken straight
+from the client. Its shape follows the emulator that reads the same two
+objects: `cap * (1 - (1 - 0.01/cap) ^ (rating / (level * coefficient)))`. The
+cap and the coefficient come from the install; the form does not, and no
+number has been checked against the live game yet. Open: the standard-damage
+key, accuracy and critical chance, which an enemy still takes from the one
+standard set, and that formula checked against one character sheet.
 
 **A mission that advances.** `fmt_swtor::qst` reads a mission's title,
 level, flags, branches, steps and tasks. `swtor_world::quests` resolves each

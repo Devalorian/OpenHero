@@ -1074,6 +1074,211 @@ impl RatingTable {
     }
 }
 
+/// The client's own rating-to-stat rules. Two objects make the pair.
+///
+/// `modDerivedStatMappingList` maps a rating stat to a class, and that class
+/// to the stats the rating feeds, each with the id of a rule. Its 124 rows
+/// cover 56 rating-to-stat pairs over 73 classes, every player class and
+/// companion class in the install. `modDerivedStatModifiersList` holds each
+/// rule as a row per level 1 to 80: either a plain factor, or a coefficient
+/// and a cap for the percentage stats.
+///
+/// The five classes the install's own class records name are resolved by the
+/// caller; this module keeps the ids it is given.
+pub const DERIVED_MAPPING: &str = "modDerivedStatMappingList";
+pub const DERIVED_MODIFIERS: &str = "modDerivedStatModifiersList";
+pub const DERIVED_MAP_TABLE: u64 = 0x4000_001c_efa0_4415;
+pub const DERIVED_MAP_TARGET: u64 = 0x4000_001c_efa0_4410;
+pub const DERIVED_MAP_RULE: u64 = 0x4000_004c_15b0_a303;
+pub const DERIVED_MOD_RULES: u64 = 0x4000_004c_15b0_a302;
+pub const DERIVED_MOD_FACTOR: u64 = 0x4000_001c_efa0_4411;
+pub const DERIVED_MOD_COEFFICIENT: u64 = 0x4000_001c_efa0_4412;
+pub const DERIVED_MOD_CAP: u64 = 0x4000_001c_efa0_4413;
+
+/// One rule's numbers at one level. A rule that holds a factor is a plain
+/// multiplication, such as a point of Endurance giving fourteen health. A
+/// rule that holds a coefficient and a cap is one of the percentage stats.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DerivedRow {
+    pub factor: Option<f32>,
+    pub coefficient: Option<f32>,
+    pub cap: Option<f32>,
+}
+
+/// A rating stat, the stat it feeds, and the rule that does the feeding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DerivedLink {
+    pub class: u64,
+    pub source: i64,
+    pub target: i64,
+    pub rule: i64,
+}
+
+/// The client's rating-to-stat rules: which rating feeds which stat for a
+/// class, and how much each level of it gives.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DerivedStats {
+    pub links: Vec<DerivedLink>,
+    /// Every rule, one row per level, lowest level first.
+    pub rules: Vec<(i64, Vec<(i64, DerivedRow)>)>,
+}
+
+impl DerivedStats {
+    /// Reads both objects. Either one being empty leaves the other's numbers
+    /// readable but no value can be worked out, which `value` reports.
+    pub fn from_fields(mapping: &Fields, modifiers: &Fields) -> Self {
+        let mut links = Vec::new();
+        for field in &mapping.fields {
+            let Value::Map(sources) = &field.value else {
+                continue;
+            };
+            for (source, by_class) in sources {
+                let (Value::Int(source) | Value::Enum(source)) = source else {
+                    continue;
+                };
+                let Value::Map(by_class) = by_class else { continue };
+                for (class, targets) in by_class {
+                    let (Value::Ref(class) | Value::Ref2(class)) = class else {
+                        continue;
+                    };
+                    let Value::List(targets) = targets else {
+                        continue;
+                    };
+                    for target in targets {
+                        let Value::Object(inner) = target else { continue };
+                        let get = |id: u64| {
+                            inner.iter().find(|field| field.id == id).map(|field| match &field.value {
+                                Value::Int(x) | Value::Enum(x) => Some(*x),
+                                _ => None,
+                            })
+                        };
+                        let (Some(Some(target)), Some(Some(rule))) = (
+                            get(DERIVED_MAP_TARGET),
+                            get(DERIVED_MAP_RULE),
+                        ) else {
+                            continue;
+                        };
+                        links.push(DerivedLink {
+                            class: *class,
+                            source: *source,
+                            target,
+                            rule,
+                        });
+                    }
+                }
+            }
+        }
+        let mut rules: Vec<(i64, Vec<(i64, DerivedRow)>)> = Vec::new();
+        for field in &modifiers.fields {
+            if field.id != DERIVED_MOD_RULES {
+                continue;
+            }
+            let Value::Map(by_rule) = &field.value else {
+                continue;
+            };
+            for (rule, levels) in by_rule {
+                let (Value::Int(rule) | Value::Enum(rule)) = rule else {
+                    continue;
+                };
+                let Value::Map(levels) = levels else { continue };
+                let mut rows = Vec::new();
+                for (level, row) in levels {
+                    let (Value::Int(level) | Value::Enum(level)) = level else {
+                        continue;
+                    };
+                    let Value::Object(inner) = row else { continue };
+                    let number = |id: u64| {
+                        inner.iter().find(|field| field.id == id).and_then(|field| match field.value {
+                            Value::Float(x) => Some(x),
+                            _ => None,
+                        })
+                    };
+                    rows.push((
+                        *level,
+                        DerivedRow {
+                            factor: number(DERIVED_MOD_FACTOR),
+                            coefficient: number(DERIVED_MOD_COEFFICIENT),
+                            cap: number(DERIVED_MOD_CAP),
+                        },
+                    ));
+                }
+                rows.sort_by_key(|(level, _)| *level);
+                rules.push((*rule, rows));
+            }
+        }
+        rules.sort_by_key(|(rule, _)| *rule);
+        DerivedStats { links, rules }
+    }
+
+    /// The stats a rating feeds for a class.
+    pub fn targets(&self, class: u64, source: i64) -> impl Iterator<Item = DerivedLink> + '_ {
+        self.links
+            .iter()
+            .filter(move |link| link.class == class && link.source == source)
+            .copied()
+    }
+
+    /// A rule's row for a level: its own row, or the last one below it.
+    pub fn row(&self, rule: i64, level: i64) -> Option<DerivedRow> {
+        let rows = self.rules.iter().find(|(id, _)| *id == rule).map(|(_, r)| r)?;
+        rows.iter()
+            .rev()
+            .find(|(at, _)| *at <= level)
+            .map(|(_, row)| *row)
+    }
+
+    /// What a rating buys, by the rule's own numbers. A rule with a factor
+    /// multiplies the rating. A rule with a coefficient and a cap is one of
+    /// the percentage stats, and is worked out the way the emulator that
+    /// read these same two objects works it out:
+    /// `cap * (1 - (1 - 0.01/cap) ^ (rating / (level * coefficient)))`.
+    /// That form is not checked against the live game, so a percentage
+    /// worked out here is a reading of the client's own numbers under one
+    /// formula, not a number seen in the game.
+    pub fn value(&self, rule: i64, level: i64, rating: f32) -> Option<f32> {
+        let row = self.row(rule, level)?;
+        if let Some(factor) = row.factor {
+            return Some(rating * factor);
+        }
+        let (Some(coefficient), Some(cap)) = (row.coefficient, row.cap) else {
+            return None;
+        };
+        let level = level.max(1) as f32;
+        let base = 1.0 - 0.01 / cap;
+        let yards = rating / (level * coefficient);
+        Some(cap * (1.0 - base.powf(yards)))
+    }
+
+    /// The stat ids this build gives a name to, worked out from the
+    /// emulator's notes and the caps on each rule. A stat not named here is
+    /// still read; it just has no name yet.
+    pub fn stat_name(id: i64) -> Option<&'static str> {
+        Some(match id {
+            5 => "endurance",
+            6 => "presence",
+            8 => "health",
+            21 | 22 => "kinetic and energy reduction",
+            23 | 24 => "elemental and internal reduction",
+            25 | 26 => "bonus damage",
+            48 => "armor rating",
+            114 | 120 => "critical chance",
+            115 | 121 => "defence chance",
+            116 | 122 => "critical chance",
+            118 | 124 => "shield chance",
+            119 | 125 => "shield absorption",
+            129 => "force bonus damage",
+            130 => "tech bonus damage",
+            133 | 135 => "critical chance",
+            155 => "power",
+            158 => "force power",
+            161 => "tech power",
+            218 | 219 => "bonus healing",
+            414 => "mastery",
+            _ => return None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod table_tests {
     use super::*;

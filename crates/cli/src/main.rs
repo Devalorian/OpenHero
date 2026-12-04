@@ -1452,6 +1452,50 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: b
         ),
         _ => println!("ratings ({}): not read", fmt_swtor::gom::known::RATING_TABLE),
     }
+    // The client's own rating-to-stat rules, which is how a rating becomes a
+    // percentage.
+    {
+        let derived = &tables.derived;
+        let name = |id: i64| {
+            fmt_swtor::gom::known::DerivedStats::stat_name(id)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("stat {id}"))
+        };
+        let sources: std::collections::BTreeSet<i64> =
+            derived.links.iter().map(|link| link.source).collect();
+        let classes: std::collections::BTreeSet<u64> =
+            derived.links.iter().map(|link| link.class).collect();
+        let targets: std::collections::BTreeSet<i64> =
+            derived.links.iter().map(|link| link.target).collect();
+        match derived.links.iter().find(|link| {
+            derived
+                .row(link.rule, 80)
+                .is_some_and(|row| row.cap.is_some())
+        }) {
+            Some(link) => {
+                let row = derived.row(link.rule, 80).unwrap_or_default();
+                let value = derived.value(link.rule, 80, 431.0).unwrap_or_default();
+                println!(
+                    "derived ({} + {}): {} links from {} rating stats to {} stats over {} classes and {} rules; at level 80 a rating of 431 of {} reads {:.1}% as {} under a {:.0}% cap",
+                    fmt_swtor::gom::known::DERIVED_MAPPING,
+                    fmt_swtor::gom::known::DERIVED_MODIFIERS,
+                    derived.links.len(),
+                    sources.len(),
+                    targets.len(),
+                    classes.len(),
+                    derived.rules.len(),
+                    name(link.source),
+                    value * 100.0,
+                    name(link.target),
+                    row.cap.unwrap_or_default() * 100.0
+                );
+            }
+            None => println!(
+                "derived ({}): not read",
+                fmt_swtor::gom::known::DERIVED_MAPPING
+            ),
+        }
+    }
     println!(
         "attacker keys: player {}, {} (a [verify] setting: data/combat/standard_keys.txt, or $OPENHERO_STANDARD_KEYS)",
         keys.key(Attacker::Player),

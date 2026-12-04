@@ -54,6 +54,9 @@ pub struct Tables {
     /// What a rating buys in a stat, in bonus damage and in bonus healing,
     /// from `cbtStandardRatingInfo` (`known::RatingTable`).
     pub rating: known::RatingTable,
+    /// The client's own rules for turning a rating into a stat, which is how
+    /// the percentage stats get their numbers (`known::DerivedStats`).
+    pub derived: known::DerivedStats,
 }
 
 /// One table, or nothing with the reason it was not read.
@@ -88,12 +91,26 @@ impl Tables {
                 known::RatingTable::default()
             }
         };
+        let read = |name: &str, problems: &mut Vec<String>| match source.fields_by_name(name) {
+            Ok(fields) => Some(fields),
+            Err(error) => {
+                problems.push(format!("{name}: {error}"));
+                None
+            }
+        };
+        let mapping = read(known::DERIVED_MAPPING, &mut problems);
+        let modifiers = read(known::DERIVED_MODIFIERS, &mut problems);
+        let derived = match (mapping, modifiers) {
+            (Some(mapping), Some(modifiers)) => known::DerivedStats::from_fields(&mapping, &modifiers),
+            _ => known::DerivedStats::default(),
+        };
         (
             Tables {
                 damage,
                 healing,
                 shield,
                 rating,
+                derived,
             },
             problems,
         )
@@ -690,6 +707,83 @@ mod tests {
         }
     }
 
+    /// One class, one rating and the two stats it feeds: Mastery to bonus
+    /// damage by a plain factor, and a percentage stat by a capped rule.
+    fn derived_mapping_fields() -> Fields {
+        let link = |stat: i64, rule: i64| {
+            Value::Object(vec![
+                Field {
+                    id: known::DERIVED_MAP_TARGET,
+                    kind: 5,
+                    value: Value::Enum(stat),
+                },
+                Field {
+                    id: known::DERIVED_MAP_RULE,
+                    kind: 2,
+                    value: Value::Int(rule),
+                },
+            ])
+        };
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: known::DERIVED_MAP_TABLE,
+                kind: 8,
+                value: Value::Map(vec![(
+                    Value::Enum(414),
+                    Value::Map(vec![(
+                        Value::Ref(0xe000_0000_0000_0001),
+                        Value::List(vec![link(25, 1), link(116, 2)]),
+                    )]),
+                )]),
+            }],
+        }
+    }
+
+    fn derived_modifier_fields() -> Fields {
+        let row = |fields: Vec<Field>| Value::Object(fields);
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: known::DERIVED_MOD_RULES,
+                kind: 8,
+                value: Value::Map(vec![
+                    (
+                        Value::Int(1),
+                        Value::Map(vec![(
+                            Value::Int(80),
+                            row(vec![Field {
+                                id: known::DERIVED_MOD_FACTOR,
+                                kind: 4,
+                                value: Value::Float(0.2),
+                            }]),
+                        )]),
+                    ),
+                    (
+                        Value::Int(2),
+                        Value::Map(vec![(
+                            Value::Int(1),
+                            row(vec![
+                                Field {
+                                    id: known::DERIVED_MOD_COEFFICIENT,
+                                    kind: 4,
+                                    value: Value::Float(0.5),
+                                },
+                                Field {
+                                    id: known::DERIVED_MOD_CAP,
+                                    kind: 4,
+                                    value: Value::Float(0.3),
+                                },
+                            ]),
+                        )]),
+                    ),
+                ]),
+            }],
+        }
+    }
+
     /// The three rating lists as the install stores them, three steps each.
     fn rating_fields() -> Fields {
         let list = |values: [f32; 3]| Value::List(values.map(Value::Float).to_vec());
@@ -728,6 +822,8 @@ mod tests {
             ),
             (known::SHIELD_TABLE.to_string(), shield_fields(0.15)),
             (known::RATING_TABLE.to_string(), rating_fields()),
+            (known::DERIVED_MAPPING.to_string(), derived_mapping_fields()),
+            (known::DERIVED_MODIFIERS.to_string(), derived_modifier_fields()),
         ]))
     }
 
@@ -803,19 +899,39 @@ mod tests {
         assert_eq!(tables.rating.at(3).map(|s| s.stat), Some(3.0));
         assert_eq!(tables.rating.at(9).map(|s| s.stat), Some(3.0), "past the end takes the last step");
         assert_eq!(tables.rating.at(0), None);
+        // A rating feeds two stats for the one class the fixture names.
+        let class = 0xe000_0000_0000_0001;
+        let links: Vec<i64> = tables.derived.targets(class, 414).map(|l| l.target).collect();
+        assert_eq!(links, vec![25, 116]);
+        assert_eq!(tables.derived.targets(0xe000_0000_0000_0002, 414).count(), 0);
+        // A plain factor multiplies.
+        assert_eq!(tables.derived.value(1, 80, 100.0), Some(20.0));
+        assert_eq!(
+            tables.derived.value(1, 1, 100.0),
+            None,
+            "the rule's only row is level 80, so level 1 has none"
+        );
+        // A capped rule lands under its cap and rises with the rating.
+        let low = tables.derived.value(2, 1, 10.0).expect("a percentage");
+        let high = tables.derived.value(2, 1, 100.0).expect("a percentage");
+        assert!(low > 0.0 && low < 0.3, "{low}");
+        assert!(high > low && high < 0.3, "{high}");
     }
 
     #[test]
     fn a_missing_table_is_named_not_guessed() {
         let empty = Fixture(HashMap::new());
         let (tables, problems) = Tables::read(&empty);
-        assert_eq!(problems.len(), 4);
+        assert_eq!(problems.len(), 6);
         assert!(problems[0].contains(known::STANDARD_DAMAGE));
         assert!(problems[2].contains(known::SHIELD_TABLE));
         assert!(problems[3].contains(known::RATING_TABLE));
+        assert!(problems[4].contains(known::DERIVED_MAPPING));
+        assert!(problems[5].contains(known::DERIVED_MODIFIERS));
         assert!(tables.keys().is_empty());
         assert!(tables.shield.tiers.is_empty());
         assert!(tables.rating.steps.is_empty());
+        assert!(tables.derived.links.is_empty());
     }
 
     #[test]
