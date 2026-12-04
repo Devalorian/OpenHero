@@ -1550,6 +1550,15 @@ fn ability_clips_and_fx(
     let has_double = scripts_lower.iter().any(|s| s.ends_with("_double"));
     let has_real = scripts_lower.iter().any(|s| s.ends_with("_real"));
     let has_charged = scripts_lower.iter().any(|s| !s.contains("no_charge"));
+    let has_non_lod = scripts_lower.iter().any(|s| !s.contains("_lod"));
+    let has_non_cell = scripts_lower.iter().any(|s| {
+        !s.contains("armorpiercing")
+            && !s.contains("plasmaclip")
+            && !s.contains("ionclip")
+            && !s.contains("combatsupport")
+            && !s.contains("combat_support")
+            && !s.contains("supercharged")
+    });
     let is_double_weapon = weapon.to_ascii_lowercase().contains("double")
         || weapon.to_ascii_lowercase().contains("2saber");
     for script in
@@ -1558,6 +1567,19 @@ fn ability_clips_and_fx(
         let s_lower = script.script.to_ascii_lowercase();
         if has_mid_range
             && (s_lower.contains("long_range") || s_lower.contains("short_range"))
+        {
+            continue;
+        }
+        if has_non_lod && s_lower.contains("_lod") {
+            continue;
+        }
+        if has_non_cell
+            && (s_lower.contains("armorpiercing")
+                || s_lower.contains("plasmaclip")
+                || s_lower.contains("ionclip")
+                || s_lower.contains("combatsupport")
+                || s_lower.contains("combat_support")
+                || s_lower.contains("supercharged"))
         {
             continue;
         }
@@ -1601,7 +1623,17 @@ fn ability_clips_and_fx(
         for fx in &script.effects {
             let on_hit = fx.on_projectile_hit || swtor_world::sfx::plays_on_hit(fx.trigger);
             let bucket = if on_hit { &mut fx_hit } else { &mut fx_use };
-            let Some(mut resolved) = swtor_world::fx::resolve(install, &fx.fx, on_hit) else {
+            let Some(mut resolved) = swtor_world::fx::resolve(install, &fx.fx, on_hit).or_else(|| {
+                fx.projectile_speed.map(|spd| {
+                    swtor_world::fx::resolve_projectile_fallback(
+                        &fx.fx,
+                        fx.caster_bone.as_deref().unwrap_or("fx_muzzle"),
+                        fx.target_bone.as_deref().unwrap_or("vfx_aim01"),
+                        spd,
+                        fx.projectile_arc.unwrap_or(0.0),
+                    )
+                })
+            }) else {
                 continue;
             };
             resolved.apply_params(&fx.params);
@@ -1641,6 +1673,8 @@ fn ability_clips_and_fx(
             }
         }
     }
+    fx_use.truncate(8);
+    fx_hit.truncate(8);
     (out, fx_use, fx_hit)
 }
 

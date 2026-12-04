@@ -58,6 +58,21 @@ pub const PLAY_ACTION: i64 = 5;
 /// parameter names a Wwise event such as
 /// `Play_ability_jediknight_forceleap_force`. Read from Force Leap's script.
 pub const PLAY_FX: i64 = 6;
+/// The command kind that launches a projectile from a caster bone toward a
+/// target bone (`Enum(7)` in `epp` scripts).
+pub const LAUNCH_PROJECTILE: i64 = 7;
+/// Dynamic parameter binding list key in string-list and int-list maps.
+pub const KEY_FX_DYN_BIND: i64 = 64;
+/// Projectile float keys: arc height (`49`) and speed (`50`, decametres/s).
+pub const KEY_PROJ_ARC: i64 = 49;
+pub const KEY_PROJ_SPEED: i64 = 50;
+/// Projectile string keys: type/name (`44`), target bone (`46`), source bone (`56`).
+pub const KEY_PROJ_KIND: i64 = 44;
+pub const KEY_PROJ_TARGET_BONE: i64 = 46;
+pub const KEY_PROJ_SOURCE_BONE: i64 = 56;
+/// Projectile int keys: source role (`54`) and target role (`55`).
+pub const KEY_PROJ_CASTER: i64 = 54;
+pub const KEY_PROJ_TARGET: i64 = 55;
 /// The string key of the effect's name, such as
 /// `abilities/all/all_dynamic_hilt_flares`.
 pub const KEY_FX: i64 = 21;
@@ -141,6 +156,12 @@ pub struct PlayFx {
     pub on_projectile_hit: bool,
     /// True when this step is triggered when the appearance script ends.
     pub on_appearance_end: bool,
+    /// When launched by `COMMAND_KIND = 7` (`LAUNCH_PROJECTILE`), holds the
+    /// projectile speed in HeroEngine units/sec (`Enum(50)`).
+    pub projectile_speed: Option<f32>,
+    /// When launched by `COMMAND_KIND = 7` (`LAUNCH_PROJECTILE`), holds the
+    /// parabolic arc height in HeroEngine units (`Enum(49)`).
+    pub projectile_arc: Option<f32>,
 }
 
 impl PlayFx {
@@ -296,6 +317,41 @@ pub fn read(fields: &[Field]) -> Script {
                         target_bone: text(KEY_FX_TARGET_BONE),
                         on_projectile_hit: proj_hit_steps.contains(&number),
                         on_appearance_end: end_steps.contains(&number),
+                        projectile_speed: None,
+                        projectile_arc: None,
+                    });
+                }
+                continue;
+            }
+            if kind == Some(LAUNCH_PROJECTILE) {
+                let fx_name = text(KEY_FX).or_else(|| text(KEY_PROJ_KIND));
+                if let Some(fx) = fx_name {
+                    let fx_role = |k| match map_get(c, COMMAND_INTS, k).and_then(key) {
+                        Some(3) => Some(Who::Caster),
+                        Some(4) => Some(Who::Target),
+                        _ => None,
+                    };
+                    let speed = match map_get(c, COMMAND_FLOATS, KEY_PROJ_SPEED) {
+                        Some(Value::Float(x)) if *x > 0.0 => Some(*x),
+                        _ => None,
+                    };
+                    let arc = match map_get(c, COMMAND_FLOATS, KEY_PROJ_ARC) {
+                        Some(Value::Float(x)) if *x > 0.0 => Some(*x),
+                        _ => None,
+                    };
+                    script.effects.push(PlayFx {
+                        fx,
+                        params: fx_params(c),
+                        step: number,
+                        trigger: None,
+                        fx_caster: fx_role(KEY_PROJ_CASTER),
+                        fx_target: fx_role(KEY_PROJ_TARGET),
+                        caster_bone: text(KEY_PROJ_SOURCE_BONE),
+                        target_bone: text(KEY_PROJ_TARGET_BONE),
+                        on_projectile_hit: proj_hit_steps.contains(&number),
+                        on_appearance_end: end_steps.contains(&number),
+                        projectile_speed: speed,
+                        projectile_arc: arc,
                     });
                 }
                 continue;
@@ -343,34 +399,54 @@ pub fn read(fields: &[Field]) -> Script {
 }
 
 /// An effect command's parameters: the list under [`KEY_FX_PARAMS`] in any
-/// of its maps, read as name and value pairs.
+/// of its maps, read as name and value pairs, plus any dynamic bindings in
+/// [`KEY_FX_DYN_BIND`] (string-list key 64 paired with int-list key 64).
 fn fx_params(c: &[Field]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut bind_names: Vec<String> = Vec::new();
+    let mut bind_ints: Vec<i64> = Vec::new();
     for f in c {
         let Value::Map(entries) = &f.value else {
             continue;
         };
         for (k, v) in entries {
-            if key(k) != Some(KEY_FX_PARAMS) {
-                continue;
+            if key(k) == Some(KEY_FX_PARAMS)
+                && let Value::List(items) = v
+            {
+                let words: Vec<String> = items
+                    .iter()
+                    .filter_map(|i| match i {
+                        Value::Str(s) => Some(s.trim().to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                out.extend(
+                    words
+                        .chunks(2)
+                        .filter(|p| p.len() == 2)
+                        .map(|p| (p[0].clone(), p[1].clone())),
+                );
+            } else if key(k) == Some(KEY_FX_DYN_BIND)
+                && let Value::List(items) = v
+            {
+                for item in items {
+                    match item {
+                        Value::Str(s) if !s.trim().is_empty() => {
+                            bind_names.push(s.trim().to_string())
+                        }
+                        Value::Int(n) | Value::Enum(n) => bind_ints.push(*n),
+                        _ => {}
+                    }
+                }
             }
-            let Value::List(items) = v else {
-                continue;
-            };
-            let words: Vec<String> = items
-                .iter()
-                .filter_map(|i| match i {
-                    Value::Str(s) => Some(s.trim().to_string()),
-                    _ => None,
-                })
-                .collect();
-            return words
-                .chunks(2)
-                .filter(|p| p.len() == 2)
-                .map(|p| (p[0].clone(), p[1].clone()))
-                .collect();
         }
     }
-    vec![]
+    for (name, val) in bind_names.into_iter().zip(bind_ints.into_iter()) {
+        if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&name)) {
+            out.push((name, val.to_string()));
+        }
+    }
+    out
 }
 
 fn collect_epp_refs(val: &Value, out: &mut Vec<String>) {

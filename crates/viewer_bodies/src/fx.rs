@@ -494,6 +494,36 @@ pub struct FxInstance {
     debris_picks: HashMap<(String, String), usize>,
 }
 
+impl FxInstance {
+    pub fn spec_name(&self) -> &str {
+        &self.spec.name
+    }
+    pub fn age(&self) -> f32 {
+        self.age
+    }
+    pub fn max_age(&self) -> f32 {
+        self.max_age
+    }
+    pub fn caster_id(&self) -> EntityId {
+        self.caster
+    }
+    pub fn target_id(&self) -> Option<EntityId> {
+        self.target
+    }
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn mover_count(&self) -> usize {
+        self.movers.len()
+    }
+    pub fn stopping(&self) -> bool {
+        self.stopping
+    }
+    pub fn owned_count(&self) -> usize {
+        self.owned.len()
+    }
+}
+
 struct DeathBurst {
     texture: Handle<Image>,
     quad: Handle<Mesh>,
@@ -514,6 +544,7 @@ pub struct FxBillboard {
     drag: f32,
     attractor_pos: Vec3,
     attractor_strength: f32,
+    chase_target: Option<Entity>,
     death_burst: Option<DeathBurst>,
     follow: Option<Entity>,
     follow_offset: Vec3,
@@ -2602,6 +2633,19 @@ fn spawn_emitter_node(
     let h0 = (e.base_scale[1] * s0 * 10.0 * e.scale[1]).clamp(0.02, 4.0);
     let death_tex = cache.texture_opt(e.death_burst_texture.as_deref(), None, install, images);
     let attractor_pos = pos + offset_vec + body_rot * Vec3::from_array(e.attractor_position);
+    let chase_target = if e.use_chase_target {
+        find_attach(
+            AttachTarget::Target,
+            "vfx_aim01",
+            inst.caster,
+            inst.target,
+            bodies,
+            places,
+        )
+        .map(|(_, joint, body, _)| joint.unwrap_or(body))
+    } else {
+        None
+    };
     let count = e.count.min(12);
     for i in 0..count {
         let mat = materials.add(StandardMaterial {
@@ -2657,6 +2701,7 @@ fn spawn_emitter_node(
                 drag: e.drag,
                 attractor_pos,
                 attractor_strength: e.attractor_strength,
+                chase_target,
                 death_burst: death_tex.as_ref().map(|dt| DeathBurst {
                     texture: dt.clone(),
                     quad: quad.clone(),
@@ -3019,13 +3064,52 @@ fn spawn_projector_node(
                 v_tile: p.v_tile,
                 is_opaque: false,
                 additive: p.additive,
-                material: mat,
+                material: mat.clone(),
             },
         ))
         .id();
     inst.owned.push(ent);
     if !p.name.is_empty() {
         inst.nodes.insert(p.name.to_ascii_lowercase(), ent);
+    }
+    let shape_upper = p.projection_shape.to_ascii_uppercase();
+    if shape_upper == "DUAL_PLANAR" || shape_upper == "CYLINDER" {
+        let vert_pos = base_pos + Vec3::Y * (base_scale.y * 0.35);
+        let vert_rot = body_rot * rot_deg_yxz(p.rotation);
+        let vert_ent = commands
+            .spawn((
+                Mesh3d(quad.clone()),
+                MeshMaterial3d(mat.clone()),
+                Transform::from_translation(vert_pos)
+                    .with_rotation(vert_rot)
+                    .with_scale(base_scale),
+                Visibility::Visible,
+                NotShadowCaster,
+                FxNode,
+                FxTimedMesh {
+                    age: 0.0,
+                    delay: 0.0,
+                    duration: p.duration,
+                    base_scale,
+                    velocity: Vec3::ZERO,
+                    delta_rot_3d: Vec3::ZERO,
+                    buoyancy: 0.0,
+                    drag: 0.0,
+                    animated_scale: p.animated_scale.clone(),
+                    fade_out: p.fade_out.clone(),
+                    color: Some(p.color.clone()),
+                    tint: [1.0, 1.0, 1.0, 1.0],
+                    u_scroll: p.u_scroll,
+                    v_scroll: p.v_scroll,
+                    u_tile: p.u_tile,
+                    v_tile: p.v_tile,
+                    is_opaque: false,
+                    additive: p.additive,
+                    material: mat,
+                },
+            ))
+            .id();
+        inst.owned.push(vert_ent);
     }
     if let Some(l1) = &p.layer1
         && !l1.texture.as_deref().is_some_and(|t| {
@@ -3399,6 +3483,7 @@ pub fn step_fx(
                         drag: 0.0,
                         attractor_pos: Vec3::ZERO,
                         attractor_strength: 0.0,
+                        chase_target: None,
                         death_burst: None,
                         follow: None,
                         follow_offset: Vec3::ZERO,
@@ -3462,6 +3547,13 @@ pub fn step_fx(
         if strength.abs() > 1e-3 {
             let to_att = (att_pos - tf.translation).normalize_or_zero();
             b.velocity += to_att * strength * dt;
+        }
+        if let Some(chase) = b.chase_target
+            && let Ok(cxf) = places.get(chase)
+        {
+            let to_chase = (cxf.translation() - tf.translation).normalize_or_zero();
+            let spd = b.velocity.length().max(6.0);
+            b.velocity = b.velocity.lerp(to_chase * spd, (dt * 8.0).clamp(0.0, 1.0));
         }
         let motion_delta = b
             .motion
@@ -3705,6 +3797,7 @@ pub fn step_fx(
                     drag: e.drag,
                     attractor_pos: origin + ce.offset_vec + ce.body_rot * Vec3::from_array(e.attractor_position),
                     attractor_strength: e.attractor_strength,
+                    chase_target: None,
                     death_burst: None,
                     follow: None,
                     follow_offset: Vec3::ZERO,

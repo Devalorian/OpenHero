@@ -220,6 +220,7 @@ pub struct ResolvedEmitter {
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub bloom_boost: f32,
     pub use_weapon_color: bool,
+    pub use_chase_target: bool,
     pub trajectory: [f32; 3],
     pub motion: Option<Curve<[f32; 3]>>,
     pub buoyancy: f32,
@@ -674,6 +675,145 @@ where
     let bytes = read_file(&path)?;
     let xml = fxspec::read_fxspec_xml(&bytes).ok()?;
     Some(resolve_xml(fx_name, default_target, depth, &xml, read_file))
+}
+
+/// Builds a lightweight moving projectile [`ResolvedFx`] for `epp`
+/// `COMMAND_KIND = 7` (`LAUNCH_PROJECTILE`) entries whose projectile name
+/// (such as `"blaster_bolt"`) has no standalone `.fxspec` file.
+pub fn resolve_projectile_fallback(
+    kind: &str,
+    source_bone: &str,
+    target_bone: &str,
+    speed: f32,
+    arc: f32,
+) -> ResolvedFx {
+    let lower = kind.to_ascii_lowercase();
+    let tint = if lower.contains("ice") || lower.contains("cryo") || lower.contains("ion") {
+        [0.35, 0.85, 1.0, 1.0]
+    } else if lower.contains("acid") || lower.contains("poison") || lower.contains("corrosive") {
+        [0.45, 1.0, 0.3, 1.0]
+    } else if lower.contains("force") || lower.contains("lightning") {
+        [0.65, 0.5, 1.0, 1.0]
+    } else {
+        [1.0, 0.65, 0.25, 1.0]
+    };
+    let speed_m = (speed * FX_TO_METRES).clamp(10.0, 60.0);
+    let mut out = ResolvedFx {
+        name: format!("proj:{kind}"),
+        master_name: "epp_proj_master".to_string(),
+        master_timeout: 1.5,
+        ..Default::default()
+    };
+    out.dummies.push(ResolvedDummy {
+        name: "epp_proj".to_string(),
+        owner_name: "epp_proj_master".to_string(),
+        attach_target: AttachTarget::Caster,
+        attach_bone: source_bone.to_string(),
+        attach_to_node: None,
+        start_loc: AttachTarget::Caster,
+        start_loc_node: None,
+        target_node: "TARGET".to_string(),
+        target_bone: target_bone.to_string(),
+        speed: speed_m,
+        offset: [0.0; 3],
+        rotation: [0.0; 3],
+        scale: [1.0; 3],
+        facing: true,
+        when_to_start: FxTrigger::OnFxStart,
+        start_fx_name: "epp_proj_master".to_string(),
+        start_delay: 0.0,
+        when_to_stop: FxTrigger::OnTargetComplete,
+        stop_fx_name: "epp_proj".to_string(),
+        stop_delay: 0.0,
+    });
+    if arc > 0.01 {
+        out.arcs.push(ResolvedArc {
+            name: "epp_proj_arc".to_string(),
+            owner_name: "epp_proj_master".to_string(),
+            asset_name: "epp_proj".to_string(),
+            when_to_start: FxTrigger::OnFxStart,
+            start_fx_name: "epp_proj".to_string(),
+            start_delay: 0.0,
+            duration: (12.0 / speed_m).clamp(0.15, 1.2),
+            arc_size: (arc * FX_TO_METRES).clamp(0.3, 4.0),
+            rotate_with_arc: true,
+        });
+    }
+    out.emitters.push(ResolvedEmitter {
+        name: "epp_proj_glow".to_string(),
+        owner_name: "epp_proj_master".to_string(),
+        attach_target: AttachTarget::Caster,
+        attach_bone: source_bone.to_string(),
+        attach_to_node: Some("epp_proj".to_string()),
+        when_to_start: FxTrigger::OnFxStart,
+        start_fx_name: "epp_proj".to_string(),
+        when_to_stop: FxTrigger::OnTargetComplete,
+        stop_fx_name: "epp_proj".to_string(),
+        start_delay: 0.0,
+        stop_delay: 0.0,
+        on_fx_start: true,
+        speed: 0.0,
+        target_node: String::new(),
+        target_bone: String::new(),
+        offset: [0.0; 3],
+        local_offset: [0.0; 3],
+        rotation: [0.0; 3],
+        local_rotation: [0.0; 3],
+        scale: [1.0; 3],
+        facing: false,
+        link_children: true,
+        count: 1,
+        emit_frequency: 0.04,
+        lifespan: 0.14,
+        texture: Some("/resources/art/fx/texture/glow/bw_flare_gray.dds".to_string()),
+        mask_texture: None,
+        additive: true,
+        lie_flat: false,
+        orientation: OrientationAxis::Xyz,
+        align_to_trajectory: false,
+        initial_rot_2d: 0.0,
+        delta_rot_2d: 0.0,
+        size: Curve {
+            keys: vec![
+                Keyframe { t: 0.0, value: 1.0, interp: Interp::Linear },
+                Keyframe { t: 1.0, value: 0.2, interp: Interp::Linear },
+            ],
+        },
+        base_scale: [0.035, 0.035],
+        color: Curve {
+            keys: vec![Keyframe { t: 0.0, value: tint, interp: Interp::Linear }],
+        },
+        hue_ramp: None,
+        bloom_boost: 1.6,
+        use_weapon_color: false,
+        use_chase_target: false,
+        trajectory: [0.0; 3],
+        motion: None,
+        buoyancy: 0.0,
+        drag: 0.0,
+        attractor_position: [0.0; 3],
+        attractor_strength: 0.0,
+        death_burst_texture: None,
+        death_burst_additive: true,
+        death_burst_lifespan: 0.2,
+        death_burst_scale: [0.1, 0.1],
+        death_burst_color: tint,
+        shape: EmitterShape::Point,
+        emitter_radius: [0.0; 3],
+        initial_speed: 0.0,
+        grid: [1, 1],
+        texture_number: 0,
+        start_frame: 0.0,
+        anim_speed: 0.0,
+        do_trail: false,
+        trail_texture: None,
+        trail_decay: 0.2,
+        trail_color: tint,
+        trail_width: 0.12,
+        group_timeout: 1.2,
+        transformer: None,
+    });
+    out
 }
 
 /// Convenience wrapper over [`tor_vfs::Install`].
@@ -1459,6 +1599,9 @@ where
         let use_weapon_color = prop(particle, ".UseWeaponColor")
             .or_else(|| prop(&emitter_prt, ".UseWeaponColor"))
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let use_chase_target = prop(particle, ".UseChaseTarget")
+            .or_else(|| prop(&emitter_prt, ".UseChaseTarget"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
 
         let trajectory = prop(particle, ".Trajectory")
             .map(parse_trajectory)
@@ -1664,6 +1807,7 @@ where
             hue_ramp,
             bloom_boost,
             use_weapon_color,
+            use_chase_target,
             trajectory,
             motion,
             buoyancy,
