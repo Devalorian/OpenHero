@@ -648,12 +648,12 @@ fn gfx_layout(movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
 /// belongs to.
 ///
 /// A movie names its art the way the artist did (`bwa_uitexture_41.dds`), and
-/// the archive files the same art under a hash of a path that none of the
-/// spellings tried so far reproduces. What is left is the size: tag 1009
-/// declares the size the movie expects, and when the interface archives hold
-/// exactly one picture of that size, that picture is the one the movie means.
-/// The link is a fact about this install rather than a rule, which is why the
-/// names that match more than one picture are counted instead of guessed at.
+/// the game loads that art from the interface's art folder, so the archive's
+/// hash of `/resources/gfx/gfx_production/<name>` settles the link for every
+/// atlas: the path `.../bwa_uitexture_41.dds` hashes to 321332dba40eb4d8, and
+/// the archive holds it. A name whose path is not in the archive falls back to
+/// the size: tag 1009 declares the size the movie expects, and when the
+/// pictures hold exactly one of that size, that picture is the one meant.
 fn gfx_link(install: &Install, movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
     use std::collections::BTreeMap;
 
@@ -682,23 +682,35 @@ fn gfx_link(install: &Install, movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
                 .or_insert((image.width, image.height));
         }
     }
+    // The path the game loads a picture by, hashed: the archive's own key.
+    let by_path = |file: &str| {
+        let path = format!("/resources/gfx/gfx_production/{file}");
+        let hash = tor_vfs::hash::file_hash(&tor_vfs::hash::game_path(&path));
+        install.read_hash_prefix(hash, 4).is_some().then_some(hash)
+    };
     let mut linked = 0;
     let mut shared = 0;
     let mut missing = 0;
     for (file, (width, height)) in &asked {
+        if let Some(hash) = by_path(file) {
+            linked += 1;
+            let name = swtor_world::ui::name_of(&names, hash).unwrap_or("(unnamed)");
+            println!("{file:<28} {width:>5}x{height:<5}  {hash:016x}  {name}  (by its path)");
+            continue;
+        }
         match by_size.get(&(u32::from(*width), u32::from(*height))) {
             Some(hashes) if hashes.len() == 1 => {
                 linked += 1;
                 let hash = hashes[0];
                 let name = swtor_world::ui::name_of(&names, hash).unwrap_or("(unnamed)");
-                println!("{file:<28} {width:>5}x{height:<5}  {hash:016x}  {name}");
+                println!("{file:<28} {width:>5}x{height:<5}  {hash:016x}  {name}  (by its size)");
             }
             Some(_) => shared += 1,
             None => missing += 1,
         }
     }
     println!(
-        "{} picture names asked for by {} movies: {linked} linked by a size only one picture has, {shared} matching more than one picture, {missing} with no picture of that size",
+        "{} picture names asked for by {} movies: {linked} linked, {shared} matching more than one picture, {missing} with no picture of that size and no path in the archive",
         asked.len(),
         movies.len()
     );
