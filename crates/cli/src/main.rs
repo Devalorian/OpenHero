@@ -756,11 +756,20 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
         let keys = standard_keys();
         let practice = arsenal::Practice::parse(include_str!("../../../data/combat/practice.txt"))
             .unwrap_or_default();
-        let (kit, rank) = if spec.starts_with("npc.") {
+        let (kit, rank, level) = if spec.starts_with("npc.") {
             match catalog.fields_by_name(install, spec) {
                 Ok(npc) => {
-                    let (kit, rank) = arsenal::npc_kit(&source, &tables, &keys, &npc, &practice);
-                    (kit, format!("{rank:?}"))
+                    let fight = arsenal::npc_fight(&source, &tables, &keys, &npc, &practice);
+                    (
+                        fight.kit,
+                        format!(
+                            "{:?}, level {}, {} health",
+                            fight.rank,
+                            fight.level,
+                            fight.max_hp / 100
+                        ),
+                        fight.level,
+                    )
                 }
                 Err(error) => {
                     eprintln!("{spec}: {error}");
@@ -784,9 +793,10 @@ fn loadout(install: &Install, spec: &str, all: bool, sim: bool, discipline: Opti
                     Some(key) => format!("player, {:?}, {key}", class.weapon),
                     None => format!("player, {:?}", class.weapon),
                 },
+                practice.level,
             )
         };
-        println!("{spec} ({rank}) at level {}:", practice.level);
+        println!("{spec} ({rank}) at level {level}:");
         let names = swtor_world::abilities::english_names(install, &kit.name_refs);
         for (def, name) in &kit.abilities {
             let role = if Some(def.id) == kit.basic {

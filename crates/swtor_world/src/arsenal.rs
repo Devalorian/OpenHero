@@ -113,7 +113,13 @@ impl Practice {
     /// health times the rank's percentage, rounded to 5 points as the game's
     /// health field reads.
     pub fn health(&self, rank: NpcRank) -> Centi {
-        let points = self.npc_base_health * self.rank_percent[rank as usize] / 100;
+        self.health_at(self.npc_base_health, rank)
+    }
+
+    /// The same for a base read from the game itself (an NPC's level in the
+    /// install's standard table) rather than from this file.
+    pub fn health_at(&self, base: i64, rank: NpcRank) -> Centi {
+        let points = base.max(1) * self.rank_percent[rank as usize] / 100;
         ((points + 2) / 5 * 5).max(5) * 100
     }
 
@@ -615,21 +621,72 @@ pub fn interrupt_of<'a>(mut abilities: impl Iterator<Item = &'a Ability>) -> Opt
     })
 }
 
-/// An enemy's kit from its `npc.…` record: its package's striking
-/// abilities, highest priority first, read for its rank.
-pub fn npc_kit(
+/// The highest level the install's standard tables hold.
+pub const MAX_LEVEL: u8 = 80;
+
+/// Everything a fight needs from an `npc.…` record: the abilities its
+/// package gives it, its rank, the level it fights at, and the health it
+/// has.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NpcFight {
+    pub kit: Kit,
+    pub rank: NpcRank,
+    pub level: u8,
+    pub max_hp: Centi,
+}
+
+/// The level an NPC fights at: the highest level its record names, its
+/// minimum when it names no maximum, or the practice level when it names
+/// neither. The tables run from level 1 to [`MAX_LEVEL`].
+pub fn npc_level(record: &known::Npc, practice: &Practice) -> u8 {
+    let level = record
+        .max_level
+        .or(record.min_level)
+        .map_or(i64::from(practice.level), |level| level);
+    level.clamp(1, i64::from(MAX_LEVEL)) as u8
+}
+
+/// An NPC's maximum health from the game's own numbers: the standard
+/// health its level has in the install's table (the standard-rank row),
+/// times its rank's share of that, rounded to 5 the way the client's health
+/// field reads.
+///
+/// The practice file's base health is the fallback, for a level the table
+/// does not reach and for an install with no table.
+pub fn npc_health(
+    tables: &Tables,
+    keys: &Keys,
+    practice: &Practice,
+    level: u8,
+    rank: NpcRank,
+) -> Centi {
+    let base = tables
+        .at(
+            combat::Kind::Damage,
+            keys.key(Attacker::Rank(NpcRank::Standard)),
+            i64::from(level),
+        )
+        .unwrap_or(practice.npc_base_health);
+    practice.health_at(base, rank)
+}
+
+/// An enemy's fight from its `npc.…` record: its package's striking
+/// abilities, highest priority first, read for its rank and at its own
+/// level, with the health its level and rank give it.
+pub fn npc_fight(
     source: &dyn PrototypeSource,
     tables: &Tables,
     keys: &Keys,
     npc: &Fields,
     practice: &Practice,
-) -> (Kit, NpcRank) {
+) -> NpcFight {
     let mut out = Kit::default();
     let record = known::Npc::from_fields(npc);
     let rank = rank_of_toughness(record.toughness);
+    let level = npc_level(&record, practice);
     let caster = Caster {
         attacker: Attacker::Rank(rank),
-        level: practice.level,
+        level,
         bonus_damage: 0.0,
     };
     // An NPC with no ability package (a civilian, a creature) still fights
@@ -705,7 +762,13 @@ pub fn npc_kit(
             Err(error) => out.problems.push(format!("{basic}: {error}")),
         }
     }
-    (out, rank)
+    let max_hp = npc_health(tables, keys, practice, level, rank);
+    NpcFight {
+        kit: out,
+        rank,
+        level,
+        max_hp,
+    }
 }
 
 /// The generic basic attacks an enemy falls back on, as swtor-dx12-emu's
@@ -728,6 +791,7 @@ pub fn reach(kit: &Kit) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fmt_swtor::gom::fields::{Field, Value};
 
     #[test]
     fn the_practice_file_reads_its_settings_and_refuses_a_typo() {
@@ -743,6 +807,72 @@ mod tests {
         assert!(Practice::parse("helth 5\n").is_err());
         assert!(Practice::parse("level many\n").is_err());
         assert!(Practice::parse("energy_steps 60\n").is_err());
+    }
+
+    #[test]
+    fn an_npc_fights_at_the_level_its_record_names() {
+        let p = Practice::default();
+        let high = known::Npc {
+            max_level: Some(43),
+            min_level: Some(40),
+            ..Default::default()
+        };
+        assert_eq!(npc_level(&high, &p), 43, "the highest level wins");
+        let low = known::Npc {
+            min_level: Some(12),
+            ..Default::default()
+        };
+        assert_eq!(npc_level(&low, &p), 12);
+        assert_eq!(npc_level(&known::Npc::default(), &p), p.level);
+        let past = known::Npc {
+            max_level: Some(500),
+            ..Default::default()
+        };
+        assert_eq!(npc_level(&past, &p), MAX_LEVEL, "the tables stop at 80");
+    }
+
+    #[test]
+    fn an_npcs_health_is_the_installs_standard_health_for_its_level() {
+        // The install's table: a standard-rank row of 2,000 at level 20 and
+        // 4,000 at level 40.
+        let fields = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: 1,
+                kind: 8,
+                value: Value::Map(vec![(
+                    Value::Int(3),
+                    Value::Map(vec![
+                        (Value::Int(20), Value::Int(2_000)),
+                        (Value::Int(40), Value::Int(4_000)),
+                    ]),
+                )]),
+            }],
+        };
+        let tables = Tables {
+            damage: fmt_swtor::gom::known::StandardTable::from_fields(&fields),
+            healing: Default::default(),
+        };
+        let (practice, keys) = (Practice::default(), Keys::default());
+        // The standard rank takes the whole row, a strong one 310% of it.
+        assert_eq!(
+            npc_health(&tables, &keys, &practice, 20, NpcRank::Standard),
+            200_000
+        );
+        assert_eq!(
+            npc_health(&tables, &keys, &practice, 20, NpcRank::Strong),
+            620_000
+        );
+        assert_eq!(
+            npc_health(&tables, &keys, &practice, 40, NpcRank::Standard),
+            400_000
+        );
+        // A level the table does not reach keeps the practice base.
+        assert_eq!(
+            npc_health(&tables, &keys, &practice, 5, NpcRank::Standard),
+            practice.health(NpcRank::Standard)
+        );
     }
 
     #[test]
