@@ -395,6 +395,8 @@ pub struct ExternalInterface<'gc> {
     callbacks: BTreeMap<String, Callback<'gc>>,
     #[collect(require_static)]
     fs_commands: Box<dyn FsCommandProvider>,
+    /// Live `img://rtt_*` BitmapData handles keyed by lowercase base address (before `:w,h`).
+    rtt_bitmaps: BTreeMap<String, Vec<crate::bitmap::bitmap_data::BitmapData<'gc>>>,
 }
 
 impl<'gc> ExternalInterface<'gc> {
@@ -406,7 +408,47 @@ impl<'gc> ExternalInterface<'gc> {
             provider: provider.map(Rc::from),
             callbacks: Default::default(),
             fs_commands,
+            rtt_bitmaps: BTreeMap::new(),
         }
+    }
+
+    pub fn register_rtt_bitmap(
+        &mut self,
+        base_address: String,
+        bitmap: crate::bitmap::bitmap_data::BitmapData<'gc>,
+    ) {
+        let entry = self.rtt_bitmaps.entry(base_address).or_default();
+        entry.retain(|b| !b.disposed());
+        entry.push(bitmap);
+    }
+
+    pub fn update_rtt_bitmap(
+        &mut self,
+        mc: &gc_arena::Mutation<'gc>,
+        base_address: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> bool {
+        let key = base_address.to_ascii_lowercase();
+        let Some(list) = self.rtt_bitmaps.get_mut(&key) else {
+            return false;
+        };
+        list.retain(|b| !b.disposed());
+        if list.is_empty() {
+            return false;
+        }
+        let pixels: Vec<crate::bitmap::bitmap_data::Color> = rgba
+            .chunks_exact(4)
+            .map(|p| {
+                crate::bitmap::bitmap_data::Color::rgba(p[0], p[1], p[2], p[3])
+                    .to_premultiplied_alpha(true)
+            })
+            .collect();
+        for bmp in list.iter() {
+            bmp.replace_pixels(mc, width, height, pixels.clone());
+        }
+        true
     }
 
     pub fn set_provider(&mut self, provider: Option<Box<dyn ExternalInterfaceProvider>>) {

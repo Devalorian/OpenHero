@@ -21,6 +21,7 @@ pub mod convert;
 pub mod dialog;
 pub mod game;
 pub mod menubar;
+pub mod panels;
 pub mod thread;
 pub mod ttf;
 
@@ -608,6 +609,13 @@ pub const FORWARDED: &[&str] = &[
     "cmdConversationChoiceRequest",
     "cmdCommitConversationRequest",
     "cmdConversationSkip",
+    "cmdToggleCharacterSheetWindow",
+    "cmdToggleAbilitiesWindow",
+    "cmdInventoryWindowOpened",
+    "cmdInventoryWindowClosed",
+    "cmdOnWorldMapOpened",
+    "cmdOnWorldMapClosed",
+    "cmdToggleLayoutWindow",
     "cmdPlaySound",
 ];
 
@@ -669,9 +677,62 @@ impl Bridge {
             "getsAbilityName" => number(0)
                 .and_then(|id| self.game.ability(id as u32))
                 .map_or(Value::Undefined, |a| Value::String(a.name)),
+            "getsAbilityLevel" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(f64::from(a.level))),
+            "getsAbilityDamageType" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::String(String::new()), |a| Value::String(a.damage_type)),
+            "getsAbilityPackageTab" | "getsAbilityPackageName" => Value::String(String::new()),
+            "getsAbilityDescription" | "getsAbilityDescriptionByRank" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::String(String::new()), |a| Value::String(a.description)),
             "getsAbilityGlobalCooldownDuration" => number(0)
                 .and_then(|id| self.game.ability(id as u32))
                 .map_or(Value::Number(0.0), |a| Value::Number(a.gcd)),
+            "getsAbilityCooldownDuration" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.cooldown)),
+            "getsAbilityCooldownChargeDuration" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.cooldown_charge)),
+            "getsAbilityRangeMin" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.range_min)),
+            "getsAbilityRangeMax" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.range_max)),
+            "getsAbilityEnergyCost" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.energy_cost)),
+            "getsAbilityForceCost" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.force_cost)),
+            "getsAbilityActionPointCost" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.action_point_cost)),
+            "getsAbilityIsPassive" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Bool(false), |a| Value::Bool(a.is_passive)),
+            "getsAbilityCastTime" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.cast_time)),
+            "getsAbilityChannelingTime" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.channel_time)),
+            "getsAbilityIsModal" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Bool(false), |a| Value::Bool(a.is_modal)),
+            "getsAbilityIsAutoCast" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Bool(false), |a| Value::Bool(a.is_auto_cast)),
+            "getsAbilityOnEquip" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::String(String::new()), |a| Value::String(a.on_equip)),
+            "getsAbilityHasEffectProcVisuals" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Bool(false), |a| Value::Bool(a.has_effect_proc_visuals)),
+            "getsMountCanFavorite" => Value::Bool(false),
             // Cooldowns, in seconds, by the timer id a slot was given. The
             // HUD draws the sweep from time left over the whole length.
             "getsCooldownTimeRemaining" => Value::Number(
@@ -707,6 +768,63 @@ impl Bridge {
                 Some(0) | None => Value::String(String::new()),
                 Some(code) => Value::String(key_code_name(code)),
             },
+            // Mission Tracker & Mission Log (`as.GetsGeneral` / `MissionsDataProvider`).
+            "getsQuestUpdatedCount" => Value::Number(self.game.missions().len() as f64),
+            "getsQuestTracked" => number(0)
+                .and_then(|id| self.game.mission(id as u32))
+                .map_or(Value::Bool(false), |m| Value::Bool(m.is_tracked)),
+            "getsQuestJournalDetails" => number(0)
+                .and_then(|id| self.game.mission(id as u32))
+                .map_or(Value::Undefined, |m| m.journal_details_value()),
+            "getsQuestCanAbandon" => Value::Bool(true),
+            "getsQuestCanReset" => Value::Bool(false),
+            "getsQuestRelativeDifficulty" => Value::Number(0.0),
+            "getsQuestTimer" => Value::Number(0.0),
+            // World Map (`HudWorldMap.getMapInfoText`).
+            "getsDebugCurrentMapInfo" => {
+                let info = self.game.map_info();
+                Value::List(vec![
+                    Value::String(info.area_name),
+                    Value::String(info.area_id),
+                    Value::String(info.map_name),
+                ])
+            }
+            // Character Sheet & Portrait level tooltips.
+            "getsCharacterPortraitLevelTooltip" => {
+                Value::String(self.game.char_sheet().level_tooltip)
+            }
+            "getsCharacterSheetDamageTooltip" => {
+                Value::String(self.game.char_sheet().damage_tooltip)
+            }
+            "getsCharacterSheetSurvivabilityTooltip" => {
+                Value::String(self.game.char_sheet().survivability_tooltip)
+            }
+            "getsCharacterSheetSupportTooltip" => {
+                Value::String(self.game.char_sheet().support_tooltip)
+            }
+            "getsCharacterSheetItemRatingTooltip" => {
+                Value::String(self.game.char_sheet().item_rating_tooltip)
+            }
+            // Inventory & Equipment items (`as.GetsItem`).
+            "getsItemOwner" => number(0)
+                .and_then(|id| self.game.item(id as u32))
+                .map_or(Value::Number(0.0), |it| Value::Number(f64::from(it.owner_id))),
+            "getsItemRating" => number(0)
+                .and_then(|id| self.game.item(id as u32))
+                .map_or(Value::Number(0.0), |it| {
+                    Value::Number(f64::from(it.item_rating))
+                }),
+            "getsItemArmorRating" => number(0)
+                .and_then(|id| self.game.item(id as u32))
+                .map_or(Value::Number(0.0), |it| {
+                    Value::Number(f64::from(it.armor_rating))
+                }),
+            "getsItemIsCartel"
+            | "getsItemIsBindToLegacy"
+            | "getsItemIsUpgrade"
+            | "getsItemIsBuyBack"
+            | "getsItemIsReputation"
+            | "getsItemCanPreview" => Value::Bool(false),
             _ => Value::Undefined,
         }
     }
@@ -733,10 +851,24 @@ fn group_thousands(n: f64) -> String {
 /// unrecognized so quickslots never render `"UNDEFINED"`).
 fn key_code_name(code: u32) -> String {
     match code {
+        0x08 => "BKSP".to_string(),
+        0x09 => "TAB".to_string(),
+        0x0D => "RET".to_string(),
+        0x20 => "SPC".to_string(),
         0x30..=0x39 | 0x41..=0x5A => (code as u8 as char).to_string(),
+        0x60..=0x69 => format!("N{}", code - 0x60),
         0x70..=0x7B => format!("F{}", code - 0x6F),
-        0xBD => "-".to_string(),
+        0xBA => ";".to_string(),
         0xBB => "=".to_string(),
+        0xBC => ",".to_string(),
+        0xBD => "-".to_string(),
+        0xBE => ".".to_string(),
+        0xBF => "/".to_string(),
+        0xC0 => "`".to_string(),
+        0xDB => "[".to_string(),
+        0xDC => "\\".to_string(),
+        0xDD => "]".to_string(),
+        0xDE => "'".to_string(),
         _ => String::new(),
     }
 }
@@ -1142,6 +1274,75 @@ impl FlashHud {
     /// asked for when a slot shows it.
     pub fn set_ability(&self, id: u32, ability: game::Ability) {
         self.game.set_ability(id, ability);
+    }
+
+    /// Replace the active mission list and push `onAddQuests` / `onUpdateQuests`
+    /// into `MissionsDataProvider` and `MissionTracker`.
+    pub fn set_missions(&mut self, owner_id: f64, missions: Vec<panels::MissionEntry>) {
+        let prev = self.game.missions();
+        let removed: Vec<Value> = prev
+            .iter()
+            .filter(|old| !missions.iter().any(|m| m.id == old.id))
+            .flat_map(|old| [Value::Number(f64::from(old.id)), Value::Number(owner_id)])
+            .collect();
+        if !removed.is_empty() {
+            self.invoke("onRemoveQuests", removed);
+        }
+        let added: Vec<panels::MissionEntry> = missions
+            .iter()
+            .filter(|m| !prev.iter().any(|old| old.id == m.id))
+            .cloned()
+            .collect();
+        self.game.set_missions(missions.clone());
+        if !added.is_empty() {
+            self.invoke(
+                "onAddQuests",
+                panels::build_add_quests_args(owner_id, &added),
+            );
+        }
+        let updated: Vec<Value> = missions
+            .iter()
+            .flat_map(|m| [Value::Number(f64::from(m.id)), Value::Number(owner_id)])
+            .collect();
+        if !updated.is_empty() {
+            self.invoke("onUpdateQuests", updated);
+        }
+    }
+
+    pub fn set_map_info(&self, info: panels::MapInfo) {
+        self.game.set_map_info(info);
+    }
+
+    pub fn set_char_sheet(&self, info: panels::CharacterSheetInfo) {
+        self.game.set_char_sheet(info);
+    }
+
+    pub fn set_item(&self, item: panels::ItemEntry) {
+        self.game.set_item(item);
+    }
+
+    /// Update a live `img://rtt_*` render target (portraits, minimap, world map)
+    /// both for future `loadBitmap` calls and in-place on already-loaded bitmaps.
+    pub fn set_dynamic_image(&mut self, address: &str, image: game::Image) {
+        let base = address
+            .strip_prefix("img://")
+            .unwrap_or(address)
+            .split(':')
+            .next()
+            .unwrap_or(address);
+        let key = format!("img://{}", base.to_ascii_lowercase());
+        if let Ok(mut player) = self.player.lock() {
+            player.mutate_with_update_context(|ctx| {
+                ctx.external_interface.update_rtt_bitmap(
+                    ctx.gc_context,
+                    &key,
+                    image.width,
+                    image.height,
+                    &image.rgba,
+                );
+            });
+        }
+        self.game.set_dynamic_image(&key, image);
     }
 
     /// Pass mouse input to the HUD, so its buttons hover, press and click.

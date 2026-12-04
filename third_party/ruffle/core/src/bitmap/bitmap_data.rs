@@ -309,6 +309,12 @@ impl<'gc> BitmapData<'gc> {
         self.0.disposed()
     }
 
+    /// Replace all pixels in place (used by Scaleform `img://rtt_*` live render targets).
+    pub fn replace_pixels(&self, mc: &Mutation<'gc>, width: u32, height: u32, pixels: Vec<Color>) {
+        let (raw, _) = self.overwrite_cpu_pixels_from_gpu(mc);
+        raw.borrow_mut(mc).replace_pixels(width, height, pixels);
+    }
+
     pub fn transparency(&self) -> bool {
         self.0.transparency()
     }
@@ -782,6 +788,23 @@ impl<'gc> BitmapRawData<'gc> {
         // There's no longer a handle to update
         self.dirty_state = DirtyState::Clean;
         self.disposed = true;
+    }
+
+    pub fn replace_pixels(&mut self, width: u32, height: u32, pixels: Vec<Color>) {
+        if self.disposed {
+            return;
+        }
+        let same_size = self.width == width && self.height == height;
+        self.width = width;
+        self.height = height;
+        self.pixels = pixels;
+        if same_size && self.bitmap_handle.is_some() {
+            self.dirty_state =
+                DirtyState::CpuModified(PixelRegion::for_whole_size(width, height));
+        } else {
+            self.bitmap_handle = None;
+            self.dirty_state = DirtyState::Clean;
+        }
     }
 
     pub fn try_bitmap_handle(

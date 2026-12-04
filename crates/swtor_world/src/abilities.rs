@@ -790,6 +790,26 @@ pub fn localized_names(
     lang: &str,
     refs: &[(play::AbilityId, (String, u64))],
 ) -> std::collections::HashMap<play::AbilityId, String> {
+    localized_variant(install, lang, refs, 0, true)
+}
+
+/// The English tooltip descriptions of abilities from the install's string
+/// tables, by their [`Ability::name_ref`]. A description is variant 1 of the
+/// ability's string id in `str.abl`.
+pub fn english_descriptions(
+    install: &tor_vfs::Install,
+    refs: &[(play::AbilityId, (String, u64))],
+) -> std::collections::HashMap<play::AbilityId, String> {
+    localized_variant(install, "en-us", refs, 1, false)
+}
+
+fn localized_variant(
+    install: &tor_vfs::Install,
+    lang: &str,
+    refs: &[(play::AbilityId, (String, u64))],
+    variant: u64,
+    fallback_first: bool,
+) -> std::collections::HashMap<play::AbilityId, String> {
     use fmt_swtor::stb;
     let mut out = std::collections::HashMap::new();
     let mut tables: Vec<&str> = refs.iter().map(|(_, (t, _))| t.as_str()).collect();
@@ -806,16 +826,17 @@ pub fn localized_names(
         };
         for (id, (t, string)) in refs.iter().filter(|(_, (t, _))| t == table) {
             let _ = t;
-            let name_id = string & !0xffff_ffff;
-            let found = stb::lookup(&entries, name_id);
-            if let Some(name) = found
+            let base_id = string & !0xffff_ffff;
+            let want_id = base_id | variant;
+            let found = stb::lookup(&entries, base_id);
+            let picked = found
                 .iter()
-                .find(|e| e.id == name_id)
-                .or_else(|| found.first())
+                .find(|e| e.id == want_id)
+                .or_else(|| fallback_first.then(|| found.first()).flatten())
                 .map(|e| e.text.to_string())
-                .filter(|n| !n.is_empty())
-            {
-                out.insert(*id, name);
+                .filter(|n| !n.is_empty());
+            if let Some(text) = picked {
+                out.insert(*id, text);
             }
         }
     }

@@ -985,6 +985,11 @@ static ABILITY_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityI
 static GAME_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
     std::sync::Mutex::new(None);
 
+/// The game's own English tooltip description for each ability read, filled
+/// once by [`arm`] from `str.abl` variant 1.
+static GAME_DESCRIPTIONS: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
+    std::sync::Mutex::new(None);
+
 /// Each read ability's icon, a file name in `/resources/gfx/icons/`, filled
 /// by [`add_kit`] for the SWTOR HUD's bar.
 static ABILITY_ICONS: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
@@ -1002,6 +1007,14 @@ fn game_name(id: AbilityId) -> Option<String> {
         .lock()
         .ok()
         .and_then(|names| names.as_ref().and_then(|n| n.get(&id).cloned()))
+}
+
+fn game_description(id: AbilityId) -> String {
+    GAME_DESCRIPTIONS
+        .lock()
+        .ok()
+        .and_then(|descs| descs.as_ref().and_then(|d| d.get(&id).cloned()))
+        .unwrap_or_default()
 }
 
 fn remember_name(id: AbilityId, label: String) {
@@ -1359,6 +1372,10 @@ fn arm(
     let named = swtor_world::abilities::english_names(&install, &refs);
     if let Ok(mut names) = GAME_NAMES.lock() {
         names.get_or_insert_with(Default::default).extend(named);
+    }
+    let described = swtor_world::abilities::english_descriptions(&install, &refs);
+    if let Ok(mut descs) = GAME_DESCRIPTIONS.lock() {
+        descs.get_or_insert_with(Default::default).extend(described);
     }
     marks.mark("names");
     // Each of the foes' abilities' own clips, from its effect scripts. The
@@ -5259,8 +5276,8 @@ enum Pick {
 /// interaction needs one. A session that never touches a quest pays
 /// nothing for the data, and the read happens once.
 #[derive(Resource, Default)]
-struct QuestIndex {
-    missions: Option<swtor_world::quests::Missions>,
+pub(crate) struct QuestIndex {
+    pub(crate) missions: Option<swtor_world::quests::Missions>,
     /// The install's missions being read on a worker thread, waited for the
     /// first time one is needed. The read is 2.2 s of the launch, and nothing
     /// needs it until a mission ticks or a conversation asks for its step.
@@ -6370,14 +6387,68 @@ fn flash_feed(g: &Game) -> flash::Feed {
         .iter()
         // An ability with no icon keeps its slot, so the slots after it
         // still match their keys.
-        .map(|&a| flash::Slot {
-            id: (a.0 as u32).max(1),
-            icon: icon_of(a).unwrap_or_default(),
-            name: name_of(a),
-            gcd: match w.ability(a) {
-                Some(def) if def.on_gcd => sim::GCD as f64 / 1000.0,
-                _ => 0.0,
-            },
+        .map(|&a| {
+            let def = w.ability(a);
+            let (gcd, cooldown, range_max, force_cost, cast_time, channel_time, damage_type) =
+                match def {
+                    Some(d) => {
+                        let (cast, chan) = match d.activation {
+                            Some(swtor_prep::combat::Activation::Cast { ms }) => {
+                                (ms as f64 / 1000.0, 0.0)
+                            }
+                            Some(swtor_prep::combat::Activation::Channel { interval, ticks }) => {
+                                (0.0, (interval * u64::from(ticks)) as f64 / 1000.0)
+                            }
+                            None => (0.0, 0.0),
+                        };
+                        let dtype = match d.damage_type {
+                            sim::resolve::DamageType::Kinetic => "Kinetic",
+                            sim::resolve::DamageType::Energy => "Energy",
+                            sim::resolve::DamageType::Internal => "Internal",
+                            sim::resolve::DamageType::Elemental => "Elemental",
+                        };
+                        (
+                            if d.on_gcd {
+                                sim::GCD as f64 / 1000.0
+                            } else {
+                                0.0
+                            },
+                            d.cooldown as f64 / 1000.0,
+                            // IconButtonIdAbility multiplies range by 10 to show metres.
+                            d.range as f64 / 1000.0,
+                            d.cost as f64 / 100.0,
+                            cast,
+                            chan,
+                            dtype.to_string(),
+                        )
+                    }
+                    None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, String::new()),
+                };
+            flash::Slot {
+                id: (a.0 as u32).max(1),
+                ability: flash_hud::game::Ability {
+                    icon: icon_of(a).unwrap_or_default(),
+                    name: name_of(a),
+                    description: game_description(a),
+                    level: 0,
+                    damage_type,
+                    gcd,
+                    cooldown,
+                    cooldown_charge: 0.0,
+                    range_min: 0.0,
+                    range_max,
+                    energy_cost: 0.0,
+                    force_cost,
+                    action_point_cost: 0.0,
+                    is_passive: false,
+                    cast_time,
+                    channel_time,
+                    is_modal: false,
+                    is_auto_cast: false,
+                    on_equip: String::new(),
+                    has_effect_proc_visuals: false,
+                },
+            }
         })
         .collect();
     flash::Feed {

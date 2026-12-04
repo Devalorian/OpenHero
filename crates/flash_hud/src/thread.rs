@@ -25,6 +25,11 @@ enum Command {
     Invoke(String, Vec<Value>),
     Function(String, Vec<Value>),
     Ability(u32, crate::game::Ability),
+    DynamicImage(String, crate::game::Image),
+    Missions(f64, Vec<crate::panels::MissionEntry>),
+    MapInfo(crate::panels::MapInfo),
+    CharSheet(crate::panels::CharacterSheetInfo),
+    Item(crate::panels::ItemEntry),
     Timer(u32, Option<crate::game::Timer>),
     Gcd(Option<crate::game::Timer>),
     Mouse(crate::Mouse),
@@ -131,6 +136,33 @@ impl HudThread {
     /// Put an ability on the HUD under `id`, before the event that shows it.
     pub fn set_ability(&self, id: u32, ability: crate::game::Ability) {
         let _ = self.commands.send(Command::Ability(id, ability));
+    }
+
+    /// Update a live `img://rtt_*` bitmap (portraits, minimap, world map).
+    pub fn set_dynamic_image(&self, address: &str, image: crate::game::Image) {
+        let _ = self
+            .commands
+            .send(Command::DynamicImage(address.to_string(), image));
+    }
+
+    /// Push the active mission list to `MissionTracker` and `LogWindow`.
+    pub fn set_missions(&self, owner_id: f64, missions: Vec<crate::panels::MissionEntry>) {
+        let _ = self.commands.send(Command::Missions(owner_id, missions));
+    }
+
+    /// Update current area name/id/map metadata for `HudWorldMap`.
+    pub fn set_map_info(&self, info: crate::panels::MapInfo) {
+        let _ = self.commands.send(Command::MapInfo(info));
+    }
+
+    /// Update player summary tooltips for `CharacterSheet`.
+    pub fn set_char_sheet(&self, info: crate::panels::CharacterSheetInfo) {
+        let _ = self.commands.send(Command::CharSheet(info));
+    }
+
+    /// Register an item for `as.GetsItem` queries.
+    pub fn set_item(&self, item: crate::panels::ItemEntry) {
+        let _ = self.commands.send(Command::Item(item));
     }
 
     /// Start, restart or end (`None`) cooldown timer `id`.
@@ -272,6 +304,23 @@ fn run(
                     discrete_event = true;
                 }
                 Ok(Command::Ability(id, ability)) => hud.set_ability(id, ability),
+                Ok(Command::DynamicImage(addr, img)) => {
+                    hud.set_dynamic_image(&addr, img);
+                    discrete_event = true;
+                }
+                Ok(Command::Missions(owner, missions)) => {
+                    hud.set_missions(owner, missions);
+                    discrete_event = true;
+                }
+                Ok(Command::MapInfo(info)) => {
+                    hud.set_map_info(info);
+                }
+                Ok(Command::CharSheet(info)) => {
+                    hud.set_char_sheet(info);
+                }
+                Ok(Command::Item(item)) => {
+                    hud.set_item(item);
+                }
                 Ok(Command::Timer(id, timer)) => {
                     hud.game().set_timer(id, timer);
                     discrete_event = true;

@@ -1,0 +1,102 @@
+//! Real game-state snapshots for SWTOR's Mission Tracker / Mission Log,
+//! World Map / Minimap, Character Sheet, and Inventory panels.
+
+use crate::Value;
+
+/// One active quest shown in `MissionTracker` and `LogWindow`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MissionEntry {
+    pub id: u32,
+    pub title: String,
+    pub category: String,
+    pub level: u32,
+    pub is_tracked: bool,
+    pub is_repeatable: bool,
+    pub is_class_quest: bool,
+    pub journal_entry: String,
+    /// `(task_label, is_complete)`.
+    pub tasks: Vec<(String, bool)>,
+}
+
+impl MissionEntry {
+    /// Build the exact array `MissionsDataProvider.parseJournalDetails` expects
+    /// as the return value of `getsQuestJournalDetails(missionId, ownerId)`.
+    pub fn journal_details_value(&self) -> Value {
+        let mut out = Vec::with_capacity(23 + self.tasks.len() * 2);
+        out.push(Value::String(self.title.clone())); // 0: label
+        out.push(Value::Bool(self.is_tracked)); // 1: isTracked
+        out.push(Value::Bool(true)); // 2: isTrackable
+        out.push(Value::Bool(false)); // 3: isPlayButtonVisible
+        out.push(Value::Bool(self.is_repeatable)); // 4: isRepeatable
+        out.push(Value::Number(0.0)); // 5: repeatsRemaining
+        out.push(Value::Number(0.0)); // 6: gmMappedId
+        out.push(Value::Number(0.0)); // 7: resetTime
+        out.push(Value::Number(0.0)); // 8: timeSpan
+        out.push(Value::Bool(false)); // 9: isEpisode
+        out.push(Value::Bool(true)); // 10: showTaskOutline
+        out.push(Value::Bool(false)); // 11: isShareable
+        out.push(Value::Bool(false)); // 12: isAbleToBeReset
+        out.push(Value::Bool(false)); // 13: canDifficultyScale
+        out.push(Value::Bool(false)); // 14: isCCDelivered
+        out.push(Value::Number(f64::from(self.level))); // 15: level
+        out.push(Value::Number(0.0)); // 16: difficulty
+        out.push(Value::String(String::new())); // 17: questImg
+        out.push(Value::Number(0.0)); // 18: groupMembersOnQuestBitfield
+        out.push(Value::String(self.journal_entry.clone())); // 19: journalEntry
+        out.push(Value::String(self.category.clone())); // 20: categoryName
+        out.push(Value::Number(self.tasks.len() as f64)); // 21: taskCount
+        for (label, complete) in &self.tasks {
+            out.push(Value::String(label.clone()));
+            out.push(Value::Bool(*complete));
+        }
+        out.push(Value::Undefined); // rewards
+        Value::List(out)
+    }
+}
+
+/// Build the invoke argument list for `onAddQuests` (`MissionsDataProvider.onAddQuests`).
+pub fn build_add_quests_args(owner_id: f64, missions: &[MissionEntry]) -> Vec<Value> {
+    let mut args = Vec::with_capacity(1 + missions.len() * 8);
+    args.push(Value::Number(owner_id));
+    for m in missions {
+        args.push(Value::Number(f64::from(m.id))); // missionId
+        args.push(Value::String(m.category.clone())); // categoryName
+        args.push(Value::String(m.title.clone())); // label
+        args.push(Value::Number(0.0)); // parentId
+        args.push(Value::Number(f64::from(m.level))); // level
+        args.push(Value::Bool(true)); // isTrackable
+        args.push(Value::Bool(m.is_tracked)); // isTracked
+        args.push(Value::Number(if m.is_class_quest { 1.0 } else { 0.0 })); // type
+    }
+    args
+}
+
+/// Current area metadata for `HudWorldMap` (`getsDebugCurrentMapInfo`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MapInfo {
+    pub area_name: String,
+    pub area_id: String,
+    pub map_name: String,
+}
+
+/// Real player summary tooltips for `CharacterSheet` and `CharacterPortrait`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CharacterSheetInfo {
+    pub level_tooltip: String,
+    pub damage_tooltip: String,
+    pub survivability_tooltip: String,
+    pub support_tooltip: String,
+    pub item_rating_tooltip: String,
+}
+
+/// One item in inventory or equipment, answered via `as.GetsItem`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ItemEntry {
+    pub id: u32,
+    pub name: String,
+    pub icon: String,
+    pub quality: u32,
+    pub item_rating: u32,
+    pub armor_rating: u32,
+    pub owner_id: u32,
+}
