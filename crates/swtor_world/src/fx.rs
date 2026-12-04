@@ -209,6 +209,7 @@ pub struct ResolvedEmitter {
     pub texture: Option<String>,
     pub mask_texture: Option<String>,
     pub additive: bool,
+    pub src_one: bool,
     pub lie_flat: bool,
     pub orientation: OrientationAxis,
     pub align_to_trajectory: bool,
@@ -234,6 +235,7 @@ pub struct ResolvedEmitter {
     pub death_burst_color: [f32; 4],
     pub shape: EmitterShape,
     pub emitter_radius: [f32; 3],
+    pub spray_angle: f32,
     pub initial_speed: f32,
     pub grid: [u32; 2],
     pub texture_number: u32,
@@ -768,6 +770,7 @@ pub fn resolve_projectile_fallback(
         texture: Some("/resources/art/fx/texture/glow/bw_flare_gray.dds".to_string()),
         mask_texture: None,
         additive: true,
+        src_one: true,
         lie_flat: false,
         orientation: OrientationAxis::Xyz,
         align_to_trajectory: false,
@@ -800,6 +803,7 @@ pub fn resolve_projectile_fallback(
         death_burst_color: tint,
         shape: EmitterShape::Point,
         emitter_radius: [0.0; 3],
+        spray_angle: 30.0,
         initial_speed: 0.0,
         grid: [1, 1],
         texture_number: 0,
@@ -941,7 +945,11 @@ fn parse_trajectory(raw: &str) -> [f32; 3] {
             .map(|r| r.midpoint())
             .unwrap_or(0.0);
     }
-    vals
+    [
+        (vals[0] * FX_TO_METRES).clamp(-25.0, 25.0),
+        (vals[1] * FX_TO_METRES).clamp(-25.0, 25.0),
+        (vals[2] * FX_TO_METRES).clamp(-25.0, 25.0),
+    ]
 }
 
 fn parse_emitter_shape(raw: Option<&str>) -> EmitterShape {
@@ -1530,6 +1538,8 @@ where
             .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"));
         let additive = prop(particle, ".DestBlend")
             .is_some_and(|s| s.eq_ignore_ascii_case("D3DBLEND_ONE"));
+        let src_one = prop(particle, ".SourceBlend")
+            .is_some_and(|s| s.eq_ignore_ascii_case("D3DBLEND_ONE"));
         let lie_flat = prop(particle, ".LieFlat")
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let orientation = parse_orientation_axis(prop(particle, ".OrientationAxis"));
@@ -1678,14 +1688,23 @@ where
             .map(|c| c.sample(0.25))
             .unwrap_or([1.0, 0.85, 0.5, 1.0]);
         let shape = parse_emitter_shape(prop(&emitter_prt, ".EmitterShape"));
-        let emitter_radius = prop(&emitter_prt, ".EmitterRadius")
+        let raw_radius = prop(&emitter_prt, ".EmitterRadius")
             .and_then(fxspec::parse_vec3)
             .or_else(|| prop(&emitter_prt, ".BoxSize").and_then(fxspec::parse_vec3))
             .or_else(|| prop(&emitter_prt, ".EllipsoidRadii").and_then(fxspec::parse_vec3))
             .unwrap_or([0.0; 3]);
+        let emitter_radius = [
+            (raw_radius[0] * FX_TO_METRES).clamp(0.0, 4.0),
+            (raw_radius[1] * FX_TO_METRES).clamp(0.0, 4.0),
+            (raw_radius[2] * FX_TO_METRES).clamp(0.0, 4.0),
+        ];
+        let spray_angle = prop(&emitter_prt, ".SprayAngle")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().clamp(5.0, 180.0))
+            .unwrap_or(30.0);
         let initial_speed = prop(&emitter_prt, ".InitialParticleVelocity")
             .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint())
+            .map(|r| (r.midpoint() * FX_TO_METRES).clamp(-25.0, 25.0))
             .unwrap_or(0.0);
 
         let mut rows = prop(particle, ".RowSize")
@@ -1796,6 +1815,7 @@ where
             texture,
             mask_texture,
             additive,
+            src_one,
             lie_flat,
             orientation,
             align_to_trajectory,
@@ -1821,6 +1841,7 @@ where
             death_burst_color,
             shape,
             emitter_radius,
+            spray_angle,
             initial_speed,
             grid: [cols, rows],
             texture_number,

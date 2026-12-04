@@ -1644,6 +1644,9 @@ fn ability_clips_and_fx(
             };
             resolved.caster_override = fx.fx_caster.map(map_who);
             resolved.target_override = fx.fx_target.map(map_who);
+            if fx.on_appearance_end {
+                resolved.instance_start_delay += 0.6;
+            }
             let trigger_delays = match fx.trigger {
                 Some(t) if t != 0 && !on_hit => clip_trigger_times(install, &script_clips, t),
                 _ => Vec::new(),

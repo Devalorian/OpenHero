@@ -200,9 +200,9 @@ impl FxTextureCache {
                         px[1] = (c[1].clamp(0.0, 1.0) * dark_fade * 255.0).round() as u8;
                         px[2] = (c[2].clamp(0.0, 1.0) * dark_fade * 255.0).round() as u8;
                         let src_a = if has_alpha {
-                            px[3] as f32 / 255.0
+                            (px[3] as f32 / 255.0) * dark_fade
                         } else {
-                            lum
+                            lum * dark_fade
                         };
                         px[3] = (src_a * c[3].clamp(0.0, 1.0) * 255.0).round() as u8;
                     }
@@ -564,6 +564,7 @@ pub struct FxBillboard {
     start_frame: f32,
     anim_speed: f32,
     additive: bool,
+    src_one: bool,
     material: Handle<StandardMaterial>,
 }
 
@@ -621,6 +622,7 @@ pub struct FxBeam {
 #[derive(Component)]
 pub struct FxContinuousEmitter {
     caster_id: EntityId,
+    caster_entity: Option<Entity>,
     ability: AbilityId,
     is_channel: bool,
     age: f32,
@@ -629,6 +631,9 @@ pub struct FxContinuousEmitter {
     accum: f32,
     emitter: ResolvedEmitter,
     follow: Option<Entity>,
+    chase_target: Option<Entity>,
+    link_children: bool,
+    tint: [f32; 3],
     base_pos: Vec3,
     body_rot: Quat,
     offset_vec: Vec3,
@@ -851,29 +856,37 @@ fn find_attach(
 fn shape_offset_and_vel(
     shape: EmitterShape,
     radius: [f32; 3],
+    spray_angle: f32,
     speed: f32,
     i: u32,
     count: u32,
 ) -> (Vec3, Vec3) {
     let angle = (i as f32 / count.max(1) as f32) * std::f32::consts::TAU;
-    let dir = Vec3::new(angle.cos(), 0.25, angle.sin()).normalize_or_zero();
-    let offset = match shape {
+    let h = (((i.wrapping_mul(2654435761) >> 12) & 0xfff) as f32 / 4096.0) * 2.0 - 1.0;
+    let (offset, dir) = match shape {
+        EmitterShape::Spray => {
+            let half_cone = (spray_angle * 0.5).to_radians().clamp(0.05, std::f32::consts::FRAC_PI_2);
+            let tilt = half_cone * (0.25 + 0.75 * h.abs());
+            let (st, ct) = tilt.sin_cos();
+            let cone_dir = Vec3::new(angle.cos() * st, angle.sin() * st, ct).normalize_or_zero();
+            (cone_dir * 0.05, cone_dir)
+        }
         EmitterShape::Point => {
-            if count > 1 {
-                dir * 0.06
-            } else {
-                Vec3::ZERO
-            }
+            let d = Vec3::new(angle.cos(), 0.25 + h * 0.35, angle.sin()).normalize_or_zero();
+            (if count > 1 { d * 0.06 } else { Vec3::ZERO }, d)
         }
         EmitterShape::Box
         | EmitterShape::Ellipsoid
         | EmitterShape::Cylinder
-        | EmitterShape::Capsule => Vec3::new(
-            angle.cos() * radius[0].max(0.08),
-            0.15,
-            angle.sin() * radius[2].max(0.08),
-        ),
-        EmitterShape::Spray => dir * 0.05,
+        | EmitterShape::Capsule => {
+            let d = Vec3::new(angle.cos(), 0.25 + h * 0.35, angle.sin()).normalize_or_zero();
+            let off = Vec3::new(
+                angle.cos() * radius[0].max(0.08),
+                h * radius[1].max(0.12),
+                angle.sin() * radius[2].max(0.08),
+            );
+            (off, d)
+        }
     };
     let vel = if speed.abs() > 1e-3 {
         dir * speed
@@ -2355,6 +2368,7 @@ fn spawn_model_node(
             let (spread, vel) = shape_offset_and_vel(
                 EmitterShape::Ellipsoid,
                 m.emitter_radius,
+                45.0,
                 m.initial_speed,
                 burst_idx,
                 burst_count,
@@ -2653,7 +2667,7 @@ fn spawn_emitter_node(
                 c0[0] * weapon_tint[0] * e.bloom_boost,
                 c0[1] * weapon_tint[1] * e.bloom_boost,
                 c0[2] * weapon_tint[2] * e.bloom_boost,
-                c0[3],
+                if e.additive && e.src_one { 1.0 } else { c0[3] },
             ),
             base_color_texture: Some(tex.clone()),
             emissive: LinearRgba::BLACK,
@@ -2666,6 +2680,7 @@ fn spawn_emitter_node(
         let (spread, shape_vel) = shape_offset_and_vel(
             e.shape,
             e.emitter_radius,
+            e.spray_angle,
             e.initial_speed,
             i,
             count,
@@ -2728,6 +2743,7 @@ fn spawn_emitter_node(
                 start_frame: e.start_frame,
                 anim_speed: e.anim_speed,
                 additive: e.additive,
+                src_one: e.src_one,
                 material: mat,
             },
         ));
@@ -2745,9 +2761,14 @@ fn spawn_emitter_node(
             1.0
         };
         let interval = e.emit_frequency.clamp(0.05, 1.0);
+        let caster_entity = bodies
+            .iter()
+            .find(|(_, b, _, _)| b.0 == inst.caster)
+            .map(|(ent, _, _, _)| ent);
         let ce_ent = commands
             .spawn(FxContinuousEmitter {
                 caster_id: inst.caster,
+                caster_entity,
                 ability: inst.ability,
                 is_channel: inst.channel.is_some(),
                 age: 0.0,
@@ -2756,6 +2777,9 @@ fn spawn_emitter_node(
                 accum: 0.0,
                 emitter: e.clone(),
                 follow,
+                chase_target,
+                link_children: e.link_children,
+                tint: weapon_tint,
                 base_pos: pos,
                 body_rot,
                 offset_vec,
@@ -3259,8 +3283,8 @@ fn build_lightning_mesh(from: Vec3, to: Vec3, width: f32, seed: u32) -> Mesh {
             positions.push((p + axis * half_w).to_array());
             normals.push([0.0, 1.0, 0.0]);
             normals.push([0.0, 1.0, 0.0]);
-            uvs.push([u, 0.0]);
-            uvs.push([u, 1.0]);
+            uvs.push([0.0, u]);
+            uvs.push([1.0, u]);
         }
         for i in 0..segs as u32 {
             let a = base_v + i * 2;
@@ -3529,6 +3553,7 @@ pub fn step_fx(
                         start_frame: 0.0,
                         anim_speed: 0.0,
                         additive: db.additive,
+                        src_one: false,
                         material: mat,
                     },
                 ));
@@ -3600,8 +3625,14 @@ pub fn step_fx(
             let g = c[1] * b.tint[1] * b.bloom_boost;
             let bl = c[2] * b.tint[2] * b.bloom_boost;
             if b.additive {
-                let fade = (c[3] * (1.0 - t * 0.5)).clamp(0.0, 1.0);
-                mat.base_color = Color::srgba(r * fade, g * fade, bl * fade, fade);
+                if b.src_one {
+                    let life_fade = (1.0 - t * 0.65).clamp(0.0, 1.0);
+                    mat.base_color =
+                        Color::srgba(r * life_fade, g * life_fade, bl * life_fade, 1.0);
+                } else {
+                    let fade = (c[3] * (1.0 - t * 0.5)).clamp(0.0, 1.0);
+                    mat.base_color = Color::srgba(r, g, bl, fade);
+                }
             } else {
                 mat.base_color = Color::srgba(r, g, bl, c[3]);
             }
@@ -3668,7 +3699,7 @@ pub fn step_fx(
                 }
                 if tm.additive {
                     let fade = c[3].clamp(0.0, 1.0);
-                    mat.base_color = Color::srgba(c[0] * fade, c[1] * fade, c[2] * fade, fade);
+                    mat.base_color = Color::srgba(c[0], c[1], c[2], fade);
                 } else {
                     mat.base_color = Color::srgba(c[0], c[1], c[2], c[3]);
                 }
@@ -3733,10 +3764,19 @@ pub fn step_fx(
             continue;
         }
         ce.accum = 0.0;
-        let origin = ce
-            .follow
-            .and_then(|f| places.get(f).ok().map(GlobalTransform::translation))
-            .unwrap_or(ce.base_pos);
+        let (origin, live_rot) = if let Some(f) = ce.follow
+            && let Ok(xf) = places.get(f)
+        {
+            let (_, r, p) = xf.to_scale_rotation_translation();
+            (p, r)
+        } else if let Some(c_ent) = ce.caster_entity
+            && let Ok(xf) = places.get(c_ent)
+        {
+            let (_, r, _) = xf.to_scale_rotation_translation();
+            (ce.base_pos, r)
+        } else {
+            (ce.base_pos, ce.body_rot)
+        };
         let burst = ce.emitter.count.clamp(1, 4);
         let start_seq = ce.seq;
         ce.seq = ce.seq.wrapping_add(burst);
@@ -3744,7 +3784,7 @@ pub fn step_fx(
         let s0 = e.size.sample(0.0).max(0.01);
         let w0 = (e.base_scale[0] * s0 * 10.0 * e.scale[0]).clamp(0.02, 4.0);
         let h0 = (e.base_scale[1] * s0 * 10.0 * e.scale[1]).clamp(0.02, 4.0);
-        let base_rot = ce.body_rot * rot_deg_yxz(e.rotation);
+        let base_rot = live_rot * rot_deg_yxz(e.rotation);
         let c0 = e.color.sample(0.0);
         let alpha_mode = if e.additive {
             AlphaMode::Add
@@ -3754,7 +3794,12 @@ pub fn step_fx(
         let uv_transform = flipbook_uv(e.grid, e.texture_number, e.start_frame, e.anim_speed, 0.0, 0.0);
         for k in 0..burst {
             let mat = materials.add(StandardMaterial {
-                base_color: Color::srgba(c0[0], c0[1], c0[2], c0[3]),
+                base_color: Color::srgba(
+                    c0[0] * ce.tint[0] * e.bloom_boost,
+                    c0[1] * ce.tint[1] * e.bloom_boost,
+                    c0[2] * ce.tint[2] * e.bloom_boost,
+                    if e.additive && e.src_one { 1.0 } else { c0[3] },
+                ),
                 base_color_texture: Some(ce.texture.clone()),
                 emissive: LinearRgba::BLACK,
                 uv_transform,
@@ -3767,11 +3812,12 @@ pub fn step_fx(
             let (spread, shape_vel) = shape_offset_and_vel(
                 e.shape,
                 e.emitter_radius,
+                e.spray_angle,
                 e.initial_speed,
                 idx % 12,
                 12,
             );
-            let world_pos = origin + ce.offset_vec + ce.body_rot * spread;
+            let world_pos = origin + ce.offset_vec + live_rot * spread;
             let mut tf = Transform::from_translation(world_pos).with_scale(Vec3::new(w0, h0, 1.0));
             if e.lie_flat {
                 tf.rotation = base_rot * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
@@ -3792,15 +3838,15 @@ pub fn step_fx(
                     age: 0.0,
                     delay: 0.0,
                     lifespan: e.lifespan.clamp(0.1, 1.2),
-                    velocity: ce.body_rot * (Vec3::from_array(e.trajectory) + shape_vel),
+                    velocity: live_rot * (Vec3::from_array(e.trajectory) + shape_vel),
                     buoyancy: e.buoyancy,
                     drag: e.drag,
-                    attractor_pos: origin + ce.offset_vec + ce.body_rot * Vec3::from_array(e.attractor_position),
+                    attractor_pos: origin + ce.offset_vec + live_rot * Vec3::from_array(e.attractor_position),
                     attractor_strength: e.attractor_strength,
-                    chase_target: None,
+                    chase_target: ce.chase_target,
                     death_burst: None,
-                    follow: None,
-                    follow_offset: Vec3::ZERO,
+                    follow: if ce.link_children { ce.follow } else { None },
+                    follow_offset: ce.offset_vec + live_rot * spread,
                     lie_flat: e.lie_flat,
                     orientation: e.orientation,
                     align_to_trajectory: e.align_to_trajectory,
@@ -3809,7 +3855,7 @@ pub fn step_fx(
                     size: e.size.clone(),
                     base_scale: [e.base_scale[0] * e.scale[0], e.base_scale[1] * e.scale[1]],
                     color: e.color.clone(),
-                    tint: [1.0, 1.0, 1.0],
+                    tint: ce.tint,
                     bloom_boost: e.bloom_boost,
                     motion: e.motion.clone(),
                     grid: e.grid,
@@ -3817,6 +3863,7 @@ pub fn step_fx(
                     start_frame: e.start_frame,
                     anim_speed: e.anim_speed,
                     additive: e.additive,
+                    src_one: e.src_one,
                     material: mat,
                 },
             ));
