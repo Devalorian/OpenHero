@@ -74,6 +74,16 @@ pub struct Game {
     /// The player's ability bar, slot by slot. The stand-in abilities fill
     /// it until the install's class loadout is read.
     pub bar: Vec<play::AbilityId>,
+    /// This frame's main-bar key changes, as (slot counted from 1, held
+    /// down). The SWTOR HUD plays its press and release from them.
+    pub bar_keys: Vec<(u8, bool)>,
+    /// Whether the cursor is over a visible part of the SWTOR HUD, or a
+    /// mouse button that went down there is still held. While it is, mouse
+    /// clicks belong to the HUD and not to the world.
+    pub hud_pointer: bool,
+    /// Main-bar slots the player clicked on the SWTOR HUD since the last
+    /// frame, counted from 0.
+    pub hud_clicks: Vec<u8>,
     /// The ability the attack button uses.
     pub basic: play::AbilityId,
     /// The record whose weapons the player's body carries: a Jedi Knight's
@@ -89,6 +99,10 @@ pub struct Game {
     pub sound_cues: Vec<SoundCue>,
     /// The options screen (`crate::options`).
     pub menu: Menu,
+    /// True when the SWTOR Flash HUD is running and owns the Escape menu.
+    pub flash_hud: bool,
+    /// Whether SWTOR's `PreferencesWindow` is currently open.
+    pub flash_prefs_open: bool,
     /// The character creator is open ([`creator::CreatorScreen`]): its own
     /// system takes the keys, and the player stands still.
     pub creating: bool,

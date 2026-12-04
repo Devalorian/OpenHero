@@ -59,7 +59,7 @@ pub const ABILITY_FIELDS: &[(u64, &str, &str)] = &[
     (
         0x4000_0000_3d2e_41fd,
         "animation",
-        "the animation it plays (string)",
+        "its icon, a file name in /resources/gfx/icons/ (ablIconSpec); the motions file binds animations by it",
     ),
     (
         0x4000_0000_968a_dca4,
@@ -119,6 +119,10 @@ pub struct Ability {
     pub max_range_metres: Option<f32>,
     pub target_rule: Option<i64>,
     pub combat_mode: Option<i64>,
+    /// The field named `animation` here is the client's `ablIconSpec`: the
+    /// ability's icon, `/resources/gfx/icons/<value>.dds`. Abilities that
+    /// share an icon share a motion, so the motions file binds animations
+    /// by this name too.
     pub animation: Option<String>,
     pub effect_ids: Vec<u64>,
     pub root_effect: Option<u64>,

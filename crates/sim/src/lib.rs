@@ -470,6 +470,27 @@ impl World {
         self.abilities.iter().find(|a| a.id == id)
     }
 
+    /// A unit's cooldown on an ability while it runs: when the ability is
+    /// ready again, and the cooldown's whole length after alacrity, both in
+    /// ms. `None` once it is ready.
+    pub fn cooldown_of(&self, unit: EntityId, ability: AbilityId) -> Option<(Ms, Ms)> {
+        let u = self.unit(unit)?;
+        let def = self.ability(ability)?;
+        let idx = slot(self, ability)?;
+        u.caster
+            .cooldowns
+            .iter()
+            .find(|(a, ready)| *a == idx && *ready > self.now)
+            .map(|&(_, ready)| (ready, combat::paced(def.cooldown, u.pace)))
+    }
+
+    /// A unit's global cooldown while it runs: when it ends, and its whole
+    /// length at the unit's alacrity, both in ms. `None` once it is over.
+    pub fn gcd_of(&self, unit: EntityId) -> Option<(Ms, Ms)> {
+        let u = self.unit(unit)?;
+        (u.gcd_until > self.now).then(|| (u.gcd_until, combat::gcd_at_pace(u.pace)))
+    }
+
     /// One tick: intents in the order given (the host's order in co-op),
     /// then casts, buffs and resources move on.
     pub fn step(&mut self, intents: &[(EntityId, Intent)]) {

@@ -50,6 +50,52 @@ pub struct GameData {
     pictures: Mutex<HashMap<String, Option<Arc<Picture>>>>,
     movies: Mutex<HashMap<String, Option<Arc<Vec<u8>>>>>,
     strings: Mutex<HashMap<String, Option<HashMap<u32, String>>>>,
+    /// Pictures served to `BitmapData.loadBitmap`, by their `img://` address.
+    images: Mutex<HashMap<String, Option<Arc<Image>>>>,
+    /// The abilities the host has put on the HUD, by the id it gave each.
+    abilities: Mutex<HashMap<u32, Ability>>,
+    /// Running cooldowns by timer id: when each ends, and its whole length.
+    timers: Mutex<HashMap<u32, Timer>>,
+    /// The player's global cooldown while it runs.
+    gcd: Mutex<Option<Timer>>,
+}
+
+/// A running timer: when it ends, and its whole length in seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Timer {
+    pub ends: std::time::Instant,
+    pub duration: f64,
+}
+
+impl Timer {
+    /// Seconds left, never below 0.
+    pub fn remaining(&self) -> f64 {
+        self.ends
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs_f64()
+    }
+}
+
+/// One ability as the HUD asks about it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ability {
+    /// The icon's file name in `/resources/gfx/icons/`, without `.dds`,
+    /// such as `forceleap`. It is the ability record's `ablIconSpec`.
+    pub icon: String,
+    /// The name shown in its tooltip.
+    pub name: String,
+    /// The global cooldown it triggers, in seconds; 0 when it is off the
+    /// global cooldown. A slot shows the global cooldown's sweep only when
+    /// this is above 0.
+    pub gcd: f64,
+}
+
+/// A picture for the HUD, in straight-alpha RGBA8.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 impl GameData {
@@ -60,6 +106,10 @@ impl GameData {
             pictures: Mutex::default(),
             movies: Mutex::default(),
             strings: Mutex::default(),
+            images: Mutex::default(),
+            abilities: Mutex::default(),
+            timers: Mutex::default(),
+            gcd: Mutex::default(),
         })
     }
 
@@ -132,6 +182,102 @@ impl GameData {
         decoded
     }
 
+    /// The picture for a Scaleform image address. The address
+    /// `img://gfx/icons/forceleap.dds:62,62` is the file
+    /// `/resources/gfx/icons/forceleap.dds`, scaled to 62 by 62 pixels. With
+    /// no size, the picture keeps its own. Render targets (`img://rtt_...`)
+    /// are not files and are not served yet.
+    pub fn image(&self, address: &str) -> Option<Arc<Image>> {
+        if let Some(found) = self.images.lock().ok()?.get(address) {
+            return found.clone();
+        }
+        let made = self.load_image(address).map(Arc::new);
+        self.images
+            .lock()
+            .ok()?
+            .insert(address.to_string(), made.clone());
+        made
+    }
+
+    /// Every `img://` address the HUD has asked for so far, with the size
+    /// served, or `None` when nothing could be served. For checks and logs.
+    pub fn asked_images(&self) -> Vec<(String, Option<(u32, u32)>)> {
+        let Ok(images) = self.images.lock() else {
+            return vec![];
+        };
+        let mut out: Vec<_> = images
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_ref().map(|i| (i.width, i.height))))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn load_image(&self, address: &str) -> Option<Image> {
+        let (path, size) = parse_image_address(address)?;
+        if path.starts_with("rtt_") {
+            return None;
+        }
+        let bytes = self.read(&format!("/resources/{path}"))?;
+        let decoded = fmt_swtor::dds::read(&bytes).ok()?;
+        let image = Image {
+            width: decoded.width,
+            height: decoded.height,
+            rgba: decoded.rgba,
+        };
+        Some(match size {
+            Some((w, h)) if (w, h) != (image.width, image.height) => resize(&image, w, h),
+            _ => image,
+        })
+    }
+
+    /// Put an ability on the HUD under `id`, the number the host sends in
+    /// `onChangedQuickSlot`. The HUD then asks for its icon and name by it.
+    pub fn set_ability(&self, id: u32, ability: Ability) {
+        if let Ok(mut abilities) = self.abilities.lock() {
+            abilities.insert(id, ability);
+        }
+    }
+
+    /// Start, restart or end (`None`) the cooldown timer `id`. The HUD asks
+    /// for its time left every frame while a slot shows it.
+    pub fn set_timer(&self, id: u32, timer: Option<Timer>) {
+        if let Ok(mut timers) = self.timers.lock() {
+            match timer {
+                Some(t) => {
+                    timers.insert(id, t);
+                }
+                None => {
+                    timers.remove(&id);
+                }
+            }
+        }
+    }
+
+    /// The cooldown timer `id`, while it runs.
+    pub fn timer(&self, id: u32) -> Option<Timer> {
+        let t = *self.timers.lock().ok()?.get(&id)?;
+        (t.remaining() > 0.0).then_some(t)
+    }
+
+    /// Start or end the player's global cooldown.
+    pub fn set_gcd(&self, timer: Option<Timer>) {
+        if let Ok(mut gcd) = self.gcd.lock() {
+            *gcd = timer;
+        }
+    }
+
+    /// The player's global cooldown, while it runs.
+    pub fn gcd(&self) -> Option<Timer> {
+        let t = (*self.gcd.lock().ok()?)?;
+        (t.remaining() > 0.0).then_some(t)
+    }
+
+    /// The ability the host put on the HUD under `id`.
+    pub fn ability(&self, id: u32) -> Option<Ability> {
+        self.abilities.lock().ok()?.get(&id).cloned()
+    }
+
     /// An interface string: entry `id` of `str/gui/<table>.stb`. The GUI
     /// tables number their strings in the low half of each entry's id.
     pub fn string(&self, table: &str, id: u32) -> Option<String> {
@@ -179,8 +325,14 @@ impl GameData {
                 if let Ok(id) = tail[..digits].parse::<u32>()
                     && let Some(found) = self.string(table, id)
                 {
-                    out.push_str(&found);
-                    rest = &after[1 + name_len..];
+                    let mut consumed = 1 + name_len;
+                    if after[consumed..].starts_with(":u") {
+                        out.push_str(&found.to_uppercase());
+                        consumed += 2;
+                    } else {
+                        out.push_str(&found);
+                    }
+                    rest = &after[consumed..];
                     continue;
                 }
             }
@@ -260,6 +412,94 @@ impl GameData {
             .map(|bytes| parse_profile(&String::from_utf8_lossy(&bytes)))
             .unwrap_or_default()
     }
+
+    pub fn install_root(&self) -> Option<std::path::PathBuf> {
+        self.install.lock().ok().map(|i| i.root.clone())
+    }
+}
+
+/// One saved SWTOR GUI profile XML found in the user's SWTOR settings folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedProfile {
+    pub name: String,
+    pub path: std::path::PathBuf,
+}
+
+/// Finds SWTOR's `GUIProfiles` XMLs and the active `GUI_Current_Profile` from
+/// `he3000_*_PlayerGUIState.ini` on this machine.
+pub fn discover_profiles(install_root: &std::path::Path) -> (Vec<SavedProfile>, Option<String>) {
+    let mut candidates = Vec::new();
+    if let Some(steamapps) = install_root.parent().and_then(|p| p.parent()) {
+        candidates.push(steamapps.join(
+            "compatdata/1286830/pfx/drive_c/users/steamuser/AppData/Local/SWTOR/swtor/settings",
+        ));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = std::path::PathBuf::from(home);
+        candidates.push(h.join(
+            ".local/share/Steam/steamapps/compatdata/1286830/pfx/drive_c/users/steamuser/AppData/Local/SWTOR/swtor/settings",
+        ));
+        candidates.push(h.join(
+            ".steam/steam/steamapps/compatdata/1286830/pfx/drive_c/users/steamuser/AppData/Local/SWTOR/swtor/settings",
+        ));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(std::path::PathBuf::from(local).join("SWTOR/swtor/settings"));
+    }
+
+    let Some(settings) = candidates
+        .into_iter()
+        .find(|p| p.join("GUIProfiles").is_dir())
+    else {
+        return (Vec::new(), None);
+    };
+
+    let mut profiles = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(settings.join("GUIProfiles")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("xml")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                profiles.push(SavedProfile {
+                    name: stem.to_string(),
+                    path,
+                });
+            }
+        }
+    }
+    profiles.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut current: Option<(std::time::SystemTime, String)> = None;
+    if let Ok(entries) = std::fs::read_dir(&settings) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !fname.ends_with("_PlayerGUIState.ini") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some(val) = text.lines().find_map(|line| {
+                let (k, v) = line.split_once('=')?;
+                (k.trim() == "GUI_Current_Profile").then(|| v.trim().to_string())
+            }) else {
+                continue;
+            };
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if current.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                current = Some((mtime, val));
+            }
+        }
+    }
+
+    (profiles, current.map(|(_, name)| name))
 }
 
 /// Read a profile file. It is two levels deep: a bucket element per window,
@@ -356,5 +596,116 @@ mod tests {
                 },
             ]
         );
+    }
+}
+
+/// Split a Scaleform image address into its path under `/resources/` and
+/// its size: `img://gfx/icons/a.dds:62,62` is `gfx/icons/a.dds` at 62 by 62.
+/// The path is lower-cased, as the archives hash it.
+pub fn parse_image_address(address: &str) -> Option<(String, Option<(u32, u32)>)> {
+    let rest = address.strip_prefix("img://")?;
+    let (path, size) = match rest.rsplit_once(':') {
+        Some((path, size)) => {
+            let (w, h) = size.split_once(',')?;
+            let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+            (
+                path,
+                (w > 0 && h > 0 && w <= 4096 && h <= 4096).then_some((w, h)),
+            )
+        }
+        None => (rest, None),
+    };
+    let path = path
+        .trim_start_matches('/')
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    (!path.is_empty()).then_some((path, size))
+}
+
+/// Scale a picture to `width` by `height` with bilinear filtering. Colour
+/// is weighted by alpha, so a transparent edge does not bleed dark.
+pub fn resize(image: &Image, width: u32, height: u32) -> Image {
+    let (sw, sh) = (image.width as usize, image.height as usize);
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    if sw == 0 || sh == 0 {
+        return Image {
+            width,
+            height,
+            rgba,
+        };
+    }
+    let texel = |x: usize, y: usize| -> [f32; 4] {
+        let i = (y * sw + x) * 4;
+        let a = f32::from(image.rgba[i + 3]) / 255.0;
+        [
+            f32::from(image.rgba[i]) * a,
+            f32::from(image.rgba[i + 1]) * a,
+            f32::from(image.rgba[i + 2]) * a,
+            a,
+        ]
+    };
+    for y in 0..height as usize {
+        let fy = ((y as f32 + 0.5) * sh as f32 / height as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let (y0, ty) = (fy.floor() as usize, fy.fract());
+        let y1 = (y0 + 1).min(sh - 1);
+        for x in 0..width as usize {
+            let fx =
+                ((x as f32 + 0.5) * sw as f32 / width as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let (x0, tx) = (fx.floor() as usize, fx.fract());
+            let x1 = (x0 + 1).min(sw - 1);
+            let (a, b, c, d) = (texel(x0, y0), texel(x1, y0), texel(x0, y1), texel(x1, y1));
+            let mut out = [0f32; 4];
+            for k in 0..4 {
+                let top = a[k] + (b[k] - a[k]) * tx;
+                let bottom = c[k] + (d[k] - c[k]) * tx;
+                out[k] = top + (bottom - top) * ty;
+            }
+            let o = (y * width as usize + x) * 4;
+            let alpha = out[3];
+            for k in 0..3 {
+                rgba[o + k] = if alpha > 0.0 {
+                    (out[k] / alpha).round().clamp(0.0, 255.0) as u8
+                } else {
+                    0
+                };
+            }
+            rgba[o + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Image {
+        width,
+        height,
+        rgba,
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn image_address_splits_into_path_and_size() {
+        assert_eq!(
+            parse_image_address("img://gfx/icons/ForceLeap.dds:62,62"),
+            Some(("gfx/icons/forceleap.dds".into(), Some((62, 62))))
+        );
+        assert_eq!(
+            parse_image_address("img://rtt_uitarget"),
+            Some(("rtt_uitarget".into(), None))
+        );
+        assert_eq!(parse_image_address("gfx/icons/a.dds"), None);
+        assert_eq!(parse_image_address("img://"), None);
+    }
+
+    #[test]
+    fn resize_keeps_a_flat_colour_and_its_size() {
+        let image = Image {
+            width: 2,
+            height: 2,
+            rgba: [10, 20, 30, 255].repeat(4),
+        };
+        let out = resize(&image, 5, 3);
+        assert_eq!((out.width, out.height, out.rgba.len()), (5, 3, 60));
+        assert!(out.rgba.chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
     }
 }

@@ -314,6 +314,20 @@ fn main() {
     )
     .add_systems(
         Update,
+        swap_player_model
+            .run_if(resource_exists::<PlayerModelRequest>)
+            .in_set(Stage::World)
+            .before(sync),
+    )
+    .add_systems(
+        Update,
+        restart_test_area
+            .run_if(resource_exists::<TestAreaRequest>)
+            .in_set(Stage::World)
+            .before(sync),
+    )
+    .add_systems(
+        Update,
         (hud, cursor).chain().in_set(Stage::Hud).after(HudSet),
     )
     .add_systems(
@@ -758,7 +772,7 @@ fn save_subtitles(g: &mut Game) {
     g.log.push(format!("subtitles saved to {}", path.display()));
 }
 
-fn save_profiles(g: &mut Game) {
+pub(crate) fn save_profiles(g: &mut Game) {
     let Some(paths) = profile_paths(g.world.rules.action) else {
         return;
     };
@@ -775,6 +789,35 @@ fn save_profiles(g: &mut Game) {
     ));
     save_subtitles(g);
     save_gameplay(g);
+    save_hud_scale(g.menu.hud_scale);
+}
+
+fn hud_scale_path() -> Option<std::path::PathBuf> {
+    Some(input::settings_dir()?.join("hud_scale.txt"))
+}
+
+fn load_hud_scale() -> f32 {
+    if let Ok(v) = std::env::var("OPENHERO_HUD_SCALE")
+        && let Ok(s) = v.trim().parse::<f32>()
+    {
+        return s.clamp(0.5, 1.5);
+    }
+    hud_scale_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .map(|s| s.clamp(0.5, 1.5))
+        .unwrap_or(0.0)
+}
+
+pub(crate) fn save_hud_scale(scale: f32) {
+    let Some(path) = hud_scale_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let val = if scale <= 0.0 { 1.0 } else { scale.clamp(0.5, 1.5) };
+    let _ = std::fs::write(path, format!("{val:.4}\n"));
 }
 
 fn gameplay_path() -> Option<std::path::PathBuf> {
@@ -831,7 +874,7 @@ fn save_gameplay(g: &mut Game) {
 
 /// Switches between SWTOR's own combat and the opt-in action style: the
 /// sim's rules, the camera and the controls together.
-fn set_style(g: &mut Game, action: bool, persist: bool) {
+pub(crate) fn set_style(g: &mut Game, action: bool, persist: bool) {
     if std::mem::take(&mut g.menu.dirty) {
         save_profiles(g);
     }
@@ -914,13 +957,19 @@ fn new_game(scripted: bool) -> Game {
         foe_levels: std::collections::HashMap::new(),
         player_weapons: None,
         bar: DEMO_SLOTS.iter().map(|n| ability(n)).collect(),
+        bar_keys: Vec::new(),
+        hud_pointer: false,
+        hud_clicks: Vec::new(),
         basic: ability(BASIC_ATTACK),
         interact: false,
         creating: false,
+        flash_hud: false,
+        flash_prefs_open: false,
         menu: Menu {
             action_style: action,
             subtitle: load_subtitles(),
             gameplay: load_gameplay(),
+            hud_scale: load_hud_scale(),
             ..Menu::default()
         },
     }
@@ -935,6 +984,18 @@ static ABILITY_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityI
 /// [`arm`]. A name missing here falls back to the record name, tidied.
 static GAME_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
     std::sync::Mutex::new(None);
+
+/// Each read ability's icon, a file name in `/resources/gfx/icons/`, filled
+/// by [`add_kit`] for the SWTOR HUD's bar.
+static ABILITY_ICONS: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
+    std::sync::Mutex::new(None);
+
+fn icon_of(id: AbilityId) -> Option<String> {
+    ABILITY_ICONS
+        .lock()
+        .ok()
+        .and_then(|icons| icons.as_ref().and_then(|i| i.get(&id).cloned()))
+}
 
 fn game_name(id: AbilityId) -> Option<String> {
     GAME_NAMES
@@ -967,7 +1028,15 @@ fn name_of(a: AbilityId) -> String {
 /// Asks for the player's weapon and ability bar to be rebuilt for the
 /// loadout the options screen chose.
 #[derive(Resource)]
-struct LoadoutRequest;
+pub(crate) struct LoadoutRequest;
+
+/// Asks for the player's body model to be swapped to `g.menu.player`.
+#[derive(Resource)]
+pub(crate) struct PlayerModelRequest;
+
+/// Asks for the viewer to restart in the Bounty Hunter ship test area.
+#[derive(Resource)]
+pub(crate) struct TestAreaRequest;
 
 /// The abilities read from the install for this fight: the player's kit for
 /// each class and discipline, keyed by the class's settings name and the
@@ -1150,7 +1219,10 @@ fn open_or_shared_install(
     let started = std::time::Instant::now();
     let root = tor_vfs::Install::find()?;
     let install = std::sync::Arc::new(tor_vfs::Install::open(&root).ok()?);
-    info!("perf: Install::open took {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+    info!(
+        "perf: Install::open took {:.1} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
     commands.insert_resource(viewer::SharedInstall(install.clone()));
     Some(install)
 }
@@ -1164,7 +1236,9 @@ fn build_or_shared_catalog(
         return shared.0.clone();
     }
     let started = std::time::Instant::now();
-    let catalog = std::sync::Arc::new(swtor_world::catalog::PrototypeCatalog::with_abilities(install));
+    let catalog = std::sync::Arc::new(swtor_world::catalog::PrototypeCatalog::with_abilities(
+        install,
+    ));
     info!(
         "perf: PrototypeCatalog::with_abilities took {:.1} ms",
         started.elapsed().as_secs_f64() * 1000.0
@@ -1780,6 +1854,11 @@ fn network_action_clips(action: &str) -> Vec<String> {
 
 /// Adds a kit's abilities to the world, once each, and remembers their names.
 fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
+    if let Ok(mut icons) = ABILITY_ICONS.lock() {
+        icons
+            .get_or_insert_with(Default::default)
+            .extend(kit.icons.iter().cloned());
+    }
     for (def, name) in &kit.abilities {
         remember_name(
             def.id,
@@ -1842,7 +1921,9 @@ fn arm_player(
         // more of it is left. A Consular's Force starts full at 600 and
         // comes back at 8 a second. The pools count hundredths.
         me.resource = match class.resource {
-            swtor_world::arsenal::Resource::Focus => swtor_prep::combat::Pool::new(0, 1_200, 0, now),
+            swtor_world::arsenal::Resource::Focus => {
+                swtor_prep::combat::Pool::new(0, 1_200, 0, now)
+            }
             swtor_world::arsenal::Resource::Energy => armory.practice.energy_pool(now),
             swtor_world::arsenal::Resource::Force => {
                 swtor_prep::combat::Pool::new(60_000, 60_000, 800, now)
@@ -2110,26 +2191,23 @@ fn load_area_play(
         .arrival()
         .and_then(|path| path.points.first())
         .map(|path| path.position);
-    let lighting = match swtor_world::lighting::of_area_from(
-        &parsed,
-        profile.as_deref(),
-        override_arrival,
-    ) {
-        Ok(lighting) => {
-            let line = lighting_line(&lighting);
-            // The log is drawn on screen, and a still run has no one to read
-            // it, so the same line goes to the terminal.
-            println!("{line}");
-            game.log.push(line);
-            Some(lighting)
-        }
-        Err(error) => {
-            game.log.push(format!(
-                "lighting: {id}: {error}; the practice arena's sun stands in"
-            ));
-            None
-        }
-    };
+    let lighting =
+        match swtor_world::lighting::of_area_from(&parsed, profile.as_deref(), override_arrival) {
+            Ok(lighting) => {
+                let line = lighting_line(&lighting);
+                // The log is drawn on screen, and a still run has no one to read
+                // it, so the same line goes to the terminal.
+                println!("{line}");
+                game.log.push(line);
+                Some(lighting)
+            }
+            Err(error) => {
+                game.log.push(format!(
+                    "lighting: {id}: {error}; the practice arena's sun stands in"
+                ));
+                None
+            }
+        };
     // The lights the rooms place, the ramp the room is shaded by, and the
     // cubemap it reflects. Each one is named by the profile the room reads.
     let lamps = swtor_world::lighting::lamps_from(&parsed);
@@ -2716,7 +2794,8 @@ fn show_area(
             // The record catalog and the spawner list, read once: the
             // placeables' models join the room models below, and the
             // spawner pass further down uses both again.
-            let catalog = build_or_shared_catalog(&mut commands, shared_catalog.as_deref(), &install);
+            let catalog =
+                build_or_shared_catalog(&mut commands, shared_catalog.as_deref(), &install);
             let spawner_list = if let Some(parsed) = parsed_area.as_deref()
                 && parsed.0.area_id == id
             {
@@ -2831,8 +2910,7 @@ fn show_area(
                             handles.push(scope.spawn(|| {
                                 let mut out = Vec::new();
                                 loop {
-                                    let i =
-                                        next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     if i >= n_models {
                                         break;
                                     }
@@ -2853,7 +2931,11 @@ fn show_area(
                 };
             let handles_by_model: Vec<Vec<Handle<Mesh>>> = built_submeshes
                 .into_iter()
-                .map(|sub| sub.into_iter().map(|drawn| meshes.add(drawn.mesh)).collect())
+                .map(|sub| {
+                    sub.into_iter()
+                        .map(|drawn| meshes.add(drawn.mesh))
+                        .collect()
+                })
                 .collect();
             let mesh_ms = mesh_started.elapsed().as_secs_f64() * 1000.0;
             let parts_ms = parts_started.elapsed().as_secs_f64() * 1000.0 - mesh_ms;
@@ -3459,7 +3541,10 @@ fn occlude(
             && prev.2 == view_key.2
             && prev.3 == view_key.3
             && (Vec3::from_array(prev.0) - transform.translation).length_squared() < 1e-6
-            && Vec4::from_array(prev.1).dot(Vec4::from_array(view_key.1)).abs() > 0.999999
+            && Vec4::from_array(prev.1)
+                .dot(Vec4::from_array(view_key.1))
+                .abs()
+                > 0.999999
     });
     if camera_unchanged && !*had_pending_reveals {
         return;
@@ -4312,7 +4397,11 @@ fn sync_character_texture_options(
     let sharpen_on = (in_closeup && game.menu.subtitle.conversation_sharpen)
         || std::env::var_os("OPENHERO_CHAR_SHARPEN").is_some_and(|v| v == "1");
     let target = if sharpen_on { 0.65 } else { 0.0 };
-    if *last_sharpen != Some(target) || skins.is_changed() || hairs.is_changed() || garments.is_changed() {
+    if *last_sharpen != Some(target)
+        || skins.is_changed()
+        || hairs.is_changed()
+        || garments.is_changed()
+    {
         *last_sharpen = Some(target);
         for (_, mat) in skins.iter_mut() {
             mat.extension.sharpen = target;
@@ -4328,7 +4417,10 @@ fn sync_character_texture_options(
     let upscale_active = (in_closeup && game.menu.subtitle.character_upscale_2x)
         || std::env::var_os("OPENHERO_CHAR_UPSCALE").is_some_and(|v| v == "1");
     if let Some(pairs) = pairs.as_deref_mut()
-        && (*last_upscale != Some(upscale_active) || skins.is_changed() || hairs.is_changed() || garments.is_changed())
+        && (*last_upscale != Some(upscale_active)
+            || skins.is_changed()
+            || hairs.is_changed()
+            || garments.is_changed())
     {
         if upscale_active {
             let mut ensure_2x = |h1: &Handle<Image>| -> Option<Handle<Image>> {
@@ -4488,6 +4580,20 @@ fn read_input(
         // that reads "carrick" must not also walk the arena's placeholder.
         return;
     }
+    if g.flash_prefs_open {
+        g.mapper.release_all();
+        let released = g.mapper.finish(0.0);
+        act(
+            g,
+            &Frame {
+                released: released.released,
+                ..default()
+            },
+        );
+        g.movement = (0.0, 0.0);
+        g.orbit = false;
+        return;
+    }
     if let Some(t) = &mut g.talk {
         let closed = talk_input(t, &keys, &pads);
         if closed || keys.just_pressed(KeyCode::Escape) {
@@ -4506,7 +4612,8 @@ fn read_input(
         (MouseButton::Right, 1),
         (MouseButton::Middle, 2),
     ] {
-        if mouse.just_pressed(b) {
+        // A click on the SWTOR HUD is the HUD's, not an attack or a turn.
+        if mouse.just_pressed(b) && !g.hud_pointer {
             g.mapper.press(Source::Mouse(i));
         }
         if mouse.just_released(b) {
@@ -4583,12 +4690,19 @@ fn read_input(
             pad.get(GamepadButton::RightTrigger2).unwrap_or(0.0),
         );
     }
-    g.orbit = mouse.pressed(MouseButton::Right);
+    g.orbit = mouse.pressed(MouseButton::Right) && !g.hud_pointer;
     let frame = g.mapper.finish(time.delta_secs());
     act(g, &frame);
+    // A slot clicked on the SWTOR HUD fires like its key. The HUD already
+    // played the press, so it is not sent back as a key.
+    for slot in std::mem::take(&mut g.hud_clicks) {
+        if let Some(id) = g.bar.get(slot as usize).copied() {
+            press(g, Press::Ability(id));
+        }
+    }
     steer(g, &frame, time.delta_secs());
     g.frame = frame;
-    if g.menu.open {
+    if g.menu.open || g.flash_prefs_open {
         // The menu takes over: let go of everything held (running,
         // blocking, a held attack) as if each button were released.
         g.mapper.release_all();
@@ -4755,8 +4869,54 @@ fn menu_input(
                 g.log.push(format!("loadout: {loadout}"));
                 commands.insert_resource(LoadoutRequest);
             }
+            Outcome::HudLayoutChanged => {
+                #[cfg(feature = "flash_hud")]
+                commands.insert_resource(flash::LayoutRequest(g.menu.hud_profile));
+            }
+            Outcome::HudScaleChanged => {
+                #[cfg(feature = "flash_hud")]
+                commands.insert_resource(flash::ScaleRequest(g.menu.hud_scale_value()));
+            }
             Outcome::Stay => {}
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swap_player_model(
+    mut commands: Commands,
+    mut players: Option<ResMut<TestPlayers>>,
+    mut builder: Option<ResMut<TestBodyBuilder>>,
+    area: Option<Res<AreaMaterials>>,
+    bodies: Query<(Entity, &Body)>,
+    mut game: ResMut<Game>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    commands.remove_resource::<PlayerModelRequest>();
+    switch_test_player(
+        &mut commands,
+        players.as_deref_mut(),
+        builder.as_deref_mut(),
+        area.as_deref(),
+        &bodies,
+        &mut game,
+        &mut meshes,
+        &mut materials,
+        &mut images,
+    );
+}
+
+fn restart_test_area(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    players: Option<Res<TestPlayers>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    commands.remove_resource::<TestAreaRequest>();
+    if spawn_bounty_hunter(&mut game, players.as_deref()) {
+        exit.write(AppExit::Success);
     }
 }
 
@@ -5027,8 +5187,10 @@ fn click_target(
 ) {
     let g = &mut *game;
     if !mouse.just_pressed(MouseButton::Left)
+        || g.hud_pointer
         || g.rig.mode != Mode::Classic
         || g.menu.open
+        || g.flash_prefs_open
         || g.talk.is_some()
         || g.creating
     {
@@ -5218,11 +5380,16 @@ fn tick_missions(
                 if count < needed {
                     continue;
                 }
-                let task = missions.task_text(mission, step, key).unwrap_or("(no line)");
+                let task = missions
+                    .task_text(mission, step, key)
+                    .unwrap_or("(no line)");
                 format!("mission {}: {task}", label(mission))
             }
             swtor_world::quests::Change::Advanced { mission, from, to } => {
-                format!("mission {}: step {from} done, now at step {to}", label(mission))
+                format!(
+                    "mission {}: step {from} done, now at step {to}",
+                    label(mission)
+                )
             }
             swtor_world::quests::Change::Completed { mission } => {
                 format!("mission {}: complete", label(mission))
@@ -5244,7 +5411,7 @@ fn interact(
     if !std::mem::take(&mut game.interact) {
         return;
     }
-    if game.menu.open || game.talk.is_some() {
+    if game.menu.open || game.flash_prefs_open || game.talk.is_some() {
         return;
     }
     let Some(npc) = near_npc(&game).cloned() else {
@@ -5263,12 +5430,19 @@ fn interact(
 
 /// A frame's actions, as intents and camera changes.
 fn act(g: &mut Game, f: &Frame) {
+    g.bar_keys.clear();
     for a in &f.pressed {
         match *a {
             // The action camera belongs to the action style.
             Action::ToggleActionCamera if g.world.rules.action => g.rig.toggle(),
             Action::Interact => g.interact = true,
-            Action::Menu => g.menu.toggle(),
+            Action::Menu => {
+                if g.flash_hud {
+                    g.flash_prefs_open = !g.flash_prefs_open;
+                } else {
+                    g.menu.toggle();
+                }
+            }
             Action::Rotation => press(g, Press::Rotation),
             Action::Attack => g.repeat.press(),
             Action::Slot { bar, slot } => {
@@ -5278,6 +5452,9 @@ fn act(g: &mut Game, f: &Frame) {
                 } else {
                     bar as usize * 4 + slot as usize
                 };
+                if bar == 0 {
+                    g.bar_keys.push((slot + 1, true));
+                }
                 if let Some(id) = g.bar.get(i).copied() {
                     press(g, Press::Ability(id));
                 }
@@ -5340,6 +5517,7 @@ fn act(g: &mut Game, f: &Frame) {
         match *a {
             Action::Attack => g.repeat.release(),
             Action::Block => g.queued.push(Intent::Block(false)),
+            Action::Slot { bar: 0, slot } => g.bar_keys.push((slot + 1, false)),
             _ => {}
         }
     }
@@ -6156,23 +6334,69 @@ fn flash_feed(g: &Game) -> flash::Feed {
         resource: (u.resource.current as f64 / 100.0).round(),
         max_resource: (u.resource.max as f64 / 100.0).round(),
         npc: u.id != PLAYER,
-        // An empty string reaches the HUD as null, which it prints; a space
-        // leaves the line blank until the viewer knows the class.
-        class: if u.hostile {
+        // The line under the name. The player's is the advanced class of
+        // the discipline chosen in the play settings, as the game shows it.
+        // An ally has none yet, and a blank string leaves the line empty.
+        class: if u.id == PLAYER {
+            g.menu.gameplay.chosen().advanced_name.into()
+        } else if u.hostile {
             "Enemy".into()
         } else {
-            " ".into()
+            String::new()
         },
         distance,
+        cast: u.caster.activating.as_ref().and_then(|a| {
+            let def = w.abilities.get(a.ability as usize)?;
+            Some(flash::Cast {
+                ability: (def.id.0 as u32).max(1),
+                name: name_of(def.id),
+                icon: icon_of(def.id).unwrap_or_default(),
+                ends: a.ends as i64,
+                length: (a.ends - a.started) as i64,
+                channel: matches!(a.activation, swtor_prep::combat::Activation::Channel { .. }),
+            })
+        }),
     };
     let target = me
         .target
         .and_then(|t| w.unit(t))
         .filter(|t| t.alive())
         .map(|t| unit(t, Some(f64::from(hud::distance(me.position, t.position)))));
+    // The HUD knows each ability by a small whole number. The low half of
+    // its install id is whole, above 0 for any real ability, and stays the
+    // same for the same ability.
+    let bar = g
+        .bar
+        .iter()
+        // An ability with no icon keeps its slot, so the slots after it
+        // still match their keys.
+        .map(|&a| flash::Slot {
+            id: (a.0 as u32).max(1),
+            icon: icon_of(a).unwrap_or_default(),
+            name: name_of(a),
+            gcd: match w.ability(a) {
+                Some(def) if def.on_gcd => sim::GCD as f64 / 1000.0,
+                _ => 0.0,
+            },
+        })
+        .collect();
     flash::Feed {
         player: Some(unit(me, None)),
         target,
+        bar,
+        keys: g.bar_keys.clone(),
+        cooldowns: g
+            .bar
+            .iter()
+            .filter_map(|&a| {
+                let (ends, length) = w.cooldown_of(PLAYER, a)?;
+                Some(((a.0 as u32).max(1), ends as i64, length as i64))
+            })
+            .collect(),
+        gcd: w
+            .gcd_of(PLAYER)
+            .map(|(ends, length)| (ends as i64, length as i64)),
+        clock: flash::Clock(w.now as i64),
     }
 }
 
@@ -6469,7 +6693,12 @@ fn hud(
         &mut fonts,
     );
     if let Ok(mut v) = reticle.single_mut() {
-        *v = if g.rig.mode == Mode::Action && !g.menu.open && !g.creating && g.talk.is_none() {
+        *v = if g.rig.mode == Mode::Action
+            && !g.menu.open
+            && !g.flash_prefs_open
+            && !g.creating
+            && g.talk.is_none()
+        {
             Visibility::Visible
         } else {
             Visibility::Hidden
@@ -6484,6 +6713,7 @@ fn cursor(game: Res<Game>, mut windows: Query<&mut CursorOptions, With<PrimaryWi
     let grab = game.rig.mode == Mode::Action
         && !game.rig.cursor_free
         && !game.menu.open
+        && !game.flash_prefs_open
         && !game.creating
         && game.talk.is_none();
     let (mode, visible) = if grab {
@@ -7021,7 +7251,8 @@ fn scripted(
         .max(1);
     let span = sequence * step;
     if shot.frame >= shot.at
-        && (sequence == 0 || (shot.frame < shot.at + span && (shot.frame - shot.at).is_multiple_of(step)))
+        && (sequence == 0
+            || (shot.frame < shot.at + span && (shot.frame - shot.at).is_multiple_of(step)))
     {
         let path = if sequence == 0 {
             shot.path.clone()
