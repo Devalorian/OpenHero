@@ -60,7 +60,8 @@ impl Plugin for BodiesPlugin {
                 PostUpdate,
                 (fx::step_fx_instances, fx::step_fx)
                     .chain()
-                    .after(bevy::transform::TransformSystems::Propagate),
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
             )
             .add_systems(Update, lip_sync.in_set(Stage::Audio))
             .add_systems(
