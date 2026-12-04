@@ -139,10 +139,46 @@ pub fn setup_portraits(mut commands: Commands, mut images: ResMut<Assets<Image>>
     );
 }
 
+fn head_position_for(
+    entity_id: play::EntityId,
+    fallback_feet: Vec3,
+    bodies: &Query<
+        (&viewer_bodies::Body, Option<&viewer_bodies::SkinnedBody>, &GlobalTransform),
+        Without<PortraitKind>,
+    >,
+    joints: &Query<&GlobalTransform, Without<PortraitKind>>,
+) -> (Vec3, f32) {
+    for (body, skinned, root_tf) in bodies {
+        if body.0 != entity_id {
+            continue;
+        }
+        let scale = root_tf.to_scale_rotation_translation().0.y.abs().clamp(0.4, 3.0);
+        if let Some(skinned) = skinned
+            && let Some(head_idx) = skinned
+                .set
+                .skeleton
+                .skeleton
+                .iter()
+                .position(|b| b.name.eq_ignore_ascii_case("Head"))
+            && let Some(&joint_entity) = skinned.joints.get(head_idx)
+            && let Ok(joint_tf) = joints.get(joint_entity)
+        {
+            return (joint_tf.translation(), scale);
+        }
+        return (fallback_feet + Vec3::Y * (1.58 * scale), scale);
+    }
+    (fallback_feet + Vec3::Y * 1.58, 1.0)
+}
+
 pub fn update_portraits(
     game: Res<crate::Game>,
     walk: Res<crate::Walk>,
     mut state: ResMut<PortraitState>,
+    bodies: Query<
+        (&viewer_bodies::Body, Option<&viewer_bodies::SkinnedBody>, &GlobalTransform),
+        Without<PortraitKind>,
+    >,
+    joints: Query<&GlobalTransform, Without<PortraitKind>>,
     mut cams: Query<(&PortraitKind, &mut Camera, &mut Transform)>,
 ) {
     if !game.flash_hud {
@@ -180,8 +216,9 @@ pub fn update_portraits(
         match kind {
             PortraitKind::Player => {
                 if state.pending_player {
-                    let head = player_feet + Vec3::Y * 1.58;
-                    let eye = head + player_forward * 0.72 + Vec3::Y * 0.04;
+                    let (head, scale) =
+                        head_position_for(viewer::PLAYER, player_feet, &bodies, &joints);
+                    let eye = head + player_forward * (0.72 * scale) + Vec3::Y * (0.04 * scale);
                     *tf = Transform::from_translation(eye).looking_at(head, Vec3::Y);
                     cam.is_active = true;
                     state.pending_player = false;
@@ -202,8 +239,8 @@ pub fn update_portraits(
                     let to_player = (player_feet - target_feet)
                         .with_y(0.0)
                         .normalize_or(Vec3::Z);
-                    let head = target_feet + Vec3::Y * 1.58;
-                    let eye = head + to_player * 0.72 + Vec3::Y * 0.04;
+                    let (head, scale) = head_position_for(tid, target_feet, &bodies, &joints);
+                    let eye = head + to_player * (0.72 * scale) + Vec3::Y * (0.04 * scale);
                     *tf = Transform::from_translation(eye).looking_at(head, Vec3::Y);
                     cam.is_active = true;
                     state.pending_target = false;

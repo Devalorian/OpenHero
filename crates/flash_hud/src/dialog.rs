@@ -63,7 +63,7 @@ impl Default for DialogState {
         Self {
             active: false,
             cnv_type: ConversationType::Standard,
-            player_id: 1001.0,
+            player_id: 1.0,
             node_id: 0,
             speaker: String::new(),
             subtitle: String::new(),

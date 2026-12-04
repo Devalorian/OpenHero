@@ -40,6 +40,8 @@ pub struct Unit {
     pub max_hp: f64,
     pub resource: f64,
     pub max_resource: f64,
+    /// SWTOR `HSLEnums` resource bar style (1 = Force, 2 = Energy, 3 = Focus).
+    pub resource_style: f64,
     pub npc: bool,
     /// The line under the name: a class, or a kind of enemy.
     pub class: String,
@@ -112,6 +114,8 @@ pub struct Slot {
     /// The number the HUD knows the ability by. Any number works, as long
     /// as it is whole, above 0 and the same for the same ability.
     pub id: u32,
+    /// Whether the current target is within this ability's range.
+    pub in_range: bool,
     /// Full tooltip and slot metadata answered via `as.GetsAbility`.
     pub ability: flash_hud::game::Ability,
 }
@@ -372,6 +376,10 @@ fn build_options(g: &crate::Game) -> flash_hud::OpenHeroOptions {
         } else {
             "Classic".to_string()
         },
+        loadouts: input::options::LOADOUTS
+            .iter()
+            .map(|(_, name)| (*name).to_string())
+            .collect(),
         loadout: g.menu.gameplay.loadout_name().to_string(),
         disciplines: all_disciplines(),
         discipline: current_discipline_label(g),
@@ -621,6 +629,19 @@ fn pointer(
         overlay.thread.skip_dialog(true);
     }
     let free_keys = game.talk.is_none() && !game.creating && !game.flash_prefs_open;
+    let kb_profile = &game.mapper.profiles[input::options::KEYBOARD];
+    let action_just_pressed = |action: input::Action| -> bool {
+        kb_profile.binds.iter().any(|(binding, &act)| {
+            if act != action {
+                return false;
+            }
+            let input::Source::Key(ref name) = binding.source else {
+                return false;
+            };
+            keys.get_just_pressed()
+                .any(|k| format!("{k:?}") == *name)
+        })
+    };
     if free_keys {
         if keys.just_pressed(KeyCode::KeyC) {
             overlay.char_sheet_open = !overlay.char_sheet_open;
@@ -629,7 +650,7 @@ fn pointer(
                 vec![Value::Bool(overlay.char_sheet_open)],
             );
         }
-        if keys.just_pressed(KeyCode::KeyI) || keys.just_pressed(KeyCode::KeyB) {
+        if action_just_pressed(input::Action::Inventory) || keys.just_pressed(KeyCode::KeyB) {
             overlay.inventory_open = !overlay.inventory_open;
             overlay.thread.invoke(
                 "onChangedGuiInventoryEnabled",
@@ -643,7 +664,7 @@ fn pointer(
                 vec![Value::Bool(overlay.mission_log_open)],
             );
         }
-        if keys.just_pressed(KeyCode::KeyM) {
+        if action_just_pressed(input::Action::Map) {
             overlay.thread.invoke("toggleHudMap", vec![]);
         }
         if keys.just_pressed(KeyCode::KeyP) {
@@ -1104,12 +1125,23 @@ fn send(
     let before = overlay.sent.clone();
     let thread = &overlay.thread;
     if let Some(player) = &feed.player {
+        let style_changed = before
+            .player
+            .as_ref()
+            .is_none_or(|old| (old.resource_style - player.resource_style).abs() > 0.01);
         if before.player.is_none() {
             thread.invoke("setPlayerId", vec![Value::Number(PLAYER_ID)]);
-            thread.invoke("onChangedPlayerEnergyStyle", vec![Value::Number(2.0)]);
+        }
+        if style_changed {
+            let style = if player.resource_style > 0.0 {
+                player.resource_style
+            } else {
+                2.0
+            };
+            thread.invoke("onChangedPlayerEnergyStyle", vec![Value::Number(style)]);
             thread.invoke(
                 "setCharacterResourceStyle",
-                vec![Value::Number(PLAYER_ID), Value::Number(2.0)],
+                vec![Value::Number(PLAYER_ID), Value::Number(style)],
             );
         }
         send_unit(
@@ -1202,6 +1234,7 @@ fn send(
 /// and Inventory capacity from live OpenHero state into `HudThread`.
 fn sync_panels(
     overlay: Option<ResMut<Overlay>>,
+    feed: Res<Feed>,
     game: Res<crate::Game>,
     walk: Res<crate::Walk>,
     area: Option<Res<viewer::AreaPlay>>,
@@ -1338,8 +1371,9 @@ fn sync_panels(
     if let Some(me) = game.world.unit(viewer::PLAYER) {
         let discipline = game.menu.gameplay.discipline_label();
         let loadout = game.menu.gameplay.loadout_name();
+        let level = feed.player.as_ref().map_or(1, |p| p.level.max(1));
         let char_sheet = flash_hud::panels::CharacterSheetInfo {
-            level_tooltip: format!("Level 1 {loadout} ({discipline})"),
+            level_tooltip: format!("Level {level} {loadout} ({discipline})"),
             damage_tooltip: format!("Discipline: {discipline}"),
             survivability_tooltip: format!("Health: {} / {}", me.hp, me.max_hp),
             support_tooltip: format!(
@@ -1445,7 +1479,7 @@ fn send_bar(thread: &HudThread, bar: &[Slot]) {
                 n(i as f64 + 1.0),
                 n(SLOT_ABILITY),
                 n(f64::from(slot.id)), // abilityID
-                n(0.0),                // rangeEnum: in range
+                n(if slot.in_range { 0.0 } else { 1.0 }), // rangeEnum: 0 in range, 1 out of range
                 Value::Bool(false),    // isInUse
                 n(f64::from(slot.id)), // timerID: the ability's own
                 n(0.0),                // timerChargeID

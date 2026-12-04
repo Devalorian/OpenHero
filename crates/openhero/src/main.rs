@@ -1051,6 +1051,16 @@ pub(crate) struct PlayerModelRequest;
 #[derive(Resource)]
 pub(crate) struct TestAreaRequest;
 
+/// Active install language for localized ability names and descriptions
+/// (`OPENHERO_LANG`, defaulting to `"en-us"`).
+fn active_lang() -> String {
+    std::env::var("OPENHERO_LANG")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "en-us".to_string())
+}
+
 /// The abilities read from the install for this fight: the player's kit for
 /// each class and discipline, keyed by the class's settings name and the
 /// discipline's, and the kit, rank and pull radius of each record the
@@ -1106,15 +1116,16 @@ impl Armory {
             &self.practice,
         ));
         let refs: Vec<_> = kit.name_refs.to_vec();
+        let lang = active_lang();
         if let Ok(mut names) = GAME_NAMES.lock() {
             names
                 .get_or_insert_with(Default::default)
-                .extend(swtor_world::abilities::english_names(install, &refs));
+                .extend(swtor_world::abilities::localized_names(install, &lang, &refs));
         }
         if let Ok(mut descs) = GAME_DESCRIPTIONS.lock() {
             descs
                 .get_or_insert_with(Default::default)
-                .extend(swtor_world::abilities::english_descriptions(install, &refs));
+                .extend(swtor_world::abilities::localized_descriptions(install, &lang, &refs));
         }
         if let Some(table) = &self.actions {
             register_kit_clips(
@@ -1374,11 +1385,12 @@ fn arm(
         .values()
         .flat_map(|(fight, _)| fight.kit.name_refs.iter().cloned())
         .collect();
-    let named = swtor_world::abilities::english_names(&install, &refs);
+    let lang = active_lang();
+    let named = swtor_world::abilities::localized_names(&install, &lang, &refs);
     if let Ok(mut names) = GAME_NAMES.lock() {
         names.get_or_insert_with(Default::default).extend(named);
     }
-    let described = swtor_world::abilities::english_descriptions(&install, &refs);
+    let described = swtor_world::abilities::localized_descriptions(&install, &lang, &refs);
     if let Ok(mut descs) = GAME_DESCRIPTIONS.lock() {
         descs.get_or_insert_with(Default::default).extend(described);
     }
@@ -6347,6 +6359,14 @@ fn flash_feed(g: &Game) -> flash::Feed {
     let Some(me) = w.unit(PLAYER) else {
         return flash::Feed::default();
     };
+    let loadouts = &input::options::LOADOUTS;
+    let loadout_key = loadouts[g.menu.gameplay.loadout.min(loadouts.len() - 1)].0;
+    let player_resource = kit_of(loadout_key, g.menu.gameplay.discipline_key()).resource;
+    let player_resource_style = match player_resource {
+        swtor_world::arsenal::Resource::Force => 1.0,
+        swtor_world::arsenal::Resource::Energy => 2.0,
+        swtor_world::arsenal::Resource::Focus => 3.0,
+    };
     let unit = |u: &sim::Unit, distance: Option<f64>| flash::Unit {
         sim_id: u.id.0 as u64,
         name: unit_name(u, &g.foe_names),
@@ -6355,6 +6375,11 @@ fn flash_feed(g: &Game) -> flash::Feed {
         max_hp: (u.max_hp as f64 / 100.0).round(),
         resource: (u.resource.current as f64 / 100.0).round(),
         max_resource: (u.resource.max as f64 / 100.0).round(),
+        resource_style: if u.id == PLAYER {
+            player_resource_style
+        } else {
+            2.0
+        },
         npc: u.id != PLAYER,
         // The line under the name. The player's is the advanced class of
         // the discipline chosen in the play settings, as the game shows it.
@@ -6387,6 +6412,7 @@ fn flash_feed(g: &Game) -> flash::Feed {
     // The HUD knows each ability by a small whole number. The low half of
     // its install id is whole, above 0 for any real ability, and stays the
     // same for the same ability.
+    let target_distance = target.as_ref().and_then(|t| t.distance);
     let bar = g
         .bar
         .iter()
@@ -6394,43 +6420,67 @@ fn flash_feed(g: &Game) -> flash::Feed {
         // still match their keys.
         .map(|&a| {
             let def = w.ability(a);
-            let (gcd, cooldown, range_max, force_cost, cast_time, channel_time, damage_type) =
-                match def {
-                    Some(d) => {
-                        let (cast, chan) = match d.activation {
-                            Some(swtor_prep::combat::Activation::Cast { ms }) => {
-                                (ms as f64 / 1000.0, 0.0)
-                            }
-                            Some(swtor_prep::combat::Activation::Channel { interval, ticks }) => {
-                                (0.0, (interval * u64::from(ticks)) as f64 / 1000.0)
-                            }
-                            None => (0.0, 0.0),
-                        };
-                        let dtype = match d.damage_type {
-                            sim::resolve::DamageType::Kinetic => "Kinetic",
-                            sim::resolve::DamageType::Energy => "Energy",
-                            sim::resolve::DamageType::Internal => "Internal",
-                            sim::resolve::DamageType::Elemental => "Elemental",
-                        };
-                        (
-                            if d.on_gcd {
-                                sim::GCD as f64 / 1000.0
-                            } else {
-                                0.0
-                            },
-                            d.cooldown as f64 / 1000.0,
-                            // IconButtonIdAbility multiplies range by 10 to show metres.
-                            d.range as f64 / 1000.0,
-                            d.cost as f64 / 100.0,
-                            cast,
-                            chan,
-                            dtype.to_string(),
-                        )
-                    }
-                    None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, String::new()),
-                };
+            let (
+                gcd,
+                cooldown,
+                range_max,
+                energy_cost,
+                force_cost,
+                action_point_cost,
+                cast_time,
+                channel_time,
+                damage_type,
+                in_range,
+            ) = match def {
+                Some(d) => {
+                    let (cast, chan) = match d.activation {
+                        Some(swtor_prep::combat::Activation::Cast { ms }) => {
+                            (ms as f64 / 1000.0, 0.0)
+                        }
+                        Some(swtor_prep::combat::Activation::Channel { interval, ticks }) => {
+                            (0.0, (interval * u64::from(ticks)) as f64 / 1000.0)
+                        }
+                        None => (0.0, 0.0),
+                    };
+                    let dtype = match d.damage_type {
+                        sim::resolve::DamageType::Kinetic => "Kinetic",
+                        sim::resolve::DamageType::Energy => "Energy",
+                        sim::resolve::DamageType::Internal => "Internal",
+                        sim::resolve::DamageType::Elemental => "Elemental",
+                    };
+                    let cost = d.cost as f64 / 100.0;
+                    let (energy_cost, force_cost, action_point_cost) = match player_resource {
+                        swtor_world::arsenal::Resource::Energy => (cost, 0.0, 0.0),
+                        swtor_world::arsenal::Resource::Force => (0.0, cost, 0.0),
+                        swtor_world::arsenal::Resource::Focus => (0.0, 0.0, cost),
+                    };
+                    let in_range = match target_distance {
+                        Some(dist) if d.range > 0 => dist <= d.range as f64 / 100.0,
+                        _ => true,
+                    };
+                    (
+                        if d.on_gcd {
+                            sim::GCD as f64 / 1000.0
+                        } else {
+                            0.0
+                        },
+                        d.cooldown as f64 / 1000.0,
+                        // IconButtonIdAbility multiplies range by 10 to show metres.
+                        d.range as f64 / 1000.0,
+                        energy_cost,
+                        force_cost,
+                        action_point_cost,
+                        cast,
+                        chan,
+                        dtype.to_string(),
+                        in_range,
+                    )
+                }
+                None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, String::new(), true),
+            };
             flash::Slot {
                 id: (a.0 as u32).max(1),
+                in_range,
                 ability: flash_hud::game::Ability {
                     icon: icon_of(a).unwrap_or_default(),
                     name: name_of(a),
@@ -6442,9 +6492,9 @@ fn flash_feed(g: &Game) -> flash::Feed {
                     cooldown_charge: 0.0,
                     range_min: 0.0,
                     range_max,
-                    energy_cost: 0.0,
+                    energy_cost,
                     force_cost,
-                    action_point_cost: 0.0,
+                    action_point_cost,
                     is_passive: false,
                     cast_time,
                     channel_time,

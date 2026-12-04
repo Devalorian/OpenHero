@@ -94,6 +94,7 @@ pub struct OpenHeroOptions {
     pub hud_layout: String,
     pub hud_scale: f64,
     pub combat_style: String,
+    pub loadouts: Vec<String>,
     pub loadout: String,
     pub disciplines: Vec<String>,
     pub discipline: String,
@@ -120,6 +121,7 @@ impl Default for OpenHeroOptions {
             hud_layout: String::new(),
             hud_scale: 1.0,
             combat_style: "Classic".to_string(),
+            loadouts: Vec::new(),
             loadout: "Jedi Knight".to_string(),
             disciplines: Vec::new(),
             discipline: String::new(),
@@ -272,6 +274,27 @@ fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -> Value {
         &opts.combat_style,
         &["Classic", "Action"],
     );
+    let default_loadouts = [
+        "Jedi Knight",
+        "Trooper",
+        "Sith Warrior",
+        "Bounty Hunter",
+        "Jedi Consular",
+        "Smuggler",
+        "Sith Inquisitor",
+        "Imperial Agent",
+    ];
+    let loadout_refs: Vec<&str> = if opts.loadouts.is_empty() {
+        default_loadouts.to_vec()
+    } else {
+        opts.loadouts.iter().map(String::as_str).collect()
+    };
+    let default_loadout = loadout_refs.first().copied().unwrap_or("Jedi Knight");
+    let cur_loadout = if loadout_refs.iter().any(|l| *l == opts.loadout) {
+        opts.loadout.as_str()
+    } else {
+        default_loadout
+    };
     push_enum(
         &mut out,
         &mut count,
@@ -279,18 +302,9 @@ fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -> Value {
         "openhero_loadout",
         "Class Loadout",
         "Switch the player's class weapon and ability bar.",
-        "Jedi Knight",
-        &opts.loadout,
-        &[
-            "Jedi Knight",
-            "Trooper",
-            "Sith Warrior",
-            "Bounty Hunter",
-            "Jedi Consular",
-            "Smuggler",
-            "Sith Inquisitor",
-            "Imperial Agent",
-        ],
+        default_loadout,
+        cur_loadout,
+        &loadout_refs,
     );
     if !opts.disciplines.is_empty() {
         let disc_refs: Vec<&str> = opts.disciplines.iter().map(String::as_str).collect();
@@ -1728,8 +1742,8 @@ mod tests {
         use ruffle_core::display_object::{
             BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer,
         };
-        let root = std::path::Path::new("/run/media/system/SSD2/Games/Steamlibrary/steamapps/common/Star Wars - The Old Republic");
-        let install = tor_vfs::Install::open(root).unwrap();
+        let root = tor_vfs::Install::find().expect("no SWTOR install found");
+        let install = tor_vfs::Install::open(&root).unwrap();
         let mut hud = FlashHud::new(install, 2240, 1260).unwrap();
         let dt = std::time::Duration::from_secs_f64(1.0 / 30.0);
         for _ in 0..150 {
@@ -1883,10 +1897,8 @@ mod tests {
         use ruffle_core::display_object::{
             BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer,
         };
-        let root = std::path::Path::new(
-            "/run/media/system/SSD2/Games/Steamlibrary/steamapps/common/Star Wars - The Old Republic",
-        );
-        let install = tor_vfs::Install::open(root).unwrap();
+        let root = tor_vfs::Install::find().expect("no SWTOR install found");
+        let install = tor_vfs::Install::open(&root).unwrap();
         let mut hud = FlashHud::new(install, 2240, 1260).unwrap();
         let dt = std::time::Duration::from_secs_f64(1.0 / 30.0);
         for _ in 0..150 {

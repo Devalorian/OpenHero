@@ -800,7 +800,19 @@ pub fn english_descriptions(
     install: &tor_vfs::Install,
     refs: &[(play::AbilityId, (String, u64))],
 ) -> std::collections::HashMap<play::AbilityId, String> {
-    localized_variant(install, "en-us", refs, 1, false)
+    localized_descriptions(install, "en-us", refs)
+}
+
+/// Localized tooltip descriptions of abilities from the install's string
+/// tables in `lang` (for example `"en-us"`, `"fr-fr"`, `"de-de"`), by their
+/// [`Ability::name_ref`]. A description is variant 1 of the ability's string
+/// id in `str.abl`.
+pub fn localized_descriptions(
+    install: &tor_vfs::Install,
+    lang: &str,
+    refs: &[(play::AbilityId, (String, u64))],
+) -> std::collections::HashMap<play::AbilityId, String> {
+    localized_variant(install, lang, refs, 1, false)
 }
 
 fn localized_variant(
