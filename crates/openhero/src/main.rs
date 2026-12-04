@@ -147,7 +147,9 @@ fn main() {
     viewer::crash::dialog_on_lost_device(player_run);
     let run_folder = viewer::crash::make_run_folder();
     if let Some(folder) = &run_folder {
+        viewer::crash::start_run_log(folder);
         viewer::crash::install_hook(folder.clone(), viewer::crash::facts());
+        viewer::crash::install_signal_handlers(folder);
         if player_run.0 {
             viewer::crash::mark(folder, viewer::crash::PLAYER);
             if let Some(runs) = viewer::crash::runs_dir() {
@@ -163,6 +165,14 @@ fn main() {
                             "note: previous run ended unexpectedly ({})",
                             previous.display()
                         );
+                    }
+                    let crash_file = previous.join(viewer::crash::CRASH);
+                    if crash_file.exists() {
+                        eprintln!("  crash report: {}", crash_file.display());
+                    }
+                    let log_file = previous.join(viewer::crash::LOG);
+                    if log_file.exists() {
+                        eprintln!("  run log: {}", log_file.display());
                     }
                 }
                 viewer::crash::prune(&runs, 10);
@@ -2847,10 +2857,11 @@ fn load_area_play(
     choice: Res<AreaChoice>,
 ) {
     let started = std::time::Instant::now();
-    let AreaChoice::Area(id) = &*choice else {
+    let AreaChoice::Area { id, spawn } = &*choice else {
         return;
     };
     let id = id.trim().to_string();
+    let spawn = spawn.clone();
     let Some(install) = open_or_shared_install(&mut commands, shared_install.as_deref()) else {
         game.log.push(format!(
             "area {id}: no game install found; using the practice arena"
@@ -2872,6 +2883,15 @@ fn load_area_play(
         parse_started.elapsed().as_secs_f64() * 1000.0
     );
     let mut area = parsed.area.clone();
+    if let Some(taxi) = &spawn {
+        swtor_world::areas::set_spawn_point(&mut area, taxi);
+        let line = format!(
+            "area {}: spawning at taxi point {} ({:.1}, {:.1}, {:.1})",
+            area.name, taxi.name, taxi.position[0], taxi.position[1], taxi.position[2]
+        );
+        println!("{line}");
+        game.log.push(line);
+    }
     // Warzones and arenas have no arrival path: the player starts at the
     // Republic team's respawn instead.
     if area.arrival().is_none() {
@@ -3224,12 +3244,15 @@ fn tick_loading_screen(pending: Option<ResMut<PendingAreaBuild>>) {
     }
 }
 
-/// What a run loads: an area by its id, or the practice arena. A plain run
-/// chooses in the area picker; `OPENHERO_AREA`, `--arena` and the presets
-/// choose at start-up.
-#[derive(Resource, Clone, Debug, PartialEq, Eq)]
+/// What a run loads: an area by its id (with an optional taxi spawn point),
+/// or the practice arena. A plain run chooses in the area picker;
+/// `OPENHERO_AREA`, `--arena` and the presets choose at start-up.
+#[derive(Resource, Clone, Debug, PartialEq)]
 enum AreaChoice {
-    Area(String),
+    Area {
+        id: String,
+        spawn: Option<swtor_world::areas::TaxiPoint>,
+    },
     Arena,
 }
 
@@ -3237,7 +3260,10 @@ enum AreaChoice {
 /// the practice arena. `None` opens the area picker.
 fn start_choice() -> Option<AreaChoice> {
     match std::env::var("OPENHERO_AREA") {
-        Ok(id) if !id.trim().is_empty() => Some(AreaChoice::Area(id.trim().to_string())),
+        Ok(id) if !id.trim().is_empty() => Some(AreaChoice::Area {
+            id: id.trim().to_string(),
+            spawn: None,
+        }),
         _ if arena_requested() => Some(AreaChoice::Arena),
         _ => None,
     }
@@ -3270,8 +3296,11 @@ fn begin_load(
 ) {
     let title = match (&choice, name) {
         (AreaChoice::Arena, _) => "Loading the practice arena...".to_string(),
-        (AreaChoice::Area(_), Some(name)) => format!("Loading {name}..."),
-        (AreaChoice::Area(id), None) => format!("Loading area {id}..."),
+        (AreaChoice::Area { spawn: Some(taxi), .. }, Some(name)) => {
+            format!("Loading {name} ({})...", taxi.name)
+        }
+        (AreaChoice::Area { .. }, Some(name)) => format!("Loading {name}..."),
+        (AreaChoice::Area { id, .. }, None) => format!("Loading area {id}..."),
     };
     let camera = commands
         .spawn((
@@ -6336,6 +6365,7 @@ fn switch_test_player(
 fn picker(
     mut commands: Commands,
     picker: Option<ResMut<viewer::chooser::Picker>>,
+    shared_install: Option<Res<viewer::SharedInstall>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut typed: MessageReader<KeyboardInput>,
     mut game: ResMut<Game>,
@@ -6387,23 +6417,55 @@ fn picker(
     if keys.just_pressed(KeyCode::End) {
         picker.last();
     }
-    if keys.just_pressed(KeyCode::Escape) && !picker.clear() {
+    if keys.just_pressed(KeyCode::Escape) && !picker.clear() && !picker.close_spawn_menu() {
         exit.write(AppExit::Success);
     }
-    if (scripted || keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter))
-        && let Some(area) = picker.chosen().cloned()
-    {
-        // The pick loads in this window: the picker goes, and the loading
-        // screen comes up in its place.
-        commands.remove_resource::<viewer::chooser::Picker>();
-        commands.remove_resource::<Picking>();
-        let choice = if area.id == ARENA_ID {
-            AreaChoice::Arena
-        } else {
-            AreaChoice::Area(area.id.clone())
-        };
-        game.log.push(format!("Opening {}", area.label()));
-        begin_load(&mut commands, &drawn, choice, Some(&area.name));
+    if scripted || keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
+        if picker.in_spawn_menu() {
+            if let Some((area, taxi)) = picker.chosen_spawn() {
+                commands.remove_resource::<viewer::chooser::Picker>();
+                commands.remove_resource::<Picking>();
+                let line = match &taxi {
+                    Some(t) => format!("Opening {} at {}", area.label(), t.name),
+                    None => format!("Opening {}", area.label()),
+                };
+                game.log.push(line);
+                begin_load(
+                    &mut commands,
+                    &drawn,
+                    AreaChoice::Area {
+                        id: area.id,
+                        spawn: taxi,
+                    },
+                    Some(&area.name),
+                );
+            }
+        } else if let Some(area) = picker.chosen().cloned() {
+            if !scripted && area.id != ARENA_ID {
+                let taxis = shared_install
+                    .as_deref()
+                    .map(|install| swtor_world::areas::taxi_points(&install.0, &area.id))
+                    .unwrap_or_default();
+                if !taxis.is_empty() {
+                    picker.open_spawn_menu(area, taxis);
+                    return;
+                }
+            }
+            // The pick loads in this window: the picker goes, and the loading
+            // screen comes up in its place.
+            commands.remove_resource::<viewer::chooser::Picker>();
+            commands.remove_resource::<Picking>();
+            let choice = if area.id == ARENA_ID {
+                AreaChoice::Arena
+            } else {
+                AreaChoice::Area {
+                    id: area.id.clone(),
+                    spawn: None,
+                }
+            };
+            game.log.push(format!("Opening {}", area.label()));
+            begin_load(&mut commands, &drawn, choice, Some(&area.name));
+        }
     }
 }
 
@@ -8005,9 +8067,7 @@ fn build_hud(g: &Game, picker: Option<&viewer::chooser::Picker>) -> hud::Model {
     m.picker = picker.map(|p| hud::PickList {
         title: p.title(),
         rows: p.lines(),
-        hint: "Type part of a name to filter, Backspace erases a letter.\n\
-Up/Down move, PageUp/PageDown jump 16, Home/End ends, Enter loads, Esc clears or quits"
-            .into(),
+        hint: p.hint().into(),
     });
     m
 }

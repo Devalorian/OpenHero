@@ -384,6 +384,150 @@ pub fn add_team_start(area: &mut Area, spawners: &[crate::spawners::Spawner]) ->
     Some(start.name.clone())
 }
 
+/// One taxi terminal spawn point read from an area's `mapnotes.not`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaxiPoint {
+    pub name: String,
+    /// Position in SWTOR area units (10 m each), the same space as
+    /// `area.dat` path points.
+    pub position: [f32; 3],
+    /// Rotation from the map note, in degrees.
+    pub rotation: [f32; 3],
+}
+
+/// Vertical lift in SWTOR area units (0.5 m) applied when spawning at a taxi
+/// map note so the player capsule starts clear of the taxi pad floor.
+const TAXI_SPAWN_LIFT: f32 = 0.05;
+
+/// Reads an area's taxi points from `/resources/world/areas/<id>/mapnotes.not`.
+/// Returns an empty list when the area has no map notes or no taxi terminals.
+pub fn taxi_points(install: &tor_vfs::Install, area_id: &str) -> Vec<TaxiPoint> {
+    let path = format!("/resources/world/areas/{area_id}/mapnotes.not");
+    let Some(Ok(bytes)) = install.read(&path) else {
+        return Vec::new();
+    };
+    let Ok(notes) = fmt_swtor::mapnotes::read(&bytes) else {
+        return Vec::new();
+    };
+    taxi_points_from_notes(&notes)
+}
+
+/// Extracts sorted, deduplicated taxi points from decoded `mapnotes.not` notes.
+pub fn taxi_points_from_notes(notes: &[fmt_swtor::mapnotes::MapNote]) -> Vec<TaxiPoint> {
+    let mut points: Vec<TaxiPoint> = Vec::new();
+    for note in notes {
+        let Some(position) = note.position else {
+            continue;
+        };
+        let Some(fqn) = note.template_fqn.as_deref() else {
+            continue;
+        };
+        let lower = fqn.to_ascii_lowercase();
+        if !lower.contains("\\taxi\\") && !lower.contains("/taxi/") {
+            continue;
+        }
+        // Skip duplicate notes sitting on the exact same pad (within 1 metre).
+        let duplicate = points.iter().any(|existing| {
+            let dx = existing.position[0] - position[0];
+            let dy = existing.position[1] - position[1];
+            let dz = existing.position[2] - position[2];
+            dx * dx + dy * dy + dz * dz < 0.01
+        });
+        if duplicate {
+            continue;
+        }
+        let name = format_taxi_name(fqn);
+        points.push(TaxiPoint {
+            name,
+            position,
+            rotation: note.rotation.unwrap_or([0.0; 3]),
+        });
+    }
+    points.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    points
+}
+
+/// Replaces the area's arrival path with `point`, so lighting, player spawn,
+/// foe placement and NPC streaming all start at the chosen taxi pad.
+pub fn set_spawn_point(area: &mut Area, point: &TaxiPoint) {
+    area.paths
+        .retain(|p| !p.name.eq_ignore_ascii_case("arrival"));
+    area.paths.insert(
+        0,
+        area::Path {
+            id: 0,
+            name: "arrival".to_string(),
+            fqn: String::new(),
+            color: [0.0; 4],
+            circular: false,
+            smooth: false,
+            points: vec![area::PathPoint {
+                id: 0,
+                position: [
+                    point.position[0],
+                    point.position[1] + TAXI_SPAWN_LIFT,
+                    point.position[2],
+                ],
+                rotation: point.rotation.map(f32::to_radians),
+            }],
+        },
+    );
+}
+
+fn format_taxi_name(template_fqn: &str) -> String {
+    let file = template_fqn
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(template_fqn);
+    let stem = file
+        .strip_suffix(".mpn")
+        .or_else(|| file.strip_suffix(".MPN"))
+        .unwrap_or(file);
+    let mut faction: Option<&str> = None;
+    let mut words: Vec<String> = Vec::new();
+    for raw in stem.split('_') {
+        if raw.is_empty() {
+            continue;
+        }
+        let lower = raw.to_ascii_lowercase();
+        if lower == "rep" {
+            faction = Some("Republic");
+            continue;
+        }
+        if lower == "emp" {
+            faction = Some("Empire");
+            continue;
+        }
+        let is_numbered_prefix = |prefix: &str| {
+            lower
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        };
+        if is_numbered_prefix("hub")
+            || is_numbered_prefix("poi")
+            || lower == "taxi"
+            || lower == "mpn"
+        {
+            continue;
+        }
+        let mut chars = raw.chars();
+        if let Some(first) = chars.next() {
+            let mut word = first.to_ascii_uppercase().to_string();
+            word.push_str(&chars.as_str().to_ascii_lowercase());
+            words.push(word);
+        }
+    }
+    let base = if words.is_empty() {
+        stem.to_string()
+    } else {
+        words.join(" ")
+    };
+    match faction {
+        Some(tag) => format!("{base} ({tag})"),
+        None => base,
+    }
+}
+
 /// Where a warzone's practice foes wait: the seed point nearest the middle
 /// of the two teams' respawns, in metres. `None` when the area has no pair
 /// of respawns.
@@ -644,5 +788,60 @@ mod tests {
         assert_eq!(area_id("/resources/world/areas/a010/sub/area.dat"), None);
         assert_eq!(area_id("/resources/world/areas/area.dat"), None);
         assert_eq!(area_id("/resources/art/a010/area.dat"), None);
+    }
+
+    #[test]
+    fn extracts_and_formats_taxi_points_from_map_notes() {
+        use fmt_swtor::mapnotes::MapNote;
+        let notes = vec![
+            MapNote {
+                id: 1,
+                position: Some([-13.47, -7.97, -45.14]),
+                rotation: Some([0.0, 90.0, 0.0]),
+                template_fqn: Some(r"\server\mpn\location\tython\taxi\jeditemple.mpn".into()),
+                ..Default::default()
+            },
+            MapNote {
+                id: 2,
+                position: Some([17.53, -0.79, -29.45]),
+                template_fqn: Some(
+                    r"\server\mpn\location\tython\taxi\poi05_kalikori_village.mpn".into(),
+                ),
+                ..Default::default()
+            },
+            MapNote {
+                id: 3,
+                position: Some([189.67, 44.78, -327.19]),
+                template_fqn: Some(
+                    r"\server\mpn\location\tatooine\taxi\hub1_rep_poi16_anchorhead.mpn".into(),
+                ),
+                ..Default::default()
+            },
+            MapNote {
+                id: 4,
+                position: Some([-53.55, -7.71, -125.90]),
+                template_fqn: Some(
+                    r"\server\mpn\location\tython\class\jedi_knight\taxi_breadcrumb.mpn".into(),
+                ),
+                ..Default::default()
+            },
+        ];
+        let taxis = taxi_points_from_notes(&notes);
+        assert_eq!(taxis.len(), 3);
+        assert_eq!(taxis[0].name, "Anchorhead (Republic)");
+        assert_eq!(taxis[1].name, "Jeditemple");
+        assert_eq!(taxis[2].name, "Kalikori Village");
+
+        let mut area = Area {
+            rooms: vec!["academy_main".into()],
+            assets: vec![],
+            paths: vec![],
+            name: "tython".into(),
+            id: 1,
+        };
+        set_spawn_point(&mut area, &taxis[1]);
+        let arrival = area.arrival().expect("arrival set");
+        assert_eq!(arrival.points.len(), 1);
+        assert!((arrival.points[0].position[1] - (-7.97 + TAXI_SPAWN_LIFT)).abs() < 1e-4);
     }
 }

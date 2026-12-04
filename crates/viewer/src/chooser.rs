@@ -7,9 +7,124 @@
 
 use bevy::prelude::Resource;
 use swtor_world::arealist::Area;
+use swtor_world::areas::TaxiPoint;
 
 /// How many rows the panel shows at once.
 pub const ROWS: usize = 16;
+
+/// One row in the taxi spawn submenu: either the area's default arrival point
+/// (`taxi: None`) or a specific taxi terminal (`taxi: Some(..)`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpawnOption {
+    pub label: String,
+    pub taxi: Option<TaxiPoint>,
+}
+
+/// The secondary spawn-point menu opened after choosing an area that has taxi
+/// pads in its `mapnotes.not`.
+#[derive(Debug, Clone)]
+struct SpawnMenu {
+    area: Area,
+    all: Vec<SpawnOption>,
+    filter: String,
+    rows: Vec<SpawnOption>,
+    selected: usize,
+    top: usize,
+}
+
+impl SpawnMenu {
+    fn new(area: Area, taxis: Vec<TaxiPoint>) -> Self {
+        let mut all = Vec::with_capacity(taxis.len() + 1);
+        all.push(SpawnOption {
+            label: "Default arrival point".to_string(),
+            taxi: None,
+        });
+        for taxi in taxis {
+            all.push(SpawnOption {
+                label: taxi.name.clone(),
+                taxi: Some(taxi),
+            });
+        }
+        let mut menu = Self {
+            area,
+            all,
+            filter: String::new(),
+            rows: Vec::new(),
+            selected: 0,
+            top: 0,
+        };
+        menu.refilter();
+        menu
+    }
+
+    fn refilter(&mut self) {
+        let needle = self.filter.to_lowercase();
+        let words: Vec<&str> = needle.split_whitespace().collect();
+        self.rows = self
+            .all
+            .iter()
+            .filter(|opt| {
+                let name = opt.label.to_lowercase();
+                words.iter().all(|w| name.contains(w))
+            })
+            .cloned()
+            .collect();
+        self.selected = 0;
+        self.top = 0;
+    }
+
+    fn follow(&mut self) {
+        if self.selected < self.top {
+            self.top = self.selected;
+        } else if self.selected >= self.top + ROWS {
+            self.top = self.selected + 1 - ROWS;
+        }
+        let most = self.rows.len().saturating_sub(ROWS);
+        self.top = self.top.min(most);
+    }
+
+    fn step(&mut self, by: isize) {
+        let last = self.rows.len().saturating_sub(1) as isize;
+        self.selected = (self.selected as isize + by).clamp(0, last) as usize;
+        self.follow();
+    }
+
+    fn title(&self) -> String {
+        let total = self.all.len().saturating_sub(1);
+        if self.filter.is_empty() {
+            return format!(
+                "Spawn in {}: default or {} taxi point{}",
+                self.area.name,
+                total,
+                if total == 1 { "" } else { "s" }
+            );
+        }
+        let shown = self.rows.len();
+        if shown == 0 {
+            return format!(
+                "Spawn in {}: no point matches \"{}\"",
+                self.area.name, self.filter
+            );
+        }
+        format!(
+            "Spawn in {}: {} match{} \"{}\"",
+            self.area.name,
+            shown,
+            if shown == 1 { "es" } else { "" },
+            self.filter
+        )
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let end = (self.top + ROWS).min(self.rows.len());
+        (self.top..end)
+            .map(|i| {
+                let mark = if i == self.selected { "> " } else { "  " };
+                format!("{mark}{}", self.rows[i].label)
+            })
+            .collect()
+    }
+}
 
 /// The list, the cursor and the top row's index: everything the panel draws,
 /// kept out of Bevy so the movement and the filter are testable without a
@@ -24,6 +139,8 @@ pub struct Picker {
     pub rows: Vec<Area>,
     pub selected: usize,
     pub top: usize,
+    /// Optional taxi spawn submenu for an outdoor area with taxi pads.
+    spawn_menu: Option<SpawnMenu>,
 }
 
 impl Picker {
@@ -51,8 +168,36 @@ impl Picker {
         self.rows.get(self.selected)
     }
 
+    /// Whether the secondary taxi spawn menu is currently open.
+    pub fn in_spawn_menu(&self) -> bool {
+        self.spawn_menu.is_some()
+    }
+
+    /// Opens the taxi spawn submenu for `area` with its discovered `taxis`.
+    pub fn open_spawn_menu(&mut self, area: Area, taxis: Vec<TaxiPoint>) {
+        self.spawn_menu = Some(SpawnMenu::new(area, taxis));
+    }
+
+    /// Closes the taxi spawn submenu and returns to the area list. Returns
+    /// `false` if the submenu was not open.
+    pub fn close_spawn_menu(&mut self) -> bool {
+        self.spawn_menu.take().is_some()
+    }
+
+    /// Returns the chosen `(Area, Option<TaxiPoint>)` when inside the spawn
+    /// submenu.
+    pub fn chosen_spawn(&self) -> Option<(Area, Option<TaxiPoint>)> {
+        let menu = self.spawn_menu.as_ref()?;
+        let opt = menu.rows.get(menu.selected)?;
+        Some((menu.area.clone(), opt.taxi.clone()))
+    }
+
     /// Moves the cursor by `by` rows and scrolls so it stays in view.
     pub fn step(&mut self, by: isize) {
+        if let Some(menu) = &mut self.spawn_menu {
+            menu.step(by);
+            return;
+        }
         let last = self.rows.len().saturating_sub(1) as isize;
         self.selected = (self.selected as isize + by).clamp(0, last) as usize;
         self.follow();
@@ -64,21 +209,36 @@ impl Picker {
     }
 
     pub fn first(&mut self) {
+        if let Some(menu) = &mut self.spawn_menu {
+            menu.selected = 0;
+            menu.follow();
+            return;
+        }
         self.selected = 0;
         self.follow();
     }
 
     pub fn last(&mut self) {
+        if let Some(menu) = &mut self.spawn_menu {
+            menu.selected = menu.rows.len().saturating_sub(1);
+            menu.follow();
+            return;
+        }
         self.selected = self.rows.len().saturating_sub(1);
         self.follow();
     }
 
-    /// Adds typed text to the filter and shows only the areas whose name
-    /// holds it, ignoring case. Control characters are dropped, so Enter, Tab
-    /// and the like never reach the filter.
+    /// Adds typed text to the filter and shows only the areas (or spawn points)
+    /// whose name holds it, ignoring case. Control characters are dropped, so
+    /// Enter, Tab and the like never reach the filter.
     pub fn type_text(&mut self, text: &str) {
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
         if text.is_empty() {
+            return;
+        }
+        if let Some(menu) = &mut self.spawn_menu {
+            menu.filter.push_str(&text);
+            menu.refilter();
             return;
         }
         self.filter.push_str(&text);
@@ -86,8 +246,15 @@ impl Picker {
     }
 
     /// Removes the filter's last character; false when it was empty already,
-    /// so Esc can quit rather than erase nothing.
+    /// so Esc can go back or quit rather than erase nothing.
     pub fn erase(&mut self) -> bool {
+        if let Some(menu) = &mut self.spawn_menu {
+            if menu.filter.pop().is_none() {
+                return false;
+            }
+            menu.refilter();
+            return true;
+        }
         if self.filter.pop().is_none() {
             return false;
         }
@@ -95,9 +262,17 @@ impl Picker {
         true
     }
 
-    /// Empties the filter and shows every area again; false when the filter
+    /// Empties the filter and shows every item again; false when the filter
     /// was empty already.
     pub fn clear(&mut self) -> bool {
+        if let Some(menu) = &mut self.spawn_menu {
+            if menu.filter.is_empty() {
+                return false;
+            }
+            menu.filter.clear();
+            menu.refilter();
+            return true;
+        }
         if self.filter.is_empty() {
             return false;
         }
@@ -120,6 +295,9 @@ impl Picker {
     /// filter leaves of them. Only rows with a numeric id are the install's
     /// maps; a row such as the practice arena is not counted.
     pub fn title(&self) -> String {
+        if let Some(menu) = &self.spawn_menu {
+            return menu.title();
+        }
         let is_map = |area: &&Area| area.id.parse::<u64>().is_ok();
         let total = self.all.iter().filter(is_map).count();
         let shown = self.rows.iter().filter(is_map).count();
@@ -136,6 +314,17 @@ impl Picker {
             "Choose an area: {shown} of {total} maps match \"{}\"",
             self.filter
         )
+    }
+
+    /// The bottom key-hint line for the active menu.
+    pub fn hint(&self) -> &'static str {
+        if self.spawn_menu.is_some() {
+            "Type part of a taxi point to filter, Backspace erases a letter.\n\
+             Up/Down move, PageUp/PageDown jump 16, Home/End ends, Enter spawns here, Esc clears or goes back"
+        } else {
+            "Type part of a name to filter, Backspace erases a letter.\n\
+             Up/Down move, PageUp/PageDown jump 16, Home/End ends, Enter loads or chooses taxi, Esc clears or quits"
+        }
     }
 
     /// Keeps only the areas whose name holds every word of the filter, in
@@ -178,6 +367,9 @@ impl Picker {
     /// One line per visible row, the cursor's marked with `"> "`, so the HUD
     /// can colour it without being told which row that is.
     pub fn lines(&self) -> Vec<String> {
+        if let Some(menu) = &self.spawn_menu {
+            return menu.lines();
+        }
         self.window()
             .map(|i| {
                 let mark = if i == self.selected { "> " } else { "  " };
@@ -354,5 +546,51 @@ mod tests {
         assert!(empty.is_empty());
         assert_eq!(empty.chosen(), None);
         assert!(empty.lines().is_empty());
+    }
+
+    #[test]
+    fn spawn_menu_filters_selects_and_returns_to_area_list() {
+        let tython = Area {
+            id: "4611686019869492753".into(),
+            name: "(Republic) Tython".into(),
+        };
+        let mut p = Picker::new(&[tython.clone()]);
+        p.type_text("tyth");
+        assert!(!p.in_spawn_menu());
+        p.open_spawn_menu(
+            tython.clone(),
+            vec![
+                TaxiPoint {
+                    name: "Jedi Temple".into(),
+                    position: [-13.47, -7.97, -45.14],
+                    rotation: [0.0; 3],
+                },
+                TaxiPoint {
+                    name: "Kalikori Village".into(),
+                    position: [17.53, -0.79, -29.45],
+                    rotation: [0.0; 3],
+                },
+            ],
+        );
+        assert!(p.in_spawn_menu());
+        assert_eq!(
+            p.lines(),
+            vec![
+                "> Default arrival point",
+                "  Jedi Temple",
+                "  Kalikori Village"
+            ]
+        );
+        p.step(1);
+        let (area, taxi) = p.chosen_spawn().unwrap();
+        assert_eq!(area, tython);
+        assert_eq!(taxi.unwrap().name, "Jedi Temple");
+        p.type_text("kali");
+        assert_eq!(p.lines(), vec!["> Kalikori Village"]);
+        assert!(p.clear());
+        assert!(!p.clear());
+        assert!(p.close_spawn_menu());
+        assert!(!p.in_spawn_menu());
+        assert_eq!(p.filter(), "tyth");
     }
 }

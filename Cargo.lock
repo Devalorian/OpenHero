@@ -6743,6 +6743,7 @@ dependencies = [
  "console",
  "fmt_swtor",
  "input",
+ "libc",
  "miniz_oxide 0.9.1",
  "play",
  "rfd",

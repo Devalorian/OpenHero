@@ -1,11 +1,15 @@
-//! Crash reporting, panic hook, breadcrumbs, and lost render-device handling.
+//! Crash reporting, panic hook, OS signal handler, per-run log, breadcrumbs,
+//! and lost render-device handling.
 //!
 //! Adapted from KJK (`kjk-engine/kjk`, MIT).
 //!
-//! Each run gets a folder where a panic writes `crash.txt` with the panic
-//! message, backtrace, build and machine facts, and gameplay breadcrumbs. A
-//! clean exit writes `ended`; an interactive player run writes `player`, so
-//! the next launch can detect an unexpected crash or kill once (`seen`).
+//! Each run gets a folder where stdout/stderr are mirrored to `log.txt`, and a
+//! Rust panic, fatal OS signal (`SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGFPE`,
+//! `SIGILL`), or lost render device writes `crash.txt` with the message,
+//! backtrace, build and machine facts, and gameplay breadcrumbs, and updates
+//! `latest-crash.txt` in the parent `runs` directory. A clean exit writes
+//! `ended`; an interactive player run writes `player`, so the next launch can
+//! detect an unexpected crash or kill once (`seen`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -14,8 +18,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bevy::prelude::*;
 
-/// The panic report written inside a run's folder.
+/// The panic or signal report written inside a run's folder.
 pub const CRASH: &str = "crash.txt";
+/// The mirrored stdout/stderr log written inside a run's folder.
+pub const LOG: &str = "log.txt";
+/// File in `runs_dir()` pointing to the newest `crash.txt`.
+pub const LATEST_CRASH: &str = "latest-crash.txt";
 /// Marker written when a run ends cleanly through the app's exit.
 pub const ENDED: &str = "ended";
 /// Marker written once the player has been told about a previous crash.
@@ -82,6 +90,8 @@ static HOOKED: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
 pub fn note(change: impl FnOnce(&mut Breadcrumbs)) {
     if let Ok(mut crumbs) = CRUMBS.lock() {
         change(&mut crumbs);
+        #[cfg(unix)]
+        signal_crash::set_crumbs(&crumbs.to_string());
     }
 }
 
@@ -96,6 +106,8 @@ pub fn set_adapter(adapter: &str) {
         && let Some((_, facts)) = hooked.as_mut()
     {
         facts.push_str(&format!("render adapter {adapter}\n"));
+        #[cfg(unix)]
+        signal_crash::set_facts(facts);
     }
 }
 
@@ -127,6 +139,8 @@ pub fn make_run_folder() -> Option<PathBuf> {
 
 /// Installs the panic hook so panics write `crash.txt` into `folder`.
 pub fn install_hook(folder: PathBuf, facts: String) {
+    #[cfg(unix)]
+    signal_crash::set_facts(&facts);
     let first = {
         let mut hooked = HOOKED
             .lock()
@@ -170,6 +184,8 @@ pub fn install_hook(folder: PathBuf, facts: String) {
             );
             if let Err(error) = written {
                 eprintln!("cannot write {}: {error}", folder.join(CRASH).display());
+            } else {
+                eprintln!("crash report written to {}", folder.join(CRASH).display());
             }
             if lost.is_some() && cfg!(not(target_os = "macos")) {
                 tell_player();
@@ -323,7 +339,8 @@ pub fn refuse_software_adapter(
     exit.write(AppExit::error());
 }
 
-/// Writes (or appends) `crash.txt` inside `folder`.
+/// Writes (or appends) `crash.txt` inside `folder` and updates
+/// `latest-crash.txt` in the parent `runs` directory.
 pub fn write_crash(
     folder: &Path,
     message: &str,
@@ -338,12 +355,446 @@ pub fn write_crash(
     let text = format!(
         "panic: {message}\nat {location}\nthread {thread}\n\n{facts}\n{crumbs}\nbacktrace:\n{backtrace}\n"
     );
+    let crash_path = folder.join(CRASH);
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(folder.join(CRASH))?;
+        .open(&crash_path)?;
     file.write_all(text.as_bytes())?;
-    file.sync_all()
+    file.sync_all()?;
+    if let Some(parent) = folder.parent() {
+        let _ = std::fs::write(
+            parent.join(LATEST_CRASH),
+            format!("{}\n", crash_path.display()),
+        );
+    }
+    Ok(())
+}
+
+/// Mirrors stdout and stderr into `log.txt` inside `folder` while preserving
+/// live terminal output. Safe to call once per process; no-op on non-Unix.
+pub fn start_run_log(folder: &Path) {
+    #[cfg(unix)]
+    run_log::start(folder);
+    #[cfg(not(unix))]
+    let _ = folder;
+}
+
+/// Installs async-signal-safe handlers for fatal OS signals (`SIGSEGV`,
+/// `SIGABRT`, `SIGBUS`, `SIGFPE`, `SIGILL`) that write `crash.txt` and update
+/// `latest-crash.txt` before re-raising the signal. No-op on non-Unix.
+pub fn install_signal_handlers(folder: &Path) {
+    #[cfg(unix)]
+    signal_crash::install(folder);
+    #[cfg(not(unix))]
+    let _ = folder;
+}
+
+#[cfg(unix)]
+mod run_log {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::{LOG, facts};
+
+    static STARTED: AtomicBool = AtomicBool::new(false);
+
+    pub fn start(folder: &Path) {
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let log_path = folder.join(LOG);
+        let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) else {
+            return;
+        };
+        let _ = write!(file, "=== OpenHero run log ===\n{}\n", facts());
+        let _ = file.flush();
+        let shared = Arc::new(Mutex::new(file));
+        tee_fd(libc::STDOUT_FILENO, Arc::clone(&shared), "openhero-stdout-log");
+        tee_fd(libc::STDERR_FILENO, shared, "openhero-stderr-log");
+    }
+
+    fn tee_fd(target_fd: libc::c_int, log_file: Arc<Mutex<std::fs::File>>, thread_name: &str) {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return;
+        }
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        // SAFETY: duplicate the original terminal fd before replacing it.
+        let orig_fd = unsafe { libc::dup(target_fd) };
+        if orig_fd < 0 {
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return;
+        }
+        // SAFETY: redirect `target_fd` (stdout or stderr) into the pipe.
+        if unsafe { libc::dup2(write_fd, target_fd) } < 0 {
+            unsafe {
+                libc::close(orig_fd);
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return;
+        }
+        unsafe {
+            libc::close(write_fd);
+        }
+
+        let _ = std::thread::Builder::new()
+            .name(thread_name.into())
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut orig_alive = true;
+                loop {
+                    // SAFETY: `read_fd` is owned exclusively by this thread.
+                    let n = unsafe {
+                        libc::read(read_fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len())
+                    };
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk = &buf[..n as usize];
+                    if orig_alive {
+                        let mut written = 0;
+                        while written < chunk.len() {
+                            // SAFETY: `orig_fd` is owned exclusively by this thread.
+                            let w = unsafe {
+                                libc::write(
+                                    orig_fd,
+                                    chunk[written..].as_ptr().cast::<libc::c_void>(),
+                                    chunk.len() - written,
+                                )
+                            };
+                            if w < 0 {
+                                let err = std::io::Error::last_os_error();
+                                if err.kind() == std::io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                // Stop mirroring to the original fd on EPIPE/EBADF,
+                                // but keep writing to `log.txt`.
+                                orig_alive = false;
+                                break;
+                            }
+                            written += w as usize;
+                        }
+                    }
+                    if let Ok(mut f) = log_file.lock() {
+                        let _ = f.write_all(chunk);
+                        let _ = f.flush();
+                    }
+                }
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(orig_fd);
+                }
+            });
+    }
+}
+
+#[cfg(unix)]
+mod signal_crash {
+    use std::cell::UnsafeCell;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::{CRASH, LATEST_CRASH};
+
+    struct StaticBuf<const N: usize> {
+        writing: AtomicBool,
+        len: AtomicUsize,
+        data: UnsafeCell<[u8; N]>,
+    }
+
+    // SAFETY: writers serialize via `writing` (swap true/false), and the signal
+    // handler only reads when `writing` is false.
+    unsafe impl<const N: usize> Sync for StaticBuf<N> {}
+
+    impl<const N: usize> StaticBuf<N> {
+        const fn new() -> Self {
+            Self {
+                writing: AtomicBool::new(false),
+                len: AtomicUsize::new(0),
+                data: UnsafeCell::new([0u8; N]),
+            }
+        }
+
+        fn store(&self, bytes: &[u8]) {
+            if self.writing.swap(true, Ordering::Acquire) {
+                return;
+            }
+            let copy_len = bytes.len().min(N.saturating_sub(1));
+            // SAFETY: exclusive write access while `writing` is true.
+            unsafe {
+                let dst = &mut *self.data.get();
+                dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
+                dst[copy_len] = 0;
+            }
+            self.len.store(copy_len, Ordering::Release);
+            self.writing.store(false, Ordering::Release);
+        }
+
+        /// Reads the buffer without blocking. Returns `None` if a writer is
+        /// mid-update.
+        unsafe fn try_slice(&self) -> Option<&[u8]> {
+            if self.writing.load(Ordering::Acquire) {
+                return None;
+            }
+            let len = self.len.load(Ordering::Acquire).min(N.saturating_sub(1));
+            if len == 0 {
+                return None;
+            }
+            // SAFETY: caller ensures no concurrent writer is active (`writing` is false).
+            Some(unsafe { &(&*self.data.get())[..len] })
+        }
+
+        /// Returns a NUL-terminated C string pointer if non-empty and unlocked.
+        unsafe fn try_cstr(&self) -> Option<*const libc::c_char> {
+            if self.writing.load(Ordering::Acquire) {
+                return None;
+            }
+            if self.len.load(Ordering::Acquire) == 0 {
+                return None;
+            }
+            // SAFETY: caller ensures no concurrent writer is active (`writing` is false).
+            Some(unsafe { (*self.data.get()).as_ptr().cast::<libc::c_char>() })
+        }
+    }
+
+    static CRASH_PATH: StaticBuf<1024> = StaticBuf::new();
+    static LATEST_PATH: StaticBuf<1024> = StaticBuf::new();
+    static FACTS_BUF: StaticBuf<1024> = StaticBuf::new();
+    static CRUMBS_BUF: StaticBuf<1024> = StaticBuf::new();
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    static IN_HANDLER: AtomicBool = AtomicBool::new(false);
+
+    const ALT_STACK_SIZE: usize = 65536;
+    static mut ALT_STACK: [u8; ALT_STACK_SIZE] = [0u8; ALT_STACK_SIZE];
+
+    #[cfg(target_env = "gnu")]
+    unsafe extern "C" {
+        fn backtrace(buffer: *mut *mut libc::c_void, size: libc::c_int) -> libc::c_int;
+        fn backtrace_symbols_fd(
+            buffer: *const *mut libc::c_void,
+            size: libc::c_int,
+            fd: libc::c_int,
+        );
+    }
+
+    pub fn set_facts(text: &str) {
+        FACTS_BUF.store(text.as_bytes());
+    }
+
+    pub fn set_crumbs(text: &str) {
+        CRUMBS_BUF.store(text.as_bytes());
+    }
+
+    pub fn install(folder: &Path) {
+        let crash_path = folder.join(CRASH);
+        CRASH_PATH.store(crash_path.as_os_str().as_bytes());
+        if let Some(parent) = folder.parent() {
+            LATEST_PATH.store(parent.join(LATEST_CRASH).as_os_str().as_bytes());
+        }
+        if INSTALLED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        unsafe {
+            let stack = libc::stack_t {
+                ss_sp: std::ptr::addr_of_mut!(ALT_STACK).cast::<libc::c_void>(),
+                ss_flags: 0,
+                ss_size: ALT_STACK_SIZE,
+            };
+            libc::sigaltstack(&stack, std::ptr::null_mut());
+
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handle_signal as *const () as usize;
+            action.sa_flags = libc::SA_SIGINFO | libc::SA_RESETHAND | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut action.sa_mask);
+
+            for sig in [
+                libc::SIGSEGV,
+                libc::SIGABRT,
+                libc::SIGBUS,
+                libc::SIGFPE,
+                libc::SIGILL,
+            ] {
+                libc::sigaction(sig, &action, std::ptr::null_mut());
+            }
+        }
+    }
+
+    pub(super) fn signal_name(sig: libc::c_int) -> &'static [u8] {
+        match sig {
+            libc::SIGSEGV => b"SIGSEGV",
+            libc::SIGABRT => b"SIGABRT",
+            libc::SIGBUS => b"SIGBUS",
+            libc::SIGFPE => b"SIGFPE",
+            libc::SIGILL => b"SIGILL",
+            _ => b"UNKNOWN",
+        }
+    }
+
+    pub(super) fn format_u64_dec(mut n: u64, out: &mut [u8; 24]) -> &[u8] {
+        let mut i = out.len();
+        if n == 0 {
+            i -= 1;
+            out[i] = b'0';
+            return &out[i..];
+        }
+        while n > 0 && i > 0 {
+            i -= 1;
+            out[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        &out[i..]
+    }
+
+    pub(super) fn format_usize_hex(mut n: usize, out: &mut [u8; 20]) -> &[u8] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut i = out.len();
+        if n == 0 {
+            i -= 1;
+            out[i] = b'0';
+        } else {
+            while n > 0 && i > 2 {
+                i -= 1;
+                out[i] = HEX[n & 0xf];
+                n >>= 4;
+            }
+        }
+        i -= 1;
+        out[i] = b'x';
+        i -= 1;
+        out[i] = b'0';
+        &out[i..]
+    }
+
+    unsafe fn write_all(fd: libc::c_int, bytes: &[u8]) {
+        let mut written = 0;
+        while written < bytes.len() {
+            // SAFETY: `fd` is a valid open file descriptor and `bytes` is valid memory.
+            let w = unsafe {
+                libc::write(
+                    fd,
+                    bytes[written..].as_ptr().cast::<libc::c_void>(),
+                    bytes.len() - written,
+                )
+            };
+            if w <= 0 {
+                break;
+            }
+            written += w as usize;
+        }
+    }
+
+    extern "C" fn handle_signal(
+        sig: libc::c_int,
+        info: *mut libc::siginfo_t,
+        _context: *mut libc::c_void,
+    ) {
+        if IN_HANDLER.swap(true, Ordering::SeqCst) {
+            unsafe {
+                libc::_exit(128 + sig);
+            }
+        }
+        unsafe {
+            let mut dec_buf = [0u8; 24];
+            let mut hex_buf = [0u8; 20];
+            let sig_num = format_u64_dec(sig.max(0) as u64, &mut dec_buf);
+            let fault_addr = if info.is_null() {
+                0usize
+            } else {
+                (*info).si_addr() as usize
+            };
+            let addr_hex = format_usize_hex(fault_addr, &mut hex_buf);
+
+            if let Some(cpath) = CRASH_PATH.try_cstr() {
+                let fd = libc::open(
+                    cpath,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+                    0o644,
+                );
+                if fd >= 0 {
+                    write_all(fd, b"signal: ");
+                    write_all(fd, signal_name(sig));
+                    write_all(fd, b" (");
+                    write_all(fd, sig_num);
+                    write_all(fd, b") at address ");
+                    write_all(fd, addr_hex);
+                    write_all(fd, b"\n\n");
+                    if let Some(facts) = FACTS_BUF.try_slice() {
+                        write_all(fd, facts);
+                        write_all(fd, b"\n");
+                    }
+                    if let Some(crumbs) = CRUMBS_BUF.try_slice() {
+                        write_all(fd, crumbs);
+                        write_all(fd, b"\n");
+                    } else {
+                        write_all(fd, b"breadcrumbs: unavailable\n\n");
+                    }
+                    write_all(fd, b"backtrace:\n");
+                    #[cfg(target_env = "gnu")]
+                    {
+                        let mut frames = [std::ptr::null_mut::<libc::c_void>(); 64];
+                        let count = backtrace(frames.as_mut_ptr(), frames.len() as libc::c_int);
+                        if count > 0 {
+                            backtrace_symbols_fd(frames.as_ptr(), count, fd);
+                        }
+                    }
+                    #[cfg(not(target_env = "gnu"))]
+                    {
+                        write_all(fd, b"(native signal backtrace unavailable on this libc)\n");
+                    }
+                    write_all(fd, b"\n");
+                    libc::fsync(fd);
+                    libc::close(fd);
+                }
+                if let Some(lpath) = LATEST_PATH.try_cstr() {
+                    let lfd = libc::open(
+                        lpath,
+                        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                        0o644,
+                    );
+                    if lfd >= 0 {
+                        if let Some(path_bytes) = CRASH_PATH.try_slice() {
+                            write_all(lfd, path_bytes);
+                            write_all(lfd, b"\n");
+                        }
+                        libc::fsync(lfd);
+                        libc::close(lfd);
+                    }
+                }
+            }
+            // Also write a brief notice to stderr.
+            write_all(libc::STDERR_FILENO, b"OpenHero fatal signal: ");
+            write_all(libc::STDERR_FILENO, signal_name(sig));
+            if let Some(path_bytes) = CRASH_PATH.try_slice() {
+                write_all(libc::STDERR_FILENO, b" (crash report: ");
+                write_all(libc::STDERR_FILENO, path_bytes);
+                write_all(libc::STDERR_FILENO, b")");
+            }
+            write_all(libc::STDERR_FILENO, b"\n");
+
+            // SA_RESETHAND reset this signal to SIG_DFL; re-raise so the exit
+            // code and core dump reflect the original signal.
+            libc::raise(sig);
+            libc::_exit(128 + sig);
+        }
+    }
 }
 
 /// Writes an empty marker file (`ENDED`, `SEEN`, `PLAYER`) into `folder`.
@@ -442,5 +893,54 @@ mod tests {
         assert!(!refuses_adapter(true, true, false));
         assert!(!refuses_adapter(true, false, true));
         assert!(!refuses_adapter(false, false, false));
+    }
+
+    #[test]
+    fn write_crash_creates_report_and_updates_latest_pointer() {
+        let root = std::env::temp_dir().join(format!(
+            "openhero-crash-write-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = root.join("0001-123");
+        std::fs::create_dir_all(&run).unwrap();
+        let crumbs = Breadcrumbs {
+            tick: 42,
+            area: "Tython".into(),
+            conversation: None,
+            target: None,
+            screen: Some("world".into()),
+        };
+        write_crash(
+            &run,
+            "test panic",
+            "src/test.rs:10",
+            "main",
+            "frame 0",
+            "OpenHero 0.1.1\n",
+            Some(&crumbs),
+        )
+        .unwrap();
+        let crash_text = std::fs::read_to_string(run.join(CRASH)).unwrap();
+        assert!(crash_text.contains("panic: test panic"));
+        assert!(crash_text.contains("area Tython"));
+        let latest = std::fs::read_to_string(root.join(LATEST_CRASH)).unwrap();
+        assert_eq!(latest.trim(), run.join(CRASH).display().to_string());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_formatters_format_numbers_and_addresses() {
+        let mut dec = [0u8; 24];
+        assert_eq!(signal_crash::format_u64_dec(0, &mut dec), b"0");
+        assert_eq!(signal_crash::format_u64_dec(11, &mut dec), b"11");
+        let mut hex = [0u8; 20];
+        assert_eq!(signal_crash::format_usize_hex(0, &mut hex), b"0x0");
+        assert_eq!(
+            signal_crash::format_usize_hex(0xdeadbeef, &mut hex),
+            b"0xdeadbeef"
+        );
+        assert_eq!(signal_crash::signal_name(libc::SIGSEGV), b"SIGSEGV");
     }
 }
