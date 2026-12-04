@@ -652,6 +652,32 @@ pub struct Ratings {
     pub armour: f32,
 }
 
+impl Ratings {
+    /// Adds one stat the install names, by that stat's id, to the ratings.
+    /// An id the sheet has no field for is ignored, so a new stat the game
+    /// adds cannot silently land in the wrong place. The ids are the ones
+    /// `modStatData` names: 5 Endurance, 414 Mastery, 155 Power, 158 Force
+    /// power, 161 tech power, 156 critical rating, 154 accuracy, 255
+    /// alacrity, 163 defence, 128 shield, 160 absorption and 48 armour.
+    pub fn add_stat(&mut self, stat: i64, value: f32) {
+        let value = value.max(0.0);
+        match stat {
+            5 => self.endurance += value,
+            414 => self.mastery += value,
+            155 => self.power += value,
+            158 | 161 => self.force_power += value,
+            156 => self.crit += value,
+            154 => self.accuracy += value,
+            255 => self.alacrity += value,
+            163 => self.defence += value,
+            128 => self.shield += value,
+            160 => self.absorb += value,
+            48 => self.armour += value,
+            _ => {}
+        }
+    }
+}
+
 /// The character sheet's derived numbers: everything its attacks' formula
 /// takes, so a blow need not know where any of it came from.
 #[derive(Debug, Clone, Copy, PartialEq)]

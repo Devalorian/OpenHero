@@ -1170,9 +1170,8 @@ feeds nowhere keeps the measured set's curve, and no rating feeds Surge in
 this build because 7.0 removed surge rating.
 
 Open: the standard-damage key, accuracy and critical chance, which an enemy
-still takes from the one standard set, the accuracy pair above, and gear
-ratings for the player, which the viewer does not have yet, so the sheet
-shows its bases.
+still takes from the one standard set, the accuracy pair above, and armour
+from item records, which lives outside the stat map these ratings come from.
 
 **A mission that advances.** `fmt_swtor::qst` reads a mission's title,
 level, flags, branches, steps and tasks. `swtor_world::quests` resolves each
@@ -1190,8 +1189,21 @@ events, rewards and contacts, the step changes to spawners, and the
 journal's own screen.
 
 **Gear and the character sheet.** `swtor_prep::stats` turns ratings into the
-sheet the damage and healing formulas take. Open: item records, equip
-slots, credits, vendors, and the worn look replacing the forced one.
+sheet the damage and healing formulas take, and the ratings now come from
+item records. `data/combat/loadout.txt` names one item per slot,
+`combat::read_loadout_from_install` walks the buckets once and decodes only
+the items that file names, and each item's `itmEquipModStats` adds its
+stats to the sheet's ratings. The catalog does not index the 131,000 item
+names, so this is its own walk; it reads bucket entries only and costs
+about three seconds. The shipped file starts with the install's own
+damage-dealing gear at item rating 344, one real item for each of ten
+slots, and that set reads 13,496 Endurance, 11,475 Mastery, 8,225 Power,
+640 critical rating, 2,560 accuracy rating and 1,280 alacrity rating. At
+level 80 the sheet reads 108.6% accuracy, 16.9% critical chance and 4.7%
+alacrity from it, with defence and absorption still at their bases because
+this set wears none. Open: armour, equip slots read from the records rather
+than the file, credits, vendors, and the worn look replacing the forced
+one.
 
 **The class's own abilities.** A player class's base package
 (`apc.<class>.base`) and an NPC's `apn.…` package are read, and each entry

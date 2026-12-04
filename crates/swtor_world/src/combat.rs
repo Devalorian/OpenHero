@@ -21,6 +21,7 @@
 
 use crate::abilities::Ability;
 use crate::catalog::{PrototypeCatalog, PrototypeSource};
+use fmt_swtor::gom::fields::{Fields, Value};
 use fmt_swtor::gom::known::{self, StandardTable};
 use std::path::Path;
 use swtor_prep::combat::{Activation, Centi};
@@ -60,6 +61,141 @@ pub struct Tables {
     /// The install's names for the stats those rules name
     /// (`known::StatNames`, from `modStatData`).
     pub names: known::StatNames,
+}
+
+/// What a character wears, and the ratings the whole set adds up to.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Loadout {
+    /// The slot the file names, and the item object's name.
+    pub items: Vec<(String, String)>,
+    pub ratings: swtor_prep::stats::Ratings,
+}
+
+/// The stat values an item carries when worn (`itmEquipModStats`), one pair
+/// per stat id.
+pub fn item_stats(fields: &Fields) -> Vec<(i64, f32)> {
+    let Some(field) = fields.fields.iter().find(|field| field.id == known::ITEM_STATS) else {
+        return Vec::new();
+    };
+    let Value::Map(entries) = &field.value else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(stat, value)| match (stat, value) {
+            (Value::Int(stat) | Value::Enum(stat), Value::Float(value)) => Some((*stat, *value)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The slot and item name on each line of a loadout file.
+fn loadout_lines(text: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut problems = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        match (words.next(), words.next()) {
+            (Some(slot), Some(item)) => out.push((slot.to_string(), item.to_string())),
+            _ => problems.push(format!(
+                "line {}: expected a slot and an item name",
+                number + 1
+            )),
+        }
+    }
+    (out, problems)
+}
+
+/// A set of worn items, read from lines of `slot item.object.name`. What
+/// could not be read is returned rather than skipped; a line with no item
+/// after the slot, or an item the install does not hold, is a problem.
+pub fn read_loadout(
+    source: &dyn PrototypeSource,
+    text: &str,
+    level: u8,
+) -> (Loadout, Vec<String>) {
+    let (wanted, mut problems) = loadout_lines(text);
+    let mut loadout = Loadout {
+        ratings: swtor_prep::stats::Ratings {
+            level,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (slot, item) in wanted {
+        match source.fields_by_name(&item) {
+            Ok(fields) => {
+                for (stat, value) in item_stats(&fields) {
+                    loadout.ratings.add_stat(stat, value);
+                }
+                loadout.items.push((slot, item));
+            }
+            Err(error) => problems.push(format!("{item}: {error}")),
+        }
+    }
+    (loadout, problems)
+}
+
+/// The same, read straight from the install. The catalog keeps names for the
+/// record kinds the rest of the game looks up, and the 131,000 item names
+/// are not among them, so this walks the buckets once and decodes only the
+/// items the file names.
+pub fn read_loadout_from_install(
+    install: &tor_vfs::Install,
+    text: &str,
+    level: u8,
+) -> (Loadout, Vec<String>) {
+    use std::collections::{HashMap, HashSet};
+    let (wanted, mut problems) = loadout_lines(text);
+    let names: HashSet<String> = wanted.iter().map(|(_, item)| item.clone()).collect();
+    let mut found: HashMap<String, Fields> = HashMap::new();
+    for hash in install.sweep_order() {
+        let Some(Ok(head)) = install.read_hash_prefix(hash, 4) else {
+            continue;
+        };
+        // Items live in buckets; reading anything else would be 800,000
+        // files for nothing.
+        if &head[..] != fmt_swtor::gom::bucket::MAGIC {
+            continue;
+        }
+        let Some(Ok(bytes)) = install.read_hash(hash) else {
+            continue;
+        };
+        let Ok(nodes) = fmt_swtor::gom::bucket::read(&bytes) else {
+            continue;
+        };
+        for node in nodes {
+            if !names.contains(node.name) || found.contains_key(node.name) {
+                continue;
+            }
+            if let Ok(fields) = node.decode() {
+                found.insert(node.name.to_string(), fields);
+            }
+        }
+    }
+    let mut loadout = Loadout {
+        ratings: swtor_prep::stats::Ratings {
+            level,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (slot, item) in wanted {
+        match found.get(&item) {
+            Some(fields) => {
+                for (stat, value) in item_stats(fields) {
+                    loadout.ratings.add_stat(stat, value);
+                }
+                loadout.items.push((slot, item));
+            }
+            None => problems.push(format!("{item}: no such object in the install")),
+        }
+    }
+    (loadout, problems)
 }
 
 /// One table, or nothing with the reason it was not read.
@@ -737,6 +873,50 @@ mod tests {
                 ]),
             }],
         }
+    }
+
+    /// Items add up their own stats, and what the install does not hold is
+    /// named rather than dropped quietly.
+    fn item_fields(stats: &[(i64, f32)]) -> Fields {
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: known::ITEM_STATS,
+                kind: 8,
+                value: Value::Map(
+                    stats
+                        .iter()
+                        .map(|(stat, value)| (Value::Enum(*stat), Value::Float(*value)))
+                        .collect(),
+                ),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_loadout_adds_up_the_stats_of_what_it_wears() {
+        let items = Fixture(HashMap::from([
+            (
+                "itm.head".to_string(),
+                item_fields(&[(5, 100.0), (414, 200.0)]),
+            ),
+            (
+                "itm.chest".to_string(),
+                item_fields(&[(5, 50.0), (156, 40.0), (128, 30.0)]),
+            ),
+        ]));
+        let text = "head itm.head\nchest itm.chest   # a comment\nboots itm.boots\n# nothing after this\n";
+        let (loadout, problems) = read_loadout(&items, text, 80);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("itm.boots"));
+        assert_eq!(loadout.items.len(), 2);
+        assert_eq!(loadout.ratings.level, 80);
+        assert_eq!(loadout.ratings.endurance, 150.0);
+        assert_eq!(loadout.ratings.mastery, 200.0);
+        assert_eq!(loadout.ratings.crit, 40.0);
+        assert_eq!(loadout.ratings.shield, 30.0);
+        assert_eq!(loadout.ratings.accuracy, 0.0);
     }
 
     /// One class, one rating and the two stats it feeds: Mastery to bonus

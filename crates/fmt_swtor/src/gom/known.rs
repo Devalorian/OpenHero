@@ -1040,6 +1040,9 @@ impl ShieldTier {
 /// item rating, and the number beside it is the value of one stat that a
 /// piece of that rating carries.
 pub const RATING_TABLE: &str = "cbtStandardRatingInfo";
+/// An item's effective item rating, and the stat values it adds when worn.
+pub const ITEM_RATING: u64 = 0x4000_004f_191f_29c8;
+pub const ITEM_STATS: u64 = 0x4000_0004_a4fa_ffdd;
 pub const RATING_STAT_VALUE: u64 = 0x4000_0044_dcbf_d721;
 pub const RATING_DAMAGE_VALUE: u64 = 0x4000_0044_dcbf_d722;
 pub const RATING_HEALING_VALUE: u64 = 0x4000_0044_dcbf_d723;

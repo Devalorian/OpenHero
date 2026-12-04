@@ -1,0 +1,21 @@
+# The gear the player wears, one item per line: a slot name, then the item
+# object's name in the install. The sheet adds up every stat these items
+# carry and turns the ratings into percentages with the client's own curves.
+#
+# This starting set is the install's own damage-dealing gear at item rating
+# 344: one real item for each of ten slots, picked by taking the highest
+# rating item of that slot in the archive. Earpieces and implants are left
+# out because that search found no damage-dealing ones, and the worn relic
+# adds Power. Change a line to wear something else; a slot named twice is
+# simply added twice, so remove a line rather than commenting it out if the
+# item should not count.
+head itm.gen.lots.armor.bh_tro_dps.operation.ilvl_0160.artifact.armor_head
+chest itm.gen.lots.armor.inq_jco_dps.operation.ilvl_0160.artifact.armor_chest
+hands itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_hands
+legs itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_legs
+feet itm.gen.lots.armor.agnt_smu_dps.operation.ilvl_0160.artifact.armor_feet
+waist itm.gen.lots.armor.war_kni_dps.operation.ilvl_0160.artifact.armor_waist
+wrists itm.gen.lots.armor.bh_tro_dps.operation.ilvl_0160.artifact.armor_wrists
+mainhand itm.gen.lots.weapon.inq_jco_dps.operation.ilvl_0160.artifact.mainhand_polesaber
+offhand itm.gen.lots.weapon.agnt_smu_dps.operation.ilvl_0160.artifact.offhand_shotgun
+relic itm.gen.lots.relics.operation.ilvl_0160.artifact.fixed.relic_dps_power_onuse

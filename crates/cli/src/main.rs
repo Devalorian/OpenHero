@@ -1529,15 +1529,32 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: b
             println!(
                 "the alacrity curve reads {alacrity:.1}% at 2,173 rating, against the 7.5% the community's level-80 notes give"
             );
-            let sheet = swtor_prep::stats::sheet(
-                &swtor_prep::stats::Ratings {
-                    level,
-                    ..Default::default()
-                },
-                &curves,
-            );
+            // The worn gear, from the shipped start of a loadout. The item
+            // names are read straight from the install, because the catalog
+            // does not index them.
+            let shipped: &str = include_str!("../../../data/combat/loadout.txt");
+            let (loadout, gear_problems) =
+                swtor_world::combat::read_loadout_from_install(install, shipped, level);
+            for problem in gear_problems {
+                eprintln!("loadout: {problem}");
+            }
+            let worn = &loadout.ratings;
             println!(
-                "sheet (level {level}, no gear ratings): accuracy {:.1}%, crit {:.1}%, alacrity {:.1}%, defence {:.1}%, shield {:.1}%, absorb {:.1}%",
+                "gear ({} items, data/combat/loadout.txt): endurance {:.0}, mastery {:.0}, power {:.0}, crit {:.0}, accuracy {:.0}, alacrity {:.0}, defence {:.0}, shield {:.0}, absorb {:.0}",
+                loadout.items.len(),
+                worn.endurance,
+                worn.mastery,
+                worn.power,
+                worn.crit,
+                worn.accuracy,
+                worn.alacrity,
+                worn.defence,
+                worn.shield,
+                worn.absorb,
+            );
+            let sheet = swtor_prep::stats::sheet(worn, &curves);
+            println!(
+                "sheet (level {level}, that gear): accuracy {:.1}%, crit {:.1}%, alacrity {:.1}%, defence {:.1}%, shield {:.1}%, absorb {:.1}%",
                 sheet.accuracy_percent,
                 sheet.crit_percent,
                 sheet.alacrity_percent,
