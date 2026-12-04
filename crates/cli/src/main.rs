@@ -1416,6 +1416,154 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: b
             );
         }
     }
+    // The install's shields: how often a hit is avoided, and how much of a
+    // shielded hit each tier absorbs.
+    match tables.shield.first() {
+        Some(row) => {
+            let tiers: Vec<String> = tables
+                .shield
+                .tiers
+                .iter()
+                .map(|(tier, row)| format!("tier {tier} {:.0}%", row.melee_absorb * 100.0))
+                .collect();
+            println!(
+                "shields ({}): a hit is avoided {:.0}% of the time against melee and ranged and {:.0}% against tech and Force; a shielded hit absorbs {} (tier: share)",
+                fmt_swtor::gom::known::SHIELD_TABLE,
+                row.melee_chance * 100.0,
+                row.tech_chance * 100.0,
+                tiers.join(", ")
+            );
+        }
+        None => println!("shields ({}): not read", fmt_swtor::gom::known::SHIELD_TABLE),
+    }
+    // The install's rating curves: what a rating buys in a stat, in bonus
+    // damage and in bonus healing.
+    match (tables.rating.at(100), tables.rating.max()) {
+        (Some(hundred), Some(last)) => println!(
+            "ratings ({}): {} steps, an item rating each; rating 100 buys {:.0} in a stat, {:.0} in bonus damage and {:.0} in bonus healing, and the last step buys {:.0}, {:.0} and {:.0}",
+            fmt_swtor::gom::known::RATING_TABLE,
+            tables.rating.steps.len(),
+            hundred.stat,
+            hundred.damage,
+            hundred.healing,
+            last.stat,
+            last.damage,
+            last.healing
+        ),
+        _ => println!("ratings ({}): not read", fmt_swtor::gom::known::RATING_TABLE),
+    }
+    // The client's own rating-to-stat rules, which is how a rating becomes a
+    // percentage.
+    {
+        let derived = &tables.derived;
+        let name = |id: i64| {
+            tables
+                .names
+                .short(id)
+                .map(str::to_string)
+                .or_else(|| {
+                    fmt_swtor::gom::known::DerivedStats::stat_name(id).map(str::to_string)
+                })
+                .unwrap_or_else(|| format!("stat {id}"))
+        };
+        let sources: std::collections::BTreeSet<i64> =
+            derived.links.iter().map(|link| link.source).collect();
+        let classes: std::collections::BTreeSet<u64> =
+            derived.links.iter().map(|link| link.class).collect();
+        let targets: std::collections::BTreeSet<i64> =
+            derived.links.iter().map(|link| link.target).collect();
+        match derived.links.iter().find(|link| {
+            derived
+                .row(link.rule, 80)
+                .is_some_and(|row| row.cap.is_some())
+        }) {
+            Some(link) => {
+                let row = derived.row(link.rule, 80).unwrap_or_default();
+                let value = derived.value(link.rule, 80, 431.0).unwrap_or_default();
+                println!(
+                    "derived ({} + {}): {} links from {} rating stats to {} stats over {} classes and {} rules; at level 80 a rating of 431 of {} reads {:.1}% as {} under a {:.0}% cap",
+                    fmt_swtor::gom::known::DERIVED_MAPPING,
+                    fmt_swtor::gom::known::DERIVED_MODIFIERS,
+                    derived.links.len(),
+                    sources.len(),
+                    targets.len(),
+                    classes.len(),
+                    derived.rules.len(),
+                    name(link.source),
+                    value * 100.0,
+                    name(link.target),
+                    row.cap.unwrap_or_default() * 100.0
+                );
+            }
+            None => println!(
+                "derived ({}): not read",
+                fmt_swtor::gom::known::DERIVED_MAPPING
+            ),
+        }
+        // The character sheet's curves and its percentages: the install's
+        // own caps and coefficients, for a class it names, with no gear on.
+        if let Some(class) = derived
+            .links
+            .iter()
+            .find(|link| link.source == 255)
+            .or_else(|| derived.links.first())
+            .map(|link| link.class)
+        {
+            let level = 80u8;
+            let curves = swtor_prep::stats::Curves::from_derived(derived, class, level);
+            let show = |curve: swtor_prep::stats::Curve| {
+                format!("{:.0}% at {:.2}", curve.cap * 100.0, curve.divisor)
+            };
+            println!(
+                "curves ({} + {}, level {level}, class {class:016x}): accuracy {}, crit {}, alacrity {}, defence {}, shield {}, absorb {} (cap: share, then the divisor the level's rating is divided by)",
+                fmt_swtor::gom::known::DERIVED_MAPPING,
+                fmt_swtor::gom::known::DERIVED_MODIFIERS,
+                show(curves.accuracy),
+                show(curves.crit),
+                show(curves.alacrity),
+                show(curves.defence),
+                show(curves.shield),
+                show(curves.absorb),
+            );
+            let alacrity = curves.percent(curves.alacrity, 2_173.0, level);
+            println!(
+                "the alacrity curve reads {alacrity:.1}% at 2,173 rating, against the 7.5% the community's level-80 notes give"
+            );
+            // The worn gear, from the shipped start of a loadout. The item
+            // names are read straight from the install, because the catalog
+            // does not index them.
+            let shipped: &str = include_str!("../../../data/combat/loadout.txt");
+            let (loadout, gear_problems) =
+                swtor_world::combat::read_loadout_from_install(install, shipped, level);
+            for problem in gear_problems {
+                eprintln!("loadout: {problem}");
+            }
+            let worn = &loadout.ratings;
+            println!(
+                "gear ({} items, data/combat/loadout.txt): endurance {:.0}, mastery {:.0}, power {:.0}, crit {:.0}, accuracy {:.0}, alacrity {:.0}, defence {:.0}, shield {:.0}, absorb {:.0}",
+                loadout.items.len(),
+                worn.endurance,
+                worn.mastery,
+                worn.power,
+                worn.crit,
+                worn.accuracy,
+                worn.alacrity,
+                worn.defence,
+                worn.shield,
+                worn.absorb,
+            );
+            let sheet = swtor_prep::stats::sheet(worn, &curves);
+            println!(
+                "sheet (level {level}, that gear): accuracy {:.1}%, crit {:.1}%, alacrity {:.1}%, defence {:.1}%, shield {:.1}%, absorb {:.1}%",
+                sheet.accuracy_percent,
+                sheet.crit_percent,
+                sheet.alacrity_percent,
+                sheet.defence_percent,
+                sheet.shield_percent,
+                sheet.absorb_percent,
+            );
+        }
+    }
     println!(
         "attacker keys: player {}, {} (a [verify] setting: data/combat/standard_keys.txt, or $OPENHERO_STANDARD_KEYS)",
         keys.key(Attacker::Player),

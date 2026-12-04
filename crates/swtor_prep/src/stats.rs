@@ -531,6 +531,67 @@ impl Curves {
         }
     }
 
+    /// The install's own caps and coefficients for one class at one level,
+    /// from `modDerivedStatMappingList` and `modDerivedStatModifiersList`
+    /// (`known::DerivedStats`). Each curve is the capped rule whose rating
+    /// feeds that stat. The mapping carries two kinds of row: one per class,
+    /// and a default one under class 0 (no class ref), which is where most
+    /// of the ratings sit, so a class that has no row of its own falls back
+    /// to the default. A stat the install does not feed at all keeps the
+    /// measured set's curve, and Surge has none in this build because 7.0
+    /// removed surge rating, so its crit bonus stays at the base 50%.
+    pub fn from_derived(
+        derived: &fmt_swtor::gom::known::DerivedStats,
+        class: u64,
+        level: u8,
+    ) -> Curves {
+        let base = Curves::for_cap(level);
+        let at = i64::from(level);
+        // The class's own row first, then the default one under class 0.
+        let owners = if class == 0 { vec![0] } else { vec![class, 0] };
+        let capped = |source: i64, target: Option<i64>| -> Option<Curve> {
+            owners.iter().find_map(|owner| {
+                derived
+                    .links
+                    .iter()
+                    .filter(|link| {
+                        link.class == *owner
+                            && link.source == source
+                            && target.map_or(true, |target| link.target == target)
+                    })
+                    .find_map(|link| {
+                        let row = derived.row(link.rule, at)?;
+                        Some(Curve {
+                            cap: row.cap?,
+                            divisor: row.coefficient?,
+                        })
+                    })
+            })
+        };
+        let factor = |source: i64| -> Option<f32> {
+            owners.iter().find_map(|owner| {
+                derived
+                    .links
+                    .iter()
+                    .filter(|link| link.class == *owner && link.source == source)
+                    .find_map(|link| derived.row(link.rule, at).and_then(|row| row.factor))
+            })
+        };
+        Curves {
+            accuracy: capped(154, None).unwrap_or(base.accuracy),
+            crit: capped(156, None).unwrap_or(base.crit),
+            crit_from_mastery: capped(414, Some(116))
+                .or_else(|| capped(414, Some(122)))
+                .unwrap_or(base.crit_from_mastery),
+            alacrity: capped(255, None).unwrap_or(base.alacrity),
+            defence: capped(163, None).unwrap_or(base.defence),
+            shield: capped(128, None).unwrap_or(base.shield),
+            absorb: capped(160, None).unwrap_or(base.absorb),
+            health_per_endurance: factor(5).unwrap_or(base.health_per_endurance),
+            ..base
+        }
+    }
+
     /// The nearer measured set for a level cap: 50 up to 62, 75 above it.
     /// The split is [verify]: the game mixes levels 51-74 in a way this does
     /// not reproduce.
@@ -589,6 +650,32 @@ pub struct Ratings {
     pub shield: f32,
     pub absorb: f32,
     pub armour: f32,
+}
+
+impl Ratings {
+    /// Adds one stat the install names, by that stat's id, to the ratings.
+    /// An id the sheet has no field for is ignored, so a new stat the game
+    /// adds cannot silently land in the wrong place. The ids are the ones
+    /// `modStatData` names: 5 Endurance, 414 Mastery, 155 Power, 158 Force
+    /// power, 161 tech power, 156 critical rating, 154 accuracy, 255
+    /// alacrity, 163 defence, 128 shield, 160 absorption and 48 armour.
+    pub fn add_stat(&mut self, stat: i64, value: f32) {
+        let value = value.max(0.0);
+        match stat {
+            5 => self.endurance += value,
+            414 => self.mastery += value,
+            155 => self.power += value,
+            158 | 161 => self.force_power += value,
+            156 => self.crit += value,
+            154 => self.accuracy += value,
+            255 => self.alacrity += value,
+            163 => self.defence += value,
+            128 => self.shield += value,
+            160 => self.absorb += value,
+            48 => self.armour += value,
+            _ => {}
+        }
+    }
 }
 
 /// The character sheet's derived numbers: everything its attacks' formula
@@ -653,6 +740,46 @@ pub fn sheet(ratings: &Ratings, curves: &Curves) -> Sheet {
 #[cfg(test)]
 mod sheet_tests {
     use super::*;
+
+    #[test]
+    fn the_installs_own_curves_reach_the_published_level_80_alacrity() {
+        use fmt_swtor::gom::known::{DerivedLink, DerivedRow, DerivedStats};
+        // 2,173 alacrity rating at level 80 reads 7.5%, the pair the
+        // community's level-80 gearing notes give. The install's own
+        // coefficient of 3.2 under a 30% cap reproduces it.
+        let derived = DerivedStats {
+            links: vec![DerivedLink {
+                class: 7,
+                source: 255,
+                target: 256,
+                rule: 9,
+            }],
+            rules: vec![(
+                9,
+                vec![(
+                    80,
+                    DerivedRow {
+                        factor: None,
+                        coefficient: Some(3.2),
+                        cap: Some(0.3),
+                    },
+                )],
+            )],
+        };
+        let curves = Curves::from_derived(&derived, 7, 80);
+        assert!((curves.alacrity.cap - 0.3).abs() < 1e-6);
+        assert!((curves.alacrity.divisor - 3.2).abs() < 1e-6);
+        let percent = curves.percent(curves.alacrity, 2_173.0, 80);
+        assert!((percent - 7.5).abs() < 0.05, "{percent}");
+        // A class the install does not name keeps the measured set.
+        let other = Curves::from_derived(&derived, 8, 80);
+        assert_eq!(other.alacrity, Curves::level_75().alacrity);
+        // A class with nothing of its own takes class 0's default rows.
+        let mut shared = derived.clone();
+        shared.links[0].class = 0;
+        let by_default = Curves::from_derived(&shared, 8, 80);
+        assert_eq!(by_default.alacrity, curves.alacrity);
+    }
 
     #[test]
     fn the_level_75_alacrity_curve_reaches_the_published_tiers() {

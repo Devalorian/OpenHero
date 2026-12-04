@@ -853,6 +853,10 @@ mod tests {
         let tables = Tables {
             damage: fmt_swtor::gom::known::StandardTable::from_fields(&fields),
             healing: Default::default(),
+            shield: Default::default(),
+            rating: Default::default(),
+            derived: Default::default(),
+            names: Default::default(),
         };
         let (practice, keys) = (Practice::default(), Keys::default());
         // The standard rank takes the whole row, a strong one 310% of it.

@@ -1166,9 +1166,8 @@ fn build_or_shared_catalog(
     let started = std::time::Instant::now();
     let catalog = std::sync::Arc::new(swtor_world::catalog::PrototypeCatalog::with_abilities(install));
     info!(
-        "perf: PrototypeCatalog::with_abilities took {:.1} ms, from the {}",
-        started.elapsed().as_secs_f64() * 1000.0,
-        catalog.source()
+        "perf: PrototypeCatalog::with_abilities took {:.1} ms",
+        started.elapsed().as_secs_f64() * 1000.0
     );
     commands.insert_resource(viewer::SharedCatalog(catalog.clone()));
     catalog
@@ -1199,6 +1198,34 @@ fn arm(
     let (tables, problems) = swtor_world::combat::Tables::read(&source);
     for problem in problems {
         game.log.push(format!("abilities: {problem}"));
+    }
+    match tables.shield.first() {
+        Some(row) => {
+            let tiers: Vec<String> = tables
+                .shield
+                .tiers
+                .iter()
+                .map(|(tier, row)| format!("{tier}: {:.0}%", row.melee_absorb * 100.0))
+                .collect();
+            game.log.push(format!(
+                "shields: a hit is avoided {:.0}% of the time against melee and ranged and {:.0}% against tech and Force, and a shielded one absorbs {} of it (tier: share)",
+                row.melee_chance * 100.0,
+                row.tech_chance * 100.0,
+                tiers.join(", ")
+            ));
+        }
+        None => game
+            .log
+            .push("shields: the install's shield table was not read".into()),
+    }
+    match (tables.rating.at(100), tables.rating.max()) {
+        (Some(hundred), Some(last)) => game.log.push(format!(
+            "ratings: an item rating of 100 buys {:.0} in a stat, {:.0} in bonus damage and {:.0} in bonus healing, and the install's curve ends at {:.0}, {:.0} and {:.0}",
+            hundred.stat, hundred.damage, hundred.healing, last.stat, last.damage, last.healing
+        )),
+        _ => game
+            .log
+            .push("ratings: the install's rating curves were not read".into()),
     }
     let keys = combat_setting("standard_keys.txt")
         .and_then(|text| swtor_world::combat::Keys::parse(&text).ok())
@@ -1591,6 +1618,12 @@ fn spawn_enemy(
     let sim_at = viewer::from_bevy(at).map(|x| x.round() as i32);
     let health = max_hp;
     let mut unit = sim::Unit::new(id, health, sim_at, true);
+    // The avoidance the install gives a fighter, from its own shield table
+    // rather than the sim's default.
+    if let Some(row) = armory.tables.shield.first() {
+        unit.stats.defence = (row.melee_chance * 1000.0).round() as i32;
+        unit.stats.resist = (row.force_chance * 1000.0).round() as i32;
+    }
     unit.speed = 12;
     let mut brain = sim::ai::Brain::swtor(
         sim_at,

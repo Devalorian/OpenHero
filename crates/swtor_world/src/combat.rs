@@ -21,6 +21,7 @@
 
 use crate::abilities::Ability;
 use crate::catalog::{PrototypeCatalog, PrototypeSource};
+use fmt_swtor::gom::fields::{Fields, Value};
 use fmt_swtor::gom::known::{self, StandardTable};
 use std::path::Path;
 use swtor_prep::combat::{Activation, Centi};
@@ -43,11 +44,158 @@ impl Kind {
     }
 }
 
-/// The install's standard damage and healing tables.
+/// The install's standard damage and healing tables, and its shields.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tables {
     pub damage: StandardTable,
     pub healing: StandardTable,
+    /// Each shield tier's avoidance and absorb, from `cbtShieldPerLevel`
+    /// (`known::ShieldTable`).
+    pub shield: known::ShieldTable,
+    /// What a rating buys in a stat, in bonus damage and in bonus healing,
+    /// from `cbtStandardRatingInfo` (`known::RatingTable`).
+    pub rating: known::RatingTable,
+    /// The client's own rules for turning a rating into a stat, which is how
+    /// the percentage stats get their numbers (`known::DerivedStats`).
+    pub derived: known::DerivedStats,
+    /// The install's names for the stats those rules name
+    /// (`known::StatNames`, from `modStatData`).
+    pub names: known::StatNames,
+}
+
+/// What a character wears, and the ratings the whole set adds up to.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Loadout {
+    /// The slot the file names, and the item object's name.
+    pub items: Vec<(String, String)>,
+    pub ratings: swtor_prep::stats::Ratings,
+}
+
+/// The stat values an item carries when worn (`itmEquipModStats`), one pair
+/// per stat id.
+pub fn item_stats(fields: &Fields) -> Vec<(i64, f32)> {
+    let Some(field) = fields.fields.iter().find(|field| field.id == known::ITEM_STATS) else {
+        return Vec::new();
+    };
+    let Value::Map(entries) = &field.value else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(stat, value)| match (stat, value) {
+            (Value::Int(stat) | Value::Enum(stat), Value::Float(value)) => Some((*stat, *value)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The slot and item name on each line of a loadout file.
+fn loadout_lines(text: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut problems = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        match (words.next(), words.next()) {
+            (Some(slot), Some(item)) => out.push((slot.to_string(), item.to_string())),
+            _ => problems.push(format!(
+                "line {}: expected a slot and an item name",
+                number + 1
+            )),
+        }
+    }
+    (out, problems)
+}
+
+/// A set of worn items, read from lines of `slot item.object.name`. What
+/// could not be read is returned rather than skipped; a line with no item
+/// after the slot, or an item the install does not hold, is a problem.
+pub fn read_loadout(
+    source: &dyn PrototypeSource,
+    text: &str,
+    level: u8,
+) -> (Loadout, Vec<String>) {
+    let (wanted, mut problems) = loadout_lines(text);
+    let mut loadout = Loadout {
+        ratings: swtor_prep::stats::Ratings {
+            level,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (slot, item) in wanted {
+        match source.fields_by_name(&item) {
+            Ok(fields) => {
+                for (stat, value) in item_stats(&fields) {
+                    loadout.ratings.add_stat(stat, value);
+                }
+                loadout.items.push((slot, item));
+            }
+            Err(error) => problems.push(format!("{item}: {error}")),
+        }
+    }
+    (loadout, problems)
+}
+
+/// The same, read straight from the install. The catalog keeps names for the
+/// record kinds the rest of the game looks up, and the 131,000 item names
+/// are not among them, so this walks the buckets once and decodes only the
+/// items the file names.
+pub fn read_loadout_from_install(
+    install: &tor_vfs::Install,
+    text: &str,
+    level: u8,
+) -> (Loadout, Vec<String>) {
+    use std::collections::{HashMap, HashSet};
+    let (wanted, mut problems) = loadout_lines(text);
+    let names: HashSet<String> = wanted.iter().map(|(_, item)| item.clone()).collect();
+    let mut found: HashMap<String, Fields> = HashMap::new();
+    for hash in install.sweep_order() {
+        let Some(Ok(head)) = install.read_hash_prefix(hash, 4) else {
+            continue;
+        };
+        // Items live in buckets; reading anything else would be 800,000
+        // files for nothing.
+        if &head[..] != fmt_swtor::gom::bucket::MAGIC {
+            continue;
+        }
+        let Some(Ok(bytes)) = install.read_hash(hash) else {
+            continue;
+        };
+        let Ok(nodes) = fmt_swtor::gom::bucket::read(&bytes) else {
+            continue;
+        };
+        for node in nodes {
+            if !names.contains(node.name) || found.contains_key(node.name) {
+                continue;
+            }
+            if let Ok(fields) = node.decode() {
+                found.insert(node.name.to_string(), fields);
+            }
+        }
+    }
+    let mut loadout = Loadout {
+        ratings: swtor_prep::stats::Ratings {
+            level,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (slot, item) in wanted {
+        match found.get(&item) {
+            Some(fields) => {
+                for (stat, value) in item_stats(fields) {
+                    loadout.ratings.add_stat(stat, value);
+                }
+                loadout.items.push((slot, item));
+            }
+            None => problems.push(format!("{item}: no such object in the install")),
+        }
+    }
+    (loadout, problems)
 }
 
 /// One table, or nothing with the reason it was not read.
@@ -68,7 +216,51 @@ impl Tables {
         let mut problems = Vec::new();
         let damage = table(source, Kind::Damage, &mut problems);
         let healing = table(source, Kind::Healing, &mut problems);
-        (Tables { damage, healing }, problems)
+        let shield = match source.fields_by_name(known::SHIELD_TABLE) {
+            Ok(fields) => known::ShieldTable::from_fields(&fields),
+            Err(error) => {
+                problems.push(format!("{}: {error}", known::SHIELD_TABLE));
+                known::ShieldTable::default()
+            }
+        };
+        let rating = match source.fields_by_name(known::RATING_TABLE) {
+            Ok(fields) => known::RatingTable::from_fields(&fields),
+            Err(error) => {
+                problems.push(format!("{}: {error}", known::RATING_TABLE));
+                known::RatingTable::default()
+            }
+        };
+        let read = |name: &str, problems: &mut Vec<String>| match source.fields_by_name(name) {
+            Ok(fields) => Some(fields),
+            Err(error) => {
+                problems.push(format!("{name}: {error}"));
+                None
+            }
+        };
+        let mapping = read(known::DERIVED_MAPPING, &mut problems);
+        let modifiers = read(known::DERIVED_MODIFIERS, &mut problems);
+        let derived = match (mapping, modifiers) {
+            (Some(mapping), Some(modifiers)) => known::DerivedStats::from_fields(&mapping, &modifiers),
+            _ => known::DerivedStats::default(),
+        };
+        let names = match source.fields_by_name(known::STAT_DATA) {
+            Ok(fields) => known::StatNames::from_fields(&fields),
+            Err(error) => {
+                problems.push(format!("{}: {error}", known::STAT_DATA));
+                known::StatNames::default()
+            }
+        };
+        (
+            Tables {
+                damage,
+                healing,
+                shield,
+                rating,
+                derived,
+                names,
+            },
+            problems,
+        )
     }
 
     /// The amount for `key` at `level`, from one of the tables.
@@ -600,6 +792,236 @@ mod tests {
         }
     }
 
+    /// One shield tier as the install stores it: a stat, then a tier, then a
+    /// level, then the row of numbers.
+    fn shield_fields(absorb: f32) -> Fields {
+        let row = Value::Object(vec![
+            Field {
+                id: known::SHIELD_MELEE_CHANCE,
+                kind: 4,
+                value: Value::Float(0.05),
+            },
+            Field {
+                id: known::SHIELD_RANGE_CHANCE,
+                kind: 4,
+                value: Value::Float(0.05),
+            },
+            Field {
+                id: known::SHIELD_MELEE_ABSORB,
+                kind: 4,
+                value: Value::Float(absorb),
+            },
+            Field {
+                id: known::SHIELD_RANGE_ABSORB,
+                kind: 4,
+                value: Value::Float(absorb),
+            },
+            Field {
+                id: known::SHIELD_TECH_CHANCE,
+                kind: 4,
+                value: Value::Float(0.05),
+            },
+            Field {
+                id: known::SHIELD_FORCE_CHANCE,
+                kind: 4,
+                value: Value::Float(0.05),
+            },
+            Field {
+                id: known::SHIELD_TECH_ABSORB,
+                kind: 4,
+                value: Value::Float(absorb),
+            },
+            Field {
+                id: known::SHIELD_FORCE_ABSORB,
+                kind: 4,
+                value: Value::Float(absorb),
+            },
+        ]);
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: known::SHIELD_STAT_MAP,
+                kind: 8,
+                value: Value::Map(vec![(
+                    Value::Int(-3325415850905959312),
+                    Value::Map(vec![(
+                        Value::Int(1),
+                        Value::Map(vec![(Value::Int(50), row)]),
+                    )]),
+                )]),
+            }],
+        }
+    }
+
+    fn stat_name_fields() -> Fields {
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: known::STAT_FQN_MAP,
+                kind: 8,
+                value: Value::Map(vec![
+                    (
+                        Value::Str("stat.rtg.accuracy".to_string()),
+                        Value::Enum(154),
+                    ),
+                    (
+                        Value::Str("stat.cbt.melee.critical_chance".to_string()),
+                        Value::Enum(116),
+                    ),
+                ]),
+            }],
+        }
+    }
+
+    /// Items add up their own stats, and what the install does not hold is
+    /// named rather than dropped quietly.
+    fn item_fields(stats: &[(i64, f32)]) -> Fields {
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: known::ITEM_STATS,
+                kind: 8,
+                value: Value::Map(
+                    stats
+                        .iter()
+                        .map(|(stat, value)| (Value::Enum(*stat), Value::Float(*value)))
+                        .collect(),
+                ),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_loadout_adds_up_the_stats_of_what_it_wears() {
+        let items = Fixture(HashMap::from([
+            (
+                "itm.head".to_string(),
+                item_fields(&[(5, 100.0), (414, 200.0)]),
+            ),
+            (
+                "itm.chest".to_string(),
+                item_fields(&[(5, 50.0), (156, 40.0), (128, 30.0)]),
+            ),
+        ]));
+        let text = "head itm.head\nchest itm.chest   # a comment\nboots itm.boots\n# nothing after this\n";
+        let (loadout, problems) = read_loadout(&items, text, 80);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("itm.boots"));
+        assert_eq!(loadout.items.len(), 2);
+        assert_eq!(loadout.ratings.level, 80);
+        assert_eq!(loadout.ratings.endurance, 150.0);
+        assert_eq!(loadout.ratings.mastery, 200.0);
+        assert_eq!(loadout.ratings.crit, 40.0);
+        assert_eq!(loadout.ratings.shield, 30.0);
+        assert_eq!(loadout.ratings.accuracy, 0.0);
+    }
+
+    /// One class, one rating and the two stats it feeds: Mastery to bonus
+    /// damage by a plain factor, and a percentage stat by a capped rule.
+    fn derived_mapping_fields() -> Fields {
+        let link = |stat: i64, rule: i64| {
+            Value::Object(vec![
+                Field {
+                    id: known::DERIVED_MAP_TARGET,
+                    kind: 5,
+                    value: Value::Enum(stat),
+                },
+                Field {
+                    id: known::DERIVED_MAP_RULE,
+                    kind: 2,
+                    value: Value::Int(rule),
+                },
+            ])
+        };
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: known::DERIVED_MAP_TABLE,
+                kind: 8,
+                value: Value::Map(vec![(
+                    Value::Enum(414),
+                    Value::Map(vec![(
+                        Value::Ref(0xe000_0000_0000_0001),
+                        Value::List(vec![link(25, 1), link(116, 2)]),
+                    )]),
+                )]),
+            }],
+        }
+    }
+
+    fn derived_modifier_fields() -> Fields {
+        let row = |fields: Vec<Field>| Value::Object(fields);
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: known::DERIVED_MOD_RULES,
+                kind: 8,
+                value: Value::Map(vec![
+                    (
+                        Value::Int(1),
+                        Value::Map(vec![(
+                            Value::Int(80),
+                            row(vec![Field {
+                                id: known::DERIVED_MOD_FACTOR,
+                                kind: 4,
+                                value: Value::Float(0.2),
+                            }]),
+                        )]),
+                    ),
+                    (
+                        Value::Int(2),
+                        Value::Map(vec![(
+                            Value::Int(1),
+                            row(vec![
+                                Field {
+                                    id: known::DERIVED_MOD_COEFFICIENT,
+                                    kind: 4,
+                                    value: Value::Float(0.5),
+                                },
+                                Field {
+                                    id: known::DERIVED_MOD_CAP,
+                                    kind: 4,
+                                    value: Value::Float(0.3),
+                                },
+                            ]),
+                        )]),
+                    ),
+                ]),
+            }],
+        }
+    }
+
+    /// The three rating lists as the install stores them, three steps each.
+    fn rating_fields() -> Fields {
+        let list = |values: [f32; 3]| Value::List(values.map(Value::Float).to_vec());
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                Field {
+                    id: known::RATING_STAT_VALUE,
+                    kind: 7,
+                    value: list([1.0, 2.0, 3.0]),
+                },
+                Field {
+                    id: known::RATING_DAMAGE_VALUE,
+                    kind: 7,
+                    value: list([2.3, 4.6, 6.9]),
+                },
+                Field {
+                    id: known::RATING_HEALING_VALUE,
+                    kind: 7,
+                    value: list([3.4, 6.8, 10.2]),
+                },
+            ],
+        }
+    }
+
     fn fixture() -> Fixture {
         Fixture(HashMap::from([
             (
@@ -610,6 +1032,11 @@ mod tests {
                 known::STANDARD_HEALING.to_string(),
                 table_fields(&[(3, 150), (7, 300)]),
             ),
+            (known::SHIELD_TABLE.to_string(), shield_fields(0.15)),
+            (known::RATING_TABLE.to_string(), rating_fields()),
+            (known::DERIVED_MAPPING.to_string(), derived_mapping_fields()),
+            (known::DERIVED_MODIFIERS.to_string(), derived_modifier_fields()),
+            (known::STAT_DATA.to_string(), stat_name_fields()),
         ]))
     }
 
@@ -673,15 +1100,57 @@ mod tests {
         assert_eq!(tables.at(Kind::Damage, 3, 2), Some(200));
         assert_eq!(tables.at(Kind::Healing, 7, 5), Some(1_500));
         assert_eq!(tables.at(Kind::Damage, 9, 2), None);
+        let row = tables.shield.first().expect("a shield tier");
+        assert_eq!(row.melee_chance, 0.05);
+        assert_eq!(row.range_chance, 0.05);
+        assert_eq!(row.melee_absorb, 0.15);
+        assert_eq!(row.range_absorb, 0.15);
+        let step = tables.rating.at(1).expect("the first rating step");
+        assert_eq!(step.stat, 1.0);
+        assert_eq!(step.damage, 2.3);
+        assert_eq!(step.healing, 3.4);
+        assert_eq!(tables.rating.at(3).map(|s| s.stat), Some(3.0));
+        assert_eq!(tables.rating.at(9).map(|s| s.stat), Some(3.0), "past the end takes the last step");
+        assert_eq!(tables.rating.at(0), None);
+        // A rating feeds two stats for the one class the fixture names.
+        let class = 0xe000_0000_0000_0001;
+        let links: Vec<i64> = tables.derived.targets(class, 414).map(|l| l.target).collect();
+        assert_eq!(links, vec![25, 116]);
+        assert_eq!(tables.derived.targets(0xe000_0000_0000_0002, 414).count(), 0);
+        // A plain factor multiplies.
+        assert_eq!(tables.derived.value(1, 80, 100.0), Some(20.0));
+        assert_eq!(
+            tables.derived.value(1, 1, 100.0),
+            None,
+            "the rule's only row is level 80, so level 1 has none"
+        );
+        // A capped rule lands under its cap and rises with the rating.
+        let low = tables.derived.value(2, 1, 10.0).expect("a percentage");
+        let high = tables.derived.value(2, 1, 100.0).expect("a percentage");
+        assert!(low > 0.0 && low < 0.3, "{low}");
+        assert!(high > low && high < 0.3, "{high}");
+        // The install's names, without their `stat.` prefix.
+        assert_eq!(tables.names.short(154), Some("rtg.accuracy"));
+        assert_eq!(tables.names.short(116), Some("cbt.melee.critical_chance"));
+        assert_eq!(tables.names.short(999), None);
     }
 
     #[test]
     fn a_missing_table_is_named_not_guessed() {
         let empty = Fixture(HashMap::new());
         let (tables, problems) = Tables::read(&empty);
-        assert_eq!(problems.len(), 2);
+        assert_eq!(problems.len(), 7);
         assert!(problems[0].contains(known::STANDARD_DAMAGE));
+        assert!(problems[2].contains(known::SHIELD_TABLE));
+        assert!(problems[3].contains(known::RATING_TABLE));
+        assert!(problems[4].contains(known::DERIVED_MAPPING));
+        assert!(problems[5].contains(known::DERIVED_MODIFIERS));
+        assert!(problems[6].contains(known::STAT_DATA));
         assert!(tables.keys().is_empty());
+        assert!(tables.shield.tiers.is_empty());
+        assert!(tables.rating.steps.is_empty());
+        assert!(tables.derived.links.is_empty());
+        assert!(tables.names.by_id.is_empty());
     }
 
     #[test]

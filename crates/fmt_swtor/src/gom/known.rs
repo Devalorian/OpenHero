@@ -863,9 +863,575 @@ impl StandardTable {
     }
 }
 
+/// The object holding the per-level shield table, and the field that carries
+/// it. Its four stats (`focus`, `generator`, `shield` and `shield_force`, as
+/// `cbtArmorTablePrototype` names them) each hold seven tiers, and each tier
+/// maps a level to that level's numbers. Only the two shield stats carry a
+/// chance and an absorb; the other two carry a rating and nothing else.
+pub const SHIELD_TABLE: &str = "cbtShieldPerLevel";
+pub const SHIELD_STAT_MAP: u64 = 0x4000_001c_f070_8c68;
+pub const SHIELD_MELEE_CHANCE: u64 = 0x4000_001c_f070_8c63;
+pub const SHIELD_RANGE_CHANCE: u64 = 0x4000_001c_f070_8c64;
+pub const SHIELD_RANGE_ABSORB: u64 = 0x4000_001c_f070_8c65;
+pub const SHIELD_MELEE_ABSORB: u64 = 0x4000_001c_f070_8c66;
+/// The same row repeats the four chances and absorptions under older ids,
+/// for a tech attack and a Force attack. They hold the same numbers.
+pub const SHIELD_TECH_CHANCE: u64 = 0x4000_004c_9742_f490;
+pub const SHIELD_TECH_ABSORB: u64 = 0x4000_004c_9742_f491;
+pub const SHIELD_FORCE_CHANCE: u64 = 0x4000_004c_9742_f492;
+pub const SHIELD_FORCE_ABSORB: u64 = 0x4000_004c_9742_f493;
+
+/// What a shield of one tier does: how often an attack of each kind is
+/// avoided, and how much of a shielded hit it absorbs. Every number is a
+/// share of one, so 0.05 is 5%.
+///
+/// The install holds the same chances at every level and under every tier:
+/// 5% against melee, ranged, tech and Force attacks. The tier sets the
+/// absorb: 15% for the first, 18% for the second, 20% for the rest.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ShieldTier {
+    pub melee_chance: f32,
+    pub range_chance: f32,
+    pub tech_chance: f32,
+    pub force_chance: f32,
+    pub melee_absorb: f32,
+    pub range_absorb: f32,
+    pub tech_absorb: f32,
+    pub force_absorb: f32,
+}
+
+/// The install's names for stats, from `modStatData`'s dotted map.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StatNames {
+    /// Stat id and the install's dotted name, sorted by id.
+    pub by_id: Vec<(i64, String)>,
+}
+
+impl StatNames {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut by_id = Vec::new();
+        for field in &f.fields {
+            if field.id != STAT_FQN_MAP {
+                continue;
+            }
+            let Value::Map(entries) = &field.value else {
+                continue;
+            };
+            for (name, id) in entries {
+                let (Value::Str(name), Value::Int(id) | Value::Enum(id)) = (name, id) else {
+                    continue;
+                };
+                by_id.push((*id, (*name).to_string()));
+            }
+        }
+        by_id.sort_by_key(|(id, _)| *id);
+        StatNames { by_id }
+    }
+
+    pub fn get(&self, id: i64) -> Option<&str> {
+        self.by_id
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map(|(_, name)| name.as_str())
+    }
+
+    /// The name without its `stat.` prefix, for reading in a line of text.
+    pub fn short(&self, id: i64) -> Option<&str> {
+        self.get(id)?.strip_prefix("stat.")
+    }
+}
+
+/// The install's shields, by tier, lowest first.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShieldTable {
+    pub tiers: Vec<(i64, ShieldTier)>,
+}
+
+impl ShieldTable {
+    /// Reads the tiers out of `cbtShieldPerLevel`'s fields. A tier that
+    /// carries no chance — the `focus` and `generator` stats — is skipped,
+    /// and the two shield stats agree on a tier's numbers, so it is kept
+    /// once.
+    pub fn from_fields(f: &Fields) -> Self {
+        let Some(field) = f.fields.iter().find(|field| field.id == SHIELD_STAT_MAP) else {
+            return ShieldTable::default();
+        };
+        let Value::Map(stats) = &field.value else {
+            return ShieldTable::default();
+        };
+        let mut tiers: Vec<(i64, ShieldTier)> = Vec::new();
+        for (_, stat) in stats {
+            let Value::Map(tier_maps) = stat else {
+                continue;
+            };
+            for (tier, levels) in tier_maps {
+                let (Value::Int(tier) | Value::Enum(tier)) = tier else {
+                    continue;
+                };
+                let Value::Map(levels) = levels else {
+                    continue;
+                };
+                // Every level of a tier holds the same numbers, so the first
+                // row that carries them is the tier's.
+                let row = levels.iter().find_map(|(_, row)| match row {
+                    Value::Object(fields) => ShieldTier::from_fields(fields),
+                    _ => None,
+                });
+                let Some(row) = row else { continue };
+                if !tiers.iter().any(|(key, _)| key == tier) {
+                    tiers.push((*tier, row));
+                }
+            }
+        }
+        tiers.sort_by_key(|(tier, _)| *tier);
+        ShieldTable { tiers }
+    }
+
+    /// The lowest tier's numbers, which is what a fighter whose record names
+    /// no shield of its own is given.
+    pub fn first(&self) -> Option<ShieldTier> {
+        self.tiers.first().map(|(_, row)| *row)
+    }
+
+    /// One tier's numbers by the tier key the table uses (1 is lowest).
+    pub fn tier(&self, tier: i64) -> Option<ShieldTier> {
+        self.tiers
+            .iter()
+            .find(|(key, _)| *key == tier)
+            .map(|(_, row)| *row)
+    }
+}
+
+impl ShieldTier {
+    fn from_fields(fields: &[Field]) -> Option<ShieldTier> {
+        let get = |id: u64| {
+            fields
+                .iter()
+                .find(|field| field.id == id)
+                .and_then(|field| match field.value {
+                    Value::Float(x) => Some(x),
+                    _ => None,
+                })
+        };
+        Some(ShieldTier {
+            melee_chance: get(SHIELD_MELEE_CHANCE)?,
+            range_chance: get(SHIELD_RANGE_CHANCE)?,
+            tech_chance: get(SHIELD_TECH_CHANCE)?,
+            force_chance: get(SHIELD_FORCE_CHANCE)?,
+            melee_absorb: get(SHIELD_MELEE_ABSORB)?,
+            range_absorb: get(SHIELD_RANGE_ABSORB)?,
+            tech_absorb: get(SHIELD_TECH_ABSORB)?,
+            force_absorb: get(SHIELD_FORCE_ABSORB)?,
+        })
+    }
+}
+
+/// The client's rating curves, `cbtStandardRatingInfo`. The object holds
+/// three lists of 418 numbers, one for a rating spent on a stat, one for
+/// bonus damage and one for bonus healing. Step one of the stat list is 1
+/// and its last step is 2150; the damage list runs to 4945 and the healing
+/// list to 7310. All three are the same shape, the damage list 2.3 times the
+/// stat list and the healing list 3.4 times it at every step.
+///
+/// What a step is a step *of* is settled by the gear the install ships. Over
+/// item ratings 50 to 340 the average stat on an armor piece of a given item
+/// rating matches the stat list at that step to within about a quarter, and
+/// from item rating 300 upwards the two agree to within 2%. So a step is an
+/// item rating, and the number beside it is the value of one stat that a
+/// piece of that rating carries.
+pub const RATING_TABLE: &str = "cbtStandardRatingInfo";
+/// An item's effective item rating, and the stat values it adds when worn.
+pub const ITEM_RATING: u64 = 0x4000_004f_191f_29c8;
+pub const ITEM_STATS: u64 = 0x4000_0004_a4fa_ffdd;
+pub const RATING_STAT_VALUE: u64 = 0x4000_0044_dcbf_d721;
+pub const RATING_DAMAGE_VALUE: u64 = 0x4000_0044_dcbf_d722;
+pub const RATING_HEALING_VALUE: u64 = 0x4000_0044_dcbf_d723;
+
+/// What one rating buys, in the three kinds the client prices.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RatingStep {
+    /// The value of one stat.
+    pub stat: f32,
+    /// The bonus damage.
+    pub damage: f32,
+    /// The bonus healing.
+    pub healing: f32,
+}
+
+/// Every step of the three rating curves, one rating first.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RatingTable {
+    pub steps: Vec<RatingStep>,
+}
+
+impl RatingTable {
+    /// Reads the three lists out of `cbtStandardRatingInfo`'s fields. A list
+    /// that is missing leaves that number at nought rather than shifting the
+    /// other two.
+    pub fn from_fields(f: &Fields) -> Self {
+        let list = |id: u64| -> Vec<f32> {
+            f.fields
+                .iter()
+                .find(|field| field.id == id)
+                .map(|field| match &field.value {
+                    Value::List(items) => items
+                        .iter()
+                        .filter_map(|item| match item {
+                            Value::Float(x) => Some(*x),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                })
+                .unwrap_or_default()
+        };
+        let (stat, damage, healing) = (
+            list(RATING_STAT_VALUE),
+            list(RATING_DAMAGE_VALUE),
+            list(RATING_HEALING_VALUE),
+        );
+        let steps = stat
+            .iter()
+            .enumerate()
+            .map(|(i, stat)| RatingStep {
+                stat: *stat,
+                damage: damage.get(i).copied().unwrap_or_default(),
+                healing: healing.get(i).copied().unwrap_or_default(),
+            })
+            .collect();
+        RatingTable { steps }
+    }
+
+    /// What a rating of that size buys. A rating past the last step takes the
+    /// last step, because the client's own curve ends there.
+    pub fn at(&self, rating: i64) -> Option<RatingStep> {
+        if rating < 1 {
+            return None;
+        }
+        let last = self.steps.len().checked_sub(1)?;
+        self.steps.get((rating as usize - 1).min(last)).copied()
+    }
+
+    /// The largest rating the table prices.
+    pub fn max(&self) -> Option<RatingStep> {
+        self.steps.last().copied()
+    }
+}
+
+/// The client's own rating-to-stat rules. Two objects make the pair.
+///
+/// `modDerivedStatMappingList` maps a rating stat to a class, and that class
+/// to the stats the rating feeds, each with the id of a rule. Its 124 rows
+/// cover 56 rating-to-stat pairs over 73 classes, every player class and
+/// companion class in the install. `modDerivedStatModifiersList` holds each
+/// rule as a row per level 1 to 80: either a plain factor, or a coefficient
+/// and a cap for the percentage stats.
+///
+/// The five classes the install's own class records name are resolved by the
+/// caller; this module keeps the ids it is given.
+pub const DERIVED_MAPPING: &str = "modDerivedStatMappingList";
+/// The install's own stat names: `modStatData` holds a map of dotted name to
+/// stat id, 472 entries, such as `stat.rtg.accuracy` and
+/// `stat.cbt.melee.critical_chance`. Nothing here is guessed.
+pub const STAT_DATA: &str = "modStatData";
+pub const STAT_FQN_MAP: u64 = 0x4000_0005_4359_9a10;
+pub const DERIVED_MODIFIERS: &str = "modDerivedStatModifiersList";
+pub const DERIVED_MAP_TABLE: u64 = 0x4000_001c_efa0_4415;
+pub const DERIVED_MAP_TARGET: u64 = 0x4000_001c_efa0_4410;
+pub const DERIVED_MAP_RULE: u64 = 0x4000_004c_15b0_a303;
+pub const DERIVED_MOD_RULES: u64 = 0x4000_004c_15b0_a302;
+pub const DERIVED_MOD_FACTOR: u64 = 0x4000_001c_efa0_4411;
+pub const DERIVED_MOD_COEFFICIENT: u64 = 0x4000_001c_efa0_4412;
+pub const DERIVED_MOD_CAP: u64 = 0x4000_001c_efa0_4413;
+
+/// One rule's numbers at one level. A rule that holds a factor is a plain
+/// multiplication, such as a point of Endurance giving fourteen health. A
+/// rule that holds a coefficient and a cap is one of the percentage stats.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DerivedRow {
+    pub factor: Option<f32>,
+    pub coefficient: Option<f32>,
+    pub cap: Option<f32>,
+}
+
+/// A rating stat, the stat it feeds, and the rule that does the feeding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DerivedLink {
+    pub class: u64,
+    pub source: i64,
+    pub target: i64,
+    pub rule: i64,
+}
+
+/// The client's rating-to-stat rules: which rating feeds which stat for a
+/// class, and how much each level of it gives.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DerivedStats {
+    pub links: Vec<DerivedLink>,
+    /// Every rule, one row per level, lowest level first.
+    pub rules: Vec<(i64, Vec<(i64, DerivedRow)>)>,
+}
+
+impl DerivedStats {
+    /// Reads both objects. Either one being empty leaves the other's numbers
+    /// readable but no value can be worked out, which `value` reports.
+    pub fn from_fields(mapping: &Fields, modifiers: &Fields) -> Self {
+        let mut links = Vec::new();
+        for field in &mapping.fields {
+            let Value::Map(sources) = &field.value else {
+                continue;
+            };
+            for (source, by_class) in sources {
+                let (Value::Int(source) | Value::Enum(source)) = source else {
+                    continue;
+                };
+                let Value::Map(by_class) = by_class else { continue };
+                for (class, targets) in by_class {
+                    let (Value::Ref(class) | Value::Ref2(class)) = class else {
+                        continue;
+                    };
+                    let Value::List(targets) = targets else {
+                        continue;
+                    };
+                    for target in targets {
+                        let Value::Object(inner) = target else { continue };
+                        let get = |id: u64| {
+                            inner.iter().find(|field| field.id == id).map(|field| match &field.value {
+                                Value::Int(x) | Value::Enum(x) => Some(*x),
+                                _ => None,
+                            })
+                        };
+                        let (Some(Some(target)), Some(Some(rule))) = (
+                            get(DERIVED_MAP_TARGET),
+                            get(DERIVED_MAP_RULE),
+                        ) else {
+                            continue;
+                        };
+                        links.push(DerivedLink {
+                            class: *class,
+                            source: *source,
+                            target,
+                            rule,
+                        });
+                    }
+                }
+            }
+        }
+        let mut rules: Vec<(i64, Vec<(i64, DerivedRow)>)> = Vec::new();
+        for field in &modifiers.fields {
+            if field.id != DERIVED_MOD_RULES {
+                continue;
+            }
+            let Value::Map(by_rule) = &field.value else {
+                continue;
+            };
+            for (rule, levels) in by_rule {
+                let (Value::Int(rule) | Value::Enum(rule)) = rule else {
+                    continue;
+                };
+                let Value::Map(levels) = levels else { continue };
+                let mut rows = Vec::new();
+                for (level, row) in levels {
+                    let (Value::Int(level) | Value::Enum(level)) = level else {
+                        continue;
+                    };
+                    let Value::Object(inner) = row else { continue };
+                    let number = |id: u64| {
+                        inner.iter().find(|field| field.id == id).and_then(|field| match field.value {
+                            Value::Float(x) => Some(x),
+                            _ => None,
+                        })
+                    };
+                    rows.push((
+                        *level,
+                        DerivedRow {
+                            factor: number(DERIVED_MOD_FACTOR),
+                            coefficient: number(DERIVED_MOD_COEFFICIENT),
+                            cap: number(DERIVED_MOD_CAP),
+                        },
+                    ));
+                }
+                rows.sort_by_key(|(level, _)| *level);
+                rules.push((*rule, rows));
+            }
+        }
+        rules.sort_by_key(|(rule, _)| *rule);
+        DerivedStats { links, rules }
+    }
+
+    /// The stats a rating feeds for a class.
+    pub fn targets(&self, class: u64, source: i64) -> impl Iterator<Item = DerivedLink> + '_ {
+        self.links
+            .iter()
+            .filter(move |link| link.class == class && link.source == source)
+            .copied()
+    }
+
+    /// A rule's row for a level: its own row, or the last one below it.
+    pub fn row(&self, rule: i64, level: i64) -> Option<DerivedRow> {
+        let rows = self.rules.iter().find(|(id, _)| *id == rule).map(|(_, r)| r)?;
+        rows.iter()
+            .rev()
+            .find(|(at, _)| *at <= level)
+            .map(|(_, row)| *row)
+    }
+
+    /// What a rating buys, by the rule's own numbers. A rule with a factor
+    /// multiplies the rating. A rule with a coefficient and a cap is one of
+    /// the percentage stats, and is worked out the way the emulator that
+    /// read these same two objects works it out:
+    /// `cap * (1 - (1 - 0.01/cap) ^ (rating / (level * coefficient)))`.
+    /// That form is not checked against the live game, so a percentage
+    /// worked out here is a reading of the client's own numbers under one
+    /// formula, not a number seen in the game.
+    pub fn value(&self, rule: i64, level: i64, rating: f32) -> Option<f32> {
+        let row = self.row(rule, level)?;
+        if let Some(factor) = row.factor {
+            return Some(rating * factor);
+        }
+        let (Some(coefficient), Some(cap)) = (row.coefficient, row.cap) else {
+            return None;
+        };
+        let level = level.max(1) as f32;
+        let base = 1.0 - 0.01 / cap;
+        let yards = rating / (level * coefficient);
+        Some(cap * (1.0 - base.powf(yards)))
+    }
+
+    /// The stat ids this build gives a name to, worked out from the
+    /// emulator's notes and the caps on each rule. A stat not named here is
+    /// still read; it just has no name yet.
+    pub fn stat_name(id: i64) -> Option<&'static str> {
+        Some(match id {
+            5 => "endurance",
+            6 => "presence",
+            8 => "health",
+            21 | 22 => "kinetic and energy reduction",
+            23 | 24 => "elemental and internal reduction",
+            25 | 26 => "bonus damage",
+            48 => "armor rating",
+            114 | 120 => "critical chance",
+            115 | 121 => "defence chance",
+            116 | 122 => "critical chance",
+            118 | 124 => "shield chance",
+            119 | 125 => "shield absorption",
+            129 => "force bonus damage",
+            130 => "tech bonus damage",
+            133 | 135 => "critical chance",
+            155 => "power",
+            158 => "force power",
+            161 => "tech power",
+            218 | 219 => "bonus healing",
+            414 => "mastery",
+            _ => return None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod table_tests {
     use super::*;
+
+    #[test]
+    fn the_shield_table_reads_its_tiers() {
+        let row = |chance: f32, absorb: f32| {
+            Value::Object(vec![
+                Field {
+                    id: SHIELD_MELEE_CHANCE,
+                    kind: 4,
+                    value: Value::Float(chance),
+                },
+                Field {
+                    id: SHIELD_RANGE_CHANCE,
+                    kind: 4,
+                    value: Value::Float(chance),
+                },
+                Field {
+                    id: SHIELD_MELEE_ABSORB,
+                    kind: 4,
+                    value: Value::Float(absorb),
+                },
+                Field {
+                    id: SHIELD_RANGE_ABSORB,
+                    kind: 4,
+                    value: Value::Float(absorb),
+                },
+                Field {
+                    id: SHIELD_TECH_CHANCE,
+                    kind: 4,
+                    value: Value::Float(chance),
+                },
+                Field {
+                    id: SHIELD_FORCE_CHANCE,
+                    kind: 4,
+                    value: Value::Float(chance),
+                },
+                Field {
+                    id: SHIELD_TECH_ABSORB,
+                    kind: 4,
+                    value: Value::Float(absorb),
+                },
+                Field {
+                    id: SHIELD_FORCE_ABSORB,
+                    kind: 4,
+                    value: Value::Float(absorb),
+                },
+            ])
+        };
+        // A tier maps a level to that level's row; every level holds the
+        // same numbers, as the install's own table does.
+        let tier = |absorb: f32| {
+            Value::Map(vec![
+                (Value::Int(1), row(0.05, absorb)),
+                (Value::Int(50), row(0.05, absorb)),
+            ])
+        };
+        let f = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![Field {
+                id: SHIELD_STAT_MAP,
+                kind: 8,
+                value: Value::Map(vec![
+                    (
+                        Value::Int(-3325415850905959312),
+                        Value::Map(vec![
+                            (Value::Int(2), tier(0.18)),
+                            (Value::Int(1), tier(0.15)),
+                        ]),
+                    ),
+                    (
+                        // `focus` carries a rating and no chance, so it adds
+                        // no tier.
+                        Value::Int(3927728356064183411),
+                        Value::Map(vec![(
+                            Value::Int(1),
+                            Value::Object(vec![Field {
+                                id: 1,
+                                kind: 4,
+                                value: Value::Float(42.0),
+                            }]),
+                        )]),
+                    ),
+                ]),
+            }],
+        };
+        let t = ShieldTable::from_fields(&f);
+        assert_eq!(t.tiers.len(), 2);
+        assert_eq!(t.tier(2).unwrap().melee_absorb, 0.18);
+        assert_eq!(t.tier(2).unwrap().range_absorb, 0.18);
+        assert_eq!(t.first().unwrap().melee_absorb, 0.15, "the lowest tier first");
+        assert_eq!(t.first().unwrap().melee_chance, 0.05);
+        assert_eq!(t.first().unwrap().tech_chance, 0.05);
+        assert_eq!(t.first().unwrap().force_chance, 0.05);
+        assert_eq!(t.tier(3), None);
+        let empty = Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![],
+        };
+        assert_eq!(ShieldTable::from_fields(&empty).tiers.len(), 0);
+    }
 
     #[test]
     fn reads_a_standard_table() {

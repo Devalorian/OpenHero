@@ -1108,12 +1108,70 @@ and not as the practice level. A fight can be lost: a blow that
 takes the player's last health ends the fight, the body plays its death
 clip, and a panel counts down five seconds or takes Space or Enter at once.
 The way back puts the player at the area's entrance with full health, and
-every enemy that had them targeted lets go (`sim::defeat`). Open: the
-standard-damage key, and the enemy's accuracy, defence and critical chance.
-No record carries those three: the client keeps 5% dodge and parry constants
-(`cbtMeleeChance`, `cbtRangeChance`) and shield absorb shares beside them on
-one unnamed object, and neither is read yet, so every enemy still fights
-with the one standard set.
+every enemy that had them targeted lets go (`sim::defeat`). The avoidance an
+enemy rolls against is read as well. `cbtShieldPerLevel` holds, under both
+shield stats and at every level, 5% for a melee attack and 5% for a ranged
+one, and a shield that absorbs 15%, 18% or 20% of a shielded hit by tier
+(`known::ShieldTable`). The same row holds the tech and Force chances, also
+5%, so an enemy resists one attack in twenty of either kind. No NPC record
+names a shield, so an enemy's shield chance stays nought. The client holds
+no accuracy or critical chance for an NPC at all. The two fields whose names
+suggest them (`cbtCritCount`, `cbtResistCount`) are carried by no object in
+this install. A class record names four packages, and only the ability one
+resolves to an object: the stats, attribute and pool packages are keys whose
+data is not shipped. No bucket holds a record without a name, and the
+client's name table does not know those keys, so nothing hides them. The
+server owns those numbers.
+
+The client does hold one rating table, `cbtStandardRatingInfo`, and it is now
+read (`known::RatingTable`). It holds three lists of 418 numbers: a stat, a
+bonus damage and a bonus healing. A step is one item rating. The gear the
+install ships settles that: over item ratings 50 to 340 the average stat on
+an armor piece of a given item rating matches the stat list at that step to
+within about a quarter, and from item rating 300 upwards the two agree to
+within 2%. The damage list is the same curve at 2.3 times the stat list and
+the healing list at 3.4 times it, at every step. A rating of 100 buys 54 in a
+stat, 124 in bonus damage and 184 in bonus healing; the last step, rating
+418, buys 2150, 4945 and 7310.
+The client's own rules for turning a rating into a stat are read too
+(`known::DerivedStats`). `modDerivedStatMappingList` names, for each of 73
+classes, which stats a rating feeds: 124 rows covering 56 rating-to-stat
+pairs. `modDerivedStatModifiersList` holds each of the 17 rules as a row per
+level 1 to 80, either a plain factor, such as Endurance giving fourteen
+health at level 80, or a coefficient with a cap for a percentage stat. At
+level 80 a shield rating of 431 reads 2.6% against a 50% cap.
+
+The percentage is the one number in this slice that is not taken straight
+from the client. Its shape follows the emulator that reads the same two
+objects: `cap * (1 - (1 - 0.01/cap) ^ (rating / (level * coefficient)))`. The
+cap and the coefficient come from the install; the form does not.
+
+The form is checked against the numbers the community publishes for level
+80. The install's caps match the published caps for every curve: 30% for
+accuracy, critical chance, alacrity and defence, 50% for shield chance and
+absorption, and 20% for the critical chance that Mastery adds. The install's
+alacrity curve, a 30% cap at a divisor of 3.20, reads 7.5% at 2,173 rating,
+which is the published pair to the decimal. One published pair disagrees:
+2,694 accuracy rating is quoted as 110%, and this curve reads 9.0% there, so
+the accuracy divisor is either not 3.20 in play or that figure carries a
+bonus. The divisors the community gave for level 70 (2.015 for alacrity,
+1.503 for critical chance, and so on) do not match this build's level-70
+rows, which run from 0.78 to 1.25, so they describe an older ruleset and
+cannot check this one.
+
+The install also names its own stats, in `modStatData`: 472 dotted names
+such as `stat.rtg.accuracy` (the accuracy rating) and
+`stat.cbt.melee.glance_chance` (melee shield chance, where the game's
+internal name for a shield is a glance). `known::StatNames` reads them, and
+the sheet's curves are now the install's: `Curves::from_derived` takes a
+class and a level, follows that class's row and falls back to the default
+row under class 0, from which most of the ratings hang. A stat the install
+feeds nowhere keeps the measured set's curve, and no rating feeds Surge in
+this build because 7.0 removed surge rating.
+
+Open: the standard-damage key, accuracy and critical chance, which an enemy
+still takes from the one standard set, the accuracy pair above, and armour
+from item records, which lives outside the stat map these ratings come from.
 
 **A mission that advances.** `fmt_swtor::qst` reads a mission's title,
 level, flags, branches, steps and tasks. `swtor_world::quests` resolves each
@@ -1131,8 +1189,21 @@ events, rewards and contacts, the step changes to spawners, and the
 journal's own screen.
 
 **Gear and the character sheet.** `swtor_prep::stats` turns ratings into the
-sheet the damage and healing formulas take. Open: item records, equip
-slots, credits, vendors, and the worn look replacing the forced one.
+sheet the damage and healing formulas take, and the ratings now come from
+item records. `data/combat/loadout.txt` names one item per slot,
+`combat::read_loadout_from_install` walks the buckets once and decodes only
+the items that file names, and each item's `itmEquipModStats` adds its
+stats to the sheet's ratings. The catalog does not index the 131,000 item
+names, so this is its own walk; it reads bucket entries only and costs
+about three seconds. The shipped file starts with the install's own
+damage-dealing gear at item rating 344, one real item for each of ten
+slots, and that set reads 13,496 Endurance, 11,475 Mastery, 8,225 Power,
+640 critical rating, 2,560 accuracy rating and 1,280 alacrity rating. At
+level 80 the sheet reads 108.6% accuracy, 16.9% critical chance and 4.7%
+alacrity from it, with defence and absorption still at their bases because
+this set wears none. Open: armour, equip slots read from the records rather
+than the file, credits, vendors, and the worn look replacing the forced
+one.
 
 **The class's own abilities.** A player class's base package
 (`apc.<class>.base`) and an NPC's `apn.…` package are read, and each entry
