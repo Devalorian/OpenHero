@@ -24,6 +24,10 @@ pub enum Row {
     /// The class's discipline, whose own abilities join the bar: one of
     /// [`DISCIPLINES`] for the chosen loadout.
     Discipline,
+    /// Which SWTOR HUD layout XML to apply (`Default`, or a saved profile).
+    HudLayout,
+    /// GlobalScale applied to the SWTOR HUD (`50%` to `150%`).
+    HudScale,
     /// Whether hair, skirts and robes move with physics or hold the pose.
     ClothPhysics,
     /// Whether the player takes no damage in combat.
@@ -66,6 +70,8 @@ pub const ROWS: &[Row] = &[
     Row::CharacterCreator,
     Row::Loadout,
     Row::Discipline,
+    Row::HudLayout,
+    Row::HudScale,
     Row::ClothPhysics,
     Row::GodMode,
     Row::Autoplay,
@@ -710,6 +716,12 @@ pub struct Menu {
     pub subtitle: SubtitleStyle,
     /// The class loadout and the cloth physics setting.
     pub gameplay: Gameplay,
+    /// Discovered SWTOR HUD layout names (`Default` is always first when empty).
+    pub hud_profiles: Vec<String>,
+    /// Index into [`Menu::hud_profiles`].
+    pub hud_profile: usize,
+    /// GlobalScale for the SWTOR HUD (`0.0` means `1.0` default).
+    pub hud_scale: f32,
 }
 
 /// What a navigation did, for the viewer.
@@ -741,6 +753,10 @@ pub enum Outcome {
     OpenSpawner,
     /// Every enemy is to leave the area.
     RemoveEnemies,
+    /// The SWTOR HUD layout XML was switched.
+    HudLayoutChanged,
+    /// The SWTOR HUD global scale changed.
+    HudScaleChanged,
 }
 
 fn step(v: &mut f32, by: f32, lo: f32, hi: f32) {
@@ -748,6 +764,20 @@ fn step(v: &mut f32, by: f32, lo: f32, hi: f32) {
 }
 
 impl Menu {
+    pub fn hud_layout_name(&self) -> &str {
+        self.hud_profiles
+            .get(self.hud_profile)
+            .map(String::as_str)
+            .unwrap_or("Default")
+    }
+
+    pub fn hud_scale_value(&self) -> f32 {
+        if self.hud_scale <= 0.0 {
+            1.0
+        } else {
+            self.hud_scale
+        }
+    }
     pub fn toggle(&mut self) {
         self.open = !self.open;
         self.awaiting = None;
@@ -807,6 +837,19 @@ impl Menu {
                     self.gameplay.discipline_label()
                 );
                 return Outcome::LoadoutChanged;
+            }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::HudLayout => {
+                let n = self.hud_profiles.len().max(1);
+                self.hud_profile =
+                    (self.hud_profile as isize + sign as isize).rem_euclid(n as isize) as usize;
+                self.note = format!("HUD layout: {}.", self.hud_layout_name());
+                return Outcome::HudLayoutChanged;
+            }
+            Nav::Left | Nav::Right if ROWS[self.cursor] == Row::HudScale => {
+                let cur = self.hud_scale_value();
+                self.hud_scale = (cur + sign * 0.05).clamp(0.5, 1.5);
+                self.note = format!("HUD scale: {:.0}%.", self.hud_scale * 100.0);
+                return Outcome::HudScaleChanged;
             }
             Nav::Left | Nav::Right if ROWS[self.cursor] == Row::ClothPhysics => {
                 self.gameplay.cloth_physics = !self.gameplay.cloth_physics;
@@ -1006,6 +1049,13 @@ impl Menu {
                     "Discipline             < {} >",
                     self.gameplay.discipline_label()
                 ),
+                Row::HudLayout => format!("HUD layout             < {} >", self.hud_layout_name()),
+                Row::HudScale => {
+                    format!(
+                        "HUD scale              < {:.0}% >",
+                        self.hud_scale_value() * 100.0
+                    )
+                }
                 Row::ClothPhysics => format!(
                     "Hair and cloth physics < {} >",
                     if self.gameplay.cloth_physics {

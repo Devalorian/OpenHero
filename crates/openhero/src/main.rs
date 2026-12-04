@@ -1015,7 +1015,10 @@ fn open_or_shared_install(
     let started = std::time::Instant::now();
     let root = tor_vfs::Install::find()?;
     let install = std::sync::Arc::new(tor_vfs::Install::open(&root).ok()?);
-    info!("perf: Install::open took {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+    info!(
+        "perf: Install::open took {:.1} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
     commands.insert_resource(viewer::SharedInstall(install.clone()));
     Some(install)
 }
@@ -1029,7 +1032,9 @@ fn build_or_shared_catalog(
         return shared.0.clone();
     }
     let started = std::time::Instant::now();
-    let catalog = std::sync::Arc::new(swtor_world::catalog::PrototypeCatalog::with_abilities(install));
+    let catalog = std::sync::Arc::new(swtor_world::catalog::PrototypeCatalog::with_abilities(
+        install,
+    ));
     info!(
         "perf: PrototypeCatalog::with_abilities took {:.1} ms",
         started.elapsed().as_secs_f64() * 1000.0
@@ -1643,7 +1648,9 @@ fn network_action_clips(action: &str) -> Vec<String> {
 /// Adds a kit's abilities to the world, once each, and remembers their names.
 fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
     if let Ok(mut icons) = ABILITY_ICONS.lock() {
-        icons.get_or_insert_with(Default::default).extend(kit.icons.iter().cloned());
+        icons
+            .get_or_insert_with(Default::default)
+            .extend(kit.icons.iter().cloned());
     }
     for (def, name) in &kit.abilities {
         remember_name(
@@ -1701,7 +1708,9 @@ fn arm_player(g: &mut Game, armory: &Armory, loadout: usize, discipline: &str) {
         // more of it is left. A Consular's Force starts full at 600 and
         // comes back at 8 a second. The pools count hundredths.
         me.resource = match class.resource {
-            swtor_world::arsenal::Resource::Focus => swtor_prep::combat::Pool::new(0, 1_200, 0, now),
+            swtor_world::arsenal::Resource::Focus => {
+                swtor_prep::combat::Pool::new(0, 1_200, 0, now)
+            }
             swtor_world::arsenal::Resource::Energy => armory.practice.energy_pool(now),
             swtor_world::arsenal::Resource::Force => {
                 swtor_prep::combat::Pool::new(60_000, 60_000, 800, now)
@@ -1939,26 +1948,23 @@ fn load_area_play(
         .arrival()
         .and_then(|path| path.points.first())
         .map(|path| path.position);
-    let lighting = match swtor_world::lighting::of_area_from(
-        &parsed,
-        profile.as_deref(),
-        override_arrival,
-    ) {
-        Ok(lighting) => {
-            let line = lighting_line(&lighting);
-            // The log is drawn on screen, and a still run has no one to read
-            // it, so the same line goes to the terminal.
-            println!("{line}");
-            game.log.push(line);
-            Some(lighting)
-        }
-        Err(error) => {
-            game.log.push(format!(
-                "lighting: {id}: {error}; the practice arena's sun stands in"
-            ));
-            None
-        }
-    };
+    let lighting =
+        match swtor_world::lighting::of_area_from(&parsed, profile.as_deref(), override_arrival) {
+            Ok(lighting) => {
+                let line = lighting_line(&lighting);
+                // The log is drawn on screen, and a still run has no one to read
+                // it, so the same line goes to the terminal.
+                println!("{line}");
+                game.log.push(line);
+                Some(lighting)
+            }
+            Err(error) => {
+                game.log.push(format!(
+                    "lighting: {id}: {error}; the practice arena's sun stands in"
+                ));
+                None
+            }
+        };
     // The lights the rooms place, the ramp the room is shaded by, and the
     // cubemap it reflects. Each one is named by the profile the room reads.
     let lamps = swtor_world::lighting::lamps_from(&parsed);
@@ -2544,7 +2550,8 @@ fn show_area(
             // The record catalog and the spawner list, read once: the
             // placeables' models join the room models below, and the
             // spawner pass further down uses both again.
-            let catalog = build_or_shared_catalog(&mut commands, shared_catalog.as_deref(), &install);
+            let catalog =
+                build_or_shared_catalog(&mut commands, shared_catalog.as_deref(), &install);
             let spawner_list = if let Some(parsed) = parsed_area.as_deref()
                 && parsed.0.area_id == id
             {
@@ -2657,8 +2664,7 @@ fn show_area(
                             handles.push(scope.spawn(|| {
                                 let mut out = Vec::new();
                                 loop {
-                                    let i =
-                                        next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     if i >= n_models {
                                         break;
                                     }
@@ -2679,7 +2685,11 @@ fn show_area(
                 };
             let handles_by_model: Vec<Vec<Handle<Mesh>>> = built_submeshes
                 .into_iter()
-                .map(|sub| sub.into_iter().map(|drawn| meshes.add(drawn.mesh)).collect())
+                .map(|sub| {
+                    sub.into_iter()
+                        .map(|drawn| meshes.add(drawn.mesh))
+                        .collect()
+                })
                 .collect();
             let mesh_ms = mesh_started.elapsed().as_secs_f64() * 1000.0;
             let parts_ms = parts_started.elapsed().as_secs_f64() * 1000.0 - mesh_ms;
@@ -3244,7 +3254,10 @@ fn occlude(
             && prev.2 == view_key.2
             && prev.3 == view_key.3
             && (Vec3::from_array(prev.0) - transform.translation).length_squared() < 1e-6
-            && Vec4::from_array(prev.1).dot(Vec4::from_array(view_key.1)).abs() > 0.999999
+            && Vec4::from_array(prev.1)
+                .dot(Vec4::from_array(view_key.1))
+                .abs()
+                > 0.999999
     });
     if camera_unchanged && !*had_pending_reveals {
         return;
@@ -4097,7 +4110,11 @@ fn sync_character_texture_options(
     let sharpen_on = (in_closeup && game.menu.subtitle.conversation_sharpen)
         || std::env::var_os("OPENHERO_CHAR_SHARPEN").is_some_and(|v| v == "1");
     let target = if sharpen_on { 0.65 } else { 0.0 };
-    if *last_sharpen != Some(target) || skins.is_changed() || hairs.is_changed() || garments.is_changed() {
+    if *last_sharpen != Some(target)
+        || skins.is_changed()
+        || hairs.is_changed()
+        || garments.is_changed()
+    {
         *last_sharpen = Some(target);
         for (_, mat) in skins.iter_mut() {
             mat.extension.sharpen = target;
@@ -4113,7 +4130,10 @@ fn sync_character_texture_options(
     let upscale_active = (in_closeup && game.menu.subtitle.character_upscale_2x)
         || std::env::var_os("OPENHERO_CHAR_UPSCALE").is_some_and(|v| v == "1");
     if let Some(pairs) = pairs.as_deref_mut()
-        && (*last_upscale != Some(upscale_active) || skins.is_changed() || hairs.is_changed() || garments.is_changed())
+        && (*last_upscale != Some(upscale_active)
+            || skins.is_changed()
+            || hairs.is_changed()
+            || garments.is_changed())
     {
         if upscale_active {
             let mut ensure_2x = |h1: &Handle<Image>| -> Option<Handle<Image>> {
@@ -4548,6 +4568,14 @@ fn menu_input(
                 g.log.push(format!("loadout: {loadout}"));
                 commands.insert_resource(LoadoutRequest);
             }
+            Outcome::HudLayoutChanged => {
+                #[cfg(feature = "flash_hud")]
+                commands.insert_resource(flash::LayoutRequest(g.menu.hud_profile));
+            }
+            Outcome::HudScaleChanged => {
+                #[cfg(feature = "flash_hud")]
+                commands.insert_resource(flash::ScaleRequest(g.menu.hud_scale_value()));
+            }
             Outcome::Stay => {}
         }
     }
@@ -4910,17 +4938,15 @@ fn prepare_missions(
     }
     let started = std::time::Instant::now();
     index.0 = Some(swtor_world::quests::Missions::load(
-        &install.0,
-        &catalog.0,
-        "en-us",
+        &install.0, &catalog.0, "en-us",
     ));
     info!(
         "perf: missions read in {:.1} ms",
         started.elapsed().as_secs_f64() * 1000.0
     );
     if game.world.quests.is_empty()
-        && let Some(text) = input::settings_dir()
-            .and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
+        && let Some(text) =
+            input::settings_dir().and_then(|d| std::fs::read_to_string(d.join("quests.txt")).ok())
     {
         let (log, bad) = sim::quests::Log::from_text(&text);
         game.world.quests = log;
@@ -4956,7 +4982,9 @@ fn tick_missions(
                 g.log.push(format!("quests.txt: can't read {line:?}"));
             }
         }
-        index.0 = Some(swtor_world::quests::Missions::load(install, catalog, "en-us"));
+        index.0 = Some(swtor_world::quests::Missions::load(
+            install, catalog, "en-us",
+        ));
     }
     let Some(missions) = &index.0 else {
         return;
@@ -4979,11 +5007,16 @@ fn tick_missions(
                 if count < needed {
                     continue;
                 }
-                let task = missions.task_text(mission, step, key).unwrap_or("(no line)");
+                let task = missions
+                    .task_text(mission, step, key)
+                    .unwrap_or("(no line)");
                 format!("mission {}: {task}", label(mission))
             }
             swtor_world::quests::Change::Advanced { mission, from, to } => {
-                format!("mission {}: step {from} done, now at step {to}", label(mission))
+                format!(
+                    "mission {}: step {from} done, now at step {to}",
+                    label(mission)
+                )
             }
             swtor_world::quests::Change::Completed { mission } => {
                 format!("mission {}: complete", label(mission))
@@ -5917,10 +5950,7 @@ fn flash_feed(g: &Game) -> flash::Feed {
                 icon: icon_of(def.id).unwrap_or_default(),
                 ends: a.ends as i64,
                 length: (a.ends - a.started) as i64,
-                channel: matches!(
-                    a.activation,
-                    swtor_prep::combat::Activation::Channel { .. }
-                ),
+                channel: matches!(a.activation, swtor_prep::combat::Activation::Channel { .. }),
             })
         }),
     };
@@ -6801,7 +6831,8 @@ fn scripted(
         .max(1);
     let span = sequence * step;
     if shot.frame >= shot.at
-        && (sequence == 0 || (shot.frame < shot.at + span && (shot.frame - shot.at).is_multiple_of(step)))
+        && (sequence == 0
+            || (shot.frame < shot.at + span && (shot.frame - shot.at).is_multiple_of(step)))
     {
         let path = if sequence == 0 {
             shot.path.clone()

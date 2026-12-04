@@ -71,6 +71,21 @@ const PROFILE_MANAGER: &str = "as.UI.Managers.GUIProfileManager.GUIProfileManage
 const INVOKES: &str = "api.invokes";
 /// The HUD's `InvokeFunctions` object: the functions the game calls by name.
 const INVOKE_FUNCTIONS: &str = "api.invokes.invokeFunctions";
+/// Reads `OPENHERO_PROFILE` if set, otherwise the active `GUI_Current_Profile`
+/// from SWTOR's `GUIProfiles` folder.
+fn initial_profile_xml(game: &GameData) -> Option<String> {
+    if let Ok(path) = std::env::var("OPENHERO_PROFILE") {
+        if let Ok(xml) = std::fs::read_to_string(&path) {
+            return Some(xml);
+        }
+    }
+    let root = game.install_root()?;
+    let (profiles, current) = game::discover_profiles(&root);
+    let current = current?;
+    let found = profiles.into_iter().find(|p| p.name == current)?;
+    std::fs::read_to_string(&found.path).ok()
+}
+
 /// Frames to wait after the last component loads before the profile is
 /// replayed. The HUD builds its window layouts in the frame after the load
 /// completes.
@@ -111,9 +126,20 @@ pub const FORWARDED: &[&str] = &["cmdUseQckLink", "cmdAbilityActivate"];
 /// Mouse input for the HUD, in pixels from the HUD's top left corner.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mouse {
-    Move { x: f64, y: f64 },
-    Down { x: f64, y: f64, right: bool },
-    Up { x: f64, y: f64, right: bool },
+    Move {
+        x: f64,
+        y: f64,
+    },
+    Down {
+        x: f64,
+        y: f64,
+        right: bool,
+    },
+    Up {
+        x: f64,
+        y: f64,
+        right: bool,
+    },
     /// Wheel lines, up positive.
     Wheel(f64),
     /// The cursor left the HUD's window, or was hidden for mouse look.
@@ -167,9 +193,7 @@ impl Bridge {
                     .and_then(|id| self.game.timer(id as u32))
                     .map_or(0.0, |t| t.duration),
             ),
-            "getsGCDTimeRemaining" => {
-                Value::Number(self.game.gcd().map_or(0.0, |t| t.remaining()))
-            }
+            "getsGCDTimeRemaining" => Value::Number(self.game.gcd().map_or(0.0, |t| t.remaining())),
             "cmdLocalizedString" => match (args.first(), number(1)) {
                 (Some(Value::String(table)), Some(id)) => self
                     .game
@@ -363,6 +387,9 @@ impl FlashHud {
             Stage::Loading if self.bridge.borrow().all_loaded() => Stage::Settling(0),
             Stage::Settling(n) if n >= SETTLE_FRAMES * 4 => {
                 self.apply_profile("default");
+                if let Some(xml) = initial_profile_xml(&self.game) {
+                    self.apply_profile_xml(&xml);
+                }
                 while let Some((direct, name, args)) = self.queued.pop_front() {
                     if direct {
                         self.call(INVOKE_FUNCTIONS, &name, args);
@@ -379,7 +406,30 @@ impl FlashHud {
 
     /// Replay a GUI profile, as the game's `loadGUIProfile` does.
     pub fn apply_profile(&mut self, name: &str) {
-        for option in self.game.profile(name) {
+        self.apply_profile_options(self.game.profile(name));
+    }
+
+    /// Replay a saved GUI profile XML string.
+    pub fn apply_profile_xml(&mut self, xml: &str) {
+        self.apply_profile_options(game::parse_profile(xml));
+    }
+
+    /// Update the HUD's `GlobalScale` option (`1.0` = 100%).
+    pub fn set_global_scale(&mut self, scale: f64) {
+        self.call(
+            PROFILE_MANAGER,
+            "handleGUIOptionChange",
+            vec![
+                Value::String("Global".to_string()),
+                Value::String("GlobalScale".to_string()),
+                Value::Number(scale),
+                Value::Bool(false),
+            ],
+        );
+    }
+
+    fn apply_profile_options(&mut self, options: Vec<game::ProfileOption>) {
+        for option in options {
             let value = match option.value {
                 OptionValue::Bool(b) => Value::Bool(b),
                 OptionValue::Number(n) => Value::Number(n),
@@ -407,7 +457,13 @@ impl FlashHud {
     /// Pass mouse input to the HUD, so its buttons hover, press and click.
     pub fn mouse(&mut self, input: Mouse) {
         use ruffle_core::events::{MouseButton, MouseWheelDelta, PlayerEvent};
-        let button = |right: bool| if right { MouseButton::Right } else { MouseButton::Left };
+        let button = |right: bool| {
+            if right {
+                MouseButton::Right
+            } else {
+                MouseButton::Left
+            }
+        };
         let event = match input {
             Mouse::Move { x, y } => PlayerEvent::MouseMove { x, y },
             Mouse::Down { x, y, right } => PlayerEvent::MouseDown {
@@ -504,9 +560,8 @@ impl FlashHud {
     /// there.
     pub fn get(&mut self, path: &str, name: &str) -> Option<String> {
         let mut player = self.player.lock().ok()?;
-        player.mutate_with_update_context(|ctx| {
-            ruffle_core::external::get_avm1_path(ctx, path, name)
-        })
+        player
+            .mutate_with_update_context(|ctx| ruffle_core::external::get_avm1_path(ctx, path, name))
     }
 
     /// How long until the movie's next frame is due.

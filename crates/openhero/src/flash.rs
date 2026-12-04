@@ -122,6 +122,15 @@ const SLOT_ABILITY: f64 = 1.0;
 pub struct FlashSet;
 
 #[derive(Resource)]
+pub struct LayoutRequest(pub usize);
+
+#[derive(Resource)]
+pub struct ScaleRequest(pub f32);
+
+#[derive(Resource, Default)]
+struct SavedProfiles(Vec<flash_hud::game::SavedProfile>);
+
+#[derive(Resource)]
 struct Overlay {
     thread: HudThread,
     image: Handle<Image>,
@@ -250,6 +259,10 @@ fn start(
         Visibility::Hidden,
         OverlayNode,
     ));
+    let saved = tor_vfs::Install::find()
+        .map(|root| flash_hud::game::discover_profiles(&root))
+        .unwrap_or_default();
+    commands.insert_resource(SavedProfiles(saved.0));
     commands.insert_resource(Overlay {
         thread,
         image,
@@ -339,7 +352,8 @@ fn pointer(
         }
     }
     if over && wheel.delta.y != 0.0 {
-        o.thread.mouse(flash_hud::Mouse::Wheel(f64::from(wheel.delta.y)));
+        o.thread
+            .mouse(flash_hud::Mouse::Wheel(f64::from(wheel.delta.y)));
     }
     // The world gets the mouse back once every button is up.
     game.hud_pointer = over;
@@ -371,7 +385,40 @@ fn resize(mut overlay: ResMut<Overlay>, windows: Query<&Window, With<PrimaryWind
 }
 
 /// Send the HUD what changed since the last frame.
-fn send(mut overlay: ResMut<Overlay>, feed: Res<Feed>) {
+fn send(
+    mut commands: Commands,
+    mut overlay: ResMut<Overlay>,
+    feed: Res<Feed>,
+    mut game: Option<ResMut<viewer::Game>>,
+    profiles: Option<Res<SavedProfiles>>,
+    layout_req: Option<Res<LayoutRequest>>,
+    scale_req: Option<Res<ScaleRequest>>,
+) {
+    if let (Some(g), Some(profiles)) = (game.as_deref_mut(), profiles.as_deref())
+        && g.menu.hud_profiles.is_empty()
+    {
+        let mut names = vec!["Default".to_string()];
+        names.extend(profiles.0.iter().map(|p| p.name.clone()));
+        let active_idx = tor_vfs::Install::find()
+            .and_then(|root| flash_hud::game::discover_profiles(&root).1)
+            .and_then(|cur| names.iter().position(|n| n == &cur))
+            .unwrap_or(0);
+        g.menu.hud_profiles = names;
+        g.menu.hud_profile = active_idx;
+    }
+    if let Some(req) = layout_req {
+        commands.remove_resource::<LayoutRequest>();
+        let xml = req
+            .0
+            .checked_sub(1)
+            .and_then(|idx| profiles.as_deref().and_then(|p| p.0.get(idx)))
+            .and_then(|p| std::fs::read_to_string(&p.path).ok());
+        overlay.thread.set_profile(xml);
+    }
+    if let Some(req) = scale_req {
+        commands.remove_resource::<ScaleRequest>();
+        overlay.thread.set_scale(f64::from(req.0));
+    }
     // A key press is an event, not a state: the same press on two frames
     // in a row is two presses, so keys skip the comparison below.
     if feed.is_changed() {
@@ -400,7 +447,13 @@ fn send(mut overlay: ResMut<Overlay>, feed: Res<Feed>) {
                 vec![Value::Number(PLAYER_ID), Value::Number(2.0)],
             );
         }
-        send_unit(thread, PLAYER_ID, player, before.player.as_ref(), feed.clock);
+        send_unit(
+            thread,
+            PLAYER_ID,
+            player,
+            before.player.as_ref(),
+            feed.clock,
+        );
     }
     let target_id = |u: &Unit| TARGET_BASE + u.sim_id as f64;
     match (&feed.target, &before.target) {

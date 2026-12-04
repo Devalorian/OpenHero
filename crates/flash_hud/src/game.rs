@@ -406,6 +406,94 @@ impl GameData {
             .map(|bytes| parse_profile(&String::from_utf8_lossy(&bytes)))
             .unwrap_or_default()
     }
+
+    pub fn install_root(&self) -> Option<std::path::PathBuf> {
+        self.install.lock().ok().map(|i| i.root.clone())
+    }
+}
+
+/// One saved SWTOR GUI profile XML found in the user's SWTOR settings folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedProfile {
+    pub name: String,
+    pub path: std::path::PathBuf,
+}
+
+/// Finds SWTOR's `GUIProfiles` XMLs and the active `GUI_Current_Profile` from
+/// `he3000_*_PlayerGUIState.ini` on this machine.
+pub fn discover_profiles(install_root: &std::path::Path) -> (Vec<SavedProfile>, Option<String>) {
+    let mut candidates = Vec::new();
+    if let Some(steamapps) = install_root.parent().and_then(|p| p.parent()) {
+        candidates.push(steamapps.join(
+            "compatdata/1286830/pfx/drive_c/users/steamuser/AppData/Local/SWTOR/swtor/settings",
+        ));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = std::path::PathBuf::from(home);
+        candidates.push(h.join(
+            ".local/share/Steam/steamapps/compatdata/1286830/pfx/drive_c/users/steamuser/AppData/Local/SWTOR/swtor/settings",
+        ));
+        candidates.push(h.join(
+            ".steam/steam/steamapps/compatdata/1286830/pfx/drive_c/users/steamuser/AppData/Local/SWTOR/swtor/settings",
+        ));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(std::path::PathBuf::from(local).join("SWTOR/swtor/settings"));
+    }
+
+    let Some(settings) = candidates
+        .into_iter()
+        .find(|p| p.join("GUIProfiles").is_dir())
+    else {
+        return (Vec::new(), None);
+    };
+
+    let mut profiles = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(settings.join("GUIProfiles")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("xml")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                profiles.push(SavedProfile {
+                    name: stem.to_string(),
+                    path,
+                });
+            }
+        }
+    }
+    profiles.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut current: Option<(std::time::SystemTime, String)> = None;
+    if let Ok(entries) = std::fs::read_dir(&settings) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !fname.ends_with("_PlayerGUIState.ini") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some(val) = text.lines().find_map(|line| {
+                let (k, v) = line.split_once('=')?;
+                (k.trim() == "GUI_Current_Profile").then(|| v.trim().to_string())
+            }) else {
+                continue;
+            };
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if current.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                current = Some((mtime, val));
+            }
+        }
+    }
+
+    (profiles, current.map(|(_, name)| name))
 }
 
 /// Read a profile file. It is two levels deep: a bucket element per window,
@@ -514,11 +602,17 @@ pub fn parse_image_address(address: &str) -> Option<(String, Option<(u32, u32)>)
         Some((path, size)) => {
             let (w, h) = size.split_once(',')?;
             let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
-            (path, (w > 0 && h > 0 && w <= 4096 && h <= 4096).then_some((w, h)))
+            (
+                path,
+                (w > 0 && h > 0 && w <= 4096 && h <= 4096).then_some((w, h)),
+            )
         }
         None => (rest, None),
     };
-    let path = path.trim_start_matches('/').replace('\\', "/").to_ascii_lowercase();
+    let path = path
+        .trim_start_matches('/')
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     (!path.is_empty()).then_some((path, size))
 }
 
@@ -528,7 +622,11 @@ pub fn resize(image: &Image, width: u32, height: u32) -> Image {
     let (sw, sh) = (image.width as usize, image.height as usize);
     let mut rgba = vec![0u8; (width * height * 4) as usize];
     if sw == 0 || sh == 0 {
-        return Image { width, height, rgba };
+        return Image {
+            width,
+            height,
+            rgba,
+        };
     }
     let texel = |x: usize, y: usize| -> [f32; 4] {
         let i = (y * sw + x) * 4;
@@ -568,7 +666,11 @@ pub fn resize(image: &Image, width: u32, height: u32) -> Image {
             rgba[o + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
-    Image { width, height, rgba }
+    Image {
+        width,
+        height,
+        rgba,
+    }
 }
 
 #[cfg(test)]

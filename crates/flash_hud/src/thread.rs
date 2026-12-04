@@ -28,6 +28,8 @@ enum Command {
     Timer(u32, Option<crate::game::Timer>),
     Gcd(Option<crate::game::Timer>),
     Mouse(crate::Mouse),
+    Profile(Option<String>),
+    Scale(f64),
     Resize(u32, u32),
     Stop,
 }
@@ -118,12 +120,24 @@ impl HudThread {
     /// Call one of the HUD's own game functions directly (see
     /// [`FlashHud::invoke_function`]).
     pub fn invoke_function(&self, name: &str, args: Vec<Value>) {
-        let _ = self.commands.send(Command::Function(name.to_string(), args));
+        let _ = self
+            .commands
+            .send(Command::Function(name.to_string(), args));
     }
 
     /// Pass mouse input to the HUD.
     pub fn mouse(&self, input: crate::Mouse) {
         let _ = self.commands.send(Command::Mouse(input));
+    }
+
+    /// Switch the HUD to `"default"` (`None`) or a saved profile XML (`Some`).
+    pub fn set_profile(&self, xml: Option<String>) {
+        let _ = self.commands.send(Command::Profile(xml));
+    }
+
+    /// Change the HUD's `GlobalScale` (`1.0` = 100%).
+    pub fn set_scale(&self, scale: f64) {
+        let _ = self.commands.send(Command::Scale(scale));
     }
 
     /// The commands the HUD sent for the host since the last call, oldest
@@ -181,6 +195,13 @@ fn run(
                 Ok(Command::Timer(id, timer)) => hud.game().set_timer(id, timer),
                 Ok(Command::Gcd(timer)) => hud.game().set_gcd(timer),
                 Ok(Command::Mouse(input)) => hud.mouse(input),
+                Ok(Command::Profile(xml)) => {
+                    hud.apply_profile("default");
+                    if let Some(xml) = xml {
+                        hud.apply_profile_xml(&xml);
+                    }
+                }
+                Ok(Command::Scale(scale)) => hud.set_global_scale(scale),
                 Ok(Command::Resize(w, h)) => hud.resize(w, h),
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,
