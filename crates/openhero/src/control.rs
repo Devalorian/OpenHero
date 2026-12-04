@@ -22,6 +22,8 @@ use viewer::Stage;
 use viewer_hud::TalkScene as _;
 
 use crate::{AreaLoad, Game, Picking, QuestIndex, Walk, act, name_of, spawner};
+#[cfg(feature = "flash_hud")]
+use crate::flash;
 
 /// Resolve the control socket path from `--control-socket <path>` or
 /// `OPENHERO_CONTROL_SOCKET`.
@@ -92,8 +94,8 @@ enum ActiveTask {
         reply: Option<SyncSender<Value>>,
     },
     WalkTo {
-        target_x: f32,
-        target_z: f32,
+        waypoints: Vec<Vec3>,
+        index: usize,
         tolerance: f32,
         sprint: Option<bool>,
         walk: Option<bool>,
@@ -459,6 +461,8 @@ fn poll_control(
     area: Option<Res<viewer::AreaPlay>>,
     quest_index: Option<Res<QuestIndex>>,
     enemy_list: Option<Res<spawner::EnemyList>>,
+    picker_res: Option<Res<viewer::chooser::Picker>>,
+    #[cfg(feature = "flash_hud")] overlay: Option<Res<flash::Overlay>>,
     area_load: Option<Res<AreaLoad>>,
     picking: Option<Res<Picking>>,
     mut exit: MessageWriter<AppExit>,
@@ -491,8 +495,8 @@ fn poll_control(
                 }
             }
             ActiveTask::WalkTo {
-                target_x,
-                target_z,
+                waypoints,
+                index,
                 tolerance,
                 sprint,
                 walk: walk_flag,
@@ -506,21 +510,38 @@ fn poll_control(
                     game.walking = w;
                 }
                 let feet = player_feet(&game, &walk);
-                let dx = *target_x - feet.x;
-                let dz = *target_z - feet.z;
-                let dist = (dx * dx + dz * dz).sqrt();
-                if dist <= *tolerance || Instant::now() >= *deadline {
+                while *index + 1 < waypoints.len() {
+                    let wp = waypoints[*index];
+                    let hdist = ((wp.x - feet.x).powi(2) + (wp.z - feet.z).powi(2)).sqrt();
+                    if hdist <= 1.25 && (wp.y - feet.y).abs() <= 2.2 {
+                        *index += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(&wp) = waypoints.get(*index) {
+                    let is_last = *index + 1 >= waypoints.len();
+                    let dx = wp.x - feet.x;
+                    let dz = wp.z - feet.z;
+                    let dist = (dx * dx + dz * dz).sqrt();
+                    let reached_final =
+                        is_last && dist <= *tolerance && (wp.y - feet.y).abs() <= 2.5;
+                    if reached_final || Instant::now() >= *deadline {
+                        game.movement = (0.0, 0.0);
+                        finished = true;
+                    } else {
+                        // `game.movement` is in sim horizontal space (+x = Bevy +x,
+                        // +y = Bevy -z), so steer directly toward the active waypoint.
+                        let mx = dx / dist.max(1e-4);
+                        let my = -dz / dist.max(1e-4);
+                        let facing = mx.atan2(my);
+                        game.facing = facing;
+                        game.rig.yaw = -facing;
+                        game.movement = (mx, my);
+                    }
+                } else {
                     game.movement = (0.0, 0.0);
                     finished = true;
-                } else {
-                    // `game.movement` is in sim horizontal space (+x = Bevy +x,
-                    // +y = Bevy -z), so steer directly toward `(target_x, target_z)`.
-                    let mx = dx / dist;
-                    let my = -dz / dist;
-                    let facing = mx.atan2(my);
-                    game.facing = facing;
-                    game.rig.yaw = -facing;
-                    game.movement = (mx, my);
                 }
             }
             ActiveTask::Wait {
@@ -551,19 +572,20 @@ fn poll_control(
                 }
             }
             ActiveTask::WalkTo {
-                target_x,
-                target_z,
+                waypoints,
                 tolerance,
                 reply,
                 ..
             } => {
-                let dx = target_x - feet.x;
-                let dz = target_z - feet.z;
-                let dist = (dx * dx + dz * dz).sqrt();
+                let goal = waypoints.last().copied().unwrap_or(feet);
+                let dist = feet.distance(goal);
+                let hdist = ((goal.x - feet.x).powi(2) + (goal.z - feet.z).powi(2)).sqrt();
+                let arrived = hdist <= tolerance && (goal.y - feet.y).abs() <= 2.5;
                 let _ = reply.send(json!({
                     "ok": true,
-                    "arrived": dist <= tolerance,
+                    "arrived": arrived,
                     "distance": dist,
+                    "path_len": waypoints.len(),
                     "position": [feet.x, feet.y, feet.z],
                 }));
             }
@@ -680,41 +702,382 @@ fn poll_control(
                 }
             }
             "walk_to" => {
-                let Some(tx) = req.payload.get("x").and_then(Value::as_f64) else {
-                    let _ = req
-                        .reply
-                        .send(json!({ "ok": false, "error": "walk_to requires numeric x and z" }));
-                    continue;
-                };
-                let Some(tz) = req.payload.get("z").and_then(Value::as_f64) else {
-                    let _ = req
-                        .reply
-                        .send(json!({ "ok": false, "error": "walk_to requires numeric x and z" }));
-                    continue;
+                let feet = player_feet(&game, &walk);
+                let goal = if let Some(npc_q) = req.payload.get("npc").and_then(Value::as_str) {
+                    let q = npc_q.trim().to_ascii_lowercase();
+                    let found = game
+                        .npcs
+                        .iter()
+                        .find(|n| n.name.to_ascii_lowercase() == q)
+                        .or_else(|| {
+                            game.npcs
+                                .iter()
+                                .find(|n| n.name.to_ascii_lowercase().contains(&q))
+                        });
+                    let Some(npc) = found else {
+                        let _ = req.reply.send(json!({
+                            "ok": false,
+                            "error": format!("no NPC matching '{npc_q}'"),
+                        }));
+                        continue;
+                    };
+                    viewer::to_bevy(npc.position)
+                } else {
+                    let Some(tx) = req.payload.get("x").and_then(Value::as_f64) else {
+                        let _ = req.reply.send(json!({
+                            "ok": false,
+                            "error": "walk_to requires npc or numeric x and z",
+                        }));
+                        continue;
+                    };
+                    let Some(tz) = req.payload.get("z").and_then(Value::as_f64) else {
+                        let _ = req.reply.send(json!({
+                            "ok": false,
+                            "error": "walk_to requires npc or numeric x and z",
+                        }));
+                        continue;
+                    };
+                    let ty = req
+                        .payload
+                        .get("y")
+                        .and_then(Value::as_f64)
+                        .map_or(feet.y, |v| v as f32);
+                    Vec3::new(tx as f32, ty, tz as f32)
                 };
                 let tolerance = req
                     .payload
                     .get("tolerance")
                     .and_then(Value::as_f64)
-                    .unwrap_or(1.5)
+                    .unwrap_or(1.8)
                     .max(0.25) as f32;
                 let timeout_ms = req
                     .payload
                     .get("timeout_ms")
                     .and_then(Value::as_u64)
-                    .unwrap_or(8_000)
-                    .min(25_000);
+                    .unwrap_or(15_000)
+                    .min(28_000);
+                let direct = req
+                    .payload
+                    .get("direct")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let sprint = req.payload.get("sprint").and_then(Value::as_bool);
                 let walk_flag = req.payload.get("walk").and_then(Value::as_bool);
+                let waypoints = if !direct && !walk.collision.is_empty() {
+                    match walk.collision.find_path(
+                        &walk.body,
+                        viewer::bevy_to_area(feet),
+                        viewer::bevy_to_area(goal),
+                        6_000,
+                    ) {
+                        Some(pts) if !pts.is_empty() => {
+                            pts.into_iter().map(viewer::area_to_bevy).collect()
+                        }
+                        _ => {
+                            let _ = req.reply.send(json!({
+                                "ok": false,
+                                "error": "no walkable path found",
+                                "from": [feet.x, feet.y, feet.z],
+                                "to": [goal.x, goal.y, goal.z],
+                            }));
+                            continue;
+                        }
+                    }
+                } else {
+                    vec![goal]
+                };
                 bridge.active = Some(ActiveTask::WalkTo {
-                    target_x: tx as f32,
-                    target_z: tz as f32,
+                    waypoints,
+                    index: 0,
                     tolerance,
                     sprint,
                     walk: walk_flag,
                     deadline: Instant::now() + Duration::from_millis(timeout_ms),
                     reply: req.reply,
                 });
+            }
+            "ui_state" => {
+                let rows: Vec<Value> = (0..input::options::ROWS.len())
+                    .map(|i| {
+                        let (label, value) = game.menu.row_text(i, &game.mapper.profiles);
+                        json!({ "index": i, "label": label, "value": value })
+                    })
+                    .collect();
+                let picker = picker_res.as_deref().map(|p| {
+                    json!({
+                        "open": true,
+                        "selected": p.selected,
+                        "top": p.top,
+                        "count": p.rows.len(),
+                    })
+                });
+                #[cfg(feature = "flash_hud")]
+                let flash_info = overlay.as_deref().map(|o| {
+                    let st = o.thread.status();
+                    json!({
+                        "enabled": game.flash_hud,
+                        "shown": o.shown,
+                        "size": [o.size.0, o.size.1],
+                        "prefs_open": o.prefs_open,
+                        "ready": st.ready,
+                        "failed": st.failed,
+                    })
+                });
+                #[cfg(not(feature = "flash_hud"))]
+                let flash_info: Option<Value> = None;
+                let _ = req.reply.send(json!({
+                    "ok": true,
+                    "menu": {
+                        "open": game.menu.open,
+                        "cursor": game.menu.cursor,
+                        "rows": rows,
+                    },
+                    "picker": picker,
+                    "flash_hud": flash_info,
+                    "creating": game.creating,
+                    "talk_open": game.talk.is_some(),
+                }));
+            }
+            "ui_inspect" => {
+                #[cfg(feature = "flash_hud")]
+                {
+                    let Some(o) = overlay.as_deref() else {
+                        let _ = req.reply.send(json!({
+                            "ok": false,
+                            "error": "flash_hud overlay is not active",
+                        }));
+                        continue;
+                    };
+                    let filter = req
+                        .payload
+                        .get("filter")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let elements: Vec<Value> = o
+                        .thread
+                        .inspect_ui(filter)
+                        .into_iter()
+                        .map(|el| {
+                            json!({
+                                "path": el.path,
+                                "name": el.name,
+                                "kind": el.kind,
+                                "text": el.text,
+                                "clickable": el.clickable,
+                                "x": el.x,
+                                "y": el.y,
+                                "width": el.width,
+                                "height": el.height,
+                                "center": [el.x + el.width * 0.5, el.y + el.height * 0.5],
+                            })
+                        })
+                        .collect();
+                    let _ = req.reply.send(json!({
+                        "ok": true,
+                        "count": elements.len(),
+                        "elements": elements,
+                    }));
+                }
+                #[cfg(not(feature = "flash_hud"))]
+                {
+                    let _ = req.reply.send(json!({
+                        "ok": false,
+                        "error": "flash_hud feature is not enabled",
+                    }));
+                }
+            }
+            "ui_click" => {
+                #[cfg(feature = "flash_hud")]
+                {
+                    let Some(o) = overlay.as_deref() else {
+                        let _ = req.reply.send(json!({
+                            "ok": false,
+                            "error": "flash_hud overlay is not active",
+                        }));
+                        continue;
+                    };
+                    let right = req
+                        .payload
+                        .get("right")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let coords = if let Some(name) = req.payload.get("name").and_then(Value::as_str)
+                    {
+                        let found = o.thread.inspect_ui(Some(name.to_string()));
+                        let picked = found
+                            .iter()
+                            .find(|e| e.clickable)
+                            .or_else(|| found.first());
+                        match picked {
+                            Some(e) => Some((
+                                e.x + e.width * 0.5,
+                                e.y + e.height * 0.5,
+                                Some(e.path.clone()),
+                            )),
+                            None => None,
+                        }
+                    } else if let (Some(x), Some(y)) = (
+                        req.payload.get("x").and_then(Value::as_f64),
+                        req.payload.get("y").and_then(Value::as_f64),
+                    ) {
+                        Some((x, y, None))
+                    } else {
+                        None
+                    };
+                    let Some((x, y, matched)) = coords else {
+                        let _ = req.reply.send(json!({
+                            "ok": false,
+                            "error": "ui_click requires numeric x/y or matching element name",
+                        }));
+                        continue;
+                    };
+                    o.thread.mouse(flash_hud::Mouse::Move { x, y });
+                    o.thread.mouse(flash_hud::Mouse::Down { x, y, right });
+                    o.thread.mouse(flash_hud::Mouse::Up { x, y, right });
+                    let _ = req.reply.send(json!({
+                        "ok": true,
+                        "x": x,
+                        "y": y,
+                        "right": right,
+                        "matched": matched,
+                    }));
+                }
+                #[cfg(not(feature = "flash_hud"))]
+                {
+                    let _ = req.reply.send(json!({
+                        "ok": false,
+                        "error": "flash_hud feature is not enabled",
+                    }));
+                }
+            }
+            "ui_panel" => {
+                #[cfg(feature = "flash_hud")]
+                {
+                    let Some(o) = overlay.as_deref() else {
+                        let _ = req.reply.send(json!({
+                            "ok": false,
+                            "error": "flash_hud overlay is not active",
+                        }));
+                        continue;
+                    };
+                    let panel = req
+                        .payload
+                        .get("panel")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let open = req
+                        .payload
+                        .get("open")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let ok = match panel.as_str() {
+                        "preferences" | "prefs" => {
+                            game.flash_prefs_open = open;
+                            o.thread.invoke(
+                                "onChangedPreferencesWindowEnabled",
+                                vec![flash_hud::Value::Bool(open)],
+                            );
+                            true
+                        }
+                        "character" | "character_sheet" => {
+                            o.thread.invoke(
+                                "onChangedCharacterSheetEnabled",
+                                vec![flash_hud::Value::Bool(open)],
+                            );
+                            true
+                        }
+                        "inventory" | "bags" => {
+                            o.thread.invoke(
+                                "onChangedGuiInventoryEnabled",
+                                vec![flash_hud::Value::Bool(open)],
+                            );
+                            true
+                        }
+                        "missions" | "mission_log" => {
+                            o.thread.invoke(
+                                "onChangedMissionLogEnabled",
+                                vec![flash_hud::Value::Bool(open)],
+                            );
+                            true
+                        }
+                        "map" | "world_map" => {
+                            o.thread.invoke("toggleHudMap", vec![]);
+                            true
+                        }
+                        "abilities" | "ability_page" => {
+                            o.thread.invoke(
+                                "onChangedAbilityPageEnabled",
+                                vec![flash_hud::Value::Bool(open)],
+                            );
+                            true
+                        }
+                        "layout" | "layout_editor" => {
+                            o.thread.invoke(
+                                "asInvokeOnToggleEditMode",
+                                vec![flash_hud::Value::Bool(open)],
+                            );
+                            true
+                        }
+                        _ => false,
+                    };
+                    if ok {
+                        let _ = req.reply.send(json!({ "ok": true, "panel": panel, "open": open }));
+                    } else {
+                        let _ = req.reply.send(json!({
+                            "ok": false,
+                            "error": format!("unknown panel '{panel}'"),
+                        }));
+                    }
+                }
+                #[cfg(not(feature = "flash_hud"))]
+                {
+                    let _ = req.reply.send(json!({
+                        "ok": false,
+                        "error": "flash_hud feature is not enabled",
+                    }));
+                }
+            }
+            "ui_menu" => {
+                let action = req
+                    .payload
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("toggle")
+                    .trim()
+                    .to_ascii_lowercase();
+                let g = &mut *game;
+                let mut ok = true;
+                match action.as_str() {
+                    "open" => g.menu.open = true,
+                    "close" => g.menu.open = false,
+                    "toggle" => g.menu.toggle(),
+                    "up" => {
+                        g.menu.nav(viewer::options::Nav::Up, &mut g.mapper.profiles);
+                    }
+                    "down" => {
+                        g.menu.nav(viewer::options::Nav::Down, &mut g.mapper.profiles);
+                    }
+                    "left" => {
+                        g.menu.nav(viewer::options::Nav::Left, &mut g.mapper.profiles);
+                    }
+                    "right" => {
+                        g.menu.nav(viewer::options::Nav::Right, &mut g.mapper.profiles);
+                    }
+                    "enter" | "activate" | "select" => {
+                        g.menu.nav(viewer::options::Nav::Select, &mut g.mapper.profiles);
+                    }
+                    "back" => {
+                        g.menu.nav(viewer::options::Nav::Back, &mut g.mapper.profiles);
+                    }
+                    _ => ok = false,
+                }
+                let _ = req.reply.send(json!({
+                    "ok": ok,
+                    "open": g.menu.open,
+                    "cursor": g.menu.cursor,
+                }));
             }
             "press" => {
                 let name = req

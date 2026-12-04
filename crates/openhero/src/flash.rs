@@ -134,12 +134,12 @@ pub struct ScaleRequest(pub f32);
 struct SavedProfiles(Vec<flash_hud::game::SavedProfile>);
 
 #[derive(Resource)]
-struct Overlay {
-    thread: HudThread,
+pub(crate) struct Overlay {
+    pub(crate) thread: HudThread,
     image: Handle<Image>,
-    size: (u32, u32),
+    pub(crate) size: (u32, u32),
     sent: Feed,
-    shown: bool,
+    pub(crate) shown: bool,
     reported: bool,
     /// When the HUD's cost was last written to the log.
     logged: Option<std::time::Instant>,
@@ -149,7 +149,7 @@ struct Overlay {
     /// keeps the mouse until it comes up, as when dragging.
     held: bool,
     /// Whether SWTOR's `PreferencesWindow` is currently open (toggled by F10).
-    prefs_open: bool,
+    pub(crate) prefs_open: bool,
     /// Last `PrefsDockState::open` observed from `HudThread`.
     dock_open: bool,
     /// Last OpenHero options snapshot pushed to `HudThread`.

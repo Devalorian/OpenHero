@@ -60,10 +60,13 @@ def main() -> int:
     p_move.add_argument("--no-wait", action="store_true")
 
     p_walk = sub.add_parser("walk-to")
-    p_walk.add_argument("x", type=float)
-    p_walk.add_argument("z", type=float)
-    p_walk.add_argument("--tolerance", type=float, default=1.5)
-    p_walk.add_argument("--timeout-ms", type=int, default=8000)
+    p_walk.add_argument("x", type=float, nargs="?")
+    p_walk.add_argument("z", type=float, nargs="?")
+    p_walk.add_argument("--y", type=float, default=None)
+    p_walk.add_argument("--npc", type=str, default=None)
+    p_walk.add_argument("--direct", action="store_true")
+    p_walk.add_argument("--tolerance", type=float, default=1.8)
+    p_walk.add_argument("--timeout-ms", type=int, default=15000)
     p_walk.add_argument("--sprint", action="store_true", default=None)
     p_walk.add_argument("--walk", action="store_true", default=None)
 
@@ -90,6 +93,24 @@ def main() -> int:
     p_spawn = sub.add_parser("spawn-enemy")
     p_spawn.add_argument("query", nargs="?", default="")
 
+    sub.add_parser("ui-state")
+
+    p_inspect = sub.add_parser("ui-inspect")
+    p_inspect.add_argument("filter", nargs="?", default=None)
+
+    p_click = sub.add_parser("ui-click")
+    p_click.add_argument("--x", type=float, default=None)
+    p_click.add_argument("--y", type=float, default=None)
+    p_click.add_argument("--name", type=str, default=None)
+    p_click.add_argument("--right", action="store_true")
+
+    p_panel = sub.add_parser("ui-panel")
+    p_panel.add_argument("panel")
+    p_panel.add_argument("--close", action="store_true")
+
+    p_menu = sub.add_parser("ui-menu")
+    p_menu.add_argument("action", nargs="?", default="toggle")
+
     p_raw = sub.add_parser("raw")
     p_raw.add_argument("json_str")
 
@@ -111,11 +132,17 @@ def main() -> int:
     elif args.cmd == "walk-to":
         payload = {
             "cmd": "walk_to",
-            "x": args.x,
-            "z": args.z,
             "tolerance": args.tolerance,
             "timeout_ms": args.timeout_ms,
+            "direct": args.direct,
         }
+        if args.npc is not None:
+            payload["npc"] = args.npc
+        else:
+            payload["x"] = args.x
+            payload["z"] = args.z
+            if args.y is not None:
+                payload["y"] = args.y
         if args.sprint is not None:
             payload["sprint"] = args.sprint
         if args.walk is not None:
@@ -146,6 +173,24 @@ def main() -> int:
         payload = {"cmd": "screenshot", "path": args.path}
     elif args.cmd == "spawn-enemy":
         payload = {"cmd": "spawn_enemy", "query": args.query}
+    elif args.cmd == "ui-state":
+        payload = {"cmd": "ui_state"}
+    elif args.cmd == "ui-inspect":
+        payload = {"cmd": "ui_inspect"}
+        if args.filter is not None:
+            payload["filter"] = args.filter
+    elif args.cmd == "ui-click":
+        payload = {"cmd": "ui_click", "right": args.right}
+        if args.name is not None:
+            payload["name"] = args.name
+        if args.x is not None:
+            payload["x"] = args.x
+        if args.y is not None:
+            payload["y"] = args.y
+    elif args.cmd == "ui-panel":
+        payload = {"cmd": "ui_panel", "panel": args.panel, "open": not args.close}
+    elif args.cmd == "ui-menu":
+        payload = {"cmd": "ui_menu", "action": args.action}
     else:
         payload = {"cmd": args.cmd}
 

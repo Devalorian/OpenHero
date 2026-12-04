@@ -33,6 +33,7 @@ enum Command {
     Options(crate::OpenHeroOptions),
     Menubar(crate::menubar::MenubarConfig),
     Resize(u32, u32),
+    Inspect(Option<String>, std::sync::mpsc::SyncSender<Vec<crate::UiElement>>),
     Stop,
 }
 
@@ -187,6 +188,15 @@ impl HudThread {
     pub fn status(&self) -> Status {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
+
+    /// Snapshot visible buttons, text fields, and windows in the Flash HUD.
+    pub fn inspect_ui(&self, filter: Option<String>) -> Vec<crate::UiElement> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if self.commands.send(Command::Inspect(filter, tx)).is_err() {
+            return Vec::new();
+        }
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
+    }
 }
 
 impl Drop for HudThread {
@@ -238,6 +248,10 @@ fn run(
                     }
                 }
                 Ok(Command::Resize(w, h)) => hud.resize(w, h),
+                Ok(Command::Inspect(filter, tx)) => {
+                    let items = hud.inspect_ui(filter.as_deref());
+                    let _ = tx.send(items);
+                }
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,
             }

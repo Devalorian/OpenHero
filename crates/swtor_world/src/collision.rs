@@ -350,6 +350,199 @@ impl Collision {
         }
     }
 
+    /// Finds a walkable 3D path from `start` to `goal` over this area's
+    /// collision geometry using A* over a `(1.5 m, 0.75 m, 1.5 m)` grid.
+    ///
+    /// Every candidate edge is validated with the same [`Self::step`] capsule
+    /// sweep the player uses, so the returned waypoints stay grounded, climb
+    /// stairs and ramps, route around walls, and never step off ledges.
+    pub fn find_path(
+        &self,
+        body: &Body,
+        start: V3,
+        goal: V3,
+        max_expansions: usize,
+    ) -> Option<Vec<V3>> {
+        use std::cmp::Ordering;
+        use std::collections::BinaryHeap;
+
+        if self.solids.is_empty() {
+            return Some(vec![goal]);
+        }
+
+        const STEP: f32 = 1.5;
+        const Y_STEP: f32 = 0.75;
+        const GOAL_XY: f32 = 2.2;
+        const GOAL_Y: f32 = 1.8;
+
+        #[derive(Clone, Copy, PartialEq)]
+        struct Node {
+            f: f32,
+            g: f32,
+            key: (i32, i32, i32),
+            pos: V3,
+        }
+        impl Eq for Node {}
+        impl Ord for Node {
+            fn cmp(&self, other: &Self) -> Ordering {
+                other
+                    .f
+                    .total_cmp(&self.f)
+                    .then_with(|| other.g.total_cmp(&self.g))
+            }
+        }
+        impl PartialOrd for Node {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let key_of = |p: V3| -> (i32, i32, i32) {
+            (
+                (p.x / STEP).round() as i32,
+                (p.y / Y_STEP).round() as i32,
+                (p.z / STEP).round() as i32,
+            )
+        };
+        let heuristic = |p: V3| -> f32 {
+            let dx = goal.x - p.x;
+            let dy = goal.y - p.y;
+            let dz = goal.z - p.z;
+            (dx * dx + dy * dy + dz * dz).sqrt() * 1.15
+        };
+
+        let start_y = self.floor_under(start, body).unwrap_or(start.y);
+        let start_pos = V3::new(start.x, start_y, start.z);
+        let start_key = key_of(start_pos);
+
+        let mut open = BinaryHeap::new();
+        let mut best_g: HashMap<(i32, i32, i32), f32> = HashMap::new();
+        let mut parent: HashMap<(i32, i32, i32), (i32, i32, i32)> = HashMap::new();
+        let mut pos_of: HashMap<(i32, i32, i32), V3> = HashMap::new();
+
+        best_g.insert(start_key, 0.0);
+        pos_of.insert(start_key, start_pos);
+        open.push(Node {
+            f: heuristic(start_pos),
+            g: 0.0,
+            key: start_key,
+            pos: start_pos,
+        });
+
+        let dirs: [(i32, i32); 8] = [
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (1, -1),
+            (-1, 1),
+            (-1, -1),
+        ];
+
+        let mut expansions = 0usize;
+        let mut reached: Option<(i32, i32, i32)> = None;
+
+        while let Some(cur) = open.pop() {
+            if cur.g > *best_g.get(&cur.key).unwrap_or(&f32::INFINITY) + 1e-4 {
+                continue;
+            }
+            let hxy = ((goal.x - cur.pos.x).powi(2) + (goal.z - cur.pos.z).powi(2)).sqrt();
+            if hxy <= GOAL_XY && (goal.y - cur.pos.y).abs() <= GOAL_Y {
+                reached = Some(cur.key);
+                break;
+            }
+            expansions += 1;
+            if expansions > max_expansions {
+                break;
+            }
+
+            for (dx, dz) in dirs {
+                let target_x = (cur.key.0 + dx) as f32 * STEP;
+                let target_z = (cur.key.2 + dz) as f32 * STEP;
+                let step_vec = V3::new(target_x - cur.pos.x, 0.0, target_z - cur.pos.z);
+                let mut probe = Motion {
+                    feet: cur.pos,
+                    velocity_y: 0.0,
+                    grounded: true,
+                };
+                let sub = 8;
+                let micro = V3::new(step_vec.x / sub as f32, 0.0, step_vec.z / sub as f32);
+                let mut stayed_grounded = true;
+                for _ in 0..sub {
+                    self.step(body, &mut probe, micro, 0.05);
+                    if !probe.grounded {
+                        stayed_grounded = false;
+                        break;
+                    }
+                }
+                if !stayed_grounded {
+                    continue;
+                }
+                let err_xy =
+                    ((probe.feet.x - target_x).powi(2) + (probe.feet.z - target_z).powi(2)).sqrt();
+                if err_xy > 0.55 || (probe.feet.y - cur.pos.y).abs() > 1.3 {
+                    continue;
+                }
+                let next_key = key_of(probe.feet);
+                if next_key == cur.key {
+                    continue;
+                }
+                let cost = (probe.feet - cur.pos).length();
+                let next_g = cur.g + cost;
+                if next_g + 1e-4 < *best_g.get(&next_key).unwrap_or(&f32::INFINITY) {
+                    best_g.insert(next_key, next_g);
+                    parent.insert(next_key, cur.key);
+                    pos_of.insert(next_key, probe.feet);
+                    open.push(Node {
+                        f: next_g + heuristic(probe.feet),
+                        g: next_g,
+                        key: next_key,
+                        pos: probe.feet,
+                    });
+                }
+            }
+        }
+
+        let end_key = reached?;
+        let mut raw = Vec::new();
+        let mut k = end_key;
+        while k != start_key {
+            if let Some(&p) = pos_of.get(&k) {
+                raw.push(p);
+            }
+            k = *parent.get(&k)?;
+        }
+        raw.reverse();
+        if raw
+            .last()
+            .is_none_or(|last| ((last.x - goal.x).powi(2) + (last.z - goal.z).powi(2)).sqrt() > 0.5)
+        {
+            raw.push(goal);
+        }
+
+        // Simplify collinear horizontal waypoints on the same deck.
+        let mut smooth: Vec<V3> = Vec::with_capacity(raw.len());
+        for pt in raw {
+            if smooth.len() >= 2 {
+                let a = smooth[smooth.len() - 2];
+                let b = smooth[smooth.len() - 1];
+                let d1 = V3::new(b.x - a.x, 0.0, b.z - a.z);
+                let d2 = V3::new(pt.x - b.x, 0.0, pt.z - b.z);
+                let l1 = d1.length();
+                let l2 = d2.length();
+                if l1 > 1e-3 && l2 > 1e-3 {
+                    let dot = (d1.x * d2.x + d1.z * d2.z) / (l1 * l2);
+                    if dot > 0.995 && (b.y - a.y).abs() < 0.2 && (pt.y - b.y).abs() < 0.2 {
+                        smooth.pop();
+                    }
+                }
+            }
+            smooth.push(pt);
+        }
+        Some(smooth)
+    }
+
     /// The highest floor under the capsule's footprint, as high as the feet
     /// could step onto it.
     fn floor_under(&self, feet: V3, body: &Body) -> Option<f32> {
@@ -943,5 +1136,87 @@ mod tests {
             attachments: vec![],
         };
         assert_eq!(from_model(&model).len(), 1, "the mesh with no triangles");
+    }
+
+    #[test]
+    fn find_path_routes_around_a_wall() {
+        let mut world = Collision::default();
+        // Flat floor from x=-10..10, z=-10..10 at y=0.
+        world.add_triangles([
+            Triangle::new(
+                V3::new(-10.0, 0.0, -10.0),
+                V3::new(10.0, 0.0, -10.0),
+                V3::new(10.0, 0.0, 10.0),
+            ),
+            Triangle::new(
+                V3::new(-10.0, 0.0, -10.0),
+                V3::new(10.0, 0.0, 10.0),
+                V3::new(-10.0, 0.0, 10.0),
+            ),
+            // Solid wall at z=0 blocking x=-10..3, leaving a doorway at x>3.
+            Triangle::new(
+                V3::new(-10.0, 0.0, 0.0),
+                V3::new(3.0, 0.0, 0.0),
+                V3::new(3.0, 3.0, 0.0),
+            ),
+            Triangle::new(
+                V3::new(-10.0, 0.0, 0.0),
+                V3::new(3.0, 3.0, 0.0),
+                V3::new(-10.0, 3.0, 0.0),
+            ),
+        ]);
+        let body = Body::default();
+        let path = world
+            .find_path(&body, V3::new(-2.0, 0.0, -4.0), V3::new(-2.0, 0.0, 4.0), 1000)
+            .expect("path around wall");
+        assert!(
+            path.iter().any(|p| p.x > 3.0),
+            "path must route through the opening at x > 3: {path:?}"
+        );
+    }
+
+    #[test]
+    fn find_path_climbs_ramp_to_upper_deck() {
+        let mut world = Collision::default();
+        // Lower deck: x=-4..4, z=-6..0 at y=0.
+        world.add_triangles([
+            Triangle::new(
+                V3::new(-4.0, 0.0, -6.0),
+                V3::new(4.0, 0.0, -6.0),
+                V3::new(4.0, 0.0, 0.0),
+            ),
+            Triangle::new(
+                V3::new(-4.0, 0.0, -6.0),
+                V3::new(4.0, 0.0, 0.0),
+                V3::new(-4.0, 0.0, 0.0),
+            ),
+            // Ramp: x=-2..2, z=0..6 rising from y=0 to y=3.
+            Triangle::new(
+                V3::new(-2.0, 0.0, 0.0),
+                V3::new(2.0, 0.0, 0.0),
+                V3::new(2.0, 3.0, 6.0),
+            ),
+            Triangle::new(
+                V3::new(-2.0, 0.0, 0.0),
+                V3::new(2.0, 3.0, 6.0),
+                V3::new(-2.0, 3.0, 6.0),
+            ),
+            // Upper deck: x=-4..4, z=6..12 at y=3.
+            Triangle::new(
+                V3::new(-4.0, 3.0, 6.0),
+                V3::new(4.0, 3.0, 6.0),
+                V3::new(4.0, 3.0, 12.0),
+            ),
+            Triangle::new(
+                V3::new(-4.0, 3.0, 6.0),
+                V3::new(4.0, 3.0, 12.0),
+                V3::new(-4.0, 3.0, 12.0),
+            ),
+        ]);
+        let body = Body::default();
+        let path = world
+            .find_path(&body, V3::new(0.0, 0.0, -4.0), V3::new(0.0, 3.0, 10.0), 1000)
+            .expect("path up ramp");
+        assert!(path.last().unwrap().y >= 2.5, "should reach upper deck: {path:?}");
     }
 }

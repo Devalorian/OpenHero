@@ -49,6 +49,20 @@ use ruffle_render_wgpu::wgpu;
 pub use game::{FONT_LIBRARY, GameData, OptionValue, ProfileOption};
 pub use thread::{Frame, HudThread, Status};
 
+/// One visible element in the Flash HUD's Ruffle display tree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiElement {
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub text: Option<String>,
+    pub clickable: bool,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 /// Read SWTOR's shared font library from `install` and encode the named face
 /// (such as `"SWTOREuro"`) as TrueType (`.ttf`) bytes for Bevy's UI.
 pub fn load_game_ttf(
@@ -912,6 +926,105 @@ impl FlashHud {
             return PrefsDockState::default();
         };
         player.mutate_with_update_context(ruffle_core::external::prefs_dock_state)
+    }
+
+    /// Walk the visible Flash display tree and return interactive buttons,
+    /// text fields, and top-level window containers with their screen bounds.
+    pub fn inspect_ui(&mut self, filter: Option<&str>) -> Vec<UiElement> {
+        use ruffle_core::display_object::{
+            BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer,
+        };
+        let Ok(mut player) = self.player.lock() else {
+            return Vec::new();
+        };
+        let needle = filter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let mut out = Vec::new();
+        player.mutate_with_update_context(|ctx| {
+            fn walk<'gc>(
+                ctx: &mut ruffle_core::context::UpdateContext<'gc>,
+                d: DisplayObject<'gc>,
+                depth: usize,
+                prefix: &str,
+                needle: Option<&str>,
+                out: &mut Vec<UiElement>,
+            ) {
+                if out.len() >= 200 || depth > 14 || !d.visible() {
+                    return;
+                }
+                let name = d
+                    .name()
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                let path = if prefix.is_empty() {
+                    name.clone()
+                } else if name.is_empty() {
+                    prefix.to_string()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                let b = d.world_bounds(BoundsMode::Engine);
+                let x = b.x_min.to_pixels();
+                let y = b.y_min.to_pixels();
+                let width = (b.x_max - b.x_min).to_pixels().max(0.0);
+                let height = (b.y_max - b.y_min).to_pixels().max(0.0);
+
+                let text = d.as_edit_text().map(|et| et.text().to_string()).filter(|t| !t.trim().is_empty());
+                let clickable = d.as_movie_clip().is_some_and(|m| {
+                    m.is_button_mode(ctx) || m.has_press_handler(ctx) || m.forced_button_mode()
+                }) || d.as_avm1_button().is_some();
+
+                let keep_kind = if clickable {
+                    Some("button")
+                } else if text.is_some() {
+                    Some("text")
+                } else if depth <= 3 && !name.is_empty() && width >= 20.0 && height >= 20.0 {
+                    Some("window")
+                } else {
+                    None
+                };
+
+                if let Some(kind) = keep_kind
+                    && width > 0.0
+                    && height > 0.0
+                {
+                    let matches = match needle {
+                        None => true,
+                        Some(q) => {
+                            path.to_ascii_lowercase().contains(q)
+                                || name.to_ascii_lowercase().contains(q)
+                                || text
+                                    .as_deref()
+                                    .is_some_and(|t| t.to_ascii_lowercase().contains(q))
+                        }
+                    };
+                    if matches {
+                        out.push(UiElement {
+                            path: path.clone(),
+                            name,
+                            kind: kind.to_string(),
+                            text,
+                            clickable,
+                            x,
+                            y,
+                            width,
+                            height,
+                        });
+                    }
+                }
+                if let Some(c) = d.as_container() {
+                    for ch in c.iter_render_list() {
+                        walk(ctx, ch, depth + 1, &path, needle, out);
+                        if out.len() >= 200 {
+                            break;
+                        }
+                    }
+                }
+            }
+            walk(ctx, ctx.stage.into(), 0, "", needle.as_deref(), &mut out);
+        });
+        out
     }
 
     /// Apply `config` to `as.Menubar` (hiding disabled icons and rebuilding
