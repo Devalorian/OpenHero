@@ -787,6 +787,35 @@ pub(crate) fn save_profiles(g: &mut Game) {
     ));
     save_subtitles(g);
     save_gameplay(g);
+    save_hud_scale(g.menu.hud_scale);
+}
+
+fn hud_scale_path() -> Option<std::path::PathBuf> {
+    Some(input::settings_dir()?.join("hud_scale.txt"))
+}
+
+fn load_hud_scale() -> f32 {
+    if let Ok(v) = std::env::var("OPENHERO_HUD_SCALE")
+        && let Ok(s) = v.trim().parse::<f32>()
+    {
+        return s.clamp(0.5, 1.5);
+    }
+    hud_scale_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .map(|s| s.clamp(0.5, 1.5))
+        .unwrap_or(0.0)
+}
+
+pub(crate) fn save_hud_scale(scale: f32) {
+    let Some(path) = hud_scale_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let val = if scale <= 0.0 { 1.0 } else { scale.clamp(0.5, 1.5) };
+    let _ = std::fs::write(path, format!("{val:.4}\n"));
 }
 
 fn gameplay_path() -> Option<std::path::PathBuf> {
@@ -928,6 +957,7 @@ fn new_game(scripted: bool) -> Game {
             action_style: action,
             subtitle: load_subtitles(),
             gameplay: load_gameplay(),
+            hud_scale: load_hud_scale(),
             ..Menu::default()
         },
     }
@@ -4315,6 +4345,20 @@ fn read_input(
     if picker.is_some() {
         // While the area list is up, its keys are typing, not play: a filter
         // that reads "carrick" must not also walk the arena's placeholder.
+        return;
+    }
+    if g.flash_prefs_open {
+        g.mapper.release_all();
+        let released = g.mapper.finish(0.0);
+        act(
+            g,
+            &Frame {
+                released: released.released,
+                ..default()
+            },
+        );
+        g.movement = (0.0, 0.0);
+        g.orbit = false;
         return;
     }
     if let Some(t) = &mut g.talk {

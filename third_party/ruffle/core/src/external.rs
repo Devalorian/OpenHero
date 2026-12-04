@@ -573,6 +573,555 @@ pub fn dump_display_tree(context: &mut UpdateContext<'_>, max_depth: usize) -> S
     out
 }
 
+/// State of `PreferencesWindow`'s `OpenHero -> Menubar` page for docking a
+/// Bevy drag-and-drop panel onto `mc_scrollListMask`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PrefsDockState {
+    pub open: bool,
+    pub menubar_page_active: bool,
+    pub rect: Option<[f32; 4]>,
+}
+
+fn find_prefs_window<'gc>(activation: &mut Avm1Activation<'_, 'gc>) -> Option<Avm1Object<'gc>> {
+    if let Some(cls) = avm1_object_at_path(
+        activation,
+        "as.UI.Window.PreferencesWindow.PreferencesWindow",
+    ) {
+        let k = AvmString::new_utf8(activation.gc(), "m_preferencesWindow");
+        if let Ok(v) = cls.get(k, activation)
+            && let Some(o) = v.coerce_to_object(activation).ok().flatten()
+        {
+            return Some(o);
+        }
+    }
+    let wm_cls = avm1_object_at_path(activation, "as.UI.Window.WindowManager.WindowManager")?;
+    let get_wm = AvmString::new_utf8(activation.gc(), "getWindowManager");
+    let wm_val = wm_cls
+        .call_method(
+            get_wm,
+            &[],
+            activation,
+            crate::avm1::ExecutionReason::Special,
+        )
+        .ok()?;
+    let wm = wm_val.coerce_to_object(activation).ok().flatten()?;
+    let get_win = AvmString::new_utf8(activation.gc(), "getWindow");
+    let pref_name = AvmString::new_utf8(activation.gc(), "PreferencesWindow");
+    let win_val = wm
+        .call_method(
+            get_win,
+            &[Avm1Value::String(pref_name)],
+            activation,
+            crate::avm1::ExecutionReason::Special,
+        )
+        .ok()?;
+    win_val.coerce_to_object(activation).ok().flatten()
+}
+
+/// Diagnostic helper for `dump_prefs_tree`: prints `m_categories` and
+/// drag-state fields on `PreferencesWindow`.
+pub fn debug_prefs_info(context: &mut UpdateContext<'_>) {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[DebugPrefsInfo]"),
+        base_clip,
+    );
+    let Some(win) = find_prefs_window(&mut activation) else {
+        eprintln!("PREFS win NOT FOUND");
+        return;
+    };
+    fn get_s<'gc>(act: &mut Avm1Activation<'_, 'gc>, obj: Avm1Object<'gc>, k: &str) -> String {
+        let key = AvmString::new_utf8(act.gc(), k);
+        format!("{:?}", obj.get(key, act).ok())
+    }
+    eprintln!(
+        "PREFS win: dragEnabled={} dragArea={} tabs={}",
+        get_s(&mut activation, win, "m_windowDragEnabled"),
+        get_s(&mut activation, win, "m_dragAreaMC"),
+        get_s(&mut activation, win, "m_currentTab"),
+    );
+    let cat_k = AvmString::new_utf8(activation.gc(), "m_categories");
+    if let Ok(cat_v) = win.get(cat_k, &mut activation)
+        && let Some(cat) = cat_v.coerce_to_object(&mut activation).ok().flatten()
+    {
+        let dp_k = AvmString::new_utf8(activation.gc(), "dataProvider");
+        let dp_len = cat
+            .get(dp_k, &mut activation)
+            .ok()
+            .and_then(|v| v.coerce_to_object(&mut activation).ok().flatten())
+            .and_then(|o| o.length(&mut activation).ok());
+        let ren_k = AvmString::new_utf8(activation.gc(), "renderers");
+        let ren_obj = cat
+            .get(ren_k, &mut activation)
+            .ok()
+            .and_then(|v| v.coerce_to_object(&mut activation).ok().flatten());
+        let ren_len = ren_obj.and_then(|o| o.length(&mut activation).ok());
+        eprintln!("PREFS m_categories: dp_len={dp_len:?} ren_len={ren_len:?}");
+        if let Some(ro) = ren_obj {
+            let r0 = ro.get_element(&mut activation, 0);
+            if let Some(r0o) = r0.coerce_to_object(&mut activation).ok().flatten() {
+                eprintln!(
+                    "PREFS renderer0: init={} data={} ir={} vis={}",
+                    get_s(&mut activation, r0o, "initialized"),
+                    get_s(&mut activation, r0o, "data"),
+                    get_s(&mut activation, r0o, "ir"),
+                    get_s(&mut activation, r0o, "_visible"),
+                );
+            }
+        }
+    }
+}
+
+/// Reads `PreferencesWindow`'s current tab/page and `mc_scrollListMask` bounds.
+pub fn prefs_dock_state(context: &mut UpdateContext<'_>) -> PrefsDockState {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return PrefsDockState::default();
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[PrefsDockState]"),
+        base_clip,
+    );
+    let Some(win) = find_prefs_window(&mut activation) else {
+        return PrefsDockState::default();
+    };
+    let is_vis_key = AvmString::new_utf8(activation.gc(), "isVisible");
+    let open = win
+        .call_method(is_vis_key, &[], &mut activation, crate::avm1::ExecutionReason::Special)
+        .is_ok_and(|v| v.as_bool(activation.swf_version()));
+    if !open {
+        return PrefsDockState::default();
+    }
+
+    // Populate the left-hand category list if ScrollingList wiped dataProvider
+    // during its late constructor initialization.
+    let cat_k = AvmString::new_utf8(activation.gc(), "m_categories");
+    if let Ok(cat_v) = win.get(cat_k, &mut activation)
+        && let Some(cat) = cat_v.coerce_to_object(&mut activation).ok().flatten()
+    {
+        let dp_k = AvmString::new_utf8(activation.gc(), "dataProvider");
+        let dp_len = cat
+            .get(dp_k, &mut activation)
+            .ok()
+            .and_then(|v| v.coerce_to_object(&mut activation).ok().flatten())
+            .and_then(|o| o.length(&mut activation).ok())
+            .unwrap_or(0);
+        if dp_len == 0 {
+            let tab_k = AvmString::new_utf8(activation.gc(), "m_currentTab");
+            let tab_map_k = AvmString::new_utf8(activation.gc(), "m_tabMap");
+            let pages_k = AvmString::new_utf8(activation.gc(), "m_currentlySelectedPage");
+            if let Ok(tab_val) = win.get(tab_k, &mut activation)
+                && let Ok(tab_str) = tab_val.coerce_to_string(&mut activation)
+                && let Ok(tm_val) = win.get(tab_map_k, &mut activation)
+                && let Some(tm) = tm_val.coerce_to_object(&mut activation).ok().flatten()
+                && let Ok(page_map) = tm.get(tab_str, &mut activation)
+                && matches!(page_map, Avm1Value::Object(_))
+            {
+                let cur_page = win
+                    .get(pages_k, &mut activation)
+                    .ok()
+                    .and_then(|v| v.coerce_to_object(&mut activation).ok().flatten())
+                    .and_then(|o| o.get(tab_str, &mut activation).ok())
+                    .unwrap_or(Avm1Value::Undefined);
+                let add_l = AvmString::new_utf8(activation.gc(), "addEventListener");
+                let rem_l = AvmString::new_utf8(activation.gc(), "removeEventListener");
+                let ev_k = AvmString::new_utf8(activation.gc(), "itemClick");
+                let cb_k = AvmString::new_utf8(activation.gc(), "onCategorySelected");
+                let _ = cat.call_method(
+                    rem_l,
+                    &[
+                        Avm1Value::String(ev_k),
+                        Avm1Value::Object(win),
+                        Avm1Value::String(cb_k),
+                    ],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+                let _ = cat.call_method(
+                    add_l,
+                    &[
+                        Avm1Value::String(ev_k),
+                        Avm1Value::Object(win),
+                        Avm1Value::String(cb_k),
+                    ],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+                let pop_k = AvmString::new_utf8(activation.gc(), "populateCategories");
+                let _ = win.call_method(
+                    pop_k,
+                    &[page_map, cur_page],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
+        }
+    }
+
+    // Enable title-bar dragging via WindowBase's onMouseStartTrack / onMouseEndTrack.
+    let drag_flag_k = AvmString::new_utf8(activation.gc(), "__openhero_drag_enabled");
+    if !win
+        .get(drag_flag_k, &mut activation)
+        .is_ok_and(|v| v.as_bool(activation.swf_version()))
+    {
+        let _ = win.set(drag_flag_k, Avm1Value::Bool(true), &mut activation);
+        let wd_k = AvmString::new_utf8(activation.gc(), "m_windowDragEnabled");
+        let _ = win.set(wd_k, Avm1Value::Bool(true), &mut activation);
+        let da_k = AvmString::new_utf8(activation.gc(), "m_dragAreaMC");
+        if let Ok(da_v) = win.get(da_k, &mut activation)
+            && let Some(da) = da_v.coerce_to_object(&mut activation).ok().flatten()
+            && let Some(delegate_cls) = avm1_object_at_path(&mut activation, "mx.utils.Delegate")
+        {
+            let create_k = AvmString::new_utf8(activation.gc(), "create");
+            let start_k = AvmString::new_utf8(activation.gc(), "onMouseStartTrack");
+            let end_k = AvmString::new_utf8(activation.gc(), "onMouseEndTrack");
+            if let Ok(start_fn) = win.get(start_k, &mut activation)
+                && let Ok(bound_start) = delegate_cls.call_method(
+                    create_k,
+                    &[Avm1Value::Object(win), start_fn],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                )
+            {
+                let press_k = AvmString::new_utf8(activation.gc(), "onPress");
+                let _ = da.set(press_k, bound_start, &mut activation);
+            }
+            if let Ok(end_fn) = win.get(end_k, &mut activation)
+                && let Ok(bound_end) = delegate_cls.call_method(
+                    create_k,
+                    &[Avm1Value::Object(win), end_fn],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                )
+            {
+                let rel_k = AvmString::new_utf8(activation.gc(), "onRelease");
+                let rel_out_k = AvmString::new_utf8(activation.gc(), "onReleaseOutside");
+                let _ = da.set(rel_k, bound_end, &mut activation);
+                let _ = da.set(rel_out_k, bound_end, &mut activation);
+            }
+        }
+    }
+    let tab_key = AvmString::new_utf8(activation.gc(), "m_currentTab");
+    let cur_tab = win
+        .get(tab_key, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_string(&mut activation).ok())
+        .map(|s| s.to_utf8_lossy().into_owned());
+    let mut page_active = false;
+    if cur_tab.as_deref() == Some("OpenHero") {
+        let pages_key = AvmString::new_utf8(activation.gc(), "m_currentlySelectedPage");
+        if let Ok(pages_val) = win.get(pages_key, &mut activation)
+            && let Ok(Some(pages_obj)) = pages_val.coerce_to_object(&mut activation)
+        {
+            let oh_key = AvmString::new_utf8(activation.gc(), "OpenHero");
+            if let Ok(page_val) = pages_obj.get(oh_key, &mut activation)
+                && let Ok(page_str) = page_val.coerce_to_string(&mut activation)
+            {
+                page_active = page_str.to_utf8_lossy() == "Menubar";
+            }
+        }
+    }
+    let mask_key = AvmString::new_utf8(activation.gc(), "m_scrollListMask");
+    let mask_obj = win
+        .get(mask_key, &mut activation)
+        .ok()
+        .and_then(|v| v.coerce_to_object(&mut activation).ok().flatten())
+        .and_then(|o| o.as_display_object());
+    if let Some(parent) = mask_obj.and_then(|d| d.parent()).and_then(|p| p.as_container()) {
+        use crate::display_object::TDisplayObjectContainer as _;
+        if let Some(area) = parent.child_by_name(crate::string::WStr::from_units(b"mc_pageScrollArea"), false) {
+            area.set_visible(activation.context, !page_active);
+        }
+    }
+    let rect = mask_obj.map(|d| {
+            let b = d.world_bounds(crate::display_object::BoundsMode::Engine);
+            let vm = activation.context.stage.view_matrix();
+            let p0 = vm * swf::Point::new(b.x_min, b.y_min);
+            let p1 = vm * swf::Point::new(b.x_max, b.y_max);
+            [
+                p0.x.to_pixels() as f32,
+                p0.y.to_pixels() as f32,
+                p1.x.to_pixels() as f32,
+                p1.y.to_pixels() as f32,
+            ]
+        });
+    PrefsDockState {
+        open,
+        menubar_page_active: page_active,
+        rect,
+    }
+}
+
+pub struct MenubarEntrySpec {
+    pub id: String,
+    pub label: String,
+    pub is_custom: bool,
+    pub const_name: Option<String>,
+}
+
+pub struct MenubarCategorySpec {
+    pub field: String,
+    pub handler: String,
+    pub enabled: bool,
+    pub entries: Vec<MenubarEntrySpec>,
+}
+
+fn menubar_on_change<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    let Some(opt_val) = args.first() else {
+        return Ok(Avm1Value::Undefined);
+    };
+    let Some(opt) = opt_val.coerce_to_object(activation).ok().flatten() else {
+        return Ok(Avm1Value::Undefined);
+    };
+    let get_type = AvmString::new_utf8(activation.gc(), "getOptionType");
+    let opt_type = opt.call_method(get_type, &[], activation, crate::avm1::ExecutionReason::Special)?;
+    let type_str = opt_type
+        .coerce_to_string(activation)
+        .map(|s| s.to_utf8_lossy().into_owned())
+        .unwrap_or_default();
+
+    if type_str.starts_with("openhero_") {
+        if let Some(ext) = avm1_object_at_path(activation, "flash.external.ExternalInterface") {
+            let call_k = AvmString::new_utf8(activation.gc(), "call");
+            let cmd_k = AvmString::new_utf8(activation.gc(), "cmdOpenHeroMenubarSelect");
+            let id_k = AvmString::new_utf8(activation.gc(), &type_str);
+            let _ = ext.call_method(
+                call_k,
+                &[Avm1Value::String(cmd_k), Avm1Value::String(id_k)],
+                activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+        }
+        return Ok(Avm1Value::Undefined);
+    }
+
+    let orig_key = AvmString::new_utf8(activation.gc(), "__openhero_orig_handler");
+    if let Ok(handler_val) = opt.get(orig_key, activation)
+        && let Ok(handler_str) = handler_val.coerce_to_string(activation)
+    {
+        let handler_name = handler_str.to_utf8_lossy().into_owned();
+        if !handler_name.is_empty()
+            && let Some(menubar_cls) = avm1_object_at_path(activation, "as.Menubar")
+        {
+            let get_mb = AvmString::new_utf8(activation.gc(), "getMenubar");
+            if let Ok(mb_val) = menubar_cls.call_method(
+                get_mb,
+                &[],
+                activation,
+                crate::avm1::ExecutionReason::Special,
+            ) && let Ok(Some(mb)) = mb_val.coerce_to_object(activation)
+            {
+                let h_key = AvmString::new_utf8(activation.gc(), &handler_name);
+                let _ = mb.call_method(
+                    h_key,
+                    &[*opt_val],
+                    activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
+        }
+    }
+    Ok(Avm1Value::Undefined)
+}
+
+/// Applies `categories` to `as.Menubar`: hides/shows each pulldown icon,
+/// rebuilds each dropdown's `m_pulldownOptions`, and re-runs `doLayout()`.
+pub fn apply_avm1_menubar(
+    context: &mut UpdateContext<'_>,
+    categories: &[MenubarCategorySpec],
+) -> bool {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return false;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[ApplyMenubar]"),
+        base_clip,
+    );
+    let Some(menubar_cls) = avm1_object_at_path(&mut activation, "as.Menubar") else {
+        return false;
+    };
+    let get_mb = AvmString::new_utf8(activation.gc(), "getMenubar");
+    let Ok(mb_val) = menubar_cls.call_method(
+        get_mb,
+        &[],
+        &mut activation,
+        crate::avm1::ExecutionReason::Special,
+    ) else {
+        return false;
+    };
+    let Some(mb) = mb_val.coerce_to_object(&mut activation).ok().flatten() else {
+        return false;
+    };
+    let loaded_key = AvmString::new_utf8(activation.gc(), "m_loaded");
+    if !mb
+        .get(loaded_key, &mut activation)
+        .is_ok_and(|v| v.as_bool(activation.swf_version()))
+    {
+        return false;
+    }
+
+    // Snapshot original vanilla MenuBarPulldownOption objects once per Menubar instance.
+    let snap_key = AvmString::new_utf8(activation.gc(), "__openhero_orig_options");
+    let snap_obj = match mb.get(snap_key, &mut activation) {
+        Ok(Avm1Value::Object(o)) => o,
+        _ => {
+            let obj_proto = activation.prototypes().object;
+            let obj = Avm1Object::new(&activation.strings(), Some(obj_proto));
+            let _ = mb.set(snap_key, Avm1Value::Object(obj), &mut activation);
+            let opts_key = AvmString::new_utf8(activation.gc(), "m_pulldownOptions");
+            let get_type = AvmString::new_utf8(activation.gc(), "getOptionType");
+            let orig_h_key = AvmString::new_utf8(activation.gc(), "__openhero_orig_handler");
+            for cat in categories {
+                let f_key = AvmString::new_utf8(activation.gc(), &cat.field);
+                let Ok(pd_val) = mb.get(f_key, &mut activation) else {
+                    continue;
+                };
+                let Some(pd) = pd_val.coerce_to_object(&mut activation).ok().flatten() else {
+                    continue;
+                };
+                let Ok(arr_val) = pd.get(opts_key, &mut activation) else {
+                    continue;
+                };
+                let Some(arr) = arr_val.coerce_to_object(&mut activation).ok().flatten() else {
+                    continue;
+                };
+                let len = arr.length(&mut activation).unwrap_or(0);
+                for idx in 0..len {
+                    let elem = arr.get_element(&mut activation, idx);
+                    if let Ok(Some(opt)) = elem.coerce_to_object(&mut activation)
+                        && let Ok(t_val) = opt.call_method(
+                            get_type,
+                            &[],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        )
+                        && let Ok(t_str) = t_val.coerce_to_string(&mut activation)
+                    {
+                        let h_str = AvmString::new_utf8(activation.gc(), &cat.handler);
+                        let _ = opt.set(orig_h_key, Avm1Value::String(h_str), &mut activation);
+                        let _ = obj.set(t_str, elem, &mut activation);
+                    }
+                }
+            }
+            obj
+        }
+    };
+
+    let consts = avm1_object_at_path(&mut activation, "as.UI.Window.MenuBar.MenuBarConstants");
+    let opt_cls =
+        avm1_object_at_path(&mut activation, "as.UI.Window.MenuBar.MenuBarPulldownOption");
+    let style_menu = avm1_object_at_path(
+        &mut activation,
+        "as.UI.Component.PullDown.PulldownOption",
+    )
+    .and_then(|o| {
+        let k = AvmString::new_utf8(activation.gc(), "STYLE_MENU");
+        o.get(k, &mut activation).ok()
+    })
+    .unwrap_or(Avm1Value::Number(0.0));
+
+    let fn_key = AvmString::new_utf8(activation.gc(), "Function");
+    let fn_proto = activation.resolve_prototype([fn_key]);
+    let on_change_fn = crate::avm1::FunctionObject::native(menubar_on_change)
+        .build(activation.strings(), fn_proto, None);
+
+    let mut active_pds: Vec<Avm1Value<'_>> = Vec::new();
+    let cleanup_k = AvmString::new_utf8(activation.gc(), "cleanupPulldownOptions");
+    let set_vis_k = AvmString::new_utf8(activation.gc(), "setVisible");
+    let on_change_k = AvmString::new_utf8(activation.gc(), "onChange");
+    let opts_k = AvmString::new_utf8(activation.gc(), "m_pulldownOptions");
+    let setup_k = AvmString::new_utf8(activation.gc(), "setupPulldownOptions");
+
+    for cat in categories {
+        let f_key = AvmString::new_utf8(activation.gc(), &cat.field);
+        let Ok(pd_val) = mb.get(f_key, &mut activation) else {
+            continue;
+        };
+        let Some(pd) = pd_val.coerce_to_object(&mut activation).ok().flatten() else {
+            continue;
+        };
+        let _ = pd.call_method(
+            cleanup_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+        let _ = pd.call_method(
+            set_vis_k,
+            &[Avm1Value::Bool(cat.enabled)],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+        let _ = pd.set(on_change_k, Avm1Value::Object(on_change_fn), &mut activation);
+
+        if !cat.enabled {
+            continue;
+        }
+        active_pds.push(pd_val);
+
+        let mut opt_vals: Vec<Avm1Value<'_>> = Vec::new();
+        for entry in &cat.entries {
+            if !entry.is_custom {
+                if let (Some(cn), Some(c_obj)) = (&entry.const_name, consts) {
+                    let c_key = AvmString::new_utf8(activation.gc(), cn);
+                    if let Ok(t_val) = c_obj.get(c_key, &mut activation)
+                        && let Ok(t_str) = t_val.coerce_to_string(&mut activation)
+                        && let Ok(found) = snap_obj.get(t_str, &mut activation)
+                        && matches!(found, Avm1Value::Object(_))
+                    {
+                        opt_vals.push(found);
+                    }
+                }
+            } else if let Some(cls) = opt_cls {
+                let frame_k = AvmString::new_utf8(activation.gc(), "options");
+                let label_k = AvmString::new_utf8(activation.gc(), &entry.label);
+                let id_k = AvmString::new_utf8(activation.gc(), &entry.id);
+                let tip_k = AvmString::new_utf8(activation.gc(), "");
+                if let Ok(new_opt) = cls.construct(
+                    &mut activation,
+                    &[
+                        Avm1Value::String(frame_k),
+                        Avm1Value::String(label_k),
+                        Avm1Value::String(id_k),
+                        style_menu,
+                        Avm1Value::String(tip_k),
+                    ],
+                ) {
+                    opt_vals.push(new_opt);
+                }
+            }
+        }
+        let new_opts_arr = Avm1ArrayBuilder::new(&mut activation).with(opt_vals);
+        let _ = pd.set(opts_k, Avm1Value::Object(new_opts_arr.into()), &mut activation);
+        let _ = pd.call_method(
+            setup_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+    }
+
+    let pds_arr = Avm1ArrayBuilder::new(&mut activation).with(active_pds);
+    let pds_k = AvmString::new_utf8(activation.gc(), "m_pulldowns");
+    let _ = mb.set(pds_k, Avm1Value::Object(pds_arr.into()), &mut activation);
+    let layout_k = AvmString::new_utf8(activation.gc(), "doLayout");
+    let _ = mb.call_method(
+        layout_k,
+        &[],
+        &mut activation,
+        crate::avm1::ExecutionReason::Special,
+    );
+    true
+}
+
 /// Read `name` on the object at `path`. A movie clip reference comes back as
 /// its target path, which is how AVM1 finds the clip again.
 pub fn get_avm1_path(context: &mut UpdateContext<'_>, path: &str, name: &str) -> Option<String> {

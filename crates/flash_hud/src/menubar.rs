@@ -1,0 +1,277 @@
+//! Configurable top menubar layout and custom OpenHero menu items.
+
+/// One of the six top-level pulldown icons in SWTOR's `as.Menubar`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MenubarCategory {
+    Character = 0,
+    Content = 1,
+    Exploration = 2,
+    Social = 3,
+    Options = 4,
+    Cartel = 5,
+}
+
+impl MenubarCategory {
+    pub const ALL: [Self; 6] = [
+        Self::Character,
+        Self::Content,
+        Self::Exploration,
+        Self::Social,
+        Self::Options,
+        Self::Cartel,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Character => "character",
+            Self::Content => "content",
+            Self::Exploration => "exploration",
+            Self::Social => "social",
+            Self::Options => "options",
+            Self::Cartel => "cartel",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.key() == key)
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Character => "Character",
+            Self::Content => "Content",
+            Self::Exploration => "Exploration",
+            Self::Social => "Social",
+            Self::Options => "Options",
+            Self::Cartel => "Cartel Market",
+        }
+    }
+
+    /// Field name on `as.Menubar` for this category's `MenuBarPulldown`.
+    pub fn as2_field(self) -> &'static str {
+        match self {
+            Self::Character => "m_pulldownCharacter",
+            Self::Content => "m_pulldownContent",
+            Self::Exploration => "m_pulldownExploration",
+            Self::Social => "m_pulldownSocial",
+            Self::Options => "m_pulldownOptions",
+            Self::Cartel => "m_pulldownCartel",
+        }
+    }
+
+    /// Original `onChange` handler method name on `as.Menubar`.
+    pub fn as2_select_handler(self) -> &'static str {
+        match self {
+            Self::Character => "onCharacterPulldownSelect",
+            Self::Content => "onContentPulldownSelect",
+            Self::Exploration => "onExplorationPulldownSelect",
+            Self::Social => "onSocialPulldownSelect",
+            Self::Options => "onOptionsPulldownSelect",
+            Self::Cartel => "onCartelPulldownSelect",
+        }
+    }
+}
+
+/// A built-in SWTOR menubar entry or a custom OpenHero menubar entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuItemDef {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub default_category: MenubarCategory,
+    pub is_custom: bool,
+    /// Constant name on `as.UI.Window.MenuBar.MenuBarConstants` for built-in items.
+    pub const_name: Option<&'static str>,
+}
+
+const fn builtin(
+    id: &'static str,
+    label: &'static str,
+    default_category: MenubarCategory,
+    const_name: &'static str,
+) -> MenuItemDef {
+    MenuItemDef {
+        id,
+        label,
+        default_category,
+        is_custom: false,
+        const_name: Some(const_name),
+    }
+}
+
+const fn custom(
+    id: &'static str,
+    label: &'static str,
+    default_category: MenubarCategory,
+) -> MenuItemDef {
+    MenuItemDef {
+        id,
+        label,
+        default_category,
+        is_custom: true,
+        const_name: None,
+    }
+}
+
+/// Every known menubar entry (SWTOR built-ins plus custom OpenHero items).
+pub const ALL_MENU_ITEMS: &[MenuItemDef] = &[
+    // Character
+    builtin("character_sheet", "Character Sheet", MenubarCategory::Character, "CONST_PULLDOWN_ENTRY_CHARACTERSHEET"),
+    builtin("inventory", "Inventory", MenubarCategory::Character, "CONST_PULLDOWN_ENTRY_INVENTORY"),
+    builtin("abilities", "Abilities", MenubarCategory::Character, "CONST_PULLDOWN_ENTRY_ABILITIES"),
+    builtin("disciplines", "Disciplines", MenubarCategory::Character, "CONST_PULLDOWN_ENTRY_DISCIPLINES"),
+    builtin("legacy", "Legacy", MenubarCategory::Character, "CONST_PULLDOWN_ENTRY_LEGACY"),
+    builtin("rewards", "Rewards", MenubarCategory::Character, "CONST_PULLDOWN_ENTRY_REWARDS"),
+    // Content
+    builtin("activities", "Activities", MenubarCategory::Content, "CONST_PULLDOWN_ENTRY_ACTIVITIES"),
+    builtin("chapters", "Chapters", MenubarCategory::Content, "CONST_PULLDOWN_ENTRY_CHAPTERS"),
+    builtin("mission_log", "Mission Log", MenubarCategory::Content, "CONST_PULLDOWN_ENTRY_MISSIONLOG"),
+    builtin("alliance", "Alliance", MenubarCategory::Content, "CONST_PULLDOWN_ENTRY_ALLIANCE"),
+    builtin("strongholds", "Strongholds", MenubarCategory::Content, "CONST_PULLDOWN_ENTRY_STRONGHOLDS"),
+    builtin("crew_skills", "Crew Skills", MenubarCategory::Content, "CONST_PULLDOWN_ENTRY_CREWSKILLS"),
+    // Exploration
+    builtin("galaxy_map", "Galaxy Map", MenubarCategory::Exploration, "CONST_PULLDOWN_ENTRY_GALAXYMAP"),
+    builtin("ship", "Ship", MenubarCategory::Exploration, "CONST_PULLDOWN_ENTRY_SHIP"),
+    builtin("hangar", "Hangar", MenubarCategory::Exploration, "CONST_PULLDOWN_ENTRY_HANGAR"),
+    builtin("world_map", "World Map", MenubarCategory::Exploration, "CONST_PULLDOWN_ENTRY_WORLDMAP"),
+    builtin("codex", "Codex", MenubarCategory::Exploration, "CONST_PULLDOWN_ENTRY_CODEX"),
+    // Social
+    builtin("social", "Social", MenubarCategory::Social, "CONST_PULLDOWN_ENTRY_SOCIAL"),
+    builtin("friends", "Friends", MenubarCategory::Social, "CONST_PULLDOWN_ENTRY_FRIENDS"),
+    builtin("guild", "Guild", MenubarCategory::Social, "CONST_PULLDOWN_ENTRY_GUILD"),
+    builtin("emotes", "Emotes", MenubarCategory::Social, "CONST_PULLDOWN_ENTRY_EMOTES"),
+    // Options
+    builtin("preferences", "Preferences", MenubarCategory::Options, "CONST_PULLDOWN_ENTRY_PREFERENCES"),
+    builtin("customer_service", "Customer Service", MenubarCategory::Options, "CONST_PULLDOWN_ENTRY_CUSTOMERSERVICE"),
+    builtin("tutorials", "Tutorials", MenubarCategory::Options, "CONST_PULLDOWN_ENTRY_TUTORIALS"),
+    builtin("interface_editor", "Interface Editor", MenubarCategory::Options, "CONST_PULLDOWN_ENTRY_INTERFACE_EDITOR"),
+    builtin("logout", "Log Out", MenubarCategory::Options, "CONST_PULLDOWN_ENTRY_LOGOUT"),
+    // Cartel
+    builtin("cartel_market", "Cartel Market", MenubarCategory::Cartel, "CONST_PULLDOWN_ENTRY_CARTELMARKET"),
+    builtin("collections", "Collections", MenubarCategory::Cartel, "CONST_PULLDOWN_ENTRY_COLLECTIONS"),
+    builtin("pack_explorer", "Pack Explorer", MenubarCategory::Cartel, "CONST_PULLDOWN_ENTRY_PACKEXPLORER"),
+    // Custom OpenHero items
+    custom("openhero_creator", "Character Creator", MenubarCategory::Character),
+    custom("openhero_spawner", "Spawn an Enemy", MenubarCategory::Content),
+    custom("openhero_remove_enemies", "Remove All Enemies", MenubarCategory::Content),
+    custom("openhero_test_area", "Bounty Hunter Ship", MenubarCategory::Exploration),
+];
+
+pub fn find_item(id: &str) -> Option<&'static MenuItemDef> {
+    ALL_MENU_ITEMS.iter().find(|item| item.id == id)
+}
+
+/// Which top-bar icons are shown and which items live in each dropdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenubarConfig {
+    pub enabled: [bool; 6],
+    pub items: [Vec<String>; 6],
+}
+
+impl Default for MenubarConfig {
+    fn default() -> Self {
+        let mut items: [Vec<String>; 6] = Default::default();
+        for def in ALL_MENU_ITEMS {
+            items[def.default_category as usize].push(def.id.to_string());
+        }
+        Self {
+            enabled: [true; 6],
+            items,
+        }
+    }
+}
+
+impl MenubarConfig {
+    /// Items that are not currently placed in any category's dropdown.
+    pub fn unplaced_items(&self) -> Vec<&'static MenuItemDef> {
+        ALL_MENU_ITEMS
+            .iter()
+            .filter(|def| !self.items.iter().any(|list| list.iter().any(|id| id == def.id)))
+            .collect()
+    }
+
+    /// Move `item_id` to `target` category (at `index`, or at the end if `None`).
+    pub fn move_item(&mut self, item_id: &str, target: MenubarCategory, index: Option<usize>) {
+        if find_item(item_id).is_none() {
+            return;
+        }
+        for list in &mut self.items {
+            list.retain(|id| id != item_id);
+        }
+        let dest = &mut self.items[target as usize];
+        let pos = index.unwrap_or(dest.len()).min(dest.len());
+        dest.insert(pos, item_id.to_string());
+    }
+
+    /// Remove `item_id` from all dropdowns (hides it without deleting its definition).
+    pub fn hide_item(&mut self, item_id: &str) {
+        for list in &mut self.items {
+            list.retain(|id| id != item_id);
+        }
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        for cat in MenubarCategory::ALL {
+            let i = cat as usize;
+            out.push_str(&format!(
+                "category {} {}\n",
+                cat.key(),
+                u8::from(self.enabled[i])
+            ));
+            for id in &self.items[i] {
+                out.push_str(&format!("item {} {id}\n", cat.key()));
+            }
+        }
+        out
+    }
+
+    pub fn from_text(text: &str) -> Self {
+        let mut out = Self {
+            enabled: [true; 6],
+            items: Default::default(),
+        };
+        let mut saw_any = false;
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            match (words.next(), words.next(), words.next()) {
+                (Some("category"), Some(key), Some(val)) => {
+                    if let Some(cat) = MenubarCategory::from_key(key) {
+                        out.enabled[cat as usize] = val == "1" || val == "true";
+                        saw_any = true;
+                    }
+                }
+                (Some("item"), Some(key), Some(id)) => {
+                    if let Some(cat) = MenubarCategory::from_key(key)
+                        && find_item(id).is_some()
+                    {
+                        out.move_item(id, cat, None);
+                        saw_any = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !saw_any {
+            return Self::default();
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_config() {
+        let mut cfg = MenubarConfig::default();
+        cfg.enabled[MenubarCategory::Cartel as usize] = false;
+        cfg.move_item("collections", MenubarCategory::Character, Some(0));
+        cfg.hide_item("pack_explorer");
+        let parsed = MenubarConfig::from_text(&cfg.to_text());
+        assert_eq!(cfg, parsed);
+        assert!(!parsed.enabled[MenubarCategory::Cartel as usize]);
+        assert_eq!(parsed.items[MenubarCategory::Character as usize][0], "collections");
+        assert!(parsed.unplaced_items().iter().any(|d| d.id == "pack_explorer"));
+    }
+}

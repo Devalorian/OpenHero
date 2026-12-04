@@ -19,9 +19,11 @@
 
 pub mod convert;
 pub mod game;
+pub mod menubar;
 pub mod thread;
 pub mod ttf;
 
+pub use ruffle_core::external::{PrefsDockState, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -45,7 +47,6 @@ use ruffle_render_wgpu::target::TextureTarget;
 use ruffle_render_wgpu::wgpu;
 
 pub use game::{FONT_LIBRARY, GameData, OptionValue, ProfileOption};
-pub use ruffle_core::external::Value;
 pub use thread::{Frame, HudThread, Status};
 
 /// Read SWTOR's shared font library from `install` and encode the named face
@@ -515,6 +516,18 @@ fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -> Value {
         opts.char_upscale,
     );
 
+    // Menubar page (docked Bevy drag-and-drop panel covers this area)
+    push_bool(
+        &mut out,
+        &mut count,
+        "Menubar",
+        "openhero_menubar_placeholder",
+        "Menubar Customizer",
+        "Customize top menubar icons and dropdown items.",
+        false,
+        false,
+    );
+
     out[0] = Value::Number(count as f64);
     Value::List(out)
 }
@@ -576,6 +589,7 @@ pub const FORWARDED: &[&str] = &[
     "cmdSetOptionValue",
     "cmdOptionPreChangeCallback",
     "OnCancelChangeOptionValues",
+    "cmdOpenHeroMenubarSelect",
     "cmdPlaySound",
 ];
 
@@ -892,6 +906,47 @@ impl FlashHud {
         self.bridge.borrow_mut().options = options;
     }
 
+    /// Read `PreferencesWindow` tab/page and `mc_scrollListMask` bounds.
+    pub fn prefs_dock_state(&mut self) -> PrefsDockState {
+        let Ok(mut player) = self.player.lock() else {
+            return PrefsDockState::default();
+        };
+        player.mutate_with_update_context(ruffle_core::external::prefs_dock_state)
+    }
+
+    /// Apply `config` to `as.Menubar` (hiding disabled icons and rebuilding
+    /// dropdown entries). Returns `false` if `as.Menubar` is not loaded yet.
+    pub fn apply_menubar(&mut self, config: &menubar::MenubarConfig) -> bool {
+        let specs: Vec<ruffle_core::external::MenubarCategorySpec> = menubar::MenubarCategory::ALL
+            .iter()
+            .map(|cat| {
+                let i = *cat as usize;
+                let entries = config.items[i]
+                    .iter()
+                    .filter_map(|id| menubar::find_item(id))
+                    .map(|def| ruffle_core::external::MenubarEntrySpec {
+                        id: def.id.to_string(),
+                        label: def.label.to_string(),
+                        is_custom: def.is_custom,
+                        const_name: def.const_name.map(str::to_string),
+                    })
+                    .collect();
+                ruffle_core::external::MenubarCategorySpec {
+                    field: cat.as2_field().to_string(),
+                    handler: cat.as2_select_handler().to_string(),
+                    enabled: config.enabled[i],
+                    entries,
+                }
+            })
+            .collect();
+        let Ok(mut player) = self.player.lock() else {
+            return false;
+        };
+        player.mutate_with_update_context(|ctx| {
+            ruffle_core::external::apply_avm1_menubar(ctx, &specs)
+        })
+    }
+
     fn apply_profile_options(&mut self, options: Vec<game::ProfileOption>) {
         for option in options {
             let value = match option.value {
@@ -1170,6 +1225,9 @@ mod tests {
         for _ in 0..15 {
             hud.tick(dt);
         }
+        let dock = hud.prefs_dock_state();
+        println!("DOCK: {dock:?}");
+        hud.tick(dt);
         let mut targets: Vec<(String, f64, f64)> = Vec::new();
         {
             let mut p = hud.player.lock().unwrap();
@@ -1263,6 +1321,9 @@ mod tests {
                                     b.x_max.to_pixels(),
                                     b.y_max.to_pixels()
                                 );
+                                if name == "mc_categories" {
+                                    dump(ctx, ch, 0, "CAT", &mut targets);
+                                }
                                 if name == "mc_applyButton" || name == "mc_okButton" {
                                     post_targets.push((
                                         format!("PARENT.{name}"),

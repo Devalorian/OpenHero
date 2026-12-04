@@ -31,6 +31,7 @@ enum Command {
     Profile(Option<String>),
     Scale(f64),
     Options(crate::OpenHeroOptions),
+    Menubar(crate::menubar::MenubarConfig),
     Resize(u32, u32),
     Stop,
 }
@@ -40,6 +41,7 @@ pub struct HudThread {
     commands: Sender<Command>,
     latest: Arc<Mutex<Option<Frame>>>,
     status: Arc<Mutex<Status>>,
+    prefs_dock: Arc<Mutex<crate::PrefsDockState>>,
     /// Commands the HUD sent for the host, oldest first.
     outbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -57,7 +59,7 @@ pub struct Status {
 
 /// The longest wait between two drawn frames when nothing asks for more:
 /// about 30 frames a second.
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 impl HudThread {
     /// Start the HUD. `open` runs on the new thread and opens the install
@@ -70,14 +72,20 @@ impl HudThread {
         let (commands, receiver) = channel();
         let latest = Arc::new(Mutex::new(None));
         let status = Arc::new(Mutex::new(Status::default()));
+        let prefs_dock = Arc::new(Mutex::new(crate::PrefsDockState::default()));
         let outbox = Arc::new(Mutex::new(Vec::new()));
-        let (slot, report, mail) = (latest.clone(), status.clone(), outbox.clone());
+        let (slot, report, dock_slot, mail) = (
+            latest.clone(),
+            status.clone(),
+            prefs_dock.clone(),
+            outbox.clone(),
+        );
         let handle = std::thread::Builder::new()
             .name("flash hud".into())
             .spawn(move || {
                 let hud = open().and_then(|install| FlashHud::new(install, width, height));
                 match hud {
-                    Ok(hud) => run(hud, receiver, slot, report, mail),
+                    Ok(hud) => run(hud, receiver, slot, report, dock_slot, mail),
                     Err(error) => {
                         eprintln!("flash hud: {error}");
                         if let Ok(mut s) = report.lock() {
@@ -91,6 +99,7 @@ impl HudThread {
             commands,
             latest,
             status,
+            prefs_dock,
             outbox,
             handle,
         }
@@ -146,6 +155,16 @@ impl HudThread {
         let _ = self.commands.send(Command::Options(options));
     }
 
+    /// Apply `config` to `as.Menubar`.
+    pub fn set_menubar(&self, config: crate::menubar::MenubarConfig) {
+        let _ = self.commands.send(Command::Menubar(config));
+    }
+
+    /// Latest `PreferencesWindow` dock state (`OpenHero -> Menubar` page + rect).
+    pub fn prefs_dock(&self) -> crate::PrefsDockState {
+        self.prefs_dock.lock().map(|d| *d).unwrap_or_default()
+    }
+
     /// The commands the HUD sent for the host since the last call, oldest
     /// first, such as `cmdAbilityActivate` when a slot is clicked.
     pub fn take_commands(&self) -> Vec<(String, Vec<Value>)> {
@@ -184,6 +203,7 @@ fn run(
     commands: Receiver<Command>,
     latest: Arc<Mutex<Option<Frame>>>,
     status: Arc<Mutex<Status>>,
+    prefs_dock: Arc<Mutex<crate::PrefsDockState>>,
     outbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
 ) {
     let mut last_tick = Instant::now();
@@ -192,6 +212,7 @@ fn run(
     let (mut tick_total, mut render_total, mut ticks, mut renders) =
         (Duration::ZERO, Duration::ZERO, 0u32, 0u32);
     let mut window_start = Instant::now();
+    let mut pending_menubar: Option<crate::menubar::MenubarConfig> = None;
     loop {
         loop {
             match commands.try_recv() {
@@ -209,6 +230,13 @@ fn run(
                 }
                 Ok(Command::Scale(scale)) => hud.set_global_scale(scale),
                 Ok(Command::Options(opts)) => hud.set_options(opts),
+                Ok(Command::Menubar(cfg)) => {
+                    if !hud.apply_menubar(&cfg) {
+                        pending_menubar = Some(cfg);
+                    } else {
+                        pending_menubar = None;
+                    }
+                }
                 Ok(Command::Resize(w, h)) => hud.resize(w, h),
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => break,
@@ -220,6 +248,17 @@ fn run(
         let dt = (now - last_tick).min(Duration::from_millis(250));
         last_tick = now;
         hud.tick(dt);
+        if hud.stage() == Stage::Ready {
+            if let Some(cfg) = pending_menubar.take()
+                && !hud.apply_menubar(&cfg)
+            {
+                pending_menubar = Some(cfg);
+            }
+            let dock = hud.prefs_dock_state();
+            if let Ok(mut d) = prefs_dock.lock() {
+                *d = dock;
+            }
+        }
         let sent = hud.take_commands();
         if !sent.is_empty()
             && let Ok(mut o) = outbox.lock()

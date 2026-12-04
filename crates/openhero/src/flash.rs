@@ -10,6 +10,9 @@
 //! over each other. Conversations, menus and the area picker stay the
 //! viewer's own.
 
+#[path = "menubar_ui.rs"]
+mod menubar_ui;
+
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -147,6 +150,8 @@ struct Overlay {
     held: bool,
     /// Whether SWTOR's `PreferencesWindow` is currently open (toggled by F10).
     prefs_open: bool,
+    /// Last `PrefsDockState::open` observed from `HudThread`.
+    dock_open: bool,
     /// Last OpenHero options snapshot pushed to `HudThread`.
     last_options: Option<flash_hud::OpenHeroOptions>,
 }
@@ -223,6 +228,7 @@ impl Plugin for FlashHudPlugin {
             return;
         }
         app.init_resource::<Feed>()
+            .init_resource::<menubar_ui::MenubarState>()
             .add_systems(Startup, start)
             .add_systems(
                 PreUpdate,
@@ -232,7 +238,7 @@ impl Plugin for FlashHudPlugin {
             )
             .add_systems(
                 Update,
-                (resize, send, show, hide_own_combat_panels, step_aside)
+                (resize, send, show, menubar_dock, hide_own_combat_panels, step_aside)
                     .chain()
                     .in_set(FlashSet),
             );
@@ -304,6 +310,10 @@ fn start(
         size.0,
         size.1,
     );
+    let saved_scale = game.menu.hud_scale_value();
+    if (saved_scale - 1.0).abs() > 0.001 {
+        thread.set_scale(f64::from(saved_scale));
+    }
     let image = images.add(blank(1, 1));
     commands.spawn((
         Node {
@@ -324,6 +334,7 @@ fn start(
         .map(|root| flash_hud::game::discover_profiles(&root))
         .unwrap_or_default();
     commands.insert_resource(SavedProfiles(saved.0));
+    menubar_ui::setup_dock(&mut commands);
     commands.insert_resource(Overlay {
         thread,
         image,
@@ -335,6 +346,7 @@ fn start(
         cursor: None,
         held: false,
         prefs_open: false,
+        dock_open: false,
         last_options: None,
     });
 }
@@ -376,6 +388,15 @@ fn pointer(
             "onChangedPreferencesWindowEnabled",
             vec![Value::Bool(overlay.prefs_open)],
         );
+    } else {
+        let dock_open = overlay.thread.prefs_dock().open;
+        if dock_open != overlay.dock_open {
+            overlay.dock_open = dock_open;
+            if dock_open != game.flash_prefs_open {
+                game.flash_prefs_open = dock_open;
+                overlay.prefs_open = dock_open;
+            }
+        }
     }
     let o = &mut *overlay;
     // Slot clicks and preference changes the HUD sent back.
@@ -424,6 +445,7 @@ fn pointer(
                         if let Ok(s) = val.parse::<f64>() {
                             game.menu.hud_scale = s as f32;
                             o.thread.set_scale(s);
+                            crate::save_hud_scale(game.menu.hud_scale);
                         }
                     }
                     "openhero_god_mode" => {
@@ -578,6 +600,27 @@ fn pointer(
                 o.prefs_open = false;
                 game.flash_prefs_open = false;
             }
+            ("cmdOpenHeroMenubarSelect", _) => {
+                let id = match args.first() {
+                    Some(Value::String(s)) => s.as_str(),
+                    _ => "",
+                };
+                match id {
+                    "openhero_creator" => {
+                        commands.insert_resource(crate::creator::CreatorRequest);
+                    }
+                    "openhero_spawner" => {
+                        commands.insert_resource(crate::spawner::OpenRequest);
+                    }
+                    "openhero_remove_enemies" => {
+                        commands.insert_resource(crate::spawner::RemoveRequest);
+                    }
+                    "openhero_test_area" => {
+                        commands.insert_resource(crate::TestAreaRequest);
+                    }
+                    _ => {}
+                }
+            }
             ("cmdPlaySound", _) => {
                 if let Some(Value::String(sound)) = args.first()
                     && o.prefs_open
@@ -606,6 +649,19 @@ fn pointer(
         game.hud_pointer = false;
         return;
     };
+    let dock = o.thread.prefs_dock();
+    let in_dock = dock.open
+        && dock.menubar_page_active
+        && dock.rect.is_some_and(|[x0, y0, x1, y1]| {
+            x >= f64::from(x0) && x <= f64::from(x1) && y >= f64::from(y0) && y <= f64::from(y1)
+        });
+    if in_dock && !o.held {
+        if o.cursor.take().is_some() {
+            o.thread.mouse(flash_hud::Mouse::Leave);
+        }
+        game.hud_pointer = true;
+        return;
+    }
     if o.cursor != Some((x, y)) {
         o.thread.mouse(flash_hud::Mouse::Move { x, y });
         o.cursor = Some((x, y));
@@ -964,6 +1020,59 @@ fn hide_own_combat_panels(overlay: Res<Overlay>, mut parts: Query<(&hud::Part, &
         if part.0 == hud::Kind::Combat {
             *v = Visibility::Hidden;
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn menubar_dock(
+    commands: Commands,
+    overlay: Res<Overlay>,
+    mut state: ResMut<menubar_ui::MenubarState>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    dock_q: Query<(Entity, &mut Node, &mut Visibility), With<menubar_ui::MenubarDockRoot>>,
+    ghost_q: Query<
+        (Entity, &mut Node, &mut Visibility),
+        (
+            With<menubar_ui::MenubarDragGhost>,
+            Without<menubar_ui::MenubarDockRoot>,
+        ),
+    >,
+    toggles: Query<(&Interaction, &menubar_ui::CategoryToggle), Changed<Interaction>>,
+    hide_btns: Query<(&Interaction, &menubar_ui::ItemHideBtn), Changed<Interaction>>,
+    resets: Query<&Interaction, (With<menubar_ui::ResetBtn>, Changed<Interaction>)>,
+    rows: Query<(&Interaction, &menubar_ui::ItemRow)>,
+    cols: Query<(&Interaction, &menubar_ui::CategoryColumn)>,
+    ui_scale: Res<UiScale>,
+    font: Option<Res<GameUiFont>>,
+) {
+    if overlay.shown && !state.applied_once {
+        state.applied_once = true;
+        overlay.thread.set_menubar(state.config.clone());
+    }
+    let dock = overlay.thread.prefs_dock();
+    let active = overlay.shown && dock.open && dock.menubar_page_active;
+    menubar_ui::update_dock(
+        commands,
+        &mut *state,
+        mouse,
+        windows,
+        dock_q,
+        ghost_q,
+        toggles,
+        hide_btns,
+        resets,
+        rows,
+        cols,
+        ui_scale.0,
+        font,
+        dock.rect,
+        active,
+        overlay.size,
+    );
+    if state.dirty {
+        state.dirty = false;
+        overlay.thread.set_menubar(state.config.clone());
     }
 }
 
