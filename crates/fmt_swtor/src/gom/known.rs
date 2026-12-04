@@ -1541,6 +1541,19 @@ pub const DIS_DISCIPLINE_PACKAGE_IDS: u64 = 0x4000_004f_86c3_668e;
 pub const DIS_DISCIPLINE_IS_RANGED: u64 = 0x4000_0044_f527_8d32;
 pub const DIS_DISCIPLINE_USES_TECH: u64 = 0x4000_03d2_4eef_77c0;
 
+// --- World / area map container fields ---------------------------------
+
+pub const MAP_DATA_CONTAINER_AREA_ID: u64 = 0x4000_0008_a797_3662;
+
+/// Extracts the 64-bit area id (`mapDataContainerAreaID`) from a `world.*`
+/// GOM object's fields.
+pub fn area_id_from_world_fields(f: &Fields) -> Option<u64> {
+    f.fields
+        .iter()
+        .find(|field| field.id == MAP_DATA_CONTAINER_AREA_ID)
+        .and_then(|field| ref_id(&field.value))
+}
+
 /// Fields decoded from a `class.*` GOM object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClassRecord {
