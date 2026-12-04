@@ -584,6 +584,11 @@ struct Bridge {
     options: OpenHeroOptions,
     colours: Option<Vec<String>>,
     in_conversation: bool,
+    /// Pending GUI profile options edited via SWTOR's Interface Editor:
+    /// `(bucket, option) -> serialized value`.
+    profile_edits: std::collections::BTreeMap<(String, String), String>,
+    /// Profile name requested by `_root.loadGUIProfile(name)` to replay.
+    pending_profile_load: Option<String>,
     to_load: Option<u32>,
     loaded: u32,
     /// How often the HUD has made each call, by name, for checks.
@@ -825,6 +830,75 @@ impl Bridge {
             | "getsItemIsBuyBack"
             | "getsItemIsReputation"
             | "getsItemCanPreview" => Value::Bool(false),
+            "openhero_enumerateProfiles" => {
+                let mut names: Vec<String> = vec!["default".to_string()];
+                if let Ok(entries) = std::fs::read_dir(user_profiles_dir()) {
+                    for e in entries.flatten() {
+                        let p = e.path();
+                        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml"))
+                            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                            && !names.iter().any(|n| n.eq_ignore_ascii_case(stem))
+                        {
+                            names.push(stem.to_string());
+                        }
+                    }
+                }
+                Value::List(names.into_iter().map(Value::String).collect())
+            }
+            "openhero_profileExist" => {
+                let exists = match args.first() {
+                    Some(Value::String(name)) => {
+                        name.eq_ignore_ascii_case("default")
+                            || user_profiles_dir().join(format!("{name}.xml")).exists()
+                    }
+                    _ => false,
+                };
+                Value::Bool(exists)
+            }
+            "openhero_setGUIOption" => {
+                if let (Some(Value::String(bucket)), Some(Value::String(opt)), Some(val)) =
+                    (args.first(), args.get(1), args.get(2))
+                {
+                    let s = match val {
+                        Value::Bool(b) => if *b { "true".into() } else { "false".into() },
+                        Value::Number(n) => format!("{n}"),
+                        Value::String(t) => t.clone(),
+                        _ => String::new(),
+                    };
+                    self.profile_edits
+                        .insert((bucket.clone(), opt.clone()), s);
+                }
+                Value::Number(0.0)
+            }
+            "openhero_saveGUIProfile" => {
+                let Some(Value::String(name)) = args.first() else {
+                    return Value::Number(3.0);
+                };
+                let dir = user_profiles_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let xml = serialize_profile_xml(&self.profile_edits);
+                match std::fs::write(dir.join(format!("{name}.xml")), xml) {
+                    Ok(()) => Value::Number(0.0), // GUI_PROFILE_OK
+                    Err(_) => Value::Number(3.0), // GUI_PROFILE_FILE_ERROR
+                }
+            }
+            "openhero_loadGUIProfile" => {
+                let Some(Value::String(name)) = args.first() else {
+                    return Value::Number(3.0);
+                };
+                self.pending_profile_load = Some(name.clone());
+                Value::Number(0.0)
+            }
+            "openhero_deleteGUIProfile" => {
+                let Some(Value::String(name)) = args.first() else {
+                    return Value::Number(3.0);
+                };
+                let path = user_profiles_dir().join(format!("{name}.xml"));
+                if path.exists() {
+                    let _ = std::fs::remove_file(path);
+                }
+                Value::Number(0.0)
+            }
             _ => Value::Undefined,
         }
     }
@@ -845,6 +919,46 @@ fn group_thousands(n: f64) -> String {
         out.push(c);
     }
     if n < 0.0 { format!("-{out}") } else { out }
+}
+
+/// Directory where OpenHero stores saved SWTOR GUI profile XMLs.
+fn user_profiles_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("openhero").join("GUIProfiles")
+}
+
+/// Serialize modified `(bucket, option) -> value` pairs into SWTOR's GUIProfile XML format.
+fn serialize_profile_xml(edits: &std::collections::BTreeMap<(String, String), String>) -> String {
+    let mut by_bucket: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
+        std::collections::BTreeMap::new();
+    for ((bucket, opt), val) in edits {
+        by_bucket
+            .entry(bucket.as_str())
+            .or_default()
+            .push((opt.as_str(), val.as_str()));
+    }
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\" ?>\n<GUIProfile>\n");
+    for (bucket, opts) in by_bucket {
+        out.push_str(&format!("  <{bucket}>\n"));
+        for (opt, val) in opts {
+            let ty = if val == "true" || val == "false" {
+                "2"
+            } else if val.parse::<f64>().is_ok() {
+                "3"
+            } else {
+                "1"
+            };
+            out.push_str(&format!(
+                "    <{opt} Type=\"{ty}\" Value=\"{val}\" />\n"
+            ));
+        }
+        out.push_str(&format!("  </{bucket}>\n"));
+    }
+    out.push_str("</GUIProfile>\n");
+    out
 }
 
 /// Display label for a non-zero SWTOR key code (returns empty when unbound or
@@ -975,6 +1089,8 @@ impl FlashHud {
             options: OpenHeroOptions::default(),
             colours: None,
             in_conversation: false,
+            profile_edits: std::collections::BTreeMap::new(),
+            pending_profile_load: None,
             to_load: None,
             loaded: 0,
             calls: HashMap::new(),
@@ -1050,9 +1166,10 @@ impl FlashHud {
                     }
                 }
                 if let Ok(mut player) = self.player.lock() {
-                    player.mutate_with_update_context(
-                        ruffle_core::external::install_localize_with_tokens,
-                    );
+                    player.mutate_with_update_context(|ctx| {
+                        ruffle_core::external::install_localize_with_tokens(ctx);
+                        ruffle_core::external::install_layout_editor_hooks(ctx);
+                    });
                 }
                 self.game.clear_startup_caches();
                 Stage::Ready
@@ -1060,6 +1177,24 @@ impl FlashHud {
             Stage::Settling(n) => Stage::Settling(n + 1),
             other => other,
         };
+        if self.stage == Stage::Ready {
+            if let Ok(mut player) = self.player.lock() {
+                player.mutate_with_update_context(
+                    ruffle_core::external::reveal_loaded_panel_windows,
+                );
+            }
+            let pending_load = self.bridge.borrow_mut().pending_profile_load.take();
+            if let Some(name) = pending_load {
+                if name.eq_ignore_ascii_case("default") {
+                    self.apply_profile("default");
+                } else if let Ok(xml) =
+                    std::fs::read_to_string(user_profiles_dir().join(format!("{name}.xml")))
+                {
+                    self.apply_profile("default");
+                    self.apply_profile_xml(&xml);
+                }
+            }
+        }
         if let Some((state, wait)) = self.pending_dialog.take() {
             if wait == 0 {
                 let empty = dialog::DialogState {

@@ -959,6 +959,136 @@ pub fn install_localize_with_tokens(context: &mut UpdateContext<'_>) {
     let _ = loc.set(key, Avm1Value::Object(cb), &mut activation);
 }
 
+fn forward_root_native<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    name: &str,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    let ext_args = args
+        .iter()
+        .map(|a| Value::from_avm1(activation, a.to_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let result = ExternalInterface::call_method(activation.context, name, &ext_args);
+    Ok(result.into_avm1_direct(activation))
+}
+
+fn root_enumerate_profiles<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_enumerateProfiles", args)
+}
+
+fn root_profile_exist<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_profileExist", args)
+}
+
+fn root_set_gui_option<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_setGUIOption", args)
+}
+
+fn root_save_gui_profile<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_saveGUIProfile", args)
+}
+
+fn root_load_gui_profile<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_loadGUIProfile", args)
+}
+
+fn root_delete_gui_profile<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_deleteGUIProfile", args)
+}
+
+/// Bind SWTOR's six native `_root.*` GUI profile functions used by
+/// `GUIProfileManager` and the Interface Editor (`LayoutManager` / `LayoutWindow`).
+pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[InstallLayoutEditorHooks]"),
+        base_clip,
+    );
+    let Avm1Value::Object(root_obj) = base_clip.object1_or_undef() else {
+        return;
+    };
+    let fn_key = AvmString::new_utf8(activation.gc(), "Function");
+    let fn_proto = activation.resolve_prototype([fn_key]);
+    type NativeFn = for<'gc> fn(
+        &mut Avm1Activation<'_, 'gc>,
+        Avm1Object<'gc>,
+        &[Avm1Value<'gc>],
+    ) -> Result<Avm1Value<'gc>, Avm1Error<'gc>>;
+    let bindings: [(&str, NativeFn); 6] = [
+        ("enumerateProfiles", root_enumerate_profiles),
+        ("profileExist", root_profile_exist),
+        ("setGUIOption", root_set_gui_option),
+        ("saveGUIProfile", root_save_gui_profile),
+        ("loadGUIProfile", root_load_gui_profile),
+        ("deleteGUIProfile", root_delete_gui_profile),
+    ];
+    for (name, f) in bindings {
+        let cb = crate::avm1::FunctionObject::native(f).build(
+            activation.strings(),
+            fn_proto,
+            None,
+        );
+        let key = AvmString::new_utf8(activation.gc(), name);
+        let _ = root_obj.set(key, Avm1Value::Object(cb), &mut activation);
+    }
+}
+
+/// Reveal any loaded `PanelWindow` (`CharacterSheet`, `Inventory`, `LogWindow`,
+/// `AbilitiesWindow`) whose `windowContainer.window` stayed at `alpha == 0`
+/// waiting for `onWindowConfigForm`.
+pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
+    use crate::display_object::{BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer};
+    fn walk<'gc>(ctx: &mut UpdateContext<'gc>, d: DisplayObject<'gc>, depth: usize) {
+        if let Some(name) = d.name() {
+            let s = name.to_utf8_lossy();
+            if s == "window" && depth >= 4 && d.alpha() < 0.01 {
+                let b = d.world_bounds(BoundsMode::Engine);
+                let w = b.x_max.to_pixels() - b.x_min.to_pixels();
+                let h = b.y_max.to_pixels() - b.y_min.to_pixels();
+                if w > 10.0 && h > 10.0 && w < 4000.0 && h < 4000.0 {
+                    d.set_alpha(1.0);
+                }
+            }
+        }
+        if depth < 6
+            && let Some(c) = d.as_container()
+        {
+            for ch in c.iter_render_list() {
+                walk(ctx, ch, depth + 1);
+            }
+        }
+    }
+    let stage: DisplayObject<'_> = context.stage.into();
+    walk(context, stage, 0);
+}
+
 /// Show or hide `ConversationResponse`'s root movie clip so the reply wheel is
 /// only visible while choices are active.
 pub fn set_conversation_response_visible(context: &mut UpdateContext<'_>, visible: bool) {

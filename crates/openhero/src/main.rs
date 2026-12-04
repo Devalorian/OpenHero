@@ -1111,6 +1111,11 @@ impl Armory {
                 .get_or_insert_with(Default::default)
                 .extend(swtor_world::abilities::english_names(install, &refs));
         }
+        if let Ok(mut descs) = GAME_DESCRIPTIONS.lock() {
+            descs
+                .get_or_insert_with(Default::default)
+                .extend(swtor_world::abilities::english_descriptions(install, &refs));
+        }
         if let Some(table) = &self.actions {
             register_kit_clips(
                 install,

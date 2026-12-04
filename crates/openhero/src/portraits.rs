@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use bevy::camera::RenderTarget;
+use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::prelude::*;
 use bevy::render::gpu_readback::{Readback, ReadbackComplete};
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
@@ -63,6 +64,7 @@ pub fn setup_portraits(mut commands: Commands, mut images: ResMut<Assets<Image>>
     commands.spawn((
         PortraitKind::Player,
         Camera3d::default(),
+        Tonemapping::Reinhard,
         Camera {
             order: -10,
             is_active: false,
@@ -82,6 +84,7 @@ pub fn setup_portraits(mut commands: Commands, mut images: ResMut<Assets<Image>>
     commands.spawn((
         PortraitKind::Target,
         Camera3d::default(),
+        Tonemapping::Reinhard,
         Camera {
             order: -11,
             is_active: false,

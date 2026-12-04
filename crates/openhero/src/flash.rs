@@ -170,6 +170,7 @@ pub(crate) struct Overlay {
     inventory_open: bool,
     mission_log_open: bool,
     abilities_open: bool,
+    layout_editor_open: bool,
     inventory_init_sent: bool,
 }
 
@@ -567,6 +568,7 @@ fn start(
         inventory_open: false,
         mission_log_open: false,
         abilities_open: false,
+        layout_editor_open: false,
         inventory_init_sent: false,
     });
 }
@@ -607,9 +609,10 @@ fn pointer(
     let hotkeys = build_hotkeys(&game);
     for (i, hash) in hotkeys.iter().enumerate() {
         if overlay.last_hotkeys[i] != *hash {
+            let key_name = format!("Quickslot{}", i + 1);
             overlay.thread.invoke(
-                &format!("Quickslot{}", i + 1),
-                vec![Value::String(hash.clone())],
+                &key_name,
+                vec![Value::String(hash.clone()), Value::String(key_name.clone())],
             );
             overlay.last_hotkeys[i] = hash.clone();
         }
@@ -648,6 +651,13 @@ fn pointer(
             overlay.thread.invoke(
                 "onChangedAbilityPageEnabled",
                 vec![Value::Bool(overlay.abilities_open)],
+            );
+        }
+        if keys.just_pressed(KeyCode::F9) {
+            overlay.layout_editor_open = !overlay.layout_editor_open;
+            overlay.thread.invoke(
+                "asInvokeOnToggleEditMode",
+                vec![Value::Bool(overlay.layout_editor_open)],
             );
         }
     }
@@ -871,6 +881,13 @@ fn pointer(
             ("OnCancelChangeOptionValues", _) => {
                 o.prefs_open = false;
                 game.flash_prefs_open = false;
+            }
+            ("cmdToggleLayoutWindow", _) => {
+                o.layout_editor_open = !o.layout_editor_open;
+                o.thread.invoke(
+                    "asInvokeOnToggleEditMode",
+                    vec![Value::Bool(o.layout_editor_open)],
+                );
             }
             ("cmdToggleCharacterSheetWindow", _) => {
                 o.char_sheet_open = !o.char_sheet_open;
