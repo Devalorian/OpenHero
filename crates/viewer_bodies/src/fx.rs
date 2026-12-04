@@ -1027,7 +1027,7 @@ pub fn step_fx_instances(
             for e in inst.owned.drain(..) {
                 commands.entity(e).try_despawn();
             }
-            commands.entity(inst_entity).despawn();
+            commands.entity(inst_entity).try_despawn();
             continue;
         }
 
@@ -1729,6 +1729,8 @@ pub fn step_fx_instances(
                         let parent_key = att.attach_to.to_ascii_lowercase();
                         if let (Some(&child_ent), Some(&parent_ent)) =
                             (inst.nodes.get(&child_key), inst.nodes.get(&parent_key))
+                            && node_transforms.contains(parent_ent)
+                            && node_transforms.contains(child_ent)
                         {
                             let child_world = resolve_node_world(&inst, &child_key, &places);
                             let parent_world = resolve_node_world(&inst, &parent_key, &places);
@@ -3083,7 +3085,7 @@ pub fn step_fx(
                     },
                 ));
             }
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
             continue;
         }
         let buoy = b.buoyancy;
@@ -3207,7 +3209,7 @@ pub fn step_fx(
     for (entity, mut beam, mesh3d) in &mut beams {
         beam.age += dt;
         if beam.age >= beam.duration {
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
             continue;
         }
         beam.jolt_timer += dt;
@@ -3233,7 +3235,7 @@ pub fn step_fx(
     for (entity, mut ce) in &mut cont_emitters {
         ce.age += dt;
         if ce.age >= ce.duration {
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
             continue;
         }
         ce.accum += dt;
@@ -3328,7 +3330,7 @@ pub fn step_fx(
     for (entity, mut sp) in &mut sub_spawners {
         sp.age += dt;
         if sp.age >= sp.duration {
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
             continue;
         }
         sp.accum += dt;
@@ -3372,7 +3374,7 @@ pub fn step_fx(
         let cutoff = age - trail.decay;
         trail.samples.retain(|(_, _, t)| *t >= cutoff);
         if !swinging && trail.samples.len() < 2 {
-            commands.entity(entity).despawn();
+            commands.entity(entity).try_despawn();
             continue;
         }
         let n = trail.samples.len();
@@ -3410,7 +3412,9 @@ pub fn step_fx(
                     *existing = new_mesh;
                 }
             } else {
-                commands.entity(entity).insert(Mesh3d(meshes.add(new_mesh)));
+                commands
+                    .entity(entity)
+                    .try_insert(Mesh3d(meshes.add(new_mesh)));
             }
         }
     }
