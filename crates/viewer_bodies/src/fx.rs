@@ -1,0 +1,2539 @@
+//! Universal combat visual effect runner driven by `_FxSpec` and `.prt` files.
+//!
+//! Executes HeroEngine `_FxSpec` node graphs with live dummy entities,
+//! `_fxSpeed` projectile flight + `ONTARGETINGCOMPLETE` events, `_fxAttacherList`
+//! dynamic re-parenting, `_fxTransformerList` (absolute and relative offset),
+//! `_fxTransformArcList`, `_fxModelFaderList`, billboard particles (with
+//! `.ParticleHueColors` luminance baking, flipbook UVs, `.OrientationAxis`,
+//! `.LieFlat`, and `.LinkChildren`), textured 3D `.gr2` effect models (opaque,
+//! alpha-blended, or additive from `.mat`), ground projectors with UV scrolling,
+//! temporary point lights, lightning beams, and blade-locked saber trails.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use bevy::light::NotShadowCaster;
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use fmt_swtor::fxspec::Curve;
+use play::{AbilityId, EntityId};
+use swtor_world::fx::{
+    AttachTarget, EmitterShape, FxTrigger, ModelBlend, OrientationAxis, ResolvedArc,
+    ResolvedDummy, ResolvedEmitter, ResolvedFx, ResolvedLight, ResolvedLightning, ResolvedModel,
+    ResolvedModelFader, ResolvedProjector, ResolvedTransformer,
+};
+use viewer::state::SharedInstall;
+
+use crate::{Body, SkinnedBody};
+
+/// Resolved `.fxspec` effects per `(ability, on_hit)`, registered when kits load.
+static ABILITY_FX: std::sync::Mutex<Option<HashMap<(AbilityId, bool), Vec<Arc<ResolvedFx>>>>> =
+    std::sync::Mutex::new(None);
+
+static CAST_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Records the resolved `.fxspec` effects for an ability on use or on hit.
+pub fn set_ability_fx(id: AbilityId, on_hit: bool, fx: Vec<ResolvedFx>) {
+    if fx.is_empty() {
+        return;
+    }
+    let wrapped: Vec<Arc<ResolvedFx>> = fx.into_iter().map(Arc::new).collect();
+    let mut guard = ABILITY_FX.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert((id, on_hit), wrapped);
+}
+
+fn ability_fx(id: AbilityId, on_hit: bool) -> Vec<Arc<ResolvedFx>> {
+    let guard = ABILITY_FX.lock().unwrap();
+    guard
+        .as_ref()
+        .and_then(|m| m.get(&(id, on_hit)))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Pending visual-effect triggers queued from simulation events.
+#[derive(Resource, Default)]
+pub struct FxCues(pub Vec<FxCue>);
+
+/// A single visual-effect cue from an ability use or hit.
+#[derive(Clone, Copy)]
+pub struct FxCue {
+    pub caster: EntityId,
+    pub target: Option<EntityId>,
+    pub ability: AbilityId,
+    pub on_hit: bool,
+}
+
+/// Cached `.dds` effect textures (including hue-baked and masked variants) and `.gr2` meshes.
+#[derive(Resource, Default)]
+pub struct FxTextureCache {
+    by_key: HashMap<(String, u64), Option<Handle<Image>>>,
+    models: HashMap<String, Option<Vec<Handle<Mesh>>>>,
+    quad: Option<Handle<Mesh>>,
+}
+
+fn hash_ramp(ramp: Option<&Curve<[f32; 4]>>) -> u64 {
+    let Some(ramp) = ramp else {
+        return 0;
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for k in &ramp.keys {
+        k.t.to_bits().hash(&mut h);
+        for c in k.value {
+            c.to_bits().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn hash_str_opt(s: Option<&str>) -> u64 {
+    let Some(s) = s else {
+        return 0;
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    0x4d41_534bu64.hash(&mut h);
+    s.hash(&mut h);
+    h.finish()
+}
+
+impl FxTextureCache {
+    fn quad_mesh(&mut self, meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
+        self.quad
+            .get_or_insert_with(|| meshes.add(Mesh::from(Rectangle::new(1.0, 1.0))))
+            .clone()
+    }
+
+    fn texture_opt(
+        &mut self,
+        path: Option<&str>,
+        hue_ramp: Option<&Curve<[f32; 4]>>,
+        install: Option<&SharedInstall>,
+        images: &mut Assets<Image>,
+    ) -> Option<Handle<Image>> {
+        let path = path?;
+        let key = (path.to_string(), hash_ramp(hue_ramp));
+        if let Some(cached) = self.by_key.get(&key) {
+            return cached.clone();
+        }
+        let decoded = install
+            .and_then(|s| s.0.read(path))
+            .and_then(Result::ok)
+            .and_then(|bytes| fmt_swtor::dds::read(&bytes).ok())
+            .map(|mut dds| {
+                if let Some(ramp) = hue_ramp {
+                    let has_alpha = dds.rgba.chunks_exact(4).any(|px| px[3] < 250);
+                    for px in dds.rgba.chunks_exact_mut(4) {
+                        let lum = (0.299 * px[0] as f32
+                            + 0.587 * px[1] as f32
+                            + 0.114 * px[2] as f32)
+                            / 255.0;
+                        let c = ramp.sample(lum);
+                        let dark_fade = (lum / 0.08).clamp(0.0, 1.0);
+                        px[0] = (c[0].clamp(0.0, 1.0) * dark_fade * 255.0).round() as u8;
+                        px[1] = (c[1].clamp(0.0, 1.0) * dark_fade * 255.0).round() as u8;
+                        px[2] = (c[2].clamp(0.0, 1.0) * dark_fade * 255.0).round() as u8;
+                        let src_a = if has_alpha {
+                            px[3] as f32 / 255.0
+                        } else {
+                            lum
+                        };
+                        px[3] = (src_a * c[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                }
+                images.add(Image::new(
+                    Extent3d {
+                        width: dds.width,
+                        height: dds.height,
+                        depth_or_array_layers: 1,
+                    },
+                    TextureDimension::D2,
+                    dds.rgba,
+                    TextureFormat::Rgba8UnormSrgb,
+                    default(),
+                ))
+            });
+        self.by_key.insert(key, decoded.clone());
+        decoded
+    }
+
+    fn texture_masked(
+        &mut self,
+        path: Option<&str>,
+        mask_path: Option<&str>,
+        install: Option<&SharedInstall>,
+        images: &mut Assets<Image>,
+    ) -> Option<Handle<Image>> {
+        let Some(mask_path) = mask_path else {
+            return self.texture_opt(path, None, install, images);
+        };
+        let path = path?;
+        let key = (path.to_string(), hash_str_opt(Some(mask_path)));
+        if let Some(cached) = self.by_key.get(&key) {
+            return cached.clone();
+        }
+        let mask_dds = install
+            .and_then(|s| s.0.read(mask_path))
+            .and_then(Result::ok)
+            .and_then(|bytes| fmt_swtor::dds::read(&bytes).ok());
+        let decoded = install
+            .and_then(|s| s.0.read(path))
+            .and_then(Result::ok)
+            .and_then(|bytes| fmt_swtor::dds::read(&bytes).ok())
+            .map(|mut dds| {
+                if let Some(mask) = &mask_dds
+                    && mask.width > 0
+                    && mask.height > 0
+                    && dds.width > 0
+                    && dds.height > 0
+                {
+                    let dw = dds.width as usize;
+                    let dh = dds.height as usize;
+                    let mw = mask.width as usize;
+                    let mh = mask.height as usize;
+                    for y in 0..dh {
+                        let my = (y * mh) / dh;
+                        for x in 0..dw {
+                            let mx = (x * mw) / dw;
+                            let mi = (my * mw + mx) * 4;
+                            let m_lum = (0.299 * mask.rgba[mi] as f32
+                                + 0.587 * mask.rgba[mi + 1] as f32
+                                + 0.114 * mask.rgba[mi + 2] as f32)
+                                / 255.0;
+                            let di = (y * dw + x) * 4;
+                            dds.rgba[di] = (dds.rgba[di] as f32 * m_lum).round() as u8;
+                            dds.rgba[di + 1] = (dds.rgba[di + 1] as f32 * m_lum).round() as u8;
+                            dds.rgba[di + 2] = (dds.rgba[di + 2] as f32 * m_lum).round() as u8;
+                            dds.rgba[di + 3] = (dds.rgba[di + 3] as f32 * m_lum).round() as u8;
+                        }
+                    }
+                }
+                images.add(Image::new(
+                    Extent3d {
+                        width: dds.width,
+                        height: dds.height,
+                        depth_or_array_layers: 1,
+                    },
+                    TextureDimension::D2,
+                    dds.rgba,
+                    TextureFormat::Rgba8UnormSrgb,
+                    default(),
+                ))
+            });
+        self.by_key.insert(key, decoded.clone());
+        decoded
+    }
+
+    fn model_meshes(
+        &mut self,
+        path: &str,
+        install: Option<&SharedInstall>,
+        meshes: &mut Assets<Mesh>,
+    ) -> Option<Vec<Handle<Mesh>>> {
+        if let Some(cached) = self.models.get(path) {
+            return cached.clone();
+        }
+        let loaded = install
+            .and_then(|s| s.0.read(path))
+            .and_then(Result::ok)
+            .and_then(|bytes| fmt_swtor::gr2::read(&bytes).ok())
+            .map(|model| {
+                viewer::model::meshes(&model)
+                    .into_iter()
+                    .map(|(_, m)| meshes.add(m))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty());
+        self.models.insert(path.to_string(), loaded.clone());
+        loaded
+    }
+}
+
+fn flipbook_uv(grid: [u32; 2], t: f32) -> bevy::math::Affine2 {
+    let cols = grid[0].max(1);
+    let rows = grid[1].max(1);
+    if cols == 1 && rows == 1 {
+        return bevy::math::Affine2::IDENTITY;
+    }
+    let total = cols * rows;
+    let frame = ((t.clamp(0.0, 0.9999)) * total as f32).floor() as u32;
+    let col = frame % cols;
+    let row = frame / cols;
+    let sx = 1.0 / cols as f32;
+    let sy = 1.0 / rows as f32;
+    bevy::math::Affine2::from_scale_angle_translation(
+        Vec2::new(sx, sy),
+        0.0,
+        Vec2::new(col as f32 * sx, row as f32 * sy),
+    )
+}
+
+fn rot_deg_yxz(deg: [f32; 3]) -> Quat {
+    Quat::from_euler(
+        EulerRot::YXZ,
+        deg[1].to_radians(),
+        deg[0].to_radians(),
+        deg[2].to_radians(),
+    )
+}
+
+fn eval_ease(t: f32, ease_in: bool, ease_out: bool) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    match (ease_in, ease_out) {
+        (true, true) => u * u * (3.0 - 2.0 * u),
+        (true, false) => u * u,
+        (false, true) => 1.0 - (1.0 - u) * (1.0 - u),
+        (false, false) => u,
+    }
+}
+
+/// Marker for scene-graph node entities owned by an [`FxInstance`].
+#[derive(Component)]
+pub struct FxNode;
+
+#[derive(Clone, Debug)]
+enum FxEvent {
+    FxStart,
+    Started(String),
+    TargetComplete(String),
+    Stopped(String),
+    TimedOut(String),
+}
+
+#[derive(Clone, Debug)]
+enum ActionKind {
+    StartGroup(usize),
+    StartDummy(usize),
+    StartModel(usize),
+    StartProjector(usize),
+    StartEmitter(usize),
+    StartLight(usize),
+    StartLightning(usize),
+    StartAttacher(usize),
+    StartTransformer(usize),
+    StartArc(usize),
+    StartModelFader(usize),
+    StopNode(String),
+}
+
+impl ActionKind {
+    fn priority(&self) -> u8 {
+        match self {
+            ActionKind::StartGroup(_) => 0,
+            ActionKind::StartDummy(_) => 1,
+            ActionKind::StartModel(_) => 2,
+            ActionKind::StartProjector(_) => 3,
+            ActionKind::StartEmitter(_) => 4,
+            ActionKind::StartLight(_) => 5,
+            ActionKind::StartLightning(_) => 6,
+            ActionKind::StartAttacher(_) => 7,
+            ActionKind::StartTransformer(_) => 8,
+            ActionKind::StartArc(_) => 9,
+            ActionKind::StartModelFader(_) => 10,
+            ActionKind::StopNode(_) => 11,
+        }
+    }
+}
+
+struct PendingAction {
+    fire_at: f32,
+    kind: ActionKind,
+}
+
+struct ActiveMover {
+    name: String,
+    entity: Entity,
+    target_kind: AttachTarget,
+    target_bone: String,
+    fallback_pos: Vec3,
+    speed: f32,
+}
+
+struct ActiveTransformer {
+    entity: Entity,
+    tr: ResolvedTransformer,
+    age: f32,
+    base_pos: Vec3,
+    base_rot: Quat,
+    base_scale: Vec3,
+    initialized: bool,
+}
+
+struct ActiveArc {
+    entity: Entity,
+    arc: ResolvedArc,
+    age: f32,
+    start_pos: Vec3,
+    end_pos: Vec3,
+    initialized: bool,
+}
+
+struct ActiveFader {
+    material: Handle<StandardMaterial>,
+    fader: ResolvedModelFader,
+    age: f32,
+}
+
+/// Live runtime execution of a single `_FxSpec` node graph.
+#[derive(Component)]
+pub struct FxInstance {
+    spec: Arc<ResolvedFx>,
+    caster: EntityId,
+    target: Option<EntityId>,
+    age: f32,
+    start_delay: f32,
+    started: bool,
+    max_age: f32,
+    nodes: HashMap<String, Entity>,
+    node_world: HashMap<String, (Vec3, Quat)>,
+    node_materials: HashMap<String, Handle<StandardMaterial>>,
+    fired: HashSet<String>,
+    events: Vec<FxEvent>,
+    group_timeouts: Vec<(String, f32)>,
+    pending: Vec<PendingAction>,
+    movers: Vec<ActiveMover>,
+    transformers: Vec<ActiveTransformer>,
+    arcs: Vec<ActiveArc>,
+    faders: Vec<ActiveFader>,
+    owned: Vec<Entity>,
+    debris_picks: HashMap<(String, String), usize>,
+}
+
+/// An active billboard particle driven by `.prt` size and colour curves.
+#[derive(Component)]
+pub struct FxBillboard {
+    age: f32,
+    delay: f32,
+    lifespan: f32,
+    velocity: Vec3,
+    follow: Option<Entity>,
+    follow_offset: Vec3,
+    lie_flat: bool,
+    orientation: OrientationAxis,
+    rot_2d: f32,
+    delta_rot_2d: f32,
+    size: Curve<f32>,
+    base_scale: [f32; 2],
+    color: Curve<[f32; 4]>,
+    grid: [u32; 2],
+    additive: bool,
+    material: Handle<StandardMaterial>,
+}
+
+/// An active 3D `.gr2` effect model or ground projector animation.
+#[derive(Component)]
+pub struct FxTimedMesh {
+    age: f32,
+    delay: f32,
+    duration: f32,
+    base_scale: Vec3,
+    animated_scale: Option<Curve<[f32; 3]>>,
+    fade_out: Option<Curve<f32>>,
+    color: Option<Curve<[f32; 4]>>,
+    tint: [f32; 4],
+    u_scroll: f32,
+    v_scroll: f32,
+    u_tile: f32,
+    v_tile: f32,
+    is_opaque: bool,
+    additive: bool,
+    material: Handle<StandardMaterial>,
+}
+
+/// An active temporary point light from `_fxLightList`.
+#[derive(Component)]
+pub struct FxPointLight {
+    age: f32,
+    delay: f32,
+    duration: f32,
+    base_intensity: f32,
+}
+
+/// An active lightning arc strip between two live endpoints.
+#[derive(Component)]
+pub struct FxBeam {
+    age: f32,
+    duration: f32,
+    jolt_timer: f32,
+    seed: u32,
+    width: f32,
+    from_entity: Option<Entity>,
+    to_entity: Option<Entity>,
+    from_pos: Vec3,
+    to_pos: Vec3,
+}
+
+/// A continuous particle emitter driven by `.EmitFrequency`.
+#[derive(Component)]
+pub struct FxContinuousEmitter {
+    age: f32,
+    duration: f32,
+    interval: f32,
+    accum: f32,
+    emitter: ResolvedEmitter,
+    follow: Option<Entity>,
+    base_pos: Vec3,
+    body_rot: Quat,
+    offset_vec: Vec3,
+    texture: Handle<Image>,
+    quad: Handle<Mesh>,
+    seq: u32,
+}
+
+/// An active ribbon trail following a weapon blade over an attack swing.
+#[derive(Component)]
+pub struct FxTrail {
+    age: f32,
+    max_duration: f32,
+    min_duration: f32,
+    decay: f32,
+    caster: Entity,
+    follow: Entity,
+    is_blade: bool,
+    samples: Vec<(Vec3, Vec3, f32)>,
+}
+
+fn is_weapon_bone(bone: &str) -> bool {
+    let lower = bone.to_ascii_lowercase();
+    lower.starts_with("fx_saber")
+        || lower == "fx_muzzle"
+        || lower == "rightweapon"
+        || lower == "leftweapon"
+}
+
+fn is_ground_bone(bone: &str) -> bool {
+    let lower = bone.to_ascii_lowercase();
+    lower.contains("ground")
+        || lower == "fxroot"
+        || lower == "root"
+        || lower.contains("foot")
+        || lower.contains("toe")
+        || lower.contains("ankle")
+}
+
+/// Maps HeroEngine/SWTOR `.fxspec` bone aliases (including comma-separated
+/// fallback lists like `"vfx_chest,root"`) to the bones actually present in
+/// humanoid skeletons (`bmanew_skeleton.gr2`), avoiding stomach fallbacks.
+fn bone_candidates(bone: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for part in bone.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(part);
+        let lower = part.to_ascii_lowercase();
+        if lower.starts_with("fx_saber") {
+            out.push("RightWeapon");
+        } else if lower.contains("right")
+            && (lower.contains("finger") || lower.contains("thumb") || lower.contains("hand"))
+        {
+            out.push("vfx_hand_right");
+            out.push("RightWeapon");
+        } else if lower.contains("left")
+            && (lower.contains("finger") || lower.contains("thumb") || lower.contains("hand"))
+        {
+            out.push("vfx_hand_left");
+            out.push("LeftWeapon");
+        } else if lower == "rightelbow" {
+            out.push("vfx_elbow_right");
+        } else if lower == "leftelbow" {
+            out.push("vfx_elbow_left");
+        } else if lower == "rightshoulder" {
+            out.push("vfx_shoulder_right");
+        } else if lower == "leftshoulder" {
+            out.push("vfx_shoulder_left");
+        } else if lower == "rightknee" {
+            out.push("vfx_knee_right");
+        } else if lower == "leftknee" {
+            out.push("vfx_knee_left");
+        } else if lower == "righthip" {
+            out.push("vfx_hip_right");
+        } else if lower == "lefthip" {
+            out.push("vfx_hip_left");
+        } else if lower == "fx_core" || lower == "chest" || lower == "chest1" || lower == "vfx_chest"
+        {
+            out.push("vfx_chest");
+            out.push("Chest");
+            out.push("vfx_aim01");
+        } else if lower == "vfx_aim01" {
+            out.push("vfx_chest");
+            out.push("Chest");
+        } else if lower == "head" || lower == "vfx_head" {
+            out.push("vfx_head");
+            out.push("Head");
+        }
+    }
+    out
+}
+
+fn find_attach(
+    target: AttachTarget,
+    bone: &str,
+    caster: EntityId,
+    target_id: Option<EntityId>,
+    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    places: &Query<&GlobalTransform>,
+) -> Option<(Vec3, Option<Entity>, Entity, Quat)> {
+    let want = match target {
+        AttachTarget::Caster => caster,
+        AttachTarget::Target => match target_id {
+            Some(id) => id,
+            None if is_weapon_bone(bone) => caster,
+            None => return None,
+        },
+    };
+    let (body_entity, _, skinned, root_xf) = bodies.iter().find(|(_, b, _, _)| b.0 == want)?;
+    let (_, body_rot, root_pos) = root_xf.to_scale_rotation_translation();
+    if is_ground_bone(bone) {
+        return Some((root_pos, None, body_entity, body_rot));
+    }
+    if let Some(skinned) = skinned {
+        if bone.eq_ignore_ascii_case("fx_muzzle")
+            && let Some(muzzle) = skinned.muzzle
+            && let Ok(xf) = places.get(muzzle)
+        {
+            let (_, r, p) = xf.to_scale_rotation_translation();
+            return Some((p, Some(muzzle), body_entity, r));
+        }
+        for candidate in bone_candidates(bone) {
+            if let Some(idx) = skinned
+                .set
+                .skeleton
+                .skeleton
+                .iter()
+                .position(|b| b.name.eq_ignore_ascii_case(candidate))
+                && let Some(&joint_entity) = skinned.joints.get(idx)
+                && let Ok(xf) = places.get(joint_entity)
+            {
+                let (_, _, mut pos) = xf.to_scale_rotation_translation();
+                if (pos.y - root_pos.y).abs() < 0.15 && candidate.eq_ignore_ascii_case("bip01") {
+                    pos.y += 1.05;
+                }
+                return Some((pos, Some(joint_entity), body_entity, body_rot));
+            }
+        }
+    }
+    Some((root_pos + Vec3::Y * 1.1, None, body_entity, body_rot))
+}
+
+fn shape_offset_and_vel(
+    shape: EmitterShape,
+    radius: [f32; 3],
+    speed: f32,
+    i: u32,
+    count: u32,
+) -> (Vec3, Vec3) {
+    let angle = (i as f32 / count.max(1) as f32) * std::f32::consts::TAU;
+    let dir = Vec3::new(angle.cos(), 0.25, angle.sin()).normalize_or_zero();
+    let offset = match shape {
+        EmitterShape::Point => {
+            if count > 1 {
+                dir * 0.06
+            } else {
+                Vec3::ZERO
+            }
+        }
+        EmitterShape::Box
+        | EmitterShape::Ellipsoid
+        | EmitterShape::Cylinder
+        | EmitterShape::Capsule => Vec3::new(
+            angle.cos() * radius[0].max(0.08),
+            0.15,
+            angle.sin() * radius[2].max(0.08),
+        ),
+        EmitterShape::Spray => dir * 0.05,
+    };
+    let vel = if speed.abs() > 1e-3 {
+        dir * speed
+    } else {
+        Vec3::ZERO
+    };
+    (offset, vel)
+}
+
+fn trigger_matches(
+    trigger: FxTrigger,
+    target_name: &str,
+    owner_name: &str,
+    event: &FxEvent,
+    master_name: &str,
+    group_names: &HashSet<String>,
+) -> bool {
+    match (trigger, event) {
+        (FxTrigger::Never, _) => false,
+        (FxTrigger::OnFxStart, FxEvent::FxStart) => {
+            let t = target_name.trim();
+            if t.is_empty() {
+                owner_name.is_empty()
+                    || owner_name.eq_ignore_ascii_case("root")
+                    || owner_name.eq_ignore_ascii_case("main")
+                    || (!master_name.is_empty() && owner_name.eq_ignore_ascii_case(master_name))
+                    || !group_names.contains(&owner_name.to_ascii_lowercase())
+            } else {
+                (!master_name.is_empty() && t.eq_ignore_ascii_case(master_name))
+                    || (master_name.is_empty()
+                        && (t.eq_ignore_ascii_case("root")
+                            || t.eq_ignore_ascii_case("main")
+                            || t.eq_ignore_ascii_case("master")))
+            }
+        }
+        (FxTrigger::OnFxStart, FxEvent::Started(src)) => {
+            let t = target_name.trim();
+            if t.is_empty() {
+                !owner_name.is_empty() && src.eq_ignore_ascii_case(owner_name)
+            } else {
+                src.eq_ignore_ascii_case(t)
+            }
+        }
+        (FxTrigger::OnTargetComplete, FxEvent::TargetComplete(src)) => {
+            target_name.is_empty() || src.eq_ignore_ascii_case(target_name)
+        }
+        (FxTrigger::OnFxStop, FxEvent::Stopped(src)) => {
+            target_name.is_empty() || src.eq_ignore_ascii_case(target_name)
+        }
+        (FxTrigger::OnFxTimeout, FxEvent::TimedOut(src)) => {
+            target_name.is_empty() || src.eq_ignore_ascii_case(target_name)
+        }
+        _ => false,
+    }
+}
+
+/// Computes random-debris group picks so groups with >= 4 models stacked on the
+/// same attach node (e.g. `g_DebrisChunk`) pick one model per cast instead of all.
+fn build_debris_picks(spec: &ResolvedFx, seed: u32) -> HashMap<(String, String), usize> {
+    let mut buckets: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (idx, m) in spec.models.iter().enumerate() {
+        let key = (
+            m.owner_name.to_ascii_lowercase(),
+            m.attach_to_node
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase(),
+        );
+        buckets.entry(key).or_default().push(idx);
+    }
+    let mut picks = HashMap::new();
+    for (key, indices) in buckets {
+        if indices.len() >= 4 {
+            let chosen = indices[(seed as usize) % indices.len()];
+            picks.insert(key, chosen);
+        }
+    }
+    picks
+}
+
+/// Spawns queued ability visual effects as live [`FxInstance`] node graphs.
+pub fn spawn_fx(mut commands: Commands, mut cues: ResMut<FxCues>) {
+    if cues.0.is_empty() {
+        return;
+    }
+    for cue in cues.0.drain(..) {
+        let specs = ability_fx(cue.ability, cue.on_hit);
+        if specs.is_empty() {
+            continue;
+        }
+        for spec in specs {
+            let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let start_delay = spec.instance_start_delay.max(0.0);
+            let run_time = if spec.master_timeout > 0.0 {
+                spec.master_timeout.clamp(0.5, 6.0)
+            } else {
+                4.0
+            };
+            let max_age = start_delay + run_time;
+            let debris_picks = build_debris_picks(&spec, seed);
+            let mut initial_events = Vec::new();
+            let started = start_delay <= 0.0;
+            if started {
+                initial_events.push(FxEvent::FxStart);
+                if !spec.master_name.is_empty() {
+                    initial_events.push(FxEvent::Started(spec.master_name.clone()));
+                }
+            }
+            commands.spawn(FxInstance {
+                spec,
+                caster: cue.caster,
+                target: cue.target,
+                age: 0.0,
+                start_delay,
+                started,
+                max_age,
+                nodes: HashMap::new(),
+                node_world: HashMap::new(),
+                node_materials: HashMap::new(),
+                fired: HashSet::new(),
+                events: initial_events,
+                group_timeouts: Vec::new(),
+                pending: Vec::new(),
+                movers: Vec::new(),
+                transformers: Vec::new(),
+                arcs: Vec::new(),
+                faders: Vec::new(),
+                owned: Vec::new(),
+                debris_picks,
+            });
+        }
+    }
+}
+
+/// Steps all active [`FxInstance`] node graphs (events, dummies, movers,
+/// attachers, transformers, arcs, faders, models, projectors, emitters, lights,
+/// and lightning).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn step_fx_instances(
+    mut commands: Commands,
+    time: Res<Time>,
+    install: Option<Res<SharedInstall>>,
+    mut cache: ResMut<FxTextureCache>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    cameras: Query<&GlobalTransform, With<Camera3d>>,
+    bodies: Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    places: Query<&GlobalTransform>,
+    children: Query<&Children>,
+    blades: Query<&crate::driven::SaberBlade>,
+    mut node_transforms: Query<&mut Transform, With<FxNode>>,
+    mut instances: Query<(Entity, &mut FxInstance)>,
+) {
+    let dt = time.delta_secs();
+    let cam_pos = cameras.iter().next().map(GlobalTransform::translation);
+    let quad = cache.quad_mesh(&mut meshes);
+
+    for (inst_entity, mut inst) in &mut instances {
+        inst.age += dt;
+        if !inst.started {
+            if inst.age < inst.start_delay {
+                continue;
+            }
+            inst.started = true;
+            inst.events.push(FxEvent::FxStart);
+            if !inst.spec.master_name.is_empty() {
+                let master = inst.spec.master_name.clone();
+                inst.events.push(FxEvent::Started(master));
+            }
+        }
+        if inst.age >= inst.max_age {
+            for e in inst.owned.drain(..) {
+                commands.entity(e).try_despawn();
+            }
+            commands.entity(inst_entity).despawn();
+            continue;
+        }
+
+        // Check group timeouts.
+        let now = inst.age;
+        let mut timed_out = Vec::new();
+        inst.group_timeouts.retain(|(gname, end_t)| {
+            if now >= *end_t {
+                timed_out.push(gname.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for g in timed_out {
+            inst.events.push(FxEvent::TimedOut(g));
+        }
+
+        // Advance projectile movers (`_fxSpeed > 0`).
+        let mut arrived = Vec::new();
+        let mut mover_idx = 0;
+        while mover_idx < inst.movers.len() {
+            let m = &inst.movers[mover_idx];
+            let dest = find_attach(
+                m.target_kind,
+                &m.target_bone,
+                inst.caster,
+                inst.target,
+                &bodies,
+                &places,
+            )
+            .map(|(p, _, _, _)| p)
+            .unwrap_or(m.fallback_pos);
+
+            let mut done = false;
+            if let Ok(mut tf) = node_transforms.get_mut(m.entity) {
+                let delta = dest - tf.translation;
+                let dist = delta.length();
+                let step = m.speed * dt;
+                if dist <= step.max(0.15) {
+                    tf.translation = dest;
+                    done = true;
+                } else {
+                    let dir = delta / dist;
+                    tf.translation += dir * step;
+                }
+            } else {
+                done = true;
+            }
+            if done {
+                let removed = inst.movers.swap_remove(mover_idx);
+                arrived.push(removed.name);
+            } else {
+                mover_idx += 1;
+            }
+        }
+        for name in arrived {
+            inst.events.push(FxEvent::TargetComplete(name));
+        }
+
+        // Advance active `_fxTransformerList` animations on live node entities.
+        inst.transformers.retain_mut(|at| {
+            let Ok(mut tf) = node_transforms.get_mut(at.entity) else {
+                return false;
+            };
+            if !at.initialized {
+                at.base_pos = tf.translation;
+                at.base_rot = tf.rotation;
+                at.base_scale = tf.scale;
+                at.initialized = true;
+            }
+            at.age += dt;
+            let raw_u = (at.age / at.tr.duration.max(0.01)).clamp(0.0, 1.0);
+            let u = eval_ease(raw_u, at.tr.ease_in, at.tr.ease_out);
+            if !at.tr.ignore_position {
+                if at.tr.use_offset_position {
+                    let off = Vec3::from_array(at.tr.offset_position);
+                    tf.translation = at.base_pos + off * u;
+                } else {
+                    let p = Vec3::from_array(at.tr.start_position)
+                        .lerp(Vec3::from_array(at.tr.target_position), u);
+                    tf.translation = at.base_pos + p;
+                }
+            }
+            if !at.tr.ignore_rotation {
+                if at.tr.use_offset_rotation {
+                    let r = [
+                        at.tr.offset_rotation[0] * u,
+                        at.tr.offset_rotation[1] * u,
+                        at.tr.offset_rotation[2] * u,
+                    ];
+                    tf.rotation = at.base_rot * rot_deg_yxz(r);
+                } else {
+                    let r = [
+                        at.tr.start_rotation[0]
+                            + (at.tr.target_rotation[0] - at.tr.start_rotation[0]) * u,
+                        at.tr.start_rotation[1]
+                            + (at.tr.target_rotation[1] - at.tr.start_rotation[1]) * u,
+                        at.tr.start_rotation[2]
+                            + (at.tr.target_rotation[2] - at.tr.start_rotation[2]) * u,
+                    ];
+                    tf.rotation = at.base_rot * rot_deg_yxz(r);
+                }
+            }
+            if !at.tr.ignore_scale {
+                if at.tr.use_offset_scale {
+                    let s = Vec3::from_array(at.tr.offset_scale) * u;
+                    tf.scale = (at.base_scale + s).max(Vec3::splat(0.01));
+                } else {
+                    let s = Vec3::from_array(at.tr.start_scale)
+                        .lerp(Vec3::from_array(at.tr.target_scale), u);
+                    tf.scale = (at.base_scale * s).max(Vec3::splat(0.01));
+                }
+            }
+            raw_u < 1.0
+        });
+
+        // Advance active `_fxTransformArcList` parabolic trajectories.
+        inst.arcs.retain_mut(|aa| {
+            let Ok(mut tf) = node_transforms.get_mut(aa.entity) else {
+                return false;
+            };
+            if !aa.initialized {
+                aa.start_pos = tf.translation;
+                aa.initialized = true;
+            }
+            aa.age += dt;
+            let u = (aa.age / aa.arc.duration.max(0.01)).clamp(0.0, 1.0);
+            let linear = aa.start_pos.lerp(aa.end_pos, u);
+            let lift = 4.0 * u * (1.0 - u) * aa.arc.arc_size;
+            tf.translation = linear + Vec3::Y * lift;
+            u < 1.0
+        });
+
+        // Advance active `_fxModelFaderList` alpha fades.
+        inst.faders.retain_mut(|af| {
+            af.age += dt;
+            let raw_u = (af.age / af.fader.duration.max(0.01)).clamp(0.0, 1.0);
+            let u = eval_ease(raw_u, af.fader.ease_in, af.fader.ease_out);
+            let alpha = (af.fader.start + (af.fader.target - af.fader.start) * u).clamp(0.0, 1.0);
+            if let Some(mut mat) = materials.get_mut(&af.material) {
+                mat.base_color.set_alpha(alpha);
+            }
+            raw_u < 1.0
+        });
+
+        // Drain events and schedule matching actions (bounded passes to handle chained starts).
+        let group_names: HashSet<String> = inst
+            .spec
+            .groups
+            .iter()
+            .filter(|g| !g.name.is_empty())
+            .map(|g| g.name.to_ascii_lowercase())
+            .collect();
+
+        for _pass in 0..8 {
+            let events: Vec<FxEvent> = inst.events.drain(..).collect();
+            if events.is_empty() && inst.pending.iter().all(|p| p.fire_at > now) {
+                break;
+            }
+            let spec = inst.spec.clone();
+            let master_name = spec.master_name.as_str();
+            for ev in &events {
+                for (i, g) in spec.groups.iter().enumerate() {
+                    let key = format!("grp:{i}");
+                    if !inst.fired.contains(&key)
+                        && trigger_matches(
+                            g.when_to_start,
+                            &g.start_fx_name,
+                            &g.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.fired.insert(key);
+                        inst.pending.push(PendingAction {
+                            fire_at: now + g.start_delay,
+                            kind: ActionKind::StartGroup(i),
+                        });
+                    }
+                }
+                for (i, d) in spec.dummies.iter().enumerate() {
+                    let key = format!("dum:{i}");
+                    if !inst.fired.contains(&key)
+                        && trigger_matches(
+                            d.when_to_start,
+                            &d.start_fx_name,
+                            &d.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.fired.insert(key);
+                        inst.pending.push(PendingAction {
+                            fire_at: now + d.start_delay,
+                            kind: ActionKind::StartDummy(i),
+                        });
+                    }
+                    if d.when_to_stop != FxTrigger::Never
+                        && trigger_matches(
+                            d.when_to_stop,
+                            &d.stop_fx_name,
+                            &d.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.pending.push(PendingAction {
+                            fire_at: now + d.stop_delay,
+                            kind: ActionKind::StopNode(d.name.clone()),
+                        });
+                    }
+                }
+                for (i, m) in spec.models.iter().enumerate() {
+                    let pick_key = (
+                        m.owner_name.to_ascii_lowercase(),
+                        m.attach_to_node
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase(),
+                    );
+                    if let Some(&chosen) = inst.debris_picks.get(&pick_key)
+                        && chosen != i
+                    {
+                        continue;
+                    }
+                    let key = format!("mod:{i}");
+                    if !inst.fired.contains(&key)
+                        && trigger_matches(
+                            m.when_to_start,
+                            &m.start_fx_name,
+                            &m.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.fired.insert(key);
+                        inst.pending.push(PendingAction {
+                            fire_at: now + m.start_delay,
+                            kind: ActionKind::StartModel(i),
+                        });
+                    }
+                    if m.when_to_stop != FxTrigger::Never
+                        && trigger_matches(
+                            m.when_to_stop,
+                            &m.stop_fx_name,
+                            &m.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.pending.push(PendingAction {
+                            fire_at: now + m.stop_delay,
+                            kind: ActionKind::StopNode(m.name.clone()),
+                        });
+                    }
+                }
+                for (i, e) in spec.emitters.iter().enumerate() {
+                    let key = format!("emt:{i}");
+                    if !inst.fired.contains(&key)
+                        && trigger_matches(
+                            e.when_to_start,
+                            &e.start_fx_name,
+                            &e.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.fired.insert(key);
+                        inst.pending.push(PendingAction {
+                            fire_at: now + e.start_delay,
+                            kind: ActionKind::StartEmitter(i),
+                        });
+                    }
+                }
+                for (i, p) in spec.projectors.iter().enumerate() {
+                    let key = format!("prj:{i}");
+                    if !inst.fired.contains(&key)
+                        && trigger_matches(
+                            p.when_to_start,
+                            &p.start_fx_name,
+                            &p.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.fired.insert(key);
+                        inst.pending.push(PendingAction {
+                            fire_at: now + p.start_delay,
+                            kind: ActionKind::StartProjector(i),
+                        });
+                    }
+                }
+                for (i, l) in spec.lights.iter().enumerate() {
+                    let key = format!("lgt:{i}");
+                    if !inst.fired.contains(&key)
+                        && trigger_matches(
+                            l.when_to_start,
+                            &l.start_fx_name,
+                            &l.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.fired.insert(key);
+                        inst.pending.push(PendingAction {
+                            fire_at: now + l.start_delay,
+                            kind: ActionKind::StartLight(i),
+                        });
+                    }
+                }
+                for (i, z) in spec.lightning.iter().enumerate() {
+                    let key = format!("zap:{i}");
+                    if !inst.fired.contains(&key)
+                        && trigger_matches(
+                            z.when_to_start,
+                            &z.start_fx_name,
+                            &z.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.fired.insert(key);
+                        inst.pending.push(PendingAction {
+                            fire_at: now + z.start_delay,
+                            kind: ActionKind::StartLightning(i),
+                        });
+                    }
+                }
+                for (i, t) in spec.transformers.iter().enumerate() {
+                    let key = format!("tr:{i}");
+                    if !inst.fired.contains(&key)
+                        && trigger_matches(
+                            t.when_to_start,
+                            &t.start_fx_name,
+                            &t.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.fired.insert(key);
+                        inst.pending.push(PendingAction {
+                            fire_at: now + t.start_delay,
+                            kind: ActionKind::StartTransformer(i),
+                        });
+                    }
+                }
+                for (i, a) in spec.arcs.iter().enumerate() {
+                    let key = format!("arc:{i}");
+                    if !inst.fired.contains(&key)
+                        && trigger_matches(
+                            a.when_to_start,
+                            &a.start_fx_name,
+                            &a.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.fired.insert(key);
+                        inst.pending.push(PendingAction {
+                            fire_at: now + a.start_delay,
+                            kind: ActionKind::StartArc(i),
+                        });
+                    }
+                }
+                for (i, att) in spec.attachers.iter().enumerate() {
+                    let key = format!("att:{i}");
+                    if !inst.fired.contains(&key)
+                        && trigger_matches(
+                            att.when_to_start,
+                            &att.start_fx_name,
+                            &att.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.fired.insert(key);
+                        inst.pending.push(PendingAction {
+                            fire_at: now + att.start_delay,
+                            kind: ActionKind::StartAttacher(i),
+                        });
+                    }
+                }
+                for (i, mf) in spec.model_faders.iter().enumerate() {
+                    let key = format!("mf:{i}");
+                    if !inst.fired.contains(&key)
+                        && trigger_matches(
+                            mf.when_to_start,
+                            &mf.start_fx_name,
+                            &mf.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.fired.insert(key);
+                        inst.pending.push(PendingAction {
+                            fire_at: now + mf.start_delay,
+                            kind: ActionKind::StartModelFader(i),
+                        });
+                    }
+                }
+            }
+
+            // Execute due pending actions in dependency order (groups -> dummies -> visuals -> modifiers).
+            let mut due = Vec::new();
+            inst.pending.retain(|p| {
+                if p.fire_at <= now {
+                    due.push(p.kind.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            due.sort_by_key(ActionKind::priority);
+
+            for action in due {
+                match action {
+                    ActionKind::StartGroup(i) => {
+                        let g = &spec.groups[i];
+                        if !g.name.is_empty() {
+                            inst.events.push(FxEvent::Started(g.name.clone()));
+                            if g.time_out > 0.0 {
+                                inst.group_timeouts
+                                    .push((g.name.clone(), now + g.time_out));
+                            }
+                        }
+                    }
+                    ActionKind::StartDummy(i) => {
+                        spawn_dummy_node(
+                            &mut commands,
+                            &mut inst,
+                            &spec.dummies[i],
+                            &bodies,
+                            &places,
+                        );
+                    }
+                    ActionKind::StartModel(i) => {
+                        spawn_model_node(
+                            &mut commands,
+                            &mut inst,
+                            &spec.models[i],
+                            install.as_deref(),
+                            &mut cache,
+                            &mut meshes,
+                            &mut materials,
+                            &mut images,
+                            &bodies,
+                            &places,
+                        );
+                    }
+                    ActionKind::StartEmitter(i) => {
+                        spawn_emitter_node(
+                            &mut commands,
+                            &mut inst,
+                            &spec.emitters[i],
+                            &quad,
+                            cam_pos,
+                            install.as_deref(),
+                            &mut cache,
+                            &mut materials,
+                            &mut images,
+                            &bodies,
+                            &places,
+                            &children,
+                            &blades,
+                        );
+                    }
+                    ActionKind::StartProjector(i) => {
+                        spawn_projector_node(
+                            &mut commands,
+                            &mut inst,
+                            &spec.projectors[i],
+                            &quad,
+                            install.as_deref(),
+                            &mut cache,
+                            &mut materials,
+                            &mut images,
+                            &bodies,
+                            &places,
+                        );
+                    }
+                    ActionKind::StartLight(i) => {
+                        spawn_light_node(
+                            &mut commands,
+                            &mut inst,
+                            &spec.lights[i],
+                            &bodies,
+                            &places,
+                        );
+                    }
+                    ActionKind::StartLightning(i) => {
+                        spawn_lightning_node(
+                            &mut commands,
+                            &inst,
+                            &spec.lightning[i],
+                            install.as_deref(),
+                            &mut cache,
+                            &mut meshes,
+                            &mut materials,
+                            &mut images,
+                            &bodies,
+                            &places,
+                        );
+                    }
+                    ActionKind::StartTransformer(i) => {
+                        let tr = spec.transformers[i].clone();
+                        if let Some(&entity) = inst.nodes.get(&tr.asset_name.to_ascii_lowercase()) {
+                            inst.transformers.push(ActiveTransformer {
+                                entity,
+                                tr,
+                                age: 0.0,
+                                base_pos: Vec3::ZERO,
+                                base_rot: Quat::IDENTITY,
+                                base_scale: Vec3::ONE,
+                                initialized: false,
+                            });
+                        }
+                    }
+                    ActionKind::StartArc(i) => {
+                        let arc = spec.arcs[i].clone();
+                        if let Some(&entity) = inst.nodes.get(&arc.asset_name.to_ascii_lowercase())
+                            && let Some((end_pos, _, _, _)) = find_attach(
+                                AttachTarget::Target,
+                                "vfx_aim01",
+                                inst.caster,
+                                inst.target,
+                                &bodies,
+                                &places,
+                            )
+                        {
+                            inst.arcs.push(ActiveArc {
+                                entity,
+                                arc,
+                                age: 0.0,
+                                start_pos: Vec3::ZERO,
+                                end_pos,
+                                initialized: false,
+                            });
+                        }
+                    }
+                    ActionKind::StartAttacher(i) => {
+                        let att = &spec.attachers[i];
+                        let child_key = att.attach_this.to_ascii_lowercase();
+                        let parent_key = att.attach_to.to_ascii_lowercase();
+                        if let (Some(&child_ent), Some(&parent_ent)) =
+                            (inst.nodes.get(&child_key), inst.nodes.get(&parent_key))
+                        {
+                            commands.entity(parent_ent).add_child(child_ent);
+                            if !att.attach_relative
+                                && let Ok(mut tf) = node_transforms.get_mut(child_ent)
+                            {
+                                tf.translation = Vec3::from_array(att.attach_position);
+                                tf.rotation = rot_deg_yxz(att.attach_rotation);
+                            }
+                        }
+                    }
+                    ActionKind::StartModelFader(i) => {
+                        let mf = spec.model_faders[i].clone();
+                        if let Some(mat) = inst
+                            .node_materials
+                            .get(&mf.asset_name.to_ascii_lowercase())
+                            .cloned()
+                        {
+                            inst.faders.push(ActiveFader {
+                                material: mat,
+                                fader: mf,
+                                age: 0.0,
+                            });
+                        }
+                    }
+                    ActionKind::StopNode(name) => {
+                        if let Some(ent) = inst.nodes.remove(&name.to_ascii_lowercase()) {
+                            commands.entity(ent).try_despawn();
+                            inst.events.push(FxEvent::Stopped(name));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn resolve_node_world(
+    inst: &FxInstance,
+    name: &str,
+    places: &Query<&GlobalTransform>,
+) -> Option<(Vec3, Quat)> {
+    let key = name.to_ascii_lowercase();
+    if let Some(&ent) = inst.nodes.get(&key)
+        && let Ok(xf) = places.get(ent)
+    {
+        let (_, r, p) = xf.to_scale_rotation_translation();
+        return Some((p, r));
+    }
+    inst.node_world.get(&key).copied()
+}
+
+fn fx_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OPENHERO_FX_LOG").is_ok_and(|v| v == "1"))
+}
+
+fn spawn_dummy_node(
+    commands: &mut Commands,
+    inst: &mut FxInstance,
+    d: &ResolvedDummy,
+    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    places: &Query<&GlobalTransform>,
+) {
+    let parent_ent = d
+        .attach_to_node
+        .as_deref()
+        .and_then(|n| inst.nodes.get(&n.to_ascii_lowercase()).copied());
+
+    let (tf, world_pos, world_rot) = if let (Some(parent_name), Some(_)) =
+        (d.attach_to_node.as_deref(), parent_ent)
+    {
+        let local_tf = Transform::from_translation(Vec3::from_array(d.offset))
+            .with_rotation(rot_deg_yxz(d.rotation))
+            .with_scale(Vec3::from_array(d.scale));
+        let (pp, pr) = resolve_node_world(inst, parent_name, places)
+            .unwrap_or((Vec3::ZERO, Quat::IDENTITY));
+        (
+            local_tf,
+            pp + pr * Vec3::from_array(d.offset),
+            pr * rot_deg_yxz(d.rotation),
+        )
+    } else if let Some(src_name) = d.start_loc_node.as_deref()
+        && let Some((sp, sr)) = resolve_node_world(inst, src_name, places)
+    {
+        let wp = sp + sr * Vec3::from_array(d.offset);
+        let wr = sr * rot_deg_yxz(d.rotation);
+        (
+            Transform::from_translation(wp)
+                .with_rotation(wr)
+                .with_scale(Vec3::from_array(d.scale)),
+            wp,
+            wr,
+        )
+    } else {
+        let Some((pos, _, _, body_rot)) = find_attach(
+            d.start_loc,
+            &d.attach_bone,
+            inst.caster,
+            inst.target,
+            bodies,
+            places,
+        ) else {
+            return;
+        };
+        let wp = pos + body_rot * Vec3::from_array(d.offset);
+        let wr = body_rot * rot_deg_yxz(d.rotation);
+        (
+            Transform::from_translation(wp)
+                .with_rotation(wr)
+                .with_scale(Vec3::from_array(d.scale)),
+            wp,
+            wr,
+        )
+    };
+
+    let ent = commands
+        .spawn((tf, Visibility::Visible, FxNode))
+        .id();
+    if let Some(parent) = parent_ent {
+        commands.entity(parent).add_child(ent);
+    }
+    inst.owned.push(ent);
+    if !d.name.is_empty() {
+        let key = d.name.to_ascii_lowercase();
+        inst.nodes.insert(key.clone(), ent);
+        inst.node_world.insert(key, (world_pos, world_rot));
+        inst.events.push(FxEvent::Started(d.name.clone()));
+        if fx_log_enabled() {
+            println!("fx[{}] dummy '{}' @ {:?} speed={:.1}", inst.spec.name, d.name, world_pos, d.speed);
+        }
+    }
+    if d.speed > 0.01 {
+        let target_kind = if d.target_node.eq_ignore_ascii_case("CASTER") {
+            AttachTarget::Caster
+        } else {
+            AttachTarget::Target
+        };
+        let target_bone = if d.target_bone.is_empty() {
+            "vfx_aim01".to_string()
+        } else {
+            d.target_bone.clone()
+        };
+        let fallback_pos = world_pos + world_rot * Vec3::NEG_Z * 12.0;
+        inst.movers.push(ActiveMover {
+            name: d.name.clone(),
+            entity: ent,
+            target_kind,
+            target_bone,
+            fallback_pos,
+            speed: d.speed,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_model_node(
+    commands: &mut Commands,
+    inst: &mut FxInstance,
+    m: &ResolvedModel,
+    install: Option<&SharedInstall>,
+    cache: &mut FxTextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    places: &Query<&GlobalTransform>,
+) {
+    if !m.name.is_empty() {
+        inst.events.push(FxEvent::Started(m.name.clone()));
+    }
+    let parent_ent = m
+        .attach_to_node
+        .as_deref()
+        .and_then(|n| inst.nodes.get(&n.to_ascii_lowercase()).copied());
+
+    let (tf, body_rot) = if parent_ent.is_some() {
+        (
+            Transform::from_translation(Vec3::from_array(m.local_offset))
+                .with_rotation(rot_deg_yxz(m.local_rotation))
+                .with_scale(Vec3::from_array(m.scale)),
+            Quat::IDENTITY,
+        )
+    } else {
+        let Some((pos, _, _, body_rot)) = find_attach(
+            m.attach_target,
+            &m.attach_bone,
+            inst.caster,
+            inst.target,
+            bodies,
+            places,
+        ) else {
+            return;
+        };
+        (
+            Transform::from_translation(pos + body_rot * Vec3::from_array(m.offset))
+                .with_rotation(body_rot * rot_deg_yxz(m.rotation))
+                .with_scale(Vec3::from_array(m.scale)),
+            body_rot,
+        )
+    };
+
+    let _ = body_rot;
+    // `fx_dummy_cube.gr2` is used as an invisible attachment anchor; spawn only the FxNode.
+    if m.resource
+        .to_ascii_lowercase()
+        .ends_with("fx_dummy_cube.gr2")
+    {
+        let root = commands.spawn((tf, Visibility::Visible, FxNode)).id();
+        if let Some(parent) = parent_ent {
+            commands.entity(parent).add_child(root);
+        }
+        inst.owned.push(root);
+        if !m.name.is_empty() {
+            let key = m.name.to_ascii_lowercase();
+            inst.nodes.insert(key.clone(), root);
+            inst.node_world.insert(key, (tf.translation, tf.rotation));
+        }
+        return;
+    }
+
+    let Some(mesh_list) = cache.model_meshes(&m.resource, install, meshes) else {
+        return;
+    };
+    let tex = cache.texture_masked(
+        m.diffuse_texture.as_deref(),
+        m.mask_texture.as_deref(),
+        install,
+        images,
+    );
+    if tex.is_none() && m.blend != ModelBlend::Opaque {
+        return;
+    }
+
+    let c0 = m
+        .color
+        .as_ref()
+        .map(|c| c.sample(0.0))
+        .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+    let (alpha_mode, unlit, is_opaque, additive) = match m.blend {
+        ModelBlend::Opaque => (AlphaMode::Opaque, false, true, false),
+        ModelBlend::AlphaBlend => (AlphaMode::Blend, true, false, false),
+        ModelBlend::Additive => (AlphaMode::Add, true, false, true),
+    };
+    let has_tex = tex.is_some();
+    let mat = materials.add(StandardMaterial {
+        base_color: Color::srgba(
+            c0[0] * m.tint[0],
+            c0[1] * m.tint[1],
+            c0[2] * m.tint[2],
+            c0[3] * m.tint[3],
+        ),
+        base_color_texture: tex,
+        emissive: LinearRgba::BLACK,
+        unlit,
+        alpha_mode,
+        cull_mode: if is_opaque {
+            Some(bevy::render::render_resource::Face::Back)
+        } else {
+            None
+        },
+        ..default()
+    });
+
+    if fx_log_enabled() {
+        println!(
+            "fx[{}] model '{}' res={} parent={:?} tex={} blend={:?} pos={:?} scale={:?}",
+            inst.spec.name,
+            m.name,
+            m.resource,
+            m.attach_to_node,
+            has_tex,
+            m.blend,
+            tf.translation,
+            tf.scale
+        );
+    }
+    let root = commands
+        .spawn((
+            tf,
+            Visibility::Visible,
+            FxNode,
+            FxTimedMesh {
+                age: 0.0,
+                delay: 0.0,
+                duration: m.duration,
+                base_scale: Vec3::from_array(m.scale),
+                animated_scale: None,
+                fade_out: None,
+                color: m.color.clone(),
+                tint: m.tint,
+                u_scroll: m.uv_scroll[0],
+                v_scroll: m.uv_scroll[1],
+                u_tile: 1.0,
+                v_tile: 1.0,
+                is_opaque,
+                additive,
+                material: mat.clone(),
+            },
+        ))
+        .id();
+    if let Some(parent) = parent_ent {
+        commands.entity(parent).add_child(root);
+    }
+    for mesh in mesh_list {
+        let child = commands
+            .spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(mat.clone()),
+                Transform::IDENTITY,
+                NotShadowCaster,
+            ))
+            .id();
+        commands.entity(root).add_child(child);
+    }
+    inst.owned.push(root);
+    if !m.name.is_empty() {
+        let key = m.name.to_ascii_lowercase();
+        inst.nodes.insert(key.clone(), root);
+        inst.node_materials.insert(key, mat);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_emitter_node(
+    commands: &mut Commands,
+    inst: &mut FxInstance,
+    e: &ResolvedEmitter,
+    quad: &Handle<Mesh>,
+    cam_pos: Option<Vec3>,
+    install: Option<&SharedInstall>,
+    cache: &mut FxTextureCache,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    places: &Query<&GlobalTransform>,
+    children: &Query<&Children>,
+    blades: &Query<&crate::driven::SaberBlade>,
+) {
+    if !e.name.is_empty() {
+        inst.events.push(FxEvent::Started(e.name.clone()));
+    }
+    if e.do_trail {
+        let Some((_, Some(joint), caster_entity, _)) = find_attach(
+            e.attach_target,
+            &e.attach_bone,
+            inst.caster,
+            inst.target,
+            bodies,
+            places,
+        ) else {
+            return;
+        };
+        let blade_entity = children
+            .iter_descendants(joint)
+            .find(|&child| blades.contains(child));
+        let (follow, is_blade, trail_color) = match blade_entity {
+            Some(b) => {
+                let c = blades
+                    .get(b)
+                    .map(|sb| sb.color)
+                    .unwrap_or([0.5, 0.85, 1.0]);
+                (b, true, c)
+            }
+            None => (joint, false, [0.5, 0.85, 1.0]),
+        };
+        let Some(tex) = cache.texture_opt(e.trail_texture.as_deref(), None, install, images) else {
+            return;
+        };
+        let mat = materials.add(StandardMaterial {
+            base_color: Color::srgba(trail_color[0], trail_color[1], trail_color[2], 0.65),
+            base_color_texture: Some(tex),
+            emissive: LinearRgba::BLACK,
+            unlit: true,
+            alpha_mode: AlphaMode::Add,
+            cull_mode: None,
+            ..default()
+        });
+        // Do not attach an empty Mesh3d before >= 2 trail samples exist; avoids
+        // Bevy slab_allocator use-after-free on empty vertex buffers.
+        commands.spawn((
+            MeshMaterial3d(mat),
+            Transform::IDENTITY,
+            NotShadowCaster,
+            FxTrail {
+                age: 0.0,
+                max_duration: 1.2,
+                min_duration: 0.25,
+                decay: e.trail_decay,
+                caster: caster_entity,
+                follow,
+                is_blade,
+                samples: Vec::new(),
+            },
+        ));
+        return;
+    }
+    if e.attach_bone.eq_ignore_ascii_case("fx_saber_01")
+        || e.attach_bone.contains("fx_saber_02")
+    {
+        return;
+    }
+    if e.texture
+        .as_deref()
+        .is_some_and(|t| t.ends_with("/black.dds"))
+    {
+        return;
+    }
+    let Some(tex) = cache.texture_opt(e.texture.as_deref(), e.hue_ramp.as_ref(), install, images)
+    else {
+        return;
+    };
+
+    let parent_ent = e
+        .attach_to_node
+        .as_deref()
+        .and_then(|n| inst.nodes.get(&n.to_ascii_lowercase()).copied());
+
+    let (pos, follow_ent, body_rot, offset_vec) = if let Some(parent_name) =
+        e.attach_to_node.as_deref()
+        && let Some((ppos, prot)) = resolve_node_world(inst, parent_name, places)
+    {
+        (ppos, parent_ent, prot, prot * Vec3::from_array(e.local_offset))
+    } else {
+        let Some((pos, follow_ent, _, body_rot)) = find_attach(
+            e.attach_target,
+            &e.attach_bone,
+            inst.caster,
+            inst.target,
+            bodies,
+            places,
+        ) else {
+            return;
+        };
+        (pos, follow_ent, body_rot, body_rot * Vec3::from_array(e.offset))
+    };
+
+    let follow = if e.link_children || parent_ent.is_some() {
+        follow_ent
+    } else {
+        None
+    };
+    let is_continuous = e.emit_frequency > 0.0 && e.emit_frequency < 1.5;
+    let mut lifespan = e.lifespan;
+    if e.group_timeout > 0.0 {
+        lifespan = lifespan.min(e.group_timeout.max(0.15));
+    }
+    if is_continuous && lifespan > 1.2 {
+        lifespan = 0.6;
+    }
+    if lifespan >= 4.0 {
+        return;
+    }
+    let base_rot = body_rot * rot_deg_yxz(e.rotation);
+    let c0 = e.color.sample(0.0);
+    let alpha_mode = if e.additive {
+        AlphaMode::Add
+    } else {
+        AlphaMode::Blend
+    };
+    let uv_transform = flipbook_uv(e.grid, 0.0);
+    let s0 = e.size.sample(0.0).max(0.01);
+    let w0 = (e.base_scale[0] * s0 * 10.0 * e.scale[0]).clamp(0.02, 4.0);
+    let h0 = (e.base_scale[1] * s0 * 10.0 * e.scale[1]).clamp(0.02, 4.0);
+    let count = e.count.min(6);
+    for i in 0..count {
+        let mat = materials.add(StandardMaterial {
+            base_color: Color::srgba(c0[0], c0[1], c0[2], c0[3]),
+            base_color_texture: Some(tex.clone()),
+            emissive: LinearRgba::BLACK,
+            uv_transform,
+            unlit: true,
+            alpha_mode,
+            cull_mode: None,
+            ..default()
+        });
+        let (spread, shape_vel) = shape_offset_and_vel(
+            e.shape,
+            e.emitter_radius,
+            e.initial_speed,
+            i,
+            count,
+        );
+        let world_pos = pos + offset_vec + body_rot * spread;
+        let mut tf = Transform::from_translation(world_pos).with_scale(Vec3::new(w0, h0, 1.0));
+        if e.lie_flat {
+            tf.rotation = base_rot * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        } else if matches!(
+            e.orientation,
+            OrientationAxis::None | OrientationAxis::X | OrientationAxis::Z
+        ) {
+            tf.rotation = base_rot * Quat::from_rotation_z(e.initial_rot_2d);
+        } else if let Some(cam) = cam_pos {
+            let look = (cam - world_pos).normalize_or_zero();
+            if look.length_squared() > 0.0 {
+                tf.look_to(-look, Vec3::Y);
+                tf.rotate_local_z(e.initial_rot_2d);
+            }
+        }
+        commands.spawn((
+            Mesh3d(quad.clone()),
+            MeshMaterial3d(mat.clone()),
+            tf,
+            Visibility::Visible,
+            NotShadowCaster,
+            FxBillboard {
+                age: 0.0,
+                delay: 0.0,
+                lifespan,
+                velocity: body_rot * (Vec3::from_array(e.trajectory) + shape_vel),
+                follow,
+                follow_offset: offset_vec + body_rot * spread,
+                lie_flat: e.lie_flat,
+                orientation: e.orientation,
+                rot_2d: e.initial_rot_2d,
+                delta_rot_2d: e.delta_rot_2d,
+                size: e.size.clone(),
+                base_scale: [e.base_scale[0] * e.scale[0], e.base_scale[1] * e.scale[1]],
+                color: e.color.clone(),
+                grid: e.grid,
+                additive: e.additive,
+                material: mat,
+            },
+        ));
+    }
+    if is_continuous {
+        let emit_dur = if e.group_timeout > 0.0 {
+            e.group_timeout.clamp(0.2, 2.0)
+        } else {
+            1.0
+        };
+        let interval = e.emit_frequency.clamp(0.05, 1.0);
+        commands.spawn(FxContinuousEmitter {
+            age: 0.0,
+            duration: emit_dur,
+            interval,
+            accum: 0.0,
+            emitter: e.clone(),
+            follow,
+            base_pos: pos,
+            body_rot,
+            offset_vec,
+            texture: tex,
+            quad: quad.clone(),
+            seq: count,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_projector_node(
+    commands: &mut Commands,
+    inst: &mut FxInstance,
+    p: &ResolvedProjector,
+    quad: &Handle<Mesh>,
+    install: Option<&SharedInstall>,
+    cache: &mut FxTextureCache,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    places: &Query<&GlobalTransform>,
+) {
+    if !p.name.is_empty() {
+        inst.events.push(FxEvent::Started(p.name.clone()));
+    }
+    // UVSPACE and character-only projectors paint onto character meshes (rim/hit
+    // flashes using solid white textures) rather than ground decal quads.
+    if p.projection_shape.eq_ignore_ascii_case("UVSPACE") || !p.project_on_world {
+        return;
+    }
+    if p.texture.as_deref().is_some_and(|t| {
+        let lower = t.to_ascii_lowercase();
+        lower.ends_with("solidwhite_wrap.dds") || lower.ends_with("/white.dds")
+    }) {
+        return;
+    }
+    let Some(tex) = cache.texture_opt(p.texture.as_deref(), p.hue_ramp.as_ref(), install, images)
+    else {
+        return;
+    };
+    let (pos, body_rot, offset) = if let Some(parent_name) = p.attach_to_node.as_deref()
+        && let Some((pp, pr)) = resolve_node_world(inst, parent_name, places)
+    {
+        (pp, pr, pr * Vec3::from_array(p.local_offset))
+    } else {
+        let Some((pos, _, _, body_rot)) = find_attach(
+            p.attach_target,
+            &p.attach_bone,
+            inst.caster,
+            inst.target,
+            bodies,
+            places,
+        ) else {
+            return;
+        };
+        (pos, body_rot, body_rot * Vec3::from_array(p.offset))
+    };
+    let c0 = p.color.sample(0.0);
+    let mat = materials.add(StandardMaterial {
+        base_color: Color::srgba(c0[0], c0[1], c0[2], c0[3]),
+        base_color_texture: Some(tex),
+        emissive: LinearRgba::BLACK,
+        unlit: true,
+        alpha_mode: if p.additive {
+            AlphaMode::Add
+        } else {
+            AlphaMode::Blend
+        },
+        cull_mode: None,
+        ..default()
+    });
+    let base_pos = Vec3::new(pos.x + offset.x, pos.y + offset.y + 0.04, pos.z + offset.z);
+    let base_rot =
+        body_rot * rot_deg_yxz(p.rotation) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    let base_scale = Vec3::new(
+        p.scale[0].clamp(0.3, 12.0),
+        p.scale[1].clamp(0.3, 12.0),
+        1.0,
+    );
+    let ent = commands
+        .spawn((
+            Mesh3d(quad.clone()),
+            MeshMaterial3d(mat.clone()),
+            Transform::from_translation(base_pos)
+                .with_rotation(base_rot)
+                .with_scale(base_scale),
+            Visibility::Visible,
+            NotShadowCaster,
+            FxNode,
+            FxTimedMesh {
+                age: 0.0,
+                delay: 0.0,
+                duration: p.duration,
+                base_scale,
+                animated_scale: p.animated_scale.clone(),
+                fade_out: p.fade_out.clone(),
+                color: Some(p.color.clone()),
+                tint: [1.0, 1.0, 1.0, 1.0],
+                u_scroll: p.u_scroll,
+                v_scroll: p.v_scroll,
+                u_tile: p.u_tile,
+                v_tile: p.v_tile,
+                is_opaque: false,
+                additive: p.additive,
+                material: mat,
+            },
+        ))
+        .id();
+    inst.owned.push(ent);
+    if !p.name.is_empty() {
+        inst.nodes.insert(p.name.to_ascii_lowercase(), ent);
+    }
+}
+
+fn spawn_light_node(
+    commands: &mut Commands,
+    inst: &mut FxInstance,
+    l: &ResolvedLight,
+    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    places: &Query<&GlobalTransform>,
+) {
+    let Some((pos, _, _, _)) = find_attach(
+        l.attach_target,
+        &l.attach_bone,
+        inst.caster,
+        inst.target,
+        bodies,
+        places,
+    ) else {
+        return;
+    };
+    let lumens = (l.intensity * 600.0).clamp(50.0, 4000.0);
+    let ent = commands
+        .spawn((
+            PointLight {
+                color: Color::srgb(l.color[0], l.color[1], l.color[2]),
+                intensity: lumens,
+                range: (l.range * 10.0).clamp(1.5, 12.0),
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_translation(pos),
+            FxNode,
+            FxPointLight {
+                age: 0.0,
+                delay: 0.0,
+                duration: l.duration.max(0.05),
+                base_intensity: lumens,
+            },
+        ))
+        .id();
+    inst.owned.push(ent);
+    if !l.name.is_empty() {
+        inst.nodes.insert(l.name.to_ascii_lowercase(), ent);
+        inst.events.push(FxEvent::Started(l.name.clone()));
+    }
+}
+
+fn build_lightning_mesh(from: Vec3, to: Vec3, width: f32, seed: u32) -> Mesh {
+    let segs: usize = 8;
+    let span = to - from;
+    let len = span.length().max(0.05);
+    let dir = span / len;
+    let side = if dir.y.abs() < 0.9 {
+        dir.cross(Vec3::Y).normalize_or_zero()
+    } else {
+        dir.cross(Vec3::X).normalize_or_zero()
+    };
+    let up = side.cross(dir).normalize_or_zero();
+    let jitter_amp = (len * 0.05).clamp(0.04, 0.28);
+    let half_w = width.clamp(0.025, 0.14);
+
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let u = i as f32 / segs as f32;
+        let mut p = from.lerp(to, u);
+        if i > 0 && i < segs {
+            let h1 = ((seed.wrapping_mul(2654435761) ^ (i as u32 * 374761393)) as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            let h2 = ((seed.wrapping_mul(2246822519) ^ (i as u32 * 668265263)) as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            p += side * (h1 * jitter_amp) + up * (h2 * jitter_amp);
+        }
+        pts.push(p);
+    }
+
+    let mut positions = Vec::with_capacity((segs + 1) * 4);
+    let mut normals = Vec::with_capacity((segs + 1) * 4);
+    let mut uvs = Vec::with_capacity((segs + 1) * 4);
+    let mut indices = Vec::with_capacity(segs * 12);
+
+    // Crossed ribbon (horizontal + vertical) so the lightning bolt is visible from every angle.
+    for axis in [side, up] {
+        let base_v = positions.len() as u32;
+        for (i, &p) in pts.iter().enumerate() {
+            let u = i as f32 / segs as f32;
+            positions.push((p - axis * half_w).to_array());
+            positions.push((p + axis * half_w).to_array());
+            normals.push([0.0, 1.0, 0.0]);
+            normals.push([0.0, 1.0, 0.0]);
+            uvs.push([u, 0.0]);
+            uvs.push([u, 1.0]);
+        }
+        for i in 0..segs as u32 {
+            let a = base_v + i * 2;
+            let b = a + 1;
+            let c = a + 2;
+            let d = a + 3;
+            indices.extend_from_slice(&[a, b, c, b, d, c]);
+        }
+    }
+
+    let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(bevy::mesh::Indices::U32(indices));
+    mesh
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_lightning_node(
+    commands: &mut Commands,
+    inst: &FxInstance,
+    zap: &ResolvedLightning,
+    install: Option<&SharedInstall>,
+    cache: &mut FxTextureCache,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    places: &Query<&GlobalTransform>,
+) {
+    let Some((from, from_entity)) = zap
+        .source_node
+        .as_deref()
+        .and_then(|n| {
+            let ent = inst.nodes.get(&n.to_ascii_lowercase()).copied();
+            resolve_node_world(inst, n, places).map(|(p, _)| (p, ent))
+        })
+        .or_else(|| {
+            find_attach(
+                zap.source_target,
+                &zap.source_bone,
+                inst.caster,
+                inst.target,
+                bodies,
+                places,
+            )
+            .map(|(p, e, _, _)| (p, e))
+        })
+    else {
+        return;
+    };
+    let Some((to, to_entity)) = zap
+        .dest_node
+        .as_deref()
+        .and_then(|n| {
+            let ent = inst.nodes.get(&n.to_ascii_lowercase()).copied();
+            resolve_node_world(inst, n, places).map(|(p, _)| (p, ent))
+        })
+        .or_else(|| {
+            find_attach(
+                zap.dest_target,
+                &zap.dest_bone,
+                inst.caster,
+                inst.target,
+                bodies,
+                places,
+            )
+            .map(|(p, e, _, _)| (p, e))
+        })
+    else {
+        return;
+    };
+    if (to - from).length() < 0.05 {
+        return;
+    }
+    let tex = cache.texture_opt(zap.texture.as_deref(), None, install, images);
+    let c = zap.color.sample(0.5);
+    let mat = materials.add(StandardMaterial {
+        base_color: Color::srgba(c[0], c[1], c[2], c[3]),
+        base_color_texture: tex,
+        emissive: LinearRgba::new(c[0] * 3.5, c[1] * 3.5, c[2] * 3.5, 1.0),
+        unlit: true,
+        alpha_mode: AlphaMode::Add,
+        cull_mode: None,
+        ..default()
+    });
+    let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let width = (zap.width * 0.35).clamp(0.03, 0.12);
+    let beam_mesh = meshes.add(build_lightning_mesh(from, to, width, seed));
+    commands.spawn((
+        Mesh3d(beam_mesh),
+        MeshMaterial3d(mat),
+        Transform::IDENTITY,
+        NotShadowCaster,
+        FxBeam {
+            age: 0.0,
+            duration: zap.duration.max(0.25),
+            jolt_timer: 0.0,
+            seed,
+            width,
+            from_entity,
+            to_entity,
+            from_pos: from,
+            to_pos: to,
+        },
+    ));
+}
+
+/// Advances active billboards, timed meshes, point lights, beams, and trails.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn step_fx(
+    mut commands: Commands,
+    time: Res<Time>,
+    cameras: Query<&GlobalTransform, With<Camera3d>>,
+    places: Query<&GlobalTransform, (Without<FxBillboard>, Without<FxTimedMesh>, Without<FxTrail>)>,
+    driven: Query<&crate::driven::Driven>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut billboards: Query<(Entity, &mut FxBillboard, &mut Transform, &mut Visibility)>,
+    mut timed_meshes: Query<
+        (Entity, &mut FxTimedMesh, &mut Transform, &mut Visibility),
+        Without<FxBillboard>,
+    >,
+    mut lights: Query<(Entity, &mut FxPointLight, &mut PointLight)>,
+    mut beams: Query<(Entity, &mut FxBeam, &Mesh3d)>,
+    mut cont_emitters: Query<(Entity, &mut FxContinuousEmitter)>,
+    mut trails: Query<(Entity, &mut FxTrail, Option<&Mesh3d>)>,
+) {
+    let dt = time.delta_secs();
+    let cam_pos = cameras.iter().next().map(GlobalTransform::translation);
+
+    for (entity, mut b, mut tf, mut vis) in &mut billboards {
+        b.age += dt;
+        if b.age < b.delay {
+            continue;
+        }
+        *vis = Visibility::Visible;
+        let t = (b.age - b.delay) / b.lifespan.max(0.01);
+        if t >= 1.0 {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        if let Some(target) = b.follow
+            && let Ok(xf) = places.get(target)
+        {
+            tf.translation = xf.translation() + b.follow_offset + b.velocity * (b.age - b.delay);
+        } else {
+            tf.translation += b.velocity * dt;
+        }
+        if !b.lie_flat
+            && matches!(b.orientation, OrientationAxis::Xyz | OrientationAxis::Y)
+            && let Some(cam) = cam_pos
+        {
+            let mut look = cam - tf.translation;
+            if b.orientation == OrientationAxis::Y {
+                look.y = 0.0;
+            }
+            let dir = look.normalize_or_zero();
+            if dir.length_squared() > 0.0 {
+                tf.look_to(-dir, Vec3::Y);
+                tf.rotate_local_z(b.rot_2d + b.delta_rot_2d * (b.age - b.delay));
+            }
+        }
+        let s = b.size.sample(t).max(0.01);
+        let w = (b.base_scale[0] * s * 10.0).clamp(0.02, 4.0);
+        let h = (b.base_scale[1] * s * 10.0).clamp(0.02, 4.0);
+        tf.scale = Vec3::new(w, h, 1.0);
+        let c = b.color.sample(t);
+        if let Some(mut mat) = materials.get_mut(&b.material) {
+            if b.additive {
+                let fade = (c[3] * (1.0 - t * 0.5)).clamp(0.0, 1.0);
+                mat.base_color = Color::srgba(c[0] * fade, c[1] * fade, c[2] * fade, fade);
+            } else {
+                mat.base_color = Color::srgba(c[0], c[1], c[2], c[3]);
+            }
+            mat.uv_transform = flipbook_uv(b.grid, t);
+        }
+    }
+
+    for (entity, mut tm, mut tf, mut vis) in &mut timed_meshes {
+        tm.age += dt;
+        if tm.age < tm.delay {
+            continue;
+        }
+        *vis = Visibility::Visible;
+        let elapsed = tm.age - tm.delay;
+        let t = elapsed / tm.duration.max(0.01);
+        if t >= 1.0 {
+            commands.entity(entity).try_despawn();
+            continue;
+        }
+        if let Some(anim_s) = &tm.animated_scale {
+            let sv = anim_s.sample(t);
+            tf.scale = tm.base_scale * Vec3::new(sv[0], sv[1], sv[2]);
+        }
+        if let Some(mut mat) = materials.get_mut(&tm.material) {
+            if !tm.is_opaque {
+                let mut c = tm
+                    .color
+                    .as_ref()
+                    .map(|curve| curve.sample(t))
+                    .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                c[0] *= tm.tint[0];
+                c[1] *= tm.tint[1];
+                c[2] *= tm.tint[2];
+                c[3] *= tm.tint[3];
+                if let Some(fade_curve) = &tm.fade_out {
+                    c[3] *= fade_curve.sample(t).clamp(0.0, 1.0);
+                } else {
+                    c[3] *= 1.0 - t * 0.5;
+                }
+                if tm.additive {
+                    let fade = c[3].clamp(0.0, 1.0);
+                    mat.base_color = Color::srgba(c[0] * fade, c[1] * fade, c[2] * fade, fade);
+                } else {
+                    mat.base_color = Color::srgba(c[0], c[1], c[2], c[3]);
+                }
+            }
+            if tm.u_scroll != 0.0 || tm.v_scroll != 0.0 || tm.u_tile != 1.0 || tm.v_tile != 1.0 {
+                mat.uv_transform = bevy::math::Affine2::from_scale_angle_translation(
+                    Vec2::new(tm.u_tile, tm.v_tile),
+                    0.0,
+                    Vec2::new(tm.u_scroll * elapsed, tm.v_scroll * elapsed),
+                );
+            }
+        }
+    }
+
+    for (entity, mut l, mut point) in &mut lights {
+        l.age += dt;
+        if l.age < l.delay {
+            continue;
+        }
+        let t = (l.age - l.delay) / l.duration.max(0.01);
+        if t >= 1.0 {
+            commands.entity(entity).try_despawn();
+            continue;
+        }
+        point.intensity = l.base_intensity * (1.0 - t);
+    }
+
+    for (entity, mut beam, mesh3d) in &mut beams {
+        beam.age += dt;
+        if beam.age >= beam.duration {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        beam.jolt_timer += dt;
+        if beam.jolt_timer >= 0.045 {
+            beam.jolt_timer = 0.0;
+            beam.seed = beam.seed.wrapping_add(1);
+            let from = beam
+                .from_entity
+                .and_then(|e| places.get(e).ok().map(GlobalTransform::translation))
+                .unwrap_or(beam.from_pos);
+            let to = beam
+                .to_entity
+                .and_then(|e| places.get(e).ok().map(GlobalTransform::translation))
+                .unwrap_or(beam.to_pos);
+            beam.from_pos = from;
+            beam.to_pos = to;
+            if let Some(mut m) = meshes.get_mut(&mesh3d.0) {
+                *m = build_lightning_mesh(from, to, beam.width, beam.seed);
+            }
+        }
+    }
+
+    for (entity, mut ce) in &mut cont_emitters {
+        ce.age += dt;
+        if ce.age >= ce.duration {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        ce.accum += dt;
+        if ce.accum < ce.interval {
+            continue;
+        }
+        ce.accum = 0.0;
+        let origin = ce
+            .follow
+            .and_then(|f| places.get(f).ok().map(GlobalTransform::translation))
+            .unwrap_or(ce.base_pos);
+        let burst = ce.emitter.count.clamp(1, 2);
+        let start_seq = ce.seq;
+        ce.seq = ce.seq.wrapping_add(burst);
+        let e = &ce.emitter;
+        let s0 = e.size.sample(0.0).max(0.01);
+        let w0 = (e.base_scale[0] * s0 * 10.0 * e.scale[0]).clamp(0.02, 4.0);
+        let h0 = (e.base_scale[1] * s0 * 10.0 * e.scale[1]).clamp(0.02, 4.0);
+        let base_rot = ce.body_rot * rot_deg_yxz(e.rotation);
+        let c0 = e.color.sample(0.0);
+        let alpha_mode = if e.additive {
+            AlphaMode::Add
+        } else {
+            AlphaMode::Blend
+        };
+        let uv_transform = flipbook_uv(e.grid, 0.0);
+        for k in 0..burst {
+            let mat = materials.add(StandardMaterial {
+                base_color: Color::srgba(c0[0], c0[1], c0[2], c0[3]),
+                base_color_texture: Some(ce.texture.clone()),
+                emissive: LinearRgba::BLACK,
+                uv_transform,
+                unlit: true,
+                alpha_mode,
+                cull_mode: None,
+                ..default()
+            });
+            let idx = start_seq.wrapping_add(k);
+            let (spread, shape_vel) = shape_offset_and_vel(
+                e.shape,
+                e.emitter_radius,
+                e.initial_speed,
+                idx % 12,
+                12,
+            );
+            let world_pos = origin + ce.offset_vec + ce.body_rot * spread;
+            let mut tf = Transform::from_translation(world_pos).with_scale(Vec3::new(w0, h0, 1.0));
+            if e.lie_flat {
+                tf.rotation = base_rot * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+            } else if let Some(cam) = cam_pos {
+                let look = (cam - world_pos).normalize_or_zero();
+                if look.length_squared() > 0.0 {
+                    tf.look_to(-look, Vec3::Y);
+                    tf.rotate_local_z(e.initial_rot_2d);
+                }
+            }
+            commands.spawn((
+                Mesh3d(ce.quad.clone()),
+                MeshMaterial3d(mat.clone()),
+                tf,
+                Visibility::Visible,
+                NotShadowCaster,
+                FxBillboard {
+                    age: 0.0,
+                    delay: 0.0,
+                    lifespan: e.lifespan.clamp(0.1, 1.2),
+                    velocity: ce.body_rot * (Vec3::from_array(e.trajectory) + shape_vel),
+                    follow: None,
+                    follow_offset: Vec3::ZERO,
+                    lie_flat: e.lie_flat,
+                    orientation: e.orientation,
+                    rot_2d: e.initial_rot_2d,
+                    delta_rot_2d: e.delta_rot_2d,
+                    size: e.size.clone(),
+                    base_scale: [e.base_scale[0] * e.scale[0], e.base_scale[1] * e.scale[1]],
+                    color: e.color.clone(),
+                    grid: e.grid,
+                    additive: e.additive,
+                    material: mat,
+                },
+            ));
+        }
+    }
+
+    for (entity, mut trail, mesh3d_opt) in &mut trails {
+        trail.age += dt;
+        let age = trail.age;
+        let swinging = age < trail.min_duration
+            || (age < trail.max_duration
+                && driven
+                    .get(trail.caster)
+                    .is_ok_and(|d| d.driver.swinging()));
+        if swinging
+            && let Ok(xf) = places.get(trail.follow)
+        {
+            let (base, tip) = if trail.is_blade {
+                let c = xf.translation();
+                let up = *xf.up() * 0.5;
+                (c - up, c + up)
+            } else {
+                let b = xf.translation();
+                (b, b + *xf.up() * 1.05)
+            };
+            trail.samples.push((base, tip, age));
+        }
+        let cutoff = age - trail.decay;
+        trail.samples.retain(|(_, _, t)| *t >= cutoff);
+        if !swinging && trail.samples.len() < 2 {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        let n = trail.samples.len();
+        if n >= 2 {
+            let mut positions = Vec::with_capacity(n * 2);
+            let mut normals = Vec::with_capacity(n * 2);
+            let mut uvs = Vec::with_capacity(n * 2);
+            let mut indices = Vec::with_capacity((n - 1) * 6);
+            for (i, &(base, tip, _)) in trail.samples.iter().enumerate() {
+                let u = i as f32 / (n - 1) as f32;
+                positions.push(base.to_array());
+                positions.push(tip.to_array());
+                normals.push([0.0, 1.0, 0.0]);
+                normals.push([0.0, 1.0, 0.0]);
+                uvs.push([u, 1.0]);
+                uvs.push([u, 0.0]);
+            }
+            for i in 0..(n - 1) as u32 {
+                let a = i * 2;
+                let b = a + 1;
+                let c = a + 2;
+                let d = a + 3;
+                indices.extend_from_slice(&[a, b, c, b, d, c]);
+            }
+            let mut new_mesh = Mesh::new(
+                bevy::mesh::PrimitiveTopology::TriangleList,
+                default(),
+            );
+            new_mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+            new_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+            new_mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+            new_mesh.insert_indices(bevy::mesh::Indices::U32(indices));
+            if let Some(mesh3d) = mesh3d_opt {
+                if let Some(mut existing) = meshes.get_mut(&mesh3d.0) {
+                    *existing = new_mesh;
+                }
+            } else {
+                commands.entity(entity).insert(Mesh3d(meshes.add(new_mesh)));
+            }
+        }
+    }
+}

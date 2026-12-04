@@ -1,0 +1,1645 @@
+//! Combat visual effect resolution from `_FxSpec` XML and `.prt` files.
+//!
+//! Resolves `/resources/art/fx/fxspec/<name>.fxspec` into billboard emitters,
+//! 3D `.gr2` effect models, ground projectors, temporary point lights, and
+//! lightning arcs, resolving internal `_fxAttachTo` chains and `_fxList`
+//! group timeouts without guessing.
+
+use std::collections::HashMap;
+
+use fmt_swtor::fxspec::{self, Curve, FxSpec, FxSpecXml, Interp, Keyframe};
+
+/// Billboard orientation mode from `.OrientationAxis`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OrientationAxis {
+    #[default]
+    Xyz,
+    Y,
+    X,
+    Z,
+    None,
+}
+/// Which combatant an effect node attaches to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AttachTarget {
+    #[default]
+    Caster,
+    Target,
+}
+
+/// Emitter spatial shape from `.EmitterShape`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmitterShape {
+    #[default]
+    Point,
+    Box,
+    Cylinder,
+    Ellipsoid,
+    Spray,
+    Capsule,
+}
+
+/// Blend mode for a 3D `.gr2` effect model derived from its `.mat` shader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelBlend {
+    #[default]
+    Additive,
+    AlphaBlend,
+    Opaque,
+}
+
+/// Lifecycle trigger condition from `_fxWhenToStart` / `_fxWhenToStop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FxTrigger {
+    #[default]
+    OnFxStart,
+    OnFxStop,
+    OnFxTimeout,
+    OnTargetComplete,
+    OnFxTick,
+    Never,
+}
+
+fn parse_trigger(raw: &str) -> FxTrigger {
+    let u = raw.trim().to_ascii_uppercase();
+    match u.as_str() {
+        "" | "ONFXSTART" => FxTrigger::OnFxStart,
+        "ONFXSTOP" => FxTrigger::OnFxStop,
+        "ONFXTIMEOUT" => FxTrigger::OnFxTimeout,
+        "ONTARGETINGCOMPLETE" | "ONTARGETACHIEVED" => FxTrigger::OnTargetComplete,
+        "ONFXTICK" => FxTrigger::OnFxTick,
+        "NEVER" => FxTrigger::Never,
+        _ => FxTrigger::OnFxStart,
+    }
+}
+
+fn internal_attach_node(attach_to: &str) -> Option<String> {
+    let t = attach_to.trim();
+    if t.is_empty()
+        || t.eq_ignore_ascii_case("CASTER")
+        || t.eq_ignore_ascii_case("TARGET")
+        || t.eq_ignore_ascii_case("DEFAULT")
+        || t.eq_ignore_ascii_case("NOTHING")
+    {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// A resolved `_fxList` lifecycle group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedGroup {
+    pub name: String,
+    pub owner_name: String,
+    pub when_to_start: FxTrigger,
+    pub start_fx_name: String,
+    pub start_delay: f32,
+    pub when_to_stop: FxTrigger,
+    pub stop_fx_name: String,
+    pub stop_delay: f32,
+    pub time_out: f32,
+}
+
+/// A resolved live dummy scene-graph node (`DUMMY_EMITTER` or `fxtemplate_dummy_*.prt`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedDummy {
+    pub name: String,
+    pub owner_name: String,
+    pub attach_target: AttachTarget,
+    pub attach_bone: String,
+    pub attach_to_node: Option<String>,
+    pub start_loc: AttachTarget,
+    pub start_loc_node: Option<String>,
+    pub target_node: String,
+    pub target_bone: String,
+    pub speed: f32,
+    pub offset: [f32; 3],
+    pub rotation: [f32; 3],
+    pub scale: [f32; 3],
+    pub facing: bool,
+    pub when_to_start: FxTrigger,
+    pub start_fx_name: String,
+    pub start_delay: f32,
+    pub when_to_stop: FxTrigger,
+    pub stop_fx_name: String,
+    pub stop_delay: f32,
+}
+
+/// A resolved dynamic re-parenting action from `_fxAttacherList`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedAttacher {
+    pub name: String,
+    pub owner_name: String,
+    pub attach_this: String,
+    pub attach_to: String,
+    pub when_to_start: FxTrigger,
+    pub start_fx_name: String,
+    pub start_delay: f32,
+    pub attach_position: [f32; 3],
+    pub attach_rotation: [f32; 3],
+    pub attach_relative: bool,
+}
+
+/// A resolved model alpha-fader action from `_fxModelFaderList`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedModelFader {
+    pub name: String,
+    pub owner_name: String,
+    pub asset_name: String,
+    pub when_to_start: FxTrigger,
+    pub start_fx_name: String,
+    pub start_delay: f32,
+    pub duration: f32,
+    pub start: f32,
+    pub target: f32,
+    pub ease_in: bool,
+    pub ease_out: bool,
+}
+
+/// A resolved billboard particle burst or emitter from `_fxEmitterList`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedEmitter {
+    pub name: String,
+    pub owner_name: String,
+    pub attach_target: AttachTarget,
+    pub attach_bone: String,
+    pub attach_to_node: Option<String>,
+    pub when_to_start: FxTrigger,
+    pub start_fx_name: String,
+    pub when_to_stop: FxTrigger,
+    pub stop_fx_name: String,
+    pub start_delay: f32,
+    pub stop_delay: f32,
+    pub on_fx_start: bool,
+    pub speed: f32,
+    pub target_node: String,
+    pub target_bone: String,
+    pub offset: [f32; 3],
+    pub local_offset: [f32; 3],
+    pub rotation: [f32; 3],
+    pub local_rotation: [f32; 3],
+    pub scale: [f32; 3],
+    pub facing: bool,
+    pub link_children: bool,
+    pub count: u32,
+    pub emit_frequency: f32,
+    pub lifespan: f32,
+    pub texture: Option<String>,
+    pub additive: bool,
+    pub lie_flat: bool,
+    pub orientation: OrientationAxis,
+    pub align_to_trajectory: bool,
+    pub initial_rot_2d: f32,
+    pub delta_rot_2d: f32,
+    pub size: Curve<f32>,
+    pub base_scale: [f32; 2],
+    pub color: Curve<[f32; 4]>,
+    pub hue_ramp: Option<Curve<[f32; 4]>>,
+    pub trajectory: [f32; 3],
+    pub shape: EmitterShape,
+    pub emitter_radius: [f32; 3],
+    pub initial_speed: f32,
+    pub grid: [u32; 2],
+    pub texture_number: u32,
+    pub do_trail: bool,
+    pub trail_texture: Option<String>,
+    pub trail_decay: f32,
+    pub group_timeout: f32,
+    pub transformer: Option<ResolvedTransformer>,
+}
+
+/// A resolved `_fxTransformerList` animation targeting a node (or its parent).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedTransformer {
+    pub name: String,
+    pub owner_name: String,
+    pub asset_name: String,
+    pub when_to_start: FxTrigger,
+    pub start_fx_name: String,
+    pub start_delay: f32,
+    pub duration: f32,
+    pub repeat_count: u32,
+    pub reverse: bool,
+    pub ease_in: bool,
+    pub ease_out: bool,
+    pub ignore_position: bool,
+    pub use_offset_position: bool,
+    pub start_position: [f32; 3],
+    pub target_position: [f32; 3],
+    pub offset_position: [f32; 3],
+    pub ignore_rotation: bool,
+    pub use_offset_rotation: bool,
+    pub start_rotation: [f32; 3],
+    pub target_rotation: [f32; 3],
+    pub offset_rotation: [f32; 3],
+    pub ignore_scale: bool,
+    pub use_offset_scale: bool,
+    pub start_scale: [f32; 3],
+    pub target_scale: [f32; 3],
+    pub offset_scale: [f32; 3],
+}
+
+/// A resolved `_fxTransformArcList` parabolic arc from caster to target.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedArc {
+    pub name: String,
+    pub owner_name: String,
+    pub asset_name: String,
+    pub when_to_start: FxTrigger,
+    pub start_fx_name: String,
+    pub start_delay: f32,
+    pub duration: f32,
+    pub arc_size: f32,
+    pub rotate_with_arc: bool,
+}
+
+/// A resolved 3D `.gr2` effect model from `_fxModelList` or a `GRANNY` `.prt`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedModel {
+    pub name: String,
+    pub owner_name: String,
+    pub resource: String,
+    pub diffuse_texture: Option<String>,
+    pub mask_texture: Option<String>,
+    pub tint: [f32; 4],
+    pub uv_scroll: [f32; 2],
+    pub blend: ModelBlend,
+    pub attach_target: AttachTarget,
+    pub attach_bone: String,
+    pub attach_to_node: Option<String>,
+    pub when_to_start: FxTrigger,
+    pub start_fx_name: String,
+    pub when_to_stop: FxTrigger,
+    pub stop_fx_name: String,
+    pub start_delay: f32,
+    pub stop_delay: f32,
+    pub duration: f32,
+    pub offset: [f32; 3],
+    pub local_offset: [f32; 3],
+    pub rotation: [f32; 3],
+    pub local_rotation: [f32; 3],
+    pub scale: [f32; 3],
+    pub facing: bool,
+    pub color: Option<Curve<[f32; 4]>>,
+    pub transformer: Option<ResolvedTransformer>,
+    pub arc: Option<ResolvedArc>,
+}
+
+/// A resolved surface/ground decal projector from `_fxProjectorList`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedProjector {
+    pub name: String,
+    pub owner_name: String,
+    pub texture: Option<String>,
+    pub hue_ramp: Option<Curve<[f32; 4]>>,
+    pub attach_target: AttachTarget,
+    pub attach_bone: String,
+    pub attach_to_node: Option<String>,
+    pub when_to_start: FxTrigger,
+    pub start_fx_name: String,
+    pub when_to_stop: FxTrigger,
+    pub stop_fx_name: String,
+    pub start_delay: f32,
+    pub stop_delay: f32,
+    pub duration: f32,
+    pub offset: [f32; 3],
+    pub local_offset: [f32; 3],
+    pub rotation: [f32; 3],
+    pub local_rotation: [f32; 3],
+    pub scale: [f32; 3],
+    pub animated_scale: Option<Curve<[f32; 3]>>,
+    pub fade_out: Option<Curve<f32>>,
+    pub color: Curve<[f32; 4]>,
+    pub additive: bool,
+    pub projection_shape: String,
+    pub u_scroll: f32,
+    pub v_scroll: f32,
+    pub u_tile: f32,
+    pub v_tile: f32,
+    pub project_on_world: bool,
+    pub transformer: Option<ResolvedTransformer>,
+}
+
+/// A resolved temporary point light from `_fxLightList`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedLight {
+    pub name: String,
+    pub owner_name: String,
+    pub attach_target: AttachTarget,
+    pub attach_bone: String,
+    pub attach_to_node: Option<String>,
+    pub when_to_start: FxTrigger,
+    pub start_fx_name: String,
+    pub when_to_stop: FxTrigger,
+    pub stop_fx_name: String,
+    pub start_delay: f32,
+    pub duration: f32,
+    pub intensity: f32,
+    pub range: f32,
+    pub color: [f32; 4],
+}
+
+/// A resolved lightning arc from `_fxLightningList`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedLightning {
+    pub name: String,
+    pub owner_name: String,
+    pub source_node: Option<String>,
+    pub source_target: AttachTarget,
+    pub source_bone: String,
+    pub dest_node: Option<String>,
+    pub dest_target: AttachTarget,
+    pub dest_bone: String,
+    pub when_to_start: FxTrigger,
+    pub start_fx_name: String,
+    pub when_to_stop: FxTrigger,
+    pub stop_fx_name: String,
+    pub start_delay: f32,
+    pub duration: f32,
+    pub texture: Option<String>,
+    pub width: f32,
+    pub color: Curve<[f32; 4]>,
+}
+
+/// All visual components and scene-graph rules resolved from one `.fxspec` file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ResolvedFx {
+    pub name: String,
+    pub master_name: String,
+    pub master_timeout: f32,
+    /// Extra delay before the whole effect starts (from `epp` `@fxStartDelay`
+    /// or a clip's `anim_library.mph` event timestamp).
+    pub instance_start_delay: f32,
+    pub groups: Vec<ResolvedGroup>,
+    pub dummies: Vec<ResolvedDummy>,
+    pub emitters: Vec<ResolvedEmitter>,
+    pub models: Vec<ResolvedModel>,
+    pub projectors: Vec<ResolvedProjector>,
+    pub lights: Vec<ResolvedLight>,
+    pub lightning: Vec<ResolvedLightning>,
+    pub transformers: Vec<ResolvedTransformer>,
+    pub arcs: Vec<ResolvedArc>,
+    pub attachers: Vec<ResolvedAttacher>,
+    pub model_faders: Vec<ResolvedModelFader>,
+}
+
+impl ResolvedFx {
+    /// Applies runtime `@param` overrides from an `epp.*` `PlayFx` command
+    /// (such as `@fxStartDelay`, `@Stop_Delay`, `@fxTrailDecayModifier`,
+    /// `@fxParticleLifeSpanModifier`, and `@fxScale`).
+    pub fn apply_params(&mut self, params: &[(String, String)]) {
+        for (k, v) in params {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match key.as_str() {
+                "@fxstartdelay" | "@start_delay" => {
+                    if let Some(d) = fxspec::parse_duration(val)
+                        && d > 0.0
+                    {
+                        self.instance_start_delay += d;
+                    }
+                }
+                "@stop_delay" | "@fxstopdelay" => {
+                    if let Some(d) = fxspec::parse_duration(val)
+                        && d > 0.0
+                    {
+                        self.master_timeout = d;
+                    }
+                }
+                "@fxtraildecaymodifier" => {
+                    if let Ok(mult) = val.parse::<f32>()
+                        && mult > 0.0
+                    {
+                        for e in &mut self.emitters {
+                            if e.do_trail {
+                                e.trail_decay = (e.trail_decay * mult).clamp(0.05, 1.5);
+                            }
+                        }
+                    }
+                }
+                "@fxparticlelifespanmodifier" => {
+                    if let Ok(mult) = val.parse::<f32>()
+                        && mult > 0.0
+                    {
+                        for e in &mut self.emitters {
+                            e.lifespan = (e.lifespan * mult).clamp(0.05, 5.0);
+                        }
+                    }
+                }
+                "@fxscale" | "@scale" => {
+                    let s = fxspec::parse_vec3(val).or_else(|| {
+                        val.parse::<f32>().ok().map(|x| [x, x, x])
+                    });
+                    if let Some(s) = s {
+                        for m in &mut self.models {
+                            m.scale = [m.scale[0] * s[0], m.scale[1] * s[1], m.scale[2] * s[2]];
+                        }
+                        for e in &mut self.emitters {
+                            e.scale = [e.scale[0] * s[0], e.scale[1] * s[1], e.scale[2] * s[2]];
+                        }
+                        for p in &mut self.projectors {
+                            p.scale = [p.scale[0] * s[0], p.scale[1] * s[1], p.scale[2] * s[2]];
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Resolves an `.fxspec` name using a `read_file` callback so tests can run
+/// without a full SWTOR install.
+pub fn resolve_with<F>(fx_name: &str, read_file: F) -> Option<ResolvedFx>
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    resolve_with_default(fx_name, AttachTarget::Caster, read_file)
+}
+
+/// Resolves an `.fxspec` name with an explicit `default_target` for nodes
+/// whose `_fxAttachTo` is `DEFAULT` or `NOTHING` (e.g. `Target` for on-hit FX).
+pub fn resolve_with_default<F>(
+    fx_name: &str,
+    default_target: AttachTarget,
+    mut read_file: F,
+) -> Option<ResolvedFx>
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    resolve_recursive(fx_name, default_target, 0, &mut read_file)
+}
+
+fn resolve_recursive<F>(
+    fx_name: &str,
+    default_target: AttachTarget,
+    depth: usize,
+    read_file: &mut F,
+) -> Option<ResolvedFx>
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    if depth > 4 {
+        return None;
+    }
+    let path = fxspec::normalize_fx_path(
+        &format!(
+            "{}{}",
+            fx_name.trim_end_matches(".fxspec"),
+            ".fxspec"
+        ),
+        "/resources/art/fx/fxspec",
+    )?;
+    let bytes = read_file(&path)?;
+    let xml = fxspec::read_fxspec_xml(&bytes).ok()?;
+    Some(resolve_xml(fx_name, default_target, depth, &xml, read_file))
+}
+
+/// Convenience wrapper over [`tor_vfs::Install`].
+pub fn resolve(install: &tor_vfs::Install, fx_name: &str, on_hit: bool) -> Option<ResolvedFx> {
+    let base = fx_name.rsplit('/').next().unwrap_or(fx_name);
+    if base.starts_with("audio_") || base.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let default_target = if on_hit {
+        AttachTarget::Target
+    } else {
+        AttachTarget::Caster
+    };
+    resolve_with_default(fx_name, default_target, |path| {
+        install.read(path).and_then(Result::ok).map(|c| c.into_owned())
+    })
+}
+
+const FX_TO_METRES: f32 = 10.0;
+
+#[derive(Clone)]
+struct Anchor<'a> {
+    attach_to: &'a str,
+    attach_bone: &'a str,
+    pos: [f32; 3],
+    rot: [f32; 3],
+    facing: bool,
+}
+
+fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn mul_scale3(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn rotate_deg_yxz(v: [f32; 3], deg: [f32; 3]) -> [f32; 3] {
+    let (rx, ry, rz) = (deg[0].to_radians(), deg[1].to_radians(), deg[2].to_radians());
+    let (sx, cx) = rx.sin_cos();
+    let (sy, cy) = ry.sin_cos();
+    let (sz, cz) = rz.sin_cos();
+    // Apply Z, then X, then Y (yaw).
+    let (x1, y1, z1) = (v[0] * cz - v[1] * sz, v[0] * sz + v[1] * cz, v[2]);
+    let (x2, y2, z2) = (x1, y1 * cx - z1 * sx, y1 * sx + z1 * cx);
+    [x2 * cy + z2 * sy, y2, -x2 * sy + z2 * cy]
+}
+
+fn resolve_chain<'a>(
+    mut attach_to: &'a str,
+    mut attach_bone: &'a str,
+    mut pos: [f32; 3],
+    mut rot: [f32; 3],
+    mut facing: bool,
+    anchors: &HashMap<&str, Anchor<'a>>,
+    default_target: AttachTarget,
+) -> (AttachTarget, String, [f32; 3], [f32; 3], bool) {
+    pos = mul_scale3(pos, FX_TO_METRES);
+    let mut visited = 0usize;
+    while !attach_to.is_empty()
+        && !attach_to.eq_ignore_ascii_case("CASTER")
+        && !attach_to.eq_ignore_ascii_case("TARGET")
+        && !attach_to.eq_ignore_ascii_case("DEFAULT")
+        && !attach_to.eq_ignore_ascii_case("NOTHING")
+        && visited < 8
+    {
+        if let Some(parent) = anchors.get(attach_to) {
+            if attach_bone.is_empty() {
+                attach_bone = parent.attach_bone;
+            }
+            pos = add3(
+                mul_scale3(parent.pos, FX_TO_METRES),
+                rotate_deg_yxz(pos, parent.rot),
+            );
+            rot = add3(parent.rot, rot);
+            facing |= parent.facing;
+            attach_to = parent.attach_to;
+            visited += 1;
+        } else {
+            break;
+        }
+    }
+    let target = if attach_to.eq_ignore_ascii_case("TARGET") {
+        AttachTarget::Target
+    } else if attach_to.eq_ignore_ascii_case("CASTER") {
+        AttachTarget::Caster
+    } else {
+        default_target
+    };
+    (target, attach_bone.to_string(), pos, rot, facing)
+}
+
+fn prop<'a>(spec: &'a FxSpec, key: &str) -> Option<&'a str> {
+    spec.properties
+        .get(key)
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_trajectory(raw: &str) -> [f32; 3] {
+    let s = raw.trim();
+    let Some(inner) = s.strip_prefix('(').and_then(|v| v.strip_suffix(')')) else {
+        return [0.0; 3];
+    };
+    let mut vals = [0.0f32; 3];
+    let mut idx = 0usize;
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 && idx < 2 => {
+                vals[idx] = fxspec::parse_range(&inner[start..i])
+                    .map(|r| r.midpoint())
+                    .unwrap_or(0.0);
+                idx += 1;
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if idx < 3 {
+        vals[idx] = fxspec::parse_range(&inner[start..])
+            .map(|r| r.midpoint())
+            .unwrap_or(0.0);
+    }
+    vals
+}
+
+fn parse_emitter_shape(raw: Option<&str>) -> EmitterShape {
+    match raw.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("Box") => EmitterShape::Box,
+        Some(s) if s.eq_ignore_ascii_case("Cylinder") => EmitterShape::Cylinder,
+        Some(s) if s.eq_ignore_ascii_case("Ellipsoid") => EmitterShape::Ellipsoid,
+        Some(s) if s.eq_ignore_ascii_case("Spray") => EmitterShape::Spray,
+        Some(s) if s.eq_ignore_ascii_case("Capsule") => EmitterShape::Capsule,
+        _ => EmitterShape::Point,
+    }
+}
+
+fn parse_orientation_axis(raw: Option<&str>) -> OrientationAxis {
+    match raw.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("Y") => OrientationAxis::Y,
+        Some(s) if s.eq_ignore_ascii_case("X") => OrientationAxis::X,
+        Some(s) if s.eq_ignore_ascii_case("Z") => OrientationAxis::Z,
+        Some(s) if s.eq_ignore_ascii_case("NONE") => OrientationAxis::None,
+        _ => OrientationAxis::Xyz,
+    }
+}
+
+fn resolve_transformer(tr: &fxspec::FxTransformer) -> ResolvedTransformer {
+    let curve_upper = tr.curve_type.to_ascii_uppercase();
+    ResolvedTransformer {
+        name: tr.name.clone(),
+        owner_name: tr.owner_name.clone(),
+        asset_name: tr.asset_name.clone(),
+        when_to_start: parse_trigger(&tr.when_to_start),
+        start_fx_name: tr.start_fx_name.clone(),
+        start_delay: tr.start_delay,
+        duration: tr.duration.max(0.05),
+        repeat_count: tr.repeat_count.max(1),
+        reverse: tr.reverse,
+        ease_in: curve_upper.contains("EASE_IN") || curve_upper.contains("SMOOTH"),
+        ease_out: curve_upper.contains("EASE_OUT") || curve_upper.contains("SMOOTH"),
+        ignore_position: tr.ignore_position,
+        use_offset_position: tr.use_offset_position,
+        start_position: mul_scale3(tr.start_position, FX_TO_METRES),
+        target_position: mul_scale3(tr.target_position, FX_TO_METRES),
+        offset_position: mul_scale3(tr.offset_position, FX_TO_METRES),
+        ignore_rotation: tr.ignore_rotation,
+        use_offset_rotation: tr.use_offset_rotation,
+        start_rotation: tr.start_rotation,
+        target_rotation: tr.target_rotation,
+        offset_rotation: tr.offset_rotation,
+        ignore_scale: tr.ignore_scale,
+        use_offset_scale: tr.use_offset_scale,
+        start_scale: tr.start_scale,
+        target_scale: tr.target_scale,
+        offset_scale: tr.offset_scale,
+    }
+}
+
+fn find_transformer<'a>(
+    node_name: &str,
+    mut attach_to: &'a str,
+    anchors: &HashMap<&str, Anchor<'a>>,
+    by_asset: &HashMap<&str, &fxspec::FxTransformer>,
+) -> Option<ResolvedTransformer> {
+    let mut tr = by_asset.get(node_name).copied();
+    let mut visited = 0usize;
+    while tr.is_none()
+        && !attach_to.is_empty()
+        && !attach_to.eq_ignore_ascii_case("CASTER")
+        && !attach_to.eq_ignore_ascii_case("TARGET")
+        && !attach_to.eq_ignore_ascii_case("DEFAULT")
+        && !attach_to.eq_ignore_ascii_case("NOTHING")
+        && visited < 8
+    {
+        if let Some(found) = by_asset.get(attach_to).copied() {
+            tr = Some(found);
+            break;
+        }
+        if let Some(parent) = anchors.get(attach_to) {
+            attach_to = parent.attach_to;
+            visited += 1;
+        } else {
+            break;
+        }
+    }
+    let tr = tr?;
+    if tr.when_to_start.eq_ignore_ascii_case("NEVER") {
+        return None;
+    }
+    Some(resolve_transformer(tr))
+}
+
+struct ModelMaterialInfo {
+    diffuse_texture: Option<String>,
+    mask_texture: Option<String>,
+    tint: [f32; 4],
+    uv_scroll: [f32; 2],
+    blend: ModelBlend,
+}
+
+impl Default for ModelMaterialInfo {
+    fn default() -> Self {
+        Self {
+            diffuse_texture: None,
+            mask_texture: None,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            uv_scroll: [0.0, 0.0],
+            blend: ModelBlend::Additive,
+        }
+    }
+}
+
+fn mat_tex_path(raw: &str) -> String {
+    let full = fmt_swtor::mat::full_path(raw);
+    if full.starts_with('/') {
+        full
+    } else {
+        format!("/{full}")
+    }
+}
+
+fn model_material_info<F>(gr2_path: &str, read_file: &mut F) -> ModelMaterialInfo
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    let Some(bytes) = read_file(gr2_path) else {
+        return ModelMaterialInfo::default();
+    };
+    let Ok(model) = fmt_swtor::gr2::read(&bytes) else {
+        return ModelMaterialInfo::default();
+    };
+    for mat_name in &model.materials {
+        let mat_path = format!(
+            "/resources/art/shaders/materials/{}.mat",
+            mat_name.trim().trim_end_matches(".mat")
+        );
+        if let Some(mat_bytes) = read_file(&mat_path)
+            && let Ok(text) = fmt_swtor::mat::decode_text(&mat_bytes)
+            && let Ok(mat) = fmt_swtor::mat::Material::read(&text)
+        {
+            let blend = if mat.additive() {
+                ModelBlend::Additive
+            } else if matches!(mat.alpha_mode, fmt_swtor::mat::AlphaMode::Blend)
+                || mat.uses_emissive()
+            {
+                ModelBlend::AlphaBlend
+            } else {
+                ModelBlend::Opaque
+            };
+            let tex = mat
+                .texture("DiffuseMap")
+                .or_else(|| mat.textures().first().map(|(_, p)| *p))
+                .map(mat_tex_path);
+            let mask = mat
+                .texture("AnimatedTexture2")
+                .filter(|p| {
+                    let lower = p.to_ascii_lowercase();
+                    !lower.contains("defaultassets/white")
+                        && !lower.contains("defaultassets\\white")
+                        && !lower.contains("defaultassets/gray")
+                        && !lower.contains("defaultassets\\gray")
+                })
+                .map(mat_tex_path);
+            let (tint, uv_scroll) = mat
+                .anim_uv()
+                .map(|a| (a.tint, a.scroll))
+                .unwrap_or(([1.0, 1.0, 1.0, 1.0], [0.0, 0.0]));
+            if tex.is_some() {
+                return ModelMaterialInfo {
+                    diffuse_texture: tex,
+                    mask_texture: mask,
+                    tint,
+                    uv_scroll,
+                    blend,
+                };
+            }
+        }
+    }
+    ModelMaterialInfo::default()
+}
+
+fn read_prt<F>(path: &str, read_file: &mut F) -> Option<FxSpec>
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    let norm = fxspec::normalize_fx_path(path, "/resources/art/fx/particles")?;
+    let bytes = read_file(&norm)?;
+    fxspec::read(&bytes).ok()
+}
+
+fn resolve_xml<F>(
+    fx_name: &str,
+    default_target: AttachTarget,
+    depth: usize,
+    xml: &FxSpecXml,
+    read_file: &mut F,
+) -> ResolvedFx
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    let mut anchors: HashMap<&str, Anchor<'_>> = HashMap::new();
+    for e in &xml.emitters {
+        if !e.name.is_empty() {
+            anchors.insert(
+                e.name.as_str(),
+                Anchor {
+                    attach_to: e.attach_to.as_str(),
+                    attach_bone: e.attach_bone.as_str(),
+                    pos: add3(add3(e.attach_position, e.offset), e.start_loc_offset),
+                    rot: add3(e.attach_rotation, e.rotation),
+                    facing: e.facing,
+                },
+            );
+        }
+    }
+    for m in &xml.models {
+        if !m.name.is_empty() {
+            anchors.insert(
+                m.name.as_str(),
+                Anchor {
+                    attach_to: m.attach_to.as_str(),
+                    attach_bone: m.attach_bone.as_str(),
+                    pos: add3(add3(m.attach_position, m.offset), m.start_loc_offset),
+                    rot: add3(m.attach_rotation, m.rotation),
+                    facing: false,
+                },
+            );
+        }
+    }
+
+    let group_timeouts: HashMap<&str, f32> = xml
+        .groups
+        .iter()
+        .filter(|g| !g.name.is_empty() && g.time_out > 0.0)
+        .map(|g| (g.name.as_str(), g.time_out))
+        .collect();
+    let transformers_by_asset: HashMap<&str, &fxspec::FxTransformer> = xml
+        .transformers
+        .iter()
+        .filter(|t| !t.asset_name.is_empty() && !t.when_to_start.eq_ignore_ascii_case("NEVER"))
+        .map(|t| (t.asset_name.as_str(), t))
+        .collect();
+    let arcs_by_asset: HashMap<&str, &fxspec::FxTransformArc> = xml
+        .arcs
+        .iter()
+        .filter(|a| !a.asset_name.is_empty() && !a.when_to_start.eq_ignore_ascii_case("NEVER"))
+        .map(|a| (a.asset_name.as_str(), a))
+        .collect();
+
+    let mut out = ResolvedFx {
+        name: fx_name.to_string(),
+        master_name: xml.master_name.clone(),
+        master_timeout: xml.master_timeout,
+        ..Default::default()
+    };
+
+    for g in &xml.groups {
+        out.groups.push(ResolvedGroup {
+            name: g.name.clone(),
+            owner_name: g.owner_name.clone(),
+            when_to_start: parse_trigger(&g.when_to_start),
+            start_fx_name: g.start_fx_name.clone(),
+            start_delay: g.start_delay,
+            when_to_stop: parse_trigger(&g.when_to_stop),
+            stop_fx_name: g.stop_fx_name.clone(),
+            stop_delay: g.stop_delay,
+            time_out: g.time_out,
+        });
+    }
+
+    for t in &xml.transformers {
+        let trig = parse_trigger(&t.when_to_start);
+        if trig != FxTrigger::Never {
+            out.transformers.push(resolve_transformer(t));
+        }
+    }
+
+    for a in &xml.arcs {
+        let trig = parse_trigger(&a.when_to_start);
+        if trig != FxTrigger::Never {
+            out.arcs.push(ResolvedArc {
+                name: a.name.clone(),
+                owner_name: a.owner_name.clone(),
+                asset_name: a.asset_name.clone(),
+                when_to_start: trig,
+                start_fx_name: a.start_fx_name.clone(),
+                start_delay: a.start_delay,
+                duration: a.duration.max(0.05),
+                arc_size: a.arc_size * FX_TO_METRES,
+                rotate_with_arc: a.rotate_with_arc,
+            });
+        }
+    }
+
+    for att in &xml.attachers {
+        let trig = parse_trigger(&att.when_to_start);
+        if trig != FxTrigger::Never && !att.attach_this.is_empty() {
+            out.attachers.push(ResolvedAttacher {
+                name: att.name.clone(),
+                owner_name: att.owner_name.clone(),
+                attach_this: att.attach_this.clone(),
+                attach_to: att.attach_to.clone(),
+                when_to_start: trig,
+                start_fx_name: att.start_fx_name.clone(),
+                start_delay: att.start_delay,
+                attach_position: mul_scale3(att.attach_position, FX_TO_METRES),
+                attach_rotation: att.attach_rotation,
+                attach_relative: att.attach_relative,
+            });
+        }
+    }
+
+    for mf in &xml.model_faders {
+        let trig = parse_trigger(&mf.when_to_start);
+        if trig != FxTrigger::Never && !mf.asset_name.is_empty() {
+            let cu = mf.curve_type.to_ascii_uppercase();
+            out.model_faders.push(ResolvedModelFader {
+                name: mf.name.clone(),
+                owner_name: mf.owner_name.clone(),
+                asset_name: mf.asset_name.clone(),
+                when_to_start: trig,
+                start_fx_name: mf.start_fx_name.clone(),
+                start_delay: mf.start_delay,
+                duration: mf.duration.max(0.05),
+                start: mf.start,
+                target: mf.target,
+                ease_in: cu.contains("EASE_IN") || cu.contains("SMOOTH"),
+                ease_out: cu.contains("EASE_OUT") || cu.contains("SMOOTH"),
+            });
+        }
+    }
+
+    for e in &xml.emitters {
+        let base_res = e.resource.rsplit(['/', '\\']).next().unwrap_or(&e.resource);
+        let raw_local_pos = mul_scale3(
+            add3(add3(e.attach_position, e.offset), e.start_loc_offset),
+            FX_TO_METRES,
+        );
+        let raw_local_rot = add3(e.attach_rotation, e.rotation);
+        let (attach_target, attach_bone, chained_offset, chained_rot, facing) = resolve_chain(
+            &e.attach_to,
+            &e.attach_bone,
+            add3(add3(e.attach_position, e.offset), e.start_loc_offset),
+            raw_local_rot,
+            e.facing,
+            &anchors,
+            default_target,
+        );
+        let attach_to_node = internal_attach_node(&e.attach_to);
+        let when_to_start = parse_trigger(&e.when_to_start);
+        let when_to_stop = parse_trigger(&e.when_to_stop);
+
+        let emitter_prt = if base_res.is_empty()
+            || base_res.to_ascii_lowercase().starts_with("fxtemplate_dummy")
+        {
+            None
+        } else {
+            read_prt(&e.resource, read_file)
+        };
+        let is_dummy = base_res.to_ascii_lowercase().starts_with("fxtemplate_dummy")
+            || emitter_prt
+                .as_ref()
+                .and_then(|p| prop(p, ".ParticleType"))
+                .is_some_and(|t| t.eq_ignore_ascii_case("DUMMY_EMITTER"));
+        if is_dummy {
+            if !e.name.is_empty() {
+                let start_loc_node = internal_attach_node(&e.start_loc);
+                let start_loc = if e.start_loc.eq_ignore_ascii_case("TARGET") {
+                    AttachTarget::Target
+                } else if e.start_loc.eq_ignore_ascii_case("CASTER") {
+                    AttachTarget::Caster
+                } else {
+                    attach_target
+                };
+                out.dummies.push(ResolvedDummy {
+                    name: e.name.clone(),
+                    owner_name: e.owner_name.clone(),
+                    attach_target,
+                    attach_bone,
+                    attach_to_node,
+                    start_loc,
+                    start_loc_node,
+                    target_node: e.target_name.clone(),
+                    target_bone: e.target_bone_name.clone(),
+                    speed: e.speed * FX_TO_METRES,
+                    offset: raw_local_pos,
+                    rotation: raw_local_rot,
+                    scale: e.scale,
+                    facing: e.facing,
+                    when_to_start,
+                    start_fx_name: e.start_fx_name.clone(),
+                    start_delay: e.start_delay,
+                    when_to_stop,
+                    stop_fx_name: e.stop_fx_name.clone(),
+                    stop_delay: e.stop_delay,
+                });
+            }
+            continue;
+        }
+        let Some(emitter_prt) = emitter_prt else {
+            continue;
+        };
+        let ptype = prop(&emitter_prt, ".ParticleType").unwrap_or("");
+        if ptype.eq_ignore_ascii_case("FXSPEC") {
+            if let Some(sub) = prop(&emitter_prt, ".EmitFXSpec")
+                && let Some(nested) = resolve_recursive(sub, default_target, depth + 1, read_file)
+            {
+                out.groups.extend(nested.groups);
+                out.dummies.extend(nested.dummies);
+                out.emitters.extend(nested.emitters);
+                out.models.extend(nested.models);
+                out.projectors.extend(nested.projectors);
+                out.lights.extend(nested.lights);
+                out.lightning.extend(nested.lightning);
+                out.transformers.extend(nested.transformers);
+                out.arcs.extend(nested.arcs);
+                out.attachers.extend(nested.attachers);
+                out.model_faders.extend(nested.model_faders);
+            }
+            continue;
+        }
+
+        let child_prt = prop(&emitter_prt, ".EmitSpec").and_then(|p| read_prt(p, read_file));
+        let particle = child_prt.as_ref().unwrap_or(&emitter_prt);
+        let child_type = prop(particle, ".ParticleType").unwrap_or("");
+
+        if child_type.eq_ignore_ascii_case("GRANNY") {
+            if let Some(granny) = prop(particle, ".GrannyFileName")
+                && let Some(norm) = fxspec::normalize_fx_path(granny, "/resources")
+            {
+                let duration = prop(particle, ".LifeSpan")
+                    .and_then(fxspec::parse_range)
+                    .map(|r| r.midpoint().clamp(0.1, 5.0))
+                    .unwrap_or(0.8);
+                let u_scale = prop(particle, ".UniformScale3D")
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(1.0);
+                let s3 = prop(particle, ".Scale3D")
+                    .and_then(fxspec::parse_vec3)
+                    .unwrap_or([1.0; 3]);
+                let mat_info = model_material_info(&norm, read_file);
+                let transformer =
+                    find_transformer(&e.name, &e.attach_to, &anchors, &transformers_by_asset);
+                let arc = arcs_by_asset.get(e.name.as_str()).map(|a| ResolvedArc {
+                    name: a.name.clone(),
+                    owner_name: a.owner_name.clone(),
+                    asset_name: a.asset_name.clone(),
+                    when_to_start: parse_trigger(&a.when_to_start),
+                    start_fx_name: a.start_fx_name.clone(),
+                    start_delay: a.start_delay,
+                    duration: a.duration.max(0.05),
+                    arc_size: a.arc_size * FX_TO_METRES,
+                    rotate_with_arc: a.rotate_with_arc,
+                });
+                out.models.push(ResolvedModel {
+                    name: e.name.clone(),
+                    owner_name: e.owner_name.clone(),
+                    resource: norm,
+                    diffuse_texture: mat_info.diffuse_texture,
+                    mask_texture: mat_info.mask_texture,
+                    tint: mat_info.tint,
+                    uv_scroll: mat_info.uv_scroll,
+                    blend: mat_info.blend,
+                    attach_target,
+                    attach_bone,
+                    attach_to_node,
+                    when_to_start,
+                    start_fx_name: e.start_fx_name.clone(),
+                    when_to_stop,
+                    stop_fx_name: e.stop_fx_name.clone(),
+                    start_delay: e.start_delay,
+                    stop_delay: e.stop_delay,
+                    duration,
+                    offset: chained_offset,
+                    local_offset: raw_local_pos,
+                    rotation: chained_rot,
+                    local_rotation: raw_local_rot,
+                    scale: [
+                        e.scale[0] * s3[0] * u_scale,
+                        e.scale[1] * s3[1] * u_scale,
+                        e.scale[2] * s3[2] * u_scale,
+                    ],
+                    facing,
+                    color: prop(particle, ".DiffuseColor").and_then(fxspec::parse_color_curve),
+                    transformer,
+                    arc,
+                });
+            }
+            continue;
+        }
+
+        let count = prop(&emitter_prt, ".NumberToEmit")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().round().max(1.0) as u32)
+            .unwrap_or(1);
+        let emit_frequency = prop(&emitter_prt, ".EmitFrequency")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().max(0.0))
+            .unwrap_or(0.0);
+        let lifespan = prop(particle, ".LifeSpan")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().clamp(0.05, 5.0))
+            .unwrap_or(0.25);
+
+        let texture = prop(particle, ".TextureName")
+            .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"));
+        let additive = prop(particle, ".DestBlend")
+            .is_some_and(|s| s.eq_ignore_ascii_case("D3DBLEND_ONE"));
+        let lie_flat = prop(particle, ".LieFlat")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let orientation = parse_orientation_axis(prop(particle, ".OrientationAxis"));
+        let align_to_trajectory = prop(particle, ".AlignToTrajectory")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let link_children = prop(&emitter_prt, ".LinkChildren")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+            || e.attach_relative;
+        let initial_rot_2d = prop(&emitter_prt, ".InitialRotation2D")
+            .or_else(|| prop(particle, ".InitialRotation2D"))
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().to_radians())
+            .unwrap_or(0.0);
+        let delta_rot_2d = prop(particle, ".DeltaRotation2D")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint())
+            .unwrap_or(0.0);
+
+        let size = prop(particle, ".Size2D")
+            .and_then(fxspec::parse_scalar_curve)
+            .unwrap_or(Curve {
+                keys: vec![Keyframe {
+                    t: 0.0,
+                    value: 1.0,
+                    interp: Interp::Linear,
+                }],
+            });
+        let sx = prop(particle, ".XScale2D")
+            .and_then(fxspec::parse_scalar_curve)
+            .map(|c| c.sample(0.25).max(0.01))
+            .unwrap_or(0.2);
+        let sy = prop(particle, ".YScale2D")
+            .and_then(fxspec::parse_scalar_curve)
+            .map(|c| c.sample(0.25).max(0.01))
+            .unwrap_or(sx);
+
+        let use_hueing = prop(particle, ".UseParticleHueing")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let hue_ramp = if use_hueing {
+            prop(particle, ".ParticleHueColors").and_then(fxspec::parse_color_curve)
+        } else {
+            None
+        };
+        let color = prop(particle, ".DiffuseColor")
+            .and_then(fxspec::parse_color_curve)
+            .unwrap_or(Curve {
+                keys: vec![Keyframe {
+                    t: 0.0,
+                    value: e.tint_color.unwrap_or([1.0, 1.0, 1.0, 1.0]),
+                    interp: Interp::Linear,
+                }],
+            });
+
+        let trajectory = prop(particle, ".Trajectory")
+            .map(parse_trajectory)
+            .unwrap_or([0.0; 3]);
+        let shape = parse_emitter_shape(prop(&emitter_prt, ".EmitterShape"));
+        let emitter_radius = prop(&emitter_prt, ".EmitterRadius")
+            .and_then(fxspec::parse_vec3)
+            .or_else(|| prop(&emitter_prt, ".BoxSize").and_then(fxspec::parse_vec3))
+            .or_else(|| prop(&emitter_prt, ".EllipsoidRadii").and_then(fxspec::parse_vec3))
+            .unwrap_or([0.0; 3]);
+        let initial_speed = prop(&emitter_prt, ".InitialParticleVelocity")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint())
+            .unwrap_or(0.0);
+
+        let mut rows = prop(particle, ".RowSize")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let mut cols = prop(particle, ".ColumnSize")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1)
+            .max(1);
+        if rows == 1 && cols == 1 && let Some(tex) = texture.as_deref() {
+            let file = tex.rsplit('/').next().unwrap_or(tex).to_ascii_lowercase();
+            for token in file.split(['_', '-', '.']) {
+                if let Some((a, b)) = token.split_once('x')
+                    && let (Ok(c), Ok(r)) = (a.parse::<u32>(), b.parse::<u32>())
+                    && (1..=8).contains(&c)
+                    && (1..=8).contains(&r)
+                    && (c > 1 || r > 1)
+                {
+                    cols = c;
+                    rows = r;
+                    break;
+                }
+            }
+        }
+        let texture_number = prop(particle, ".TextureNumber")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+
+        let do_trail = prop(particle, ".DoTrail")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let trail_texture = prop(particle, ".TrailTexture")
+            .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"));
+        let trail_decay = prop(particle, ".TrailDecay")
+            .and_then(|s| s.parse::<f32>().ok())
+            .map(|v| v.clamp(0.1, 1.0))
+            .unwrap_or(0.25);
+
+        let group_timeout = group_timeouts
+            .get(e.owner_name.as_str())
+            .copied()
+            .unwrap_or(xml.master_timeout);
+        let transformer =
+            find_transformer(&e.name, &e.attach_to, &anchors, &transformers_by_asset);
+
+        out.emitters.push(ResolvedEmitter {
+            name: e.name.clone(),
+            owner_name: e.owner_name.clone(),
+            attach_target,
+            attach_bone,
+            attach_to_node,
+            when_to_start,
+            start_fx_name: e.start_fx_name.clone(),
+            when_to_stop,
+            stop_fx_name: e.stop_fx_name.clone(),
+            start_delay: e.start_delay,
+            stop_delay: e.stop_delay,
+            on_fx_start: when_to_start == FxTrigger::OnFxStart,
+            speed: e.speed * FX_TO_METRES,
+            target_node: e.target_name.clone(),
+            target_bone: e.target_bone_name.clone(),
+            offset: chained_offset,
+            local_offset: raw_local_pos,
+            rotation: chained_rot,
+            local_rotation: raw_local_rot,
+            scale: e.scale,
+            facing,
+            link_children,
+            count,
+            emit_frequency,
+            lifespan,
+            texture,
+            additive,
+            lie_flat,
+            orientation,
+            align_to_trajectory,
+            initial_rot_2d,
+            delta_rot_2d,
+            size,
+            base_scale: [sx, sy],
+            color,
+            hue_ramp,
+            trajectory,
+            shape,
+            emitter_radius,
+            initial_speed,
+            grid: [cols, rows],
+            texture_number,
+            do_trail,
+            trail_texture,
+            trail_decay,
+            group_timeout,
+            transformer,
+        });
+    }
+
+    for m in &xml.models {
+        let when_to_start = parse_trigger(&m.when_to_start);
+        if m.resource.is_empty() || when_to_start == FxTrigger::Never {
+            continue;
+        }
+        let Some(resource) = fxspec::normalize_fx_path(&m.resource, "/resources") else {
+            continue;
+        };
+        let raw_local_pos = mul_scale3(
+            add3(add3(m.attach_position, m.offset), m.start_loc_offset),
+            FX_TO_METRES,
+        );
+        let raw_local_rot = add3(m.attach_rotation, m.rotation);
+        let (attach_target, attach_bone, chained_offset, chained_rot, _) = resolve_chain(
+            &m.attach_to,
+            &m.attach_bone,
+            add3(add3(m.attach_position, m.offset), m.start_loc_offset),
+            raw_local_rot,
+            m.facing,
+            &anchors,
+            default_target,
+        );
+        let group_dur = group_timeouts
+            .get(m.owner_name.as_str())
+            .copied()
+            .unwrap_or(xml.master_timeout);
+        let duration = if group_dur > 0.0 {
+            group_dur.min(4.0)
+        } else if m.fade_in + m.fade_out > 0.0 {
+            (m.fade_in + m.fade_out).min(3.0)
+        } else {
+            0.8
+        };
+        let mat_info = model_material_info(&resource, read_file);
+        let transformer =
+            find_transformer(&m.name, &m.attach_to, &anchors, &transformers_by_asset);
+        let arc = arcs_by_asset.get(m.name.as_str()).map(|a| ResolvedArc {
+            name: a.name.clone(),
+            owner_name: a.owner_name.clone(),
+            asset_name: a.asset_name.clone(),
+            when_to_start: parse_trigger(&a.when_to_start),
+            start_fx_name: a.start_fx_name.clone(),
+            start_delay: a.start_delay,
+            duration: a.duration.max(0.05),
+            arc_size: a.arc_size * FX_TO_METRES,
+            rotate_with_arc: a.rotate_with_arc,
+        });
+        out.models.push(ResolvedModel {
+            name: m.name.clone(),
+            owner_name: m.owner_name.clone(),
+            resource,
+            diffuse_texture: mat_info.diffuse_texture,
+            mask_texture: mat_info.mask_texture,
+            tint: mat_info.tint,
+            uv_scroll: mat_info.uv_scroll,
+            blend: mat_info.blend,
+            attach_target,
+            attach_bone,
+            attach_to_node: internal_attach_node(&m.attach_to),
+            when_to_start,
+            start_fx_name: m.start_fx_name.clone(),
+            when_to_stop: parse_trigger(&m.when_to_stop),
+            stop_fx_name: m.stop_fx_name.clone(),
+            start_delay: m.start_delay,
+            stop_delay: m.stop_delay,
+            duration,
+            offset: chained_offset,
+            local_offset: raw_local_pos,
+            rotation: chained_rot,
+            local_rotation: raw_local_rot,
+            scale: m.scale,
+            facing: m.facing,
+            color: m.color.clone(),
+            transformer,
+            arc,
+        });
+    }
+
+    for p in &xml.projectors {
+        let when_to_start = parse_trigger(&p.when_to_start);
+        if when_to_start == FxTrigger::Never {
+            continue;
+        }
+        let raw_local_pos = mul_scale3(add3(p.attach_position, p.offset), FX_TO_METRES);
+        let raw_local_rot = add3(p.attach_rotation, p.rotation);
+        let (attach_target, attach_bone, chained_offset, chained_rot, _) = resolve_chain(
+            &p.attach_to,
+            &p.attach_bone,
+            add3(p.attach_position, p.offset),
+            raw_local_rot,
+            false,
+            &anchors,
+            default_target,
+        );
+        let group_dur = group_timeouts
+            .get(p.owner_name.as_str())
+            .copied()
+            .unwrap_or(xml.master_timeout);
+        let duration = if group_dur > 0.0 {
+            group_dur.min(4.0)
+        } else if p.stop_delay > 0.0 {
+            p.stop_delay
+        } else {
+            0.8
+        };
+        let texture = fxspec::normalize_fx_path(&p.texture, "/resources/art/fx/texture");
+        let color = p.color.clone().unwrap_or(Curve {
+            keys: vec![Keyframe {
+                t: 0.0,
+                value: [1.0, 1.0, 1.0, 1.0],
+                interp: Interp::Linear,
+            }],
+        });
+        let transformer =
+            find_transformer(&p.name, &p.attach_to, &anchors, &transformers_by_asset);
+        out.projectors.push(ResolvedProjector {
+            name: p.name.clone(),
+            owner_name: p.owner_name.clone(),
+            texture,
+            hue_ramp: p.hue_ramp.clone(),
+            attach_target,
+            attach_bone,
+            attach_to_node: internal_attach_node(&p.attach_to),
+            when_to_start,
+            start_fx_name: p.start_fx_name.clone(),
+            when_to_stop: parse_trigger(&p.when_to_stop),
+            stop_fx_name: p.stop_fx_name.clone(),
+            start_delay: p.start_delay,
+            stop_delay: p.stop_delay,
+            duration,
+            offset: chained_offset,
+            local_offset: raw_local_pos,
+            rotation: chained_rot,
+            local_rotation: raw_local_rot,
+            scale: mul_scale3(p.scale, FX_TO_METRES),
+            animated_scale: p.animated_scale.clone(),
+            fade_out: p.fade_out.clone(),
+            color,
+            additive: p.additive,
+            projection_shape: p.projection_shape.clone(),
+            u_scroll: p.u_scroll_rate,
+            v_scroll: p.v_scroll_rate,
+            u_tile: p.u_tile_rate.max(0.01),
+            v_tile: p.v_tile_rate.max(0.01),
+            project_on_world: p.project_on_objects || p.project_on_heightmaps,
+            transformer,
+        });
+    }
+
+    for l in &xml.lights {
+        let when_to_start = parse_trigger(&l.when_to_start);
+        if when_to_start == FxTrigger::Never {
+            continue;
+        }
+        let (attach_target, attach_bone, _, _, _) = resolve_chain(
+            &l.attach_to,
+            &l.attach_bone,
+            [0.0; 3],
+            [0.0; 3],
+            false,
+            &anchors,
+            default_target,
+        );
+        let intensity = l.intensity.as_ref().map(|c| c.sample(0.5)).unwrap_or(1.0);
+        let color = l
+            .color
+            .as_ref()
+            .map(|c| c.sample(0.5))
+            .unwrap_or([1.0, 0.85, 0.6, 1.0]);
+        let duration = if l.stop_delay > 0.0 {
+            l.stop_delay
+        } else {
+            0.12
+        };
+        out.lights.push(ResolvedLight {
+            name: l.name.clone(),
+            owner_name: l.owner_name.clone(),
+            attach_target,
+            attach_bone,
+            attach_to_node: internal_attach_node(&l.attach_to),
+            when_to_start,
+            start_fx_name: l.start_fx_name.clone(),
+            when_to_stop: parse_trigger(&l.when_to_stop),
+            stop_fx_name: l.stop_fx_name.clone(),
+            start_delay: l.start_delay,
+            duration,
+            intensity,
+            range: l.range.max(0.25),
+            color,
+        });
+    }
+
+    for zap in &xml.lightning {
+        let when_to_start = parse_trigger(&zap.when_to_start);
+        if when_to_start == FxTrigger::Never {
+            continue;
+        }
+        let (source_target, source_bone, _, _, _) = resolve_chain(
+            &zap.attach_to,
+            &zap.attach_bone,
+            [0.0; 3],
+            [0.0; 3],
+            false,
+            &anchors,
+            default_target,
+        );
+        let (dest_target, dest_bone, _, _, _) = resolve_chain(
+            &zap.target_name,
+            "",
+            [0.0; 3],
+            [0.0; 3],
+            false,
+            &anchors,
+            AttachTarget::Target,
+        );
+        let texture = fxspec::normalize_fx_path(&zap.texture, "/resources/art/fx/texture");
+        let color = zap
+            .hue_ramp
+            .clone()
+            .or_else(|| zap.color.clone())
+            .unwrap_or(Curve {
+                keys: vec![Keyframe {
+                    t: 0.0,
+                    value: [0.5, 0.7, 1.0, 1.0],
+                    interp: Interp::Linear,
+                }],
+            });
+        let group_dur = group_timeouts
+            .get(zap.owner_name.as_str())
+            .copied()
+            .unwrap_or(xml.master_timeout);
+        let duration = if zap.stop_delay > 0.0 {
+            zap.stop_delay
+        } else if group_dur > 0.0 {
+            group_dur.min(2.5)
+        } else {
+            1.2
+        };
+        out.lightning.push(ResolvedLightning {
+            name: zap.name.clone(),
+            owner_name: zap.owner_name.clone(),
+            source_node: internal_attach_node(&zap.attach_to),
+            source_target,
+            source_bone,
+            dest_node: internal_attach_node(&zap.target_name),
+            dest_target,
+            dest_bone,
+            when_to_start,
+            start_fx_name: zap.start_fx_name.clone(),
+            when_to_stop: parse_trigger(&zap.when_to_stop),
+            stop_fx_name: zap.stop_fx_name.clone(),
+            start_delay: zap.start_delay,
+            duration,
+            texture,
+            width: (zap.min_width + zap.max_width) * 0.5,
+            color,
+        });
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_muzzle_flash_chain_and_light() {
+        let fxspec_xml = br#"<nodeWClasses><classes><class>_FxSpec</class></classes><marshalData><node id='0'>
+            <f name='_fxEmitterList'>
+                <e><f name='_fxName'>dummy</f><f name='_fxResourceName'>fxtemplate_dummy_point.prt</f><f name='_fxAttachTo'>TARGET</f><f name='_fxAttachBone'>fx_muzzle</f></e>
+                <e><f name='_fxName'>rotator</f><f name='_fxResourceName'>fxtemplate_dummy_point.prt</f><f name='_fxAttachTo'>dummy</f></e>
+                <e><f name='_fxName'>flash</f><f name='_fxResourceName'>\art\fx\particles\flash.prt</f><f name='_fxAttachTo'>rotator</f></e>
+            </f>
+            <f name='_fxLightList'>
+                <e><f name='_fxName'>NewLight</f><f name='_fxAttachTo'>dummy</f><f name='_fxAttachBone'>rightweapon</f><f name='_fxStopDelay'>0:00:00.080</f><f name='_fxIntensity'>&lt;1.0,3.0,.5,-1.0&gt;</f><f name='_fxRange'>0.5</f></e>
+            </f>
+        </node></marshalData></nodeWClasses>"#;
+        let emitter_prt = b"!\n! Particle Specification\n[SETTINGS]\n.EmitSpec=/art/fx/particles/flash_p.prt\n.NumberToEmit=2\n.EmitFrequency=10\n";
+        let particle_prt = b"!\n! Particle Specification\n[SETTINGS]\n.LifeSpan=0.07\n.XScale2D=0.02\n.YScale2D=0.01\n.Size2D=[0:4:L][1:0:L]O\n.DestBlend=D3DBLEND_ONE\n.TextureName=\\art\\fx\\texture\\trail\\trail_misc_03.dds\n";
+
+        let resolved = resolve_with("abilities/blasterfire/test_muzzle", |path| match path {
+            "/resources/art/fx/fxspec/abilities/blasterfire/test_muzzle.fxspec" => {
+                Some(fxspec_xml.to_vec())
+            }
+            "/resources/art/fx/particles/flash.prt" => Some(emitter_prt.to_vec()),
+            "/resources/art/fx/particles/flash_p.prt" => Some(particle_prt.to_vec()),
+            _ => None,
+        })
+        .unwrap();
+
+        assert_eq!(resolved.emitters.len(), 1);
+        let e = &resolved.emitters[0];
+        assert_eq!(e.attach_target, AttachTarget::Target);
+        assert_eq!(e.attach_bone, "fx_muzzle");
+        assert_eq!(e.count, 2);
+        assert!(e.additive);
+        assert_eq!(
+            e.texture.as_deref(),
+            Some("/resources/art/fx/texture/trail/trail_misc_03.dds")
+        );
+        assert_eq!(resolved.lights.len(), 1);
+        assert_eq!(resolved.lights[0].attach_target, AttachTarget::Target);
+        assert!((resolved.lights[0].intensity - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolves_multistage_projectile_attacher_and_offset_transformer() {
+        let fxspec_xml = br#"<nodeWClasses><classes><class>_FxSpec</class></classes><marshalData><node id='0'>
+            <f name='_fxList'>
+                <e><f name='_fxName'>g_Launch</f><f name='_fxWhenToStart'>ONFXSTART</f><f name='_fxTimeOut'>0:00:02.000</f></e>
+                <e><f name='_fxName'>g_Impact</f><f name='_fxWhenToStart'>ONTARGETINGCOMPLETE</f><f name='_fxStartFxName'>d_Proj</f></e>
+            </f>
+            <f name='_fxEmitterList'>
+                <e><f name='_fxName'>d_Base</f><f name='_fxOwnerName'>g_Launch</f><f name='_fxResourceName'>fxtemplate_dummy_point.prt</f><f name='_fxAttachTo'>CASTER</f><f name='_fxAttachBone'>vfx_groundbone</f></e>
+                <e><f name='_fxName'>d_Proj</f><f name='_fxOwnerName'>g_Launch</f><f name='_fxResourceName'>fxtemplate_dummy_point.prt</f><f name='_fxStartLoc'>CASTER</f><f name='_fxTargetName'>TARGET</f><f name='_fxTargetBoneName'>vfx_aim01</f><f name='_fxSpeed'>2.0</f><f name='_fxStartDelay'>0:00:00.200</f></e>
+            </f>
+            <f name='_fxAttacherList'>
+                <e><f name='_fxName'>a_Transfer</f><f name='_fxOwnerName'>g_Launch</f><f name='_fxAttachThis'>d_Base</f><f name='_fxAttachTo'>d_Proj</f><f name='_fxWhenToStart'>ONFXSTART</f><f name='_fxStartFxName'>d_Proj</f></e>
+            </f>
+            <f name='_fxTransformerList'>
+                <e><f name='_fxName'>t_Rise</f><f name='_fxOwnerName'>g_Launch</f><f name='_fxAssetName'>d_Base</f><f name='_fxWhenToStart'>ONFXSTART</f><f name='_fxDuration'>0:00:00.200</f><f name='_trDuration'>0:00:00.200</f><f name='_trIgnorePosition'>false</f><f name='_trUseOffsetPosition'>true</f><f name='_trOffsetPosition'>(0,0.2,0)</f></e>
+            </f>
+        </node></marshalData></nodeWClasses>"#;
+        let resolved = resolve_with("abilities/test/project", |path| match path {
+            "/resources/art/fx/fxspec/abilities/test/project.fxspec" => Some(fxspec_xml.to_vec()),
+            _ => None,
+        })
+        .unwrap();
+
+        assert_eq!(resolved.groups.len(), 2);
+        assert_eq!(resolved.groups[1].when_to_start, FxTrigger::OnTargetComplete);
+        assert_eq!(resolved.groups[1].start_fx_name, "d_Proj");
+        assert_eq!(resolved.dummies.len(), 2);
+        assert!((resolved.dummies[1].speed - 20.0).abs() < 1e-4);
+        assert_eq!(resolved.dummies[1].target_bone, "vfx_aim01");
+        assert_eq!(resolved.attachers.len(), 1);
+        assert_eq!(resolved.attachers[0].attach_this, "d_Base");
+        assert_eq!(resolved.attachers[0].attach_to, "d_Proj");
+        assert_eq!(resolved.transformers.len(), 1);
+        assert!(resolved.transformers[0].use_offset_position);
+        assert!((resolved.transformers[0].offset_position[1] - 2.0).abs() < 1e-4);
+
+        let mut with_params = resolved.clone();
+        with_params.apply_params(&[
+            ("@fxStartDelay".into(), "0:00:00.400".into()),
+            ("@Stop_Delay".into(), "0:00:00.75".into()),
+        ]);
+        assert!((with_params.instance_start_delay - 0.4).abs() < 1e-4);
+        assert!((with_params.master_timeout - 0.75).abs() < 1e-4);
+    }
+}

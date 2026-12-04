@@ -298,10 +298,49 @@ fn fx_params(c: &[Field]) -> Vec<(String, String)> {
     vec![]
 }
 
-/// The effect scripts an ability record names, in the order of their keys.
-/// The same name can also appear in the ability's actions; it is listed once.
+fn collect_epp_refs(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::Str(s) if s.starts_with("epp.") && !out.contains(s) => {
+            out.push(s.clone());
+        }
+        Value::List(items) => {
+            for i in items {
+                collect_epp_refs(i, out);
+            }
+        }
+        Value::Map(entries) => {
+            for (k, v) in entries {
+                collect_epp_refs(k, out);
+                collect_epp_refs(v, out);
+            }
+        }
+        Value::Object(fields) => {
+            for f in fields {
+                collect_epp_refs(&f.value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The effect scripts an ability record names, in the order of their keys,
+/// plus any channel/cast `epp.*` scripts stored in other ability fields.
 pub fn ability_scripts(fields: &[Field]) -> Vec<String> {
     let mut out = Vec::new();
+    // Channeled abilities store their `channel_loop` script directly in the
+    // ability's fields rather than inside ABILITY_SCRIPTS; put those first so
+    // channel animations and FX lead.
+    let mut extra = Vec::new();
+    for f in fields {
+        if f.id != ABILITY_SCRIPTS {
+            collect_epp_refs(&f.value, &mut extra);
+        }
+    }
+    for name in extra {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
     if let Some(Value::Map(entries)) = field(fields, ABILITY_SCRIPTS) {
         let mut entries: Vec<&(Value, Value)> = entries.iter().collect();
         entries.sort_by_key(|(k, _)| key(k).unwrap_or(i64::MAX));

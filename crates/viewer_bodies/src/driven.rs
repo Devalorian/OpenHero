@@ -202,14 +202,16 @@ pub struct SaberBlade {
     hilt: Vec3,
     axis: Vec3,
     lit: f32,
+    pub color: [f32; 3],
 }
 
 impl SaberBlade {
-    pub fn new(hilt: Vec3, axis: Vec3) -> Self {
+    pub fn new(hilt: Vec3, axis: Vec3, color: [f32; 3]) -> Self {
         SaberBlade {
             hilt,
             axis,
             lit: 1.0,
+            color,
         }
     }
 

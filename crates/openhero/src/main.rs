@@ -1141,7 +1141,8 @@ fn register_kit_clips(
 ) -> usize {
     let mut named = 0;
     for (def, name) in &kit.abilities {
-        let clips = ability_clips(install, catalog, source, table, name, weapon);
+        let (clips, fx_use, fx_hit) =
+            ability_clips_and_fx(install, catalog, source, table, name, weapon);
         if !clips.is_empty() {
             named += 1;
         }
@@ -1150,6 +1151,12 @@ fn register_kit_clips(
             println!("ability clips {name} ({weapon}): {}", names.join(", "));
         }
         viewer_bodies::driven::set_ability_clips(def.id, clips);
+        let fx_total = fx_use.len() + fx_hit.len();
+        if fx_total > 0 && std::env::var("OPENHERO_FX_LOG").is_ok() {
+            println!("ability fx {name}: {} use, {} hit", fx_use.len(), fx_hit.len());
+        }
+        viewer_bodies::fx::set_ability_fx(def.id, false, fx_use);
+        viewer_bodies::fx::set_ability_fx(def.id, true, fx_hit);
         if let Some(swtor_prep::combat::Activation::Channel { interval, ticks }) = def.activation {
             viewer_bodies::driven::set_ability_channel(
                 def.id,
@@ -1462,22 +1469,64 @@ fn arm(
 /// gives it, then the action's own name (see
 /// `viewer_bodies::driven::set_ability_clips`). `weapon` is the action
 /// table's weapon value (`Saber`, `Rifle`).
-fn ability_clips(
+/// Finds the seconds into a caster animation clip when `trigger_id` fires,
+/// using the humanoid `anim_library.mph` event track and `.jba` clip length.
+fn clip_trigger_times(
+    install: &tor_vfs::Install,
+    clip_candidates: &[String],
+    trigger_id: u32,
+) -> Vec<f32> {
+    const FOLDER: &str = "/resources/anim/humanoid/bmnnew";
+    let Some(lib) = swtor_world::clips::library(install, FOLDER) else {
+        return Vec::new();
+    };
+    for clip_name in clip_candidates {
+        let Some(events) = lib.events_for(clip_name) else {
+            continue;
+        };
+        let fracs: Vec<f32> = events
+            .iter()
+            .filter(|ev| ev.id == trigger_id)
+            .map(|ev| ev.start.clamp(0.0, 1.0))
+            .collect();
+        if fracs.is_empty() {
+            continue;
+        }
+        let jba_path = format!("{FOLDER}/{}.jba", clip_name.trim_end_matches(".jba"));
+        let length = install
+            .read(&jba_path)
+            .and_then(Result::ok)
+            .and_then(|bytes| fmt_swtor::jba::read(&bytes).ok())
+            .map(|c| c.length)
+            .unwrap_or(1.0);
+        return fracs.into_iter().map(|f| f * length).collect();
+    }
+    Vec::new()
+}
+
+fn ability_clips_and_fx(
     install: &tor_vfs::Install,
     catalog: &swtor_world::catalog::PrototypeCatalog,
     source: &swtor_world::catalog::InstallSource,
     table: &fmt_swtor::aam::ActionTable,
     name: &str,
     weapon: &str,
-) -> Vec<(String, bool)> {
+) -> (
+    Vec<(String, bool)>,
+    Vec<swtor_world::fx::ResolvedFx>,
+    Vec<swtor_world::fx::ResolvedFx>,
+) {
     let Ok(fields) = catalog.fields_by_name(install, name) else {
-        return vec![];
+        return (vec![], vec![], vec![]);
     };
     let ability = swtor_world::abilities::Ability::from_record(name, &fields).with_effects(source);
     let mut out: Vec<(String, bool)> = vec![];
+    let mut fx_use: Vec<swtor_world::fx::ResolvedFx> = Vec::new();
+    let mut fx_hit: Vec<swtor_world::fx::ResolvedFx> = Vec::new();
     for script in
         swtor_world::actions::plays(install, catalog, &ability.scripts, table, Some(weapon))
     {
+        let mut script_clips: Vec<String> = Vec::new();
         for played in script.played {
             if played.who != fmt_swtor::gom::epp::Who::Caster || played.overlay {
                 continue;
@@ -1492,13 +1541,47 @@ fn ability_clips(
             ];
             candidates.extend(network_action_clips(&played.action).into_iter().map(Some));
             for candidate in candidates.into_iter().flatten() {
+                if !script_clips.iter().any(|c| c == &candidate) {
+                    script_clips.push(candidate.clone());
+                }
                 if !out.iter().any(|(n, _)| *n == candidate) {
                     out.push((candidate, full));
                 }
             }
         }
+        for fx in &script.effects {
+            let on_hit = swtor_world::sfx::plays_on_hit(fx.trigger);
+            let bucket = if on_hit { &mut fx_hit } else { &mut fx_use };
+            let Some(mut resolved) = swtor_world::fx::resolve(install, &fx.fx, on_hit) else {
+                continue;
+            };
+            resolved.apply_params(&fx.params);
+            let trigger_delays = match fx.trigger {
+                Some(t) if t != 0 && !on_hit => clip_trigger_times(install, &script_clips, t),
+                _ => Vec::new(),
+            };
+            if trigger_delays.is_empty() {
+                if !bucket.iter().any(|r| {
+                    r.name.eq_ignore_ascii_case(&resolved.name)
+                        && (r.instance_start_delay - resolved.instance_start_delay).abs() < 0.02
+                }) {
+                    bucket.push(resolved);
+                }
+            } else {
+                for delay in trigger_delays {
+                    let mut timed = resolved.clone();
+                    timed.instance_start_delay += delay;
+                    if !bucket.iter().any(|r| {
+                        r.name.eq_ignore_ascii_case(&timed.name)
+                            && (r.instance_start_delay - timed.instance_start_delay).abs() < 0.02
+                    }) {
+                        bucket.push(timed);
+                    }
+                }
+            }
+        }
     }
-    out
+    (out, fx_use, fx_hit)
 }
 
 /// Reads the sounds of every ability in `kit` that has none yet, turning
@@ -1654,10 +1737,13 @@ fn spawn_enemy(
     };
     if let Some(table) = &armory.actions {
         for (def, name) in &kit.abilities {
-            let clips = ability_clips(install, &armory.catalog, &source, table, name, weapon);
+            let (clips, fx_use, fx_hit) =
+                ability_clips_and_fx(install, &armory.catalog, &source, table, name, weapon);
             if !clips.is_empty() {
                 viewer_bodies::driven::set_ability_clips(def.id, clips);
             }
+            viewer_bodies::fx::set_ability_fx(def.id, false, fx_use);
+            viewer_bodies::fx::set_ability_fx(def.id, true, fx_hit);
         }
     }
     if let Some(banks) = &banks {
@@ -5707,6 +5793,7 @@ fn step(
     keys: Res<ButtonInput<KeyCode>>,
     pending: Option<Res<PendingAreaBuild>>,
     mut asks: ResMut<driven::Asks>,
+    mut fx_cues: ResMut<viewer_bodies::fx::FxCues>,
     locked: Res<driven::PlayerLocked>,
     mut index: ResMut<QuestIndex>,
     shared_install: Option<Res<viewer::SharedInstall>>,
@@ -5866,18 +5953,30 @@ fn step(
     driven::asks_from_events(&g.world.events, &mut asks);
     for e in &g.world.events {
         let cue = match *e {
-            Event::Used { by, ability, .. } => Some((by, ability, false)),
-            Event::Hit { on, ability, .. } => Some((on, ability, true)),
+            Event::Used { by, ability, .. } => {
+                let target = g.world.unit(by).and_then(|u| u.target);
+                Some((by, target, ability, false))
+            }
+            Event::Hit {
+                by, on, ability, ..
+            } => Some((by, Some(on), ability, true)),
             _ => None,
         };
-        if let Some((who, ability, on_hit)) = cue
-            && let Some(u) = g.world.unit(who)
-        {
-            g.sound_cues.push(viewer::SoundCue {
+        if let Some((caster, target, ability, on_hit)) = cue {
+            fx_cues.0.push(viewer_bodies::fx::FxCue {
+                caster,
+                target,
                 ability,
                 on_hit,
-                at: u.position,
             });
+            let unit = if on_hit { target.unwrap_or(caster) } else { caster };
+            if let Some(u) = g.world.unit(unit) {
+                g.sound_cues.push(viewer::SoundCue {
+                    ability,
+                    on_hit,
+                    at: u.position,
+                });
+            }
         }
     }
     for e in g.world.events.clone() {
@@ -7136,13 +7235,43 @@ fn scripted(
                     },
                 );
             }
-            if g.world.rules.action {
+            if g.world.rules.action && std::env::var("OPENHERO_SHOT_SLOT").is_err() {
                 g.repeat.press();
             }
         }
         // Block a heavy blow aimed at us, to show the stagger.
         3..=400 if block_heavy_blows(g) => {}
-        3..=400 if shot.frame.is_multiple_of(20) => {
+        25 if std::env::var("OPENHERO_SHOT_SLOT").is_ok() => {
+            act(
+                g,
+                &Frame {
+                    pressed: vec![Action::TargetNearest],
+                    ..default()
+                },
+            );
+        }
+        30 if std::env::var("OPENHERO_SHOT_SLOT").is_ok() => {
+            if let Ok(slot) = std::env::var("OPENHERO_SHOT_SLOT")
+                .unwrap_or_default()
+                .trim()
+                .parse::<usize>()
+                && slot >= 1
+            {
+                act(
+                    g,
+                    &Frame {
+                        pressed: vec![Action::Slot {
+                            bar: 0,
+                            slot: (slot - 1) as u8,
+                        }],
+                        ..default()
+                    },
+                );
+            }
+        }
+        3..=400
+            if std::env::var("OPENHERO_SHOT_SLOT").is_err() && shot.frame.is_multiple_of(20) =>
+        {
             act(
                 g,
                 &Frame {
