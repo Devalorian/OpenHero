@@ -74,32 +74,46 @@ symmetric about the centre:
   `PlayerNegativeEffectTray` at -374.5, -196.1, so the buffs sit left of the
   player's frame, above its bottom edge.
 
-Two of the codes are pinned, and both are corroborated by the reference
-screenshot:
+The codes are a nine-position compass, and the install's shipped profile, the
+seven saved layouts on this machine and the reference screenshot all agree on
+it:
 
-- 8 is the bottom centre. `PlayerPortrait` at -245 and `TargetPortrait` at 245
-  are mirror images about the centre, and the screenshot shows both frames at
-  the bottom, one either side of the action bars.
-- 7 is the top centre. `MenuBar_v2` is at 0, 0 and its row of icons is centred
-  in the screenshot, and `PhaseIndicator` at 0, 44 is the instance name that
-  sits directly under those icons.
+| code | position | x counted from | y counted from |
+| --- | --- | --- | --- |
+| 1 | left edge | the left edge, rightwards | the middle |
+| 2 | bottom left corner | the left edge, rightwards | the bottom edge, upwards |
+| 3 | top left corner | the left edge, rightwards | the top edge, downwards |
+| 4 | top right corner | the right edge, leftwards | the top edge, downwards |
+| 5 | bottom right corner | the right edge, leftwards | the bottom edge, upwards |
+| 6 | right edge | the right edge, leftwards | the middle |
+| 7 | top centre | the middle, rightwards | the top edge, downwards |
+| 8 | bottom centre | the middle, rightwards | the bottom edge, upwards |
+| 9, and 0 | centre, and the element's own default | the middle | the middle |
 
-The y axis points down from the anchor point, so a bottom-anchored element has
-a negative y: the player's frame is 41 pixels above the bottom edge because its
-y is -41.
+A bottom-anchored element's y is written negative because it counts up from the
+bottom edge: the player's frame reads -41, which puts its reference corner 41
+pixels above the bottom.
 
-The rest are a reading and not a fact. 4 fits the right edge, because
-`MissionTracker` sits there with a height of 500 and the screenshot puts the
-tracker on the right. 5 fits the bottom right, because `utilityBar` is at
--0.6, -0.6, flush into that corner. 1 and 3 fit the bottom left and the left
-edge, through the chat panel's 340 offset and 400 width and through the party
-frames and conversation portraits, but nothing independent pins them. 2 and 6
-have no reading that survives the numbers.
+The evidence is the same in three places. The shipped profile puts the two
+frames at -245 and 245 on code 8, so 8 is the bottom centre. The saved layouts
+settle the rest, because the client rewrites an element's code when it is
+dragged to a new corner:
 
-The profile also spells the offsets two ways, `anchorXOffset` for a unit frame
-and `anchorOffsetX` for a chat panel, and it gives a size to the panels that
-need one: the mission tracker carries a height of 500 and a chat panel its
-width and height. The reader takes both spellings and all four size fields.
+- The minimap changed from code 5 to code 4 when it was moved to the top right,
+  and its y became 0. The mission tracker in the same layout reads 247.4, which
+  is 247 pixels below the top edge, and the screenshot shows it under the
+  minimap.
+- The utility bar reads -0.6, -0.6 on code 5 in every one of the eight
+  profiles, which is the bottom right corner, and the screenshot shows it
+  tucked into that corner.
+- The second, third and fourth action bars step out from the left edge at 0, 54
+  and 108 on code 2. The raid frames sit at 0 and -6.4 with y near 90 on code 3,
+  which is the top left. The chat panel at 340 with a 400-wide box on code 1
+  lands on the left edge at mid-height, and the achievement tracker at -1.1, 27
+  on code 6 lands flush right just below the middle.
+
+`OPENHERO_PROFILE=<path>` reads a saved layout instead of the install's own, and
+the report prints where each element lands on a 1920x1080 screen.
 
 ### The five names that did not link
 

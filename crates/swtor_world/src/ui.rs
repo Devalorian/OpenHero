@@ -475,6 +475,50 @@ pub struct Element {
 }
 
 impl Element {
+    /// Where the anchor code puts the element's own reference corner on a
+    /// screen of this size. The offsets are measured from that corner: a
+    /// left-hand code counts x rightwards from the left edge, a right-hand
+    /// code counts it leftwards, a top code counts y down from the top edge,
+    /// and a bottom code counts it up from the bottom edge, which is why those
+    /// y values are negative. The two codes on the side edges count y from the
+    /// middle of the screen.
+    ///
+    /// The codes run round the compass as 1 left, 2 bottom left, 3 top left,
+    /// 4 top right, 5 bottom right, 6 right, with 7 the top centre and 8 the
+    /// bottom centre. No element in this install uses 9, so it reads as the
+    /// centre, and so does 0, which means the element keeps its own default.
+    pub fn place(&self, screen: (f32, f32)) -> (f32, f32) {
+        let (width, height) = screen;
+        let (x, y) = match self.alignment {
+            1 => (0.0, height / 2.0),
+            2 => (0.0, height),
+            3 => (0.0, 0.0),
+            4 => (width, 0.0),
+            5 => (width, height),
+            6 => (width, height / 2.0),
+            7 => (width / 2.0, 0.0),
+            8 => (width / 2.0, height),
+            _ => (width / 2.0, height / 2.0),
+        };
+        (x + self.x, y + self.y)
+    }
+
+    /// The anchor code said as words, for a report a person reads.
+    pub fn anchor_name(&self) -> &'static str {
+        match self.alignment {
+            1 => "left",
+            2 => "bottom left",
+            3 => "top left",
+            4 => "top right",
+            5 => "bottom right",
+            6 => "right",
+            7 => "top centre",
+            8 => "bottom centre",
+            9 => "centre",
+            _ => "default",
+        }
+    }
+
     fn blank(name: String) -> Self {
         Self {
             name,
@@ -853,5 +897,29 @@ mod profile_tests {
         let tracker = &elements[1];
         assert_eq!(tracker.height, 500.0, "the tracker gives only a height");
         assert_eq!(tracker.width, 0.0, "a size left out stays at nothing");
+    }
+
+    #[test]
+    fn the_anchor_codes_place_the_bars_and_the_frames() {
+        let screen = (1920.0, 1080.0);
+        let at = |alignment: u32, x: f32, y: f32| {
+            let mut element = Element::blank("probe".to_string());
+            element.alignment = alignment;
+            element.x = x;
+            element.y = y;
+            element.place(screen)
+        };
+        let close = |a: (f32, f32), b: (f32, f32)| {
+            (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01
+        };
+        assert!(close(at(8, -245.0, -41.0), (715.0, 1039.0)), "the player's frame");
+        assert!(close(at(8, 245.0, -41.0), (1205.0, 1039.0)), "the target's frame");
+        assert!(close(at(4, -0.5, 0.0), (1919.5, 0.0)), "the minimap");
+        assert!(close(at(5, -0.6, -0.6), (1919.4, 1079.4)), "the utility bar");
+        assert!(close(at(1, 20.0, 269.5), (20.0, 809.5)), "the social notifications");
+        assert!(close(at(7, 0.0, 44.0), (960.0, 44.0)), "the phase label");
+        assert!(close(at(2, 108.0, -200.0), (108.0, 880.0)), "the fourth action bar");
+        assert!(close(at(3, 0.0, 95.4), (0.0, 95.4)), "the second party frame");
+        assert!(close(at(6, -1.1, 27.0), (1918.9, 567.0)), "the achievement tracker");
     }
 }

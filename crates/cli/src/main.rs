@@ -183,13 +183,23 @@ fn ui(install: &Install, options: UiOptions) {
         profile,
     } = options;
     if profile {
-        match swtor_world::ui::profile(install) {
+        // A saved layout, such as the game keeps for each character, can be
+        // read instead of the install's own profile: OPENHERO_PROFILE names it.
+        let (read, from) = match std::env::var("OPENHERO_PROFILE") {
+            Ok(path) => (
+                std::fs::read_to_string(&path)
+                    .map_err(|error| format!("{path}: {error}"))
+                    .and_then(|text| swtor_world::ui::read_profile(&text)),
+                path,
+            ),
+            Err(_) => (
+                swtor_world::ui::profile(install),
+                swtor_world::ui::PROFILE.to_string(),
+            ),
+        };
+        match read {
             Ok(elements) => {
-                println!(
-                    "{} HUD elements in {}",
-                    elements.len(),
-                    swtor_world::ui::PROFILE
-                );
+                println!("{} HUD elements in {from}", elements.len());
                 for element in &elements {
                     // The size is there for the panels that carry one, and 0 for
                     // the elements that take their size from their own art.
@@ -198,14 +208,18 @@ fn ui(install: &Install, options: UiOptions) {
                     } else {
                         String::new()
                     };
+                    // Where the code and the offsets put the element on a
+                    // 1920x1080 screen, so the numbers can be read as a layout.
+                    let (placed_x, placed_y) = element.place((1920.0, 1080.0));
                     println!(
-                        "{:<26} anchor {:>2}  at {:>7.1},{:>7.1}  scale {:.2}  alpha {:.0}{size}{}",
+                        "{:<26} {:<14} {:>6.1},{:>6.1} -> {:>6.1},{:>6.1}  scale {:.2}{size}{}",
                         element.name,
-                        element.alignment,
+                        element.anchor_name(),
                         element.x,
                         element.y,
+                        placed_x,
+                        placed_y,
                         element.scale,
-                        element.alpha,
                         if element.enabled { "" } else { "  (off)" }
                     );
                 }
