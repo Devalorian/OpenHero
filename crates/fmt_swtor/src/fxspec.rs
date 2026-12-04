@@ -727,6 +727,7 @@ pub struct FxSpecXml {
     pub master_timer_type: String,
     pub master_fire_rate: f32,
     pub master_control_script: String,
+    pub master_multi_target_chained: bool,
     pub emitters: Vec<FxEmitter>,
     pub lights: Vec<FxLight>,
     pub lightning: Vec<FxLightning>,
@@ -896,6 +897,8 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                 if !ctrl.is_empty() && !ctrl.eq_ignore_ascii_case("testingSkippyOKtodelete") {
                     out.master_control_script = ctrl;
                 }
+                out.master_multi_target_chained =
+                    str_field(&m, "_fxMultiTargetBehavior").eq_ignore_ascii_case("CHAINED");
             }
             "_fxProjectorList" => {
                 for e in &field.children {

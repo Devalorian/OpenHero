@@ -484,6 +484,7 @@ pub struct ResolvedFx {
     pub master_timer_type: FxTimerType,
     pub master_fire_rate: f32,
     pub master_control_script: Option<String>,
+    pub chained_multi_target: bool,
     /// Extra delay before the whole effect starts (from `epp` `@fxStartDelay`
     /// or a clip's `anim_library.mph` event timestamp).
     pub instance_start_delay: f32,
@@ -1300,6 +1301,7 @@ where
         master_fire_rate: xml.master_fire_rate,
         master_control_script: (!xml.master_control_script.is_empty())
             .then(|| xml.master_control_script.clone()),
+        chained_multi_target: xml.master_multi_target_chained,
         ..Default::default()
     };
 

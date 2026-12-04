@@ -14,8 +14,12 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use bevy::light::NotShadowCaster;
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::render_resource::{
+    AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat,
+};
+use bevy::shader::ShaderRef;
 use fmt_swtor::fxspec::Curve;
 use play::{AbilityId, EntityId};
 use swtor_world::fx::{
@@ -619,6 +623,46 @@ struct DeathBurst {
     color: [f32; 4],
 }
 
+/// A `StandardMaterial` extended with per-pixel depth-buffer soft particle fading.
+pub type SoftParticleMaterial = ExtendedMaterial<StandardMaterial, SoftParticleExt>;
+
+#[derive(ShaderType, Reflect, Debug, Clone, Copy)]
+pub struct SoftParticleUniform {
+    pub max_depth: f32,
+    pub is_additive: u32,
+    pub _pad1: f32,
+    pub _pad2: f32,
+}
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+#[uniform(100, SoftParticleUniform)]
+pub struct SoftParticleExt {
+    pub max_depth: f32,
+    pub is_additive: u32,
+}
+
+impl From<&SoftParticleExt> for SoftParticleUniform {
+    fn from(ext: &SoftParticleExt) -> Self {
+        Self {
+            max_depth: ext.max_depth,
+            is_additive: ext.is_additive,
+            _pad1: 0.0,
+            _pad2: 0.0,
+        }
+    }
+}
+
+impl MaterialExtension for SoftParticleExt {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://viewer_bodies/soft_particle.wgsl".into()
+    }
+}
+
+enum BillboardMat {
+    Standard(Handle<StandardMaterial>),
+    Soft(Handle<SoftParticleMaterial>),
+}
+
 /// An active billboard particle driven by `.prt` size and colour curves.
 #[derive(Component)]
 pub struct FxBillboard {
@@ -652,8 +696,7 @@ pub struct FxBillboard {
     additive: bool,
     src_one: bool,
     soft_depth: f32,
-    ground_y: f32,
-    material: Handle<StandardMaterial>,
+    material: BillboardMat,
 }
 
 /// An active 3D `.gr2` effect model or ground projector animation.
@@ -723,7 +766,6 @@ pub struct FxContinuousEmitter {
     link_children: bool,
     tint: [f32; 3],
     base_pos: Vec3,
-    ground_y: f32,
     body_rot: Quat,
     offset_vec: Vec3,
     texture: Handle<Image>,
@@ -1327,6 +1369,7 @@ pub fn step_fx_instances(
     mut cache: ResMut<FxTextureCache>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut soft_materials: ResMut<Assets<SoftParticleMaterial>>,
     mut images: ResMut<Assets<Image>>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
     bodies: Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
@@ -2074,6 +2117,7 @@ pub fn step_fx_instances(
                             install.as_deref(),
                             &mut cache,
                             &mut materials,
+                            &mut soft_materials,
                             &mut images,
                             &bodies,
                             &places,
@@ -2715,6 +2759,7 @@ fn spawn_emitter_node(
     install: Option<&SharedInstall>,
     cache: &mut FxTextureCache,
     materials: &mut Assets<StandardMaterial>,
+    soft_materials: &mut Assets<SoftParticleMaterial>,
     images: &mut Assets<Image>,
     bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
@@ -2885,13 +2930,6 @@ fn spawn_emitter_node(
     if lifespan >= 4.0 {
         return;
     }
-    let ground_y = inst.ground_pos.map(|g| g.y).unwrap_or_else(|| {
-        bodies
-            .iter()
-            .find(|(_, b, _, _)| b.0 == inst.caster)
-            .map(|(_, _, _, xf)| xf.translation().y)
-            .unwrap_or(pos.y)
-    });
     let base_rot = body_rot * rot_deg_yxz(e.rotation);
     let c0 = e.color.sample(0.0);
     let alpha_mode = if e.additive {
@@ -2920,7 +2958,7 @@ fn spawn_emitter_node(
     };
     let count = e.count.min(12);
     for i in 0..count {
-        let mat = materials.add(StandardMaterial {
+        let base_mat = StandardMaterial {
             base_color: Color::srgba(
                 c0[0] * weapon_tint[0] * e.bloom_boost,
                 c0[1] * weapon_tint[1] * e.bloom_boost,
@@ -2935,7 +2973,7 @@ fn spawn_emitter_node(
             depth_bias: if e.soft_particle_depth > 0.0 { 0.02 } else { 0.0 },
             cull_mode: None,
             ..default()
-        });
+        };
         let (spread, shape_vel) = shape_offset_and_vel(
             e.shape,
             e.emitter_radius,
@@ -2960,9 +2998,19 @@ fn spawn_emitter_node(
                 tf.rotate_local_z(e.initial_rot_2d);
             }
         }
-        commands.spawn((
+        let bb_mat = if e.soft_particle_depth > 0.0 {
+            BillboardMat::Soft(soft_materials.add(SoftParticleMaterial {
+                base: base_mat,
+                extension: SoftParticleExt {
+                    max_depth: e.soft_particle_depth,
+                    is_additive: u32::from(e.additive),
+                },
+            }))
+        } else {
+            BillboardMat::Standard(materials.add(base_mat))
+        };
+        let mut ent = commands.spawn((
             Mesh3d(quad.clone()),
-            MeshMaterial3d(mat.clone()),
             tf,
             Visibility::Visible,
             NotShadowCaster,
@@ -3004,10 +3052,20 @@ fn spawn_emitter_node(
                 additive: e.additive,
                 src_one: e.src_one,
                 soft_depth: e.soft_particle_depth,
-                ground_y,
-                material: mat,
+                material: match &bb_mat {
+                    BillboardMat::Standard(h) => BillboardMat::Standard(h.clone()),
+                    BillboardMat::Soft(h) => BillboardMat::Soft(h.clone()),
+                },
             },
         ));
+        match bb_mat {
+            BillboardMat::Standard(h) => {
+                ent.insert(MeshMaterial3d(h));
+            }
+            BillboardMat::Soft(h) => {
+                ent.insert(MeshMaterial3d(h));
+            }
+        }
     }
     if is_continuous {
         let emit_dur = if let Some((chan_dur, chan_int)) = inst.channel {
@@ -3042,7 +3100,6 @@ fn spawn_emitter_node(
                 link_children: e.link_children,
                 tint: weapon_tint,
                 base_pos: pos,
-                ground_y,
                 body_rot,
                 offset_vec,
                 texture: tex,
@@ -3702,7 +3759,7 @@ fn spawn_lightning_node(
     let beam_ent = commands
         .spawn((
             Mesh3d(beam_mesh),
-            MeshMaterial3d(mat),
+            MeshMaterial3d(mat.clone()),
             Transform::IDENTITY,
             NotShadowCaster,
             FxBeam {
@@ -3722,6 +3779,65 @@ fn spawn_lightning_node(
         ))
         .id();
     inst.owned.push(beam_ent);
+    if inst.spec.chained_multi_target
+        && let Some(primary_target) = inst.target
+    {
+        let mut visited: Vec<EntityId> = vec![inst.caster, primary_target];
+        let mut prev_pos = to;
+        let mut prev_ent = to_entity;
+        for hop in 0..3 {
+            let next = bodies
+                .iter()
+                .filter(|(_, b, _, _)| !visited.contains(&b.0))
+                .filter_map(|(_, b, _, xf)| {
+                    let chest = xf.translation() + Vec3::Y * 1.1;
+                    let d = chest.distance(prev_pos);
+                    (d > 0.2 && d <= 10.0).then_some((d, b.0))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            let Some((_, next_id)) = next else {
+                break;
+            };
+            visited.push(next_id);
+            let Some((next_pos, next_ent, _, _)) = find_attach(
+                AttachTarget::Target,
+                &zap.dest_bone,
+                inst.caster,
+                Some(next_id),
+                bodies,
+                places,
+            ) else {
+                break;
+            };
+            let hop_seed = seed.wrapping_add((hop as u32 + 1) * 7919);
+            let hop_mesh = meshes.add(build_lightning_mesh(prev_pos, next_pos, width, hop_seed));
+            let hop_ent = commands
+                .spawn((
+                    Mesh3d(hop_mesh),
+                    MeshMaterial3d(mat.clone()),
+                    Transform::IDENTITY,
+                    NotShadowCaster,
+                    FxBeam {
+                        caster_id: inst.caster,
+                        ability: inst.ability,
+                        is_channel: inst.channel.is_some(),
+                        age: 0.0,
+                        duration: beam_duration,
+                        jolt_timer: 0.0,
+                        seed: hop_seed,
+                        width,
+                        from_entity: prev_ent,
+                        to_entity: next_ent,
+                        from_pos: prev_pos,
+                        to_pos: next_pos,
+                    },
+                ))
+                .id();
+            inst.owned.push(hop_ent);
+            prev_pos = next_pos;
+            prev_ent = next_ent;
+        }
+    }
     if !zap.name.is_empty() {
         inst.nodes.insert(zap.name.to_ascii_lowercase(), beam_ent);
     }
@@ -3737,6 +3853,7 @@ pub fn step_fx(
     driven: Query<&crate::driven::Driven>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut soft_materials: ResMut<Assets<SoftParticleMaterial>>,
     mut billboards: Query<(Entity, &mut FxBillboard, &mut Transform, &mut Visibility)>,
     mut timed_meshes: Query<
         (Entity, &mut FxTimedMesh, &mut Transform, &mut Visibility),
@@ -3839,8 +3956,7 @@ pub fn step_fx(
                         additive: db.additive,
                         src_one: false,
                         soft_depth: 0.0,
-                        ground_y: tf.translation.y,
-                        material: mat,
+                        material: BillboardMat::Standard(mat),
                     },
                 ));
             }
@@ -3906,15 +4022,11 @@ pub fn step_fx(
         tf.scale = Vec3::new(w, h, 1.0);
         let c = b.color.sample(t);
         let elapsed = b.age - b.delay;
-        if let Some(mut mat) = materials.get_mut(&b.material) {
+        let update_bb_mat = |mat: &mut StandardMaterial| {
             let mut soft_fade = 1.0f32;
-            if b.soft_depth > 0.0 {
-                let floor_dist = (tf.translation.y - b.ground_y).max(0.0);
-                soft_fade *= (floor_dist / b.soft_depth).clamp(0.2, 1.0);
-                if let Some(cam) = cam_pos {
-                    let cam_dist = (cam - tf.translation).length();
-                    soft_fade *= (cam_dist / (b.soft_depth * 2.0)).clamp(0.0, 1.0);
-                }
+            if b.soft_depth > 0.0 && let Some(cam) = cam_pos {
+                let cam_dist = (cam - tf.translation).length();
+                soft_fade = (cam_dist / (b.soft_depth * 2.0)).clamp(0.0, 1.0);
             }
             let r = c[0] * b.tint[0] * b.bloom_boost;
             let g = c[1] * b.tint[1] * b.bloom_boost;
@@ -3939,6 +4051,18 @@ pub fn step_fx(
                 elapsed,
                 t,
             );
+        };
+        match &b.material {
+            BillboardMat::Standard(h) => {
+                if let Some(mut mat) = materials.get_mut(h) {
+                    update_bb_mat(&mut mat);
+                }
+            }
+            BillboardMat::Soft(h) => {
+                if let Some(mut mat) = soft_materials.get_mut(h) {
+                    update_bb_mat(&mut mat.base);
+                }
+            }
         }
     }
 
@@ -4088,7 +4212,7 @@ pub fn step_fx(
         };
         let uv_transform = flipbook_uv(e.grid, e.texture_number, e.start_frame, e.anim_speed, 0.0, 0.0);
         for k in 0..burst {
-            let mat = materials.add(StandardMaterial {
+            let base_mat = StandardMaterial {
                 base_color: Color::srgba(
                     c0[0] * ce.tint[0] * e.bloom_boost,
                     c0[1] * ce.tint[1] * e.bloom_boost,
@@ -4100,9 +4224,10 @@ pub fn step_fx(
                 uv_transform,
                 unlit: true,
                 alpha_mode,
+                depth_bias: if e.soft_particle_depth > 0.0 { 0.02 } else { 0.0 },
                 cull_mode: None,
                 ..default()
-            });
+            };
             let idx = start_seq.wrapping_add(k);
             let (spread, shape_vel) = shape_offset_and_vel(
                 e.shape,
@@ -4123,9 +4248,19 @@ pub fn step_fx(
                     tf.rotate_local_z(e.initial_rot_2d);
                 }
             }
-            commands.spawn((
+            let bb_mat = if e.soft_particle_depth > 0.0 {
+                BillboardMat::Soft(soft_materials.add(SoftParticleMaterial {
+                    base: base_mat,
+                    extension: SoftParticleExt {
+                        max_depth: e.soft_particle_depth,
+                        is_additive: u32::from(e.additive),
+                    },
+                }))
+            } else {
+                BillboardMat::Standard(materials.add(base_mat))
+            };
+            let mut ent = commands.spawn((
                 Mesh3d(ce.quad.clone()),
-                MeshMaterial3d(mat.clone()),
                 tf,
                 Visibility::Visible,
                 NotShadowCaster,
@@ -4160,10 +4295,20 @@ pub fn step_fx(
                     additive: e.additive,
                     src_one: e.src_one,
                     soft_depth: e.soft_particle_depth,
-                    ground_y: ce.ground_y,
-                    material: mat,
+                    material: match &bb_mat {
+                        BillboardMat::Standard(h) => BillboardMat::Standard(h.clone()),
+                        BillboardMat::Soft(h) => BillboardMat::Soft(h.clone()),
+                    },
                 },
             ));
+            match bb_mat {
+                BillboardMat::Standard(h) => {
+                    ent.insert(MeshMaterial3d(h));
+                }
+                BillboardMat::Soft(h) => {
+                    ent.insert(MeshMaterial3d(h));
+                }
+            }
         }
     }
 

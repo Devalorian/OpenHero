@@ -31,7 +31,9 @@ pub struct BodiesPlugin;
 
 impl Plugin for BodiesPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(LookPreview::from_env())
+        bevy::asset::embedded_asset!(app, "soft_particle.wgsl");
+        app.add_plugins(MaterialPlugin::<fx::SoftParticleMaterial>::default())
+            .insert_resource(LookPreview::from_env())
             .init_resource::<driven::ClipBank>()
             .init_resource::<driven::Asks>()
             .init_resource::<driven::PlayerLocked>()
