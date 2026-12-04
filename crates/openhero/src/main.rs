@@ -1157,11 +1157,27 @@ fn register_kit_clips(
         }
         viewer_bodies::fx::set_ability_fx(def.id, false, fx_use);
         viewer_bodies::fx::set_ability_fx(def.id, true, fx_hit);
-        if let Some(swtor_prep::combat::Activation::Channel { interval, ticks }) = def.activation {
-            let dur = (interval as f32 * ticks.max(1) as f32) / 1000.0;
-            let int_s = (interval as f32) / 1000.0;
-            viewer_bodies::driven::set_ability_channel(def.id, dur);
-            viewer_bodies::fx::set_ability_channel(def.id, dur, int_s);
+        match def.activation {
+            Some(swtor_prep::combat::Activation::Channel { interval, ticks }) => {
+                let dur = (interval as f32 * ticks.max(1) as f32) / 1000.0;
+                let int_s = (interval as f32) / 1000.0;
+                viewer_bodies::driven::set_ability_channel(def.id, dur);
+                viewer_bodies::fx::set_ability_channel(def.id, dur, int_s);
+            }
+            Some(swtor_prep::combat::Activation::Cast { ms }) if ms > 0 => {
+                viewer_bodies::fx::set_ability_cast(def.id, ms as f32 / 1000.0);
+            }
+            _ => {
+                let aura_ms = def
+                    .guard
+                    .map(|g| g.ms)
+                    .or_else(|| def.debuff.map(|(_, ms)| ms))
+                    .or_else(|| def.slow.map(|(_, ms)| ms))
+                    .unwrap_or(def.stun);
+                if aura_ms > 0 {
+                    viewer_bodies::fx::set_ability_buff_duration(def.id, aura_ms as f32 / 1000.0);
+                }
+            }
         }
     }
     named
@@ -1745,11 +1761,29 @@ fn spawn_enemy(
             }
             viewer_bodies::fx::set_ability_fx(def.id, false, fx_use);
             viewer_bodies::fx::set_ability_fx(def.id, true, fx_hit);
-            if let Some(swtor_prep::combat::Activation::Channel { interval, ticks }) = def.activation
-            {
-                let dur = (interval as f32 * ticks.max(1) as f32) / 1000.0;
-                let int_s = (interval as f32) / 1000.0;
-                viewer_bodies::fx::set_ability_channel(def.id, dur, int_s);
+            match def.activation {
+                Some(swtor_prep::combat::Activation::Channel { interval, ticks }) => {
+                    let dur = (interval as f32 * ticks.max(1) as f32) / 1000.0;
+                    let int_s = (interval as f32) / 1000.0;
+                    viewer_bodies::fx::set_ability_channel(def.id, dur, int_s);
+                }
+                Some(swtor_prep::combat::Activation::Cast { ms }) if ms > 0 => {
+                    viewer_bodies::fx::set_ability_cast(def.id, ms as f32 / 1000.0);
+                }
+                _ => {
+                    let aura_ms = def
+                        .guard
+                        .map(|g| g.ms)
+                        .or_else(|| def.debuff.map(|(_, ms)| ms))
+                        .or_else(|| def.slow.map(|(_, ms)| ms))
+                        .unwrap_or(def.stun);
+                    if aura_ms > 0 {
+                        viewer_bodies::fx::set_ability_buff_duration(
+                            def.id,
+                            aura_ms as f32 / 1000.0,
+                        );
+                    }
+                }
             }
         }
     }

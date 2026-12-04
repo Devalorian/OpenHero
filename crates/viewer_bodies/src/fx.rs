@@ -35,6 +35,15 @@ static ABILITY_FX: std::sync::Mutex<Option<HashMap<(AbilityId, bool), Vec<Arc<Re
 static ABILITY_CHANNEL: std::sync::Mutex<Option<HashMap<AbilityId, (f32, f32)>>> =
     std::sync::Mutex::new(None);
 
+/// Cast duration (in seconds) for cast-time abilities, so cast-buildup loop FX
+/// run for the cast bar and cancel cleanly on `CastBroken`.
+static ABILITY_CAST: std::sync::Mutex<Option<HashMap<AbilityId, f32>>> =
+    std::sync::Mutex::new(None);
+
+/// Buff/debuff duration (in seconds) for persistent aura FX.
+static ABILITY_BUFF: std::sync::Mutex<Option<HashMap<AbilityId, f32>>> =
+    std::sync::Mutex::new(None);
+
 static CAST_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 /// Records the channel duration and tick interval for a channeled ability so
@@ -48,8 +57,39 @@ pub fn set_ability_channel(id: AbilityId, duration_secs: f32, interval_secs: f32
     map.insert(id, (duration_secs, interval_secs.max(0.25)));
 }
 
+/// Records the cast duration for a cast-time ability so buildup loop FX run
+/// across the cast bar and stop on interruption.
+pub fn set_ability_cast(id: AbilityId, duration_secs: f32) {
+    if duration_secs <= 0.0 {
+        return;
+    }
+    let mut guard = ABILITY_CAST.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert(id, duration_secs);
+}
+
+/// Records the active buff or debuff duration for persistent aura FX.
+pub fn set_ability_buff_duration(id: AbilityId, duration_secs: f32) {
+    if duration_secs <= 0.0 {
+        return;
+    }
+    let mut guard = ABILITY_BUFF.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert(id, duration_secs.clamp(0.5, 12.0));
+}
+
 fn ability_channel(id: AbilityId) -> Option<(f32, f32)> {
     let guard = ABILITY_CHANNEL.lock().unwrap();
+    guard.as_ref().and_then(|m| m.get(&id).copied())
+}
+
+fn ability_cast(id: AbilityId) -> Option<f32> {
+    let guard = ABILITY_CAST.lock().unwrap();
+    guard.as_ref().and_then(|m| m.get(&id).copied())
+}
+
+fn ability_buff(id: AbilityId) -> Option<f32> {
+    let guard = ABILITY_BUFF.lock().unwrap();
     guard.as_ref().and_then(|m| m.get(&id).copied())
 }
 
@@ -438,6 +478,15 @@ pub struct FxInstance {
     debris_picks: HashMap<(String, String), usize>,
 }
 
+struct DeathBurst {
+    texture: Handle<Image>,
+    quad: Handle<Mesh>,
+    additive: bool,
+    lifespan: f32,
+    scale: [f32; 2],
+    color: [f32; 4],
+}
+
 /// An active billboard particle driven by `.prt` size and colour curves.
 #[derive(Component)]
 pub struct FxBillboard {
@@ -446,6 +495,10 @@ pub struct FxBillboard {
     lifespan: f32,
     velocity: Vec3,
     buoyancy: f32,
+    drag: f32,
+    attractor_pos: Vec3,
+    attractor_strength: f32,
+    death_burst: Option<DeathBurst>,
     follow: Option<Entity>,
     follow_offset: Vec3,
     lie_flat: bool,
@@ -855,6 +908,15 @@ pub fn spawn_fx(
             continue;
         }
         let channel = ability_channel(cue.ability);
+        let cast_dur = ability_cast(cue.ability);
+        let buff_dur = ability_buff(cue.ability);
+        let cancellable_channel = channel.or_else(|| {
+            if !cue.on_hit {
+                cast_dur.map(|d| (d, d))
+            } else {
+                None
+            }
+        });
         for spec in specs {
             let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let start_delay = spec.instance_start_delay.max(0.0);
@@ -866,6 +928,15 @@ pub fn spawn_fx(
                 } else {
                     spec.master_timeout.clamp(0.5, 6.0)
                 }
+            } else if !cue.on_hit
+                && let Some(cd) = cast_dur
+                && spec.master_timeout <= 0.0
+            {
+                cd.clamp(0.3, 6.0)
+            } else if let Some(bd) = buff_dur
+                && spec.master_timeout <= 0.0
+            {
+                bd.clamp(0.5, 12.0)
             } else if spec.master_timeout > 0.0 {
                 spec.master_timeout.clamp(0.5, 6.0)
             } else {
@@ -887,7 +958,7 @@ pub fn spawn_fx(
                 target: cue.target,
                 ability: cue.ability,
                 on_hit: cue.on_hit,
-                channel,
+                channel: cancellable_channel,
                 anchor_override: None,
                 age: 0.0,
                 tick_accum: 0.0,
@@ -2118,9 +2189,17 @@ fn spawn_emitter_node(
         ) else {
             return;
         };
-        let blade_entity = children
+        let want_second_blade = e.attach_bone.to_ascii_lowercase().contains("saber_02")
+            || e.attach_bone.to_ascii_lowercase().contains("saber02");
+        let blade_list: Vec<Entity> = children
             .iter_descendants(joint)
-            .find(|&child| blades.contains(child));
+            .filter(|&child| blades.contains(child))
+            .collect();
+        let blade_entity = if want_second_blade && blade_list.len() >= 2 {
+            Some(blade_list[1])
+        } else {
+            blade_list.first().copied()
+        };
         let (follow, is_blade, trail_color) = match blade_entity {
             Some(b) => {
                 let c = blades
@@ -2232,6 +2311,8 @@ fn spawn_emitter_node(
     let s0 = e.size.sample(0.0).max(0.01);
     let w0 = (e.base_scale[0] * s0 * 10.0 * e.scale[0]).clamp(0.02, 4.0);
     let h0 = (e.base_scale[1] * s0 * 10.0 * e.scale[1]).clamp(0.02, 4.0);
+    let death_tex = cache.texture_opt(e.death_burst_texture.as_deref(), None, install, images);
+    let attractor_pos = pos + offset_vec + body_rot * Vec3::from_array(e.attractor_position);
     let count = e.count.min(12);
     for i in 0..count {
         let mat = materials.add(StandardMaterial {
@@ -2279,6 +2360,17 @@ fn spawn_emitter_node(
                 lifespan,
                 velocity: body_rot * (Vec3::from_array(e.trajectory) + shape_vel),
                 buoyancy: e.buoyancy,
+                drag: e.drag,
+                attractor_pos,
+                attractor_strength: e.attractor_strength,
+                death_burst: death_tex.as_ref().map(|dt| DeathBurst {
+                    texture: dt.clone(),
+                    quad: quad.clone(),
+                    additive: e.death_burst_additive,
+                    lifespan: e.death_burst_lifespan,
+                    scale: e.death_burst_scale,
+                    color: e.death_burst_color,
+                }),
                 follow,
                 follow_offset: offset_vec + body_rot * spread,
                 lie_flat: e.lie_flat,
@@ -2850,10 +2942,97 @@ pub fn step_fx(
         *vis = Visibility::Visible;
         let t = (b.age - b.delay) / b.lifespan.max(0.01);
         if t >= 1.0 {
+            if let Some(db) = b.death_burst.take() {
+                let c = db.color;
+                let mat = materials.add(StandardMaterial {
+                    base_color: Color::srgba(c[0], c[1], c[2], c[3]),
+                    base_color_texture: Some(db.texture),
+                    emissive: LinearRgba::BLACK,
+                    unlit: true,
+                    alpha_mode: if db.additive {
+                        AlphaMode::Add
+                    } else {
+                        AlphaMode::Blend
+                    },
+                    cull_mode: None,
+                    ..default()
+                });
+                let w = (db.scale[0] * 10.0).clamp(0.04, 2.0);
+                let h = (db.scale[1] * 10.0).clamp(0.04, 2.0);
+                commands.spawn((
+                    Mesh3d(db.quad),
+                    MeshMaterial3d(mat.clone()),
+                    Transform::from_translation(tf.translation).with_scale(Vec3::new(w, h, 1.0)),
+                    Visibility::Visible,
+                    NotShadowCaster,
+                    FxBillboard {
+                        age: 0.0,
+                        delay: 0.0,
+                        lifespan: db.lifespan,
+                        velocity: Vec3::ZERO,
+                        buoyancy: 0.0,
+                        drag: 0.0,
+                        attractor_pos: Vec3::ZERO,
+                        attractor_strength: 0.0,
+                        death_burst: None,
+                        follow: None,
+                        follow_offset: Vec3::ZERO,
+                        lie_flat: false,
+                        orientation: OrientationAxis::Xyz,
+                        align_to_trajectory: false,
+                        rot_2d: 0.0,
+                        delta_rot_2d: 0.0,
+                        size: Curve {
+                            keys: vec![
+                                fmt_swtor::fxspec::Keyframe {
+                                    t: 0.0,
+                                    value: 0.5,
+                                    interp: fmt_swtor::fxspec::Interp::Linear,
+                                },
+                                fmt_swtor::fxspec::Keyframe {
+                                    t: 1.0,
+                                    value: 1.2,
+                                    interp: fmt_swtor::fxspec::Interp::Linear,
+                                },
+                            ],
+                        },
+                        base_scale: db.scale,
+                        color: Curve {
+                            keys: vec![
+                                fmt_swtor::fxspec::Keyframe {
+                                    t: 0.0,
+                                    value: c,
+                                    interp: fmt_swtor::fxspec::Interp::Linear,
+                                },
+                                fmt_swtor::fxspec::Keyframe {
+                                    t: 1.0,
+                                    value: [c[0], c[1], c[2], 0.0],
+                                    interp: fmt_swtor::fxspec::Interp::Linear,
+                                },
+                            ],
+                        },
+                        grid: [1, 1],
+                        texture_number: 0,
+                        additive: db.additive,
+                        material: mat,
+                    },
+                ));
+            }
             commands.entity(entity).despawn();
             continue;
         }
-        b.velocity.y += b.buoyancy * dt;
+        let buoy = b.buoyancy;
+        let drag = b.drag;
+        let strength = b.attractor_strength;
+        let att_pos = b.attractor_pos;
+        b.velocity.y += buoy * dt;
+        if drag > 0.0 {
+            b.velocity *= (1.0 - drag * dt).max(0.0);
+        }
+        if strength.abs() > 1e-3 {
+            let to_att = (att_pos - tf.translation).normalize_or_zero();
+            b.velocity += to_att * strength * dt;
+        }
         if let Some(target) = b.follow
             && let Ok(xf) = places.get(target)
         {
@@ -3058,6 +3237,10 @@ pub fn step_fx(
                     lifespan: e.lifespan.clamp(0.1, 1.2),
                     velocity: ce.body_rot * (Vec3::from_array(e.trajectory) + shape_vel),
                     buoyancy: e.buoyancy,
+                    drag: e.drag,
+                    attractor_pos: origin + ce.offset_vec + ce.body_rot * Vec3::from_array(e.attractor_position),
+                    attractor_strength: e.attractor_strength,
+                    death_burst: None,
                     follow: None,
                     follow_offset: Vec3::ZERO,
                     lie_flat: e.lie_flat,

@@ -219,6 +219,14 @@ pub struct ResolvedEmitter {
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub trajectory: [f32; 3],
     pub buoyancy: f32,
+    pub drag: f32,
+    pub attractor_position: [f32; 3],
+    pub attractor_strength: f32,
+    pub death_burst_texture: Option<String>,
+    pub death_burst_additive: bool,
+    pub death_burst_lifespan: f32,
+    pub death_burst_scale: [f32; 2],
+    pub death_burst_color: [f32; 4],
     pub shape: EmitterShape,
     pub emitter_radius: [f32; 3],
     pub initial_speed: f32,
@@ -1262,6 +1270,62 @@ where
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().clamp(-10.0, 10.0))
             .unwrap_or(0.0);
+        let drag = prop(particle, ".Drag")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().clamp(0.0, 10.0))
+            .unwrap_or(0.0);
+        let attractor_position = prop(&emitter_prt, ".AttractorPosition")
+            .or_else(|| prop(particle, ".AttractorPosition"))
+            .and_then(fxspec::parse_vec3)
+            .map(|v| mul_scale3(v, FX_TO_METRES))
+            .unwrap_or([0.0; 3]);
+        let attractor_strength = prop(&emitter_prt, ".AttractorStrength")
+            .or_else(|| prop(particle, ".AttractorStrength"))
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().clamp(-20.0, 20.0))
+            .unwrap_or(0.0);
+        let death_prt = prop(particle, ".EmitAtDeathSpec")
+            .or_else(|| prop(&emitter_prt, ".EmitAtDeathSpec"))
+            .and_then(|p| read_prt(p, read_file))
+            .and_then(|ep| {
+                prop(&ep, ".EmitSpec")
+                    .and_then(|cp| read_prt(cp, read_file))
+                    .or(Some(ep))
+            });
+        let death_burst_texture = death_prt
+            .as_ref()
+            .and_then(|dp| prop(dp, ".TextureName"))
+            .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"));
+        let death_burst_additive = death_prt
+            .as_ref()
+            .and_then(|dp| prop(dp, ".DestBlend"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("D3DBLEND_ONE"));
+        let death_burst_lifespan = death_prt
+            .as_ref()
+            .and_then(|dp| prop(dp, ".LifeSpan"))
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().clamp(0.08, 1.5))
+            .unwrap_or(0.3);
+        let death_burst_scale = death_prt
+            .as_ref()
+            .map(|dp| {
+                let dx = prop(dp, ".XScale2D")
+                    .and_then(fxspec::parse_scalar_curve)
+                    .map(|c| c.sample(0.25).max(0.02))
+                    .unwrap_or(0.15);
+                let dy = prop(dp, ".YScale2D")
+                    .and_then(fxspec::parse_scalar_curve)
+                    .map(|c| c.sample(0.25).max(0.02))
+                    .unwrap_or(dx);
+                [dx, dy]
+            })
+            .unwrap_or([0.15, 0.15]);
+        let death_burst_color = death_prt
+            .as_ref()
+            .and_then(|dp| prop(dp, ".DiffuseColor"))
+            .and_then(fxspec::parse_color_curve)
+            .map(|c| c.sample(0.25))
+            .unwrap_or([1.0, 0.85, 0.5, 1.0]);
         let shape = parse_emitter_shape(prop(&emitter_prt, ".EmitterShape"));
         let emitter_radius = prop(&emitter_prt, ".EmitterRadius")
             .and_then(fxspec::parse_vec3)
@@ -1355,6 +1419,14 @@ where
             hue_ramp,
             trajectory,
             buoyancy,
+            drag,
+            attractor_position,
+            attractor_strength,
+            death_burst_texture,
+            death_burst_additive,
+            death_burst_lifespan,
+            death_burst_scale,
+            death_burst_color,
             shape,
             emitter_radius,
             initial_speed,
