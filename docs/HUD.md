@@ -80,9 +80,9 @@ it:
 
 | code | position | x counted from | y counted from |
 | --- | --- | --- | --- |
-| 1 | left edge | the left edge, rightwards | the middle |
+| 1 | top left corner | the left edge, rightwards | the top edge, downwards |
 | 2 | bottom left corner | the left edge, rightwards | the bottom edge, upwards |
-| 3 | top left corner | the left edge, rightwards | the top edge, downwards |
+| 3 | left edge | the left edge, rightwards | the middle |
 | 4 | top right corner | the right edge, leftwards | the top edge, downwards |
 | 5 | bottom right corner | the right edge, leftwards | the bottom edge, upwards |
 | 6 | right edge | the right edge, leftwards | the middle |
@@ -107,13 +107,51 @@ dragged to a new corner:
   profiles, which is the bottom right corner, and the screenshot shows it
   tucked into that corner.
 - The second, third and fourth action bars step out from the left edge at 0, 54
-  and 108 on code 2. The raid frames sit at 0 and -6.4 with y near 90 on code 3,
-  which is the top left. The chat panel at 340 with a 400-wide box on code 1
-  lands on the left edge at mid-height, and the achievement tracker at -1.1, 27
-  on code 6 lands flush right just below the middle.
+  and 108 on code 2, which is the bottom left. The third party frame sits at
+  y -40.3 on code 3, and only a middle-height anchor keeps it on the screen:
+  read as the top left it would land 40 pixels above it. The achievement
+  tracker at -1.1, 27 on code 6 lands flush right just below the middle.
+
+The names settle it on their own. `ui_hud` carries the game's `ALIGN_*`
+constants in its constant pool, in the order they are declared, and they number
+exactly nine: `ALIGN_LEFT_TOP`, `ALIGN_LEFT_BOTTOM`, `ALIGN_LEFT_CENTERED`,
+`ALIGN_RIGHT_TOP`, `ALIGN_RIGHT_BOTTOM`, `ALIGN_RIGHT_CENTERED`,
+`ALIGN_TOP_CENTERED`, `ALIGN_BOTTOM_CENTERED` and `ALIGN_CENTERED`. That is
+codes 1 to 9 in that order, which is the table above.
 
 `OPENHERO_PROFILE=<path>` reads a saved layout instead of the install's own, and
 the report prints where each element lands on a 1920x1080 screen.
+
+## Where the clips are placed
+
+Not in the movies. `ui_hud`, the movie the HUD runs from, is a 6.6 megabyte
+body with one frame, 1180 sprites, six `PlaceObject2` tags and 1177 exported
+classes, and its own timeline places nothing at all: the layout report finds
+no cut in it. What it holds is ActionScript, in 1177 `DoAction` and 1175
+`DoInitAction` tags, and the assembly happens there.
+
+The class names say what does it: `GUIProfileManager` with `m_anchorAlignment`,
+`m_AnchorType` and `calculateAnchor`/`calculateAnchorOffset`, the
+`WindowManagerAnchorTypes` and `ALIGN_*` constants, and a layout manager of
+which `PartyFrameLayout`, `UnitFrame`, `getPartyFrames` and `BaseLayout` are
+part. Every profile element name appears in the movie's strings, from
+`PlayerPortrait` and `TargetPortrait` through `QuickBar1` to `QuickBar6`,
+`RaidFrames`, `CompanionBar`, `TemporaryAbilityBar` and `utilityBar`, so the
+code is driven by the same profile this reader reads.
+
+`ui_hud` imports only `bwaui_treeview` and `bwaui_gridview` symbols. The unit
+frame pieces come from the element movies instead, and `bwaui_party` shows how:
+it imports `bwaui_bars` twice, as `health` and as `energyStyles`, plus
+`bwaui_portrait` as `PortraitMC`, `bwaui_textBox` as `ConversionTextbox` and
+`bwaui_effectstray` as `EffectsTray`. It names its own parts `mc_bg`,
+`mc_portrait`, `mc_portraitLoader`, `mc_health`, `mc_companion`,
+`mc_playerHitBox`, `mc_companionHitBox` and `mc_treatment`, and carries the
+state names `radar`, `friendly`, `combat`, `enemy_alive` and `target_dead`.
+
+So the sprite that goes where is chosen by the HUD's ActionScript, not by any
+movie timeline, and the pieces it places are the named clips of the element
+movies. Reading which clip goes where therefore means reading `PartyFrameLayout`
+and `UnitFrame`, and that is a disassembly job rather than a lookup.
 
 ### The five names that did not link
 

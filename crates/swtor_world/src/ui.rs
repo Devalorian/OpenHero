@@ -487,16 +487,18 @@ impl Element {
     /// y values are negative. The two codes on the side edges count y from the
     /// middle of the screen.
     ///
-    /// The codes run round the compass as 1 left, 2 bottom left, 3 top left,
-    /// 4 top right, 5 bottom right, 6 right, with 7 the top centre and 8 the
-    /// bottom centre. No element in this install uses 9, so it reads as the
-    /// centre, and so does 0, which means the element keeps its own default.
+    /// The codes are the game's own `ALIGN_*` names, read from the constant
+    /// pool of `ui_hud` in the order they are declared there: 1 top left,
+    /// 2 bottom left, 3 left, 4 top right, 5 bottom right, 6 right, 7 top
+    /// centre, 8 bottom centre and 9 centre. No element in this install uses
+    /// 9, so it reads as the centre, and so does 0, which means the element
+    /// keeps its own default.
     pub fn place(&self, screen: (f32, f32)) -> (f32, f32) {
         let (width, height) = screen;
         let (x, y) = match self.alignment {
-            1 => (0.0, height / 2.0),
+            1 => (0.0, 0.0),
             2 => (0.0, height),
-            3 => (0.0, 0.0),
+            3 => (0.0, height / 2.0),
             4 => (width, 0.0),
             5 => (width, height),
             6 => (width, height / 2.0),
@@ -510,9 +512,9 @@ impl Element {
     /// The anchor code said as words, for a report a person reads.
     pub fn anchor_name(&self) -> &'static str {
         match self.alignment {
-            1 => "left",
+            1 => "top left",
             2 => "bottom left",
-            3 => "top left",
+            3 => "left",
             4 => "top right",
             5 => "bottom right",
             6 => "right",
@@ -930,10 +932,12 @@ mod profile_tests {
         assert!(close(at(8, 245.0, -41.0), (1205.0, 1039.0)), "the target's frame");
         assert!(close(at(4, -0.5, 0.0), (1919.5, 0.0)), "the minimap");
         assert!(close(at(5, -0.6, -0.6), (1919.4, 1079.4)), "the utility bar");
-        assert!(close(at(1, 20.0, 269.5), (20.0, 809.5)), "the social notifications");
+        assert!(close(at(1, 20.0, 269.5), (20.0, 269.5)), "the social notifications");
+        assert!(close(at(3, 0.0, -40.3), (0.0, 499.7)), "the third party frame");
+        assert!(close(at(6, 27.0, 0.0), (1947.0, 540.0)), "right edge, middle");
         assert!(close(at(7, 0.0, 44.0), (960.0, 44.0)), "the phase label");
         assert!(close(at(2, 108.0, -200.0), (108.0, 880.0)), "the fourth action bar");
-        assert!(close(at(3, 0.0, 95.4), (0.0, 95.4)), "the second party frame");
+        assert!(close(at(3, 0.0, 95.4), (0.0, 635.4)), "the second party frame");
         assert!(close(at(6, -1.1, 27.0), (1918.9, 567.0)), "the achievement tracker");
     }
 }
