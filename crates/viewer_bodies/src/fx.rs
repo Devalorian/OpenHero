@@ -1051,6 +1051,14 @@ pub fn spawn_fx(
     }
 }
 
+fn try_add_child(commands: &mut Commands, parent: Entity, child: Entity) {
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(parent).is_ok() && world.get_entity(child).is_ok() {
+            world.entity_mut(parent).add_child(child);
+        }
+    });
+}
+
 fn is_stop_or_timeout(t: FxTrigger) -> bool {
     matches!(t, FxTrigger::OnFxStop | FxTrigger::OnFxTimeout)
 }
@@ -1876,7 +1884,7 @@ pub fn step_fx_instances(
                         {
                             let child_world = resolve_node_world(&inst, &child_key, &places);
                             let parent_world = resolve_node_world(&inst, &parent_key, &places);
-                            commands.entity(parent_ent).add_child(child_ent);
+                            try_add_child(&mut commands, parent_ent, child_ent);
                             if let Ok(mut tf) = node_transforms.get_mut(child_ent) {
                                 if !att.attach_relative {
                                     tf.translation = Vec3::from_array(att.attach_position);
@@ -2074,7 +2082,7 @@ fn spawn_dummy_node(
         .spawn((tf, Visibility::Visible, FxNode))
         .id();
     if let Some(parent) = parent_ent {
-        commands.entity(parent).add_child(ent);
+        try_add_child(commands, parent, ent);
     }
     inst.owned.push(ent);
     if !d.name.is_empty() {
@@ -2193,7 +2201,7 @@ fn spawn_model_node(
     {
         let root = commands.spawn((tf, Visibility::Visible, FxNode)).id();
         if let Some(parent) = parent_ent {
-            commands.entity(parent).add_child(root);
+            try_add_child(commands, parent, root);
         }
         inst.owned.push(root);
         if !m.name.is_empty() {
@@ -2313,7 +2321,7 @@ fn spawn_model_node(
         ))
         .id();
     if let Some(parent) = parent_ent {
-        commands.entity(parent).add_child(root);
+        try_add_child(commands, parent, root);
     }
     let mut animated_extra_slots: HashSet<String> = HashSet::new();
     for (mat_name, mesh) in mesh_list {
@@ -2353,7 +2361,7 @@ fn spawn_model_node(
             });
         }
         let child = child_cmd.id();
-        commands.entity(root).add_child(child);
+        try_add_child(commands, root, child);
     }
     inst.owned.push(root);
     if !m.name.is_empty() {
