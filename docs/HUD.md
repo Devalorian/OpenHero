@@ -214,3 +214,33 @@ The single party frame is a different movie, `bwaui_party`, with a 256x86
 background, a 189x72 bar and a 128x127 portrait cut. In the live layout
 `PartyFrame1` sits at the bottom left with y -247, which is 247 pixels above the
 bottom edge, with the role shown and buffs at 0.35.
+
+## The single party frame
+
+`bwaui_party` is a 550x400 stage with three cuts, each on its own atlas:
+
+| piece | atlas | rect in the atlas | drawn on the stage |
+| --- | --- | --- | --- |
+| frame | 42, `logo.oldrepublic`, `acfc989ddc7bf7d4` | 436,937 256x86 | 0,0 at 256x86 |
+| plate | 21, `keys.keypad`, `d49c0ddf219b11be` | 694,781 189x72 | 38,38 at 189x72 |
+| portrait disc | 17, `icons.classes`, `2161dbded331373e` | 0,795 128x127 | 67,66 at 38x38 |
+
+The frame piece is the party frame itself. It is 256 by 86, of which 248 by 77
+is opaque, and it holds a round portrait disc at the left about 72 pixels
+across and two recessed bar slots to its right. Measured from the art, the
+upper slot runs from row 26 to row 33 and the lower from row 37 to row 44, each
+8 pixels tall, both running out to x 246.
+
+The other two pieces are not drawn where the file puts them, at least not all
+at once. Laid on the frame at their reported places, the plate covers its lower
+half and the portrait disc pokes out below it, which is no party frame. Those
+positions belong to the movie's own nested sprite, so a party frame drawn
+natively wants the frame piece and fills from `bwaui_bars`, with the disc only
+when a member has no portrait image to show.
+
+The recesses are only 8 pixels tall, so the bar fills have to be squeezed into
+them: `greenLabeled` is 185 by 6 and the class-coloured fills on atlas 16 are
+262 by 10, and both fit a slot of that height once scaled.
+
+In the live layout `PartyFrame1` is at the bottom left with y -247, on anchor 2,
+with the role shown, no information text and buffs at 0.35.
