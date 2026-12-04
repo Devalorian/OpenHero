@@ -190,13 +190,61 @@ The frame's place is the profile's, and its parts are the game's own cuts:
 - The health bar's fill is `greenLabeled`, 185x6 on atlas 19 at 514,1011.
 - The resource bar's fill is the class colour: `pvpRed` or `pvpPurple` are
   262x10 on atlas 16, and `blue_segments_short` is on atlases 61 and 56.
-- The bar frames are `bars.metal`, atlas 9, `cf6366d79f33fc1a`.
+- The portrait's ring is 151 by 144, `bwaui_portrait`'s sprite 44, cut from
+  atlas 9 at 768,0. The 128 by 127 face disc that movie cuts from the class
+  icons sits 5 pixels in and 7 down from the ring's corner.
 
 The frame's own size is not in the profile, which places an element but does
-not size it, and the bars' authoring sizes come from the regions. The first
-drawing should place the portrait and the two bars at the profile's anchor 8,
--245, -41, and compare against `OpenHero_Reference/UI References/default
-interface.png`, which is a reference and not a source.
+not size it, so the HUD takes its numbers from the art the movies draw. The
+ring is 151 by 144, the health fill is 185 wide with a 6 pixel gap, so the
+frame is 342 by 144 profile pixels, and the profile's screen is 1920 by 1080.
+
+### The frame as the viewer draws it
+
+`crates/viewer_hud` reads `PlayerPortrait` out of the install's own profile at
+start-up and keeps its anchor code and offsets in the art table. Anchor 8 is
+the bottom centre, so the frame's middle stands 245 profile pixels left of the
+screen's middle and its bottom edge sits 41 above the bottom.
+
+The profile's pixels are 1920 by 1080 and the HUD lays itself out on a 1280 by
+720 grid, which its `UiScale` then stretches to the window, so every profile
+length is two thirds of its number on the layout's grid. At anchor 8 the
+frame's point is 715 across and 1039 down, which puts the 228 pixel wide frame
+362.7 pixels from the left edge and its bottom edge 27.3 above the bottom.
+
+The four parts, as `data/ui/sprites.txt` now carries them:
+
+| name | picture | cut | drawn as |
+| --- | --- | --- | --- |
+| `frame.portrait` | `bars.metal`, `cf6366d79f33fc1a` | 768,0 151x144 | the metal ring over the portrait disc |
+| `bar.health` | atlas 19, `69508de17db06280` | 514,1011 185x6 | the health bar's fill |
+| `bar.hueable` | atlas 8, `0a2f83a8cdced424` | 993,991 16x8 | the resource bar's fill, tinted |
+
+The bars movie names both strips, and the second one settles how the class
+colours the resource bar. `bwaui_as3_bars` builds every bar from `BWASimpleBar`,
+which carries `m_color` and multiplies it onto its art with a `ColorTransform`,
+and the strip it names for that is `hueable`. So the game draws one white
+strip and paints the class colour on it, and the HUD does the same with the
+resource's own blue. The class's exact fill is not read yet: `pvpRed`,
+`pvpPurple` and `blue_segments_short` are the other colour-styled fills the
+bars movie names, and which class takes which is decided by the unit frame's
+action script.
+
+The fill is drawn at the bar's full width and the fill node clips it, so a bar
+that is half full shows the left half of the strip rather than a squashed
+whole, which is the way a Scaleform bar shrinks.
+
+What is still open, and what to check first:
+
+- The plate behind the bars is not in any movie read so far. The frame draws
+the ring and the two bars with their dark backing, and nothing wider.
+- Which `energyStyles` clip the class resource takes is decided by the Action
+  Script in `ui_hud` and is not read yet.
+- The saved layout hides `PlayerPortrait`, so a HUD that followed the profile
+  exactly would draw no player frame at all. This frame is drawn either way.
+- Nothing here has been seen in a window. The place to compare is
+  `OpenHero_Reference/UI References/default interface.png`, which is a
+  reference and not a source.
 
 ## Order of work
 

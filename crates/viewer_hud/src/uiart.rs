@@ -40,6 +40,9 @@ const MAX_SIDE: u32 = 1024;
 pub struct Art {
     pictures: HashMap<&'static str, Handle<Image>>,
     slices: HashMap<&'static str, Slice>,
+    /// The element the GUI profile places the player's frame with, when the
+    /// install gave a profile to read.
+    player_frame: Option<swtor_world::ui::Element>,
 }
 
 impl Art {
@@ -66,14 +69,19 @@ impl Art {
             border: slice.border(),
             center_scale_mode: SliceScaleMode::Stretch,
             sides_scale_mode: if slice.tile {
-                SliceScaleMode::Tile {
-                    stretch_value: 1.0,
-                }
+                SliceScaleMode::Tile { stretch_value: 1.0 }
             } else {
                 SliceScaleMode::Stretch
             },
             max_corner_scale: 1.0,
         })
+    }
+
+    /// Where the profile puts the player's frame: its anchor code and the
+    /// offsets from that anchor. None when the install gave no profile, and
+    /// the HUD then uses the numbers the shipped profile carries.
+    pub fn player_frame(&self) -> Option<&swtor_world::ui::Element> {
+        self.player_frame.as_ref()
     }
 
     /// How many of the HUD's pictures and sprites were read.
@@ -146,6 +154,13 @@ pub fn load_with_install(install: Option<&tor_vfs::Install>, images: &mut Assets
     let Some(install) = install else {
         return art;
     };
+    // The player's frame takes its place from the profile rather than from a
+    // number typed into the HUD, because that is where the game keeps it.
+    art.player_frame = swtor_world::ui::profile(install).ok().and_then(|elements| {
+        elements
+            .into_iter()
+            .find(|element| element.name == "PlayerPortrait")
+    });
     // Every picture's size, so a slice row can be checked against the art it
     // claims to slice before it is used.
     let mut sizes: HashMap<&'static str, (u32, u32)> = HashMap::new();
@@ -408,7 +423,8 @@ mod tests {
 
     #[test]
     fn a_slice_line_reads_its_insets() {
-        let slices = read_slices("window.body 9 8 7 6\nbtn.frame 3 3 3 3 tile  # a comment\n").unwrap();
+        let slices =
+            read_slices("window.body 9 8 7 6\nbtn.frame 3 3 3 3 tile  # a comment\n").unwrap();
         assert_eq!(
             slices,
             vec![
@@ -466,7 +482,8 @@ mod tests {
         assert!(!slices.is_empty(), "the shipped slice table slices nothing");
         for (name, slice) in &slices {
             assert!(
-                PICTURES.contains(name) || sprites.iter().any(|(sprite, ..)| sprite == name)
+                PICTURES.contains(name)
+                    || sprites.iter().any(|(sprite, ..)| sprite == name)
                     || pictures.iter().any(|named| named.name == *name),
                 "`{name}` is sliced but not loaded"
             );

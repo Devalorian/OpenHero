@@ -41,3 +41,15 @@ btn.pulldown 321332dba40eb4d8 714 254 25 25
 tab.point 321332dba40eb4d8 398 164 33 28
 
 slot.frame 321332dba40eb4d8 491 194 28 28
+
+# The player frame's own parts. The portrait ring is the 151 by 144 metal
+# frame `bwaui_portrait` draws at sprite 44, around the 128 by 127 portrait
+# disc that the same movie cuts from the class icons. The bars are the named
+# regions of `bwaui_bars`: `greenLabeled` is the health fill, and `hueable` is
+# the white strip the bar component tints, since `bwaui_as3_bars` multiplies
+# a colour onto its art rather than drawing a coloured strip per class. The
+# fills are cut at their own sizes, which are the sizes the game draws them
+# at on a 1920 by 1080 screen.
+frame.portrait cf6366d79f33fc1a 768 0 151 144
+bar.health 69508de17db06280 514 1011 185 6
+bar.hueable 0a2f83a8cdced424 993 991 16 8
