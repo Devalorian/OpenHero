@@ -338,6 +338,7 @@ enum ActionKind {
     StartTransformer(usize),
     StartArc(usize),
     StartModelFader(usize),
+    StopGroup(String),
     StopNode(String),
 }
 
@@ -355,7 +356,8 @@ impl ActionKind {
             ActionKind::StartTransformer(_) => 8,
             ActionKind::StartArc(_) => 9,
             ActionKind::StartModelFader(_) => 10,
-            ActionKind::StopNode(_) => 11,
+            ActionKind::StopGroup(_) => 11,
+            ActionKind::StopNode(_) => 12,
         }
     }
 }
@@ -553,7 +555,10 @@ fn bone_candidates(bone: &str) -> Vec<&str> {
     for part in bone.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         out.push(part);
         let lower = part.to_ascii_lowercase();
-        if lower.starts_with("fx_saber") {
+        if lower.starts_with("fx_saber_02") || lower.starts_with("fx_saber02") {
+            out.push("LeftWeapon");
+            out.push("RightWeapon");
+        } else if lower.starts_with("fx_saber") || lower == "fx_muzzle" {
             out.push("RightWeapon");
         } else if lower.contains("right")
             && (lower.contains("finger") || lower.contains("thumb") || lower.contains("hand"))
@@ -615,7 +620,7 @@ fn find_attach(
     };
     let (body_entity, _, skinned, root_xf) = bodies.iter().find(|(_, b, _, _)| b.0 == want)?;
     let (_, body_rot, root_pos) = root_xf.to_scale_rotation_translation();
-    if is_ground_bone(bone) {
+    if bone.trim().is_empty() || is_ground_bone(bone) {
         return Some((root_pos, None, body_entity, body_rot));
     }
     if let Some(skinned) = skinned {
@@ -945,6 +950,7 @@ pub fn step_fx_instances(
                 } else {
                     let dir = delta / dist;
                     tf.translation += dir * step;
+                    tf.look_to(-dir, Vec3::Y);
                 }
             } else {
                 done = true;
@@ -1088,6 +1094,24 @@ pub fn step_fx_instances(
                             kind: ActionKind::StartGroup(i),
                         });
                     }
+                    let stop_key = format!("stop_grp:{i}");
+                    if g.when_to_stop != FxTrigger::Never
+                        && !inst.fired.contains(&stop_key)
+                        && trigger_matches(
+                            g.when_to_stop,
+                            &g.stop_fx_name,
+                            &g.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.fired.insert(stop_key);
+                        inst.pending.push(PendingAction {
+                            fire_at: now + g.stop_delay,
+                            kind: ActionKind::StopGroup(g.name.clone()),
+                        });
+                    }
                 }
                 for (i, d) in spec.dummies.iter().enumerate() {
                     let key = format!("dum:{i}");
@@ -1187,6 +1211,22 @@ pub fn step_fx_instances(
                             kind: ActionKind::StartEmitter(i),
                         });
                     }
+                    if e.when_to_stop != FxTrigger::Never
+                        && !e.name.is_empty()
+                        && trigger_matches(
+                            e.when_to_stop,
+                            &e.stop_fx_name,
+                            &e.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.pending.push(PendingAction {
+                            fire_at: now + e.stop_delay,
+                            kind: ActionKind::StopNode(e.name.clone()),
+                        });
+                    }
                 }
                 for (i, p) in spec.projectors.iter().enumerate() {
                     let key = format!("prj:{i}");
@@ -1204,6 +1244,22 @@ pub fn step_fx_instances(
                         inst.pending.push(PendingAction {
                             fire_at: now + p.start_delay,
                             kind: ActionKind::StartProjector(i),
+                        });
+                    }
+                    if p.when_to_stop != FxTrigger::Never
+                        && !p.name.is_empty()
+                        && trigger_matches(
+                            p.when_to_stop,
+                            &p.stop_fx_name,
+                            &p.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.pending.push(PendingAction {
+                            fire_at: now + p.stop_delay,
+                            kind: ActionKind::StopNode(p.name.clone()),
                         });
                     }
                 }
@@ -1225,6 +1281,22 @@ pub fn step_fx_instances(
                             kind: ActionKind::StartLight(i),
                         });
                     }
+                    if l.when_to_stop != FxTrigger::Never
+                        && !l.name.is_empty()
+                        && trigger_matches(
+                            l.when_to_stop,
+                            &l.stop_fx_name,
+                            &l.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.pending.push(PendingAction {
+                            fire_at: now,
+                            kind: ActionKind::StopNode(l.name.clone()),
+                        });
+                    }
                 }
                 for (i, z) in spec.lightning.iter().enumerate() {
                     let key = format!("zap:{i}");
@@ -1242,6 +1314,22 @@ pub fn step_fx_instances(
                         inst.pending.push(PendingAction {
                             fire_at: now + z.start_delay,
                             kind: ActionKind::StartLightning(i),
+                        });
+                    }
+                    if z.when_to_stop != FxTrigger::Never
+                        && !z.name.is_empty()
+                        && trigger_matches(
+                            z.when_to_stop,
+                            &z.stop_fx_name,
+                            &z.owner_name,
+                            ev,
+                            master_name,
+                            &group_names,
+                        )
+                    {
+                        inst.pending.push(PendingAction {
+                            fire_at: now,
+                            kind: ActionKind::StopNode(z.name.clone()),
                         });
                     }
                 }
@@ -1413,7 +1501,7 @@ pub fn step_fx_instances(
                     ActionKind::StartLightning(i) => {
                         spawn_lightning_node(
                             &mut commands,
-                            &inst,
+                            &mut inst,
                             &spec.lightning[i],
                             install.as_deref(),
                             &mut cache,
@@ -1505,6 +1593,11 @@ pub fn step_fx_instances(
                             });
                         }
                     }
+                    ActionKind::StopGroup(name) => {
+                        if !name.is_empty() {
+                            inst.events.push(FxEvent::Stopped(name));
+                        }
+                    }
                     ActionKind::StopNode(name) => {
                         if let Some(ent) = inst.nodes.remove(&name.to_ascii_lowercase()) {
                             commands.entity(ent).try_despawn();
@@ -1537,6 +1630,30 @@ fn fx_log_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("OPENHERO_FX_LOG").is_ok_and(|v| v == "1"))
 }
 
+fn facing_toward_target(
+    from: Vec3,
+    inst: &FxInstance,
+    bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
+    places: &Query<&GlobalTransform>,
+    fallback: Quat,
+) -> Quat {
+    let Some((to, _, _, _)) = find_attach(
+        AttachTarget::Target,
+        "vfx_aim01",
+        inst.caster,
+        inst.target,
+        bodies,
+        places,
+    ) else {
+        return fallback;
+    };
+    let dir = (to - from).normalize_or_zero();
+    if dir.length_squared() < 1e-4 {
+        return fallback;
+    }
+    Transform::from_translation(from).looking_to(-dir, Vec3::Y).rotation
+}
+
 fn spawn_dummy_node(
     commands: &mut Commands,
     inst: &mut FxInstance,
@@ -1544,7 +1661,7 @@ fn spawn_dummy_node(
     bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) {
-    let parent_ent = d
+    let mut parent_ent = d
         .attach_to_node
         .as_deref()
         .and_then(|n| inst.nodes.get(&n.to_ascii_lowercase()).copied());
@@ -1566,7 +1683,10 @@ fn spawn_dummy_node(
         && let Some((sp, sr)) = resolve_node_world(inst, src_name, places)
     {
         let wp = sp + sr * Vec3::from_array(d.offset);
-        let wr = sr * rot_deg_yxz(d.rotation);
+        let mut wr = sr * rot_deg_yxz(d.rotation);
+        if d.facing {
+            wr = facing_toward_target(wp, inst, bodies, places, wr);
+        }
         (
             Transform::from_translation(wp)
                 .with_rotation(wr)
@@ -1575,7 +1695,7 @@ fn spawn_dummy_node(
             wr,
         )
     } else {
-        let Some((pos, _, _, body_rot)) = find_attach(
+        let Some((pos, joint_ent, _, body_rot)) = find_attach(
             d.start_loc,
             &d.attach_bone,
             inst.caster,
@@ -1594,14 +1714,31 @@ fn spawn_dummy_node(
         } else {
             Quat::IDENTITY
         };
-        let wr = body_rot * rot_deg_yxz(d.rotation) * rand_rot;
-        (
-            Transform::from_translation(wp)
-                .with_rotation(wr)
-                .with_scale(Vec3::from_array(d.scale)),
-            wp,
-            wr,
-        )
+        let mut wr = body_rot * rot_deg_yxz(d.rotation) * rand_rot;
+        if d.facing {
+            wr = facing_toward_target(wp, inst, bodies, places, wr);
+        }
+        if d.speed <= 0.01
+            && !d.facing
+            && let Some(joint) = joint_ent
+            && let Ok(jxf) = places.get(joint)
+        {
+            parent_ent = Some(joint);
+            let (_, jrot, jpos) = jxf.to_scale_rotation_translation();
+            let inv = jrot.inverse();
+            let local_tf = Transform::from_translation(inv * (wp - jpos))
+                .with_rotation(inv * wr)
+                .with_scale(Vec3::from_array(d.scale));
+            (local_tf, wp, wr)
+        } else {
+            (
+                Transform::from_translation(wp)
+                    .with_rotation(wr)
+                    .with_scale(Vec3::from_array(d.scale)),
+                wp,
+                wr,
+            )
+        }
     };
 
     let ent = commands
@@ -1659,7 +1796,7 @@ fn spawn_model_node(
     if !m.name.is_empty() {
         inst.events.push(FxEvent::Started(m.name.clone()));
     }
-    let parent_ent = m
+    let mut parent_ent = m
         .attach_to_node
         .as_deref()
         .and_then(|n| inst.nodes.get(&n.to_ascii_lowercase()).copied());
@@ -1672,7 +1809,7 @@ fn spawn_model_node(
             Quat::IDENTITY,
         )
     } else {
-        let Some((pos, _, _, body_rot)) = find_attach(
+        let Some((pos, joint_ent, _, body_rot)) = find_attach(
             m.attach_target,
             &m.attach_bone,
             inst.caster,
@@ -1682,12 +1819,32 @@ fn spawn_model_node(
         ) else {
             return;
         };
-        (
-            Transform::from_translation(pos + body_rot * Vec3::from_array(m.offset))
-                .with_rotation(body_rot * rot_deg_yxz(m.rotation))
-                .with_scale(Vec3::from_array(m.scale)),
-            body_rot,
-        )
+        let wp = pos + body_rot * Vec3::from_array(m.offset);
+        let mut wr = body_rot * rot_deg_yxz(m.rotation);
+        if m.facing {
+            wr = facing_toward_target(wp, inst, bodies, places, wr);
+        }
+        if !m.facing
+            && let Some(joint) = joint_ent
+            && let Ok(jxf) = places.get(joint)
+        {
+            parent_ent = Some(joint);
+            let (_, jrot, jpos) = jxf.to_scale_rotation_translation();
+            let inv = jrot.inverse();
+            (
+                Transform::from_translation(inv * (wp - jpos))
+                    .with_rotation(inv * wr)
+                    .with_scale(Vec3::from_array(m.scale)),
+                body_rot,
+            )
+        } else {
+            (
+                Transform::from_translation(wp)
+                    .with_rotation(wr)
+                    .with_scale(Vec3::from_array(m.scale)),
+                body_rot,
+            )
+        }
     };
 
     let _ = body_rot;
@@ -2026,23 +2183,29 @@ fn spawn_emitter_node(
             1.0
         };
         let interval = e.emit_frequency.clamp(0.05, 1.0);
-        commands.spawn(FxContinuousEmitter {
-            caster_id: inst.caster,
-            ability: inst.ability,
-            is_channel: inst.channel.is_some(),
-            age: 0.0,
-            duration: emit_dur,
-            interval,
-            accum: 0.0,
-            emitter: e.clone(),
-            follow,
-            base_pos: pos,
-            body_rot,
-            offset_vec,
-            texture: tex,
-            quad: quad.clone(),
-            seq: count,
-        });
+        let ce_ent = commands
+            .spawn(FxContinuousEmitter {
+                caster_id: inst.caster,
+                ability: inst.ability,
+                is_channel: inst.channel.is_some(),
+                age: 0.0,
+                duration: emit_dur,
+                interval,
+                accum: 0.0,
+                emitter: e.clone(),
+                follow,
+                base_pos: pos,
+                body_rot,
+                offset_vec,
+                texture: tex,
+                quad: quad.clone(),
+                seq: count,
+            })
+            .id();
+        inst.owned.push(ce_ent);
+        if !e.name.is_empty() {
+            inst.nodes.insert(e.name.to_ascii_lowercase(), ce_ent);
+        }
     }
 }
 
@@ -2268,7 +2431,7 @@ fn build_lightning_mesh(from: Vec3, to: Vec3, width: f32, seed: u32) -> Mesh {
 #[allow(clippy::too_many_arguments)]
 fn spawn_lightning_node(
     commands: &mut Commands,
-    inst: &FxInstance,
+    inst: &mut FxInstance,
     zap: &ResolvedLightning,
     install: Option<&SharedInstall>,
     cache: &mut FxTextureCache,
@@ -2364,26 +2527,32 @@ fn spawn_lightning_node(
         zap.duration.max(0.25)
     };
     let beam_mesh = meshes.add(build_lightning_mesh(from, to, width, seed));
-    commands.spawn((
-        Mesh3d(beam_mesh),
-        MeshMaterial3d(mat),
-        Transform::IDENTITY,
-        NotShadowCaster,
-        FxBeam {
-            caster_id: inst.caster,
-            ability: inst.ability,
-            is_channel: inst.channel.is_some(),
-            age: 0.0,
-            duration: beam_duration,
-            jolt_timer: 0.0,
-            seed,
-            width,
-            from_entity,
-            to_entity,
-            from_pos: from,
-            to_pos: to,
-        },
-    ));
+    let beam_ent = commands
+        .spawn((
+            Mesh3d(beam_mesh),
+            MeshMaterial3d(mat),
+            Transform::IDENTITY,
+            NotShadowCaster,
+            FxBeam {
+                caster_id: inst.caster,
+                ability: inst.ability,
+                is_channel: inst.channel.is_some(),
+                age: 0.0,
+                duration: beam_duration,
+                jolt_timer: 0.0,
+                seed,
+                width,
+                from_entity,
+                to_entity,
+                from_pos: from,
+                to_pos: to,
+            },
+        ))
+        .id();
+    inst.owned.push(beam_ent);
+    if !zap.name.is_empty() {
+        inst.nodes.insert(zap.name.to_ascii_lowercase(), beam_ent);
+    }
 }
 
 /// Advances active billboards, timed meshes, point lights, beams, and trails.
