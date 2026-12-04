@@ -1559,6 +1559,9 @@ fn ability_clips_and_fx(
             && !s.contains("combat_support")
             && !s.contains("supercharged")
     });
+    let has_non_dual_class = scripts_lower
+        .iter()
+        .any(|s| !s.contains("marauder") && !s.contains("sentinel"));
     let is_double_weapon = weapon.to_ascii_lowercase().contains("double")
         || weapon.to_ascii_lowercase().contains("2saber");
     for script in
@@ -1567,6 +1570,12 @@ fn ability_clips_and_fx(
         let s_lower = script.script.to_ascii_lowercase();
         if has_mid_range
             && (s_lower.contains("long_range") || s_lower.contains("short_range"))
+        {
+            continue;
+        }
+        if has_non_dual_class
+            && !is_double_weapon
+            && (s_lower.contains("marauder") || s_lower.contains("sentinel"))
         {
             continue;
         }

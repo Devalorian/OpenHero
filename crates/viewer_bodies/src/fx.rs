@@ -223,6 +223,91 @@ impl FxTextureCache {
         decoded
     }
 
+    /// Loads a ground projector texture and applies a soft radial edge vignette
+    /// if the texture's border pixels are non-transparent, preventing sharp
+    /// square quad borders on the floor.
+    fn texture_projector(
+        &mut self,
+        path: Option<&str>,
+        hue_ramp: Option<&Curve<[f32; 4]>>,
+        install: Option<&SharedInstall>,
+        images: &mut Assets<Image>,
+    ) -> Option<Handle<Image>> {
+        let path = path?;
+        let key = (path.to_string(), hash_ramp(hue_ramp) ^ 0x5052_4f4a);
+        if let Some(cached) = self.by_key.get(&key) {
+            return cached.clone();
+        }
+        let decoded = install
+            .and_then(|s| s.0.read(path))
+            .and_then(Result::ok)
+            .and_then(|bytes| fmt_swtor::dds::read(&bytes).ok())
+            .map(|mut dds| {
+                let w = dds.width as usize;
+                let h = dds.height as usize;
+                if let Some(ramp) = hue_ramp {
+                    let has_alpha = dds.rgba.chunks_exact(4).any(|px| px[3] < 250);
+                    for px in dds.rgba.chunks_exact_mut(4) {
+                        let lum = (0.299 * px[0] as f32
+                            + 0.587 * px[1] as f32
+                            + 0.114 * px[2] as f32)
+                            / 255.0;
+                        let c = ramp.sample(lum);
+                        let dark_fade = (lum / 0.08).clamp(0.0, 1.0);
+                        px[0] = (c[0].clamp(0.0, 1.0) * dark_fade * 255.0).round() as u8;
+                        px[1] = (c[1].clamp(0.0, 1.0) * dark_fade * 255.0).round() as u8;
+                        px[2] = (c[2].clamp(0.0, 1.0) * dark_fade * 255.0).round() as u8;
+                        let src_a = if has_alpha {
+                            (px[3] as f32 / 255.0) * dark_fade
+                        } else {
+                            lum * dark_fade
+                        };
+                        px[3] = (src_a * c[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                }
+                if w > 4 && h > 4 {
+                    let border_visible = (0..w).step_by((w / 16).max(1)).any(|x| {
+                        let top = x * 4;
+                        let bot = ((h - 1) * w + x) * 4;
+                        let tv = dds.rgba[top + 3] > 20
+                            && (dds.rgba[top] > 20 || dds.rgba[top + 1] > 20 || dds.rgba[top + 2] > 20);
+                        let bv = dds.rgba[bot + 3] > 20
+                            && (dds.rgba[bot] > 20 || dds.rgba[bot + 1] > 20 || dds.rgba[bot + 2] > 20);
+                        tv || bv
+                    });
+                    if border_visible {
+                        for y in 0..h {
+                            let ny = (y as f32 + 0.5) / h as f32 - 0.5;
+                            for x in 0..w {
+                                let nx = (x as f32 + 0.5) / w as f32 - 0.5;
+                                let dist = (nx * nx + ny * ny).sqrt();
+                                let edge = ((0.5 - dist) / 0.18).clamp(0.0, 1.0);
+                                let mask = edge * edge * (3.0 - 2.0 * edge);
+                                let idx = (y * w + x) * 4;
+                                dds.rgba[idx] = (dds.rgba[idx] as f32 * mask).round() as u8;
+                                dds.rgba[idx + 1] = (dds.rgba[idx + 1] as f32 * mask).round() as u8;
+                                dds.rgba[idx + 2] = (dds.rgba[idx + 2] as f32 * mask).round() as u8;
+                                dds.rgba[idx + 3] = (dds.rgba[idx + 3] as f32 * mask).round() as u8;
+                            }
+                        }
+                    }
+                }
+                images.add(Image::new(
+                    Extent3d {
+                        width: dds.width,
+                        height: dds.height,
+                        depth_or_array_layers: 1,
+                    },
+                    TextureDimension::D2,
+                    dds.rgba,
+                    TextureFormat::Rgba8UnormSrgb,
+                    default(),
+                ))
+            });
+        self.by_key.insert(key, decoded.clone());
+        decoded
+    }
+
     fn texture_masked(
         &mut self,
         path: Option<&str>,
@@ -1292,6 +1377,7 @@ pub fn step_fx_instances(
         }
 
         // Advance active `_fxTransformerList` animations on live node entities.
+        let mut tr_ended: Vec<String> = Vec::new();
         inst.transformers.retain_mut(|at| {
             let Ok(mut tf) = node_transforms.get_mut(at.entity) else {
                 return false;
@@ -1303,7 +1389,19 @@ pub fn step_fx_instances(
                 at.initialized = true;
             }
             at.age += dt;
-            let raw_u = (at.age / at.tr.duration.max(0.01)).clamp(0.0, 1.0);
+            let dur = at.tr.duration.max(0.01);
+            let total_cycles = (at.tr.repeat_count + 1) as f32;
+            let cycles_done = at.age / dur;
+            let finished = cycles_done >= total_cycles;
+            let cycle_idx = (cycles_done.floor() as u32).min(at.tr.repeat_count);
+            let mut raw_u = if finished {
+                1.0
+            } else {
+                cycles_done.fract()
+            };
+            if at.tr.reverse && cycle_idx % 2 == 1 {
+                raw_u = 1.0 - raw_u;
+            }
             let u = eval_ease(raw_u, at.tr.ease_in, at.tr.ease_out);
             let non_zero = |v: [f32; 3]| v[0].abs() > 1e-4 || v[1].abs() > 1e-4 || v[2].abs() > 1e-4;
             if !at.tr.ignore_position {
@@ -1352,10 +1450,18 @@ pub fn step_fx_instances(
                     tf.scale = (at.base_scale * s).max(Vec3::splat(0.01));
                 }
             }
-            raw_u < 1.0
+            if finished && !at.tr.name.is_empty() {
+                tr_ended.push(at.tr.name.clone());
+            }
+            !finished
         });
+        for name in tr_ended {
+            inst.events.push(FxEvent::TimedOut(name.clone()));
+            inst.events.push(FxEvent::Stopped(name));
+        }
 
         // Advance active `_fxTransformArcList` parabolic trajectories.
+        let mut arcs_ended: Vec<(String, String)> = Vec::new();
         inst.arcs.retain_mut(|aa| {
             let Ok(mut tf) = node_transforms.get_mut(aa.entity) else {
                 return false;
@@ -1369,8 +1475,29 @@ pub fn step_fx_instances(
             let linear = aa.start_pos.lerp(aa.end_pos, u);
             let lift = 4.0 * u * (1.0 - u) * aa.arc.arc_size;
             tf.translation = linear + Vec3::Y * lift;
-            u < 1.0
+            if aa.arc.rotate_with_arc {
+                let tangent =
+                    (aa.end_pos - aa.start_pos) + Vec3::Y * (4.0 * (1.0 - 2.0 * u) * aa.arc.arc_size);
+                let dir = tangent.normalize_or_zero();
+                if dir.length_squared() > 1e-4 {
+                    tf.look_to(-dir, Vec3::Y);
+                }
+            }
+            if u >= 1.0 {
+                arcs_ended.push((aa.arc.name.clone(), aa.arc.asset_name.clone()));
+                false
+            } else {
+                true
+            }
         });
+        for (arc_name, asset_name) in arcs_ended {
+            if !asset_name.is_empty() {
+                inst.events.push(FxEvent::TargetComplete(asset_name));
+            }
+            if !arc_name.is_empty() {
+                inst.events.push(FxEvent::Stopped(arc_name));
+            }
+        }
 
         // Advance active `_fxModelFaderList` alpha fades.
         inst.faders.retain_mut(|af| {
@@ -2999,7 +3126,8 @@ fn spawn_projector_node(
     }) {
         return;
     }
-    let Some(tex) = cache.texture_opt(p.texture.as_deref(), p.hue_ramp.as_ref(), install, images)
+    let Some(tex) =
+        cache.texture_projector(p.texture.as_deref(), p.hue_ramp.as_ref(), install, images)
     else {
         return;
     };
@@ -3140,8 +3268,12 @@ fn spawn_projector_node(
             let lower = t.to_ascii_lowercase();
             lower.ends_with("solidwhite_wrap.dds") || lower.ends_with("/white.dds")
         })
-        && let Some(tex1) =
-            cache.texture_opt(l1.texture.as_deref(), l1.hue_ramp.as_ref(), install, images)
+        && let Some(tex1) = cache.texture_projector(
+            l1.texture.as_deref(),
+            l1.hue_ramp.as_ref(),
+            install,
+            images,
+        )
     {
         let lc0 = l1.color.sample(0.0);
         let mat1 = materials.add(StandardMaterial {
