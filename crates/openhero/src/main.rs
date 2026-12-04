@@ -1599,12 +1599,13 @@ fn ability_clips_and_fx(
             }
         }
         for fx in &script.effects {
-            let on_hit = swtor_world::sfx::plays_on_hit(fx.trigger);
+            let on_hit = fx.on_projectile_hit || swtor_world::sfx::plays_on_hit(fx.trigger);
             let bucket = if on_hit { &mut fx_hit } else { &mut fx_use };
             let Some(mut resolved) = swtor_world::fx::resolve(install, &fx.fx, on_hit) else {
                 continue;
             };
             resolved.apply_params(&fx.params);
+            resolved.apply_bone_overrides(fx.caster_bone.as_deref(), fx.target_bone.as_deref());
             let map_who = |w: fmt_swtor::gom::epp::Who| match w {
                 fmt_swtor::gom::epp::Who::Caster => swtor_world::fx::AttachTarget::Caster,
                 fmt_swtor::gom::epp::Who::Target => swtor_world::fx::AttachTarget::Target,

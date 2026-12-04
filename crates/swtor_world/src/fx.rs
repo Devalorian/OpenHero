@@ -207,6 +207,7 @@ pub struct ResolvedEmitter {
     pub emit_frequency: f32,
     pub lifespan: f32,
     pub texture: Option<String>,
+    pub mask_texture: Option<String>,
     pub additive: bool,
     pub lie_flat: bool,
     pub orientation: OrientationAxis,
@@ -217,7 +218,10 @@ pub struct ResolvedEmitter {
     pub base_scale: [f32; 2],
     pub color: Curve<[f32; 4]>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
+    pub bloom_boost: f32,
+    pub use_weapon_color: bool,
     pub trajectory: [f32; 3],
+    pub motion: Option<Curve<[f32; 3]>>,
     pub buoyancy: f32,
     pub drag: f32,
     pub attractor_position: [f32; 3],
@@ -232,9 +236,13 @@ pub struct ResolvedEmitter {
     pub initial_speed: f32,
     pub grid: [u32; 2],
     pub texture_number: u32,
+    pub start_frame: f32,
+    pub anim_speed: f32,
     pub do_trail: bool,
     pub trail_texture: Option<String>,
     pub trail_decay: f32,
+    pub trail_color: [f32; 4],
+    pub trail_width: f32,
     pub group_timeout: f32,
     pub transformer: Option<ResolvedTransformer>,
 }
@@ -340,6 +348,18 @@ pub struct ResolvedModel {
     pub color: Option<Curve<[f32; 4]>>,
     pub transformer: Option<ResolvedTransformer>,
     pub arc: Option<ResolvedArc>,
+    /// Number of 3D mesh particles to emit (1 for `_fxModelList`, `NumberToEmit` for `GRANNY` `.prt`).
+    pub burst_count: u32,
+    /// Outward speed in metres/sec for `GRANNY` `.prt` bursts.
+    pub initial_speed: f32,
+    /// Emission radius in HeroEngine units for `GRANNY` `.prt` bursts.
+    pub emitter_radius: [f32; 3],
+    /// Angular spin velocity in degrees/sec for `GRANNY` `.prt` bursts.
+    pub delta_rot_3d: [f32; 3],
+    /// Vertical buoyancy acceleration for `GRANNY` `.prt` bursts.
+    pub buoyancy: f32,
+    /// Linear drag for `GRANNY` `.prt` bursts.
+    pub drag: f32,
 }
 
 /// A resolved second decal layer (`_layer1`) on a projector.
@@ -480,12 +500,44 @@ impl ResolvedFx {
                         self.instance_start_delay += d;
                     }
                 }
-                "@stop_delay" | "@fxstopdelay" => {
+                "@stop_delay" | "@fxstopdelay" | "@fxduration" | "@duration" | "@timeout"
+                | "@fxtimeout" => {
                     if let Some(d) = fxspec::parse_duration(val)
+                        .or_else(|| val.parse::<f32>().ok())
                         && d > 0.0
                     {
                         self.master_timeout = d;
                     }
+                }
+                "@fxtintcolor" | "@tintcolor" | "@color" | "@fxcolor" => {
+                    if let Some(c) = fxspec::parse_color_curve(val) {
+                        for e in &mut self.emitters {
+                            e.color = c.clone();
+                        }
+                        for m in &mut self.models {
+                            m.color = Some(c.clone());
+                        }
+                        for p in &mut self.projectors {
+                            p.color = c.clone();
+                        }
+                        for l in &mut self.lightning {
+                            l.color = c.clone();
+                        }
+                    }
+                }
+                "@fxspeed" | "@speed" => {
+                    if let Ok(spd) = val.parse::<f32>()
+                        && spd > 0.0
+                    {
+                        for d in &mut self.dummies {
+                            if d.speed > 0.0 {
+                                d.speed = spd * FX_TO_METRES;
+                            }
+                        }
+                    }
+                }
+                "@fxattachbone" | "@attachbone" | "@casterbone" => {
+                    self.apply_bone_overrides(Some(val), None);
                 }
                 "@fxtraildecaymodifier" => {
                     if let Ok(mult) = val.parse::<f32>()
@@ -524,6 +576,54 @@ impl ResolvedFx {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Applies optional `epp` `casterBone` / `targetBone` overrides to nodes
+    /// whose `.fxspec` left `_fxAttachBone` blank.
+    pub fn apply_bone_overrides(
+        &mut self,
+        caster_bone: Option<&str>,
+        target_bone: Option<&str>,
+    ) {
+        let pick = |target: AttachTarget| match target {
+            AttachTarget::Caster => caster_bone,
+            AttachTarget::Target => target_bone,
+        };
+        for d in &mut self.dummies {
+            if d.attach_bone.is_empty()
+                && let Some(b) = pick(d.attach_target)
+            {
+                d.attach_bone = b.to_string();
+            }
+        }
+        for e in &mut self.emitters {
+            if e.attach_bone.is_empty()
+                && let Some(b) = pick(e.attach_target)
+            {
+                e.attach_bone = b.to_string();
+            }
+        }
+        for m in &mut self.models {
+            if m.attach_bone.is_empty()
+                && let Some(b) = pick(m.attach_target)
+            {
+                m.attach_bone = b.to_string();
+            }
+        }
+        for p in &mut self.projectors {
+            if p.attach_bone.is_empty()
+                && let Some(b) = pick(p.attach_target)
+            {
+                p.attach_bone = b.to_string();
+            }
+        }
+        for l in &mut self.lights {
+            if l.attach_bone.is_empty()
+                && let Some(b) = pick(l.attach_target)
+            {
+                l.attach_bone = b.to_string();
             }
         }
     }
@@ -1192,6 +1292,31 @@ where
                     arc_size: a.arc_size * FX_TO_METRES,
                     rotate_with_arc: a.rotate_with_arc,
                 });
+                let burst_count = prop(&emitter_prt, ".NumberToEmit")
+                    .and_then(fxspec::parse_range)
+                    .map(|r| r.midpoint().round().clamp(1.0, 10.0) as u32)
+                    .unwrap_or(1);
+                let g_initial_speed = prop(&emitter_prt, ".InitialParticleVelocity")
+                    .and_then(fxspec::parse_range)
+                    .map(|r| r.midpoint() * FX_TO_METRES)
+                    .unwrap_or(0.0);
+                let g_radius = prop(&emitter_prt, ".EmitterRadius")
+                    .and_then(fxspec::parse_vec3)
+                    .or_else(|| prop(&emitter_prt, ".BoxSize").and_then(fxspec::parse_vec3))
+                    .or_else(|| prop(&emitter_prt, ".EllipsoidRadii").and_then(fxspec::parse_vec3))
+                    .unwrap_or([0.0; 3]);
+                let g_delta_rot_3d = prop(particle, ".DeltaRotation3D")
+                    .or_else(|| prop(&emitter_prt, ".DeltaRotation3D"))
+                    .and_then(fxspec::parse_vec3)
+                    .unwrap_or([0.0; 3]);
+                let g_buoyancy = prop(particle, ".Buoyancy")
+                    .and_then(fxspec::parse_range)
+                    .map(|r| r.midpoint().clamp(-10.0, 10.0))
+                    .unwrap_or(0.0);
+                let g_drag = prop(particle, ".Drag")
+                    .and_then(fxspec::parse_range)
+                    .map(|r| r.midpoint().clamp(0.0, 10.0))
+                    .unwrap_or(0.0);
                 out.models.push(ResolvedModel {
                     name: e.name.clone(),
                     owner_name: e.owner_name.clone(),
@@ -1225,6 +1350,12 @@ where
                     color: prop(particle, ".DiffuseColor").and_then(fxspec::parse_color_curve),
                     transformer,
                     arc,
+                    burst_count,
+                    initial_speed: g_initial_speed,
+                    emitter_radius: g_radius,
+                    delta_rot_3d: g_delta_rot_3d,
+                    buoyancy: g_buoyancy,
+                    drag: g_drag,
                 });
             }
             continue;
@@ -1244,6 +1375,18 @@ where
             .unwrap_or(0.25);
 
         let texture = prop(particle, ".TextureName")
+            .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"));
+        let mask_texture = prop(particle, ".TextureName2")
+            .filter(|s| {
+                let lower = s.to_ascii_lowercase();
+                !lower.is_empty()
+                    && !lower.contains("defaultassets/white")
+                    && !lower.contains("defaultassets\\white")
+                    && !lower.contains("defaultassets/gray")
+                    && !lower.contains("defaultassets\\gray")
+                    && !lower.contains("defaultassets/black")
+                    && !lower.contains("defaultassets\\black")
+            })
             .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"));
         let additive = prop(particle, ".DestBlend")
             .is_some_and(|s| s.eq_ignore_ascii_case("D3DBLEND_ONE"));
@@ -1300,9 +1443,37 @@ where
                 }],
             });
 
+        let bloom_boost = match prop(particle, ".BloomMode")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "GLOWONLY" => 2.0,
+            "HIGH" => 1.75,
+            "FULLBASE_MEDIUM" => 1.45,
+            "MEDIUM" => 1.25,
+            "LOW" => 1.1,
+            _ => 1.0,
+        };
+        let use_weapon_color = prop(particle, ".UseWeaponColor")
+            .or_else(|| prop(&emitter_prt, ".UseWeaponColor"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+
         let trajectory = prop(particle, ".Trajectory")
             .map(parse_trajectory)
             .unwrap_or([0.0; 3]);
+        let motion = prop(particle, ".Motion").and_then(|s| {
+            fxspec::parse_vec3_curve(s).or_else(|| {
+                fxspec::parse_vec3(s).map(|v| Curve {
+                    keys: vec![Keyframe {
+                        t: 0.0,
+                        value: v,
+                        interp: Interp::Linear,
+                    }],
+                })
+            })
+        });
         let buoyancy = prop(particle, ".Buoyancy")
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().clamp(-10.0, 10.0))
@@ -1400,6 +1571,14 @@ where
         let texture_number = prop(particle, ".TextureNumber")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
+        let start_frame = prop(particle, ".StartFrame")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().max(0.0))
+            .unwrap_or(0.0);
+        let anim_speed = prop(particle, ".AnimationSpeed")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().max(0.0))
+            .unwrap_or(0.0);
 
         let do_trail = prop(particle, ".DoTrail")
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
@@ -1409,6 +1588,34 @@ where
             .and_then(|s| s.parse::<f32>().ok())
             .map(|v| v.clamp(0.1, 1.0))
             .unwrap_or(0.25);
+        let trail_tint = prop(particle, ".AnimatedTintColor")
+            .and_then(fxspec::parse_color_curve)
+            .map(|c| c.sample(0.25))
+            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        let trail_base = [".TrailColor3", ".TrailColor4", ".TrailColor2", ".TrailColor1"]
+            .into_iter()
+            .filter_map(|k| prop(particle, k).and_then(fxspec::parse_color_curve))
+            .map(|c| c.sample(0.25))
+            .find(|c| c[3] > 0.01 || c[0] + c[1] + c[2] > 0.01)
+            .unwrap_or_else(|| color.sample(0.25));
+        let trail_color = [
+            trail_base[0] * trail_tint[0],
+            trail_base[1] * trail_tint[1],
+            trail_base[2] * trail_tint[2],
+            (trail_base[3] * trail_tint[3]).max(0.35),
+        ];
+        let trail_width = match (
+            prop(particle, ".TrailVertex1").and_then(fxspec::parse_vec3),
+            prop(particle, ".TrailVertex2").and_then(fxspec::parse_vec3),
+        ) {
+            (Some(v1), Some(v2)) => {
+                let dx = v2[0] - v1[0];
+                let dy = v2[1] - v1[1];
+                let dz = v2[2] - v1[2];
+                ((dx * dx + dy * dy + dz * dz).sqrt() * FX_TO_METRES).clamp(0.04, 2.0)
+            }
+            _ => 0.14,
+        };
 
         let group_timeout = group_timeouts
             .get(e.owner_name.as_str())
@@ -1444,6 +1651,7 @@ where
             emit_frequency,
             lifespan,
             texture,
+            mask_texture,
             additive,
             lie_flat,
             orientation,
@@ -1454,7 +1662,10 @@ where
             base_scale: [sx, sy],
             color,
             hue_ramp,
+            bloom_boost,
+            use_weapon_color,
             trajectory,
+            motion,
             buoyancy,
             drag,
             attractor_position,
@@ -1469,9 +1680,13 @@ where
             initial_speed,
             grid: [cols, rows],
             texture_number,
+            start_frame,
+            anim_speed,
             do_trail,
             trail_texture,
             trail_decay,
+            trail_color,
+            trail_width,
             group_timeout,
             transformer,
         });
@@ -1558,6 +1773,12 @@ where
             color: m.color.clone(),
             transformer,
             arc,
+            burst_count: 1,
+            initial_speed: 0.0,
+            emitter_radius: [0.0; 3],
+            delta_rot_3d: [0.0; 3],
+            buoyancy: 0.0,
+            drag: 0.0,
         });
     }
 
@@ -1761,6 +1982,64 @@ where
             hue_ramp: zap.hue_ramp.clone(),
             width: (zap.min_width + zap.max_width) * 0.5,
             color,
+        });
+    }
+
+    for f in &xml.followers {
+        let when_to_start = parse_trigger(&f.when_to_start);
+        if when_to_start == FxTrigger::Never {
+            continue;
+        }
+        let bone = if !f.start_loc_bone.is_empty() {
+            f.start_loc_bone.as_str()
+        } else {
+            f.attach_bone.as_str()
+        };
+        let (attach_target, attach_bone, chained_offset, chained_rot, _) = resolve_chain(
+            &f.attach_to,
+            bone,
+            f.offset,
+            f.rotation,
+            f.facing,
+            &anchors,
+            default_target,
+        );
+        let start_loc = if f.start_loc.eq_ignore_ascii_case("TARGET") {
+            AttachTarget::Target
+        } else if f.start_loc.eq_ignore_ascii_case("CASTER") {
+            AttachTarget::Caster
+        } else {
+            attach_target
+        };
+        out.dummies.push(ResolvedDummy {
+            name: f.name.clone(),
+            owner_name: f.owner_name.clone(),
+            attach_target,
+            attach_bone,
+            attach_to_node: internal_attach_node(&f.attach_to),
+            start_loc,
+            start_loc_node: internal_attach_node(&f.start_loc),
+            target_node: if f.target_name.is_empty() {
+                "TARGET".to_string()
+            } else {
+                f.target_name.clone()
+            },
+            target_bone: f.target_bone_name.clone(),
+            speed: if f.speed > 0.01 {
+                f.speed * FX_TO_METRES
+            } else {
+                12.0
+            },
+            offset: chained_offset,
+            rotation: chained_rot,
+            scale: f.scale,
+            facing: true,
+            when_to_start,
+            start_fx_name: f.start_fx_name.clone(),
+            start_delay: f.start_delay,
+            when_to_stop: parse_trigger(&f.when_to_stop),
+            stop_fx_name: f.stop_fx_name.clone(),
+            stop_delay: f.stop_delay,
         });
     }
 

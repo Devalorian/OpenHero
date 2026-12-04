@@ -694,6 +694,30 @@ pub struct FxSound {
     pub start_delay: f32,
 }
 
+/// A homing follower entry in `_fxFollowerList` inside an `_FxSpec`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FxFollower {
+    pub name: String,
+    pub owner_name: String,
+    pub attach_to: String,
+    pub attach_bone: String,
+    pub start_loc: String,
+    pub start_loc_bone: String,
+    pub target_name: String,
+    pub target_bone_name: String,
+    pub speed: f32,
+    pub when_to_start: String,
+    pub start_fx_name: String,
+    pub when_to_stop: String,
+    pub stop_fx_name: String,
+    pub start_delay: f32,
+    pub stop_delay: f32,
+    pub offset: [f32; 3],
+    pub rotation: [f32; 3],
+    pub scale: [f32; 3],
+    pub facing: bool,
+}
+
 /// A parsed HeroEngine `_FxSpec` XML file (`/resources/art/fx/fxspec/*.fxspec`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxSpecXml {
@@ -709,6 +733,7 @@ pub struct FxSpecXml {
     pub arcs: Vec<FxTransformArc>,
     pub attachers: Vec<FxAttacher>,
     pub model_faders: Vec<FxModelFader>,
+    pub followers: Vec<FxFollower>,
     pub groups: Vec<FxGroup>,
     pub sounds: Vec<FxSound>,
 }
@@ -1033,6 +1058,32 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         attach_position: m.get("_fxAttachPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
                         attach_rotation: m.get("_fxAttachRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
                         attach_relative: m.get("_fxAttachRelative").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                    });
+                }
+            }
+            "_fxFollowerList" => {
+                for e in &field.children {
+                    let m = field_map(e);
+                    out.followers.push(FxFollower {
+                        name: str_field(&m, "_fxName"),
+                        owner_name: str_field(&m, "_fxOwnerName"),
+                        attach_to: str_field(&m, "_fxAttachTo"),
+                        attach_bone: str_field(&m, "_fxAttachBone"),
+                        start_loc: str_field(&m, "_fxStartLoc"),
+                        start_loc_bone: str_field(&m, "_fxStartLocBone"),
+                        target_name: str_field(&m, "_fxTargetName"),
+                        target_bone_name: str_field(&m, "_fxTargetBoneName"),
+                        speed: m.get("_fxSpeed").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        when_to_start: str_field(&m, "_fxWhenToStart"),
+                        start_fx_name: str_field(&m, "_fxStartFxName"),
+                        when_to_stop: str_field(&m, "_fxWhenToStop"),
+                        stop_fx_name: str_field(&m, "_fxStopFxName"),
+                        start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        offset: m.get("_fxOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        rotation: m.get("_fxRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        scale: m.get("_fxScale").and_then(|s| parse_vec3(s)).unwrap_or([1.0; 3]),
+                        facing: m.get("_fxFacing").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                     });
                 }
             }

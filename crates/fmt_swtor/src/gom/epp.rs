@@ -34,6 +34,14 @@ use super::fields::{Field, Value};
 pub const STEPS: u64 = 0x4000_0000_e9ae_6b7a;
 /// The field holding a script's trigger map (event id to step numbers).
 pub const TRIGGERS: u64 = 0x4000_0000_e9ae_6b74;
+/// Repeatable trigger map (event id to step numbers).
+pub const TRIGGERS_REPEATABLE: u64 = 0x4000_0001_abe5_0c32;
+/// Projectile-collision trigger map (projectile name to step numbers).
+pub const TRIGGERS_PROJECTILE_COLLIDE: u64 = 0x4000_0001_be54_e580;
+/// Projectile-near trigger map (projectile name to step numbers).
+pub const TRIGGERS_PROJECTILE_NEAR: u64 = 0x4000_0001_be54_e581;
+/// Steps that fire when the appearance script ends.
+pub const TRIGGERS_ON_END: u64 = 0x4000_000e_617f_1d5f;
 /// A step's command list.
 pub const COMMANDS: u64 = 0x4000_0006_efa6_aed2;
 /// A command's kind.
@@ -53,6 +61,10 @@ pub const PLAY_FX: i64 = 6;
 /// The string key of the effect's name, such as
 /// `abilities/all/all_dynamic_hilt_flares`.
 pub const KEY_FX: i64 = 21;
+/// Optional caster attach bone override on a `PlayFx` command.
+pub const KEY_FX_CASTER_BONE: i64 = 22;
+/// Optional target attach bone override on a `PlayFx` command.
+pub const KEY_FX_TARGET_BONE: i64 = 23;
 /// The key of the effect's parameters: a list of name and value strings
 /// in turn, such as `@Stop_Delay`, `0:00:00.75`.
 pub const KEY_FX_PARAMS: i64 = 31;
@@ -121,6 +133,14 @@ pub struct PlayFx {
     /// Override for the `.fxspec`'s `TARGET` slot from `COMMAND_INTS[27]`
     /// (`3` = caster, `4` = target).
     pub fx_target: Option<Who>,
+    /// Optional caster attach bone override from `COMMAND_STRINGS[22]`.
+    pub caster_bone: Option<String>,
+    /// Optional target attach bone override from `COMMAND_STRINGS[23]`.
+    pub target_bone: Option<String>,
+    /// True when this step is triggered by projectile collision or proximity.
+    pub on_projectile_hit: bool,
+    /// True when this step is triggered when the appearance script ends.
+    pub on_appearance_end: bool,
 }
 
 impl PlayFx {
@@ -190,18 +210,50 @@ fn map_get(fields: &[Field], id: u64, k: i64) -> Option<&Value> {
 /// Reads a script's fields.
 pub fn read(fields: &[Field]) -> Script {
     let mut script = Script::default();
-    if let Some(Value::Map(entries)) = field(fields, TRIGGERS) {
-        for (k, v) in entries {
-            let (Some(trigger), Value::List(steps)) = (key(k), v) else {
-                continue;
-            };
-            let steps: Vec<usize> = steps
-                .iter()
-                .filter_map(key)
-                .filter_map(|s| usize::try_from(s).ok())
-                .collect();
-            if let Ok(trigger) = u32::try_from(trigger) {
-                script.triggers.push((trigger, steps));
+    for trig_field in [TRIGGERS, TRIGGERS_REPEATABLE] {
+        if let Some(Value::Map(entries)) = field(fields, trig_field) {
+            for (k, v) in entries {
+                let (Some(trigger), Value::List(steps)) = (key(k), v) else {
+                    continue;
+                };
+                let steps: Vec<usize> = steps
+                    .iter()
+                    .filter_map(key)
+                    .filter_map(|s| usize::try_from(s).ok())
+                    .collect();
+                if let Ok(trigger) = u32::try_from(trigger) {
+                    script.triggers.push((trigger, steps));
+                }
+            }
+        }
+    }
+    let mut proj_hit_steps: Vec<usize> = Vec::new();
+    for proj_field in [TRIGGERS_PROJECTILE_COLLIDE, TRIGGERS_PROJECTILE_NEAR] {
+        if let Some(Value::Map(entries)) = field(fields, proj_field) {
+            for (_, v) in entries {
+                if let Value::List(steps) = v {
+                    for s in steps
+                        .iter()
+                        .filter_map(key)
+                        .filter_map(|s| usize::try_from(s).ok())
+                    {
+                        if !proj_hit_steps.contains(&s) {
+                            proj_hit_steps.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut end_steps: Vec<usize> = Vec::new();
+    if let Some(Value::List(steps)) = field(fields, TRIGGERS_ON_END) {
+        for s in steps
+            .iter()
+            .filter_map(key)
+            .filter_map(|s| usize::try_from(s).ok())
+        {
+            if !end_steps.contains(&s) {
+                end_steps.push(s);
             }
         }
     }
@@ -240,6 +292,10 @@ pub fn read(fields: &[Field]) -> Script {
                         trigger: None,
                         fx_caster: fx_role(KEY_FX_CASTER),
                         fx_target: fx_role(KEY_FX_TARGET),
+                        caster_bone: text(KEY_FX_CASTER_BONE),
+                        target_bone: text(KEY_FX_TARGET_BONE),
+                        on_projectile_hit: proj_hit_steps.contains(&number),
+                        on_appearance_end: end_steps.contains(&number),
                     });
                 }
                 continue;
