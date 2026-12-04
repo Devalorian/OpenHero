@@ -1122,8 +1122,19 @@ resolves to an object: the stats, attribute and pool packages are keys whose
 data is not shipped. No bucket holds a record without a name, and the
 client's name table does not know those keys, so nothing hides them. The
 server owns those numbers.
-Open: the standard-damage key, and those two numbers, which an enemy still
-takes from the one standard set.
+
+The client does hold one rating table, `cbtStandardRatingInfo`, and it is now
+read (`known::RatingTable`). It holds three lists of 418 numbers: a stat, a
+bonus damage and a bonus healing. A step is one item rating. The gear the
+install ships settles that: over item ratings 50 to 340 the average stat on
+an armor piece of a given item rating matches the stat list at that step to
+within about a quarter, and from item rating 300 upwards the two agree to
+within 2%. The damage list is the same curve at 2.3 times the stat list and
+the healing list at 3.4 times it, at every step. A rating of 100 buys 54 in a
+stat, 124 in bonus damage and 184 in bonus healing; the last step, rating
+418, buys 2150, 4945 and 7310.
+Open: the standard-damage key, and accuracy and critical chance, which an
+enemy still takes from the one standard set.
 
 **A mission that advances.** `fmt_swtor::qst` reads a mission's title,
 level, flags, branches, steps and tasks. `swtor_world::quests` resolves each

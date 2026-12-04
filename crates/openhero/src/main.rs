@@ -1218,6 +1218,15 @@ fn arm(
             .log
             .push("shields: the install's shield table was not read".into()),
     }
+    match (tables.rating.at(100), tables.rating.max()) {
+        (Some(hundred), Some(last)) => game.log.push(format!(
+            "ratings: an item rating of 100 buys {:.0} in a stat, {:.0} in bonus damage and {:.0} in bonus healing, and the install's curve ends at {:.0}, {:.0} and {:.0}",
+            hundred.stat, hundred.damage, hundred.healing, last.stat, last.damage, last.healing
+        )),
+        _ => game
+            .log
+            .push("ratings: the install's rating curves were not read".into()),
+    }
     let keys = combat_setting("standard_keys.txt")
         .and_then(|text| swtor_world::combat::Keys::parse(&text).ok())
         .unwrap_or_default();

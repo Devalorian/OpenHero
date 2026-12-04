@@ -1436,6 +1436,22 @@ fn combat(install: &Install, spec: Option<&str>, as_json: bool, as_definition: b
         }
         None => println!("shields ({}): not read", fmt_swtor::gom::known::SHIELD_TABLE),
     }
+    // The install's rating curves: what a rating buys in a stat, in bonus
+    // damage and in bonus healing.
+    match (tables.rating.at(100), tables.rating.max()) {
+        (Some(hundred), Some(last)) => println!(
+            "ratings ({}): {} steps, an item rating each; rating 100 buys {:.0} in a stat, {:.0} in bonus damage and {:.0} in bonus healing, and the last step buys {:.0}, {:.0} and {:.0}",
+            fmt_swtor::gom::known::RATING_TABLE,
+            tables.rating.steps.len(),
+            hundred.stat,
+            hundred.damage,
+            hundred.healing,
+            last.stat,
+            last.damage,
+            last.healing
+        ),
+        _ => println!("ratings ({}): not read", fmt_swtor::gom::known::RATING_TABLE),
+    }
     println!(
         "attacker keys: player {}, {} (a [verify] setting: data/combat/standard_keys.txt, or $OPENHERO_STANDARD_KEYS)",
         keys.key(Attacker::Player),

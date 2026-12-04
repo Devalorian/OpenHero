@@ -985,6 +985,95 @@ impl ShieldTier {
     }
 }
 
+/// The client's rating curves, `cbtStandardRatingInfo`. The object holds
+/// three lists of 418 numbers, one for a rating spent on a stat, one for
+/// bonus damage and one for bonus healing. Step one of the stat list is 1
+/// and its last step is 2150; the damage list runs to 4945 and the healing
+/// list to 7310. All three are the same shape, the damage list 2.3 times the
+/// stat list and the healing list 3.4 times it at every step.
+///
+/// What a step is a step *of* is settled by the gear the install ships. Over
+/// item ratings 50 to 340 the average stat on an armor piece of a given item
+/// rating matches the stat list at that step to within about a quarter, and
+/// from item rating 300 upwards the two agree to within 2%. So a step is an
+/// item rating, and the number beside it is the value of one stat that a
+/// piece of that rating carries.
+pub const RATING_TABLE: &str = "cbtStandardRatingInfo";
+pub const RATING_STAT_VALUE: u64 = 0x4000_0044_dcbf_d721;
+pub const RATING_DAMAGE_VALUE: u64 = 0x4000_0044_dcbf_d722;
+pub const RATING_HEALING_VALUE: u64 = 0x4000_0044_dcbf_d723;
+
+/// What one rating buys, in the three kinds the client prices.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RatingStep {
+    /// The value of one stat.
+    pub stat: f32,
+    /// The bonus damage.
+    pub damage: f32,
+    /// The bonus healing.
+    pub healing: f32,
+}
+
+/// Every step of the three rating curves, one rating first.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RatingTable {
+    pub steps: Vec<RatingStep>,
+}
+
+impl RatingTable {
+    /// Reads the three lists out of `cbtStandardRatingInfo`'s fields. A list
+    /// that is missing leaves that number at nought rather than shifting the
+    /// other two.
+    pub fn from_fields(f: &Fields) -> Self {
+        let list = |id: u64| -> Vec<f32> {
+            f.fields
+                .iter()
+                .find(|field| field.id == id)
+                .map(|field| match &field.value {
+                    Value::List(items) => items
+                        .iter()
+                        .filter_map(|item| match item {
+                            Value::Float(x) => Some(*x),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                })
+                .unwrap_or_default()
+        };
+        let (stat, damage, healing) = (
+            list(RATING_STAT_VALUE),
+            list(RATING_DAMAGE_VALUE),
+            list(RATING_HEALING_VALUE),
+        );
+        let steps = stat
+            .iter()
+            .enumerate()
+            .map(|(i, stat)| RatingStep {
+                stat: *stat,
+                damage: damage.get(i).copied().unwrap_or_default(),
+                healing: healing.get(i).copied().unwrap_or_default(),
+            })
+            .collect();
+        RatingTable { steps }
+    }
+
+    /// What a rating of that size buys. A rating past the last step takes the
+    /// last step, because the client's own curve ends there.
+    pub fn at(&self, rating: i64) -> Option<RatingStep> {
+        if rating < 1 {
+            return None;
+        }
+        let last = self.steps.len().checked_sub(1)?;
+        self.steps.get((rating as usize - 1).min(last)).copied()
+    }
+
+    /// The largest rating the table prices.
+    pub fn max(&self) -> Option<RatingStep> {
+        self.steps.last().copied()
+    }
+}
+
 #[cfg(test)]
 mod table_tests {
     use super::*;

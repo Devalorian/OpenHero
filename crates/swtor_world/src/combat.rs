@@ -51,6 +51,9 @@ pub struct Tables {
     /// Each shield tier's avoidance and absorb, from `cbtShieldPerLevel`
     /// (`known::ShieldTable`).
     pub shield: known::ShieldTable,
+    /// What a rating buys in a stat, in bonus damage and in bonus healing,
+    /// from `cbtStandardRatingInfo` (`known::RatingTable`).
+    pub rating: known::RatingTable,
 }
 
 /// One table, or nothing with the reason it was not read.
@@ -78,11 +81,19 @@ impl Tables {
                 known::ShieldTable::default()
             }
         };
+        let rating = match source.fields_by_name(known::RATING_TABLE) {
+            Ok(fields) => known::RatingTable::from_fields(&fields),
+            Err(error) => {
+                problems.push(format!("{}: {error}", known::RATING_TABLE));
+                known::RatingTable::default()
+            }
+        };
         (
             Tables {
                 damage,
                 healing,
                 shield,
+                rating,
             },
             problems,
         )
@@ -679,6 +690,32 @@ mod tests {
         }
     }
 
+    /// The three rating lists as the install stores them, three steps each.
+    fn rating_fields() -> Fields {
+        let list = |values: [f32; 3]| Value::List(values.map(Value::Float).to_vec());
+        Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                Field {
+                    id: known::RATING_STAT_VALUE,
+                    kind: 7,
+                    value: list([1.0, 2.0, 3.0]),
+                },
+                Field {
+                    id: known::RATING_DAMAGE_VALUE,
+                    kind: 7,
+                    value: list([2.3, 4.6, 6.9]),
+                },
+                Field {
+                    id: known::RATING_HEALING_VALUE,
+                    kind: 7,
+                    value: list([3.4, 6.8, 10.2]),
+                },
+            ],
+        }
+    }
+
     fn fixture() -> Fixture {
         Fixture(HashMap::from([
             (
@@ -690,6 +727,7 @@ mod tests {
                 table_fields(&[(3, 150), (7, 300)]),
             ),
             (known::SHIELD_TABLE.to_string(), shield_fields(0.15)),
+            (known::RATING_TABLE.to_string(), rating_fields()),
         ]))
     }
 
@@ -758,17 +796,26 @@ mod tests {
         assert_eq!(row.range_chance, 0.05);
         assert_eq!(row.melee_absorb, 0.15);
         assert_eq!(row.range_absorb, 0.15);
+        let step = tables.rating.at(1).expect("the first rating step");
+        assert_eq!(step.stat, 1.0);
+        assert_eq!(step.damage, 2.3);
+        assert_eq!(step.healing, 3.4);
+        assert_eq!(tables.rating.at(3).map(|s| s.stat), Some(3.0));
+        assert_eq!(tables.rating.at(9).map(|s| s.stat), Some(3.0), "past the end takes the last step");
+        assert_eq!(tables.rating.at(0), None);
     }
 
     #[test]
     fn a_missing_table_is_named_not_guessed() {
         let empty = Fixture(HashMap::new());
         let (tables, problems) = Tables::read(&empty);
-        assert_eq!(problems.len(), 3);
+        assert_eq!(problems.len(), 4);
         assert!(problems[0].contains(known::STANDARD_DAMAGE));
         assert!(problems[2].contains(known::SHIELD_TABLE));
+        assert!(problems[3].contains(known::RATING_TABLE));
         assert!(tables.keys().is_empty());
         assert!(tables.shield.tiers.is_empty());
+        assert!(tables.rating.steps.is_empty());
     }
 
     #[test]
