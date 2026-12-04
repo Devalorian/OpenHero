@@ -74,11 +74,44 @@ symmetric about the centre:
   `PlayerNegativeEffectTray` at -374.5, -196.1, so the buffs sit left of the
   player's frame, above its bottom edge.
 
-What is not settled is what the other anchor codes mean. Only 8 is pinned by
-evidence. Reading the codes as a numpad, with 7 bottom left and 9 bottom right,
-fits `MenuBar_v2` at 0, 0 sitting in the bottom left, but that is a reading and
-not a fact, and it should be checked against a screenshot before anything is
-placed by it.
+Two of the codes are pinned, and both are corroborated by the reference
+screenshot:
+
+- 8 is the bottom centre. `PlayerPortrait` at -245 and `TargetPortrait` at 245
+  are mirror images about the centre, and the screenshot shows both frames at
+  the bottom, one either side of the action bars.
+- 7 is the top centre. `MenuBar_v2` is at 0, 0 and its row of icons is centred
+  in the screenshot, and `PhaseIndicator` at 0, 44 is the instance name that
+  sits directly under those icons.
+
+The y axis points down from the anchor point, so a bottom-anchored element has
+a negative y: the player's frame is 41 pixels above the bottom edge because its
+y is -41.
+
+The rest are a reading and not a fact. 4 fits the right edge, because
+`MissionTracker` sits there with a height of 500 and the screenshot puts the
+tracker on the right. 5 fits the bottom right, because `utilityBar` is at
+-0.6, -0.6, flush into that corner. 1 and 3 fit the bottom left and the left
+edge, through the chat panel's 340 offset and 400 width and through the party
+frames and conversation portraits, but nothing independent pins them. 2 and 6
+have no reading that survives the numbers.
+
+The profile also spells the offsets two ways, `anchorXOffset` for a unit frame
+and `anchorOffsetX` for a chat panel, and it gives a size to the panels that
+need one: the mission tracker carries a height of 500 and a chat panel its
+width and height. The reader takes both spellings and all four size fields.
+
+### The five names that did not link
+
+None of them is art a HUD element draws, which is why the HUD's own artwork is
+already complete:
+
+- `bwa_uitexture_99.dds` (39x39), `bwa_uitexture_100.dds` and
+  `bwa_uitexture_101.dds` (19x19) are asked for by
+  `bwaui_library_components_src`, a 1200x1200 authoring source library.
+- `bwa_uitexture_136.dds` (54x54) is asked for by `bwaui_slot_new`.
+- `bwa_uitexture_103.dds` (128x128) matches 188 pictures and is asked for by
+  `bwaui_overlay_gemini`, a 1920x1080 full-screen overlay.
 
 ## The player frame
 

@@ -191,8 +191,15 @@ fn ui(install: &Install, options: UiOptions) {
                     swtor_world::ui::PROFILE
                 );
                 for element in &elements {
+                    // The size is there for the panels that carry one, and 0 for
+                    // the elements that take their size from their own art.
+                    let size = if element.width > 0.0 || element.height > 0.0 {
+                        format!("  {:>5.0}x{:<5.0}", element.width, element.height)
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "{:<26} anchor {:>2}  at {:>7.1},{:>7.1}  scale {:.2}  alpha {:.0}{}",
+                        "{:<26} anchor {:>2}  at {:>7.1},{:>7.1}  scale {:.2}  alpha {:.0}{size}{}",
                         element.name,
                         element.alignment,
                         element.x,
@@ -704,12 +711,14 @@ fn gfx_link(install: &Install, movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
         .unwrap_or_default();
     // One entry a name: the same picture is asked for by many movies and they
     // agree on its size, so the first one speaks for all of them.
-    let mut asked: BTreeMap<&str, (u16, u16)> = BTreeMap::new();
-    for (_, _, movie) in movies {
+    // The first movie to ask for a name speaks for all of them, so a name that
+    // does not settle can be tracked back to the movie it was found in.
+    let mut asked: BTreeMap<&str, (u16, u16, u64)> = BTreeMap::new();
+    for (hash, _, movie) in movies {
         for image in &movie.images {
             asked
                 .entry(image.file.as_str())
-                .or_insert((image.width, image.height));
+                .or_insert((image.width, image.height, *hash));
         }
     }
     // The path the game loads a picture by, hashed: the archive's own key.
@@ -721,7 +730,10 @@ fn gfx_link(install: &Install, movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
     let mut linked = 0;
     let mut shared = 0;
     let mut missing = 0;
-    for (file, (width, height)) in &asked {
+    // The names that did not settle, with the pictures their size leaves open,
+    // so the next attempt starts from the candidates rather than from nothing.
+    let mut open: Vec<(&str, (u16, u16, u64), Vec<u64>)> = Vec::new();
+    for (file, (width, height, asker)) in &asked {
         if let Some(hash) = by_path(file) {
             linked += 1;
             let name = swtor_world::ui::name_of(&names, hash).unwrap_or("(unnamed)");
@@ -735,8 +747,28 @@ fn gfx_link(install: &Install, movies: &[(u64, u64, fmt_swtor::gfx::Movie)]) {
                 let name = swtor_world::ui::name_of(&names, hash).unwrap_or("(unnamed)");
                 println!("{file:<28} {width:>5}x{height:<5}  {hash:016x}  {name}  (by its size)");
             }
-            Some(_) => shared += 1,
-            None => missing += 1,
+            Some(hashes) => {
+                shared += 1;
+                open.push((file, (*width, *height, *asker), hashes.clone()));
+            }
+            None => {
+                missing += 1;
+                open.push((file, (*width, *height, *asker), Vec::new()));
+            }
+        }
+    }
+    for (file, (width, height, asker), candidates) in &open {
+        if candidates.is_empty() {
+            println!(
+                "{file:<28} {width:>5}x{height:<5}  no picture of that size and no path in the archive, asked for by {asker:016x}"
+            );
+        } else {
+            let listed: Vec<String> = candidates.iter().map(|hash| format!("{hash:016x}")).collect();
+            println!(
+                "{file:<28} {width:>5}x{height:<5}  {} pictures of that size, asked for by {asker:016x}: {}",
+                candidates.len(),
+                listed.join(" ")
+            );
         }
     }
     println!(

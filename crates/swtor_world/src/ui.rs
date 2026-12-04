@@ -465,6 +465,10 @@ pub struct Element {
     pub alignment: u32,
     pub x: f32,
     pub y: f32,
+    /// The element's own size, where the profile gives one; 0 where it does not.
+    /// A chat panel and the mission tracker carry it, a unit frame does not.
+    pub width: f32,
+    pub height: f32,
     pub scale: f32,
     pub alpha: f32,
     pub enabled: bool,
@@ -477,6 +481,8 @@ impl Element {
             alignment: 0,
             x: 0.0,
             y: 0.0,
+            width: 0.0,
+            height: 0.0,
             scale: 1.0,
             alpha: 100.0,
             enabled: true,
@@ -541,7 +547,18 @@ pub fn read_profile(text: &str) -> Result<Vec<Element>, String> {
             .unwrap_or_default();
         if !matches!(
             key,
-            "anchorXOffset" | "anchorYOffset" | "anchorAlignment" | "scale" | "alpha" | "enabled"
+            "anchorXOffset"
+                | "anchorOffsetX"
+                | "anchorYOffset"
+                | "anchorOffsetY"
+                | "anchorAlignment"
+                | "width"
+                | "height"
+                | "Width"
+                | "Height"
+                | "scale"
+                | "alpha"
+                | "enabled"
         ) {
             continue;
         }
@@ -553,10 +570,14 @@ pub fn read_profile(text: &str) -> Result<Vec<Element>, String> {
         let value: f32 = value
             .parse()
             .map_err(|_| format!("line {line_number}: `{key}` is `{value}`, not a number"))?;
+        // The profile spells the offsets two ways: a unit frame says
+        // `anchorXOffset`, a chat panel says `anchorOffsetX`.
         match key {
-            "anchorXOffset" => element.x = value,
-            "anchorYOffset" => element.y = value,
+            "anchorXOffset" | "anchorOffsetX" => element.x = value,
+            "anchorYOffset" | "anchorOffsetY" => element.y = value,
             "anchorAlignment" => element.alignment = value as u32,
+            "width" | "Width" => element.width = value,
+            "height" | "Height" => element.height = value,
             "scale" => element.scale = value,
             "alpha" => element.alpha = value,
             "enabled" => element.enabled = value != 0.0,
@@ -818,5 +839,19 @@ mod profile_tests {
             .find(|element| element.name == "PlayerPortrait")
             .expect("the profile places the player's frame");
         assert_eq!(player.alignment, 8);
+    }
+
+    #[test]
+    fn a_panel_gives_its_offset_and_size_the_other_way_round() {
+        let text = "<GUIProfile Version=\"5\">\r\n\t<ChatPanel_1>\r\n\t\t<anchorAlignment Type=\"3\" Value=\"1.000000\" />\r\n\t\t<anchorOffsetX Type=\"3\" Value=\"340.000000\" />\r\n\t\t<anchorOffsetY Type=\"3\" Value=\"12.000000\" />\r\n\t\t<width Type=\"3\" Value=\"400.000000\" />\r\n\t\t<height Type=\"3\" Value=\"200.000000\" />\r\n\t</ChatPanel_1>\r\n\t<MissionTracker>\r\n\t\t<anchorAlignment Type=\"3\" Value=\"4.000000\" />\r\n\t\t<Height Type=\"3\" Value=\"500.000000\" />\r\n\t</MissionTracker>\r\n</GUIProfile>\r\n";
+        let elements = read_profile(text).expect("the sample reads");
+        let chat = &elements[0];
+        assert_eq!(chat.x, 340.0, "a chat panel spells its x offset the other way");
+        assert_eq!(chat.y, 12.0);
+        assert_eq!(chat.width, 400.0);
+        assert_eq!(chat.height, 200.0);
+        let tracker = &elements[1];
+        assert_eq!(tracker.height, 500.0, "the tracker gives only a height");
+        assert_eq!(tracker.width, 0.0, "a size left out stays at nothing");
     }
 }
