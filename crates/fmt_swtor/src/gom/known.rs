@@ -1899,6 +1899,252 @@ impl ConditionRecord {
     }
 }
 
+// --- Emotes (`emt.*`), Patrol paths (`pth.*`), Map notes (`mpn.*`),
+//     Taxi routes (`tax.*`), and Codex (`cdx.*`) ------------------------
+
+pub const CMD_EMOTE_COMMAND: u64 = 0x4000_0005_1d46_4a07;
+pub const CMD_EMOTE_APPEARANCE: u64 = 0x4000_0005_1d46_4a0e;
+pub const CMD_EMOTE_LOOP: u64 = 0x4000_0007_aab9_eef2;
+pub const CMD_EMOTE_COMBAT_ACTIVE: u64 = 0x4000_0018_a392_6bb2;
+pub const CMD_EMOTE_IS_MOOD: u64 = 0x4000_0040_55be_ea30;
+pub const CMD_EMOTE_INDEX: u64 = 0x4000_0044_62aa_2da0;
+pub const CMD_EMOTE_ABILITY: u64 = 0x4000_0048_a665_0028;
+
+/// Decoded `emt.*` emote record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmoteRecord {
+    pub command: Option<String>,
+    pub appearance_epp: Option<String>,
+    pub index: Option<i64>,
+    pub loops: bool,
+    pub combat_active: bool,
+    pub is_mood: bool,
+    pub ability_id: Option<u64>,
+}
+
+impl EmoteRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (CMD_EMOTE_COMMAND, Value::Str(s)) => out.command = Some(s.clone()),
+                (CMD_EMOTE_APPEARANCE, Value::Str(s)) => out.appearance_epp = Some(s.clone()),
+                (CMD_EMOTE_INDEX, v) => out.index = int_value(v),
+                (CMD_EMOTE_LOOP, Value::Bool(b)) => out.loops = *b,
+                (CMD_EMOTE_COMBAT_ACTIVE, Value::Bool(b)) => out.combat_active = *b,
+                (CMD_EMOTE_IS_MOOD, Value::Bool(b)) => out.is_mood = *b,
+                (CMD_EMOTE_ABILITY, v) => out.ability_id = ref_id(v),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+pub const PTH_TRAVERSAL_STYLE: u64 = 0x4000_0002_c8e2_4edf;
+pub const PTH_POINTS_LIST: u64 = 0x4000_0002_c8e2_537b;
+pub const PTH_POINT_ID: u64 = 0x4000_0002_c8e2_5607;
+pub const PTH_POINT_WAIT_ENABLED: u64 = 0x4000_0002_d9d8_a1cf;
+pub const PTH_POINT_WAIT_RADIUS: u64 = 0x4000_0002_d9d8_a238;
+pub const PTH_POINT_WAIT_TIMEOUT: u64 = 0x4000_0002_d9d8_a250;
+pub const PTH_POINT_HYDRA: u64 = 0x4000_000a_4fa1_4a21;
+
+/// One waypoint inside a `pth.*` patrol path.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PatrolPoint {
+    pub point_id: i64,
+    pub wait_enabled: bool,
+    pub wait_radius: Option<f32>,
+    pub wait_timeout: Option<f32>,
+    pub hydra_id: Option<u64>,
+}
+
+/// Decoded `pth.*` NPC patrol path record.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PatrolPathRecord {
+    pub traversal_style: Option<i64>,
+    pub points: Vec<PatrolPoint>,
+}
+
+impl PatrolPathRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (PTH_TRAVERSAL_STYLE, v) => out.traversal_style = int_value(v),
+                (PTH_POINTS_LIST, Value::Map(entries)) => {
+                    for (k, v) in entries {
+                        let Value::Object(inner) = v else {
+                            continue;
+                        };
+                        let mut pt = PatrolPoint {
+                            point_id: int_value(k).unwrap_or(0),
+                            ..Default::default()
+                        };
+                        for pf in inner {
+                            match (pf.id, &pf.value) {
+                                (PTH_POINT_ID, pv) => {
+                                    if let Some(id) = int_value(pv) {
+                                        pt.point_id = id;
+                                    }
+                                }
+                                (PTH_POINT_WAIT_ENABLED, Value::Bool(b)) => pt.wait_enabled = *b,
+                                (PTH_POINT_WAIT_RADIUS, Value::Float(r)) => pt.wait_radius = Some(*r),
+                                (PTH_POINT_WAIT_TIMEOUT, Value::Float(t)) => pt.wait_timeout = Some(*t),
+                                (PTH_POINT_HYDRA, pv) => pt.hydra_id = ref_id(pv),
+                                _ => {}
+                            }
+                        }
+                        out.points.push(pt);
+                    }
+                    out.points.sort_by_key(|p| p.point_id);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+pub const MPN_ICON_ASSET: u64 = 0x4000_0005_7946_402a;
+pub const MPN_DO_NOT_DISPLAY: u64 = 0x4000_0007_d852_e845;
+pub const MPN_ASSET_ID: u64 = 0x4000_0009_5ec2_ff39;
+pub const MPN_MAP_LINK: u64 = 0x4000_001c_e455_7d07;
+pub const MAP_LINK_AREA_ID: u64 = 0x4000_001c_e455_7d03;
+pub const MPN_DO_NOT_DISPLAY_ON_MINIMAP: u64 = 0x4000_0034_e7e4_5c30;
+pub const MPN_VISIBILITY_CONDITION: u64 = 0x4000_0043_9b7e_5300;
+
+/// Decoded `mpn.*` world map note record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MapNoteRecord {
+    pub icon_asset: Option<String>,
+    pub asset_id: Option<i64>,
+    pub link_area_id: Option<u64>,
+    pub visibility_condition: Option<u64>,
+    pub hidden: bool,
+    pub hidden_on_minimap: bool,
+}
+
+impl MapNoteRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (MPN_ICON_ASSET, Value::Str(s)) => out.icon_asset = Some(s.clone()),
+                (MPN_ASSET_ID, v) => out.asset_id = int_value(v),
+                (MAP_LINK_AREA_ID, v) => out.link_area_id = ref_id(v),
+                (MPN_MAP_LINK, Value::Object(inner)) => {
+                    if let Some(id) = inner
+                        .iter()
+                        .find(|x| x.id == MAP_LINK_AREA_ID)
+                        .and_then(|x| ref_id(&x.value))
+                    {
+                        out.link_area_id = Some(id);
+                    }
+                }
+                (MPN_VISIBILITY_CONDITION, v) => out.visibility_condition = ref_id(v),
+                (MPN_DO_NOT_DISPLAY, Value::Bool(b)) => out.hidden = *b,
+                (MPN_DO_NOT_DISPLAY_ON_MINIMAP, Value::Bool(b)) => out.hidden_on_minimap = *b,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+pub const TAX_FACTION: u64 = 0x4000_0009_7ab2_caa6;
+pub const TAX_NAME_ID: u64 = 0x4000_0029_f75a_a580;
+pub const TAX_ROUTES: u64 = 0x4000_0003_b981_a0b3;
+pub const TAX_ROUTE_COST: u64 = 0x4000_0003_b981_a0ad;
+pub const TAX_ROUTE_DESTINATION: u64 = 0x4000_0003_b981_a0af;
+pub const TAX_ROUTE_PATH_IS_REVERSED: u64 = 0x4000_0003_b981_a0b0;
+pub const TAX_ROUTE_PATH: u64 = 0x4000_0003_b981_a0b1;
+pub const TAX_ARRIVAL_POINT: u64 = 0x4000_001c_e68e_2ef0;
+
+/// One flight leg from a `tax.*` taxi terminal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaxiRoute {
+    pub destination_id: Option<u64>,
+    pub path_fqn: Option<String>,
+    pub cost: Option<i64>,
+    pub reversed: bool,
+}
+
+/// Decoded `tax.*` taxi terminal record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaxiRecord {
+    pub faction: Option<i64>,
+    pub name_id: Option<i64>,
+    pub arrival_point: Option<String>,
+    pub routes: Vec<TaxiRoute>,
+}
+
+impl TaxiRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (TAX_FACTION, v) => out.faction = int_value(v),
+                (TAX_NAME_ID, v) => out.name_id = int_value(v),
+                (TAX_ARRIVAL_POINT, Value::Str(s)) => out.arrival_point = Some(s.clone()),
+                (TAX_ROUTES, Value::List(items)) => {
+                    for item in items {
+                        let Value::Object(inner) = item else {
+                            continue;
+                        };
+                        let mut route = TaxiRoute::default();
+                        for rf in inner {
+                            match (rf.id, &rf.value) {
+                                (TAX_ROUTE_DESTINATION, v) => route.destination_id = ref_id(v),
+                                (TAX_ROUTE_PATH, Value::Str(s)) => route.path_fqn = Some(s.clone()),
+                                (TAX_ROUTE_COST, v) => route.cost = int_value(v),
+                                (TAX_ROUTE_PATH_IS_REVERSED, Value::Bool(b)) => route.reversed = *b,
+                                _ => {}
+                            }
+                        }
+                        out.routes.push(route);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+pub const CDX_LEVEL: u64 = 0x4000_0008_2576_39ea;
+pub const CDX_IMAGE: u64 = 0x4000_0008_4901_0a9c;
+pub const CDX_FACTION: u64 = 0x4000_0008_54bd_7ee1;
+pub const CDX_IS_PLANET_CODEX: u64 = 0x4000_000b_5c50_dbda;
+pub const CDX_BIT_INDEX: u64 = 0x4000_002a_1181_97c0;
+
+/// Decoded `cdx.*` codex entry record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexRecord {
+    pub bit_index: Option<i64>,
+    pub faction: Option<i64>,
+    pub level: Option<i64>,
+    pub image: Option<String>,
+    pub is_planet_codex: bool,
+}
+
+impl CodexRecord {
+    pub fn from_fields(f: &Fields) -> Self {
+        let mut out = Self::default();
+        for field in &f.fields {
+            match (field.id, &field.value) {
+                (CDX_BIT_INDEX, v) => out.bit_index = int_value(v),
+                (CDX_FACTION, v) => out.faction = int_value(v),
+                (CDX_LEVEL, v) => out.level = int_value(v),
+                (CDX_IMAGE, Value::Str(s)) => out.image = Some(s.clone()),
+                (CDX_IS_PLANET_CODEX, Value::Bool(b)) => out.is_planet_codex = *b,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
 /// Fields decoded from a `class.*` GOM object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClassRecord {
@@ -2457,5 +2703,81 @@ mod combat_movement_tests {
         assert_eq!(cnd.clauses.len(), 1);
         assert_eq!(cnd.clauses[0].target_level, Some(50));
         assert_eq!(cnd.clauses[0].area_id, Some(999));
+
+        let emt = EmoteRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(CMD_EMOTE_COMMAND, Value::Str("emt.farewell".into())),
+                fl(CMD_EMOTE_APPEARANCE, Value::Str("epp.emote.farewell".into())),
+                fl(CMD_EMOTE_LOOP, Value::Bool(true)),
+            ],
+        });
+        assert_eq!(emt.command.as_deref(), Some("emt.farewell"));
+        assert_eq!(emt.appearance_epp.as_deref(), Some("epp.emote.farewell"));
+        assert!(emt.loops);
+
+        let pth = PatrolPathRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(PTH_TRAVERSAL_STYLE, Value::Enum(3)),
+                fl(
+                    PTH_POINTS_LIST,
+                    Value::Map(vec![(
+                        Value::Int(2),
+                        Value::Object(vec![
+                            fl(PTH_POINT_ID, Value::Int(2)),
+                            fl(PTH_POINT_WAIT_ENABLED, Value::Bool(true)),
+                            fl(PTH_POINT_WAIT_TIMEOUT, Value::Float(5.0)),
+                        ]),
+                    )]),
+                ),
+            ],
+        });
+        assert_eq!(pth.traversal_style, Some(3));
+        assert_eq!(pth.points.len(), 1);
+        assert!(pth.points[0].wait_enabled);
+
+        let mpn = MapNoteRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(MPN_ICON_ASSET, Value::Str("Wonkavator".into())),
+                fl(
+                    MPN_MAP_LINK,
+                    Value::Object(vec![fl(MAP_LINK_AREA_ID, Value::Ref(77))]),
+                ),
+            ],
+        });
+        assert_eq!(mpn.icon_asset.as_deref(), Some("Wonkavator"));
+        assert_eq!(mpn.link_area_id, Some(77));
+
+        let tax = TaxiRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![fl(
+                TAX_ROUTES,
+                Value::List(vec![Value::Object(vec![
+                    fl(TAX_ROUTE_DESTINATION, Value::Ref(88)),
+                    fl(TAX_ROUTE_PATH, Value::Str("pth.taxi.test".into())),
+                    fl(TAX_ROUTE_COST, Value::Int(300)),
+                ])]),
+            )],
+        });
+        assert_eq!(tax.routes.len(), 1);
+        assert_eq!(tax.routes[0].cost, Some(300));
+
+        let cdx = CodexRecord::from_fields(&Fields {
+            header_ids: vec![],
+            class: 0,
+            fields: vec![
+                fl(CDX_BIT_INDEX, Value::Int(392)),
+                fl(CDX_LEVEL, Value::Int(16)),
+                fl(CDX_IS_PLANET_CODEX, Value::Bool(true)),
+            ],
+        });
+        assert_eq!(cdx.bit_index, Some(392));
+        assert!(cdx.is_planet_codex);
     }
 }

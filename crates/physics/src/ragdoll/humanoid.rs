@@ -244,3 +244,158 @@ pub const PLAN: Plan = Plan {
     // or head nodes; its head hangs at `headhook`, at the neck's base.
     stand_ins: &[("head_g", "headhook"), ("neck_g", "headhook")],
 };
+
+const SWTOR_LEFT_ARM: [PartPlan; 2] = arm(
+    Group::ArmLeft,
+    [
+        "upper arm left",
+        "forearm left",
+        "LeftShoulder",
+        "LeftElbow",
+        "LeftHand",
+    ],
+);
+const SWTOR_RIGHT_ARM: [PartPlan; 2] = arm(
+    Group::ArmRight,
+    [
+        "upper arm right",
+        "forearm right",
+        "RightShoulder",
+        "RightElbow",
+        "RightHand",
+    ],
+);
+const SWTOR_LEFT_LEG: [PartPlan; 3] = leg(
+    Group::LegLeft,
+    [
+        "thigh left",
+        "shin left",
+        "foot left",
+        "LeftHip",
+        "LeftKnee",
+        "LeftAnkle",
+    ],
+);
+const SWTOR_RIGHT_LEG: [PartPlan; 3] = leg(
+    Group::LegRight,
+    [
+        "thigh right",
+        "shin right",
+        "foot right",
+        "RightHip",
+        "RightKnee",
+        "RightAnkle",
+    ],
+);
+
+const SWTOR_CORE: [PartPlan; 4] = [
+    PartPlan {
+        name: "pelvis",
+        node: "Pelvis",
+        parent: None,
+        shape: Shape::Between {
+            ends: ("LeftHip", "RightHip"),
+            aim: "LowerBack",
+        },
+        joint: JointPlan::Root,
+        mass: 0.15,
+        thickness: [0.08, 0.13],
+        group: Group::Core,
+    },
+    PartPlan {
+        name: "belly",
+        node: "LowerBack",
+        parent: Some("pelvis"),
+        shape: Shape::To {
+            node: "Chest",
+            past: 0.0,
+        },
+        joint: JointPlan::Ball {
+            cone: 30.0,
+            twist: 25.0,
+            lean: None,
+        },
+        mass: 0.13,
+        thickness: [0.09, 0.14],
+        group: Group::Core,
+    },
+    PartPlan {
+        name: "chest",
+        node: "Chest",
+        parent: Some("belly"),
+        shape: Shape::Between {
+            ends: ("LeftShoulder", "RightShoulder"),
+            aim: "Neck",
+        },
+        joint: JointPlan::Ball {
+            cone: 25.0,
+            twist: 25.0,
+            lean: None,
+        },
+        mass: 0.2,
+        thickness: [0.09, 0.13],
+        group: Group::Core,
+    },
+    PartPlan {
+        name: "head",
+        node: "Head",
+        parent: Some("chest"),
+        shape: Shape::Along {
+            way: Way::Up,
+            length: 0.2,
+        },
+        joint: JointPlan::Ball {
+            cone: 50.0,
+            twist: 65.0,
+            lean: None,
+        },
+        mass: 0.08,
+        thickness: [0.1, 0.11],
+        group: Group::Head,
+    },
+];
+
+const SWTOR_PARTS: [PartPlan; 14] = [
+    SWTOR_CORE[0],
+    SWTOR_CORE[1],
+    SWTOR_CORE[2],
+    SWTOR_CORE[3],
+    SWTOR_LEFT_ARM[0],
+    SWTOR_LEFT_ARM[1],
+    SWTOR_RIGHT_ARM[0],
+    SWTOR_RIGHT_ARM[1],
+    SWTOR_LEFT_LEG[0],
+    SWTOR_LEFT_LEG[1],
+    SWTOR_LEFT_LEG[2],
+    SWTOR_RIGHT_LEG[0],
+    SWTOR_RIGHT_LEG[1],
+    SWTOR_RIGHT_LEG[2],
+];
+
+/// Ragdoll plan for SWTOR's GR2 humanoid skeletons (`b*new_skeleton.gr2`).
+pub const SWTOR_PLAN: Plan = Plan {
+    parts: &SWTOR_PARTS,
+    mass: MASS,
+    hips: ("LeftHip", "RightHip"),
+    stand_ins: &[("Head", "Neck"), ("Chest", "Chest1")],
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swtor_plan_has_fourteen_parent_ordered_parts() {
+        assert_eq!(SWTOR_PLAN.parts.len(), 14);
+        assert_eq!(SWTOR_PLAN.parts[0].node, "Pelvis");
+        for (i, part) in SWTOR_PLAN.parts.iter().enumerate() {
+            if let Some(parent) = part.parent {
+                assert!(
+                    SWTOR_PLAN.parts[..i].iter().any(|p| p.name == parent),
+                    "part {} references parent {parent} that is not listed before it",
+                    part.name
+                );
+            }
+        }
+    }
+}
