@@ -792,45 +792,39 @@ Agreed next work, in order (what the first vertical slices need first):
    clip. The ragdoll crate is not used for deaths for now. A ranged attack
    fires a visible bolt from the weapon's muzzle point.
 
-   **Where it stands (12-01).** Parts 0 and 1 are built, and parts 2 and 3
-   have their first half. The driver is `swtor_world::driver`, with 12
-   tests, and the viewer side is `crates/viewer/src/driven.rs`. In the
-   viewer, a humanoid body that fights takes the driver. A jump plays its
+   **Where it stands (12-04).** Parts 0, 1, 2 and 3 are largely built. The
+   driver is `swtor_world::driver`, with 12 tests, and the viewer side is
+   `crates/viewer_bodies/src/driven.rs`. In the viewer, humanoid bodies as well
+   as creatures and droids run the driver (`attach_drivers`). A jump plays its
    take-off, air, fall and landing clips. A hard landing and a full-body
    attack hold the player still. Drawing the weapon swaps the legs to the
    combat stance's clips, and the body puts the weapon away six seconds
-   after the fight's last event. An ability plays a clip, a hit plays a
-   reaction, and a death plays a death clip and holds its pose until the
-   body respawns. A headless run on the Jedi Knight's ship showed the jump
-   and a lightsaber charge.
+   after the fight's last event. `swtor_world::actions` is wired into the
+   viewer (`set_ability_clips`), so abilities with game records play the clips
+   their effect scripts ask for, and channelled abilities repeat their middle
+   part for the channel length (`set_ability_channel`).
+
+   Blows, shots and parries are timed by the clip event marks in the `.mph`
+   libraries (event 12 is the weapon hit, event 7 is the gun firing). A fighter
+   holding a blade parries ordinary blows, while critical blows and Force or
+   tech attacks play a hit reaction instead. Practice foes are dressed as
+   skinned bodies (`FOE_LOOKS_MELEE`, `FOE_LOOKS_RANGED`) and play their hit
+   reactions, parries and death clips. Blaster bolts are drawn (`fly_bolts`),
+   and lightsaber blades ignite when drawn and extinguish when stowed
+   (`SaberBlade`).
 
    Still open:
 
-   - The practice arena's abilities use a combat role each (attack,
-     specials, kick, charge, Force push, Force lightning). An ability with
-     a game record should play the clip its effect script asks for, through
-     `swtor_world::actions`. That join is built but not yet used by the
-     viewer.
-   - The sim still settles damage on the button press. What the player
-     sees is timed by the clips, which are read from each folder's clip
-     library since 12-03. A target's hit reaction and death wait for the
-     attacker's clip to reach its `right_weapon_hit` event. A shot waits
-     for its clip's first `right_weapon_fire` event and then for the bolt's
-     flight. A defended attack makes the defender parry a blade or deflect
-     a bolt, and the defence starts so that its own `right_weapon_hit`
-     event comes as the blow lands. The parry and deflect clips are named by
-     direction, and a directional attack is met by the defence of the same
-     direction. Whether the game pairs them this way is not verified.
-     Saber locks and paired kill blows are not done.
-   - The arena's enemies are stand-in shapes, not skinned bodies, so their
-     reactions and deaths are not drawn. Area NPCs do not fight yet.
+   - Area spawner NPCs do not fight yet.
    - Start and stop clips, the ready stance (weapon out of combat), stride
      matching, foot placement and NPC movement with the capsule are not
      done.
-   - The lightsaber blade stays lit when the saber is put away, and it does
-     not ignite as the saber is drawn. Blaster bolts are not drawn.
-   - Only humanoid body types run the driver. Creatures and droids keep
-     their idle.
+   - The player's lightsaber still shows lit during conversations.
+   - Saber locks and paired kill blows are not built yet (the
+     `cb_saber_lock_*` clips exist).
+   - Particle and visual effects (`.fxspec` and `.prt` files, such as Force
+     lightning, Force push, clash sparks and muzzle flashes) are parsed as
+     properties for audio (`sfx.rs`), but none are drawn in the viewer yet.
 
    Each part is checked without a window where it can be, through the
    driver's tests and `tor clips`. Where a part needs an eye, it is checked
@@ -1046,14 +1040,16 @@ A camera pan eases within one node. Open: letterbox framing for unvoiced
 lines, the eye material's own shader settings ([verify] on screen), and
 companion gear beyond the base dressed record.
 
-**The player character.** The player wears a record's whole look in an
-area, skinned to its body type, and moves with that body type's idle,
-walk, run and backward clips. The README's viewer section describes the
-blend between those clips and the side steps built from the forward walk.
-The record's skin, hair and eye colours are read from the colour tables
-beside the art indexes, and the hair and skirt are simulated as cloth.
-Open: the skin, dye, hair and eye colours need a `[verify]` pass against
-real art, and the player's own appearance choices (§9) are still to come.
+**The player character.** The player wears either the character saved by the
+character creator (`character.look`) or a record's whole look in an area,
+skinned to its body type, and moves with that body type's idle, walk, run and
+backward clips. The character creator supports body type, species, heads, skin
+and hair colours, scars, cybernetics and face attachments. The README's viewer
+section describes the blend between those clips and the side steps built from
+the forward walk. The record's skin, hair and eye colours are read from the
+colour tables beside the art indexes, and the hair and skirt are simulated as
+cloth. Open: the skin, dye, hair and eye colours need a `[verify]` pass
+against real art.
 
 **One fight on the Esseles.** The numbers, the formulas and the arena are
 recorded above under the combat item, and a fight resolves between the
@@ -1079,12 +1075,17 @@ target as the game's own events, and only when they change. When the HUD
 runs, the viewer's own combat panels hide; conversations, menus and the
 area picker stay the viewer's own.
 
-Open: portraits and ability icons, the class line (it reads `null`) and
-levels, and the data behind casts, buffs, the character sheet, the
-inventory, the journal and the map. SWTOR's own vector fonts now load from
-`/resources/gfx/fonts/swtor_fonts.gfx` into Ruffle's device-font table for
-the Flash HUD, and `SWTOREuro` is encoded to TrueType in memory for Bevy's
-own UI panels.
+Open: in `main`'s Flash HUD, portraits and ability icons, bar input and
+cooldowns, the class line (it reads `null`), levels, and the data behind
+casts, buffs, the character sheet, the inventory, the journal and the map.
+SWTOR's own vector fonts now load from `/resources/gfx/fonts/swtor_fonts.gfx`
+into Ruffle's device-font table for the Flash HUD, and `SWTOREuro` is encoded
+to TrueType in memory for Bevy's own UI panels. On `main`'s native Bevy HUD
+(`viewer_hud`), live 3D face portraits (`portrait.rs`, not yet checked in a
+window), the player frame, the party and operations frames, and the options
+window now draw from the game's own pictures and GUI profile placement. The
+remaining native HUD windows are the target frame, cast bar, buff trays,
+character sheet, inventory, journal and map.
 
 Menus are the next piece of the interface and have their own design:
 [`docs/UI-PARTS.md`](UI-PARTS.md) works out drawing one from the interface's
@@ -1205,28 +1206,26 @@ this set wears none. Open: armour, equip slots read from the records rather
 than the file, credits, vendors, and the worn look replacing the forced
 one.
 
-**The class's own abilities.** A player class's base package
-(`apc.<class>.base`) and an NPC's `apn.…` package are read, and each entry
-gives its ability record, the level it trains at, and the enemy's priority
-and chance, so the bar fills from the character instead of six hardcoded
-abilities. An enemy works its package from the highest priority and rolls
-each chance-gated special, and an enemy with no attack it always uses falls
-back on `abl.flurry.npc.melee` or `abl.flurry.npc.ranged`. A stun (action 6)
-and a slow (action 16 below 100%) last their effect's own duration, a stun
-breaks a cast, and a boss ignores a stun but not a slow. The Trooper's
-`ablEnergyCost` draws on a pool of 100 that refills by the steps and rates in
-`data/combat/practice.txt`. Each ability's effect records name the scripts
-that play its actions, the humanoid action table turns most of them into a
-clip, and a body plays the first clip its own animation folder holds that
-fits its weapon.
+**The class's own abilities.** All 8 classes and 16 advanced classes can be
+chosen (`DISCIPLINES` and `OPENHERO_DISCIPLINE`), and an NPC's `apn.…` package
+is read so each entry gives its ability record, the level it trains at, and
+the enemy's priority and chance. An enemy works its package from the highest
+priority and rolls each chance-gated special, and an enemy with no attack it
+always uses falls back on `abl.flurry.npc.melee` or `abl.flurry.npc.ranged`. A
+stun (action 6) and a slow (action 16 below 100%) last their effect's own
+duration, a stun breaks a cast, and a boss ignores a stun but not a slow. The
+Trooper's `ablEnergyCost` draws on a pool of 100 that refills by the steps and
+rates in `data/combat/practice.txt`. Guards, absorbs, pulls, rests and heals
+are read from effect actions as well. Each ability's effect records name the
+scripts that play its actions, the humanoid action table turns most of them
+into a clip, and a body plays the first clip its own animation folder holds
+that fits its weapon. An ability whose clip comes in parts, such as Saber
+Throw or Blade Barrage, repeats its middle part for the length of the channel.
 
-Open: the other advanced classes, experience and level, training, and the
-effects beyond damage that remain (buffs and heals). An ability whose clip
-comes in parts, such as Saber Throw or Blade Barrage, plays its start, its
-middle and its end in a row, but the middle part plays once rather than for
-the length of the channel. The tests for the stuns, slows, chances and
-energy pass. Nobody has seen the ability animations in a window yet, which
-is why the bar stays short of half.
+Open: experience and level, training, the remaining buffs and heals, and
+`.fxspec`/`.prt` visual effects. The tests for the stuns, slows, chances and
+energy pass. Nobody has seen the ability animations in a window yet, which is
+why the bar stays short of half.
 
 **Two areas and the way between them.** Nothing is built. The area reader
 assembles any area by id, and the viewer leaves and starts itself again
