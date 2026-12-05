@@ -92,6 +92,7 @@ use play::targeting::{self, Candidate, Soft};
 use play::{AbilityId, Aim, EntityId, Intent};
 use sim::{Defence, Event, Refusal, World};
 
+#[cfg(unix)]
 mod control;
 mod creator;
 mod portrait;
@@ -437,6 +438,7 @@ fn main() {
     #[cfg(feature = "flash_hud")]
     app.add_plugins(flash::FlashHudPlugin)
         .configure_sets(Update, flash::FlashSet.in_set(Stage::Hud).after(hud));
+    #[cfg(unix)]
     if let Some(socket_path) = control::socket_path_from_env() {
         app.add_plugins(control::ControlPlugin { socket_path });
     }
