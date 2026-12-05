@@ -513,6 +513,12 @@ pub fn unpacked_normal(packed: &Decoded) -> Decoded {
 /// edge either way. What the game's shader compares with `AlphaRef` is
 /// therefore not this channel.
 ///
+/// The community HeroEngine Blender shader graphs (`HeroEngine_Shaders.blend`,
+/// `NormalAndAlphaFromSwizzledTexture` + `SetAlphaMode`) agree with this
+/// direction: they pass the red channel into a `MixShader` factor where `0`
+/// selects the opaque surface and `1` selects `BsdfTransparent`, so opacity is
+/// `1 - red` (`255 - alpha[0]`).
+///
 /// `None` when the two are not the same size, rather than guessing a fit.
 pub fn with_opacity(diffuse: &Decoded, opacity: &Decoded) -> Option<Decoded> {
     if (diffuse.width, diffuse.height) != (opacity.width, opacity.height) {

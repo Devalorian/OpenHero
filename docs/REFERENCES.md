@@ -468,9 +468,15 @@ Blender (`OpenHero_Reference/blender shaders`, the `HuePixel` and
 `ManipulateHSL` groups) and `SkinB` in `shaders.bin` give occlusion in red,
 hue in green, saturation in blue and lightness in alpha, and the steps a
 palette's hue, saturation, brightness and contrast move them by. The
-saturation step was checked against the install: the representative colour
-each garment dye file stores is matched far better by that step than by the
-other ways of applying a saturation tried. None of it has been looked at
+saturation step (`S^sat * (1 - sat)` with gamma 2.1) was checked against 142
+garment dye files under `resources/art/dynamic/garmenthue/*.xml`: its average
+RMS error against `Representativecolor` was 29 out of 255, compared with 39
+out of 255 for `S^(1 - sat)` and 44 to 54 out of 255 for additive, linear,
+and constant saturation models (`OpenHero_Reference/blender shaders/node dumps/fit.py`).
+Lightsaber blades (`viewer::saber`) use the three eased `ColorRamp` curves
+from `Lightsaber Blades - Plasma Bolts.blend` (core 0 to 1, plasma peaking at
+0.1955, and halo 1 to 0 over 0.3045) evaluated over `|N · V|` with additive
+HDR emission strength 2.5. None of it has been looked at
 against real art yet:
 `tor palette <mat>` prints the numbers, the mask and the resulting hue so
 they can be, and says so itself; `tor palette --area <id>` does it for every

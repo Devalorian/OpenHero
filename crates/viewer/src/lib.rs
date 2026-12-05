@@ -15,6 +15,7 @@ pub mod hair;
 pub mod materials;
 pub mod model;
 pub mod options;
+pub mod saber;
 pub mod setup;
 pub mod skin;
 pub mod stages;

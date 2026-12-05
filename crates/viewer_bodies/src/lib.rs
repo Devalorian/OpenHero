@@ -691,44 +691,16 @@ pub fn weapon_assets(
         .collect();
     // A lightsaber's blade is built by the game, not stored in the hilt. It
     // grows from each `fx_saber` emitter along the emitter's local -Y.
+    // `SaberPlugin` upgrades this base material into `SaberMaterial`, which
+    // renders the core, plasma, and halo ramps on one additive capsule.
     if let Some(colour) = blade {
-        // White-hot HDR core + three stepped additive aura sheaths so the
-        // glow blurs smoothly outward instead of showing a hard edge.
-        let core_glow = materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            emissive: LinearRgba::rgb(
-                8.0 + colour[0] * 6.0,
-                8.0 + colour[1] * 6.0,
-                8.0 + colour[2] * 6.0,
-            ),
-            unlit: true,
-            ..default()
-        });
-        let aura_inner = materials.add(StandardMaterial {
-            base_color: Color::srgba(colour[0], colour[1], colour[2], 0.50),
-            emissive: LinearRgba::rgb(colour[0] * 5.0, colour[1] * 5.0, colour[2] * 5.0),
+        let blade_mat = materials.add(StandardMaterial {
+            base_color: Color::srgb(colour[0], colour[1], colour[2]),
             unlit: true,
             alpha_mode: AlphaMode::Add,
             ..default()
         });
-        let aura_mid = materials.add(StandardMaterial {
-            base_color: Color::srgba(colour[0], colour[1], colour[2], 0.20),
-            emissive: LinearRgba::rgb(colour[0] * 2.5, colour[1] * 2.5, colour[2] * 2.5),
-            unlit: true,
-            alpha_mode: AlphaMode::Add,
-            ..default()
-        });
-        let aura_outer = materials.add(StandardMaterial {
-            base_color: Color::srgba(colour[0], colour[1], colour[2], 0.07),
-            emissive: LinearRgba::rgb(colour[0] * 1.0, colour[1] * 1.0, colour[2] * 1.0),
-            unlit: true,
-            alpha_mode: AlphaMode::Add,
-            ..default()
-        });
-        let blade_mesh = meshes.add(Mesh::from(Cylinder::new(0.008, 1.0)));
-        let inner_mesh = meshes.add(Mesh::from(Cylinder::new(0.015, 1.02)));
-        let mid_mesh = meshes.add(Mesh::from(Cylinder::new(0.026, 1.04)));
-        let outer_mesh = meshes.add(Mesh::from(Cylinder::new(0.042, 1.06)));
+        let blade_mesh = meshes.add(Mesh::from(Capsule3d::new(0.018, 0.964)));
         for attachment in &model.attachments {
             if attachment.name != "fx_saber" && !attachment.name.starts_with("fx_saber_") {
                 continue;
@@ -751,26 +723,19 @@ pub fn weapon_assets(
                 continue;
             }
             let at = turn * from * viewer::model::GR2_TO_METRES;
-            for (mesh, mat) in [
-                (blade_mesh.clone(), core_glow.clone()),
-                (inner_mesh.clone(), aura_inner.clone()),
-                (mid_mesh.clone(), aura_mid.clone()),
-                (outer_mesh.clone(), aura_outer.clone()),
-            ] {
-                pieces.push(OutfitPiece {
-                    blade: Some((at, axis, colour)),
-                    mesh,
-                    skin: None,
-                    material: mat,
-                    is_eye: false,
-                    shader: None,
-                    transform: Transform {
-                        translation: at + axis * 0.5,
-                        rotation: Quat::from_rotation_arc(Vec3::Y, axis),
-                        scale: Vec3::ONE,
-                    },
-                });
-            }
+            pieces.push(OutfitPiece {
+                blade: Some((at, axis, colour)),
+                mesh: blade_mesh.clone(),
+                skin: None,
+                material: blade_mat.clone(),
+                is_eye: false,
+                shader: None,
+                transform: Transform {
+                    translation: at + axis * 0.5,
+                    rotation: Quat::from_rotation_arc(Vec3::Y, axis),
+                    scale: Vec3::ONE,
+                },
+            });
         }
     }
     if pieces.is_empty() {
@@ -986,9 +951,10 @@ pub fn attach_outfit(
                 commands.entity(drawn).insert(viewer::garment::GarmentMesh);
             }
             if let Some((hilt, axis, color)) = piece.blade {
-                commands
-                    .entity(drawn)
-                    .insert(driven::SaberBlade::new(hilt, axis, color));
+                commands.entity(drawn).insert((
+                    driven::SaberBlade::new(hilt, axis, color),
+                    viewer::saber::SaberMesh::new(color),
+                ));
             }
             if weapon {
                 if ranged_weapon {

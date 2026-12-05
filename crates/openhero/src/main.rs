@@ -216,6 +216,7 @@ fn main() {
     .add_plugins(viewer::skin::SkinPlugin)
     .add_plugins(viewer::hair::HairPlugin)
     .add_plugins(viewer::garment::GarmentPlugin)
+    .add_plugins(viewer::saber::SaberPlugin)
     .add_plugins(viewer::tune::TuningPlugin)
     .add_plugins(StagesPlugin)
     .add_plugins(viewer::drawn::DrawnFramesPlugin)
