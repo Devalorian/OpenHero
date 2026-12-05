@@ -205,6 +205,12 @@ pub struct Field {
     /// `weights[(y * weight_width() + x) * layers.len() + k]`: layer `k`'s
     /// share at weight point `(x, y)`, out of 255.
     pub weights: Vec<u8>,
+    /// The tile's colour map, RGB at `(y * width + x) * 3`, when it has one.
+    pub colours: Option<Vec<u8>>,
+    /// Detail paint (grass, small scatter): per channel, its id (the
+    /// area's `dydtex`/`dydchannel` id; 1-31 billboards, 32-63 meshes) and
+    /// its density at each grid point, `y * width + x`, out of 255.
+    pub detail: Vec<(u8, Vec<u8>)>,
 }
 
 /// The scale of an inner height: a u16 times this is game units.
@@ -311,6 +317,43 @@ pub fn read_field_from_stream(stream: &[u8]) -> Result<Field, Error> {
     at += slots;
     let count = (2 * width - 1) * (2 * depth - 1) * slots;
     let weights = stream.get(at..at + count).ok_or(Error::Short { at })?.to_vec();
+    at += count;
+    // A colour map (flag, then an RGB triple per grid point, x-major), and
+    // only after one, the detail (grass and scatter) paint: a count, then
+    // per channel its id and a byte per grid point, x-major. Layout as
+    // Jedipedia's heightmap spec gives it (via SWTOR IO Tools). Both are
+    // optional: a stream that ends early keeps what was read.
+    let mut colours = None;
+    let mut detail = Vec::new();
+    let points = width * depth;
+    let reorder = |src: &[u8], stride: usize| -> Vec<u8> {
+        // File order is x * depth + y; keep y * width + x like the heights.
+        let mut out = vec![0u8; points * stride];
+        for x in 0..width {
+            for y in 0..depth {
+                let from = (x * depth + y) * stride;
+                let to = (y * width + x) * stride;
+                out[to..to + stride].copy_from_slice(&src[from..from + stride]);
+            }
+        }
+        out
+    };
+    if stream.get(at).is_some_and(|&f| f != 0) {
+        at += 1;
+        if let Some(rgb) = stream.get(at..at + points * 3) {
+            colours = Some(reorder(rgb, 3));
+            at += points * 3;
+            if let Some(&n) = stream.get(at) {
+                at += 1;
+                for _ in 0..n {
+                    let Some(&id) = stream.get(at) else { break };
+                    let Some(paint) = stream.get(at + 1..at + 1 + points) else { break };
+                    detail.push((id, reorder(paint, 1)));
+                    at += 1 + points;
+                }
+            }
+        }
+    }
     Ok(Field {
         flags,
         width,
@@ -319,6 +362,8 @@ pub fn read_field_from_stream(stream: &[u8]) -> Result<Field, Error> {
         heights,
         layers,
         weights,
+        colours,
+        detail,
     })
 }
 

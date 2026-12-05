@@ -21,6 +21,7 @@ pub mod companions;
 pub mod conditions;
 pub mod creator;
 pub mod cutscene;
+pub mod detail;
 pub mod driver;
 pub mod encounter;
 pub mod face;

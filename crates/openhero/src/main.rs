@@ -111,6 +111,7 @@ use viewer_talk::*;
 
 #[cfg(feature = "flash_hud")]
 mod flash;
+mod grass;
 
 fn main() {
     viewer::setup::apply_saved_game_dir();
@@ -323,7 +324,7 @@ fn main() {
     )
     .add_systems(
         Update,
-        (sync, stream_prop_chunks, occlude, update_terrain_lod, stream_area_npcs)
+        (sync, stream_prop_chunks, occlude, update_terrain_lod, grass::stream, stream_area_npcs)
             .chain()
             .in_set(Stage::World),
     )
@@ -4660,6 +4661,20 @@ fn show_area(
                             // every directional shadow cascade.
                             bevy::light::NotShadowCaster,
                         ));
+                    }
+                    if let Some(parsed) = parsed_area.as_deref().filter(|p| p.0.area_id == id)
+                        && let Some(line) = grass::setup(
+                            &mut commands,
+                            &install,
+                            &parsed.0.area_bytes,
+                            &terrain_tiles,
+                            &mut materials,
+                            &mut images,
+                            |path, images| load_terrain_image(&install, path, true, false, images),
+                        )
+                    {
+                        println!("{line}");
+                        game.log.push(line);
                     }
                     let line = format!(
                         "terrain: {spawned_tiles} tile(s) placed ({terrain_tris} triangles, {painted} painted with their own layers, {} problem(s)) in {:.1} ms",

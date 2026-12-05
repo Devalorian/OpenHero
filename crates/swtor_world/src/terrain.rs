@@ -10,6 +10,7 @@ use fmt_swtor::math::{Quat, V3};
 use crate::spawners::{GR2_TO_METRES, placement_turn};
 
 /// One terrain tile where its room places it.
+#[derive(Clone)]
 pub struct PlacedTile {
     pub room: String,
     pub instance: u64,
@@ -102,6 +103,12 @@ impl PlacedTile {
     /// 2,062 against 1,522 of 2,094 on Tython). The convention is Jedipedia's
     /// viewer's (`x_min = -0.2 * ceil((w - 1) / 2)`), as SWTOR IO Tools
     /// ports it.
+    /// [`Self::place`] for other modules: grid coordinates (fractional) and
+    /// a height in game units, to the area's metres.
+    pub fn place_point(&self, x: f32, h: f32, y: f32) -> V3 {
+        self.place(x, h, y)
+    }
+
     fn place(&self, x: f32, h: f32, y: f32) -> V3 {
         let (cx, cy) = self.grid_centre();
         let (x, y) = (x - cx, y - cy);
@@ -343,7 +350,7 @@ pub struct TerrainLayerMaterial {
 }
 
 /// A `.mat` texture reference (`art\...\name_d`) as an archive path.
-fn texture_path(reference: &str) -> String {
+pub(crate) fn texture_path(reference: &str) -> String {
     let p = reference.replace('\\', "/").to_ascii_lowercase();
     let p = p.trim_start_matches('/');
     let p = p.strip_prefix("resources/").unwrap_or(p);
