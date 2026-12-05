@@ -3127,7 +3127,10 @@ pub fn animate_skinned_bodies(
     // a blow or a shot), which a defender's choice of defence reads.
     mut attackers: Local<std::collections::HashMap<EntityId, (bool, Option<String>, bool)>>,
     mut bolts: ResMut<driven::Bolts>,
+    mut stats: Local<AnimStats>,
 ) {
+    let stats_on = std::env::var("OPENHERO_ANIM_STATS").is_ok_and(|v| v == "1");
+    let t_all = std::time::Instant::now();
     // Asks that wait (a blow's reaction until the swing lands) count down
     // here, and the ones that are due go to their bodies this frame.
     let asked = pending.due(std::mem::take(&mut asks.0), time.delta_secs());
@@ -3167,7 +3170,9 @@ pub fn animate_skinned_bodies(
     let mut posed: Vec<PosedBody> = Vec::new();
     for (entity, mut body, sim, visibility, transform, _global, mut driven) in &mut bodies {
         // A hidden test body waits its turn; posing it would only cost time.
+        stats.bodies += 1;
         if matches!(*visibility, Visibility::Hidden) {
+            stats.hidden += 1;
             continue;
         }
         let player = sim.is_some_and(|body| body.0 == PLAYER);
@@ -3181,8 +3186,10 @@ pub fn animate_skinned_bodies(
             && let (Some(origin), Some(limit_sq)) = (player_pos, anim_dist_sq)
             && transform.translation.distance_squared(origin) > limit_sq
         {
+            stats.far += 1;
             continue;
         }
+        let t_body = std::time::Instant::now();
         let foe_moving = sim
             .and_then(|b| walk.foes.get(&b.0))
             .is_some_and(|fw| fw.moving);
@@ -3406,6 +3413,8 @@ pub fn animate_skinned_bodies(
             }
         }
         let driving = driven.is_some() && install.is_some() && !in_cutscene;
+        stats.driver_us += t_body.elapsed().as_secs_f64() * 1e6;
+        let t_pose = std::time::Instant::now();
         let length: f32 = GAITS
             .iter()
             .zip(&body.weights)
@@ -3539,6 +3548,7 @@ pub fn animate_skinned_bodies(
                     }
                     world = world_from_transforms(&places);
                 }
+                stats.own += 1;
                 (Some(places), Some(world))
             } else {
                 body.cutscene_anim.last_pose = None;
@@ -3559,8 +3569,12 @@ pub fn animate_skinned_bodies(
                     .iter()
                     .position(|(s, f, w, t, a, _, _)| (*s, *f, *w, *t, *a) == key)
                 {
-                    Some(at) => at,
+                    Some(at) => {
+                        stats.reused += 1;
+                        at
+                    }
                     None => {
+                        stats.shared += 1;
                         let local = pose_blended_local(&set, &weights, body.phase);
                         let (places, world) =
                             finish_local_pose(&set.skeleton, local, body.aim, None, face_keys);
@@ -3570,11 +3584,16 @@ pub fn animate_skinned_bodies(
                 };
                 (&posed[at].5, &posed[at].6)
             };
+        stats.pose_us += t_pose.elapsed().as_secs_f64() * 1e6;
+        let t_write = std::time::Instant::now();
         for (joint, place) in body.joints.iter().zip(places_ref) {
             if let Ok(mut transform) = transforms.get_mut(*joint) {
                 *transform = *place;
             }
         }
+        stats.joints += body.joints.len();
+        stats.write_us += t_write.elapsed().as_secs_f64() * 1e6;
+        let t_cloth = std::time::Instant::now();
         // Hair and skirts hang from the same pose: each particle's joint is
         // placed where its simulation put it, and turned toward where it
         // hangs. The simulation runs in the world, so the body's own walk
@@ -3598,9 +3617,50 @@ pub fn animate_skinned_bodies(
                         *transform = viewer::model::cloth_joint_transform(&place);
                     }
                 }
+                stats.cloth += 1;
             }
         }
+        stats.cloth_us += t_cloth.elapsed().as_secs_f64() * 1e6;
     }
+    if stats_on {
+        stats.frames += 1;
+        stats.all_us += t_all.elapsed().as_secs_f64() * 1e6;
+        if stats.frames >= 120 {
+            let n = stats.frames as f64;
+            let c = |v: usize| v as f64 / n;
+            eprintln!(
+                "anim: {:.2} ms (driver {:.2}, pose {:.2}, joints {:.2}, cloth {:.2}) | bodies {:.0} hidden {:.0} far {:.0} own {:.1} shared {:.1} reused {:.1} joints {:.0} cloth runs {:.1}",
+                stats.all_us / n / 1000.0,
+                stats.driver_us / n / 1000.0,
+                stats.pose_us / n / 1000.0,
+                stats.write_us / n / 1000.0,
+                stats.cloth_us / n / 1000.0,
+                c(stats.bodies), c(stats.hidden), c(stats.far), c(stats.own), c(stats.shared), c(stats.reused), c(stats.joints), c(stats.cloth)
+            );
+            *stats = AnimStats::default();
+        }
+    } else {
+        *stats = AnimStats::default();
+    }
+}
+
+/// Per-frame counts and timings for `OPENHERO_ANIM_STATS=1`.
+#[derive(Default)]
+pub struct AnimStats {
+    frames: u32,
+    bodies: usize,
+    hidden: usize,
+    far: usize,
+    own: usize,
+    shared: usize,
+    reused: usize,
+    joints: usize,
+    cloth: usize,
+    all_us: f64,
+    driver_us: f64,
+    pose_us: f64,
+    write_us: f64,
+    cloth_us: f64,
 }
 
 /// A stand-in body posed by [`animate_bodies`]. The root carries the body's
