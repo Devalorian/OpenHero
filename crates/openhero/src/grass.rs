@@ -262,7 +262,10 @@ fn blade_mesh(blades: &[Blade], kind: &Kind) -> Mesh {
         }
         let (v_top, v_bottom) = (row as f32 / rows as f32, (row + 1) as f32 / rows as f32);
         let foot = Vec3::new(b.foot.x, b.foot.y, b.foot.z);
-        let shade = b.shade;
+        // The kind's brightness varies blades around white rather than
+        // darkening them all: its meaning in the game's shader is not
+        // known [verify].
+        let shade = 0.55 + 0.45 * b.shade;
         for c in 0..CARDS {
             let yaw = b.yaw + c as f32 * std::f32::consts::PI / CARDS as f32;
             let side = Vec3::new(yaw.cos(), 0.0, yaw.sin()) * half;
@@ -276,7 +279,7 @@ fn blade_mesh(blades: &[Blade], kind: &Kind) -> Mesh {
             ]);
             uvs.extend([[u0, v_bottom], [u1, v_bottom], [u1, v_top], [u0, v_top]]);
             // Darker at the root, as grass is.
-            let root = shade * 0.55;
+            let root = shade * 0.75;
             colours.extend([[root, root, root, 1.0], [root, root, root, 1.0], [shade, shade, shade, 1.0], [shade, shade, shade, 1.0]]);
             indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         }

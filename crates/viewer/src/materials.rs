@@ -621,6 +621,10 @@ fn into_image(
     } else {
         TextureFormat::Rgba8UnormSrgb
     };
+    // A full mip chain (`crate::mips`): the decoder keeps the top level
+    // only. A colour texture that looks like a cut-out keeps its coverage.
+    let keep = !linear && crate::mips::is_cutout(&decoded.rgba);
+    let (data, levels) = crate::mips::chain(decoded.width, decoded.height, &decoded.rgba, keep);
     let mut image = Image::new(
         Extent3d {
             width: decoded.width,
@@ -628,10 +632,11 @@ fn into_image(
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        decoded.rgba,
+        data,
         format,
         RenderAssetUsages::default(),
     );
+    image.texture_descriptor.mip_level_count = levels;
     image.sampler = ImageSampler::Descriptor(sampler_descriptor(sampler));
     images.add(image)
 }

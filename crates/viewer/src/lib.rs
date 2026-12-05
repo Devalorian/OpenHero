@@ -14,6 +14,7 @@ pub mod garment;
 pub mod hair;
 pub mod hologram;
 pub mod materials;
+pub mod mips;
 pub mod model;
 pub mod options;
 pub mod saber;

@@ -625,21 +625,28 @@ pub fn art_texture(name: &str) -> String {
 /// The colours along a light ramp, from its darkest end to its brightest.
 ///
 /// A ramp is a 32 by 2 texture in the game's art, named `art/lights/...`
-/// with no extension. Both rows hold the same gradient on every ramp that
-/// was checked. The ship's interior ramp runs from a dark blue to a lighter
-/// one, and `fill_warm_space` from black to a warm grey.
+/// with no extension. On the interior ramps checked both rows hold the same
+/// gradient: the ship's runs from a dark blue to a lighter one, and
+/// `fill_warm_space` from black to a warm grey. An outdoor ramp's rows
+/// differ at the bright end: `tyt_exterior_lightramp` ends in a blue-grey
+/// (`8396a9`) on its first row and a warm cream (`fcfcf1`) on its second,
+/// read here as the shadowed and the sunlit row [verify against the game's
+/// shader]. This returns the last row, the sunlit one.
 pub fn ramp(files: &dyn Files, name: &str) -> Result<Vec<[f32; 3]>, String> {
     let path = art_texture(name);
     let bytes = files
         .read(&path)
         .ok_or_else(|| format!("{path}: not in the install"))??;
     let image = fmt_swtor::dds::read(&bytes)?;
+    let width = image.width as usize;
+    let last_row = (image.height as usize).saturating_sub(1);
     Ok(image
         .rgba
         .as_chunks::<4>()
         .0
         .iter()
-        .take(image.width as usize)
+        .skip(last_row * width)
+        .take(width)
         .map(|pixel| {
             [
                 f32::from(pixel[0]) / 255.0,

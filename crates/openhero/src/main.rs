@@ -324,7 +324,7 @@ fn main() {
     )
     .add_systems(
         Update,
-        (sync, stream_prop_chunks, occlude, update_terrain_lod, grass::stream, stream_area_npcs)
+        (sync, stream_prop_chunks, occlude, update_terrain_lod, grass::stream, animate_water, stream_area_npcs)
             .chain()
             .in_set(Stage::World),
     )
@@ -3396,15 +3396,31 @@ struct PendingAreaNpcs {
 /// Builds a tiled ground material for outdoor `.hms` terrain tiles, preferring
 /// the area's first non-blank `.emt` environment blend texture when present
 /// and falling back to an earthy matte surface.
-/// One of an area's water surfaces (`swtor_world::water`).
+/// One of an area's water surfaces (`swtor_world::water`), with the
+/// material its ripples scroll on.
 #[derive(Component)]
-struct WaterSurface;
+struct WaterSurface(Handle<StandardMaterial>);
+
+/// Scrolls each water surface's normal map slowly, so it ripples.
+fn animate_water(
+    time: Res<Time>,
+    water: Query<&WaterSurface>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let t = time.elapsed_secs();
+    for surface in &water {
+        if let Some(mut m) = materials.get_mut(&surface.0) {
+            m.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(t * 0.011, t * 0.007));
+        }
+    }
+}
 
 /// Spawns an area's water bodies as flat, translucent, glossy surfaces in
-/// each body's own deep colour. The game's water shader (its normal map,
-/// shallow colour, scroll and wave numbers, and the per-body byte map) is
-/// not reproduced yet: the normal map the bodies name is not in the
-/// archives under that path. Returns a log line when the area has water.
+/// each body's own deep colour, rippled by the normal map the body names
+/// (`rt\water\water_bump_map_n.dds`), scrolled by [`animate_water`]. The
+/// game's water shader (shallow colour, its own scroll and wave numbers,
+/// the per-body byte map) is not reproduced. Returns a log line when the
+/// area has water.
 fn spawn_area_water(
     commands: &mut Commands,
     install: &tor_vfs::Install,
@@ -3412,6 +3428,7 @@ fn spawn_area_water(
     area_id: &str,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
 ) -> Option<String> {
     let started = std::time::Instant::now();
     let read;
@@ -3426,6 +3443,8 @@ fn spawn_area_water(
     if bodies.is_empty() && problems.is_empty() {
         return None;
     }
+    // The bodies' ripple map, packed as the game packs normal maps.
+    let mut normal_maps: std::collections::HashMap<String, Option<Handle<Image>>> = Default::default();
     let mut tris = 0usize;
     for body in &bodies {
         let points = body.world_points();
@@ -3436,7 +3455,7 @@ fn spawn_area_water(
         tris += indices.len() / 3;
         // World-space UVs, so a later wave texture tiles evenly across
         // bodies (one repeat per 10 m [verify] against the game).
-        let uvs: Vec<[f32; 2]> = points.iter().map(|p| [p.x / 10.0, p.z / 10.0]).collect();
+        let uvs: Vec<[f32; 2]> = points.iter().map(|p| [p.x / 8.0, p.z / 8.0]).collect();
         let n = points.len();
         let mut mesh = Mesh::new(
             bevy::render::render_resource::PrimitiveTopology::TriangleList,
@@ -3445,7 +3464,14 @@ fn spawn_area_water(
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, points.iter().map(|p| p.to_array()).collect::<Vec<_>>());
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 1.0, 0.0]; n]);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, vec![[1.0f32, 0.0, 0.0, 1.0]; n]);
         mesh.insert_indices(bevy::mesh::Indices::U32(indices));
+        let normal_map = body.normal_map.as_ref().and_then(|path| {
+            normal_maps
+                .entry(path.clone())
+                .or_insert_with(|| load_terrain_image(install, path, false, true, images))
+                .clone()
+        });
         let (min, max) = points.iter().fold(
             (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
             |(lo, hi), p| (lo.min(Vec3::from(p.to_array())), hi.max(Vec3::from(p.to_array()))),
@@ -3459,15 +3485,17 @@ fn spawn_area_water(
             alpha_mode: AlphaMode::Blend,
             double_sided: true,
             cull_mode: None,
+            normal_map_texture: normal_map,
             ..default()
         };
+        let material = materials.add(material);
         commands.spawn((
             Mesh3d(meshes.add(mesh)),
-            MeshMaterial3d(materials.add(material)),
+            MeshMaterial3d(material.clone()),
             Transform::IDENTITY,
             bevy::camera::primitives::Aabb::from_min_max(min - Vec3::Y * 0.1, max + Vec3::Y * 0.1),
             bevy::light::NotShadowCaster,
-            WaterSurface,
+            WaterSurface(material),
         ));
     }
     Some(format!(
@@ -3495,6 +3523,9 @@ fn load_terrain_image(
     } else {
         bevy::render::render_resource::TextureFormat::Rgba8Unorm
     };
+    // Mipped (`viewer::mips`); grass and other cut-outs keep coverage.
+    let keep = srgb && viewer::mips::is_cutout(&decoded.rgba);
+    let (data, levels) = viewer::mips::chain(decoded.width, decoded.height, &decoded.rgba, keep);
     let mut img = Image::new(
         bevy::render::render_resource::Extent3d {
             width: decoded.width,
@@ -3502,10 +3533,11 @@ fn load_terrain_image(
             depth_or_array_layers: 1,
         },
         bevy::render::render_resource::TextureDimension::D2,
-        decoded.rgba,
+        data,
         format,
         bevy::asset::RenderAssetUsages::default(),
     );
+    img.texture_descriptor.mip_level_count = levels;
     img.sampler = bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
         address_mode_u: bevy::image::ImageAddressMode::Repeat,
         address_mode_v: bevy::image::ImageAddressMode::Repeat,
@@ -4693,6 +4725,7 @@ fn show_area(
                     &id,
                     &mut meshes,
                     &mut materials,
+                    &mut images,
                 );
                 if let Some(line) = line {
                     println!("{line}");

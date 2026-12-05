@@ -77,6 +77,15 @@ crate::tunables! {
         arena_sun: f32 = 2_400.0,
         /// The ambient fill of the practice arena.
         arena_ambient: f32 = 260.0,
+        /// The sun of an outdoor `textured` room (Tython), in lux, in the
+        /// sunlit end of its ramp.
+        outdoor_sun: f32 = 2_300.0,
+        /// The fill from the sun's opposite side in such a room, in lux, in
+        /// the dark end of its ramp.
+        outdoor_fill: f32 = 900.0,
+        /// A multiplier on an outdoor room's environment light, which is
+        /// what lights the shade.
+        outdoor_environment: f32 = 1.7,
     }
 }
 
