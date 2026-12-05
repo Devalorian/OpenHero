@@ -393,6 +393,8 @@ pub struct Kit {
     /// Each ability's icon: a file name in `/resources/gfx/icons/`, without
     /// `.dds`, from the record's `ablIconSpec`.
     pub icons: Vec<(AbilityId, String)>,
+    /// Each ability's parsed `ablDescriptionTokens` entries for tooltip formatting.
+    pub desc_tokens: Vec<(AbilityId, Vec<crate::abilities::DescriptionToken>)>,
     /// For an enemy: each bar ability's chance to be used, in percent, in
     /// bar order.
     pub chances: Vec<u32>,
@@ -544,6 +546,9 @@ pub fn player_kit(
                 }
                 if let Some(icon) = &a.numbers.animation {
                     out.icons.push((id, icon.clone()));
+                }
+                if !a.description_tokens.is_empty() {
+                    out.desc_tokens.push((id, a.description_tokens.clone()));
                 }
                 if is_basic {
                     out.basic = Some(id);
@@ -737,6 +742,9 @@ pub fn npc_fight(
                 }
                 if let Some(icon) = &a.numbers.animation {
                     out.icons.push((def.id, icon.clone()));
+                }
+                if !a.description_tokens.is_empty() {
+                    out.desc_tokens.push((def.id, a.description_tokens.clone()));
                 }
                 out.abilities.push((def, a.name.clone()));
             }

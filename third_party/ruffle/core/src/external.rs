@@ -1248,6 +1248,44 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
             let _ = win.set(hit_key, hit_val, &mut activation);
         }
     }
+    // Also wire WorldMap's close button / `closeWindow` event (WorldMap is not
+    // in `_newWindows`, so its `window.btnClose` -> `closeWindow` needs explicit
+    // wiring onto `WorldMap.m_instance.onCloseButtonReleased`).
+    if let Some(wm) = avm1_object_at_path(
+        &mut activation,
+        "as.UI.Window.WorldMap.WorldMap.m_instance",
+    ) {
+        let win_key = AvmString::new_utf8(activation.gc(), "window");
+        let wm_wired_key = AvmString::new_utf8(activation.gc(), "_ohWmCloseWired");
+        let close_win_val =
+            Avm1Value::String(AvmString::new_utf8(activation.gc(), "closeWindow"));
+        let on_close_rel_val =
+            Avm1Value::String(AvmString::new_utf8(activation.gc(), "onCloseButtonReleased"));
+        if let Some(win) = wm
+            .get(win_key, &mut activation)
+            .ok()
+            .and_then(|v| v.as_object(&mut activation))
+            && !matches!(win.get(wm_wired_key, &mut activation), Ok(Avm1Value::Bool(true)))
+        {
+            if let Ok(btn_val) = win.get(btn_close_key, &mut activation)
+                && let Some(btn_obj) = btn_val.as_object(&mut activation)
+            {
+                let _ = btn_obj.call_method(
+                    add_ev_key,
+                    &[click_val, Avm1Value::Object(wm), on_close_rel_val],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
+            let _ = win.call_method(
+                add_ev_key,
+                &[close_win_val, Avm1Value::Object(wm), on_close_rel_val],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+            let _ = win.set(wm_wired_key, Avm1Value::Bool(true), &mut activation);
+        }
+    }
     if let Some(new_windows) =
         avm1_object_at_path(&mut activation, "as.Loader.MainHudLoader.m_mainHudInstance._newWindows")
     {
@@ -2074,4 +2112,53 @@ pub fn translate_text(text: &crate::string::WStr) -> Option<crate::string::WStri
     let translator = TEXT_TRANSLATOR.get()?;
     let utf8 = text.to_utf8_lossy();
     translator(&utf8).map(|t| crate::string::WString::from_utf8(&t))
+}
+
+/// Counter-scale any visible `EditText` whose parent button or tab clip has
+/// been stretched non-uniformly along X (common in Scaleform `Button` /
+/// `SWTORButtonBar` tab headers when a frame change replaces `textField` or
+/// `Constraints.update` lags behind `_width` changes). Preserves the exact
+/// on-screen text box width while restoring a 1:1 glyph aspect ratio.
+/// (OpenHero patch.)
+pub fn fix_stretched_edit_texts<'gc>(context: &mut UpdateContext<'gc>) {
+    use crate::display_object::TDisplayObjectContainer as _;
+    fn walk<'gc>(
+        dobj: crate::display_object::DisplayObject<'gc>,
+        context: &mut UpdateContext<'gc>,
+    ) {
+        if !dobj.visible() {
+            return;
+        }
+        if let Some(et) = dobj.as_edit_text() {
+            let m = dobj.local_to_global_matrix();
+            if m.b.abs() < 0.01 && m.c.abs() < 0.01 && m.a > 0.02 && m.d > 0.02 {
+                let ratio = f64::from(m.a) / f64::from(m.d);
+                if (ratio - 1.0).abs() > 0.02 && (0.08..=12.0).contains(&ratio) {
+                    let old_scale_x = dobj.scale_x().unit();
+                    let bounds = et.self_bounds(crate::display_object::BoundsMode::Script);
+                    let local_w = bounds.width().to_pixels();
+                    let x_min = bounds.x_min.to_pixels();
+                    if old_scale_x > 0.01 && local_w > 1.0 {
+                        dobj.set_scale_x(crate::types::Percent::from_unit(old_scale_x / ratio));
+                        if x_min.abs() > 1.0 {
+                            let old_x = dobj.x().to_pixels();
+                            dobj.set_x(swf::Twips::from_pixels(
+                                old_x + x_min * old_scale_x * (1.0 - 1.0 / ratio),
+                            ));
+                        }
+                        et.set_width(context, local_w * ratio);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(container) = dobj.as_container() {
+            let children: Vec<_> = container.iter_render_list().collect();
+            for child in children {
+                walk(child, context);
+            }
+        }
+    }
+    let root: crate::display_object::DisplayObject<'gc> = context.stage.into();
+    walk(root, context);
 }

@@ -57,6 +57,11 @@ pub struct GameData {
     dynamic_images: Mutex<HashMap<String, Arc<Image>>>,
     /// The abilities the host has put on the HUD, by the id it gave each.
     abilities: Mutex<HashMap<u32, Ability>>,
+    /// Active buffs and debuffs shown in effect trays, by effect id.
+    effects: Mutex<HashMap<u32, Effect>>,
+    /// Active player and target cast bars, by HUD unit id, used to keep idle
+    /// frame skipping at 60 fps while any cast bar is animating.
+    casts: Mutex<HashMap<u32, Timer>>,
     /// Running cooldowns by timer id: when each ends, and its whole length.
     timers: Mutex<HashMap<u32, Timer>>,
     /// The player's global cooldown while it runs.
@@ -69,6 +74,28 @@ pub struct GameData {
     char_sheet: Mutex<crate::panels::CharacterSheetInfo>,
     /// Items indexed by slot/item id for `as.GetsItem`.
     items: Mutex<HashMap<u32, crate::panels::ItemEntry>>,
+}
+
+/// Disk cache path for a converted `.swf`, keyed by converter version (`v1`),
+/// movie stem, raw `.gfx` byte length, and 64-bit FNV-1a hash of the raw `.gfx`.
+fn swf_cache_path(stem: &str, raw_gfx: &[u8]) -> Option<std::path::PathBuf> {
+    if std::env::var("OPENHERO_NO_SWF_CACHE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        return None;
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in raw_gfx {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(
+        base.join("openhero")
+            .join("swf-v1")
+            .join(format!("{stem}_{}_{hash:016x}.swf", raw_gfx.len())),
+    )
 }
 
 /// A running timer: when it ends, and its whole length in seconds.
@@ -135,6 +162,19 @@ pub struct Ability {
     pub has_effect_proc_visuals: bool,
 }
 
+/// One active buff or debuff as the HUD asks about it via `as.GetsEffect`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Effect {
+    /// Icon file name in `/resources/gfx/icons/`, without `.dds`.
+    pub icon: String,
+    /// Display name shown in the effect tooltip title.
+    pub name: String,
+    /// Tooltip body text for the effect.
+    pub description: String,
+    /// Remaining duration timer for the effect's sweep and text.
+    pub timer: Timer,
+}
+
 /// A picture for the HUD, in straight-alpha RGBA8.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Image {
@@ -154,6 +194,8 @@ impl GameData {
             images: Mutex::default(),
             dynamic_images: Mutex::default(),
             abilities: Mutex::default(),
+            effects: Mutex::default(),
+            casts: Mutex::default(),
             timers: Mutex::default(),
             gcd: Mutex::default(),
             missions: Mutex::default(),
@@ -169,7 +211,8 @@ impl GameData {
     }
 
     /// A movie as SWF bytes, by the name a movie or the HUD's code asks for
-    /// (`bwaui_menubar`, `bwaui_textBox.swf`, `ui_hud.gfx`). Converted once.
+    /// (`bwaui_menubar`, `bwaui_textBox.swf`, `ui_hud.gfx`). Converted once
+    /// and cached on disk keyed by raw `.gfx` length and hash.
     pub fn movie(&self, name: &str) -> Option<Arc<Vec<u8>>> {
         let stem = name
             .rsplit('/')
@@ -182,10 +225,27 @@ impl GameData {
             return found.clone();
         }
         let converted = self.read(&format!("{GFX}/{stem}.gfx")).and_then(|bytes| {
+            let cache_path = swf_cache_path(&stem, &bytes);
+            if let Some(path) = cache_path.as_ref()
+                && let Ok(cached) = std::fs::read(path)
+                && cached.len() >= 8
+                && (&cached[..3] == b"FWS" || &cached[..3] == b"CWS")
+            {
+                return Some(Arc::new(cached));
+            }
             match convert::convert(&bytes, |p| self.picture(p)) {
                 Ok((swf, report)) => {
                     if !report.missing.is_empty() {
                         eprintln!("flash hud: {stem} lacks pictures {:?}", report.missing);
+                    }
+                    if let Some(path) = cache_path.as_ref() {
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let tmp = path.with_extension("swf.tmp");
+                        if std::fs::write(&tmp, &swf).is_ok() {
+                            let _ = std::fs::rename(&tmp, path);
+                        }
                     }
                     Some(Arc::new(swf))
                 }
@@ -437,6 +497,72 @@ impl GameData {
     /// The ability the host put on the HUD under `id`.
     pub fn ability(&self, id: u32) -> Option<Ability> {
         self.abilities.lock().ok()?.get(&id).cloned()
+    }
+
+    /// Record or remove (`None`) an active effect for `as.GetsEffect`.
+    pub fn set_effect(&self, id: u32, effect: Option<Effect>) {
+        if let Ok(mut guard) = self.effects.lock() {
+            match effect {
+                Some(e) => {
+                    guard.insert(id, e);
+                }
+                None => {
+                    guard.remove(&id);
+                }
+            }
+        }
+    }
+
+    /// Look up an active effect by `id`.
+    pub fn effect(&self, id: u32) -> Option<Effect> {
+        self.effects.lock().ok()?.get(&id).cloned()
+    }
+
+    /// Record or clear (`None`) an active cast timer for a HUD unit id.
+    pub fn set_cast_timer(&self, unit_id: u32, timer: Option<Timer>) {
+        if let Ok(mut guard) = self.casts.lock() {
+            match timer {
+                Some(t) => {
+                    guard.insert(unit_id, t);
+                }
+                None => {
+                    guard.remove(&unit_id);
+                }
+            }
+        }
+    }
+
+    /// True when any cooldown, global cooldown, cast bar, or buff/debuff timer is actively counting down.
+    pub fn has_active_timers(&self) -> bool {
+        if self
+            .gcd
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.remaining() > 0.0)
+        {
+            return true;
+        }
+        if self
+            .timers
+            .lock()
+            .ok()
+            .is_some_and(|m| m.values().any(|t| t.remaining() > 0.0))
+        {
+            return true;
+        }
+        if self
+            .casts
+            .lock()
+            .ok()
+            .is_some_and(|m| m.values().any(|t| t.remaining() > 0.0))
+        {
+            return true;
+        }
+        self.effects
+            .lock()
+            .ok()
+            .is_some_and(|m| m.values().any(|e| e.timer.remaining() > 0.0))
     }
 
     /// An interface string: entry `id` of `str/gui/<table>.stb`. The GUI

@@ -33,6 +33,8 @@ enum Command {
     Item(crate::panels::ItemEntry),
     Timer(u32, Option<crate::game::Timer>),
     Gcd(Option<crate::game::Timer>),
+    Effect(u32, Option<crate::game::Effect>),
+    CastTimer(u32, Option<crate::game::Timer>),
     Mouse(crate::Mouse),
     Profile(Option<String>),
     Scale(f64),
@@ -184,6 +186,17 @@ impl HudThread {
         let _ = self.commands.send(Command::Gcd(timer));
     }
 
+    /// Record or clear (`None`) an active buff or debuff for `as.GetsEffect`.
+    pub fn set_effect(&self, id: u32, effect: Option<crate::game::Effect>) {
+        let _ = self.commands.send(Command::Effect(id, effect));
+    }
+
+    /// Record or clear (`None`) an active cast bar timer so idle frame skipping
+    /// stays at 60 fps while any unit cast bar is animating.
+    pub fn set_cast_timer(&self, unit_id: u32, timer: Option<crate::game::Timer>) {
+        let _ = self.commands.send(Command::CastTimer(unit_id, timer));
+    }
+
     /// Call one of the HUD's own game functions directly (see
     /// [`FlashHud::invoke_function`]).
     pub fn invoke_function(&self, name: &str, args: Vec<Value>) {
@@ -293,6 +306,7 @@ fn run(
 ) {
     let mut last_tick = Instant::now();
     let mut last_frame = Instant::now() - FRAME_INTERVAL;
+    let mut last_activity = Instant::now();
     let mut number = 0u64;
     let (mut tick_total, mut render_total, mut ticks, mut renders) =
         (Duration::ZERO, Duration::ZERO, 0u32, 0u32);
@@ -304,12 +318,16 @@ fn run(
     let mut queued_cmd: Option<Command> = None;
     loop {
         let mut discrete_event = false;
+        let mut any_command = false;
         let mut first = queued_cmd.take();
         loop {
             let cmd = match first.take() {
                 Some(c) => Ok(c),
                 None => commands.try_recv(),
             };
+            if cmd.is_ok() {
+                any_command = true;
+            }
             match cmd {
                 Ok(Command::Invoke(name, args)) => {
                     hud.invoke(&name, args);
@@ -347,6 +365,14 @@ fn run(
                 }
                 Ok(Command::Gcd(timer)) => {
                     hud.game().set_gcd(timer);
+                    discrete_event = true;
+                }
+                Ok(Command::Effect(id, effect)) => {
+                    hud.game().set_effect(id, effect);
+                    discrete_event = true;
+                }
+                Ok(Command::CastTimer(unit_id, timer)) => {
+                    hud.game().set_cast_timer(unit_id, timer);
                     discrete_event = true;
                 }
                 Ok(Command::Mouse(input)) => {
@@ -399,6 +425,9 @@ fn run(
                 Err(TryRecvError::Empty) => break,
             }
         }
+        if any_command {
+            last_activity = Instant::now();
+        }
 
         let now = Instant::now();
         let elapsed = now - last_tick;
@@ -436,7 +465,16 @@ fn run(
             ticks += 1;
         }
 
-        if hud.stage() == Stage::Ready && last_frame.elapsed() >= FRAME_INTERVAL {
+        let active_render = last_activity.elapsed() < Duration::from_millis(500)
+            || hud.game().has_active_timers()
+            || dialog_state.active
+            || number < 4;
+        let render_due = if active_render {
+            last_frame.elapsed() >= FRAME_INTERVAL
+        } else {
+            last_frame.elapsed() >= Duration::from_millis(250)
+        };
+        if hud.stage() == Stage::Ready && render_due {
             let started = Instant::now();
             let mut rgba = recycle
                 .lock()

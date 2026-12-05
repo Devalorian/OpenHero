@@ -30,6 +30,8 @@ pub const BRANCH_NUMBER: u64 = 0x4000_0000_308a_97a4;
 pub const BRANCH_ALTERNATE_ENDING: u64 = 0x4000_0001_c755_bdc0;
 pub const STEPS: u64 = 0x4000_0005_05a2_a6d1;
 pub const STEP_NUMBER: u64 = 0x4000_0000_308a_9b02;
+/// Journal entry string IDs for a step (`qstStepJournalEntryStringIdList`).
+pub const STEP_JOURNAL_ENTRIES: u64 = 0x4000_0034_c8b8_9fb1;
 pub const TASKS: u64 = 0x4000_0005_05a2_a6d0;
 
 /// The quest's internal name (`qstQuestDefinitionName`), the same text as
@@ -105,6 +107,8 @@ pub struct Task {
 pub struct Step {
     pub number: i64,
     pub tasks: Vec<Task>,
+    /// Journal description string IDs in `str.qst` (`qstStepJournalEntryStringIdList`).
+    pub journal_entries: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -260,9 +264,23 @@ pub fn read(fields: &Fields) -> Option<Quest> {
             number: int(get(b, BRANCH_NUMBER)).unwrap_or(0),
             alternate_ending: flag(get(b, BRANCH_ALTERNATE_ENDING)),
             steps: objects(get(b, STEPS))
-                .map(|s| Step {
-                    number: int(get(s, STEP_NUMBER)).unwrap_or(0),
-                    tasks: objects(get(s, TASKS)).map(|t| task(t)).collect(),
+                .map(|s| {
+                    let journal_entries = match get(s, STEP_JOURNAL_ENTRIES) {
+                        Some(Value::List(items)) => items
+                            .iter()
+                            .filter_map(|v| match *v {
+                                Value::Int(n) => Some(n as u64),
+                                Value::Ref(id) | Value::Ref2(id) => Some(id),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    Step {
+                        number: int(get(s, STEP_NUMBER)).unwrap_or(0),
+                        tasks: objects(get(s, TASKS)).map(|t| task(t)).collect(),
+                        journal_entries,
+                    }
                 })
                 .collect(),
         })

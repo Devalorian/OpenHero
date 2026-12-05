@@ -1098,9 +1098,15 @@ draggable, closeable secondary windows. When the HUD runs, the viewer's own
 combat panels hide; conversations, menus and the area picker stay the viewer's
 own.
 
-Open: in `main`'s Flash HUD, buff and debuff trays with remaining durations on
-the player and target frames, plus live verification of target cast bars and
-interrupt feedback. SWTOR's own vector fonts load from
+Open: in `flash-hud-complete`, buff and debuff trays (`as.GetsEffect`),
+cast interrupt and cancel outcomes (`CBT_OUTCOME_INTERUPPTED` and
+`CBT_OUTCOME_CANCELLED`), Target of Target, combat chat lines, ability
+description token formatting (`ablDescriptionTokens`), 72 unlocked quickbar
+slots with drag-and-drop swapping, Mission Log journal entries and
+track/abandon/reset actions, Character Sheet stats and starter equipment,
+real SWTOR area map textures, stretched tab-header text counter-scaling,
+an on-disk SWF conversion cache, and idle frame skipping are wired and need
+live visual verification in a window. SWTOR's own vector fonts load from
 `/resources/gfx/fonts/swtor_fonts.gfx` into Ruffle's device-font table for the
 Flash HUD, and `SWTOREuro` is encoded to TrueType in memory for Bevy's own UI
 panels. On `main`'s native Bevy HUD (`viewer_hud`), live 3D face portraits
