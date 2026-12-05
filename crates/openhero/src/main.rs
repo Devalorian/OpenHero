@@ -1798,7 +1798,9 @@ fn ability_clips_and_fx(
                 }
             }
         }
-        let step_passes = |step: usize| -> bool {
+        let weapon_lower = weapon.to_ascii_lowercase();
+        let is_dual_wield = weapon_lower.contains("dual") || weapon_lower.contains("staff");
+        let step_passes_raw = |step: usize| -> bool {
             let Some((_, conds)) = script.step_conditions.iter().find(|(s, _)| *s == step) else {
                 return true;
             };
@@ -1820,6 +1822,17 @@ fn ability_clips_and_fx(
             }
             true
         };
+        let step_passes = |step: usize| -> bool {
+            if let Some((_, conds)) = script.step_conditions.iter().find(|(s, _)| *s == step)
+                && conds.iter().any(|c| c.kind == 29)
+                && step > 1
+                && step_passes_raw(step - 1)
+            {
+                // Else(29): skip when the preceding sibling step passed.
+                return false;
+            }
+            step_passes_raw(step)
+        };
         let role_default_bone = |role: Option<fmt_swtor::gom::epp::ActorRole>| -> Option<&'static str> {
             use fmt_swtor::gom::epp::ActorRole;
             match role? {
@@ -1837,6 +1850,25 @@ fn ability_clips_and_fx(
         let mut cached_clip_len: Option<Option<f32>> = None;
         for fx in &script.effects {
             if !step_passes(fx.step) {
+                continue;
+            }
+            if !is_dual_wield
+                && matches!(
+                    fx.fx_caster_role,
+                    Some(
+                        fmt_swtor::gom::epp::ActorRole::CasterSecondaryMelee
+                            | fmt_swtor::gom::epp::ActorRole::CasterSecondaryRanged
+                    )
+                )
+                || (!is_dual_wield
+                    && matches!(
+                        fx.fx_target_role,
+                        Some(
+                            fmt_swtor::gom::epp::ActorRole::CasterSecondaryMelee
+                                | fmt_swtor::gom::epp::ActorRole::CasterSecondaryRanged
+                        )
+                    ))
+            {
                 continue;
             }
             let on_hit =
@@ -1915,10 +1947,24 @@ fn ability_clips_and_fx(
             }
             let cb_key = eff_caster_bone.map(|s| s.to_ascii_lowercase());
             let tb_key = eff_target_bone.map(|s| s.to_ascii_lowercase());
-            let trigger_delays = match fx.trigger {
+            let mut trigger_delays = match fx.trigger {
                 Some(t) if t != 0 && !on_hit => clip_trigger_times(install, &script_clips, t),
                 _ => Vec::new(),
             };
+            if trigger_delays.is_empty()
+                && let Some(t) = fx.trigger.filter(|&t| t != 0 && !on_hit)
+                && let Some(hn) = script
+                    .hit_notes
+                    .iter()
+                    .find(|h| h.note == t && step_passes(h.step))
+            {
+                let hn_delay = hn
+                    .trigger
+                    .filter(|&ht| ht != 0)
+                    .and_then(|ht| clip_trigger_times(install, &script_clips, ht).into_iter().next())
+                    .unwrap_or(0.0);
+                trigger_delays.push(hn_delay);
+            }
             if trigger_delays.is_empty() {
                 if !seen.iter().any(|(n, co, to, cb, tb, d)| {
                     n.eq_ignore_ascii_case(&resolved.name)

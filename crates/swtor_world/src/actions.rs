@@ -103,6 +103,8 @@ pub struct ScriptPlays {
     pub step_conditions: Vec<(usize, Vec<epp::StepCondition>)>,
     /// Explicit `StopFX` commands referencing a handle name.
     pub stop_effects: Vec<epp::StopFx>,
+    /// `SetHitNote` commands that fire animation/hit notes mid-script.
+    pub hit_notes: Vec<epp::HitNote>,
 }
 
 /// What each of `scripts` plays, resolved through `table`. `weapon` picks
@@ -126,6 +128,7 @@ pub fn plays(
                     effects: script.effects,
                     step_conditions: script.step_conditions,
                     stop_effects: script.stop_effects,
+                    hit_notes: script.hit_notes,
                 }
             }
             Err(e) => ScriptPlays {
@@ -135,6 +138,7 @@ pub fn plays(
                 effects: vec![],
                 step_conditions: vec![],
                 stop_effects: vec![],
+                hit_notes: vec![],
             },
         })
         .collect()

@@ -552,7 +552,10 @@ struct ActiveMover {
     target_bone: String,
     fallback_pos: Vec3,
     speed: f32,
+    tolerance: f32,
     move_speed: [f32; 3],
+    move_mode_none: [bool; 3],
+    max_drift_distance: [f32; 3],
     rotation_speed: f32,
 }
 
@@ -714,6 +717,7 @@ pub struct FxBillboard {
     drag: f32,
     attractor_pos: Vec3,
     attractor_strength: f32,
+    collide_with_attractor: bool,
     chase_target: Option<Entity>,
     death_burst: Option<DeathBurst>,
     follow: Option<Entity>,
@@ -721,6 +725,7 @@ pub struct FxBillboard {
     follow_disp: Vec3,
     base_rot: Quat,
     lie_flat: bool,
+    lock_rotation: bool,
     orientation: OrientationAxis,
     align_to_trajectory: bool,
     rot_2d: f32,
@@ -745,6 +750,8 @@ pub struct FxBillboard {
     additive: bool,
     src_one: bool,
     soft_depth: f32,
+    min_camera_dist: f32,
+    max_camera_dist: f32,
     alpha_falloff: f32,
     far_alpha_falloff: f32,
     collision_response: CollisionResponse,
@@ -758,13 +765,16 @@ pub struct FxTimedMesh {
     age: f32,
     delay: f32,
     duration: f32,
+    base_pos: Vec3,
     base_scale: Vec3,
     velocity: Vec3,
     delta_rot_3d: Vec3,
     buoyancy: f32,
     drag: f32,
+    animated_position: Option<Curve<[f32; 3]>>,
     animated_scale: Option<Curve<[f32; 3]>>,
     animated_rotation: Option<Curve<f32>>,
+    animated_full_rotation_deg: Option<Curve<[f32; 3]>>,
     base_rot: Quat,
     fade_in: Option<Curve<f32>>,
     fade_out: Option<Curve<f32>>,
@@ -803,7 +813,17 @@ pub struct FxBeam {
     width: f32,
     width_shape: Option<Curve<f32>>,
     tile_dist: f32,
+    envelope_min_radius: f32,
     envelope_max_radius: f32,
+    envelope_shape: Option<Curve<f32>>,
+    cpoint_spacing: f32,
+    cpoint_recreate_time: f32,
+    cpoint_rise_per_sec: f32,
+    cpoint_rotate_deg_per_sec: f32,
+    random_width_percent: f32,
+    uv_offset: f32,
+    envelope_width_amt: f32,
+    envelope_height_amt: f32,
     uv_scroll_rate: f32,
     material: Handle<StandardMaterial>,
     from_entity: Option<Entity>,
@@ -835,6 +855,7 @@ pub struct FxContinuousEmitter {
     texture: Handle<Image>,
     death_tex: Option<Handle<Image>>,
     quad: Handle<Mesh>,
+    emitted_total: u32,
     seq: u32,
 }
 
@@ -863,6 +884,8 @@ pub struct FxTrail {
     max_duration: f32,
     min_duration: f32,
     decay: f32,
+    add_rate: f32,
+    add_accum: f32,
     width: f32,
     secondary_width: f32,
     caster: Entity,
@@ -1128,11 +1151,16 @@ fn find_attach(
                 && let Some(&joint_entity) = skinned.joints.get(idx)
                 && let Ok(xf) = places.get(joint_entity)
             {
-                let (_, _, mut pos) = xf.to_scale_rotation_translation();
+                let (_, jrot, mut pos) = xf.to_scale_rotation_translation();
                 if (pos.y - root_pos.y).abs() < 0.15 && candidate.eq_ignore_ascii_case("bip01") {
                     pos.y += 1.05;
                 }
-                return Some((pos, Some(joint_entity), body_entity, body_rot));
+                let attach_rot = if is_weapon_bone(bone) || is_weapon_bone(candidate) {
+                    jrot
+                } else {
+                    body_rot
+                };
+                return Some((pos, Some(joint_entity), body_entity, attach_rot));
             }
         }
     }
@@ -1152,6 +1180,7 @@ fn fx_hash_f32(seed: u32, salt: u32) -> f32 {
 fn shape_offset_and_vel(
     shape: EmitterShape,
     radius: [f32; 3],
+    shell_thickness: f32,
     spray_angle: f32,
     speed: f32,
     i: u32,
@@ -1159,6 +1188,12 @@ fn shape_offset_and_vel(
 ) -> (Vec3, Vec3) {
     let angle = (i as f32 / count.max(1) as f32) * std::f32::consts::TAU;
     let h = (((i.wrapping_mul(2654435761) >> 12) & 0xfff) as f32 / 4096.0) * 2.0 - 1.0;
+    let radial_scale = if shell_thickness > 1e-3 {
+        let r_min = (1.0 - shell_thickness).clamp(0.0, 1.0);
+        r_min + (1.0 - r_min) * fx_hash_f32(i, 41)
+    } else {
+        1.0
+    };
     let (offset, dir) = match shape {
         EmitterShape::Spray => {
             let half_cone = (spray_angle * 0.5).to_radians().clamp(0.05, std::f32::consts::FRAC_PI_2);
@@ -1177,9 +1212,9 @@ fn shape_offset_and_vel(
         | EmitterShape::Capsule => {
             let d = Vec3::new(angle.cos(), 0.25 + h * 0.35, angle.sin()).normalize_or_zero();
             let off = Vec3::new(
-                angle.cos() * radius[0].max(0.08),
-                h * radius[1].max(0.12),
-                angle.sin() * radius[2].max(0.08),
+                angle.cos() * radius[0].max(0.08) * radial_scale,
+                h * radius[1].max(0.12) * radial_scale,
+                angle.sin() * radius[2].max(0.08) * radial_scale,
             );
             (off, d)
         }
@@ -1707,7 +1742,7 @@ pub fn step_fx_instances(
                 let delta = dest - tf.translation;
                 let dist = delta.length();
                 let step = m.speed * dt;
-                if dist <= step.max(0.15) {
+                if dist <= step.max(m.tolerance.max(0.15)) {
                     tf.translation = dest;
                     arrived_rot = tf.rotation;
                     done = true;
@@ -1719,24 +1754,42 @@ pub fn step_fx_instances(
                         let sx = if m.move_speed[0] > 1e-3 { m.move_speed[0] } else { m.speed } * dt;
                         let sy = if m.move_speed[1] > 1e-3 { m.move_speed[1] } else { m.speed } * dt;
                         let sz = if m.move_speed[2] > 1e-3 { m.move_speed[2] } else { m.speed } * dt;
-                        tf.translation.x += delta.x.clamp(-sx, sx);
-                        tf.translation.y += delta.y.clamp(-sy, sy);
-                        tf.translation.z += delta.z.clamp(-sz, sz);
+                        if !m.move_mode_none[0] {
+                            tf.translation.x += delta.x.clamp(-sx, sx);
+                        }
+                        if !m.move_mode_none[1] {
+                            tf.translation.y += delta.y.clamp(-sy, sy);
+                        }
+                        if !m.move_mode_none[2] {
+                            tf.translation.z += delta.z.clamp(-sz, sz);
+                        }
                     } else {
                         let dir = delta / dist;
-                        tf.translation += dir * step;
+                        if !m.move_mode_none[0] {
+                            tf.translation.x += dir.x * step;
+                        }
+                        if !m.move_mode_none[1] {
+                            tf.translation.y += dir.y * step;
+                        }
+                        if !m.move_mode_none[2] {
+                            tf.translation.z += dir.z * step;
+                        }
+                    }
+                    for axis in 0..3 {
+                        let lim = m.max_drift_distance[axis];
+                        if lim > 1e-3 {
+                            let d = tf.translation[axis] - dest[axis];
+                            if d.abs() > lim {
+                                tf.translation[axis] = dest[axis] + d.clamp(-lim, lim);
+                            }
+                        }
                     }
                     let dir = delta / dist;
                     let target_rot = Transform::from_translation(tf.translation)
                         .looking_to(-dir, Vec3::Y)
                         .rotation;
                     if m.rotation_speed > 1e-3 {
-                        let rad_speed = if m.rotation_speed > 10.0 {
-                            m.rotation_speed.to_radians()
-                        } else {
-                            m.rotation_speed
-                        };
-                        let max_angle = (rad_speed * dt).clamp(0.0, std::f32::consts::PI);
+                        let max_angle = (m.rotation_speed * dt).clamp(0.0, std::f32::consts::PI);
                         let angle = tf.rotation.angle_between(target_rot);
                         let frac = if angle > 1e-4 { (max_angle / angle).min(1.0) } else { 1.0 };
                         tf.rotation = tf.rotation.slerp(target_rot, frac);
@@ -1805,16 +1858,37 @@ pub fn step_fx_instances(
                 at.tr.forward_curve
             };
             let u = eval_transform_curve(raw_u, curve);
+            let eval3 = |axes: Option<[TransformCurve; 3]>| -> [f32; 3] {
+                if let Some(c3) = axes {
+                    [
+                        eval_transform_curve(raw_u, c3[0]),
+                        eval_transform_curve(raw_u, c3[1]),
+                        eval_transform_curve(raw_u, c3[2]),
+                    ]
+                } else {
+                    [u, u, u]
+                }
+            };
+            let upos = eval3(if is_rev_cycle { at.tr.rev_pos_curves.or(at.tr.pos_curves) } else { at.tr.pos_curves });
+            let urot = eval3(if is_rev_cycle { at.tr.rev_rot_curves.or(at.tr.rot_curves) } else { at.tr.rot_curves });
+            let uscl = eval3(if is_rev_cycle { at.tr.rev_scale_curves.or(at.tr.scale_curves) } else { at.tr.scale_curves });
             let non_zero = |v: [f32; 3]| v[0].abs() > 1e-4 || v[1].abs() > 1e-4 || v[2].abs() > 1e-4;
             if !at.tr.ignore_position {
                 if at.tr.use_offset_position {
                     if non_zero(at.tr.offset_position) {
-                        let off = Vec3::from_array(at.tr.offset_position);
-                        tf.translation = at.base_pos + off * u;
+                        let off = Vec3::new(
+                            at.tr.offset_position[0] * upos[0],
+                            at.tr.offset_position[1] * upos[1],
+                            at.tr.offset_position[2] * upos[2],
+                        );
+                        tf.translation = at.base_pos + off;
                     }
                 } else if non_zero(at.tr.start_position) || non_zero(at.tr.target_position) {
-                    let p = Vec3::from_array(at.tr.start_position)
-                        .lerp(Vec3::from_array(at.tr.target_position), u);
+                    let p = Vec3::new(
+                        at.tr.start_position[0] + (at.tr.target_position[0] - at.tr.start_position[0]) * upos[0],
+                        at.tr.start_position[1] + (at.tr.target_position[1] - at.tr.start_position[1]) * upos[1],
+                        at.tr.start_position[2] + (at.tr.target_position[2] - at.tr.start_position[2]) * upos[2],
+                    );
                     tf.translation = at.base_pos + p;
                 }
             }
@@ -1822,20 +1896,20 @@ pub fn step_fx_instances(
                 if at.tr.use_offset_rotation {
                     if non_zero(at.tr.offset_rotation) {
                         let r = [
-                            at.tr.offset_rotation[0] * u,
-                            at.tr.offset_rotation[1] * u,
-                            at.tr.offset_rotation[2] * u,
+                            at.tr.offset_rotation[0] * urot[0],
+                            at.tr.offset_rotation[1] * urot[1],
+                            at.tr.offset_rotation[2] * urot[2],
                         ];
                         tf.rotation = at.base_rot * rot_deg_yxz(r);
                     }
                 } else if non_zero(at.tr.start_rotation) || non_zero(at.tr.target_rotation) {
                     let r = [
                         at.tr.start_rotation[0]
-                            + (at.tr.target_rotation[0] - at.tr.start_rotation[0]) * u,
+                            + (at.tr.target_rotation[0] - at.tr.start_rotation[0]) * urot[0],
                         at.tr.start_rotation[1]
-                            + (at.tr.target_rotation[1] - at.tr.start_rotation[1]) * u,
+                            + (at.tr.target_rotation[1] - at.tr.start_rotation[1]) * urot[1],
                         at.tr.start_rotation[2]
-                            + (at.tr.target_rotation[2] - at.tr.start_rotation[2]) * u,
+                            + (at.tr.target_rotation[2] - at.tr.start_rotation[2]) * urot[2],
                     ];
                     tf.rotation = at.base_rot * rot_deg_yxz(r);
                 }
@@ -1843,12 +1917,19 @@ pub fn step_fx_instances(
             if !at.tr.ignore_scale {
                 if at.tr.use_offset_scale {
                     if non_zero(at.tr.offset_scale) {
-                        let s = Vec3::from_array(at.tr.offset_scale) * u;
+                        let s = Vec3::new(
+                            at.tr.offset_scale[0] * uscl[0],
+                            at.tr.offset_scale[1] * uscl[1],
+                            at.tr.offset_scale[2] * uscl[2],
+                        );
                         tf.scale = (at.base_scale + s).max(Vec3::splat(0.01));
                     }
                 } else if non_zero(at.tr.start_scale) || non_zero(at.tr.target_scale) {
-                    let s = Vec3::from_array(at.tr.start_scale)
-                        .lerp(Vec3::from_array(at.tr.target_scale), u);
+                    let s = Vec3::new(
+                        at.tr.start_scale[0] + (at.tr.target_scale[0] - at.tr.start_scale[0]) * uscl[0],
+                        at.tr.start_scale[1] + (at.tr.target_scale[1] - at.tr.start_scale[1]) * uscl[1],
+                        at.tr.start_scale[2] + (at.tr.target_scale[2] - at.tr.start_scale[2]) * uscl[2],
+                    );
                     tf.scale = (at.base_scale * s).max(Vec3::splat(0.01));
                 }
             }
@@ -1937,11 +2018,17 @@ pub fn step_fx_instances(
                     }
                 }
             }
+            let is_fader_rev = af.fader.reverse && cycle_idx % 2 == 1;
             let mut raw_u = if finished { 1.0 } else { cycles_done.fract() };
-            if af.fader.reverse && cycle_idx % 2 == 1 {
+            if is_fader_rev {
                 raw_u = 1.0 - raw_u;
             }
-            let u = eval_transform_curve(raw_u, af.fader.curve);
+            let fcurve = if is_fader_rev {
+                af.fader.reverse_curve.unwrap_or(af.fader.curve)
+            } else {
+                af.fader.curve
+            };
+            let u = eval_transform_curve(raw_u, fcurve);
             let alpha = (af.fader.start + (af.fader.target - af.fader.start) * u).clamp(0.0, 1.0);
             if let Some(mut mat) = materials.get_mut(&af.material) {
                 mat.base_color.set_alpha(alpha);
@@ -2836,7 +2923,10 @@ fn spawn_dummy_node(
             target_bone,
             fallback_pos,
             speed: d.speed,
+            tolerance: d.tolerance,
             move_speed: d.move_speed,
+            move_mode_none: d.move_mode_none,
+            max_drift_distance: d.max_drift_distance,
             rotation_speed: d.rotation_speed,
         });
     }
@@ -3044,11 +3134,19 @@ fn spawn_model_node(
         );
     }
     let dur = m.duration.max(0.05);
+    let to_interp = |tc: TransformCurve| match tc {
+        TransformCurve::Smooth | TransformCurve::Twist => fmt_swtor::fxspec::Interp::Smooth,
+        TransformCurve::EaseIn | TransformCurve::Square => fmt_swtor::fxspec::Interp::EaseIn,
+        TransformCurve::EaseOut | TransformCurve::InvSquare => fmt_swtor::fxspec::Interp::EaseOut,
+        TransformCurve::Hold => fmt_swtor::fxspec::Interp::Hold,
+        TransformCurve::Linear => fmt_swtor::fxspec::Interp::Linear,
+    };
     let model_fade_in = (m.fade_in > 0.005).then(|| {
         let t_in = (m.fade_in / dur).clamp(0.01, 1.0);
+        let interp = to_interp(m.fade_in_curve);
         Curve {
             keys: vec![
-                fmt_swtor::fxspec::Keyframe { t: 0.0, value: 0.0, interp: fmt_swtor::fxspec::Interp::Linear },
+                fmt_swtor::fxspec::Keyframe { t: 0.0, value: 0.0, interp },
                 fmt_swtor::fxspec::Keyframe { t: t_in, value: 1.0, interp: fmt_swtor::fxspec::Interp::Linear },
                 fmt_swtor::fxspec::Keyframe { t: 1.0, value: 1.0, interp: fmt_swtor::fxspec::Interp::Linear },
             ],
@@ -3058,10 +3156,11 @@ fn spawn_model_node(
     });
     let model_fade_out = (m.fade_out > 0.005).then(|| {
         let t_out = (1.0 - m.fade_out / dur).clamp(0.0, 0.99);
+        let interp = to_interp(m.fade_out_curve);
         Curve {
             keys: vec![
                 fmt_swtor::fxspec::Keyframe { t: 0.0, value: 1.0, interp: fmt_swtor::fxspec::Interp::Linear },
-                fmt_swtor::fxspec::Keyframe { t: t_out, value: 1.0, interp: fmt_swtor::fxspec::Interp::Linear },
+                fmt_swtor::fxspec::Keyframe { t: t_out, value: 1.0, interp },
                 fmt_swtor::fxspec::Keyframe { t: 1.0, value: 0.0, interp: fmt_swtor::fxspec::Interp::Linear },
             ],
             loop_mode: fmt_swtor::fxspec::CurveLoopMode::Once,
@@ -3086,6 +3185,7 @@ fn spawn_model_node(
             let (spread, vel) = shape_offset_and_vel(
                 EmitterShape::Ellipsoid,
                 m.emitter_radius,
+                0.0,
                 45.0,
                 m.initial_speed,
                 burst_idx,
@@ -3105,13 +3205,16 @@ fn spawn_model_node(
                     age: 0.0,
                     delay: 0.0,
                     duration: m.duration,
+                    base_pos: piece_tf.translation,
                     base_scale: Vec3::from_array(m.scale),
                     velocity: piece_vel,
                     delta_rot_3d: Vec3::from_array(m.delta_rot_3d),
                     buoyancy: m.buoyancy,
                     drag: m.drag,
+                    animated_position: None,
                     animated_scale: None,
                     animated_rotation: None,
+                    animated_full_rotation_deg: None,
                     base_rot: piece_tf.rotation,
                     fade_in: model_fade_in.clone(),
                     fade_out: model_fade_out.clone(),
@@ -3154,13 +3257,16 @@ fn spawn_model_node(
                     age: 0.0,
                     delay: 0.0,
                     duration: m.duration,
+                    base_pos: Vec3::ZERO,
                     base_scale: Vec3::ONE,
                     velocity: Vec3::ZERO,
                     delta_rot_3d: Vec3::ZERO,
                     buoyancy: 0.0,
                     drag: 0.0,
+                    animated_position: None,
                     animated_scale: None,
                     animated_rotation: None,
+                    animated_full_rotation_deg: None,
                     base_rot: Quat::IDENTITY,
                     fade_in: model_fade_in.clone(),
                     fade_out: model_fade_out.clone(),
@@ -3297,6 +3403,8 @@ fn spawn_emitter_node(
                     max_duration: 1.2,
                     min_duration: 0.25,
                     decay: e.trail_decay,
+                    add_rate: e.trail_add_rate,
+                    add_accum: 0.0,
                     width: e.trail_width,
                     secondary_width: if e.do_secondary_trail && !is_blade {
                         e.secondary_trail_width
@@ -3485,6 +3593,7 @@ fn spawn_emitter_node(
         let (spread, shape_vel) = shape_offset_and_vel(
             e.shape,
             e.emitter_radius,
+            e.shell_thickness,
             e.spray_angle,
             p_speed,
             i,
@@ -3540,6 +3649,7 @@ fn spawn_emitter_node(
                 drag: e.drag,
                 attractor_pos,
                 attractor_strength: e.attractor_strength,
+                collide_with_attractor: e.collide_with_attractor,
                 chase_target,
                 death_burst: death_tex.as_ref().map(|dt| DeathBurst {
                     texture: dt.clone(),
@@ -3554,6 +3664,7 @@ fn spawn_emitter_node(
                 follow_disp: Vec3::ZERO,
                 base_rot,
                 lie_flat: e.lie_flat,
+                lock_rotation: e.lock_rotation,
                 orientation: e.orientation,
                 align_to_trajectory: e.align_to_trajectory,
                 rot_2d: p_rot,
@@ -3578,6 +3689,8 @@ fn spawn_emitter_node(
                 additive: e.additive,
                 src_one: e.src_one,
                 soft_depth: e.soft_particle_depth,
+                min_camera_dist: e.min_camera_dist,
+                max_camera_dist: e.max_camera_dist,
                 alpha_falloff: e.alpha_falloff,
                 far_alpha_falloff: e.far_alpha_falloff,
                 collision_response: e.collision_response,
@@ -3639,6 +3752,7 @@ fn spawn_emitter_node(
                 texture: tex,
                 death_tex,
                 quad: quad.clone(),
+                emitted_total: count,
                 seq: count,
             })
             .id();
@@ -3913,7 +4027,11 @@ fn spawn_projector_node(
         } else {
             AlphaMode::Blend
         },
-        cull_mode: None,
+        cull_mode: if p.project_two_sided {
+            None
+        } else {
+            Some(bevy::render::render_resource::Face::Back)
+        },
         ..default()
     });
     let ground_y = inst
@@ -3953,13 +4071,16 @@ fn spawn_projector_node(
                 age: 0.0,
                 delay: 0.0,
                 duration: p.duration,
+                base_pos,
                 base_scale,
                 velocity: Vec3::ZERO,
                 delta_rot_3d: Vec3::ZERO,
                 buoyancy: 0.0,
                 drag: 0.0,
+                animated_position: p.animated_position.clone(),
                 animated_scale: p.animated_scale.clone(),
                 animated_rotation: p.animated_rotation.clone(),
+                animated_full_rotation_deg: p.animated_full_rotation_deg.clone(),
                 base_rot,
                 fade_in: p.fade_in.clone(),
                 fade_out: p.fade_out.clone(),
@@ -3997,13 +4118,16 @@ fn spawn_projector_node(
                     age: 0.0,
                     delay: 0.0,
                     duration: p.duration,
+                    base_pos: vert_pos,
                     base_scale,
                     velocity: Vec3::ZERO,
                     delta_rot_3d: Vec3::ZERO,
                     buoyancy: 0.0,
                     drag: 0.0,
+                    animated_position: p.animated_position.clone(),
                     animated_scale: p.animated_scale.clone(),
                     animated_rotation: p.animated_rotation.clone(),
+                    animated_full_rotation_deg: p.animated_full_rotation_deg.clone(),
                     base_rot: vert_rot,
                     fade_in: p.fade_in.clone(),
                     fade_out: p.fade_out.clone(),
@@ -4063,16 +4187,25 @@ fn spawn_projector_node(
                     age: 0.0,
                     delay: 0.0,
                     duration: p.duration,
+                    base_pos: base_pos + Vec3::Y * 0.006,
                     base_scale,
                     velocity: Vec3::ZERO,
                     delta_rot_3d: Vec3::ZERO,
                     buoyancy: 0.0,
                     drag: 0.0,
+                    animated_position: l1
+                        .animated_position
+                        .clone()
+                        .or_else(|| p.animated_position.clone()),
                     animated_scale: l1.animated_scale.clone().or_else(|| p.animated_scale.clone()),
                     animated_rotation: l1
                         .animated_rotation
                         .clone()
                         .or_else(|| p.animated_rotation.clone()),
+                    animated_full_rotation_deg: l1
+                        .animated_full_rotation_deg
+                        .clone()
+                        .or_else(|| p.animated_full_rotation_deg.clone()),
                     base_rot,
                     fade_in: p.fade_in.clone(),
                     fade_out: p.fade_out.clone(),
@@ -4199,31 +4332,49 @@ fn spawn_light_node(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_lightning_mesh(
     from: Vec3,
     to: Vec3,
     width: f32,
     width_shape: Option<&Curve<f32>>,
     tile_dist: f32,
+    envelope_min_radius: f32,
     envelope_max_radius: f32,
+    envelope_shape: Option<&Curve<f32>>,
+    envelope_width_amt: f32,
+    envelope_height_amt: f32,
+    cpoint_spacing: f32,
+    rise_offset: f32,
+    rotate_angle: f32,
+    random_width_percent: f32,
     seed: u32,
 ) -> Mesh {
-    let segs: usize = 8;
     let span = to - from;
     let len = span.length().max(0.05);
+    let segs: usize = if cpoint_spacing > 0.1 {
+        ((len / cpoint_spacing).round() as usize).clamp(6, 20)
+    } else {
+        8
+    };
     let dir = span / len;
-    let side = if dir.y.abs() < 0.9 {
+    let base_side = if dir.y.abs() < 0.9 {
         dir.cross(Vec3::Y).normalize_or_zero()
     } else {
         dir.cross(Vec3::X).normalize_or_zero()
     };
-    let up = side.cross(dir).normalize_or_zero();
-    let jitter_amp = if envelope_max_radius > 0.01 {
+    let base_up = base_side.cross(dir).normalize_or_zero();
+    let (sr, cr) = rotate_angle.sin_cos();
+    let side = base_side * cr + base_up * sr;
+    let up = -base_side * sr + base_up * cr;
+    let base_jitter = if envelope_max_radius > 0.01 {
         (envelope_max_radius * 0.25).clamp(0.02, 0.45)
     } else {
         (len * 0.05).clamp(0.04, 0.28)
     };
-    let base_half_w = width.clamp(0.02, 0.40);
+    let min_jitter = (envelope_min_radius * 0.25).clamp(0.0, base_jitter);
+    let rand_w = 1.0 + (fx_hash_f32(seed, 31) * 2.0 - 1.0) * random_width_percent;
+    let base_half_w = (width * rand_w).clamp(0.02, 0.40);
     let v_tiles = if tile_dist > 0.01 {
         (len / (tile_dist * 10.0)).clamp(1.0, 8.0)
     } else {
@@ -4235,9 +4386,14 @@ fn build_lightning_mesh(
         let u = i as f32 / segs as f32;
         let mut p = from.lerp(to, u);
         if i > 0 && i < segs {
+            let env_mult = envelope_shape
+                .map(|c| c.sample(u).clamp(0.0, 2.0))
+                .unwrap_or_else(|| (u * std::f32::consts::PI).sin());
+            let jitter_amp = (min_jitter + (base_jitter - min_jitter) * env_mult).clamp(0.0, 0.6);
             let h1 = ((seed.wrapping_mul(2654435761) ^ (i as u32 * 374761393)) as f32 / u32::MAX as f32) * 2.0 - 1.0;
             let h2 = ((seed.wrapping_mul(2246822519) ^ (i as u32 * 668265263)) as f32 / u32::MAX as f32) * 2.0 - 1.0;
-            p += side * (h1 * jitter_amp) + up * (h2 * jitter_amp);
+            p += side * (h1 * jitter_amp * envelope_width_amt)
+                + up * (h2 * jitter_amp * envelope_height_amt + rise_offset * env_mult);
         }
         pts.push(p);
     }
@@ -4420,8 +4576,15 @@ fn spawn_lightning_node(
     };
     let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let width = (zap.width * 3.0).clamp(0.06, 0.35);
+    if !zap.name.is_empty()
+        && let Some(prev_ent) = inst.nodes.remove(&zap.name.to_ascii_lowercase())
+    {
+        commands.entity(prev_ent).try_despawn();
+    }
     let beam_duration = if let Some((chan_dur, chan_int)) = inst.channel {
-        if inst.on_hit {
+        if zap.when_to_start == FxTrigger::OnFxTick {
+            (chan_int + 0.08).clamp(0.2, 1.5)
+        } else if inst.on_hit {
             (chan_int + 0.1).max(zap.duration)
         } else if inst.spec.master_timeout <= 0.0 {
             chan_dur
@@ -4431,13 +4594,26 @@ fn spawn_lightning_node(
     } else {
         zap.duration.max(0.25)
     };
+    let uv_offset = if zap.random_initial_uv {
+        fx_hash_f32(seed, 37)
+    } else {
+        0.0
+    };
     let beam_mesh = meshes.add(build_lightning_mesh(
         from,
         to,
         width,
         zap.width_shape.as_ref(),
         zap.tile_dist,
+        zap.envelope_min_radius,
         zap.envelope_max_radius,
+        zap.envelope_shape.as_ref(),
+        zap.envelope_width_amt,
+        zap.envelope_height_amt,
+        zap.cpoint_spacing,
+        0.0,
+        0.0,
+        zap.random_width_percent,
         seed,
     ));
     let beam_ent = commands
@@ -4458,7 +4634,17 @@ fn spawn_lightning_node(
                 width,
                 width_shape: zap.width_shape.clone(),
                 tile_dist: zap.tile_dist,
+                envelope_min_radius: zap.envelope_min_radius,
                 envelope_max_radius: zap.envelope_max_radius,
+                envelope_shape: zap.envelope_shape.clone(),
+                cpoint_spacing: zap.cpoint_spacing,
+                cpoint_recreate_time: zap.cpoint_recreate_time,
+                cpoint_rise_per_sec: zap.cpoint_rise_per_sec,
+                cpoint_rotate_deg_per_sec: zap.cpoint_rotate_deg_per_sec,
+                random_width_percent: zap.random_width_percent,
+                uv_offset,
+                envelope_width_amt: zap.envelope_width_amt,
+                envelope_height_amt: zap.envelope_height_amt,
                 uv_scroll_rate: zap.uv_scroll_rate,
                 material: mat.clone(),
                 from_entity,
@@ -4506,7 +4692,15 @@ fn spawn_lightning_node(
                 width,
                 zap.width_shape.as_ref(),
                 zap.tile_dist,
+                zap.envelope_min_radius,
                 zap.envelope_max_radius,
+                zap.envelope_shape.as_ref(),
+                zap.envelope_width_amt,
+                zap.envelope_height_amt,
+                zap.cpoint_spacing,
+                0.0,
+                0.0,
+                zap.random_width_percent,
                 hop_seed,
             ));
             let hop_ent = commands
@@ -4526,7 +4720,17 @@ fn spawn_lightning_node(
                         width,
                         width_shape: zap.width_shape.clone(),
                         tile_dist: zap.tile_dist,
+                        envelope_min_radius: zap.envelope_min_radius,
                         envelope_max_radius: zap.envelope_max_radius,
+                        envelope_shape: zap.envelope_shape.clone(),
+                        cpoint_spacing: zap.cpoint_spacing,
+                        cpoint_recreate_time: zap.cpoint_recreate_time,
+                        cpoint_rise_per_sec: zap.cpoint_rise_per_sec,
+                        cpoint_rotate_deg_per_sec: zap.cpoint_rotate_deg_per_sec,
+                        random_width_percent: zap.random_width_percent,
+                        uv_offset,
+                        envelope_width_amt: zap.envelope_width_amt,
+                        envelope_height_amt: zap.envelope_height_amt,
                         uv_scroll_rate: zap.uv_scroll_rate,
                         material: mat.clone(),
                         from_entity: prev_ent,
@@ -4612,6 +4816,7 @@ pub fn step_fx(
                         drag: 0.0,
                         attractor_pos: Vec3::ZERO,
                         attractor_strength: 0.0,
+                        collide_with_attractor: false,
                         chase_target: None,
                         death_burst: None,
                         follow: None,
@@ -4619,6 +4824,7 @@ pub fn step_fx(
                         follow_disp: Vec3::ZERO,
                         base_rot: Quat::IDENTITY,
                         lie_flat: false,
+                        lock_rotation: false,
                         orientation: OrientationAxis::Xyz,
                         align_to_trajectory: false,
                         rot_2d: 0.0,
@@ -4673,6 +4879,8 @@ pub fn step_fx(
                         additive: db.additive,
                         src_one: false,
                         soft_depth: 0.0,
+                        min_camera_dist: 0.0,
+                        max_camera_dist: 0.0,
                         alpha_falloff: 0.0,
                         far_alpha_falloff: 0.0,
                         collision_response: CollisionResponse::None,
@@ -4693,8 +4901,13 @@ pub fn step_fx(
             b.velocity *= (1.0 - drag * dt).max(0.0);
         }
         if strength.abs() > 1e-3 {
-            let to_att = (att_pos - tf.translation).normalize_or_zero();
-            b.velocity += to_att * strength * dt;
+            let delta_att = att_pos - tf.translation;
+            if b.collide_with_attractor && delta_att.length_squared() < 0.04 {
+                b.age = b.delay + b.lifespan;
+            } else {
+                let to_att = delta_att.normalize_or_zero();
+                b.velocity += to_att * strength * dt;
+            }
         }
         if let Some(chase) = b.chase_target
             && let Ok(cxf) = places.get(chase)
@@ -4739,7 +4952,9 @@ pub fn step_fx(
                 }
             }
         }
-        if b.lie_flat {
+        if b.lock_rotation {
+            tf.rotation = b.base_rot;
+        } else if b.lie_flat {
             tf.rotation = b.base_rot
                 * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
                 * Quat::from_rotation_z(b.rot_2d + b.delta_rot_2d * elapsed);
@@ -4801,12 +5016,25 @@ pub fn step_fx(
                 if b.soft_depth > 0.0 {
                     soft_fade *= (cam_dist / (b.soft_depth * 2.0)).clamp(0.0, 1.0);
                 }
-                if b.alpha_falloff > 0.01 {
-                    soft_fade *= (cam_dist / b.alpha_falloff).clamp(0.0, 1.0);
+                if b.min_camera_dist > 0.01 && cam_dist < b.min_camera_dist {
+                    soft_fade = 0.0;
+                } else if b.alpha_falloff > 0.01 {
+                    let near_start = b.min_camera_dist;
+                    let near_span = b.alpha_falloff.min(2.5);
+                    if cam_dist < near_start + near_span {
+                        soft_fade *= ((cam_dist - near_start) / near_span).clamp(0.0, 1.0);
+                    }
                 }
-                if b.far_alpha_falloff > 0.01 && cam_dist > b.far_alpha_falloff {
-                    let excess = (cam_dist - b.far_alpha_falloff) / b.far_alpha_falloff.max(1.0);
-                    soft_fade *= (1.0 - excess).clamp(0.0, 1.0);
+                if b.max_camera_dist > 1.0 {
+                    if cam_dist >= b.max_camera_dist {
+                        soft_fade = 0.0;
+                    } else if b.far_alpha_falloff > 0.01 {
+                        let fade_start = (b.max_camera_dist - b.far_alpha_falloff).max(0.0);
+                        if cam_dist > fade_start {
+                            soft_fade *= ((b.max_camera_dist - cam_dist) / b.far_alpha_falloff)
+                                .clamp(0.0, 1.0);
+                        }
+                    }
                 }
             }
             let r = c[0] * b.tint[0] * b.bloom_boost;
@@ -4871,11 +5099,18 @@ pub fn step_fx(
             let dr = tm.delta_rot_3d * dt;
             tf.rotation *= Quat::from_euler(EulerRot::YXZ, dr.y, dr.x, dr.z);
         }
+        if let Some(anim_p) = &tm.animated_position {
+            let pv = anim_p.sample_at(elapsed, tm.duration);
+            tf.translation = tm.base_pos + tm.base_rot * Vec3::from_array(pv);
+        }
         if let Some(anim_s) = &tm.animated_scale {
             let sv = anim_s.sample_at(elapsed, tm.duration);
             tf.scale = tm.base_scale * Vec3::new(sv[0], sv[1], sv[2]);
         }
-        if let Some(anim_r) = &tm.animated_rotation {
+        if let Some(anim_fr) = &tm.animated_full_rotation_deg {
+            let deg = anim_fr.sample_at(elapsed, tm.duration);
+            tf.rotation = tm.base_rot * rot_deg_yxz(deg);
+        } else if let Some(anim_r) = &tm.animated_rotation {
             let angle = anim_r.sample_at(elapsed, tm.duration);
             tf.rotation = tm.base_rot * Quat::from_rotation_z(angle);
         }
@@ -4950,16 +5185,16 @@ pub fn step_fx(
             commands.entity(entity).try_despawn();
             continue;
         }
-        if beam.uv_scroll_rate.abs() > 1e-4
+        if (beam.uv_scroll_rate.abs() > 1e-4 || beam.uv_offset.abs() > 1e-4)
             && let Some(mut mat) = materials.get_mut(&beam.material)
         {
             mat.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(
                 0.0,
-                beam.uv_scroll_rate * beam.age,
+                beam.uv_offset + beam.uv_scroll_rate * beam.age,
             ));
         }
         beam.jolt_timer += dt;
-        if beam.jolt_timer >= 0.045 {
+        if beam.jolt_timer >= beam.cpoint_recreate_time {
             beam.jolt_timer = 0.0;
             beam.seed = beam.seed.wrapping_add(1);
             let from = beam
@@ -4979,7 +5214,15 @@ pub fn step_fx(
                     beam.width,
                     beam.width_shape.as_ref(),
                     beam.tile_dist,
+                    beam.envelope_min_radius,
                     beam.envelope_max_radius,
+                    beam.envelope_shape.as_ref(),
+                    beam.envelope_width_amt,
+                    beam.envelope_height_amt,
+                    beam.cpoint_spacing,
+                    (beam.cpoint_rise_per_sec * beam.age).clamp(-1.5, 1.5),
+                    (beam.cpoint_rotate_deg_per_sec * beam.age).to_radians(),
+                    beam.random_width_percent,
                     beam.seed,
                 );
             }
@@ -5010,15 +5253,26 @@ pub fn step_fx(
         } else {
             (ce.base_pos, ce.body_rot)
         };
+        if ce.emitter.max_active_emissions > 0
+            && ce.emitted_total >= ce.emitter.max_active_emissions
+        {
+            commands.entity(entity).try_despawn();
+            continue;
+        }
         let burst_seed = ce.seq.wrapping_mul(1664525).wrapping_add(1013904223);
-        let burst = (ce
+        let mut burst = (ce
             .emitter
             .count_range
             .sample(fx_hash_f32(burst_seed, 0))
             .round() as u32)
             .clamp(1, 8);
+        if ce.emitter.max_active_emissions > 0 {
+            let rem = ce.emitter.max_active_emissions.saturating_sub(ce.emitted_total);
+            burst = burst.min(rem);
+        }
         let start_seq = ce.seq;
         ce.seq = ce.seq.wrapping_add(burst);
+        ce.emitted_total = ce.emitted_total.saturating_add(burst);
         let e = &ce.emitter;
         let ce_depth_bias = ((if e.soft_particle_depth > 0.0 { 0.02 } else { 0.0 })
             + ((e.depth_bias - 1.0).max(0.0) * 0.005)
@@ -5081,6 +5335,7 @@ pub fn step_fx(
             let (spread, shape_vel) = shape_offset_and_vel(
                 e.shape,
                 e.emitter_radius,
+                e.shell_thickness,
                 e.spray_angle,
                 p_speed,
                 idx % 12,
@@ -5135,6 +5390,7 @@ pub fn step_fx(
                     drag: e.drag,
                     attractor_pos: origin + ce.offset_vec + live_rot * Vec3::from_array(e.attractor_position),
                     attractor_strength: e.attractor_strength,
+                    collide_with_attractor: e.collide_with_attractor,
                     chase_target: ce.chase_target,
                     death_burst: ce.death_tex.as_ref().map(|dt| DeathBurst {
                         texture: dt.clone(),
@@ -5149,6 +5405,7 @@ pub fn step_fx(
                     follow_disp: Vec3::ZERO,
                     base_rot,
                     lie_flat: e.lie_flat,
+                    lock_rotation: e.lock_rotation,
                     orientation: e.orientation,
                     align_to_trajectory: e.align_to_trajectory,
                     rot_2d: p_rot,
@@ -5173,6 +5430,8 @@ pub fn step_fx(
                     additive: e.additive,
                     src_one: e.src_one,
                     soft_depth: e.soft_particle_depth,
+                    min_camera_dist: e.min_camera_dist,
+                    max_camera_dist: e.max_camera_dist,
                     alpha_falloff: e.alpha_falloff,
                     far_alpha_falloff: e.far_alpha_falloff,
                     collision_response: e.collision_response,
@@ -5225,9 +5484,15 @@ pub fn step_fx(
                 && driven
                     .get(trail.caster)
                     .is_ok_and(|d| d.driver.swinging()));
+        trail.add_accum += dt;
+        let sample_due = trail.add_rate <= 1e-4 || trail.add_accum >= trail.add_rate;
         if swinging
+            && sample_due
             && let Ok(xf) = places.get(trail.follow)
         {
+            if trail.add_rate > 1e-4 {
+                trail.add_accum = 0.0;
+            }
             let (base, tip) = if trail.is_blade {
                 let c = xf.translation();
                 let half = (trail.width * 0.5).clamp(0.32, 0.52);
