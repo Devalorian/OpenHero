@@ -1,0 +1,302 @@
+//! An area's maps as the minimap uses them: its map pages, each page's
+//! texture and where it lies in the world, and the trigger volumes that say
+//! which page the player is on. No window: the viewer draws from this, and a
+//! test or a tool can ask it the same questions.
+//!
+//! Established from the game's files (the Jedi Knight's ship is the check):
+//!
+//! - **Pages** are the list `mapDataContainerMapDataList` in the game object
+//!   `world.areas.<area id>.mapdata`. Each page names itself (`mapName`) and
+//!   gives `mapPageMinCoord` / `mapPageMaxCoord`, in game units (10 m).
+//! - **Textures** are `/resources/world/areas/<area id>/<mapName>_r.dds`. A
+//!   texture covers its page's min to max coordinates: u follows +x and v
+//!   follows +z (the area's own axes). Drawing the ship's floors over both of
+//!   its deck maps lines them up to within a metre.
+//! - **Triggers** decide the page. A room places `\engine\trigger.trg`
+//!   instances whose instance name is a page's `mapName`. Each is a box: its
+//!   full width, depth and height (game units) are the room properties
+//!   `0xd9ddf326` (x), `0x1b205d23` (z) and `0x16b4f247` (y), centred on the
+//!   instance's position and turned by its rotation. The ship's two decks
+//!   overlap in height, so only the boxes tell them apart.
+
+use fmt_swtor::area::{Prop, read_area, read_room};
+use fmt_swtor::gom::known::WorldAreaMeta;
+use fmt_swtor::math::{Quat, V3};
+
+use crate::spawners::{GR2_TO_METRES, placement_turn};
+
+/// A room property: the instance's name.
+const INSTANCE_NAME: u32 = 0x3980_1eba;
+/// Trigger box extents, full sizes in game units.
+const TRIGGER_WIDTH_X: u32 = 0xd9dd_f326;
+const TRIGGER_DEPTH_Z: u32 = 0x1b20_5d23;
+const TRIGGER_HEIGHT_Y: u32 = 0x16b4_f247;
+
+/// One map page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    /// The page's own name, as `mapName` holds it.
+    pub name: String,
+    /// Where its texture lies, in metres (x, z).
+    pub min_xz: [f32; 2],
+    pub max_xz: [f32; 2],
+    /// The texture's path in the archives.
+    pub texture: String,
+}
+
+impl Page {
+    /// Where `p` (metres) falls on the texture, from 0 to 1 each way.
+    pub fn uv(&self, x: f32, z: f32) -> (f32, f32) {
+        (
+            (x - self.min_xz[0]) / (self.max_xz[0] - self.min_xz[0]).max(1e-3),
+            (z - self.min_xz[1]) / (self.max_xz[1] - self.min_xz[1]).max(1e-3),
+        )
+    }
+
+    fn area(&self) -> f32 {
+        (self.max_xz[0] - self.min_xz[0]) * (self.max_xz[1] - self.min_xz[1])
+    }
+
+    fn contains_xz(&self, x: f32, z: f32) -> bool {
+        (self.min_xz[0]..=self.max_xz[0]).contains(&x) && (self.min_xz[1]..=self.max_xz[1]).contains(&z)
+    }
+}
+
+/// One trigger volume: a turned box, in metres.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trigger {
+    /// Index into [`AreaMaps::pages`].
+    pub page: usize,
+    pub centre: V3,
+    /// Half its width, height and depth.
+    pub half: V3,
+    pub turn: Quat,
+}
+
+impl Trigger {
+    pub fn contains(&self, p: V3) -> bool {
+        let local = self.turn.inverse().rotate(p - self.centre);
+        local.x.abs() <= self.half.x && local.y.abs() <= self.half.y && local.z.abs() <= self.half.z
+    }
+
+    fn volume(&self) -> f32 {
+        self.half.x * self.half.y * self.half.z
+    }
+}
+
+/// An area's map pages and the triggers that choose between them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AreaMaps {
+    pub pages: Vec<Page>,
+    pub triggers: Vec<Trigger>,
+}
+
+impl AreaMaps {
+    /// Reads an area's pages from the game objects and its triggers from its
+    /// rooms. `None` when the area has no map pages.
+    pub fn load(
+        install: &tor_vfs::Install,
+        catalog: &crate::catalog::PrototypeCatalog,
+        area_id: u64,
+    ) -> Option<AreaMaps> {
+        let prefix = format!("world.areas.{area_id}.mapdata");
+        let meta = catalog
+            .records_starting_with(install, &prefix)
+            .into_iter()
+            .map(|(_, _, fields)| WorldAreaMeta::from_fields(&fields))
+            .find(|m| !m.pages.is_empty())?;
+        let pages: Vec<Page> = meta
+            .pages
+            .iter()
+            .filter_map(|p| {
+                let (min, max) = (p.min_coord?, p.max_coord?);
+                Some(Page {
+                    name: p.map_name.clone(),
+                    min_xz: [min[0] * GR2_TO_METRES, min[2] * GR2_TO_METRES],
+                    max_xz: [max[0] * GR2_TO_METRES, max[2] * GR2_TO_METRES],
+                    texture: format!(
+                        "/resources/world/areas/{area_id}/{}_r.dds",
+                        p.map_name.to_ascii_lowercase()
+                    ),
+                })
+            })
+            .collect();
+        if pages.is_empty() {
+            return None;
+        }
+        let triggers = read_triggers(install, area_id, &pages);
+        Some(AreaMaps { pages, triggers })
+    }
+
+    /// The page for a point (metres). The smallest trigger box holding the
+    /// point wins. Between boxes the page stays what it was (`current`), as a
+    /// trigger only changes the map when it is entered. With no box at all,
+    /// the smallest page whose texture covers the point, else the first.
+    pub fn page_at(&self, p: V3, current: Option<usize>) -> Option<usize> {
+        if self.pages.is_empty() {
+            return None;
+        }
+        let inside = self
+            .triggers
+            .iter()
+            .filter(|t| t.contains(p))
+            .min_by(|a, b| a.volume().total_cmp(&b.volume()));
+        if let Some(t) = inside {
+            return Some(t.page);
+        }
+        if let Some(c) = current.filter(|c| *c < self.pages.len()) {
+            return Some(c);
+        }
+        self.pages
+            .iter()
+            .enumerate()
+            .filter(|(_, pg)| pg.contains_xz(p.x, p.z))
+            .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
+            .map(|(i, _)| i)
+            .or(Some(0))
+    }
+}
+
+/// Every trigger box in the area's rooms that names one of `pages`.
+fn read_triggers(install: &tor_vfs::Install, area_id: u64, pages: &[Page]) -> Vec<Trigger> {
+    let dir = format!("/resources/world/areas/{area_id}");
+    let Some(Ok(bytes)) = install.read(&format!("{dir}/area.dat")) else {
+        return vec![];
+    };
+    let Ok(area) = read_area(&bytes) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for room in &area.rooms {
+        let Some(Ok(bytes)) = install.read(&format!("{dir}/{room}.dat")) else {
+            continue;
+        };
+        let Ok(instances) = read_room(&bytes) else {
+            continue;
+        };
+        for inst in &instances {
+            let is_trigger = area
+                .asset(inst.asset)
+                .is_some_and(|a| a.to_ascii_lowercase().ends_with("trigger.trg"));
+            if !is_trigger {
+                continue;
+            }
+            let name = inst.props.iter().find_map(|(p, v)| match v {
+                Prop::Str(s) if *p == INSTANCE_NAME => Some(s.as_str()),
+                _ => None,
+            });
+            let Some(page) = name.and_then(|n| pages.iter().position(|pg| pg.name.eq_ignore_ascii_case(n)))
+            else {
+                continue;
+            };
+            let float = |id: u32| {
+                inst.props.iter().find_map(|(p, v)| match v {
+                    Prop::Word(w) if *p == id => Some(f32::from_le_bytes(*w)),
+                    _ => None,
+                })
+            };
+            let (Some(w), Some(d), Some(h), Some(at)) = (
+                float(TRIGGER_WIDTH_X),
+                float(TRIGGER_DEPTH_Z),
+                float(TRIGGER_HEIGHT_Y),
+                inst.position(),
+            ) else {
+                continue;
+            };
+            out.push(Trigger {
+                page,
+                centre: V3::from_array(at) * GR2_TO_METRES,
+                half: V3::new(w, h, d) * (GR2_TO_METRES * 0.5),
+                turn: placement_turn(inst.rotation().unwrap_or([0.0; 3])),
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(name: &str, min: [f32; 2], max: [f32; 2]) -> Page {
+        Page {
+            name: name.into(),
+            min_xz: min,
+            max_xz: max,
+            texture: String::new(),
+        }
+    }
+
+    fn maps() -> AreaMaps {
+        AreaMaps {
+            pages: vec![
+                page("world", [-100.0, -100.0], [100.0, 100.0]),
+                page("upper", [-40.0, -50.0], [40.0, 30.0]),
+                page("lower", [-30.0, -5.0], [30.0, 50.0]),
+            ],
+            triggers: vec![
+                Trigger {
+                    page: 0,
+                    centre: V3::new(0.0, 20.0, 0.0),
+                    half: V3::new(95.0, 30.0, 120.0),
+                    turn: Quat::IDENTITY,
+                },
+                Trigger {
+                    page: 1,
+                    centre: V3::new(0.0, 17.0, -20.0),
+                    half: V3::new(10.0, 4.0, 15.0),
+                    turn: Quat::IDENTITY,
+                },
+                Trigger {
+                    page: 2,
+                    centre: V3::new(0.0, 10.0, 20.0),
+                    half: V3::new(10.0, 3.0, 15.0),
+                    turn: Quat::IDENTITY,
+                },
+                // A stair box pitched along its slope.
+                Trigger {
+                    page: 2,
+                    centre: V3::new(30.0, 13.0, 0.0),
+                    half: V3::new(2.0, 2.0, 5.0),
+                    turn: placement_turn([-29.0, 0.0, 0.0]),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn the_smallest_box_holding_the_point_picks_the_page() {
+        let m = maps();
+        assert_eq!(m.page_at(V3::new(0.0, 15.0, -20.0), None), Some(1));
+        assert_eq!(m.page_at(V3::new(0.0, 9.0, 20.0), None), Some(2));
+        // Inside only the ship-wide box: the world page.
+        assert_eq!(m.page_at(V3::new(60.0, 10.0, 60.0), None), Some(0));
+    }
+
+    #[test]
+    fn between_boxes_the_page_stays() {
+        let mut m = maps();
+        m.triggers.remove(0);
+        assert_eq!(m.page_at(V3::new(0.0, 15.0, 0.0), Some(2)), Some(2));
+        // With nothing known, the smallest page covering the point.
+        assert_eq!(m.page_at(V3::new(0.0, 15.0, 0.0), None), Some(2));
+    }
+
+    #[test]
+    fn a_turned_box_follows_its_turn() {
+        let m = maps();
+        let stair = &m.triggers[3];
+        // Along the pitched box's own length the point is inside; the same
+        // offset straight along z, unturned, would leave it.
+        let along = stair.turn.rotate(V3::new(0.0, 0.0, 4.5));
+        assert!(stair.contains(stair.centre + along));
+        assert!(!stair.contains(stair.centre + V3::new(0.0, 2.5, 0.0)));
+    }
+
+    #[test]
+    fn a_page_maps_its_corners_to_the_texture_corners() {
+        let p = page("p", [-10.0, -20.0], [30.0, 20.0]);
+        assert_eq!(p.uv(-10.0, -20.0), (0.0, 0.0));
+        assert_eq!(p.uv(30.0, 20.0), (1.0, 1.0));
+    }
+}

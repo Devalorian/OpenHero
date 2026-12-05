@@ -30,6 +30,7 @@ pub mod lights;
 pub mod loadout;
 pub mod looks;
 pub mod materials;
+pub mod minimap;
 pub mod models;
 pub mod music;
 pub mod occlusion;
