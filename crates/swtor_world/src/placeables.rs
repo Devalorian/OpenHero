@@ -37,12 +37,21 @@ const DYN_STATE_NAMES: u64 = 0x4000_0004_950f_607c;
 /// belong to no room file.
 pub const PLACEABLE_ROOM: &str = "placeables";
 
-/// Whether walking collides with a placed model. Placeable models do not.
-/// Doors are placeables, and the game opens a door as the player comes to
-/// it. The viewer does not read door states yet, so a closed door model
-/// would wall the player in. Everything a room file places still collides.
-/// [verify] which placeables block the player in the game, such as tables
-/// and terminals, once door states are read.
+/// The room name of a placeable whose record shows one fixed model (its
+/// `plcModel` is a model path, not a `dyn.` record with states). Such a
+/// placeable has nothing to open: a terminal, a console, or the player
+/// ship's exit door (`plc.location.ship.*.ship_door_interior`, a fixed
+/// `spc_ps_*_int_door01` model that the player uses to leave, never walks
+/// through).
+pub const FIXED_PLACEABLE_ROOM: &str = "placeables_fixed";
+
+/// Whether walking collides with a placed model. Everything a room file
+/// places collides, and so does a placeable with one fixed model. A
+/// placeable drawn from a `dyn.` record does not: doors are those, the game
+/// opens a door as the player comes to it, and the viewer does not read
+/// door states yet, so a closed door would wall the player in. [verify]
+/// which `dyn.` placeables block the player in the game, once door states
+/// are read.
 pub fn blocks_walking(placed: &Placed) -> bool {
     placed.room != PLACEABLE_ROOM
 }
@@ -133,6 +142,14 @@ pub fn placeable_models(
                 continue;
             }
         };
+        let fixed = field(record, PLC_MODEL)
+            .and_then(as_text)
+            .is_some_and(|model| !model.starts_with("dyn."));
+        let room = if fixed {
+            FIXED_PLACEABLE_ROOM
+        } else {
+            PLACEABLE_ROOM
+        };
         let at = V3::from_array(spawner.position);
         for visual in visuals {
             let model = match cache
@@ -151,7 +168,7 @@ pub fn placeable_models(
                 .rotate(V3::from_array(visual.offset.map(|x| x * GR2_TO_METRES)));
             let turn = spawner.rotation * placement_turn(visual.rotation);
             placed.push(Placed {
-                room: PLACEABLE_ROOM.to_string(),
+                room: room.to_string(),
                 path: visual.path.clone(),
                 position: (at + offset).to_array(),
                 scale: visual.scale,
