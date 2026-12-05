@@ -297,6 +297,17 @@ pub fn terrain_palette(file: &[u8]) -> Result<Vec<(u32, String)>, Error> {
     Ok(out)
 }
 
+/// An area's own name (`tython_blockout`, `story_flashpoint_tython`), from
+/// the section the header's last offset (0x3c) points at: the area's
+/// object id, then a u32 length and the name.
+pub fn internal_name(file: &[u8]) -> Option<String> {
+    let at = u32::from_le_bytes(file.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    let len = u32::from_le_bytes(file.get(at + 8..at + 12)?.try_into().ok()?) as usize;
+    let bytes = file.get(at + 12..at + 12 + len.min(256))?;
+    let name = bytes.split(|b| *b == 0).next()?;
+    (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+}
+
 /// An area's detail assets (`area.dat` section 5, `dydtex`): per id, a
 /// billboard's material name (grass and flower sprites, low ids) or a
 /// model path (scattered rocks and shrubs, ids 32 on). The ids are the

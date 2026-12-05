@@ -112,8 +112,28 @@ use viewer_talk::*;
 #[cfg(feature = "flash_hud")]
 mod flash;
 mod grass;
+mod loading_screen;
+
+/// Keeps Windows from replacing the window with its greyed "Not
+/// Responding" ghost while an area builds. The build runs on the main
+/// thread for several seconds, and Windows ghosts a window that has not
+/// taken its messages for five; with ghosting off, the loading screen
+/// stays up until the area is ready. (`DisableProcessWindowsGhosting`,
+/// user32, process-wide.)
+#[cfg(windows)]
+fn keep_window_during_builds() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn DisableProcessWindowsGhosting();
+    }
+    // SAFETY: takes no arguments, returns nothing, and only changes how
+    // the window manager treats this process's windows.
+    unsafe { DisableProcessWindowsGhosting() };
+}
 
 fn main() {
+    #[cfg(windows)]
+    keep_window_during_builds();
     viewer::setup::apply_saved_game_dir();
     // The setup screen asks for the game's folder. It opens when asked for,
     // and on a run that needs the game's files but cannot find them.
@@ -297,6 +317,7 @@ fn main() {
             .in_set(Stage::Loading)
             .after(tick_loading_screen),
     )
+    .add_systems(Update, (loading_screen::dress, loading_screen::animate).in_set(Stage::Loading).before(run_area_startup))
     .add_systems(
         Update,
         (

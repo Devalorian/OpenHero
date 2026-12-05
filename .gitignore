@@ -13,3 +13,4 @@
 *.acb
 /target-box
 /target-win
+logs/

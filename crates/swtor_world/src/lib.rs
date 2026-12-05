@@ -28,6 +28,7 @@ pub mod face;
 pub mod fx;
 pub mod lighting;
 pub mod lights;
+pub mod loading;
 pub mod loadout;
 pub mod looks;
 pub mod materials;
