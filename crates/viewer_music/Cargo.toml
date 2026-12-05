@@ -1,7 +1,7 @@
 [package]
 name = "viewer_music"
 description = "Area music for the OpenHero program: zone playlists, cutscene cues and the conversation duck."
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "swtor_prep"
-version = "0.1.1"
+version = "0.2.0"
 edition.workspace = true
 description = "Pre-written, data-independent pieces for KJK's SWTOR layer: camera maths, a stats adapter and the dialogue wheel's layout."
 license = "MIT"

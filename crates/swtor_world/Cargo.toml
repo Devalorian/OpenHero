@@ -1,7 +1,7 @@
 [package]
 name = "swtor_world"
 description = "The install's own world read without a window: spawners, appearances, materials, areas and conversations. Shared by the viewer and the tor command."
-version = "0.1.1"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true

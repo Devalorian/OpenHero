@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "fmt_swtor",
  "input",
@@ -1873,7 +1873,7 @@ dependencies = [
 
 [[package]]
 name = "console"
-version = "0.0.0"
+version = "0.2.0"
 dependencies = [
  "bevy",
  "libc",
@@ -2665,7 +2665,7 @@ dependencies = [
 
 [[package]]
 name = "flash_hud"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fmt_swtor",
  "futures",
@@ -2779,7 +2779,7 @@ dependencies = [
 
 [[package]]
 name = "fmt_swtor"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "miniz_oxide 0.9.1",
  "ruzstd",
@@ -3681,7 +3681,7 @@ dependencies = [
 
 [[package]]
 name = "input"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "intl-memoizer"
@@ -3967,7 +3967,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "looktool"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui_glow",
@@ -4114,7 +4114,7 @@ dependencies = [
 
 [[package]]
 name = "movie"
-version = "0.0.0"
+version = "0.2.0"
 dependencies = [
  "image",
 ]
@@ -4859,7 +4859,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openhero"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bevy",
  "console",
@@ -5043,7 +5043,7 @@ dependencies = [
 
 [[package]]
 name = "physics"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam 0.32.1",
  "rapier3d",
@@ -5110,7 +5110,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "play"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "png"
@@ -5894,7 +5894,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sim"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "play",
  "swtor_prep",
@@ -6083,7 +6083,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "store"
-version = "0.0.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
 ]
@@ -6135,7 +6135,7 @@ dependencies = [
 
 [[package]]
 name = "swtor_prep"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "fmt_swtor",
  "tor_vfs",
@@ -6143,7 +6143,7 @@ dependencies = [
 
 [[package]]
 name = "swtor_world"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "fmt_swtor",
  "memmap2",
@@ -6405,7 +6405,7 @@ dependencies = [
 
 [[package]]
 name = "tor_vfs"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "memmap2",
  "miniz_oxide 0.9.1",
@@ -6526,7 +6526,7 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "tuning"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "twox-hash"
@@ -6737,7 +6737,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viewer"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bevy",
  "console",
@@ -6758,7 +6758,7 @@ dependencies = [
 
 [[package]]
 name = "viewer_bodies"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bevy",
  "fmt_swtor",
@@ -6774,7 +6774,7 @@ dependencies = [
 
 [[package]]
 name = "viewer_hud"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bevy",
  "fmt_swtor",
@@ -6785,7 +6785,7 @@ dependencies = [
 
 [[package]]
 name = "viewer_lighting"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bevy",
  "swtor_world",
@@ -6795,7 +6795,7 @@ dependencies = [
 
 [[package]]
 name = "viewer_music"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bevy",
  "play",
@@ -6806,7 +6806,7 @@ dependencies = [
 
 [[package]]
 name = "viewer_talk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bevy",
  "fmt_swtor",
