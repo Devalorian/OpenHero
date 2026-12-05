@@ -546,6 +546,7 @@ pub enum ShaderKind {
     Hair,
     Skin,
     Eye,
+    Vegetation,
     #[default]
     Other,
 }
@@ -595,13 +596,23 @@ pub struct Resolved {
     /// Self-illuminating colour map (from `EmissiveMap` or `DiffuseMap` masked
     /// by `RotationMap1.b` when `UsesEmissive` is set).
     pub emissive: Option<Arc<Decoded>>,
+    /// Hair strand direction lookup map (`DirectionMap` on `HairC` materials).
+    pub direction: Option<Arc<Decoded>>,
     /// Whether `roughness` carries metallic reflectivity in its blue channel.
     pub metallic: bool,
+    /// `ReflectionBlurIntensity` scalar from `.mat` (0 = sharp, higher = softer).
+    pub reflection_blur: f32,
+    /// `ReflectionSpecInfluence` scalar from `.mat` (1.0 default).
+    pub reflection_spec: f32,
     /// Colour tint applied to `base_color` (from `animTexTint0` on `AnimatedUV`
     /// displays, white otherwise).
     pub tint: [f32; 4],
     /// UV scroll speed in cycles per second for `AnimatedUV` materials.
     pub uv_scroll: Option<[f32; 2]>,
+    /// UV rotation speed (radians/sec) and pivot for `AnimatedUV` materials.
+    pub uv_rotation: Option<(f32, [f32; 2])>,
+    /// Authored UV tiling scale (`UvScaling` / `UVScaling`), when non-unit.
+    pub uv_scale: Option<[f32; 2]>,
     /// HDR brightness multiplier for unlit glowing displays and holograms.
     pub hdr_gain: f32,
     pub alpha: Alpha,
@@ -845,6 +856,10 @@ impl Library {
             .and_then(|diffuse| self.sampler(files, &mat::full_path(diffuse)));
         let uses_reflection = material.uses_reflection();
         let reflection_intensity = material.reflection_intensity();
+        let reflection_blur = material.reflection_blur_intensity();
+        let reflection_contrast = material.reflection_contrast();
+        let reflection_spec = material.reflection_spec_influence();
+        let effective_reflection = reflection_intensity * reflection_contrast.clamp(0.25, 2.5);
         let roughness = all
             .then(|| {
                 material.texture("GlossMap").and_then(|gloss| {
@@ -853,7 +868,7 @@ impl Library {
                         &mat::full_path(gloss),
                         max_side,
                         uses_reflection,
-                        reflection_intensity,
+                        effective_reflection,
                     )
                 })
             })
@@ -883,6 +898,8 @@ impl Library {
             ShaderKind::Skin
         } else if material.is(&["Eye"]) {
             ShaderKind::Eye
+        } else if material.is(&["Vegetation", "Grass"]) {
+            ShaderKind::Vegetation
         } else {
             ShaderKind::Other
         };
@@ -932,6 +949,10 @@ impl Library {
         let uv_scroll = anim
             .map(|a| a.scroll)
             .filter(|s| s[0].abs() > 1e-5 || s[1].abs() > 1e-5);
+        let uv_rotation = anim
+            .filter(|a| a.rotation_speed.abs() > 1e-5)
+            .map(|a| (a.rotation_speed, a.rotation_pivot));
+        let uv_scale = material.uv_scale();
         let is_skydome = material.is(&["Skydome"]);
         let hdr_gain = if let Some(a) = anim {
             (a.bloom_gain * 1.6).clamp(1.0, 3.0)
@@ -954,6 +975,13 @@ impl Library {
             rim_width: material.float("RimWidth").unwrap_or(1.5),
             rim_strength: material.float("RimStrength").unwrap_or(0.5),
         };
+        let direction = if shader == ShaderKind::Hair {
+            material
+                .texture("DirectionMap")
+                .and_then(|name| self.raw(files, &mat::full_path(name), max_side))
+        } else {
+            None
+        };
         Some(Arc::new(Resolved {
             path: path.to_string(),
             cap: max_side,
@@ -963,9 +991,14 @@ impl Library {
             roughness,
             normal,
             emissive,
+            direction,
             metallic: uses_reflection,
+            reflection_blur,
+            reflection_spec,
             tint,
             uv_scroll,
+            uv_rotation,
+            uv_scale,
             hdr_gain,
             alpha: alpha_mode,
             two_sided: look.two_sided,

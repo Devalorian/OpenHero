@@ -28,7 +28,7 @@ use swtor_world::sampler::{Address, Filter, Mip, SamplerSpec};
 
 /// Character shader parameters recorded per `StandardMaterial` so the
 /// viewer's material plugins can upgrade `SkinB`, `HairC`, and `Eye` meshes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum CharacterShader {
     Skin {
         flush_tone: Vec3,
@@ -37,6 +37,7 @@ pub enum CharacterShader {
     Hair {
         rim_width: f32,
         rim_strength: f32,
+        direction_map: Option<Handle<Image>>,
     },
     Eye,
     Garment,
@@ -88,6 +89,16 @@ pub struct UpscalePair {
     pub normal_2x: Option<Handle<Image>>,
 }
 
+/// Animation parameters for an `AnimatedUV` material ticked each frame.
+#[derive(Debug, Clone)]
+pub struct AnimatedMaterial {
+    pub handle: Handle<StandardMaterial>,
+    pub scroll: Vec2,
+    pub rotation_speed: f32,
+    pub pivot: Vec2,
+    pub scale: Vec2,
+}
+
 /// The handles one run has made: each material and each image once, by the
 /// file and cap it came from.
 #[derive(Default)]
@@ -95,9 +106,10 @@ pub struct Library {
     inner: swtor_world::materials::Library,
     materials: HashMap<String, Option<Handle<StandardMaterial>>>,
     character_shaders: HashMap<AssetId<StandardMaterial>, CharacterShader>,
+    vegetation_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
     images: HashMap<(usize, bool), Handle<Image>>,
-    /// Materials with `AnimatedUV` scroll speeds, updated each frame.
-    pub animated: Vec<(Handle<StandardMaterial>, Vec2)>,
+    /// Materials with `AnimatedUV` scroll or rotation speeds, updated each frame.
+    pub animated: Vec<AnimatedMaterial>,
     /// Track 1x image handles for `HEAD_MAX_SIDE` character materials so
     /// conversations and the character creator can lazily upscale them 2x on demand.
     pub track_upscale: bool,
@@ -366,6 +378,15 @@ impl Library {
             if !is_eye && let Some(roughness) = &resolved.roughness {
                 out.metallic_roughness_texture = Some(self.image(roughness, images, true, None));
             }
+            if !is_eye && !is_hair && !use_skin && resolved.metallic {
+                if resolved.reflection_blur > 0.01 {
+                    let floor = (resolved.reflection_blur * 0.25).clamp(0.0, 0.85);
+                    out.perceptual_roughness = out.perceptual_roughness.max(floor);
+                }
+                if (resolved.reflection_spec - 1.0).abs() > 0.01 {
+                    out.reflectance = (out.reflectance * resolved.reflection_spec).clamp(0.1, 1.0);
+                }
+            }
             if let Some(normal) = &resolved.normal {
                 // A scar's bumps are added to a face's own normal map.
                 let scar = face
@@ -394,16 +415,24 @@ impl Library {
                 out.emissive_exposure_weight = 0.0;
                 out.emissive_texture = Some(self.image(emissive, images, false, None));
             }
+            if let Some(scale) = resolved.uv_scale {
+                out.uv_transform = bevy::math::Affine2::from_scale(Vec2::new(scale[0], scale[1]));
+            }
             let handle = materials.add(out);
             if is_eye {
                 self.character_shaders
                     .insert(handle.id(), CharacterShader::Eye);
             } else if is_hair {
+                let direction_map = resolved
+                    .direction
+                    .as_ref()
+                    .map(|dir| self.image(dir, images, true, None));
                 self.character_shaders.insert(
                     handle.id(),
                     CharacterShader::Hair {
                         rim_width: resolved.character.rim_width,
                         rim_strength: resolved.character.rim_strength,
+                        direction_map,
                     },
                 );
             } else if use_skin {
@@ -414,13 +443,32 @@ impl Library {
                         flesh_brightness: resolved.character.flesh_brightness,
                     },
                 );
+            } else if resolved.shader == swtor_world::materials::ShaderKind::Vegetation {
+                self.vegetation_materials.insert(handle.id());
             } else if max_side == HEAD_MAX_SIDE {
                 self.character_shaders
                     .insert(handle.id(), CharacterShader::Garment);
             }
-            if let Some(scroll) = resolved.uv_scroll {
-                self.animated
-                    .push((handle.clone(), Vec2::new(scroll[0], scroll[1])));
+            if resolved.uv_scroll.is_some() || resolved.uv_rotation.is_some() {
+                let scroll = resolved
+                    .uv_scroll
+                    .map(|s| Vec2::new(s[0], s[1]))
+                    .unwrap_or(Vec2::ZERO);
+                let (rotation_speed, pivot) = resolved
+                    .uv_rotation
+                    .map(|(r, p)| (r, Vec2::new(p[0], p[1])))
+                    .unwrap_or((0.0, Vec2::splat(0.5)));
+                let scale = resolved
+                    .uv_scale
+                    .map(|s| Vec2::new(s[0], s[1]))
+                    .unwrap_or(Vec2::ONE);
+                self.animated.push(AnimatedMaterial {
+                    handle: handle.clone(),
+                    scroll,
+                    rotation_speed,
+                    pivot,
+                    scale,
+                });
             }
             handle
         });
@@ -455,7 +503,12 @@ impl Library {
 
     /// What character shader, if any, was built for `material`.
     pub fn character_shader(&self, material: &Handle<StandardMaterial>) -> Option<CharacterShader> {
-        self.character_shaders.get(&material.id()).copied()
+        self.character_shaders.get(&material.id()).cloned()
+    }
+
+    /// Whether `material` was built from a `Vegetation` or `Grass` `.mat`.
+    pub fn is_vegetation(&self, material: &Handle<StandardMaterial>) -> bool {
+        self.vegetation_materials.contains(&material.id())
     }
 
     /// Takes every material and texture a library on another thread resolved,

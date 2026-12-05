@@ -1,0 +1,141 @@
+//! Custom Bevy PBR material extension for outdoor SWTOR `.hms` terrain tiles.
+//!
+//! Blends up to three `.emt` environment layers (flat ground, macro variation,
+//! and steep-slope cliff rock) over the terrain's heightfield meshes.
+
+use bevy::asset::embedded_asset;
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::prelude::*;
+use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::shader::ShaderRef;
+
+/// A `StandardMaterial` extended with multi-layer `.hms` terrain blending.
+pub type HmsTerrainMaterial = ExtendedMaterial<StandardMaterial, HmsTerrainExt>;
+
+#[derive(ShaderType, Reflect, Debug, Clone, Copy)]
+pub struct HmsTerrainUniform {
+    pub slope_min: f32,
+    pub slope_max: f32,
+    pub macro_scale: f32,
+    pub detail_scale: f32,
+    pub has_cliff: u32,
+    pub has_accent: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+#[uniform(100, HmsTerrainUniform)]
+pub struct HmsTerrainExt {
+    pub slope_min: f32,
+    pub slope_max: f32,
+    pub macro_scale: f32,
+    pub detail_scale: f32,
+    pub has_cliff: u32,
+    pub has_accent: u32,
+    #[texture(101)]
+    #[sampler(102)]
+    pub cliff_texture: Option<Handle<Image>>,
+    #[texture(103)]
+    #[sampler(104)]
+    pub accent_texture: Option<Handle<Image>>,
+}
+
+impl Default for HmsTerrainExt {
+    fn default() -> Self {
+        Self {
+            slope_min: 0.65,
+            slope_max: 0.88,
+            macro_scale: 0.035,
+            detail_scale: 0.125,
+            has_cliff: 0,
+            has_accent: 0,
+            cliff_texture: None,
+            accent_texture: None,
+        }
+    }
+}
+
+impl From<&HmsTerrainExt> for HmsTerrainUniform {
+    fn from(ext: &HmsTerrainExt) -> Self {
+        Self {
+            slope_min: ext.slope_min,
+            slope_max: ext.slope_max,
+            macro_scale: ext.macro_scale,
+            detail_scale: ext.detail_scale,
+            has_cliff: ext.has_cliff,
+            has_accent: ext.has_accent,
+            _pad0: 0,
+            _pad1: 0,
+        }
+    }
+}
+
+impl MaterialExtension for HmsTerrainExt {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://viewer/terrain_hms.wgsl".into()
+    }
+
+    fn deferred_fragment_shader() -> ShaderRef {
+        "embedded://viewer/terrain_hms.wgsl".into()
+    }
+}
+
+/// Marker attached to `.hms` terrain tile entities so `HmsTerrainPlugin`
+/// upgrades their `StandardMaterial` into an `HmsTerrainMaterial`.
+#[derive(Component, Clone)]
+pub struct HmsTerrainMesh {
+    pub cliff_texture: Option<Handle<Image>>,
+    pub accent_texture: Option<Handle<Image>>,
+}
+
+#[derive(Resource, Default)]
+struct UpgradedTerrain(std::collections::HashMap<AssetId<StandardMaterial>, Handle<HmsTerrainMaterial>>);
+
+/// Registers the embedded terrain splat shader, `HmsTerrainMaterial` plugin,
+/// and the automatic upgrade system for tagged terrain tiles.
+pub struct HmsTerrainPlugin;
+
+impl Plugin for HmsTerrainPlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "terrain_hms.wgsl");
+        app.add_plugins(MaterialPlugin::<HmsTerrainMaterial>::default())
+            .init_resource::<UpgradedTerrain>()
+            .add_systems(PostUpdate, upgrade_hms_terrain_materials);
+    }
+}
+
+fn upgrade_hms_terrain_materials(
+    mut commands: Commands,
+    query: Query<(Entity, &MeshMaterial3d<StandardMaterial>, &HmsTerrainMesh), Added<HmsTerrainMesh>>,
+    standard: Res<Assets<StandardMaterial>>,
+    mut terrains: ResMut<Assets<HmsTerrainMaterial>>,
+    mut cache: ResMut<UpgradedTerrain>,
+) {
+    for (entity, mat, hms) in &query {
+        let id = mat.0.id();
+        let terrain_handle = if let Some(cached) = cache.0.get(&id) {
+            cached.clone()
+        } else if let Some(base) = standard.get(id) {
+            let ext = HmsTerrainExt {
+                has_cliff: u32::from(hms.cliff_texture.is_some()),
+                has_accent: u32::from(hms.accent_texture.is_some()),
+                cliff_texture: hms.cliff_texture.clone(),
+                accent_texture: hms.accent_texture.clone(),
+                ..default()
+            };
+            let handle = terrains.add(HmsTerrainMaterial {
+                base: base.clone(),
+                extension: ext,
+            });
+            cache.0.insert(id, handle.clone());
+            handle
+        } else {
+            continue;
+        };
+        commands
+            .entity(entity)
+            .remove::<MeshMaterial3d<StandardMaterial>>()
+            .insert(MeshMaterial3d(terrain_handle));
+    }
+}

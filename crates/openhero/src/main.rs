@@ -216,6 +216,10 @@ fn main() {
     .add_plugins(viewer::skin::SkinPlugin)
     .add_plugins(viewer::hair::HairPlugin)
     .add_plugins(viewer::garment::GarmentPlugin)
+    .add_plugins(viewer::hologram::HologramPlugin)
+    .add_plugins(viewer::saber::SaberPlugin)
+    .add_plugins(viewer::terrain_hms::HmsTerrainPlugin)
+    .add_plugins(viewer::vegetation::VegetationPlugin)
     .add_plugins(viewer::tune::TuningPlugin)
     .add_plugins(StagesPlugin)
     .add_plugins(viewer::drawn::DrawnFramesPlugin)
@@ -2818,61 +2822,138 @@ struct PendingAreaNpcs {
 /// Builds a tiled ground material for outdoor `.hms` terrain tiles, preferring
 /// the area's first non-blank `.emt` environment blend texture when present
 /// and falling back to an earthy matte surface.
+fn load_terrain_image(
+    install: &tor_vfs::Install,
+    path: &str,
+    srgb: bool,
+    unpack_normal: bool,
+    images: &mut Assets<Image>,
+) -> Option<Handle<Image>> {
+    let bytes = install.read(path)?.ok()?;
+    let mut decoded = fmt_swtor::dds::read_capped(&bytes, 512).ok()?;
+    if unpack_normal {
+        decoded = fmt_swtor::dds::unpacked_normal(&decoded);
+    }
+    let format = if srgb {
+        bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb
+    } else {
+        bevy::render::render_resource::TextureFormat::Rgba8Unorm
+    };
+    let mut img = Image::new(
+        bevy::render::render_resource::Extent3d {
+            width: decoded.width,
+            height: decoded.height,
+            depth_or_array_layers: 1,
+        },
+        bevy::render::render_resource::TextureDimension::D2,
+        decoded.rgba,
+        format,
+        bevy::asset::RenderAssetUsages::default(),
+    );
+    img.sampler = bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
+        address_mode_u: bevy::image::ImageAddressMode::Repeat,
+        address_mode_v: bevy::image::ImageAddressMode::Repeat,
+        mag_filter: bevy::image::ImageFilterMode::Linear,
+        min_filter: bevy::image::ImageFilterMode::Linear,
+        mipmap_filter: bevy::image::ImageFilterMode::Linear,
+        ..default()
+    });
+    Some(images.add(img))
+}
+
 fn build_terrain_material(
     install: &tor_vfs::Install,
     area_id: &str,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-) -> Handle<StandardMaterial> {
+) -> (Handle<StandardMaterial>, viewer::terrain_hms::HmsTerrainMesh) {
     let (blends, _) = swtor_world::materials::area_environment_blends(install, area_id);
-    for blend in blends {
-        if blend.name.to_ascii_lowercase().contains("blank") {
+    let usable: Vec<_> = blends
+        .into_iter()
+        .filter(|b| !b.name.to_ascii_lowercase().contains("blank") && b.diffuse_dds.is_some())
+        .collect();
+
+    let mut base_color_texture = None;
+    let mut normal_map_texture = None;
+    let mut base_idx = None;
+    for (idx, blend) in usable.iter().enumerate() {
+        if let Some(diff_path) = blend.diffuse_dds.as_deref()
+            && let Some(tex) = load_terrain_image(install, diff_path, true, false, images)
+        {
+            base_color_texture = Some(tex);
+            if let Some(norm_path) = blend.normal_dds.as_deref() {
+                normal_map_texture = load_terrain_image(install, norm_path, false, true, images);
+            }
+            base_idx = Some(idx);
+            break;
+        }
+    }
+
+    // Prefer a rock/cliff/stone layer for steep slopes, otherwise pick the next
+    // distinct blend layer.
+    let mut cliff_texture = None;
+    let mut cliff_idx = None;
+    let is_rock = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("rock") || lower.contains("cliff") || lower.contains("stone")
+    };
+    for prefer_rock in [true, false] {
+        if cliff_texture.is_some() {
+            break;
+        }
+        for (idx, blend) in usable.iter().enumerate() {
+            if Some(idx) == base_idx || (prefer_rock && !is_rock(&blend.name)) {
+                continue;
+            }
+            if let Some(diff_path) = blend.diffuse_dds.as_deref()
+                && let Some(tex) = load_terrain_image(install, diff_path, true, false, images)
+            {
+                cliff_texture = Some(tex);
+                cliff_idx = Some(idx);
+                break;
+            }
+        }
+    }
+
+    // Pick a third distinct blend layer for low-frequency macro ground variation.
+    let mut accent_texture = None;
+    for (idx, blend) in usable.iter().enumerate() {
+        if Some(idx) == base_idx || Some(idx) == cliff_idx {
             continue;
         }
-        let Some(diff_path) = blend.diffuse_dds.as_deref() else {
-            continue;
-        };
-        let Some(Ok(bytes)) = install.read(diff_path) else {
-            continue;
-        };
-        let Ok(decoded) = fmt_swtor::dds::read_capped(&bytes, 512) else {
-            continue;
-        };
-        let mut img = Image::new(
-            bevy::render::render_resource::Extent3d {
-                width: decoded.width,
-                height: decoded.height,
-                depth_or_array_layers: 1,
-            },
-            bevy::render::render_resource::TextureDimension::D2,
-            decoded.rgba,
-            bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
-            bevy::asset::RenderAssetUsages::default(),
-        );
-        img.sampler = bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
-            address_mode_u: bevy::image::ImageAddressMode::Repeat,
-            address_mode_v: bevy::image::ImageAddressMode::Repeat,
-            mag_filter: bevy::image::ImageFilterMode::Linear,
-            min_filter: bevy::image::ImageFilterMode::Linear,
-            mipmap_filter: bevy::image::ImageFilterMode::Linear,
-            ..default()
-        });
-        let base_color_texture = Some(images.add(img));
-        return materials.add(StandardMaterial {
+        if let Some(diff_path) = blend.diffuse_dds.as_deref()
+            && let Some(tex) = load_terrain_image(install, diff_path, true, false, images)
+        {
+            accent_texture = Some(tex);
+            break;
+        }
+    }
+
+    let mat = if base_color_texture.is_some() {
+        materials.add(StandardMaterial {
             base_color: Color::WHITE,
             base_color_texture,
+            normal_map_texture,
             perceptual_roughness: 0.92,
             reflectance: 0.15,
             uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(16.0)),
             ..default()
-        });
-    }
-    materials.add(StandardMaterial {
-        base_color: Color::srgb(0.38, 0.42, 0.30),
-        perceptual_roughness: 0.92,
-        reflectance: 0.15,
-        ..default()
-    })
+        })
+    } else {
+        materials.add(StandardMaterial {
+            base_color: Color::srgb(0.38, 0.42, 0.30),
+            perceptual_roughness: 0.92,
+            reflectance: 0.15,
+            ..default()
+        })
+    };
+    (
+        mat,
+        viewer::terrain_hms::HmsTerrainMesh {
+            cliff_texture,
+            accent_texture,
+        },
+    )
 }
 
 /// The material a placed prop names, read and decoded the first time the
@@ -3169,17 +3250,21 @@ fn load_area_play(
         "perf: load_area_play({id}) took {:.1} ms",
         started.elapsed().as_secs_f64() * 1000.0
     );
+    let portals = swtor_world::lighting::room_portals_from(&parsed);
+    let fx_lights = swtor_world::lighting::area_fx_lights_from(&install, &parsed);
     commands.insert_resource(ParsedAreaCache(parsed));
     commands.insert_resource(AreaPlay { id, area });
     if let Some(lighting) = lighting {
         commands.insert_resource(AreaLighting {
             lighting,
             lamps,
+            fx_lights,
             ramp,
             environment,
             color_cube,
             identity_lut,
             zones,
+            portals,
             sky_anchors,
         });
     }
@@ -3666,7 +3751,7 @@ fn show_area(
                 if !terrain_tiles.is_empty() {
                     let terrain_started = std::time::Instant::now();
                     walk.collision.add_terrain_tiles(&terrain_tiles);
-                    let terrain_mat =
+                    let (terrain_mat, terrain_hms) =
                         build_terrain_material(&install, &id, &mut materials, &mut images);
                     let n_tiles = terrain_tiles.len();
                     let t_workers = std::thread::available_parallelism()
@@ -3734,6 +3819,7 @@ fn show_area(
                         commands.spawn((
                             Mesh3d(fine.clone()),
                             MeshMaterial3d(terrain_mat.clone()),
+                            terrain_hms.clone(),
                             Transform::IDENTITY,
                             aabb,
                             bevy::camera::visibility::NoAutoAabb,
@@ -4002,7 +4088,9 @@ fn show_area(
                 if let Some(aabb) = *mesh_aabb {
                     spawned.insert((aabb, bevy::camera::visibility::NoAutoAabb));
                 }
-                if no_shadow_caster {
+                let tiny_clutter = mesh_aabb
+                    .is_some_and(|aabb| aabb.half_extents.length() < 0.30);
+                if no_shadow_caster || tiny_clutter {
                     spawned.insert(bevy::light::NotShadowCaster);
                 }
                 if defer_materials && let Some(name) = &part.material {
@@ -4655,7 +4743,10 @@ fn stream_prop_tier(
             if let Some(aabb) = bp.aabb {
                 spawned.insert((aabb, bevy::camera::visibility::NoAutoAabb));
             }
-            if bp.no_shadow_caster {
+            let tiny_clutter = bp
+                .aabb
+                .is_some_and(|aabb| aabb.half_extents.length() < 0.30);
+            if bp.no_shadow_caster || tiny_clutter {
                 spawned.insert(bevy::light::NotShadowCaster);
             }
             if defer_materials && let Some(name) = &bp.material_name {
@@ -4902,6 +4993,11 @@ fn occlude(
         let before = library.textures_read();
         let look = std::time::Instant::now();
         if let Some(material) = library.named(install, &name, &mut materials, &mut images) {
+            if library.is_vegetation(&material) {
+                commands
+                    .entity(entity)
+                    .insert(viewer::vegetation::VegetationMesh);
+            }
             commands.entity(entity).insert(MeshMaterial3d(material));
         }
         decoding += look.elapsed();
@@ -5579,43 +5675,59 @@ fn setup(
             // A spot shines along its own -Z, so the fixture's +Z becomes that.
             let shines = viewer::model::placement_rotation(lamp.rotation) * Vec3::Z;
             let turn = Quat::from_rotation_arc(Vec3::NEG_Z, shines.normalize_or(Vec3::NEG_Y));
+            let falloff_scale = lamp
+                .penumbra
+                .unwrap_or_else(|| viewer_lighting::falloff_inner_scale(lamp.falloff.as_deref()));
+            let outer_raw = lamp.cone_angle.unwrap_or(tune.lamp_outer_angle);
+            let (inner_angle, outer_angle) = viewer_lighting::lamp_cone(
+                (tune.lamp_inner_angle * falloff_scale).min(outer_raw),
+                outer_raw,
+            );
             commands.spawn((
                 SpotLight {
                     color: Color::srgb(lamp.colour[0], lamp.colour[1], lamp.colour[2]),
-                    intensity: tune.lamp_lumens * lamp.intensity * reach_scale * lamp_light(),
+                    intensity: 0.0,
                     range: lamp.range,
-                    // A wide, soft cone: the game's lamps are volume lights that
-                    // fill a room rather than spotlights cutting a circle on
-                    // the deck. The inner angle keeps the cone's edge from
-                    // showing as a ring on the floor.
-                    inner_angle: viewer_lighting::lamp_cone(
-                        tune.lamp_inner_angle,
-                        tune.lamp_outer_angle,
-                    )
-                    .0,
-                    outer_angle: viewer_lighting::lamp_cone(
-                        tune.lamp_inner_angle,
-                        tune.lamp_outer_angle,
-                    )
-                    .1,
+                    inner_angle,
+                    outer_angle,
                     radius: 0.15,
-                    // A lamp without shadows shines through the bulkhead behind
-                    // it and lights the next room, which the game's baked
-                    // lighting never does. Only the lamps nearest the camera
-                    // turn theirs on, because each one is a shadow map redrawn
-                    // every frame.
                     shadow_maps_enabled: false,
                     shadow_depth_bias: 0.015,
                     shadow_normal_bias: 0.8,
                     ..default()
                 },
                 Transform::from_translation(Vec3::from(lamp.position)).with_rotation(turn),
-                // Start hidden so frame 1 does not push hundreds of distant
-                // lamps into Bevy's GPU light clusters; `shadow_near_lamps`
-                // enables the lamps within active reach of the camera.
                 Visibility::Hidden,
                 RoomLamp {
-                    strength: lamp.intensity * reach_scale,
+                    room: lamp.room.to_ascii_lowercase(),
+                    strength: lamp.intensity * lamp.secondary_intensity * reach_scale,
+                    falloff_inner_scale: falloff_scale,
+                    authored_outer_angle: lamp.cone_angle,
+                    fade: 0.0,
+                    target_fade: 0.0,
+                },
+            ));
+        }
+        // Spawn dynamic `_fxLightList` point lights declared by area
+        // `\engine\fxplaceable.fxp` nodes (torches, braziers, holo consoles).
+        for fx_light in &lighting.fx_lights {
+            let base_intensity =
+                (fx_light.intensity * 180_000.0 * lamp_light()).clamp(5_000.0, 2_500_000.0);
+            commands.spawn((
+                PointLight {
+                    color: Color::srgb(fx_light.colour[0], fx_light.colour[1], fx_light.colour[2]),
+                    intensity: 0.0,
+                    range: fx_light.range,
+                    radius: 0.2,
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                Transform::from_translation(Vec3::from(fx_light.position)),
+                Visibility::Hidden,
+                viewer_lighting::FxAreaLamp {
+                    room: fx_light.room.clone(),
+                    base_intensity,
+                    fade: 0.0,
                 },
             ));
         }
@@ -5899,7 +6011,7 @@ fn light_focus(
     };
 }
 
-/// Scrolls `uv_transform` on all `AnimatedUV` displays and holograms.
+/// Scrolls and rotates `uv_transform` on all `AnimatedUV` displays and holograms.
 fn animate_materials(
     time: Res<Time>,
     area: Option<Res<AreaMaterials>>,
@@ -5910,10 +6022,22 @@ fn animate_materials(
         return;
     }
     let elapsed = time.elapsed_secs();
-    for (handle, speed) in &area.library.animated {
-        if let Some(mut mat) = materials.get_mut(handle) {
-            let offset = Vec2::new((speed.x * elapsed).fract(), (speed.y * elapsed).fract());
-            mat.uv_transform = bevy::math::Affine2::from_translation(offset);
+    for anim in &area.library.animated {
+        if let Some(mut mat) = materials.get_mut(&anim.handle) {
+            let offset = Vec2::new(
+                (anim.scroll.x * elapsed).fract(),
+                (anim.scroll.y * elapsed).fract(),
+            );
+            let scale = bevy::math::Affine2::from_scale(anim.scale);
+            let translate = bevy::math::Affine2::from_translation(offset);
+            mat.uv_transform = if anim.rotation_speed.abs() > 1e-5 {
+                let to_origin = bevy::math::Affine2::from_translation(-anim.pivot);
+                let rot = bevy::math::Affine2::from_angle(anim.rotation_speed * elapsed);
+                let from_origin = bevy::math::Affine2::from_translation(anim.pivot);
+                translate * from_origin * rot * to_origin * scale
+            } else {
+                translate * scale
+            };
         }
     }
 }

@@ -161,6 +161,7 @@ pub struct LoadedZone {
 pub struct AreaLighting {
     pub lighting: swtor_world::lighting::Lighting,
     pub lamps: Vec<swtor_world::lighting::Lamp>,
+    pub fx_lights: Vec<swtor_world::lighting::FxAreaLight>,
     pub ramp: Option<Vec<[f32; 3]>>,
     /// The room's cubemap, with the average radiance its texels hold.
     pub environment: Option<(Handle<Image>, f32)>,
@@ -170,6 +171,8 @@ pub struct AreaLighting {
     pub identity_lut: Handle<Image>,
     /// All room zones with matched profiles for dynamic room transitions.
     pub zones: Vec<LoadedZone>,
+    /// Bidirectional room-to-room portal adjacency from `\engine\portal.p`.
+    pub portals: std::collections::HashMap<String, std::collections::HashSet<String>>,
     /// Camera anchor (Bevy metres) for each skyscene room, keyed by lowercase name.
     pub sky_anchors: std::collections::HashMap<String, Vec3>,
 }
@@ -236,7 +239,28 @@ pub fn lighting_line(lighting: &swtor_world::lighting::Lighting) -> String {
 /// placed.
 #[derive(Component)]
 pub struct RoomLamp {
+    /// Name of the room `.dat` this lamp was placed in (lowercased), used to
+    /// prevent lamps behind bulkheads in other rooms from bleeding through walls.
+    pub room: String,
     pub strength: f32,
+    /// Per-lamp inner-cone multiplier derived from the `.lit` `falloff` curve.
+    pub falloff_inner_scale: f32,
+    /// Optional authored outer cone half-angle in radians from `.lit` `0xea6e4f13`.
+    pub authored_outer_angle: Option<f32>,
+    /// Smooth fade factor (`0.0` = hidden, `1.0` = full brightness) so lamps
+    /// never pop in or out when entering or leaving active range.
+    pub fade: f32,
+    /// Target fade computed on the last selection pass (`0.0..=1.0`).
+    pub target_fade: f32,
+}
+
+/// A dynamic point light spawned from an area `\engine\fxplaceable.fxp`
+/// `.fxspec` (`_fxLightList`), smoothly faded by room and portal adjacency.
+#[derive(Component)]
+pub struct FxAreaLamp {
+    pub room: String,
+    pub base_intensity: f32,
+    pub fade: f32,
 }
 
 /// The practice arena's sun, so a change to its tuned strength reaches it.
@@ -258,8 +282,12 @@ pub fn retune_lights(
         return;
     }
     for (lamp, mut light) in &mut lamps {
-        light.intensity = tune.lamp_lumens * lamp.strength * lamp_light();
-        let (inner, outer) = lamp_cone(tune.lamp_inner_angle, tune.lamp_outer_angle);
+        light.intensity = tune.lamp_lumens * lamp.strength * lamp_light() * lamp.fade;
+        let outer_raw = lamp.authored_outer_angle.unwrap_or(tune.lamp_outer_angle);
+        let (inner, outer) = lamp_cone(
+            (tune.lamp_inner_angle * lamp.falloff_inner_scale).min(outer_raw),
+            outer_raw,
+        );
         light.inner_angle = inner;
         light.outer_angle = outer;
     }
@@ -278,33 +306,50 @@ pub fn retune_lights(
 
 /// `OPENHERO_LAMP_LIGHT`, `OPENHERO_ENV_LIGHT`, `OPENHERO_BLOOM`,
 /// `OPENHERO_LUT`, `OPENHERO_RAMP_LIGHT` and `OPENHERO_AMBIENT_LIGHT`:
-/// multipliers for tuning visuals without rebuilding.
+/// multipliers for tuning visuals without rebuilding, cached once at startup
+/// so hot `Update` systems do not lock the OS environment every frame.
 pub fn lamp_light() -> f32 {
-    multiplier("OPENHERO_LAMP_LIGHT")
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| multiplier("OPENHERO_LAMP_LIGHT"))
 }
 
 /// A multiplier on the two directional lights a `textured` room's ramp makes,
 /// so how much a room is carried by that light is checked against the game
 /// without a build.
 pub fn ramp_light() -> f32 {
-    multiplier("OPENHERO_RAMP_LIGHT")
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| multiplier("OPENHERO_RAMP_LIGHT"))
 }
 
 /// A multiplier on the flat fill a room's profile makes.
 pub fn ambient_light() -> f32 {
-    multiplier("OPENHERO_AMBIENT_LIGHT")
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| multiplier("OPENHERO_AMBIENT_LIGHT"))
 }
 
 pub fn environment_light() -> f32 {
-    multiplier("OPENHERO_ENV_LIGHT")
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| multiplier("OPENHERO_ENV_LIGHT"))
 }
 
 pub fn bloom_light() -> f32 {
-    multiplier("OPENHERO_BLOOM")
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| multiplier("OPENHERO_BLOOM"))
 }
 
 pub fn lut_light() -> f32 {
-    multiplier("OPENHERO_LUT")
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| multiplier("OPENHERO_LUT"))
+}
+
+fn light_log_enabled() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var_os("OPENHERO_LIGHT_LOG").is_some())
+}
+
+fn room_log_enabled() -> bool {
+    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| std::env::var_os("OPENHERO_ROOM_LOG").is_some())
 }
 
 /// Keeps the active `skyscene` room's skyboxes and starfields centred on the
@@ -370,12 +415,22 @@ pub fn update_character_rim(
                 .as_ref()
                 .map_or(1.0, |t| t.active_rim)
                 .clamp(0.0, 3.0);
-            light.illuminance = Lighting::current().character_rim_light * rim_mult * light_scale();
+            // Keep camera-attached rim gentle during normal exploration so
+            // turning the camera does not wash directional light over walls;
+            // use full strength in close-up conversations.
+            let mode_scale = if in_cutscene { 1.0 } else { 0.35 };
+            let target_illum =
+                Lighting::current().character_rim_light * rim_mult * mode_scale * light_scale();
+            if (light.illuminance - target_illum).abs() > 0.1 {
+                light.illuminance = target_illum;
+            }
         }
     }
     if let Ok((mut transform, mut light)) = key.single_mut() {
-        if studio_active {
-            light.illuminance = 0.0;
+        if studio_active || !in_cutscene {
+            if light.illuminance > 0.0 {
+                light.illuminance = 0.0;
+            }
         } else {
             let mut to_cam = -cam.forward().as_vec3();
             to_cam.y = 0.0;
@@ -383,8 +438,10 @@ pub fn update_character_rim(
             let right = cam.right().as_vec3();
             let toward = (to_cam * 0.72 + right * 0.48 + Vec3::Y * 0.50).normalize();
             *transform = light_transform(toward);
-            let base = if in_cutscene { 1100.0 } else { 260.0 };
-            light.illuminance = base * light_scale();
+            let target_illum = 1100.0 * light_scale();
+            if (light.illuminance - target_illum).abs() > 0.1 {
+                light.illuminance = target_illum;
+            }
         }
     }
 }
@@ -392,8 +449,17 @@ pub fn update_character_rim(
 /// The share of a room's cubemap that lights it. A room with a sky over it
 /// takes the whole map; an interior takes the tuned `environment_light_interior`
 /// share of it.
+/// Whether a room has an actual outdoor daylight sun rather than being an
+/// interior room (such as a starship cockpit) that sets `is_outdoor = true`
+/// only to display a space skyscene outside its windows. In HeroEngine, a
+/// `light_polar` past the horizon (`toward.y <= 0`) with directional shadows
+/// off signals that the room has no sun.
+pub fn has_outdoor_sun(lighting: &swtor_world::lighting::Lighting) -> bool {
+    lighting.outdoor && (lighting.shadows || viewer::dir_to_bevy(lighting.toward()).y > 0.05)
+}
+
 pub fn environment_share(lighting: &swtor_world::lighting::Lighting) -> f32 {
-    if lighting.outdoor {
+    if has_outdoor_sun(lighting) {
         1.0
     } else {
         Lighting::current().environment_light_interior
@@ -408,6 +474,23 @@ pub fn environment_share(lighting: &swtor_world::lighting::Lighting) -> f32 {
 /// camera moves, so the room flickers. At 1.4 radians a walk through the
 /// Jedi Knight's ship shows no such change.
 pub const LAMP_OUTER_ANGLE_MAX: f32 = 1.4;
+
+/// Inner-cone multiplier derived from a `.lit` lamp's falloff texture name.
+pub fn falloff_inner_scale(falloff: Option<&str>) -> f32 {
+    let Some(name) = falloff else {
+        return 1.0;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("falloff_center") {
+        0.45
+    } else if lower.contains("falloff_exponential") {
+        0.65
+    } else if lower.contains("falloff_linear") {
+        0.80
+    } else {
+        1.0
+    }
+}
 
 /// A lamp cone's inner and outer angles, with the outer angle held to
 /// [`LAMP_OUTER_ANGLE_MAX`] and the inner angle kept inside the outer one.
@@ -430,10 +513,13 @@ pub fn lamps_to_shadow(mut lamps: Vec<(f32, Entity)>, count: usize, reach: f32) 
 /// the count, which is how the leak is measured: the same room with and without
 /// shows what a lamp was lighting through a bulkhead.
 pub fn lamp_shadow_count() -> usize {
-    std::env::var("OPENHERO_LAMP_SHADOWS")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or_else(|| Lighting::current().lamp_shadows_near)
+    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let over = *OVERRIDE.get_or_init(|| {
+        std::env::var("OPENHERO_LAMP_SHADOWS")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+    });
+    over.unwrap_or_else(|| Lighting::current().lamp_shadows_near)
 }
 
 /// Default maximum distance in metres from the camera at which placed room
@@ -445,88 +531,213 @@ pub const DEFAULT_LAMP_ACTIVE_REACH: f32 = 60.0;
 /// remain active. `OPENHERO_LAMP_REACH=0` or `off` disables lamp distance
 /// culling.
 pub fn lamp_active_reach() -> f32 {
-    match std::env::var("OPENHERO_LAMP_REACH").ok().as_deref().map(str::trim) {
-        None | Some("") => DEFAULT_LAMP_ACTIVE_REACH,
-        Some(v) if v.eq_ignore_ascii_case("off") => 0.0,
-        Some(v) => v
-            .parse::<f32>()
-            .ok()
-            .filter(|d| d.is_finite())
-            .map(|d| d.max(0.0))
-            .unwrap_or(DEFAULT_LAMP_ACTIVE_REACH),
-    }
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        match std::env::var("OPENHERO_LAMP_REACH").ok().as_deref().map(str::trim) {
+            None | Some("") => DEFAULT_LAMP_ACTIVE_REACH,
+            Some(v) if v.eq_ignore_ascii_case("off") => 0.0,
+            Some(v) => v
+                .parse::<f32>()
+                .ok()
+                .filter(|d| d.is_finite())
+                .map(|d| d.max(0.0))
+                .unwrap_or(DEFAULT_LAMP_ACTIVE_REACH),
+        }
+    })
 }
 
 /// Maximum number of placed `RoomLamp` spotlights kept active simultaneously
-/// around the camera so dense hubs never overflow Bevy's GPU light clusters.
-pub const DEFAULT_MAX_ACTIVE_LAMPS: usize = 24;
+/// around the camera. Non-shadowed clustered spotlights are cheap on the GPU
+/// (shadow maps are capped separately by `lamp_shadows_near`), so 96 keeps
+/// the active room and all portal-visible adjacent rooms lit without eviction.
+pub const DEFAULT_MAX_ACTIVE_LAMPS: usize = 96;
 
-/// Turns shadows on for the lamps nearest the camera, activates only the
-/// closest `DEFAULT_MAX_ACTIVE_LAMPS` within active reach so light clustering
-/// skips distant rooms, and hides the rest.
-///
-/// A placed lamp lights in a wide cone, so one in the next room shines through
-/// the bulkhead between them and the room the player stands in picks up light
-/// from rooms they cannot see. A shadow map fixes that, and only the nearest
-/// handful are worth one each.
+/// Turns shadows on for the lamps nearest the camera, activates the closest
+/// `DEFAULT_MAX_ACTIVE_LAMPS` (prioritizing lamps in the player's current room
+/// so lamps behind bulkheads in other rooms do not bleed through walls), and
+/// smoothly fades lamp intensity in and out instead of popping visibility.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn shadow_near_lamps(
+    time: Res<Time>,
     focus: Res<LightFocus>,
+    area_lighting: Option<Res<AreaLighting>>,
+    transition: Option<Res<RoomTransition>>,
     camera: Query<&GlobalTransform, With<MainCamera>>,
-    mut lights: Query<(Entity, &GlobalTransform, &mut SpotLight, &mut Visibility), With<RoomLamp>>,
-    mut distances: Local<Vec<(f32, Entity)>>,
-    mut active_set: Local<Vec<Entity>>,
-    mut casters: Local<Vec<Entity>>,
-    mut last_eye: Local<Option<(Vec3, usize)>>,
+    mut lights: Query<
+        (
+            Entity,
+            &GlobalTransform,
+            &mut SpotLight,
+            &mut Visibility,
+            &mut RoomLamp,
+        ),
+        (With<RoomLamp>, Without<FxAreaLamp>),
+    >,
+    mut fx_lamps: Query<
+        (&GlobalTransform, &mut PointLight, &mut Visibility, &mut FxAreaLamp),
+        (With<FxAreaLamp>, Without<RoomLamp>),
+    >,
+    mut candidates: Local<Vec<(f32, f32, f32, bool, Entity)>>,
+    mut active_fades: Local<std::collections::HashMap<Entity, f32>>,
+    mut casters: Local<std::collections::HashSet<Entity>>,
+    mut last_state: Local<Option<(Vec3, Vec3, Option<usize>, usize)>>,
 ) {
+    let cam_tf = camera.single().ok();
     let eye = if let Some((pos, _)) = focus.0 {
         pos
-    } else if let Ok(camera) = camera.single() {
-        camera.translation()
+    } else if let Some(tf) = cam_tf {
+        tf.translation()
     } else {
         return;
     };
+    let forward = cam_tf
+        .map(|tf| tf.forward().as_vec3())
+        .unwrap_or(Vec3::NEG_Z);
+    let active_zone = transition.as_ref().and_then(|t| t.active_zone);
+    let active_room = active_zone
+        .and_then(|idx| area_lighting.as_deref()?.zones.get(idx))
+        .map(|z| z.zone.room.as_str());
     let lamp_count = lights.iter().len();
-    if last_eye.is_some_and(|(prev, n)| n == lamp_count && prev.distance_squared(eye) < 1.0) {
-        return;
-    }
-    *last_eye = Some((eye, lamp_count));
+    let initial_pass = last_state.is_none_or(|(_, _, _, n)| n != lamp_count);
+    let needs_reselect = initial_pass
+        || last_state.is_none_or(|(prev_pos, prev_fwd, prev_zone, _)| {
+            prev_zone != active_zone
+                || prev_pos.distance_squared(eye) >= 0.25
+                || prev_fwd.dot(forward) < 0.985
+        });
 
-    let count = lamp_shadow_count();
-    let reach = Lighting::current().lamp_shadow_reach;
-    let active_reach = lamp_active_reach();
-    active_set.clear();
-    casters.clear();
-    distances.clear();
-    for (entity, transform, light, _) in &lights {
-        let d2 = transform.translation().distance_squared(eye);
-        let in_active = if active_reach > 0.0 {
-            let limit = active_reach + light.range;
-            d2 <= limit * limit
-        } else {
-            true
-        };
-        if in_active {
-            distances.push((d2, entity));
+    if needs_reselect {
+        *last_state = Some((eye, forward, active_zone, lamp_count));
+
+        let count = lamp_shadow_count();
+        let reach = Lighting::current().lamp_shadow_reach;
+        let active_reach = lamp_active_reach();
+        active_fades.clear();
+        casters.clear();
+        candidates.clear();
+
+        const ACTIVE_HYSTERESIS_M: f32 = 4.0;
+        const VIEW_FORWARD_BONUS_M: f32 = 10.0;
+        // Lamps in rooms with no portal connection (when an area has no portal
+        // data at all) fade out beyond short doorway reach. When an area has
+        // `\engine\portal.p` doorways, the active room and all portal-connected
+        // rooms share full active reach so visible adjoining rooms are already
+        // lit before you walk into them, while non-connected rooms stay off.
+        const UNLINKED_ROOM_FADE_START_M: f32 = 3.5;
+        const UNLINKED_ROOM_MAX_REACH_M: f32 = 7.5;
+
+        let active_room_lower = active_room.map(str::to_ascii_lowercase);
+        let has_portals = area_lighting
+            .as_deref()
+            .is_some_and(|al| !al.portals.is_empty());
+        let connected_rooms = active_room_lower
+            .as_deref()
+            .and_then(|r| area_lighting.as_deref()?.portals.get(r));
+
+        for (entity, transform, light, _, lamp) in &lights {
+            let delta = transform.translation() - eye;
+            let d = delta.length();
+            let same_room = active_room_lower
+                .as_deref()
+                .is_none_or(|room| lamp.room == room);
+            let portal_adjacent = !same_room
+                && connected_rooms.is_some_and(|set| set.contains(&lamp.room));
+            // When the area has explicit `\engine\portal.p` doorways, rooms
+            // with no portal link to the active room are behind solid walls
+            // and should not bleed light into the active room.
+            if !same_room && !portal_adjacent && has_portals {
+                continue;
+            }
+            let (fade_start, limit) = if same_room || portal_adjacent {
+                if active_reach > 0.0 {
+                    let lim = active_reach + light.range;
+                    (lim * 0.75, lim)
+                } else {
+                    (f32::INFINITY, f32::INFINITY)
+                }
+            } else {
+                (UNLINKED_ROOM_FADE_START_M, UNLINKED_ROOM_MAX_REACH_M)
+            };
+            if d > limit {
+                continue;
+            }
+            let dist_fade = if limit.is_finite() && d > fade_start {
+                1.0 - ((d - fade_start) / (limit - fade_start).max(0.01)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if dist_fade <= 0.005 {
+                continue;
+            }
+            let dir_dot = if d > 0.01 {
+                (delta / d).dot(forward).max(0.0)
+            } else {
+                1.0
+            };
+            let room_penalty = if same_room { 0.0 } else { 10.0 };
+            let active_score = d + room_penalty
+                - dir_dot * VIEW_FORWARD_BONUS_M
+                - if lamp.target_fade > 0.01 {
+                    ACTIVE_HYSTERESIS_M
+                } else {
+                    0.0
+                };
+            candidates.push((active_score, d, dist_fade, light.shadow_maps_enabled, entity));
+        }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if active_reach > 0.0 && candidates.len() > DEFAULT_MAX_ACTIVE_LAMPS {
+            candidates.truncate(DEFAULT_MAX_ACTIVE_LAMPS);
+        }
+        for &(_, _, dist_fade, _, entity) in candidates.iter() {
+            active_fades.insert(entity, dist_fade);
+        }
+        if count > 0 && reach > 0.0 {
+            const SHADOW_HYSTERESIS_M: f32 = 3.0;
+            const SHADOW_VIEW_BONUS_M: f32 = 6.0;
+            let mut ranked: Vec<(f32, Entity)> = candidates
+                .iter()
+                .filter(|&&(_, d, _, _, _)| d <= reach)
+                .map(|&(active_score, d, _, was_caster, entity)| {
+                    let view_bonus = (d - active_score).clamp(0.0, VIEW_FORWARD_BONUS_M)
+                        * (SHADOW_VIEW_BONUS_M / VIEW_FORWARD_BONUS_M);
+                    let score = d
+                        - view_bonus
+                        - if was_caster { SHADOW_HYSTERESIS_M } else { 0.0 };
+                    (score, entity)
+                })
+                .collect();
+            ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+            casters.extend(ranked.into_iter().take(count).map(|(_, entity)| entity));
+        }
+
+        for (entity, _, mut light, _, mut lamp) in &mut lights {
+            let target = active_fades.get(&entity).copied().unwrap_or(0.0);
+            lamp.target_fade = target;
+            if initial_pass {
+                lamp.fade = target;
+            }
+            let wanted_shadow = target > 0.01 && casters.contains(&entity);
+            if light.shadow_maps_enabled != wanted_shadow {
+                light.shadow_maps_enabled = wanted_shadow;
+            }
         }
     }
-    distances.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if active_reach > 0.0 && distances.len() > DEFAULT_MAX_ACTIVE_LAMPS {
-        distances.truncate(DEFAULT_MAX_ACTIVE_LAMPS);
-    }
-    active_set.extend(distances.iter().map(|&(_, entity)| entity));
-    if count > 0 && reach > 0.0 {
-        let reach_sq = reach * reach;
-        casters.extend(
-            distances
-                .iter()
-                .filter(|&&(d2, _)| d2 <= reach_sq)
-                .take(count)
-                .map(|&(_, entity)| entity),
-        );
-    }
-    for (entity, _, mut light, mut visibility) in &mut lights {
-        let active = active_set.contains(&entity);
-        let wanted_vis = if active {
+
+    // Smoothly fade every lamp's intensity toward its target every frame so
+    // room and doorway transitions ease organically instead of popping.
+    const LAMP_FADE_RATE: f32 = 3.0;
+    let dt = time.delta_secs().min(0.1);
+    let step = 1.0 - (-dt * LAMP_FADE_RATE).exp();
+    let lumens_scale = Lighting::current().lamp_lumens * lamp_light();
+
+    for (_, _, mut light, mut visibility, mut lamp) in &mut lights {
+        if (lamp.fade - lamp.target_fade).abs() > 0.002 {
+            lamp.fade += (lamp.target_fade - lamp.fade) * step;
+        } else {
+            lamp.fade = lamp.target_fade;
+        }
+        let visible = lamp.fade > 0.004;
+        let wanted_vis = if visible {
             Visibility::Inherited
         } else {
             Visibility::Hidden
@@ -534,9 +745,58 @@ pub fn shadow_near_lamps(
         if *visibility != wanted_vis {
             *visibility = wanted_vis;
         }
-        let wanted_shadow = active && casters.contains(&entity);
-        if light.shadow_maps_enabled != wanted_shadow {
-            light.shadow_maps_enabled = wanted_shadow;
+        let wanted_intensity = if visible {
+            lumens_scale * lamp.strength * lamp.fade
+        } else {
+            0.0
+        };
+        if (light.intensity - wanted_intensity).abs() > 1.0 {
+            light.intensity = wanted_intensity;
+        }
+    }
+
+    // Smoothly fade area `_fxLightList` point lights by room/portal adjacency.
+    let active_room_lower = active_room.map(str::to_ascii_lowercase);
+    let has_portals = area_lighting
+        .as_deref()
+        .is_some_and(|al| !al.portals.is_empty());
+    let connected_rooms = active_room_lower
+        .as_deref()
+        .and_then(|r| area_lighting.as_deref()?.portals.get(r));
+    for (tf, mut light, mut visibility, mut fx) in &mut fx_lamps {
+        let d = tf.translation().distance(eye);
+        let same_room = active_room_lower
+            .as_deref()
+            .is_none_or(|room| fx.room == room);
+        let portal_adjacent = !same_room
+            && connected_rooms.is_some_and(|set| set.contains(&fx.room));
+        let in_scope = same_room || portal_adjacent || (!has_portals && d <= 12.0);
+        let target = if in_scope && d <= light.range + 35.0 {
+            1.0
+        } else {
+            0.0
+        };
+        if (fx.fade - target).abs() > 0.002 {
+            fx.fade += (target - fx.fade) * step;
+        } else {
+            fx.fade = target;
+        }
+        let visible = fx.fade > 0.004;
+        let wanted_vis = if visible {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *visibility != wanted_vis {
+            *visibility = wanted_vis;
+        }
+        let wanted_intensity = if visible {
+            fx.base_intensity * fx.fade
+        } else {
+            0.0
+        };
+        if (light.intensity - wanted_intensity).abs() > 1.0 {
+            light.intensity = wanted_intensity;
         }
     }
 }
@@ -567,10 +827,12 @@ pub fn update_room_lighting(
         With<MainCamera>,
     >,
     mut dir_lights: Query<(&RoomLightSlot, &mut DirectionalLight, &mut Transform)>,
+    mut last_env: Local<Option<(AssetId<Image>, u32)>>,
 ) {
     if let Some(studio) = studio.as_deref()
         && studio.active
     {
+        *last_env = None;
         if let Some(mut transition) = transition {
             // Force a clean room-resource reapply when the creator closes.
             transition.active_zone = None;
@@ -655,10 +917,7 @@ pub fn update_room_lighting(
         return;
     };
 
-    // `OPENHERO_LIGHT_LOG=1` prints the room the lights are easing toward and
-    // the numbers they ease to, every frame. A flicker shows here as a value
-    // that jumps up and down from one line to the next.
-    if std::env::var_os("OPENHERO_LIGHT_LOG").is_some() {
+    if light_log_enabled() {
         let illums: Vec<f32> = target.room.lights.iter().map(|l| l.illuminance).collect();
         eprintln!(
             "light {} amb {:.1} dirs {:?}",
@@ -674,10 +933,7 @@ pub fn update_room_lighting(
         1.0 - (-dt * tune.room_blend_rate).exp()
     };
     if room_changed {
-        // `OPENHERO_ROOM_LOG=1` prints every room change with the position it
-        // was judged from, so a room that keeps changing back and forth shows
-        // as a run of alternating lines rather than a feeling of flicker.
-        if std::env::var_os("OPENHERO_ROOM_LOG").is_some() {
+        if room_log_enabled() {
             eprintln!(
                 "room {} from ({:.2}, {:.2}, {:.2})",
                 target.zone.room, pos.x, pos.y, pos.z
@@ -691,25 +947,32 @@ pub fn update_room_lighting(
             .as_deref()
             .map(str::to_ascii_lowercase);
         if let Some((env, mean)) = &target.environment {
-            commands
-                .entity(cam_entity)
-                .insert(bevy::light::GeneratedEnvironmentMapLight {
-                    environment_map: env.clone(),
-                    intensity: tune.environment_light
-                        * environment_share(&target.zone.lighting)
-                        * environment_light()
-                        / mean.max(0.0001),
-                    ..default()
-                });
+            let intensity = tune.environment_light
+                * environment_share(&target.zone.lighting)
+                * environment_light()
+                / mean.max(0.0001);
+            let env_key = (env.id(), (intensity * 100.0).round() as u32);
+            if *last_env != Some(env_key) {
+                *last_env = Some(env_key);
+                commands
+                    .entity(cam_entity)
+                    .insert(bevy::light::GeneratedEnvironmentMapLight {
+                        environment_map: env.clone(),
+                        intensity,
+                        ..default()
+                    });
+            }
         }
         if let Some(mut cc) = cube {
             let next_lut = target
                 .color_cube
                 .clone()
                 .unwrap_or_else(|| area_lighting.identity_lut.clone());
-            cc.lut_a = cc.lut_b.clone();
-            cc.lut_b = next_lut;
-            transition.lut_blend = if snap_cutscene_cut { 1.0 } else { 0.0 };
+            if cc.lut_b.id() != next_lut.id() {
+                cc.lut_a = cc.lut_b.clone();
+                cc.lut_b = next_lut;
+                transition.lut_blend = if snap_cutscene_cut { 1.0 } else { 0.0 };
+            }
         }
     }
 
@@ -727,7 +990,8 @@ pub fn update_room_lighting(
     }
 
     // Smoothly blend ambient fill.
-    let interior_share = if target.zone.lighting.outdoor {
+    let outdoor_sun = has_outdoor_sun(&target.zone.lighting);
+    let interior_share = if outdoor_sun {
         1.0
     } else {
         tune.ambient_interior
@@ -739,89 +1003,170 @@ pub fn update_room_lighting(
         } else {
             target.room.brightness
         };
-    ambient.brightness += (target_ambient_brightness - ambient.brightness) * alpha;
+    if (ambient.brightness - target_ambient_brightness).abs() > 0.05 {
+        ambient.brightness += (target_ambient_brightness - ambient.brightness) * alpha;
+    }
     let a_cur = ambient.color.to_srgba();
     let a_tgt = target.room.ambient.to_srgba();
-    ambient.color = Color::srgb(
-        a_cur.red + (a_tgt.red - a_cur.red) * alpha,
-        a_cur.green + (a_tgt.green - a_cur.green) * alpha,
-        a_cur.blue + (a_tgt.blue - a_cur.blue) * alpha,
-    );
+    if (a_cur.red - a_tgt.red).abs()
+        + (a_cur.green - a_tgt.green).abs()
+        + (a_cur.blue - a_tgt.blue).abs()
+        > 0.002
+    {
+        ambient.color = Color::srgb(
+            a_cur.red + (a_tgt.red - a_cur.red) * alpha,
+            a_cur.green + (a_tgt.green - a_cur.green) * alpha,
+            a_cur.blue + (a_tgt.blue - a_cur.blue) * alpha,
+        );
+    }
 
-    // Smoothly blend directional room lights.
+    // Smoothly blend directional room lights and sync shadow-casting state so
+    // moving between outdoor and indoor zones toggles sun cascades properly.
+    // When `enable_scrolling_light_textures` is enabled on an outdoor room,
+    // apply gentle drifting cloud-shadow modulation to the primary sun.
+    let cloud_mod = if outdoor_sun && target.zone.lighting.scrolling.enabled {
+        let sc = &target.zone.lighting.scrolling;
+        let speed = (sc.u_speed.hypot(sc.v_speed)).max(0.05);
+        let phase = time.elapsed_secs() * speed * 0.65;
+        let drift = 0.5 + 0.5 * (phase.sin() * 0.6 + (phase * 0.43 + 1.3).cos() * 0.4);
+        let contrast = sc.final_contrast.clamp(0.5, 3.0) * 0.04;
+        1.0 - contrast * (1.0 - drift)
+    } else {
+        1.0
+    };
     for (slot, mut light, mut transform) in &mut dir_lights {
         if let Some(tgt) = target.room.lights.get(slot.0) {
-            light.illuminance += (tgt.illuminance - light.illuminance) * alpha;
+            let desired_illum = if slot.0 == 0 {
+                tgt.illuminance * cloud_mod
+            } else {
+                tgt.illuminance
+            };
+            if (light.illuminance - desired_illum).abs() > 0.1 {
+                light.illuminance += (desired_illum - light.illuminance) * alpha;
+            }
+            let wanted_shadows = tgt.shadows && light.illuminance > 5.0;
+            if light.shadow_maps_enabled != wanted_shadows {
+                light.shadow_maps_enabled = wanted_shadows;
+            }
             let c_cur = light.color.to_srgba();
             let c_tgt = tgt.colour.to_srgba();
-            light.color = Color::srgb(
-                c_cur.red + (c_tgt.red - c_cur.red) * alpha,
-                c_cur.green + (c_tgt.green - c_cur.green) * alpha,
-                c_cur.blue + (c_tgt.blue - c_cur.blue) * alpha,
-            );
+            if (c_cur.red - c_tgt.red).abs()
+                + (c_cur.green - c_tgt.green).abs()
+                + (c_cur.blue - c_tgt.blue).abs()
+                > 0.002
+            {
+                light.color = Color::srgb(
+                    c_cur.red + (c_tgt.red - c_cur.red) * alpha,
+                    c_cur.green + (c_tgt.green - c_cur.green) * alpha,
+                    c_cur.blue + (c_tgt.blue - c_cur.blue) * alpha,
+                );
+            }
             let target_rot = light_transform(tgt.toward).rotation;
-            transform.rotation = transform.rotation.slerp(target_rot, alpha);
+            if transform.rotation.angle_between(target_rot) > 0.001 {
+                transform.rotation = transform.rotation.slerp(target_rot, alpha);
+            }
         } else {
-            light.illuminance *= 1.0 - alpha;
+            if light.illuminance > 0.05 {
+                light.illuminance *= 1.0 - alpha;
+            } else if light.illuminance > 0.0 {
+                light.illuminance = 0.0;
+            }
+            if light.shadow_maps_enabled {
+                light.shadow_maps_enabled = false;
+            }
         }
     }
 
-    // Smoothly blend bloom and fog.
+    // Smoothly blend bloom and fog, applying room bloom layer weights and cutoff.
     if let Some(mut bloom) = bloom {
-        let target_bloom = (tune.bloom * target.zone.lighting.bloom_intensity * bloom_light())
-            .clamp(0.0, tune.bloom_max);
-        bloom.intensity += (target_bloom - bloom.intensity) * alpha;
+        let layers = target.zone.lighting.bloom_layers;
+        let layer_weight = ((layers[0] + layers[1] + layers[2]) / 2.1).clamp(0.5, 1.5);
+        let target_bloom =
+            (tune.bloom * target.zone.lighting.bloom_intensity * layer_weight * bloom_light())
+                .clamp(0.0, tune.bloom_max);
+        if (bloom.intensity - target_bloom).abs() > 0.001 {
+            bloom.intensity += (target_bloom - bloom.intensity) * alpha;
+        }
+        let target_thresh = target.zone.lighting.bloom_cutoff.clamp(0.25, 2.0);
+        if (bloom.prefilter.threshold - target_thresh).abs() > 0.01 {
+            bloom.prefilter.threshold += (target_thresh - bloom.prefilter.threshold) * alpha;
+        }
     }
     if let Some(mut fog) = fog {
         let c = target.zone.lighting.fog_colour;
         let f_cur = fog.color.to_srgba();
-        let max_alpha = if target.zone.lighting.outdoor {
+        let max_alpha = if outdoor_sun {
             0.45
         } else {
             0.65
         };
-        let tgt_a = target.zone.lighting.fog_max.clamp(0.0, max_alpha);
-        fog.color = Color::srgba(
-            f_cur.red + (c[0] - f_cur.red) * alpha,
-            f_cur.green + (c[1] - f_cur.green) * alpha,
-            f_cur.blue + (c[2] - f_cur.blue) * alpha,
-            f_cur.alpha + (tgt_a - f_cur.alpha) * alpha,
-        );
+        let tgt_a = target
+            .zone
+            .lighting
+            .fog_max
+            .max(target.zone.lighting.fog_min)
+            .clamp(0.0, max_alpha);
+        if (f_cur.red - c[0]).abs()
+            + (f_cur.green - c[1]).abs()
+            + (f_cur.blue - c[2]).abs()
+            + (f_cur.alpha - tgt_a).abs()
+            > 0.002
+        {
+            fog.color = Color::srgba(
+                f_cur.red + (c[0] - f_cur.red) * alpha,
+                f_cur.green + (c[1] - f_cur.green) * alpha,
+                f_cur.blue + (c[2] - f_cur.blue) * alpha,
+                f_cur.alpha + (tgt_a - f_cur.alpha) * alpha,
+            );
+        }
         // Keep fog start/end distances synchronized with the active room zone
         // (10 m game units) so indoor fog distances never carry over outdoors.
         // Outdoor planets keep foreground cliffs crisp and fade distant peaks
         // gently into sky haze.
-        let min_start = if target.zone.lighting.outdoor {
+        let min_start = if outdoor_sun {
             120.0
         } else {
             15.0
         };
-        let min_ramp = if target.zone.lighting.outdoor {
+        let min_ramp = if outdoor_sun {
             500.0
         } else {
             60.0
         };
         let tgt_start = (target.zone.lighting.fog_start * 10.0).max(min_start);
         let tgt_end = tgt_start + (target.zone.lighting.fog_ramp * 10.0).max(min_ramp);
-        fog.falloff = bevy::pbr::FogFalloff::Linear {
-            start: tgt_start,
-            end: tgt_end,
-        };
+        let same_falloff = matches!(
+            fog.falloff,
+            bevy::pbr::FogFalloff::Linear { start, end }
+                if (start - tgt_start).abs() < 0.05 && (end - tgt_end).abs() < 0.05
+        );
+        if !same_falloff {
+            fog.falloff = bevy::pbr::FogFalloff::Linear {
+                start: tgt_start,
+                end: tgt_end,
+            };
+        }
     }
 
     // Smoothly adjust clear colour between indoor space and outdoor sky.
-    let dark_sky = !target.zone.lighting.outdoor;
+    let dark_sky = !outdoor_sun;
     let tgt_clear = if dark_sky {
         [0.02, 0.03, 0.05]
     } else {
         [0.52, 0.62, 0.72]
     };
     let cc = clear_color.0.to_srgba();
-    clear_color.0 = Color::srgb(
-        cc.red + (tgt_clear[0] - cc.red) * alpha,
-        cc.green + (tgt_clear[1] - cc.green) * alpha,
-        cc.blue + (tgt_clear[2] - cc.blue) * alpha,
-    );
+    if (cc.red - tgt_clear[0]).abs()
+        + (cc.green - tgt_clear[1]).abs()
+        + (cc.blue - tgt_clear[2]).abs()
+        > 0.002
+    {
+        clear_color.0 = Color::srgb(
+            cc.red + (tgt_clear[0] - cc.red) * alpha,
+            cc.green + (tgt_clear[1] - cc.green) * alpha,
+            cc.blue + (tgt_clear[2] - cc.blue) * alpha,
+        );
+    }
 }
 
 pub fn multiplier(name: &str) -> f32 {
@@ -835,11 +1180,14 @@ pub fn multiplier(name: &str) -> f32 {
 /// `OPENHERO_LIGHT_SCALE`: a multiplier on every light a room's profile
 /// makes, so two runs can be compared without a build.
 pub fn light_scale() -> f32 {
-    std::env::var("OPENHERO_LIGHT_SCALE")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .filter(|scale: &f32| scale.is_finite() && *scale >= 0.0)
-        .unwrap_or(1.0)
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("OPENHERO_LIGHT_SCALE")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .filter(|scale: &f32| scale.is_finite() && *scale >= 0.0)
+            .unwrap_or(1.0)
+    })
 }
 
 /// One room's profile as Bevy lights: its ambient fill and up to three
@@ -967,7 +1315,7 @@ pub fn room_light(
                 shadows: false,
             });
         }
-    } else if lighting.outdoor {
+    } else if has_outdoor_sun(lighting) {
         // Outdoor planets (such as Tython) use `static_light_model = textured`
         // with a daytime light ramp (`tyt_exterior_lightramp`) and a real sun
         // direction (`light_azimuth`/`light_polar`). Use the ramp's bright end

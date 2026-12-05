@@ -30,11 +30,16 @@ struct HairMaterialUniform {
     rim_width: f32,
     rim_strength: f32,
     sharpen: f32,
-    _pad1: f32,
+    has_direction_map: u32,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(100)
 var<uniform> hair_ext: HairMaterialUniform;
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(101)
+var direction_map_texture: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(102)
+var direction_map_sampler: sampler;
 
 fn cas_sharpen_base_color(uv: vec2<f32>, amount: f32, current: vec3<f32>) -> vec3<f32> {
     let dims = textureDimensions(base_color_texture, 0);
@@ -116,7 +121,16 @@ fn fragment(
 
 #ifdef VERTEX_UVS
     let TBN = cotangent_frame(smooth_N, in.world_position.xyz, in.uv);
-    let strand_T = normalize(TBN[1] + pbr_input.N * 0.18);
+    var strand_dir = TBN[1];
+    if hair_ext.has_direction_map != 0u {
+        let dir_sample = textureSample(direction_map_texture, direction_map_sampler, in.uv).rg * 2.0 - 1.0;
+        let len_sq = dot(dir_sample, dir_sample);
+        if len_sq > 0.01 {
+            let local_dir = dir_sample * inverseSqrt(len_sq);
+            strand_dir = normalize(TBN[0] * local_dir.x + TBN[1] * local_dir.y);
+        }
+    }
+    let strand_T = normalize(strand_dir + pbr_input.N * 0.18);
 #else
     let strand_T = normalize(cross(smooth_N, vec3<f32>(1.0, 0.0, 0.0)));
 #endif
