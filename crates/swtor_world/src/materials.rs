@@ -404,9 +404,17 @@ fn bilinear(map: &Decoded, u: f32, v: f32) -> [f32; 4] {
     out
 }
 
-/// How much of the record's hair colour the lit hair keeps. The colour table
-/// holds the colour as the picker shows it, and the game's lit hair is darker.
-const HAIR_BODY: f32 = 0.72;
+/// Linear body scale applied to the deepened hair tint. `haircolor/index.xml`
+/// stores bright UI picker swatches (`RepresentativeColor`), whereas the game's
+/// `HairC` shader darkens hair through a low-lightness `_h` palette map and
+/// baked ambient occlusion.
+const HAIR_BODY: f32 = 0.40;
+
+/// Contrast exponent applied to the linear swatch colour before scaling. A flat
+/// linear multiplier keeps a bright swatch's washed-out channel ratios (turning
+/// auburn red into muddy orange), while raising linear channels to this power
+/// restores the deeper saturation and dark roots seen in game.
+const HAIR_TONE_GAMMA: f32 = 1.8;
 
 /// A hair colour map painted over by the character's hair colour. The art's
 /// own map is a dark brown shading pattern (a texel near 30 of 255), and the
@@ -441,7 +449,7 @@ pub fn tinted_hair(map: &Decoded, colour: [u8; 3]) -> Decoded {
             }
         }
         let mean = ((sum / count.max(1) as f64) as f32).max(0.0001);
-        let tint = colour.map(to_linear);
+        let tint = colour.map(|c| to_linear(c).powf(HAIR_TONE_GAMMA));
         for pixel in rgba.as_chunks_mut::<4>().0.iter_mut().take(texels) {
             let gain = (luma(pixel) / mean).clamp(0.22, 1.65) * HAIR_BODY;
             for axis in 0..3 {
@@ -1725,6 +1733,30 @@ mod tests {
         assert!(light > dark * 2, "strands {dark} and {light} are too alike");
         // Every texel is the hair colour times its own share of the mean.
         assert!(out.rgba[1] < out.rgba[0] && out.rgba[2] < out.rgba[1]);
+    }
+
+    #[test]
+    fn hair_tint_deepens_bright_picker_swatches() {
+        let uniform = Decoded {
+            width: 1,
+            height: 1,
+            rgba: vec![38, 28, 18, 255],
+        };
+        // Kira's auburn swatch ([229, 124, 54]) deepens into auburn rather than
+        // staying bright orange, and black hair's grey swatch ([75, 70, 63])
+        // deepens into near-black.
+        let auburn = tinted_hair(&uniform, [229, 124, 54]);
+        assert!(
+            (120..=145).contains(&auburn.rgba[0]) && auburn.rgba[1] <= 40,
+            "auburn {:?}",
+            &auburn.rgba[..3]
+        );
+        let black = tinted_hair(&uniform, [75, 70, 63]);
+        assert!(
+            black.rgba[0] <= 20 && black.rgba[1] <= 20 && black.rgba[2] <= 20,
+            "black {:?}",
+            &black.rgba[..3]
+        );
     }
 
     use super::*;
