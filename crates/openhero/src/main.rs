@@ -284,6 +284,7 @@ fn main() {
     .add_systems(Startup, creator::ask_at_start)
     .init_resource::<Walk>()
     .init_resource::<QuestIndex>()
+    .init_resource::<StartupClock>()
     // Start-up builds only the camera and the HUD, then opens the area
     // picker or starts loading what the run asked for. The area's own
     // start-up work runs in `AreaStartup` once the loading screen is up.
@@ -291,12 +292,19 @@ fn main() {
     .add_systems(
         AreaStartup,
         (
+            perf_mark::<0>,
             load_animations,
+            perf_mark::<1>,
             load_area_play,
             arm,
+            perf_mark::<2>,
             prepare_missions,
+            perf_mark::<3>,
             setup,
+            perf_mark::<4>,
             show_model,
+            perf_mark::<5>,
+            start_spawner_walk,
         )
             .chain(),
     )
@@ -318,6 +326,9 @@ fn main() {
             .after(tick_loading_screen),
     )
     .add_systems(Update, (loading_screen::dress, loading_screen::animate).in_set(Stage::Loading).before(run_area_startup))
+    .add_systems(Update, (finish_catalog_build, finish_clips_build).in_set(Stage::Loading).before(run_area_startup))
+    .add_systems(Update, (start_pending_sounds, finish_sounds_build))
+    .add_systems(Update, (finish_spawner_walk, finish_look_prefetch).in_set(Stage::Loading).before(show_area))
     .add_systems(
         Update,
         (
@@ -1432,6 +1443,311 @@ fn open_or_shared_install(
     Some(install)
 }
 
+/// Logs how long each step of an area's start-up took (marks 0..5 between
+/// `load_animations`, `load_area_play` + `arm`, `prepare_missions`, `setup`
+/// and `show_model`).
+fn perf_mark<const N: usize>(mut last: Local<Option<std::time::Instant>>, mut since: bevy::ecs::system::ResMut<StartupClock>) {
+    let _ = &mut last;
+    let now = std::time::Instant::now();
+    if N > 0 && let Some(t) = since.0 {
+        let step = ["", "load_animations", "load_area_play + arm", "prepare_missions", "setup", "show_model"][N];
+        info!("perf: start-up step {step} took {:.0} ms", (now - t).as_secs_f64() * 1000.0);
+    }
+    since.0 = Some(now);
+}
+
+/// When the last start-up step ended (`perf_mark`).
+#[derive(Resource, Default)]
+struct StartupClock(Option<std::time::Instant>);
+
+/// The record catalog being built on a worker (`start_catalog_build`). While
+/// it is present, an area's start-up waits for it with the loading screen
+/// drawing, instead of building it again on the main thread.
+#[derive(Resource)]
+struct CatalogBuild(bevy::tasks::Task<std::sync::Arc<swtor_world::catalog::PrototypeCatalog>>);
+
+fn start_catalog_build(commands: &mut Commands, install: std::sync::Arc<tor_vfs::Install>) {
+    let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+        let started = std::time::Instant::now();
+        let catalog = std::sync::Arc::new(swtor_world::catalog::PrototypeCatalog::with_abilities(&install));
+        info!(
+            "perf: PrototypeCatalog::with_abilities took {:.1} ms (on a worker)",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        catalog
+    });
+    commands.insert_resource(CatalogBuild(task));
+}
+
+/// The run's clips being read on a worker (`viewer_bodies::prepare_clips`).
+#[derive(Resource)]
+struct ClipsBuild(
+    bevy::tasks::Task<Option<(Result<viewer_bodies::PreparedClips, String>, Vec<String>)>>,
+);
+
+/// Hands the clips to `load_animations` once their worker is done.
+fn finish_clips_build(mut commands: Commands, build: Option<ResMut<ClipsBuild>>) {
+    let Some(mut build) = build else { return };
+    if let Some(answer) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        commands.insert_resource(viewer_bodies::PreparedAnimations(answer));
+        commands.remove_resource::<ClipsBuild>();
+    }
+}
+
+/// Ability sounds read on a worker: the banks, each ability's sound sets,
+/// and every sound file's Ogg bytes (or `None` where it could not be read).
+struct SoundsRead {
+    banks: swtor_world::sfx::SoundBanks,
+    abilities: Vec<(
+        play::AbilityId,
+        Vec<Vec<swtor_world::sfx::SoundRef>>,
+        Vec<Vec<swtor_world::sfx::SoundRef>>,
+    )>,
+    files: Vec<(swtor_world::sfx::SoundRef, Option<Vec<u8>>)>,
+    started: std::time::Instant,
+}
+
+#[derive(Resource)]
+struct SoundsBuild(bevy::tasks::Task<Result<SoundsRead, String>>);
+
+/// The abilities whose sounds are read once the area is up.
+#[derive(Resource)]
+struct PendingSounds {
+    install: std::sync::Arc<tor_vfs::Install>,
+    catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
+    wanted: Vec<(play::AbilityId, String)>,
+}
+
+/// Starts the sound worker when no area is loading.
+fn start_pending_sounds(
+    mut commands: Commands,
+    pending: Option<Res<PendingSounds>>,
+    loading: (Option<Res<AreaLoad>>, Option<Res<PendingAreaBuild>>, Option<Res<RevealArea>>),
+) {
+    let Some(pending) = pending else { return };
+    if loading.0.is_some() || loading.1.is_some() || loading.2.is_some() {
+        return;
+    }
+    start_sounds_build(&mut commands, pending.install.clone(), pending.catalog.clone(), pending.wanted.clone());
+    commands.remove_resource::<PendingSounds>();
+}
+
+fn start_sounds_build(
+    commands: &mut Commands,
+    install: std::sync::Arc<tor_vfs::Install>,
+    catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
+    wanted: Vec<(play::AbilityId, String)>,
+) {
+    let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+        let started = std::time::Instant::now();
+        let banks = swtor_world::sfx::SoundBanks::load(&install.root)?;
+        let source = swtor_world::catalog::InstallSource { catalog: &catalog, install: &install };
+        let mut abilities = Vec::new();
+        let mut seen_ability = std::collections::HashSet::new();
+        let mut seen_file = std::collections::HashSet::new();
+        let mut files = Vec::new();
+        for (id, name) in wanted {
+            if !seen_ability.insert(id) {
+                continue;
+            }
+            let (used, hit) = ability_sounds(&install, &catalog, &source, &name, &banks);
+            for s in used.iter().chain(hit.iter()).flatten() {
+                if seen_file.insert(*s) {
+                    files.push((*s, banks.ogg(&install, *s).ok()));
+                }
+            }
+            abilities.push((id, used, hit));
+        }
+        Ok(SoundsRead { banks, abilities, files, started })
+    });
+    commands.insert_resource(SoundsBuild(task));
+}
+
+/// Turns the worker's sound files into audio sources and gives each ability
+/// its sounds, once the worker is done.
+fn finish_sounds_build(
+    mut commands: Commands,
+    build: Option<ResMut<SoundsBuild>>,
+    mut sounds: ResMut<viewer_music::sfx::AbilitySounds>,
+    mut audio: ResMut<Assets<AudioSource>>,
+    mut game: ResMut<Game>,
+) {
+    let Some(mut build) = build else { return };
+    let Some(answer) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) else { return };
+    commands.remove_resource::<SoundsBuild>();
+    let read = match answer {
+        Ok(read) => read,
+        Err(error) => return game.log.push(format!("sounds: {error}")),
+    };
+    for (s, ogg) in read.files {
+        if sounds.files.contains_key(&s) {
+            continue;
+        }
+        let handle = match ogg {
+            Some(ogg) => Some(audio.add(AudioSource { bytes: ogg.into() })),
+            None => {
+                sounds.failed += 1;
+                None
+            }
+        };
+        sounds.files.insert(s, handle);
+    }
+    for (id, used, hit) in read.abilities {
+        if sounds.by_ability.contains_key(&id) {
+            continue;
+        }
+        let to_handles = |sets: Vec<Vec<swtor_world::sfx::SoundRef>>| {
+            sets.into_iter()
+                .map(|set| set.into_iter().filter_map(|s| sounds.files.get(&s).cloned().flatten()).collect::<Vec<_>>())
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let entry = (to_handles(used), to_handles(hit));
+        sounds.by_ability.insert(id, entry);
+    }
+    let voiced = sounds.by_ability.values().filter(|(u, h)| !u.is_empty() || !h.is_empty()).count();
+    let line = format!(
+        "sounds: {voiced} abilities have sounds, {} sound files read in {:.1} s on a worker{}",
+        sounds.files.values().filter(|h| h.is_some()).count(),
+        read.started.elapsed().as_secs_f32(),
+        if sounds.failed > 0 { format!(", {} could not be read", sounds.failed) } else { String::new() }
+    );
+    println!("{line}");
+    game.log.push(line);
+    commands.insert_resource(viewer_music::sfx::SfxBanks(std::sync::Arc::new(read.banks)));
+}
+
+/// Each of an area's spawners' conversation (as `area_spawners_from` lists
+/// them), looked up on a worker during the loading screen: the walk took
+/// seconds of `show_area`'s frame.
+#[derive(Resource)]
+struct SpawnerWalk {
+    area_id: String,
+    conversations: Vec<Option<String>>,
+}
+
+#[derive(Resource)]
+struct SpawnerWalkBuild(bevy::tasks::Task<SpawnerWalk>);
+
+fn start_spawner_walk(
+    mut commands: Commands,
+    parsed: Option<Res<ParsedAreaCache>>,
+    catalog: Option<Res<viewer::SharedCatalog>>,
+    install: Option<Res<viewer::SharedInstall>>,
+    area_play: Option<Res<AreaPlay>>,
+) {
+    let (Some(parsed), Some(catalog), Some(install)) = (parsed, catalog, install) else { return };
+    let (parsed, catalog, install) = (parsed.0.clone(), catalog.0.clone(), install.0.clone());
+    // The looks of the NPCs by the arrival point, and their materials,
+    // read on a worker too (`LookPrefetch`).
+    if let Some(arrival) = area_play
+        .as_deref()
+        .and_then(|play| play.area.arrival().and_then(|p| p.points.first()).map(|p| p.position))
+        .filter(|_| std::env::var("OPENHERO_LOOKS").map_or(true, |v| v != "0"))
+    {
+        start_look_prefetch(
+            &mut commands,
+            parsed.clone(),
+            catalog.clone(),
+            install.clone(),
+            Vec3::from(arrival) * viewer::model::GR2_TO_METRES,
+        );
+    }
+    let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+        let started = std::time::Instant::now();
+        let spawners = swtor_world::spawners::area_spawners_from(&parsed).1;
+        let conversations = spawners
+            .iter()
+            .map(|s| catalog.conversation_spec_for_spawner(&install, s).ok())
+            .collect();
+        info!(
+            "perf: spawner walk ({} spawners) took {:.0} ms on a worker",
+            spawners.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        SpawnerWalk { area_id: parsed.area_id.clone(), conversations }
+    });
+    commands.insert_resource(SpawnerWalkBuild(task));
+}
+
+/// NPC looks read and their materials decoded on a worker for the creature
+/// spawners within the NPC stream radius (and 10 m more) of the arrival
+/// point: a superset of the ones `show_area` dresses up front.
+#[derive(Resource)]
+struct LookPrefetch {
+    area_id: String,
+    looks: std::collections::HashMap<String, Result<viewer_bodies::AreaLook, String>>,
+    libraries: Vec<(swtor_world::materials::Library, usize)>,
+    jobs: usize,
+}
+
+#[derive(Resource)]
+struct LookPrefetchBuild(bevy::tasks::Task<LookPrefetch>);
+
+fn start_look_prefetch(
+    commands: &mut Commands,
+    parsed: std::sync::Arc<swtor_world::areas::ParsedArea>,
+    catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
+    install: std::sync::Arc<tor_vfs::Install>,
+    arrival: Vec3,
+) {
+    let radius = npc_stream_radius() + 10.0;
+    let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+        let started = std::time::Instant::now();
+        let spawners = swtor_world::spawners::area_spawners_from(&parsed).1;
+        let near: Vec<&viewer::model::Spawner> = spawners
+            .iter()
+            .filter(|s| s.kind == viewer::model::SpawnerKind::Creature)
+            .filter(|s| Vec3::from(s.position).distance_squared(arrival) <= radius * radius)
+            .collect();
+        let mut looks = std::collections::HashMap::new();
+        for spawner in near {
+            looks
+                .entry(spawner.name.clone())
+                .or_insert_with(|| viewer_bodies::read_area_look(&install, &catalog, spawner));
+        }
+        let jobs: Vec<_> = looks
+            .values()
+            .filter_map(|l| l.as_ref().ok())
+            .flat_map(|look| look.material_jobs())
+            .collect();
+        let libraries = viewer_bodies::decode_look_materials(&install, &jobs);
+        info!(
+            "perf: {} NPC looks and {} materials read in {:.0} ms on a worker",
+            looks.len(),
+            jobs.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        LookPrefetch { area_id: parsed.area_id.clone(), looks, libraries, jobs: jobs.len() }
+    });
+    commands.insert_resource(LookPrefetchBuild(task));
+}
+
+fn finish_look_prefetch(mut commands: Commands, build: Option<ResMut<LookPrefetchBuild>>) {
+    let Some(mut build) = build else { return };
+    if let Some(done) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        commands.insert_resource(done);
+        commands.remove_resource::<LookPrefetchBuild>();
+    }
+}
+
+fn finish_spawner_walk(mut commands: Commands, build: Option<ResMut<SpawnerWalkBuild>>) {
+    let Some(mut build) = build else { return };
+    if let Some(walk) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        commands.insert_resource(walk);
+        commands.remove_resource::<SpawnerWalkBuild>();
+    }
+}
+
+/// Hands the catalog to the run once its worker is done.
+fn finish_catalog_build(mut commands: Commands, build: Option<ResMut<CatalogBuild>>) {
+    let Some(mut build) = build else { return };
+    if let Some(catalog) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        commands.insert_resource(viewer::SharedCatalog(catalog));
+        commands.remove_resource::<CatalogBuild>();
+    }
+}
+
 fn build_or_shared_catalog(
     commands: &mut Commands,
     shared: Option<&viewer::SharedCatalog>,
@@ -1461,7 +1777,6 @@ fn arm(
     shared_install: Option<Res<viewer::SharedInstall>>,
     shared_catalog: Option<Res<viewer::SharedCatalog>>,
     mut game: ResMut<Game>,
-    mut audio: ResMut<Assets<AudioSource>>,
 ) {
     let started = std::time::Instant::now();
     let Some(install) = open_or_shared_install(&mut commands, shared_install.as_deref()) else {
@@ -1604,10 +1919,6 @@ fn arm(
         actions: action_table,
         catalog,
     };
-    let source = swtor_world::catalog::InstallSource {
-        catalog: &armory.catalog,
-        install: &install,
-    };
     // The player's own kit, read now: the fight it is armed for starts before
     // any options screen is opened.
     let armed = armory.player_kit(&install, class, &discipline);
@@ -1616,38 +1927,24 @@ fn arm(
     // of every class's kit cost 5 s of the launch, and only the kit in hand
     // and the foes can play one, so a loadout switch reads its sounds when it
     // arms them (`swap_loadout`).
-    let sound_started = std::time::Instant::now();
-    match swtor_world::sfx::SoundBanks::load(&install.root) {
-        Ok(banks) => {
-            let mut sounds = viewer_music::sfx::AbilitySounds::default();
-            if let Some(kit) = &armed {
-                load_kit_sounds(&install, &source, &banks, &mut audio, &mut sounds, kit);
-            }
-            for (fight, _) in armory.foes.values() {
-                load_kit_sounds(&install, &source, &banks, &mut audio, &mut sounds, &fight.kit);
-            }
-            let voiced = sounds
-                .by_ability
-                .values()
-                .filter(|(u, h)| !u.is_empty() || !h.is_empty())
-                .count();
-            let line = format!(
-                "sounds: {voiced} abilities have sounds, {} sound files read in {:.1} s{}",
-                sounds.files.values().filter(|h| h.is_some()).count(),
-                sound_started.elapsed().as_secs_f32(),
-                if sounds.failed > 0 {
-                    format!(", {} could not be read", sounds.failed)
-                } else {
-                    String::new()
-                }
-            );
-            println!("{line}");
-            game.log.push(line);
-            commands.insert_resource(sounds);
-            commands.insert_resource(viewer_music::sfx::SfxBanks(std::sync::Arc::new(banks)));
-        }
-        Err(error) => game.log.push(format!("sounds: {error}")),
+    // The sound files are read and converted on a worker (`SoundsBuild`):
+    // seconds of work the area does not wait for. They join the player's
+    // abilities when ready.
+    let mut wanted: Vec<(play::AbilityId, String)> = Vec::new();
+    if let Some(kit) = &armed {
+        wanted.extend(kit.abilities.iter().map(|(def, name)| (def.id, name.clone())));
     }
+    for (fight, _) in armory.foes.values() {
+        wanted.extend(fight.kit.abilities.iter().map(|(def, name)| (def.id, name.clone())));
+    }
+    // Started once the area is up (`start_pending_sounds`): run beside the
+    // area's build, the reading competed with it for the disk and the cores
+    // and slowed it by seconds.
+    commands.insert_resource(PendingSounds {
+        install: install.clone(),
+        catalog: armory.catalog.clone(),
+        wanted,
+    });
     marks.mark("sounds");
     arm_player(&mut game, &armory, &install, loadout, &discipline);
     arm_foes(&mut game, &armory);
@@ -4171,8 +4468,14 @@ struct PendingAreaBuild {
     wait_frames: u8,
 }
 
-fn area_build_ready(pending: Option<Res<PendingAreaBuild>>) -> bool {
-    pending.is_some_and(|p| p.wait_frames == 0)
+fn area_build_ready(
+    pending: Option<Res<PendingAreaBuild>>,
+    walk: Option<Res<SpawnerWalkBuild>>,
+    looks: Option<Res<LookPrefetchBuild>>,
+) -> bool {
+    // The workers (spawner walk, NPC looks) are done first; the loading
+    // screen draws meanwhile.
+    pending.is_some_and(|p| p.wait_frames == 0) && walk.is_none() && looks.is_none()
 }
 
 fn tick_loading_screen(pending: Option<ResMut<PendingAreaBuild>>) {
@@ -4344,6 +4647,11 @@ struct LoadingTitle;
 /// The program does not answer the window while this runs, but the loading
 /// screen stays on it.
 fn run_area_startup(world: &mut bevy::ecs::world::World) {
+    // The catalog's worker is still going: the loading screen keeps
+    // drawing until it is done.
+    if world.contains_resource::<CatalogBuild>() || world.contains_resource::<ClipsBuild>() {
+        return;
+    }
     let drawn = world.resource::<viewer::drawn::DrawnFrames>().count();
     let Some(load) = world.get_resource::<AreaLoad>() else {
         return;
@@ -4478,6 +4786,8 @@ fn show_area(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut splats: ResMut<Assets<viewer::terrain_splat::TerrainSplatMaterial>>,
+    spawner_walk: Option<Res<SpawnerWalk>>,
+    mut look_prefetch: Option<ResMut<LookPrefetch>>,
 ) {
     let show_started = std::time::Instant::now();
     let mut marks = Marks::new();
@@ -5117,10 +5427,15 @@ fn show_area(
                     let mut creatures = 0;
                     let mut placeables = 0;
                     let mut npcs = vec![];
-                    for spawner in &spawners {
-                        let conversation = catalog
-                            .conversation_spec_for_spawner(&install, spawner)
-                            .ok();
+                    // The worker's walk, when it was of this area and list.
+                    let walked = spawner_walk
+                        .as_deref()
+                        .filter(|w| w.area_id == id && w.conversations.len() == spawners.len());
+                    for (at, spawner) in spawners.iter().enumerate() {
+                        let conversation = match walked {
+                            Some(w) => w.conversations[at].clone(),
+                            None => catalog.conversation_spec_for_spawner(&install, spawner).ok(),
+                        };
                         linked += usize::from(conversation.is_some());
                         if spawner.kind == viewer::model::SpawnerKind::Creature {
                             creatures += 1;
@@ -5280,13 +5595,23 @@ fn show_area(
                         .collect();
                     let use_streaming = stream_radius > 0.0
                         && arrival_at.is_some()
-                        && creature_spawners.len() > NPC_STREAM_THRESHOLD;
-                    let stream_r2 = stream_radius * stream_radius;
+                        && !creature_spawners.is_empty();
+                    // The NPCs by the arrival point are dressed here, behind
+                    // the loading screen, with their materials decoded in
+                    // parallel first. `OPENHERO_NPC_STREAM_ALL=1` leaves them
+                    // all to the streamer instead: the loading frame is
+                    // shorter, but the streamer decodes one NPC's materials
+                    // at a time on the main thread, and the first seconds of
+                    // play stall for it (2.3 s, 4.3 s, 1.3 s frames on
+                    // Tython), so it is off by default.
+                    let upfront = !std::env::var("OPENHERO_NPC_STREAM_ALL").is_ok_and(|v| v == "1")
+                        || creature_spawners.len() <= NPC_STREAM_THRESHOLD;
+                    let stream_r2 = if upfront { stream_radius * stream_radius } else { -1.0 };
                     let mut immediate_spawners: Vec<&viewer::model::Spawner> = Vec::new();
                     let mut deferred_spawners: Vec<viewer::model::Spawner> = Vec::new();
                     for spawner in creature_spawners {
                         let near = !use_streaming
-                            || arrival_at.is_none_or(|origin| {
+                            || upfront && arrival_at.is_none_or(|origin| {
                                 Vec3::from(spawner.position).distance_squared(origin) <= stream_r2
                             });
                         if near {
@@ -5297,8 +5622,30 @@ fn show_area(
                     }
                     let mut area_looks: std::collections::HashMap<String, viewer_bodies::AreaLook> =
                         std::collections::HashMap::new();
+                    // The worker's looks and decoded materials, when it read
+                    // this area: only the looks it did not read are read here.
+                    let mut ahead = look_prefetch
+                        .as_deref_mut()
+                        .filter(|p| p.area_id == id)
+                        .map(|p| (std::mem::take(&mut p.looks), std::mem::take(&mut p.libraries), p.jobs));
+                    let mut prefetched = 0;
+                    let mut read_here = Vec::new();
+                    if let Some((_, libraries, _)) = ahead.as_mut() {
+                        for (mut made, count) in libraries.drain(..) {
+                            look_library.absorb(&mut made);
+                            prefetched += count;
+                        }
+                    }
                     for spawner in &immediate_spawners {
-                        match viewer_bodies::read_area_look(&install, &catalog, spawner) {
+                        let early = ahead.as_mut().and_then(|(looks, _, _)| looks.remove(&spawner.name));
+                        let answer = match early {
+                            Some(answer) => answer,
+                            None => {
+                                read_here.push(spawner.name.clone());
+                                viewer_bodies::read_area_look(&install, &catalog, spawner)
+                            }
+                        };
+                        match answer {
                             Ok(look) => {
                                 area_looks.insert(spawner.name.clone(), look);
                             }
@@ -5306,10 +5653,11 @@ fn show_area(
                         }
                     }
                     let jobs: Vec<_> = area_looks
-                        .values()
-                        .flat_map(|look| look.material_jobs())
+                        .iter()
+                        .filter(|(name, _)| ahead.is_none() || read_here.contains(name))
+                        .flat_map(|(_, look)| look.material_jobs())
                         .collect();
-                    let prefetched =
+                    prefetched +=
                         viewer_bodies::prefetch_look_materials(&install, &jobs, &mut look_library);
                     marks.mark("look materials");
                     let line = format!(
@@ -6324,6 +6672,16 @@ fn setup_base(
         MainCamera,
     ));
     let install = open_or_shared_install(&mut commands, shared_install.as_deref());
+    // The record catalog takes seconds to build and every area needs it:
+    // start it now, on a worker, while the picker or the loading screen is
+    // up (`CatalogBuild`).
+    if let Some(install) = &install {
+        start_catalog_build(&mut commands, install.clone());
+    }
+    // The run's clips and skeleton likewise (`viewer_bodies::prepare_clips`).
+    commands.insert_resource(ClipsBuild(
+        bevy::tasks::AsyncComputeTaskPool::get().spawn(async { viewer_bodies::prepare_clips() }),
+    ));
     let art = hud::uiart::load_with_install(install.as_deref(), &mut images);
     info!(
         "perf: setup_base (uiart) took {:.1} ms",

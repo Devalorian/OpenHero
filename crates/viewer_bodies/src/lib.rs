@@ -1161,15 +1161,30 @@ pub fn prefetch_look_materials(
     jobs: &[(String, Option<viewer::materials::Dye>)],
     library: &mut viewer::materials::Library,
 ) -> usize {
+    let mut read = 0;
+    for (mut made, count) in decode_look_materials(install, jobs) {
+        library.absorb(&mut made);
+        read += count;
+    }
+    read
+}
+
+/// The decoding half of [`prefetch_look_materials`]: each worker thread's
+/// library of decoded maps and how many it read, for a library to absorb.
+/// No Bevy assets are touched, so it can run off the main thread.
+pub fn decode_look_materials(
+    install: &tor_vfs::Install,
+    jobs: &[(String, Option<viewer::materials::Dye>)],
+) -> Vec<(swtor_world::materials::Library, usize)> {
     if jobs.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let workers = std::thread::available_parallelism()
         .map(|p| p.get())
         .unwrap_or(4)
         .min(jobs.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let done: Vec<(swtor_world::materials::Library, usize)> = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             handles.push(scope.spawn(|| {
@@ -1202,13 +1217,7 @@ pub fn prefetch_look_materials(
             .into_iter()
             .filter_map(|handle| handle.join().ok())
             .collect()
-    });
-    let mut read = 0;
-    for (mut made, count) in done {
-        library.absorb(&mut made);
-        read += count;
-    }
-    read
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3611,13 +3620,27 @@ pub struct AnimatedBody {
 /// `OPENHERO_CLIP` (or `OPENHERO_IDLE_CLIP` / `OPENHERO_WALK_CLIP`): loads
 /// real clips on the game's skeleton and makes the shared animated-body
 /// setup used by the player, area NPCs and the demo mannequin.
-pub fn load_animations(
-    mut commands: Commands,
-    mut game: ResMut<Game>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
-) {
+/// The clips a run plays and the skeleton they play on, read from the
+/// install: the slow, ECS-free half of [`load_animations`] (resolving
+/// `find:` names reads the install's animation lists), so it can run on a
+/// worker while the loading screen is up.
+#[derive(Clone)]
+pub struct PreparedClips {
+    pub idle_spec: String,
+    pub walk_spec: String,
+    pub skeleton: fmt_swtor::gr2::Model,
+    pub idle: fmt_swtor::jba::Jba,
+    pub walk: fmt_swtor::jba::Jba,
+    pub resolved_ms: f64,
+}
+
+/// [`prepare_clips`]' answer, handed to [`load_animations`].
+#[derive(Resource)]
+pub struct PreparedAnimations(pub Option<(Result<PreparedClips, String>, Vec<String>)>);
+
+/// [`PreparedClips`] and the lines to log; `None` when the run names no clip.
+pub fn prepare_clips() -> Option<(Result<PreparedClips, String>, Vec<String>)> {
+    let mut log = Vec::new();
     let env = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
     let fallback = env("OPENHERO_CLIP");
     let walk_spec = env("OPENHERO_WALK_CLIP");
@@ -3625,19 +3648,17 @@ pub fn load_animations(
         .or_else(|| fallback.clone())
         .or_else(|| walk_spec.clone())
     else {
-        return;
+        return None;
     };
     let walk_spec = walk_spec.unwrap_or_else(|| idle_spec.clone());
-    let (idle_spec, walk_spec) = resolve_clips(&mut game, &idle_spec, &walk_spec);
+    let started = std::time::Instant::now();
+    let (idle_spec, walk_spec) = resolve_clips_logged(&mut log, &idle_spec, &walk_spec);
+    let resolved_ms = started.elapsed().as_secs_f64() * 1000.0;
     let skel_spec =
         std::env::var("OPENHERO_SKELETON").unwrap_or_else(|_| MANNEQUIN_SKELETON.to_string());
     let skeleton = match load_model(&skel_spec) {
         Ok(s) => s,
-        Err(e) => {
-            return game
-                .log
-                .push(format!("animation skeleton {skel_spec}: {e}"));
-        }
+        Err(e) => return Some((Err(format!("animation skeleton {skel_spec}: {e}")), log)),
     };
     let names: Vec<&str> = skeleton.skeleton.iter().map(|b| b.name.as_str()).collect();
     let load_clip = |spec: &str| {
@@ -3680,16 +3701,40 @@ pub fn load_animations(
     };
     let idle = match load_clip(&idle_spec) {
         Ok(c) => c,
-        Err(e) => return game.log.push(format!("animation idle {idle_spec}: {e}")),
+        Err(e) => return Some((Err(format!("animation idle {idle_spec}: {e}")), log)),
     };
     let walk = if walk_spec == idle_spec {
         idle.clone()
     } else {
         match load_clip(&walk_spec) {
             Ok(c) => c,
-            Err(e) => return game.log.push(format!("animation walk {walk_spec}: {e}")),
+            Err(e) => return Some((Err(format!("animation walk {walk_spec}: {e}")), log)),
         }
     };
+    Some((
+        Ok(PreparedClips { idle_spec, walk_spec, skeleton, idle, walk, resolved_ms }),
+        log,
+    ))
+}
+
+pub fn load_animations(
+    mut commands: Commands,
+    mut game: ResMut<Game>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    prepared: Option<Res<PreparedAnimations>>,
+) {
+    let started = std::time::Instant::now();
+    // Kept, not taken: a later area of the same run plays the same clips.
+    let answer = prepared.and_then(|p| p.0.clone()).or_else(prepare_clips);
+    let Some((answer, log)) = answer else { return };
+    game.log.extend(log);
+    let PreparedClips { idle_spec, walk_spec, skeleton, idle, walk, resolved_ms } = match answer {
+        Ok(p) => p,
+        Err(e) => return game.log.push(e),
+    };
+    let clips_ms = started.elapsed().as_secs_f64() * 1000.0;
     let skeleton = std::sync::Arc::new(skeleton);
     let idle = std::sync::Arc::new(idle);
     let walk = std::sync::Arc::new(walk);
@@ -3731,6 +3776,7 @@ pub fn load_animations(
     // A look, when one is named, is the body the clips play on: a real body
     // skinned to the skeleton, instead of a block at each joint. Without one
     // there is no body mesh to draw, and the blocks are what shows the clip.
+    let before_look = std::time::Instant::now();
     let stand_in = spawn_dressed_standin(
         &mut commands,
         &mut game,
@@ -3738,6 +3784,10 @@ pub fn load_animations(
         &mut materials,
         &mut images,
         &set,
+    );
+    eprintln!(
+        "perf: load_animations: prepared in {resolved_ms:.0} ms (maybe on a worker), here {clips_ms:.0} ms, stand-in {:.0} ms",
+        before_look.elapsed().as_secs_f64() * 1000.0
     );
     if stand_in.is_none() {
         let root = commands
@@ -3798,6 +3848,56 @@ pub fn resolve_clips(game: &mut Game, idle: &str, walk: &str) -> (String, String
                 resolved[i] = path;
             }
             Err(error) => say(game, format!("clips: {}: {error}", values[i])),
+        }
+    }
+    let [idle, walk] = resolved;
+    (idle, walk)
+}
+
+/// [`resolve_clips`] with its lines kept in `log`.
+pub fn resolve_clips_logged(log: &mut Vec<String>, idle: &str, walk: &str) -> (String, String) {
+    use swtor_world::clips;
+    let values = [idle, walk];
+    if !values.iter().any(|value| clips::searches(value)) {
+        return (idle.to_string(), walk.to_string());
+    }
+    let say = |log: &mut Vec<String>, line: String| {
+        log.push(line.clone());
+        println!("{line}");
+    };
+    // A dictionary file wins when one is named or found. Without one, the
+    // install's own animation lists name its clips.
+    let dictionary = clips::dictionary(std::env::var("OPENHERO_NAMES").ok().as_deref());
+    let (names, source) = match &dictionary {
+        Some(path) => (clips::Names::open(path), path.display().to_string()),
+        None => (
+            clips::Names::from_game(),
+            "the install's own animation lists".to_string(),
+        ),
+    };
+    let names = match names {
+        Ok(names) => names,
+        Err(error) => {
+            for value in values.iter().filter(|value| clips::searches(value)) {
+                say(log, format!("clips: {value}: {error}; {}", clips::HINT));
+            }
+            return (idle.to_string(), walk.to_string());
+        }
+    };
+    say(log, format!("clips: names from {source}"));
+    let mut resolved = [idle.to_string(), walk.to_string()];
+    for (i, answer) in clips::resolve(&values, |query| names.find(query))
+        .into_iter()
+        .enumerate()
+    {
+        match answer {
+            Ok(path) => {
+                if clips::searches(values[i]) {
+                    say(log, format!("clips: {} -> {path}", values[i]));
+                }
+                resolved[i] = path;
+            }
+            Err(error) => say(log, format!("clips: {}: {error}", values[i])),
         }
     }
     let [idle, walk] = resolved;

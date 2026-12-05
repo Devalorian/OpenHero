@@ -17,34 +17,31 @@ pub struct Dressed;
 /// The stage the pieces are laid out on.
 const STAGE: (f32, f32) = (1600.0, 1200.0);
 
-/// One cut: atlas, its rectangle there (x, y, w, h), and where it goes on
-/// the stage (x, y, w, h).
+/// One cut: atlas, its rectangle there (x, y, w, h), where it goes on the
+/// stage (x, y, w, h), and whether it is mirrored across and down.
 struct Cut {
     atlas: &'static str,
     from: [f32; 4],
     to: [f32; 4],
+    flip: (bool, bool),
 }
 
-/// The movie's cuts, as its layout gives them (`tor gfx --layout`).
+/// The movie's frame: one 800-wide strip cut, laid four times, mirrored, to
+/// run the picture's full width along its top and its bottom (as the game
+/// shows it; the layout lists the cut twice, its mirrors being transforms).
 const CUTS: &[Cut] = &[
-    // Frame strips along the picture's top and bottom edges.
-    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [-1.0, 227.0, 801.0, 51.0] },
-    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [800.0, 892.0, 800.0, 51.0] },
-    // Side borders.
-    Cut { atlas: "bwa_uitexture_82", from: [958.0, 671.0, 55.0, 124.0], to: [-16.0, 244.0, 55.0, 680.0] },
-    Cut { atlas: "bwa_uitexture_82", from: [958.0, 671.0, 55.0, 124.0], to: [1560.0, 244.0, 55.0, 680.0] },
+    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [0.0, 227.0, 800.0, 51.0], flip: (false, false) },
+    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [800.0, 227.0, 800.0, 51.0], flip: (true, false) },
+    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [0.0, 922.0, 800.0, 51.0], flip: (false, true) },
+    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [800.0, 922.0, 800.0, 51.0], flip: (true, true) },
     // Header.
-    Cut { atlas: "bwa_uitexture_42", from: [0.0, 390.0, 587.0, 190.0], to: [501.0, 21.0, 586.0, 190.0] },
-    // The divider over the tip panel. (The panel and the bar's trough are
-    // nine-slice pieces in the movie; stretched whole they draw as small
-    // pills, so the bar is drawn by `dress` instead.)
-    Cut { atlas: "bwa_uitexture_2", from: [0.0, 503.0, 440.0, 81.0], to: [417.0, 891.0, 764.0, 81.0] },
+    Cut { atlas: "bwa_uitexture_42", from: [0.0, 390.0, 587.0, 190.0], to: [501.0, 21.0, 586.0, 190.0], flip: (false, false) },
 ];
 
 /// The spinner's ring, turned while the screen is up.
-const SPINNER: Cut = Cut { atlas: "bwa_uitexture_40", from: [945.0, 179.0, 77.0, 77.0], to: [1473.0, 1088.0, 77.0, 77.0] };
+const SPINNER: Cut = Cut { atlas: "bwa_uitexture_40", from: [945.0, 179.0, 77.0, 77.0], to: [1473.0, 1088.0, 77.0, 77.0], flip: (false, false) };
 /// The bar's fill, stretched to the bar's progress.
-const BAR_FILL: Cut = Cut { atlas: "bwa_uitexture_63", from: [733.0, 454.0, 262.0, 10.0], to: [454.0, 1156.0, 699.0, 10.0] };
+const BAR_FILL: Cut = Cut { atlas: "bwa_uitexture_63", from: [733.0, 454.0, 262.0, 10.0], to: [452.0, 1155.0, 703.0, 12.0], flip: (false, false) };
 
 /// The spinner's ring.
 #[derive(Component)]
@@ -139,6 +136,15 @@ pub fn dress(
         })
         .id();
     commands.entity(screen).insert(BackgroundColor(Color::BLACK)).add_child(stage);
+    // A tip for the panel (`swtor_world::loading::tips`), else the name.
+    let tip = swtor_world::loading::random_tip(&install).unwrap_or_else(|| {
+        let name = title.trim_start_matches("Loading ").trim_end_matches("...");
+        if name.is_empty() || name.starts_with("area ") || name.chars().all(|c| c.is_ascii_digit()) {
+            "Loading...".to_string()
+        } else {
+            name.to_string()
+        }
+    });
     let mut pieces = Vec::new();
     if let Some(image) = backdrop {
         pieces.push(commands.spawn((place([0.0, 254.0, 1600.0, 692.0]), ImageNode::new(image))).id());
@@ -147,19 +153,45 @@ pub fn dress(
         let [x, y, w, h] = cut.from;
         let mut node = ImageNode::new(atlas);
         node.rect = Some(Rect::new(x, y, x + w, y + h));
+        node.flip_x = cut.flip.0;
+        node.flip_y = cut.flip.1;
         node
     };
     for cut in CUTS {
         let Some(atlas) = atlas_for(cut.atlas, &mut images) else { continue };
         pieces.push(commands.spawn((place(cut.to), cut_node(cut, atlas))).id());
     }
-    // The bar: a dark trough with a thin gold edge, the game's fill in it.
+    // The tip panel: dark, with a thin teal edge, as the game draws it.
     pieces.push(
         commands
             .spawn((
-                Node { border: UiRect::all(Val::Px(1.0)), ..place([449.0, 1151.0, 709.0, 18.0]) },
-                BackgroundColor(Color::srgba(0.02, 0.04, 0.07, 0.9)),
-                BorderColor::all(Color::srgba(0.75, 0.62, 0.32, 0.7)),
+                Node {
+                    border: UiRect::all(Val::Px(1.0)),
+                    padding: UiRect::axes(Val::Percent(1.0), Val::Percent(1.2)),
+                    border_radius: BorderRadius::all(Val::Px(4.0)),
+                    ..place([414.0, 985.0, 772.0, 130.0])
+                },
+                BackgroundColor(Color::srgba(0.01, 0.03, 0.05, 0.92)),
+                BorderColor::all(Color::srgba(0.16, 0.45, 0.55, 0.8)),
+                children![(
+                    Text::new(tip),
+                    TextFont { font_size: bevy::text::FontSize::Px(15.0), ..default() },
+                    TextColor(Color::srgb(0.88, 0.88, 0.86)),
+                )],
+            ))
+            .id(),
+    );
+    // The bar's trough, the game's fill in it.
+    pieces.push(
+        commands
+            .spawn((
+                Node {
+                    border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(Val::Px(6.0)),
+                    ..place([449.0, 1152.0, 709.0, 18.0])
+                },
+                BackgroundColor(Color::srgba(0.02, 0.05, 0.08, 0.95)),
+                BorderColor::all(Color::srgba(0.18, 0.42, 0.55, 0.7)),
             ))
             .id(),
     );
@@ -175,53 +207,19 @@ pub fn dress(
         // Over the picture's top left, at the nameplate's own size.
         pieces.push(commands.spawn((place([40.0, 280.0, 364.0 * 1.4, 32.0 * 1.4]), ImageNode::new(image))).id());
     }
-    // The title (the area's name) in the tip panel.
-    pieces.push(
-        commands
-            .spawn((
-                place([440.0, 990.0, 730.0, 140.0]),
-                Text::new({
-                    // The area's name when the title has one, not an id.
-                    let name = title.trim_start_matches("Loading ").trim_end_matches("...");
-                    if name.is_empty() || name.starts_with("area ") || name.chars().all(|c| c.is_ascii_digit()) {
-                        "Loading...".to_string()
-                    } else {
-                        name.to_string()
-                    }
-                }),
-                TextFont { font_size: bevy::text::FontSize::Px(26.0), ..default() },
-                TextColor(Color::srgb(0.86, 0.80, 0.62)),
-                TextLayout::justify(Justify::Center),
-            ))
-            .id(),
-    );
     commands.entity(stage).add_children(&pieces);
 }
 
 /// Fills the bar while the screen is drawn (toward 90%: how far a load has
 /// come is not reported, and the build itself holds the frame) and turns
 /// the spinner.
-///
-/// `OPENHERO_LOADING_SHOT=<file.png>` saves the screen once, a moment after
-/// it is dressed, to check its look without the game window.
 pub fn animate(
-    mut commands: Commands,
     time: Res<Time>,
     mut bars: Query<(&mut Node, &Progress)>,
     mut spinners: Query<&mut UiTransform, With<Spin>>,
-    mut shot_taken: Local<bool>,
 ) {
     for (mut node, progress) in &mut bars {
         let t = progress.0.elapsed().as_secs_f32();
-        if !*shot_taken
-            && t > 1.2
-            && let Ok(path) = std::env::var("OPENHERO_LOADING_SHOT")
-        {
-            *shot_taken = true;
-            commands
-                .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
-                .observe(bevy::render::view::screenshot::save_to_disk(path));
-        }
         let share = 0.9 * (1.0 - (-t / 1.5).exp());
         node.width = Val::Percent(BAR_FILL.to[2] / STAGE.0 * 100.0 * share);
     }

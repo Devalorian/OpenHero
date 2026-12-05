@@ -86,6 +86,13 @@ impl Dye {
 /// done on sRGB bytes leaves mid-tones far too light, which is what made a
 /// face's eyebrows and eye shading nearly vanish.
 fn to_linear(byte: u8) -> f32 {
+    // A table: this runs for every texel of every painted skin, face and
+    // hair map, and `powf` there cost hundreds of milliseconds a head.
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|b| to_linear_exact(b as u8)))[usize::from(byte)]
+}
+
+fn to_linear_exact(byte: u8) -> f32 {
     let v = byte as f32 / 255.0;
     if v <= 0.04045 {
         v / 12.92
@@ -95,7 +102,20 @@ fn to_linear(byte: u8) -> f32 {
 }
 
 /// Linear light, 0 to 1, back to an sRGB byte.
+/// Steps in [`to_srgb`]'s table over linear 0..1: fine enough that the
+/// darkest bytes, where the curve is steepest, are still exact.
+const SRGB_STEPS: usize = 16384;
+
 fn to_srgb(linear: f32) -> u8 {
+    static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        (0..=SRGB_STEPS).map(|i| to_srgb_exact(i as f32 / SRGB_STEPS as f32)).collect()
+    });
+    let v = if linear.is_nan() { 0.0 } else { linear.clamp(0.0, 1.0) };
+    table[(v * SRGB_STEPS as f32 + 0.5) as usize]
+}
+
+fn to_srgb_exact(linear: f32) -> u8 {
     let v = linear.clamp(0.0, 1.0);
     let srgb = if v <= 0.0031308 {
         v * 12.92
@@ -259,11 +279,44 @@ pub fn painted_face(
     if texels == 0 || rgba.len() < texels * 4 {
         return skin.clone();
     }
-    for y in 0..height {
+    // Rows are independent: split them over the cores (a 1024 x 1024 face
+    // took 80 ms on one).
+    let row_bytes = width as usize * 4;
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+    let rows_each = (height as usize).div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        for (part, block) in rgba.chunks_mut(rows_each * row_bytes).enumerate() {
+            scope.spawn(move || {
+                let first = part * rows_each;
+                for (r, row) in block.chunks_mut(row_bytes).enumerate() {
+                    paint_row(row, (first + r) as u32, width, height, complexion, scar, facepaint);
+                }
+            });
+        }
+    });
+    Decoded {
+        width,
+        height,
+        rgba,
+    }
+}
+
+/// One row of [`painted_face`].
+fn paint_row(
+    row: &mut [u8],
+    y: u32,
+    width: u32,
+    height: u32,
+    complexion: Option<&Decoded>,
+    scar: Option<&Decoded>,
+    facepaint: Option<&Decoded>,
+) {
+    let rgba = row;
+    {
         let v = (y as f32 + 0.5) / height as f32;
         for x in 0..width {
             let u = (x as f32 + 0.5) / width as f32;
-            let at = ((y * width + x) * 4) as usize;
+            let at = (x * 4) as usize;
             let mut colour = [
                 to_linear(rgba[at]),
                 to_linear(rgba[at + 1]),
@@ -291,11 +344,6 @@ pub fn painted_face(
                 rgba[at + axis] = to_srgb(colour[axis]);
             }
         }
-    }
-    Decoded {
-        width,
-        height,
-        rgba,
     }
 }
 
@@ -1654,6 +1702,20 @@ pub fn upscale_2x_deposterize(map: &Decoded) -> Decoded {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn srgb_tables_match_the_curve() {
+        use super::{to_linear, to_linear_exact, to_srgb, to_srgb_exact};
+        for b in 0..=255u8 {
+            assert_eq!(to_linear(b), to_linear_exact(b));
+            assert_eq!(to_srgb(to_linear(b)), b, "byte {b} round trip");
+        }
+        for i in 0..2000 {
+            let v = i as f32 / 1999.0;
+            let (a, e) = (to_srgb(v), to_srgb_exact(v));
+            assert!(a.abs_diff(e) <= 1, "{v}: {a} vs {e}");
+        }
+    }
 
     #[test]
     fn a_face_takes_its_complexion_and_then_its_makeup() {

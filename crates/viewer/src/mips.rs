@@ -29,21 +29,77 @@ pub fn is_cutout(rgba: &[u8]) -> bool {
     (0.05..=0.95).contains(&share)
 }
 
+/// The share of texels whose alpha, scaled, reaches the cut.
 fn coverage(rgba: &[u8], scale: f32) -> f32 {
-    let n = (rgba.len() / 4).max(1);
-    let hits = rgba
+    coverage_of(&histogram(rgba), scale)
+}
+
+/// How many texels hold each alpha value.
+fn histogram(rgba: &[u8]) -> [u32; 256] {
+    let mut h = [0u32; 256];
+    for px in rgba.chunks_exact(4) {
+        h[usize::from(px[3])] += 1;
+    }
+    h
+}
+
+/// [`coverage`] from a level's alpha histogram: 256 steps, not a pass
+/// over the level, so the search below costs nothing next to the filter.
+fn coverage_of(h: &[u32; 256], scale: f32) -> f32 {
+    let total: u32 = h.iter().sum();
+    if total == 0 {
+        return 0.0;
+    }
+    let hits: u32 = h
         .iter()
-        .skip(3)
-        .step_by(4)
-        .filter(|&&a| (f32::from(a) * scale).min(255.0) >= CUT * 255.0)
-        .count();
-    hits as f32 / n as f32
+        .enumerate()
+        .filter(|&(a, _)| (a as f32 * scale).min(255.0) >= CUT * 255.0)
+        .map(|(_, n)| *n)
+        .sum();
+    hits as f32 / total as f32
+}
+
+/// One level down: each texel the rounded mean of the 2 x 2 above it (an
+/// odd last row or column is reused). A tight loop over row pairs: the
+/// chain is built for every texture an area loads.
+fn half(level: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
+    let mut next = vec![0u8; nw * nh * 4];
+    let row = w * 4;
+    for y in 0..nh {
+        let r0 = &level[(2 * y).min(h - 1) * row..][..row];
+        let r1 = &level[(2 * y + 1).min(h - 1) * row..][..row];
+        let out = &mut next[y * nw * 4..][..nw * 4];
+        if w >= 2 && w % 2 == 0 {
+            // Zipped fixed-size chunks: no index checks, so it vectorises.
+            for ((o, a), b) in out.chunks_exact_mut(4).zip(r0.chunks_exact(8)).zip(r1.chunks_exact(8)) {
+                for c in 0..4 {
+                    let sum = u16::from(a[c]) + u16::from(a[c + 4]) + u16::from(b[c]) + u16::from(b[c + 4]);
+                    o[c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        } else {
+            for (x, o) in out.chunks_exact_mut(4).enumerate() {
+                let (x0, x1) = ((2 * x).min(w - 1) * 4, (2 * x + 1).min(w - 1) * 4);
+                for c in 0..4 {
+                    let sum = u16::from(r0[x0 + c]) + u16::from(r0[x1 + c]) + u16::from(r1[x0 + c]) + u16::from(r1[x1 + c]);
+                    o[c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+    }
+    next
 }
 
 /// The full mip chain of an RGBA8 image (box filter), every level one
 /// after another from the top, and the level count. `keep_coverage` scales
 /// each lower level's alpha so its coverage at the cut matches the top's.
 pub fn chain(width: u32, height: u32, rgba: &[u8], keep_coverage: bool) -> (Vec<u8>, u32) {
+    // `OPENHERO_NO_MIPS=1`: the top level only, as before mips were built,
+    // to measure what building them costs a load.
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("OPENHERO_NO_MIPS").is_ok_and(|v| v == "1")) {
+        return (rgba.to_vec(), 1);
+    }
     let levels = level_count(width, height);
     let (mut w, mut h) = (width.max(1) as usize, height.max(1) as usize);
     let target = if keep_coverage { coverage(rgba, 1.0) } else { 0.0 };
@@ -52,32 +108,24 @@ pub fn chain(width: u32, height: u32, rgba: &[u8], keep_coverage: bool) -> (Vec<
     let mut level = rgba.to_vec();
     for _ in 1..levels {
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-        let mut next = vec![0u8; nw * nh * 4];
-        for y in 0..nh {
-            for x in 0..nw {
-                let (x0, y0) = ((2 * x).min(w - 1), (2 * y).min(h - 1));
-                let (x1, y1) = ((2 * x + 1).min(w - 1), (2 * y + 1).min(h - 1));
-                for c in 0..4 {
-                    let px = |xx: usize, yy: usize| u32::from(level[(yy * w + xx) * 4 + c]);
-                    let sum = px(x0, y0) + px(x1, y0) + px(x0, y1) + px(x1, y1);
-                    next[(y * nw + x) * 4 + c] = ((sum + 2) / 4) as u8;
-                }
-            }
-        }
+        let next = half(&level, w, h, nw, nh);
+        let mut next = next;
         if keep_coverage && target > 0.0 {
             // Find the alpha scale that gives the top level's coverage.
+            let hist = histogram(&next);
             let (mut lo, mut hi) = (0.5f32, 8.0f32);
             for _ in 0..10 {
                 let mid = (lo + hi) * 0.5;
-                if coverage(&next, mid) < target {
+                if coverage_of(&hist, mid) < target {
                     lo = mid;
                 } else {
                     hi = mid;
                 }
             }
             let scale = hi;
-            for a in next.iter_mut().skip(3).step_by(4) {
-                *a = (f32::from(*a) * scale).round().min(255.0) as u8;
+            let lut: [u8; 256] = std::array::from_fn(|a| (a as f32 * scale).round().min(255.0) as u8);
+            for px in next.chunks_exact_mut(4) {
+                px[3] = lut[usize::from(px[3])];
             }
         }
         out.extend_from_slice(&next);

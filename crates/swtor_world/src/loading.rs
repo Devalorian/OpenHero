@@ -96,6 +96,27 @@ pub fn screen_for(table: &[String], names: &[&str]) -> Option<String> {
         .map(|(_, name)| name.clone())
 }
 
+/// The string table the loading tips' text is in, by the archive's hash
+/// (its path is not known): 125 strings, ids `0x391f5_0000_0000 | n`. The
+/// `loadingScreenTips` object lists the tips by `n`, each with a level range.
+const TIPS_TABLE: u64 = 0xb81f_1cb6_01b1_4195;
+
+/// A loading tip from the game's own table, chosen at random (the level
+/// ranges are not applied).
+pub fn random_tip(install: &tor_vfs::Install) -> Option<String> {
+    let bytes = install.read_hash(TIPS_TABLE)?.ok()?;
+    let entries = fmt_swtor::stb::read(&bytes).ok()?;
+    let tips: Vec<&str> = entries.iter().map(|e| e.text.trim()).filter(|t| t.len() > 20).collect();
+    if tips.is_empty() {
+        return None;
+    }
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize ^ d.as_secs() as usize)
+        .unwrap_or(0);
+    Some(tips[seed % tips.len()].to_string())
+}
+
 /// A loading picture's path in the archives.
 pub fn picture_path(name: &str) -> String {
     format!("/resources/gfx/loadingscreen/{}.dds", name.to_ascii_lowercase())
