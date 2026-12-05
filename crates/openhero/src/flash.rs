@@ -816,6 +816,7 @@ fn pointer(
     for (name, args) in o.thread.take_commands() {
         let first = args.first().and_then(|v| match v {
             Value::Number(n) => Some(*n),
+            Value::String(s) => s.parse::<f64>().ok(),
             _ => None,
         });
         match (name.as_str(), first) {
@@ -825,7 +826,7 @@ fn pointer(
                     game.hud_clicks.push(idx as u8);
                 }
             }
-            ("cmdUseAbility", Some(n)) => {
+            ("cmdUseAbility" | "cmdAbilityActivate", Some(n)) => {
                 let want = n as u32;
                 if let Some(idx) = game
                     .bar

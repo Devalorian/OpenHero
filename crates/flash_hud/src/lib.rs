@@ -634,12 +634,13 @@ struct Bridge {
 /// The commands the HUD sends that the host acts on. The HUD makes many
 /// more, such as `cmdPlaySound`, which nothing answers yet.
 ///
-/// A bar slot sends `cmdUseQckLink` with the slot number the game gave it in
-/// `onChangedQuickSlot` when the player clicks it. `cmdAbilityActivate`
-/// (ability, caster, target) comes from other windows, such as the
-/// ability list.
+/// A bar slot sends `cmdUseAbility` (`abilityID`, `containerID`) when populated
+/// as `ICONBUTTONID_TYPE_ABILITY`, or `cmdUseQckLink` (`slot`) when populated
+/// as a quick-link. `cmdAbilityActivate` (`ability`, `caster`, `target`) comes
+/// from other windows, such as the ability list.
 pub const FORWARDED: &[&str] = &[
     "cmdUseQckLink",
+    "cmdUseAbility",
     "cmdAbilityActivate",
     "cmdSetOptionValue",
     "cmdOptionPreChangeCallback",
@@ -705,6 +706,7 @@ impl Bridge {
                 Value::List(colours.iter().cloned().map(Value::String).collect())
             }
             "guiIsPreferencesWindowEnabled" => Value::Bool(true),
+            "cmdUseAbility" | "cmdUseQckLink" => Value::Bool(true),
             "getsInConversation" => Value::Bool(self.in_conversation),
             "getsOptionDescriptionData" => option_description_data(&self.game, &self.options),
             "cmdGuiNumberOfComponentsToLoad" => {
