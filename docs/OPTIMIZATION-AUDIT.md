@@ -1,0 +1,565 @@
+---
+schema_version: 1
+document_type: optimization_audit
+repository: /run/media/system/HD2/working files/OpenHero
+branch: main
+commit: a081693824a84524294dcff57d3929b53d392a3b
+commit_date: "2026-12-05T09:08:36-05:00"
+audit_date: "2026-12-05"
+total_crates_audited: 22
+total_source_lines: 156819
+build_constraints:
+  - "Build viewer inside kjk-dev distrobox with scripts/viewer-quick.sh (CARGO_TARGET_DIR=target-box)."
+  - "Never cold-build Bevy or external crates; seed new worktrees with cp -a ../OpenHero/target-box/release target-box/."
+  - "Never run cargo clean on a build folder."
+  - "Never set target-cpu=native, x86-64-v3, or AVX2 flags (AVX2 crashes Freebuff on this machine)."
+  - "Cap compilation to 9 threads (75% of 12 logical threads; ~/.cargo/config.toml sets jobs = 9)."
+  - "New viewer plugin crates require a --config profile.release.package.<crate>.incremental=true line in scripts/viewer-quick.sh."
+  - "Run viewer tests with -p openhero or -p viewer_<name>, not -p viewer alone."
+  - "Ask the user before creating a new git worktree; only merge worktree branches into main when asked."
+---
+
+# OpenHero Full Codebase Optimization Audit
+
+This document records a complete, crate-by-crate performance and architecture audit of all 22 crates on `main` at commit `a081693824a84524294dcff57d3929b53d392a3b`. Every finding includes exact file paths, line ranges, symbol names, root causes, concrete impact, target designs, and verification criteria so another agent can execute any item without re-auditing the repository.
+
+---
+
+## 1. Complete Crate Inventory
+
+| Crate | Lines | Files | Verdict | Rewrite IDs | Targeted Opt IDs |
+| :--- | ---: | ---: | :--- | :--- | :--- |
+| `crates/swtor_world` | 38,316 | 63 | `rewrite` (4 modules) + `targeted` | `RW-01`, `RW-04`, `RW-05`, `RW-06` | `OPT-04`, `OPT-10`..`OPT-21` |
+| `crates/fmt_swtor` | 27,939 | 51 | `rewrite` (3 modules) + `targeted` | `RW-01`, `RW-05`, `RW-06` | `OPT-22`..`OPT-27` |
+| `crates/openhero` | 15,245 | 8 | `rewrite` (`main.rs` split/streaming) + `targeted` | `RW-03`, `RW-08` | `OPT-01`, `OPT-02`, `OPT-03`, `OPT-06`..`OPT-08` |
+| `crates/cli` | 12,987 | 24 | `targeted` (offline tooling) | — | `OPT-37` |
+| `crates/viewer_bodies` | 10,399 | 4 | `rewrite` (`fx.rs` + posing/joints) + `targeted` | `RW-02`, `RW-07` | `OPT-31` |
+| `crates/viewer` | 8,745 | 38 | `rewrite` (DDS/material pipeline) + `targeted` | `RW-01`, `RW-07` | `OPT-28`, `OPT-29`, `OPT-30` |
+| `crates/looktool` | 5,912 | 19 | `targeted` (standalone tool) | — | `OPT-36` |
+| `crates/flash_hud` | 5,760 | 11 | `rewrite` (render transport) + `targeted` | `RW-03` | `OPT-09` |
+| `crates/tor_vfs` | 4,950 | 9 | `rewrite` (index/cache layer) + `targeted` | `RW-10` | `OPT-22` |
+| `crates/swtor_prep` | 4,798 | 8 | `targeted` | — | `OPT-27` |
+| `crates/physics` | 4,416 | 9 | `targeted` | — | `OPT-33` |
+| `crates/sim` | 3,717 | 8 | `targeted` (storage + AI rework for large areas) | — | `OPT-32` |
+| `crates/viewer_hud` | 3,068 | 2 | `targeted` (rewrite `apply()`, retire dup combat HUD) | — | `OPT-03` |
+| `crates/input` | 2,493 | 3 | `targeted` | — | `OPT-34` |
+| `crates/console` | 1,949 | 5 | `solid` (minor benchmark-mode tweaks) | — | `OPT-38` |
+| `crates/viewer_lighting` | 1,456 | 1 | `solid` (minor per-frame guards) | — | `OPT-30` |
+| `crates/play` | 1,410 | 8 | `solid` | — | — |
+| `crates/viewer_talk` | 1,324 | 1 | `targeted` | — | `OPT-05` |
+| `crates/tuning` | 666 | 2 | `solid` | — | — |
+| `crates/store` | 517 | 1 | `targeted` | — | `OPT-35` |
+| `crates/movie` | 432 | 2 | `rewrite` | `RW-09` | — |
+| `crates/viewer_music` | 320 | 2 | `targeted` | — | `OPT-05` |
+
+---
+
+## 2. Cross-Check Against `docs/LOADING-OPTIMIZATION.md`
+
+Every item from `docs/LOADING-OPTIMIZATION.md` (3–4 December 2026) was re-verified on `main` (`a0816938`):
+
+| Prior Audit Item | Status on `main` | Current Reference |
+| :--- | :--- | :--- |
+| Repeated `tor_vfs::Install::open` calls | **STILL OPEN** (5 separate calls across startup/area/HUD/talk) | `RW-08`, `OPT-05`, `OPT-06` |
+| `PrototypeCatalog::build` 812,754-entry sweep (1.85 s) | **STILL OPEN** (plus 2 more 812k sweeps in `combat.rs` and `clips.rs`) | `RW-05`, `OPT-15`, `OPT-19` |
+| Full mip-0 DDS CPU decode + uncompressed RGBA8 upload | **STILL OPEN** | `RW-01` |
+| Ability sounds 1.3 s single-threaded + `.bnk` re-decompression | **STILL OPEN** (worse: `SoundBanks::media_wem` re-decompresses full `.bnk` per lookup) | `OPT-04`, `OPT-26` |
+| Spawner walk (1.26 s) + NPC looks (2.12 s) | **STILL OPEN** (`appearance.rs` has zero XML caching; `catalog.rs` has no decoded-record cache) | `RW-05`, `RW-06` |
+| Duplicate area/room `.dat` parsing | **PARTIALLY FIXED** (`ParsedArea` exists, but `cutscene.rs`, `lighting.rs`, `lights.rs`, `placeables.rs` still re-parse) | `OPT-13`, `OPT-14` |
+| Synchronous main-thread streaming (`occlude`, `stream_area_npcs`) | **STILL OPEN** (4 ms + 6 ms = 10+ ms/frame main-thread decode budgets) | `RW-08` |
+| Instanced two-level collision (`f6b5c3f`) | **REGRESSED + HOTSPOT** (`find_path` broken on real areas; per-frame Mutex/Vec storm; 1,024-entry `cache.clear()` cliff) | `RW-04` |
+| Terrain LOD, `NoAutoAabb`, chunk streaming, portal lighting (`0767bbd`) | **PRESENT AND WORKING** (only minor guards needed in `viewer_lighting`) | `OPT-30` |
+
+---
+
+## 3. Dependency Graph and Recommended Execution Order
+
+```mermaid
+flowchart TD
+    Q["Quick Wins: OPT-01, OPT-02, OPT-03, OPT-04, OPT-05, OPT-06"] --> R1["RW-01: DDS & Material Pipeline"]
+    Q --> R2["RW-02: Instanced FX Engine"]
+    Q --> R4["RW-04: Two-Level BVH Collision"]
+    R10["RW-10: tor_vfs Index & Cache"] --> R5["RW-05: PINF/PBCK Catalog & GOM Cursor"]
+    R5 --> R6["RW-06: Streaming XML & AppearanceCache"]
+    R6 --> R7["RW-07: CompiledSkeleton & Pose Buffers"]
+    R1 --> R8["RW-08: Split main.rs & Async Streaming"]
+    R2 --> R8
+    R7 --> R8
+    R3["RW-03: Flash HUD Render Transport"]
+    R9["RW-09: Streaming Movie Playback"]
+```
+
+- **Phase 0 (Immediate, high ROI, low risk):** `OPT-01` (worldmap resample when closed), `OPT-02` (frozen portrait readback), `OPT-03` (`viewer_hud` layout thrashing), `OPT-04` (`sfx.rs` `.bnk` cache + `wwise.rs` codebook cache), `OPT-05` (`viewer_talk` shared `Install`/`Catalog`), `OPT-06` (deduplicate 5x `Install::open` + remove per-frame `std::env::var`), and `RW-04` `find_path` bug fix.
+- **Phase 1 (Runtime FPS, VRAM, and hitch elimination):** `RW-04` (BVH collision), `RW-01` (GPU-compressed DDS + mipmaps + material pipeline), `RW-02` (instanced FX), `RW-03` (Flash HUD GPU sharing or native UI).
+- **Phase 2 (Startup and area-load speed):** `RW-10` (`tor_vfs` index/cache), `RW-05` (`PINF`/`PBCK` catalog + GOM cursor), `RW-06` (streaming XML + `AppearanceCache`).
+- **Phase 3 (Scalability, compile times, and cinematics):** `RW-07` (`CompiledSkeleton` + pose buffers), `RW-08` (split `main.rs` + async streaming), `RW-09` (streaming movie decoder), plus remaining `OPT-*` items.
+
+---
+
+## 4. Full Rewrite Candidates (`RW-01` through `RW-10`)
+
+### `RW-01` — GPU-Compressed Texture Upload and Material Pipeline
+
+```yaml
+id: RW-01
+tier: rewrite_from_scratch
+categories: [gpu, vram, ram, loading, architecture]
+severity: critical
+crates: [fmt_swtor, swtor_world, viewer, viewer_lighting]
+files:
+  - path: crates/fmt_swtor/src/dds.rs
+    lines: [11-20, 93-100, 128-155, 165-192, 381-541, 556-604]
+    symbols: [Decoded, MAX_SIDE, capped, halve, read_capped, metallic_roughness_from_gloss, emissive_from_mask, unpacked_normal, with_opacity, compressed]
+  - path: crates/swtor_world/src/materials.rs
+    lines: [88-300, 378-457, 488-491, 641, 778-783, 1035-1037, 1085, 1127, 1292-1311, 1463-1645]
+    symbols: [to_linear, to_srgb, recolour_eye, tinted_skin, painted_face, bilinear, tinted_hair, Files::read, Library::textures, Library::capped_maps_dyed, Library::diffuse, Library::emissive_masked, Library::recoloured, Library::absorb, upscale_2x_deposterize]
+  - path: crates/swtor_world/src/palette.rs
+    lines: [174-182]
+    symbols: [hue_pixel]
+  - path: crates/viewer/src/dds.rs
+    lines: [10-23]
+    symbols: [image]
+  - path: crates/viewer/src/materials.rs
+    lines: [537-568, 613-637]
+    symbols: [upscale_image_2x, into_image]
+  - path: crates/viewer/src/garment.rs
+    lines: [1-200]
+    symbols: [GarmentMaterial, GarmentPlugin]
+  - path: crates/viewer_lighting/src/lib.rs
+    lines: [120-142]
+    symbols: [cube_image]
+subsumes: [OPT-28]
+```
+
+**Root causes:**
+1. `fmt_swtor::dds` CPU-decompresses every BC1/DXT1 and BC3/DXT5 texture into uncompressed `RGBA8` (`Decoded { width, height, rgba: Vec<u8> }`) and reads only a single mip level, capping dimensions at `MAX_SIDE = 512` to survive CPU decode cost and memory blowup.
+2. Every channel transform (`unpacked_normal` with per-pixel `sqrt()`, `metallic_roughness_from_gloss` two-pass float scan, `emissive_from_mask`, `with_opacity`) runs in scalar CPU loops and allocates a fresh `Vec<u8>`.
+3. `viewer/src/dds.rs::image`, `viewer/src/materials.rs::into_image`, `viewer_lighting::cube_image`, and `fx::FxTextureCache` upload uncompressed `Rgba8UnormSrgb`/`Rgba8Unorm` with `mip_level_count = 1` and `RenderAssetUsages::default()` (`MAIN_WORLD | RENDER_WORLD`), causing 4x–8x VRAM usage, permanent duplicate CPU copies, and distant aliasing/shimmering.
+4. `swtor_world::materials::Library::diffuse` (`1035-1037`) deep-clones the entire RGBA8 `Vec<u8>` into a second `Arc<Decoded>` whenever `opacity` is `None`, caching both `"raw:..."` and `"diffuse:..."` permanently.
+5. `emissive_masked` (`1085`) and `recoloured` (`1127`) embed `Arc::as_ptr(diffuse) as usize` into string cache keys, breaking deduplication across worker-thread `Library` instances during `Library::absorb` (`1292-1311`) and double-counting `self.texels`.
+6. `to_linear` and `to_srgb` (`88-106`) call `f32::powf(2.4)` / `powf(1.0/2.4)` per channel per pixel (`bilinear` at `378-405` calls `to_linear` 12 times per layer per pixel). `upscale_2x_deposterize` (`1463-1645`) runs single-threaded 5x5 xBRZ on CPU (~52 `sqrt`s per texel).
+7. `Library::capped_maps_dyed` (`778-783`) formats a heap `String` using `Debug` (`{:?}`) on every cache hit.
+8. Nine separate `ExtendedMaterial` plugins exist (`Skin`, `Hair`, `Eye`, `Garment`, `Vegetation`, `HmsTerrain`, `Saber`, `Hologram`, `SoftParticle`). Entities spawn as `StandardMaterial` and get swapped in `PostUpdate`, and `Upgraded*` caches never evict handles on area unload. `GarmentMaterial` exists only for an opt-in conversation CAS sharpen pass.
+
+**Target architecture:**
+1. Add `fmt_swtor::dds::DdsTexture` holding GPU format (`Bc1`, `Bc3`, `Bc5`, `Rgba8`), dimensions, mip count, face count, and raw compressed mip-chain bytes. Keep CPU decode only for software palette compositing and CLI probes.
+2. Upload static `.dds` textures directly to Bevy as `TextureFormat::Bc1RgbaUnormSrgb` / `Bc3RgbaUnormSrgb` / `Bc5RgUnorm` with full mip chains and `RenderAssetUsages::RENDER_WORLD`.
+3. Move SWTOR channel swizzling (DXT5nm normal unpack, opacity from `rotation.r`, emissive from `rotation.b`, gloss-to-roughness) into GPU shaders.
+4. For CPU-composited character textures (until moved to GPU render-to-texture), replace `powf` with a 256-entry `to_linear` LUT and 4,096-entry `to_srgb` LUT, use typed cache keys (hash of path + dye params, never `Arc::as_ptr`), stop cloning opaque diffuses, generate mipmaps, and drop CPU buffers after GPU upload. Move 2x xBRZ upscaling to a GPU compute shader.
+5. Collapse `GarmentMaterial` back into `StandardMaterial` and clear all `Upgraded*` caches on area teardown.
+
+**Acceptance criteria:**
+- Area VRAM drops by >= 3.5x on Carrick Station and Tython.
+- Static textures render with full mip chains and no 512px forced cap.
+- `Library::textures` releases CPU pixel buffers after upload; `Library::absorb` deduplicates 100% of worker-decoded textures.
+
+---
+
+### `RW-02` — Instanced Combat and Particle FX Engine
+
+```yaml
+id: RW-02
+tier: rewrite_from_scratch
+categories: [gpu, cpu_frame, memory, compile_time]
+severity: critical
+crates: [viewer_bodies]
+files:
+  - path: crates/viewer_bodies/src/fx.rs
+    lines: [177-404, 668-700, 1000-1056, 1333-1359, 1499, 1673-2056, 2960-3069, 3571-3629, 3871-4067, 4149-4173, 4214-4312, 4338-4444]
+    symbols: [FxTextureCache, FxBillboard, find_attach, has_unfired_stop_or_timeout, step_fx_instances, spawn_emitter_node, build_lightning_mesh, step_fx, FxBeam, FxTrail]
+```
+
+**Root causes:**
+1. Every billboard particle spawns a separate Bevy `Entity`, clones heap-allocated `Curve<f32>` / `Curve<[f32; 4]>` / `Option<Curve<[f32; 3]>>`, and calls `materials.add(...)` or `soft_materials.add(...)` to allocate a unique material per particle (`2960-3069`, `3879-3962`, `4214-4312`).
+2. Every frame, `step_fx` (`3871-4067`) updates each particle's `Transform` on CPU and calls `materials.get_mut` / `soft_materials.get_mut` (`4055-4066`), forcing per-particle PBR uniform buffer re-uploads and 1 draw call per particle.
+3. `FxTrail` (`4338-4444`) allocates 5 fresh `Vec`s and replaces the entire `Mesh` asset every frame; `FxBeam` (`4149-4173`, `3571-3629`) rebuilds and replaces its entire `Mesh` every 45 ms.
+4. `FxTextureCache` (`177-404`) reads `.tor` archives, CPU-decodes `.dds` to mip-0 RGBA8 with permanent CPU copies, runs per-pixel CPU hue-ramp/vignette/mask loops, and parses `.gr2` + generates MikkTSpace tangents synchronously inside `PostUpdate`.
+5. `step_fx_instances` (`1673-2056`) allocates a fresh `HashSet<String>` every frame per active `FxInstance` and formats heap strings (`"grp:{i}"`, `"emt:{i}"`, `"mod:{i}"`) inside an up-to-8-pass loop. Note existing key-mismatch bugs in `has_unfired_stop_or_timeout` (`1333-1359`: `"em:{i}"` vs `"emt:{i}"`, `"proj:{i}"` vs `"prj:{i}"`, `"ln:{i}"` vs `"zap:{i}"`).
+6. `find_attach` (`1000-1056`) linearly scans all `bodies`, allocates `Vec<&str>`, and linearly scans skeleton bones with `eq_ignore_ascii_case` every frame per mover (`1499`).
+7. Living inside `viewer_bodies` (4,445 of 10,399 lines) slows incremental compiles for both FX and character work.
+
+**Target architecture:**
+1. Split into a dedicated `crates/viewer_fx` plugin crate (and add its incremental config line to `scripts/viewer-quick.sh`).
+2. Store particles in flat SoA/struct pools grouped by `(texture_id, blend_mode, soft_depth)` and render via a single instanced billboard shader (1 draw call per batch; instance buffer carries pos, size, rotation, color, UV rect).
+3. Render all trails and lightning beams from a single pre-allocated dynamic vertex/index buffer updated in place each frame.
+4. Compile `ResolvedFx` node graphs once at load into integer-indexed arrays and `u64`/bitset fired masks (zero `HashSet<String>` or `format!` per frame; also fixes the `has_unfired_stop_or_timeout` key-mismatch bug).
+5. Resolve attachment bone indices once when an `FxInstance` spawns; preload FX textures and meshes asynchronously on worker threads; evaluate hue ramps, masks, and vignettes in the shader.
+
+**Acceptance criteria:**
+- 200+ simultaneous combat particles issue <= 10 draw calls and zero per-frame material/mesh allocations.
+- Zero `HashSet<String>` or `format!` allocations in `step_fx_instances`.
+- No synchronous `.tor` reads in `PostUpdate`.
+
+---
+
+### `RW-03` — Flash HUD Render Transport
+
+```yaml
+id: RW-03
+tier: rewrite_from_scratch
+categories: [gpu, cpu_frame, latency, vram]
+severity: critical
+crates: [flash_hud, openhero]
+files:
+  - path: crates/flash_hud/src/lib.rs
+    lines: [1260-1276, 2013-2023]
+    symbols: [FlashHud::new_with_fonts, FlashHud::render_into]
+  - path: crates/flash_hud/src/thread.rs
+    lines: [3-4, 477-505]
+    symbols: [HudThread]
+  - path: crates/openhero/src/flash.rs
+    lines: [2488-2533]
+    symbols: [show]
+```
+
+**Root causes:**
+1. `FlashHud::new_with_fonts` (`lib.rs:1260-1276`) creates a second independent `wgpu::Instance`, `Adapter`, `Device`, and `Queue` on the `flash hud` thread.
+2. On every dirty Flash frame, `render_into` (`lib.rs:2013-2023`) calls `renderer.capture_frame_into(out, false)` — a synchronous GPU-to-CPU readback of the entire window framebuffer (8.3 MB at 1080p, 14.7 MB at 1440p, 33.2 MB at 4K), costing 15–45 ms at 1080p on top of ~20 ms of ActionScript VM execution.
+3. `flash.rs::show` (`2488-2533`) replaces `image.data` in Bevy's `Assets<Image>`, forcing a full CPU-to-GPU upload back across PCIe into Bevy's wgpu device.
+
+**Target architecture (choose one with user):**
+- **Option A (Shared GPU render target):** Run Ruffle's `WgpuRenderBackend` directly against Bevy's `RenderDevice`/`RenderQueue` into a Bevy `Image` render target texture in the render world (or share a Vulkan external-memory/DMABUF texture between devices), eliminating the 8–33 MB GPU→CPU→GPU round-trip completely.
+- **Option B (Native UI replacement):** Replace the Ruffle/AS2 runtime with native Bevy UI driven by SWTOR's extracted art assets and layouts, eliminating both the 20 ms ActionScript VM cost and the 15–45 ms readback cost.
+
+**Acceptance criteria:**
+- Zero full-frame GPU→CPU readbacks or CPU→GPU uploads for HUD compositing during gameplay.
+- HUD latency drops below 1 frame.
+
+---
+
+### `RW-04` — Two-Level BVH World Collision and Pathfinding
+
+```yaml
+id: RW-04
+tier: rewrite_from_scratch
+categories: [cpu_frame, memory, bug]
+severity: critical
+crates: [swtor_world]
+files:
+  - path: crates/swtor_world/src/collision.rs
+    lines: [338-365, 405-415, 440-497, 616-686, 694-974]
+    symbols: [InstanceSolids::collect_near, terrain_height_at, near_box, instance_solids, Collision::step, Collision::camera, Collision::find_path, floor_under, push_out, blocked]
+```
+
+**Root causes:**
+1. **Active regression bug in `find_path` (`704-706`):** `if self.solids.is_empty() { return Some(vec![goal]); }` short-circuits immediately on every area built via `from_placed_refs` (which populates `self.instances` and leaves `self.solids` empty), causing NPCs and pathfinding to ignore all walls.
+2. **Per-frame heap allocation + Mutex storm:** `Collision::step` (`616-646`) calls `push_out` (up to 4 iterations) and `floor_under`, each calling `near_box` (`440-480`). `near_box` allocates `Vec<Solid>` and `Vec<u32>`, sorts/dedups instance IDs, locks `self.cached_instances` (`482-497`), and calls `InstanceSolids::collect_near` (`338-365`) which allocates another `Vec<u32>`, sorts/dedups, and copies 64-byte `Solid` structs by value. Every moving actor allocates 10–30 heap `Vec`s per frame.
+3. **Cache-eviction frame spike (`492-494`):** `if cache.len() >= 1024 { cache.clear(); }` wipes all cached room grids in a single frame.
+4. **O(T) terrain scan (`405-415`):** `terrain_height_at` linearly iterates every `HeightTile` on every `floor_under` and every `camera()` raymarch step.
+5. **Slow XZ-only sphere marching (`651-686`, `970-974`):** `Collision::camera` marches up to ~65 fixed steps testing all XZ-overlapping triangles across all vertical floors.
+6. **Pathfinding cost:** Even after fixing line 704, `find_path` runs 8 directions × 8 sub-steps × `self.step()` = 64 allocation-heavy `step()` calls per A* expansion (up to 64,000 `step()` calls synchronously).
+
+**Target architecture:**
+1. Build one immutable local-space BVH per unique model in `Collision::models` (built once in parallel during area load).
+2. Build one immutable top-level world-space BVH over all `PlacedCollider` instances and `HeightTile` AABBs (plus a 2D grid index for `HeightTile` height lookups).
+3. Perform `step`, `floor_under`, `push_out`, and `camera` by traversing the top-level BVH and transforming the query capsule/ray into each candidate instance's local space — zero `Mutex`, zero `InstanceSolids` expansion, zero per-query heap allocations, exact 3D vertical culling, and analytic ray/swept-sphere intersection for `camera()`.
+4. Fix `find_path` to check `self.solids.is_empty() && self.instances.is_empty()` immediately, and back it with zero-alloc BVH queries.
+
+**Acceptance criteria:**
+- Zero heap allocations and zero mutex locks in `Collision::step` and `Collision::camera`.
+- `find_path` routes around walls on areas loaded via `from_placed_refs`.
+- No cache-eviction frame spikes on large areas (Carrick Station, Tython).
+
+---
+
+### `RW-05` — `PINF`/`PBCK` Prototype Catalog and Zero-Copy GOM Field Cursor
+
+```yaml
+id: RW-05
+tier: rewrite_from_scratch
+categories: [loading, ram, compile_time]
+severity: high
+crates: [swtor_world, fmt_swtor]
+files:
+  - path: crates/swtor_world/src/catalog.rs
+    lines: [46-53, 188-289, 402-487, 505-551]
+    symbols: [PrototypeCatalog::build, objects_by_id, bucket_names, bucket_cache, records_starting_with, names_starting_with, names_ending_with, stage, objects]
+  - path: crates/fmt_swtor/src/gom/mod.rs
+    lines: [142-188]
+    symbols: [Node::stream]
+  - path: crates/fmt_swtor/src/gom/fields.rs
+    lines: [262-291]
+    symbols: [decode]
+  - path: crates/fmt_swtor/src/gom/known.rs
+    lines: [1-3227]
+    symbols: [known]
+  - path: crates/fmt_swtor/src/gom/pack.rs
+    lines: [76]
+    symbols: [objects]
+subsumes: [OPT-19]
+```
+
+**Root causes:**
+1. `PrototypeCatalog::build` (`catalog.rs:188-289`) sweeps all 812,754 archive entries via `install.sweep_order()` + `read_hash_prefix(hash, 4)` and decompresses/parses all 997 `PBUK` buckets single-threaded (~1.85 s on every launch), ignoring `PINF`/`PBCK` which `fmt_swtor::gom::pack` already parses.
+2. `BucketRecord` (32 bytes) is duplicated in `objects_by_id` and `bucket_names`, with ~131k+ individual heap `String` keys.
+3. `records_starting_with`, `names_starting_with`, `names_ending_with`, and `stage` (`402-519`) linearly scan all keys and allocate `name.to_ascii_lowercase()` for every key.
+4. `bucket_cache` (`53`) is an unbounded `Mutex<HashMap<u64, Arc<[u8]>>>` that never evicts (ballooned permanently by `Missions::reindex`), while `records_starting_with` and `objects` bypass it and re-decompress buckets directly. No decoded-record cache exists.
+5. `gom::Node::stream` (`156-188`) copies uncompressed bytes (`to_vec()`) instead of `Cow<[u8]>` and instantiates a fresh `ruzstd::StreamingDecoder` into an un-preallocated `Vec::new()` on every zstd bucket record.
+6. `gom::fields::decode` (`262-291`) eagerly allocates a full heap AST (`Value::Str(String)`, `List(Vec<Value>)`, `Map(Vec<(Value, Value)>)`, `Object(Vec<Field>)`) even when callers only want 1–3 field IDs.
+7. `gom/known.rs` is a 3,227-line monolith bundling 15+ unrelated decoders, hurting incremental compile times. `gom/pack.rs:76` parses 726,494 `PINF` records into `Vec::new()` without `with_capacity`.
+
+**Target architecture:**
+1. Build `PrototypeCatalog` directly from `PINF` and `PBCK` (using `Vec::with_capacity`), storing records in a dense `Vec<BucketRecord>` + single lowercase string arena + sorted index (so prefix queries are `O(log N)` binary search with zero allocations).
+2. Replace `bucket_cache` with a bounded LRU cache (used by all read paths) plus a small LRU decoded-record cache.
+3. Add a zero-copy `FieldCursor<'a>` in `fmt_swtor::gom::fields` that yields `(field_id, raw_slice)` and skips unwanted fields in-place (`skip_value()`), backed by a reusable decompression buffer and native `zstd` instead of pure-Rust `ruzstd`.
+4. Split `fmt_swtor/src/gom/known.rs` into focused submodules (`abilities.rs`, `effects.rs`, `stats.rs`, `npcs.rs`, `items.rs`, `classes.rs`).
+
+**Acceptance criteria:**
+- `PrototypeCatalog` construction drops from ~1,850 ms to < 150 ms.
+- `bucket_cache` memory stays bounded during full mission indexing.
+- Prefix queries do zero heap allocations.
+
+---
+
+### `RW-06` — Streaming XML Pull-Parser and Shared `AppearanceCache`
+
+```yaml
+id: RW-06
+tier: rewrite_from_scratch
+categories: [loading, cpu_frame, ram]
+severity: high
+crates: [fmt_swtor, swtor_world]
+files:
+  - path: crates/fmt_swtor/src/mat.rs
+    lines: [46-280]
+    symbols: [read_xml, Element, decode_entities]
+  - path: crates/fmt_swtor/src/appearance.rs
+    lines: [718-876, 972, 1032-1120]
+    symbols: [part_from, Index::read, Index::entry, Index::attachment, Index::mesh, Index::material, Index::overrides, read_dye_palette, collect, attachment_only]
+  - path: crates/fmt_swtor/src/aam.rs
+    lines: [156-172, 216-218]
+    symbols: [ActionTable::find]
+  - path: crates/swtor_world/src/appearance.rs
+    lines: [289, 301, 455-565, 605-645, 705-800]
+    symbols: [weapon_mesh_from_item, slot_index, outfit_for_appearance, colour_table, skin_colour, garment_dyes, colour_dye, face_layer, face_layers, npp_record, npp_by_id]
+```
+
+**Root causes:**
+1. `mat::read_xml` (`46-280`) is a hand-rolled DOM parser allocating `Element { name: String, text: String, attributes: Vec<(String, String)>, children: Vec<Element> }` for every node and a new `String` in `decode_entities` for every text/attribute slice. Twelve modules funnel through it, including multi-MB `art/dynamic/<slot>/index.xml` files and the 6,600-action `.aam` XML.
+2. `fmt_swtor::appearance::Index::read` walks the DOM tree 3 times and has 3 separate `O(N^2)` loops (`collect` walking ancestor subtrees, `attachment_only` linear dedup, `Index::read` linear dedup). All query methods (`entry`, `attachment`, `mesh`, `material`, `overrides`) are `O(N)` linear scans; `aam::ActionTable::find` linearly scans 6,600 actions and allocates `Vec<&Action>`.
+3. `swtor_world::appearance` has **zero caching** of `index.xml`, `skincolor/index.xml`, `garmenthue/index.xml`, `complexion`, `facepaint`, or `age` XMLs — every single NPC re-reads and re-parses multi-MB XMLs from scratch.
+4. `npp_by_id` (`785-800`) falls through to `catalog.fields_and_name_by_id` even on plain integer fields (like NPC level) and non-`npp.` objects, probing `tor_vfs` and decompressing unrelated GOM records only to discard them; on hits, it reads the bucket twice.
+5. `weapon_mesh_from_item` (`289, 301`) calls `install.read(&path).is_some()` (full `.gr2` decompression) instead of `install.locate(&path).is_some()`.
+
+**Target architecture:**
+1. Replace `mat::read_xml` with a zero-alloc streaming pull-parser (`quick-xml` or borrowed-slice event tokenizer).
+2. Rewrite `fmt_swtor::appearance::Index` and `aam::ActionTable` to parse in a single streaming pass into `HashMap` / sorted `Vec` tables (`O(1)` / `O(log N)` lookups). Deduplicate `appearance::read_dye_palette` with `fmt_swtor::palette`.
+3. Introduce `swtor_world::appearance::AppearanceCache` (shared via `Arc` across worker threads) caching parsed slot indices, color tables, and face layers once per install.
+4. Restrict `npp_by_id` to `npp.`-prefixed IDs using `catalog.name_by_id` first (single bucket read) and replace `install.read().is_some()` with `install.locate().is_some()`.
+
+**Acceptance criteria:**
+- Each `index.xml` and color table is parsed at most once per process run.
+- Zero `O(N^2)` loops in `Index::read`; `O(1)` slot/action lookups.
+- Measurable reduction in `show_area` NPC look resolution time (currently 2.12 s on ship demo).
+
+---
+
+### `RW-07` — Compiled Skeleton, Zero-Alloc Posing, and ECS Joint Reduction
+
+```yaml
+id: RW-07
+tier: rewrite_from_scratch
+categories: [cpu_frame, memory, compile_time]
+severity: high
+crates: [viewer_bodies, viewer]
+files:
+  - path: crates/viewer_bodies/src/lib.rs
+    lines: [230, 261, 449, 786, 808-839, 2767-2868, 3020-3536]
+    symbols: [PieceMesh, OutfitPiece, attach_outfit, aim_transforms, head_look_transforms, animate_skinned_bodies]
+  - path: crates/viewer_bodies/src/driven.rs
+    lines: [122-129, 903-940, 989-1026]
+    symbols: [ClipBank::clip, Driven::step, Driven::apply]
+  - path: crates/viewer/src/blend.rs
+    lines: [69-83, 465-493]
+    symbols: [BoneMask::resolve, rotate_chain]
+  - path: crates/viewer/src/model.rs
+    lines: [76-103, 248-377, 493-566]
+    symbols: [submeshes, skinned_with, pose_world, apply_face_local, pose_world_with_face, posed_from_world]
+```
+
+**Root causes:**
+1. `attach_outfit` (`lib.rs:808-839`) spawns 140–180+ Bevy ECS entities per character (one per bone + cloth particle), totaling 7,000–18,000 joint entities in hubs, written one by one via `transforms.get_mut(*joint)` (`3505-3509`) and propagated by Bevy every frame.
+2. `model::skinned_with` (`248-352`) retains full CPU `Skin` arrays (`bones`, `weights`, `rest`, `normals`, `inverse_bind`) in every `PieceMesh` and `OutfitPiece` even though `posed_from_world` is test-only and runtime skinning is GPU-only.
+3. `skinned_with` (`296-314`) runs an `O(V_unweighted × V_weighted)` brute-force nearest-vertex search for hair/cloth vertices, and both `skinned_with` (`335-351`) and `submeshes` (`76-103`) duplicate the entire vertex buffer and re-run MikkTSpace `generate_tangents()` for every submesh.
+4. `Driven::step` (`903-926`) clones `base.folder` and `base.skeleton` and allocates `Vec<String>` + `HashMap<String, Option<f32>>` (9 role names) every frame per body; `Driven::apply` (`989-1026`) clones `self.pose`, `set.folder`, `upper_mask`, and `local` every frame per body.
+5. `aim_transforms`, `head_look_transforms`, and `blend::rotate_chain` do linear case-insensitive string scans over the skeleton and `is_descendant` parent-chain walks (`O(B^2)`) every frame. `apply_face_local`, `pose_world`, and `pose_world_with_face` build fresh `HashMap<&str, ...>` on every call. `animate_skinned_bodies` allocates `HashMap<Entity, Vec3>` and `Vec<PosedBody>` every frame and calls `std::env::var` repeatedly per body (`3020-3036`, `3209`, `3243`, `3287`, `3326`, `3428`).
+
+**Target architecture:**
+1. Precompute `CompiledSkeleton` once per rig: integer indices for `aim_chain`, `head_look_chain`, `upper_body_mask`, `fc_*` FaceFX bone map, and topological descendant ranges.
+2. Evaluate poses into pre-allocated scratch buffers on each `Driven` / animation system (zero `HashMap`/`Vec`/`String` allocations per frame). Pre-cache role clip lengths per stance.
+3. Remove runtime `Skin` CPU arrays (keep `is_skinned: bool`), compact vertex buffers per submesh in `model.rs`, and replace the `O(V^2)` nearest-vertex search with a spatial grid.
+4. Prune non-deforming helper bones from ECS joint entities (and consider LOD/custom skinning buffers for distant NPCs). Cache env flags in `OnceLock`.
+
+**Acceptance criteria:**
+- Zero per-frame heap allocations and zero `std::env::var` calls in `animate_skinned_bodies`, `Driven::step`, and `Driven::apply`.
+- `>= 40%` reduction in ECS joint entities and memory per character.
+
+---
+
+### `RW-08` — Decompose `crates/openhero/src/main.rs` and Move Streaming Off Main Thread
+
+```yaml
+id: RW-08
+tier: rewrite_from_scratch
+categories: [compile_time, cpu_frame, loading, architecture]
+severity: high
+crates: [openhero]
+files:
+  - path: crates/openhero/src/main.rs
+    lines: [290-388, 495-991, 1071-1870, 2690-5215, 5914-5934, 6169, 7119, 7924-8587]
+    symbols: [Stage::Input, Stage::World, show_area, open_or_shared_install, occlude, stream_area_npcs, flash_feed, hud, build_hud]
+```
+
+**Root causes:**
+1. `main.rs` is a 9,191-line monolith containing 12+ unrelated subsystems (including a 1,043-line `show_area`), forcing full typecheck/codegen of the entire file on any edit.
+2. `occlude()` (`5004-5029`, 4 ms budget) and `stream_area_npcs()` (`5154-5209`, 6 ms budget) perform synchronous archive I/O and `.dds`/`.gr2` CPU decoding on the main thread (10+ ms/frame hitches while walking). `stream_area_npcs` also linearly scans `pending.pending` every frame without spatial partitioning or movement early-out.
+3. `flash_feed()` (`7924-8279`) locks 4 global `Mutex`es per ability (48+ locks/frame) and clones/re-formats all ability descriptions (`~60+` `String`s/frame) just to diff `*feed != next`.
+4. `Stage::Input` (7 systems) and `Stage::World` (5 systems) are overly `.chain()`ed, preventing Bevy parallel schedule execution of independent systems.
+
+**Target architecture:**
+1. Split `main.rs` into focused modules/plugin crates: `app_config` (single-parse env/CLI config + early `SharedInstall`), `area_stream` (background worker pool for prop/NPC mesh+texture decoding; main thread only inserts finished handles), `combat_bridge`, `hud_bridge` (cached per-loadout ability descriptions/icons + dirty-tracked feed), and `harness`.
+2. Unchain independent systems in `Stage::Input` and `Stage::World`.
+
+**Acceptance criteria:**
+- `main.rs` reduced to < 800 lines of wiring.
+- Zero synchronous `.tor` reads or `.dds`/`.gr2` decodes during `Update` walking frames.
+- Incremental build time for HUD/combat tweaks drops measurably.
+
+---
+
+### `RW-09` — Streaming Cutscene Video Decoder (`crates/movie`)
+
+```yaml
+id: RW-09
+tier: rewrite_from_scratch
+categories: [ram, cpu_frame]
+severity: medium
+crates: [movie]
+files:
+  - path: crates/movie/src/lib.rs
+    lines: [49-57, 97-134, 164-169]
+    symbols: [Movie::decode, Movie::picture]
+  - path: crates/movie/src/ffmpeg.rs
+    lines: [64-108]
+    symbols: [Ffmpeg::transcode]
+```
+
+**Root causes:**
+1. `Ffmpeg::transcode` (`64-108`) transcodes `.bik` into an entire in-memory MJPEG `Vec<u8>`, then copies it into a second `Vec<u8>` via `Movie::encode` (~1.6 GB peak RAM and ~800 MB disk for a 3-min 1080p intro).
+2. `Movie::decode` (`97-134`) holds the entire movie in RAM (`Vec<u8>`).
+3. `Movie::picture` (`164-169`) synchronously CPU-decodes JPEG and allocates a fresh ~8 MB RGBA8 `Vec<u8>` per frame (~240 MB/s allocation churn at 30 fps).
+
+**Target architecture:**
+- Stream directly from `ffmpeg` (or mmap'd chunked/H.264/VP9 stream) on a background decode thread into a 2–3 frame pre-allocated RGBA ring buffer.
+
+**Acceptance criteria:**
+- Movie playback RAM stays < 40 MB regardless of movie length; zero per-frame RGBA `Vec` allocations.
+
+---
+
+### `RW-10` — Compact `tor_vfs` Index and Cache Layer
+
+```yaml
+id: RW-10
+tier: rewrite_from_scratch
+categories: [ram, loading]
+severity: medium
+crates: [tor_vfs]
+files:
+  - path: crates/tor_vfs/src/lib.rs
+    lines: [33-36, 278, 458, 472, 850-891]
+    symbols: [Located, Install::index, Install::open, Install::read_hash_prefix]
+  - path: crates/tor_vfs/src/cache.rs
+    lines: [110-211, 273]
+    symbols: [cache::parse, cache::load, Kinds]
+  - path: crates/tor_vfs/src/overrides.rs
+    lines: [196-200]
+    symbols: [overrides::scan]
+```
+
+**Root causes:**
+1. `Install::index` (`HashMap<u64, Located>`) and `Kinds::map` hash 800,000 already-uniform 64-bit `lookup3` hashes with SipHash-1-3.
+2. `Located` is 48 bytes (`archive: usize` + 40-byte `myp::Entry` including a duplicate `hash: u64`), consuming ~60–80 MB RAM.
+3. On cold cache miss, `cache::parse` mmaps all 102 `.tor` files, drops them, and `Install::open` mmaps all 102 `.tor` files a second time. On cache hit, `cache::load` reads ~35 MB into a `Vec<u8>`, deserializes 800k structs, and inserts all 800k into a SipHash `HashMap`.
+4. `Install::open` eagerly loads `kinds-*.bin` (~32 MB+ RAM) even when no sweep runs; `read_hash_prefix` locks a `Mutex` and allocates a 4-byte `Vec<u8>` per hit.
+5. `overrides::scan` (`196-200`) builds `by_base: HashMap<String, Vec<&str>>` over all 800,000 names *before* checking if `override_dir` contains any flat files (800k `String` allocations).
+
+**Target architecture:**
+- Pack `Located` to <= 28 bytes (`archive: u16`, drop duplicate `hash`), use identity/no-hash hasher (or mmap'd sorted flat table with binary/robin-hood lookup), keep `Mmap`s from cold parse instead of double-mapping, lazy-load `Kinds`, and short-circuit `overrides::scan` when no flat override files exist. Keep `myp.rs`, `overlay.rs`, and `package.rs` intact.
+
+**Acceptance criteria:**
+- VFS index RAM reduced by >= 50 MB; cold/warm `Install::open` time reduced by >= 50%.
+
+---
+
+## 5. Complete Targeted Optimizations List (`OPT-01` through `OPT-38`)
+
+Every targeted optimization discovered across all 22 crates is listed below with exact locations and fixes.
+
+### App, HUD, Talk, and Music (`OPT-01`..`OPT-09`)
+
+- **`OPT-01` (`crates/openhero/src/flash.rs:1840-1866, 2139-2254`, `sync_panels`):** Whenever integer `(x, z)` changes (every ~1 m walked), synchronously allocates a 4 MB `Vec<u8>` and runs 1,048,576 `sample_bilinear` calls on the main thread for `rtt_worldmap` **even when `overlay.map_open == false`**, plus 65,536 samples for `rtt_smallmap`, sending 4.25 MB to `HudThread`. **Fix:** Pre-scale the area map once on load; skip `rtt_worldmap` when `!overlay.map_open`; move minimap cropping off the main thread.
+- **`OPT-02` (`crates/openhero/src/portraits.rs:87-145` & `portrait.rs:173-205`):** Portrait cameras freeze after 12 frames, yet `portraits.rs` keeps two persistent `Readback::texture` entities running every frame forever, performing 2 GPU→CPU readbacks and 73,728 `f32::sqrt()` calls/frame (`mask_circle`) just to discard identical frames. `portrait.rs::mark_pieces` walks all `Body` child trees every frame. **Fix:** Spawn one-shot `Readback::texture` only on portrait capture completion and despawn on `ReadbackComplete`; filter `mark_pieces` with `Added<Mesh3d>`.
+- **`OPT-03` (`crates/viewer_hud/src/lib.rs:1771-2207`, `flash.rs:2536-2545`, `main.rs:8558-8574`, `menubar_ui.rs:383-386`):** `viewer_hud::apply` unconditionally writes `mut Visibility` (~150+ entities) and `mut Node` (`bottom`, `width`) every frame, triggering Bevy's Taffy layout solver every frame. When `flash_hud` is active, `hud::apply` and `hide_own_combat_panels` ping-pong combat visibility twice per frame while allocating ~120 `String`s/frame. `menubar_ui::update_dock` also writes `Visibility::Hidden` unconditionally. **Fix:** Skip `build_hud`/`Kind::Combat` when `flash_hud` is active; guard all `Visibility` and `Node` writes with `!=`; only spawn fallback combat HUD when `OPENHERO_FLASH_HUD=0`.
+- **`OPT-04` (`crates/swtor_world/src/sfx.rs:119-173, 300-321`):** `SoundBanks::media_wem` re-reads and re-decompresses the entire multi-MB media `.bnk` from `.tor` on *every single sound lookup*; `SoundBanks::load` parses logic banks single-threaded. **Fix:** Cache decompressed media `.bnk` bytes (bounded LRU) and parallelize `SoundBanks::load` with `std::thread::scope`.
+- **`OPT-05` (`crates/viewer_talk/src/lib.rs:94-128, 215-225, 448-465, 701` & `crates/viewer_music/src/lib.rs:52-67, 104, 197`):** `open_conversation` (and `film`) calls `Install::find`/`Install::open`/`PrototypeCatalog::new` from scratch on the main thread instead of reusing `SharedInstall`/`SharedCatalog`; `node_lines` re-parses the full `.stb` on every node; `speak` re-parses `.acb` and decodes WEM→Ogg synchronously per line. `viewer_music` calls `std::env::var` every frame (`music_enabled`, `music_base_volume`), decodes full WEM tracks synchronously on the main thread, and never evicts `MusicPlayer::cache`. **Fix:** Reuse `SharedInstall`/`SharedCatalog`, cache parsed `.stb`/`.acb`, decode WEM off-thread, cache env vars in `OnceLock`, and bound `MusicPlayer::cache`.
+- **`OPT-06` (`crates/openhero/src/main.rs:324-388, 1377, 5914-5934, 6169, 7119`, `flash.rs:547, 595, 1807`, `viewer_hud/src/uiart.rs:141`, `spawner.rs:101`):** `tor_vfs::Install::open` is called 5 separate times; `std::env::var` is called 15+ times per frame (11 `OPENHERO_FPS_LOG` `run_if`s + `OPENHERO_SHOT_KEYS`, `OPENHERO_STEER_LOG`, `OPENHERO_SPAWN`, etc.). **Fix:** Create `SharedInstall` once in `main()`/`PreStartup` and parse all env flags once into a `Config` resource.
+- **`OPT-07` (`crates/openhero/src/flash.rs:691-711, 1693-1892`):** `pointer()` rebuilds `build_options` (cloning disciplines/loadouts/players, ~40+ `String`s), `build_dialog`, and `build_hotkeys` (24 `String`s) every frame; `sync_panels()` rebuilds `MissionEntry` vecs, `MapInfo`, and `CharacterSheetInfo` (9 `format!` strings) every frame just to diff `!=`. **Fix:** Dirty-track underlying game state changes instead of rebuilding every frame.
+- **`OPT-08` (`crates/openhero/src/flash.rs:1608-1610, 2321-2347`):** Whenever any ability's `in_range` flips (walking across 4 m/10 m/30 m), `send_bar()` clears all 72 quickslots (`onChangedQuickSlot(0, null)`) and re-sends every ability's full metadata and icon lookup. **Fix:** Diff per-slot and send targeted range/state updates.
+- **`OPT-09` (`crates/flash_hud/src/lib.rs:1384-1390`, `convert.rs`, `game.rs:216-260`):** `FlashHud::advance()` calls `reveal_loaded_panel_windows` and `fix_stretched_edit_texts` on every tick once `Stage::Ready`. **Fix:** Only run on panel open or viewport resize.
+
+### `swtor_world` (`OPT-10`..`OPT-21`)
+
+- **`OPT-10` (`crates/swtor_world/src/occlusion.rs:191-253, 291-361, 471-691`):** `View::project` recomputes `(fov_y.to_radians() * 0.5).tan()` 16 times per prop per frame (`sight` + `cells`); `Occlusion::add` recomputes `self.turn.inverse()` up to 2,304 times per occluder; `occluder_cells` allocates 13 `Vec`s per occluder and ignores `occluder.turn`; `Occlusion::new` and `PropBudget::select` allocate fresh `Vec`s every frame. **Fix:** Precompute `tan_half_fov`, hoist `turn.inverse()`, reuse scratch buffers, use squared distance in `PropBudget::select`.
+- **`OPT-11` (`crates/swtor_world/src/fx.rs:1133-1196`):** `model_materials_info` calls full `fmt_swtor::gr2::read` (parsing vertices/indices/skeletons) only to inspect `model.materials`, and `.prt`/`.gr2`/`.mat` reads are uncached. **Fix:** Use `fmt_swtor::gr2::materials(&bytes)` and add a per-load cache.
+- **`OPT-12` (`crates/swtor_world/src/quests.rs:140-142, 404-476`):** `Missions::get(id)` linearly scans 9,463 missions; `string_table` stores duplicate `String`s in `exact` and `page` maps; `Missions::reindex` touches hundreds of buckets pinning `catalog.bucket_cache`. **Fix:** Add `by_id: HashMap<u64, usize>`, share `Arc<str>`, and rely on bounded LRU in `RW-05`.
+- **`OPT-13` (`crates/swtor_world/src/cutscene.rs:57-94`, `lighting.rs:1002-1030, 1101-1127`, `lights.rs:211-266`):** `cutscene::area_stages` re-reads `area.dat` + all `{room}.dat` sequentially with O(A) `area.asset()`; `lighting::of_area_from` re-runs `room_zones_from`; `lighting::props_box` uses 3 full `sort_by`s instead of `select_nth_unstable_by`; `lights::walk` duplicates `ParsedArea::read`. **Fix:** Pass `&ParsedArea` + `asset_map()`, pass precomputed zones, use `select_nth_unstable_by`.
+- **`OPT-14` (`crates/swtor_world/src/areas.rs:28, 292-339`, `spawners.rs:212-239`, `placeables.rs:172-191`):** `Placed::model` uses `Rc<gr2::Model>` (blocking `Send`/`Sync` parallelism); `placed_parts` recomputes `part_bounds` per placement; `spawners::world_transform` allocates a `HashSet` even when `parent()` is `None`; `placeables::area_models_with_placeables` reads `ParsedArea` twice. **Fix:** Switch to `Arc<gr2::Model>`, cache `part_bounds` per model, lazy-init `HashSet`.
+- **`OPT-15` (`crates/swtor_world/src/clips.rs:134-163, 435-456, 635-643`, `actions.rs:140-165`):** `game_clip_names` does a full 812k-entry archive sweep; `library_clip` clones all clip names and calls `read_prefix` instead of `locate`; `readable_clip` decodes `.jba` twice; `actions::resolve_network_clips` re-reads/re-parses `.mph` (~83 ms each) with no cache. **Fix:** Cache `.mph` networks, use `locate()`, avoid double `.jba` decode, index clip names from known/manifest list.
+- **`OPT-16` (`crates/swtor_world/src/classes.rs:81-94`, `companions.rs:81-97`):** Both re-parse binary `.stb` files via `stb::read` on every single lookup. **Fix:** Parse once into a `HashMap<u64, String>`.
+- **`OPT-17` (`crates/swtor_world/src/creator.rs:721-767, 1326-1382`):** `Catalog::read` parses `head/index.xml` twice; `Creator::lines()` calls `options()` twice per part (20 filter+sort+alloc passes per UI redraw). **Fix:** Parse once and cache `options()` per `(body, species)`.
+- **`OPT-18` (`crates/swtor_world/src/music.rs:366-384`):** `read_track_ogg` re-reads and re-parses the entire `music_media.bnk` on every embedded track load. **Fix:** Cache parsed bank index/bytes.
+- **`OPT-19` (`crates/swtor_world/src/combat.rs:147-199`):** `read_loadout_from_install` performs a full 812k-entry archive sweep (subsumed by `RW-05` `PINF`/`PBCK` catalog).
+- **`OPT-20` (`crates/swtor_world/src/skin.rs:199-226`):** `skinned()` recomputes `joint_matrix(ib, w)` per vertex per weight instead of precomputing the joint matrix palette once.
+- **`OPT-21` (`crates/swtor_world/src/terrain.rs:170-179`, `arealist.rs:126-132`, `models.rs:88-106`):** `PlacedTile::bounds` allocates a 4,096-element `Vec<V3>` just to fold min/max; `arealist::resolve_ids` reads `area.dat` sequentially; `mannequin_joints` builds a `HashMap` per call.
+
+### `tor_vfs`, `fmt_swtor`, and `swtor_prep` (`OPT-22`..`OPT-27`)
+
+- **`OPT-22` (`crates/tor_vfs/src/hash.rs:94-108`, `lib.rs:878, 891`, `myp.rs:218-238`):** Every VFS path lookup allocates 3–4 heap `String`s (`replace`, `to_ascii_lowercase`, `format!`, second `to_ascii_lowercase`); `read_prefix` reads entire override files from disk via `fs::read` before truncating; pure-Rust `miniz_oxide` and `ruzstd` are slower than `flate2`/`zlib-rs` and native `zstd`. **Fix:** Add zero-alloc `file_hash_normalized(&str)`, read only `n` bytes for override prefix, add `read_into(&mut Vec<u8>)`, and evaluate `zlib-rs` + native `zstd` (ensuring no AVX2).
+- **`OPT-23` (`crates/fmt_swtor/src/mph.rs:122, 151-170, 336-340`):** `Clip::bones: Vec<String>` duplicates ~100 bone name `String`s across ~2,000+ clips (~200k+ allocations per `anim_library.mph`); `bones_for`/`events_for` linearly scan and allocate lowercased strings per lookup; `parse_network_def_strings` uses `O(N^2)` dedup. **Fix:** Store `Vec<u16>` bone indices into `Rig::bones`, index clips in a `HashMap`, use `HashSet` for dedup.
+- **`OPT-24` (`crates/fmt_swtor/src/gr2/mod.rs:108-118, 158-183, 385-400, 742-772`):** `half(u16)` calls `2f32.powi(...)` per UV component instead of IEEE-754 bit math; `Vertex` is 84 bytes even for 24-byte static 1-UV props; `read_mesh` branches on `Option` inside the per-vertex loop; `Mesh::submeshes()` allocates per-face `Vec<Option<u32>>`. **Fix:** Bit-twiddling `half()`, split/compact static vertex format, slice contiguous piece ranges.
+- **`OPT-25` (`crates/fmt_swtor/src/jba.rs:289, 470, 660-673, 726-741` & `facefx.rs:797-828, 878-915`):** `jba::read`/`read_jawb` allocate `vec![resting; frames]` even for static bones (~90% of bones); `pose_at`/`skeleton_pose_at` allocate 2 `Vec`s/frame; `SkeletonSpace::rotation` calls `sin_cos()` per bone per frame instead of a `const`. `facefx::node_values` does `O(curves × nodes)` string search + 2 `Vec` allocs/frame; `bone_poses` clones bone `String`s per frame. **Fix:** Store static bone constant separately, pre-index FaceFX curves to node indices, write poses into caller scratch buffers.
+- **`OPT-26` (`crates/fmt_swtor/src/wwise.rs:138-161` & `hms.rs:212-231`):** `wwise::to_ogg` rebuilds `CodebookLibrary` from scratch on every `.wem` conversion and runs full Vorbis `validate(&out)` on every clip. `hms::extract_lod` uses `BTreeSet<[u16; 3]>` (~3.5M B-tree insertions on Tython). **Fix:** Cache codebooks in `OnceLock`, make `validate` debug/test-only, replace `BTreeSet` with `HashSet` or sort+dedup.
+- **`OPT-27` (`crates/swtor_prep/src/conventions.rs:290-381`, `combat.rs:727-731`, `stats.rs:1-455`, `camera.rs`):** `conventions::find` calls `head_height` (and `framed`, allocating `Vec<&ActorMark>`) inside a 6,912-iteration loop (~100k+ Vec allocations); `Buffs::advance` allocates 2 `Vec<Buff>`s via `.partition()` every sim tick even when 0 buffs expire; `stats.rs:1-455` and `camera.rs` (`PlacedCamera`, `clip_numbers`) contain dead KJK-adapter code. **Fix:** Hoist `head_height` over the 6 `up` values, retain buffs in place with `Vec::retain`, prune dead KJK code.
+
+### Viewer Shaders, Lighting, and Bodies (`OPT-28`..`OPT-31`)
+
+- **`OPT-28` (`crates/viewer/src/skin.wgsl:100, 112` & `eye.wgsl:120, 134`):** Both fragment shaders invoke `apply_pbr_lighting(...)` **twice per pixel**, doubling clustered light-loop, shadow-map, and IBL cost. **Fix:** Replace the second pass with a single-pass wrapped-diffuse / pre-integrated SSS approximation (skin) and single-pass split normal (eye).
+- **`OPT-29` (`crates/viewer/src/colorcube.rs:259, 281-292`, `colorcube.wgsl:43-45`, `hologram.rs:153`):** `apply_colorcube` calls `std::env::var_os("OPENHERO_NO_GRADE")` and allocates a new GPU `BindGroup` every frame; `colorcube.wgsl` always samples both 3D LUTs even when `params.blend == 0.0` or `1.0`; `hologram.rs` calls `holograms.add(...)` per descendant mesh with no cache. **Fix:** Cache env flag in `OnceLock`, cache `BindGroup` by view/LUT IDs, branch on uniform `blend`, cache hologram materials by source `AssetId`.
+- **`OPT-30` (`crates/viewer_lighting/src/lib.rs:553, 733-801, 845-848`):** `shadow_near_lamps` mutably iterates all `RoomLamp` and `FxAreaLamp` entities every frame even after fades settle and allocates `active_room.map(str::to_ascii_lowercase)`; `update_room_lighting` removes `GeneratedEnvironmentMapLight` every frame while `studio.active`. **Fix:** Track active/fading lamps, avoid per-frame lowercase alloc, guard studio-mode removal to transitions, and consider tuning `DEFAULT_MAX_ACTIVE_LAMPS` (96).
+- **`OPT-31` (`crates/viewer_bodies/src/lib.rs:703, 1577, 2970, 4692-4715, 4741` & `driven.rs:122-129`):** Cache `OPENHERO_DRIVER`/`OPENHERO_STOW` in `OnceLock`; pass shared `OutfitMeshCache` into `dress_unit`; deduplicate double `clips::library` read in `ClipBank::clip` and decode `.jba` off-thread; share one `Capsule3d` mesh in `weapon_assets`; collapse 3-entity blaster bolts (`fly_bolts`) into 1 shader-driven capsule.
+
+### Simulation, Physics, Input, Store, Tools, and Console (`OPT-32`..`OPT-38`)
+
+- **`OPT-32` (`crates/sim/src/ai.rs:89-185`, `crates/sim/src/lib.rs:429-471, 515, 534, 809, 815, 1149-1156`):** `ai::act` allocates `ids: Vec<EntityId>` every 40 Hz tick; `ai::turn` clones the entire `Unit` (including `Brain` + `Caster`) and then clones `me.brain` a second time for every AI unit every tick, plus `O(N^2)` aggro scans and multiple `O(N)` `w.units.iter().find(...)` lookups. `World::units` and `World::abilities` lack index maps (`use_ability` line 815 is accidentally `O(N^2)`), and `World::step` allocates `fired: Vec<CastEvent>` every tick. **Fix:** Index `units` (`EntityId -> usize`) and `abilities` (`AbilityId -> usize`), operate by index in `ai::turn` with zero cloning, reuse `fired`, and add spatial hashing/active radius for aggro.
+- **`OPT-33` (`crates/physics/src/cloth.rs:275-322, 356-580`, `ragdoll/world.rs:223-228, 315-342, 402, 631, 770, 800-887, 1084, 1222-1234`, `ragdoll/auto.rs:232-272, 383-399`):** `cloth::Sim::step` allocates 7+ `Vec`s/frame, recomputes `inverse_mat4` (`joint_places`), `cos/sin(max_angle)`, and inverse-mass weights in inner loops (~8×/frame), and tests all capsules vs all links without AABB early-outs. `ragdoll::World::step` (120 Hz, up to 6 substeps/frame) allocates `state`, `pushes`, `pulls`, `places`, `slept`, and `BTreeSet` every substep, enables `.ccd_enabled(true)` on all 14–28 limbs, and duplicates all level triangles in RAM (`corners`/`cells`) alongside Rapier's BVH. `ragdoll/auto.rs::seam()` is worst-case `O(N_parts^3 × V_part^2)`. **Fix:** Store scratch buffers on `Sim`/`World`, precompute `parent_rest_origin`/weights/`cos`/`sin`, add capsule AABB early-outs, restrict CCD to root/high-speed bodies, query Rapier BVH instead of duplicate `corners`/`cells`, and cache/pre-filter `seam()`.
+- **`OPT-34` (`crates/input/src/lib.rs:50-54, 642-689, 761-766`):** `Mapper::finish` clones `self.frame.held: HashSet<Action>` every frame; `Source::Key(String)` clones heap strings during binding lookups. **Fix:** Use a compact bitset for `held` and an enum/`&'static str` key representation.
+- **`OPT-35` (`crates/store/src/lib.rs:141-146, 409-413`):** `Store::get` opens every cached file a second time with `append(true)` and writes mtime on every single cache hit. **Fix:** Only update mtime if older than 24 hours.
+- **`OPT-36` (`crates/looktool/src/main.rs:241-328, 398-437, 529-564, 741-772, 915, 1028-1068, 1291-1352`, `scene.rs:364-370, 408-449`, `gl.rs:308-327`, `thumbs.rs:77-181`):** `npc_panel` allocates lowercased strings for 10k+ NPCs and renders unvirtualized rows every frame; `picker_window` clones the entire `Index` every frame; `refresh_preview` re-parses `skincolor`/`garmenthue` XMLs on every selection; `start_pictures` runs thousands of `fs::metadata` syscalls on UI thread and opens `Install` 3x total; `poll_walk` reads 40 `.bkt` files/frame on UI thread; `scene.rs` duplicates submesh vertices and clones `decoded.rgba`; `gl.rs` calls `get_uniform_location` 10x/frame. **Fix:** Virtualize via `show_rows` + cached filter indices, share `Arc<Install>` and `Arc<Index>`, cache XMLs and GL uniform locations, move `poll_walk` off UI thread.
+- **`OPT-37` (`crates/cli/src/probe.rs:176-179, 235-250`, `main.rs:1-4356, 3154-3165`):** `tor probe` spawns 12+ sequential child `tor` processes (each reopening `.tor` VFS and rebuilding `PrototypeCatalog`); `gom()` parses `client.gom` twice; `main.rs` is a 4,356-line monolith with ad-hoc JSON formatting across 12+ files. **Fix:** Run probe steps in-process sharing one `Install` + `PrototypeCatalog`, remove duplicate `schema::read`.
+- **`OPT-38` (`crates/console/src/lib.rs:252-264`, `vitals.rs:168-205`):** Opt-in benchmark harness only; `count_pipelines` iterates `PipelineCache` 3x/frame and `count_gpu_objects` calls `generate_report()` every 30 frames under a lock. **Fix:** Collapse to 1 pass and gate behind `DumpDue`.
+
+---
+
+## 6. Solid Crates and Modules (Do Not Rewrite)
+
+- **`crates/play`** (`lib.rs`, `camera.rs`, `motion.rs`, `queue.rs`, `repeat.rs`, `rotation.rs`, `steer.rs`, `targeting.rs`): Allocation-free hot paths.
+- **`crates/tuning`** (`lib.rs`, `sets.rs`): Lightweight 2 Hz mtime polling (callers in hot loops should hoist `Tunable::current()` per frame).
+- **`crates/openhero/src/control.rs`** & **`crates/console`**: Opt-in harnesses with zero cost in normal play.
+- **`crates/viewer_lighting/src/lib.rs`** (overall architecture): Already throttles with hysteresis and `OnceLock` env vars (needs only `OPT-30`).
+- **`crates/viewer_music/src/sfx.rs`**: Clean, preloaded handles capped at `MOST_SOUNDS = 24`.
+- **`crates/viewer/src/{stages,drawn,tune,display,setup,chooser,crash,state,lib,terrain,saber,vegetation,terrain_hms}.rs`** and **`{saber,vegetation,terrain_hms}.wgsl`**: Clean, single-pass, lightweight (only evict `Upgraded*` caches on area unload).
+- **`crates/tor_vfs/src/{myp,known,overlay,package}.rs`**: Clean archive/overlay layers (only codec choice in `OPT-22`).
+- **`crates/fmt_swtor/src/{acb,amx,area,clo,cnv,fxspec,gfx,gr2,hms,qst,stb,stg,swf,animsettings,appearance_xml,charspec,envmat,fxnode,mapnotes,math,palette,scpt,tex,ui_xml}.rs`**: Solid parsers (only minor tweaks in `OPT-24`..`OPT-26` and streaming XML in `RW-06`).
+- **`crates/swtor_world/src/{abilities,arsenal,camera_table,clipset,cloth,conditions,driver,encounter,face,lib,loadout,looks,preset,retarget,sampler,talk,ui}.rs`**: Clean, lightweight modules.
+- **`crates/physics/src/ragdoll/{body,humanoid,cut,probes}.rs`**, **`crates/sim/src/{autopilot,defeat,demo,quests,resolve}.rs`**, **`crates/input/src/options.rs`**, and **`crates/looktool/src/{manager,modpkg,npcs,preview,record,settings,thumbcache,zipw}.rs`**: Clean and solid.
