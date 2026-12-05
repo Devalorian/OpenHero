@@ -3378,6 +3378,88 @@ struct PendingAreaNpcs {
 /// Builds a tiled ground material for outdoor `.hms` terrain tiles, preferring
 /// the area's first non-blank `.emt` environment blend texture when present
 /// and falling back to an earthy matte surface.
+/// One of an area's water surfaces (`swtor_world::water`).
+#[derive(Component)]
+struct WaterSurface;
+
+/// Spawns an area's water bodies as flat, translucent, glossy surfaces in
+/// each body's own deep colour. The game's water shader (its normal map,
+/// shallow colour, scroll and wave numbers, and the per-body byte map) is
+/// not reproduced yet: the normal map the bodies name is not in the
+/// archives under that path. Returns a log line when the area has water.
+fn spawn_area_water(
+    commands: &mut Commands,
+    install: &tor_vfs::Install,
+    parsed: Option<&swtor_world::areas::ParsedArea>,
+    area_id: &str,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) -> Option<String> {
+    let started = std::time::Instant::now();
+    let read;
+    let parsed = match parsed {
+        Some(p) => p,
+        None => {
+            read = swtor_world::areas::ParsedArea::read(install, area_id).ok()?;
+            &read
+        }
+    };
+    let (bodies, problems) = swtor_world::water::area_water(parsed);
+    if bodies.is_empty() && problems.is_empty() {
+        return None;
+    }
+    let mut tris = 0usize;
+    for body in &bodies {
+        let points = body.world_points();
+        let indices = body.upward_indices();
+        if points.is_empty() || indices.is_empty() {
+            continue;
+        }
+        tris += indices.len() / 3;
+        // World-space UVs, so a later wave texture tiles evenly across
+        // bodies (one repeat per 10 m [verify] against the game).
+        let uvs: Vec<[f32; 2]> = points.iter().map(|p| [p.x / 10.0, p.z / 10.0]).collect();
+        let n = points.len();
+        let mut mesh = Mesh::new(
+            bevy::render::render_resource::PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::default(),
+        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, points.iter().map(|p| p.to_array()).collect::<Vec<_>>());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 1.0, 0.0]; n]);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+        mesh.insert_indices(bevy::mesh::Indices::U32(indices));
+        let (min, max) = points.iter().fold(
+            (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+            |(lo, hi), p| (lo.min(Vec3::from(p.to_array())), hi.max(Vec3::from(p.to_array()))),
+        );
+        let [r, g, b, _] = body.deep;
+        let material = StandardMaterial {
+            base_color: Color::srgba(r, g, b, 0.8),
+            perceptual_roughness: 0.06,
+            reflectance: 0.6,
+            metallic: 0.0,
+            alpha_mode: AlphaMode::Blend,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        };
+        commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(materials.add(material)),
+            Transform::IDENTITY,
+            bevy::camera::primitives::Aabb::from_min_max(min - Vec3::Y * 0.1, max + Vec3::Y * 0.1),
+            bevy::light::NotShadowCaster,
+            WaterSurface,
+        ));
+    }
+    Some(format!(
+        "water: {} bod(ies) placed ({tris} triangles, {} problem(s)) in {:.1} ms",
+        bodies.len(),
+        problems.len(),
+        started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
 fn load_terrain_image(
     install: &tor_vfs::Install,
     path: &str,
@@ -4534,6 +4616,20 @@ fn show_area(
                         terrain_problems.len(),
                         terrain_started.elapsed().as_secs_f64() * 1000.0
                     );
+                    println!("{line}");
+                    game.log.push(line);
+                }
+            }
+            {
+                let line = spawn_area_water(
+                    &mut commands,
+                    &install,
+                    parsed_area.as_deref().map(|p| &*p.0).filter(|p| p.area_id == id),
+                    &id,
+                    &mut meshes,
+                    &mut materials,
+                );
+                if let Some(line) = line {
                     println!("{line}");
                     game.log.push(line);
                 }

@@ -1798,6 +1798,7 @@ version = "0.2.0"
 dependencies = [
  "fmt_swtor",
  "input",
+ "miniz_oxide 0.9.1",
  "play",
  "sim",
  "swtor_prep",
