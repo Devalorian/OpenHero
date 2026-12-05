@@ -29,7 +29,7 @@ pub struct AbilitySounds {
 
 /// The sound banks, kept so an enemy placed later gets its sounds too.
 #[derive(Resource)]
-pub struct SfxBanks(pub swtor_world::sfx::SoundBanks);
+pub struct SfxBanks(pub std::sync::Arc<swtor_world::sfx::SoundBanks>);
 
 /// Marks a playing ability sound.
 #[derive(Component)]

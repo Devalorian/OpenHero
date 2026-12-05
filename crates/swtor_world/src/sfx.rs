@@ -112,7 +112,15 @@ pub struct SoundBanks {
     /// needed.
     media_entries: HashMap<u32, (usize, tor_vfs::myp::Entry)>,
     media_index: std::sync::Mutex<HashMap<u32, HashMap<u32, (usize, usize)>>>,
+    /// Bounded cache of recently decompressed media `.bnk` files so repeated
+    /// sound lookups do not re-inflate the same multi-MB bank from `.tor`.
+    media_bytes: std::sync::Mutex<(
+        std::collections::VecDeque<u32>,
+        HashMap<u32, std::sync::Arc<[u8]>>,
+    )>,
 }
+
+const MAX_CACHED_MEDIA_BANKS: usize = 16;
 
 impl SoundBanks {
     /// Reads every logic bank's events and the media banks' list.
@@ -124,6 +132,7 @@ impl SoundBanks {
             media: vec![],
             media_entries: HashMap::new(),
             media_index: Default::default(),
+            media_bytes: Default::default(),
         };
         let logic_archives = discover_archives(&assets, is_logic_bank_archive, &LOGIC_ARCHIVES);
         for name in &logic_archives {
@@ -132,14 +141,45 @@ impl SoundBanks {
                 continue;
             };
             let entries = tor_vfs::myp::entries(&bytes).map_err(|e| format!("{name}: {e}"))?;
-            for e in &entries {
-                if !is_bank(&bytes, e) {
-                    continue;
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().min(8))
+                .unwrap_or(4);
+            let chunk_size = entries.len().div_ceil(workers).max(1);
+            let parts: Vec<(HashMap<u32, Vec<u32>>, HashMap<u32, Node>)> =
+                std::thread::scope(|s| {
+                    let mut handles = Vec::new();
+                    for chunk in entries.chunks(chunk_size) {
+                        let bytes = &bytes;
+                        handles.push(s.spawn(move || {
+                            let mut local = SoundBanks {
+                                events: HashMap::new(),
+                                nodes: HashMap::new(),
+                                media: vec![],
+                                media_entries: HashMap::new(),
+                                media_index: Default::default(),
+                                media_bytes: Default::default(),
+                            };
+                            for e in chunk {
+                                if !is_bank(bytes, e) {
+                                    continue;
+                                }
+                                if let Ok(data) = tor_vfs::myp::read(bytes, e) {
+                                    local.add_logic_bank(&data);
+                                }
+                            }
+                            (local.events, local.nodes)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect()
+                });
+            for (events, nodes) in parts {
+                for (id, list) in events {
+                    out.events.entry(id).or_default().extend(list);
                 }
-                let Ok(data) = tor_vfs::myp::read(&bytes, e) else {
-                    continue;
-                };
-                out.add_logic_bank(&data);
+                out.nodes.extend(nodes);
             }
         }
         let media_archives = discover_archives(&assets, is_media_bank_archive, &MEDIA_ARCHIVES);
@@ -297,12 +337,36 @@ impl SoundBanks {
         }
     }
 
-    fn media_wem(&self, s: SoundRef) -> Result<Option<Vec<u8>>, String> {
-        let Some((at, entry)) = self.media_entries.get(&s.media_bank) else {
+    fn media_bank_bytes(&self, bank_id: u32) -> Result<Option<std::sync::Arc<[u8]>>, String> {
+        {
+            let guard = self.media_bytes.lock().map_err(|e| e.to_string())?;
+            if let Some(cached) = guard.1.get(&bank_id) {
+                return Ok(Some(cached.clone()));
+            }
+        }
+        let Some((at, entry)) = self.media_entries.get(&bank_id) else {
             return Ok(None);
         };
         let media = &self.media[*at];
-        let data = tor_vfs::myp::read(media, entry).map_err(|e| e.to_string())?;
+        let raw = tor_vfs::myp::read(media, entry).map_err(|e| e.to_string())?;
+        let arc: std::sync::Arc<[u8]> = raw.into();
+        let mut guard = self.media_bytes.lock().map_err(|e| e.to_string())?;
+        if !guard.1.contains_key(&bank_id) {
+            if guard.0.len() >= MAX_CACHED_MEDIA_BANKS
+                && let Some(evict) = guard.0.pop_front()
+            {
+                guard.1.remove(&evict);
+            }
+            guard.0.push_back(bank_id);
+            guard.1.insert(bank_id, arc.clone());
+        }
+        Ok(Some(arc))
+    }
+
+    fn media_wem(&self, s: SoundRef) -> Result<Option<Vec<u8>>, String> {
+        let Some(data) = self.media_bank_bytes(s.media_bank)? else {
+            return Ok(None);
+        };
         let mut index = self.media_index.lock().map_err(|e| e.to_string())?;
         if !index.contains_key(&s.media_bank) {
             let bank = wwise::read_bank(&data).map_err(|e| e.to_string())?;

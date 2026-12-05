@@ -1037,13 +1037,21 @@ pub fn read(fields: &[Field]) -> Script {
             }
         }
     }
-    let triggers = script.triggers.clone();
-    let find_trig = |step: usize| {
-        triggers
-            .iter()
-            .find(|(_, steps)| steps.contains(&step))
-            .map(|(trigger, _)| *trigger)
-    };
+    let max_step = script
+        .triggers
+        .iter()
+        .flat_map(|(_, steps)| steps.iter().copied())
+        .max()
+        .unwrap_or(0);
+    let mut step_triggers: Vec<Option<u32>> = vec![None; max_step + 1];
+    for &(trigger, ref steps) in &script.triggers {
+        for &step in steps {
+            if step_triggers[step].is_none() {
+                step_triggers[step] = Some(trigger);
+            }
+        }
+    }
+    let find_trig = |step: usize| step_triggers.get(step).copied().flatten();
     for fx in &mut script.effects {
         fx.trigger = find_trig(fx.step);
     }
@@ -1059,6 +1067,21 @@ pub fn read(fields: &[Field]) -> Script {
     for note in &mut script.hit_notes {
         note.trigger = find_trig(note.step);
     }
+    for we in &mut script.weapon_events {
+        we.trigger = find_trig(we.step);
+    }
+    for vc in &mut script.voice_cues {
+        vc.trigger = find_trig(vc.step);
+    }
+    for r in &mut script.rolls {
+        r.trigger = find_trig(r.step);
+    }
+    for inc in &mut script.increments {
+        inc.trigger = find_trig(inc.step);
+    }
+    for dye in &mut script.dye_overrides {
+        dye.trigger = find_trig(dye.step);
+    }
     script
 }
 
@@ -1070,7 +1093,7 @@ fn fx_params(
     script_vars: &[(String, String)],
 ) -> (Vec<(String, String)>, Vec<(String, ImplicitVar)>) {
     let mut out = Vec::new();
-    let mut bind_names: Vec<String> = Vec::new();
+    let mut bind_names: Vec<&str> = Vec::new();
     let mut bind_ints: Vec<i64> = Vec::new();
     for f in c {
         let Value::Map(entries) = &f.value else {
@@ -1080,35 +1103,26 @@ fn fx_params(
             if key(k) == Some(KEY_FX_PARAMS)
                 && let Value::List(items) = v
             {
-                let words: Vec<String> = items
-                    .iter()
-                    .filter_map(|i| match i {
-                        Value::Str(s) => Some(s.trim().to_string()),
-                        _ => None,
-                    })
-                    .collect();
-                out.extend(
-                    words
-                        .chunks(2)
-                        .filter(|p| p.len() == 2)
-                        .map(|p| (p[0].clone(), p[1].clone())),
-                );
+                let mut words = items.iter().filter_map(|i| match i {
+                    Value::Str(s) => Some(s.trim()),
+                    _ => None,
+                });
+                while let (Some(a), Some(b)) = (words.next(), words.next()) {
+                    out.push((a.to_string(), b.to_string()));
+                }
             } else if key(k) == Some(KEY_FX_VAR_PARAMS)
                 && let Value::List(items) = v
             {
-                let words: Vec<String> = items
-                    .iter()
-                    .filter_map(|i| match i {
-                        Value::Str(s) => Some(s.trim().to_string()),
-                        _ => None,
-                    })
-                    .collect();
-                for pair in words.chunks(2).filter(|p| p.len() == 2) {
+                let mut words = items.iter().filter_map(|i| match i {
+                    Value::Str(s) => Some(s.trim()),
+                    _ => None,
+                });
+                while let (Some(a), Some(b)) = (words.next(), words.next()) {
                     if let Some((_, val)) = script_vars
                         .iter()
-                        .find(|(vk, _)| vk.eq_ignore_ascii_case(&pair[1]))
+                        .find(|(vk, _)| vk.eq_ignore_ascii_case(b))
                     {
-                        out.push((pair[0].clone(), val.clone()));
+                        out.push((a.to_string(), val.clone()));
                     }
                 }
             } else if key(k) == Some(KEY_FX_DYN_BIND)
@@ -1116,8 +1130,11 @@ fn fx_params(
             {
                 for item in items {
                     match item {
-                        Value::Str(s) if !s.trim().is_empty() => {
-                            bind_names.push(s.trim().to_string())
+                        Value::Str(s) => {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                bind_names.push(trimmed);
+                            }
                         }
                         Value::Int(n) | Value::Enum(n) => bind_ints.push(*n),
                         _ => {}
@@ -1129,7 +1146,7 @@ fn fx_params(
     let mut bindings = Vec::new();
     for (name, val) in bind_names.into_iter().zip(bind_ints.into_iter()) {
         if let Some(var) = ImplicitVar::from_enum_id(val) {
-            bindings.push((name, var));
+            bindings.push((name.to_string(), var));
         }
     }
     (out, bindings)

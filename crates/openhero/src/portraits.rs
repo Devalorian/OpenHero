@@ -2,8 +2,6 @@
 //! transparent motionless busts) into SWTOR's `img://rtt_1` (player) and
 //! `img://rtt_uitarget` (target) Flash HUD portraits.
 
-use std::sync::{Arc, Mutex};
-
 use bevy::prelude::*;
 use bevy::render::gpu_readback::{Readback, ReadbackComplete};
 
@@ -14,7 +12,8 @@ const PORTRAIT_SIZE: u32 = 192;
 
 #[derive(Resource, Default)]
 pub struct PortraitState {
-    attached: bool,
+    player_gen: u64,
+    target_gen: u64,
 }
 
 /// Extract tightly packed RGBA rows from a GPU texture readback buffer,
@@ -65,82 +64,75 @@ fn mask_circle(rgba: &mut [u8], size: u32) {
 /// once `PortraitPlugin` has created `Portraits`.
 pub fn setup_portraits() {}
 
-/// Attach GPU readback observers to `Portraits.player` and `Portraits.target`
-/// once they exist. Only forwards frames whose pixels actually changed.
+/// Spawn one-shot GPU readbacks for `Portraits.player` and `Portraits.target`
+/// only when a portrait camera finishes a capture, then despawn immediately.
 pub fn update_portraits(
     mut commands: Commands,
     mut state: ResMut<PortraitState>,
     portraits: Option<Res<Portraits>>,
 ) {
-    if state.attached {
-        return;
-    }
     let Some(portraits) = portraits else { return };
-    let (Some(player_tex), Some(target_tex)) = (portraits.player.clone(), portraits.target.clone())
-    else {
-        return;
-    };
-    state.attached = true;
 
-    let player_addr = format!("img://rtt_{}", PLAYER_ID as u64);
-    let last_player: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    commands.spawn(Readback::texture(player_tex)).observe(
-        move |trigger: On<ReadbackComplete>, overlay: Option<Res<Overlay>>| {
-            let Some(overlay) = overlay else { return };
-            let Some(mut rgba) =
-                unpack_readback_rgba(&trigger.event().data, PORTRAIT_SIZE, PORTRAIT_SIZE)
-            else {
-                return;
-            };
-            // Skip completely transparent blank frames before the first render.
-            if !rgba.chunks_exact(4).any(|p| p[3] > 0) {
-                return;
-            }
-            mask_circle(&mut rgba, PORTRAIT_SIZE);
-            if let Ok(mut prev) = last_player.lock() {
-                if *prev == rgba {
+    if portraits.player_capture_gen != state.player_gen
+        && let Some(player_tex) = portraits.player.clone()
+    {
+        state.player_gen = portraits.player_capture_gen;
+        let player_addr = format!("img://rtt_{}", PLAYER_ID as u64);
+        commands.spawn(Readback::texture(player_tex)).observe(
+            move |trigger: On<ReadbackComplete>,
+                  mut commands: Commands,
+                  overlay: Option<Res<Overlay>>| {
+                commands.entity(trigger.entity).try_despawn();
+                let Some(overlay) = overlay else { return };
+                let Some(mut rgba) =
+                    unpack_readback_rgba(&trigger.event().data, PORTRAIT_SIZE, PORTRAIT_SIZE)
+                else {
+                    return;
+                };
+                if !rgba.chunks_exact(4).any(|p| p[3] > 0) {
                     return;
                 }
-                *prev = rgba.clone();
-            }
-            overlay.thread.set_dynamic_image(
-                &player_addr,
-                flash_hud::game::Image {
-                    width: PORTRAIT_SIZE,
-                    height: PORTRAIT_SIZE,
-                    rgba,
-                },
-            );
-        },
-    );
+                mask_circle(&mut rgba, PORTRAIT_SIZE);
+                overlay.thread.set_dynamic_image(
+                    &player_addr,
+                    flash_hud::game::Image {
+                        width: PORTRAIT_SIZE,
+                        height: PORTRAIT_SIZE,
+                        rgba,
+                    },
+                );
+            },
+        );
+    }
 
-    let last_target: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    commands.spawn(Readback::texture(target_tex)).observe(
-        move |trigger: On<ReadbackComplete>, overlay: Option<Res<Overlay>>| {
-            let Some(overlay) = overlay else { return };
-            let Some(mut rgba) =
-                unpack_readback_rgba(&trigger.event().data, PORTRAIT_SIZE, PORTRAIT_SIZE)
-            else {
-                return;
-            };
-            if !rgba.chunks_exact(4).any(|p| p[3] > 0) {
-                return;
-            }
-            mask_circle(&mut rgba, PORTRAIT_SIZE);
-            if let Ok(mut prev) = last_target.lock() {
-                if *prev == rgba {
+    if portraits.target_capture_gen != state.target_gen
+        && let Some(target_tex) = portraits.target.clone()
+    {
+        state.target_gen = portraits.target_capture_gen;
+        commands.spawn(Readback::texture(target_tex)).observe(
+            move |trigger: On<ReadbackComplete>,
+                  mut commands: Commands,
+                  overlay: Option<Res<Overlay>>| {
+                commands.entity(trigger.entity).try_despawn();
+                let Some(overlay) = overlay else { return };
+                let Some(mut rgba) =
+                    unpack_readback_rgba(&trigger.event().data, PORTRAIT_SIZE, PORTRAIT_SIZE)
+                else {
+                    return;
+                };
+                if !rgba.chunks_exact(4).any(|p| p[3] > 0) {
                     return;
                 }
-                *prev = rgba.clone();
-            }
-            overlay.thread.set_dynamic_image(
-                "img://rtt_uitarget",
-                flash_hud::game::Image {
-                    width: PORTRAIT_SIZE,
-                    height: PORTRAIT_SIZE,
-                    rgba,
-                },
-            );
-        },
-    );
+                mask_circle(&mut rgba, PORTRAIT_SIZE);
+                overlay.thread.set_dynamic_image(
+                    "img://rtt_uitarget",
+                    flash_hud::game::Image {
+                        width: PORTRAIT_SIZE,
+                        height: PORTRAIT_SIZE,
+                        rgba,
+                    },
+                );
+            },
+        );
+    }
 }
