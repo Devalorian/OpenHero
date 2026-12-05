@@ -1,5 +1,11 @@
 # Startup and loading cost
 
+> **Superseded and expanded:** See [`docs/OPTIMIZATION-AUDIT.md`](OPTIMIZATION-AUDIT.md)
+> for the full 22-crate optimization audit on `main` (commit `75e3d07`), which
+> cross-checks every remaining item below and adds full-rewrite candidates and
+> targeted optimizations for runtime frame rate, VRAM, collision, combat VFX,
+> Flash HUD transport, and compile times.
+
 This note records what a launch costs, what was cut on 3 December 2026, and
 what is left to cut. The numbers are wall-clock times from the ship demo
 (`./openhero --demo-ship`) on this machine, with the install on the external
