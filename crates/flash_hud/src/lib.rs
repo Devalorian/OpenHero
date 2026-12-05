@@ -18,8 +18,10 @@
 //! reads that texture back as RGBA for the host to show over its own frame.
 
 pub mod convert;
+pub mod dialog;
 pub mod game;
 pub mod menubar;
+pub mod panels;
 pub mod thread;
 pub mod ttf;
 
@@ -64,6 +66,24 @@ pub struct UiElement {
 }
 
 /// Read SWTOR's shared font library from `install` and encode the named face
+/// (such as `"SWTOREuro"`) as TrueType (`.ttf`) bytes for Bevy's UI, returning
+/// both the extracted `.ttf` bytes and the converted `swtor_fonts` SWF bytes.
+pub fn load_game_ttf_and_swf(
+    install: &tor_vfs::Install,
+    family: &str,
+    bold: bool,
+    italic: bool,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let raw = install
+        .read(FONT_LIBRARY)
+        .ok_or_else(|| format!("{FONT_LIBRARY} is not in the install"))?
+        .map_err(|e| format!("{FONT_LIBRARY} did not read: {e}"))?;
+    let (swf, _) = convert::convert(&raw, |_| None)?;
+    let ttf = ttf::extract_ttf(&swf, family, bold, italic)?;
+    Ok((ttf, swf))
+}
+
+/// Read SWTOR's shared font library from `install` and encode the named face
 /// (such as `"SWTOREuro"`) as TrueType (`.ttf`) bytes for Bevy's UI.
 pub fn load_game_ttf(
     install: &tor_vfs::Install,
@@ -71,12 +91,7 @@ pub fn load_game_ttf(
     bold: bool,
     italic: bool,
 ) -> Result<Vec<u8>, String> {
-    let raw = install
-        .read(FONT_LIBRARY)
-        .ok_or_else(|| format!("{FONT_LIBRARY} is not in the install"))?
-        .map_err(|e| format!("{FONT_LIBRARY} did not read: {e}"))?;
-    let (swf, _) = convert::convert(&raw, |_| None)?;
-    ttf::extract_ttf(&swf, family, bold, italic)
+    load_game_ttf_and_swf(install, family, bold, italic).map(|(ttf, _)| ttf)
 }
 
 /// Where the HUD's code keeps the profile manager whose
@@ -93,6 +108,7 @@ pub struct OpenHeroOptions {
     pub hud_layout: String,
     pub hud_scale: f64,
     pub combat_style: String,
+    pub loadouts: Vec<String>,
     pub loadout: String,
     pub disciplines: Vec<String>,
     pub discipline: String,
@@ -119,6 +135,7 @@ impl Default for OpenHeroOptions {
             hud_layout: String::new(),
             hud_scale: 1.0,
             combat_style: "Classic".to_string(),
+            loadouts: Vec::new(),
             loadout: "Jedi Knight".to_string(),
             disciplines: Vec::new(),
             discipline: String::new(),
@@ -271,6 +288,27 @@ fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -> Value {
         &opts.combat_style,
         &["Classic", "Action"],
     );
+    let default_loadouts = [
+        "Jedi Knight",
+        "Trooper",
+        "Sith Warrior",
+        "Bounty Hunter",
+        "Jedi Consular",
+        "Smuggler",
+        "Sith Inquisitor",
+        "Imperial Agent",
+    ];
+    let loadout_refs: Vec<&str> = if opts.loadouts.is_empty() {
+        default_loadouts.to_vec()
+    } else {
+        opts.loadouts.iter().map(String::as_str).collect()
+    };
+    let default_loadout = loadout_refs.first().copied().unwrap_or("Jedi Knight");
+    let cur_loadout = if loadout_refs.iter().any(|l| *l == opts.loadout) {
+        opts.loadout.as_str()
+    } else {
+        default_loadout
+    };
     push_enum(
         &mut out,
         &mut count,
@@ -278,18 +316,9 @@ fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -> Value {
         "openhero_loadout",
         "Class Loadout",
         "Switch the player's class weapon and ability bar.",
-        "Jedi Knight",
-        &opts.loadout,
-        &[
-            "Jedi Knight",
-            "Trooper",
-            "Sith Warrior",
-            "Bounty Hunter",
-            "Jedi Consular",
-            "Smuggler",
-            "Sith Inquisitor",
-            "Imperial Agent",
-        ],
+        default_loadout,
+        cur_loadout,
+        &loadout_refs,
     );
     if !opts.disciplines.is_empty() {
         let disc_refs: Vec<&str> = opts.disciplines.iter().map(String::as_str).collect();
@@ -582,6 +611,18 @@ struct Bridge {
     game: Arc<GameData>,
     options: OpenHeroOptions,
     colours: Option<Vec<String>>,
+    in_conversation: bool,
+    /// Pending GUI profile options edited via SWTOR's Interface Editor:
+    /// `(bucket, option) -> serialized value`.
+    profile_edits: std::collections::BTreeMap<(String, String), String>,
+    /// GUI option changes queued by `_root.setGUIOption` to echo back via
+    /// `GUIProfileManager.handleGUIOptionChange` (SWTOR's `setGUIOption` relies
+    /// on the C++ host echoing every change back into Flash).
+    pending_gui_options: Vec<(String, String, Value)>,
+    /// Profile name saved via `_root.saveGUIProfile` to notify Flash.
+    pending_profile_saved: Option<String>,
+    /// Profile name requested by `_root.loadGUIProfile(name)` to replay.
+    pending_profile_load: Option<String>,
     to_load: Option<u32>,
     loaded: u32,
     /// How often the HUD has made each call, by name, for checks.
@@ -604,6 +645,24 @@ pub const FORWARDED: &[&str] = &[
     "cmdOptionPreChangeCallback",
     "OnCancelChangeOptionValues",
     "cmdOpenHeroMenubarSelect",
+    "cmdOpenHeroPanelClosed",
+    "cmdConversationChoiceRequest",
+    "cmdCommitConversationRequest",
+    "cmdConversationSkip",
+    "cmdToggleCharacterSheetWindow",
+    "cmdToggleDisciplinesWindow",
+    "cmdToggleAbilitiesWindow",
+    "cmdToggleShipSheet",
+    "cmdToggleCrewSkillsWindow",
+    "cmdToggleGalaxyMapWindow",
+    "cmdInventoryWindowOpened",
+    "cmdInventoryWindowClosed",
+    "cmdOnWorldMapOpened",
+    "cmdOnWorldMapClosed",
+    "cmdToggleLayoutWindow",
+    "cmdEditWindowClosed",
+    "cmdWindowStatusCallback",
+    "cmdSetCrewSkillsWindowEnabled",
     "cmdPlaySound",
 ];
 
@@ -646,6 +705,7 @@ impl Bridge {
                 Value::List(colours.iter().cloned().map(Value::String).collect())
             }
             "guiIsPreferencesWindowEnabled" => Value::Bool(true),
+            "getsInConversation" => Value::Bool(self.in_conversation),
             "getsOptionDescriptionData" => option_description_data(&self.game, &self.options),
             "cmdGuiNumberOfComponentsToLoad" => {
                 self.to_load = number(0).map(|n| n as u32);
@@ -664,9 +724,62 @@ impl Bridge {
             "getsAbilityName" => number(0)
                 .and_then(|id| self.game.ability(id as u32))
                 .map_or(Value::Undefined, |a| Value::String(a.name)),
+            "getsAbilityLevel" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(f64::from(a.level))),
+            "getsAbilityDamageType" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::String(String::new()), |a| Value::String(a.damage_type)),
+            "getsAbilityPackageTab" | "getsAbilityPackageName" => Value::String(String::new()),
+            "getsAbilityDescription" | "getsAbilityDescriptionByRank" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::String(String::new()), |a| Value::String(a.description)),
             "getsAbilityGlobalCooldownDuration" => number(0)
                 .and_then(|id| self.game.ability(id as u32))
                 .map_or(Value::Number(0.0), |a| Value::Number(a.gcd)),
+            "getsAbilityCooldownDuration" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.cooldown)),
+            "getsAbilityCooldownChargeDuration" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.cooldown_charge)),
+            "getsAbilityRangeMin" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.range_min)),
+            "getsAbilityRangeMax" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.range_max)),
+            "getsAbilityEnergyCost" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.energy_cost)),
+            "getsAbilityForceCost" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.force_cost)),
+            "getsAbilityActionPointCost" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.action_point_cost)),
+            "getsAbilityIsPassive" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Bool(false), |a| Value::Bool(a.is_passive)),
+            "getsAbilityCastTime" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.cast_time)),
+            "getsAbilityChannelingTime" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Number(0.0), |a| Value::Number(a.channel_time)),
+            "getsAbilityIsModal" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Bool(false), |a| Value::Bool(a.is_modal)),
+            "getsAbilityIsAutoCast" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Bool(false), |a| Value::Bool(a.is_auto_cast)),
+            "getsAbilityOnEquip" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::String(String::new()), |a| Value::String(a.on_equip)),
+            "getsAbilityHasEffectProcVisuals" => number(0)
+                .and_then(|id| self.game.ability(id as u32))
+                .map_or(Value::Bool(false), |a| Value::Bool(a.has_effect_proc_visuals)),
+            "getsMountCanFavorite" => Value::Bool(false),
             // Cooldowns, in seconds, by the timer id a slot was given. The
             // HUD draws the sweep from time left over the whole length.
             "getsCooldownTimeRemaining" => Value::Number(
@@ -687,7 +800,7 @@ impl Bridge {
                     .map_or(Value::Undefined, Value::String),
                 _ => Value::Undefined,
             },
-            "cmdLocalizedFormatFloat" => match number(0) {
+            "cmdLocalizedFormatFloat" | "cmdLocalizedFormatFloatWithPlacement" => match number(0) {
                 Some(n) if n.is_finite() => {
                     let places = number(1).unwrap_or(2.0).clamp(0.0, 6.0) as usize;
                     Value::String(format!("{n:.places$}"))
@@ -696,8 +809,249 @@ impl Bridge {
             },
             "cmdLocalizedFormatIntegerWithPlacement" => match number(0) {
                 Some(n) if n.is_finite() => Value::String(group_thousands(n)),
-                _ => Value::Undefined,
+                _ => match args.first() {
+                    Some(Value::String(s)) => Value::String(s.clone()),
+                    _ => Value::String(String::new()),
+                },
             },
+            "cmdLocalizedStringWithClock" => {
+                let hours = number(0).unwrap_or(0.0).clamp(0.0, 23.0) as u32;
+                let mins = number(1).unwrap_or(0.0).clamp(0.0, 59.0) as u32;
+                let fmt = number(2).unwrap_or(1.0) as i32;
+                if fmt == 1 {
+                    let (h12, ampm) = match hours {
+                        0 => (12, "AM"),
+                        1..=11 => (hours, "AM"),
+                        12 => (12, "PM"),
+                        _ => (hours - 12, "PM"),
+                    };
+                    Value::String(format!("{h12}:{mins:02} {ampm}"))
+                } else {
+                    Value::String(format!("{hours:02}:{mins:02}"))
+                }
+            }
+            "getsKeyCodeLocalizedName" => match number(0).map(|n| n as u32) {
+                Some(0) | None => Value::String(String::new()),
+                Some(code) => Value::String(key_code_name(code)),
+            },
+            // Mission Tracker & Mission Log (`as.GetsGeneral` / `MissionsDataProvider`).
+            "getsQuestUpdatedCount" => Value::List(vec![
+                Value::Number(self.game.missions().len() as f64),
+                Value::Number(25.0),
+            ]),
+            "getsQuestTracked" => number(0)
+                .and_then(|id| self.game.mission(id as u32))
+                .map_or(Value::Bool(false), |m| Value::Bool(m.is_tracked)),
+            "getsQuestJournalDetails" => number(0)
+                .and_then(|id| self.game.mission(id as u32))
+                .map_or(Value::Undefined, |m| m.journal_details_value()),
+            "getsQuestCanAbandon" => Value::Bool(true),
+            "getsQuestCanReset" => Value::Bool(false),
+            "getsQuestRelativeDifficulty" => Value::Number(0.0),
+            "getsQuestTimer" => Value::Number(0.0),
+            // World Map (`HudWorldMap.getMapInfoText` / `getMapPageName`).
+            "getsDebugCurrentMapInfo" => {
+                let info = self.game.map_info();
+                Value::List(vec![
+                    Value::String(info.area_name),
+                    Value::String(info.area_id),
+                    Value::String(info.map_name),
+                ])
+            }
+            "getsWorldMapPageNameWithInstance" | "getsAreaDisplayName" => {
+                Value::String(self.game.map_info().area_name)
+            }
+            // Character Sheet & Portrait level tooltips.
+            "getsCharacterPortraitLevelTooltip" => {
+                Value::String(self.game.char_sheet().level_tooltip)
+            }
+            "getsCharacterSheetDamageTooltip" => {
+                Value::String(self.game.char_sheet().damage_tooltip)
+            }
+            "getsCharacterSheetSurvivabilityTooltip" => {
+                Value::String(self.game.char_sheet().survivability_tooltip)
+            }
+            "getsCharacterSheetSupportTooltip" => {
+                Value::String(self.game.char_sheet().support_tooltip)
+            }
+            "getsCharacterSheetItemRatingTooltip" => {
+                Value::String(self.game.char_sheet().item_rating_tooltip)
+            }
+            "getsPlayerActiveLoadoutName" | "getsOriginClassName" => {
+                Value::String(self.options.loadout.clone())
+            }
+            "getsPlayerDamageStat" => Value::List(vec![
+                Value::String("DAMAGE".into()),
+                Value::String(String::new()),
+            ]),
+            "getsPlayerSurvivabilityStat" => Value::List(vec![
+                Value::String("SURVIVABILITY".into()),
+                Value::String(String::new()),
+            ]),
+            "getsPlayerSupportStat" => Value::List(vec![
+                Value::String("SUPPORT".into()),
+                Value::String(String::new()),
+            ]),
+            "getsPlayerItemRankStat" => Value::List(vec![
+                Value::String("ITEM RATING".into()),
+                Value::String(String::new()),
+            ]),
+            "getsCanMakeOutfitModifications" => Value::Bool(true),
+            "getsIsCompanionActive" => Value::Bool(false),
+            "getsPlayerEquipmentSlotInfo" => {
+                // Flat 5-tuples `(slotNum, slotType, tooltip, icon, appearanceType)`
+                // matching `GearPanel.setChildVars` (`nSlotOffset = 1`, `nNumEquipment = 15`):
+                // WEAPON: 7, 8; ARMOR: 14, 4, 13, 12, 9, 11, 10; ACCESSORY: 1, 2, 3, 15, 5, 6.
+                let slots: [(f64, &str, &str); 15] = [
+                    (1.0, "Ear", "slot_ear"),
+                    (2.0, "Implant", "slot_implant"),
+                    (3.0, "Implant", "slot_implant"),
+                    (4.0, "Wrists", "slot_wrists"),
+                    (5.0, "Relic", "slot_relic"),
+                    (6.0, "Relic", "slot_relic"),
+                    (7.0, "Main Hand", "slot_weapon_main"),
+                    (8.0, "Offhand", "slot_focus"),
+                    (9.0, "Feet", "slot_feet"),
+                    (10.0, "Legs", "slot_legs"),
+                    (11.0, "Waist", "slot_waist"),
+                    (12.0, "Hands", "slot_hands"),
+                    (13.0, "Chest", "slot_chest"),
+                    (14.0, "Head", "slot_head"),
+                    (15.0, "Tactical", "slot_tactical"),
+                ];
+                let mut out = Vec::with_capacity(slots.len() * 5);
+                for (num, tip, icon) in slots {
+                    out.push(Value::Number(num));
+                    out.push(Value::Number(num));
+                    out.push(Value::String(tip.to_string()));
+                    out.push(Value::String(icon.to_string()));
+                    out.push(Value::Number(0.0));
+                }
+                Value::List(out)
+            }
+            "getsPlayerEquipmentSlots" => Value::List(Vec::new()),
+            "GetPlayerCanUseHideHelmet" => Value::Bool(true),
+            "getsVanityHideHelmetPaidPermission" => Value::Bool(true),
+            "getsMailCount" => Value::List(vec![
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::Number(0.0),
+            ]),
+            "getsOnlineFriendCount" => Value::Number(0.0),
+            "getsGroupMemberCount" => Value::Number(0.0),
+            "getsInstanceGroupMembers" => Value::List(Vec::new()),
+            "getsIsEligibleForWelcomeWindow" => Value::Bool(false),
+            "getsGuildMemberCounts" => Value::List(vec![Value::Number(0.0), Value::Number(0.0)]),
+            // Inventory & Equipment items (`as.GetsItem`).
+            "getsItemOwner" => number(0)
+                .and_then(|id| self.game.item(id as u32))
+                .map_or(Value::Number(0.0), |it| Value::Number(f64::from(it.owner_id))),
+            "getsItemRating" => number(0)
+                .and_then(|id| self.game.item(id as u32))
+                .map_or(Value::Number(0.0), |it| {
+                    Value::Number(f64::from(it.item_rating))
+                }),
+            "getsItemArmorRating" => number(0)
+                .and_then(|id| self.game.item(id as u32))
+                .map_or(Value::Number(0.0), |it| {
+                    Value::Number(f64::from(it.armor_rating))
+                }),
+            "getsItemIsCartel"
+            | "getsItemIsBindToLegacy"
+            | "getsItemIsUpgrade"
+            | "getsItemIsBuyBack"
+            | "getsItemIsReputation"
+            | "getsItemCanPreview" => Value::Bool(false),
+            "openhero_enumerateProfiles" => {
+                // GUIProfileManager.getProfileList expects:
+                // [num_builtin, display0, file0, ..., num_player, pdisplay0, pfile0, ...]
+                let builtin = [("Default", "default")];
+                let mut player: Vec<String> = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(user_profiles_dir()) {
+                    for e in entries.flatten() {
+                        let p = e.path();
+                        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml"))
+                            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                            && !builtin.iter().any(|(_, f)| f.eq_ignore_ascii_case(stem))
+                            && !player.iter().any(|n| n.eq_ignore_ascii_case(stem))
+                        {
+                            player.push(stem.to_string());
+                        }
+                    }
+                }
+                player.sort_by_key(|s| s.to_ascii_lowercase());
+                let mut out: Vec<Value> = Vec::with_capacity(2 + builtin.len() * 2 + player.len() * 2);
+                out.push(Value::Number(builtin.len() as f64));
+                for (display, file) in builtin {
+                    out.push(Value::String(display.to_string()));
+                    out.push(Value::String(file.to_string()));
+                }
+                out.push(Value::Number(player.len() as f64));
+                for stem in player {
+                    out.push(Value::String(stem.clone()));
+                    out.push(Value::String(stem));
+                }
+                Value::List(out)
+            }
+            "openhero_profileExist" => {
+                let exists = match args.first() {
+                    Some(Value::String(name)) => {
+                        name.eq_ignore_ascii_case("default")
+                            || user_profiles_dir().join(format!("{name}.xml")).exists()
+                    }
+                    _ => false,
+                };
+                Value::Bool(exists)
+            }
+            "openhero_setGUIOption" => {
+                if let (Some(Value::String(bucket)), Some(Value::String(opt)), Some(val)) =
+                    (args.first(), args.get(1), args.get(2))
+                {
+                    let s = match val {
+                        Value::Bool(b) => if *b { "true".into() } else { "false".into() },
+                        Value::Number(n) => format!("{n}"),
+                        Value::String(t) => t.clone(),
+                        _ => String::new(),
+                    };
+                    self.profile_edits
+                        .insert((bucket.clone(), opt.clone()), s);
+                    self.pending_gui_options
+                        .push((bucket.clone(), opt.clone(), val.clone()));
+                }
+                Value::Number(0.0)
+            }
+            "openhero_saveGUIProfile" => {
+                let Some(Value::String(name)) = args.first() else {
+                    return Value::Number(3.0);
+                };
+                let dir = user_profiles_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let xml = serialize_profile_xml(&self.profile_edits);
+                match std::fs::write(dir.join(format!("{name}.xml")), xml) {
+                    Ok(()) => {
+                        self.pending_profile_saved = Some(name.clone());
+                        Value::Number(0.0) // GUI_PROFILE_OK
+                    }
+                    Err(_) => Value::Number(3.0), // GUI_PROFILE_FILE_ERROR
+                }
+            }
+            "openhero_loadGUIProfile" => {
+                let Some(Value::String(name)) = args.first() else {
+                    return Value::Number(3.0);
+                };
+                self.pending_profile_load = Some(name.clone());
+                Value::Number(0.0)
+            }
+            "openhero_deleteGUIProfile" => {
+                let Some(Value::String(name)) = args.first() else {
+                    return Value::Number(3.0);
+                };
+                let path = user_profiles_dir().join(format!("{name}.xml"));
+                if path.exists() {
+                    let _ = std::fs::remove_file(path);
+                }
+                Value::Number(0.0)
+            }
             _ => Value::Undefined,
         }
     }
@@ -718,6 +1072,72 @@ fn group_thousands(n: f64) -> String {
         out.push(c);
     }
     if n < 0.0 { format!("-{out}") } else { out }
+}
+
+/// Directory where OpenHero stores saved SWTOR GUI profile XMLs.
+fn user_profiles_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("openhero").join("GUIProfiles")
+}
+
+/// Serialize modified `(bucket, option) -> value` pairs into SWTOR's GUIProfile XML format.
+fn serialize_profile_xml(edits: &std::collections::BTreeMap<(String, String), String>) -> String {
+    let mut by_bucket: std::collections::BTreeMap<&str, Vec<(&str, &str)>> =
+        std::collections::BTreeMap::new();
+    for ((bucket, opt), val) in edits {
+        by_bucket
+            .entry(bucket.as_str())
+            .or_default()
+            .push((opt.as_str(), val.as_str()));
+    }
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\" ?>\n<GUIProfile>\n");
+    for (bucket, opts) in by_bucket {
+        out.push_str(&format!("  <{bucket}>\n"));
+        for (opt, val) in opts {
+            let ty = if val == "true" || val == "false" {
+                "2"
+            } else if val.parse::<f64>().is_ok() {
+                "3"
+            } else {
+                "1"
+            };
+            out.push_str(&format!(
+                "    <{opt} Type=\"{ty}\" Value=\"{val}\" />\n"
+            ));
+        }
+        out.push_str(&format!("  </{bucket}>\n"));
+    }
+    out.push_str("</GUIProfile>\n");
+    out
+}
+
+/// Display label for a non-zero SWTOR key code (returns empty when unbound or
+/// unrecognized so quickslots never render `"UNDEFINED"`).
+fn key_code_name(code: u32) -> String {
+    match code {
+        0x08 => "BKSP".to_string(),
+        0x09 => "TAB".to_string(),
+        0x0D => "RET".to_string(),
+        0x20 => "SPC".to_string(),
+        0x30..=0x39 | 0x41..=0x5A => (code as u8 as char).to_string(),
+        0x60..=0x69 => format!("N{}", code - 0x60),
+        0x70..=0x7B => format!("F{}", code - 0x6F),
+        0xBA => ";".to_string(),
+        0xBB => "=".to_string(),
+        0xBC => ",".to_string(),
+        0xBD => "-".to_string(),
+        0xBE => ".".to_string(),
+        0xBF => "/".to_string(),
+        0xC0 => "`".to_string(),
+        0xDB => "[".to_string(),
+        0xDC => "\\".to_string(),
+        0xDD => "]".to_string(),
+        0xDE => "'".to_string(),
+        _ => String::new(),
+    }
 }
 
 struct Game(Rc<RefCell<Bridge>>);
@@ -770,6 +1190,7 @@ pub struct FlashHud {
     /// Game calls made before the HUD was ready: (is a direct function
     /// call, name, arguments). They run in order once it is.
     queued: VecDeque<(bool, String, Vec<Value>)>,
+    pending_dialog: Option<(dialog::DialogState, u8)>,
     width: u32,
     height: u32,
 }
@@ -777,6 +1198,15 @@ pub struct FlashHud {
 impl FlashHud {
     /// Start the HUD on its own GPU device, `width` by `height` pixels.
     pub fn new(install: tor_vfs::Install, width: u32, height: u32) -> Result<Self, String> {
+        Self::new_with_fonts(install, width, height, None)
+    }
+
+    pub fn new_with_fonts(
+        install: tor_vfs::Install,
+        width: u32,
+        height: u32,
+        font_swf: Option<Vec<u8>>,
+    ) -> Result<Self, String> {
         let game = GameData::new(install);
         install_hooks(&game)?;
 
@@ -811,6 +1241,11 @@ impl FlashHud {
             game: game.clone(),
             options: OpenHeroOptions::default(),
             colours: None,
+            in_conversation: false,
+            profile_edits: std::collections::BTreeMap::new(),
+            pending_gui_options: Vec::new(),
+            pending_profile_saved: None,
+            pending_profile_load: None,
             to_load: None,
             loaded: 0,
             calls: HashMap::new(),
@@ -831,7 +1266,7 @@ impl FlashHud {
         {
             let mut guard = player.lock().map_err(|_| "the HUD player is poisoned")?;
             guard.set_window_mode("transparent");
-            if let Some(swf_bytes) = game.font_library() {
+            if let Some(swf_bytes) = font_swf.or_else(|| game.font_library()) {
                 match register_font_library(&mut guard, &swf_bytes) {
                     Ok(count) => eprintln!("flash hud: registered {count} fonts from swtor_fonts"),
                     Err(error) => eprintln!("flash hud: swtor_fonts did not load: {error}"),
@@ -846,6 +1281,7 @@ impl FlashHud {
             game,
             stage: Stage::Loading,
             queued: VecDeque::new(),
+            pending_dialog: None,
             width,
             height,
         })
@@ -873,10 +1309,18 @@ impl FlashHud {
         self.stage = match self.stage {
             Stage::Loading if self.bridge.borrow().all_loaded() => Stage::Settling(0),
             Stage::Settling(n) if n >= SETTLE_FRAMES * 4 => {
+                if let Ok(mut player) = self.player.lock() {
+                    player.mutate_with_update_context(|ctx| {
+                        ruffle_core::external::install_localize_with_tokens(ctx);
+                        ruffle_core::external::install_layout_editor_hooks(ctx);
+                    });
+                }
                 self.apply_profile("default");
                 if let Some(xml) = initial_profile_xml(&self.game) {
                     self.apply_profile_xml(&xml);
                 }
+                self.enable_movable_windows();
+                self.hide_empty_party_frames();
                 while let Some((direct, name, args)) = self.queued.pop_front() {
                     if direct {
                         self.call(INVOKE_FUNCTIONS, &name, args);
@@ -884,16 +1328,186 @@ impl FlashHud {
                         self.dispatch(&name, args);
                     }
                 }
+                self.game.clear_startup_caches();
                 Stage::Ready
             }
             Stage::Settling(n) => Stage::Settling(n + 1),
             other => other,
         };
+        if self.stage == Stage::Ready {
+            if let Ok(mut player) = self.player.lock() {
+                player.mutate_with_update_context(
+                    ruffle_core::external::reveal_loaded_panel_windows,
+                );
+            }
+            let pending_opts: Vec<_> = self
+                .bridge
+                .borrow_mut()
+                .pending_gui_options
+                .drain(..)
+                .collect();
+            for (bucket, opt, val) in pending_opts {
+                self.call(
+                    PROFILE_MANAGER,
+                    "handleGUIOptionChange",
+                    vec![
+                        Value::String(bucket),
+                        Value::String(opt),
+                        val,
+                        Value::Bool(false),
+                    ],
+                );
+            }
+            let pending_saved = self.bridge.borrow_mut().pending_profile_saved.take();
+            if let Some(name) = pending_saved {
+                self.invoke("onChangedGUIProfileName", vec![Value::String(name)]);
+            }
+            let pending_load = self.bridge.borrow_mut().pending_profile_load.take();
+            if let Some(name) = pending_load {
+                if name.eq_ignore_ascii_case("default") {
+                    self.apply_profile("default");
+                } else if let Ok(xml) =
+                    std::fs::read_to_string(user_profiles_dir().join(format!("{name}.xml")))
+                {
+                    self.apply_profile("default");
+                    self.apply_profile_xml(&xml);
+                    self.invoke("onChangedGUIProfileName", vec![Value::String(name)]);
+                }
+            }
+        }
+        if let Some((state, wait)) = self.pending_dialog.take() {
+            if wait == 0 {
+                let empty = dialog::DialogState {
+                    active: true,
+                    cnv_type: state.cnv_type,
+                    ..dialog::DialogState::default()
+                };
+                self.apply_dialog(&empty, &state);
+            } else {
+                self.pending_dialog = Some((state, wait - 1));
+            }
+        }
     }
 
     /// Replay a GUI profile, as the game's `loadGUIProfile` does.
     pub fn apply_profile(&mut self, name: &str) {
+        self.bridge.borrow_mut().profile_edits.clear();
         self.apply_profile_options(self.game.profile(name));
+        if let Ok(mut player) = self.player.lock() {
+            player.mutate_with_update_context(|ctx| {
+                ruffle_core::external::set_current_gui_profile_name(ctx, name);
+            });
+        }
+        self.invoke(
+            "onChangedGUIProfileName",
+            vec![Value::String(name.to_string())],
+        );
+    }
+
+    /// Push conversation state changes into SWTOR's `ConversationState`,
+    /// `ConversationSubtitles`, and `ConversationResponse` movies.
+    pub fn apply_dialog(&mut self, prev: &dialog::DialogState, next: &dialog::DialogState) {
+        self.bridge.borrow_mut().in_conversation = next.active;
+        if next.active && (!prev.active || prev.cnv_type != next.cnv_type) {
+            self.invoke(
+                "onConversationStart",
+                vec![Value::Number(f64::from(next.cnv_type as u8))],
+            );
+            // ConversationSubtitles / ConversationResponse load their SWFs on
+            // ConversationState.onEnterState; replay once they are awake.
+            self.pending_dialog = Some((next.clone(), 4));
+            return;
+        } else if !next.active && prev.active {
+            self.pending_dialog = None;
+            if let Ok(mut player) = self.player.lock() {
+                player.mutate_with_update_context(|ctx| {
+                    ruffle_core::external::set_conversation_response_visible(ctx, false);
+                });
+            }
+            self.invoke("onConversationSubtitleHide", vec![]);
+            self.invoke("onConversationEnd", vec![]);
+            return;
+        }
+        if self.pending_dialog.is_some() {
+            self.pending_dialog = Some((next.clone(), 1));
+            return;
+        }
+        if !next.active {
+            return;
+        }
+
+        if prev.subtitle_color != next.subtitle_color || !prev.active {
+            self.invoke(
+                "onConversationSubtitleColorChange",
+                vec![Value::String(next.subtitle_color.clone())],
+            );
+        }
+        if prev.subtitle_bg_color != next.subtitle_bg_color || !prev.active {
+            self.invoke(
+                "onConversationSubtitleBackgroundColorChange",
+                vec![Value::String(next.subtitle_bg_color.clone())],
+            );
+        }
+        if (prev.subtitle_bg_alpha - next.subtitle_bg_alpha).abs() > 0.001 || !prev.active {
+            self.invoke(
+                "onConversationAlphaBackgroundChange",
+                vec![Value::Number(next.subtitle_bg_alpha)],
+            );
+        }
+
+        if !prev.active || prev.speaker != next.speaker || prev.subtitle != next.subtitle {
+            if next.subtitle.is_empty() && next.speaker.is_empty() {
+                self.invoke("onConversationSubtitleHide", vec![]);
+            } else {
+                self.invoke(
+                    "onConversationSubtitleShow",
+                    vec![
+                        Value::String(next.speaker.clone()),
+                        Value::String(next.subtitle.clone()),
+                    ],
+                );
+            }
+        }
+
+        if !prev.active || prev.status != next.status || prev.player_id != next.player_id {
+            self.invoke(
+                "onConversationUpdateMemberPortraits",
+                vec![
+                    Value::Number(next.player_id),
+                    Value::Number(f64::from(next.status as u8)),
+                ],
+            );
+        }
+
+        if !prev.active
+            || prev.node_id != next.node_id
+            || prev.choices != next.choices
+            || prev.send_immediately != next.send_immediately
+        {
+            if let Some(args) =
+                dialog::build_choices_args(next.node_id, &next.choices, next.send_immediately)
+            {
+                if let Ok(mut player) = self.player.lock() {
+                    player.mutate_with_update_context(|ctx| {
+                        ruffle_core::external::set_conversation_response_visible(ctx, true);
+                    });
+                }
+                self.invoke("onConversationChoicesShow", args);
+                if next.timer_seconds > 0.0 {
+                    self.invoke(
+                        "onConversationChoicesStartTimer",
+                        vec![
+                            Value::Number(next.node_id as f64),
+                            Value::Number(next.timer_seconds),
+                        ],
+                    );
+                }
+            } else if let Ok(mut player) = self.player.lock() {
+                player.mutate_with_update_context(|ctx| {
+                    ruffle_core::external::set_conversation_response_visible(ctx, false);
+                });
+            }
+        }
     }
 
     /// Replay a saved GUI profile XML string.
@@ -1062,11 +1676,18 @@ impl FlashHud {
 
     fn apply_profile_options(&mut self, options: Vec<game::ProfileOption>) {
         for option in options {
-            let value = match option.value {
-                OptionValue::Bool(b) => Value::Bool(b),
-                OptionValue::Number(n) => Value::Number(n),
-                OptionValue::Text(t) => Value::String(t),
+            let (value, serialized) = match option.value {
+                OptionValue::Bool(b) => (
+                    Value::Bool(b),
+                    if b { "true".to_string() } else { "false".to_string() },
+                ),
+                OptionValue::Number(n) => (Value::Number(n), format!("{n}")),
+                OptionValue::Text(t) => (Value::String(t.clone()), t),
             };
+            self.bridge
+                .borrow_mut()
+                .profile_edits
+                .insert((option.bucket.clone(), option.option.clone()), serialized);
             self.call(
                 PROFILE_MANAGER,
                 "handleGUIOptionChange",
@@ -1078,12 +1699,130 @@ impl FlashHud {
                 ],
             );
         }
+        self.enable_movable_windows();
+    }
+
+    /// Enable SWTOR's "Enable Movable Secondary Windows" option so secondary
+    /// windows (Character Sheet, Inventory, Abilities, Mission Log, etc.) can
+    /// be dragged by their title bars like PreferencesWindow.
+    fn enable_movable_windows(&mut self) {
+        self.bridge.borrow_mut().profile_edits.insert(
+            ("Global".to_string(), "EnableMovableWindows".to_string()),
+            "true".to_string(),
+        );
+        self.call(
+            PROFILE_MANAGER,
+            "handleGUIOptionChange",
+            vec![
+                Value::String("Global".into()),
+                Value::String("EnableMovableWindows".into()),
+                Value::Bool(true),
+                Value::Bool(false),
+            ],
+        );
+        if let Ok(mut player) = self.player.lock() {
+            player.mutate_with_update_context(|ctx| {
+                ruffle_core::external::set_avm1_windows_movable(ctx, true);
+            });
+        }
+    }
+
+    /// Hide empty party member frames (`PartyMember28..30`, `PartyTarget3`)
+    /// when the player is solo so they do not stack in the top-left corner.
+    fn hide_empty_party_frames(&mut self) {
+        if let Ok(mut player) = self.player.lock() {
+            player.mutate_with_update_context(
+                ruffle_core::external::hide_avm1_empty_party_frames,
+            );
+        }
+        self.dispatch("onGroupCompositionChanged", vec![Value::List(Vec::new())]);
     }
 
     /// Put an ability on the HUD under `id`, so its icon and name can be
     /// asked for when a slot shows it.
     pub fn set_ability(&self, id: u32, ability: game::Ability) {
         self.game.set_ability(id, ability);
+    }
+
+    /// Replace the active mission list and push `onAddQuests` / `onUpdateQuests`
+    /// into `MissionsDataProvider` and `MissionTracker`.
+    pub fn set_missions(&mut self, owner_id: f64, missions: Vec<panels::MissionEntry>) {
+        let prev = self.game.missions();
+        let removed: Vec<Value> = prev
+            .iter()
+            .filter(|old| !missions.iter().any(|m| m.id == old.id))
+            .flat_map(|old| [Value::Number(f64::from(old.id)), Value::Number(owner_id)])
+            .collect();
+        if !removed.is_empty() {
+            self.invoke("onRemoveQuests", removed);
+        }
+        let added: Vec<panels::MissionEntry> = missions
+            .iter()
+            .filter(|m| !prev.iter().any(|old| old.id == m.id))
+            .cloned()
+            .collect();
+        self.game.set_missions(missions.clone());
+        if !added.is_empty() {
+            self.invoke(
+                "onAddQuests",
+                panels::build_add_quests_args(owner_id, &added),
+            );
+        }
+        let updated: Vec<Value> = missions
+            .iter()
+            .flat_map(|m| [Value::Number(f64::from(m.id)), Value::Number(owner_id)])
+            .collect();
+        if !updated.is_empty() {
+            self.invoke("onUpdateQuests", updated);
+        }
+    }
+
+    /// Replay all currently active missions via `onAddQuests` so a newly
+    /// opened `LogWindow` receives the full list.
+    pub fn replay_missions(&mut self, owner_id: f64) {
+        let missions = self.game.missions();
+        if !missions.is_empty() {
+            self.invoke(
+                "onAddQuests",
+                panels::build_add_quests_args(owner_id, &missions),
+            );
+        }
+    }
+
+    pub fn set_map_info(&self, info: panels::MapInfo) {
+        self.game.set_map_info(info);
+    }
+
+    pub fn set_char_sheet(&self, info: panels::CharacterSheetInfo) {
+        self.game.set_char_sheet(info);
+    }
+
+    pub fn set_item(&self, item: panels::ItemEntry) {
+        self.game.set_item(item);
+    }
+
+    /// Update a live `img://rtt_*` render target (portraits, minimap, world map)
+    /// both for future `loadBitmap` calls and in-place on already-loaded bitmaps.
+    pub fn set_dynamic_image(&mut self, address: &str, image: game::Image) {
+        let base = address
+            .strip_prefix("img://")
+            .unwrap_or(address)
+            .split(':')
+            .next()
+            .unwrap_or(address);
+        let key = format!("img://{}", base.to_ascii_lowercase());
+        if let Ok(mut player) = self.player.lock() {
+            player.mutate_with_update_context(|ctx| {
+                ctx.external_interface.update_rtt_bitmap(
+                    ctx.gc_context,
+                    &key,
+                    image.width,
+                    image.height,
+                    &image.rgba,
+                );
+            });
+        }
+        self.game.set_dynamic_image(&key, image);
     }
 
     /// Pass mouse input to the HUD, so its buttons hover, press and click.
@@ -1221,16 +1960,26 @@ impl FlashHud {
         }
     }
 
-    /// Draw the HUD and read it back: width, height and straight RGBA rows.
-    pub fn render(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+    /// Draw the HUD and read it back into `out`, returning `(width, height)`.
+    /// Returns `None` when Ruffle's stage has not changed since the last draw.
+    pub fn render_into(&mut self, out: &mut Vec<u8>, premultiplied: bool) -> Option<(u32, u32)> {
         let mut player = self.player.lock().ok()?;
+        if !player.needs_render() {
+            return None;
+        }
         player.render();
         let renderer = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(
             player.renderer_mut(),
         )?;
-        let image = renderer.capture_frame()?;
-        let (w, h) = (image.width(), image.height());
-        Some((w, h, image.into_raw()))
+        renderer.capture_frame_into(out, premultiplied)
+    }
+
+    /// Draw the HUD and read it back: width, height and straight RGBA rows.
+    /// Returns `None` when Ruffle's stage has not changed since the last draw.
+    pub fn render(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        let (w, h) = self.render_into(&mut out, false)?;
+        Some((w, h, out))
     }
 }
 
@@ -1324,8 +2073,8 @@ mod tests {
         use ruffle_core::display_object::{
             BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer,
         };
-        let root = std::path::Path::new("/run/media/system/SSD2/Games/Steamlibrary/steamapps/common/Star Wars - The Old Republic");
-        let install = tor_vfs::Install::open(root).unwrap();
+        let root = tor_vfs::Install::find().expect("no SWTOR install found");
+        let install = tor_vfs::Install::open(&root).unwrap();
         let mut hud = FlashHud::new(install, 2240, 1260).unwrap();
         let dt = std::time::Duration::from_secs_f64(1.0 / 30.0);
         for _ in 0..150 {
@@ -1471,5 +2220,115 @@ mod tests {
                 println!("CALL {k}: {v}");
             }
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_dialog_tree() {
+        use ruffle_core::display_object::{
+            BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer,
+        };
+        let root = tor_vfs::Install::find().expect("no SWTOR install found");
+        let install = tor_vfs::Install::open(&root).unwrap();
+        let mut hud = FlashHud::new(install, 2240, 1260).unwrap();
+        let dt = std::time::Duration::from_secs_f64(1.0 / 30.0);
+        for _ in 0..150 {
+            hud.tick(dt);
+            if matches!(hud.stage(), Stage::Ready) {
+                break;
+            }
+        }
+        let prev = dialog::DialogState::default();
+        let next = dialog::DialogState {
+            active: true,
+            cnv_type: dialog::ConversationType::Standard,
+            player_id: 1.0,
+            node_id: 10,
+            speaker: "C2-N2".into(),
+            subtitle: "Master! Welcome back to the ship!".into(),
+            choices: vec![
+                dialog::DialogChoice {
+                    node_id: 11,
+                    text: "Good to be back.".into(),
+                    index: 1,
+                    force_reward: dialog::ForceRewardType::LightSide,
+                    disabled: false,
+                    transaction: false,
+                },
+                dialog::DialogChoice {
+                    node_id: 12,
+                    text: "Quiet, droid.".into(),
+                    index: 2,
+                    force_reward: dialog::ForceRewardType::DarkSide,
+                    disabled: false,
+                    transaction: false,
+                },
+            ],
+            send_immediately: true,
+            timer_seconds: 0.0,
+            status: dialog::ConversationStatus::ShowingChoices,
+            ..dialog::DialogState::default()
+        };
+        hud.apply_dialog(&prev, &next);
+        for _ in 0..15 {
+            hud.tick(dt);
+        }
+        let mut p = hud.player.lock().unwrap();
+        p.mutate_with_update_context(|ctx| {
+            fn walk<'gc>(d: DisplayObject<'gc>, depth: usize, inside: bool) {
+                let name = d.name().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+                let interesting = inside
+                    || name == "ConversationSubtitles"
+                    || name == "ConversationResponse";
+                if interesting {
+                    let b = d.world_bounds(BoundsMode::Engine);
+                    let txt = d
+                        .as_edit_text()
+                        .map(|et| format!(" text={:?} autosize={:?}", et.text(), et.autosize()))
+                        .unwrap_or_default();
+                    println!(
+                        "{}{} vis={} alpha={:.2} bounds=({:.0},{:.0})..({:.0},{:.0}){}",
+                        "  ".repeat(depth),
+                        name,
+                        d.visible(),
+                        d.alpha(),
+                        b.x_min.to_pixels(),
+                        b.y_min.to_pixels(),
+                        b.x_max.to_pixels(),
+                        b.y_max.to_pixels(),
+                        txt,
+                    );
+                }
+                if depth < 8
+                    && let Some(c) = d.as_container()
+                {
+                    for ch in c.iter_render_list() {
+                        walk(ch, depth + 1, interesting);
+                    }
+                }
+            }
+            walk(ctx.stage.into(), 0, false);
+        });
+        drop(p);
+        if let Some((w, h, rgba)) = hud.render() {
+            let _ = image::save_buffer(
+                "/tmp/dialog_check.png",
+                &rgba,
+                w,
+                h,
+                image::ColorType::Rgba8,
+            );
+            println!("SAVED /tmp/dialog_check.png ({w}x{h})");
+        }
+    }
+
+    #[test]
+    fn key_code_names_cover_unbound_and_basic_keys() {
+        assert_eq!(key_code_name(0), "");
+        assert_eq!(key_code_name(0x31), "1");
+        assert_eq!(key_code_name(0x41), "A");
+        assert_eq!(key_code_name(0x70), "F1");
+        assert_eq!(key_code_name(0xBD), "-");
+        assert_eq!(key_code_name(0xBB), "=");
     }
 }

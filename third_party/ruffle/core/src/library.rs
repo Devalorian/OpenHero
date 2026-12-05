@@ -197,6 +197,10 @@ impl<'gc> MovieLibrary<'gc> {
         self.imported_assets.insert(name, id);
     }
 
+    pub fn clear_imports(&mut self) {
+        self.imported_assets.clear();
+    }
+
     /// Instantiates the library item with the given character ID into a display object.
     /// The object must then be post-instantiated before being used.
     pub fn instantiate_by_id(
@@ -447,6 +451,25 @@ impl<'gc> Library<'gc> {
 
     pub fn library_for_movie(&self, movie: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {
         self.movie_libraries.get(movie)
+    }
+
+    /// Search all loaded movie libraries for an exported symbol name and
+    /// instantiate it. Scaleform GFx allows dynamically loaded child SWFs to
+    /// `attachMovie` symbols exported by shared library SWFs (such as
+    /// `ConversionSlotAltBG` in `bwaui_slot.swf` or `mapFilterOption`).
+    pub fn instantiate_by_export_name_any(
+        &self,
+        export_name: &WStr,
+        mc: &Mutation<'gc>,
+    ) -> Option<DisplayObject<'gc>> {
+        for movie in self.movie_libraries.known_movies() {
+            if let Some(lib) = self.movie_libraries.get(movie)
+                && lib.character_by_export_name(export_name).is_some()
+            {
+                return lib.instantiate_by_export_name(export_name, mc);
+            }
+        }
+        None
     }
 
     pub fn library_for_movie_mut(&mut self, movie: SwfMovie<'gc>) -> &mut MovieLibrary<'gc> {

@@ -791,12 +791,27 @@ fn attach_movie<'gc>(
         return Ok(Value::Undefined);
     }
 
-    if let Some(new_clip) = activation
+    let mc_lib = activation.context.library.library_for_movie(movie_clip.movie());
+    let new_clip = if let Some(l) = mc_lib
+        && l.character_by_export_name(&export_name).is_some()
+    {
+        l.instantiate_by_export_name(&export_name, activation.gc())
+    } else if let Some(root_clip) = activation.context.stage.root_clip()
+        && let Some(root_lib) = activation.context.library.library_for_movie(root_clip.movie())
+        && root_lib.character_by_export_name(&export_name).is_some()
+    {
+        root_lib.instantiate_by_export_name(&export_name, activation.gc())
+    } else if let Some(shared) = activation
         .context
         .library
-        .library_for_movie(movie_clip.movie())
-        .and_then(|l| l.instantiate_by_export_name(&export_name, activation.gc()))
+        .instantiate_by_export_name_any(&export_name, activation.gc())
     {
+        Some(shared)
+    } else {
+        mc_lib.and_then(|l| l.instantiate_by_export_name(&export_name, activation.gc()))
+    };
+
+    if let Some(new_clip) = new_clip {
         new_clip.set_placed_by_avm1_script(true);
         // Set name and attach to parent.
         new_clip.set_name(activation.gc(), new_instance_name);

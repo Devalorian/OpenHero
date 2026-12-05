@@ -57,16 +57,30 @@ enum Portrait {
 
 pub struct PortraitPlugin;
 
+/// Snapshot state so each portrait renders a motionless bust once per body
+/// (matching SWTOR) rather than a live moving camera.
+#[derive(Resource, Default)]
+struct SnapshotState {
+    player_entity: Option<Entity>,
+    player_frames_left: u8,
+    target_entity: Option<Entity>,
+    target_frames_left: u8,
+}
+
 impl Plugin for PortraitPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Portraits>()
+            .init_resource::<SnapshotState>()
             .add_systems(Startup, start)
             .add_systems(
                 Update,
-                (mark_pieces, aim)
-                    .chain()
+                mark_pieces
                     .in_set(Stage::Animation)
                     .after(animate_skinned_bodies),
+            )
+            .add_systems(
+                PostUpdate,
+                aim.after(bevy::transform::TransformSystems::Propagate),
             );
     }
 }
@@ -83,9 +97,12 @@ fn blank(images: &mut Assets<Image>) -> Handle<Image> {
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::default(),
     );
-    // An image a camera draws into needs to be usable as a target as well.
-    image.texture_descriptor.usage |=
-        TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING;
+    // An image a camera draws into needs to be usable as a target as well,
+    // and readable back for the Flash HUD's `img://rtt_*` portraits.
+    image.texture_descriptor.usage |= TextureUsages::RENDER_ATTACHMENT
+        | TextureUsages::COPY_DST
+        | TextureUsages::COPY_SRC
+        | TextureUsages::TEXTURE_BINDING;
     images.add(image)
 }
 
@@ -150,29 +167,50 @@ fn start(
     ));
 }
 
-/// Puts every body's pieces on the portrait layer as well as the main one.
-/// A piece with no weights hangs off the head joint instead of the body, so
-/// the head and helmet lists are covered too.
-fn mark_pieces(mut commands: Commands, bodies: Query<&SkinnedBody, Added<SkinnedBody>>) {
+/// Puts every mesh under a `Body` (head, hair, eyes, horns, armor, weapons)
+/// on the portrait layer as well as layer 0, and re-arms the portrait snapshot
+/// whenever new meshes finish attaching to the player or target body.
+fn mark_pieces(
+    mut commands: Commands,
+    mut snap: ResMut<SnapshotState>,
+    bodies: Query<(Entity, &Body)>,
+    children: Query<&Children>,
+    meshes: Query<Entity, (With<Mesh3d>, Without<RenderLayers>)>,
+) {
     let layers = RenderLayers::from_layers(&[0, PORTRAIT_LAYER]);
-    for body in &bodies {
-        for piece in body
-            .pieces
-            .iter()
-            .chain(&body.head_pieces)
-            .chain(&body.helmet_pieces)
-        {
-            commands.entity(*piece).insert(layers.clone());
+    let mut stack = Vec::new();
+    for (root, body) in &bodies {
+        let mut added = false;
+        stack.clear();
+        stack.push(root);
+        while let Some(e) = stack.pop() {
+            if meshes.get(e).is_ok() {
+                commands.entity(e).insert(layers.clone());
+                added = true;
+            }
+            if let Ok(ch) = children.get(e) {
+                for child in ch.iter() {
+                    stack.push(child);
+                }
+            }
+        }
+        if added {
+            if body.0 == viewer::PLAYER {
+                snap.player_frames_left = snap.player_frames_left.max(12);
+            } else if snap.target_entity == Some(root) {
+                snap.target_frames_left = snap.target_frames_left.max(12);
+            }
         }
     }
 }
 
-/// Aims each portrait camera at its character's face, and turns it off when
-/// that character is not in the world.
+/// Aims each portrait camera at its character's face for a few frames when
+/// that body first appears, then freezes it so the portrait stays motionless.
 fn aim(
     game: Res<Game>,
+    mut snap: ResMut<SnapshotState>,
     mut views: Query<(&Portrait, &mut Transform, &mut Camera)>,
-    bodies: Query<(&Body, &SkinnedBody, &GlobalTransform)>,
+    bodies: Query<(Entity, &Body, &SkinnedBody, &GlobalTransform)>,
     joints: Query<&GlobalTransform>,
 ) {
     let target = game.world.unit(viewer::PLAYER).and_then(|me| me.target);
@@ -181,29 +219,54 @@ fn aim(
             Portrait::Player => Some(viewer::PLAYER),
             Portrait::Target => target,
         };
-        let found = who.and_then(|who| bodies.iter().find(|(body, _, _)| body.0 == who));
-        let Some((_, body, root)) = found else {
+        let found = who.and_then(|who| bodies.iter().find(|(_, body, _, _)| body.0 == who));
+        let Some((entity, _, body, root)) = found else {
             camera.is_active = false;
+            match kind {
+                Portrait::Player => {
+                    snap.player_entity = None;
+                    snap.player_frames_left = 0;
+                }
+                Portrait::Target => {
+                    snap.target_entity = None;
+                    snap.target_frames_left = 0;
+                }
+            }
             continue;
         };
+        let snap = &mut *snap;
+        let (tracked, frames_left) = match kind {
+            Portrait::Player => (&mut snap.player_entity, &mut snap.player_frames_left),
+            Portrait::Target => (&mut snap.target_entity, &mut snap.target_frames_left),
+        };
+        if *tracked != Some(entity) {
+            *tracked = Some(entity);
+            // Render several frames after spawn so skinning, textures, and RenderLayers settle.
+            *frames_left = 12;
+        }
+        if *frames_left == 0 {
+            camera.is_active = false;
+            continue;
+        }
         let Some(head) = head_joint(body).and_then(|joint| joints.get(joint).ok()) else {
             camera.is_active = false;
             continue;
         };
         // A character's model faces +Z in its rest pose, and the root's turn
-        // is what carries that into the world.
+        // is what carries that into the world. Angle slightly 3/4 like SWTOR.
         let turn = root.rotation() * Vec3::Z;
         let flat = Vec3::new(turn.x, 0.0, turn.z).normalize_or_zero();
         let facing = if flat.length_squared() > 0.0 {
-            flat
+            Quat::from_rotation_y(0.30) * flat
         } else {
-            Vec3::Z
+            Quat::from_rotation_y(0.30) * Vec3::Z
         };
         let at = head.translation();
-        let look = at + Vec3::Y * 0.02;
-        transform.translation = look + facing * REACH;
+        let look = at - Vec3::Y * 0.04;
+        transform.translation = look + facing * (REACH + 0.04);
         transform.look_at(look, Vec3::Y);
         camera.is_active = true;
+        *frames_left -= 1;
     }
 }
 

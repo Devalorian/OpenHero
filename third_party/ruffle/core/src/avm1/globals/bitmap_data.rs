@@ -1312,7 +1312,16 @@ fn load_bitmap<'gc>(
 
     // OpenHero patch: Scaleform loads `img://` pictures from the host, such
     // as the game's icons and portraits, and not from the movie's library.
-    if let Some(image) = crate::external::host_image(&name.to_utf8_lossy()) {
+    let name_utf8 = name.to_utf8_lossy();
+    let is_rtt = name_utf8.starts_with("img://rtt_");
+    let rtt_base = if is_rtt {
+        let rest = &name_utf8["img://".len()..];
+        let base = rest.split(':').next().unwrap_or(rest);
+        Some(format!("img://{}", base.to_ascii_lowercase()))
+    } else {
+        None
+    };
+    if let Some(image) = crate::external::host_image(&name_utf8) {
         let pixels = image
             .rgba
             .chunks_exact(4)
@@ -1328,6 +1337,39 @@ fn load_bitmap<'gc>(
             true,
             pixels,
         );
+        if let Some(base) = rtt_base {
+            activation
+                .context
+                .external_interface
+                .register_rtt_bitmap(base, bitmap_data);
+        }
+        return Ok(new_bitmap_data(
+            this.get_local_stored(istr!("prototype"), activation),
+            bitmap_data,
+            activation,
+        )
+        .into());
+    } else if let Some(base) = rtt_base {
+        // Reserve a transparent live BitmapData for `img://rtt_*` render
+        // targets so host updates populate it in place once rendered.
+        let (w, h) = name_utf8["img://".len()..]
+            .split_once(':')
+            .and_then(|(_, sz)| sz.split_once(','))
+            .and_then(|(ws, hs)| Some((ws.parse::<u32>().ok()?, hs.parse::<u32>().ok()?)))
+            .filter(|&(w, h)| w > 0 && h > 0 && w <= 2048 && h <= 2048)
+            .unwrap_or((64, 64));
+        let pixels = vec![crate::bitmap::bitmap_data::Color::rgba(0, 0, 0, 0); (w * h) as usize];
+        let bitmap_data = BitmapData::new_with_pixels(
+            activation.context.gc_context,
+            w,
+            h,
+            true,
+            pixels,
+        );
+        activation
+            .context
+            .external_interface
+            .register_rtt_bitmap(base, bitmap_data);
         return Ok(new_bitmap_data(
             this.get_local_stored(istr!("prototype"), activation),
             bitmap_data,

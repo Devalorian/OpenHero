@@ -52,12 +52,23 @@ pub struct GameData {
     strings: Mutex<HashMap<String, Option<HashMap<u32, String>>>>,
     /// Pictures served to `BitmapData.loadBitmap`, by their `img://` address.
     images: Mutex<HashMap<String, Option<Arc<Image>>>>,
+    /// Live host-supplied render targets (`img://rtt_*`), keyed by lowercase
+    /// base address (before `:w,h`).
+    dynamic_images: Mutex<HashMap<String, Arc<Image>>>,
     /// The abilities the host has put on the HUD, by the id it gave each.
     abilities: Mutex<HashMap<u32, Ability>>,
     /// Running cooldowns by timer id: when each ends, and its whole length.
     timers: Mutex<HashMap<u32, Timer>>,
     /// The player's global cooldown while it runs.
     gcd: Mutex<Option<Timer>>,
+    /// Active missions shown in `MissionTracker` and `LogWindow`.
+    missions: Mutex<Vec<crate::panels::MissionEntry>>,
+    /// Active area metadata for `HudWorldMap`.
+    map_info: Mutex<crate::panels::MapInfo>,
+    /// Player summary tooltips for `CharacterSheet` and portrait level.
+    char_sheet: Mutex<crate::panels::CharacterSheetInfo>,
+    /// Items indexed by slot/item id for `as.GetsItem`.
+    items: Mutex<HashMap<u32, crate::panels::ItemEntry>>,
 }
 
 /// A running timer: when it ends, and its whole length in seconds.
@@ -76,7 +87,7 @@ impl Timer {
     }
 }
 
-/// One ability as the HUD asks about it.
+/// One ability as the HUD asks about it via `as.GetsAbility`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Ability {
     /// The icon's file name in `/resources/gfx/icons/`, without `.dds`,
@@ -84,10 +95,44 @@ pub struct Ability {
     pub icon: String,
     /// The name shown in its tooltip.
     pub name: String,
+    /// The tooltip body text from `str.abl` (variant 1).
+    pub description: String,
+    /// Required character level (`0` omits the level line).
+    pub level: u32,
+    /// Damage type label (for example `"Energy"` or `"Kinetic"`).
+    pub damage_type: String,
     /// The global cooldown it triggers, in seconds; 0 when it is off the
     /// global cooldown. A slot shows the global cooldown's sweep only when
     /// this is above 0.
     pub gcd: f64,
+    /// Cooldown duration in seconds (`0.0` when no cooldown).
+    pub cooldown: f64,
+    /// Charge recharge duration in seconds (`0.0` when not charged).
+    pub cooldown_charge: f64,
+    /// Minimum range in decameters (`10 m` units, matching `IconButtonIdAbility`).
+    pub range_min: f64,
+    /// Maximum range in decameters (`0.4` = `4 m`, `3.0` = `30 m`).
+    pub range_max: f64,
+    /// Energy cost (`0.0` when none).
+    pub energy_cost: f64,
+    /// Force / Focus cost (`0.0` when none).
+    pub force_cost: f64,
+    /// Action point cost (`0.0` when none).
+    pub action_point_cost: f64,
+    /// Whether this ability is passive.
+    pub is_passive: bool,
+    /// Cast activation time in seconds (`0.0` = instant).
+    pub cast_time: f64,
+    /// Channeled activation time in seconds (`0.0` = not channeled).
+    pub channel_time: f64,
+    /// Whether this ability is modal (stance / toggle).
+    pub is_modal: bool,
+    /// Whether this ability auto-casts.
+    pub is_auto_cast: bool,
+    /// Optional on-equip description line.
+    pub on_equip: String,
+    /// Whether this ability has proc glow visuals.
+    pub has_effect_proc_visuals: bool,
 }
 
 /// A picture for the HUD, in straight-alpha RGBA8.
@@ -107,9 +152,14 @@ impl GameData {
             movies: Mutex::default(),
             strings: Mutex::default(),
             images: Mutex::default(),
+            dynamic_images: Mutex::default(),
             abilities: Mutex::default(),
             timers: Mutex::default(),
             gcd: Mutex::default(),
+            missions: Mutex::default(),
+            map_info: Mutex::default(),
+            char_sheet: Mutex::default(),
+            items: Mutex::default(),
         })
     }
 
@@ -182,12 +232,65 @@ impl GameData {
         decoded
     }
 
+    /// Release decoded texture atlases and converted movie buffers once the
+    /// initial HUD movies are loaded. Ability icons stay cached in `images`.
+    pub fn clear_startup_caches(&self) {
+        if let Ok(mut pictures) = self.pictures.lock() {
+            pictures.clear();
+            pictures.shrink_to_fit();
+        }
+        if let Ok(mut movies) = self.movies.lock() {
+            movies.clear();
+            movies.shrink_to_fit();
+        }
+    }
+
+    /// Register or update a live host-rendered image for an `img://rtt_*`
+    /// address (such as `"img://rtt_1001"`, `"img://rtt_uitarget"`,
+    /// `"img://rtt_smallmap"`, or `"img://rtt_worldmap"`).
+    pub fn set_dynamic_image(&self, address: &str, image: Image) {
+        let base = address
+            .strip_prefix("img://")
+            .unwrap_or(address)
+            .split(':')
+            .next()
+            .unwrap_or(address);
+        let key = format!("img://{}", base.to_ascii_lowercase());
+        if let Ok(mut dyn_imgs) = self.dynamic_images.lock() {
+            dyn_imgs.insert(key, Arc::new(image));
+        }
+    }
+
     /// The picture for a Scaleform image address. The address
     /// `img://gfx/icons/forceleap.dds:62,62` is the file
     /// `/resources/gfx/icons/forceleap.dds`, scaled to 62 by 62 pixels. With
-    /// no size, the picture keeps its own. Render targets (`img://rtt_...`)
-    /// are not files and are not served yet.
+    /// no size, the picture keeps its own. Live render targets (`img://rtt_...`)
+    /// are served from `dynamic_images`.
     pub fn image(&self, address: &str) -> Option<Arc<Image>> {
+        if address.starts_with("img://rtt_") {
+            let rest = &address["img://".len()..];
+            let (base, size) = match rest.split_once(':') {
+                Some((b, sz)) => {
+                    let dims = sz.split_once(',').and_then(|(w, h)| {
+                        Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+                    });
+                    (b, dims)
+                }
+                None => (rest, None),
+            };
+            let key = format!("img://{}", base.to_ascii_lowercase());
+            if let Some(img) = self.dynamic_images.lock().ok()?.get(&key).cloned() {
+                if let Some((w, h)) = size
+                    && w > 0
+                    && h > 0
+                    && (img.width != w || img.height != h)
+                {
+                    return Some(Arc::new(resize(&img, w, h)));
+                }
+                return Some(img);
+            }
+            return None;
+        }
         if let Some(found) = self.images.lock().ok()?.get(address) {
             return found.clone();
         }
@@ -271,6 +374,64 @@ impl GameData {
     pub fn gcd(&self) -> Option<Timer> {
         let t = (*self.gcd.lock().ok()?)?;
         (t.remaining() > 0.0).then_some(t)
+    }
+
+    pub fn set_missions(&self, missions: Vec<crate::panels::MissionEntry>) {
+        if let Ok(mut guard) = self.missions.lock() {
+            *guard = missions;
+        }
+    }
+
+    pub fn missions(&self) -> Vec<crate::panels::MissionEntry> {
+        self.missions
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn mission(&self, id: u32) -> Option<crate::panels::MissionEntry> {
+        self.missions
+            .lock()
+            .ok()?
+            .iter()
+            .find(|m| m.id == id)
+            .cloned()
+    }
+
+    pub fn set_map_info(&self, info: crate::panels::MapInfo) {
+        if let Ok(mut guard) = self.map_info.lock() {
+            *guard = info;
+        }
+    }
+
+    pub fn map_info(&self) -> crate::panels::MapInfo {
+        self.map_info
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_char_sheet(&self, info: crate::panels::CharacterSheetInfo) {
+        if let Ok(mut guard) = self.char_sheet.lock() {
+            *guard = info;
+        }
+    }
+
+    pub fn char_sheet(&self) -> crate::panels::CharacterSheetInfo {
+        self.char_sheet
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_item(&self, item: crate::panels::ItemEntry) {
+        if let Ok(mut guard) = self.items.lock() {
+            guard.insert(item.id, item);
+        }
+    }
+
+    pub fn item(&self, id: u32) -> Option<crate::panels::ItemEntry> {
+        self.items.lock().ok()?.get(&id).cloned()
     }
 
     /// The ability the host put on the HUD under `id`.

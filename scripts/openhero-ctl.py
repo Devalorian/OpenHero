@@ -111,6 +111,18 @@ def main() -> int:
     p_click.add_argument("--name", type=str, default=None)
     p_click.add_argument("--right", action="store_true")
 
+    p_hover = sub.add_parser("ui-hover")
+    p_hover.add_argument("--x", type=float, default=None)
+    p_hover.add_argument("--y", type=float, default=None)
+    p_hover.add_argument("--name", type=str, default=None)
+
+    p_drag = sub.add_parser("ui-drag")
+    p_drag.add_argument("from_x", type=float)
+    p_drag.add_argument("from_y", type=float)
+    p_drag.add_argument("to_x", type=float)
+    p_drag.add_argument("to_y", type=float)
+    p_drag.add_argument("--steps", type=int, default=8)
+
     p_panel = sub.add_parser("ui-panel")
     p_panel.add_argument("panel")
     p_panel.add_argument("--close", action="store_true")
@@ -202,6 +214,23 @@ def main() -> int:
             payload["x"] = args.x
         if args.y is not None:
             payload["y"] = args.y
+    elif args.cmd == "ui-hover":
+        payload = {"cmd": "ui_hover"}
+        if args.name is not None:
+            payload["name"] = args.name
+        if args.x is not None:
+            payload["x"] = args.x
+        if args.y is not None:
+            payload["y"] = args.y
+    elif args.cmd == "ui-drag":
+        payload = {
+            "cmd": "ui_drag",
+            "from_x": args.from_x,
+            "from_y": args.from_y,
+            "to_x": args.to_x,
+            "to_y": args.to_y,
+            "steps": args.steps,
+        }
     elif args.cmd == "ui-panel":
         payload = {"cmd": "ui_panel", "panel": args.panel, "open": not args.close}
     elif args.cmd == "ui-menu":

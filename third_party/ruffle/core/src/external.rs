@@ -395,6 +395,8 @@ pub struct ExternalInterface<'gc> {
     callbacks: BTreeMap<String, Callback<'gc>>,
     #[collect(require_static)]
     fs_commands: Box<dyn FsCommandProvider>,
+    /// Live `img://rtt_*` BitmapData handles keyed by lowercase base address (before `:w,h`).
+    rtt_bitmaps: BTreeMap<String, Vec<crate::bitmap::bitmap_data::BitmapData<'gc>>>,
 }
 
 impl<'gc> ExternalInterface<'gc> {
@@ -406,7 +408,73 @@ impl<'gc> ExternalInterface<'gc> {
             provider: provider.map(Rc::from),
             callbacks: Default::default(),
             fs_commands,
+            rtt_bitmaps: BTreeMap::new(),
         }
+    }
+
+    pub fn register_rtt_bitmap(
+        &mut self,
+        base_address: String,
+        bitmap: crate::bitmap::bitmap_data::BitmapData<'gc>,
+    ) {
+        let entry = self.rtt_bitmaps.entry(base_address).or_default();
+        entry.retain(|b| !b.disposed());
+        entry.push(bitmap);
+    }
+
+    pub fn update_rtt_bitmap(
+        &mut self,
+        mc: &gc_arena::Mutation<'gc>,
+        base_address: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> bool {
+        let key = base_address.to_ascii_lowercase();
+        let Some(list) = self.rtt_bitmaps.get_mut(&key) else {
+            return false;
+        };
+        list.retain(|b| !b.disposed());
+        if list.is_empty() {
+            return false;
+        }
+        for bmp in list.iter() {
+            let dst_w = bmp.width();
+            let dst_h = bmp.height();
+            if dst_w == width && dst_h == height {
+                let pixels: Vec<crate::bitmap::bitmap_data::Color> = rgba
+                    .chunks_exact(4)
+                    .map(|p| {
+                        crate::bitmap::bitmap_data::Color::rgba(p[0], p[1], p[2], p[3])
+                            .to_premultiplied_alpha(true)
+                    })
+                    .collect();
+                bmp.replace_pixels(mc, dst_w, dst_h, pixels);
+            } else if dst_w > 0 && dst_h > 0 && width > 0 && height > 0 {
+                let mut pixels = Vec::with_capacity((dst_w * dst_h) as usize);
+                for y in 0..dst_h {
+                    let sy = ((y as u64 * height as u64) / dst_h as u64).min(height as u64 - 1) as usize;
+                    for x in 0..dst_w {
+                        let sx = ((x as u64 * width as u64) / dst_w as u64).min(width as u64 - 1) as usize;
+                        let i = (sy * width as usize + sx) * 4;
+                        let c = if i + 3 < rgba.len() {
+                            crate::bitmap::bitmap_data::Color::rgba(
+                                rgba[i],
+                                rgba[i + 1],
+                                rgba[i + 2],
+                                rgba[i + 3],
+                            )
+                            .to_premultiplied_alpha(true)
+                        } else {
+                            crate::bitmap::bitmap_data::Color::rgba(0, 0, 0, 0)
+                        };
+                        pixels.push(c);
+                    }
+                }
+                bmp.replace_pixels(mc, dst_w, dst_h, pixels);
+            }
+        }
+        true
     }
 
     pub fn set_provider(&mut self, provider: Option<Box<dyn ExternalInterfaceProvider>>) {
@@ -855,6 +923,647 @@ pub fn prefs_dock_state(context: &mut UpdateContext<'_>) -> PrefsDockState {
     }
 }
 
+fn localize_with_tokens_fn<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    let table = args
+        .first()
+        .and_then(|v| v.coerce_to_string(activation).ok())
+        .map(|s| s.to_utf8_lossy().into_owned())
+        .unwrap_or_default();
+    let id = args
+        .get(1)
+        .and_then(|v| v.coerce_to_f64(activation).ok())
+        .map(|n| n as u64)
+        .unwrap_or(0);
+    let key = format!("loc:{id}:{table}");
+    let mut text = TEXT_TRANSLATOR
+        .get()
+        .and_then(|f| f(&key))
+        .unwrap_or_else(|| {
+            args.get(2)
+                .and_then(|v| v.coerce_to_string(activation).ok())
+                .map(|s| s.to_utf8_lossy().into_owned())
+                .unwrap_or_default()
+        });
+    for (i, arg) in args.iter().skip(2).enumerate() {
+        if let Ok(tok) = arg.coerce_to_string(activation) {
+            let needle = format!("<<{}>>", i + 1);
+            text = text.replace(&needle, &tok.to_utf8_lossy());
+        }
+    }
+    Ok(Avm1Value::String(AvmString::new_utf8(
+        activation.gc(),
+        text,
+    )))
+}
+
+/// Bind SWTOR's `as.Localize.localizeStringWithTokens` (which is an empty stub
+/// in `ui_hud.swf`, normally replaced by the C++ engine) to `TEXT_TRANSLATOR`.
+pub fn install_localize_with_tokens(context: &mut UpdateContext<'_>) {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[InstallLocalizeWithTokens]"),
+        base_clip,
+    );
+    let Some(loc) = avm1_object_at_path(&mut activation, "as.Localize") else {
+        return;
+    };
+    let fn_key = AvmString::new_utf8(activation.gc(), "Function");
+    let fn_proto = activation.resolve_prototype([fn_key]);
+    let cb = crate::avm1::FunctionObject::native(localize_with_tokens_fn).build(
+        activation.strings(),
+        fn_proto,
+        None,
+    );
+    let key = AvmString::new_utf8(activation.gc(), "localizeStringWithTokens");
+    let _ = loc.set(key, Avm1Value::Object(cb), &mut activation);
+}
+
+fn forward_root_native<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    name: &str,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    let ext_args = args
+        .iter()
+        .map(|a| Value::from_avm1(activation, a.to_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let result = ExternalInterface::call_method(activation.context, name, &ext_args);
+    Ok(result.into_avm1_direct(activation))
+}
+
+fn root_enumerate_profiles<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_enumerateProfiles", args)
+}
+
+fn root_profile_exist<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_profileExist", args)
+}
+
+fn root_set_gui_option<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_setGUIOption", args)
+}
+
+fn root_save_gui_profile<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_saveGUIProfile", args)
+}
+
+fn root_load_gui_profile<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_loadGUIProfile", args)
+}
+
+fn root_delete_gui_profile<'gc>(
+    act: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    forward_root_native(act, "openhero_deleteGUIProfile", args)
+}
+
+fn root_get_timer_ext<'gc>(
+    _activation: &mut Avm1Activation<'_, 'gc>,
+    _this: Avm1Object<'gc>,
+    _args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as f64;
+    Ok(Avm1Value::Number(ms))
+}
+
+/// Bind SWTOR's six native `_root.*` GUI profile functions used by
+/// `GUIProfileManager` and the Interface Editor (`LayoutManager` / `LayoutWindow`),
+/// plus `_root.localizeStringWithTokens` and `_root.getTimerExt`.
+pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[InstallLayoutEditorHooks]"),
+        base_clip,
+    );
+    let Avm1Value::Object(root_obj) = base_clip.object1_or_undef() else {
+        return;
+    };
+    let fn_key = AvmString::new_utf8(activation.gc(), "Function");
+    let fn_proto = activation.resolve_prototype([fn_key]);
+    type NativeFn = for<'gc> fn(
+        &mut Avm1Activation<'_, 'gc>,
+        Avm1Object<'gc>,
+        &[Avm1Value<'gc>],
+    ) -> Result<Avm1Value<'gc>, Avm1Error<'gc>>;
+    let bindings: [(&str, NativeFn); 8] = [
+        ("enumerateProfiles", root_enumerate_profiles),
+        ("profileExist", root_profile_exist),
+        ("setGUIOption", root_set_gui_option),
+        ("saveGUIProfile", root_save_gui_profile),
+        ("loadGUIProfile", root_load_gui_profile),
+        ("deleteGUIProfile", root_delete_gui_profile),
+        ("localizeStringWithTokens", localize_with_tokens_fn),
+        ("getTimerExt", root_get_timer_ext),
+    ];
+    for (name, f) in bindings {
+        let cb = crate::avm1::FunctionObject::native(f).build(
+            activation.strings(),
+            fn_proto,
+            None,
+        );
+        let key = AvmString::new_utf8(activation.gc(), name);
+        let _ = root_obj.set(key, Avm1Value::Object(cb), &mut activation);
+    }
+}
+
+/// Native AVM1 callback attached to `PanelWindow` / `PanelSmallWindow`
+/// `closeWindow` events so the Rust host resets its open-window toggle flag
+/// immediately when the player clicks a window's X button.
+fn panel_window_on_close<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    this: Avm1Object<'gc>,
+    _args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    let key_k = AvmString::new_utf8(activation.gc(), "_ohWindowKey");
+    if let Ok(Avm1Value::String(k)) = this.get(key_k, activation)
+        && let Some(ext) = avm1_object_at_path(activation, "flash.external.ExternalInterface")
+    {
+        let call_k = AvmString::new_utf8(activation.gc(), "call");
+        let cmd_k = AvmString::new_utf8(activation.gc(), "cmdOpenHeroPanelClosed");
+        let _ = ext.call_method(
+            call_k,
+            &[Avm1Value::String(cmd_k), Avm1Value::String(k)],
+            activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+    }
+    Ok(Avm1Value::Undefined)
+}
+
+/// Reveal any loaded `PanelWindow` (`CharacterSheet`, `Inventory`, `LogWindow`,
+/// `AbilitiesWindow`) whose `windowContainer.window` stayed at `alpha == 0`
+/// waiting for `onWindowConfigForm`.
+pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
+    use crate::display_object::{BoundsMode, DisplayObject, TDisplayObject, TDisplayObjectContainer};
+    fn walk<'gc>(
+        ctx: &mut UpdateContext<'gc>,
+        d: DisplayObject<'gc>,
+        depth: usize,
+        bars: &mut Vec<Avm1Object<'gc>>,
+        groups: &mut Vec<Avm1Object<'gc>>,
+        swtor_windows: &mut Vec<Avm1Object<'gc>>,
+    ) {
+        if depth > 0 && !d.visible() {
+            return;
+        }
+        if let Some(name) = d.name() {
+            let s = name.to_utf8_lossy();
+            if s == "window" && depth >= 4 {
+                if d.alpha() < 0.01 {
+                    let b = d.world_bounds(BoundsMode::Engine);
+                    let w = b.x_max.to_pixels() - b.x_min.to_pixels();
+                    let h = b.y_max.to_pixels() - b.y_min.to_pixels();
+                    if w > 10.0 && h > 10.0 && w < 4000.0 && h < 4000.0 {
+                        d.set_alpha(1.0);
+                    }
+                }
+                if let Avm1Value::Object(win_obj) = d.object1_or_undef() {
+                    swtor_windows.push(win_obj);
+                }
+            }
+            if depth >= 5
+                && let Avm1Value::Object(obj) = d.object1_or_undef()
+            {
+                if s == "btnBar" {
+                    bars.push(obj);
+                } else if s == "panelGroup" {
+                    groups.push(obj);
+                }
+            }
+        }
+        if depth < 18
+            && let Some(c) = d.as_container()
+        {
+            for ch in c.iter_render_list() {
+                walk(ctx, ch, depth + 1, bars, groups, swtor_windows);
+            }
+        }
+    }
+    let stage: DisplayObject<'_> = context.stage.into();
+    let mut bars = Vec::new();
+    let mut groups = Vec::new();
+    let mut swtor_windows = Vec::new();
+    walk(context, stage, 0, &mut bars, &mut groups, &mut swtor_windows);
+    if bars.is_empty() && groups.is_empty() && swtor_windows.is_empty() {
+        return;
+    }
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[ActivatePanelBars]"),
+        base_clip,
+    );
+    // PanelSmallWindow (standalone Inventory / Abilities) lives in
+    // `as.Loader.MainHudLoader.m_mainHudInstance._newWindows`. If `onShown`
+    // ran `invalidateData()` before `window.initialized` became true (or before
+    // `SWTORWindow` installed its `panelSources` property), `window._panelSources`
+    // stays empty. Re-invoke `invalidateData()` once `window.initialized` is true.
+    let init_key = AvmString::new_utf8(activation.gc(), "initialized");
+    let win_flag_key = AvmString::new_utf8(activation.gc(), "_ohPanelSourcesApplied");
+    let win_src_key = AvmString::new_utf8(activation.gc(), "_panelSources");
+    let win_base_key = AvmString::new_utf8(activation.gc(), "_panelBaseSource");
+    let win_set_src_key = AvmString::new_utf8(activation.gc(), "panelSources");
+    let pg_key = AvmString::new_utf8(activation.gc(), "panelGroup");
+    let content_key = AvmString::new_utf8(activation.gc(), "content");
+    let btn_close_key = AvmString::new_utf8(activation.gc(), "btnClose");
+    let hit_key = AvmString::new_utf8(activation.gc(), "hit");
+    let close_wired_key = AvmString::new_utf8(activation.gc(), "_ohCloseWired");
+    let add_ev_key = AvmString::new_utf8(activation.gc(), "addEventListener");
+    let click_val = Avm1Value::String(AvmString::new_utf8(activation.gc(), "click"));
+    let on_click_close_val =
+        Avm1Value::String(AvmString::new_utf8(activation.gc(), "onClickBtnClose"));
+    // Ensure `window.panelGroup`, `window.btnClose`, and `window.hit` are bound
+    // from `window.content` on `bwaui_panel_window.swf` / `bwaui_panel_small_window.swf`
+    // if `SWTORWindow.configUI` ran before `content`'s children finished loading.
+    for win in &swtor_windows {
+        let Some(c) = win
+            .get(content_key, &mut activation)
+            .ok()
+            .and_then(|v| v.as_object(&mut activation))
+        else {
+            continue;
+        };
+        let has_pg = win
+            .get(pg_key, &mut activation)
+            .ok()
+            .and_then(|v| v.as_object(&mut activation))
+            .is_some();
+        if !has_pg
+            && let Ok(pg_val) = c.get(pg_key, &mut activation)
+            && pg_val.as_object(&mut activation).is_some()
+        {
+            let _ = win.set(pg_key, pg_val, &mut activation);
+        }
+        if !matches!(c.get(close_wired_key, &mut activation), Ok(Avm1Value::Bool(true)))
+            && let Ok(btn_val) = c.get(btn_close_key, &mut activation)
+            && let Some(btn_obj) = btn_val.as_object(&mut activation)
+        {
+            let _ = win.set(btn_close_key, btn_val, &mut activation);
+            let _ = btn_obj.call_method(
+                add_ev_key,
+                &[click_val, Avm1Value::Object(*win), on_click_close_val],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+            let _ = c.set(close_wired_key, Avm1Value::Bool(true), &mut activation);
+        }
+        if let Ok(hit_val) = c.get(hit_key, &mut activation)
+            && hit_val.as_object(&mut activation).is_some()
+        {
+            let _ = win.set(hit_key, hit_val, &mut activation);
+        }
+    }
+    if let Some(new_windows) =
+        avm1_object_at_path(&mut activation, "as.Loader.MainHudLoader.m_mainHudInstance._newWindows")
+    {
+        let inv_key = AvmString::new_utf8(activation.gc(), "invalidateData");
+        let loaded_key = AvmString::new_utf8(activation.gc(), "m_loaded");
+        let win_key = AvmString::new_utf8(activation.gc(), "window");
+        let drag_area_key = AvmString::new_utf8(activation.gc(), "m_dragAreaMC");
+        let drag_wired_key = AvmString::new_utf8(activation.gc(), "_ohDragWired");
+        let update_drag_key = AvmString::new_utf8(activation.gc(), "updateDrag");
+        let close_win_val =
+            Avm1Value::String(AvmString::new_utf8(activation.gc(), "closeWindow"));
+        let on_close_rel_val =
+            Avm1Value::String(AvmString::new_utf8(activation.gc(), "onCloseButtonReleased"));
+        let win_key_prop = AvmString::new_utf8(activation.gc(), "_ohWindowKey");
+        let notify_prop = AvmString::new_utf8(activation.gc(), "_ohNotifyClosed");
+        let notify_val = Avm1Value::String(notify_prop);
+        let fn_key = AvmString::new_utf8(activation.gc(), "Function");
+        let fn_proto = activation.resolve_prototype([fn_key]);
+        let notify_fn = crate::avm1::FunctionObject::native(panel_window_on_close)
+            .build(activation.strings(), fn_proto, None);
+        let keys = new_windows.get_keys(&mut activation, false);
+        for k in keys {
+            if let Some(w) = new_windows
+                .get(k, &mut activation)
+                .ok()
+                .and_then(|v| v.as_object(&mut activation))
+            {
+                // Always ensure `w.m_dragAreaMC` is wired to `window.content.hit`
+                // and `window` close events reach `w.onCloseButtonReleased`.
+                if let Some(win) = w
+                    .get(win_key, &mut activation)
+                    .ok()
+                    .and_then(|v| v.as_object(&mut activation))
+                    && let Some(c) = win
+                        .get(content_key, &mut activation)
+                        .ok()
+                        .and_then(|v| v.as_object(&mut activation))
+                    && !matches!(c.get(drag_wired_key, &mut activation), Ok(Avm1Value::Bool(true)))
+                    && let Ok(hit_val) = c.get(hit_key, &mut activation)
+                    && hit_val.as_object(&mut activation).is_some()
+                {
+                    let _ = w.set(drag_area_key, hit_val, &mut activation);
+                    let _ = w.call_method(
+                        update_drag_key,
+                        &[],
+                        &mut activation,
+                        crate::avm1::ExecutionReason::Special,
+                    );
+                    // PanelWindow / PanelSmallWindow default to `ANCHOR_TYPE_FULL` (4),
+                    // which WindowManagerFullAnchor pins to (0, 0) even when
+                    // `m_isMoveable` is true. Switching to `ANCHOR_TYPE_EDGE` (2)
+                    // with `m_useGlobalScale = false` and TOP_LEFT alignment lets
+                    // WindowLayout + WindowManagerEdgeAnchor drag them smoothly
+                    // while keeping their native 100% scale and on-screen origin.
+                    if let Some(edge_val) = avm1_object_at_path(
+                        &mut activation,
+                        "as.UI.Window.WindowManager.WindowManagerAnchorTypes",
+                    )
+                    .and_then(|t| {
+                        let k = AvmString::new_utf8(activation.gc(), "ANCHOR_TYPE_EDGE");
+                        t.get(k, &mut activation).ok()
+                    }) {
+                        let use_gs_k = AvmString::new_utf8(activation.gc(), "m_useGlobalScale");
+                        let _ = w.set(use_gs_k, Avm1Value::Bool(false), &mut activation);
+                        let set_at = AvmString::new_utf8(activation.gc(), "setAnchorType");
+                        let _ = w.call_method(
+                            set_at,
+                            &[edge_val],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        );
+                        let set_align = AvmString::new_utf8(activation.gc(), "setAnchorAlignment");
+                        let _ = w.call_method(
+                            set_align,
+                            &[Avm1Value::Number(1.0)],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        );
+                        let set_off = AvmString::new_utf8(activation.gc(), "setAnchorOffset");
+                        let _ = w.call_method(
+                            set_off,
+                            &[Avm1Value::Number(80.0), Avm1Value::Number(60.0)],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        );
+                    }
+                    let _ = win.call_method(
+                        add_ev_key,
+                        &[close_win_val, Avm1Value::Object(w), on_close_rel_val],
+                        &mut activation,
+                        crate::avm1::ExecutionReason::Special,
+                    );
+                    let _ = w.set(win_key_prop, Avm1Value::String(k), &mut activation);
+                    let _ = w.set(notify_prop, Avm1Value::Object(notify_fn), &mut activation);
+                    let _ = win.call_method(
+                        add_ev_key,
+                        &[close_win_val, Avm1Value::Object(w), notify_val],
+                        &mut activation,
+                        crate::avm1::ExecutionReason::Special,
+                    );
+                    let _ = c.set(drag_wired_key, Avm1Value::Bool(true), &mut activation);
+                }
+                if matches!(w.get(win_flag_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+                    continue;
+                }
+                if !matches!(w.get(loaded_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+                    continue;
+                }
+                let Ok(w_src @ Avm1Value::String(s)) = w.get(win_src_key, &mut activation) else {
+                    continue;
+                };
+                if s.is_empty() {
+                    continue;
+                }
+                if let Some(win) = w
+                    .get(win_key, &mut activation)
+                    .ok()
+                    .and_then(|v| v.as_object(&mut activation))
+                    && matches!(win.get(init_key, &mut activation), Ok(Avm1Value::Bool(true)))
+                {
+                    let has_pg = win
+                        .get(pg_key, &mut activation)
+                        .ok()
+                        .and_then(|v| v.as_object(&mut activation))
+                        .is_some();
+                    if !has_pg
+                        && let Some(c) = win
+                            .get(content_key, &mut activation)
+                            .ok()
+                            .and_then(|v| v.as_object(&mut activation))
+                        && let Ok(pg_val) = c.get(pg_key, &mut activation)
+                        && pg_val.as_object(&mut activation).is_some()
+                    {
+                        let _ = win.set(pg_key, pg_val, &mut activation);
+                    }
+                    let _ = w.set(win_flag_key, Avm1Value::Bool(true), &mut activation);
+                    let _ = w.call_method(
+                        inv_key,
+                        &[],
+                        &mut activation,
+                        crate::avm1::ExecutionReason::Special,
+                    );
+                    let title_key = AvmString::new_utf8(activation.gc(), "_title");
+                    let set_title_key = AvmString::new_utf8(activation.gc(), "setTitle");
+                    if let Ok(title_val @ Avm1Value::String(ts)) = w.get(title_key, &mut activation)
+                        && !ts.is_empty()
+                    {
+                        let _ = w.call_method(
+                            set_title_key,
+                            &[title_val],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        );
+                    }
+                    if let Some(pg) = win
+                        .get(pg_key, &mut activation)
+                        .ok()
+                        .and_then(|v| v.as_object(&mut activation))
+                    {
+                        let pg_empty = !matches!(
+                            pg.get(win_src_key, &mut activation),
+                            Ok(Avm1Value::String(ps)) if !ps.is_empty()
+                        );
+                        if pg_empty {
+                            let _ = pg.set(win_set_src_key, w_src, &mut activation);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for win in swtor_windows {
+        if matches!(win.get(win_flag_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+            continue;
+        }
+        if !matches!(win.get(init_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+            continue;
+        }
+        let has_base = matches!(
+            win.get(win_base_key, &mut activation),
+            Ok(Avm1Value::String(s)) if !s.is_empty()
+        );
+        if has_base {
+            let _ = win.set(win_flag_key, Avm1Value::Bool(true), &mut activation);
+            continue;
+        }
+        if let Ok(src @ Avm1Value::String(s)) = win.get(win_src_key, &mut activation)
+            && !s.is_empty()
+        {
+            let _ = win.set(win_flag_key, Avm1Value::Bool(true), &mut activation);
+            let _ = win.set(win_set_src_key, src, &mut activation);
+        }
+    }
+    let flag_key = AvmString::new_utf8(activation.gc(), "_ohAutoSelected");
+    let rend_key = AvmString::new_utf8(activation.gc(), "renderers");
+    let len_key = AvmString::new_utf8(activation.gc(), "length");
+    let sel_key = AvmString::new_utf8(activation.gc(), "selectedIndex");
+    let raw_sel_key = AvmString::new_utf8(activation.gc(), "_selectedIndex");
+    for bar in bars {
+        if matches!(bar.get(flag_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+            continue;
+        }
+        if let Ok(Avm1Value::Object(rends)) = bar.get(rend_key, &mut activation)
+            && let Ok(len_val) = rends.get(len_key, &mut activation)
+            && let Ok(len) = len_val.coerce_to_i32(&mut activation)
+            && len > 0
+        {
+            let _ = bar.set(flag_key, Avm1Value::Bool(true), &mut activation);
+            let _ = bar.set(raw_sel_key, Avm1Value::Number(-1.0), &mut activation);
+            let _ = bar.set(sel_key, Avm1Value::Number(0.0), &mut activation);
+        }
+    }
+    // Single-source PanelSmallWindow (standalone Inventory / Abilities) has a
+    // hidden btnBar and loads via `panelGroup.rebuildPanelSources()` once
+    // `panelGroup.container` exists.
+    let cur_key = AvmString::new_utf8(activation.gc(), "currentRenderer");
+    let src_key = AvmString::new_utf8(activation.gc(), "_panelSources");
+    let cont_key = AvmString::new_utf8(activation.gc(), "container");
+    let show_bar_key = AvmString::new_utf8(activation.gc(), "_showBtnBar");
+    let rebuild_key = AvmString::new_utf8(activation.gc(), "rebuildPanelSources");
+    for pg in groups {
+        if matches!(pg.get(flag_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+            continue;
+        }
+        if !matches!(pg.get(init_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+            continue;
+        }
+        if pg
+            .get(cur_key, &mut activation)
+            .ok()
+            .and_then(|v| v.as_object(&mut activation))
+            .is_some()
+        {
+            let _ = pg.set(flag_key, Avm1Value::Bool(true), &mut activation);
+            continue;
+        }
+        if matches!(pg.get(show_bar_key, &mut activation), Ok(Avm1Value::Bool(true))) {
+            continue;
+        }
+        if pg
+            .get(cont_key, &mut activation)
+            .ok()
+            .and_then(|v| v.as_object(&mut activation))
+            .is_none()
+        {
+            continue;
+        }
+        let has_sources = match pg.get(src_key, &mut activation) {
+            Ok(Avm1Value::String(s)) => !s.is_empty(),
+            Ok(Avm1Value::Object(_)) => true,
+            _ => false,
+        };
+        if has_sources {
+            let _ = pg.set(flag_key, Avm1Value::Bool(true), &mut activation);
+            let _ = pg.call_method(
+                rebuild_key,
+                &[],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+        }
+    }
+}
+
+/// Set `as.UI.Managers.GUIProfileManager.GUIProfileManager.m_currentProfileName`
+/// so `EditLayoutWindow` displays the active profile name instead of `undefined`.
+pub fn set_current_gui_profile_name(context: &mut UpdateContext<'_>, name: &str) {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[SetGuiProfileName]"),
+        base_clip,
+    );
+    if let Some(mgr) = avm1_object_at_path(
+        &mut activation,
+        "as.UI.Managers.GUIProfileManager.GUIProfileManager",
+    ) {
+        let key = AvmString::new_utf8(activation.gc(), "m_currentProfileName");
+        let val = Avm1Value::String(AvmString::new_utf8(activation.gc(), name));
+        let _ = mgr.set(key, val, &mut activation);
+    }
+}
+
+/// Show or hide `ConversationResponse`'s root movie clip so the reply wheel is
+/// only visible while choices are active.
+pub fn set_conversation_response_visible(context: &mut UpdateContext<'_>, visible: bool) {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[ConversationResponseVisible]"),
+        base_clip,
+    );
+    let Some(cls) = avm1_object_at_path(
+        &mut activation,
+        "as.UI.Window.Conversation.ConversationResponse",
+    ) else {
+        return;
+    };
+    let inst_k = AvmString::new_utf8(activation.gc(), "m_conversationResponse");
+    if let Ok(inst_v) = cls.get(inst_k, &mut activation)
+        && let Some(inst) = inst_v.coerce_to_object(&mut activation).ok().flatten()
+    {
+        let mc_k = AvmString::new_utf8(activation.gc(), "m_movieClip");
+        if let Ok(mc_v) = inst.get(mc_k, &mut activation)
+            && let Some(mc) = mc_v.coerce_to_object(&mut activation).ok().flatten()
+            && let Some(d) = mc.as_display_object()
+        {
+            d.set_visible(activation.context, visible);
+        }
+    }
+}
+
 pub struct MenubarEntrySpec {
     pub id: String,
     pub label: String,
@@ -880,6 +1589,22 @@ fn menubar_on_change<'gc>(
     let Some(opt) = opt_val.coerce_to_object(activation).ok().flatten() else {
         return Ok(Avm1Value::Undefined);
     };
+
+    // Prefer our explicit `__openhero_item_id` tag set by `apply_avm1_menubar`
+    // so both custom OpenHero entries and built-in panels that OpenHero drives
+    // (Character Sheet, Inventory, Abilities, Disciplines, Mission Log, World
+    // Map, Interface Editor) use the exact same toggle + panel-sync path as
+    // their keyboard shortcuts.
+    let item_id_key = AvmString::new_utf8(activation.gc(), "__openhero_item_id");
+    let item_id = opt
+        .get(item_id_key, activation)
+        .ok()
+        .and_then(|v| match v {
+            Avm1Value::String(s) => Some(s.to_utf8_lossy().into_owned()),
+            _ => None,
+        })
+        .unwrap_or_default();
+
     let get_type = AvmString::new_utf8(activation.gc(), "getOptionType");
     let opt_type = opt.call_method(get_type, &[], activation, crate::avm1::ExecutionReason::Special)?;
     let type_str = opt_type
@@ -887,17 +1612,58 @@ fn menubar_on_change<'gc>(
         .map(|s| s.to_utf8_lossy().into_owned())
         .unwrap_or_default();
 
-    if type_str.starts_with("openhero_") {
+    let host_id = if item_id.starts_with("openhero_")
+        || matches!(
+            item_id.as_str(),
+            "character_sheet"
+                | "inventory"
+                | "abilities"
+                | "disciplines"
+                | "mission_log"
+                | "world_map"
+                | "interface_editor"
+                | "preferences"
+                | "ship"
+                | "crew_skills"
+        ) {
+        Some(item_id.as_str())
+    } else if type_str.starts_with("openhero_") {
+        Some(type_str.as_str())
+    } else {
+        None
+    };
+
+    if let Some(id) = host_id {
         if let Some(ext) = avm1_object_at_path(activation, "flash.external.ExternalInterface") {
             let call_k = AvmString::new_utf8(activation.gc(), "call");
             let cmd_k = AvmString::new_utf8(activation.gc(), "cmdOpenHeroMenubarSelect");
-            let id_k = AvmString::new_utf8(activation.gc(), &type_str);
+            let id_k = AvmString::new_utf8(activation.gc(), id);
             let _ = ext.call_method(
                 call_k,
                 &[Avm1Value::String(cmd_k), Avm1Value::String(id_k)],
                 activation,
                 crate::avm1::ExecutionReason::Special,
             );
+        }
+        // Mirror SWTOR's built-in on*PulldownSelect handlers by clearing the
+        // currently-displayed pulldown so hovering the same tab re-opens it.
+        if let Some(menubar_cls) = avm1_object_at_path(activation, "as.Menubar") {
+            let get_mb = AvmString::new_utf8(activation.gc(), "getMenubar");
+            if let Ok(mb_val) = menubar_cls.call_method(
+                get_mb,
+                &[],
+                activation,
+                crate::avm1::ExecutionReason::Special,
+            ) && let Ok(Some(mb)) = mb_val.coerce_to_object(activation)
+            {
+                let set_cur = AvmString::new_utf8(activation.gc(), "setCurrentPulldown");
+                let _ = mb.call_method(
+                    set_cur,
+                    &[Avm1Value::Number(0.0)],
+                    activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
         }
         return Ok(Avm1Value::Undefined);
     }
@@ -1034,11 +1800,13 @@ pub fn apply_avm1_menubar(
         .build(activation.strings(), fn_proto, None);
 
     let mut active_pds: Vec<Avm1Value<'_>> = Vec::new();
+    let hide_k = AvmString::new_utf8(activation.gc(), "hidePulldown");
     let cleanup_k = AvmString::new_utf8(activation.gc(), "cleanupPulldownOptions");
     let set_vis_k = AvmString::new_utf8(activation.gc(), "setVisible");
     let on_change_k = AvmString::new_utf8(activation.gc(), "onChange");
     let opts_k = AvmString::new_utf8(activation.gc(), "m_pulldownOptions");
-    let setup_k = AvmString::new_utf8(activation.gc(), "setupPulldownOptions");
+    let add_opt_k = AvmString::new_utf8(activation.gc(), "addUniquePulldownOption");
+    let item_id_k = AvmString::new_utf8(activation.gc(), "__openhero_item_id");
 
     for cat in categories {
         let f_key = AvmString::new_utf8(activation.gc(), &cat.field);
@@ -1048,6 +1816,12 @@ pub fn apply_avm1_menubar(
         let Some(pd) = pd_val.coerce_to_object(&mut activation).ok().flatten() else {
             continue;
         };
+        let _ = pd.call_method(
+            hide_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
         let _ = pd.call_method(
             cleanup_k,
             &[],
@@ -1067,9 +1841,12 @@ pub fn apply_avm1_menubar(
         }
         active_pds.push(pd_val);
 
-        let mut opt_vals: Vec<Avm1Value<'_>> = Vec::new();
+        let empty_arr = Avm1ArrayBuilder::new(&mut activation).with(Vec::new());
+        let _ = pd.set(opts_k, Avm1Value::Object(empty_arr.into()), &mut activation);
+
         for entry in &cat.entries {
-            if !entry.is_custom {
+            let opt_val = if !entry.is_custom {
+                let mut found_opt = None;
                 if let (Some(cn), Some(c_obj)) = (&entry.const_name, consts) {
                     let c_key = AvmString::new_utf8(activation.gc(), cn);
                     if let Ok(t_val) = c_obj.get(c_key, &mut activation)
@@ -1077,15 +1854,21 @@ pub fn apply_avm1_menubar(
                         && let Ok(found) = snap_obj.get(t_str, &mut activation)
                         && matches!(found, Avm1Value::Object(_))
                     {
-                        opt_vals.push(found);
+                        found_opt = Some(found);
                     }
                 }
+                found_opt
             } else if let Some(cls) = opt_cls {
-                let frame_k = AvmString::new_utf8(activation.gc(), "options");
+                let frame_name = match entry.id.as_str() {
+                    "openhero_creator" => "character",
+                    "openhero_test_area" => "mapWorld",
+                    _ => "settings",
+                };
+                let frame_k = AvmString::new_utf8(activation.gc(), frame_name);
                 let label_k = AvmString::new_utf8(activation.gc(), &entry.label);
                 let id_k = AvmString::new_utf8(activation.gc(), &entry.id);
                 let tip_k = AvmString::new_utf8(activation.gc(), "");
-                if let Ok(new_opt) = cls.construct(
+                cls.construct(
                     &mut activation,
                     &[
                         Avm1Value::String(frame_k),
@@ -1094,19 +1877,29 @@ pub fn apply_avm1_menubar(
                         style_menu,
                         Avm1Value::String(tip_k),
                     ],
-                ) {
-                    opt_vals.push(new_opt);
+                )
+                .ok()
+            } else {
+                None
+            };
+            if let Some(val) = opt_val {
+                if let Some(opt_obj) = val.as_object(&mut activation) {
+                    let id_str = AvmString::new_utf8(activation.gc(), &entry.id);
+                    let _ = opt_obj.set(item_id_k, Avm1Value::String(id_str), &mut activation);
                 }
+                let _ = pd.call_method(
+                    add_opt_k,
+                    &[val],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
             }
         }
-        let new_opts_arr = Avm1ArrayBuilder::new(&mut activation).with(opt_vals);
-        let _ = pd.set(opts_k, Avm1Value::Object(new_opts_arr.into()), &mut activation);
-        let _ = pd.call_method(
-            setup_k,
-            &[],
-            &mut activation,
-            crate::avm1::ExecutionReason::Special,
-        );
+        // Do not call `setupPulldownOptions()` here: all pulldowns share one
+        // `PulldownWindowWithTitle` container, so calling `setupPulldownOptions`
+        // for every category would make every category's options visible on top
+        // of each other. `displayPulldown()` calls `setupPulldownOptions()`
+        // lazily for whichever single tab the player hovers.
     }
 
     let pds_arr = Avm1ArrayBuilder::new(&mut activation).with(active_pds);
@@ -1120,6 +1913,96 @@ pub fn apply_avm1_menubar(
         crate::avm1::ExecutionReason::Special,
     );
     true
+}
+
+/// Enable or disable SWTOR's movable secondary windows via
+/// `LayoutManager.getLayoutManager().setWindowsMovable(movable)`.
+pub fn set_avm1_windows_movable(context: &mut UpdateContext<'_>, movable: bool) {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[SetWindowsMovable]"),
+        base_clip,
+    );
+    if let Some(cls) = avm1_object_at_path(
+        &mut activation,
+        "as.UI.Window.LayoutManager.LayoutManager",
+    ) {
+        let get_k = AvmString::new_utf8(activation.gc(), "getLayoutManager");
+        if let Ok(lm_val) = cls.call_method(
+            get_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        ) && let Some(lm) = lm_val.as_object(&mut activation)
+        {
+            let set_k = AvmString::new_utf8(activation.gc(), "setWindowsMovable");
+            let _ = lm.call_method(
+                set_k,
+                &[Avm1Value::Bool(movable)],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+        }
+    }
+}
+
+/// Hide empty party member and party target frames when the player is solo.
+pub fn hide_avm1_empty_party_frames(context: &mut UpdateContext<'_>) {
+    use crate::display_object::{TDisplayObject, TDisplayObjectContainer};
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    // First ask CharacterDataManager cleanly.
+    {
+        let mut activation = Avm1Activation::from_nothing(
+            context,
+            Avm1ActivationIdentifier::root("[HideEmptyParty]"),
+            base_clip,
+        );
+        if let Some(cls) =
+            avm1_object_at_path(&mut activation, "as.UI.Managers.CharacterDataManager")
+        {
+            let get_k = AvmString::new_utf8(activation.gc(), "getCharacterDataManager");
+            if let Ok(cdm_val) = cls.call_method(
+                get_k,
+                &[],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            ) && let Some(cdm) = cdm_val.as_object(&mut activation)
+            {
+                let vis_k = AvmString::new_utf8(activation.gc(), "setPartyVisible");
+                let _ = cdm.call_method(
+                    vis_k,
+                    &[Avm1Value::Bool(false)],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+                let comp_k = AvmString::new_utf8(activation.gc(), "setPartyComposition");
+                let empty_arr = Avm1ArrayBuilder::new(&mut activation).with(Vec::new());
+                let _ = cdm.call_method(
+                    comp_k,
+                    &[Avm1Value::Number(0.0), Avm1Value::Object(empty_arr.into())],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
+        }
+    }
+    // Also hide any stray top-level PartyMember* / PartyTarget* clips directly
+    // on `_level0` that were spawned before party data arrived.
+    if let Some(c) = base_clip.as_container() {
+        for ch in c.iter_render_list() {
+            if let Some(name) = ch.name() {
+                let s = name.to_utf8_lossy();
+                if s.starts_with("PartyMember") || s.starts_with("PartyTarget") {
+                    ch.set_visible(context, false);
+                }
+            }
+        }
+    }
 }
 
 /// Read `name` on the object at `path`. A movie clip reference comes back as

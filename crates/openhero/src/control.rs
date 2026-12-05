@@ -113,6 +113,17 @@ enum ActiveTask {
         deadline: Instant,
         reply: SyncSender<Value>,
     },
+    #[cfg(feature = "flash_hud")]
+    UiDrag {
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+        step: u32,
+        steps: u32,
+        next_step: Instant,
+        reply: SyncSender<Value>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,7 +485,7 @@ fn poll_control(
     quest_index: Option<Res<QuestIndex>>,
     enemy_list: Option<Res<spawner::EnemyList>>,
     picker_res: Option<Res<viewer::chooser::Picker>>,
-    #[cfg(feature = "flash_hud")] overlay: Option<Res<flash::Overlay>>,
+    #[cfg(feature = "flash_hud")] mut overlay: Option<ResMut<flash::Overlay>>,
     area_load: Option<Res<AreaLoad>>,
     picking: Option<Res<Picking>>,
     fx_inspect: FxInspect,
@@ -570,6 +581,52 @@ fn poll_control(
                     finished = true;
                 }
             }
+            #[cfg(feature = "flash_hud")]
+            ActiveTask::UiDrag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                step,
+                steps,
+                next_step,
+                ..
+            } => {
+                if let Some(o) = overlay.as_deref_mut() {
+                    o.synthetic_mouse_until = Some(Instant::now() + Duration::from_millis(500));
+                    let now = Instant::now();
+                    if now >= *next_step {
+                        if *step == 0 {
+                            o.thread.mouse(flash_hud::Mouse::Move {
+                                x: *from_x,
+                                y: *from_y,
+                            });
+                        } else if *step == 1 {
+                            o.thread.mouse(flash_hud::Mouse::Down {
+                                x: *from_x,
+                                y: *from_y,
+                                right: false,
+                            });
+                        } else if *step <= *steps + 1 {
+                            let t = (*step - 1) as f64 / (*steps).max(1) as f64;
+                            let x = *from_x + (*to_x - *from_x) * t;
+                            let y = *from_y + (*to_y - *from_y) * t;
+                            o.thread.mouse(flash_hud::Mouse::Move { x, y });
+                        } else {
+                            o.thread.mouse(flash_hud::Mouse::Up {
+                                x: *to_x,
+                                y: *to_y,
+                                right: false,
+                            });
+                            finished = true;
+                        }
+                        *step += 1;
+                        *next_step = now + Duration::from_millis(20);
+                    }
+                } else {
+                    finished = true;
+                }
+            }
         }
     }
 
@@ -621,6 +678,21 @@ fn poll_control(
                     "ok": saved,
                     "path": path.display().to_string(),
                     "error": if saved { Value::Null } else { Value::String("screenshot timed out".into()) },
+                }));
+            }
+            #[cfg(feature = "flash_hud")]
+            ActiveTask::UiDrag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                reply,
+                ..
+            } => {
+                let _ = reply.send(json!({
+                    "ok": true,
+                    "from": [from_x, from_y],
+                    "to": [to_x, to_y],
                 }));
             }
         }
@@ -854,7 +926,7 @@ fn poll_control(
             "ui_inspect" => {
                 #[cfg(feature = "flash_hud")]
                 {
-                    let Some(o) = overlay.as_deref() else {
+                    let Some(o) = overlay.as_deref_mut() else {
                         let _ = req.reply.send(json!({
                             "ok": false,
                             "error": "flash_hud overlay is not active",
@@ -902,7 +974,7 @@ fn poll_control(
             "ui_click" => {
                 #[cfg(feature = "flash_hud")]
                 {
-                    let Some(o) = overlay.as_deref() else {
+                    let Some(o) = overlay.as_deref_mut() else {
                         let _ = req.reply.send(json!({
                             "ok": false,
                             "error": "flash_hud overlay is not active",
@@ -944,6 +1016,7 @@ fn poll_control(
                         }));
                         continue;
                     };
+                    o.synthetic_mouse_until = Some(Instant::now() + Duration::from_millis(500));
                     o.thread.mouse(flash_hud::Mouse::Move { x, y });
                     o.thread.mouse(flash_hud::Mouse::Down { x, y, right });
                     o.thread.mouse(flash_hud::Mouse::Up { x, y, right });
@@ -963,10 +1036,137 @@ fn poll_control(
                     }));
                 }
             }
+            "ui_hover" => {
+                #[cfg(feature = "flash_hud")]
+                {
+                    let Some(o) = overlay.as_deref_mut() else {
+                        let _ = req.reply.send(json!({
+                            "ok": false,
+                            "error": "flash_hud overlay is not active",
+                        }));
+                        continue;
+                    };
+                    let coords = if let Some(name) = req.payload.get("name").and_then(Value::as_str)
+                    {
+                        let found = o.thread.inspect_ui(Some(name.to_string()));
+                        let picked = found
+                            .iter()
+                            .find(|e| e.clickable)
+                            .or_else(|| found.first());
+                        picked.map(|e| (e.x + e.width * 0.5, e.y + e.height * 0.5, Some(e.path.clone())))
+                    } else if let (Some(x), Some(y)) = (
+                        req.payload.get("x").and_then(Value::as_f64),
+                        req.payload.get("y").and_then(Value::as_f64),
+                    ) {
+                        Some((x, y, None))
+                    } else {
+                        None
+                    };
+                    let Some((x, y, matched)) = coords else {
+                        let _ = req.reply.send(json!({
+                            "ok": false,
+                            "error": "ui_hover requires numeric x/y or matching element name",
+                        }));
+                        continue;
+                    };
+                    o.synthetic_mouse_until = Some(Instant::now() + Duration::from_millis(500));
+                    o.thread.mouse(flash_hud::Mouse::Move { x, y });
+                    let _ = req.reply.send(json!({
+                        "ok": true,
+                        "x": x,
+                        "y": y,
+                        "matched": matched,
+                    }));
+                }
+                #[cfg(not(feature = "flash_hud"))]
+                {
+                    let _ = req.reply.send(json!({
+                        "ok": false,
+                        "error": "flash_hud feature is not enabled",
+                    }));
+                }
+            }
+            "ui_drag" => {
+                #[cfg(feature = "flash_hud")]
+                {
+                    if overlay.is_none() {
+                        let _ = req.reply.send(json!({
+                            "ok": false,
+                            "error": "flash_hud overlay is not active",
+                        }));
+                        continue;
+                    }
+                    let Some(from_x) = req.payload.get("from_x").and_then(Value::as_f64) else {
+                        let _ = req.reply.send(json!({
+                            "ok": false,
+                            "error": "ui_drag requires numeric from_x/from_y and to_x/to_y",
+                        }));
+                        continue;
+                    };
+                    let Some(from_y) = req.payload.get("from_y").and_then(Value::as_f64) else {
+                        let _ = req.reply.send(json!({
+                            "ok": false,
+                            "error": "ui_drag requires numeric from_x/from_y and to_x/to_y",
+                        }));
+                        continue;
+                    };
+                    let to_x = req
+                        .payload
+                        .get("to_x")
+                        .and_then(Value::as_f64)
+                        .or_else(|| {
+                            req.payload
+                                .get("dx")
+                                .and_then(Value::as_f64)
+                                .map(|dx| from_x + dx)
+                        });
+                    let to_y = req
+                        .payload
+                        .get("to_y")
+                        .and_then(Value::as_f64)
+                        .or_else(|| {
+                            req.payload
+                                .get("dy")
+                                .and_then(Value::as_f64)
+                                .map(|dy| from_y + dy)
+                        });
+                    let (Some(to_x), Some(to_y)) = (to_x, to_y) else {
+                        let _ = req.reply.send(json!({
+                            "ok": false,
+                            "error": "ui_drag requires to_x/to_y or dx/dy",
+                        }));
+                        continue;
+                    };
+                    let steps = req
+                        .payload
+                        .get("steps")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(8)
+                        .clamp(2, 60) as u32;
+                    bridge.active = Some(ActiveTask::UiDrag {
+                        from_x,
+                        from_y,
+                        to_x,
+                        to_y,
+                        step: 0,
+                        steps,
+                        next_step: Instant::now(),
+                        reply: req.reply,
+                    });
+                    break;
+                }
+                #[cfg(not(feature = "flash_hud"))]
+                {
+                    let _ = req.reply.send(json!({
+                        "ok": false,
+                        "error": "flash_hud feature is not enabled",
+                    }));
+                }
+            }
             "ui_panel" => {
                 #[cfg(feature = "flash_hud")]
                 {
-                    let Some(o) = overlay.as_deref() else {
+                    let Some(o) = overlay.as_deref_mut() else {
                         let _ = req.reply.send(json!({
                             "ok": false,
                             "error": "flash_hud overlay is not active",
@@ -1016,7 +1216,8 @@ fn poll_control(
                             true
                         }
                         "map" | "world_map" => {
-                            o.thread.invoke("toggleHudMap", vec![]);
+                            o.thread
+                                .invoke("showWorldMap", vec![flash_hud::Value::Bool(open)]);
                             true
                         }
                         "abilities" | "ability_page" => {
@@ -1036,6 +1237,9 @@ fn poll_control(
                         _ => false,
                     };
                     if ok {
+                        if open {
+                            o.schedule_panel_sync();
+                        }
                         let _ = req.reply.send(json!({ "ok": true, "panel": panel, "open": open }));
                     } else {
                         let _ = req.reply.send(json!({

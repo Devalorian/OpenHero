@@ -537,15 +537,24 @@ fn premultiply_alpha_rgba(rgba: &mut [u8]) {
     })
 }
 
-/// Converts premultiplied RBGA to unmultipled RGBA.
+/// Converts premultiplied RGBA to unmultiplied RGBA.
 pub fn unmultiply_alpha_rgba(rgba: &mut [u8]) {
-    rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|rgba| {
-        let a = rgba[3];
-        if a > 0 {
-            let a = f32::from(a) / 255.0;
-            rgba[0] = (f32::from(rgba[0]) / a) as u8;
-            rgba[1] = (f32::from(rgba[1]) / a) as u8;
-            rgba[2] = (f32::from(rgba[2]) / a) as u8;
+    const INV_ALPHA: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut i = 1usize;
+        while i < 256 {
+            table[i] = ((255u32 << 16) + (i as u32 / 2)) / (i as u32);
+            i += 1;
+        }
+        table
+    };
+    rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|px| {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let inv = INV_ALPHA[a as usize];
+            px[0] = ((u32::from(px[0]) * inv) >> 16).min(255) as u8;
+            px[1] = ((u32::from(px[1]) * inv) >> 16).min(255) as u8;
+            px[2] = ((u32::from(px[2]) * inv) >> 16).min(255) as u8;
         }
     })
 }

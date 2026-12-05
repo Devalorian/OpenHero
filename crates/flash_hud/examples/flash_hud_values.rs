@@ -46,6 +46,7 @@ fn main() -> Result<(), String> {
             icon: "forceleap".into(),
             name: "Force Leap".into(),
             gcd: 1.5,
+            ..Default::default()
         },
     );
     hud.invoke("onChangedQuickSlot", vec![n(0.0), Value::Null]);

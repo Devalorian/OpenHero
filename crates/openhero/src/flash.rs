@@ -5,24 +5,28 @@
 //! changed, as the game's own events. The newest frame the HUD drew is copied
 //! into an image that covers the window, behind the viewer's own panels.
 //!
-//! The HUD is off unless `OPENHERO_FLASH_HUD` is set. While it is on and
+//! The HUD is on by default when the `flash_hud` feature is built, and can be
+//! disabled with `OPENHERO_FLASH_HUD=0`. While it is on and
 //! ready, the viewer's own combat panels are hidden, so the two do not draw
 //! over each other. Conversations, menus and the area picker stay the
 //! viewer's own.
 
 #[path = "menubar_ui.rs"]
 mod menubar_ui;
+#[path = "portraits.rs"]
+mod portraits;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::window::PrimaryWindow;
 use flash_hud::{HudThread, Value};
+use viewer_hud::TalkScene as _;
 
 use crate::hud;
 
 /// The HUD's id for the player. Any number works, as long as it stays put.
-const PLAYER_ID: f64 = 1.0;
+pub(crate) const PLAYER_ID: f64 = 1.0;
 /// Targets are numbered from here, by their sim id.
 const TARGET_BASE: f64 = 1000.0;
 
@@ -36,6 +40,8 @@ pub struct Unit {
     pub max_hp: f64,
     pub resource: f64,
     pub max_resource: f64,
+    /// SWTOR `HSLEnums` resource bar style (1 = Force, 2 = Energy, 3 = Focus).
+    pub resource_style: f64,
     pub npc: bool,
     /// The line under the name: a class, or a kind of enemy.
     pub class: String,
@@ -108,13 +114,10 @@ pub struct Slot {
     /// The number the HUD knows the ability by. Any number works, as long
     /// as it is whole, above 0 and the same for the same ability.
     pub id: u32,
-    /// The icon's file name in `/resources/gfx/icons/`, such as `forceleap`.
-    pub icon: String,
-    /// The name its tooltip shows.
-    pub name: String,
-    /// The global cooldown it triggers, in seconds, or 0 for an ability
-    /// off the global cooldown.
-    pub gcd: f64,
+    /// Whether the current target is within this ability's range.
+    pub in_range: bool,
+    /// Full tooltip and slot metadata answered via `as.GetsAbility`.
+    pub ability: flash_hud::game::Ability,
 }
 
 /// The HUD's type number for an ability slot (`ICONBUTTONID_TYPE_ABILITY`).
@@ -154,16 +157,57 @@ pub(crate) struct Overlay {
     dock_open: bool,
     /// Last OpenHero options snapshot pushed to `HudThread`.
     last_options: Option<flash_hud::OpenHeroOptions>,
+    /// Last conversation state pushed to `HudThread`.
+    last_dialog: flash_hud::dialog::DialogState,
+    /// Last main-bar hotkey hashes sent to `Quickslot1`..`Quickslot12`.
+    last_hotkeys: [String; 12],
+    /// Last active missions pushed to `MissionTracker` / `LogWindow`.
+    last_missions: Vec<flash_hud::panels::MissionEntry>,
+    /// Last area metadata pushed to `HudWorldMap`.
+    last_map_info: flash_hud::panels::MapInfo,
+    /// Last integer player `(x, y)` sent to `setPlayerPosition`.
+    last_pos: Option<(i32, i32)>,
+    /// Last CharacterSheet summary tooltips pushed.
+    last_char_sheet: flash_hud::panels::CharacterSheetInfo,
+    /// Window open flags for keyboard and menubar toggles.
+    char_sheet_open: bool,
+    inventory_open: bool,
+    mission_log_open: bool,
+    abilities_open: bool,
+    map_open: bool,
+    layout_editor_open: bool,
+    ship_open: bool,
+    crew_skills_open: bool,
+    inventory_init_sent: bool,
+    /// Scheduled panel-data replay timestamps after a lazy panel SWF opens.
+    panel_sync_due: Option<std::time::Instant>,
+    panel_sync_follow_up: Option<std::time::Instant>,
+    /// While set and in the future, `pointer()` skips forwarding the OS cursor
+    /// so control-socket `ui_click`/`ui_hover`/`ui_drag` events are not overwritten.
+    pub(crate) synthetic_mouse_until: Option<std::time::Instant>,
+}
+
+impl Overlay {
+    pub(crate) fn schedule_panel_sync(&mut self) {
+        let now = std::time::Instant::now();
+        self.panel_sync_due = Some(now + std::time::Duration::from_millis(350));
+        self.panel_sync_follow_up = Some(now + std::time::Duration::from_millis(1200));
+    }
 }
 
 fn all_disciplines() -> Vec<String> {
-    let mut out = Vec::new();
-    for (i, (_, class_name)) in input::options::LOADOUTS.iter().enumerate() {
-        for d in input::options::DISCIPLINES[i] {
-            out.push(format!("{class_name}: {} ({})", d.name, d.advanced_name));
-        }
-    }
-    out
+    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut out = Vec::new();
+            for (i, (_, class_name)) in input::options::LOADOUTS.iter().enumerate() {
+                for d in input::options::DISCIPLINES[i] {
+                    out.push(format!("{class_name}: {} ({})", d.name, d.advanced_name));
+                }
+            }
+            out
+        })
+        .clone()
 }
 
 fn current_discipline_label(g: &crate::Game) -> String {
@@ -172,6 +216,170 @@ fn current_discipline_label(g: &crate::Game) -> String {
         g.menu.gameplay.loadout_name(),
         g.menu.gameplay.discipline_label()
     )
+}
+
+/// Encode a human-readable keybinding label (from `input::options::bound`,
+/// such as `"1"`, `"-"`, `"="`, `"Shift+E"`) into SWTOR's `keyHash` token
+/// string (`(vk_code << 3) | mod_flags`, where Shift=1, Alt=2, Ctrl=4).
+fn encode_swtor_key_hash(label: &str) -> String {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut flags: u32 = 0;
+    let mut key_part = trimmed;
+    while let Some((prefix, rest)) = key_part.split_once('+') {
+        if rest.is_empty() {
+            break;
+        }
+        match prefix.trim().to_ascii_lowercase().as_str() {
+            "shift" | "s" => flags |= 1,
+            "alt" | "a" => flags |= 2,
+            "ctrl" | "control" | "c" => flags |= 4,
+            _ => break,
+        }
+        key_part = rest.trim();
+    }
+    let upper = key_part.to_ascii_uppercase();
+    let vk: Option<u32> = if upper.len() == 1 {
+        let b = upper.as_bytes()[0];
+        match b {
+            b'0'..=b'9' | b'A'..=b'Z' => Some(u32::from(b)),
+            b'-' => Some(0xBD),
+            b'=' => Some(0xBB),
+            b'[' => Some(0xDB),
+            b']' => Some(0xDD),
+            b';' => Some(0xBA),
+            b'\'' => Some(0xDE),
+            b',' => Some(0xBC),
+            b'.' => Some(0xBE),
+            b'/' => Some(0xBF),
+            b'`' => Some(0xC0),
+            b'\\' => Some(0xDC),
+            _ => None,
+        }
+    } else {
+        match upper.as_str() {
+            "MINUS" => Some(0xBD),
+            "EQUAL" | "EQUALS" => Some(0xBB),
+            "SPACE" => Some(0x20),
+            "TAB" => Some(0x09),
+            "ENTER" | "RETURN" => Some(0x0D),
+            "BACKSPACE" => Some(0x08),
+            s if s.starts_with('F') => s[1..]
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=12).contains(n))
+                .map(|n| 0x6F + n),
+            s if s.starts_with("NUMPAD") => s[6..]
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n <= 9)
+                .map(|n| 0x60 + n),
+            _ => None,
+        }
+    };
+    match vk {
+        Some(code) => ((code << 3) | flags).to_string(),
+        None => String::new(),
+    }
+}
+
+fn build_hotkeys(g: &crate::Game) -> [String; 12] {
+    let kb = &g.mapper.profiles[input::options::KEYBOARD];
+    std::array::from_fn(|i| {
+        let label = input::options::bound(
+            kb,
+            input::Action::Slot {
+                bar: 0,
+                slot: i as u8,
+            },
+        );
+        encode_swtor_key_hash(&label)
+    })
+}
+
+fn build_dialog(g: &crate::Game) -> flash_hud::dialog::DialogState {
+    use flash_hud::dialog::{
+        ConversationStatus, ConversationType, DialogChoice, DialogState, ForceRewardType,
+    };
+    let subtitle_color = match g.menu.subtitle.speaker_name() {
+        "Gold" => "F2CC59",
+        "White" => "FFFFFF",
+        "Cyan" => "7AD8FF",
+        _ => "96E3FF",
+    }
+    .to_string();
+    let subtitle_bg_alpha = f64::from(g.menu.subtitle.background) * 100.0;
+    let Some(t) = g.talk.as_ref() else {
+        return DialogState {
+            subtitle_color,
+            subtitle_bg_alpha,
+            ..DialogState::default()
+        };
+    };
+    let cnv_type = match t.walk.conversation.cnv_type {
+        fmt_swtor::cnv::ConversationType::Standard => ConversationType::Standard,
+        fmt_swtor::cnv::ConversationType::Kotor => ConversationType::Expanded,
+        fmt_swtor::cnv::ConversationType::Comlink => ConversationType::Comlink,
+    };
+    let Some(n) = t.walk.node() else {
+        return DialogState {
+            active: true,
+            cnv_type,
+            player_id: PLAYER_ID,
+            status: ConversationStatus::Finished,
+            subtitle_color,
+            subtitle_bg_alpha,
+            ..DialogState::default()
+        };
+    };
+    let scene = t.scene();
+    let choices: Vec<DialogChoice> = if t.wheel_visible() {
+        t.walk
+            .options_for(&t.class, t.female)
+            .iter()
+            .enumerate()
+            .map(|(i, o)| DialogChoice {
+                node_id: o.id,
+                text: scene.choices.get(i).cloned().unwrap_or_default(),
+                index: (i + 1) as i32,
+                force_reward: match o.force_reward {
+                    fmt_swtor::cnv::ForceReward::None => ForceRewardType::None,
+                    fmt_swtor::cnv::ForceReward::LightSide => ForceRewardType::LightSide,
+                    fmt_swtor::cnv::ForceReward::DarkSide => ForceRewardType::DarkSide,
+                },
+                disabled: false,
+                transaction: o.has_transaction(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let status = if !choices.is_empty() {
+        ConversationStatus::ShowingChoices
+    } else if t.walk.ended() {
+        ConversationStatus::Finished
+    } else {
+        ConversationStatus::PlayingNode
+    };
+    DialogState {
+        active: true,
+        cnv_type,
+        player_id: PLAYER_ID,
+        node_id: n.id,
+        speaker: scene.speaker,
+        subtitle: scene.line,
+        choices,
+        send_immediately: true,
+        // onConversationChoicesStartTimer is the multiplayer group-roll countdown
+        // (it hides the wheel when it reaches 0); solo conversations have no timer.
+        timer_seconds: 0.0,
+        status,
+        subtitle_color,
+        subtitle_bg_color: "000000".to_string(),
+        subtitle_bg_alpha,
+    }
 }
 
 fn build_options(g: &crate::Game) -> flash_hud::OpenHeroOptions {
@@ -185,6 +393,10 @@ fn build_options(g: &crate::Game) -> flash_hud::OpenHeroOptions {
         } else {
             "Classic".to_string()
         },
+        loadouts: input::options::LOADOUTS
+            .iter()
+            .map(|(_, name)| (*name).to_string())
+            .collect(),
         loadout: g.menu.gameplay.loadout_name().to_string(),
         disciplines: all_disciplines(),
         discipline: current_discipline_label(g),
@@ -217,19 +429,29 @@ struct OverlayNode;
 #[derive(Resource, Default)]
 struct GameUiFont(Option<Handle<Font>>);
 
+#[derive(Resource, Default)]
+struct FontLibrarySwf(Option<Vec<u8>>);
+
 pub struct FlashHudPlugin;
 
 impl Plugin for FlashHudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<GameUiFont>()
+            .init_resource::<FontLibrarySwf>()
             .add_systems(Startup, load_game_ui_font)
             .add_systems(PostUpdate, apply_game_ui_font);
-        if std::env::var_os("OPENHERO_FLASH_HUD").is_none() {
+        if std::env::var("OPENHERO_FLASH_HUD")
+            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        {
             return;
         }
         app.init_resource::<Feed>()
             .init_resource::<menubar_ui::MenubarState>()
-            .add_systems(Startup, start)
+            .init_resource::<portraits::PortraitState>()
+            .add_systems(
+                Startup,
+                (start.after(load_game_ui_font), portraits::setup_portraits),
+            )
             .add_systems(
                 PreUpdate,
                 pointer
@@ -238,7 +460,16 @@ impl Plugin for FlashHudPlugin {
             )
             .add_systems(
                 Update,
-                (resize, send, show, menubar_dock, hide_own_combat_panels, step_aside)
+                (
+                    resize,
+                    send,
+                    sync_panels,
+                    portraits::update_portraits,
+                    show,
+                    menubar_dock,
+                    hide_own_combat_panels,
+                    step_aside,
+                )
                     .chain()
                     .in_set(FlashSet),
             );
@@ -250,6 +481,7 @@ impl Plugin for FlashHudPlugin {
 fn load_game_ui_font(
     shared: Option<Res<viewer::SharedInstall>>,
     mut ui_font: ResMut<GameUiFont>,
+    mut font_swf: ResMut<FontLibrarySwf>,
     mut fonts: ResMut<Assets<Font>>,
 ) {
     let owned;
@@ -265,9 +497,10 @@ fn load_game_ui_font(
         owned = opened;
         &owned
     };
-    match flash_hud::load_game_ttf(install, "SWTOREuro", false, false) {
-        Ok(bytes) => {
+    match flash_hud::load_game_ttf_and_swf(install, "SWTOREuro", false, false) {
+        Ok((bytes, swf)) => {
             ui_font.0 = Some(fonts.add(Font::from_bytes(bytes)));
+            font_swf.0 = Some(swf);
             info!("loaded SWTOREuro from swtor_fonts.gfx for UI text");
         }
         Err(error) => warn!("could not extract SWTOREuro for UI text: {error}"),
@@ -299,16 +532,18 @@ fn start(
     mut images: ResMut<Assets<Image>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut game: ResMut<crate::Game>,
+    mut font_swf: ResMut<FontLibrarySwf>,
 ) {
     game.flash_hud = true;
     let size = window_size(&windows);
-    let thread = HudThread::start(
+    let thread = HudThread::start_with_fonts(
         || {
             let root = tor_vfs::Install::find().ok_or("no SWTOR install found")?;
             tor_vfs::Install::open(&root).map_err(|e| e.to_string())
         },
         size.0,
         size.1,
+        font_swf.0.take(),
     );
     let saved_scale = game.menu.hud_scale_value();
     if (saved_scale - 1.0).abs() > 0.001 {
@@ -348,6 +583,24 @@ fn start(
         prefs_open: false,
         dock_open: false,
         last_options: None,
+        last_dialog: flash_hud::dialog::DialogState::default(),
+        last_hotkeys: Default::default(),
+        last_missions: Vec::new(),
+        last_map_info: flash_hud::panels::MapInfo::default(),
+        last_pos: None,
+        last_char_sheet: flash_hud::panels::CharacterSheetInfo::default(),
+        char_sheet_open: false,
+        inventory_open: false,
+        mission_log_open: false,
+        abilities_open: false,
+        map_open: false,
+        layout_editor_open: false,
+        ship_open: false,
+        crew_skills_open: false,
+        inventory_init_sent: false,
+        panel_sync_due: None,
+        panel_sync_follow_up: None,
+        synthetic_mouse_until: None,
     });
 }
 
@@ -373,11 +626,112 @@ fn pointer(
     wheel: Res<bevy::input::mouse::AccumulatedMouseScroll>,
     windows: Query<(&Window, &bevy::window::CursorOptions), With<PrimaryWindow>>,
     profiles: Option<Res<SavedProfiles>>,
+    picker: Option<Res<viewer::chooser::Picker>>,
+    enemy_list: Option<Res<crate::spawner::EnemyList>>,
 ) {
     let opts = build_options(&game);
     if overlay.last_options.as_ref() != Some(&opts) {
         overlay.thread.set_options(opts.clone());
         overlay.last_options = Some(opts);
+    }
+    let dialog = build_dialog(&game);
+    if overlay.last_dialog != dialog {
+        overlay.thread.set_dialog(dialog.clone());
+        overlay.last_dialog = dialog;
+    }
+    let hotkeys = build_hotkeys(&game);
+    for (i, hash) in hotkeys.iter().enumerate() {
+        if overlay.last_hotkeys[i] != *hash {
+            let key_name = format!("Quickslot{}", i + 1);
+            overlay.thread.invoke(
+                &key_name,
+                vec![Value::String(hash.clone()), Value::String(key_name.clone())],
+            );
+            overlay.last_hotkeys[i] = hash.clone();
+        }
+    }
+    if game.talk.is_some() && keys.just_pressed(KeyCode::Space) {
+        overlay.thread.skip_dialog(true);
+    }
+    let free_keys = game.talk.is_none()
+        && !game.creating
+        && !game.flash_prefs_open
+        && !game.menu.open
+        && picker.is_none()
+        && enemy_list.is_none();
+    let kb_profile = &game.mapper.profiles[input::options::KEYBOARD];
+    let action_just_pressed = |action: input::Action| -> bool {
+        kb_profile.binds.iter().any(|(binding, &act)| {
+            if act != action {
+                return false;
+            }
+            let input::Source::Key(ref name) = binding.source else {
+                return false;
+            };
+            keys.get_just_pressed()
+                .any(|k| format!("{k:?}") == *name)
+        })
+    };
+    if free_keys {
+        let schedule_sync = |overlay: &mut Overlay| {
+            overlay.schedule_panel_sync();
+        };
+        if keys.just_pressed(KeyCode::KeyC) {
+            overlay.char_sheet_open = !overlay.char_sheet_open;
+            overlay.thread.invoke(
+                "onChangedCharacterSheetEnabled",
+                vec![Value::Bool(overlay.char_sheet_open)],
+            );
+            if overlay.char_sheet_open {
+                schedule_sync(&mut overlay);
+            }
+        }
+        if action_just_pressed(input::Action::Inventory) || keys.just_pressed(KeyCode::KeyB) {
+            overlay.inventory_open = !overlay.inventory_open;
+            overlay.thread.invoke(
+                "onChangedGuiInventoryEnabled",
+                vec![Value::Bool(overlay.inventory_open)],
+            );
+            if overlay.inventory_open {
+                schedule_sync(&mut overlay);
+            }
+        }
+        if keys.just_pressed(KeyCode::KeyL) {
+            overlay.mission_log_open = !overlay.mission_log_open;
+            overlay.thread.invoke(
+                "onChangedMissionLogEnabled",
+                vec![Value::Bool(overlay.mission_log_open)],
+            );
+            if overlay.mission_log_open {
+                schedule_sync(&mut overlay);
+            }
+        }
+        if action_just_pressed(input::Action::Map) {
+            overlay.map_open = !overlay.map_open;
+            overlay
+                .thread
+                .invoke("showWorldMap", vec![Value::Bool(overlay.map_open)]);
+            if overlay.map_open {
+                schedule_sync(&mut overlay);
+            }
+        }
+        if keys.just_pressed(KeyCode::KeyP) {
+            overlay.abilities_open = !overlay.abilities_open;
+            overlay.thread.invoke(
+                "onChangedAbilityPageEnabled",
+                vec![Value::Bool(overlay.abilities_open)],
+            );
+            if overlay.abilities_open {
+                schedule_sync(&mut overlay);
+            }
+        }
+        if keys.just_pressed(KeyCode::F9) {
+            overlay.layout_editor_open = !overlay.layout_editor_open;
+            overlay.thread.invoke(
+                "asInvokeOnToggleEditMode",
+                vec![Value::Bool(overlay.layout_editor_open)],
+            );
+        }
     }
     if keys.just_pressed(KeyCode::F10) {
         game.flash_prefs_open = !game.flash_prefs_open;
@@ -600,6 +954,107 @@ fn pointer(
                 o.prefs_open = false;
                 game.flash_prefs_open = false;
             }
+            ("cmdToggleLayoutWindow", _) => {
+                o.layout_editor_open = !o.layout_editor_open;
+                o.thread.invoke(
+                    "asInvokeOnToggleEditMode",
+                    vec![Value::Bool(o.layout_editor_open)],
+                );
+            }
+            ("cmdEditWindowClosed", _) => {
+                o.layout_editor_open = false;
+            }
+            ("cmdOpenHeroPanelClosed", _) => {
+                let key = match args.first() {
+                    Some(Value::String(s)) => s.to_ascii_lowercase(),
+                    _ => String::new(),
+                };
+                if key.contains("character") || key.contains("discipline") {
+                    o.char_sheet_open = false;
+                } else if key.contains("inventory") {
+                    o.inventory_open = false;
+                } else if key.contains("abilit") {
+                    o.abilities_open = false;
+                } else if key.contains("log") || key.contains("mission") {
+                    o.mission_log_open = false;
+                } else if key.contains("ship") {
+                    o.ship_open = false;
+                } else if key.contains("crew") {
+                    o.crew_skills_open = false;
+                }
+            }
+            ("cmdOnWorldMapOpened", _) => {
+                o.map_open = true;
+            }
+            ("cmdOnWorldMapClosed", _) => {
+                o.map_open = false;
+            }
+            ("cmdSetCrewSkillsWindowEnabled", _) => {
+                if let Some(Value::Bool(b)) = args.first() {
+                    o.crew_skills_open = *b;
+                }
+            }
+            ("cmdToggleCharacterSheetWindow" | "cmdToggleDisciplinesWindow", _) => {
+                o.char_sheet_open = !o.char_sheet_open;
+                o.thread.invoke(
+                    "onChangedCharacterSheetEnabled",
+                    vec![Value::Bool(o.char_sheet_open)],
+                );
+                if o.char_sheet_open {
+                    o.schedule_panel_sync();
+                }
+            }
+            ("cmdToggleAbilitiesWindow", _) => {
+                o.abilities_open = !o.abilities_open;
+                o.thread.invoke(
+                    "onChangedAbilityPageEnabled",
+                    vec![Value::Bool(o.abilities_open)],
+                );
+                if o.abilities_open {
+                    o.schedule_panel_sync();
+                }
+            }
+            ("cmdInventoryWindowOpened", _) => {
+                o.inventory_open = true;
+                o.schedule_panel_sync();
+            }
+            ("cmdInventoryWindowClosed", _) => o.inventory_open = false,
+            ("cmdToggleShipSheet", _) => {
+                o.ship_open = !o.ship_open;
+                o.thread
+                    .invoke("onChangedShipSheetEnabled", vec![Value::Bool(o.ship_open)]);
+            }
+            ("cmdToggleCrewSkillsWindow", _) => {
+                o.crew_skills_open = !o.crew_skills_open;
+                o.thread.invoke(
+                    "onChangedGuiCrewSkillsEnabled",
+                    vec![Value::Bool(o.crew_skills_open)],
+                );
+            }
+            ("cmdConversationChoiceRequest" | "cmdCommitConversationRequest", _) => {
+                let choice_idx = args.get(1).and_then(|v| match v {
+                    Value::Number(n) => Some(*n as usize),
+                    _ => None,
+                });
+                if let (Some(t), Some(idx)) = (game.talk.as_mut(), choice_idx)
+                    && idx >= 1
+                    && t.walk.pick_for(&t.class, t.female, idx - 1)
+                {
+                    t.walk.skip_silent_routing(&t.class, t.female);
+                    t.selected = 0;
+                    t.stop_voice = true;
+                }
+            }
+            ("cmdConversationSkip", _) => {
+                if let Some(t) = game.talk.as_mut()
+                    && !t.wheel_visible()
+                {
+                    t.stop_voice = true;
+                    if t.walk.pick_for(&t.class, t.female, 0) {
+                        t.walk.skip_silent_routing(&t.class, t.female);
+                    }
+                }
+            }
             ("cmdOpenHeroMenubarSelect", _) => {
                 let id = match args.first() {
                     Some(Value::String(s)) => s.as_str(),
@@ -618,6 +1073,83 @@ fn pointer(
                     "openhero_test_area" => {
                         commands.insert_resource(crate::TestAreaRequest);
                     }
+                    "character_sheet" | "disciplines" => {
+                        o.char_sheet_open = !o.char_sheet_open;
+                        o.thread.invoke(
+                            "onChangedCharacterSheetEnabled",
+                            vec![Value::Bool(o.char_sheet_open)],
+                        );
+                        if o.char_sheet_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "inventory" => {
+                        o.inventory_open = !o.inventory_open;
+                        o.thread.invoke(
+                            "onChangedGuiInventoryEnabled",
+                            vec![Value::Bool(o.inventory_open)],
+                        );
+                        if o.inventory_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "abilities" => {
+                        o.abilities_open = !o.abilities_open;
+                        o.thread.invoke(
+                            "onChangedAbilityPageEnabled",
+                            vec![Value::Bool(o.abilities_open)],
+                        );
+                        if o.abilities_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "mission_log" => {
+                        o.mission_log_open = !o.mission_log_open;
+                        o.thread.invoke(
+                            "onChangedMissionLogEnabled",
+                            vec![Value::Bool(o.mission_log_open)],
+                        );
+                        if o.mission_log_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "world_map" => {
+                        o.map_open = !o.map_open;
+                        o.thread
+                            .invoke("showWorldMap", vec![Value::Bool(o.map_open)]);
+                        if o.map_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "interface_editor" => {
+                        o.layout_editor_open = !o.layout_editor_open;
+                        o.thread.invoke(
+                            "asInvokeOnToggleEditMode",
+                            vec![Value::Bool(o.layout_editor_open)],
+                        );
+                    }
+                    "preferences" => {
+                        o.prefs_open = !o.prefs_open;
+                        game.flash_prefs_open = o.prefs_open;
+                        o.thread.invoke(
+                            "onChangedPreferencesWindowEnabled",
+                            vec![Value::Bool(o.prefs_open)],
+                        );
+                    }
+                    "ship" => {
+                        o.ship_open = !o.ship_open;
+                        o.thread.invoke(
+                            "onChangedShipSheetEnabled",
+                            vec![Value::Bool(o.ship_open)],
+                        );
+                    }
+                    "crew_skills" => {
+                        o.crew_skills_open = !o.crew_skills_open;
+                        o.thread.invoke(
+                            "onChangedGuiCrewSkillsEnabled",
+                            vec![Value::Bool(o.crew_skills_open)],
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -632,6 +1164,9 @@ fn pointer(
             }
             _ => debug!("SWTOR HUD sent {name} {args:?}, which nothing answers yet"),
         }
+    }
+    if o.synthetic_mouse_until.is_some_and(|t| std::time::Instant::now() < t) {
+        return;
     }
     let Ok((window, cursor)) = windows.single() else {
         return;
@@ -775,12 +1310,23 @@ fn send(
     let before = overlay.sent.clone();
     let thread = &overlay.thread;
     if let Some(player) = &feed.player {
+        let style_changed = before
+            .player
+            .as_ref()
+            .is_none_or(|old| (old.resource_style - player.resource_style).abs() > 0.01);
         if before.player.is_none() {
             thread.invoke("setPlayerId", vec![Value::Number(PLAYER_ID)]);
-            thread.invoke("onChangedPlayerEnergyStyle", vec![Value::Number(2.0)]);
+        }
+        if style_changed {
+            let style = if player.resource_style > 0.0 {
+                player.resource_style
+            } else {
+                2.0
+            };
+            thread.invoke("onChangedPlayerEnergyStyle", vec![Value::Number(style)]);
             thread.invoke(
                 "setCharacterResourceStyle",
-                vec![Value::Number(PLAYER_ID), Value::Number(2.0)],
+                vec![Value::Number(PLAYER_ID), Value::Number(style)],
             );
         }
         send_unit(
@@ -869,6 +1415,346 @@ fn send(
     overlay.sent = feed.clone();
 }
 
+/// Sync Mission Tracker / Log, World Map / Minimap, Character Sheet tooltips,
+/// and Inventory capacity from live OpenHero state into `HudThread`.
+fn sync_panels(
+    overlay: Option<ResMut<Overlay>>,
+    feed: Res<Feed>,
+    game: Res<crate::Game>,
+    walk: Res<crate::Walk>,
+    area: Option<Res<viewer::AreaPlay>>,
+    quest_index: Option<Res<crate::QuestIndex>>,
+) {
+    let Some(mut overlay) = overlay else { return };
+    if !overlay.shown {
+        return;
+    }
+
+    // 1. Inventory capacity (once after HUD is ready).
+    if !overlay.inventory_init_sent {
+        overlay
+            .thread
+            .invoke("setInventoryCapacity", vec![Value::Number(80.0)]);
+        overlay.inventory_init_sent = true;
+    }
+
+    // 2. Mission Tracker & Mission Log from real `g.world.quests` + `QuestIndex`.
+    let mut missions = Vec::new();
+    for (qid, progress) in game.world.quests.iter() {
+        let sim::quests::Progress::At(step_num) = progress else {
+            continue;
+        };
+        let meta = quest_index
+            .as_deref()
+            .and_then(|qi| qi.missions.as_ref())
+            .and_then(|ms| ms.get(qid));
+        let (title, category, level, is_class_quest, is_repeatable, tasks) = match meta {
+            Some(m) => {
+                let tasks = m
+                    .tasks_at(step_num)
+                    .iter()
+                    .map(|t| {
+                        let cur = game.world.quests.task_count(qid, t.key);
+                        let done = t.count > 0 && cur >= t.count;
+                        let base = t
+                            .text
+                            .clone()
+                            .unwrap_or_else(|| format!("Objective {}", t.number));
+                        let label = if t.count > 1 {
+                            format!("{base}: {cur}/{}", t.count)
+                        } else {
+                            base
+                        };
+                        (label, done)
+                    })
+                    .collect();
+                (
+                    m.label().to_string(),
+                    if m.class_quest {
+                        "Class".to_string()
+                    } else {
+                        area.as_deref()
+                            .map(|a| a.area.name.clone())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| "Mission".to_string())
+                    },
+                    m.level.unwrap_or(1).max(1) as u32,
+                    m.class_quest,
+                    m.repeatable,
+                    tasks,
+                )
+            }
+            None => (
+                format!("Quest {qid:016x}"),
+                "Mission".to_string(),
+                1,
+                false,
+                false,
+                vec![(format!("Step {step_num}"), false)],
+            ),
+        };
+        missions.push(flash_hud::panels::MissionEntry {
+            id: (qid as u32).max(1),
+            title,
+            category,
+            level,
+            is_tracked: true,
+            is_repeatable,
+            is_class_quest,
+            journal_entry: String::new(),
+            tasks,
+        });
+    }
+    if overlay.last_missions != missions {
+        overlay.thread.set_missions(PLAYER_ID, missions.clone());
+        overlay.last_missions = missions;
+    }
+
+    // 3. World Map & Minimap: area metadata, player coordinates, and radar bitmap.
+    let map_info = match area.as_deref() {
+        Some(a) => flash_hud::panels::MapInfo {
+            area_name: a.area.name.clone(),
+            area_id: a.id.clone(),
+            map_name: a.area.name.clone(),
+        },
+        None => flash_hud::panels::MapInfo {
+            area_name: "Practice Arena".to_string(),
+            area_id: "0".to_string(),
+            map_name: "Practice Arena".to_string(),
+        },
+    };
+    let area_changed = overlay.last_map_info != map_info;
+    if area_changed {
+        let zone_name = map_info.area_name.clone();
+        let area_id = map_info.area_id.clone();
+        overlay.thread.set_map_info(map_info.clone());
+        overlay.last_map_info = map_info;
+        overlay.thread.invoke(
+            "setZoneName",
+            vec![Value::String(zone_name), Value::Bool(false)],
+        );
+        overlay.thread.invoke(
+            "setCurrentMapID",
+            vec![Value::String(area_id.clone())],
+        );
+        overlay.thread.invoke("setLocalMapID", vec![Value::String(area_id)]);
+    }
+
+    let player_feet = walk
+        .feet(&game.world)
+        .unwrap_or_else(|| {
+            game.world
+                .unit(viewer::PLAYER)
+                .map_or(Vec3::ZERO, |u| viewer::to_bevy(u.position))
+        });
+    let pos = (player_feet.x.round() as i32, (-player_feet.z).round() as i32);
+    let pos_y = player_feet.y.round() as i32;
+    if area_changed || overlay.last_pos != Some(pos) {
+        overlay.last_pos = Some(pos);
+        overlay.thread.invoke_function(
+            "setPlayerPosition",
+            vec![
+                Value::Number(f64::from(pos.0)),
+                Value::Number(f64::from(pos_y)),
+                Value::Number(f64::from(pos.1)),
+            ],
+        );
+        let minimap = render_minimap(&game, &walk, player_feet);
+        overlay
+            .thread
+            .set_dynamic_image("img://rtt_smallmap", minimap.clone());
+        overlay
+            .thread
+            .set_dynamic_image("img://rtt_worldmap", minimap);
+    }
+
+    // 4. Character Sheet summary tooltips from live sim stats.
+    if let Some(me) = game.world.unit(viewer::PLAYER) {
+        let discipline = game.menu.gameplay.discipline_label();
+        let loadout = game.menu.gameplay.loadout_name();
+        let level = feed.player.as_ref().map_or(1, |p| p.level.max(1));
+        let char_sheet = flash_hud::panels::CharacterSheetInfo {
+            level_tooltip: format!("Level {level} {loadout} ({discipline})"),
+            damage_tooltip: format!("Discipline: {discipline}"),
+            survivability_tooltip: format!("Health: {} / {}", me.hp, me.max_hp),
+            support_tooltip: format!(
+                "Resource: {} / {}",
+                me.resource.current / 100,
+                me.resource.max / 100
+            ),
+            item_rating_tooltip: format!("Class: {loadout}"),
+        };
+        if overlay.last_char_sheet != char_sheet {
+            overlay.thread.set_char_sheet(char_sheet.clone());
+            overlay.last_char_sheet = char_sheet;
+        }
+
+        // 5. Delayed panel-data replay after a lazy panel SWF loads and
+        //    registers its invoke listeners (two pulses so nested child panels
+        //    such as CharacterSheet -> Inventory also receive data).
+        let now = std::time::Instant::now();
+        let mut due = false;
+        if overlay.panel_sync_due.is_some_and(|t| now >= t) {
+            overlay.panel_sync_due = None;
+            due = true;
+        }
+        if overlay.panel_sync_follow_up.is_some_and(|t| now >= t) {
+            overlay.panel_sync_follow_up = None;
+            due = true;
+        }
+        if due {
+            overlay.thread.invoke(
+                "setZoneName",
+                vec![
+                    Value::String(overlay.last_map_info.area_name.clone()),
+                    Value::Bool(false),
+                ],
+            );
+            overlay.thread.invoke(
+                "setCurrentMapID",
+                vec![Value::String(overlay.last_map_info.area_id.clone())],
+            );
+            overlay.thread.invoke(
+                "setLocalMapID",
+                vec![Value::String(overlay.last_map_info.area_id.clone())],
+            );
+            overlay.thread.invoke_function(
+                "setPlayerPosition",
+                vec![
+                    Value::Number(f64::from(pos.0)),
+                    Value::Number(f64::from(pos_y)),
+                    Value::Number(f64::from(pos.1)),
+                ],
+            );
+            overlay
+                .thread
+                .invoke("setInventoryCapacity", vec![Value::Number(80.0)]);
+            overlay
+                .thread
+                .invoke("setInventoryMaxCapacity", vec![Value::Number(80.0)]);
+            overlay.thread.invoke(
+                "setQuestCapacity",
+                vec![Value::Number(overlay.last_missions.len() as f64)],
+            );
+            overlay
+                .thread
+                .invoke("setQuestMaxCapacity", vec![Value::Number(25.0)]);
+            overlay.thread.invoke(
+                "onChangedPlayerSurvivabilityStat",
+                vec![Value::String("Health".into()), Value::Number(me.max_hp as f64)],
+            );
+            overlay.thread.invoke_function(
+                "setAbilityTabNames",
+                vec![
+                    Value::Number(1.0),
+                    Value::String(loadout.to_string()),
+                    Value::Number(0.0),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ],
+            );
+            let mut ability_args = Vec::with_capacity(feed.bar.len() * 14);
+            for (idx, slot) in feed.bar.iter().enumerate() {
+                ability_args.push(Value::Number(idx as f64));
+                ability_args.push(Value::Number(SLOT_ABILITY));
+                ability_args.push(Value::Number(f64::from(slot.id)));
+                ability_args.push(Value::Number(if slot.in_range { 0.0 } else { 1.0 }));
+                ability_args.push(Value::Bool(false));
+                ability_args.push(Value::Number(f64::from(slot.id)));
+                ability_args.push(Value::Number(0.0));
+                ability_args.push(Value::Number(0.0));
+                ability_args.push(Value::Number(0.0));
+                ability_args.push(Value::Number(0.0));
+                ability_args.push(Value::Number(1.0));
+                ability_args.push(Value::Bool(false));
+                ability_args.push(Value::Bool(false));
+                ability_args.push(Value::Number(PLAYER_ID));
+            }
+            if !ability_args.is_empty() {
+                overlay
+                    .thread
+                    .invoke_function("onChangedPlayerAbilities", ability_args);
+            }
+            overlay.thread.replay_missions(PLAYER_ID);
+        }
+    }
+}
+
+/// Render a clean 160x160 top-down radar bitmap centered on the player,
+/// marking nearby NPCs (gold), hostile units (red), and the player (cyan).
+fn render_minimap(
+    game: &crate::Game,
+    walk: &crate::Walk,
+    player_feet: Vec3,
+) -> flash_hud::game::Image {
+    const SIZE: u32 = 160;
+    const HALF: f32 = (SIZE as f32) * 0.5;
+    const RANGE_M: f32 = 45.0;
+    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = x as f32 - HALF;
+            let dy = y as f32 - HALF;
+            let r2 = dx * dx + dy * dy;
+            let idx = ((y * SIZE + x) * 4) as usize;
+            let grid = (x % 20 == 0 || y % 20 == 0) && r2 < HALF * HALF;
+            if grid {
+                rgba[idx] = 22;
+                rgba[idx + 1] = 44;
+                rgba[idx + 2] = 68;
+                rgba[idx + 3] = 220;
+            } else {
+                rgba[idx] = 10;
+                rgba[idx + 1] = 22;
+                rgba[idx + 2] = 36;
+                rgba[idx + 3] = 220;
+            }
+        }
+    }
+    let mut dot = |wx: f32, wz: f32, radius: i32, color: [u8; 4]| {
+        let px = HALF + ((wx - player_feet.x) / RANGE_M) * HALF;
+        let py = HALF + ((wz - player_feet.z) / RANGE_M) * HALF;
+        let cx = px.round() as i32;
+        let cy = py.round() as i32;
+        for oy in -radius..=radius {
+            for ox in -radius..=radius {
+                if ox * ox + oy * oy > radius * radius {
+                    continue;
+                }
+                let x = cx + ox;
+                let y = cy + oy;
+                if x >= 0 && x < SIZE as i32 && y >= 0 && y < SIZE as i32 {
+                    let idx = ((y as u32 * SIZE + x as u32) * 4) as usize;
+                    rgba[idx..idx + 4].copy_from_slice(&color);
+                }
+            }
+        }
+    };
+    for npc in &game.npcs {
+        let p = viewer::to_bevy(npc.position);
+        dot(p.x, p.z, 3, [242, 204, 89, 255]);
+    }
+    for (id, _) in &game.foe_names {
+        if let Some(u) = game.world.unit(*id)
+            && u.alive()
+        {
+            let p = walk
+                .foes
+                .get(id)
+                .map(|f| viewer::area_to_bevy(f.motion.feet))
+                .unwrap_or_else(|| viewer::to_bevy(u.position));
+            dot(p.x, p.z, 3, [235, 72, 72, 255]);
+        }
+    }
+    dot(player_feet.x, player_feet.z, 4, [110, 225, 255, 255]);
+    flash_hud::game::Image {
+        width: SIZE,
+        height: SIZE,
+        rgba,
+    }
+}
+
 /// Fill the main bar: empty every slot, then send each ability with the
 /// fields `IconButtonIdAbility.update` takes, in its order. The HUD asks for
 /// the icon and the name by the slot's id, so those go first.
@@ -877,21 +1763,14 @@ fn send_bar(thread: &HudThread, bar: &[Slot]) {
     // Slot 0, or no type, empties every slot of every bar.
     thread.invoke("onChangedQuickSlot", vec![n(0.0), Value::Null]);
     for (i, slot) in bar.iter().enumerate() {
-        thread.set_ability(
-            slot.id,
-            flash_hud::game::Ability {
-                icon: slot.icon.clone(),
-                name: slot.name.clone(),
-                gcd: slot.gcd,
-            },
-        );
+        thread.set_ability(slot.id, slot.ability.clone());
         thread.invoke(
             "onChangedQuickSlot",
             vec![
                 n(i as f64 + 1.0),
                 n(SLOT_ABILITY),
                 n(f64::from(slot.id)), // abilityID
-                n(0.0),                // rangeEnum: in range
+                n(if slot.in_range { 0.0 } else { 1.0 }), // rangeEnum: 0 in range, 1 out of range
                 Value::Bool(false),    // isInUse
                 n(f64::from(slot.id)), // timerID: the ability's own
                 n(0.0),                // timerChargeID
@@ -978,8 +1857,8 @@ fn show(
         warn!("SWTOR HUD did not start: {error}");
         overlay.reported = true;
     }
-    // The HUD's cost, once a minute, so a slow HUD shows in the log.
-    if overlay.shown && overlay.logged.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+    // The HUD's cost, every 15 seconds, so a slow HUD shows in the log.
+    if overlay.shown && overlay.logged.is_none_or(|t| t.elapsed().as_secs() >= 15) {
         info!(
             "SWTOR HUD costs {:.1} ms a step and {:.1} ms a drawn frame, on its own thread",
             status.tick_ms, status.render_ms
@@ -994,8 +1873,10 @@ fn show(
         .get(&handle)
         .is_some_and(|i| i.width() == frame.width && i.height() == frame.height);
     if fits {
-        if let Some(mut image) = images.get_mut(&handle) {
-            image.data = Some(frame.rgba);
+        if let Some(mut image) = images.get_mut(&handle)
+            && let Some(old) = image.data.replace(frame.rgba)
+        {
+            overlay.thread.recycle_buffer(old);
         }
     } else {
         let mut image = blank(frame.width, frame.height);

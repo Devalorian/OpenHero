@@ -83,6 +83,7 @@ const LAZY_PROTO_DECLS: StaticDeclarations = declare_static_properties! {
     // NOTE: `tabEnabled` is not a built-in property of TextField.
     "tabIndex" => property(tf_getter!(tab_index), tf_setter!(set_tab_index));
     "autoSize" => property(tf_getter!(auto_size), tf_setter!(set_auto_size));
+    "verticalAutoSize" => property(tf_getter!(auto_size), tf_setter!(set_vertical_auto_size));
     "text" => property(tf_getter!(text), tf_setter!(set_text));
     "type" => property(tf_getter!(get_type), tf_setter!(set_type));
     "htmlText" => property(tf_getter!(html_text), tf_setter!(set_html_text));
@@ -644,6 +645,29 @@ pub fn auto_size<'gc>(
     };
 
     Ok(autosize.into())
+}
+
+pub fn set_vertical_auto_size<'gc>(
+    this: EditText<'gc>,
+    activation: &mut Activation<'_, 'gc>,
+    value: Value<'gc>,
+) -> Result<(), Error<'gc>> {
+    let mode = value.coerce_to_string(activation)?;
+    if mode.eq_ignore_case(WStr::from_units(b"top"))
+        || mode.eq_ignore_case(WStr::from_units(b"center"))
+        || mode.eq_ignore_case(WStr::from_units(b"bottom"))
+    {
+        // Scaleform's verticalAutoSize expands height while preserving the
+        // authored width. Only enable autosize when horizontal autoSize is
+        // None so we do not override Left/Right alignment on wheel labels.
+        if this.autosize() == AutoSizeMode::None {
+            if !this.is_word_wrap() {
+                this.set_word_wrap(true, activation.context);
+            }
+            this.set_autosize(AutoSizeMode::Left, activation.context);
+        }
+    }
+    Ok(())
 }
 
 pub fn set_auto_size<'gc>(

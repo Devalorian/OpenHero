@@ -844,6 +844,10 @@ impl<'gc> MovieClip<'gc> {
                     break;
                 }
             }
+            context
+                .library
+                .library_for_movie_mut(self.movie())
+                .clear_imports();
             self.finish_importing();
             return Ok(true);
         }

@@ -630,9 +630,11 @@ impl Player {
         self.update_net_connections();
         self.update_workers();
         self.update_timers(dt);
-        self.update(|context| {
-            StreamManager::tick(context, dt);
-        });
+        if self.mutate_with_update_context(|context| context.stream_manager.has_active_streams()) {
+            self.update(|context| {
+                StreamManager::tick(context, dt);
+            });
+        }
         self.audio.tick();
     }
 
@@ -1527,7 +1529,17 @@ impl Player {
                 && changed_mouse_buttons.is_empty()
                 && context.mouse_data.hovered.is_some();
 
-            let new_over_object = if mouse_in_stage {
+            let hovered_stale = context.mouse_data.hovered.is_some_and(|h| {
+                (!h.as_displayobject().movie().is_action_script_3()
+                    && h.as_displayobject().avm1_removed())
+                    || !h.as_displayobject().visible()
+            });
+            let need_pick = mouse_in_stage
+                && (is_mouse_moved
+                    || !changed_mouse_buttons.is_empty()
+                    || mouse_cursor_needs_check
+                    || hovered_stale);
+            let new_over_object = if need_pick {
                 run_mouse_pick(context, true)
             } else {
                 None

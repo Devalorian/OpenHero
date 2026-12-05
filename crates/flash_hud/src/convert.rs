@@ -223,7 +223,9 @@ fn lossless2(character: u16, picture: &Picture) -> Result<Vec<u8>, String> {
             (u16::from(px[2]) * a / 255) as u8,
         ]);
     }
-    let packed = miniz_oxide::deflate::compress_to_vec_zlib(&argb, 6);
+    // Store uncompressed zlib blocks: Ruffle inflates them immediately on load,
+    // so skipping deflate level 6 saves startup CPU without changing the tag.
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(&argb, 0);
     let mut data = Vec::with_capacity(packed.len() + 7);
     data.extend_from_slice(&character.to_le_bytes());
     data.push(5);

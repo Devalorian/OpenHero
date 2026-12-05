@@ -90,10 +90,13 @@ pub fn call<'gc>(
         .map(|arg| ExternalValue::from_avm1(activation, arg.to_owned()))
         .collect::<Result<Vec<ExternalValue>, Error<'gc>>>()?;
 
-    Ok(
-        ExternalInterface::call_method(activation.context, &name.to_utf8_lossy(), &external_args)
-            .into_avm1(activation),
-    )
+    let result =
+        ExternalInterface::call_method(activation.context, &name.to_utf8_lossy(), &external_args);
+    if crate::loader::SCALEFORM_LOAD_ORDER.load(std::sync::atomic::Ordering::Relaxed) {
+        Ok(result.into_avm1_direct(activation))
+    } else {
+        Ok(result.into_avm1(activation))
+    }
 }
 
 pub fn init_js<'gc>(
