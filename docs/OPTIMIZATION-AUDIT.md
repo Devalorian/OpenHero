@@ -3,11 +3,11 @@ schema_version: 1
 document_type: optimization_audit
 repository: /run/media/system/HD2/working files/OpenHero
 branch: main
-commit: a081693824a84524294dcff57d3929b53d392a3b
-commit_date: "2026-12-05T09:08:36-05:00"
+commit: 75e3d07 (main; base audit a0816938 + combat VFX merge 4d55841..9719b92)
+commit_date: "2026-12-05T10:15:00-05:00"
 audit_date: "2026-12-05"
 total_crates_audited: 22
-total_source_lines: 156819
+total_source_lines: 163795
 build_constraints:
   - "Build viewer inside kjk-dev distrobox with scripts/viewer-quick.sh (CARGO_TARGET_DIR=target-box)."
   - "Never cold-build Bevy or external crates; seed new worktrees with cp -a ../OpenHero/target-box/release target-box/."
@@ -29,11 +29,11 @@ This document records a complete, crate-by-crate performance and architecture au
 
 | Crate | Lines | Files | Verdict | Rewrite IDs | Targeted Opt IDs |
 | :--- | ---: | ---: | :--- | :--- | :--- |
-| `crates/swtor_world` | 38,316 | 63 | `rewrite` (4 modules) + `targeted` | `RW-01`, `RW-04`, `RW-05`, `RW-06` | `OPT-04`, `OPT-10`..`OPT-21` |
-| `crates/fmt_swtor` | 27,939 | 51 | `rewrite` (3 modules) + `targeted` | `RW-01`, `RW-05`, `RW-06` | `OPT-22`..`OPT-27` |
-| `crates/openhero` | 15,245 | 8 | `rewrite` (`main.rs` split/streaming) + `targeted` | `RW-03`, `RW-08` | `OPT-01`, `OPT-02`, `OPT-03`, `OPT-06`..`OPT-08` |
-| `crates/cli` | 12,987 | 24 | `targeted` (offline tooling) | — | `OPT-37` |
-| `crates/viewer_bodies` | 10,399 | 4 | `rewrite` (`fx.rs` + posing/joints) + `targeted` | `RW-02`, `RW-07` | `OPT-31` |
+| `crates/swtor_world` | 40,360 | 63 | `rewrite` (5 modules) + `targeted` | `RW-01`, `RW-04`, `RW-05`, `RW-06` | `OPT-04`, `OPT-10`..`OPT-21`, `OPT-47` |
+| `crates/fmt_swtor` | 29,885 | 51 | `rewrite` (4 modules) + `targeted` | `RW-01`, `RW-05`, `RW-06` | `OPT-22`..`OPT-27`, `OPT-46` |
+| `crates/openhero` | 15,722 | 8 | `rewrite` (`main.rs` split/streaming) + `targeted` | `RW-03`, `RW-08` | `OPT-01`, `OPT-02`, `OPT-03`, `OPT-06`..`OPT-08`, `OPT-39`, `OPT-40`, `OPT-45` |
+| `crates/cli` | 13,907 | 26 | `targeted` (offline tooling) | — | `OPT-37` |
+| `crates/viewer_bodies` | 13,200 | 6 | `rewrite` (`fx.rs` + posing/joints) + `targeted` | `RW-02`, `RW-07` | `OPT-31`, `OPT-39`, `OPT-41`..`OPT-44` |
 | `crates/viewer` | 8,745 | 38 | `rewrite` (DDS/material pipeline) + `targeted` | `RW-01`, `RW-07` | `OPT-28`, `OPT-29`, `OPT-30` |
 | `crates/looktool` | 5,912 | 19 | `targeted` (standalone tool) | — | `OPT-36` |
 | `crates/flash_hud` | 5,760 | 11 | `rewrite` (render transport) + `targeted` | `RW-03` | `OPT-09` |
@@ -162,21 +162,24 @@ id: RW-02
 tier: rewrite_from_scratch
 categories: [gpu, cpu_frame, memory, compile_time]
 severity: critical
-crates: [viewer_bodies]
+crates: [viewer_bodies, openhero]
 files:
   - path: crates/viewer_bodies/src/fx.rs
-    lines: [177-404, 668-700, 1000-1056, 1333-1359, 1499, 1673-2056, 2960-3069, 3571-3629, 3871-4067, 4149-4173, 4214-4312, 4338-4444]
-    symbols: [FxTextureCache, FxBillboard, find_attach, has_unfired_stop_or_timeout, step_fx_instances, spawn_emitter_node, build_lightning_mesh, step_fx, FxBeam, FxTrail]
+    lines: [234-446, 1255, 2022-2034, 2367-2777, 3950-4150, 4899-5031, 5305-5434, 5851-5865, 5995-6087, 6123-6363, 6430-6512]
+    symbols: [FxTextureCache, find_attach, ActiveMover, step_fx_instances, spawn_emitter_node, build_lightning_mesh, spawn_lightning_node, step_fx, FxBeam, FxTrail]
+  - path: crates/openhero/src/main.rs
+    lines: [2131-2132]
+    symbols: [ability_clips_and_fx]
 ```
 
-**Root causes:**
-1. Every billboard particle spawns a separate Bevy `Entity`, clones heap-allocated `Curve<f32>` / `Curve<[f32; 4]>` / `Option<Curve<[f32; 3]>>`, and calls `materials.add(...)` or `soft_materials.add(...)` to allocate a unique material per particle (`2960-3069`, `3879-3962`, `4214-4312`).
-2. Every frame, `step_fx` (`3871-4067`) updates each particle's `Transform` on CPU and calls `materials.get_mut` / `soft_materials.get_mut` (`4055-4066`), forcing per-particle PBR uniform buffer re-uploads and 1 draw call per particle.
-3. `FxTrail` (`4338-4444`) allocates 5 fresh `Vec`s and replaces the entire `Mesh` asset every frame; `FxBeam` (`4149-4173`, `3571-3629`) rebuilds and replaces its entire `Mesh` every 45 ms.
-4. `FxTextureCache` (`177-404`) reads `.tor` archives, CPU-decodes `.dds` to mip-0 RGBA8 with permanent CPU copies, runs per-pixel CPU hue-ramp/vignette/mask loops, and parses `.gr2` + generates MikkTSpace tangents synchronously inside `PostUpdate`.
-5. `step_fx_instances` (`1673-2056`) allocates a fresh `HashSet<String>` every frame per active `FxInstance` and formats heap strings (`"grp:{i}"`, `"emt:{i}"`, `"mod:{i}"`) inside an up-to-8-pass loop. Note existing key-mismatch bugs in `has_unfired_stop_or_timeout` (`1333-1359`: `"em:{i}"` vs `"emt:{i}"`, `"proj:{i}"` vs `"prj:{i}"`, `"ln:{i}"` vs `"zap:{i}"`).
-6. `find_attach` (`1000-1056`) linearly scans all `bodies`, allocates `Vec<&str>`, and linearly scans skeleton bones with `eq_ignore_ascii_case` every frame per mover (`1499`).
-7. Living inside `viewer_bodies` (4,445 of 10,399 lines) slows incremental compiles for both FX and character work.
+**Root causes (updated for `4d55841..9719b92`, `fx.rs` now 6,514 lines):**
+1. Every billboard particle spawns a separate Bevy `Entity`, clones 4+ heap-allocated `Curve` `Vec`s (`size`, `x_scale`, `y_scale`, `color`, plus `animated_tint`, `motion`, `alpha_test_ref`), and calls `materials.add(...)` or `soft_materials.add(...)` to allocate a unique material per particle (`3950-4150`, `6191-6363`). The combat VFX merge tripled the per-ability FX cap from 8 to 24 (`openhero/src/main.rs:2131-2132`), added `min_particles_per_meter` distance infill with max burst raised from 8 to 12 at 0.02–0.05 s intervals (`6123-6153`), and broadened `needs_soft_ext` (`4027-4031`, `6248-6251`) to include `blur_factor`, `normal_curvature`, `reflect`, and `gpu_mask_tex` — pushing far more particles onto `SoftParticleMaterial`.
+2. Every frame, `step_fx` (`5851-5865`) updates each particle's `Transform` on CPU and calls `materials.get_mut` / `soft_materials.get_mut`, forcing per-particle PBR uniform buffer re-uploads and 1 draw call per particle.
+3. `FxTrail` (`6430-6512`) allocates 5 fresh `Vec`s and replaces the entire `Mesh` asset every frame even when no sample was added or expired. `FxBeam` (`6025-6087`) with `eval_random_width_per_frame` clamps rebuilds to 30 Hz (`0.033 s`), reallocating 5 `Vec`s + `pts.clone()` (`4981`) and replacing the entire `Mesh`. Chained lightning (`5305-5434`) mutates the same shared material up to 4× per frame (`5995`), and `beam.linked_light` enqueues a world-locking `commands.queue` closure on every rebuild (`6046-6055`) just to set `Transform.translation`.
+4. `FxTextureCache` (`234-446`) reads `.tor` archives, CPU-decodes `.dds` to mip-0 RGBA8 with permanent CPU copies, runs per-pixel CPU hue-ramp/vignette/mask loops, and parses `.gr2` + generates MikkTSpace tangents synchronously inside `PostUpdate` on first cast.
+5. `step_fx_instances` (`2367-2777`) allocates a fresh `HashSet<String>` (`group_names`) every frame per active `FxInstance` even when `inst.events` is empty, and formats heap strings (`"grp:{i}"`, `"stop_grp:{i}"`, `"dum:{i}"`, `"mod:{i}"`, `"emt:{i}"`, etc.) across all 12 node lists to query `inst.fired: HashSet<String>` (plus 2 `to_ascii_lowercase()` allocations per model at `2459-2465`).
+6. `ActiveMover` (`2022-2034`) calls `find_attach` (`1255`) every frame per moving projectile, linearly scanning all `bodies`, allocating `Vec<&str>`, and linearly scanning skeleton bones with `eq_ignore_ascii_case`.
+7. Living inside `viewer_bodies` (6,514 of ~13,200 lines) slows incremental compiles for both FX and character work.
 
 **Target architecture:**
 1. Split into a dedicated `crates/viewer_fx` plugin crate (and add its incremental config line to `scripts/viewer-quick.sh`).
@@ -311,7 +314,7 @@ subsumes: [OPT-19]
 
 ---
 
-### `RW-06` — Streaming XML Pull-Parser and Shared `AppearanceCache`
+### `RW-06` — Streaming XML Pull-Parser, Shared `AppearanceCache`, and Cached FX Resolution
 
 ```yaml
 id: RW-06
@@ -323,6 +326,9 @@ files:
   - path: crates/fmt_swtor/src/mat.rs
     lines: [46-280]
     symbols: [read_xml, Element, decode_entities]
+  - path: crates/fmt_swtor/src/fxspec.rs
+    lines: [17-32, 185-195, 437-463, 1034-1901]
+    symbols: [decode_utf16_or_utf8, Curve::constant, split_curve_tokens, field_map, read_fxspec_xml]
   - path: crates/fmt_swtor/src/appearance.rs
     lines: [718-876, 972, 1032-1120]
     symbols: [part_from, Index::read, Index::entry, Index::attachment, Index::mesh, Index::material, Index::overrides, read_dye_palette, collect, attachment_only]
@@ -332,19 +338,28 @@ files:
   - path: crates/swtor_world/src/appearance.rs
     lines: [289, 301, 455-565, 605-645, 705-800]
     symbols: [weapon_mesh_from_item, slot_index, outfit_for_appearance, colour_table, skin_colour, garment_dyes, colour_dye, face_layer, face_layers, npp_record, npp_by_id]
+  - path: crates/swtor_world/src/fx.rs
+    lines: [1217-1240, 1468-1481, 1785-1856, 1916-1936, 1938-3775]
+    symbols: [resolve_recursive, resolve, model_materials_info, find_nested_fxspec, resolve_xml]
+  - path: crates/swtor_world/src/sfx.rs
+    lines: [330-358]
+    symbols: [fxspec_sounds]
 ```
 
-**Root causes:**
-1. `mat::read_xml` (`46-280`) is a hand-rolled DOM parser allocating `Element { name: String, text: String, attributes: Vec<(String, String)>, children: Vec<Element> }` for every node and a new `String` in `decode_entities` for every text/attribute slice. Twelve modules funnel through it, including multi-MB `art/dynamic/<slot>/index.xml` files and the 6,600-action `.aam` XML.
-2. `fmt_swtor::appearance::Index::read` walks the DOM tree 3 times and has 3 separate `O(N^2)` loops (`collect` walking ancestor subtrees, `attachment_only` linear dedup, `Index::read` linear dedup). All query methods (`entry`, `attachment`, `mesh`, `material`, `overrides`) are `O(N)` linear scans; `aam::ActionTable::find` linearly scans 6,600 actions and allocates `Vec<&Action>`.
-3. `swtor_world::appearance` has **zero caching** of `index.xml`, `skincolor/index.xml`, `garmenthue/index.xml`, `complexion`, `facepaint`, or `age` XMLs — every single NPC re-reads and re-parses multi-MB XMLs from scratch.
-4. `npp_by_id` (`785-800`) falls through to `catalog.fields_and_name_by_id` even on plain integer fields (like NPC level) and non-`npp.` objects, probing `tor_vfs` and decompressing unrelated GOM records only to discard them; on hits, it reads the bucket twice.
-5. `weapon_mesh_from_item` (`289, 301`) calls `install.read(&path).is_some()` (full `.gr2` decompression) instead of `install.locate(&path).is_some()`.
+**Root causes (updated for `4d55841..9719b92`):**
+1. `mat::read_xml` (`46-280`) is a hand-rolled DOM parser allocating `Element { name: String, text: String, attributes: Vec<(String, String)>, children: Vec<Element> }` for every node and a new `String` in `decode_entities` for every text/attribute slice. Twelve modules funnel through it, including multi-MB `art/dynamic/<slot>/index.xml` files, the 6,600-action `.aam` XML, and every `.fxspec` file.
+2. `fxspec::read_fxspec_xml` (`fxspec.rs:1051-1901`) double-allocates UTF-16LE input (`Vec<u16>` then `String`), builds the full `mat::read_xml` DOM, builds a fresh `BTreeMap<&str, &str>` (`field_map`) for every single `<e>` element across all 12 `_fx*List` loops, and allocates raw `String`s for enum keywords (`"ONFXSTART"`, `"LINEAR"`, `"CASTER"`) immediately re-parsed in `swtor_world::fx`.
+3. `swtor_world::fx` (`3,965` lines; `resolve_xml` alone is `1,838` lines at `1938-3775`) has **zero caching** for `.fxspec`, `.prt`, `.gr2`, `.mat`, or `.dds` reads. On every emitter, `find_nested_fxspec` (`2192`) walks `.EmitSpec` up to 4 levels deep; when it returns `None`, lines `2233-2242` deep-clone `emitter_prt` and immediately re-read and re-parse the exact same `.EmitSpec` `.prt` chain a second time. `model_materials_info` (`1785-1856`) runs full `gr2::read` just to inspect `model.materials`. For every `FxLight` with `ramp_map`/`illum_map`/`falloff_map` (`3405-3432`), it synchronously reads and fully CPU-decompresses `.dds` via `dds::read` just to average luminance into one float.
+4. **Regression in `swtor_world::sfx::fxspec_sounds` (`330-358`):** Changed from a lightweight `<e>` scan to calling full `fmt_swtor::fxspec::read_fxspec_xml(&bytes)` and throwing away all 12 lists except `sounds`. Because `openhero/src/main.rs:2780` calls `sfx::effect_sounds` while `main.rs:1907` calls `fx::resolve`, every `.fxspec` is synchronously read and full-DOM-parsed at least twice.
+5. `fmt_swtor::appearance::Index::read` walks the DOM tree 3 times and has 3 separate `O(N^2)` loops (`collect` walking ancestor subtrees, `attachment_only` linear dedup, `Index::read` linear dedup). All query methods (`entry`, `attachment`, `mesh`, `material`, `overrides`) are `O(N)` linear scans; `aam::ActionTable::find` linearly scans 6,600 actions and allocates `Vec<&Action>`.
+6. `swtor_world::appearance` has **zero caching** of `index.xml`, `skincolor/index.xml`, `garmenthue/index.xml`, `complexion`, `facepaint`, or `age` XMLs — every single NPC re-reads and re-parses multi-MB XMLs from scratch.
+7. `npp_by_id` (`785-800`) falls through to `catalog.fields_and_name_by_id` even on plain integer fields (like NPC level) and non-`npp.` objects, probing `tor_vfs` and decompressing unrelated GOM records only to discard them; on hits, it reads the bucket twice.
+8. `weapon_mesh_from_item` (`289, 301`) calls `install.read(&path).is_some()` (full `.gr2` decompression) instead of `install.locate(&path).is_some()`.
 
 **Target architecture:**
-1. Replace `mat::read_xml` with a zero-alloc streaming pull-parser (`quick-xml` or borrowed-slice event tokenizer).
+1. Replace `mat::read_xml` with a zero-alloc streaming pull-parser (`quick-xml` or borrowed-slice event tokenizer) and parse `fxspec` enum fields directly without `BTreeMap` intermediates.
 2. Rewrite `fmt_swtor::appearance::Index` and `aam::ActionTable` to parse in a single streaming pass into `HashMap` / sorted `Vec` tables (`O(1)` / `O(log N)` lookups). Deduplicate `appearance::read_dye_palette` with `fmt_swtor::palette`.
-3. Introduce `swtor_world::appearance::AppearanceCache` (shared via `Arc` across worker threads) caching parsed slot indices, color tables, and face layers once per install.
+3. Introduce `swtor_world::appearance::AppearanceCache` and `swtor_world::fx::FxResolveCache` (shared via `Arc` across worker threads) caching parsed slot indices, color tables, face layers, `.prt` chains, `.gr2` material headers, `.mat` info, `.dds` light LUT scalars, and single-pass `.fxspec` parses (feeding both visual FX and `sfx::fxspec_sounds`).
 4. Restrict `npp_by_id` to `npp.`-prefixed IDs using `catalog.name_by_id` first (single bucket read) and replace `install.read().is_some()` with `install.locate().is_some()`.
 
 **Acceptance criteria:**
@@ -549,6 +564,18 @@ Every targeted optimization discovered across all 22 crates is listed below with
 - **`OPT-37` (`crates/cli/src/probe.rs:176-179, 235-250`, `main.rs:1-4356, 3154-3165`):** `tor probe` spawns 12+ sequential child `tor` processes (each reopening `.tor` VFS and rebuilding `PrototypeCatalog`); `gom()` parses `client.gom` twice; `main.rs` is a 4,356-line monolith with ad-hoc JSON formatting across 12+ files. **Fix:** Run probe steps in-process sharing one `Install` + `PrototypeCatalog`, remove duplicate `schema::read`.
 - **`OPT-38` (`crates/console/src/lib.rs:252-264`, `vitals.rs:168-205`):** Opt-in benchmark harness only; `count_pipelines` iterates `PipelineCache` 3x/frame and `count_gpu_objects` calls `generate_report()` every 30 frames under a lock. **Fix:** Collapse to 1 pass and gate behind `DumpDue`.
 
+### Combat VFX Merge Additions (`4d55841..9719b92`, `OPT-39`..`OPT-47`)
+
+- **`OPT-39` (High — Bug + Perf; `crates/viewer_bodies/src/fx.rs:4466-4509` & `crates/openhero/src/portrait.rs:173-205`):** `spawn_projector_node` spawns `K` skinned decal overlay entities (6–12 per character) as children of `body` with `Mesh3d` and **no `RenderLayers`**. Next frame, `portrait::mark_pieces` finds `(With<Mesh3d>, Without<RenderLayers>)`, inserts `PORTRAIT_LAYER`, and re-arms `snap.player_frames_left = 12` / `snap.target_frames_left = 12`, waking the offscreen portrait camera for 12 frames on every Force shield/hit flash/debuff decal and rendering decal shells into the HUD portrait. **Fix:** Insert `RenderLayers::from_layers(&[0, 2])` on FX decal shells and filter `Without<FxNode>` in `portrait::mark_pieces`.
+- **`OPT-40` (High — Main-thread Stall + Wasted RAM; `crates/openhero/src/main.rs:2147-2231`, `crates/viewer_music/src/sfx.rs:23`):** On first trigger of any `_fx3DSoundList` / `_fxSoundList` / combat grunt event, `play_fx_sounds` synchronously runs `banks.0.ogg(&install.0, sref)` (WEM→OGG decode) on the **main thread** inside `Update` for *every* variation in `banks.0.event(&ev.start_event)`, yet line `2200` hardcodes `AudioPlayer(choices[0].clone())` — so `choices[1..]` are decoded and uploaded to `Assets<AudioSource>` and never played. `step_fx_sound_fades` (`2215-2231`) also calls `sink.set_volume(...)` every frame forever after `fade_in` finishes. **Fix:** Preload or async-decode FX sounds on `AsyncComputeTaskPool`, only decode needed variations (or randomize index), and remove `FxSoundFade` once fading completes.
+- **`OPT-41` (Medium — Redundant Work + Leak; `crates/viewer_bodies/src/fx.rs:4393-4412, 4466-4509, 4656-4700, 5442-5478`):** `FxDecalShell` is attached to all `K` piece overlays, so `step_decal_shells` calls `decal_materials.get_mut` `K` times/frame (6–12×) on the same shared `ProjectorDecalMaterial`. Because overlays spawn inside `commands.queue(...)`, they are never added to `inst.owned` and stay stuck on cancelled casts or corpses for up to 4.0 s. The paired UVSPACE `PointLight` (`4393-4412`) also omits `RenderLayers::layer(2)`, lighting nearby world geometry. Similarly, `DUAL_PLANAR`/`CYLINDER` ground projectors (`4656-4700`) mutate their shared `StandardMaterial` twice per frame. **Fix:** Drive shared `ProjectorDecalMaterial` from one controller entity registered in `inst.owned`, and add `RenderLayers::layer(2)` to the UVSPACE light.
+- **`OPT-42` (Medium — Bug; `crates/viewer_bodies/src/fx.rs:4169-4193, 6248-6268`):** `FxContinuousEmitter` does not store `gpu_mask_tex`, so all particles emitted after the initial burst hardcode `has_mask: 0` and `mask_texture: None`, and `needs_soft_ext` omits the mask check. **Fix:** Store `gpu_mask_tex` on `FxContinuousEmitter` and pass it in `step_fx`.
+- **`OPT-43` (Low — Bug; `crates/viewer_bodies/src/fx.rs:127, 1797-1844`):** `inst.age <= dt * 1.5` can double-fire `inst.spec.sounds` on a frame-time spike (e.g., 16 ms followed by 40 ms), and `AttenuatedSoundEvent::stop_event` is populated but never read. **Fix:** Replace with a `sounds_fired: bool` flag on `FxInstance` and wire `stop_event`.
+- **`OPT-44` (Low-Medium; `crates/viewer_bodies/src/fx.rs:1588-1590, 1881`):** `rolled_target_bones` and `implicit_bindings` (`Arc::make_mut(&mut inst.spec)`) deep-clone the entire `ResolvedFx` struct on cast / first tick. **Fix:** Store per-instance target-bone override and resolved implicit parameters on `FxInstance`.
+- **`OPT-45` (Low — Load-time; `crates/openhero/src/main.rs:1998, 2010, 2023, 2112, 2138`):** `ability_clips_and_fx` caches `clip_length` via `cached_clip_len` (`1889`) but calls `clip_trigger_times` repeatedly per FX/stop/hit_note/weapon_event/voice_cue without caching `.jba` reads. **Fix:** Cache `clip_trigger_times` alongside `cached_clip_len`.
+- **`OPT-46` (Medium — Load-time + Latent Bug; `crates/fmt_swtor/src/gom/epp.rs:505-524, 675-714, 924-973, 1040-1136`):** Note that `epp.rs` is a load-time GOM parser, not a per-frame VM. `read()` calls `map_get` 10–15+ times per command with linear `&[Field]` scans; Pass 1 and Pass 2 duplicate `ROLL` list parsing; `L1040-1061` clones `script.triggers` and does `O(N*T)` scans instead of a flat `Vec<Option<u32>>` indexed by step; `fx_params` (`1068-1136`) double-allocates `String`s instead of borrowing `&str`. **Latent bug (`L1047-1061`):** `.trigger` is populated on `effects`, `actions`, `stop_effects`, `camera_shakes`, and `hit_notes`, but omitted on `weapon_events`, `voice_cues`, `rolls`, `increments`, and `dye_overrides` (leaving them `None`).
+- **`OPT-47` (Low-Medium; `crates/swtor_world/src/fx.rs:52-61, 95-119, 149-168, 835, 859, 1827, 2033-2068, 2131-3435`):** `resolve_xml` builds `out.transformers` and `out.arcs` and redundantly re-resolves and clones copies into every emitter, model, and projector; `parse_trigger`, `parse_transform_curve`, `parse_collision_response`, `apply_params`, `model_materials_info`, and `resolve_xml` allocate `.to_ascii_uppercase()`/`.to_ascii_lowercase()` `String`s instead of using `eq_ignore_ascii_case`.
+
 ---
 
 ## 6. Solid Crates and Modules (Do Not Rewrite)
@@ -563,3 +590,4 @@ Every targeted optimization discovered across all 22 crates is listed below with
 - **`crates/fmt_swtor/src/{acb,amx,area,clo,cnv,fxspec,gfx,gr2,hms,qst,stb,stg,swf,animsettings,appearance_xml,charspec,envmat,fxnode,mapnotes,math,palette,scpt,tex,ui_xml}.rs`**: Solid parsers (only minor tweaks in `OPT-24`..`OPT-26` and streaming XML in `RW-06`).
 - **`crates/swtor_world/src/{abilities,arsenal,camera_table,clipset,cloth,conditions,driver,encounter,face,lib,loadout,looks,preset,retarget,sampler,talk,ui}.rs`**: Clean, lightweight modules.
 - **`crates/physics/src/ragdoll/{body,humanoid,cut,probes}.rs`**, **`crates/sim/src/{autopilot,defeat,demo,quests,resolve}.rs`**, **`crates/input/src/options.rs`**, and **`crates/looktool/src/{manager,modpkg,npcs,preview,record,settings,thumbcache,zipw}.rs`**: Clean and solid.
+- **Combat VFX merge additions that are solid (`4d55841..9719b92`):** `crates/viewer_bodies/src/projector_decal.wgsl` (lightweight unlit Fresnel shader), `crates/viewer_bodies/src/soft_particle.wgsl` (cleanly gated uniform branches), the skinned decal handle-reuse architecture (`3a8acaf`, once `OPT-39` and `OPT-41` are fixed), character-only `RenderLayers::layer(2)` lights, `apply_camera_shake`, weapon loadouts/offhand equipment (`602fc87`), Flash HUD click activation (`9719b92`), `swtor_world/src/{actions,appearance,arsenal,materials}.rs` deltas, and offline `cli/examples/{vfx_census,vfx_inspect}.rs`.
