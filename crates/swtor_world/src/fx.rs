@@ -58,6 +58,17 @@ pub enum FxTrigger {
     OnTargetComplete,
     OnFxTick,
     Never,
+    OnExpire,
+    OnCollide,
+    OnLostTarget,
+    OnAnimationNote,
+    OnTransformStart,
+    OnTransformStop,
+    OnTransformReverse,
+    OnTransformRepeat,
+    OnTransformArcApex,
+    OnModelFaderRepeat,
+    OnModelFaderReverse,
 }
 
 fn parse_trigger(raw: &str) -> FxTrigger {
@@ -66,10 +77,23 @@ fn parse_trigger(raw: &str) -> FxTrigger {
         "" | "ONFXSTART" => FxTrigger::OnFxStart,
         "ONFXSTOP" => FxTrigger::OnFxStop,
         "ONFXTIMEOUT" => FxTrigger::OnFxTimeout,
-        "ONTARGETINGCOMPLETE" | "ONTARGETACHIEVED" => FxTrigger::OnTargetComplete,
+        "ONTARGETINGCOMPLETE" | "ONTARGETACHIEVED" | "ONTARGETCOMPLETE" => {
+            FxTrigger::OnTargetComplete
+        }
         "ONFXTICK" => FxTrigger::OnFxTick,
         "NEVER" => FxTrigger::Never,
-        _ => FxTrigger::OnFxStart,
+        "ONEXPIRE" => FxTrigger::OnExpire,
+        "ONCOLLIDE" => FxTrigger::OnCollide,
+        "ONLOSTTARGET" | "ONTARGETLOST" => FxTrigger::OnLostTarget,
+        "ONANIMATIONNOTE" => FxTrigger::OnAnimationNote,
+        "ONTRANSFORMSTART" => FxTrigger::OnTransformStart,
+        "ONTRANSFORMSTOP" => FxTrigger::OnTransformStop,
+        "ONTRANSFORMREVERSE" => FxTrigger::OnTransformReverse,
+        "ONTRANSFORMREPEAT" => FxTrigger::OnTransformRepeat,
+        "ONTRANSFORMARCAPEX" => FxTrigger::OnTransformArcApex,
+        "ONMODELFADERREPEAT" => FxTrigger::OnModelFaderRepeat,
+        "ONMODELFADERREVERSE" => FxTrigger::OnModelFaderReverse,
+        _ => FxTrigger::Never,
     }
 }
 
@@ -245,16 +269,26 @@ pub struct ResolvedEmitter {
     pub grid: [u32; 2],
     pub texture_number: u32,
     pub start_frame: f32,
+    pub random_start_frame: bool,
+    pub frame_move_dir: i8,
     pub anim_speed: f32,
+    pub u_pivot_offset: f32,
+    pub v_pivot_offset: f32,
+    pub hide_on_stop: bool,
+    pub animated_tint: Option<Curve<[f32; 4]>>,
     pub do_trail: bool,
     pub do_secondary_trail: bool,
     pub trail_texture: Option<String>,
+    pub weapon_color_trail_textures: Vec<(String, String)>,
     pub trail_decay: f32,
     pub trail_color: [f32; 4],
+    pub trail_color_tail: [f32; 4],
     pub trail_width: f32,
     pub secondary_trail_width: f32,
     /// Soft-particle intersection fade distance in metres (from `.SoftParticle_MaxDepth`).
     pub soft_particle_depth: f32,
+    /// Soft-particle contrast/sharpness exponent (from `.SoftParticle_Sharpness`).
+    pub soft_particle_sharpness: f32,
     pub group_timeout: f32,
     pub transformer: Option<ResolvedTransformer>,
 }
@@ -380,7 +414,9 @@ pub struct ResolvedProjectorLayer {
     pub texture: Option<String>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub animated_scale: Option<Curve<[f32; 3]>>,
+    pub animated_rotation: Option<Curve<f32>>,
     pub color: Curve<[f32; 4]>,
+    pub color_intensity: f32,
     pub additive: bool,
     pub u_scroll: f32,
     pub v_scroll: f32,
@@ -411,8 +447,11 @@ pub struct ResolvedProjector {
     pub local_rotation: [f32; 3],
     pub scale: [f32; 3],
     pub animated_scale: Option<Curve<[f32; 3]>>,
+    pub animated_rotation: Option<Curve<f32>>,
+    pub fade_in: Option<Curve<f32>>,
     pub fade_out: Option<Curve<f32>>,
     pub color: Curve<[f32; 4]>,
+    pub color_intensity: f32,
     pub additive: bool,
     pub projection_shape: String,
     pub u_scroll: f32,
@@ -437,10 +476,15 @@ pub struct ResolvedLight {
     pub when_to_stop: FxTrigger,
     pub stop_fx_name: String,
     pub start_delay: f32,
+    pub stop_delay: f32,
     pub duration: f32,
     pub intensity: f32,
     pub range: f32,
     pub color: [f32; 4],
+    pub is_spot: bool,
+    pub outer_angle: f32,
+    pub fade_in: Option<Curve<f32>>,
+    pub fade_out: Option<Curve<f32>>,
 }
 
 /// A resolved lightning arc from `_fxLightningList`.
@@ -459,11 +503,17 @@ pub struct ResolvedLightning {
     pub when_to_stop: FxTrigger,
     pub stop_fx_name: String,
     pub start_delay: f32,
+    pub stop_delay: f32,
     pub duration: f32,
     pub texture: Option<String>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub width: f32,
+    pub width_shape: Option<Curve<f32>>,
     pub color: Curve<[f32; 4]>,
+    pub dynamic_color: Option<Curve<[f32; 4]>>,
+    pub use_alpha_blend: bool,
+    pub tile_dist: f32,
+    pub envelope_max_radius: f32,
 }
 
 /// Master group timer mode from `_fxMasterGroup._fxTimerType`.
@@ -602,6 +652,66 @@ impl ResolvedFx {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Resolves `epp` `effAppImplicitVar_*` dynamic bindings (`KEY_FX_DYN_BIND = 64`)
+    /// using actual runtime travel time and weapon crystal color.
+    pub fn apply_implicit_bindings(
+        &mut self,
+        bindings: &[(String, fmt_swtor::gom::epp::ImplicitVar)],
+        travel_time: Option<f32>,
+        weapon_color: Option<&str>,
+    ) {
+        use fmt_swtor::gom::epp::ImplicitVar;
+        let mut resolved_params = Vec::new();
+        for (name, var) in bindings {
+            match var {
+                ImplicitVar::ServerTravelTime => {
+                    if let Some(t) = travel_time.filter(|&t| t > 0.01) {
+                        resolved_params.push((name.clone(), format!("{t:.3}")));
+                        // Also apply directly to transformers and arcs when `@trDuration` is bound.
+                        if name.to_ascii_lowercase().contains("trduration") {
+                            for tr in &mut self.transformers {
+                                tr.duration = t;
+                            }
+                            for e in &mut self.emitters {
+                                if let Some(tr) = &mut e.transformer {
+                                    tr.duration = t;
+                                }
+                            }
+                            for m in &mut self.models {
+                                if let Some(tr) = &mut m.transformer {
+                                    tr.duration = t;
+                                }
+                                if let Some(arc) = &mut m.arc {
+                                    arc.duration = t;
+                                }
+                            }
+                            for p in &mut self.projectors {
+                                if let Some(tr) = &mut p.transformer {
+                                    tr.duration = t;
+                                }
+                            }
+                            for arc in &mut self.arcs {
+                                arc.duration = t;
+                            }
+                        }
+                    }
+                }
+                ImplicitVar::PrimaryMeleeData
+                | ImplicitVar::SecondaryMeleeData
+                | ImplicitVar::PrimaryRangedData
+                | ImplicitVar::SecondaryRangedData => {
+                    if let Some(col) = weapon_color {
+                        resolved_params.push((name.clone(), col.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !resolved_params.is_empty() {
+            self.apply_params(&resolved_params);
         }
     }
 
@@ -803,11 +913,11 @@ pub fn resolve_projectile_fallback(
                 Keyframe { t: 0.0, value: 1.0, interp: Interp::Linear },
                 Keyframe { t: 1.0, value: 0.2, interp: Interp::Linear },
             ],
+            loop_mode: fxspec::CurveLoopMode::Once,
+            cycle_duration: None,
         },
         base_scale: [0.035, 0.035],
-        color: Curve {
-            keys: vec![Keyframe { t: 0.0, value: tint, interp: Interp::Linear }],
-        },
+        color: Curve::constant(tint),
         hue_ramp: None,
         bloom_boost: 1.6,
         use_weapon_color: false,
@@ -832,15 +942,24 @@ pub fn resolve_projectile_fallback(
         grid: [1, 1],
         texture_number: 0,
         start_frame: 0.0,
+        random_start_frame: false,
+        frame_move_dir: 1,
         anim_speed: 0.0,
+        u_pivot_offset: 0.0,
+        v_pivot_offset: 0.0,
+        hide_on_stop: false,
+        animated_tint: None,
         do_trail: false,
         do_secondary_trail: false,
         trail_texture: None,
+        weapon_color_trail_textures: Vec::new(),
         trail_decay: 0.2,
         trail_color: tint,
+        trail_color_tail: tint,
         trail_width: 0.12,
         secondary_trail_width: 0.0,
         soft_particle_depth: 0.0,
+        soft_particle_sharpness: 0.5,
         group_timeout: 1.2,
         transformer: None,
     });
@@ -1142,10 +1261,14 @@ where
     };
     let mut out = Vec::with_capacity(model.materials.len());
     for mat_name in &model.materials {
-        let mat_path = format!(
-            "/resources/art/shaders/materials/{}.mat",
-            mat_name.trim().trim_end_matches(".mat")
-        );
+        let mat_path = fmt_swtor::mat::install_path(mat_name)
+            .map(|p| format!("/{p}"))
+            .unwrap_or_else(|| {
+                format!(
+                    "/resources/art/shaders/materials/{}.mat",
+                    mat_name.trim().trim_end_matches(".mat")
+                )
+            });
         if let Some(mat_bytes) = read_file(&mat_path)
             && let Ok(text) = fmt_swtor::mat::decode_text(&mat_bytes)
             && let Ok(mat) = fmt_swtor::mat::Material::read(&text)
@@ -1161,6 +1284,8 @@ where
             };
             let tex = mat
                 .texture("DiffuseMap")
+                .or_else(|| mat.texture("AnimatedTexture1"))
+                .or_else(|| mat.emissive_map())
                 .or_else(|| mat.textures().first().map(|(_, p)| *p))
                 .map(mat_tex_path);
             let mask = mat
@@ -1171,6 +1296,8 @@ where
                         && !lower.contains("defaultassets\\white")
                         && !lower.contains("defaultassets/gray")
                         && !lower.contains("defaultassets\\gray")
+                        && !lower.contains("defaultassets/black")
+                        && !lower.contains("defaultassets\\black")
                 })
                 .map(mat_tex_path);
             let (tint, uv_scroll) = mat
@@ -1193,6 +1320,39 @@ where
         }
     }
     out
+}
+
+fn parse_radius_vec(spec: &FxSpec) -> [f32; 3] {
+    if let Some(s) = prop(spec, ".EmitterRadius") {
+        if let Some(v) = fxspec::parse_vec3(s) {
+            return v;
+        }
+        if let Some(r) = fxspec::parse_range(s) {
+            let v = r.midpoint().abs();
+            return [v, v, v];
+        }
+    }
+    if let Some(s) = prop(spec, ".CapsuleRadius")
+        && let Some(r) = fxspec::parse_range(s)
+    {
+        let rad = r.midpoint().abs();
+        let h = prop(spec, ".Height")
+            .and_then(fxspec::parse_range)
+            .map(|hr| hr.midpoint().abs())
+            .unwrap_or(rad);
+        return [rad, h, rad];
+    }
+    if let Some(v) = prop(spec, ".EllipsoidRadii").and_then(fxspec::parse_vec3) {
+        return v;
+    }
+    if let Some(v) = prop(spec, ".BoxSize").and_then(fxspec::parse_vec3) {
+        return v;
+    }
+    if let Some(r) = prop(spec, ".Height").and_then(fxspec::parse_range) {
+        let h = r.midpoint().abs();
+        return [0.0, h, 0.0];
+    }
+    [0.0; 3]
 }
 
 fn read_prt<F>(path: &str, read_file: &mut F) -> Option<FxSpec>
@@ -1464,12 +1624,7 @@ where
                     .and_then(fxspec::parse_range)
                     .map(|r| r.midpoint().max(0.0))
                     .unwrap_or(0.0);
-                let radius = prop(&emitter_prt, ".EmitterRadius")
-                    .and_then(fxspec::parse_vec3)
-                    .or_else(|| prop(&emitter_prt, ".EllipsoidRadii").and_then(fxspec::parse_vec3))
-                    .or_else(|| prop(&emitter_prt, ".BoxSize").and_then(fxspec::parse_vec3))
-                    .map(|r| mul_scale3(r, FX_TO_METRES))
-                    .unwrap_or([0.0; 3]);
+                let radius = mul_scale3(parse_radius_vec(&emitter_prt), FX_TO_METRES);
                 let group_timeout = group_timeouts
                     .get(e.owner_name.as_str())
                     .copied()
@@ -1495,8 +1650,17 @@ where
             continue;
         }
 
-        let child_prt = prop(&emitter_prt, ".EmitSpec").and_then(|p| read_prt(p, read_file));
-        let particle = child_prt.as_ref().unwrap_or(&emitter_prt);
+        let mut leaf_prt = emitter_prt.clone();
+        for _ in 0..4 {
+            let Some(next_path) = prop(&leaf_prt, ".EmitSpec") else {
+                break;
+            };
+            let Some(next_prt) = read_prt(next_path, read_file) else {
+                break;
+            };
+            leaf_prt = next_prt;
+        }
+        let particle = &leaf_prt;
         let child_type = prop(particle, ".ParticleType").unwrap_or("");
 
         if child_type.eq_ignore_ascii_case("GRANNY") {
@@ -1540,18 +1704,15 @@ where
                     .and_then(fxspec::parse_range)
                     .map(|r| r.midpoint() * FX_TO_METRES)
                     .unwrap_or(0.0);
-                let g_radius = prop(&emitter_prt, ".EmitterRadius")
-                    .and_then(fxspec::parse_vec3)
-                    .or_else(|| prop(&emitter_prt, ".BoxSize").and_then(fxspec::parse_vec3))
-                    .or_else(|| prop(&emitter_prt, ".EllipsoidRadii").and_then(fxspec::parse_vec3))
-                    .unwrap_or([0.0; 3]);
+                let g_radius = mul_scale3(parse_radius_vec(&emitter_prt), FX_TO_METRES);
                 let g_delta_rot_3d = prop(particle, ".DeltaRotation3D")
                     .or_else(|| prop(&emitter_prt, ".DeltaRotation3D"))
                     .and_then(fxspec::parse_vec3)
                     .unwrap_or([0.0; 3]);
+                // HeroEngine `.Buoyancy` neutral is 1.0 (0 = full gravity, >1 = rises).
                 let g_buoyancy = prop(particle, ".Buoyancy")
                     .and_then(fxspec::parse_range)
-                    .map(|r| r.midpoint().clamp(-10.0, 10.0))
+                    .map(|r| ((r.midpoint() - 1.0) * 9.81).clamp(-30.0, 30.0))
                     .unwrap_or(0.0);
                 let g_drag = prop(particle, ".Drag")
                     .and_then(fxspec::parse_range)
@@ -1673,6 +1834,7 @@ where
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().to_radians())
             .unwrap_or(0.0);
+        // `.DeltaRotation2D` is authored in radians/sec (e.g. `<-1,1,0.5,0>`, `<-2,2,0.5,0>`).
         let delta_rot_2d = prop(particle, ".DeltaRotation2D")
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint())
@@ -1680,17 +1842,11 @@ where
 
         let size = prop(particle, ".Size2D")
             .and_then(fxspec::parse_scalar_curve)
-            .unwrap_or(Curve {
-                keys: vec![Keyframe {
-                    t: 0.0,
-                    value: 1.0,
-                    interp: Interp::Linear,
-                }],
-            });
+            .unwrap_or_else(|| Curve::constant(1.0));
         let sx = prop(particle, ".XScale2D")
             .and_then(fxspec::parse_scalar_curve)
             .map(|c| c.sample(0.25).max(0.01))
-            .unwrap_or(0.2);
+            .unwrap_or(1.0);
         let sy = prop(particle, ".YScale2D")
             .and_then(fxspec::parse_scalar_curve)
             .map(|c| c.sample(0.25).max(0.01))
@@ -1703,15 +1859,21 @@ where
         } else {
             None
         };
-        let color = prop(particle, ".DiffuseColor")
+        let mut color = prop(particle, ".DiffuseColor")
             .and_then(fxspec::parse_color_curve)
-            .unwrap_or(Curve {
-                keys: vec![Keyframe {
-                    t: 0.0,
-                    value: e.tint_color.unwrap_or([1.0, 1.0, 1.0, 1.0]),
-                    interp: Interp::Linear,
-                }],
-            });
+            .unwrap_or_else(|| Curve::constant([1.0, 1.0, 1.0, 1.0]));
+        if let Some(tint) = e.tint_color {
+            for k in &mut color.keys {
+                k.value = [
+                    k.value[0] * tint[0],
+                    k.value[1] * tint[1],
+                    k.value[2] * tint[2],
+                    k.value[3] * tint[3],
+                ];
+            }
+        }
+        let animated_tint = prop(particle, ".AnimatedTintColor")
+            .and_then(fxspec::parse_color_curve);
 
         let bloom_boost = match prop(particle, ".BloomMode")
             .unwrap_or("")
@@ -1753,19 +1915,12 @@ where
             .map(parse_trajectory)
             .unwrap_or([0.0; 3]);
         let motion = prop(particle, ".Motion").and_then(|s| {
-            fxspec::parse_vec3_curve(s).or_else(|| {
-                fxspec::parse_vec3(s).map(|v| Curve {
-                    keys: vec![Keyframe {
-                        t: 0.0,
-                        value: v,
-                        interp: Interp::Linear,
-                    }],
-                })
-            })
+            fxspec::parse_vec3_curve(s).or_else(|| fxspec::parse_vec3(s).map(Curve::constant))
         });
+        // HeroEngine `.Buoyancy` neutral is 1.0 (0 = full gravity, >1 = rises).
         let buoyancy = prop(particle, ".Buoyancy")
             .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint().clamp(-10.0, 10.0))
+            .map(|r| ((r.midpoint() - 1.0) * 9.81).clamp(-30.0, 30.0))
             .unwrap_or(0.0);
         let drag = prop(particle, ".Drag")
             .and_then(fxspec::parse_range)
@@ -1824,15 +1979,11 @@ where
             .map(|c| c.sample(0.25))
             .unwrap_or([1.0, 0.85, 0.5, 1.0]);
         let shape = parse_emitter_shape(prop(&emitter_prt, ".EmitterShape"));
-        let raw_radius = prop(&emitter_prt, ".EmitterRadius")
-            .and_then(fxspec::parse_vec3)
-            .or_else(|| prop(&emitter_prt, ".BoxSize").and_then(fxspec::parse_vec3))
-            .or_else(|| prop(&emitter_prt, ".EllipsoidRadii").and_then(fxspec::parse_vec3))
-            .unwrap_or([0.0; 3]);
+        let raw_radius = parse_radius_vec(&emitter_prt);
         let emitter_radius = [
-            (raw_radius[0] * FX_TO_METRES).clamp(0.0, 4.0),
-            (raw_radius[1] * FX_TO_METRES).clamp(0.0, 4.0),
-            (raw_radius[2] * FX_TO_METRES).clamp(0.0, 4.0),
+            (raw_radius[0] * FX_TO_METRES).clamp(0.0, 12.0),
+            (raw_radius[1] * FX_TO_METRES).clamp(0.0, 12.0),
+            (raw_radius[2] * FX_TO_METRES).clamp(0.0, 12.0),
         ];
         let spray_angle = prop(&emitter_prt, ".SprayAngle")
             .and_then(fxspec::parse_range)
@@ -1869,14 +2020,30 @@ where
         let texture_number = prop(particle, ".TextureNumber")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
-        let start_frame = prop(particle, ".StartFrame")
+        let raw_start_frame = prop(particle, ".StartFrame")
             .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint().max(0.0))
+            .map(|r| r.midpoint())
             .unwrap_or(0.0);
+        let random_start_frame = raw_start_frame < 0.0;
+        let start_frame = raw_start_frame.max(0.0);
+        let frame_move_dir = prop(particle, ".FrameMoveDirection")
+            .and_then(|s| s.parse::<i8>().ok())
+            .map(|d| if d < 0 { -1 } else { 1 })
+            .unwrap_or(1);
         let anim_speed = prop(particle, ".AnimationSpeed")
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().max(0.0))
             .unwrap_or(0.0);
+        let u_pivot_offset = prop(particle, ".UPivotOffset")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().clamp(-1.0, 1.0))
+            .unwrap_or(0.0);
+        let v_pivot_offset = prop(particle, ".VPivotOffset")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().clamp(-1.0, 1.0))
+            .unwrap_or(0.0);
+
+        let lifespan = (lifespan * e.lifespan_modifier).clamp(0.04, 12.0);
 
         let do_trail = prop(particle, ".DoTrail")
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
@@ -1885,25 +2052,63 @@ where
                 .is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let trail_texture = prop(particle, ".TrailTexture")
             .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"));
+        let mut weapon_color_trail_textures = Vec::new();
+        if prop(particle, ".SpecifyTrailTexturePerWeaponColor")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+        {
+            for (color_name, key) in [
+                ("red", ".TrailTexture_Red"),
+                ("orange", ".TrailTexture_Orange"),
+                ("yellow", ".TrailTexture_Yellow"),
+                ("green", ".TrailTexture_Green"),
+                ("blue", ".TrailTexture_Blue"),
+                ("purple", ".TrailTexture_Purple"),
+                ("white", ".TrailTexture_White"),
+            ] {
+                if let Some(p) = prop(particle, key)
+                    .and_then(|s| fxspec::normalize_fx_path(s, "/resources/art/fx/texture"))
+                {
+                    weapon_color_trail_textures.push((color_name.to_string(), p));
+                }
+            }
+        }
+        let trail_len_mod = prop(particle, ".TrailLengthModifier")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|&v| v > 0.0)
+            .unwrap_or(1.0);
         let trail_decay = prop(particle, ".TrailDecay")
             .and_then(|s| s.parse::<f32>().ok())
-            .map(|v| v.clamp(0.1, 1.0))
+            .map(|v| (v * e.trail_decay_modifier * trail_len_mod).clamp(0.05, 1.5))
             .unwrap_or(0.25);
-        let trail_tint = prop(particle, ".AnimatedTintColor")
-            .and_then(fxspec::parse_color_curve)
+        let trail_tint = animated_tint
+            .as_ref()
             .map(|c| c.sample(0.25))
             .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-        let trail_base = [".TrailColor3", ".TrailColor4", ".TrailColor2", ".TrailColor1"]
+        let trail_head_base = [".TrailColor1", ".TrailColor2"]
             .into_iter()
             .filter_map(|k| prop(particle, k).and_then(fxspec::parse_color_curve))
             .map(|c| c.sample(0.25))
-            .find(|c| c[3] > 0.01 || c[0] + c[1] + c[2] > 0.01)
-            .unwrap_or_else(|| color.sample(0.25));
+            .find(|c| c[3] > 0.01 || c[0] + c[1] + c[2] > 0.01);
+        let trail_tail_base = [".TrailColor3", ".TrailColor4"]
+            .into_iter()
+            .filter_map(|k| prop(particle, k).and_then(fxspec::parse_color_curve))
+            .map(|c| c.sample(0.25))
+            .find(|c| c[3] > 0.01 || c[0] + c[1] + c[2] > 0.01);
+        let fallback_trail = color.sample(0.25);
+        // In HeroEngine `.prt` files, TrailColor1/2 are the tail (alpha 0) and TrailColor3/4 are the head (bright).
+        let head_src = trail_tail_base.or(trail_head_base).unwrap_or(fallback_trail);
+        let tail_src = trail_head_base.or(trail_tail_base).unwrap_or(fallback_trail);
         let trail_color = [
-            trail_base[0] * trail_tint[0],
-            trail_base[1] * trail_tint[1],
-            trail_base[2] * trail_tint[2],
-            (trail_base[3] * trail_tint[3]).max(0.35),
+            head_src[0] * trail_tint[0],
+            head_src[1] * trail_tint[1],
+            head_src[2] * trail_tint[2],
+            (head_src[3] * trail_tint[3]).max(0.35),
+        ];
+        let trail_color_tail = [
+            tail_src[0] * trail_tint[0],
+            tail_src[1] * trail_tint[1],
+            tail_src[2] * trail_tint[2],
+            tail_src[3] * trail_tint[3],
         ];
         let trail_width = parse_trail_vertex_span(
             prop(particle, ".TrailVertex1"),
@@ -1924,6 +2129,11 @@ where
             .filter(|v| *v > 0.0)
             .map(|v| (v * FX_TO_METRES).clamp(0.05, 2.0))
             .unwrap_or(0.0);
+        let soft_particle_sharpness = prop(particle, ".SoftParticle_Sharpness")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| *v > 0.0)
+            .map(|v| v.clamp(0.05, 4.0))
+            .unwrap_or(0.5);
 
         let group_timeout = group_timeouts
             .get(e.owner_name.as_str())
@@ -1994,15 +2204,24 @@ where
             grid: [cols, rows],
             texture_number,
             start_frame,
+            random_start_frame,
+            frame_move_dir,
             anim_speed,
+            u_pivot_offset,
+            v_pivot_offset,
+            hide_on_stop: e.hide_on_stop,
+            animated_tint,
             do_trail,
             do_secondary_trail,
             trail_texture,
+            weapon_color_trail_textures,
             trail_decay,
             trail_color,
+            trail_color_tail,
             trail_width,
             secondary_trail_width,
             soft_particle_depth,
+            soft_particle_sharpness,
             group_timeout,
             transformer,
         });
@@ -2126,13 +2345,15 @@ where
             0.8
         };
         let texture = fxspec::normalize_fx_path(&p.texture, "/resources/art/fx/texture");
-        let color = p.color.clone().unwrap_or(Curve {
-            keys: vec![Keyframe {
-                t: 0.0,
-                value: [1.0, 1.0, 1.0, 1.0],
-                interp: Interp::Linear,
-            }],
-        });
+        let color = p
+            .color
+            .clone()
+            .unwrap_or_else(|| Curve::constant([1.0, 1.0, 1.0, 1.0]));
+        let color_intensity = p
+            .color_intensity
+            .as_ref()
+            .map(|c| c.sample(0.5).clamp(0.1, 8.0))
+            .unwrap_or(1.0);
         let transformer =
             find_transformer(&p.name, &p.attach_to, &anchors, &transformers_by_asset);
         out.projectors.push(ResolvedProjector {
@@ -2156,30 +2377,42 @@ where
             local_rotation: raw_local_rot,
             scale: mul_scale3(p.scale, FX_TO_METRES),
             animated_scale: p.animated_scale.clone(),
+            animated_rotation: p.animated_rotation.clone(),
+            fade_in: p.fade_in.clone(),
             fade_out: p.fade_out.clone(),
             color,
+            color_intensity,
             additive: p.additive,
             projection_shape: p.projection_shape.clone(),
             u_scroll: p.u_scroll_rate,
             v_scroll: p.v_scroll_rate,
             u_tile: p.u_tile_rate.max(0.01),
             v_tile: p.v_tile_rate.max(0.01),
-            project_on_world: p.project_on_objects || p.project_on_heightmaps,
+            project_on_world: !p.project_on_models_in_fx_only
+                && (p.project_on_heightmaps
+                    || (p.project_on_objects
+                        && !p.project_on_characters
+                        && !p.project_on_caster
+                        && !p.project_on_target)),
             transformer,
             layer1: p.layer1.as_ref().map(|l1| {
                 let tex1 = fxspec::normalize_fx_path(&l1.texture, "/resources/art/fx/texture");
-                let col1 = l1.color.clone().unwrap_or(Curve {
-                    keys: vec![Keyframe {
-                        t: 0.0,
-                        value: [1.0, 1.0, 1.0, 1.0],
-                        interp: Interp::Linear,
-                    }],
-                });
+                let col1 = l1
+                    .color
+                    .clone()
+                    .unwrap_or_else(|| Curve::constant([1.0, 1.0, 1.0, 1.0]));
+                let int1 = l1
+                    .color_intensity
+                    .as_ref()
+                    .map(|c| c.sample(0.5).clamp(0.1, 8.0))
+                    .unwrap_or(1.0);
                 ResolvedProjectorLayer {
                     texture: tex1,
                     hue_ramp: l1.hue_ramp.clone(),
                     animated_scale: l1.animated_scale.clone(),
+                    animated_rotation: l1.animated_rotation.clone(),
                     color: col1,
+                    color_intensity: int1,
                     additive: l1.additive,
                     u_scroll: l1.u_scroll_rate,
                     v_scroll: l1.v_scroll_rate,
@@ -2210,10 +2443,16 @@ where
             .as_ref()
             .map(|c| c.sample(0.5))
             .unwrap_or([1.0, 0.85, 0.6, 1.0]);
+        let group_dur = group_timeouts
+            .get(l.owner_name.as_str())
+            .copied()
+            .unwrap_or(xml.master_timeout);
         let duration = if l.stop_delay > 0.0 {
             l.stop_delay
+        } else if group_dur > 0.0 {
+            group_dur.min(4.0)
         } else {
-            0.12
+            0.35
         };
         out.lights.push(ResolvedLight {
             name: l.name.clone(),
@@ -2226,10 +2465,15 @@ where
             when_to_stop: parse_trigger(&l.when_to_stop),
             stop_fx_name: l.stop_fx_name.clone(),
             start_delay: l.start_delay,
+            stop_delay: l.stop_delay,
             duration,
             intensity,
             range: l.range.max(0.25),
             color,
+            is_spot: l.light_type.eq_ignore_ascii_case("SPOT"),
+            outer_angle: l.outer_angle,
+            fade_in: l.fade_in.clone(),
+            fade_out: l.fade_out.clone(),
         });
     }
 
@@ -2257,17 +2501,15 @@ where
             AttachTarget::Target,
         );
         let texture = fxspec::normalize_fx_path(&zap.texture, "/resources/art/fx/texture");
+        let hue_ramp = if zap.use_texture_hueing {
+            zap.hue_ramp.clone()
+        } else {
+            None
+        };
         let color = zap
-            .hue_ramp
+            .color
             .clone()
-            .or_else(|| zap.color.clone())
-            .unwrap_or(Curve {
-                keys: vec![Keyframe {
-                    t: 0.0,
-                    value: [0.5, 0.7, 1.0, 1.0],
-                    interp: Interp::Linear,
-                }],
-            });
+            .unwrap_or_else(|| Curve::constant([1.0, 1.0, 1.0, 1.0]));
         let group_dur = group_timeouts
             .get(zap.owner_name.as_str())
             .copied()
@@ -2293,11 +2535,21 @@ where
             when_to_stop: parse_trigger(&zap.when_to_stop),
             stop_fx_name: zap.stop_fx_name.clone(),
             start_delay: zap.start_delay,
+            stop_delay: zap.stop_delay,
             duration,
             texture,
-            hue_ramp: zap.hue_ramp.clone(),
+            hue_ramp,
             width: (zap.min_width + zap.max_width) * 0.5,
+            width_shape: zap.width_shape.clone(),
             color,
+            dynamic_color: zap.dynamic_color.clone(),
+            use_alpha_blend: zap.use_alpha_blend,
+            tile_dist: if zap.tile_texture {
+                zap.texture_tile_dist
+            } else {
+                0.0
+            },
+            envelope_max_radius: zap.envelope_max_radius * FX_TO_METRES,
         });
     }
 
@@ -2327,8 +2579,13 @@ where
         } else {
             attach_target
         };
+        let dummy_name = if !f.asset_name.is_empty() {
+            f.asset_name.clone()
+        } else {
+            f.name.clone()
+        };
         out.dummies.push(ResolvedDummy {
-            name: f.name.clone(),
+            name: dummy_name,
             owner_name: f.owner_name.clone(),
             attach_target,
             attach_bone,

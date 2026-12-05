@@ -1671,9 +1671,26 @@ fn ability_clips_and_fx(
         return (vec![], vec![], vec![]);
     };
     let ability = swtor_world::abilities::Ability::from_record(name, &fields).with_effects(source);
+    let own_scripts = fmt_swtor::gom::epp::ability_scripts(&fields.fields);
     let mut out: Vec<(String, bool)> = vec![];
     let mut fx_use: Vec<swtor_world::fx::ResolvedFx> = Vec::new();
     let mut fx_hit: Vec<swtor_world::fx::ResolvedFx> = Vec::new();
+    let mut seen_use: Vec<(
+        String,
+        Option<swtor_world::fx::AttachTarget>,
+        Option<swtor_world::fx::AttachTarget>,
+        Option<String>,
+        Option<String>,
+        f32,
+    )> = Vec::new();
+    let mut seen_hit: Vec<(
+        String,
+        Option<swtor_world::fx::AttachTarget>,
+        Option<swtor_world::fx::AttachTarget>,
+        Option<String>,
+        Option<String>,
+        f32,
+    )> = Vec::new();
     let scripts_lower: Vec<String> = ability
         .scripts
         .iter()
@@ -1763,15 +1780,65 @@ fn ability_clips_and_fx(
                 }
             }
         }
+        let step_passes = |step: usize| -> bool {
+            let Some((_, conds)) = script.step_conditions.iter().find(|(s, _)| *s == step) else {
+                return true;
+            };
+            for cond in conds {
+                match cond.kind {
+                    // IfDeathBlow(8), IfNotInCombat(14), IfInCover(15), IfStealthed(19), IfMounted(42)
+                    8 | 14 | 15 | 19 | 42 => return false,
+                    // IfEffResult(17): skip steps gated strictly on Miss(30), Parry(31),
+                    // Deflect(53), Dodge(62), Immune(10), or Resisted(3).
+                    17 if !cond.int_values.is_empty()
+                        && !cond.int_values.iter().any(|&v| v == 1 || v == 32) =>
+                    {
+                        return false;
+                    }
+                    // IfNotEffResult(18): skip if it excludes effResultOk(1).
+                    18 if cond.int_values.contains(&1) => return false,
+                    _ => {}
+                }
+            }
+            true
+        };
+        let role_default_bone = |role: Option<fmt_swtor::gom::epp::ActorRole>| -> Option<&'static str> {
+            use fmt_swtor::gom::epp::ActorRole;
+            match role? {
+                ActorRole::CasterPrimaryMelee => Some("fx_saber"),
+                ActorRole::CasterSecondaryMelee => Some("leftweapon"),
+                ActorRole::CasterPrimaryRanged => Some("fx_muzzle"),
+                ActorRole::CasterSecondaryRanged => Some("leftweapon"),
+                ActorRole::TargetPrimaryMelee => Some("fx_clash"),
+                _ => None,
+            }
+        };
+        let landing = !own_scripts
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&script.script));
         for fx in &script.effects {
-            let on_hit = fx.on_projectile_hit || swtor_world::sfx::plays_on_hit(fx.trigger);
-            let bucket = if on_hit { &mut fx_hit } else { &mut fx_use };
+            if !step_passes(fx.step) {
+                continue;
+            }
+            let on_hit =
+                landing || fx.on_projectile_hit || swtor_world::sfx::plays_on_hit(fx.trigger);
+            let (bucket, seen) = if on_hit {
+                (&mut fx_hit, &mut seen_hit)
+            } else {
+                (&mut fx_use, &mut seen_use)
+            };
             let Some(mut resolved) = swtor_world::fx::resolve(install, &fx.fx, on_hit).or_else(|| {
                 fx.projectile_speed.map(|spd| {
                     swtor_world::fx::resolve_projectile_fallback(
                         &fx.fx,
-                        fx.caster_bone.as_deref().unwrap_or("fx_muzzle"),
-                        fx.target_bone.as_deref().unwrap_or("vfx_aim01"),
+                        fx.caster_bone
+                            .as_deref()
+                            .or_else(|| role_default_bone(fx.fx_caster_role))
+                            .unwrap_or("fx_muzzle"),
+                        fx.target_bone
+                            .as_deref()
+                            .or_else(|| role_default_bone(fx.fx_target_role))
+                            .unwrap_or("vfx_aim01"),
                         spd,
                         fx.projectile_arc.unwrap_or(0.0),
                     )
@@ -1780,7 +1847,21 @@ fn ability_clips_and_fx(
                 continue;
             };
             resolved.apply_params(&fx.params);
-            resolved.apply_bone_overrides(fx.caster_bone.as_deref(), fx.target_bone.as_deref());
+            let travel_time = fx.projectile_constant_time.or_else(|| {
+                fx.projectile_speed
+                    .filter(|&s| s > 0.01)
+                    .map(|s| (12.0 / (s * 10.0)).clamp(0.12, 1.5))
+            });
+            resolved.apply_implicit_bindings(&fx.implicit_bindings, travel_time, None);
+            let eff_caster_bone = fx
+                .caster_bone
+                .as_deref()
+                .or_else(|| role_default_bone(fx.fx_caster_role));
+            let eff_target_bone = fx
+                .target_bone
+                .as_deref()
+                .or_else(|| role_default_bone(fx.fx_target_role));
+            resolved.apply_bone_overrides(eff_caster_bone, eff_target_bone);
             let map_who = |w: fmt_swtor::gom::epp::Who| match w {
                 fmt_swtor::gom::epp::Who::Caster => swtor_world::fx::AttachTarget::Caster,
                 fmt_swtor::gom::epp::Who::Target => swtor_world::fx::AttachTarget::Target,
@@ -1790,37 +1871,59 @@ fn ability_clips_and_fx(
             if fx.on_appearance_end {
                 resolved.instance_start_delay += 0.6;
             }
+            let cb_key = eff_caster_bone.map(|s| s.to_ascii_lowercase());
+            let tb_key = eff_target_bone.map(|s| s.to_ascii_lowercase());
             let trigger_delays = match fx.trigger {
                 Some(t) if t != 0 && !on_hit => clip_trigger_times(install, &script_clips, t),
                 _ => Vec::new(),
             };
             if trigger_delays.is_empty() {
-                if !bucket.iter().any(|r| {
-                    r.name.eq_ignore_ascii_case(&resolved.name)
-                        && r.caster_override == resolved.caster_override
-                        && r.target_override == resolved.target_override
-                        && (r.instance_start_delay - resolved.instance_start_delay).abs() < 0.02
+                if !seen.iter().any(|(n, co, to, cb, tb, d)| {
+                    n.eq_ignore_ascii_case(&resolved.name)
+                        && *co == resolved.caster_override
+                        && *to == resolved.target_override
+                        && *cb == cb_key
+                        && *tb == tb_key
+                        && (*d - resolved.instance_start_delay).abs() < 0.02
                 }) {
+                    seen.push((
+                        resolved.name.clone(),
+                        resolved.caster_override,
+                        resolved.target_override,
+                        cb_key,
+                        tb_key,
+                        resolved.instance_start_delay,
+                    ));
                     bucket.push(resolved);
                 }
             } else {
                 for delay in trigger_delays {
                     let mut timed = resolved.clone();
                     timed.instance_start_delay += delay;
-                    if !bucket.iter().any(|r| {
-                        r.name.eq_ignore_ascii_case(&timed.name)
-                            && r.caster_override == timed.caster_override
-                            && r.target_override == timed.target_override
-                            && (r.instance_start_delay - timed.instance_start_delay).abs() < 0.02
+                    if !seen.iter().any(|(n, co, to, cb, tb, d)| {
+                        n.eq_ignore_ascii_case(&timed.name)
+                            && *co == timed.caster_override
+                            && *to == timed.target_override
+                            && *cb == cb_key
+                            && *tb == tb_key
+                            && (*d - timed.instance_start_delay).abs() < 0.02
                     }) {
+                        seen.push((
+                            timed.name.clone(),
+                            timed.caster_override,
+                            timed.target_override,
+                            cb_key.clone(),
+                            tb_key.clone(),
+                            timed.instance_start_delay,
+                        ));
                         bucket.push(timed);
                     }
                 }
             }
         }
     }
-    fx_use.truncate(8);
-    fx_hit.truncate(8);
+    fx_use.truncate(24);
+    fx_hit.truncate(24);
     (out, fx_use, fx_hit)
 }
 
@@ -7428,6 +7531,9 @@ fn step(
             Event::CastBroken { by, ability } => {
                 fx_stops.0.push((by, Some(ability)));
             }
+            Event::Interrupted { who, ability, .. } => {
+                fx_stops.0.push((who, Some(ability)));
+            }
             Event::Died { who } => {
                 fx_stops.0.push((who, None));
             }
@@ -7439,6 +7545,9 @@ fn step(
                 Some((by, target, ability, false))
             }
             Event::Hit {
+                by, on, ability, ..
+            } => Some((by, Some(on), ability, true)),
+            Event::Healed {
                 by, on, ability, ..
             } => Some((by, Some(on), ability, true)),
             _ => None,

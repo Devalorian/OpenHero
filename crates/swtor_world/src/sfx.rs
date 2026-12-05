@@ -364,18 +364,20 @@ pub fn fxspec_sounds(install: &tor_vfs::Install, fx: &str) -> Vec<String> {
         if value("_fxWhenToStart").is_some_and(|w| !w.eq_ignore_ascii_case("ONFXSTART")) {
             continue;
         }
-        let Some(resource) = value("_fxResourceName") else {
-            continue;
-        };
-        // The field also names particle files, and a looping sound as its
-        // play and stop events (`Play_…_castloop,Stop_…_castloop`). Only
-        // play events are kept; a loop plays once.
-        for part in resource.split(',').map(str::trim) {
-            let is_event = part.len() > 5
-                && part[..5].eq_ignore_ascii_case("play_")
-                && !part.contains(['\\', '/', '.']);
-            if is_event && !out.iter().any(|v: &String| v == part) {
-                out.push(part.to_string());
+        for field_name in ["_fxResourceName", "_fxAudioStartEvent"] {
+            let Some(resource) = value(field_name) else {
+                continue;
+            };
+            // The field also names particle files, and a looping sound as its
+            // play and stop events (`Play_…_castloop,Stop_…_castloop`). Only
+            // play events are kept; a loop plays once.
+            for part in resource.split(',').map(str::trim) {
+                let is_event = part.len() > 5
+                    && part[..5].eq_ignore_ascii_case("play_")
+                    && !part.contains(['\\', '/', '.']);
+                if is_event && !out.iter().any(|v: &String| v == part) {
+                    out.push(part.to_string());
+                }
             }
         }
     }
@@ -399,8 +401,7 @@ pub fn effect_sounds(install: &tor_vfs::Install, fx: &fmt_swtor::gom::epp::PlayF
         return vec![event.to_string()];
     }
     let base = fx.fx.rsplit('/').next().unwrap_or(&fx.fx);
-    // A bare number names no file.
-    if base == fmt_swtor::gom::epp::SOUND_FX || base.chars().all(|c| c.is_ascii_digit()) {
+    if base == fmt_swtor::gom::epp::SOUND_FX {
         return vec![];
     }
     fxspec_sounds(install, &fx.fx)

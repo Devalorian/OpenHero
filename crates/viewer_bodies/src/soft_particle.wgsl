@@ -17,7 +17,7 @@
 struct SoftParticleUniform {
     max_depth: f32,
     is_additive: u32,
-    _pad1: f32,
+    sharpness: f32,
     _pad2: f32,
 }
 
@@ -42,7 +42,8 @@ fn fragment(
         // View-space Z is negative in front of the camera, so a surface behind
         // the particle has a more negative Z (`frag_z > scene_z`).
         let depth_diff = max(frag_z - scene_z, 0.0);
-        let fade = clamp(depth_diff / soft_ext.max_depth, 0.0, 1.0);
+        let raw_fade = clamp(depth_diff / soft_ext.max_depth, 0.0, 1.0);
+        let fade = pow(raw_fade, max(soft_ext.sharpness, 0.05));
         if soft_ext.is_additive != 0u {
             out.color = vec4<f32>(out.color.rgb * fade, out.color.a * fade);
         } else {

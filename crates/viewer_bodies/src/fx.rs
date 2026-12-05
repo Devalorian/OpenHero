@@ -228,17 +228,21 @@ impl FxTextureCache {
     }
 
     /// Loads a ground projector texture and applies a soft radial edge vignette
-    /// if the texture's border pixels are non-transparent, preventing sharp
-    /// square quad borders on the floor.
+    /// if the texture's border pixels are non-transparent and the texture is not
+    /// scrolling or tiling, preventing sharp square quad borders on the floor.
     fn texture_projector(
         &mut self,
         path: Option<&str>,
         hue_ramp: Option<&Curve<[f32; 4]>>,
+        scrolling: bool,
         install: Option<&SharedInstall>,
         images: &mut Assets<Image>,
     ) -> Option<Handle<Image>> {
         let path = path?;
-        let key = (path.to_string(), hash_ramp(hue_ramp) ^ 0x5052_4f4a);
+        let key = (
+            path.to_string(),
+            hash_ramp(hue_ramp) ^ if scrolling { 0x5052_4f4b } else { 0x5052_4f4a },
+        );
         if let Some(cached) = self.by_key.get(&key) {
             return cached.clone();
         }
@@ -269,17 +273,20 @@ impl FxTextureCache {
                         px[3] = (src_a * c[3].clamp(0.0, 1.0) * 255.0).round() as u8;
                     }
                 }
-                if w > 4 && h > 4 {
-                    let border_visible = (0..w).step_by((w / 16).max(1)).any(|x| {
-                        let top = x * 4;
-                        let bot = ((h - 1) * w + x) * 4;
-                        let tv = dds.rgba[top + 3] > 20
-                            && (dds.rgba[top] > 20 || dds.rgba[top + 1] > 20 || dds.rgba[top + 2] > 20);
-                        let bv = dds.rgba[bot + 3] > 20
-                            && (dds.rgba[bot] > 20 || dds.rgba[bot + 1] > 20 || dds.rgba[bot + 2] > 20);
-                        tv || bv
+                if !scrolling && w > 4 && h > 4 {
+                    let px_vis = |idx: usize| -> bool {
+                        dds.rgba[idx + 3] > 20
+                            && (dds.rgba[idx] > 20
+                                || dds.rgba[idx + 1] > 20
+                                || dds.rgba[idx + 2] > 20)
+                    };
+                    let horiz_vis = (0..w).step_by((w / 16).max(1)).any(|x| {
+                        px_vis(x * 4) || px_vis(((h - 1) * w + x) * 4)
                     });
-                    if border_visible {
+                    let vert_vis = (0..h).step_by((h / 16).max(1)).any(|y| {
+                        px_vis((y * w) * 4) || px_vis((y * w + (w - 1)) * 4)
+                    });
+                    if horiz_vis || vert_vis {
                         for y in 0..h {
                             let ny = (y as f32 + 0.5) / h as f32 - 0.5;
                             for x in 0..w {
@@ -355,11 +362,13 @@ impl FxTextureCache {
                                 + 0.587 * mask.rgba[mi + 1] as f32
                                 + 0.114 * mask.rgba[mi + 2] as f32)
                                 / 255.0;
+                            let m_alpha = mask.rgba[mi + 3] as f32 / 255.0;
+                            let m_factor = m_lum * m_alpha;
                             let di = (y * dw + x) * 4;
-                            dds.rgba[di] = (dds.rgba[di] as f32 * m_lum).round() as u8;
-                            dds.rgba[di + 1] = (dds.rgba[di + 1] as f32 * m_lum).round() as u8;
-                            dds.rgba[di + 2] = (dds.rgba[di + 2] as f32 * m_lum).round() as u8;
-                            dds.rgba[di + 3] = (dds.rgba[di + 3] as f32 * m_lum).round() as u8;
+                            dds.rgba[di] = (dds.rgba[di] as f32 * m_factor).round() as u8;
+                            dds.rgba[di + 1] = (dds.rgba[di + 1] as f32 * m_factor).round() as u8;
+                            dds.rgba[di + 2] = (dds.rgba[di + 2] as f32 * m_factor).round() as u8;
+                            dds.rgba[di + 3] = (dds.rgba[di + 3] as f32 * m_factor).round() as u8;
                         }
                     }
                 }
@@ -408,6 +417,7 @@ fn flipbook_uv(
     grid: [u32; 2],
     texture_number: u32,
     start_frame: f32,
+    frame_move_dir: i8,
     anim_speed: f32,
     elapsed: f32,
     t: f32,
@@ -418,12 +428,14 @@ fn flipbook_uv(
         return bevy::math::Affine2::IDENTITY;
     }
     let total = cols * rows;
+    let dir = if frame_move_dir < 0 { -1.0 } else { 1.0 };
     let frame = if texture_number > 0 {
         (texture_number - 1) % total
     } else if anim_speed > 0.0 {
-        ((start_frame + elapsed * anim_speed).floor() as u32) % total
+        let raw = (start_frame + dir * elapsed * anim_speed).floor() as i64;
+        raw.rem_euclid(total as i64) as u32
     } else {
-        let frac = ((start_frame / total as f32) + t.clamp(0.0, 0.9999)) % 1.0;
+        let frac = ((start_frame / total as f32) + dir * t.clamp(0.0, 0.9999)).rem_euclid(1.0);
         (frac * total as f32).floor() as u32 % total
     };
     let col = frame % cols;
@@ -569,7 +581,8 @@ pub struct FxInstance {
     stopping: bool,
     max_age: f32,
     nodes: HashMap<String, Entity>,
-    node_world: HashMap<String, (Vec3, Quat)>,
+    /// Cached world `(pos, rot, prefer_over_places)` for newly spawned or just-arrived nodes.
+    node_world: HashMap<String, (Vec3, Quat, bool)>,
     node_materials: HashMap<String, Handle<StandardMaterial>>,
     fired: HashSet<String>,
     events: Vec<FxEvent>,
@@ -630,7 +643,7 @@ pub type SoftParticleMaterial = ExtendedMaterial<StandardMaterial, SoftParticleE
 pub struct SoftParticleUniform {
     pub max_depth: f32,
     pub is_additive: u32,
-    pub _pad1: f32,
+    pub sharpness: f32,
     pub _pad2: f32,
 }
 
@@ -639,6 +652,7 @@ pub struct SoftParticleUniform {
 pub struct SoftParticleExt {
     pub max_depth: f32,
     pub is_additive: u32,
+    pub sharpness: f32,
 }
 
 impl From<&SoftParticleExt> for SoftParticleUniform {
@@ -646,7 +660,7 @@ impl From<&SoftParticleExt> for SoftParticleUniform {
         Self {
             max_depth: ext.max_depth,
             is_additive: ext.is_additive,
-            _pad1: 0.0,
+            sharpness: ext.sharpness,
             _pad2: 0.0,
         }
     }
@@ -678,20 +692,27 @@ pub struct FxBillboard {
     death_burst: Option<DeathBurst>,
     follow: Option<Entity>,
     follow_offset: Vec3,
+    follow_disp: Vec3,
+    base_rot: Quat,
     lie_flat: bool,
     orientation: OrientationAxis,
     align_to_trajectory: bool,
     rot_2d: f32,
     delta_rot_2d: f32,
+    u_pivot: f32,
+    v_pivot: f32,
+    pivot_applied: Vec3,
     size: Curve<f32>,
     base_scale: [f32; 2],
     color: Curve<[f32; 4]>,
+    animated_tint: Option<Curve<[f32; 4]>>,
     tint: [f32; 3],
     bloom_boost: f32,
     motion: Option<Curve<[f32; 3]>>,
     grid: [u32; 2],
     texture_number: u32,
     start_frame: f32,
+    frame_move_dir: i8,
     anim_speed: f32,
     additive: bool,
     src_one: bool,
@@ -711,6 +732,9 @@ pub struct FxTimedMesh {
     buoyancy: f32,
     drag: f32,
     animated_scale: Option<Curve<[f32; 3]>>,
+    animated_rotation: Option<Curve<f32>>,
+    base_rot: Quat,
+    fade_in: Option<Curve<f32>>,
     fade_out: Option<Curve<f32>>,
     color: Option<Curve<[f32; 4]>>,
     tint: [f32; 4],
@@ -730,6 +754,8 @@ pub struct FxPointLight {
     delay: f32,
     duration: f32,
     base_intensity: f32,
+    fade_in: Option<Curve<f32>>,
+    fade_out: Option<Curve<f32>>,
 }
 
 /// An active lightning arc strip between two live endpoints.
@@ -743,6 +769,9 @@ pub struct FxBeam {
     jolt_timer: f32,
     seed: u32,
     width: f32,
+    width_shape: Option<Curve<f32>>,
+    tile_dist: f32,
+    envelope_max_radius: f32,
     from_entity: Option<Entity>,
     to_entity: Option<Entity>,
     from_pos: Vec3,
@@ -769,6 +798,7 @@ pub struct FxContinuousEmitter {
     body_rot: Quat,
     offset_vec: Vec3,
     texture: Handle<Image>,
+    death_tex: Option<Handle<Image>>,
     quad: Handle<Mesh>,
     seq: u32,
 }
@@ -803,6 +833,8 @@ pub struct FxTrail {
     caster: Entity,
     follow: Entity,
     is_blade: bool,
+    head_color: [f32; 4],
+    tail_color: [f32; 4],
     samples: Vec<(Vec3, Vec3, f32)>,
     secondary_samples: Vec<(Vec3, Vec3, f32)>,
 }
@@ -886,12 +918,7 @@ fn is_weapon_bone(bone: &str) -> bool {
 
 fn is_ground_bone(bone: &str) -> bool {
     let lower = bone.to_ascii_lowercase();
-    lower.contains("ground")
-        || lower == "fxroot"
-        || lower == "root"
-        || lower.contains("foot")
-        || lower.contains("toe")
-        || lower.contains("ankle")
+    lower.contains("ground") || lower == "fxroot" || lower == "root"
 }
 
 /// Maps HeroEngine/SWTOR `.fxspec` bone aliases (including comma-separated
@@ -1022,8 +1049,30 @@ fn find_attach(
     };
     let (body_entity, _, skinned, root_xf) = bodies.iter().find(|(_, b, _, _)| b.0 == want)?;
     let (_, body_rot, root_pos) = root_xf.to_scale_rotation_translation();
-    if bone.trim().is_empty() || is_ground_bone(bone) {
+    if is_ground_bone(bone) {
         return Some((root_pos, None, body_entity, body_rot));
+    }
+    if bone.trim().is_empty() {
+        if let Some(skinned) = skinned {
+            for candidate in ["vfx_aim01", "vfx_chest", "Chest", "Bip01"] {
+                if let Some(idx) = skinned
+                    .set
+                    .skeleton
+                    .skeleton
+                    .iter()
+                    .position(|b| b.name.eq_ignore_ascii_case(candidate))
+                    && let Some(&joint_entity) = skinned.joints.get(idx)
+                    && let Ok(xf) = places.get(joint_entity)
+                {
+                    let (_, _, mut pos) = xf.to_scale_rotation_translation();
+                    if (pos.y - root_pos.y).abs() < 0.15 {
+                        pos.y += 1.05;
+                    }
+                    return Some((pos, Some(joint_entity), body_entity, body_rot));
+                }
+            }
+        }
+        return Some((root_pos + Vec3::Y * 1.1, None, body_entity, body_rot));
     }
     if let Some(skinned) = skinned {
         let bone_lower = bone.to_ascii_lowercase();
@@ -1133,13 +1182,31 @@ fn trigger_matches(
             }
         }
         (FxTrigger::OnTargetComplete, FxEvent::TargetComplete(src)) => {
-            target_name.is_empty() || src.eq_ignore_ascii_case(target_name)
+            let t = target_name.trim();
+            if t.is_empty() {
+                (!owner_name.is_empty() && src.eq_ignore_ascii_case(owner_name))
+                    || (!master_name.is_empty() && src.eq_ignore_ascii_case(master_name))
+            } else {
+                src.eq_ignore_ascii_case(t)
+            }
         }
         (FxTrigger::OnFxStop, FxEvent::Stopped(src)) => {
-            target_name.is_empty() || src.eq_ignore_ascii_case(target_name)
+            let t = target_name.trim();
+            if t.is_empty() {
+                (!owner_name.is_empty() && src.eq_ignore_ascii_case(owner_name))
+                    || (!master_name.is_empty() && src.eq_ignore_ascii_case(master_name))
+            } else {
+                src.eq_ignore_ascii_case(t)
+            }
         }
         (FxTrigger::OnFxTimeout, FxEvent::TimedOut(src)) => {
-            target_name.is_empty() || src.eq_ignore_ascii_case(target_name)
+            let t = target_name.trim();
+            if t.is_empty() {
+                (!owner_name.is_empty() && src.eq_ignore_ascii_case(owner_name))
+                    || (!master_name.is_empty() && src.eq_ignore_ascii_case(master_name))
+            } else {
+                src.eq_ignore_ascii_case(t)
+            }
         }
         (FxTrigger::OnFxTick, FxEvent::Tick) => true,
         _ => false,
@@ -1151,12 +1218,12 @@ fn trigger_matches(
 fn build_debris_picks(spec: &ResolvedFx, seed: u32) -> HashMap<(String, String), usize> {
     let mut buckets: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for (idx, m) in spec.models.iter().enumerate() {
+        let Some(attach_node) = m.attach_to_node.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
         let key = (
             m.owner_name.to_ascii_lowercase(),
-            m.attach_to_node
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase(),
+            attach_node.to_ascii_lowercase(),
         );
         buckets.entry(key).or_default().push(idx);
     }
@@ -1342,16 +1409,16 @@ fn has_unfired_stop_or_timeout(spec: &ResolvedFx, fired: &HashSet<String>) -> bo
             is_stop_or_timeout(m.when_to_start) && !fired.contains(&format!("mod:{i}"))
         })
         || spec.emitters.iter().enumerate().any(|(i, e)| {
-            is_stop_or_timeout(e.when_to_start) && !fired.contains(&format!("em:{i}"))
+            is_stop_or_timeout(e.when_to_start) && !fired.contains(&format!("emt:{i}"))
         })
         || spec.projectors.iter().enumerate().any(|(i, p)| {
-            is_stop_or_timeout(p.when_to_start) && !fired.contains(&format!("proj:{i}"))
+            is_stop_or_timeout(p.when_to_start) && !fired.contains(&format!("prj:{i}"))
         })
         || spec.lights.iter().enumerate().any(|(i, l)| {
             is_stop_or_timeout(l.when_to_start) && !fired.contains(&format!("lgt:{i}"))
         })
         || spec.lightning.iter().enumerate().any(|(i, ln)| {
-            is_stop_or_timeout(ln.when_to_start) && !fired.contains(&format!("ln:{i}"))
+            is_stop_or_timeout(ln.when_to_start) && !fired.contains(&format!("zap:{i}"))
         })
         || spec.sub_spawners.iter().enumerate().any(|(i, s)| {
             is_stop_or_timeout(s.when_to_start) && !fired.contains(&format!("sub:{i}"))
@@ -1429,7 +1496,7 @@ pub fn step_fx_instances(
             FxTimerType::OneShot if inst.channel.is_none() => {
                 if !inst.oneshot_fired
                     && let Some(rate) = authored_rate
-                    && inst.age >= rate
+                    && (inst.age - inst.start_delay) >= rate
                 {
                     inst.oneshot_fired = true;
                     inst.events.push(FxEvent::Tick);
@@ -1446,15 +1513,16 @@ pub fn step_fx_instances(
                 }
             }
             _ => {
-                let tick_period = inst
+                if let Some(tick_period) = inst
                     .channel
                     .map(|(_, i)| i.clamp(0.25, 1.0))
                     .or(ctrl_rate)
-                    .unwrap_or(0.5);
-                inst.tick_accum += dt;
-                if inst.tick_accum >= tick_period {
-                    inst.tick_accum -= tick_period;
-                    inst.events.push(FxEvent::Tick);
+                {
+                    inst.tick_accum += dt;
+                    if inst.tick_accum >= tick_period {
+                        inst.tick_accum -= tick_period;
+                        inst.events.push(FxEvent::Tick);
+                    }
                 }
             }
         }
@@ -1508,12 +1576,14 @@ pub fn step_fx_instances(
             .unwrap_or(m.fallback_pos);
 
             let mut done = false;
+            let mut arrived_rot = Quat::IDENTITY;
             if let Ok(mut tf) = node_transforms.get_mut(m.entity) {
                 let delta = dest - tf.translation;
                 let dist = delta.length();
                 let step = m.speed * dt;
                 if dist <= step.max(0.15) {
                     tf.translation = dest;
+                    arrived_rot = tf.rotation;
                     done = true;
                 } else {
                     let dir = delta / dist;
@@ -1525,6 +1595,10 @@ pub fn step_fx_instances(
             }
             if done {
                 let removed = inst.movers.swap_remove(mover_idx);
+                if !removed.name.is_empty() {
+                    inst.node_world
+                        .insert(removed.name.to_ascii_lowercase(), (dest, arrived_rot, true));
+                }
                 arrived.push(removed.name);
             } else {
                 mover_idx += 1;
@@ -1548,10 +1622,10 @@ pub fn step_fx_instances(
             }
             at.age += dt;
             let dur = at.tr.duration.max(0.01);
-            let total_cycles = (at.tr.repeat_count + 1) as f32;
+            let total_cycles = at.tr.repeat_count.max(1) as f32;
             let cycles_done = at.age / dur;
             let finished = cycles_done >= total_cycles;
-            let cycle_idx = (cycles_done.floor() as u32).min(at.tr.repeat_count);
+            let cycle_idx = (cycles_done.floor() as u32).min(at.tr.repeat_count.saturating_sub(1));
             let mut raw_u = if finished {
                 1.0
             } else {
@@ -1805,7 +1879,8 @@ pub fn step_fx_instances(
                 }
                 for (i, e) in spec.emitters.iter().enumerate() {
                     let key = format!("emt:{i}");
-                    if !inst.fired.contains(&key)
+                    let repeatable = e.when_to_start == FxTrigger::OnFxTick;
+                    if (repeatable || !inst.fired.contains(&key))
                         && trigger_matches(
                             e.when_to_start,
                             &e.start_fx_name,
@@ -1815,7 +1890,9 @@ pub fn step_fx_instances(
                             &group_names,
                         )
                     {
-                        inst.fired.insert(key);
+                        if !repeatable {
+                            inst.fired.insert(key);
+                        }
                         inst.pending.push(PendingAction {
                             fire_at: now + e.start_delay,
                             kind: ActionKind::StartEmitter(i),
@@ -1938,14 +2015,15 @@ pub fn step_fx_instances(
                         )
                     {
                         inst.pending.push(PendingAction {
-                            fire_at: now,
+                            fire_at: now + l.stop_delay,
                             kind: ActionKind::StopNode(l.name.clone()),
                         });
                     }
                 }
                 for (i, z) in spec.lightning.iter().enumerate() {
                     let key = format!("zap:{i}");
-                    if !inst.fired.contains(&key)
+                    let repeatable = z.when_to_start == FxTrigger::OnFxTick;
+                    if (repeatable || !inst.fired.contains(&key))
                         && trigger_matches(
                             z.when_to_start,
                             &z.start_fx_name,
@@ -1955,7 +2033,9 @@ pub fn step_fx_instances(
                             &group_names,
                         )
                     {
-                        inst.fired.insert(key);
+                        if !repeatable {
+                            inst.fired.insert(key);
+                        }
                         inst.pending.push(PendingAction {
                             fire_at: now + z.start_delay,
                             kind: ActionKind::StartLightning(i),
@@ -1973,7 +2053,7 @@ pub fn step_fx_instances(
                         )
                     {
                         inst.pending.push(PendingAction {
-                            fire_at: now,
+                            fire_at: now + z.stop_delay,
                             kind: ActionKind::StopNode(z.name.clone()),
                         });
                     }
@@ -2226,31 +2306,64 @@ pub fn step_fx_instances(
                     ActionKind::StartAttacher(i) => {
                         let att = &spec.attachers[i];
                         let child_key = att.attach_this.to_ascii_lowercase();
-                        let parent_key = att.attach_to.to_ascii_lowercase();
-                        if let (Some(&child_ent), Some(&parent_ent)) =
-                            (inst.nodes.get(&child_key), inst.nodes.get(&parent_key))
-                            && node_transforms.contains(parent_ent)
-                            && node_transforms.contains(child_ent)
-                        {
+                        let parent_key = att.attach_to.trim().to_ascii_lowercase();
+                        if let Some(&child_ent) = inst.nodes.get(&child_key) {
                             let child_world = resolve_node_world(&inst, &child_key, &places);
-                            let parent_world = resolve_node_world(&inst, &parent_key, &places);
-                            try_add_child(&mut commands, parent_ent, child_ent);
-                            if let Ok(mut tf) = node_transforms.get_mut(child_ent) {
-                                if !att.attach_relative {
-                                    tf.translation = Vec3::from_array(att.attach_position);
-                                    tf.rotation = rot_deg_yxz(att.attach_rotation);
+                            let target_parent = if parent_key.is_empty()
+                                || parent_key == "default"
+                                || parent_key == "nothing"
+                            {
+                                commands.entity(child_ent).remove_parent_in_place();
+                                None
+                            } else if parent_key == "caster" || parent_key == "target" {
+                                let tgt = if parent_key == "target" {
+                                    AttachTarget::Target
+                                } else {
+                                    AttachTarget::Caster
+                                };
+                                find_attach(tgt, "", inst.caster, inst.target, &bodies, &places)
+                                    .map(|(p, j, b, r)| (j.unwrap_or(b), Some((p, r))))
+                            } else {
+                                inst.nodes
+                                    .get(&parent_key)
+                                    .copied()
+                                    .map(|pe| (pe, resolve_node_world(&inst, &parent_key, &places)))
+                            };
+                            if let Some((parent_ent, parent_world)) = target_parent {
+                                try_add_child(&mut commands, parent_ent, child_ent);
+                                let new_tf = if !att.attach_relative {
+                                    Some((
+                                        Vec3::from_array(att.attach_position),
+                                        rot_deg_yxz(att.attach_rotation),
+                                    ))
                                 } else if let (Some((cw, cr)), Some((pw, pr))) =
                                     (child_world, parent_world)
                                 {
                                     let inv = pr.inverse();
-                                    tf.translation = inv * (cw - pw);
-                                    tf.rotation = inv * cr;
-                                }
-                                for at in &mut inst.transformers {
-                                    if at.entity == child_ent {
-                                        at.base_pos = tf.translation;
-                                        at.base_rot = tf.rotation;
-                                        at.base_scale = tf.scale;
+                                    Some((inv * (cw - pw), inv * cr))
+                                } else {
+                                    None
+                                };
+                                if let Some((new_pos, new_rot)) = new_tf {
+                                    if let Ok(mut tf) = node_transforms.get_mut(child_ent) {
+                                        tf.translation = new_pos;
+                                        tf.rotation = new_rot;
+                                        for at in &mut inst.transformers {
+                                            if at.entity == child_ent {
+                                                at.base_pos = tf.translation;
+                                                at.base_rot = tf.rotation;
+                                                at.base_scale = tf.scale;
+                                            }
+                                        }
+                                    } else {
+                                        commands.queue(move |world: &mut World| {
+                                            if let Ok(mut e) = world.get_entity_mut(child_ent)
+                                                && let Some(mut tf) = e.get_mut::<Transform>()
+                                            {
+                                                tf.translation = new_pos;
+                                                tf.rotation = new_rot;
+                                            }
+                                        });
                                     }
                                 }
                             }
@@ -2276,8 +2389,14 @@ pub fn step_fx_instances(
                         }
                     }
                     ActionKind::StopNode(name) => {
-                        if let Some(ent) = inst.nodes.remove(&name.to_ascii_lowercase()) {
+                        let key = name.to_ascii_lowercase();
+                        if let Some(ent) = inst.nodes.remove(&key) {
                             commands.entity(ent).try_despawn();
+                            inst.movers.retain(|m| m.entity != ent);
+                            inst.node_timeouts
+                                .retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+                            inst.node_world.remove(&key);
+                            inst.node_materials.remove(&key);
                             inst.events.push(FxEvent::Stopped(name));
                         }
                     }
@@ -2293,13 +2412,16 @@ fn resolve_node_world(
     places: &Query<&GlobalTransform>,
 ) -> Option<(Vec3, Quat)> {
     let key = name.to_ascii_lowercase();
+    if let Some(&(p, r, true)) = inst.node_world.get(&key) {
+        return Some((p, r));
+    }
     if let Some(&ent) = inst.nodes.get(&key)
         && let Ok(xf) = places.get(ent)
     {
         let (_, r, p) = xf.to_scale_rotation_translation();
         return Some((p, r));
     }
-    inst.node_world.get(&key).copied()
+    inst.node_world.get(&key).map(|&(p, r, _)| (p, r))
 }
 
 fn fx_log_enabled() -> bool {
@@ -2438,7 +2560,7 @@ fn spawn_dummy_node(
     if !d.name.is_empty() {
         let key = d.name.to_ascii_lowercase();
         inst.nodes.insert(key.clone(), ent);
-        inst.node_world.insert(key, (world_pos, world_rot));
+        inst.node_world.insert(key, (world_pos, world_rot, false));
         inst.events.push(FxEvent::Started(d.name.clone()));
         if fx_log_enabled() {
             println!("fx[{}] dummy '{}' @ {:?} speed={:.1}", inst.spec.name, d.name, world_pos, d.speed);
@@ -2455,7 +2577,7 @@ fn spawn_dummy_node(
         } else {
             d.target_bone.clone()
         };
-        let fallback_pos = world_pos + world_rot * Vec3::NEG_Z * 12.0;
+        let fallback_pos = world_pos + world_rot * Vec3::Z * 12.0;
         inst.movers.push(ActiveMover {
             name: d.name.clone(),
             entity: ent,
@@ -2480,19 +2602,22 @@ fn spawn_model_node(
     bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) {
-    if !m.name.is_empty() {
-        inst.events.push(FxEvent::Started(m.name.clone()));
-    }
     let mut parent_ent = m
         .attach_to_node
         .as_deref()
         .and_then(|n| inst.nodes.get(&n.to_ascii_lowercase()).copied());
 
-    let (tf, body_rot) = if parent_ent.is_some() {
+    let (tf, world_pos, world_rot, body_rot) = if let (Some(parent_name), Some(_)) =
+        (m.attach_to_node.as_deref(), parent_ent)
+    {
+        let (pp, pr) = resolve_node_world(inst, parent_name, places)
+            .unwrap_or((Vec3::ZERO, Quat::IDENTITY));
         (
             Transform::from_translation(Vec3::from_array(m.local_offset))
                 .with_rotation(rot_deg_yxz(m.local_rotation))
                 .with_scale(Vec3::from_array(m.scale)),
+            pp + pr * Vec3::from_array(m.local_offset),
+            pr * rot_deg_yxz(m.local_rotation),
             Quat::IDENTITY,
         )
     } else if let Some(anchor) = inst.anchor_override {
@@ -2502,6 +2627,8 @@ fn spawn_model_node(
             Transform::from_translation(wp)
                 .with_rotation(wr)
                 .with_scale(Vec3::from_array(m.scale)),
+            wp,
+            wr,
             Quat::IDENTITY,
         )
     } else {
@@ -2531,6 +2658,8 @@ fn spawn_model_node(
                 Transform::from_translation(inv * (wp - jpos))
                     .with_rotation(inv * wr)
                     .with_scale(Vec3::from_array(m.scale)),
+                wp,
+                wr,
                 body_rot,
             )
         } else {
@@ -2538,12 +2667,13 @@ fn spawn_model_node(
                 Transform::from_translation(wp)
                     .with_rotation(wr)
                     .with_scale(Vec3::from_array(m.scale)),
+                wp,
+                wr,
                 body_rot,
             )
         }
     };
 
-    let _ = body_rot;
     // `fx_dummy_cube.gr2` is used as an invisible attachment anchor; spawn only the FxNode.
     if m.resource
         .to_ascii_lowercase()
@@ -2557,7 +2687,8 @@ fn spawn_model_node(
         if !m.name.is_empty() {
             let key = m.name.to_ascii_lowercase();
             inst.nodes.insert(key.clone(), root);
-            inst.node_world.insert(key, (tf.translation, tf.rotation));
+            inst.node_world.insert(key, (world_pos, world_rot, false));
+            inst.events.push(FxEvent::Started(m.name.clone()));
         }
         return;
     }
@@ -2585,12 +2716,13 @@ fn spawn_model_node(
             ModelBlend::AlphaBlend => (AlphaMode::Blend, true, false, false),
             ModelBlend::Additive => (AlphaMode::Add, true, false, true),
         };
+        let fade = if additive { (c0[3] * tint[3]).clamp(0.0, 1.0) } else { 1.0 };
         let handle = materials.add(StandardMaterial {
             base_color: Color::srgba(
-                c0[0] * tint[0],
-                c0[1] * tint[1],
-                c0[2] * tint[2],
-                c0[3] * tint[3],
+                c0[0] * tint[0] * fade,
+                c0[1] * tint[1] * fade,
+                c0[2] * tint[2] * fade,
+                if additive { 1.0 } else { c0[3] * tint[3] },
             ),
             base_color_texture: tex,
             emissive: LinearRgba::BLACK,
@@ -2604,15 +2736,6 @@ fn spawn_model_node(
             ..default()
         });
         Some((handle, is_opaque, additive))
-    };
-
-    let Some((primary_mat, primary_opaque, primary_additive)) = build_mat(
-        m.diffuse_texture.as_deref(),
-        m.mask_texture.as_deref(),
-        m.tint,
-        m.blend,
-    ) else {
-        return;
     };
 
     let slot_mats: Vec<(
@@ -2632,6 +2755,24 @@ fn spawn_model_node(
             (slot.material_name.to_ascii_lowercase(), built)
         })
         .collect();
+
+    let Some((primary_mat, primary_opaque, primary_additive)) = build_mat(
+        m.diffuse_texture.as_deref(),
+        m.mask_texture.as_deref(),
+        m.tint,
+        m.blend,
+    )
+    .or_else(|| {
+        slot_mats
+            .iter()
+            .find_map(|(_, s)| s.as_ref().map(|(h, _, _, op, add)| (h.clone(), *op, *add)))
+    }) else {
+        return;
+    };
+
+    if !m.name.is_empty() {
+        inst.events.push(FxEvent::Started(m.name.clone()));
+    }
 
     if fx_log_enabled() {
         println!(
@@ -2679,6 +2820,9 @@ fn spawn_model_node(
                     buoyancy: m.buoyancy,
                     drag: m.drag,
                     animated_scale: None,
+                    animated_rotation: None,
+                    base_rot: piece_tf.rotation,
+                    fade_in: None,
                     fade_out: None,
                     color: m.color.clone(),
                     tint: m.tint,
@@ -2725,6 +2869,9 @@ fn spawn_model_node(
                     buoyancy: 0.0,
                     drag: 0.0,
                     animated_scale: None,
+                    animated_rotation: None,
+                    base_rot: Quat::IDENTITY,
+                    fade_in: None,
                     fade_out: None,
                     color: m.color.clone(),
                     tint: *tint,
@@ -2744,6 +2891,8 @@ fn spawn_model_node(
         if burst_idx == 0 && !m.name.is_empty() {
             let key = m.name.to_ascii_lowercase();
             inst.nodes.insert(key.clone(), root);
+            inst.node_world
+                .insert(key.clone(), (world_pos, world_rot, false));
             inst.node_materials.insert(key, primary_mat.clone());
         }
     }
@@ -2807,11 +2956,30 @@ fn spawn_emitter_node(
                 (joint, false, fallback_c)
             }
         };
-        let Some(tex) = cache.texture_opt(e.trail_texture.as_deref(), None, install, images) else {
+        let chosen_trail_tex = if !e.weapon_color_trail_textures.is_empty() {
+            let bucket = classify_weapon_color(blade_color);
+            e.weapon_color_trail_textures
+                .iter()
+                .find(|(k, _)| k == bucket)
+                .or_else(|| e.weapon_color_trail_textures.first())
+                .map(|(_, p)| p.as_str())
+                .or(e.trail_texture.as_deref())
+        } else {
+            e.trail_texture.as_deref()
+        };
+        let Some(tex) = cache.texture_opt(chosen_trail_tex, None, install, images) else {
             return;
         };
         let tc = e.trail_color;
+        let tt = e.trail_color_tail;
         let use_blade_tint = is_blade || e.use_weapon_color || is_weapon_bone(&e.attach_bone);
+        let head_c = [1.0, 1.0, 1.0, 1.0];
+        let tail_c = [
+            if tc[0] > 0.01 { (tt[0] / tc[0]).clamp(0.0, 2.0) } else { 1.0 },
+            if tc[1] > 0.01 { (tt[1] / tc[1]).clamp(0.0, 2.0) } else { 1.0 },
+            if tc[2] > 0.01 { (tt[2] / tc[2]).clamp(0.0, 2.0) } else { 1.0 },
+            tt[3].max(0.2),
+        ];
         let mat = materials.add(StandardMaterial {
             base_color: Color::srgba(
                 if use_blade_tint { tc[0] * blade_color[0] } else { tc[0] },
@@ -2828,40 +2996,48 @@ fn spawn_emitter_node(
         });
         // Do not attach an empty Mesh3d before >= 2 trail samples exist; avoids
         // Bevy slab_allocator use-after-free on empty vertex buffers.
-        commands.spawn((
-            MeshMaterial3d(mat),
-            Transform::IDENTITY,
-            NotShadowCaster,
-            FxTrail {
-                age: 0.0,
-                max_duration: 1.2,
-                min_duration: 0.25,
-                decay: e.trail_decay,
-                width: e.trail_width,
-                secondary_width: if e.do_secondary_trail && !is_blade {
-                    e.secondary_trail_width
-                } else {
-                    0.0
+        let trail_ent = commands
+            .spawn((
+                MeshMaterial3d(mat),
+                Transform::IDENTITY,
+                NotShadowCaster,
+                FxTrail {
+                    age: 0.0,
+                    max_duration: 1.2,
+                    min_duration: 0.25,
+                    decay: e.trail_decay,
+                    width: e.trail_width,
+                    secondary_width: if e.do_secondary_trail && !is_blade {
+                        e.secondary_trail_width
+                    } else {
+                        0.0
+                    },
+                    caster: caster_entity,
+                    follow,
+                    is_blade,
+                    head_color: head_c,
+                    tail_color: tail_c,
+                    samples: Vec::new(),
+                    secondary_samples: Vec::new(),
                 },
-                caster: caster_entity,
-                follow,
-                is_blade,
-                samples: Vec::new(),
-                secondary_samples: Vec::new(),
-            },
-        ));
-        return;
+            ))
+            .id();
+        inst.owned.push(trail_ent);
+        if is_blade || e.texture.is_none() {
+            return;
+        }
     }
     if (e.attach_bone.eq_ignore_ascii_case("fx_saber_01")
         || e.attach_bone.contains("fx_saber_02"))
-        && e.lifespan >= 1.5
+        && e.lifespan >= 10.0
+        && e.group_timeout <= 0.0
     {
         return;
     }
     let blade_rgb = if e.use_weapon_color || !e.weapon_color_textures.is_empty() {
         bodies
             .iter()
-            .find(|(_, b, _, _)| b.0 == inst.caster)
+            .find(|(_, b, _, _)| b.0 == inst.owner_caster)
             .and_then(|(body_ent, _, _, _)| {
                 children
                     .iter_descendants(body_ent)
@@ -2927,9 +3103,7 @@ fn spawn_emitter_node(
     if is_continuous && lifespan > 1.2 {
         lifespan = 0.6;
     }
-    if lifespan >= 4.0 {
-        return;
-    }
+    lifespan = lifespan.clamp(0.05, 3.5);
     let base_rot = body_rot * rot_deg_yxz(e.rotation);
     let c0 = e.color.sample(0.0);
     let alpha_mode = if e.additive {
@@ -2937,10 +3111,18 @@ fn spawn_emitter_node(
     } else {
         AlphaMode::Blend
     };
-    let uv_transform = flipbook_uv(e.grid, e.texture_number, e.start_frame, e.anim_speed, 0.0, 0.0);
+    let uv_transform = flipbook_uv(
+        e.grid,
+        e.texture_number,
+        e.start_frame,
+        e.frame_move_dir,
+        e.anim_speed,
+        0.0,
+        0.0,
+    );
     let s0 = e.size.sample(0.0).max(0.01);
-    let w0 = (e.base_scale[0] * s0 * 10.0 * e.scale[0]).clamp(0.02, 4.0);
-    let h0 = (e.base_scale[1] * s0 * 10.0 * e.scale[1]).clamp(0.02, 4.0);
+    let w0 = (e.base_scale[0] * s0 * 10.0 * e.scale[0]).clamp(0.02, 16.0);
+    let h0 = (e.base_scale[1] * s0 * 10.0 * e.scale[1]).clamp(0.02, 16.0);
     let death_tex = cache.texture_opt(e.death_burst_texture.as_deref(), None, install, images);
     let attractor_pos = pos + offset_vec + body_rot * Vec3::from_array(e.attractor_position);
     let chase_target = if e.use_chase_target {
@@ -2958,12 +3140,13 @@ fn spawn_emitter_node(
     };
     let count = e.count.min(12);
     for i in 0..count {
+        let init_fade = if e.additive { c0[3].clamp(0.0, 1.0) } else { 1.0 };
         let base_mat = StandardMaterial {
             base_color: Color::srgba(
-                c0[0] * weapon_tint[0] * e.bloom_boost,
-                c0[1] * weapon_tint[1] * e.bloom_boost,
-                c0[2] * weapon_tint[2] * e.bloom_boost,
-                if e.additive && e.src_one { 1.0 } else { c0[3] },
+                c0[0] * weapon_tint[0] * e.bloom_boost * init_fade,
+                c0[1] * weapon_tint[1] * e.bloom_boost * init_fade,
+                c0[2] * weapon_tint[2] * e.bloom_boost * init_fade,
+                if e.additive { 1.0 } else { c0[3] },
             ),
             base_color_texture: Some(tex.clone()),
             emissive: LinearRgba::BLACK,
@@ -2985,7 +3168,9 @@ fn spawn_emitter_node(
         let world_pos = pos + offset_vec + body_rot * spread;
         let mut tf = Transform::from_translation(world_pos).with_scale(Vec3::new(w0, h0, 1.0));
         if e.lie_flat {
-            tf.rotation = base_rot * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+            tf.rotation = base_rot
+                * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+                * Quat::from_rotation_z(e.initial_rot_2d);
         } else if matches!(
             e.orientation,
             OrientationAxis::None | OrientationAxis::X | OrientationAxis::Z
@@ -3004,10 +3189,17 @@ fn spawn_emitter_node(
                 extension: SoftParticleExt {
                     max_depth: e.soft_particle_depth,
                     is_additive: u32::from(e.additive),
+                    sharpness: e.soft_particle_sharpness,
                 },
             }))
         } else {
             BillboardMat::Standard(materials.add(base_mat))
+        };
+        let particle_start_frame = if e.random_start_frame {
+            ((i as u32).wrapping_mul(7).wrapping_add(3) % (e.grid[0].max(1) * e.grid[1].max(1)))
+                as f32
+        } else {
+            e.start_frame
         };
         let mut ent = commands.spawn((
             Mesh3d(quad.clone()),
@@ -3034,20 +3226,27 @@ fn spawn_emitter_node(
                 }),
                 follow,
                 follow_offset: offset_vec + body_rot * spread,
+                follow_disp: Vec3::ZERO,
+                base_rot,
                 lie_flat: e.lie_flat,
                 orientation: e.orientation,
                 align_to_trajectory: e.align_to_trajectory,
                 rot_2d: e.initial_rot_2d,
                 delta_rot_2d: e.delta_rot_2d,
+                u_pivot: e.u_pivot_offset,
+                v_pivot: e.v_pivot_offset,
+                pivot_applied: Vec3::ZERO,
                 size: e.size.clone(),
                 base_scale: [e.base_scale[0] * e.scale[0], e.base_scale[1] * e.scale[1]],
                 color: e.color.clone(),
+                animated_tint: e.animated_tint.clone(),
                 tint: weapon_tint,
                 bloom_boost: e.bloom_boost,
                 motion: e.motion.clone(),
                 grid: e.grid,
                 texture_number: e.texture_number,
-                start_frame: e.start_frame,
+                start_frame: particle_start_frame,
+                frame_move_dir: e.frame_move_dir,
                 anim_speed: e.anim_speed,
                 additive: e.additive,
                 src_one: e.src_one,
@@ -3065,6 +3264,9 @@ fn spawn_emitter_node(
             BillboardMat::Soft(h) => {
                 ent.insert(MeshMaterial3d(h));
             }
+        }
+        if e.hide_on_stop {
+            inst.owned.push(ent.id());
         }
     }
     if is_continuous {
@@ -3086,7 +3288,7 @@ fn spawn_emitter_node(
             .map(|(ent, _, _, _)| ent);
         let ce_ent = commands
             .spawn(FxContinuousEmitter {
-                caster_id: inst.caster,
+                caster_id: inst.owner_caster,
                 caster_entity,
                 ability: inst.ability,
                 is_channel: inst.channel.is_some(),
@@ -3103,6 +3305,7 @@ fn spawn_emitter_node(
                 body_rot,
                 offset_vec,
                 texture: tex,
+                death_tex,
                 quad: quad.clone(),
                 seq: count,
             })
@@ -3191,13 +3394,18 @@ fn spawn_sub_fx_spawner(
     if !sp.name.is_empty() {
         inst.events.push(FxEvent::Started(sp.name.clone()));
     }
-    let center = if let Some(gp) = inst.ground_pos
+    let center = if let Some(parent_name) = sp.attach_to_node.as_deref()
+        && let Some((pp, _)) = resolve_node_world(inst, parent_name, places)
+    {
+        pp
+    } else if let Some(gp) = inst.ground_pos
         && inst.target.is_none()
+        && sp.attach_target == AttachTarget::Target
     {
         gp
     } else if let Some((pos, _, _, _)) = find_attach(
-        AttachTarget::Target,
-        "root",
+        sp.attach_target,
+        &sp.attach_bone,
         inst.caster,
         inst.target,
         bodies,
@@ -3214,7 +3422,7 @@ fn spawn_sub_fx_spawner(
         spawn_sub_fx_instance(
             commands,
             sub_fx.clone(),
-            inst.caster,
+            inst.owner_caster,
             inst.target,
             inst.ability,
             spot,
@@ -3231,13 +3439,13 @@ fn spawn_sub_fx_spawner(
         };
         let ent = commands
             .spawn(FxSubSpawner {
-                caster_id: inst.caster,
+                caster_id: inst.owner_caster,
                 target: inst.target,
                 ability: inst.ability,
                 is_channel: inst.channel.is_some(),
                 age: 0.0,
                 duration,
-                interval: sp.emit_frequency.clamp(0.10, 0.30),
+                interval: sp.emit_frequency.clamp(0.08, 2.0),
                 accum: 0.0,
                 center,
                 radius: sp.radius,
@@ -3303,6 +3511,8 @@ fn spawn_projector_node(
                         delay: 0.0,
                         duration: p.duration.clamp(0.12, 0.6),
                         base_intensity: lumens,
+                        fade_in: p.fade_in.clone(),
+                        fade_out: p.fade_out.clone(),
                     },
                 ))
                 .id();
@@ -3319,9 +3529,14 @@ fn spawn_projector_node(
     }) {
         return;
     }
-    let Some(tex) =
-        cache.texture_projector(p.texture.as_deref(), p.hue_ramp.as_ref(), install, images)
-    else {
+    let p_scrolling = p.u_scroll != 0.0 || p.v_scroll != 0.0 || p.u_tile != 1.0 || p.v_tile != 1.0;
+    let Some(tex) = cache.texture_projector(
+        p.texture.as_deref(),
+        p.hue_ramp.as_ref(),
+        p_scrolling,
+        install,
+        images,
+    ) else {
         return;
     };
     let (pos, body_rot, offset) = if let Some(parent_name) = p.attach_to_node.as_deref()
@@ -3344,8 +3559,9 @@ fn spawn_projector_node(
         (pos, body_rot, body_rot * Vec3::from_array(p.offset))
     };
     let c0 = p.color.sample(0.0);
+    let ci = p.color_intensity;
     let mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(c0[0], c0[1], c0[2], c0[3]),
+        base_color: Color::srgba(c0[0] * ci, c0[1] * ci, c0[2] * ci, c0[3]),
         base_color_texture: Some(tex),
         emissive: LinearRgba::BLACK,
         unlit: true,
@@ -3400,9 +3616,12 @@ fn spawn_projector_node(
                 buoyancy: 0.0,
                 drag: 0.0,
                 animated_scale: p.animated_scale.clone(),
+                animated_rotation: p.animated_rotation.clone(),
+                base_rot,
+                fade_in: p.fade_in.clone(),
                 fade_out: p.fade_out.clone(),
                 color: Some(p.color.clone()),
-                tint: [1.0, 1.0, 1.0, 1.0],
+                tint: [p.color_intensity, p.color_intensity, p.color_intensity, 1.0],
                 u_scroll: p.u_scroll,
                 v_scroll: p.v_scroll,
                 u_tile: p.u_tile,
@@ -3441,9 +3660,12 @@ fn spawn_projector_node(
                     buoyancy: 0.0,
                     drag: 0.0,
                     animated_scale: p.animated_scale.clone(),
+                    animated_rotation: p.animated_rotation.clone(),
+                    base_rot: vert_rot,
+                    fade_in: p.fade_in.clone(),
                     fade_out: p.fade_out.clone(),
                     color: Some(p.color.clone()),
-                    tint: [1.0, 1.0, 1.0, 1.0],
+                    tint: [p.color_intensity, p.color_intensity, p.color_intensity, 1.0],
                     u_scroll: p.u_scroll,
                     v_scroll: p.v_scroll,
                     u_tile: p.u_tile,
@@ -3464,13 +3686,15 @@ fn spawn_projector_node(
         && let Some(tex1) = cache.texture_projector(
             l1.texture.as_deref(),
             l1.hue_ramp.as_ref(),
+            l1.u_scroll != 0.0 || l1.v_scroll != 0.0 || l1.u_tile != 1.0 || l1.v_tile != 1.0,
             install,
             images,
         )
     {
         let lc0 = l1.color.sample(0.0);
+        let lci = l1.color_intensity;
         let mat1 = materials.add(StandardMaterial {
-            base_color: Color::srgba(lc0[0], lc0[1], lc0[2], lc0[3]),
+            base_color: Color::srgba(lc0[0] * lci, lc0[1] * lci, lc0[2] * lci, lc0[3]),
             base_color_texture: Some(tex1),
             emissive: LinearRgba::BLACK,
             unlit: true,
@@ -3502,9 +3726,15 @@ fn spawn_projector_node(
                     buoyancy: 0.0,
                     drag: 0.0,
                     animated_scale: l1.animated_scale.clone().or_else(|| p.animated_scale.clone()),
+                    animated_rotation: l1
+                        .animated_rotation
+                        .clone()
+                        .or_else(|| p.animated_rotation.clone()),
+                    base_rot,
+                    fade_in: p.fade_in.clone(),
                     fade_out: p.fade_out.clone(),
                     color: Some(l1.color.clone()),
-                    tint: [1.0, 1.0, 1.0, 1.0],
+                    tint: [lci, lci, lci, 1.0],
                     u_scroll: l1.u_scroll,
                     v_scroll: l1.v_scroll,
                     u_tile: l1.u_tile,
@@ -3526,7 +3756,11 @@ fn spawn_light_node(
     bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
 ) {
-    let pos = if let Some(anchor) = inst.anchor_override {
+    let pos = if let Some(parent_name) = l.attach_to_node.as_deref()
+        && let Some((pp, _)) = resolve_node_world(inst, parent_name, places)
+    {
+        pp
+    } else if let Some(anchor) = inst.anchor_override {
         anchor + Vec3::Y * 0.5
     } else {
         let Some((pos, _, _, _)) = find_attach(
@@ -3558,6 +3792,8 @@ fn spawn_light_node(
                 delay: 0.0,
                 duration: l.duration.max(0.05),
                 base_intensity: lumens,
+                fade_in: l.fade_in.clone(),
+                fade_out: l.fade_out.clone(),
             },
         ))
         .id();
@@ -3568,7 +3804,15 @@ fn spawn_light_node(
     }
 }
 
-fn build_lightning_mesh(from: Vec3, to: Vec3, width: f32, seed: u32) -> Mesh {
+fn build_lightning_mesh(
+    from: Vec3,
+    to: Vec3,
+    width: f32,
+    width_shape: Option<&Curve<f32>>,
+    tile_dist: f32,
+    envelope_max_radius: f32,
+    seed: u32,
+) -> Mesh {
     let segs: usize = 8;
     let span = to - from;
     let len = span.length().max(0.05);
@@ -3579,8 +3823,17 @@ fn build_lightning_mesh(from: Vec3, to: Vec3, width: f32, seed: u32) -> Mesh {
         dir.cross(Vec3::X).normalize_or_zero()
     };
     let up = side.cross(dir).normalize_or_zero();
-    let jitter_amp = (len * 0.05).clamp(0.04, 0.28);
-    let half_w = width.clamp(0.025, 0.14);
+    let jitter_amp = if envelope_max_radius > 0.01 {
+        (envelope_max_radius * 0.25).clamp(0.02, 0.45)
+    } else {
+        (len * 0.05).clamp(0.04, 0.28)
+    };
+    let base_half_w = width.clamp(0.02, 0.40);
+    let v_tiles = if tile_dist > 0.01 {
+        (len / (tile_dist * 10.0)).clamp(1.0, 8.0)
+    } else {
+        1.0
+    };
 
     let mut pts = Vec::with_capacity(segs + 1);
     for i in 0..=segs {
@@ -3604,12 +3857,16 @@ fn build_lightning_mesh(from: Vec3, to: Vec3, width: f32, seed: u32) -> Mesh {
         let base_v = positions.len() as u32;
         for (i, &p) in pts.iter().enumerate() {
             let u = i as f32 / segs as f32;
+            let shape_mult = width_shape
+                .map(|c| c.sample(u).clamp(0.1, 2.5))
+                .unwrap_or(1.0);
+            let half_w = (base_half_w * shape_mult).clamp(0.01, 0.60);
             positions.push((p - axis * half_w).to_array());
             positions.push((p + axis * half_w).to_array());
             normals.push([0.0, 1.0, 0.0]);
             normals.push([0.0, 1.0, 0.0]);
-            uvs.push([0.0, u]);
-            uvs.push([1.0, u]);
+            uvs.push([0.0, u * v_tiles]);
+            uvs.push([1.0, u * v_tiles]);
         }
         for i in 0..segs as u32 {
             let a = base_v + i * 2;
@@ -3712,11 +3969,22 @@ fn spawn_lightning_node(
         .texture
         .as_deref()
         .is_some_and(|t| t.to_ascii_lowercase().contains("/smoke/"));
-    let c = if zap.hue_ramp.is_some() {
+    let base_c = if zap.hue_ramp.is_some() {
         [1.0, 1.0, 1.0, 1.0]
     } else {
         zap.color.sample(0.5)
     };
+    let dyn_c = zap
+        .dynamic_color
+        .as_ref()
+        .map(|dc| dc.sample(0.5))
+        .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+    let c = [
+        base_c[0] * dyn_c[0],
+        base_c[1] * dyn_c[1],
+        base_c[2] * dyn_c[2],
+        base_c[3] * dyn_c[3],
+    ];
     let mat = if is_smoke {
         materials.add(StandardMaterial {
             base_color: Color::srgba(c[0], c[1], c[2], (c[3] * 0.25).clamp(0.05, 0.35)),
@@ -3727,15 +3995,28 @@ fn spawn_lightning_node(
             cull_mode: None,
             ..default()
         })
-    } else {
+    } else if zap.use_alpha_blend {
         materials.add(StandardMaterial {
             base_color: Color::srgba(c[0], c[1], c[2], c[3]),
             base_color_texture: tex,
-            emissive: if zap.hue_ramp.is_some() {
-                LinearRgba::BLACK
-            } else {
-                LinearRgba::new(c[0] * 3.5, c[1] * 3.5, c[2] * 3.5, 1.0)
-            },
+            emissive: LinearRgba::BLACK,
+            unlit: true,
+            alpha_mode: AlphaMode::Blend,
+            cull_mode: None,
+            ..default()
+        })
+    } else {
+        let hdr = if zap.hue_ramp.is_some() { 1.5 } else { 2.5 };
+        let fade = c[3].clamp(0.0, 1.0);
+        materials.add(StandardMaterial {
+            base_color: Color::srgba(
+                c[0] * hdr * fade,
+                c[1] * hdr * fade,
+                c[2] * hdr * fade,
+                1.0,
+            ),
+            base_color_texture: tex,
+            emissive: LinearRgba::BLACK,
             unlit: true,
             alpha_mode: AlphaMode::Add,
             cull_mode: None,
@@ -3755,15 +4036,24 @@ fn spawn_lightning_node(
     } else {
         zap.duration.max(0.25)
     };
-    let beam_mesh = meshes.add(build_lightning_mesh(from, to, width, seed));
+    let beam_mesh = meshes.add(build_lightning_mesh(
+        from,
+        to,
+        width,
+        zap.width_shape.as_ref(),
+        zap.tile_dist,
+        zap.envelope_max_radius,
+        seed,
+    ));
     let beam_ent = commands
         .spawn((
             Mesh3d(beam_mesh),
             MeshMaterial3d(mat.clone()),
             Transform::IDENTITY,
             NotShadowCaster,
+            FxNode,
             FxBeam {
-                caster_id: inst.caster,
+                caster_id: inst.owner_caster,
                 ability: inst.ability,
                 is_channel: inst.channel.is_some(),
                 age: 0.0,
@@ -3771,6 +4061,9 @@ fn spawn_lightning_node(
                 jolt_timer: 0.0,
                 seed,
                 width,
+                width_shape: zap.width_shape.clone(),
+                tile_dist: zap.tile_dist,
+                envelope_max_radius: zap.envelope_max_radius,
                 from_entity,
                 to_entity,
                 from_pos: from,
@@ -3810,7 +4103,15 @@ fn spawn_lightning_node(
                 break;
             };
             let hop_seed = seed.wrapping_add((hop as u32 + 1) * 7919);
-            let hop_mesh = meshes.add(build_lightning_mesh(prev_pos, next_pos, width, hop_seed));
+            let hop_mesh = meshes.add(build_lightning_mesh(
+                prev_pos,
+                next_pos,
+                width,
+                zap.width_shape.as_ref(),
+                zap.tile_dist,
+                zap.envelope_max_radius,
+                hop_seed,
+            ));
             let hop_ent = commands
                 .spawn((
                     Mesh3d(hop_mesh),
@@ -3818,7 +4119,7 @@ fn spawn_lightning_node(
                     Transform::IDENTITY,
                     NotShadowCaster,
                     FxBeam {
-                        caster_id: inst.caster,
+                        caster_id: inst.owner_caster,
                         ability: inst.ability,
                         is_channel: inst.channel.is_some(),
                         age: 0.0,
@@ -3826,6 +4127,9 @@ fn spawn_lightning_node(
                         jolt_timer: 0.0,
                         seed: hop_seed,
                         width,
+                        width_shape: zap.width_shape.clone(),
+                        tile_dist: zap.tile_dist,
+                        envelope_max_radius: zap.envelope_max_radius,
                         from_entity: prev_ent,
                         to_entity: next_ent,
                         from_pos: prev_pos,
@@ -3840,6 +4144,7 @@ fn spawn_lightning_node(
     }
     if !zap.name.is_empty() {
         inst.nodes.insert(zap.name.to_ascii_lowercase(), beam_ent);
+        inst.events.push(FxEvent::Started(zap.name.clone()));
     }
 }
 
@@ -3912,11 +4217,16 @@ pub fn step_fx(
                         death_burst: None,
                         follow: None,
                         follow_offset: Vec3::ZERO,
+                        follow_disp: Vec3::ZERO,
+                        base_rot: Quat::IDENTITY,
                         lie_flat: false,
                         orientation: OrientationAxis::Xyz,
                         align_to_trajectory: false,
                         rot_2d: 0.0,
                         delta_rot_2d: 0.0,
+                        u_pivot: 0.0,
+                        v_pivot: 0.0,
+                        pivot_applied: Vec3::ZERO,
                         size: Curve {
                             keys: vec![
                                 fmt_swtor::fxspec::Keyframe {
@@ -3930,6 +4240,8 @@ pub fn step_fx(
                                     interp: fmt_swtor::fxspec::Interp::Linear,
                                 },
                             ],
+                            loop_mode: fmt_swtor::fxspec::CurveLoopMode::Once,
+                            cycle_duration: None,
                         },
                         base_scale: db.scale,
                         color: Curve {
@@ -3945,13 +4257,17 @@ pub fn step_fx(
                                     interp: fmt_swtor::fxspec::Interp::Linear,
                                 },
                             ],
+                            loop_mode: fmt_swtor::fxspec::CurveLoopMode::Once,
+                            cycle_duration: None,
                         },
+                        animated_tint: None,
                         grid: [1, 1],
                         texture_number: 0,
                         tint: [1.0, 1.0, 1.0],
                         bloom_boost: 1.0,
                         motion: None,
                         start_frame: 0.0,
+                        frame_move_dir: 1,
                         anim_speed: 0.0,
                         additive: db.additive,
                         src_one: false,
@@ -3982,20 +4298,33 @@ pub fn step_fx(
             let spd = b.velocity.length().max(6.0);
             b.velocity = b.velocity.lerp(to_chase * spd, (dt * 8.0).clamp(0.0, 1.0));
         }
+        let elapsed = b.age - b.delay;
         let motion_delta = b
             .motion
             .as_ref()
-            .map(|m| Vec3::from_array(m.sample(t)) * 10.0 * dt)
+            .map(|m| Vec3::from_array(m.sample_at(elapsed, b.lifespan)) * 10.0 * dt)
             .unwrap_or(Vec3::ZERO);
         if let Some(target) = b.follow
             && let Ok(xf) = places.get(target)
         {
-            tf.translation =
-                xf.translation() + b.follow_offset + b.velocity * (b.age - b.delay) + motion_delta;
+            let step = b.velocity * dt + motion_delta;
+            b.follow_disp += step;
+            tf.translation = xf.translation() + b.follow_offset + b.follow_disp;
+            b.pivot_applied = Vec3::ZERO;
         } else {
+            tf.translation -= b.pivot_applied;
             tf.translation += b.velocity * dt + motion_delta;
         }
-        if !b.lie_flat && let Some(cam) = cam_pos {
+        if b.lie_flat {
+            tf.rotation = b.base_rot
+                * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+                * Quat::from_rotation_z(b.rot_2d + b.delta_rot_2d * elapsed);
+        } else if matches!(
+            b.orientation,
+            OrientationAxis::None | OrientationAxis::X | OrientationAxis::Z
+        ) {
+            tf.rotation = b.base_rot * Quat::from_rotation_z(b.rot_2d + b.delta_rot_2d * elapsed);
+        } else if let Some(cam) = cam_pos {
             if b.align_to_trajectory && b.velocity.length_squared() > 1e-4 {
                 let vel_dir = b.velocity.normalize();
                 let to_cam = (cam - tf.translation).normalize_or_zero();
@@ -4004,7 +4333,7 @@ pub fn step_fx(
                     let forward = right.cross(vel_dir).normalize_or_zero();
                     tf.rotation = Quat::from_mat3(&Mat3::from_cols(right, vel_dir, forward));
                 }
-            } else if matches!(b.orientation, OrientationAxis::Xyz | OrientationAxis::Y) {
+            } else {
                 let mut look = cam - tf.translation;
                 if b.orientation == OrientationAxis::Y {
                     look.y = 0.0;
@@ -4012,16 +4341,33 @@ pub fn step_fx(
                 let dir = look.normalize_or_zero();
                 if dir.length_squared() > 0.0 {
                     tf.look_to(-dir, Vec3::Y);
-                    tf.rotate_local_z(b.rot_2d + b.delta_rot_2d * (b.age - b.delay));
+                    tf.rotate_local_z(b.rot_2d + b.delta_rot_2d * elapsed);
                 }
             }
         }
-        let s = b.size.sample(t).max(0.01);
-        let w = (b.base_scale[0] * s * 10.0).clamp(0.02, 4.0);
-        let h = (b.base_scale[1] * s * 10.0).clamp(0.02, 4.0);
+        let s = b.size.sample_at(elapsed, b.lifespan).max(0.01);
+        let w = (b.base_scale[0] * s * 10.0).clamp(0.02, 16.0);
+        let h = (b.base_scale[1] * s * 10.0).clamp(0.02, 16.0);
         tf.scale = Vec3::new(w, h, 1.0);
-        let c = b.color.sample(t);
-        let elapsed = b.age - b.delay;
+        if b.u_pivot.abs() > 1e-4 || b.v_pivot.abs() > 1e-4 {
+            let shift = tf.rotation * Vec3::new(-b.u_pivot * 0.5 * w, -b.v_pivot * 0.5 * h, 0.0);
+            tf.translation += shift;
+            b.pivot_applied = shift;
+        } else {
+            b.pivot_applied = Vec3::ZERO;
+        }
+        let base_c = b.color.sample_at(elapsed, b.lifespan);
+        let at_c = b
+            .animated_tint
+            .as_ref()
+            .map(|ac| ac.sample_at(elapsed, b.lifespan))
+            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        let c = [
+            base_c[0] * at_c[0],
+            base_c[1] * at_c[1],
+            base_c[2] * at_c[2],
+            base_c[3] * at_c[3],
+        ];
         let update_bb_mat = |mat: &mut StandardMaterial| {
             let mut soft_fade = 1.0f32;
             if b.soft_depth > 0.0 && let Some(cam) = cam_pos {
@@ -4032,14 +4378,12 @@ pub fn step_fx(
             let g = c[1] * b.tint[1] * b.bloom_boost;
             let bl = c[2] * b.tint[2] * b.bloom_boost;
             if b.additive {
-                if b.src_one {
-                    let life_fade = (1.0 - t * 0.65).clamp(0.0, 1.0) * soft_fade;
-                    mat.base_color =
-                        Color::srgba(r * life_fade, g * life_fade, bl * life_fade, 1.0);
+                let life_fade = if b.src_one {
+                    (c[3] * (1.0 - t * 0.65) * soft_fade).clamp(0.0, 1.0)
                 } else {
-                    let fade = (c[3] * (1.0 - t * 0.5) * soft_fade).clamp(0.0, 1.0);
-                    mat.base_color = Color::srgba(r, g, bl, fade);
-                }
+                    (c[3] * (1.0 - t * 0.5) * soft_fade).clamp(0.0, 1.0)
+                };
+                mat.base_color = Color::srgba(r * life_fade, g * life_fade, bl * life_fade, 1.0);
             } else {
                 mat.base_color = Color::srgba(r, g, bl, (c[3] * soft_fade).clamp(0.0, 1.0));
             }
@@ -4047,6 +4391,7 @@ pub fn step_fx(
                 b.grid,
                 b.texture_number,
                 b.start_frame,
+                b.frame_move_dir,
                 b.anim_speed,
                 elapsed,
                 t,
@@ -4089,36 +4434,38 @@ pub fn step_fx(
         }
         if tm.delta_rot_3d.length_squared() > 1e-6 {
             let dr = tm.delta_rot_3d * dt;
-            tf.rotation *= Quat::from_euler(
-                EulerRot::YXZ,
-                dr.y.to_radians(),
-                dr.x.to_radians(),
-                dr.z.to_radians(),
-            );
+            tf.rotation *= Quat::from_euler(EulerRot::YXZ, dr.y, dr.x, dr.z);
         }
         if let Some(anim_s) = &tm.animated_scale {
-            let sv = anim_s.sample(t);
+            let sv = anim_s.sample_at(elapsed, tm.duration);
             tf.scale = tm.base_scale * Vec3::new(sv[0], sv[1], sv[2]);
+        }
+        if let Some(anim_r) = &tm.animated_rotation {
+            let angle = anim_r.sample_at(elapsed, tm.duration);
+            tf.rotation = tm.base_rot * Quat::from_rotation_z(angle);
         }
         if let Some(mut mat) = materials.get_mut(&tm.material) {
             if !tm.is_opaque {
                 let mut c = tm
                     .color
                     .as_ref()
-                    .map(|curve| curve.sample(t))
+                    .map(|curve| curve.sample_at(elapsed, tm.duration))
                     .unwrap_or([1.0, 1.0, 1.0, 1.0]);
                 c[0] *= tm.tint[0];
                 c[1] *= tm.tint[1];
                 c[2] *= tm.tint[2];
                 c[3] *= tm.tint[3];
+                if let Some(fade_in_curve) = &tm.fade_in {
+                    c[3] *= fade_in_curve.sample_at(elapsed, tm.duration).clamp(0.0, 1.0);
+                }
                 if let Some(fade_curve) = &tm.fade_out {
-                    c[3] *= fade_curve.sample(t).clamp(0.0, 1.0);
-                } else {
+                    c[3] *= fade_curve.sample_at(elapsed, tm.duration).clamp(0.0, 1.0);
+                } else if tm.fade_in.is_none() {
                     c[3] *= 1.0 - t * 0.5;
                 }
                 if tm.additive {
                     let fade = c[3].clamp(0.0, 1.0);
-                    mat.base_color = Color::srgba(c[0], c[1], c[2], fade);
+                    mat.base_color = Color::srgba(c[0] * fade, c[1] * fade, c[2] * fade, 1.0);
                 } else {
                     mat.base_color = Color::srgba(c[0], c[1], c[2], c[3]);
                 }
@@ -4138,12 +4485,23 @@ pub fn step_fx(
         if l.age < l.delay {
             continue;
         }
-        let t = (l.age - l.delay) / l.duration.max(0.01);
+        let elapsed = l.age - l.delay;
+        let t = elapsed / l.duration.max(0.01);
         if t >= 1.0 {
             commands.entity(entity).try_despawn();
             continue;
         }
-        point.intensity = l.base_intensity * (1.0 - t);
+        let mut mult = 1.0f32;
+        if let Some(fi) = &l.fade_in {
+            mult *= fi.sample_at(elapsed, l.duration).clamp(0.0, 2.0);
+        }
+        if let Some(fo) = &l.fade_out {
+            mult *= fo.sample_at(elapsed, l.duration).clamp(0.0, 2.0);
+        }
+        if l.fade_in.is_none() && l.fade_out.is_none() {
+            mult = 1.0 - t;
+        }
+        point.intensity = l.base_intensity * mult;
     }
 
     for (entity, mut beam, mesh3d) in &mut beams {
@@ -4167,7 +4525,15 @@ pub fn step_fx(
             beam.from_pos = from;
             beam.to_pos = to;
             if let Some(mut m) = meshes.get_mut(&mesh3d.0) {
-                *m = build_lightning_mesh(from, to, beam.width, beam.seed);
+                *m = build_lightning_mesh(
+                    from,
+                    to,
+                    beam.width,
+                    beam.width_shape.as_ref(),
+                    beam.tile_dist,
+                    beam.envelope_max_radius,
+                    beam.seed,
+                );
             }
         }
     }
@@ -4182,7 +4548,7 @@ pub fn step_fx(
         if ce.accum < ce.interval {
             continue;
         }
-        ce.accum = 0.0;
+        ce.accum -= ce.interval;
         let (origin, live_rot) = if let Some(f) = ce.follow
             && let Ok(xf) = places.get(f)
         {
@@ -4201,8 +4567,8 @@ pub fn step_fx(
         ce.seq = ce.seq.wrapping_add(burst);
         let e = &ce.emitter;
         let s0 = e.size.sample(0.0).max(0.01);
-        let w0 = (e.base_scale[0] * s0 * 10.0 * e.scale[0]).clamp(0.02, 4.0);
-        let h0 = (e.base_scale[1] * s0 * 10.0 * e.scale[1]).clamp(0.02, 4.0);
+        let w0 = (e.base_scale[0] * s0 * 10.0 * e.scale[0]).clamp(0.02, 16.0);
+        let h0 = (e.base_scale[1] * s0 * 10.0 * e.scale[1]).clamp(0.02, 16.0);
         let base_rot = live_rot * rot_deg_yxz(e.rotation);
         let c0 = e.color.sample(0.0);
         let alpha_mode = if e.additive {
@@ -4210,14 +4576,23 @@ pub fn step_fx(
         } else {
             AlphaMode::Blend
         };
-        let uv_transform = flipbook_uv(e.grid, e.texture_number, e.start_frame, e.anim_speed, 0.0, 0.0);
+        let uv_transform = flipbook_uv(
+            e.grid,
+            e.texture_number,
+            e.start_frame,
+            e.frame_move_dir,
+            e.anim_speed,
+            0.0,
+            0.0,
+        );
         for k in 0..burst {
+            let init_fade = if e.additive { c0[3].clamp(0.0, 1.0) } else { 1.0 };
             let base_mat = StandardMaterial {
                 base_color: Color::srgba(
-                    c0[0] * ce.tint[0] * e.bloom_boost,
-                    c0[1] * ce.tint[1] * e.bloom_boost,
-                    c0[2] * ce.tint[2] * e.bloom_boost,
-                    if e.additive && e.src_one { 1.0 } else { c0[3] },
+                    c0[0] * ce.tint[0] * e.bloom_boost * init_fade,
+                    c0[1] * ce.tint[1] * e.bloom_boost * init_fade,
+                    c0[2] * ce.tint[2] * e.bloom_boost * init_fade,
+                    if e.additive { 1.0 } else { c0[3] },
                 ),
                 base_color_texture: Some(ce.texture.clone()),
                 emissive: LinearRgba::BLACK,
@@ -4240,7 +4615,14 @@ pub fn step_fx(
             let world_pos = origin + ce.offset_vec + live_rot * spread;
             let mut tf = Transform::from_translation(world_pos).with_scale(Vec3::new(w0, h0, 1.0));
             if e.lie_flat {
-                tf.rotation = base_rot * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+                tf.rotation = base_rot
+                    * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+                    * Quat::from_rotation_z(e.initial_rot_2d);
+            } else if matches!(
+                e.orientation,
+                OrientationAxis::None | OrientationAxis::X | OrientationAxis::Z
+            ) {
+                tf.rotation = base_rot * Quat::from_rotation_z(e.initial_rot_2d);
             } else if let Some(cam) = cam_pos {
                 let look = (cam - world_pos).normalize_or_zero();
                 if look.length_squared() > 0.0 {
@@ -4254,10 +4636,16 @@ pub fn step_fx(
                     extension: SoftParticleExt {
                         max_depth: e.soft_particle_depth,
                         is_additive: u32::from(e.additive),
+                        sharpness: e.soft_particle_sharpness,
                     },
                 }))
             } else {
                 BillboardMat::Standard(materials.add(base_mat))
+            };
+            let particle_start_frame = if e.random_start_frame {
+                (idx.wrapping_mul(7).wrapping_add(3) % (e.grid[0].max(1) * e.grid[1].max(1))) as f32
+            } else {
+                e.start_frame
             };
             let mut ent = commands.spawn((
                 Mesh3d(ce.quad.clone()),
@@ -4267,30 +4655,44 @@ pub fn step_fx(
                 FxBillboard {
                     age: 0.0,
                     delay: 0.0,
-                    lifespan: e.lifespan.clamp(0.1, 1.2),
+                    lifespan: e.lifespan.clamp(0.05, 3.5),
                     velocity: live_rot * (Vec3::from_array(e.trajectory) + shape_vel),
                     buoyancy: e.buoyancy,
                     drag: e.drag,
                     attractor_pos: origin + ce.offset_vec + live_rot * Vec3::from_array(e.attractor_position),
                     attractor_strength: e.attractor_strength,
                     chase_target: ce.chase_target,
-                    death_burst: None,
+                    death_burst: ce.death_tex.as_ref().map(|dt| DeathBurst {
+                        texture: dt.clone(),
+                        quad: ce.quad.clone(),
+                        additive: e.death_burst_additive,
+                        lifespan: e.death_burst_lifespan,
+                        scale: e.death_burst_scale,
+                        color: e.death_burst_color,
+                    }),
                     follow: if ce.link_children { ce.follow } else { None },
                     follow_offset: ce.offset_vec + live_rot * spread,
+                    follow_disp: Vec3::ZERO,
+                    base_rot,
                     lie_flat: e.lie_flat,
                     orientation: e.orientation,
                     align_to_trajectory: e.align_to_trajectory,
                     rot_2d: e.initial_rot_2d,
                     delta_rot_2d: e.delta_rot_2d,
+                    u_pivot: e.u_pivot_offset,
+                    v_pivot: e.v_pivot_offset,
+                    pivot_applied: Vec3::ZERO,
                     size: e.size.clone(),
                     base_scale: [e.base_scale[0] * e.scale[0], e.base_scale[1] * e.scale[1]],
                     color: e.color.clone(),
+                    animated_tint: e.animated_tint.clone(),
                     tint: ce.tint,
                     bloom_boost: e.bloom_boost,
                     motion: e.motion.clone(),
                     grid: e.grid,
                     texture_number: e.texture_number,
-                    start_frame: e.start_frame,
+                    start_frame: particle_start_frame,
+                    frame_move_dir: e.frame_move_dir,
                     anim_speed: e.anim_speed,
                     additive: e.additive,
                     src_one: e.src_one,
@@ -4381,17 +4783,30 @@ pub fn step_fx(
             let mut uvs = Vec::with_capacity(total_verts);
             let mut colors = Vec::with_capacity(total_verts);
             let mut indices = Vec::with_capacity(total_idx);
-            for (i, &(base, tip, _)) in trail.samples.iter().enumerate() {
+            let decay = trail.decay.max(0.05);
+            let lerp_trail_col = |sample_t: f32| -> [f32; 4] {
+                let life = (1.0 - (age - sample_t) / decay).clamp(0.0, 1.0);
+                let fade = life.powf(1.6);
+                let hc = trail.head_color;
+                let tc = trail.tail_color;
+                [
+                    (tc[0] + (hc[0] - tc[0]) * life) * fade,
+                    (tc[1] + (hc[1] - tc[1]) * life) * fade,
+                    (tc[2] + (hc[2] - tc[2]) * life) * fade,
+                    (tc[3] + (hc[3] - tc[3]) * life) * fade,
+                ]
+            };
+            for (i, &(base, tip, sample_t)) in trail.samples.iter().enumerate() {
                 let u = i as f32 / (n - 1) as f32;
-                let fade = u.powf(1.6);
+                let vc = lerp_trail_col(sample_t);
                 positions.push(base.to_array());
                 positions.push(tip.to_array());
                 normals.push([0.0, 1.0, 0.0]);
                 normals.push([0.0, 1.0, 0.0]);
                 uvs.push([u, 1.0]);
                 uvs.push([u, 0.0]);
-                colors.push([fade, fade, fade, fade]);
-                colors.push([fade, fade, fade, fade]);
+                colors.push(vc);
+                colors.push(vc);
             }
             for i in 0..(n - 1) as u32 {
                 let a = i * 2;
@@ -4402,17 +4817,17 @@ pub fn step_fx(
             }
             if has_sec {
                 let base_v = (n * 2) as u32;
-                for (i, &(sbase, stip, _)) in trail.secondary_samples.iter().enumerate() {
+                for (i, &(sbase, stip, sample_t)) in trail.secondary_samples.iter().enumerate() {
                     let u = i as f32 / (n - 1) as f32;
-                    let fade = u.powf(1.6);
+                    let vc = lerp_trail_col(sample_t);
                     positions.push(sbase.to_array());
                     positions.push(stip.to_array());
                     normals.push([1.0, 0.0, 0.0]);
                     normals.push([1.0, 0.0, 0.0]);
                     uvs.push([u, 1.0]);
                     uvs.push([u, 0.0]);
-                    colors.push([fade, fade, fade, fade]);
-                    colors.push([fade, fade, fade, fade]);
+                    colors.push(vc);
+                    colors.push(vc);
                 }
                 for i in 0..(n - 1) as u32 {
                     let a = base_v + i * 2;

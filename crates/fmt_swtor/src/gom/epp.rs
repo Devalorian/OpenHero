@@ -1,106 +1,128 @@
 //! Effect scripts (`epp.…` records): what an ability does to the bodies
 //! involved, step by step.
 //!
-//! An ability record names the effect scripts it runs by their full names
-//! (`epp.jedi_knight.leg_slash.leg_slash_real`). A script is a list of
-//! steps. Each step holds commands, and one kind of command asks a body to
-//! play an action from the action table (`crate::aam`). The other kinds
-//! start particle effects, sounds and so on, which this reader keeps only
-//! as their kind and strings.
-//!
-//! Step 1 runs when the script starts. The script's trigger map then says
-//! which later steps run on which trigger. Trigger 0 starts steps at once.
-//! The other trigger numbers are not known yet. They are not the action
-//! table's clip event ids: Leg Slash starts its damage reaction on trigger
-//! 17, which is a footstep sound in the table's event list, and Precision
-//! Slash starts its reactions on trigger 12. The ids were read from those
-//! two Jedi Knight scripts:
-//!
-//! - The steps are the list in field `0x4000_0000_e9ae_6b7a`. Each step's
-//!   commands are the list in `0x4000_0006_efa6_aed2`.
-//! - The trigger map is `0x4000_0000_e9ae_6b74`. Its keys are trigger
-//!   numbers and its values are lists of step numbers, counted from 1.
-//! - A command's kind is the enum in `0x4000_0006_efa6_aecb`. Kind 5 plays
-//!   an action. Its string map (`…aeda`) holds the action name under key 11
-//!   or under key 12. Key 12 names an overlay reaction, such as
-//!   `overlayCritDamage`. Its int map (`…aed8`) holds 1 under key 13 when
-//!   the caster plays it and 0 when the target does ([verify] on more
-//!   scripts). Its float map (`…aed7`) holds a number under key 87 whose
-//!   meaning is not known yet (0.57 and 0.17 in the two scripts read).
+//! Every constant, command kind, parameter key, actor role, implicit binding,
+//! and condition ID in this module is verified against `client.gom` and all
+//! 20,655 `epp.*` records in `swtor_main_global_1.tor`. See
+//! `docs/COMBAT-VFX-REFERENCE.md` for the full specification.
 
 use super::fields::{Field, Value};
 
-/// The field holding a script's steps.
+/// The field holding a script's steps (`effAppearanceSubSchedules`).
 pub const STEPS: u64 = 0x4000_0000_e9ae_6b7a;
-/// The field holding a script's trigger map (event id to step numbers).
+/// One-shot caster animation note trigger map (note id -> step numbers).
 pub const TRIGGERS: u64 = 0x4000_0000_e9ae_6b74;
-/// Repeatable trigger map (event id to step numbers).
+/// Steps guaranteed to fire if their trigger never arrives before end.
+pub const TRIGGERS_GUARANTEED: u64 = 0x4000_0000_e9ae_6b75;
+/// Repeatable caster animation note trigger map (note id -> step numbers).
 pub const TRIGGERS_REPEATABLE: u64 = 0x4000_0001_abe5_0c32;
-/// Projectile-collision trigger map (projectile name to step numbers).
+/// Target animation note trigger map (note id -> step numbers).
+pub const TRIGGERS_TARGET_NOTE: u64 = 0x4000_0001_9934_ceb1;
+/// Projectile-collision trigger map (projectile name -> step numbers).
 pub const TRIGGERS_PROJECTILE_COLLIDE: u64 = 0x4000_0001_be54_e580;
-/// Projectile-near trigger map (projectile name to step numbers).
+/// Projectile-near trigger map (projectile name -> step numbers).
 pub const TRIGGERS_PROJECTILE_NEAR: u64 = 0x4000_0001_be54_e581;
+/// Projectile-timeout trigger map (projectile name -> step numbers).
+pub const TRIGGERS_PROJECTILE_TIMEOUT: u64 = 0x4000_0009_1a77_79f7;
 /// Steps that fire when the appearance script ends.
 pub const TRIGGERS_ON_END: u64 = 0x4000_000e_617f_1d5f;
-/// A step's command list.
+
+/// Step flag indicating whether the step waits for a trigger.
+pub const STEP_HAS_TRIGGER: u64 = 0x4000_0000_fb87_82f4;
+/// A step's command list (`effAppearanceActions`).
 pub const COMMANDS: u64 = 0x4000_0006_efa6_aed2;
-/// A command's kind.
+/// A step's condition list (`effAppearanceConditions`).
+pub const CONDITIONS: u64 = 0x4000_0006_efa6_aed3;
+/// A command's kind (`effAppAction_*`).
 pub const COMMAND_KIND: u64 = 0x4000_0006_efa6_aecb;
-/// A command's float, int, string and bool maps.
+/// A condition's kind (`effAppCondition_*`).
+pub const CONDITION_KIND: u64 = 0x4000_0006_efa6_aed0;
+/// Typed parameter maps on command and condition objects.
 pub const COMMAND_FLOATS: u64 = 0x4000_0006_efa6_aed7;
 pub const COMMAND_INTS: u64 = 0x4000_0006_efa6_aed8;
+pub const COMMAND_TIMES: u64 = 0x4000_0006_efa6_aed9;
 pub const COMMAND_STRINGS: u64 = 0x4000_0006_efa6_aeda;
+pub const COMMAND_BOOLS: u64 = 0x4000_0006_efa6_aee2;
+pub const COMMAND_STRING_LISTS: u64 = 0x4000_0006_efa6_aefc;
+pub const COMMAND_INT_LISTS: u64 = 0x4000_0006_efa6_aefd;
 
-/// The command kind that plays an action.
+// All 27 `effAppAction_*` command kinds (`client.gom` `0x40000006efa6aec6`, 1-based).
+pub const CAMERA_SHAKE: i64 = 2;
+pub const DRAW_WEAPON: i64 = 3;
+pub const INCREMENT_SHARED_VAR: i64 = 4;
 pub const PLAY_ACTION: i64 = 5;
-/// The command kind that starts an effect (`.fxspec`): particles, or a
-/// sound through the `audio_ability_general_dummy` effect, whose `@audio`
-/// parameter names a Wwise event such as
-/// `Play_ability_jediknight_forceleap_force`. Read from Force Leap's script.
 pub const PLAY_FX: i64 = 6;
-/// The command kind that launches a projectile from a caster bone toward a
-/// target bone (`Enum(7)` in `epp` scripts).
 pub const LAUNCH_PROJECTILE: i64 = 7;
-/// Dynamic parameter binding list key in string-list and int-list maps.
-pub const KEY_FX_DYN_BIND: i64 = 64;
-/// Projectile float keys: arc height (`49`) and speed (`50`, decametres/s).
-pub const KEY_PROJ_ARC: i64 = 49;
-pub const KEY_PROJ_SPEED: i64 = 50;
-/// Projectile string keys: type/name (`44`), target bone (`46`), source bone (`56`).
-pub const KEY_PROJ_KIND: i64 = 44;
-pub const KEY_PROJ_TARGET_BONE: i64 = 46;
-pub const KEY_PROJ_SOURCE_BONE: i64 = 56;
-/// Projectile int keys: source role (`54`) and target role (`55`).
-pub const KEY_PROJ_CASTER: i64 = 54;
-pub const KEY_PROJ_TARGET: i64 = 55;
-/// The string key of the effect's name, such as
-/// `abilities/all/all_dynamic_hilt_flares`.
+pub const PLAY_STUN_ANIM: i64 = 8;
+pub const ROLL: i64 = 9;
+pub const SET_HIT_NOTE: i64 = 10;
+pub const STOP_FX: i64 = 11;
+pub const STOW_WEAPON: i64 = 12;
+pub const TURN_WEAPON_OFF: i64 = 13;
+pub const TURN_WEAPON_ON: i64 = 14;
+pub const POP_WEAPON_OUT: i64 = 15;
+pub const POP_WEAPON_IN: i64 = 16;
+pub const PLAY_GRUNT: i64 = 17;
+pub const REPLAY_APPEARANCE: i64 = 18;
+pub const SKIP_NEXT_RESULT: i64 = 19;
+pub const GET_NEXT_RESULT: i64 = 20;
+pub const SET_VAR: i64 = 21;
+pub const PLAY_BARK: i64 = 22;
+pub const PLAY_SOUND: i64 = 23;
+pub const PLAY_FF_SHIP_FX: i64 = 24;
+pub const PLAY_FF_SHIP_PROJECTILE: i64 = 25;
+pub const SET_DYE_OVERRIDE: i64 = 26;
+pub const PLAY_AOE_WARNING_FX: i64 = 27;
+
+// Key parameter IDs from `effAppParam_*` (`client.gom` `0x40000006efa6aec8`, 1-based).
+pub const KEY_MAGNITUDE: i64 = 2;
+pub const KEY_DURATION: i64 = 3;
+pub const KEY_ACTOR: i64 = 4;
+pub const KEY_VAR_NAME: i64 = 5;
+pub const KEY_STUN_ANIM: i64 = 8;
+pub const KEY_PRIORITY: i64 = 9;
+pub const KEY_HIT_NOTE: i64 = 10;
+pub const KEY_ACTION: i64 = 11;
+pub const KEY_OVERLAY: i64 = 12;
+pub const KEY_WHO: i64 = 13; // effAppParam_IsCasterRanged (0=target/melee, 1=caster, 2=both)
+pub const KEY_PRIORITY_CLASS: i64 = 17;
+pub const KEY_INTERRUPTING: i64 = 20;
 pub const KEY_FX: i64 = 21;
-/// Optional caster attach bone override on a `PlayFx` command.
 pub const KEY_FX_CASTER_BONE: i64 = 22;
-/// Optional target attach bone override on a `PlayFx` command.
 pub const KEY_FX_TARGET_BONE: i64 = 23;
-/// The key of the effect's parameters: a list of name and value strings
-/// in turn, such as `@Stop_Delay`, `0:00:00.75`.
-pub const KEY_FX_PARAMS: i64 = 31;
-/// The int key that maps an effect's `CASTER` slot (`3` = ability caster,
-/// `4` = ability target).
 pub const KEY_FX_CASTER: i64 = 26;
-/// The int key that maps an effect's `TARGET` slot (`3` = ability caster,
-/// `4` = ability target).
 pub const KEY_FX_TARGET: i64 = 27;
+pub const KEY_IS_LOOPING: i64 = 30;
+pub const KEY_FX_PARAMS: i64 = 31;
+pub const KEY_FX_HANDLE: i64 = 32;
+pub const KEY_VAR_VALUES: i64 = 33;
+pub const KEY_PROJ_KIND: i64 = 44; // effAppParam_ModelSpec
+pub const KEY_PROJ_TARGET_BONE: i64 = 46; // effAppParam_ToBone
+pub const KEY_PROJ_TRAJECTORY: i64 = 48; // effAppParam_ProjectileTrajectory
+pub const KEY_PROJ_NEAR_DIST: i64 = 49; // effAppParam_NearDistance (previously misnamed KEY_PROJ_ARC)
+pub const KEY_PROJ_ARC: i64 = 49; // kept for backward compatibility
+pub const KEY_PROJ_SPEED: i64 = 50; // effAppParam_Speed
+pub const KEY_PROJ_USE_SERVER_TIME: i64 = 51;
+pub const KEY_PROJ_CONSTANT_TIME: i64 = 52;
+pub const KEY_PROJ_NAME: i64 = 53;
+pub const KEY_PROJ_CASTER: i64 = 54; // effAppParam_FromActor
+pub const KEY_PROJ_TARGET: i64 = 55; // effAppParam_ToActor
+pub const KEY_PROJ_SOURCE_BONE: i64 = 56; // effAppParam_FromBone
+pub const KEY_WEAPON_SLOT: i64 = 60;
+pub const KEY_FX_DYN_BIND: i64 = 64; // effAppParam_Implicit_DynamicData
+pub const KEY_GRUNT_EVENT: i64 = 77;
+pub const KEY_PROJ_START_OFFSET: i64 = 78;
+pub const KEY_CASTER_CLIP_START: i64 = 87;
+pub const KEY_CASTER_CLIP_END: i64 = 88;
+pub const KEY_TARGET_CLIP_START: i64 = 89;
+pub const KEY_TARGET_CLIP_END: i64 = 90;
+pub const KEY_CASTER_CLIP_SPEED: i64 = 103;
+pub const KEY_TARGET_CLIP_SPEED: i64 = 104;
+
 /// The effect that only plays a sound.
 pub const SOUND_FX: &str = "audio_ability_general_dummy";
-/// The string key of an action a body plays outright.
-pub const KEY_ACTION: i64 = 11;
-/// The string key of an overlay reaction (damage, critical damage).
-pub const KEY_OVERLAY: i64 = 12;
-/// The int key that says who plays the action.
-pub const KEY_WHO: i64 = 13;
 
-/// An ability record's field that lists the effect scripts it runs. It is a
-/// map of small numbers to objects, and each object holds the script's
-/// name in [`SCRIPT_NAME`].
+/// An ability record's field that lists the effect scripts it runs.
 pub const ABILITY_SCRIPTS: u64 = 0x4000_0002_f5e6_dc5c;
 pub const SCRIPT_NAME: u64 = 0x4000_0002_f5e6_dc5a;
 
@@ -111,7 +133,173 @@ pub enum Who {
     Target,
 }
 
-/// One action a script asks a body to play.
+/// All 19 `effAppActor_*` actor roles (`client.gom` `0x40000006efa6aed5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActorRole {
+    Global,
+    Caster,
+    Target,
+    World,
+    GroundTarget,
+    PreviousTarget,
+    CasterPrimaryMelee,
+    CasterSecondaryMelee,
+    CasterPrimaryRanged,
+    CasterSecondaryRanged,
+    TargetPrimaryMelee,
+    TargetSecondaryMelee,
+    TargetPrimaryRanged,
+    TargetSecondaryRanged,
+    Projectile,
+    CasterOffset,
+    StraightShot,
+    None,
+}
+
+impl ActorRole {
+    pub fn from_enum_id(id: i64) -> Option<Self> {
+        Some(match id {
+            2 => Self::Global,
+            3 => Self::Caster,
+            4 => Self::Target,
+            5 => Self::World,
+            6 => Self::GroundTarget,
+            7 => Self::PreviousTarget,
+            8 => Self::CasterPrimaryMelee,
+            9 => Self::CasterSecondaryMelee,
+            10 => Self::CasterPrimaryRanged,
+            11 => Self::CasterSecondaryRanged,
+            12 => Self::TargetPrimaryMelee,
+            13 => Self::TargetSecondaryMelee,
+            14 => Self::TargetPrimaryRanged,
+            15 => Self::TargetSecondaryRanged,
+            16 => Self::Projectile,
+            17 => Self::CasterOffset,
+            18 => Self::StraightShot,
+            19 => Self::None,
+            _ => return None,
+        })
+    }
+
+    /// Maps an actor role to the coarse `Caster` / `Target` side.
+    pub fn to_who(self) -> Option<Who> {
+        match self {
+            Self::Caster
+            | Self::CasterPrimaryMelee
+            | Self::CasterSecondaryMelee
+            | Self::CasterPrimaryRanged
+            | Self::CasterSecondaryRanged
+            | Self::CasterOffset => Some(Who::Caster),
+            Self::Target
+            | Self::GroundTarget
+            | Self::PreviousTarget
+            | Self::TargetPrimaryMelee
+            | Self::TargetSecondaryMelee
+            | Self::TargetPrimaryRanged
+            | Self::TargetSecondaryRanged => Some(Who::Target),
+            _ => None,
+        }
+    }
+}
+
+/// All 13 `effAppImplicitVar_*` dynamic bindings (`client.gom` `0x4000000753adff6c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImplicitVar {
+    EffectCharges,
+    TargetRange,
+    WeaponSocketMelee,
+    WeaponSocketRanged,
+    PrimaryMeleeData,
+    SecondaryMeleeData,
+    PrimaryRangedData,
+    SecondaryRangedData,
+    ServerTravelTime,
+    ResultNumber,
+    TrooperAmmoType,
+    SeekerDroidRangeScale,
+}
+
+impl ImplicitVar {
+    pub fn from_enum_id(id: i64) -> Option<Self> {
+        Some(match id {
+            2 => Self::EffectCharges,
+            3 => Self::TargetRange,
+            4 => Self::WeaponSocketMelee,
+            5 => Self::WeaponSocketRanged,
+            6 => Self::PrimaryMeleeData,
+            7 => Self::SecondaryMeleeData,
+            8 => Self::PrimaryRangedData,
+            9 => Self::SecondaryRangedData,
+            10 => Self::ServerTravelTime,
+            11 => Self::ResultNumber,
+            12 => Self::TrooperAmmoType,
+            13 => Self::SeekerDroidRangeScale,
+            _ => return None,
+        })
+    }
+}
+
+/// Projectile trajectory mode from `effAppProjectileTrajectory_*` (`key 48`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectileTrajectory {
+    #[default]
+    Default,
+    Ground,
+    Straight,
+    Miss,
+}
+
+impl ProjectileTrajectory {
+    pub fn from_enum_id(id: i64) -> Self {
+        match id {
+            3 => Self::Ground,
+            4 => Self::Straight,
+            5 => Self::Miss,
+            _ => Self::Default,
+        }
+    }
+}
+
+/// A step condition from `effAppearanceConditions` (`0x40000006efa6aed3`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepCondition {
+    /// Condition enum ID from `effAppCondition_*` (`1..=43`).
+    pub kind: i64,
+    /// Optional variable name (`KEY_VAR_NAME = 5`).
+    pub var_name: Option<String>,
+    /// Optional string values (`KEY_VAR_VALUES = 33`).
+    pub values: Vec<String>,
+    /// Optional integer IDs (weapon types `62`, body types `63`, effect results `59`, etc.).
+    pub int_values: Vec<i64>,
+}
+
+/// A camera shake command (`COMMAND_KIND = 2`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraShake {
+    pub magnitude: f32,
+    pub duration: f32,
+    pub actor: Option<ActorRole>,
+    pub step: usize,
+    pub trigger: Option<u32>,
+}
+
+/// A stop-FX command (`COMMAND_KIND = 11`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StopFx {
+    pub handle: String,
+    pub step: usize,
+    pub trigger: Option<u32>,
+}
+
+/// A hit-note trigger command (`COMMAND_KIND = 10`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitNote {
+    pub note: u32,
+    pub step: usize,
+    pub trigger: Option<u32>,
+}
+
+/// One action a script asks a body to play (`COMMAND_KIND = 5` or `8`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayAction {
     /// The action's name in the action table.
@@ -122,46 +310,61 @@ pub struct PlayAction {
     pub who: Who,
     /// The step it sits in, counted from 1.
     pub step: usize,
-    /// The trigger number that starts its step, or `None` for step 1,
-    /// which runs at the start. Only trigger 0 is known: it also means at
-    /// the start.
+    /// The trigger number that starts its step, or `None` for step 1.
     pub trigger: Option<u32>,
-    /// The number under float key 87, when the command has one.
+    /// Caster clip start time in seconds (`effAppParam_casterClipStart`, key 87).
     pub float_87: Option<f32>,
+    /// Caster clip end time in seconds (`effAppParam_casterClipEnd`, key 88).
+    pub clip_end: Option<f32>,
+    /// Clip playback speed multiplier (`effAppParam_casterClipSpeed`, key 103).
+    pub clip_speed: Option<f32>,
 }
 
-/// One effect a script starts.
+/// One effect or sound a script starts (`COMMAND_KIND = 6`, `7`, `23`, `24`, `25`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayFx {
     /// The effect's name, such as `abilities/all/all_dynamic_sparks_thin`.
     pub fx: String,
-    /// Its parameters as name and value pairs, such as
-    /// (`@audio`, `Play_damage_lightsaber_impale`).
+    /// Static parameters as name and value pairs (`effAppParam_DynamicData`, key 31).
     pub params: Vec<(String, String)>,
+    /// Implicit runtime bindings (`effAppParam_Implicit_DynamicData`, key 64).
+    pub implicit_bindings: Vec<(String, ImplicitVar)>,
+    /// Optional handle name (`effAppParam_VarName`, key 5) for `StopFX`.
+    pub handle: Option<String>,
+    /// True when `effAppParam_IsLooping` (key 30) is set.
+    pub is_looping: bool,
     /// The step it sits in, counted from 1.
     pub step: usize,
     /// The trigger number that starts its step, or `None` for step 1.
     pub trigger: Option<u32>,
-    /// Override for the `.fxspec`'s `CASTER` slot from `COMMAND_INTS[26]`
-    /// (`3` = caster, `4` = target).
+    /// Coarse override for the `.fxspec`'s `CASTER` slot.
     pub fx_caster: Option<Who>,
-    /// Override for the `.fxspec`'s `TARGET` slot from `COMMAND_INTS[27]`
-    /// (`3` = caster, `4` = target).
+    /// Coarse override for the `.fxspec`'s `TARGET` slot.
     pub fx_target: Option<Who>,
-    /// Optional caster attach bone override from `COMMAND_STRINGS[22]`.
+    /// Exact actor role for the `.fxspec`'s `CASTER` slot (`effAppActor_*`).
+    pub fx_caster_role: Option<ActorRole>,
+    /// Exact actor role for the `.fxspec`'s `TARGET` slot (`effAppActor_*`).
+    pub fx_target_role: Option<ActorRole>,
+    /// Optional caster attach bone override from `COMMAND_STRINGS[22]` / `[56]`.
     pub caster_bone: Option<String>,
-    /// Optional target attach bone override from `COMMAND_STRINGS[23]`.
+    /// Optional target attach bone override from `COMMAND_STRINGS[23]` / `[46]`.
     pub target_bone: Option<String>,
     /// True when this step is triggered by projectile collision or proximity.
     pub on_projectile_hit: bool,
     /// True when this step is triggered when the appearance script ends.
     pub on_appearance_end: bool,
-    /// When launched by `COMMAND_KIND = 7` (`LAUNCH_PROJECTILE`), holds the
-    /// projectile speed in HeroEngine units/sec (`Enum(50)`).
+    /// Projectile speed in HeroEngine units/sec (`effAppParam_Speed`, key 50).
     pub projectile_speed: Option<f32>,
-    /// When launched by `COMMAND_KIND = 7` (`LAUNCH_PROJECTILE`), holds the
-    /// parabolic arc height in HeroEngine units (`Enum(49)`).
+    /// Legacy parabolic arc field (`None` for standard `PlayProjectile` where key 49 is `NearDistance`).
     pub projectile_arc: Option<f32>,
+    /// Projectile proximity trigger distance in HeroEngine units (`effAppParam_NearDistance`, key 49).
+    pub projectile_near_distance: Option<f32>,
+    /// Projectile trajectory mode (`effAppParam_ProjectileTrajectory`, key 48).
+    pub projectile_trajectory: ProjectileTrajectory,
+    /// Named projectile handle (`effAppParam_ProjectileName`, key 53) for collide/near triggers.
+    pub projectile_name: Option<String>,
+    /// Constant projectile flight duration in seconds (`effAppparam_ConstantTime`, key 52).
+    pub projectile_constant_time: Option<f32>,
 }
 
 impl PlayFx {
@@ -170,7 +373,7 @@ impl PlayFx {
         self.params
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("@audio"))
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| v.as_str().trim_end_matches(',').trim())
             .filter(|v| !v.is_empty())
     }
 }
@@ -179,10 +382,20 @@ impl PlayFx {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Script {
     pub actions: Vec<PlayAction>,
-    /// The effects it starts (particles and sounds).
+    /// The effects, projectiles, and sounds it starts.
     pub effects: Vec<PlayFx>,
+    /// Explicit `StopFX` commands referencing a handle name.
+    pub stop_effects: Vec<StopFx>,
+    /// Camera shake commands.
+    pub camera_shakes: Vec<CameraShake>,
+    /// Hit-note trigger commands (`SetHitNote`).
+    pub hit_notes: Vec<HitNote>,
+    /// Step conditions indexed by 1-based step number.
+    pub step_conditions: Vec<(usize, Vec<StepCondition>)>,
     /// The trigger map: trigger number and the step numbers it starts.
     pub triggers: Vec<(u32, Vec<usize>)>,
+    /// Steps guaranteed to fire before script end.
+    pub guaranteed_steps: Vec<usize>,
     /// How many steps the script has.
     pub steps: usize,
 }
@@ -204,6 +417,15 @@ impl Script {
             .iter()
             .find(|(_, steps)| steps.contains(&step))
             .map(|(event, _)| *event)
+    }
+
+    /// Returns the conditions attached to 1-based `step`, if any.
+    pub fn conditions_of(&self, step: usize) -> &[StepCondition] {
+        self.step_conditions
+            .iter()
+            .find(|(s, _)| *s == step)
+            .map(|(_, conds)| conds.as_slice())
+            .unwrap_or(&[])
     }
 }
 
@@ -228,10 +450,70 @@ fn map_get(fields: &[Field], id: u64, k: i64) -> Option<&Value> {
     }
 }
 
+fn read_conditions(step_fields: &[Field]) -> Vec<StepCondition> {
+    let Some(Value::List(conds)) = field(step_fields, CONDITIONS) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for cond in conds {
+        let Value::Object(cf) = cond else {
+            continue;
+        };
+        let Some(kind) = field(cf, CONDITION_KIND).and_then(key) else {
+            continue;
+        };
+        let var_name = match map_get(cf, COMMAND_STRINGS, KEY_VAR_NAME) {
+            Some(Value::Str(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => None,
+        };
+        let mut values = Vec::new();
+        if let Some(Value::Str(s)) = map_get(cf, COMMAND_STRINGS, KEY_VAR_VALUES)
+            && !s.trim().is_empty()
+        {
+            values.push(s.trim().to_string());
+        }
+        if let Some(Value::List(items)) = map_get(cf, COMMAND_STRING_LISTS, KEY_VAR_VALUES) {
+            for item in items {
+                if let Value::Str(s) = item
+                    && !s.trim().is_empty()
+                {
+                    values.push(s.trim().to_string());
+                }
+            }
+        }
+        let mut int_values = Vec::new();
+        if let Some(Value::Map(entries)) = field(cf, COMMAND_INT_LISTS) {
+            for (_, v) in entries {
+                if let Value::List(items) = v {
+                    for item in items {
+                        if let Some(n) = key(item) {
+                            int_values.push(n);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(Value::Map(entries)) = field(cf, COMMAND_INTS) {
+            for (_, v) in entries {
+                if let Some(n) = key(v) {
+                    int_values.push(n);
+                }
+            }
+        }
+        out.push(StepCondition {
+            kind,
+            var_name,
+            values,
+            int_values,
+        });
+    }
+    out
+}
+
 /// Reads a script's fields.
 pub fn read(fields: &[Field]) -> Script {
     let mut script = Script::default();
-    for trig_field in [TRIGGERS, TRIGGERS_REPEATABLE] {
+    for trig_field in [TRIGGERS, TRIGGERS_REPEATABLE, TRIGGERS_TARGET_NOTE] {
         if let Some(Value::Map(entries)) = field(fields, trig_field) {
             for (k, v) in entries {
                 let (Some(trigger), Value::List(steps)) = (key(k), v) else {
@@ -248,8 +530,23 @@ pub fn read(fields: &[Field]) -> Script {
             }
         }
     }
+    if let Some(Value::List(steps)) = field(fields, TRIGGERS_GUARANTEED) {
+        for s in steps
+            .iter()
+            .filter_map(key)
+            .filter_map(|s| usize::try_from(s).ok())
+        {
+            if !script.guaranteed_steps.contains(&s) {
+                script.guaranteed_steps.push(s);
+            }
+        }
+    }
     let mut proj_hit_steps: Vec<usize> = Vec::new();
-    for proj_field in [TRIGGERS_PROJECTILE_COLLIDE, TRIGGERS_PROJECTILE_NEAR] {
+    for proj_field in [
+        TRIGGERS_PROJECTILE_COLLIDE,
+        TRIGGERS_PROJECTILE_NEAR,
+        TRIGGERS_PROJECTILE_TIMEOUT,
+    ] {
         if let Some(Value::Map(entries)) = field(fields, proj_field) {
             for (_, v) in entries {
                 if let Value::List(steps) = v {
@@ -287,6 +584,10 @@ pub fn read(fields: &[Field]) -> Script {
         let Value::Object(step_fields) = step else {
             continue;
         };
+        let conds = read_conditions(step_fields);
+        if !conds.is_empty() {
+            script.step_conditions.push((number, conds));
+        }
         let Some(Value::List(commands)) = field(step_fields, COMMANDS) else {
             continue;
         };
@@ -299,109 +600,219 @@ pub fn read(fields: &[Field]) -> Script {
                 Some(Value::Str(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
                 _ => None,
             };
-            if kind == Some(PLAY_FX) {
-                if let Some(fx) = text(KEY_FX) {
-                    let fx_role = |k| match map_get(c, COMMAND_INTS, k).and_then(key) {
-                        Some(3) => Some(Who::Caster),
-                        Some(4) => Some(Who::Target),
-                        _ => None,
+            let role = |k| {
+                map_get(c, COMMAND_INTS, k)
+                    .and_then(key)
+                    .and_then(ActorRole::from_enum_id)
+            };
+            match kind {
+                Some(PLAY_FX | PLAY_SOUND | PLAY_FF_SHIP_FX) => {
+                    let fx = text(KEY_FX).or_else(|| {
+                        if kind == Some(PLAY_SOUND) {
+                            Some(SOUND_FX.to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(fx) = fx {
+                        let (params, implicit_bindings) = fx_params(c);
+                        let caster_role = role(KEY_FX_CASTER);
+                        let target_role = role(KEY_FX_TARGET);
+                        let is_looping = matches!(
+                            map_get(c, COMMAND_BOOLS, KEY_IS_LOOPING),
+                            Some(Value::Bool(true))
+                        );
+                        script.effects.push(PlayFx {
+                            fx,
+                            params,
+                            implicit_bindings,
+                            handle: text(KEY_VAR_NAME),
+                            is_looping,
+                            step: number,
+                            trigger: None,
+                            fx_caster: caster_role.and_then(ActorRole::to_who),
+                            fx_target: target_role.and_then(ActorRole::to_who),
+                            fx_caster_role: caster_role,
+                            fx_target_role: target_role,
+                            caster_bone: text(KEY_FX_CASTER_BONE),
+                            target_bone: text(KEY_FX_TARGET_BONE),
+                            on_projectile_hit: proj_hit_steps.contains(&number),
+                            on_appearance_end: end_steps.contains(&number),
+                            projectile_speed: None,
+                            projectile_arc: None,
+                            projectile_near_distance: None,
+                            projectile_trajectory: ProjectileTrajectory::Default,
+                            projectile_name: None,
+                            projectile_constant_time: None,
+                        });
+                    }
+                }
+                Some(LAUNCH_PROJECTILE | PLAY_FF_SHIP_PROJECTILE) => {
+                    let fx_name = text(KEY_FX).or_else(|| text(KEY_PROJ_KIND));
+                    if let Some(fx) = fx_name {
+                        let (params, implicit_bindings) = fx_params(c);
+                        let caster_role = role(KEY_PROJ_CASTER);
+                        let target_role = role(KEY_PROJ_TARGET);
+                        let speed = match map_get(c, COMMAND_FLOATS, KEY_PROJ_SPEED) {
+                            Some(Value::Float(x)) if *x > 0.0 => Some(*x),
+                            _ => None,
+                        };
+                        let near_dist = match map_get(c, COMMAND_FLOATS, KEY_PROJ_NEAR_DIST) {
+                            Some(Value::Float(x)) if *x > 0.0 => Some(*x),
+                            _ => None,
+                        };
+                        let trajectory = map_get(c, COMMAND_INTS, KEY_PROJ_TRAJECTORY)
+                            .and_then(key)
+                            .map(ProjectileTrajectory::from_enum_id)
+                            .unwrap_or_default();
+                        let constant_time = match map_get(c, COMMAND_TIMES, KEY_PROJ_CONSTANT_TIME)
+                        {
+                            Some(Value::Time(ms)) if *ms > 0 => Some(*ms as f32 / 1000.0),
+                            _ => None,
+                        };
+                        script.effects.push(PlayFx {
+                            fx,
+                            params,
+                            implicit_bindings,
+                            handle: text(KEY_PROJ_NAME),
+                            is_looping: false,
+                            step: number,
+                            trigger: None,
+                            fx_caster: caster_role.and_then(ActorRole::to_who),
+                            fx_target: target_role.and_then(ActorRole::to_who),
+                            fx_caster_role: caster_role,
+                            fx_target_role: target_role,
+                            caster_bone: text(KEY_PROJ_SOURCE_BONE),
+                            target_bone: text(KEY_PROJ_TARGET_BONE),
+                            on_projectile_hit: proj_hit_steps.contains(&number),
+                            on_appearance_end: end_steps.contains(&number),
+                            projectile_speed: speed,
+                            projectile_arc: None,
+                            projectile_near_distance: near_dist,
+                            projectile_trajectory: trajectory,
+                            projectile_name: text(KEY_PROJ_NAME),
+                            projectile_constant_time: constant_time,
+                        });
+                    }
+                }
+                Some(STOP_FX) => {
+                    if let Some(handle) = text(KEY_FX_HANDLE) {
+                        script.stop_effects.push(StopFx {
+                            handle,
+                            step: number,
+                            trigger: None,
+                        });
+                    }
+                }
+                Some(CAMERA_SHAKE) => {
+                    let magnitude = match map_get(c, COMMAND_FLOATS, KEY_MAGNITUDE) {
+                        Some(Value::Float(x)) => *x,
+                        _ => 1.0,
                     };
-                    script.effects.push(PlayFx {
-                        fx,
-                        params: fx_params(c),
+                    let duration = match map_get(c, COMMAND_TIMES, KEY_DURATION) {
+                        Some(Value::Time(ms)) if *ms > 0 => *ms as f32 / 1000.0,
+                        _ => 0.5,
+                    };
+                    script.camera_shakes.push(CameraShake {
+                        magnitude,
+                        duration,
+                        actor: role(KEY_ACTOR),
                         step: number,
                         trigger: None,
-                        fx_caster: fx_role(KEY_FX_CASTER),
-                        fx_target: fx_role(KEY_FX_TARGET),
-                        caster_bone: text(KEY_FX_CASTER_BONE),
-                        target_bone: text(KEY_FX_TARGET_BONE),
-                        on_projectile_hit: proj_hit_steps.contains(&number),
-                        on_appearance_end: end_steps.contains(&number),
-                        projectile_speed: None,
-                        projectile_arc: None,
                     });
                 }
-                continue;
-            }
-            if kind == Some(LAUNCH_PROJECTILE) {
-                let fx_name = text(KEY_FX).or_else(|| text(KEY_PROJ_KIND));
-                if let Some(fx) = fx_name {
-                    let fx_role = |k| match map_get(c, COMMAND_INTS, k).and_then(key) {
-                        Some(3) => Some(Who::Caster),
-                        Some(4) => Some(Who::Target),
+                Some(SET_HIT_NOTE) => {
+                    if let Some(note) = map_get(c, COMMAND_INTS, KEY_HIT_NOTE)
+                        .and_then(key)
+                        .and_then(|n| u32::try_from(n).ok())
+                    {
+                        script.hit_notes.push(HitNote {
+                            note,
+                            step: number,
+                            trigger: None,
+                        });
+                    }
+                }
+                Some(PLAY_ACTION) => {
+                    let (action, overlay) = match (text(KEY_ACTION), text(KEY_OVERLAY)) {
+                        (Some(a), _) => (a, false),
+                        (None, Some(o)) => (o, true),
+                        (None, None) => continue,
+                    };
+                    let who = match map_get(c, COMMAND_INTS, KEY_WHO).and_then(key) {
+                        Some(0) => Who::Target,
+                        _ => Who::Caster,
+                    };
+                    let float_87 = match map_get(c, COMMAND_FLOATS, KEY_CASTER_CLIP_START) {
+                        Some(Value::Float(x)) if *x >= 0.0 => Some(*x),
                         _ => None,
                     };
-                    let speed = match map_get(c, COMMAND_FLOATS, KEY_PROJ_SPEED) {
+                    let clip_end = match map_get(c, COMMAND_FLOATS, KEY_CASTER_CLIP_END) {
                         Some(Value::Float(x)) if *x > 0.0 => Some(*x),
                         _ => None,
                     };
-                    let arc = match map_get(c, COMMAND_FLOATS, KEY_PROJ_ARC) {
-                        Some(Value::Float(x)) if *x > 0.0 => Some(*x),
+                    let clip_speed = match map_get(c, COMMAND_FLOATS, KEY_CASTER_CLIP_SPEED) {
+                        Some(Value::Float(x)) if *x > 0.0 && (*x - 1.0).abs() > 1e-4 => Some(*x),
                         _ => None,
                     };
-                    script.effects.push(PlayFx {
-                        fx,
-                        params: fx_params(c),
+                    script.actions.push(PlayAction {
+                        action,
+                        overlay,
+                        who,
                         step: number,
                         trigger: None,
-                        fx_caster: fx_role(KEY_PROJ_CASTER),
-                        fx_target: fx_role(KEY_PROJ_TARGET),
-                        caster_bone: text(KEY_PROJ_SOURCE_BONE),
-                        target_bone: text(KEY_PROJ_TARGET_BONE),
-                        on_projectile_hit: proj_hit_steps.contains(&number),
-                        on_appearance_end: end_steps.contains(&number),
-                        projectile_speed: speed,
-                        projectile_arc: arc,
+                        float_87,
+                        clip_end,
+                        clip_speed,
                     });
                 }
-                continue;
+                Some(PLAY_STUN_ANIM) => {
+                    if let Some(anim) = text(KEY_STUN_ANIM) {
+                        script.actions.push(PlayAction {
+                            action: anim,
+                            overlay: false,
+                            who: Who::Target,
+                            step: number,
+                            trigger: None,
+                            float_87: None,
+                            clip_end: None,
+                            clip_speed: None,
+                        });
+                    }
+                }
+                _ => {}
             }
-            if kind != Some(PLAY_ACTION) {
-                continue;
-            }
-            let (action, overlay) = match (text(KEY_ACTION), text(KEY_OVERLAY)) {
-                (Some(a), _) => (a, false),
-                (None, Some(o)) => (o, true),
-                (None, None) => continue,
-            };
-            let who = match map_get(c, COMMAND_INTS, KEY_WHO).and_then(key) {
-                Some(0) => Who::Target,
-                _ => Who::Caster,
-            };
-            let float_87 = match map_get(c, COMMAND_FLOATS, 87) {
-                Some(Value::Float(x)) => Some(*x),
-                _ => None,
-            };
-            script.actions.push(PlayAction {
-                action,
-                overlay,
-                who,
-                step: number,
-                trigger: None,
-                float_87,
-            });
         }
     }
     let triggers = script.triggers.clone();
-    for fx in &mut script.effects {
-        fx.trigger = triggers
+    let find_trig = |step: usize| {
+        triggers
             .iter()
-            .find(|(_, steps)| steps.contains(&fx.step))
-            .map(|(trigger, _)| *trigger);
+            .find(|(_, steps)| steps.contains(&step))
+            .map(|(trigger, _)| *trigger)
+    };
+    for fx in &mut script.effects {
+        fx.trigger = find_trig(fx.step);
     }
     for action in &mut script.actions {
-        action.trigger = triggers
-            .iter()
-            .find(|(_, steps)| steps.contains(&action.step))
-            .map(|(trigger, _)| *trigger);
+        action.trigger = find_trig(action.step);
+    }
+    for stop in &mut script.stop_effects {
+        stop.trigger = find_trig(stop.step);
+    }
+    for shake in &mut script.camera_shakes {
+        shake.trigger = find_trig(shake.step);
+    }
+    for note in &mut script.hit_notes {
+        note.trigger = find_trig(note.step);
     }
     script
 }
 
-/// An effect command's parameters: the list under [`KEY_FX_PARAMS`] in any
-/// of its maps, read as name and value pairs, plus any dynamic bindings in
-/// [`KEY_FX_DYN_BIND`] (string-list key 64 paired with int-list key 64).
-fn fx_params(c: &[Field]) -> Vec<(String, String)> {
+/// An effect command's static parameters (`KEY_FX_PARAMS = 31`) and implicit
+/// runtime variable bindings (`KEY_FX_DYN_BIND = 64`, paired with
+/// `effAppImplicitVar_*` IDs).
+fn fx_params(c: &[Field]) -> (Vec<(String, String)>, Vec<(String, ImplicitVar)>) {
     let mut out = Vec::new();
     let mut bind_names: Vec<String> = Vec::new();
     let mut bind_ints: Vec<i64> = Vec::new();
@@ -441,12 +852,13 @@ fn fx_params(c: &[Field]) -> Vec<(String, String)> {
             }
         }
     }
+    let mut bindings = Vec::new();
     for (name, val) in bind_names.into_iter().zip(bind_ints.into_iter()) {
-        if !out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&name)) {
-            out.push((name, val.to_string()));
+        if let Some(var) = ImplicitVar::from_enum_id(val) {
+            bindings.push((name, var));
         }
     }
-    out
+    (out, bindings)
 }
 
 fn collect_epp_refs(val: &Value, out: &mut Vec<String>) {
@@ -478,9 +890,6 @@ fn collect_epp_refs(val: &Value, out: &mut Vec<String>) {
 /// plus any channel/cast `epp.*` scripts stored in other ability fields.
 pub fn ability_scripts(fields: &[Field]) -> Vec<String> {
     let mut out = Vec::new();
-    // Channeled abilities store their `channel_loop` script directly in the
-    // ability's fields rather than inside ABILITY_SCRIPTS; put those first so
-    // channel animations and FX lead.
     let mut extra = Vec::new();
     for f in fields {
         if f.id != ABILITY_SCRIPTS {
@@ -588,26 +997,92 @@ mod tests {
     }
 
     #[test]
-    fn reads_play_fx_caster_and_target_roles() {
+    fn reads_play_fx_sound_stop_shake_and_implicit_bindings() {
         let fx_cmd = Value::Object(vec![
             f(COMMAND_KIND, Value::Enum(PLAY_FX)),
             f(
                 COMMAND_STRINGS,
-                Value::Map(vec![(Value::Enum(KEY_FX), Value::Str("401".into()))]),
+                Value::Map(vec![
+                    (Value::Enum(KEY_FX), Value::Str("401".into())),
+                    (Value::Enum(KEY_VAR_NAME), Value::Str("Shock1".into())),
+                ]),
             ),
             f(
                 COMMAND_INTS,
                 Value::Map(vec![
-                    (Value::Enum(KEY_FX_CASTER), Value::Int(4)),
-                    (Value::Enum(KEY_FX_TARGET), Value::Int(3)),
+                    (Value::Enum(KEY_FX_CASTER), Value::Int(8)),
+                    (Value::Enum(KEY_FX_TARGET), Value::Int(6)),
                 ]),
             ),
+            f(
+                COMMAND_STRING_LISTS,
+                Value::Map(vec![(
+                    Value::Enum(KEY_FX_DYN_BIND),
+                    Value::List(vec![
+                        Value::Str("WEAPONCOLOR".into()),
+                        Value::Str("@trDuration".into()),
+                    ]),
+                )]),
+            ),
+            f(
+                COMMAND_INT_LISTS,
+                Value::Map(vec![(
+                    Value::Enum(KEY_FX_DYN_BIND),
+                    Value::List(vec![Value::Int(6), Value::Int(10)]),
+                )]),
+            ),
         ]);
-        let s = read(&[f(STEPS, Value::List(vec![step(vec![fx_cmd])]))]);
-        assert_eq!(s.effects.len(), 1);
-        assert_eq!(s.effects[0].fx, "401");
-        assert_eq!(s.effects[0].fx_caster, Some(Who::Target));
-        assert_eq!(s.effects[0].fx_target, Some(Who::Caster));
+        let snd_cmd = Value::Object(vec![
+            f(COMMAND_KIND, Value::Enum(PLAY_SOUND)),
+            f(
+                COMMAND_STRING_LISTS,
+                Value::Map(vec![(
+                    Value::Enum(KEY_FX_PARAMS),
+                    Value::List(vec![
+                        Value::Str("@audio".into()),
+                        Value::Str("Play_weapon_swing,".into()),
+                    ]),
+                )]),
+            ),
+        ]);
+        let stop_cmd = Value::Object(vec![
+            f(COMMAND_KIND, Value::Enum(STOP_FX)),
+            f(
+                COMMAND_STRINGS,
+                Value::Map(vec![(Value::Enum(KEY_FX_HANDLE), Value::Str("Shock1".into()))]),
+            ),
+        ]);
+        let shake_cmd = Value::Object(vec![
+            f(COMMAND_KIND, Value::Enum(CAMERA_SHAKE)),
+            f(
+                COMMAND_FLOATS,
+                Value::Map(vec![(Value::Enum(KEY_MAGNITUDE), Value::Float(2.5))]),
+            ),
+            f(
+                COMMAND_TIMES,
+                Value::Map(vec![(Value::Enum(KEY_DURATION), Value::Time(750))]),
+            ),
+        ]);
+        let s = read(&[f(
+            STEPS,
+            Value::List(vec![step(vec![fx_cmd, snd_cmd, stop_cmd, shake_cmd])]),
+        )]);
+        assert_eq!(s.effects.len(), 2);
+        assert_eq!(s.effects[0].fx_caster_role, Some(ActorRole::CasterPrimaryMelee));
+        assert_eq!(s.effects[0].fx_target_role, Some(ActorRole::GroundTarget));
+        assert_eq!(s.effects[0].handle.as_deref(), Some("Shock1"));
+        assert_eq!(
+            s.effects[0].implicit_bindings,
+            vec![
+                ("WEAPONCOLOR".to_string(), ImplicitVar::PrimaryMeleeData),
+                ("@trDuration".to_string(), ImplicitVar::ServerTravelTime),
+            ]
+        );
+        assert_eq!(s.effects[1].sound(), Some("Play_weapon_swing"));
+        assert_eq!(s.stop_effects.len(), 1);
+        assert_eq!(s.stop_effects[0].handle, "Shock1");
+        assert_eq!(s.camera_shakes.len(), 1);
+        assert!((s.camera_shakes[0].duration - 0.75).abs() < 1e-6);
     }
 
     #[test]

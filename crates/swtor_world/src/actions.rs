@@ -99,6 +99,10 @@ pub struct ScriptPlays {
     pub played: Vec<Played>,
     /// The effects it starts: particles, and sounds named by Wwise event.
     pub effects: Vec<epp::PlayFx>,
+    /// Per-step conditions (`effAppearanceConditions`), keyed by 1-based step.
+    pub step_conditions: Vec<(usize, Vec<epp::StepCondition>)>,
+    /// Explicit `StopFX` commands referencing a handle name.
+    pub stop_effects: Vec<epp::StopFx>,
 }
 
 /// What each of `scripts` plays, resolved through `table`. `weapon` picks
@@ -120,6 +124,8 @@ pub fn plays(
                     error: None,
                     played: join(&script, table, weapon),
                     effects: script.effects,
+                    step_conditions: script.step_conditions,
+                    stop_effects: script.stop_effects,
                 }
             }
             Err(e) => ScriptPlays {
@@ -127,6 +133,8 @@ pub fn plays(
                 error: Some(e),
                 played: vec![],
                 effects: vec![],
+                step_conditions: vec![],
+                stop_effects: vec![],
             },
         })
         .collect()
@@ -202,6 +210,8 @@ mod tests {
                     step: 1,
                     trigger: None,
                     float_87: None,
+                    clip_end: None,
+                    clip_speed: None,
                 },
                 PlayAction {
                     action: "hurt".into(),
@@ -210,6 +220,8 @@ mod tests {
                     step: 3,
                     trigger: Some(12),
                     float_87: None,
+                    clip_end: None,
+                    clip_speed: None,
                 },
                 PlayAction {
                     action: "missing".into(),
@@ -218,6 +230,8 @@ mod tests {
                     step: 2,
                     trigger: None,
                     float_87: None,
+                    clip_end: None,
+                    clip_speed: None,
                 },
             ],
             ..Default::default()

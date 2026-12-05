@@ -113,13 +113,24 @@ impl Range {
     }
 }
 
-/// Interpolation mode for a HeroEngine keyframe.
+/// Interpolation mode for a HeroEngine keyframe (`L`, `S`, `I`, `O`, `H`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Interp {
     #[default]
     Linear,
     Smooth,
+    EaseIn,
+    EaseOut,
     Hold,
+}
+
+/// Loop mode after the final `]` of a HeroEngine curve (`O`, `L`, `P`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CurveLoopMode {
+    #[default]
+    Once,
+    Loop,
+    PingPong,
 }
 
 /// A single keyframe in a HeroEngine `[t:val:interp]` curve.
@@ -130,16 +141,58 @@ pub struct Keyframe<T> {
     pub interp: Interp,
 }
 
-/// A HeroEngine curve over normalised time `0.0..=1.0`.
+/// A HeroEngine curve over normalised time `0.0..=1.0`, with optional loop
+/// mode (`O`/`L`/`P`) and explicit cycle period (`;seconds`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Curve<T> {
     pub keys: Vec<Keyframe<T>>,
+    pub loop_mode: CurveLoopMode,
+    pub cycle_duration: Option<f32>,
+}
+
+impl<T> Curve<T> {
+    /// Creates a constant single-key curve.
+    pub fn constant(value: T) -> Self {
+        Self {
+            keys: vec![Keyframe {
+                t: 0.0,
+                value,
+                interp: Interp::Linear,
+            }],
+            loop_mode: CurveLoopMode::Once,
+            cycle_duration: None,
+        }
+    }
+
+    /// Maps an elapsed time in seconds to normalised curve time `0.0..=1.0`,
+    /// respecting `cycle_duration` and `loop_mode`.
+    pub fn normalized_time(&self, elapsed: f32, fallback_duration: f32) -> f32 {
+        let period = self
+            .cycle_duration
+            .filter(|&d| d > 1e-4)
+            .unwrap_or_else(|| fallback_duration.max(1e-4));
+        let raw = (elapsed / period).max(0.0);
+        match self.loop_mode {
+            CurveLoopMode::Once => raw.clamp(0.0, 1.0),
+            CurveLoopMode::Loop => raw.fract(),
+            CurveLoopMode::PingPong => {
+                let phase = raw % 2.0;
+                if phase <= 1.0 { phase } else { 2.0 - phase }
+            }
+        }
+    }
 }
 
 impl Curve<f32> {
     /// Evaluates the scalar curve at normalised time `t` in `0.0..=1.0`.
     pub fn sample(&self, t: f32) -> f32 {
         sample_curve(&self.keys, t, |a, b, u| a + (b - a) * u).unwrap_or(0.0)
+    }
+
+    /// Evaluates the scalar curve at `elapsed` seconds, using `cycle_duration`
+    /// and `loop_mode` when present or `fallback_duration` otherwise.
+    pub fn sample_at(&self, elapsed: f32, fallback_duration: f32) -> f32 {
+        self.sample(self.normalized_time(elapsed, fallback_duration))
     }
 }
 
@@ -155,6 +208,11 @@ impl Curve<[f32; 4]> {
             ]
         })
         .unwrap_or([1.0, 1.0, 1.0, 1.0])
+    }
+
+    /// Evaluates the RGBA curve at `elapsed` seconds.
+    pub fn sample_at(&self, elapsed: f32, fallback_duration: f32) -> [f32; 4] {
+        self.sample(self.normalized_time(elapsed, fallback_duration))
     }
 }
 
@@ -182,6 +240,8 @@ fn sample_curve<T: Copy>(
             let u = match a.interp {
                 Interp::Linear => raw_u,
                 Interp::Smooth => raw_u * raw_u * (3.0 - 2.0 * raw_u),
+                Interp::EaseIn => raw_u * raw_u,
+                Interp::EaseOut => 1.0 - (1.0 - raw_u) * (1.0 - raw_u),
                 Interp::Hold => 0.0,
             };
             return Some(lerp(a.value, b.value, u));
@@ -213,6 +273,34 @@ impl Curve<[f32; 3]> {
         })
         .unwrap_or([1.0, 1.0, 1.0])
     }
+
+    /// Evaluates the 3D vector curve at `elapsed` seconds.
+    pub fn sample_at(&self, elapsed: f32, fallback_duration: f32) -> [f32; 3] {
+        self.sample(self.normalized_time(elapsed, fallback_duration))
+    }
+}
+
+/// Parses trailing HeroEngine curve loop mode (`O`/`L`/`P`) and optional
+/// `;seconds` cycle duration after the final `]`.
+fn parse_curve_tail(raw: &str) -> (CurveLoopMode, Option<f32>) {
+    let Some(last_bracket) = raw.rfind(']') else {
+        return (CurveLoopMode::Once, None);
+    };
+    let tail = raw[last_bracket + 1..].trim();
+    if tail.is_empty() {
+        return (CurveLoopMode::Once, None);
+    }
+    let (mode_str, dur_str) = match tail.split_once(';') {
+        Some((m, d)) => (m.trim(), Some(d.trim())),
+        None => (tail, None),
+    };
+    let loop_mode = match mode_str.chars().next() {
+        Some('L' | 'l') => CurveLoopMode::Loop,
+        Some('P' | 'p') => CurveLoopMode::PingPong,
+        _ => CurveLoopMode::Once,
+    };
+    let cycle_duration = dur_str.and_then(|d| d.parse::<f32>().ok()).filter(|&d| d > 0.0);
+    (loop_mode, cycle_duration)
 }
 
 /// Parses a HeroEngine 3D vector curve (`[t:(x,y,z):interp]...`) or plain vector.
@@ -222,6 +310,7 @@ pub fn parse_vec3_curve(raw: &str) -> Option<Curve<[f32; 3]>> {
         return None;
     }
     if s.contains('[') {
+        let (loop_mode, cycle_duration) = parse_curve_tail(s);
         let mut keys = Vec::new();
         for tok in split_curve_tokens(s) {
             let mut parts = tok.splitn(3, ':');
@@ -235,17 +324,15 @@ pub fn parse_vec3_curve(raw: &str) -> Option<Curve<[f32; 3]>> {
             });
         }
         if !keys.is_empty() {
-            return Some(Curve { keys });
+            return Some(Curve {
+                keys,
+                loop_mode,
+                cycle_duration,
+            });
         }
     }
     let v = parse_vec3(s)?;
-    Some(Curve {
-        keys: vec![Keyframe {
-            t: 0.0,
-            value: v,
-            interp: Interp::Linear,
-        }],
-    })
+    Some(Curve::constant(v))
 }
 
 /// Parses a `#r,g,b,a` or `r,g,b,a` colour string.
@@ -310,7 +397,9 @@ pub fn parse_range(raw: &str) -> Option<Range> {
 fn parse_interp(code: &str) -> Interp {
     match code.trim().chars().next() {
         Some('S' | 's') => Interp::Smooth,
-        Some('I' | 'i' | 'O' | 'o') => Interp::Hold,
+        Some('I' | 'i') => Interp::EaseIn,
+        Some('O' | 'o') => Interp::EaseOut,
+        Some('H' | 'h') => Interp::Hold,
         _ => Interp::Linear,
     }
 }
@@ -350,6 +439,7 @@ pub fn parse_scalar_curve(raw: &str) -> Option<Curve<f32>> {
         return None;
     }
     if s.contains('[') {
+        let (loop_mode, cycle_duration) = parse_curve_tail(s);
         let mut keys = Vec::new();
         for tok in split_curve_tokens(s) {
             let mut parts = tok.splitn(3, ':');
@@ -363,17 +453,15 @@ pub fn parse_scalar_curve(raw: &str) -> Option<Curve<f32>> {
             });
         }
         if !keys.is_empty() {
-            return Some(Curve { keys });
+            return Some(Curve {
+                keys,
+                loop_mode,
+                cycle_duration,
+            });
         }
     }
     let r = parse_range(s)?;
-    Some(Curve {
-        keys: vec![Keyframe {
-            t: 0.0,
-            value: r.midpoint(),
-            interp: Interp::Linear,
-        }],
-    })
+    Some(Curve::constant(r.midpoint()))
 }
 
 /// Parses a HeroEngine RGBA colour curve (`[t:#r,g,b,a:interp]...`), nested
@@ -383,6 +471,7 @@ pub fn parse_color_curve(raw: &str) -> Option<Curve<[f32; 4]>> {
     if s.is_empty() {
         return None;
     }
+    let (loop_mode, cycle_duration) = parse_curve_tail(s);
     // Nested particle timelines look like `2[0:[0:#...:O][1:#...:O]O:O]...`.
     let flat = if let Some(idx) = s.find("[[") {
         let inner = &s[idx + 1..];
@@ -414,17 +503,15 @@ pub fn parse_color_curve(raw: &str) -> Option<Curve<[f32; 4]>> {
             });
         }
         if !keys.is_empty() {
-            return Some(Curve { keys });
+            return Some(Curve {
+                keys,
+                loop_mode,
+                cycle_duration,
+            });
         }
     }
     let c = parse_color(s)?;
-    Some(Curve {
-        keys: vec![Keyframe {
-            t: 0.0,
-            value: c,
-            interp: Interp::Linear,
-        }],
-    })
+    Some(Curve::constant(c))
 }
 
 /// Normalises a `.prt` or texture path from HeroEngine specs (`\` -> `/`,
@@ -472,9 +559,14 @@ pub struct FxEmitter {
     pub attach_rotation: [f32; 3],
     pub scale: [f32; 3],
     pub start_loc: String,
+    pub start_loc_bone: String,
     pub facing: bool,
     pub attach_relative: bool,
     pub tint_color: Option<[f32; 4]>,
+    pub hide_on_stop: bool,
+    pub lifespan_modifier: f32,
+    pub trail_decay_modifier: f32,
+    pub draw_order: i32,
 }
 
 /// A point-light entry in `_fxLightList` inside an `_FxSpec` XML file.
@@ -494,6 +586,13 @@ pub struct FxLight {
     pub range: f32,
     pub color: Option<Curve<[f32; 4]>>,
     pub start_loc: String,
+    pub light_type: String,
+    pub inner_angle: f32,
+    pub outer_angle: f32,
+    pub fade_in: Option<Curve<f32>>,
+    pub fade_out: Option<Curve<f32>>,
+    pub how_to_start: String,
+    pub how_to_stop: String,
 }
 
 /// A lightning/arc entry in `_fxLightningList` inside an `_FxSpec` XML file.
@@ -514,7 +613,15 @@ pub struct FxLightning {
     pub min_width: f32,
     pub max_width: f32,
     pub color: Option<Curve<[f32; 4]>>,
+    pub dynamic_color: Option<Curve<[f32; 4]>>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
+    pub use_texture_hueing: bool,
+    pub use_alpha_blend: bool,
+    pub width_shape: Option<Curve<f32>>,
+    pub bloom_mode: String,
+    pub tile_texture: bool,
+    pub texture_tile_dist: f32,
+    pub envelope_max_radius: f32,
     pub uv_scroll_rate: Option<Range>,
 }
 
@@ -534,6 +641,8 @@ pub struct FxModel {
     pub stop_delay: f32,
     pub fade_in: f32,
     pub fade_out: f32,
+    pub how_to_start: String,
+    pub how_to_stop: String,
     pub offset: [f32; 3],
     pub attach_position: [f32; 3],
     pub start_loc_offset: [f32; 3],
@@ -549,7 +658,9 @@ pub struct FxModel {
 pub struct FxProjectorLayer {
     pub texture: String,
     pub animated_scale: Option<Curve<[f32; 3]>>,
+    pub animated_rotation: Option<Curve<f32>>,
     pub color: Option<Curve<[f32; 4]>>,
+    pub color_intensity: Option<Curve<f32>>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub use_hueing: bool,
     pub additive: bool,
@@ -579,8 +690,11 @@ pub struct FxProjector {
     pub attach_rotation: [f32; 3],
     pub scale: [f32; 3],
     pub animated_scale: Option<Curve<[f32; 3]>>,
+    pub animated_rotation: Option<Curve<f32>>,
+    pub fade_in: Option<Curve<f32>>,
     pub fade_out: Option<Curve<f32>>,
     pub color: Option<Curve<[f32; 4]>>,
+    pub color_intensity: Option<Curve<f32>>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub use_hueing: bool,
     pub additive: bool,
@@ -591,6 +705,10 @@ pub struct FxProjector {
     pub v_tile_rate: f32,
     pub project_on_objects: bool,
     pub project_on_heightmaps: bool,
+    pub project_on_models_in_fx_only: bool,
+    pub project_on_characters: bool,
+    pub project_on_caster: bool,
+    pub project_on_target: bool,
     pub layer1: Option<FxProjectorLayer>,
 }
 
@@ -635,7 +753,11 @@ pub struct FxTransformArc {
     pub start_delay: f32,
     pub duration: f32,
     pub start_loc: String,
+    pub start_loc_bone: String,
     pub target_loc: String,
+    pub target_loc_bone: String,
+    pub offset: [f32; 3],
+    pub target_offset: [f32; 3],
     pub arc_size: f32,
     pub rotate_with_arc: bool,
 }
@@ -688,17 +810,26 @@ pub struct FxGroup {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxSound {
     pub name: String,
+    pub owner_name: String,
     pub resource: String,
+    pub audio_start_event: String,
+    pub audio_stop_event: String,
     pub when_to_start: String,
+    pub start_fx_name: String,
     pub when_to_stop: String,
+    pub stop_fx_name: String,
     pub start_delay: f32,
+    pub stop_delay: f32,
+    pub volume: f32,
+    pub is_3d: bool,
 }
 
-/// A homing follower entry in `_fxFollowerList` inside an `_FxSpec`.
+/// A homing/lazy follower entry in `_fxFollowerList` inside an `_FxSpec`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FxFollower {
     pub name: String,
     pub owner_name: String,
+    pub asset_name: String,
     pub attach_to: String,
     pub attach_bone: String,
     pub start_loc: String,
@@ -706,6 +837,8 @@ pub struct FxFollower {
     pub target_name: String,
     pub target_bone_name: String,
     pub speed: f32,
+    pub move_speed: [f32; 3],
+    pub rotation_speed: f32,
     pub when_to_start: String,
     pub start_fx_name: String,
     pub when_to_stop: String,
@@ -802,9 +935,22 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         attach_rotation: m.get("_fxAttachRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
                         scale: m.get("_fxScale").and_then(|s| parse_vec3(s)).unwrap_or([1.0; 3]),
                         start_loc: str_field(&m, "_fxStartLoc"),
+                        start_loc_bone: str_field(&m, "_fxStartLocBone"),
                         facing: m.get("_fxFacing").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         attach_relative: m.get("_fxAttachRelative").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         tint_color: m.get("_fxTintColor").and_then(|s| parse_color(s)),
+                        hide_on_stop: m.get("_fxHowToStop").is_some_and(|s| s.eq_ignore_ascii_case("HIDE")),
+                        lifespan_modifier: m
+                            .get("_fxParticleLifeSpanModifier")
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .filter(|&v| v > 0.0)
+                            .unwrap_or(1.0),
+                        trail_decay_modifier: m
+                            .get("_fxTrailDecayModifier")
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .filter(|&v| v > 0.0)
+                            .unwrap_or(1.0),
+                        draw_order: m.get("_fxDrawOrder").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0),
                     });
                 }
             }
@@ -826,6 +972,13 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         range: m.get("_fxRange").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
                         color: m.get("_fxColor").and_then(|s| parse_color_curve(s)),
                         start_loc: str_field(&m, "_fxStartLoc"),
+                        light_type: str_field(&m, "_fxLightType"),
+                        inner_angle: m.get("_fxInnerAngle").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        outer_angle: m.get("_fxOuterAngle").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        fade_in: m.get("_fxFadeIn").and_then(|s| parse_scalar_curve(s)),
+                        fade_out: m.get("_fxFadeOut").and_then(|s| parse_scalar_curve(s)),
+                        how_to_start: str_field(&m, "_fxHowToStart"),
+                        how_to_stop: str_field(&m, "_fxHowToStop"),
                     });
                 }
             }
@@ -848,7 +1001,28 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         min_width: m.get("_fxLightningMinWidth").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.1),
                         max_width: m.get("_fxLightningMaxWidth").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.2),
                         color: m.get("_fxLightningLengthColor").and_then(|s| parse_color_curve(s)),
+                        dynamic_color: m.get("_fxLightningDynamicColor").and_then(|s| parse_color_curve(s)),
                         hue_ramp: m.get("_fxTextureHueRamp").and_then(|s| parse_color_curve(s)),
+                        use_texture_hueing: m
+                            .get("_fxUseTextureHueing")
+                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
+                        use_alpha_blend: m
+                            .get("_fxUseAlphaBlend")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        width_shape: m.get("_fxLightningShape").and_then(|s| parse_scalar_curve(s)),
+                        bloom_mode: str_field(&m, "_fxBloomMode"),
+                        tile_texture: m
+                            .get("_fxTileTexture")
+                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
+                        texture_tile_dist: m
+                            .get("_fxTextureTileDist")
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .filter(|&v| v > 0.0)
+                            .unwrap_or(1.0),
+                        envelope_max_radius: m
+                            .get("_fxEnvelopeMaxRadius")
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(0.25),
                         uv_scroll_rate: m.get("_fxUVScrollRate").and_then(|s| parse_range(s)),
                     });
                 }
@@ -870,6 +1044,8 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         fade_in: m.get("_fxFadeInTime").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         fade_out: m.get("_fxFadeOutTime").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        how_to_start: str_field(&m, "_fxHowToStartModel"),
+                        how_to_stop: str_field(&m, "_fxHowToStopModel"),
                         offset: m.get("_fxOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
                         attach_position: m.get("_fxAttachPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
                         start_loc_offset: m.get("_fxStartLocOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
@@ -931,11 +1107,16 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         attach_rotation: m.get("_fxAttachRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
                         scale: m.get("_fxScale").and_then(|s| parse_vec3(s)).unwrap_or([1.0; 3]),
                         animated_scale: m.get("_fxAnimatedScale").and_then(|s| parse_vec3_curve(s)),
+                        animated_rotation: m.get("_fxAnimatedRotation").and_then(|s| parse_scalar_curve(s)),
+                        fade_in: m.get("_fxFadeIn").and_then(|s| parse_scalar_curve(s)),
                         fade_out: m.get("_fxFadeOut").and_then(|s| parse_scalar_curve(s)),
                         color: m
                             .get("_fxProjectionColor")
                             .or_else(|| m.get("_fxDiffuseColor"))
                             .and_then(|s| parse_color_curve(s)),
+                        color_intensity: m
+                            .get("_fxProjectionColorIntensity")
+                            .and_then(|s| parse_scalar_curve(s)),
                         hue_ramp: if use_hueing {
                             m.get("_fxProjectorHueRamp").and_then(|s| parse_color_curve(s))
                         } else {
@@ -954,10 +1135,22 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         v_tile_rate: m.get("_fxVTileRate").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
                         project_on_objects: m
                             .get("_fxProjectOnObjects")
-                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         project_on_heightmaps: m
                             .get("_fxProjectOnHeightmaps")
-                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        project_on_models_in_fx_only: m
+                            .get("_fxProjectOnModelsInFxOnly")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        project_on_characters: m
+                            .get("_fxProjectOnCharacters")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        project_on_caster: m
+                            .get("_fxProjectOnCaster")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        project_on_target: m
+                            .get("_fxProjectOnTarget")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         layer1: m
                             .get("_fxProjectionTexture_layer1")
                             .map(|s| s.trim())
@@ -977,9 +1170,15 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                                     animated_scale: m
                                         .get("_fxAnimatedScale_layer1")
                                         .and_then(|s| parse_vec3_curve(s)),
+                                    animated_rotation: m
+                                        .get("_fxAnimatedRotation_layer1")
+                                        .and_then(|s| parse_scalar_curve(s)),
                                     color: m
                                         .get("_fxProjectionColor_layer1")
                                         .and_then(|s| parse_color_curve(s)),
+                                    color_intensity: m
+                                        .get("_fxProjectionColorIntensity_layer1")
+                                        .and_then(|s| parse_scalar_curve(s)),
                                     hue_ramp: if use_hue1 {
                                         m.get("_fxProjectorHueRamp_layer1")
                                             .and_then(|s| parse_color_curve(s))
@@ -1053,7 +1252,11 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         duration: m.get("_fxDuration").and_then(|s| parse_duration(s)).unwrap_or(0.5),
                         start_loc: str_field(&m, "_fxStartLoc"),
+                        start_loc_bone: str_field(&m, "_fxStartLocBone"),
                         target_loc: str_field(&m, "_fxTargetLoc"),
+                        target_loc_bone: str_field(&m, "_fxTargetLocBone"),
+                        offset: m.get("_fxOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        target_offset: m.get("_fxTargetOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
                         arc_size: m.get("_fxArcSize").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
                         rotate_with_arc: m.get("_fxRotateWithArc").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                     });
@@ -1079,24 +1282,50 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
             "_fxFollowerList" => {
                 for e in &field.children {
                     let m = field_map(e);
+                    let mx = m.get("X_Movement_Speed").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                    let my = m.get("Y_Movement_Speed").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                    let mz = m.get("Z_Movement_Speed").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                    let move_spd = mx.max(my).max(mz);
+                    let legacy_spd = m.get("_fxSpeed").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
                     out.followers.push(FxFollower {
                         name: str_field(&m, "_fxName"),
                         owner_name: str_field(&m, "_fxOwnerName"),
+                        asset_name: str_field(&m, "_fxAssetName"),
                         attach_to: str_field(&m, "_fxAttachTo"),
                         attach_bone: str_field(&m, "_fxAttachBone"),
                         start_loc: str_field(&m, "_fxStartLoc"),
                         start_loc_bone: str_field(&m, "_fxStartLocBone"),
-                        target_name: str_field(&m, "_fxTargetName"),
-                        target_bone_name: str_field(&m, "_fxTargetBoneName"),
-                        speed: m.get("_fxSpeed").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        target_name: m
+                            .get("Follow_Target")
+                            .or_else(|| m.get("_fxTargetName"))
+                            .copied()
+                            .unwrap_or("")
+                            .to_string(),
+                        target_bone_name: m
+                            .get("Follow_Target_Bone")
+                            .or_else(|| m.get("_fxTargetBoneName"))
+                            .copied()
+                            .unwrap_or("")
+                            .to_string(),
+                        speed: if move_spd > 0.0 { move_spd } else { legacy_spd },
+                        move_speed: [mx, my, mz],
+                        rotation_speed: m.get("Rotation_Speed").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
                         when_to_start: str_field(&m, "_fxWhenToStart"),
                         start_fx_name: str_field(&m, "_fxStartFxName"),
                         when_to_stop: str_field(&m, "_fxWhenToStop"),
                         stop_fx_name: str_field(&m, "_fxStopFxName"),
                         start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
-                        offset: m.get("_fxOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
-                        rotation: m.get("_fxRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
+                        offset: m
+                            .get("Position_Offset")
+                            .or_else(|| m.get("_fxOffset"))
+                            .and_then(|s| parse_vec3(s))
+                            .unwrap_or([0.0; 3]),
+                        rotation: m
+                            .get("Rotation_Offset")
+                            .or_else(|| m.get("_fxRotation"))
+                            .and_then(|s| parse_vec3(s))
+                            .unwrap_or([0.0; 3]),
                         scale: m.get("_fxScale").and_then(|s| parse_vec3(s)).unwrap_or([1.0; 3]),
                         facing: m.get("_fxFacing").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                     });
@@ -1140,10 +1369,18 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                     let m = field_map(e);
                     out.sounds.push(FxSound {
                         name: str_field(&m, "_fxName"),
+                        owner_name: str_field(&m, "_fxOwnerName"),
                         resource: str_field(&m, "_fxResourceName"),
+                        audio_start_event: str_field(&m, "_fxAudioStartEvent"),
+                        audio_stop_event: str_field(&m, "_fxAudioStopEvent"),
                         when_to_start: str_field(&m, "_fxWhenToStart"),
+                        start_fx_name: str_field(&m, "_fxStartFxName"),
                         when_to_stop: str_field(&m, "_fxWhenToStop"),
+                        stop_fx_name: str_field(&m, "_fxStopFxName"),
                         start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        volume: m.get("_fxVolume").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
+                        is_3d: m.get("_fxIs3D").is_none_or(|s| s.eq_ignore_ascii_case("true")),
                     });
                 }
             }
