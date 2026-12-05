@@ -4402,7 +4402,18 @@ fn show_area(
             let coll_ms = coll_started.elapsed().as_secs_f64() * 1000.0;
             let mut arrival_at = None;
             if let Some(point) = area_play.area.arrival().and_then(|p| p.points.first()) {
-                let at = Vec3::from(point.position) * viewer::model::GR2_TO_METRES;
+                let placed = Vec3::from(point.position) * viewer::model::GR2_TO_METRES;
+                // An arrival point under the ground (some areas place theirs
+                // below the terrain) stands on the nearest floor above it.
+                let at = area_to_bevy(
+                    walk.collision
+                        .spawn_feet(&walk.body, bevy_to_area(placed)),
+                );
+                if at != placed {
+                    info!(
+                        "spawn: arrival point {placed:?} is under the ground; standing at {at:?}"
+                    );
+                }
                 let sim = viewer::from_bevy(at).map(|x| x.round() as i32);
                 if let Some(player) = game.world.units.iter_mut().find(|u| u.id == PLAYER) {
                     player.position = sim;

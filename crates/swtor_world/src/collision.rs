@@ -878,6 +878,33 @@ impl Collision {
         Some(smooth)
     }
 
+    /// Where a spawn point's feet should stand. An area's arrival point is not
+    /// always on the ground: in `story_flashpoint_tython` it is 4.07 m under
+    /// the terrain, and the step's floor search only looks a step above the
+    /// feet, so the player would drop through the world. A point with a floor
+    /// at or a little below it stays where it is (most areas, and every
+    /// interior checked). Otherwise the feet go up onto the nearest floor
+    /// above, up to [`SPAWN_SEARCH_UP`]; with none there either, the point is
+    /// left alone.
+    pub fn spawn_feet(&self, body: &Body, at: V3) -> V3 {
+        if self
+            .floor_under(at, body)
+            .is_some_and(|y| y >= at.y - SPAWN_FLOOR_BELOW)
+        {
+            return at;
+        }
+        let steps = (SPAWN_SEARCH_UP / SPAWN_SEARCH_STEP).ceil() as usize;
+        for k in 1..=steps {
+            let probe = V3::new(at.x, at.y + k as f32 * SPAWN_SEARCH_STEP, at.z);
+            if let Some(y) = self.floor_under(probe, body)
+                && y > at.y
+            {
+                return V3::new(at.x, y, at.z);
+            }
+        }
+        at
+    }
+
     /// The highest floor under the capsule's footprint, as high as the feet
     /// could step onto it.
     fn floor_under(&self, feet: V3, body: &Body) -> Option<f32> {
@@ -1026,6 +1053,12 @@ pub const FIRST_PERSON: f32 = 0.7;
 
 /// Clearance under the feet still counted as standing on the floor.
 const LIP: f32 = 0.01;
+/// A spawn point with a floor this far below it, or less, stands as it is.
+const SPAWN_FLOOR_BELOW: f32 = 3.0;
+/// How far above a spawn point with no floor under it the nearest floor is
+/// looked for, and in what steps.
+const SPAWN_SEARCH_UP: f32 = 10.0;
+const SPAWN_SEARCH_STEP: f32 = 0.25;
 
 /// The fastest the capsule falls, so a long drop can't pass through a floor.
 const TERMINAL: f32 = 40.0;
@@ -1350,6 +1383,32 @@ mod tests {
         walk(&world, &mut m, V3::ZERO, 40);
         assert!(!m.grounded, "{m:?}");
         assert!(m.feet.y < -1.0, "slid off it: {m:?}");
+    }
+
+    #[test]
+    fn a_spawn_under_the_ground_stands_on_it_and_one_on_a_floor_stays() {
+        let body = Body::default();
+        let world = Collision::from_triangles(floor(0.0, 8.0));
+        // 4 m under the floor (as story_flashpoint_tython's arrival is under
+        // its terrain): up onto it.
+        let up = world.spawn_feet(&body, V3::new(1.0, -4.0, 1.0));
+        assert!((up.y - 0.0).abs() < 1e-4 && up.x == 1.0 && up.z == 1.0, "{up:?}");
+        // Already standing, or a little above the floor: unchanged.
+        for y in [0.0, 0.2, 2.5] {
+            let at = V3::new(1.0, y, 1.0);
+            assert_eq!(world.spawn_feet(&body, at), at);
+        }
+        // An upper floor 5 m over a floor that is under the feet is not
+        // taken: the point already has ground.
+        let mut two = floor(0.0, 8.0);
+        two.extend(floor(5.0, 8.0));
+        let world = Collision::from_triangles(two);
+        let at = V3::new(1.0, 0.1, 1.0);
+        assert_eq!(world.spawn_feet(&body, at), at);
+        // Nothing anywhere: left alone.
+        let empty = Collision::default();
+        let at = V3::new(0.0, -50.0, 0.0);
+        assert_eq!(empty.spawn_feet(&body, at), at);
     }
 
     #[test]
