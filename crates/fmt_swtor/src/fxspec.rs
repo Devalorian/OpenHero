@@ -605,6 +605,11 @@ pub struct FxEmitter {
     pub offset_scale_influence: f32,
     pub particle_scale_influence: f32,
     pub uniform_particle_scale: bool,
+    pub uniform_offset_scale: bool,
+    pub use_body_type_scale: bool,
+    pub use_group_scale: bool,
+    pub slow_z_sort: bool,
+    pub is_sortable: bool,
 }
 
 /// A point-light entry in `_fxLightList` inside an `_FxSpec` XML file.
@@ -641,6 +646,8 @@ pub struct FxLight {
     pub do_bump: bool,
     pub do_granny: bool,
     pub do_heightmaps: bool,
+    pub do_water: bool,
+    pub do_speed_tree: bool,
     pub reflect: bool,
     pub falloff_map: String,
     pub illum_map: String,
@@ -697,7 +704,11 @@ pub struct FxLightning {
     pub envelope_width_amt: f32,
     pub envelope_height_amt: f32,
     pub envelope_depth_amt: f32,
+    pub eval_uv_scroll_per_frame: bool,
+    pub eval_random_width_per_frame: bool,
+    pub eval_cpoint_rotate_per_frame: bool,
     pub light_name: String,
+    pub additional_light_size: [f32; 3],
     pub uv_scroll_rate: Option<Range>,
 }
 
@@ -735,6 +746,10 @@ pub struct FxModel {
     pub color: Option<Curve<[f32; 4]>>,
     pub ambient_color: Option<[f32; 4]>,
     pub offset_scale_influence: f32,
+    pub uniform_offset_scale: bool,
+    pub use_body_type_scale: bool,
+    pub use_group_scale: bool,
+    pub ignore_external_projectors: bool,
     pub cast_shadows: bool,
 }
 
@@ -812,6 +827,8 @@ pub struct FxProjector {
     pub project_on_characters: bool,
     pub project_on_caster: bool,
     pub project_on_target: bool,
+    pub project_on_speed_tree: bool,
+    pub project_on_water: bool,
     pub project_two_sided: bool,
     pub layer1: Option<FxProjectorLayer>,
 }
@@ -967,6 +984,8 @@ pub struct FxFollower {
     pub move_mode: [String; 3],
     pub limit_drift: [bool; 3],
     pub max_drift_distance: [f32; 3],
+    pub drift_min: [f32; 3],
+    pub drift_max: [f32; 3],
     pub rotation_mode: [String; 3],
     pub use_velocity_curve: [bool; 3],
     pub velocity_curve: [String; 3],
@@ -1117,6 +1136,21 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         uniform_particle_scale: m
                             .get("_fxUniformParticleScale")
                             .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        uniform_offset_scale: m
+                            .get("_fxUniformOffsetScale")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        use_body_type_scale: m
+                            .get("_fxUseBodyTypeScale")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        use_group_scale: m
+                            .get("_fxUseGroupScale")
+                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
+                        slow_z_sort: m
+                            .get("_fxSlowZSort")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        is_sortable: m
+                            .get("_fxIsSortable")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
                     });
                 }
             }
@@ -1155,6 +1189,8 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         do_bump: m.get("_fxDoBump").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         do_granny: m.get("_fxDoGranny").is_none_or(|s| s.eq_ignore_ascii_case("true")),
                         do_heightmaps: m.get("_fxDoHeightmaps").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        do_water: m.get("_fxDoWater").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        do_speed_tree: m.get("_fxDoSpeedTree").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         reflect: m.get("_fxReflect").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         falloff_map: str_field(&m, "_fxFalloff"),
                         illum_map: str_field(&m, "_fxIllumMap"),
@@ -1285,7 +1321,27 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                             .and_then(|s| parse_scalar_curve(s))
                             .map(|c| c.sample(0.5))
                             .unwrap_or(1.0),
+                        eval_uv_scroll_per_frame: m
+                            .get("_fxEvalUVScrollRatePerFrame")
+                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
+                        eval_random_width_per_frame: m
+                            .get("_fxEvalLightningRandomWidthPerFrame")
+                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
+                        eval_cpoint_rotate_per_frame: m
+                            .get("_fxEvalCPointRotatePerFrame")
+                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
                         light_name: str_field(&m, "_fxLightName"),
+                        additional_light_size: [
+                            m.get("_fxAdditionalLightWidth")
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            m.get("_fxAdditionalLightHeight")
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            m.get("_fxAdditionalLightLength")
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                        ],
                         uv_scroll_rate: m.get("_fxUVScrollRate").and_then(|s| parse_range(s)),
                     });
                 }
@@ -1328,6 +1384,18 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                             .get("_fxOffsetScaleInfluence")
                             .and_then(|s| s.parse::<f32>().ok())
                             .unwrap_or(1.0),
+                        uniform_offset_scale: m
+                            .get("_fxUniformOffsetScale")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        use_body_type_scale: m
+                            .get("_fxUseBodyTypeScale")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        use_group_scale: m
+                            .get("_fxUseGroupScale")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        ignore_external_projectors: m
+                            .get("_fxIgnoreExternalProjectors")
+                            .is_none_or(|s| s.eq_ignore_ascii_case("true")),
                         cast_shadows: m
                             .get("_fxDirectionalShadowCastingStyle")
                             .or_else(|| m.get("_fxOmniShadowCastingStyle"))
@@ -1457,6 +1525,12 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                             .is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         project_on_target: m
                             .get("_fxProjectOnTarget")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        project_on_speed_tree: m
+                            .get("_fxProjectOnSpeedTree")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        project_on_water: m
+                            .get("_fxProjectOnWater")
                             .is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         project_two_sided: m
                             .get("_fxProjectTwoSided")
@@ -1699,6 +1773,16 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                             m.get("X_Max_Drift_Distance").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
                             m.get("Y_Max_Drift_Distance").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
                             m.get("Z_Max_Drift_Distance").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        ],
+                        drift_min: [
+                            m.get("X_Drift_Min").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                            m.get("Y_Drift_Min").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                            m.get("Z_Drift_Min").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        ],
+                        drift_max: [
+                            m.get("X_Drift_Max").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                            m.get("Y_Drift_Max").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                            m.get("Z_Drift_Max").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
                         ],
                         rotation_mode: [
                             str_field(&m, "X_Rotation_Mode"),

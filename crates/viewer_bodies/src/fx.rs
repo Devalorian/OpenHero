@@ -729,6 +729,13 @@ pub struct FxBillboard {
     base_rot: Quat,
     lie_flat: bool,
     lock_rotation: bool,
+    link_to_camera: bool,
+    resize_each_update: bool,
+    scale_each_update: bool,
+    distance_scale_adj: f32,
+    scale_clamp_distance: f32,
+    alpha_test_ref: Option<Curve<f32>>,
+    alpha_threshold_range: f32,
     orientation: OrientationAxis,
     align_to_trajectory: bool,
     rot_2d: f32,
@@ -772,6 +779,7 @@ pub struct FxTimedMesh {
     base_scale: Vec3,
     velocity: Vec3,
     delta_rot_3d: Vec3,
+    delta_rot_local: bool,
     buoyancy: f32,
     drag: f32,
     animated_position: Option<Curve<[f32; 3]>>,
@@ -3242,6 +3250,7 @@ fn spawn_model_node(
                     base_scale: Vec3::from_array(m.scale),
                     velocity: piece_vel,
                     delta_rot_3d: Vec3::from_array(m.delta_rot_3d),
+                    delta_rot_local: m.delta_rot_local,
                     buoyancy: m.buoyancy,
                     drag: m.drag,
                     animated_position: None,
@@ -3296,6 +3305,7 @@ fn spawn_model_node(
                     base_scale: Vec3::ONE,
                     velocity: Vec3::ZERO,
                     delta_rot_3d: Vec3::ZERO,
+                    delta_rot_local: true,
                     buoyancy: 0.0,
                     drag: 0.0,
                     animated_position: None,
@@ -3619,7 +3629,8 @@ fn spawn_emitter_node(
             base_color_texture: Some(tex.clone()),
             emissive: LinearRgba::BLACK,
             uv_transform,
-            unlit: true,
+            unlit: e.additive || !e.use_lighting,
+            fog_enabled: e.fog_enabled,
             alpha_mode,
             depth_bias: mat_depth_bias,
             cull_mode: mat_cull,
@@ -3634,9 +3645,23 @@ fn spawn_emitter_node(
             i,
             count,
         );
-        let world_pos = pos + offset_vec + body_rot * spread;
+        let sub_step = if e.sub_frame_dist && count > 1 {
+            body_rot * (p_traj + shape_vel) * (i as f32 / count as f32) * 0.016
+        } else {
+            Vec3::ZERO
+        };
+        let world_pos = pos + offset_vec + body_rot * spread + sub_step;
+        let init_age = if e.run_up && count > 1 {
+            (i as f32 / count as f32) * p_life * 0.5
+        } else {
+            0.0
+        };
         let mut tf = Transform::from_translation(world_pos).with_scale(Vec3::new(w0, h0, 1.0));
-        if e.lie_flat {
+        if e.align_to_normal && spread.length_squared() > 1e-4 {
+            let n = (body_rot * spread).normalize_or_zero();
+            tf.look_to(-n, Vec3::Y);
+            tf.rotate_local_z(p_rot);
+        } else if e.lie_flat {
             tf.rotation = base_rot
                 * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
                 * Quat::from_rotation_z(p_rot);
@@ -3676,7 +3701,7 @@ fn spawn_emitter_node(
             Visibility::Visible,
             NotShadowCaster,
             FxBillboard {
-                age: 0.0,
+                age: init_age,
                 delay: 0.0,
                 lifespan: p_life,
                 velocity: body_rot * (p_traj + shape_vel),
@@ -3700,6 +3725,13 @@ fn spawn_emitter_node(
                 base_rot,
                 lie_flat: e.lie_flat,
                 lock_rotation: e.lock_rotation,
+                link_to_camera: e.link_to_camera,
+                resize_each_update: e.resize_each_update,
+                scale_each_update: e.scale_each_update,
+                distance_scale_adj: e.distance_scale_adj,
+                scale_clamp_distance: e.scale_clamp_distance,
+                alpha_test_ref: e.alpha_test_ref.clone(),
+                alpha_threshold_range: e.alpha_threshold_range,
                 orientation: e.orientation,
                 align_to_trajectory: e.align_to_trajectory,
                 rot_2d: p_rot,
@@ -3760,7 +3792,7 @@ fn spawn_emitter_node(
         } else {
             1.0
         };
-        let interval = e.emit_frequency.clamp(0.05, 1.0);
+        let interval = (e.emit_frequency * e.update_rate_mult).clamp(0.05, 1.5);
         let caster_entity = bodies
             .iter()
             .find(|(_, b, _, _)| b.0 == inst.caster)
@@ -4110,6 +4142,7 @@ fn spawn_projector_node(
                 base_scale,
                 velocity: Vec3::ZERO,
                 delta_rot_3d: Vec3::ZERO,
+                delta_rot_local: false,
                 buoyancy: 0.0,
                 drag: 0.0,
                 animated_position: p.animated_position.clone(),
@@ -4157,6 +4190,7 @@ fn spawn_projector_node(
                     base_scale,
                     velocity: Vec3::ZERO,
                     delta_rot_3d: Vec3::ZERO,
+                    delta_rot_local: true,
                     buoyancy: 0.0,
                     drag: 0.0,
                     animated_position: p.animated_position.clone(),
@@ -4226,6 +4260,7 @@ fn spawn_projector_node(
                     base_scale,
                     velocity: Vec3::ZERO,
                     delta_rot_3d: Vec3::ZERO,
+                    delta_rot_local: true,
                     buoyancy: 0.0,
                     drag: 0.0,
                     animated_position: l1
@@ -4654,6 +4689,18 @@ fn spawn_lightning_node(
         .light_name
         .as_deref()
         .and_then(|ln| inst.nodes.get(&ln.to_ascii_lowercase()).copied());
+    if let Some(light_ent) = linked_light
+        && zap.additional_light_range > 0.1
+    {
+        let extra = zap.additional_light_range;
+        commands.queue(move |world: &mut World| {
+            if let Ok(mut e) = world.get_entity_mut(light_ent)
+                && let Some(mut pl) = e.get_mut::<PointLight>()
+            {
+                pl.range = (pl.range + extra).clamp(1.5, 24.0);
+            }
+        });
+    }
     let beam_additive = !is_smoke && !zap.use_alpha_blend;
     let uv_offset = if zap.random_initial_uv {
         fx_hash_f32(seed, 37)
@@ -4932,6 +4979,13 @@ pub fn step_fx(
                         base_rot: Quat::IDENTITY,
                         lie_flat: false,
                         lock_rotation: false,
+                        link_to_camera: false,
+                        resize_each_update: true,
+                        scale_each_update: true,
+                        distance_scale_adj: 0.0,
+                        scale_clamp_distance: 0.0,
+                        alpha_test_ref: None,
+                        alpha_threshold_range: 0.1,
                         orientation: OrientationAxis::Xyz,
                         align_to_trajectory: false,
                         rot_2d: 0.0,
@@ -5029,7 +5083,12 @@ pub fn step_fx(
             .as_ref()
             .map(|m| Vec3::from_array(m.sample_at(elapsed, b.lifespan)) * 10.0 * dt)
             .unwrap_or(Vec3::ZERO);
-        if let Some(target) = b.follow
+        if b.link_to_camera
+            && let Some(cam) = cam_pos
+        {
+            tf.translation = cam + b.follow_offset;
+            b.pivot_applied = Vec3::ZERO;
+        } else if let Some(target) = b.follow
             && let Ok(xf) = places.get(target)
         {
             let step = b.velocity * dt + motion_delta;
@@ -5091,12 +5150,43 @@ pub fn step_fx(
                 }
             }
         }
-        let s = b.size.sample_at(elapsed, b.lifespan).max(0.01);
-        let sx = b.x_scale.sample_at(elapsed, b.lifespan).max(0.01) * b.emitter_scale[0];
-        let sy = b.y_scale.sample_at(elapsed, b.lifespan).max(0.01) * b.emitter_scale[1];
-        let w = (sx * s * 10.0).clamp(0.02, 16.0);
-        let h = (sy * s * 10.0).clamp(0.02, 16.0);
-        tf.scale = Vec3::new(w, h, 1.0);
+        if b.resize_each_update || b.scale_each_update {
+            let s = if b.resize_each_update {
+                b.size.sample_at(elapsed, b.lifespan).max(0.01)
+            } else {
+                b.size.sample(0.0).max(0.01)
+            };
+            let (sx, sy) = if b.scale_each_update {
+                (
+                    b.x_scale.sample_at(elapsed, b.lifespan).max(0.01) * b.emitter_scale[0],
+                    b.y_scale.sample_at(elapsed, b.lifespan).max(0.01) * b.emitter_scale[1],
+                )
+            } else {
+                (
+                    b.x_scale.sample(0.0).max(0.01) * b.emitter_scale[0],
+                    b.y_scale.sample(0.0).max(0.01) * b.emitter_scale[1],
+                )
+            };
+            let dist_mult = if b.distance_scale_adj > 0.01
+                && (b.distance_scale_adj - 1.0).abs() > 1e-3
+                && let Some(cam) = cam_pos
+            {
+                let d = (cam - tf.translation).length();
+                let d_clamped = if b.scale_clamp_distance > 0.01 {
+                    d.min(b.scale_clamp_distance)
+                } else {
+                    d
+                };
+                (1.0 + (d_clamped / 10.0) * (b.distance_scale_adj - 1.0) * 0.25).clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            let w = (sx * s * 10.0 * dist_mult).clamp(0.02, 16.0);
+            let h = (sy * s * 10.0 * dist_mult).clamp(0.02, 16.0);
+            tf.scale = Vec3::new(w, h, 1.0);
+        }
+        let w = tf.scale.x;
+        let h = tf.scale.y;
         if b.u_pivot.abs() > 1e-4 || b.v_pivot.abs() > 1e-4 {
             let shift = tf.rotation * Vec3::new(-b.u_pivot * 0.5 * w, -b.v_pivot * 0.5 * h, 0.0);
             tf.translation += shift;
@@ -5110,12 +5200,17 @@ pub fn step_fx(
             .as_ref()
             .map(|ac| ac.sample_at(elapsed, b.lifespan))
             .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-        let c = [
+        let mut c = [
             base_c[0] * at_c[0],
             base_c[1] * at_c[1],
             base_c[2] * at_c[2],
             base_c[3] * at_c[3],
         ];
+        if let Some(atr) = &b.alpha_test_ref {
+            let threshold = atr.sample_at(elapsed, b.lifespan).clamp(0.0, 1.0);
+            let range = b.alpha_threshold_range.max(0.01);
+            c[3] = ((c[3] - threshold) / range).clamp(0.0, 1.0);
+        }
         let update_bb_mat = |mat: &mut StandardMaterial| {
             let mut soft_fade = 1.0f32;
             if let Some(cam) = cam_pos {
@@ -5204,7 +5299,12 @@ pub fn step_fx(
         }
         if tm.delta_rot_3d.length_squared() > 1e-6 {
             let dr = tm.delta_rot_3d * dt;
-            tf.rotation *= Quat::from_euler(EulerRot::YXZ, dr.y, dr.x, dr.z);
+            let dq = Quat::from_euler(EulerRot::YXZ, dr.y, dr.x, dr.z);
+            if tm.delta_rot_local {
+                tf.rotation *= dq;
+            } else {
+                tf.rotation = dq * tf.rotation;
+            }
         }
         if let Some(anim_p) = &tm.animated_position {
             let pv = anim_p.sample_at(elapsed, tm.duration);
@@ -5475,7 +5575,8 @@ pub fn step_fx(
                 base_color_texture: Some(ce.texture.clone()),
                 emissive: LinearRgba::BLACK,
                 uv_transform,
-                unlit: true,
+                unlit: e.additive || !e.use_lighting,
+                fog_enabled: e.fog_enabled,
                 alpha_mode,
                 depth_bias: ce_depth_bias,
                 cull_mode: ce_cull,
@@ -5555,6 +5656,13 @@ pub fn step_fx(
                     base_rot,
                     lie_flat: e.lie_flat,
                     lock_rotation: e.lock_rotation,
+                    link_to_camera: e.link_to_camera,
+                    resize_each_update: e.resize_each_update,
+                    scale_each_update: e.scale_each_update,
+                    distance_scale_adj: e.distance_scale_adj,
+                    scale_clamp_distance: e.scale_clamp_distance,
+                    alpha_test_ref: e.alpha_test_ref.clone(),
+                    alpha_threshold_range: e.alpha_threshold_range,
                     orientation: e.orientation,
                     align_to_trajectory: e.align_to_trajectory,
                     rot_2d: p_rot,

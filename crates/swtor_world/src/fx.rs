@@ -352,6 +352,24 @@ pub struct ResolvedEmitter {
     pub initial_speed: f32,
     pub initial_speed_range: Range,
     pub lock_rotation: bool,
+    pub link_to_camera: bool,
+    pub align_to_normal: bool,
+    pub run_up: bool,
+    pub sub_frame_dist: bool,
+    pub min_particles_per_meter: f32,
+    pub children_inherit_momentum: bool,
+    pub resize_each_update: bool,
+    pub scale_each_update: bool,
+    pub distance_scale_adj: f32,
+    pub scale_clamp_distance: f32,
+    pub distance_rate_adj: f32,
+    pub update_rate_mult: f32,
+    pub use_lighting: bool,
+    pub fog_enabled: bool,
+    pub sort: bool,
+    pub blur_factor: f32,
+    pub alpha_test_ref: Option<Curve<f32>>,
+    pub alpha_threshold_range: f32,
     pub grid: [u32; 2],
     pub texture_number: u32,
     pub start_frame: f32,
@@ -524,6 +542,8 @@ pub struct ResolvedModel {
     pub initial_rot_3d: [Range; 3],
     /// Angular spin velocity in radians/sec for `GRANNY` `.prt` bursts.
     pub delta_rot_3d: [f32; 3],
+    /// Whether `.DeltaRotation3D` applies in local space (`.DeltaRotationUseLocalSpace`).
+    pub delta_rot_local: bool,
     /// Vertical buoyancy acceleration for `GRANNY` `.prt` bursts.
     pub buoyancy: f32,
     /// Linear drag for `GRANNY` `.prt` bursts.
@@ -668,6 +688,8 @@ pub struct ResolvedLightning {
     pub envelope_height_amt: f32,
     pub envelope_depth_amt: f32,
     pub light_name: Option<String>,
+    pub additional_light_range: f32,
+    pub eval_random_width_per_frame: bool,
     pub uv_scroll_rate: f32,
     pub bloom_boost: f32,
 }
@@ -1244,6 +1266,24 @@ pub fn resolve_projectile_fallback(
         initial_speed: 0.0,
         initial_speed_range: Range::fixed(0.0),
         lock_rotation: false,
+        link_to_camera: false,
+        align_to_normal: false,
+        run_up: false,
+        sub_frame_dist: false,
+        min_particles_per_meter: 0.0,
+        children_inherit_momentum: false,
+        resize_each_update: true,
+        scale_each_update: true,
+        distance_scale_adj: 0.0,
+        scale_clamp_distance: 0.0,
+        distance_rate_adj: 1.0,
+        update_rate_mult: 1.0,
+        use_lighting: false,
+        fog_enabled: true,
+        sort: true,
+        blur_factor: 0.0,
+        alpha_test_ref: None,
+        alpha_threshold_range: 0.1,
         grid: [1, 1],
         texture_number: 0,
         start_frame: 0.0,
@@ -1697,8 +1737,12 @@ fn parse_radius_vec(spec: &FxSpec) -> [f32; 3] {
             .and_then(fxspec::parse_range)
             .map(|nr| nr.midpoint().abs())
             .unwrap_or(0.0);
+        let dome = prop(spec, ".DomeAmount")
+            .and_then(fxspec::parse_range)
+            .map(|dr| dr.midpoint().max(0.0))
+            .unwrap_or(0.0);
         let z_rad = pz.max(nz).max(rad);
-        return [rad, h, z_rad];
+        return [rad, h + dome * rad, z_rad];
     }
     if let Some(v) = prop(spec, ".EllipsoidRadii").and_then(fxspec::parse_vec3) {
         return v;
@@ -2101,6 +2145,12 @@ where
                     .or_else(|| prop(&emitter_prt, ".DeltaRotation3D"))
                     .and_then(fxspec::parse_vec3)
                     .unwrap_or([0.0; 3]);
+                let g_delta_rot_local = prop(particle, ".DeltaRotationUseLocalSpace")
+                    .or_else(|| prop(&emitter_prt, ".DeltaRotationUseLocalSpace"))
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+                let g_cast_shadows = prop(particle, ".DirectionalShadowCastingStyle")
+                    .or_else(|| prop(particle, ".OmniShadowCastingStyle"))
+                    .is_some_and(|s| s.to_ascii_uppercase().contains("ALWAYS"));
                 // HeroEngine `.Buoyancy` neutral is 1.0 (0 = full gravity, >1 = rises).
                 let g_buoyancy = prop(particle, ".Buoyancy")
                     .and_then(fxspec::parse_range)
@@ -2146,7 +2196,7 @@ where
                         e.scale[2] * s3[2] * u_scale,
                     ],
                     facing,
-                    cast_shadows: false,
+                    cast_shadows: g_cast_shadows,
                     color: prop(particle, ".DiffuseColor").and_then(fxspec::parse_color_curve),
                     transformer,
                     arc,
@@ -2155,6 +2205,7 @@ where
                     emitter_radius: g_radius,
                     initial_rot_3d: g_initial_rot_3d,
                     delta_rot_3d: g_delta_rot_3d,
+                    delta_rot_local: g_delta_rot_local,
                     buoyancy: g_buoyancy,
                     drag: g_drag,
                 });
@@ -2396,10 +2447,15 @@ where
             .unwrap_or([1.0, 0.85, 0.5, 1.0]);
         let shape = parse_emitter_shape(prop(&emitter_prt, ".EmitterShape"));
         let raw_radius = parse_radius_vec(&emitter_prt);
+        let within_radius = prop(&emitter_prt, ".WithinRadius")
+            .or_else(|| prop(particle, ".WithinRadius"))
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().clamp(0.05, 4.0))
+            .unwrap_or(1.0);
         let emitter_radius = [
-            (raw_radius[0] * FX_TO_METRES).clamp(0.0, 12.0),
-            (raw_radius[1] * FX_TO_METRES).clamp(0.0, 12.0),
-            (raw_radius[2] * FX_TO_METRES).clamp(0.0, 12.0),
+            (raw_radius[0] * within_radius * FX_TO_METRES).clamp(0.0, 12.0),
+            (raw_radius[1] * within_radius * FX_TO_METRES).clamp(0.0, 12.0),
+            (raw_radius[2] * within_radius * FX_TO_METRES).clamp(0.0, 12.0),
         ];
         let shell_thickness = prop(&emitter_prt, ".ShellThickness")
             .and_then(fxspec::parse_range)
@@ -2408,6 +2464,65 @@ where
         let lock_rotation = prop(&emitter_prt, ".LockRotation")
             .or_else(|| prop(particle, ".LockRotation"))
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let link_to_camera = prop(&emitter_prt, ".LinkToCamera")
+            .or_else(|| prop(particle, ".LinkToCamera"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let align_to_normal = prop(&emitter_prt, ".AlignToNormal")
+            .or_else(|| prop(particle, ".AlignToNormal"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let run_up = prop(&emitter_prt, ".RunUp")
+            .or_else(|| prop(particle, ".RunUp"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let sub_frame_dist = prop(&emitter_prt, ".SubFrameParticleDistribution")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let min_particles_per_meter = prop(&emitter_prt, ".MinParticlesPerMeter")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let children_inherit_momentum = prop(&emitter_prt, ".ChildrenInheritMomentum")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let resize_each_update = prop(particle, ".ResizeEachUpdate")
+            .is_none_or(|s| !s.eq_ignore_ascii_case("false"));
+        let scale_each_update = prop(particle, ".ScaleEachUpdate")
+            .is_none_or(|s| !s.eq_ignore_ascii_case("false"));
+        let distance_scale_adj = prop(particle, ".DistanceScaleAdjustment")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let scale_clamp_distance = prop(particle, ".ScaleClampDistance")
+            .and_then(|s| s.parse::<f32>().ok())
+            .map(|v| (v * FX_TO_METRES).max(0.0))
+            .unwrap_or(0.0);
+        let distance_rate_adj = prop(&emitter_prt, ".DistanceRateAdjustment")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(1.0);
+        let update_rate_mult = match prop(&emitter_prt, ".UpdateRate")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "HIGH" => 0.8,
+            "LOWNORMAL" => 1.25,
+            "LOW" => 1.6,
+            _ => 1.0,
+        };
+        let use_lighting = prop(particle, ".UseLighting")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let ignore_fog = prop(particle, ".IgnoreFog")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let respect_fog = prop(particle, ".RespectFog")
+            .is_none_or(|s| !s.eq_ignore_ascii_case("false"));
+        let fog_enabled = !ignore_fog && respect_fog;
+        let sort = prop(particle, ".Sort")
+            .is_none_or(|s| !s.eq_ignore_ascii_case("false"));
+        let blur_factor = prop(particle, ".BlurFactor")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let alpha_test_ref = prop(particle, ".AlphaTestReference")
+            .and_then(fxspec::parse_scalar_curve);
+        let alpha_threshold_range = prop(particle, ".AlphaThresholdRange")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|&v| v > 1e-4)
+            .unwrap_or(0.1);
         let spray_angle = prop(&emitter_prt, ".SprayAngle")
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().clamp(5.0, 180.0))
@@ -2695,6 +2810,24 @@ where
             initial_speed,
             initial_speed_range,
             lock_rotation,
+            link_to_camera,
+            align_to_normal,
+            run_up,
+            sub_frame_dist,
+            min_particles_per_meter,
+            children_inherit_momentum,
+            resize_each_update,
+            scale_each_update,
+            distance_scale_adj,
+            scale_clamp_distance,
+            distance_rate_adj,
+            update_rate_mult,
+            use_lighting,
+            fog_enabled,
+            sort,
+            blur_factor,
+            alpha_test_ref,
+            alpha_threshold_range,
             grid: [cols, rows],
             texture_number,
             start_frame,
@@ -2844,6 +2977,7 @@ where
             emitter_radius: [0.0; 3],
             initial_rot_3d: [Range::fixed(0.0); 3],
             delta_rot_3d: [0.0; 3],
+            delta_rot_local: true,
             buoyancy: 0.0,
             drag: 0.0,
         });
@@ -3175,6 +3309,12 @@ where
                 let ln = zap.light_name.trim();
                 (!ln.is_empty() && !ln.eq_ignore_ascii_case("NONE")).then(|| ln.to_string())
             },
+            additional_light_range: zap
+                .additional_light_size
+                .into_iter()
+                .fold(0.0f32, f32::max)
+                * FX_TO_METRES,
+            eval_random_width_per_frame: zap.eval_random_width_per_frame,
             uv_scroll_rate: zap.uv_scroll_rate.map(|r| r.midpoint()).unwrap_or(0.0),
             bloom_boost: match zap.bloom_mode.trim().to_ascii_uppercase().as_str() {
                 "GLOWONLY" => 2.5,

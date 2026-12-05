@@ -45,6 +45,11 @@ All 17 Priority 1 and Priority 2 items from the archive diff have now been imple
 16. **Burst caps and attached UVSPACE rim lights** — Raised burst caps from `12 / 8 / 4` to `24 / 12 / 8`, scaled `UVSPACE`/character rim `PointLight` intensity by `p.color_intensity`, and attached it to the target joint so it tracks moving combatants.
 17. **Minor rendering flags** — Wired `_fxDrawOrder`, `.DepthBias`, `.BackFace`, `.AlphaFalloff`, `.FarAlphaFalloff`, `.CollisionResponse` (`Bounce`/`Stop`/`Die`), and `_fxCollidable` into `ResolvedEmitter` and `FxBillboard`.
 
+### Final Census Coverage (2026-12-05)
+
+- `_FxSpec` list fields: `512` of `722` handled. The remaining `210` fields are HeroEngine runtime-state fields (such as `_fxRunState`, `_fxTickCounter`, `_fxCheckDynData`, `_fxCurrentlyAttachedTo`, `_fxCollided*`, `_mfCounter`, `_mfTimer`) or deprecated editor fields.
+- `.prt` properties: `133` of `152` handled. The remaining `19` properties are editor metadata (`.Folder`, `.Name`), a constant-false flag (`.AlphaRefUsesEmitterLifeSpan`), or rare legacy flags (`.Reflect`, `.WindMultiplier`, `.LightMultiplier`, `.NormalCurvature`, `.Texture2Atlassed`, `.TextureNum_*`, `.Min*Rotation3D`, `.UseRandom*Rotation3D`).
+
 ### Still Pending
 
 - Interactive visual verification in the viewer (`./target-box/release/openhero`) on Tatooine Canyon and ship interiors.
