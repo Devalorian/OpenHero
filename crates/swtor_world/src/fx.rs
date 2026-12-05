@@ -200,6 +200,9 @@ pub struct ResolvedDummy {
     pub move_speed: [f32; 3],
     pub move_mode_none: [bool; 3],
     pub max_drift_distance: [f32; 3],
+    pub rotation_mode_none: bool,
+    pub velocity_curve: Option<TransformCurve>,
+    pub velocity_curve_radius: f32,
     pub rotation_speed: f32,
     pub offset: [f32; 3],
     pub rotation: [f32; 3],
@@ -507,6 +510,7 @@ pub struct ResolvedModel {
     pub local_rotation: [f32; 3],
     pub scale: [f32; 3],
     pub facing: bool,
+    pub cast_shadows: bool,
     pub color: Option<Curve<[f32; 4]>>,
     pub transformer: Option<ResolvedTransformer>,
     pub arc: Option<ResolvedArc>,
@@ -640,20 +644,30 @@ pub struct ResolvedLightning {
     pub width: f32,
     pub width_shape: Option<Curve<f32>>,
     pub color: Curve<[f32; 4]>,
+    pub color_ramp_start: f32,
+    pub color_range: f32,
     pub dynamic_color: Option<Curve<[f32; 4]>>,
+    pub reset_dynamic_color_on_regen: bool,
     pub use_alpha_blend: bool,
     pub tile_dist: f32,
     pub envelope_min_radius: f32,
     pub envelope_max_radius: f32,
     pub envelope_shape: Option<Curve<f32>>,
+    pub tessellation_dist: f32,
     pub cpoint_spacing: f32,
     pub cpoint_recreate_time: f32,
     pub cpoint_rise_per_sec: f32,
     pub cpoint_rotate_deg_per_sec: f32,
+    pub cpoint_travel_dist_per_sec: f32,
+    pub cpoint_simulation_influence: Option<Curve<f32>>,
     pub random_width_percent: f32,
     pub random_initial_uv: bool,
+    pub animate_texture: bool,
+    pub texture_anim_timer: f32,
     pub envelope_width_amt: f32,
     pub envelope_height_amt: f32,
+    pub envelope_depth_amt: f32,
+    pub light_name: Option<String>,
     pub uv_scroll_rate: f32,
     pub bloom_boost: f32,
 }
@@ -1116,6 +1130,9 @@ pub fn resolve_projectile_fallback(
         move_speed: [0.0; 3],
         move_mode_none: [false; 3],
         max_drift_distance: [0.0; 3],
+        rotation_mode_none: false,
+        velocity_curve: None,
+        velocity_curve_radius: 0.0,
         rotation_speed: 0.0,
         offset: [0.0; 3],
         rotation: [0.0; 3],
@@ -1956,6 +1973,9 @@ where
                     move_speed: [0.0; 3],
                     move_mode_none: [false; 3],
                     max_drift_distance: [0.0; 3],
+                    rotation_mode_none: false,
+                    velocity_curve: None,
+                    velocity_curve_radius: 0.0,
                     rotation_speed: 0.0,
                     offset: raw_local_pos,
                     rotation: raw_local_rot,
@@ -2126,6 +2146,7 @@ where
                         e.scale[2] * s3[2] * u_scale,
                     ],
                     facing,
+                    cast_shadows: false,
                     color: prop(particle, ".DiffuseColor").and_then(fxspec::parse_color_curve),
                     transformer,
                     arc,
@@ -2586,6 +2607,21 @@ where
         let transformer =
             find_transformer(&e.name, &e.attach_to, &anchors, &transformers_by_asset);
 
+        let eff_scale = if e.uniform_particle_scale {
+            let avg = (e.scale[0] + e.scale[1] + e.scale[2]) / 3.0;
+            let inf = e.particle_scale_influence.clamp(0.0, 4.0);
+            let s = 1.0 + (avg - 1.0) * inf;
+            [s, s, s]
+        } else if (e.particle_scale_influence - 1.0).abs() > 1e-3 {
+            let inf = e.particle_scale_influence.clamp(0.0, 4.0);
+            [
+                1.0 + (e.scale[0] - 1.0) * inf,
+                1.0 + (e.scale[1] - 1.0) * inf,
+                1.0 + (e.scale[2] - 1.0) * inf,
+            ]
+        } else {
+            e.scale
+        };
         out.emitters.push(ResolvedEmitter {
             name: e.name.clone(),
             owner_name: e.owner_name.clone(),
@@ -2608,7 +2644,7 @@ where
             local_offset: raw_local_pos,
             rotation: chained_rot,
             local_rotation: raw_local_rot,
-            scale: e.scale,
+            scale: eff_scale,
             facing,
             link_children,
             count,
@@ -2799,6 +2835,7 @@ where
             local_rotation: raw_local_rot,
             scale: m.scale,
             facing: m.facing,
+            cast_shadows: m.cast_shadows,
             color: m.color.clone(),
             transformer,
             arc,
@@ -2844,11 +2881,20 @@ where
             .color
             .clone()
             .unwrap_or_else(|| Curve::constant([1.0, 1.0, 1.0, 1.0]));
-        let color_intensity = p
+        let fresnel_boost = p
+            .fresnel_edge
+            .as_ref()
+            .map(|c| c.sample(0.5))
+            .zip(p.fresnel_facing.as_ref().map(|c| c.sample(0.5)))
+            .map(|(e, f)| ((e.abs() + f.abs()) * 0.5).clamp(0.25, 3.0))
+            .unwrap_or(1.0);
+        let color_intensity = (p
             .color_intensity
             .as_ref()
             .map(|c| c.sample(0.5).clamp(0.1, 8.0))
-            .unwrap_or(1.0);
+            .unwrap_or(1.0)
+            * fresnel_boost)
+            .clamp(0.1, 8.0);
         let transformer =
             find_transformer(&p.name, &p.attach_to, &anchors, &transformers_by_asset);
         out.projectors.push(ResolvedProjector {
@@ -3074,7 +3120,19 @@ where
             width: (zap.min_width + zap.max_width) * 0.5,
             width_shape: zap.width_shape.clone(),
             color,
+            color_ramp_start: zap
+                .color_ramp_start
+                .as_ref()
+                .map(|c| c.sample(0.5))
+                .unwrap_or(0.0),
+            color_range: zap
+                .color_range
+                .as_ref()
+                .map(|c| c.sample(0.5))
+                .filter(|&v| v.abs() > 1e-4)
+                .unwrap_or(1.0),
             dynamic_color: zap.dynamic_color.clone(),
+            reset_dynamic_color_on_regen: zap.reset_dynamic_color_on_regen,
             use_alpha_blend: zap.use_alpha_blend,
             tile_dist: if zap.tile_texture {
                 zap.texture_tile_dist
@@ -3084,6 +3142,7 @@ where
             envelope_min_radius: zap.envelope_min_radius * FX_TO_METRES,
             envelope_max_radius: zap.envelope_max_radius * FX_TO_METRES,
             envelope_shape: zap.envelope_shape.clone(),
+            tessellation_dist: (zap.tessellation_dist * FX_TO_METRES).clamp(0.15, 5.0),
             cpoint_spacing: (zap.cpoint_spacing * FX_TO_METRES).clamp(0.25, 10.0),
             cpoint_recreate_time: zap
                 .cpoint_recreate_time
@@ -3096,13 +3155,26 @@ where
                 .cpoint_rotate_deg_per_sec
                 .map(|r| r.midpoint())
                 .unwrap_or(0.0),
+            cpoint_travel_dist_per_sec: zap.cpoint_travel_dist_per_sec * FX_TO_METRES,
+            cpoint_simulation_influence: zap.cpoint_simulation_influence.clone(),
             random_width_percent: zap
                 .random_width_percent
                 .map(|r| r.midpoint().clamp(0.0, 1.0))
                 .unwrap_or(0.0),
             random_initial_uv: zap.random_initial_uv,
+            animate_texture: zap.animate_texture,
+            texture_anim_timer: zap
+                .texture_anim_timer
+                .map(|r| r.midpoint())
+                .filter(|&v| v > 0.01)
+                .unwrap_or(0.1),
             envelope_width_amt: zap.envelope_width_amt.clamp(0.0, 4.0),
             envelope_height_amt: zap.envelope_height_amt.clamp(0.0, 4.0),
+            envelope_depth_amt: zap.envelope_depth_amt.clamp(0.0, 4.0),
+            light_name: {
+                let ln = zap.light_name.trim();
+                (!ln.is_empty() && !ln.eq_ignore_ascii_case("NONE")).then(|| ln.to_string())
+            },
             uv_scroll_rate: zap.uv_scroll_rate.map(|r| r.midpoint()).unwrap_or(0.0),
             bloom_boost: match zap.bloom_mode.trim().to_ascii_uppercase().as_str() {
                 "GLOWONLY" => 2.5,
@@ -3184,6 +3256,17 @@ where
                 if f.limit_drift[1] { f.max_drift_distance[1] * FX_TO_METRES } else { 0.0 },
                 if f.limit_drift[2] { f.max_drift_distance[2] * FX_TO_METRES } else { 0.0 },
             ],
+            rotation_mode_none: f
+                .rotation_mode
+                .iter()
+                .all(|m| m.eq_ignore_ascii_case("NONE")),
+            velocity_curve: f
+                .use_velocity_curve
+                .iter()
+                .enumerate()
+                .find(|&(_, &used)| used)
+                .map(|(idx, _)| parse_transform_curve(&f.velocity_curve[idx])),
+            velocity_curve_radius: (f.velocity_curve_radius * FX_TO_METRES).max(0.0),
             rotation_speed: f.rotation_speed,
             offset: chained_offset,
             rotation: chained_rot,

@@ -603,6 +603,8 @@ pub struct FxEmitter {
     pub collidable: bool,
     pub tolerance: f32,
     pub offset_scale_influence: f32,
+    pub particle_scale_influence: f32,
+    pub uniform_particle_scale: bool,
 }
 
 /// A point-light entry in `_fxLightList` inside an `_FxSpec` XML file.
@@ -632,6 +634,17 @@ pub struct FxLight {
     pub fade_out: Option<Curve<f32>>,
     pub how_to_start: String,
     pub how_to_stop: String,
+    pub do_caster: bool,
+    pub do_target: bool,
+    pub do_characters: bool,
+    pub do_specular: bool,
+    pub do_bump: bool,
+    pub do_granny: bool,
+    pub do_heightmaps: bool,
+    pub reflect: bool,
+    pub falloff_map: String,
+    pub illum_map: String,
+    pub ramp_map: String,
 }
 
 /// A lightning/arc entry in `_fxLightningList` inside an `_FxSpec` XML file.
@@ -654,7 +667,10 @@ pub struct FxLightning {
     pub min_width: f32,
     pub max_width: f32,
     pub color: Option<Curve<[f32; 4]>>,
+    pub color_ramp_start: Option<Curve<f32>>,
+    pub color_range: Option<Curve<f32>>,
     pub dynamic_color: Option<Curve<[f32; 4]>>,
+    pub reset_dynamic_color_on_regen: bool,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub use_texture_hueing: bool,
     pub use_alpha_blend: bool,
@@ -665,14 +681,23 @@ pub struct FxLightning {
     pub envelope_min_radius: f32,
     pub envelope_max_radius: f32,
     pub envelope_shape: Option<Curve<f32>>,
+    pub envelope_length: f32,
+    pub tessellation_dist: f32,
     pub cpoint_spacing: f32,
     pub cpoint_recreate_time: Option<Range>,
     pub cpoint_rise_per_sec: f32,
     pub cpoint_rotate_deg_per_sec: Option<Range>,
+    pub cpoint_travel_dist_per_sec: f32,
+    pub cpoint_simulation_influence: Option<Curve<f32>>,
+    pub cpoint_tension: f32,
     pub random_width_percent: Option<Range>,
     pub random_initial_uv: bool,
+    pub animate_texture: bool,
+    pub texture_anim_timer: Option<Range>,
     pub envelope_width_amt: f32,
     pub envelope_height_amt: f32,
+    pub envelope_depth_amt: f32,
+    pub light_name: String,
     pub uv_scroll_rate: Option<Range>,
 }
 
@@ -710,6 +735,7 @@ pub struct FxModel {
     pub color: Option<Curve<[f32; 4]>>,
     pub ambient_color: Option<[f32; 4]>,
     pub offset_scale_influence: f32,
+    pub cast_shadows: bool,
 }
 
 /// Second decal layer (`_layer1`) on a projector in `_fxProjectorList`.
@@ -724,6 +750,11 @@ pub struct FxProjectorLayer {
     pub color_intensity: Option<Curve<f32>>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub use_hueing: bool,
+    pub use_external_hue: bool,
+    pub fresnel_edge: Option<Curve<f32>>,
+    pub fresnel_facing: Option<Curve<f32>>,
+    pub falloff_angle_start: f32,
+    pub falloff_angle_stop: f32,
     pub additive: bool,
     pub u_scroll_rate: f32,
     pub v_scroll_rate: f32,
@@ -764,6 +795,11 @@ pub struct FxProjector {
     pub color_intensity: Option<Curve<f32>>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub use_hueing: bool,
+    pub use_external_hue: bool,
+    pub fresnel_edge: Option<Curve<f32>>,
+    pub fresnel_facing: Option<Curve<f32>>,
+    pub falloff_angle_start: f32,
+    pub falloff_angle_stop: f32,
     pub additive: bool,
     pub projection_shape: String,
     pub u_scroll_rate: f32,
@@ -905,6 +941,13 @@ pub struct FxSound {
     pub stop_delay: f32,
     pub volume: f32,
     pub is_3d: bool,
+    pub sound_size: String,
+    pub listener: String,
+    pub fade_in_length: f32,
+    pub fade_out_length: f32,
+    pub min_distance: f32,
+    pub max_distance: f32,
+    pub cutoff_distance: f32,
 }
 
 /// A homing/lazy follower entry in `_fxFollowerList` inside an `_FxSpec`.
@@ -924,6 +967,10 @@ pub struct FxFollower {
     pub move_mode: [String; 3],
     pub limit_drift: [bool; 3],
     pub max_drift_distance: [f32; 3],
+    pub rotation_mode: [String; 3],
+    pub use_velocity_curve: [bool; 3],
+    pub velocity_curve: [String; 3],
+    pub velocity_curve_radius: f32,
     pub rotation_speed: f32,
     pub when_to_start: String,
     pub start_fx_name: String,
@@ -950,6 +997,7 @@ pub struct FxSpecXml {
     pub master_control_script: String,
     pub master_multi_target_chained: bool,
     pub master_clone_start_delay: f32,
+    pub master_clone_start_method: String,
     pub emitters: Vec<FxEmitter>,
     pub lights: Vec<FxLight>,
     pub lightning: Vec<FxLightning>,
@@ -1062,6 +1110,13 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                             .get("_fxOffsetScaleInfluence")
                             .and_then(|s| s.parse::<f32>().ok())
                             .unwrap_or(1.0),
+                        particle_scale_influence: m
+                            .get("_fxParticleScaleInfluence")
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(1.0),
+                        uniform_particle_scale: m
+                            .get("_fxUniformParticleScale")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
                     });
                 }
             }
@@ -1093,6 +1148,17 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         fade_out: m.get("_fxFadeOut").and_then(|s| parse_scalar_curve(s)),
                         how_to_start: str_field(&m, "_fxHowToStart"),
                         how_to_stop: str_field(&m, "_fxHowToStop"),
+                        do_caster: m.get("_fxDoCaster").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        do_target: m.get("_fxDoTarget").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        do_characters: m.get("_fxDoCharacters").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        do_specular: m.get("_fxDoSpecular").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        do_bump: m.get("_fxDoBump").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        do_granny: m.get("_fxDoGranny").is_none_or(|s| s.eq_ignore_ascii_case("true")),
+                        do_heightmaps: m.get("_fxDoHeightmaps").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        reflect: m.get("_fxReflect").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        falloff_map: str_field(&m, "_fxFalloff"),
+                        illum_map: str_field(&m, "_fxIllumMap"),
+                        ramp_map: str_field(&m, "_fxRampMap"),
                     });
                 }
             }
@@ -1117,7 +1183,16 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         min_width: m.get("_fxLightningMinWidth").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.1),
                         max_width: m.get("_fxLightningMaxWidth").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.2),
                         color: m.get("_fxLightningLengthColor").and_then(|s| parse_color_curve(s)),
+                        color_ramp_start: m
+                            .get("_fxLightningLengthColorRampStart")
+                            .and_then(|s| parse_scalar_curve(s)),
+                        color_range: m
+                            .get("_fxLightningLengthColorRange")
+                            .and_then(|s| parse_scalar_curve(s)),
                         dynamic_color: m.get("_fxLightningDynamicColor").and_then(|s| parse_color_curve(s)),
+                        reset_dynamic_color_on_regen: m
+                            .get("_fxResetDynamicColorAtCPointRegenerate")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         hue_ramp: m.get("_fxTextureHueRamp").and_then(|s| parse_color_curve(s)),
                         use_texture_hueing: m
                             .get("_fxUseTextureHueing")
@@ -1146,6 +1221,15 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         envelope_shape: m
                             .get("_fxEnvelopeShape")
                             .and_then(|s| parse_scalar_curve(s)),
+                        envelope_length: m
+                            .get("_fxEnvelopeLength")
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(1.0),
+                        tessellation_dist: m
+                            .get("_fxTessellationDist")
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .filter(|&v| v > 0.0)
+                            .unwrap_or(0.1),
                         cpoint_spacing: m
                             .get("_fxCPointSpacing")
                             .and_then(|s| s.parse::<f32>().ok())
@@ -1162,12 +1246,30 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         cpoint_rotate_deg_per_sec: m
                             .get("_fxCPointRotateDegPerSec")
                             .and_then(|s| parse_range(s)),
+                        cpoint_travel_dist_per_sec: m
+                            .get("_fxCPointTravelDistPerSec")
+                            .and_then(|s| parse_range(s))
+                            .map(|r| r.midpoint())
+                            .unwrap_or(0.0),
+                        cpoint_simulation_influence: m
+                            .get("_fxCPointSimulationInfluence")
+                            .and_then(|s| parse_scalar_curve(s)),
+                        cpoint_tension: m
+                            .get("_fxCPointTension")
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(1.0),
                         random_width_percent: m
                             .get("_fxLightningRandomWidthPercent")
                             .and_then(|s| parse_range(s)),
                         random_initial_uv: m
                             .get("_fxRandomInitialUV")
                             .is_none_or(|s| s.eq_ignore_ascii_case("true")),
+                        animate_texture: m
+                            .get("_fxAnimateTexture")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        texture_anim_timer: m
+                            .get("_fxTextureAnimationTimer")
+                            .and_then(|s| parse_range(s)),
                         envelope_width_amt: m
                             .get("_fxEnvelopeWidthAmt")
                             .and_then(|s| parse_scalar_curve(s))
@@ -1178,6 +1280,12 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                             .and_then(|s| parse_scalar_curve(s))
                             .map(|c| c.sample(0.5))
                             .unwrap_or(1.0),
+                        envelope_depth_amt: m
+                            .get("_fxEnvelopeDepthAmt")
+                            .and_then(|s| parse_scalar_curve(s))
+                            .map(|c| c.sample(0.5))
+                            .unwrap_or(1.0),
+                        light_name: str_field(&m, "_fxLightName"),
                         uv_scroll_rate: m.get("_fxUVScrollRate").and_then(|s| parse_range(s)),
                     });
                 }
@@ -1220,6 +1328,10 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                             .get("_fxOffsetScaleInfluence")
                             .and_then(|s| s.parse::<f32>().ok())
                             .unwrap_or(1.0),
+                        cast_shadows: m
+                            .get("_fxDirectionalShadowCastingStyle")
+                            .or_else(|| m.get("_fxOmniShadowCastingStyle"))
+                            .is_some_and(|s| s.to_ascii_uppercase().contains("ALWAYS")),
                     });
                 }
             }
@@ -1245,6 +1357,7 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                     .get("_fxCloneStartDelay")
                     .and_then(|s| parse_duration(s))
                     .unwrap_or(0.0);
+                out.master_clone_start_method = str_field(&m, "_fxCloneStartMethod");
             }
             "_fxProjectorList" => {
                 for e in &field.children {
@@ -1295,12 +1408,28 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         color_intensity: m
                             .get("_fxProjectionColorIntensity")
                             .and_then(|s| parse_scalar_curve(s)),
-                        hue_ramp: if use_hueing {
+                        hue_ramp: if use_hueing
+                            || m.get("_fxUseExternalHue")
+                                .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+                        {
                             m.get("_fxProjectorHueRamp").and_then(|s| parse_color_curve(s))
                         } else {
                             None
                         },
                         use_hueing,
+                        use_external_hue: m
+                            .get("_fxUseExternalHue")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        fresnel_edge: m.get("_fxFresnelEdge").and_then(|s| parse_scalar_curve(s)),
+                        fresnel_facing: m.get("_fxFresnelFacing").and_then(|s| parse_scalar_curve(s)),
+                        falloff_angle_start: m
+                            .get("_fxFalloffAngleStart")
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(90.0),
+                        falloff_angle_stop: m
+                            .get("_fxFalloffAngleStop")
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(90.0),
                         additive: m
                             .get("_fxProjectionType")
                             .is_some_and(|s| s.eq_ignore_ascii_case("ADDITIVE"))
@@ -1366,13 +1495,33 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                                     color_intensity: m
                                         .get("_fxProjectionColorIntensity_layer1")
                                         .and_then(|s| parse_scalar_curve(s)),
-                                    hue_ramp: if use_hue1 {
+                                    hue_ramp: if use_hue1
+                                        || m.get("_fxUseExternalHue_layer1")
+                                            .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+                                    {
                                         m.get("_fxProjectorHueRamp_layer1")
                                             .and_then(|s| parse_color_curve(s))
                                     } else {
                                         None
                                     },
                                     use_hueing: use_hue1,
+                                    use_external_hue: m
+                                        .get("_fxUseExternalHue_layer1")
+                                        .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                                    fresnel_edge: m
+                                        .get("_fxFresnelEdge_layer1")
+                                        .and_then(|s| parse_scalar_curve(s)),
+                                    fresnel_facing: m
+                                        .get("_fxFresnelFacing_layer1")
+                                        .and_then(|s| parse_scalar_curve(s)),
+                                    falloff_angle_start: m
+                                        .get("_fxFalloffAngleStart_layer1")
+                                        .and_then(|s| s.parse::<f32>().ok())
+                                        .unwrap_or(20.0),
+                                    falloff_angle_stop: m
+                                        .get("_fxFalloffAngleStop_layer1")
+                                        .and_then(|s| s.parse::<f32>().ok())
+                                        .unwrap_or(60.0),
                                     additive: additive1,
                                     u_scroll_rate: m
                                         .get("_fxUScrollRate_layer1")
@@ -1551,6 +1700,27 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                             m.get("Y_Max_Drift_Distance").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
                             m.get("Z_Max_Drift_Distance").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
                         ],
+                        rotation_mode: [
+                            str_field(&m, "X_Rotation_Mode"),
+                            str_field(&m, "Y_Rotation_Mode"),
+                            str_field(&m, "Z_Rotation_Mode"),
+                        ],
+                        use_velocity_curve: [
+                            m.get("X_Use_Velocity_Curve").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                            m.get("Y_Use_Velocity_Curve").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                            m.get("Z_Use_Velocity_Curve").is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        ],
+                        velocity_curve: [
+                            str_field(&m, "X_Velocity_Curve"),
+                            str_field(&m, "Y_Velocity_Curve"),
+                            str_field(&m, "Z_Velocity_Curve"),
+                        ],
+                        velocity_curve_radius: m
+                            .get("Y_Velocity_Curve_Radius")
+                            .or_else(|| m.get("X_Velocity_Curve_Radius"))
+                            .or_else(|| m.get("Z_Velocity_Curve_Radius"))
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(0.0),
                         rotation_speed: m.get("Rotation_Speed").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
                         when_to_start: str_field(&m, "_fxWhenToStart"),
                         start_fx_name: str_field(&m, "_fxStartFxName"),
@@ -1630,6 +1800,13 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         volume: m.get("_fxVolume").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
                         is_3d: m.get("_fxIs3D").is_none_or(|s| s.eq_ignore_ascii_case("true")),
+                        sound_size: str_field(&m, "_fxSoundSize"),
+                        listener: str_field(&m, "_fxListener"),
+                        fade_in_length: m.get("_fxFadeInLength").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        fade_out_length: m.get("_fxFadeOutLength").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        min_distance: m.get("_fxMinDistance").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
+                        max_distance: m.get("_fxMaxDistance").and_then(|s| s.parse::<f32>().ok()).unwrap_or(5.0),
+                        cutoff_distance: m.get("_fxCutoffDistance").and_then(|s| s.parse::<f32>().ok()).unwrap_or(6.0),
                     });
                 }
             }
