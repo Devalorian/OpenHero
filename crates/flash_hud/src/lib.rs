@@ -793,6 +793,23 @@ impl Bridge {
                     .map_or(0.0, |t| t.duration),
             ),
             "getsGCDTimeRemaining" => Value::Number(self.game.gcd().map_or(0.0, |t| t.remaining())),
+            // Buff and debuff trays (`as.GetsEffect`).
+            "getsEffectIcon" => number(0)
+                .and_then(|id| self.game.effect(id as u32))
+                .map_or(Value::String(String::new()), |e| Value::String(e.icon)),
+            "getsEffectName" => number(0)
+                .and_then(|id| self.game.effect(id as u32))
+                .map_or(Value::String(String::new()), |e| Value::String(e.name)),
+            "getsEffectDescription" => number(0)
+                .and_then(|id| self.game.effect(id as u32))
+                .map_or(Value::String(String::new()), |e| {
+                    Value::String(e.description)
+                }),
+            "getsEffectTimeRemaining" => Value::Number(
+                number(0)
+                    .and_then(|id| self.game.effect(id as u32))
+                    .map_or(0.0, |e| e.timer.remaining()),
+            ),
             "cmdLocalizedString" => match (args.first(), number(1)) {
                 (Some(Value::String(table)), Some(id)) => self
                     .game
@@ -882,19 +899,19 @@ impl Bridge {
             }
             "getsPlayerDamageStat" => Value::List(vec![
                 Value::String("DAMAGE".into()),
-                Value::String(String::new()),
+                Value::String(self.game.char_sheet().damage_stat),
             ]),
             "getsPlayerSurvivabilityStat" => Value::List(vec![
                 Value::String("SURVIVABILITY".into()),
-                Value::String(String::new()),
+                Value::String(self.game.char_sheet().survivability_stat),
             ]),
             "getsPlayerSupportStat" => Value::List(vec![
                 Value::String("SUPPORT".into()),
-                Value::String(String::new()),
+                Value::String(self.game.char_sheet().support_stat),
             ]),
             "getsPlayerItemRankStat" => Value::List(vec![
                 Value::String("ITEM RATING".into()),
-                Value::String(String::new()),
+                Value::String(self.game.char_sheet().item_rating_stat),
             ]),
             "getsCanMakeOutfitModifications" => Value::Bool(true),
             "getsIsCompanionActive" => Value::Bool(false),
@@ -930,8 +947,38 @@ impl Bridge {
                 Value::List(out)
             }
             "getsPlayerEquipmentSlots" => Value::List(Vec::new()),
-            "GetPlayerCanUseHideHelmet" => Value::Bool(true),
-            "getsVanityHideHelmetPaidPermission" => Value::Bool(true),
+            "getsVanityHiddenHelmet" | "getsCompanionVanityHiddenHelmet" => Value::Bool(false),
+            "getsVanityHideHelmetPaidPermission" | "getsColorMatchPaidPermission" => {
+                Value::Bool(true)
+            }
+            "getsHasArmorProficiency" => Value::Bool(true),
+            "getsHexColorFromInt" => match number(0) {
+                Some(n) => Value::String(format!("{:06X}", (n as u32) & 0x00FF_FFFF)),
+                None => Value::String("FFFFFF".into()),
+            },
+            "getsGuiCurrency" => Value::List(Vec::new()),
+            "getsCreditEscrowAmount" => Value::Number(0.0),
+            "getsAllCraftingStashItems"
+            | "getsAuctionSubcategories"
+            | "getsBaseLegacyInventoryOverflowData" => Value::List(Vec::new()),
+            "getsHasPerk" | "getsHasLegacyUnlock" | "getsIsLegacyPerk" | "getsIsLegacyUnlock" => {
+                Value::Bool(false)
+            }
+            "getsAbilityRechargeTimeRemaining" => Value::Number(0.0),
+            "getsQuickTravelMapNoteData" | "getsPlanetaryEventData" => Value::List(Vec::new()),
+            "getsRequestMapBounds" => Value::List(vec![
+                Value::Number(-25.0),
+                Value::Number(0.0),
+                Value::Number(-25.0),
+                Value::Number(25.0),
+                Value::Number(0.0),
+                Value::Number(25.0),
+            ]),
+            "getsInstanceAvailability" => Value::Number(1.0),
+            "getsInstanceFriends" | "getsInstanceGuildMembers" => Value::Number(0.0),
+            "getsInstanceIsPvp" => Value::Bool(false),
+            "getsGroupMode" => Value::Number(0.0),
+            "getsCanReset" => Value::Bool(true),
             "getsMailCount" => Value::List(vec![
                 Value::Number(0.0),
                 Value::Number(0.0),
@@ -1336,9 +1383,10 @@ impl FlashHud {
         };
         if self.stage == Stage::Ready {
             if let Ok(mut player) = self.player.lock() {
-                player.mutate_with_update_context(
-                    ruffle_core::external::reveal_loaded_panel_windows,
-                );
+                player.mutate_with_update_context(|context| {
+                    ruffle_core::external::reveal_loaded_panel_windows(context);
+                    ruffle_core::external::fix_stretched_edit_texts(context);
+                });
             }
             let pending_opts: Vec<_> = self
                 .bridge
@@ -1437,19 +1485,19 @@ impl FlashHud {
         }
 
         if prev.subtitle_color != next.subtitle_color || !prev.active {
-            self.invoke(
+            self.invoke_function(
                 "onConversationSubtitleColorChange",
                 vec![Value::String(next.subtitle_color.clone())],
             );
         }
         if prev.subtitle_bg_color != next.subtitle_bg_color || !prev.active {
-            self.invoke(
+            self.invoke_function(
                 "onConversationSubtitleBackgroundColorChange",
                 vec![Value::String(next.subtitle_bg_color.clone())],
             );
         }
         if (prev.subtitle_bg_alpha - next.subtitle_bg_alpha).abs() > 0.001 || !prev.active {
-            self.invoke(
+            self.invoke_function(
                 "onConversationAlphaBackgroundChange",
                 vec![Value::Number(next.subtitle_bg_alpha)],
             );
@@ -2015,6 +2063,7 @@ fn register_font_library(player: &mut Player, swf_bytes: &[u8]) -> Result<usize,
             DefaultFont::Sans,
             vec!["SWTOREuro".to_string(), "Noto Sans".to_string()],
         );
+        player.set_default_font(DefaultFont::Serif, vec!["SWTOREuro".to_string()]);
     }
     Ok(count)
 }

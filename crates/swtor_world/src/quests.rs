@@ -34,6 +34,7 @@ pub struct MissionStep {
     pub branch: i64,
     pub number: i64,
     pub tasks: Vec<MissionTask>,
+    pub journal_text: Option<String>,
 }
 
 /// One mission, as the journal and a report see it.
@@ -370,10 +371,18 @@ impl Missions {
                     }
                 })
                 .collect();
+            let journal_lines: Vec<String> = step
+                .journal_entries
+                .iter()
+                .filter_map(|&sid| strings.get(sid))
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            let journal_text = (!journal_lines.is_empty()).then(|| journal_lines.join("\n\n"));
             steps.push(MissionStep {
                 branch: branch.number,
                 number: step.number,
                 tasks,
+                journal_text,
             });
         }
         Mission {

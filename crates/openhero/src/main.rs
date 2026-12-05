@@ -1086,6 +1086,19 @@ static GAME_DESCRIPTIONS: std::sync::Mutex<Option<std::collections::HashMap<Abil
 static ABILITY_ICONS: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
     std::sync::Mutex::new(None);
 
+/// Parsed `ablDescriptionTokens` per ability, filled by [`add_kit`].
+static GAME_DESC_TOKENS: std::sync::Mutex<
+    Option<std::collections::HashMap<AbilityId, Vec<swtor_world::abilities::DescriptionToken>>>,
+> = std::sync::Mutex::new(None);
+
+fn desc_tokens_of(id: AbilityId) -> Vec<swtor_world::abilities::DescriptionToken> {
+    GAME_DESC_TOKENS
+        .lock()
+        .ok()
+        .and_then(|map| map.as_ref().and_then(|m| m.get(&id).cloned()))
+        .unwrap_or_default()
+}
+
 fn icon_of(id: AbilityId) -> Option<String> {
     ABILITY_ICONS
         .lock()
@@ -2420,6 +2433,11 @@ fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
         icons
             .get_or_insert_with(Default::default)
             .extend(kit.icons.iter().cloned());
+    }
+    if let Ok(mut tokens) = GAME_DESC_TOKENS.lock() {
+        tokens
+            .get_or_insert_with(Default::default)
+            .extend(kit.desc_tokens.iter().cloned());
     }
     for (def, name) in &kit.abilities {
         remember_name(
@@ -7916,48 +7934,206 @@ fn flash_feed(g: &Game) -> flash::Feed {
         swtor_world::arsenal::Resource::Energy => 2.0,
         swtor_world::arsenal::Resource::Focus => 3.0,
     };
-    let unit = |u: &sim::Unit, distance: Option<f64>| flash::Unit {
-        sim_id: u.id.0 as u64,
-        name: unit_name(u, &g.foe_names),
-        level: 1,
-        hp: (u.hp as f64 / 100.0).round(),
-        max_hp: (u.max_hp as f64 / 100.0).round(),
-        resource: (u.resource.current as f64 / 100.0).round(),
-        max_resource: (u.resource.max as f64 / 100.0).round(),
-        resource_style: if u.id == PLAYER {
-            player_resource_style
+    let unit = |u: &sim::Unit, distance: Option<f64>| {
+        let mut effects = Vec::new();
+        for b in w.buffs.running.iter().filter(|b| b.target == u.id.0 && b.ends > w.now) {
+            if let Some(a) = w.abilities.get(b.ability as usize) {
+                let positive = !a.slow.is_some() && !u.hostile || (b.source == u.id.0 && a.slow.is_none());
+                let length = a.slow.map(|(_, ms)| ms).unwrap_or(10_000) as i64;
+                effects.push(flash::EffectSlot {
+                    id: (a.id.0 as u32).max(1) ^ ((u.id.0 as u32).wrapping_mul(2654435761)),
+                    name: name_of(a.id),
+                    description: game_description(a.id),
+                    icon: icon_of(a.id).unwrap_or_default(),
+                    positive,
+                    stacks: b.stacks,
+                    ends: b.ends as i64,
+                    length,
+                    caster_is_player: b.source == PLAYER.0,
+                });
+            }
+        }
+        if let Some((guard, until)) = u.guarded
+            && until > w.now
+        {
+            effects.push(flash::EffectSlot {
+                id: 0x7000_0001 ^ (u.id.0 as u32),
+                name: "Defensive Guard".into(),
+                description: format!(
+                    "Reduces incoming weapon damage by {}% and Force/Tech damage by {}%.",
+                    guard.weapon_cut, guard.force_cut
+                ),
+                icon: "saberward".into(),
+                positive: true,
+                stacks: 1,
+                ends: until as i64,
+                length: guard.ms as i64,
+                caster_is_player: u.id == PLAYER,
+            });
+        }
+        if u.stunned_until > w.now {
+            effects.push(flash::EffectSlot {
+                id: 0x7000_0002 ^ (u.id.0 as u32),
+                name: "Stunned".into(),
+                description: "Incapacitated and unable to act.".into(),
+                icon: "forcestasis".into(),
+                positive: false,
+                stacks: 1,
+                ends: u.stunned_until as i64,
+                length: 4000,
+                caster_is_player: u.id != PLAYER,
+            });
+        }
+        if u.staggered_until > w.now {
+            effects.push(flash::EffectSlot {
+                id: 0x7000_0003 ^ (u.id.0 as u32),
+                name: "Staggered".into(),
+                description: "Off balance and unable to act briefly.".into(),
+                icon: "forcepush".into(),
+                positive: false,
+                stacks: 1,
+                ends: u.staggered_until as i64,
+                length: 1200,
+                caster_is_player: u.id != PLAYER,
+            });
+        }
+        let cast_end_outcome = w.events.iter().find_map(|e| match *e {
+            Event::Interrupted { who, ability, .. } if who == u.id => {
+                Some(((ability.0 as u32).max(1), flash::CAST_INTERRUPTED))
+            }
+            Event::CastBroken { by, ability } if by == u.id => {
+                Some(((ability.0 as u32).max(1), flash::CAST_CANCELLED))
+            }
+            _ => None,
+        });
+        let level = if u.id == PLAYER {
+            1
         } else {
-            2.0
-        },
-        npc: u.id != PLAYER,
-        // The line under the name. The player's is the advanced class of
-        // the discipline chosen in the play settings, as the game shows it.
-        // An ally has none yet, and a blank string leaves the line empty.
-        class: if u.id == PLAYER {
-            g.menu.gameplay.chosen().advanced_name.into()
-        } else if u.hostile {
-            "Enemy".into()
-        } else {
-            String::new()
-        },
-        distance,
-        cast: u.caster.activating.as_ref().and_then(|a| {
-            let def = w.abilities.get(a.ability as usize)?;
-            Some(flash::Cast {
-                ability: (def.id.0 as u32).max(1),
-                name: name_of(def.id),
-                icon: icon_of(def.id).unwrap_or_default(),
-                ends: a.ends as i64,
-                length: (a.ends - a.started) as i64,
-                channel: matches!(a.activation, swtor_prep::combat::Activation::Channel { .. }),
-            })
-        }),
+            g.foe_levels.get(&u.id).copied().map(u32::from).unwrap_or(1)
+        };
+        flash::Unit {
+            sim_id: u.id.0 as u64,
+            name: unit_name(u, &g.foe_names),
+            level,
+            hp: (u.hp as f64 / 100.0).round(),
+            max_hp: (u.max_hp as f64 / 100.0).round(),
+            resource: (u.resource.current as f64 / 100.0).round(),
+            max_resource: (u.resource.max as f64 / 100.0).round(),
+            resource_style: if u.id == PLAYER {
+                player_resource_style
+            } else {
+                2.0
+            },
+            npc: u.id != PLAYER,
+            // The line under the name. The player's is the advanced class of
+            // the discipline chosen in the play settings, as the game shows it.
+            // An ally has none yet, and a blank string leaves the line empty.
+            class: if u.id == PLAYER {
+                g.menu.gameplay.chosen().advanced_name.into()
+            } else if u.hostile {
+                "Enemy".into()
+            } else {
+                String::new()
+            },
+            distance,
+            cast: u.caster.activating.as_ref().and_then(|a| {
+                let def = w.abilities.get(a.ability as usize)?;
+                Some(flash::Cast {
+                    ability: (def.id.0 as u32).max(1),
+                    name: name_of(def.id),
+                    icon: icon_of(def.id).unwrap_or_default(),
+                    ends: a.ends as i64,
+                    length: (a.ends - a.started) as i64,
+                    channel: matches!(a.activation, swtor_prep::combat::Activation::Channel { .. }),
+                })
+            }),
+            cast_end_outcome,
+            effects,
+        }
     };
-    let target = me
-        .target
-        .and_then(|t| w.unit(t))
-        .filter(|t| t.alive())
+    let target_unit = me.target.and_then(|t| w.unit(t)).filter(|t| t.alive());
+    let target = target_unit
         .map(|t| unit(t, Some(f64::from(hud::distance(me.position, t.position)))));
+    let target_of_target = target_unit
+        .and_then(|t| t.target)
+        .and_then(|tt| w.unit(tt))
+        .filter(|tt| tt.alive())
+        .map(|tt| unit(tt, None));
+    let mut chat_lines = Vec::new();
+    for e in &w.events {
+        match *e {
+            Event::Hit {
+                by,
+                on,
+                ability,
+                amount,
+                critical,
+                ..
+            } => {
+                let who = w
+                    .unit(by)
+                    .map(|u| unit_name(u, &g.foe_names))
+                    .unwrap_or_else(|| format!("#{}", by.0));
+                let whom = w
+                    .unit(on)
+                    .map(|u| unit_name(u, &g.foe_names))
+                    .unwrap_or_else(|| format!("#{}", on.0));
+                let crit = if critical { " (Critical!)" } else { "" };
+                let color = if by == PLAYER { 0xFFD966 } else { 0xFF7070 };
+                chat_lines.push((
+                    color,
+                    format!(
+                        "{who}'s {} hits {whom} for {}{crit}.",
+                        name_of(ability),
+                        amount / 100
+                    ),
+                ));
+            }
+            Event::Healed {
+                by,
+                on,
+                ability,
+                amount,
+                critical,
+            } => {
+                let who = w
+                    .unit(by)
+                    .map(|u| unit_name(u, &g.foe_names))
+                    .unwrap_or_else(|| format!("#{}", by.0));
+                let whom = w
+                    .unit(on)
+                    .map(|u| unit_name(u, &g.foe_names))
+                    .unwrap_or_else(|| format!("#{}", on.0));
+                let crit = if critical { " (Critical!)" } else { "" };
+                chat_lines.push((
+                    0x66FF88,
+                    format!(
+                        "{who}'s {} heals {whom} for {}{crit}.",
+                        name_of(ability),
+                        amount / 100
+                    ),
+                ));
+            }
+            Event::Interrupted { who, ability, .. } => {
+                let whom = w
+                    .unit(who)
+                    .map(|u| unit_name(u, &g.foe_names))
+                    .unwrap_or_else(|| format!("#{}", who.0));
+                chat_lines.push((
+                    0x66CCFF,
+                    format!("{whom}'s {} was interrupted!", name_of(ability)),
+                ));
+            }
+            Event::Died { who } => {
+                let whom = w
+                    .unit(who)
+                    .map(|u| unit_name(u, &g.foe_names))
+                    .unwrap_or_else(|| format!("#{}", who.0));
+                chat_lines.push((0xFFAA44, format!("{whom} was defeated.")));
+            }
+            _ => {}
+        }
+    }
     // The HUD knows each ability by a small whole number. The low half of
     // its install id is whole, above 0 for any real ability, and stays the
     // same for the same ability.
@@ -8027,13 +8203,38 @@ fn flash_feed(g: &Game) -> flash::Feed {
                 }
                 None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, String::new(), true),
             };
+            let resolved_desc = {
+                let raw = game_description(a);
+                let (dmg, heal, dur) = match def {
+                    Some(d) => {
+                        let dmg = (d.damage > 0).then_some(d.damage / 100);
+                        let heal = d.heal.as_ref().map(|h| (h.standard_health * 100.0).round() as i64);
+                        let dur = d
+                            .guard
+                            .map(|g| g.ms as f64 / 1000.0)
+                            .or_else(|| (d.stun > 0).then(|| d.stun as f64 / 1000.0))
+                            .or_else(|| d.slow.map(|(_, ms)| ms as f64 / 1000.0));
+                        (dmg, heal, dur)
+                    }
+                    None => (None, None, None),
+                };
+                let tokens = desc_tokens_of(a);
+                swtor_world::abilities::format_description(
+                    &raw,
+                    &tokens,
+                    dmg,
+                    heal,
+                    dur,
+                    (cooldown > 0.0).then_some(cooldown),
+                )
+            };
             flash::Slot {
                 id: (a.0 as u32).max(1),
                 in_range,
                 ability: flash_hud::game::Ability {
                     icon: icon_of(a).unwrap_or_default(),
                     name: name_of(a),
-                    description: game_description(a),
+                    description: resolved_desc,
                     level: 0,
                     damage_type,
                     gcd,
@@ -8058,6 +8259,8 @@ fn flash_feed(g: &Game) -> flash::Feed {
     flash::Feed {
         player: Some(unit(me, None)),
         target,
+        target_of_target,
+        chat_lines,
         bar,
         keys: g.bar_keys.clone(),
         cooldowns: g

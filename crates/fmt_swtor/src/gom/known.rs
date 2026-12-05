@@ -1555,11 +1555,24 @@ pub const DIS_DISCIPLINE_USES_TECH: u64 = 0x4000_03d2_4eef_77c0;
 // --- World / area map container fields ---------------------------------
 
 pub const MAP_DATA_CONTAINER_AREA_ID: u64 = 0x4000_0008_a797_3662;
+pub const MAP_DATA_CONTAINER_MAP_DATA_LIST: u64 = 0x4000_0005_b5f9_c772;
 pub const MAP_NAME: u64 = 0x4000_0000_6225_006b;
 pub const MAP_PAGE_MIN_COORD: u64 = 0x4000_0000_6225_006f;
 pub const MAP_PAGE_MAX_COORD: u64 = 0x4000_0000_6225_0070;
+pub const MAP_PAGE_MINI_MAX_COORD: u64 = 0x4000_0004_0ccc_4256;
+pub const MAP_PAGE_MINI_MIN_COORD: u64 = 0x4000_0004_0ccc_4257;
 pub const MAP_MOUNT_ALLOWED: u64 = 0x4000_0010_7abb_7447;
 pub const MAP_IS_HEROIC: u64 = 0x4000_001c_eea5_de83;
+
+/// One map page inside `mapDataContainerMapDataList`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MapPage {
+    pub map_name: String,
+    pub min_coord: Option<[f32; 3]>,
+    pub max_coord: Option<[f32; 3]>,
+    pub mini_min_coord: Option<[f32; 3]>,
+    pub mini_max_coord: Option<[f32; 3]>,
+}
 
 /// Extracts the 64-bit area id (`mapDataContainerAreaID`) from a `world.*`
 /// GOM object's fields.
@@ -1579,6 +1592,7 @@ pub struct WorldAreaMeta {
     pub is_heroic: bool,
     pub min_coord: Option<[f32; 3]>,
     pub max_coord: Option<[f32; 3]>,
+    pub pages: Vec<MapPage>,
 }
 
 impl WorldAreaMeta {
@@ -1592,6 +1606,31 @@ impl WorldAreaMeta {
                 (MAP_IS_HEROIC, Value::Bool(b)) => out.is_heroic = *b,
                 (MAP_PAGE_MIN_COORD, Value::Vec3(v)) => out.min_coord = Some(*v),
                 (MAP_PAGE_MAX_COORD, Value::Vec3(v)) => out.max_coord = Some(*v),
+                (MAP_DATA_CONTAINER_MAP_DATA_LIST, Value::List(items)) => {
+                    for item in items {
+                        let Value::Object(sub) = item else {
+                            continue;
+                        };
+                        let mut page = MapPage::default();
+                        for sf in sub {
+                            match (sf.id, &sf.value) {
+                                (MAP_NAME, Value::Str(s)) => page.map_name = s.clone(),
+                                (MAP_PAGE_MIN_COORD, Value::Vec3(v)) => page.min_coord = Some(*v),
+                                (MAP_PAGE_MAX_COORD, Value::Vec3(v)) => page.max_coord = Some(*v),
+                                (MAP_PAGE_MINI_MIN_COORD, Value::Vec3(v)) => {
+                                    page.mini_min_coord = Some(*v)
+                                }
+                                (MAP_PAGE_MINI_MAX_COORD, Value::Vec3(v)) => {
+                                    page.mini_max_coord = Some(*v)
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !page.map_name.is_empty() {
+                            out.pages.push(page);
+                        }
+                    }
+                }
                 _ => {}
             }
         }

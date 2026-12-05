@@ -25,6 +25,156 @@ use fmt_swtor::gom::known::{self, Damage};
 use play::AbilityId;
 use std::collections::BTreeMap;
 
+/// One placeholder token from an ability's `ablDescriptionTokens` GOM list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DescriptionToken {
+    /// `ablDescriptionTokenType` enum (2 = damage, 3 = healing, 4 = duration, etc.).
+    pub kind: u32,
+    /// `ablDescriptionTokenMultiplier` (defaults to `1.0`).
+    pub multiplier: f32,
+    /// `ablDescriptionTokenEffect` index (`-1` when unset).
+    pub effect: i32,
+    /// `ablDescriptionTokenSubEffect` index (`-1` when unset).
+    pub sub_effect: i32,
+}
+
+const ABL_DESCRIPTION_TOKENS: u64 = 0x4000_000a_384b_793a;
+const ABL_DESCRIPTION_TOKEN_TYPE: u64 = 0x4000_000a_384b_7939;
+const ABL_DESCRIPTION_TOKEN_MULTIPLIER: u64 = 0x4000_000a_384b_793c;
+const ABL_DESCRIPTION_TOKEN_EFFECT: u64 = 0x4000_000b_a38c_a337;
+const ABL_DESCRIPTION_TOKEN_SUB_EFFECT: u64 = 0x4000_000b_a38c_a338;
+
+fn parse_description_tokens(fields: &Fields) -> Vec<DescriptionToken> {
+    use fmt_swtor::gom::fields::Value;
+    let Some(field) = fields.fields.iter().find(|f| f.id == ABL_DESCRIPTION_TOKENS) else {
+        return Vec::new();
+    };
+    let Value::List(items) = &field.value else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Object(sub) = item else {
+            continue;
+        };
+        let mut tok = DescriptionToken {
+            kind: 0,
+            multiplier: 1.0,
+            effect: -1,
+            sub_effect: -1,
+        };
+        for f in sub {
+            match (f.id, &f.value) {
+                (ABL_DESCRIPTION_TOKEN_TYPE, Value::Enum(v)) => tok.kind = *v as u32,
+                (ABL_DESCRIPTION_TOKEN_MULTIPLIER, Value::Float(v)) => tok.multiplier = *v,
+                (ABL_DESCRIPTION_TOKEN_EFFECT, Value::Int(v)) => tok.effect = *v as i32,
+                (ABL_DESCRIPTION_TOKEN_SUB_EFFECT, Value::Int(v)) => tok.sub_effect = *v as i32,
+                _ => {}
+            }
+        }
+        out.push(tok);
+    }
+    out
+}
+
+/// Resolve `<<1>>` and `<<2[%d seconds/%d second/%d seconds]>>` tokens in an
+/// ability's `str.abl` description template using its `ablDescriptionTokens`
+/// metadata and live combat numbers.
+pub fn format_description(
+    template: &str,
+    tokens: &[DescriptionToken],
+    damage: Option<i64>,
+    heal: Option<i64>,
+    duration_s: Option<f64>,
+    cooldown_s: Option<f64>,
+) -> String {
+    if !template.contains("<<") {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("<<") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find(">>") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let inner = &after[..end];
+        rest = &after[end + 2..];
+
+        let (idx_str, plural_spec) = match inner.split_once('[') {
+            Some((lhs, rhs)) => (lhs.trim(), rhs.strip_suffix(']')),
+            None => (inner.trim(), None),
+        };
+        let idx = idx_str.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        let val: Option<f64> = idx.and_then(|i| {
+            let tok = tokens.get(i);
+            let mult = tok.map_or(1.0, |t| f64::from(t.multiplier));
+            match tok.map(|t| t.kind) {
+                Some(2) => damage.map(|d| (d as f64 * mult).round()),
+                Some(3) => heal.map(|h| (h as f64 * mult).round()),
+                Some(4) => duration_s.or(cooldown_s).map(|s| s * mult),
+                Some(5) => Some((mult * 100.0).round()),
+                _ => {
+                    if plural_spec.is_some_and(|p| p.to_ascii_lowercase().contains("second")) {
+                        duration_s.or(cooldown_s).map(|s| s * mult)
+                    } else if i == 0 {
+                        damage.or(heal).map(|v| (v as f64 * mult).round())
+                    } else {
+                        duration_s.or(cooldown_s).map(|s| s * mult)
+                    }
+                }
+            }
+        });
+
+        let formatted = match (val, plural_spec) {
+            (Some(v), Some(spec)) => {
+                let parts: Vec<&str> = spec.split('/').collect();
+                let picked = if parts.len() >= 3 {
+                    if v.abs() < 0.001 {
+                        parts[0]
+                    } else if (v - 1.0).abs() < 0.001 {
+                        parts[1]
+                    } else {
+                        parts[2]
+                    }
+                } else if parts.len() == 2 {
+                    if (v - 1.0).abs() < 0.001 {
+                        parts[0]
+                    } else {
+                        parts[1]
+                    }
+                } else {
+                    spec
+                };
+                let num_str = if (v - v.round()).abs() < 0.05 {
+                    format!("{}", v.round() as i64)
+                } else {
+                    format!("{v:.1}")
+                };
+                picked.replace("%d", &num_str).replace("%s", &num_str)
+            }
+            (Some(v), None) => {
+                if (v - v.round()).abs() < 0.05 {
+                    format!("{}", v.round() as i64)
+                } else {
+                    format!("{v:.1}")
+                }
+            }
+            (None, Some(spec)) => {
+                let parts: Vec<&str> = spec.split('/').collect();
+                let picked = parts.last().copied().unwrap_or(spec);
+                picked.replace("%d", "?").replace("%s", "?")
+            }
+            (None, None) => "?".to_string(),
+        };
+        out.push_str(&formatted);
+    }
+    out.push_str(rest);
+    out
+}
+
 /// One ability, as the install gives it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ability {
@@ -49,6 +199,8 @@ pub struct Ability {
     pub scripts: Vec<String>,
     /// What it does to its target's ability to act and move.
     pub controls: Controls,
+    /// Description placeholder token descriptors from `ablDescriptionTokens`.
+    pub description_tokens: Vec<DescriptionToken>,
 }
 
 /// What a self buff does while it lasts, from its effects' stat modifiers
@@ -154,6 +306,7 @@ impl Ability {
                 scripts
             },
             controls: Controls::default(),
+            description_tokens: parse_description_tokens(fields),
         }
     }
 

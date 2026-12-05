@@ -79,7 +79,7 @@ pub struct MapInfo {
     pub map_name: String,
 }
 
-/// Real player summary tooltips for `CharacterSheet` and `CharacterPortrait`.
+/// Real player summary tooltips and stats for `CharacterSheet` and `CharacterPortrait`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CharacterSheetInfo {
     pub level_tooltip: String,
@@ -87,6 +87,10 @@ pub struct CharacterSheetInfo {
     pub survivability_tooltip: String,
     pub support_tooltip: String,
     pub item_rating_tooltip: String,
+    pub damage_stat: String,
+    pub survivability_stat: String,
+    pub support_stat: String,
+    pub item_rating_stat: String,
 }
 
 /// One item in inventory or equipment, answered via `as.GetsItem`.

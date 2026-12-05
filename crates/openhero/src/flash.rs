@@ -49,6 +49,27 @@ pub struct Unit {
     pub distance: Option<f64>,
     /// The cast or channel under way, for the cast bar.
     pub cast: Option<Cast>,
+    /// When a cast ended this frame due to an interrupt or cancel, `(ability_id, outcome)`
+    /// where `outcome` is `CAST_INTERRUPTED` (5) or `CAST_CANCELLED` (4).
+    pub cast_end_outcome: Option<(u32, f64)>,
+    /// Active buffs (positive) and debuffs (negative) on this unit.
+    pub effects: Vec<EffectSlot>,
+}
+
+/// One active buff or debuff on a unit frame's effect tray.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EffectSlot {
+    pub id: u32,
+    pub name: String,
+    pub description: String,
+    pub icon: String,
+    pub positive: bool,
+    pub stacks: u32,
+    /// When the effect expires, in sim ms.
+    pub ends: i64,
+    /// Total duration of the effect, in ms.
+    pub length: i64,
+    pub caster_is_player: bool,
 }
 
 /// A cast or channel under way.
@@ -68,12 +89,26 @@ pub struct Cast {
 
 /// The HUD's cast outcome for a cast that stopped (`CBT_OUTCOME_STOP_CAST`).
 const CAST_STOPPED: f64 = 2.0;
+/// The HUD's cast outcome for a cancelled cast (`CBT_OUTCOME_CANCELLED`).
+pub const CAST_CANCELLED: f64 = 4.0;
+/// The HUD's cast outcome for an interrupted cast (`CBT_OUTCOME_INTERUPPTED`).
+pub const CAST_INTERRUPTED: f64 = 5.0;
+/// The HUD's icon button type for an active buff or debuff (`ICONBUTTONID_TYPE_EFFECT`).
+const SLOT_EFFECT: f64 = 5.0;
+/// Container slot enum for quickbar slots (`CON_SLOT_QUICKSLOT`).
+const CON_SLOT_QUICKSLOT: u32 = 26;
+/// Container slot enum for the Abilities panel (`CON_SLOT_ABILITIES`).
+const CON_SLOT_ABILITIES: u32 = 27;
 
 /// What the viewer wants the HUD to show this frame.
 #[derive(Resource, Debug, Clone, PartialEq, Default)]
 pub struct Feed {
     pub player: Option<Unit>,
     pub target: Option<Unit>,
+    /// The target's current target, for the Target of Target frame.
+    pub target_of_target: Option<Unit>,
+    /// New combat log lines emitted this frame: `(rgb_color, text)`.
+    pub chat_lines: Vec<(u32, String)>,
     /// The player's main bar, slot 1 first.
     pub bar: Vec<Slot>,
     /// This frame's main-bar key changes, as (slot counted from 1, held
@@ -159,8 +194,16 @@ pub(crate) struct Overlay {
     last_options: Option<flash_hud::OpenHeroOptions>,
     /// Last conversation state pushed to `HudThread`.
     last_dialog: flash_hud::dialog::DialogState,
-    /// Last main-bar hotkey hashes sent to `Quickslot1`..`Quickslot12`.
-    last_hotkeys: [String; 12],
+    /// Last quickbar hotkey hashes sent to `Quickslot1`..`Quickslot24`.
+    last_hotkeys: [String; 24],
+    /// Active icon drag state `(source_id, source_target_enum)` for quickslot swaps.
+    drag_source: Option<(u32, u32)>,
+    /// Quests the user explicitly untracked via `cmdTrackQuest`.
+    untracked_quests: std::collections::HashSet<u32>,
+    /// Accumulated player XP from defeated enemies.
+    player_xp: u32,
+    /// Player level derived from accumulated XP.
+    player_level: u32,
     /// Last active missions pushed to `MissionTracker` / `LogWindow`.
     last_missions: Vec<flash_hud::panels::MissionEntry>,
     /// Last area metadata pushed to `HudWorldMap`.
@@ -179,12 +222,22 @@ pub(crate) struct Overlay {
     ship_open: bool,
     crew_skills_open: bool,
     inventory_init_sent: bool,
+    /// Cached real SWTOR area map texture + world-space bounds for the active area.
+    area_map: Option<AreaMapCache>,
+    /// Background loader channel for the active area's SWTOR map `.dds`.
+    area_map_rx: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Option<AreaMapCache>>>>,
     /// Scheduled panel-data replay timestamps after a lazy panel SWF opens.
     panel_sync_due: Option<std::time::Instant>,
     panel_sync_follow_up: Option<std::time::Instant>,
     /// While set and in the future, `pointer()` skips forwarding the OS cursor
     /// so control-socket `ui_click`/`ui_hover`/`ui_drag` events are not overwritten.
     pub(crate) synthetic_mouse_until: Option<std::time::Instant>,
+}
+
+struct AreaMapCache {
+    image: flash_hud::game::Image,
+    min_xz: [f32; 2],
+    max_xz: [f32; 2],
 }
 
 impl Overlay {
@@ -285,14 +338,14 @@ fn encode_swtor_key_hash(label: &str) -> String {
     }
 }
 
-fn build_hotkeys(g: &crate::Game) -> [String; 12] {
+fn build_hotkeys(g: &crate::Game) -> [String; 24] {
     let kb = &g.mapper.profiles[input::options::KEYBOARD];
     std::array::from_fn(|i| {
         let label = input::options::bound(
             kb,
             input::Action::Slot {
-                bar: 0,
-                slot: i as u8,
+                bar: (i / 12) as u8,
+                slot: (i % 12) as u8,
             },
         );
         encode_swtor_key_hash(&label)
@@ -584,7 +637,11 @@ fn start(
         dock_open: false,
         last_options: None,
         last_dialog: flash_hud::dialog::DialogState::default(),
-        last_hotkeys: Default::default(),
+        last_hotkeys: std::array::from_fn(|_| String::new()),
+        drag_source: None,
+        untracked_quests: std::collections::HashSet::new(),
+        player_xp: 0,
+        player_level: 1,
         last_missions: Vec::new(),
         last_map_info: flash_hud::panels::MapInfo::default(),
         last_pos: None,
@@ -598,6 +655,8 @@ fn start(
         ship_open: false,
         crew_skills_open: false,
         inventory_init_sent: false,
+        area_map: None,
+        area_map_rx: None,
         panel_sync_due: None,
         panel_sync_follow_up: None,
         synthetic_mouse_until: None,
@@ -706,7 +765,7 @@ fn pointer(
                 schedule_sync(&mut overlay);
             }
         }
-        if action_just_pressed(input::Action::Map) {
+        if action_just_pressed(input::Action::Map) || keys.just_pressed(KeyCode::KeyM) {
             overlay.map_open = !overlay.map_open;
             overlay
                 .thread
@@ -760,8 +819,118 @@ fn pointer(
             _ => None,
         });
         match (name.as_str(), first) {
-            ("cmdUseQckLink", Some(n)) if (1.0..=12.0).contains(&n) => {
-                game.hud_clicks.push(n as u8 - 1)
+            ("cmdUseQckLink", Some(n)) if (1.0..=72.0).contains(&n) => {
+                let idx = (n as usize) - 1;
+                if idx < game.bar.len() {
+                    game.hud_clicks.push(idx as u8);
+                }
+            }
+            ("cmdUseAbility", Some(n)) => {
+                let want = n as u32;
+                if let Some(idx) = game
+                    .bar
+                    .iter()
+                    .position(|a| ((a.0 as u32).max(1)) == want)
+                {
+                    game.hud_clicks.push(idx as u8);
+                }
+            }
+            ("cmdDragIconBegin", Some(src)) => {
+                let target_enum = args
+                    .get(1)
+                    .and_then(|v| match v {
+                        Value::Number(n) => Some(*n as u32),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                o.drag_source = Some((src as u32, target_enum));
+            }
+            ("cmdDragIconEnd", Some(dst)) => {
+                let dst_slot = (dst as usize).saturating_sub(1);
+                if let Some((src, src_target)) = o.drag_source.take() {
+                    if src_target == CON_SLOT_ABILITIES {
+                        if let Some(idx) = game
+                            .bar
+                            .iter()
+                            .position(|a| ((a.0 as u32).max(1)) == src)
+                            && dst_slot < game.bar.len()
+                        {
+                            game.bar[dst_slot] = game.bar[idx];
+                        }
+                    } else if src_target == CON_SLOT_QUICKSLOT || src_target == 0 {
+                        let src_slot = (src as usize).saturating_sub(1);
+                        if src_slot < game.bar.len()
+                            && dst_slot < game.bar.len()
+                            && src_slot != dst_slot
+                        {
+                            game.bar.swap(src_slot, dst_slot);
+                        } else if let Some(idx) = game
+                            .bar
+                            .iter()
+                            .position(|a| ((a.0 as u32).max(1)) == src)
+                            && dst_slot < game.bar.len()
+                        {
+                            game.bar[dst_slot] = game.bar[idx];
+                        }
+                    }
+                }
+            }
+            ("cmdDragIconClear", _) => {
+                o.drag_source = None;
+            }
+            ("cmdSendChat", _) => {
+                if let Some(Value::String(msg)) = args.first()
+                    && !msg.trim().is_empty()
+                {
+                    o.thread.invoke(
+                        "addChatMessage",
+                        vec![
+                            Value::Number(0.0),
+                            Value::Number(f64::from(0xFFFFFFu32)),
+                            Value::String(format!("You: {}", msg.trim())),
+                        ],
+                    );
+                }
+            }
+            ("cmdAbandonQuest", Some(qid)) => {
+                let target_id = qid as u32;
+                let full_id = game
+                    .world
+                    .quests
+                    .iter()
+                    .find(|(id, _)| (*id as u32).max(1) == target_id)
+                    .map(|(id, _)| id);
+                if let Some(id) = full_id {
+                    game.world.quests.abandon(id);
+                    o.untracked_quests.remove(&target_id);
+                }
+            }
+            ("cmdResetQuest", Some(qid)) => {
+                let target_id = qid as u32;
+                let full_id = game
+                    .world
+                    .quests
+                    .iter()
+                    .find(|(id, _)| (*id as u32).max(1) == target_id)
+                    .map(|(id, _)| id);
+                if let Some(id) = full_id {
+                    game.world.quests.set_step(id, 1);
+                }
+            }
+            ("cmdTrackQuest", Some(qid)) => {
+                let target_id = qid as u32;
+                let tracked = args
+                    .get(1)
+                    .and_then(|v| match v {
+                        Value::Bool(b) => Some(*b),
+                        _ => None,
+                    })
+                    .unwrap_or(true);
+                if tracked {
+                    o.untracked_quests.remove(&target_id);
+                } else {
+                    o.untracked_quests.insert(target_id);
+                }
             }
             ("cmdSetOptionValue" | "cmdOptionPreChangeCallback", _) => {
                 let id = match args.first() {
@@ -1024,7 +1193,7 @@ fn pointer(
                 o.thread
                     .invoke("onChangedShipSheetEnabled", vec![Value::Bool(o.ship_open)]);
             }
-            ("cmdToggleCrewSkillsWindow", _) => {
+            ("cmdToggleCrewSkillWindow", _) => {
                 o.crew_skills_open = !o.crew_skills_open;
                 o.thread.invoke(
                     "onChangedGuiCrewSkillsEnabled",
@@ -1303,6 +1472,43 @@ fn send(
                 ],
             );
         }
+        for (color, text) in &feed.chat_lines {
+            overlay.thread.invoke(
+                "addChatMessage",
+                vec![
+                    Value::Number(0.0),
+                    Value::Number(f64::from(*color)),
+                    Value::String(text.clone()),
+                ],
+            );
+            if text.ends_with(" was defeated.") && !text.starts_with("You ") {
+                overlay.player_xp += 150;
+                let needed = overlay.player_level * 1000;
+                if overlay.player_xp >= needed {
+                    overlay.player_xp -= needed;
+                    overlay.player_level += 1;
+                    overlay.thread.invoke_function(
+                        "setPlayerLevel",
+                        vec![Value::Number(f64::from(overlay.player_level))],
+                    );
+                    overlay.thread.invoke(
+                        "setCharacterLevel",
+                        vec![
+                            Value::Number(PLAYER_ID),
+                            Value::Number(f64::from(overlay.player_level)),
+                        ],
+                    );
+                }
+                overlay.thread.invoke_function(
+                    "setPlayerXp",
+                    vec![Value::Number(f64::from(overlay.player_xp))],
+                );
+                overlay.thread.invoke_function(
+                    "setPlayerXpNeeded",
+                    vec![Value::Number(f64::from(overlay.player_level * 1000))],
+                );
+            }
+        }
     }
     if *feed == overlay.sent {
         return;
@@ -1336,8 +1542,29 @@ fn send(
             before.player.as_ref(),
             feed.clock,
         );
+        if before.player.is_none() {
+            thread.invoke_function(
+                "setPlayerLevel",
+                vec![Value::Number(f64::from(overlay.player_level))],
+            );
+            thread.invoke_function(
+                "setPlayerXp",
+                vec![Value::Number(f64::from(overlay.player_xp))],
+            );
+            thread.invoke_function(
+                "setPlayerXpNeeded",
+                vec![Value::Number(f64::from(overlay.player_level * 1000))],
+            );
+            thread.invoke_function("setPlayerRestXp", vec![Value::Number(0.0)]);
+        }
     }
-    let target_id = |u: &Unit| TARGET_BASE + u.sim_id as f64;
+    let target_id = |u: &Unit| {
+        if u.sim_id == viewer::PLAYER.0 as u64 {
+            PLAYER_ID
+        } else {
+            TARGET_BASE + u.sim_id as f64
+        }
+    };
     match (&feed.target, &before.target) {
         (Some(target), old) => {
             let changed_target = old.as_ref().is_none_or(|o| o.sim_id != target.sim_id);
@@ -1355,6 +1582,27 @@ fn send(
             }
         }
         (None, Some(_)) => thread.invoke("onChangedTargetId", vec![Value::Number(0.0)]),
+        (None, None) => {}
+    }
+    match (&feed.target_of_target, &before.target_of_target) {
+        (Some(tot), old) => {
+            let changed = old.as_ref().is_none_or(|o| o.sim_id != tot.sim_id);
+            let tid = target_id(tot);
+            if changed {
+                thread.invoke("onChangedTargetOfTargetId", vec![Value::Number(tid)]);
+                thread.invoke(
+                    "onChangedTargetOfTargetLevel",
+                    vec![Value::Number(f64::from(tot.level))],
+                );
+            }
+            if tid != PLAYER_ID && feed.target.as_ref().is_none_or(|t| t.sim_id != tot.sim_id) {
+                let old = old.as_ref().filter(|_| !changed);
+                send_unit(thread, tid, tot, old, feed.clock);
+            }
+        }
+        (None, Some(_)) => {
+            thread.invoke("onChangedTargetOfTargetId", vec![Value::Number(0.0)]);
+        }
         (None, None) => {}
     }
     if feed.bar != before.bar {
@@ -1430,11 +1678,14 @@ fn sync_panels(
         return;
     }
 
-    // 1. Inventory capacity (once after HUD is ready).
+    // 1. Inventory capacity & quickbar unlock (once after HUD is ready).
     if !overlay.inventory_init_sent {
         overlay
             .thread
             .invoke("setInventoryCapacity", vec![Value::Number(80.0)]);
+        overlay
+            .thread
+            .invoke("setMaxPermittedQuickslotIndex", vec![Value::Number(72.0)]);
         overlay.inventory_init_sent = true;
     }
 
@@ -1448,7 +1699,7 @@ fn sync_panels(
             .as_deref()
             .and_then(|qi| qi.missions.as_ref())
             .and_then(|ms| ms.get(qid));
-        let (title, category, level, is_class_quest, is_repeatable, tasks) = match meta {
+        let (title, category, level, is_class_quest, is_repeatable, journal_entry, tasks) = match meta {
             Some(m) => {
                 let tasks = m
                     .tasks_at(step_num)
@@ -1468,6 +1719,10 @@ fn sync_panels(
                         (label, done)
                     })
                     .collect();
+                let journal = m
+                    .step(step_num)
+                    .and_then(|s| s.journal_text.clone())
+                    .unwrap_or_default();
                 (
                     m.label().to_string(),
                     if m.class_quest {
@@ -1481,6 +1736,7 @@ fn sync_panels(
                     m.level.unwrap_or(1).max(1) as u32,
                     m.class_quest,
                     m.repeatable,
+                    journal,
                     tasks,
                 )
             }
@@ -1490,18 +1746,20 @@ fn sync_panels(
                 1,
                 false,
                 false,
+                String::new(),
                 vec![(format!("Step {step_num}"), false)],
             ),
         };
+        let short_id = (qid as u32).max(1);
         missions.push(flash_hud::panels::MissionEntry {
-            id: (qid as u32).max(1),
+            id: short_id,
             title,
             category,
             level,
-            is_tracked: true,
+            is_tracked: !overlay.untracked_quests.contains(&short_id),
             is_repeatable,
             is_class_quest,
-            journal_entry: String::new(),
+            journal_entry,
             tasks,
         });
     }
@@ -1537,7 +1795,37 @@ fn sync_panels(
             "setCurrentMapID",
             vec![Value::String(area_id.clone())],
         );
-        overlay.thread.invoke("setLocalMapID", vec![Value::String(area_id)]);
+        overlay.thread.invoke("setLocalMapID", vec![Value::String(area_id.clone())]);
+        overlay.area_map = None;
+        overlay.area_map_rx = if area_id.bytes().all(|b| b.is_ascii_digit()) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let area_name_hint = area.as_deref().map(|a| a.area.name.clone());
+            std::thread::Builder::new()
+                .name("area map loader".into())
+                .spawn(move || {
+                    let loaded = tor_vfs::Install::find()
+                        .and_then(|root| tor_vfs::Install::open(&root).ok())
+                        .and_then(|install| {
+                            load_area_map_cache(&install, &area_id, area_name_hint.as_deref())
+                        });
+                    let _ = tx.send(loaded);
+                })
+                .ok()
+                .map(|_| std::sync::Mutex::new(rx))
+        } else {
+            None
+        };
+    }
+
+    let mut map_loaded = false;
+    let received_map = overlay
+        .area_map_rx
+        .as_ref()
+        .and_then(|rx| rx.lock().ok()?.try_recv().ok());
+    if let Some(loaded) = received_map {
+        overlay.area_map = loaded;
+        overlay.area_map_rx = None;
+        map_loaded = true;
     }
 
     let player_feet = walk
@@ -1549,7 +1837,7 @@ fn sync_panels(
         });
     let pos = (player_feet.x.round() as i32, (-player_feet.z).round() as i32);
     let pos_y = player_feet.y.round() as i32;
-    if area_changed || overlay.last_pos != Some(pos) {
+    if area_changed || map_loaded || overlay.last_pos != Some(pos) {
         overlay.last_pos = Some(pos);
         overlay.thread.invoke_function(
             "setPlayerPosition",
@@ -1559,30 +1847,43 @@ fn sync_panels(
                 Value::Number(f64::from(pos.1)),
             ],
         );
-        let minimap = render_minimap(&game, &walk, player_feet);
+        let (minimap, worldmap) = match overlay.area_map.as_ref() {
+            Some(cached) => (
+                render_area_minimap(cached, &game, &walk, player_feet),
+                render_area_worldmap(cached, &game, &walk, player_feet),
+            ),
+            None => (
+                render_radar(&game, &walk, player_feet, 256),
+                render_radar(&game, &walk, player_feet, 1024),
+            ),
+        };
         overlay
             .thread
-            .set_dynamic_image("img://rtt_smallmap", minimap.clone());
+            .set_dynamic_image("img://rtt_smallmap", minimap);
         overlay
             .thread
-            .set_dynamic_image("img://rtt_worldmap", minimap);
+            .set_dynamic_image("img://rtt_worldmap", worldmap);
     }
 
     // 4. Character Sheet summary tooltips from live sim stats.
     if let Some(me) = game.world.unit(viewer::PLAYER) {
         let discipline = game.menu.gameplay.discipline_label();
         let loadout = game.menu.gameplay.loadout_name();
-        let level = feed.player.as_ref().map_or(1, |p| p.level.max(1));
+        let level = overlay.player_level.max(1);
         let char_sheet = flash_hud::panels::CharacterSheetInfo {
             level_tooltip: format!("Level {level} {loadout} ({discipline})"),
             damage_tooltip: format!("Discipline: {discipline}"),
-            survivability_tooltip: format!("Health: {} / {}", me.hp, me.max_hp),
+            survivability_tooltip: format!("Health: {} / {}", me.hp / 100, me.max_hp / 100),
             support_tooltip: format!(
                 "Resource: {} / {}",
                 me.resource.current / 100,
                 me.resource.max / 100
             ),
             item_rating_tooltip: format!("Class: {loadout}"),
+            damage_stat: format!("{:.0}", me.stats.bonus_damage as f64 / 100.0 + 100.0),
+            survivability_stat: format!("{}", me.max_hp / 100),
+            support_stat: format!("{:.0}", me.stats.bonus_healing as f64 / 100.0 + 50.0),
+            item_rating_stat: format!("{}", 8 + level * 4),
         };
         if overlay.last_char_sheet != char_sheet {
             overlay.thread.set_char_sheet(char_sheet.clone());
@@ -1641,8 +1942,54 @@ fn sync_panels(
                 .invoke("setQuestMaxCapacity", vec![Value::Number(25.0)]);
             overlay.thread.invoke(
                 "onChangedPlayerSurvivabilityStat",
-                vec![Value::String("Health".into()), Value::Number(me.max_hp as f64)],
+                vec![
+                    Value::String("Health".into()),
+                    Value::Number((me.max_hp / 100) as f64),
+                ],
             );
+            // Populate starter equipped gear on CharacterSheet (slot 7 = Main Hand,
+            // 8 = Offhand, 13 = Chest, 10 = Legs, 9 = Feet, 12 = Hands, 11 = Waist).
+            let (mh_name, mh_icon, oh_name, oh_icon) =
+                if loadout.contains("Knight") || loadout.contains("Warrior") || loadout.contains("Consular") || loadout.contains("Inquisitor") {
+                    ("Training Lightsaber", "lightsaber_blue", "Force Focus", "focus_01")
+                } else {
+                    ("Blaster Rifle", "blaster_rifle_01", "Power Generator", "generator_01")
+                };
+            let starter_gear: [(f64, u32, &str, &str, u32); 7] = [
+                (7.0, 9001, mh_name, mh_icon, 2),
+                (8.0, 9002, oh_name, oh_icon, 2),
+                (13.0, 9003, "Class Chestguard", "chest_01", 2),
+                (10.0, 9004, "Class Greaves", "legs_01", 1),
+                (9.0, 9005, "Class Boots", "boots_01", 1),
+                (12.0, 9006, "Class Gloves", "gloves_01", 1),
+                (11.0, 9007, "Class Belt", "belt_01", 1),
+            ];
+            for (slot_num, item_id, item_name, icon, quality) in starter_gear {
+                overlay.thread.set_item(flash_hud::panels::ItemEntry {
+                    id: item_id,
+                    name: item_name.to_string(),
+                    icon: icon.to_string(),
+                    quality,
+                    item_rating: 8 + level * 4,
+                    armor_rating: if slot_num >= 9.0 { 40 + level * 5 } else { 0 },
+                    owner_id: PLAYER_ID as u32,
+                });
+                overlay.thread.invoke(
+                    "onChangedPlayerEquipmentSlot",
+                    vec![
+                        Value::Number(slot_num),
+                        Value::Number(6.0), // ICONBUTTONID_TYPE_ITEM
+                        Value::Number(f64::from(item_id)),
+                        Value::String(item_name.to_string()),
+                        Value::String(icon.to_string()),
+                        Value::Number(1.0),
+                        Value::Number(f64::from(quality)),
+                        Value::Number(0.0),
+                        Value::Number(0.0),
+                        Value::Number(0.0),
+                    ],
+                );
+            }
             overlay.thread.invoke_function(
                 "setAbilityTabNames",
                 vec![
@@ -1681,24 +2028,250 @@ fn sync_panels(
     }
 }
 
-/// Render a clean 160x160 top-down radar bitmap centered on the player,
-/// marking nearby NPCs (gold), hostile units (red), and the player (cyan).
-fn render_minimap(
+/// Try to load SWTOR's real area map `.dds` texture and bounds for `area_id`.
+fn load_area_map_cache(
+    install: &tor_vfs::Install,
+    area_id: &str,
+    area_name_hint: Option<&str>,
+) -> Option<AreaMapCache> {
+    if !area_id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let area_num: u64 = area_id.parse().ok()?;
+    let mut candidates: Vec<(String, Option<[f32; 3]>, Option<[f32; 3]>)> = Vec::new();
+    let gom = swtor_world::catalog::PrototypeCatalog::new(install);
+    for (_, _, fields) in gom.records_starting_with(install, "world.") {
+        let meta = fmt_swtor::gom::known::WorldAreaMeta::from_fields(&fields);
+        if meta.area_id == Some(area_num) {
+            for page in meta.pages {
+                candidates.push((page.map_name, page.min_coord, page.max_coord));
+            }
+            if let Some(name) = meta.map_name {
+                candidates.push((name, meta.min_coord, meta.max_coord));
+            }
+            break;
+        }
+    }
+    if let Some(name) = area_name_hint
+        && !name.is_empty()
+    {
+        candidates.push((name.to_ascii_lowercase(), None, None));
+    }
+    candidates.push(("main".to_string(), None, None));
+
+    for (name, min_c, max_c) in candidates {
+        let lower = name.to_ascii_lowercase();
+        let paths = [
+            format!("/resources/world/areas/{area_id}/{lower}_r.dds"),
+            format!("/resources/world/areas/{area_id}/minimaps/{lower}_r.dds"),
+            format!("/resources/world/areas/{area_id}/map_{lower}_r.dds"),
+        ];
+        for path in paths {
+            if let Some(Ok(bytes)) = install.read(&path)
+                && let Ok(decoded) = fmt_swtor::dds::read(&bytes)
+            {
+                let (min_xz, max_xz) = match (min_c, max_c) {
+                    (Some(mn), Some(mx))
+                        if (mx[0] - mn[0]).abs() > 1.0 && (mx[2] - mn[2]).abs() > 1.0 =>
+                    {
+                        ([mn[0] * 10.0, mn[2] * 10.0], [mx[0] * 10.0, mx[2] * 10.0])
+                    }
+                    _ => ([-250.0, -250.0], [250.0, 250.0]),
+                };
+                return Some(AreaMapCache {
+                    image: flash_hud::game::Image {
+                        width: decoded.width,
+                        height: decoded.height,
+                        rgba: decoded.rgba,
+                    },
+                    min_xz,
+                    max_xz,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn draw_map_dot(rgba: &mut [u8], w: u32, h: u32, cx: i32, cy: i32, radius: i32, color: [u8; 4]) {
+    for oy in -radius..=radius {
+        for ox in -radius..=radius {
+            if ox * ox + oy * oy > radius * radius {
+                continue;
+            }
+            let x = cx + ox;
+            let y = cy + oy;
+            if x >= 0 && x < w as i32 && y >= 0 && y < h as i32 {
+                let idx = ((y as u32 * w + x as u32) * 4) as usize;
+                rgba[idx..idx + 4].copy_from_slice(&color);
+            }
+        }
+    }
+}
+
+fn sample_bilinear(img: &flash_hud::game::Image, fx: f32, fy: f32) -> [u8; 4] {
+    let w = img.width.max(1) as i32;
+    let h = img.height.max(1) as i32;
+    let x0 = (fx.floor() as i32).clamp(0, w - 1);
+    let y0 = (fy.floor() as i32).clamp(0, h - 1);
+    let x1 = (x0 + 1).clamp(0, w - 1);
+    let y1 = (y0 + 1).clamp(0, h - 1);
+    let tx = (fx - fx.floor()).clamp(0.0, 1.0);
+    let ty = (fy - fy.floor()).clamp(0.0, 1.0);
+    let px = |x: i32, y: i32| -> &[u8] {
+        let idx = ((y as u32 * img.width + x as u32) * 4) as usize;
+        &img.rgba[idx..idx + 4]
+    };
+    let p00 = px(x0, y0);
+    let p10 = px(x1, y0);
+    let p01 = px(x0, y1);
+    let p11 = px(x1, y1);
+    let mut out = [0u8; 4];
+    for c in 0..4 {
+        let top = f32::from(p00[c]) * (1.0 - tx) + f32::from(p10[c]) * tx;
+        let bot = f32::from(p01[c]) * (1.0 - tx) + f32::from(p11[c]) * tx;
+        out[c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+/// Render the full SWTOR area map at 1024x1024 with bilinear filtering and live pins.
+fn render_area_worldmap(
+    cached: &AreaMapCache,
     game: &crate::Game,
     walk: &crate::Walk,
     player_feet: Vec3,
 ) -> flash_hud::game::Image {
-    const SIZE: u32 = 160;
+    const OUT: u32 = 1024;
+    let mut rgba = vec![0u8; (OUT * OUT * 4) as usize];
+    let sw = cached.image.width.max(1) as f32;
+    let sh = cached.image.height.max(1) as f32;
+    let scale_x = (sw - 1.0) / (OUT - 1) as f32;
+    let scale_y = (sh - 1.0) / (OUT - 1) as f32;
+    for y in 0..OUT {
+        let fy = y as f32 * scale_y;
+        for x in 0..OUT {
+            let fx = x as f32 * scale_x;
+            let d_idx = ((y * OUT + x) * 4) as usize;
+            rgba[d_idx..d_idx + 4].copy_from_slice(&sample_bilinear(&cached.image, fx, fy));
+        }
+    }
+    let span_x = (cached.max_xz[0] - cached.min_xz[0]).max(1.0);
+    let span_z = (cached.max_xz[1] - cached.min_xz[1]).max(1.0);
+    let to_px = |wx: f32, wz: f32| -> (i32, i32) {
+        let u = ((wx - cached.min_xz[0]) / span_x).clamp(0.0, 1.0);
+        let v = ((wz - cached.min_xz[1]) / span_z).clamp(0.0, 1.0);
+        (
+            (u * (OUT - 1) as f32).round() as i32,
+            (v * (OUT - 1) as f32).round() as i32,
+        )
+    };
+    for npc in &game.npcs {
+        let p = viewer::to_bevy(npc.position);
+        let (cx, cy) = to_px(p.x, p.z);
+        draw_map_dot(&mut rgba, OUT, OUT, cx, cy, 6, [242, 204, 89, 255]);
+    }
+    for (id, _) in &game.foe_names {
+        if let Some(u) = game.world.unit(*id)
+            && u.alive()
+        {
+            let p = walk
+                .foes
+                .get(id)
+                .map(|f| viewer::area_to_bevy(f.motion.feet))
+                .unwrap_or_else(|| viewer::to_bevy(u.position));
+            let (cx, cy) = to_px(p.x, p.z);
+            draw_map_dot(&mut rgba, OUT, OUT, cx, cy, 6, [235, 72, 72, 255]);
+        }
+    }
+    let (px, py) = to_px(player_feet.x, player_feet.z);
+    draw_map_dot(&mut rgba, OUT, OUT, px, py, 9, [110, 225, 255, 255]);
+    flash_hud::game::Image {
+        width: OUT,
+        height: OUT,
+        rgba,
+    }
+}
+
+/// Crop a 256x256 local minimap centered on the player from the real SWTOR area map.
+fn render_area_minimap(
+    cached: &AreaMapCache,
+    game: &crate::Game,
+    walk: &crate::Walk,
+    player_feet: Vec3,
+) -> flash_hud::game::Image {
+    const SIZE: u32 = 256;
     const HALF: f32 = (SIZE as f32) * 0.5;
-    const RANGE_M: f32 = 45.0;
+    const RANGE_M: f32 = 55.0;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let sw = cached.image.width.max(1) as f32;
+    let sh = cached.image.height.max(1) as f32;
+    let span_x = (cached.max_xz[0] - cached.min_xz[0]).max(1.0);
+    let span_z = (cached.max_xz[1] - cached.min_xz[1]).max(1.0);
     for y in 0..SIZE {
+        let wz = player_feet.z + ((y as f32 - HALF) / HALF) * RANGE_M;
+        let v = (wz - cached.min_xz[1]) / span_z;
         for x in 0..SIZE {
-            let dx = x as f32 - HALF;
-            let dy = y as f32 - HALF;
+            let wx = player_feet.x + ((x as f32 - HALF) / HALF) * RANGE_M;
+            let u = (wx - cached.min_xz[0]) / span_x;
+            let d_idx = ((y * SIZE + x) * 4) as usize;
+            if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                let fx = u * (sw - 1.0);
+                let fy = v * (sh - 1.0);
+                rgba[d_idx..d_idx + 4].copy_from_slice(&sample_bilinear(&cached.image, fx, fy));
+            } else {
+                rgba[d_idx..d_idx + 4].copy_from_slice(&[10, 22, 36, 220]);
+            }
+        }
+    }
+    let mut dot = |wx: f32, wz: f32, radius: i32, color: [u8; 4]| {
+        let cx = (HALF + ((wx - player_feet.x) / RANGE_M) * HALF).round() as i32;
+        let cy = (HALF + ((wz - player_feet.z) / RANGE_M) * HALF).round() as i32;
+        draw_map_dot(&mut rgba, SIZE, SIZE, cx, cy, radius, color);
+    };
+    for npc in &game.npcs {
+        let p = viewer::to_bevy(npc.position);
+        dot(p.x, p.z, 4, [242, 204, 89, 255]);
+    }
+    for (id, _) in &game.foe_names {
+        if let Some(u) = game.world.unit(*id)
+            && u.alive()
+        {
+            let p = walk
+                .foes
+                .get(id)
+                .map(|f| viewer::area_to_bevy(f.motion.feet))
+                .unwrap_or_else(|| viewer::to_bevy(u.position));
+            dot(p.x, p.z, 4, [235, 72, 72, 255]);
+        }
+    }
+    dot(player_feet.x, player_feet.z, 5, [110, 225, 255, 255]);
+    flash_hud::game::Image {
+        width: SIZE,
+        height: SIZE,
+        rgba,
+    }
+}
+
+/// Render a clean top-down radar bitmap at `size` x `size` centered on the player,
+/// marking nearby NPCs (gold), hostile units (red), and the player (cyan).
+fn render_radar(
+    game: &crate::Game,
+    walk: &crate::Walk,
+    player_feet: Vec3,
+    size: u32,
+) -> flash_hud::game::Image {
+    let half = (size as f32) * 0.5;
+    const RANGE_M: f32 = 45.0;
+    let step = (size / 8).max(1);
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - half;
+            let dy = y as f32 - half;
             let r2 = dx * dx + dy * dy;
-            let idx = ((y * SIZE + x) * 4) as usize;
-            let grid = (x % 20 == 0 || y % 20 == 0) && r2 < HALF * HALF;
+            let idx = ((y * size + x) * 4) as usize;
+            let grid = (x % step == 0 || y % step == 0) && r2 < half * half;
             if grid {
                 rgba[idx] = 22;
                 rgba[idx + 1] = 44;
@@ -1712,28 +2285,15 @@ fn render_minimap(
             }
         }
     }
+    let dot_r = ((size / 48) as i32).max(3);
     let mut dot = |wx: f32, wz: f32, radius: i32, color: [u8; 4]| {
-        let px = HALF + ((wx - player_feet.x) / RANGE_M) * HALF;
-        let py = HALF + ((wz - player_feet.z) / RANGE_M) * HALF;
-        let cx = px.round() as i32;
-        let cy = py.round() as i32;
-        for oy in -radius..=radius {
-            for ox in -radius..=radius {
-                if ox * ox + oy * oy > radius * radius {
-                    continue;
-                }
-                let x = cx + ox;
-                let y = cy + oy;
-                if x >= 0 && x < SIZE as i32 && y >= 0 && y < SIZE as i32 {
-                    let idx = ((y as u32 * SIZE + x as u32) * 4) as usize;
-                    rgba[idx..idx + 4].copy_from_slice(&color);
-                }
-            }
-        }
+        let cx = (half + ((wx - player_feet.x) / RANGE_M) * half).round() as i32;
+        let cy = (half + ((wz - player_feet.z) / RANGE_M) * half).round() as i32;
+        draw_map_dot(&mut rgba, size, size, cx, cy, radius, color);
     };
     for npc in &game.npcs {
         let p = viewer::to_bevy(npc.position);
-        dot(p.x, p.z, 3, [242, 204, 89, 255]);
+        dot(p.x, p.z, dot_r, [242, 204, 89, 255]);
     }
     for (id, _) in &game.foe_names {
         if let Some(u) = game.world.unit(*id)
@@ -1744,13 +2304,13 @@ fn render_minimap(
                 .get(id)
                 .map(|f| viewer::area_to_bevy(f.motion.feet))
                 .unwrap_or_else(|| viewer::to_bevy(u.position));
-            dot(p.x, p.z, 3, [235, 72, 72, 255]);
+            dot(p.x, p.z, dot_r, [235, 72, 72, 255]);
         }
     }
-    dot(player_feet.x, player_feet.z, 4, [110, 225, 255, 255]);
+    dot(player_feet.x, player_feet.z, dot_r + 1, [110, 225, 255, 255]);
     flash_hud::game::Image {
-        width: SIZE,
-        height: SIZE,
+        width: size,
+        height: size,
         rgba,
     }
 }
@@ -1805,12 +2365,25 @@ fn send_unit(thread: &HudThread, id: f64, unit: &Unit, old: Option<&Unit>, clock
     let old_cast = old.and_then(|o| o.cast.as_ref());
     if unit.cast.as_ref() != old_cast {
         if let Some(c) = old_cast {
+            let outcome = match unit.cast_end_outcome {
+                Some((ab, code)) if ab == c.ability => code,
+                _ => CAST_STOPPED,
+            };
+            thread.set_cast_timer(id as u32, None);
             thread.invoke(
                 "setCharacterCastState",
-                vec![n(id), n(f64::from(c.ability)), n(CAST_STOPPED)],
+                vec![n(id), n(f64::from(c.ability)), n(outcome)],
             );
         }
         if let Some(c) = &unit.cast {
+            let left_ms = (c.ends - clock.0).max(0) as u64;
+            thread.set_cast_timer(
+                id as u32,
+                Some(flash_hud::game::Timer {
+                    ends: std::time::Instant::now() + std::time::Duration::from_millis(left_ms),
+                    duration: c.length as f64 / 1000.0,
+                }),
+            );
             thread.invoke(
                 "setCharacterCast",
                 vec![
@@ -1819,11 +2392,14 @@ fn send_unit(thread: &HudThread, id: f64, unit: &Unit, old: Option<&Unit>, clock
                     Value::String(c.name.clone()),
                     Value::String(c.icon.clone()),
                     n(c.length as f64 / 1000.0),
-                    n((c.ends - clock.0).max(0) as f64 / 1000.0),
+                    n(left_ms as f64 / 1000.0),
                     Value::Bool(c.channel),
                 ],
             );
         }
+    }
+    if old.is_none_or(|o| o.effects != unit.effects) {
+        send_effects(thread, id, &unit.effects, clock);
     }
     if old.is_none_or(|o| o.npc != unit.npc) {
         thread.invoke("setCharacterIsNPC", vec![n(id), Value::Bool(unit.npc)]);
@@ -1841,6 +2417,70 @@ fn send_unit(thread: &HudThread, id: f64, unit: &Unit, old: Option<&Unit>, clock
         if differs(get) {
             thread.invoke(event, vec![n(id), n(get(unit))]);
         }
+    }
+}
+
+/// Populate the positive (buff) and negative (debuff) effect trays for `id`.
+fn send_effects(thread: &HudThread, id: f64, effects: &[EffectSlot], clock: Clock) {
+    let n = Value::Number;
+    let is_player = (id - PLAYER_ID).abs() < 0.5;
+    let pos_event = if is_player {
+        "onChangedPlayerEffectPositiveSlot"
+    } else {
+        "onChangedTargetEffectPositiveSlot"
+    };
+    let neg_event = if is_player {
+        "onChangedPlayerEffectNegativeSlot"
+    } else {
+        "onChangedTargetEffectNegativeSlot"
+    };
+    // Clear both trays first: slot 0 with type=null and ownerID at arg 3.
+    thread.invoke(pos_event, vec![n(0.0), Value::Null, Value::Null, n(id)]);
+    thread.invoke(neg_event, vec![n(0.0), Value::Null, Value::Null, n(id)]);
+    let mut pos_slot = 0u32;
+    let mut neg_slot = 0u32;
+    for eff in effects {
+        let remaining_ms = (eff.ends - clock.0).max(0) as u64;
+        let duration_s = (eff.length.max(1) as f64) / 1000.0;
+        let timer = flash_hud::game::Timer {
+            ends: std::time::Instant::now() + std::time::Duration::from_millis(remaining_ms),
+            duration: duration_s,
+        };
+        thread.set_effect(
+            eff.id,
+            Some(flash_hud::game::Effect {
+                icon: eff.icon.clone(),
+                name: eff.name.clone(),
+                description: eff.description.clone(),
+                timer,
+            }),
+        );
+        let (event, slot_idx) = if eff.positive {
+            let s = pos_slot;
+            pos_slot += 1;
+            (pos_event, s)
+        } else {
+            let s = neg_slot;
+            neg_slot += 1;
+            (neg_event, s)
+        };
+        let caster_id = if eff.caster_is_player { PLAYER_ID } else { id };
+        thread.invoke(
+            event,
+            vec![
+                n(f64::from(slot_idx)),
+                n(SLOT_EFFECT),
+                n(f64::from(eff.id)),
+                n(duration_s),
+                n(f64::from(eff.stacks.max(1))),
+                Value::Bool(false),
+                n(id),
+                n(caster_id),
+                Value::Bool(!eff.positive),
+                Value::Bool(eff.positive),
+                Value::Bool(false),
+            ],
+        );
     }
 }
 
