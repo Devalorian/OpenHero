@@ -236,6 +236,13 @@ fn main() {
     .add_systems(Startup, viewer::crash::refuse_software_adapter)
     .add_systems(
         Update,
+        (play_fx_sounds, step_fx_sound_fades)
+            .chain()
+            .in_set(Stage::Audio)
+            .after(MusicSet),
+    )
+    .add_systems(
+        Update,
         update_crash_breadcrumbs
             .in_set(Stage::Audio)
             .after(MusicSet)
@@ -2066,10 +2073,161 @@ fn ability_clips_and_fx(
                 fx_use.push(shake_only);
             }
         }
+        let wevts: Vec<(i64, f32)> = script
+            .weapon_events
+            .iter()
+            .filter(|we| step_passes(we.step))
+            .map(|we| {
+                let d = we
+                    .trigger
+                    .filter(|&t| t != 0)
+                    .and_then(|t| clip_trigger_times(install, &script_clips, t).into_iter().next())
+                    .unwrap_or(0.0);
+                (we.kind, d)
+            })
+            .collect();
+        let vcues: Vec<(String, f32)> = script
+            .voice_cues
+            .iter()
+            .filter(|vc| step_passes(vc.step))
+            .filter_map(|vc| {
+                let evt = if !vc.is_bark {
+                    match vc.grunt_event {
+                        Some(1) => "Play_voc_grunt_attack_normal".to_string(),
+                        Some(2) => "Play_voc_grunt_attack_success".to_string(),
+                        Some(9) => "Play_voc_grunt_pain_critical".to_string(),
+                        Some(10) => "Play_voc_grunt_pain_light".to_string(),
+                        Some(11) => "Play_voc_grunt_pain_normal".to_string(),
+                        Some(14) => "Play_voc_grunt_attack_aggro".to_string(),
+                        _ => return None,
+                    }
+                } else {
+                    return None;
+                };
+                let d = vc
+                    .trigger
+                    .filter(|&t| t != 0)
+                    .and_then(|t| clip_trigger_times(install, &script_clips, t).into_iter().next())
+                    .unwrap_or(0.0);
+                Some((evt, d))
+            })
+            .collect();
+        let rolled_bones: Vec<(String, i64)> = script
+            .rolls
+            .iter()
+            .filter(|r| step_passes(r.step) && r.var_name.eq_ignore_ascii_case("varTargetBone"))
+            .flat_map(|r| r.choices.iter().cloned())
+            .collect();
+        if !wevts.is_empty() || !vcues.is_empty() || !rolled_bones.is_empty() {
+            if let Some(first) = fx_use.first_mut().or_else(|| fx_hit.first_mut()) {
+                first.weapon_events.extend(wevts);
+                first.voice_cues.extend(vcues);
+                if first.rolled_target_bones.is_empty() {
+                    first.rolled_target_bones = rolled_bones;
+                }
+            }
+        }
     }
     fx_use.truncate(24);
     fx_hit.truncate(24);
     (out, fx_use, fx_hit)
+}
+
+/// Smoothly ramps volume for 3D-attenuated FX sound cues with `fade_in` / `fade_out`.
+#[derive(Component)]
+struct FxSoundFade {
+    age: f32,
+    target_vol: f32,
+    fade_in: f32,
+    fade_out: f32,
+}
+
+/// Drains `viewer_bodies::fx::FxSoundQueue` and plays 3D-attenuated `_fx3DSoundList`
+/// / `_fxSoundList` events through Bevy's audio player with per-event gain and fade.
+fn play_fx_sounds(
+    mut commands: Commands,
+    mut queue: ResMut<viewer_bodies::fx::FxSoundQueue>,
+    install: Option<Res<viewer::SharedInstall>>,
+    banks: Option<Res<viewer_music::sfx::SfxBanks>>,
+    sounds: Option<ResMut<viewer_music::sfx::AbilitySounds>>,
+    mut audio: ResMut<Assets<AudioSource>>,
+    playing: Query<(), With<viewer_music::sfx::AbilitySound>>,
+) {
+    if queue.0.is_empty() {
+        return;
+    }
+    let events = std::mem::take(&mut queue.0);
+    let (Some(install), Some(banks), Some(mut sounds)) = (install, banks, sounds) else {
+        return;
+    };
+    let tune = viewer::tune::Music::current();
+    let mut count = playing.iter().count();
+    for ev in events {
+        if count >= viewer_music::sfx::MOST_SOUNDS || ev.start_event.is_empty() {
+            continue;
+        }
+        let key = ev.start_event.to_ascii_lowercase();
+        if !sounds.by_event.contains_key(&key) {
+            let mut choices = Vec::new();
+            for sref in banks.0.event(&ev.start_event).into_iter().flatten() {
+                if !sounds.files.contains_key(&sref) {
+                    let handle = banks
+                        .0
+                        .ogg(&install.0, sref)
+                        .ok()
+                        .map(|ogg| audio.add(AudioSource { bytes: ogg.into() }));
+                    sounds.files.insert(sref, handle);
+                }
+                if let Some(Some(h)) = sounds.files.get(&sref) {
+                    choices.push(h.clone());
+                }
+            }
+            sounds.by_event.insert(key.clone(), choices);
+        }
+        let Some(choices) = sounds.by_event.get(&key) else {
+            continue;
+        };
+        if choices.is_empty() {
+            continue;
+        }
+        let target_vol = (tune.effects_volume * ev.gain).clamp(0.0, 2.0);
+        if target_vol <= 0.01 {
+            continue;
+        }
+        let start_vol = if ev.fade_in > 0.02 { 0.01 } else { target_vol };
+        let mut ec = commands.spawn((
+            viewer_music::sfx::AbilitySound,
+            AudioPlayer(choices[0].clone()),
+            PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(start_vol)),
+        ));
+        if ev.fade_in > 0.02 || ev.fade_out > 0.02 {
+            ec.insert(FxSoundFade {
+                age: 0.0,
+                target_vol,
+                fade_in: ev.fade_in,
+                fade_out: ev.fade_out,
+            });
+        }
+        count += 1;
+    }
+}
+
+fn step_fx_sound_fades(
+    time: Res<Time>,
+    mut sinks: Query<(&mut FxSoundFade, &mut AudioSink)>,
+) {
+    let dt = time.delta_secs();
+    for (mut fade, mut sink) in &mut sinks {
+        fade.age += dt;
+        let mut vol = fade.target_vol;
+        if fade.fade_in > 0.02 && fade.age < fade.fade_in {
+            vol *= (fade.age / fade.fade_in).clamp(0.0, 1.0);
+        } else if fade.fade_out > 0.02 && fade.age > fade.fade_in + 0.5 {
+            let fo_t = ((fade.age - (fade.fade_in + 0.5)) / fade.fade_out).clamp(0.0, 1.0);
+            vol *= 1.0 - fo_t;
+        }
+        sink.set_volume(bevy::audio::Volume::Linear(vol));
+    }
 }
 
 /// Reads the sounds of every ability in `kit` that has none yet, turning
@@ -5622,6 +5780,7 @@ fn setup_base(
     let started = std::time::Instant::now();
     commands.spawn((
         Camera3d::default(),
+        bevy::camera::visibility::RenderLayers::from_layers(&[0, 2]),
         // The pass judges props from `play`'s frame, and `tor occlusion`
         // reads the same one: said out loud rather than left to Bevy's
         // default, so the two cannot drift.

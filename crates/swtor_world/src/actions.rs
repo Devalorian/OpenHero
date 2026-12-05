@@ -107,6 +107,12 @@ pub struct ScriptPlays {
     pub hit_notes: Vec<epp::HitNote>,
     /// `CameraShake` commands from the script.
     pub camera_shakes: Vec<epp::CameraShake>,
+    /// Weapon draw/stow/toggle commands from the script.
+    pub weapon_events: Vec<epp::WeaponEvent>,
+    /// Combat grunt and bark voice cues from the script.
+    pub voice_cues: Vec<epp::VoiceCue>,
+    /// Weighted random rolls (`ROLL`) from the script.
+    pub rolls: Vec<epp::RollCmd>,
 }
 
 /// What each of `scripts` plays, resolved through `table`. `weapon` picks
@@ -132,6 +138,9 @@ pub fn plays(
                     stop_effects: script.stop_effects,
                     hit_notes: script.hit_notes,
                     camera_shakes: script.camera_shakes,
+                    weapon_events: script.weapon_events,
+                    voice_cues: script.voice_cues,
+                    rolls: script.rolls,
                 }
             }
             Err(e) => ScriptPlays {
@@ -143,6 +152,9 @@ pub fn plays(
                 stop_effects: vec![],
                 hit_notes: vec![],
                 camera_shakes: vec![],
+                weapon_events: vec![],
+                voice_cues: vec![],
+                rolls: vec![],
             },
         })
         .collect()

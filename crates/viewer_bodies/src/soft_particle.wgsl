@@ -5,6 +5,7 @@
 // - Radial blur feathering (`.BlurFactor`)
 // - Volumetric hemisphere normal curvature shading (`.NormalCurvature`)
 // - Fresnel environment reflection highlight (`.Reflect`)
+// - GPU second mask texture with independent flipbook atlas UV (`.Texture2Atlassed`)
 
 #import bevy_pbr::{
     pbr_fragment::pbr_input_from_standard_material,
@@ -24,12 +25,20 @@ struct SoftParticleUniform {
     blur_factor: f32,
     normal_curvature: f32,
     reflect_strength: f32,
+    has_mask: u32,
     tex2_atlassed: u32,
-    _pad: u32,
+    mask_uv_scale: vec2<f32>,
+    mask_uv_offset: vec2<f32>,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(100)
 var<uniform> soft_ext: SoftParticleUniform;
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(101)
+var mask_texture: texture_2d<f32>;
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(102)
+var mask_sampler: sampler;
 
 @fragment
 fn fragment(
@@ -39,6 +48,22 @@ fn fragment(
     let pbr_input = pbr_input_from_standard_material(vertex_output, is_front);
     var out: FragmentOutput;
     out.color = pbr_input.material.base_color;
+
+    // GPU second mask texture sampling (atlassed or full-frame).
+    if soft_ext.has_mask != 0u {
+        let mask_uv = select(
+            vertex_output.uv,
+            vertex_output.uv * soft_ext.mask_uv_scale + soft_ext.mask_uv_offset,
+            soft_ext.tex2_atlassed != 0u,
+        );
+        let m = textureSample(mask_texture, mask_sampler, mask_uv);
+        let mask_val = clamp(max(m.a, max(m.r, max(m.g, m.b))), 0.0, 1.0);
+        if soft_ext.is_additive != 0u {
+            out.color = vec4<f32>(out.color.rgb * mask_val, out.color.a * mask_val);
+        } else {
+            out.color.a *= mask_val;
+        }
+    }
 
     // Volumetric hemisphere normal curvature shading for smoke and explosions.
     if soft_ext.normal_curvature > 0.001 {

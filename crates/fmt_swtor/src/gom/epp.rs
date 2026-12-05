@@ -408,6 +408,35 @@ pub struct VoiceCue {
     pub trigger: Option<u32>,
 }
 
+/// A weighted random roll (`COMMAND_KIND = 9`, `ROLL`) assigning a script variable.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RollCmd {
+    pub var_name: String,
+    pub choices: Vec<(String, i64)>,
+    pub step: usize,
+    pub trigger: Option<u32>,
+}
+
+/// A shared counter increment (`COMMAND_KIND = 4`, `INCREMENT_SHARED_VAR`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IncrementVarCmd {
+    pub var_name: String,
+    pub increment: i64,
+    pub modulo: i64,
+    pub step: usize,
+    pub trigger: Option<u32>,
+}
+
+/// A dye override command (`COMMAND_KIND = 26`, `SET_DYE_OVERRIDE`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DyeOverrideCmd {
+    pub source: Option<ActorRole>,
+    pub target: Option<ActorRole>,
+    pub dye_id: i64,
+    pub step: usize,
+    pub trigger: Option<u32>,
+}
+
 /// What an effect script plays, in step order.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Script {
@@ -424,6 +453,16 @@ pub struct Script {
     pub weapon_events: Vec<WeaponEvent>,
     /// Combat grunt and bark voice cues.
     pub voice_cues: Vec<VoiceCue>,
+    /// Weighted random variable rolls (`ROLL`).
+    pub rolls: Vec<RollCmd>,
+    /// Shared variable increments (`INCREMENT_SHARED_VAR`).
+    pub increments: Vec<IncrementVarCmd>,
+    /// Dye override commands (`SET_DYE_OVERRIDE`).
+    pub dye_overrides: Vec<DyeOverrideCmd>,
+    /// Whether the script contains `REPLAY_APPEARANCE` (`18`).
+    pub replays_appearance: bool,
+    /// Number of `SKIP_NEXT_RESULT` (`19`) / `GET_NEXT_RESULT` (`20`) result-queue steps.
+    pub result_queue_ops: u32,
     /// Step conditions indexed by 1-based step number.
     pub step_conditions: Vec<(usize, Vec<StepCondition>)>,
     /// The trigger map: trigger number and the step numbers it starts.
@@ -625,13 +664,53 @@ pub fn read(fields: &[Field]) -> Script {
             let Value::Object(c) = command else {
                 continue;
             };
-            if field(c, COMMAND_KIND).and_then(key) == Some(SET_VAR)
+            let kind_pre = field(c, COMMAND_KIND).and_then(key);
+            if kind_pre == Some(SET_VAR)
                 && let Some(Value::Str(k)) = map_get(c, COMMAND_STRINGS, KEY_VAR_NAME)
                 && let Some(Value::Str(v)) = map_get(c, COMMAND_STRINGS, KEY_VAR_VALUES)
                 && !k.trim().is_empty()
                 && !v.trim().is_empty()
             {
                 script_vars.push((k.trim().to_string(), v.trim().to_string()));
+            } else if kind_pre == Some(ROLL)
+                && let Some(Value::Str(k)) = map_get(c, COMMAND_STRINGS, KEY_VAR_NAME)
+                && !k.trim().is_empty()
+            {
+                let mut vals = Vec::new();
+                if let Some(Value::List(items)) = map_get(c, COMMAND_STRING_LISTS, KEY_VAR_VALUES) {
+                    for it in items {
+                        if let Value::Str(s) = it
+                            && !s.trim().is_empty()
+                        {
+                            vals.push(s.trim().to_string());
+                        }
+                    }
+                }
+                let mut weights = Vec::new();
+                if let Some(Value::List(items)) = map_get(c, COMMAND_INT_LISTS, KEY_VAR_VALUES) {
+                    for it in items {
+                        if let Some(w) = key(it) {
+                            weights.push(w.max(1));
+                        }
+                    }
+                }
+                if !vals.is_empty() {
+                    let best_idx = weights
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|&(_, w)| *w)
+                        .map(|(i, _)| i)
+                        .unwrap_or(0)
+                        .min(vals.len() - 1);
+                    script_vars.push((k.trim().to_string(), vals[best_idx].clone()));
+                }
+            } else if kind_pre == Some(INCREMENT_SHARED_VAR)
+                && let Some(Value::Str(k)) = map_get(c, COMMAND_STRINGS, KEY_VAR_NAME)
+                && !k.trim().is_empty()
+            {
+                let inc = map_get(c, COMMAND_INTS, 6).and_then(key).unwrap_or(1);
+                let modulo = map_get(c, COMMAND_INTS, 7).and_then(key).unwrap_or(2).max(1);
+                script_vars.push((k.trim().to_string(), (inc % modulo).to_string()));
             }
         }
     }
@@ -838,6 +917,71 @@ pub fn read(fields: &[Field]) -> Script {
                         bark_cnv: text(91),
                         bark_line: map_get(c, COMMAND_INTS, 92).and_then(key),
                         actor: role(KEY_ACTOR),
+                        step: number,
+                        trigger: None,
+                    });
+                }
+                Some(ROLL) => {
+                    if let Some(var_name) = text(KEY_VAR_NAME) {
+                        let mut vals = Vec::new();
+                        if let Some(Value::List(items)) =
+                            map_get(c, COMMAND_STRING_LISTS, KEY_VAR_VALUES)
+                        {
+                            for it in items {
+                                if let Value::Str(s) = it
+                                    && !s.trim().is_empty()
+                                {
+                                    vals.push(s.trim().to_string());
+                                }
+                            }
+                        }
+                        let mut weights = Vec::new();
+                        if let Some(Value::List(items)) =
+                            map_get(c, COMMAND_INT_LISTS, KEY_VAR_VALUES)
+                        {
+                            for it in items {
+                                if let Some(w) = key(it) {
+                                    weights.push(w.max(1));
+                                }
+                            }
+                        }
+                        let choices: Vec<(String, i64)> = vals
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, v)| (v, weights.get(i).copied().unwrap_or(1)))
+                            .collect();
+                        if !choices.is_empty() {
+                            script.rolls.push(RollCmd {
+                                var_name,
+                                choices,
+                                step: number,
+                                trigger: None,
+                            });
+                        }
+                    }
+                }
+                Some(INCREMENT_SHARED_VAR) => {
+                    if let Some(var_name) = text(KEY_VAR_NAME) {
+                        script.increments.push(IncrementVarCmd {
+                            var_name,
+                            increment: map_get(c, COMMAND_INTS, 6).and_then(key).unwrap_or(1),
+                            modulo: map_get(c, COMMAND_INTS, 7).and_then(key).unwrap_or(2).max(1),
+                            step: number,
+                            trigger: None,
+                        });
+                    }
+                }
+                Some(REPLAY_APPEARANCE) => {
+                    script.replays_appearance = true;
+                }
+                Some(SKIP_NEXT_RESULT | GET_NEXT_RESULT) => {
+                    script.result_queue_ops = script.result_queue_ops.saturating_add(1);
+                }
+                Some(SET_DYE_OVERRIDE) => {
+                    script.dye_overrides.push(DyeOverrideCmd {
+                        source: role(KEY_FX_CASTER),
+                        target: role(KEY_FX_TARGET),
+                        dye_id: map_get(c, COMMAND_INTS, 99).and_then(key).unwrap_or(0),
                         step: number,
                         trigger: None,
                     });

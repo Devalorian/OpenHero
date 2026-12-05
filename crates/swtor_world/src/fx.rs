@@ -818,6 +818,12 @@ pub struct ResolvedFx {
     pub sounds: Vec<ResolvedSound>,
     /// Camera shake cues `(magnitude, duration_sec)` from `epp::CAMERA_SHAKE`.
     pub camera_shakes: Vec<(f32, f32)>,
+    /// Mid-ability weapon state cues `(epp_kind, delay_sec)` (`DRAW`/`STOW`/`TURN_ON`/`TURN_OFF`/`POP_OUT`/`POP_IN`).
+    pub weapon_events: Vec<(i64, f32)>,
+    /// Combat grunt / bark cues `(wwise_event_name, delay_sec)` from `PLAY_GRUNT` / `PLAY_BARK`.
+    pub voice_cues: Vec<(String, f32)>,
+    /// Weighted random target-bone choices from `epp::ROLL` (`varTargetBone`).
+    pub rolled_target_bones: Vec<(String, i64)>,
 }
 
 impl ResolvedFx {

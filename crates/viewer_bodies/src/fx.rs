@@ -737,8 +737,10 @@ pub struct SoftParticleUniform {
     pub blur_factor: f32,
     pub normal_curvature: f32,
     pub reflect_strength: f32,
+    pub has_mask: u32,
     pub tex2_atlassed: u32,
-    pub _pad: u32,
+    pub mask_uv_scale: Vec2,
+    pub mask_uv_offset: Vec2,
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
@@ -750,7 +752,13 @@ pub struct SoftParticleExt {
     pub blur_factor: f32,
     pub normal_curvature: f32,
     pub reflect_strength: f32,
+    pub has_mask: u32,
     pub tex2_atlassed: u32,
+    pub mask_uv_scale: Vec2,
+    pub mask_uv_offset: Vec2,
+    #[texture(101)]
+    #[sampler(102)]
+    pub mask_texture: Option<Handle<Image>>,
 }
 
 impl From<&SoftParticleExt> for SoftParticleUniform {
@@ -762,8 +770,10 @@ impl From<&SoftParticleExt> for SoftParticleUniform {
             blur_factor: ext.blur_factor,
             normal_curvature: ext.normal_curvature,
             reflect_strength: ext.reflect_strength,
+            has_mask: ext.has_mask,
             tex2_atlassed: ext.tex2_atlassed,
-            _pad: 0,
+            mask_uv_scale: ext.mask_uv_scale,
+            mask_uv_offset: ext.mask_uv_offset,
         }
     }
 }
@@ -1557,6 +1567,30 @@ pub fn spawn_fx(
         });
         for spec in specs {
             let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // If the epp script used `ROLL` on `varTargetBone`, pick a weighted
+            // bone per cast so multi-hit/barrage abilities distribute impacts.
+            let spec = if !spec.rolled_target_bones.is_empty() {
+                let total_w: i64 = spec
+                    .rolled_target_bones
+                    .iter()
+                    .map(|(_, w)| (*w).max(1))
+                    .sum();
+                let pick_w = (seed as i64) % total_w.max(1);
+                let mut acc = 0i64;
+                let mut chosen = spec.rolled_target_bones[0].0.as_str();
+                for (bone, w) in &spec.rolled_target_bones {
+                    acc += (*w).max(1);
+                    if pick_w < acc {
+                        chosen = bone.as_str();
+                        break;
+                    }
+                }
+                let mut cloned = (*spec).clone();
+                cloned.apply_bone_overrides(None, Some(chosen));
+                Arc::new(cloned)
+            } else {
+                spec
+            };
             for &(mag, dur) in &spec.camera_shakes {
                 shake.active.push(ActiveShake {
                     age: 0.0,
@@ -1720,7 +1754,46 @@ pub fn step_fx_instances(
     let quad = cache.quad_mesh(&mut meshes);
 
     for (inst_entity, mut inst) in &mut instances {
+        let prev_age = inst.age;
         inst.age += dt;
+        // Fire mid-ability `epp` weapon draw/stow/toggle events at their scheduled delay.
+        for &(wkind, delay) in &inst.spec.weapon_events {
+            if prev_age <= delay && inst.age > delay {
+                if let Some((caster_ent, _, _, _)) =
+                    bodies.iter().find(|(_, b, _, _)| b.0 == inst.caster)
+                {
+                    commands.queue(move |world: &mut World| {
+                        use fmt_swtor::gom::epp::{
+                            DRAW_WEAPON, POP_WEAPON_IN, POP_WEAPON_OUT, STOW_WEAPON,
+                            TURN_WEAPON_OFF, TURN_WEAPON_ON,
+                        };
+                        let draw = matches!(wkind, DRAW_WEAPON | TURN_WEAPON_ON | POP_WEAPON_OUT);
+                        let stow = matches!(wkind, STOW_WEAPON | TURN_WEAPON_OFF | POP_WEAPON_IN);
+                        if let Some(mut sb) = world.get_mut::<SkinnedBody>(caster_ent) {
+                            if draw {
+                                sb.weapon_drawn = true;
+                                sb.stowed = false;
+                            } else if stow {
+                                sb.weapon_drawn = false;
+                                sb.stowed = true;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        // Fire mid-ability combat grunt / bark voice cues into `FxSoundQueue`.
+        for (vc_evt, delay) in &inst.spec.voice_cues {
+            if prev_age <= *delay && inst.age > *delay {
+                sound_queue.0.push(AttenuatedSoundEvent {
+                    start_event: vc_evt.clone(),
+                    stop_event: String::new(),
+                    gain: 0.9,
+                    fade_in: 0.0,
+                    fade_out: 0.0,
+                });
+            }
+        }
         if inst.age <= dt * 1.5 && !inst.spec.sounds.is_empty() {
             let src_pos = bodies
                 .iter()
@@ -3749,7 +3822,12 @@ fn spawn_emitter_node(
     if resolved_tex_path.is_some_and(|t| t.ends_with("/black.dds")) {
         return;
     }
-    let tex = if e.mask_texture.is_some() && e.hue_ramp.is_none() {
+    let gpu_mask_tex = if e.texture2_atlassed && e.mask_texture.is_some() {
+        cache.texture_opt(e.mask_texture.as_deref(), None, install, images)
+    } else {
+        None
+    };
+    let tex = if e.mask_texture.is_some() && e.hue_ramp.is_none() && gpu_mask_tex.is_none() {
         cache.texture_masked(
             resolved_tex_path,
             e.mask_texture.as_deref(),
@@ -3950,8 +4028,12 @@ fn spawn_emitter_node(
             || e.blur_factor > 0.01
             || e.normal_curvature > 0.01
             || e.reflect
-            || e.texture2_atlassed;
+            || gpu_mask_tex.is_some();
         let bb_mat = if needs_soft_ext {
+            let mask_scale = Vec2::new(
+                1.0 / e.grid[0].max(1) as f32,
+                1.0 / e.grid[1].max(1) as f32,
+            );
             BillboardMat::Soft(soft_materials.add(SoftParticleMaterial {
                 base: base_mat,
                 extension: SoftParticleExt {
@@ -3961,7 +4043,11 @@ fn spawn_emitter_node(
                     blur_factor: e.blur_factor,
                     normal_curvature: e.normal_curvature,
                     reflect_strength: if e.reflect { 1.0 } else { 0.0 },
+                    has_mask: u32::from(gpu_mask_tex.is_some()),
                     tex2_atlassed: u32::from(e.texture2_atlassed),
+                    mask_uv_scale: mask_scale,
+                    mask_uv_offset: uv_transform.translation,
+                    mask_texture: gpu_mask_tex.clone(),
                 },
             }))
         } else {
@@ -4266,7 +4352,7 @@ fn spawn_projector_node(
     quad: &Handle<Mesh>,
     install: Option<&SharedInstall>,
     cache: &mut FxTextureCache,
-    meshes: &mut Assets<Mesh>,
+    _meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     decal_materials: &mut Assets<ProjectorDecalMaterial>,
     images: &mut Assets<Image>,
@@ -4340,14 +4426,13 @@ fn spawn_projector_node(
                 install,
                 images,
             ) {
-                let shell_mesh = meshes.add(Mesh::from(Capsule3d::new(0.42, 0.95)));
                 let shell_mat = decal_materials.add(ProjectorDecalMaterial {
                     base: StandardMaterial {
                         base_color: Color::srgba(
                             c0[0].max(0.05),
                             c0[1].max(0.05),
                             c0[2].max(0.05),
-                            (c0[3] * 0.65).clamp(0.05, 0.85),
+                            (c0[3] * 0.72).clamp(0.05, 0.90),
                         ),
                         base_color_texture: Some(tex),
                         emissive: LinearRgba::BLACK,
@@ -4358,6 +4443,7 @@ fn spawn_projector_node(
                             AlphaMode::Blend
                         },
                         cull_mode: None,
+                        depth_bias: 0.02,
                         ..default()
                     },
                     extension: ProjectorDecalExt {
@@ -4367,30 +4453,60 @@ fn spawn_projector_node(
                         intensity: p.color_intensity.clamp(0.25, 2.5),
                     },
                 });
-                let shell_tf = Transform::from_translation(Vec3::Y * 1.05);
-                let shell_ent = commands
-                    .spawn((
-                        Mesh3d(shell_mesh),
-                        MeshMaterial3d(shell_mat.clone()),
-                        shell_tf,
-                        NotShadowCaster,
-                        FxNode,
-                        FxDecalShell {
-                            age: 0.0,
-                            duration: p.duration.clamp(0.18, 4.0),
-                            u_scroll: p.u_scroll,
-                            v_scroll: p.v_scroll,
-                            u_tile: p.u_tile,
-                            v_tile: p.v_tile,
-                            base_intensity: p.color_intensity.clamp(0.25, 2.5),
-                            fade_in: p.fade_in.clone(),
-                            fade_out: p.fade_out.clone(),
-                            material: shell_mat,
-                        },
-                    ))
-                    .id();
-                try_add_child(commands, body, shell_ent);
-                inst.owned.push(shell_ent);
+                let shell_dur = p.duration.clamp(0.18, 4.0);
+                let u_scroll = p.u_scroll;
+                let v_scroll = p.v_scroll;
+                let u_tile = p.u_tile;
+                let v_tile = p.v_tile;
+                let base_intensity = p.color_intensity.clamp(0.25, 2.5);
+                let fade_in = p.fade_in.clone();
+                let fade_out = p.fade_out.clone();
+                // Project directly onto the target/caster's actual skinned armor/body meshes
+                // (reusing their exact `Mesh3d` and `SkinnedMesh` handles, zero capsule approximation).
+                commands.queue(move |world: &mut World| {
+                    let pieces: Vec<Entity> = world
+                        .get::<SkinnedBody>(body)
+                        .map(|sb| sb.pieces.clone())
+                        .unwrap_or_default();
+                    let mut overlays = Vec::new();
+                    for piece_ent in pieces {
+                        let mesh = world.get::<Mesh3d>(piece_ent).cloned();
+                        let skin = world
+                            .get::<bevy::mesh::skinning::SkinnedMesh>(piece_ent)
+                            .cloned();
+                        if let Some(m) = mesh {
+                            overlays.push((m, skin));
+                        }
+                    }
+                    for (m, skin) in overlays {
+                        let mut ec = world.spawn((
+                            m,
+                            MeshMaterial3d(shell_mat.clone()),
+                            Transform::IDENTITY,
+                            NotShadowCaster,
+                            FxNode,
+                            FxDecalShell {
+                                age: 0.0,
+                                duration: shell_dur,
+                                u_scroll,
+                                v_scroll,
+                                u_tile,
+                                v_tile,
+                                base_intensity,
+                                fade_in: fade_in.clone(),
+                                fade_out: fade_out.clone(),
+                                material: shell_mat.clone(),
+                            },
+                        ));
+                        if let Some(s) = skin {
+                            ec.insert(s);
+                        }
+                        let overlay_ent = ec.id();
+                        if let Ok(mut body_mut) = world.get_entity_mut(body) {
+                            body_mut.add_child(overlay_ent);
+                        }
+                    }
+                });
             }
         }
         return;
@@ -4700,6 +4816,9 @@ fn spawn_light_node(
         fade_in: l.fade_in.clone(),
         fade_out: l.fade_out.clone(),
     };
+    let char_only =
+        (l.do_characters || l.do_caster || l.do_target) && !l.do_granny && !l.do_heightmaps;
+    let light_radius = if l.do_specular { 0.08 } else { 0.45 };
     let ent = if l.is_spot {
         let outer = if l.outer_angle > 1.0 {
             l.outer_angle.to_radians()
@@ -4731,37 +4850,43 @@ fn spawn_light_node(
                 .looking_to(Vec3::NEG_Y, Vec3::Z)
                 .rotation
         });
-        commands
-            .spawn((
-                SpotLight {
-                    color,
-                    intensity: lumens * 2.0,
-                    range,
-                    inner_angle: inner,
-                    outer_angle: outer,
-                    shadow_maps_enabled: false,
-                    ..default()
-                },
-                Transform::from_translation(pos).with_rotation(spot_rot),
-                FxNode,
-                light_comp,
-            ))
-            .id()
+        let mut ec = commands.spawn((
+            SpotLight {
+                color,
+                intensity: lumens * 2.0,
+                range,
+                radius: light_radius,
+                inner_angle: inner,
+                outer_angle: outer,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_translation(pos).with_rotation(spot_rot),
+            FxNode,
+            light_comp,
+        ));
+        if char_only {
+            ec.insert(bevy::camera::visibility::RenderLayers::layer(2));
+        }
+        ec.id()
     } else {
-        commands
-            .spawn((
-                PointLight {
-                    color,
-                    intensity: lumens,
-                    range,
-                    shadow_maps_enabled: false,
-                    ..default()
-                },
-                Transform::from_translation(pos),
-                FxNode,
-                light_comp,
-            ))
-            .id()
+        let mut ec = commands.spawn((
+            PointLight {
+                color,
+                intensity: lumens,
+                range,
+                radius: light_radius,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_translation(pos),
+            FxNode,
+            light_comp,
+        ));
+        if char_only {
+            ec.insert(bevy::camera::visibility::RenderLayers::layer(2));
+        }
+        ec.id()
     };
     inst.owned.push(ent);
     if !l.name.is_empty() {
@@ -5732,6 +5857,9 @@ pub fn step_fx(
             BillboardMat::Soft(h) => {
                 if let Some(mut mat) = soft_materials.get_mut(h) {
                     update_bb_mat(&mut mat.base);
+                    if mat.extension.tex2_atlassed != 0 {
+                        mat.extension.mask_uv_offset = mat.base.uv_transform.translation;
+                    }
                 }
             }
         }
@@ -6120,8 +6248,7 @@ pub fn step_fx(
             let needs_soft_ext = e.soft_particle_depth > 0.0
                 || e.blur_factor > 0.01
                 || e.normal_curvature > 0.01
-                || e.reflect
-                || e.texture2_atlassed;
+                || e.reflect;
             let bb_mat = if needs_soft_ext {
                 BillboardMat::Soft(soft_materials.add(SoftParticleMaterial {
                     base: base_mat,
@@ -6132,7 +6259,11 @@ pub fn step_fx(
                         blur_factor: e.blur_factor,
                         normal_curvature: e.normal_curvature,
                         reflect_strength: if e.reflect { 1.0 } else { 0.0 },
+                        has_mask: 0,
                         tex2_atlassed: u32::from(e.texture2_atlassed),
+                        mask_uv_scale: Vec2::ONE,
+                        mask_uv_offset: Vec2::ZERO,
+                        mask_texture: None,
                     },
                 }))
             } else {

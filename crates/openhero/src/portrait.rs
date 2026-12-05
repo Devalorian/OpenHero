@@ -177,7 +177,7 @@ fn mark_pieces(
     children: Query<&Children>,
     meshes: Query<Entity, (With<Mesh3d>, Without<RenderLayers>)>,
 ) {
-    let layers = RenderLayers::from_layers(&[0, PORTRAIT_LAYER]);
+    let layers = RenderLayers::from_layers(&[0, PORTRAIT_LAYER, 2]);
     let mut stack = Vec::new();
     for (root, body) in &bodies {
         let mut added = false;
