@@ -69,16 +69,22 @@ pub fn head_for_record(
 const NPC_EQUIPMENT: u64 = 0x4000_0008_2de6_de61;
 const EQUIP_BODY: u64 = 0x4000_0008_2de6_de58;
 const EQUIP_MELEE: u64 = 0x4000_0009_f512_9c77;
+const EQUIP_MELEE_OFFHAND: u64 = 0x4000_0009_f512_9c78;
 const EQUIP_RANGED: u64 = 0x4000_0009_f512_9c79;
+const EQUIP_RANGED_OFFHAND: u64 = 0x4000_0009_f512_9c7a;
 
 /// The weapon meshes an equipment entry names. A record usually gives one
 /// real item and an `itm.npc.unarmed` placeholder in the other field.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct WeaponMeshes {
     pub melee: Option<String>,
+    pub melee_offhand: Option<String>,
     pub ranged: Option<String>,
+    pub ranged_offhand: Option<String>,
     /// The blade colour a lightsaber item names. `None` for any other weapon.
     pub blade: Option<[f32; 3]>,
+    /// The blade colour for an offhand lightsaber, when carried.
+    pub blade_offhand: Option<[f32; 3]>,
 }
 
 /// The field a lightsaber item keeps its crystal colour in.
@@ -161,11 +167,26 @@ pub fn weapon_meshes_for_record(
         .is_some_and(|path| path.contains("saber"))
         .then(|| melee_item.and_then(|item| saber_blade_colour(install, catalog, item)))
         .flatten();
+    let melee_off_item = item_ref(inner, EQUIP_MELEE_OFFHAND);
+    let melee_offhand = melee_off_item.and_then(|item| weapon_mesh_from_item(install, catalog, item));
+    let blade_offhand = melee_offhand
+        .as_deref()
+        .is_some_and(|path| path.contains("saber"))
+        .then(|| {
+            melee_off_item
+                .and_then(|item| saber_blade_colour(install, catalog, item))
+                .or(blade)
+        })
+        .flatten();
     WeaponMeshes {
         melee,
+        melee_offhand,
         ranged: item_ref(inner, EQUIP_RANGED)
             .and_then(|item| weapon_mesh_from_item(install, catalog, item)),
+        ranged_offhand: item_ref(inner, EQUIP_RANGED_OFFHAND)
+            .and_then(|item| weapon_mesh_from_item(install, catalog, item)),
         blade,
+        blade_offhand,
     }
 }
 

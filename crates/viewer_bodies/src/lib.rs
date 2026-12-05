@@ -907,7 +907,8 @@ pub fn attach_outfit(
                 muzzle = Some(point);
             }
         }
-        let ranged_weapon = part.slot == "ranged";
+        let ranged_weapon = part.slot == "ranged"
+            || (part.slot == "offhand" && part.weapon.is_some_and(driven::shoots));
         // The `face` slot is the helmet or mask a look wears: its models are
         // named `face_gehelmet…`, `face_bhhelmet…` and the like, while the
         // `head` slot is the face underneath.
@@ -1006,7 +1007,13 @@ pub fn attach_outfit(
                     }
                     if weapon && let Some(kind) = part.weapon {
                         if ranged_weapon {
-                            ranged_kind.get_or_insert(kind);
+                            if part.slot == "offhand"
+                                && ranged_kind == Some(swtor_world::clipset::Weapon::Pistol)
+                            {
+                                ranged_kind = Some(swtor_world::clipset::Weapon::DualPistol);
+                            } else {
+                                ranged_kind.get_or_insert(kind);
+                            }
                         } else if part.slot == "mainhand" {
                             melee_kind = Some(kind);
                         } else if melee_kind == Some(swtor_world::clipset::Weapon::Saber) {
@@ -1582,21 +1589,61 @@ pub fn dress_unit(
         (Some(record), true) => record.clone(),
         _ => name.to_string(),
     };
-    let weapons = catalog
-        .fields_by_name(install, &weapon_record)
-        .ok()
-        .map(|record| {
-            viewer::appearance::weapon_meshes_for_record(
-                install,
-                catalog,
-                &record,
-                &outfit.body_type,
-            )
-        })
-        .unwrap_or_default();
+    let weapons = if weapon_record == "staff:red" {
+        swtor_world::appearance::WeaponMeshes {
+            melee: Some("/resources/art/dynamic/weapon/model/dualsaber_high01_a01_v01.gr2".into()),
+            blade: Some([1.0, 0.15, 0.12]),
+            ..Default::default()
+        }
+    } else if weapon_record == "staff:blue" {
+        swtor_world::appearance::WeaponMeshes {
+            melee: Some("/resources/art/dynamic/weapon/model/dualsaber_high01_a01_v01.gr2".into()),
+            blade: Some([0.25, 0.45, 1.0]),
+            ..Default::default()
+        }
+    } else if weapon_record == "cannon" {
+        swtor_world::appearance::WeaponMeshes {
+            ranged: Some("/resources/art/dynamic/weapon/model/assaultcannon_high01_a01_v01.gr2".into()),
+            ..Default::default()
+        }
+    } else if weapon_record == "sniper" {
+        swtor_world::appearance::WeaponMeshes {
+            ranged: Some("/resources/art/dynamic/weapon/model/rifle_sniperhigh01_a01_v01.gr2".into()),
+            ..Default::default()
+        }
+    } else {
+        let (dual, rec_name) = match weapon_record.strip_prefix("dual:") {
+            Some(r) => (true, r),
+            None => (false, weapon_record.as_str()),
+        };
+        let mut w = catalog
+            .fields_by_name(install, rec_name)
+            .ok()
+            .map(|record| {
+                viewer::appearance::weapon_meshes_for_record(
+                    install,
+                    catalog,
+                    &record,
+                    &outfit.body_type,
+                )
+            })
+            .unwrap_or_default();
+        if dual {
+            if w.melee.is_some() && w.melee_offhand.is_none() {
+                w.melee_offhand = w.melee.clone();
+                w.blade_offhand = w.blade;
+            }
+            if w.ranged.is_some() && w.ranged_offhand.is_none() {
+                w.ranged_offhand = w.ranged.clone();
+            }
+        }
+        w
+    };
     for (slot, path, blade) in [
         ("mainhand", weapons.melee, weapons.blade),
+        ("offhand", weapons.melee_offhand, weapons.blade_offhand),
         ("ranged", weapons.ranged, None),
+        ("offhand", weapons.ranged_offhand, None),
     ] {
         let Some(path) = path else {
             continue;

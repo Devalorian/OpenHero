@@ -225,8 +225,13 @@ impl ClassKit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Weapon {
     Lightsaber,
+    DualLightsabers,
+    DoubleBladedLightsaber,
     BlasterRifle,
+    AssaultCannon,
+    SniperRifle,
     BlasterPistol,
+    DualBlasterPistols,
 }
 
 /// Every advanced class the options screen offers, two for each class, in
@@ -234,19 +239,15 @@ pub enum Weapon {
 /// own package names, so the Imperial Agent is `agent` and the Vanguard is
 /// `specialist`.
 ///
-/// Each one fights with the weapon OpenHero can draw that comes nearest to
-/// its own, because the viewer draws one weapon in one hand:
+/// Each advanced class carries its matching weapon setup:
 ///
-/// - The Guardian, the Juggernaut, the Sage and the Sorcerer fight with one
-///   lightsaber, as in the game. The Sentinel and the Marauder carry two in
-///   the game, and the Shadow and the Assassin a double-bladed one, so they
-///   show one lightsaber here.
-/// - The Vanguard and the Operative fight with a blaster rifle, as in the
-///   game. The Commando carries an assault cannon and the Sniper a sniper
-///   rifle in the game, so they show a blaster rifle here.
-/// - The Powertech fights with one blaster pistol, as in the game. The
-///   Mercenary and the Gunslinger carry two in the game, and the Scoundrel a
-///   scattergun, so they show one blaster pistol here.
+/// - The Guardian, Juggernaut, Sage, and Sorcerer fight with a single lightsaber.
+/// - The Sentinel and Marauder fight with dual lightsabers.
+/// - The Shadow and Assassin fight with a double-bladed lightsaber.
+/// - The Vanguard and Operative fight with a blaster rifle.
+/// - The Commando fights with an assault cannon, and the Sniper fights with a sniper rifle.
+/// - The Powertech and Scoundrel fight with a single blaster pistol.
+/// - The Mercenary and Gunslinger fight with dual blaster pistols.
 pub const CLASS_KITS: [ClassKit; 16] = [
     ClassKit {
         class: "jedi_knight",
@@ -257,7 +258,7 @@ pub const CLASS_KITS: [ClassKit; 16] = [
     ClassKit {
         class: "jedi_knight",
         advanced: "sentinel",
-        weapon: Weapon::Lightsaber,
+        weapon: Weapon::DualLightsabers,
         resource: Resource::Focus,
     },
     ClassKit {
@@ -269,7 +270,7 @@ pub const CLASS_KITS: [ClassKit; 16] = [
     ClassKit {
         class: "trooper",
         advanced: "commando",
-        weapon: Weapon::BlasterRifle,
+        weapon: Weapon::AssaultCannon,
         resource: Resource::Energy,
     },
     ClassKit {
@@ -281,7 +282,7 @@ pub const CLASS_KITS: [ClassKit; 16] = [
     ClassKit {
         class: "sith_warrior",
         advanced: "marauder",
-        weapon: Weapon::Lightsaber,
+        weapon: Weapon::DualLightsabers,
         resource: Resource::Focus,
     },
     ClassKit {
@@ -293,7 +294,7 @@ pub const CLASS_KITS: [ClassKit; 16] = [
     ClassKit {
         class: "bounty_hunter",
         advanced: "mercenary",
-        weapon: Weapon::BlasterPistol,
+        weapon: Weapon::DualBlasterPistols,
         resource: Resource::Energy,
     },
     ClassKit {
@@ -305,13 +306,13 @@ pub const CLASS_KITS: [ClassKit; 16] = [
     ClassKit {
         class: "jedi_consular",
         advanced: "shadow",
-        weapon: Weapon::Lightsaber,
+        weapon: Weapon::DoubleBladedLightsaber,
         resource: Resource::Force,
     },
     ClassKit {
         class: "smuggler",
         advanced: "gunslinger",
-        weapon: Weapon::BlasterPistol,
+        weapon: Weapon::DualBlasterPistols,
         resource: Resource::Energy,
     },
     ClassKit {
@@ -329,7 +330,7 @@ pub const CLASS_KITS: [ClassKit; 16] = [
     ClassKit {
         class: "sith_inquisitor",
         advanced: "assassin",
-        weapon: Weapon::Lightsaber,
+        weapon: Weapon::DoubleBladedLightsaber,
         resource: Resource::Force,
     },
     ClassKit {
@@ -341,7 +342,7 @@ pub const CLASS_KITS: [ClassKit; 16] = [
     ClassKit {
         class: "agent",
         advanced: "sniper",
-        weapon: Weapon::BlasterRifle,
+        weapon: Weapon::SniperRifle,
         resource: Resource::Energy,
     },
 ];

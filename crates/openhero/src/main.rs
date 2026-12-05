@@ -574,16 +574,30 @@ const FOE_LOOKS_MELEE: [&str; 2] = [
 const FOE_LOOKS_RANGED: [&str; 1] =
     ["npc.location.flashpoint.imperial.revan.enemy.foundry_trooper_ranged_v01"];
 
-/// The record whose weapon the player carries for each loadout: the Prison
-/// Sith Warrior's lightsaber for an Imperial lightsaber class, the Foundry
-/// Jedi Knight's for a Republic one, the Foundry trooper's blaster rifle,
-/// and a Hutt palace bounty hunter's blaster pistol.
+/// The record or weapon preset key the player carries for each loadout.
+/// Prefixed keys (`dual:...`, `staff:red`, `staff:blue`, `cannon`, `sniper`)
+/// are resolved in `viewer_bodies` so every class and subclass equips its
+/// matching single, dual, double-bladed, cannon, or sniper weapon setup.
 fn weapon_record(class: swtor_world::arsenal::ClassKit) -> &'static str {
+    use swtor_world::arsenal::Weapon;
     match class.weapon {
-        swtor_world::arsenal::Weapon::Lightsaber if class.imperial() => FOE_LOOKS_MELEE[0],
-        swtor_world::arsenal::Weapon::Lightsaber => FOE_LOOKS_MELEE[1],
-        swtor_world::arsenal::Weapon::BlasterRifle => FOE_LOOKS_RANGED[0],
-        swtor_world::arsenal::Weapon::BlasterPistol => PISTOL_LOOK,
+        Weapon::Lightsaber if class.imperial() => FOE_LOOKS_MELEE[0],
+        Weapon::Lightsaber => FOE_LOOKS_MELEE[1],
+        Weapon::DualLightsabers if class.imperial() => {
+            "dual:npc.location.flashpoint.republic.revan.enemy.prison_sith_warrior"
+        }
+        Weapon::DualLightsabers => {
+            "dual:npc.location.flashpoint.imperial.revan.enemy.foundry_jedi_knight"
+        }
+        Weapon::DoubleBladedLightsaber if class.imperial() => "staff:red",
+        Weapon::DoubleBladedLightsaber => "staff:blue",
+        Weapon::BlasterRifle => FOE_LOOKS_RANGED[0],
+        Weapon::AssaultCannon => "cannon",
+        Weapon::SniperRifle => "sniper",
+        Weapon::BlasterPistol => PISTOL_LOOK,
+        Weapon::DualBlasterPistols => {
+            "dual:npc.location.flashpoint.raid.hutt_palace.enemy.difficulty_1.boss_bounty_hunter_1"
+        }
     }
 }
 
@@ -1248,13 +1262,18 @@ impl Armory {
     }
 }
 
-/// The action table's weapon value for a class's kit (`Saber`, `Rifle`,
-/// `Pistol`).
+/// The action table's weapon value for a class's kit (`Saber`, `DualSaber`,
+/// `Polearm`, `Rifle`, `BFG`, `Pistol`, `DualPistol`).
 fn weapon_of(class: swtor_world::arsenal::ClassKit) -> &'static str {
+    use swtor_world::arsenal::Weapon;
     match class.weapon {
-        swtor_world::arsenal::Weapon::Lightsaber => "Saber",
-        swtor_world::arsenal::Weapon::BlasterRifle => "Rifle",
-        swtor_world::arsenal::Weapon::BlasterPistol => "Pistol",
+        Weapon::Lightsaber => "Saber",
+        Weapon::DualLightsabers => "DualSaber",
+        Weapon::DoubleBladedLightsaber => "Polearm",
+        Weapon::BlasterRifle | Weapon::SniperRifle => "Rifle",
+        Weapon::AssaultCannon => "BFG",
+        Weapon::BlasterPistol => "Pistol",
+        Weapon::DualBlasterPistols => "DualPistol",
     }
 }
 

@@ -3333,9 +3333,6 @@ where
             default_target,
         );
         let mut intensity = l.intensity.as_ref().map(|c| c.sample(0.5)).unwrap_or(1.0);
-        if !l.do_specular {
-            intensity *= 0.85;
-        }
         let ramp_map = (!l.ramp_map.trim().is_empty()).then(|| l.ramp_map.clone());
         let falloff_map = (!l.falloff_map.trim().is_empty()).then(|| l.falloff_map.clone());
         let illum_map = (!l.illum_map.trim().is_empty()).then(|| l.illum_map.clone());
@@ -3660,22 +3657,13 @@ where
         if start_event.is_empty() {
             continue;
         }
-        let (attach_target, attach_bone, _, _, _) = resolve_chain(
-            &s.attach_to,
-            &s.attach_bone,
-            [0.0; 3],
-            [0.0; 3],
-            false,
-            &anchors,
-            default_target,
-        );
         out.sounds.push(ResolvedSound {
             name: s.name.clone(),
             owner_name: s.owner_name.clone(),
             audio_start_event: start_event,
             audio_stop_event: s.audio_stop_event.trim().to_string(),
-            attach_target,
-            attach_bone,
+            attach_target: default_target,
+            attach_bone: String::new(),
             when_to_start,
             start_delay: s.start_delay,
             volume: s.volume.clamp(0.0, 20.0),

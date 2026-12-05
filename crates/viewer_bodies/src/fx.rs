@@ -4062,7 +4062,7 @@ fn spawn_projector_node(
     bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
     children: &Query<&Children>,
-    blades: &Query<&SaberBlade>,
+    blades: &Query<&crate::driven::SaberBlade>,
 ) {
     if !p.name.is_empty() {
         inst.events.push(FxEvent::Started(p.name.clone()));
@@ -4943,7 +4943,9 @@ fn spawn_lightning_node(
                 zap.tile_dist,
                 zap.envelope_min_radius,
                 zap.envelope_max_radius,
+                zap.envelope_length,
                 zap.envelope_shape.as_ref(),
+                zap.cpoint_tension,
                 zap.envelope_width_amt,
                 zap.envelope_height_amt,
                 zap.envelope_depth_amt,
