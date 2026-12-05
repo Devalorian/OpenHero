@@ -816,6 +816,8 @@ pub struct ResolvedFx {
     pub model_faders: Vec<ResolvedModelFader>,
     pub sub_spawners: Vec<ResolvedSubFxSpawner>,
     pub sounds: Vec<ResolvedSound>,
+    /// Camera shake cues `(magnitude, duration_sec)` from `epp::CAMERA_SHAKE`.
+    pub camera_shakes: Vec<(f32, f32)>,
 }
 
 impl ResolvedFx {
@@ -3392,13 +3394,42 @@ where
         let ramp_map = (!l.ramp_map.trim().is_empty()).then(|| l.ramp_map.clone());
         let falloff_map = (!l.falloff_map.trim().is_empty()).then(|| l.falloff_map.clone());
         let illum_map = (!l.illum_map.trim().is_empty()).then(|| l.illum_map.clone());
+        let mut range = l.range.max(0.25);
+        // Sample real DDS lookup textures when present to modulate light intensity & falloff range.
+        for (lut_opt, is_range) in [
+            (ramp_map.as_deref(), false),
+            (illum_map.as_deref(), false),
+            (falloff_map.as_deref(), true),
+        ] {
+            if let Some(raw_lut) = lut_opt
+                && let Some(norm) = fxspec::normalize_fx_path(raw_lut, "/resources")
+                && let Some(bytes) = read_file(&norm)
+                && let Ok(img) = fmt_swtor::dds::read(&bytes)
+                && !img.rgba.is_empty()
+            {
+                let mut sum = 0.0f32;
+                let mut count = 0u32;
+                for px in img.rgba.chunks_exact(4).step_by(4) {
+                    let lum = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32) / 255.0;
+                    sum += lum;
+                    count += 1;
+                }
+                if count > 0 {
+                    let avg = (sum / count as f32).clamp(0.15, 1.5);
+                    if is_range {
+                        range = (range * (0.65 + avg * 0.7)).clamp(0.25, 30.0);
+                    } else {
+                        intensity *= (0.7 + avg * 0.6).clamp(0.4, 1.8);
+                    }
+                }
+            }
+        }
         if ramp_map
             .as_deref()
             .is_some_and(|r| r.to_ascii_lowercase().contains("edge"))
         {
             intensity *= 1.15;
         }
-        let mut range = l.range.max(0.25);
         if (l.do_characters || l.do_caster || l.do_target) && !l.do_granny && !l.do_heightmaps {
             range = range.min(4.5);
         }

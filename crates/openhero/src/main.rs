@@ -2043,6 +2043,29 @@ fn ability_clips_and_fx(
                 }
             }
         }
+        let shakes: Vec<(f32, f32)> = script
+            .camera_shakes
+            .iter()
+            .filter(|sh| step_passes(sh.step) && sh.magnitude > 0.01 && sh.duration > 0.01)
+            .map(|sh| (sh.magnitude, sh.duration))
+            .collect();
+        if !shakes.is_empty() {
+            if let Some(first) = fx_hit.first_mut().or_else(|| fx_use.first_mut()) {
+                first.camera_shakes.extend(shakes);
+            } else {
+                let mut shake_only = swtor_world::fx::ResolvedFx {
+                    name: format!("shake:{}", script.script),
+                    master_timeout: shakes
+                        .iter()
+                        .map(|(_, d)| *d)
+                        .fold(0.5f32, f32::max),
+                    camera_shakes: shakes,
+                    ..Default::default()
+                };
+                shake_only.master_name = "shake".to_string();
+                fx_use.push(shake_only);
+            }
+        }
     }
     fx_use.truncate(24);
     fx_hit.truncate(24);

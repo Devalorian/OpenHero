@@ -32,7 +32,9 @@ pub struct BodiesPlugin;
 impl Plugin for BodiesPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "soft_particle.wgsl");
+        bevy::asset::embedded_asset!(app, "projector_decal.wgsl");
         app.add_plugins(MaterialPlugin::<fx::SoftParticleMaterial>::default())
+            .add_plugins(MaterialPlugin::<fx::ProjectorDecalMaterial>::default())
             .insert_resource(LookPreview::from_env())
             .init_resource::<driven::ClipBank>()
             .init_resource::<driven::Asks>()
@@ -40,6 +42,8 @@ impl Plugin for BodiesPlugin {
             .init_resource::<driven::Bolts>()
             .init_resource::<fx::FxCues>()
             .init_resource::<fx::FxStops>()
+            .init_resource::<fx::FxCameraShake>()
+            .init_resource::<fx::FxSoundQueue>()
             .init_resource::<fx::FxTextureCache>()
             .init_resource::<ClipClock>()
             .init_resource::<GestureCache>()
@@ -60,7 +64,11 @@ impl Plugin for BodiesPlugin {
             )
             .add_systems(
                 PostUpdate,
-                (fx::step_fx_instances, fx::step_fx)
+                fx::apply_camera_shake.before(bevy::transform::TransformSystems::Propagate),
+            )
+            .add_systems(
+                PostUpdate,
+                (fx::step_fx_instances, fx::step_fx, fx::step_decal_shells)
                     .chain()
                     .after(bevy::transform::TransformSystems::Propagate)
                     .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),

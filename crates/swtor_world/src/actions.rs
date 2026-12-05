@@ -105,6 +105,8 @@ pub struct ScriptPlays {
     pub stop_effects: Vec<epp::StopFx>,
     /// `SetHitNote` commands that fire animation/hit notes mid-script.
     pub hit_notes: Vec<epp::HitNote>,
+    /// `CameraShake` commands from the script.
+    pub camera_shakes: Vec<epp::CameraShake>,
 }
 
 /// What each of `scripts` plays, resolved through `table`. `weapon` picks
@@ -129,6 +131,7 @@ pub fn plays(
                     step_conditions: script.step_conditions,
                     stop_effects: script.stop_effects,
                     hit_notes: script.hit_notes,
+                    camera_shakes: script.camera_shakes,
                 }
             }
             Err(e) => ScriptPlays {
@@ -139,6 +142,7 @@ pub fn plays(
                 step_conditions: vec![],
                 stop_effects: vec![],
                 hit_notes: vec![],
+                camera_shakes: vec![],
             },
         })
         .collect()

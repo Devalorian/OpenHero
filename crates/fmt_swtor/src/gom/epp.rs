@@ -387,6 +387,27 @@ impl PlayFx {
     }
 }
 
+/// A weapon draw/stow/toggle command from an `epp` script.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeaponEvent {
+    pub kind: i64,
+    pub actor: Option<ActorRole>,
+    pub step: usize,
+    pub trigger: Option<u32>,
+}
+
+/// A combat grunt or conversation bark command (`PLAY_GRUNT` / `PLAY_BARK`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceCue {
+    pub is_bark: bool,
+    pub grunt_event: Option<i64>,
+    pub bark_cnv: Option<String>,
+    pub bark_line: Option<i64>,
+    pub actor: Option<ActorRole>,
+    pub step: usize,
+    pub trigger: Option<u32>,
+}
+
 /// What an effect script plays, in step order.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Script {
@@ -399,6 +420,10 @@ pub struct Script {
     pub camera_shakes: Vec<CameraShake>,
     /// Hit-note trigger commands (`SetHitNote`).
     pub hit_notes: Vec<HitNote>,
+    /// Weapon draw/stow/ignite commands.
+    pub weapon_events: Vec<WeaponEvent>,
+    /// Combat grunt and bark voice cues.
+    pub voice_cues: Vec<VoiceCue>,
     /// Step conditions indexed by 1-based step number.
     pub step_conditions: Vec<(usize, Vec<StepCondition>)>,
     /// The trigger map: trigger number and the step numbers it starts.
@@ -779,6 +804,43 @@ pub fn read(fields: &[Field]) -> Script {
                             trigger: None,
                         });
                     }
+                }
+                Some(
+                    wkind @ (DRAW_WEAPON
+                    | STOW_WEAPON
+                    | TURN_WEAPON_OFF
+                    | TURN_WEAPON_ON
+                    | POP_WEAPON_OUT
+                    | POP_WEAPON_IN),
+                ) => {
+                    script.weapon_events.push(WeaponEvent {
+                        kind: wkind,
+                        actor: role(KEY_ACTOR),
+                        step: number,
+                        trigger: None,
+                    });
+                }
+                Some(PLAY_GRUNT) => {
+                    script.voice_cues.push(VoiceCue {
+                        is_bark: false,
+                        grunt_event: map_get(c, COMMAND_INTS, KEY_GRUNT_EVENT).and_then(key),
+                        bark_cnv: None,
+                        bark_line: None,
+                        actor: role(KEY_ACTOR),
+                        step: number,
+                        trigger: None,
+                    });
+                }
+                Some(PLAY_BARK) => {
+                    script.voice_cues.push(VoiceCue {
+                        is_bark: true,
+                        grunt_event: None,
+                        bark_cnv: text(91),
+                        bark_line: map_get(c, COMMAND_INTS, 92).and_then(key),
+                        actor: role(KEY_ACTOR),
+                        step: number,
+                        trigger: None,
+                    });
                 }
                 Some(PLAY_ACTION) => {
                     let (action, overlay) = match (text(KEY_ACTION), text(KEY_OVERLAY)) {
