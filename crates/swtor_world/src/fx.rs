@@ -648,6 +648,8 @@ pub struct ResolvedFx {
     pub stop_after: Option<f32>,
     /// Projectile travel speed in metres/sec for cast-time `ServerTravelTime` resolution.
     pub dynamic_travel_speed: Option<f32>,
+    /// Fallback travel time in seconds when cast-time distance is unavailable.
+    pub fallback_travel_time: Option<f32>,
     /// Unresolved `epp` implicit bindings applied at cast time with live distance & saber color.
     pub implicit_bindings: Vec<(String, fmt_swtor::gom::epp::ImplicitVar)>,
     /// Optional `epp` role override for the `.fxspec`'s `CASTER` slot (`Enum(26)`).
@@ -696,8 +698,19 @@ impl ResolvedFx {
                         self.master_timeout = d;
                     }
                 }
-                "@fxtintcolor" | "@tintcolor" | "@color" | "@fxcolor" => {
-                    if let Some(c) = fxspec::parse_color_curve(val) {
+                "@fxtintcolor" | "@tintcolor" | "@color" | "@fxcolor" | "weaponcolor"
+                | "@weaponcolor" => {
+                    let named_color = match val.to_ascii_lowercase().as_str() {
+                        "red" => Some([1.0, 0.15, 0.12, 1.0]),
+                        "orange" => Some([1.0, 0.5, 0.1, 1.0]),
+                        "yellow" => Some([1.0, 0.92, 0.2, 1.0]),
+                        "green" => Some([0.15, 1.0, 0.2, 1.0]),
+                        "blue" => Some([0.2, 0.5, 1.0, 1.0]),
+                        "purple" => Some([0.7, 0.2, 1.0, 1.0]),
+                        "white" => Some([0.95, 0.95, 1.0, 1.0]),
+                        _ => None,
+                    };
+                    if let Some(c) = fxspec::parse_color_curve(val).or_else(|| named_color.map(Curve::constant)) {
                         for e in &mut self.emitters {
                             e.color = c.clone();
                         }
@@ -769,17 +782,24 @@ impl ResolvedFx {
     }
 
     /// Resolves `epp` `effAppImplicitVar_*` dynamic bindings (`KEY_FX_DYN_BIND = 64`)
-    /// using actual runtime travel time and weapon crystal color.
+    /// using actual runtime travel time, target range (in HeroEngine units), and
+    /// weapon crystal color.
     pub fn apply_implicit_bindings(
         &mut self,
         bindings: &[(String, fmt_swtor::gom::epp::ImplicitVar)],
         travel_time: Option<f32>,
+        target_range_he: Option<f32>,
         weapon_color: Option<&str>,
     ) {
         use fmt_swtor::gom::epp::ImplicitVar;
         let mut resolved_params = Vec::new();
         for (name, var) in bindings {
             match var {
+                ImplicitVar::TargetRange => {
+                    if let Some(r) = target_range_he.filter(|&r| r > 0.01) {
+                        resolved_params.push((name.clone(), format!("{r:.3}")));
+                    }
+                }
                 ImplicitVar::ServerTravelTime => {
                     if let Some(t) = travel_time.filter(|&t| t > 0.01) {
                         resolved_params.push((name.clone(), format!("{t:.3}")));
@@ -2321,12 +2341,12 @@ where
         let alpha_falloff = prop(particle, ".AlphaFalloff")
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| *v > 0.0)
-            .map(|v| (v * FX_TO_METRES).clamp(0.0, 20.0))
+            .map(|v| (v * FX_TO_METRES).clamp(0.0, 2.5))
             .unwrap_or(0.0);
         let far_alpha_falloff = prop(particle, ".FarAlphaFalloff")
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| *v > 0.0)
-            .map(|v| (v * FX_TO_METRES).clamp(0.0, 100.0))
+            .map(|v| (v * FX_TO_METRES).clamp(15.0, 120.0))
             .unwrap_or(0.0);
         let collision_response = parse_collision_response(
             prop(particle, ".CollisionResponse")
@@ -3018,7 +3038,7 @@ mod tests {
         assert_eq!(e.draw_order, 3);
         assert!(!e.back_face);
         assert!((e.depth_bias - 2.0).abs() < 1e-5);
-        assert!((e.alpha_falloff - 5.0).abs() < 1e-4);
+        assert!((e.alpha_falloff - 2.5).abs() < 1e-4);
         assert!((e.far_alpha_falloff - 40.0).abs() < 1e-4);
         assert_eq!(e.collision_response, CollisionResponse::Stop);
         // `.UseSoftParticles=false` gates off `.SoftParticle_MaxDepth`.

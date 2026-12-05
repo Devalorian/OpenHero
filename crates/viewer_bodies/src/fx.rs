@@ -829,6 +829,7 @@ pub struct FxContinuousEmitter {
     link_children: bool,
     tint: [f32; 3],
     base_pos: Vec3,
+    ground_y: f32,
     body_rot: Quat,
     offset_vec: Vec3,
     texture: Handle<Image>,
@@ -1512,10 +1513,7 @@ pub fn step_fx_instances(
         inst.age += dt;
         if !inst.implicit_applied && !inst.spec.implicit_bindings.is_empty() {
             inst.implicit_applied = true;
-            let live_travel = inst.spec.dynamic_travel_speed.and_then(|spd| {
-                if spd <= 0.01 {
-                    return None;
-                }
+            let live_dist = {
                 let c_pos = bodies
                     .iter()
                     .find(|(_, b, _, _)| b.0 == inst.caster)
@@ -1526,12 +1524,18 @@ pub fn step_fx_instances(
                         .find(|(_, b, _, _)| b.0 == tid)
                         .map(|(_, _, _, xf)| xf.translation())
                 });
-                let dist = match (c_pos, t_pos) {
-                    (Some(a), Some(b)) => a.distance(b),
-                    _ => return None,
-                };
-                Some((dist / spd).clamp(0.08, 2.0))
-            });
+                match (c_pos, t_pos) {
+                    (Some(a), Some(b)) => Some(a.distance(b)),
+                    _ => None,
+                }
+            };
+            let live_travel = inst
+                .spec
+                .dynamic_travel_speed
+                .filter(|&spd| spd > 0.01)
+                .and_then(|spd| live_dist.map(|d| (d / spd).clamp(0.08, 2.0)))
+                .or(inst.spec.fallback_travel_time);
+            let live_range_he = live_dist.map(|d| d / 10.0);
             let live_color = bodies
                 .iter()
                 .find(|(_, b, _, _)| b.0 == inst.owner_caster)
@@ -1541,11 +1545,31 @@ pub fn step_fx_instances(
                         .find_map(|c| blades.get(c).ok().map(|sb| classify_weapon_color(sb.color)))
                 });
             let bindings = inst.spec.implicit_bindings.clone();
+            let prev_delay = inst.spec.instance_start_delay;
+            let prev_timeout = inst.spec.master_timeout;
             Arc::make_mut(&mut inst.spec).apply_implicit_bindings(
                 &bindings,
                 live_travel,
+                live_range_he,
                 live_color,
             );
+            let new_delay = inst.spec.instance_start_delay.max(0.0);
+            if (new_delay - prev_delay).abs() > 1e-4 {
+                inst.start_delay = new_delay;
+                if new_delay > inst.age {
+                    inst.started = false;
+                    inst.events.clear();
+                }
+            }
+            if (inst.spec.master_timeout - prev_timeout).abs() > 1e-4
+                && inst.spec.master_timeout > 0.0
+            {
+                let mut new_max = inst.start_delay + inst.spec.master_timeout.clamp(0.5, 6.0);
+                if let Some(stop_after) = inst.spec.stop_after {
+                    new_max = new_max.min(stop_after.max(inst.start_delay + 0.05));
+                }
+                inst.max_age = new_max;
+            }
         }
         if !inst.started {
             if inst.age < inst.start_delay {
@@ -1707,7 +1731,12 @@ pub fn step_fx_instances(
                         .looking_to(-dir, Vec3::Y)
                         .rotation;
                     if m.rotation_speed > 1e-3 {
-                        let max_angle = (m.rotation_speed * dt).clamp(0.0, std::f32::consts::PI);
+                        let rad_speed = if m.rotation_speed > 10.0 {
+                            m.rotation_speed.to_radians()
+                        } else {
+                            m.rotation_speed
+                        };
+                        let max_angle = (rad_speed * dt).clamp(0.0, std::f32::consts::PI);
                         let angle = tf.rotation.angle_between(target_rot);
                         let frac = if angle > 1e-4 { (max_angle / angle).min(1.0) } else { 1.0 };
                         tf.rotation = tf.rotation.slerp(target_rot, frac);
@@ -2920,11 +2949,14 @@ fn spawn_model_node(
     let Some(mesh_list) = cache.model_meshes(&m.resource, install, meshes) else {
         return;
     };
-    let c0 = m
+    let mut c0 = m
         .color
         .as_ref()
         .map(|c| c.sample(0.0))
         .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+    if m.fade_in > 0.005 {
+        c0[3] = 0.0;
+    }
 
     let mut build_mat = |diffuse: Option<&str>,
                          mask: Option<&str>,
@@ -3406,9 +3438,10 @@ fn spawn_emitter_node(
             .map(|(rp, _, _, _)| rp.y)
         })
         .unwrap_or(pos.y - 1.0);
-    let mat_depth_bias = (if e.soft_particle_depth > 0.0 { 0.02 } else { 0.0 })
-        + (e.depth_bias - 1.0) * 0.01
-        + (e.draw_order as f32) * 0.0005;
+    let mat_depth_bias = ((if e.soft_particle_depth > 0.0 { 0.02 } else { 0.0 })
+        + ((e.depth_bias - 1.0).max(0.0) * 0.005)
+        + (e.draw_order.clamp(-10, 10) as f32) * 0.0002)
+        .clamp(0.0, 0.05);
     let mat_cull = if e.back_face {
         None
     } else {
@@ -3600,6 +3633,7 @@ fn spawn_emitter_node(
                 link_children: e.link_children,
                 tint: weapon_tint,
                 base_pos: pos,
+                ground_y,
                 body_rot,
                 offset_vec,
                 texture: tex,
@@ -4110,13 +4144,22 @@ fn spawn_light_node(
             l.inner_angle
         }
         .clamp(0.0, (outer - 0.02).max(0.0));
-        let spot_rot = facing_toward_target(
-            pos,
-            inst,
+        let spot_rot = find_attach(
+            AttachTarget::Target,
+            "vfx_aim01",
+            inst.caster,
+            inst.target,
             bodies,
             places,
-            Transform::from_translation(pos).looking_to(Vec3::NEG_Y, Vec3::Z).rotation,
-        );
+        )
+        .map(|(to, _, _, _)| (to - pos).normalize_or_zero())
+        .filter(|dir| dir.length_squared() > 1e-4)
+        .map(|dir| Transform::from_translation(pos).looking_to(dir, Vec3::Y).rotation)
+        .unwrap_or_else(|| {
+            Transform::from_translation(pos)
+                .looking_to(Vec3::NEG_Y, Vec3::Z)
+                .rotation
+        });
         commands
             .spawn((
                 SpotLight {
@@ -4977,15 +5020,16 @@ pub fn step_fx(
         let start_seq = ce.seq;
         ce.seq = ce.seq.wrapping_add(burst);
         let e = &ce.emitter;
-        let ce_depth_bias = (if e.soft_particle_depth > 0.0 { 0.02 } else { 0.0 })
-            + (e.depth_bias - 1.0) * 0.01
-            + (e.draw_order as f32) * 0.0005;
+        let ce_depth_bias = ((if e.soft_particle_depth > 0.0 { 0.02 } else { 0.0 })
+            + ((e.depth_bias - 1.0).max(0.0) * 0.005)
+            + (e.draw_order.clamp(-10, 10) as f32) * 0.0002)
+            .clamp(0.0, 0.05);
         let ce_cull = if e.back_face {
             None
         } else {
             Some(bevy::render::render_resource::Face::Back)
         };
-        let ce_ground_y = ce.base_pos.y - 1.0;
+        let ce_ground_y = ce.ground_y;
         let s0 = e.size.sample(0.0).max(0.01);
         let w0 = (e.x_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[0]).clamp(0.02, 16.0);
         let h0 = (e.y_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[1]).clamp(0.02, 16.0);

@@ -1834,6 +1834,7 @@ fn ability_clips_and_fx(
         let landing = !own_scripts
             .iter()
             .any(|s| s.eq_ignore_ascii_case(&script.script));
+        let mut cached_clip_len: Option<Option<f32>> = None;
         for fx in &script.effects {
             if !step_passes(fx.step) {
                 continue;
@@ -1874,8 +1875,8 @@ fn ability_clips_and_fx(
                 .projectile_speed
                 .filter(|&s| s > 0.01)
                 .map(|s| s * 10.0);
+            resolved.fallback_travel_time = travel_time;
             resolved.implicit_bindings = fx.implicit_bindings.clone();
-            resolved.apply_implicit_bindings(&fx.implicit_bindings, travel_time, None);
             let eff_caster_bone = fx
                 .caster_bone
                 .as_deref()
@@ -1891,9 +1892,9 @@ fn ability_clips_and_fx(
             };
             resolved.caster_override = fx.fx_caster.map(map_who);
             resolved.target_override = fx.fx_target.map(map_who);
-            let script_clip_len = clip_length(install, &script_clips);
             if fx.on_appearance_end {
-                resolved.instance_start_delay += script_clip_len.unwrap_or(0.6);
+                let len = *cached_clip_len.get_or_insert_with(|| clip_length(install, &script_clips));
+                resolved.instance_start_delay += len.unwrap_or(0.6);
             }
             if let Some(handle) = fx.handle.as_deref().filter(|h| !h.is_empty())
                 && let Some(stop_cmd) = script
@@ -1905,7 +1906,9 @@ fn ability_clips_and_fx(
                     .trigger
                     .filter(|&t| t != 0)
                     .and_then(|t| clip_trigger_times(install, &script_clips, t).into_iter().next())
-                    .or(script_clip_len);
+                    .or_else(|| {
+                        *cached_clip_len.get_or_insert_with(|| clip_length(install, &script_clips))
+                    });
                 if let Some(st) = stop_time.filter(|&t| t > 0.05) {
                     resolved.stop_after = Some(st);
                 }
