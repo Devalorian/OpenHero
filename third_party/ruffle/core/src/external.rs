@@ -1448,6 +1448,22 @@ fn menubar_on_change<'gc>(
     let Some(opt) = opt_val.coerce_to_object(activation).ok().flatten() else {
         return Ok(Avm1Value::Undefined);
     };
+
+    // Prefer our explicit `__openhero_item_id` tag set by `apply_avm1_menubar`
+    // so both custom OpenHero entries and built-in panels that OpenHero drives
+    // (Character Sheet, Inventory, Abilities, Disciplines, Mission Log, World
+    // Map, Interface Editor) use the exact same toggle + panel-sync path as
+    // their keyboard shortcuts.
+    let item_id_key = AvmString::new_utf8(activation.gc(), "__openhero_item_id");
+    let item_id = opt
+        .get(item_id_key, activation)
+        .ok()
+        .and_then(|v| match v {
+            Avm1Value::String(s) => Some(s.to_utf8_lossy().into_owned()),
+            _ => None,
+        })
+        .unwrap_or_default();
+
     let get_type = AvmString::new_utf8(activation.gc(), "getOptionType");
     let opt_type = opt.call_method(get_type, &[], activation, crate::avm1::ExecutionReason::Special)?;
     let type_str = opt_type
@@ -1455,17 +1471,58 @@ fn menubar_on_change<'gc>(
         .map(|s| s.to_utf8_lossy().into_owned())
         .unwrap_or_default();
 
-    if type_str.starts_with("openhero_") {
+    let host_id = if item_id.starts_with("openhero_")
+        || matches!(
+            item_id.as_str(),
+            "character_sheet"
+                | "inventory"
+                | "abilities"
+                | "disciplines"
+                | "mission_log"
+                | "world_map"
+                | "interface_editor"
+                | "preferences"
+                | "ship"
+                | "crew_skills"
+        ) {
+        Some(item_id.as_str())
+    } else if type_str.starts_with("openhero_") {
+        Some(type_str.as_str())
+    } else {
+        None
+    };
+
+    if let Some(id) = host_id {
         if let Some(ext) = avm1_object_at_path(activation, "flash.external.ExternalInterface") {
             let call_k = AvmString::new_utf8(activation.gc(), "call");
             let cmd_k = AvmString::new_utf8(activation.gc(), "cmdOpenHeroMenubarSelect");
-            let id_k = AvmString::new_utf8(activation.gc(), &type_str);
+            let id_k = AvmString::new_utf8(activation.gc(), id);
             let _ = ext.call_method(
                 call_k,
                 &[Avm1Value::String(cmd_k), Avm1Value::String(id_k)],
                 activation,
                 crate::avm1::ExecutionReason::Special,
             );
+        }
+        // Mirror SWTOR's built-in on*PulldownSelect handlers by clearing the
+        // currently-displayed pulldown so hovering the same tab re-opens it.
+        if let Some(menubar_cls) = avm1_object_at_path(activation, "as.Menubar") {
+            let get_mb = AvmString::new_utf8(activation.gc(), "getMenubar");
+            if let Ok(mb_val) = menubar_cls.call_method(
+                get_mb,
+                &[],
+                activation,
+                crate::avm1::ExecutionReason::Special,
+            ) && let Ok(Some(mb)) = mb_val.coerce_to_object(activation)
+            {
+                let set_cur = AvmString::new_utf8(activation.gc(), "setCurrentPulldown");
+                let _ = mb.call_method(
+                    set_cur,
+                    &[Avm1Value::Number(0.0)],
+                    activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
         }
         return Ok(Avm1Value::Undefined);
     }
@@ -1602,11 +1659,13 @@ pub fn apply_avm1_menubar(
         .build(activation.strings(), fn_proto, None);
 
     let mut active_pds: Vec<Avm1Value<'_>> = Vec::new();
+    let hide_k = AvmString::new_utf8(activation.gc(), "hidePulldown");
     let cleanup_k = AvmString::new_utf8(activation.gc(), "cleanupPulldownOptions");
     let set_vis_k = AvmString::new_utf8(activation.gc(), "setVisible");
     let on_change_k = AvmString::new_utf8(activation.gc(), "onChange");
     let opts_k = AvmString::new_utf8(activation.gc(), "m_pulldownOptions");
-    let setup_k = AvmString::new_utf8(activation.gc(), "setupPulldownOptions");
+    let add_opt_k = AvmString::new_utf8(activation.gc(), "addUniquePulldownOption");
+    let item_id_k = AvmString::new_utf8(activation.gc(), "__openhero_item_id");
 
     for cat in categories {
         let f_key = AvmString::new_utf8(activation.gc(), &cat.field);
@@ -1616,6 +1675,12 @@ pub fn apply_avm1_menubar(
         let Some(pd) = pd_val.coerce_to_object(&mut activation).ok().flatten() else {
             continue;
         };
+        let _ = pd.call_method(
+            hide_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        );
         let _ = pd.call_method(
             cleanup_k,
             &[],
@@ -1635,9 +1700,12 @@ pub fn apply_avm1_menubar(
         }
         active_pds.push(pd_val);
 
-        let mut opt_vals: Vec<Avm1Value<'_>> = Vec::new();
+        let empty_arr = Avm1ArrayBuilder::new(&mut activation).with(Vec::new());
+        let _ = pd.set(opts_k, Avm1Value::Object(empty_arr.into()), &mut activation);
+
         for entry in &cat.entries {
-            if !entry.is_custom {
+            let opt_val = if !entry.is_custom {
+                let mut found_opt = None;
                 if let (Some(cn), Some(c_obj)) = (&entry.const_name, consts) {
                     let c_key = AvmString::new_utf8(activation.gc(), cn);
                     if let Ok(t_val) = c_obj.get(c_key, &mut activation)
@@ -1645,15 +1713,21 @@ pub fn apply_avm1_menubar(
                         && let Ok(found) = snap_obj.get(t_str, &mut activation)
                         && matches!(found, Avm1Value::Object(_))
                     {
-                        opt_vals.push(found);
+                        found_opt = Some(found);
                     }
                 }
+                found_opt
             } else if let Some(cls) = opt_cls {
-                let frame_k = AvmString::new_utf8(activation.gc(), "options");
+                let frame_name = match entry.id.as_str() {
+                    "openhero_creator" => "character",
+                    "openhero_test_area" => "mapWorld",
+                    _ => "settings",
+                };
+                let frame_k = AvmString::new_utf8(activation.gc(), frame_name);
                 let label_k = AvmString::new_utf8(activation.gc(), &entry.label);
                 let id_k = AvmString::new_utf8(activation.gc(), &entry.id);
                 let tip_k = AvmString::new_utf8(activation.gc(), "");
-                if let Ok(new_opt) = cls.construct(
+                cls.construct(
                     &mut activation,
                     &[
                         Avm1Value::String(frame_k),
@@ -1662,19 +1736,29 @@ pub fn apply_avm1_menubar(
                         style_menu,
                         Avm1Value::String(tip_k),
                     ],
-                ) {
-                    opt_vals.push(new_opt);
+                )
+                .ok()
+            } else {
+                None
+            };
+            if let Some(val) = opt_val {
+                if let Some(opt_obj) = val.as_object(&mut activation) {
+                    let id_str = AvmString::new_utf8(activation.gc(), &entry.id);
+                    let _ = opt_obj.set(item_id_k, Avm1Value::String(id_str), &mut activation);
                 }
+                let _ = pd.call_method(
+                    add_opt_k,
+                    &[val],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
             }
         }
-        let new_opts_arr = Avm1ArrayBuilder::new(&mut activation).with(opt_vals);
-        let _ = pd.set(opts_k, Avm1Value::Object(new_opts_arr.into()), &mut activation);
-        let _ = pd.call_method(
-            setup_k,
-            &[],
-            &mut activation,
-            crate::avm1::ExecutionReason::Special,
-        );
+        // Do not call `setupPulldownOptions()` here: all pulldowns share one
+        // `PulldownWindowWithTitle` container, so calling `setupPulldownOptions`
+        // for every category would make every category's options visible on top
+        // of each other. `displayPulldown()` calls `setupPulldownOptions()`
+        // lazily for whichever single tab the player hovers.
     }
 
     let pds_arr = Avm1ArrayBuilder::new(&mut activation).with(active_pds);

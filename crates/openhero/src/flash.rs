@@ -176,6 +176,8 @@ pub(crate) struct Overlay {
     abilities_open: bool,
     map_open: bool,
     layout_editor_open: bool,
+    ship_open: bool,
+    crew_skills_open: bool,
     inventory_init_sent: bool,
     /// Scheduled panel-data replay timestamps after a lazy panel SWF opens.
     panel_sync_due: Option<std::time::Instant>,
@@ -590,6 +592,8 @@ fn start(
         abilities_open: false,
         map_open: false,
         layout_editor_open: false,
+        ship_open: false,
+        crew_skills_open: false,
         inventory_init_sent: false,
         panel_sync_due: None,
         panel_sync_follow_up: None,
@@ -946,15 +950,14 @@ fn pointer(
                     vec![Value::Bool(o.layout_editor_open)],
                 );
             }
-            ("cmdToggleCharacterSheetWindow", _) => {
+            ("cmdToggleCharacterSheetWindow" | "cmdToggleDisciplinesWindow", _) => {
                 o.char_sheet_open = !o.char_sheet_open;
                 o.thread.invoke(
                     "onChangedCharacterSheetEnabled",
                     vec![Value::Bool(o.char_sheet_open)],
                 );
                 if o.char_sheet_open {
-                    o.panel_sync_due =
-                        Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
+                    o.schedule_panel_sync();
                 }
             }
             ("cmdToggleAbilitiesWindow", _) => {
@@ -964,16 +967,26 @@ fn pointer(
                     vec![Value::Bool(o.abilities_open)],
                 );
                 if o.abilities_open {
-                    o.panel_sync_due =
-                        Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
+                    o.schedule_panel_sync();
                 }
             }
             ("cmdInventoryWindowOpened", _) => {
                 o.inventory_open = true;
-                o.panel_sync_due =
-                    Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
+                o.schedule_panel_sync();
             }
             ("cmdInventoryWindowClosed", _) => o.inventory_open = false,
+            ("cmdToggleShipSheet", _) => {
+                o.ship_open = !o.ship_open;
+                o.thread
+                    .invoke("onChangedShipSheetEnabled", vec![Value::Bool(o.ship_open)]);
+            }
+            ("cmdToggleCrewSkillsWindow", _) => {
+                o.crew_skills_open = !o.crew_skills_open;
+                o.thread.invoke(
+                    "onChangedGuiCrewSkillsEnabled",
+                    vec![Value::Bool(o.crew_skills_open)],
+                );
+            }
             ("cmdConversationChoiceRequest" | "cmdCommitConversationRequest", _) => {
                 let choice_idx = args.get(1).and_then(|v| match v {
                     Value::Number(n) => Some(*n as usize),
@@ -1015,6 +1028,83 @@ fn pointer(
                     }
                     "openhero_test_area" => {
                         commands.insert_resource(crate::TestAreaRequest);
+                    }
+                    "character_sheet" | "disciplines" => {
+                        o.char_sheet_open = !o.char_sheet_open;
+                        o.thread.invoke(
+                            "onChangedCharacterSheetEnabled",
+                            vec![Value::Bool(o.char_sheet_open)],
+                        );
+                        if o.char_sheet_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "inventory" => {
+                        o.inventory_open = !o.inventory_open;
+                        o.thread.invoke(
+                            "onChangedGuiInventoryEnabled",
+                            vec![Value::Bool(o.inventory_open)],
+                        );
+                        if o.inventory_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "abilities" => {
+                        o.abilities_open = !o.abilities_open;
+                        o.thread.invoke(
+                            "onChangedAbilityPageEnabled",
+                            vec![Value::Bool(o.abilities_open)],
+                        );
+                        if o.abilities_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "mission_log" => {
+                        o.mission_log_open = !o.mission_log_open;
+                        o.thread.invoke(
+                            "onChangedMissionLogEnabled",
+                            vec![Value::Bool(o.mission_log_open)],
+                        );
+                        if o.mission_log_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "world_map" => {
+                        o.map_open = !o.map_open;
+                        o.thread
+                            .invoke("showWorldMap", vec![Value::Bool(o.map_open)]);
+                        if o.map_open {
+                            o.schedule_panel_sync();
+                        }
+                    }
+                    "interface_editor" => {
+                        o.layout_editor_open = !o.layout_editor_open;
+                        o.thread.invoke(
+                            "asInvokeOnToggleEditMode",
+                            vec![Value::Bool(o.layout_editor_open)],
+                        );
+                    }
+                    "preferences" => {
+                        o.prefs_open = !o.prefs_open;
+                        game.flash_prefs_open = o.prefs_open;
+                        o.thread.invoke(
+                            "onChangedPreferencesWindowEnabled",
+                            vec![Value::Bool(o.prefs_open)],
+                        );
+                    }
+                    "ship" => {
+                        o.ship_open = !o.ship_open;
+                        o.thread.invoke(
+                            "onChangedShipSheetEnabled",
+                            vec![Value::Bool(o.ship_open)],
+                        );
+                    }
+                    "crew_skills" => {
+                        o.crew_skills_open = !o.crew_skills_open;
+                        o.thread.invoke(
+                            "onChangedGuiCrewSkillsEnabled",
+                            vec![Value::Bool(o.crew_skills_open)],
+                        );
                     }
                     _ => {}
                 }
