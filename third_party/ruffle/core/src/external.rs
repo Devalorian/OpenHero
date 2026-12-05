@@ -1099,6 +1099,30 @@ pub fn install_layout_editor_hooks(context: &mut UpdateContext<'_>) {
     }
 }
 
+/// Native AVM1 callback attached to `PanelWindow` / `PanelSmallWindow`
+/// `closeWindow` events so the Rust host resets its open-window toggle flag
+/// immediately when the player clicks a window's X button.
+fn panel_window_on_close<'gc>(
+    activation: &mut Avm1Activation<'_, 'gc>,
+    this: Avm1Object<'gc>,
+    _args: &[Avm1Value<'gc>],
+) -> Result<Avm1Value<'gc>, Avm1Error<'gc>> {
+    let key_k = AvmString::new_utf8(activation.gc(), "_ohWindowKey");
+    if let Ok(Avm1Value::String(k)) = this.get(key_k, activation)
+        && let Some(ext) = avm1_object_at_path(activation, "flash.external.ExternalInterface")
+    {
+        let call_k = AvmString::new_utf8(activation.gc(), "call");
+        let cmd_k = AvmString::new_utf8(activation.gc(), "cmdOpenHeroPanelClosed");
+        let _ = ext.call_method(
+            call_k,
+            &[Avm1Value::String(cmd_k), Avm1Value::String(k)],
+            activation,
+            crate::avm1::ExecutionReason::Special,
+        );
+    }
+    Ok(Avm1Value::Undefined)
+}
+
 /// Reveal any loaded `PanelWindow` (`CharacterSheet`, `Inventory`, `LogWindow`,
 /// `AbilitiesWindow`) whose `windowContainer.window` stayed at `alpha == 0`
 /// waiting for `onWindowConfigForm`.
@@ -1237,6 +1261,13 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
             Avm1Value::String(AvmString::new_utf8(activation.gc(), "closeWindow"));
         let on_close_rel_val =
             Avm1Value::String(AvmString::new_utf8(activation.gc(), "onCloseButtonReleased"));
+        let win_key_prop = AvmString::new_utf8(activation.gc(), "_ohWindowKey");
+        let notify_prop = AvmString::new_utf8(activation.gc(), "_ohNotifyClosed");
+        let notify_val = Avm1Value::String(notify_prop);
+        let fn_key = AvmString::new_utf8(activation.gc(), "Function");
+        let fn_proto = activation.resolve_prototype([fn_key]);
+        let notify_fn = crate::avm1::FunctionObject::native(panel_window_on_close)
+            .build(activation.strings(), fn_proto, None);
         let keys = new_windows.get_keys(&mut activation, false);
         for k in keys {
             if let Some(w) = new_windows
@@ -1306,6 +1337,14 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
                     let _ = win.call_method(
                         add_ev_key,
                         &[close_win_val, Avm1Value::Object(w), on_close_rel_val],
+                        &mut activation,
+                        crate::avm1::ExecutionReason::Special,
+                    );
+                    let _ = w.set(win_key_prop, Avm1Value::String(k), &mut activation);
+                    let _ = w.set(notify_prop, Avm1Value::Object(notify_fn), &mut activation);
+                    let _ = win.call_method(
+                        add_ev_key,
+                        &[close_win_val, Avm1Value::Object(w), notify_val],
                         &mut activation,
                         crate::avm1::ExecutionReason::Special,
                     );

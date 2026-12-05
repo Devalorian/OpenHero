@@ -964,6 +964,25 @@ fn pointer(
             ("cmdEditWindowClosed", _) => {
                 o.layout_editor_open = false;
             }
+            ("cmdOpenHeroPanelClosed", _) => {
+                let key = match args.first() {
+                    Some(Value::String(s)) => s.to_ascii_lowercase(),
+                    _ => String::new(),
+                };
+                if key.contains("character") || key.contains("discipline") {
+                    o.char_sheet_open = false;
+                } else if key.contains("inventory") {
+                    o.inventory_open = false;
+                } else if key.contains("abilit") {
+                    o.abilities_open = false;
+                } else if key.contains("log") || key.contains("mission") {
+                    o.mission_log_open = false;
+                } else if key.contains("ship") {
+                    o.ship_open = false;
+                } else if key.contains("crew") {
+                    o.crew_skills_open = false;
+                }
+            }
             ("cmdOnWorldMapOpened", _) => {
                 o.map_open = true;
             }
