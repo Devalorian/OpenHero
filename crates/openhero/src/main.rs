@@ -5668,6 +5668,7 @@ fn setup(
                 // enables the lamps within active reach of the camera.
                 Visibility::Hidden,
                 RoomLamp {
+                    room: lamp.room.to_ascii_lowercase(),
                     strength: lamp.intensity * reach_scale,
                     fade: 0.0,
                     target_fade: 0.0,

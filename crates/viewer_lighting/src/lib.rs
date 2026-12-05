@@ -236,6 +236,9 @@ pub fn lighting_line(lighting: &swtor_world::lighting::Lighting) -> String {
 /// placed.
 #[derive(Component)]
 pub struct RoomLamp {
+    /// Name of the room `.dat` this lamp was placed in (lowercased), used to
+    /// prevent lamps behind bulkheads in other rooms from bleeding through walls.
+    pub room: String,
     pub strength: f32,
     /// Smooth fade factor (`0.0` = hidden, `1.0` = full brightness) so lamps
     /// never pop in or out when entering or leaving active range.
@@ -472,18 +475,19 @@ pub fn lamp_active_reach() -> f32 {
 }
 
 /// Maximum number of placed `RoomLamp` spotlights kept active simultaneously
-/// around the camera so dense hubs never overflow Bevy's GPU light clusters
-/// while keeping entire interiors and adjoining corridors smoothly lit.
-pub const DEFAULT_MAX_ACTIVE_LAMPS: usize = 64;
+/// around the camera so dense hubs never overflow Bevy's GPU light clusters.
+pub const DEFAULT_MAX_ACTIVE_LAMPS: usize = 32;
 
 /// Turns shadows on for the lamps nearest the camera, activates the closest
-/// `DEFAULT_MAX_ACTIVE_LAMPS` within active reach (favoring lamps in front of
-/// the camera with distance hysteresis), and smoothly fades lamp intensity in
-/// and out instead of popping visibility on or off.
+/// `DEFAULT_MAX_ACTIVE_LAMPS` (prioritizing lamps in the player's current room
+/// so lamps behind bulkheads in other rooms do not bleed through walls), and
+/// smoothly fades lamp intensity in and out instead of popping visibility.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn shadow_near_lamps(
     time: Res<Time>,
     focus: Res<LightFocus>,
+    area_lighting: Option<Res<AreaLighting>>,
+    transition: Option<Res<RoomTransition>>,
     camera: Query<&GlobalTransform, With<MainCamera>>,
     mut lights: Query<
         (
@@ -498,7 +502,7 @@ pub fn shadow_near_lamps(
     mut candidates: Local<Vec<(f32, f32, f32, bool, Entity)>>,
     mut active_fades: Local<std::collections::HashMap<Entity, f32>>,
     mut casters: Local<std::collections::HashSet<Entity>>,
-    mut last_eye: Local<Option<(Vec3, Vec3, usize)>>,
+    mut last_state: Local<Option<(Vec3, Vec3, Option<usize>, usize)>>,
 ) {
     let cam_tf = camera.single().ok();
     let eye = if let Some((pos, _)) = focus.0 {
@@ -511,15 +515,21 @@ pub fn shadow_near_lamps(
     let forward = cam_tf
         .map(|tf| tf.forward().as_vec3())
         .unwrap_or(Vec3::NEG_Z);
+    let active_zone = transition.as_ref().and_then(|t| t.active_zone);
+    let active_room = active_zone
+        .and_then(|idx| area_lighting.as_deref()?.zones.get(idx))
+        .map(|z| z.zone.room.as_str());
     let lamp_count = lights.iter().len();
-    let initial_pass = last_eye.is_none_or(|(_, _, n)| n != lamp_count);
+    let initial_pass = last_state.is_none_or(|(_, _, _, n)| n != lamp_count);
     let needs_reselect = initial_pass
-        || last_eye.is_none_or(|(prev_pos, prev_fwd, _)| {
-            prev_pos.distance_squared(eye) >= 0.25 || prev_fwd.dot(forward) < 0.985
+        || last_state.is_none_or(|(prev_pos, prev_fwd, prev_zone, _)| {
+            prev_zone != active_zone
+                || prev_pos.distance_squared(eye) >= 0.25
+                || prev_fwd.dot(forward) < 0.985
         });
 
     if needs_reselect {
-        *last_eye = Some((eye, forward, lamp_count));
+        *last_state = Some((eye, forward, active_zone, lamp_count));
 
         let count = lamp_shadow_count();
         let reach = Lighting::current().lamp_shadow_reach;
@@ -529,13 +539,20 @@ pub fn shadow_near_lamps(
         candidates.clear();
 
         const ACTIVE_HYSTERESIS_M: f32 = 4.0;
-        const VIEW_FORWARD_BONUS_M: f32 = 12.0;
+        const VIEW_FORWARD_BONUS_M: f32 = 10.0;
+        // Lamps belonging to a different room fade out beyond doorway reach
+        // so bright lights behind solid walls (like reactor/engine room lamps)
+        // never bleed through bulkheads into adjacent rooms.
+        const OTHER_ROOM_FADE_START_M: f32 = 3.5;
+        const OTHER_ROOM_MAX_REACH_M: f32 = 7.5;
 
         for (entity, transform, light, _, lamp) in &lights {
             let delta = transform.translation() - eye;
-            let d2 = delta.length_squared();
-            let d = d2.sqrt();
-            let limit = if active_reach > 0.0 {
+            let d = delta.length();
+            let same_room = active_room.is_none_or(|room| lamp.room.eq_ignore_ascii_case(room));
+            let limit = if !same_room {
+                OTHER_ROOM_MAX_REACH_M
+            } else if active_reach > 0.0 {
                 active_reach + light.range
             } else {
                 f32::INFINITY
@@ -543,8 +560,15 @@ pub fn shadow_near_lamps(
             if d > limit {
                 continue;
             }
-            // Smooth distance rolloff over the outer 25% of active reach.
-            let dist_fade = if active_reach > 0.0 {
+            let dist_fade = if !same_room {
+                if d <= OTHER_ROOM_FADE_START_M {
+                    1.0
+                } else {
+                    1.0 - ((d - OTHER_ROOM_FADE_START_M)
+                        / (OTHER_ROOM_MAX_REACH_M - OTHER_ROOM_FADE_START_M))
+                        .clamp(0.0, 1.0)
+                }
+            } else if active_reach > 0.0 {
                 let fade_start = limit * 0.75;
                 if d <= fade_start {
                     1.0
@@ -554,12 +578,16 @@ pub fn shadow_near_lamps(
             } else {
                 1.0
             };
+            if dist_fade <= 0.005 {
+                continue;
+            }
             let dir_dot = if d > 0.01 {
                 (delta / d).dot(forward).max(0.0)
             } else {
                 1.0
             };
-            let active_score = d
+            let room_penalty = if same_room { 0.0 } else { 15.0 };
+            let active_score = d + room_penalty
                 - dir_dot * VIEW_FORWARD_BONUS_M
                 - if lamp.target_fade > 0.01 {
                     ACTIVE_HYSTERESIS_M
@@ -576,15 +604,12 @@ pub fn shadow_near_lamps(
             active_fades.insert(entity, dist_fade);
         }
         if count > 0 && reach > 0.0 {
-            // Favor lamps in front of the camera and give active shadow casters
-            // a 3.0 m hysteresis bonus so shadows never ping-pong across rooms.
             const SHADOW_HYSTERESIS_M: f32 = 3.0;
-            const SHADOW_VIEW_BONUS_M: f32 = 8.0;
+            const SHADOW_VIEW_BONUS_M: f32 = 6.0;
             let mut ranked: Vec<(f32, Entity)> = candidates
                 .iter()
                 .filter(|&&(_, d, _, _, _)| d <= reach)
                 .map(|&(active_score, d, _, was_caster, entity)| {
-                    // Reuse view-forward preference gently alongside true distance.
                     let view_bonus = (d - active_score).clamp(0.0, VIEW_FORWARD_BONUS_M)
                         * (SHADOW_VIEW_BONUS_M / VIEW_FORWARD_BONUS_M);
                     let score = d
@@ -611,8 +636,8 @@ pub fn shadow_near_lamps(
     }
 
     // Smoothly fade every lamp's intensity toward its target every frame so
-    // distant lamps fade in/out organically instead of popping.
-    const LAMP_FADE_RATE: f32 = 3.5;
+    // room and doorway transitions ease organically instead of popping.
+    const LAMP_FADE_RATE: f32 = 3.0;
     let dt = time.delta_secs().min(0.1);
     let step = 1.0 - (-dt * LAMP_FADE_RATE).exp();
     let lumens_scale = Lighting::current().lamp_lumens * lamp_light();
