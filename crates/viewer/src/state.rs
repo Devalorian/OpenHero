@@ -61,7 +61,16 @@ pub struct Game {
     /// Where the way back puts the player: the area's entrance, or the
     /// practice arena's starting place.
     pub return_to: [i32; 3],
+    /// A mouse button is held that turns the camera (left or right, in the
+    /// classic camera).
     pub orbit: bool,
+    /// The right mouse button is held: the character faces the camera, and
+    /// the turn keys strafe.
+    pub mouse_steer: bool,
+    /// Both mouse buttons are held: the character runs forward, as in SWTOR.
+    pub mouse_run: bool,
+    /// The camera distance the mouse wheel asked for; the rig eases to it.
+    pub zoom_target: f32,
     /// NPC anchors read from the area's spawners.
     pub npcs: Vec<Npc>,
     /// What each dressed practice foe is called on the target frame, from

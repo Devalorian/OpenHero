@@ -1059,6 +1059,9 @@ fn new_game(scripted: bool) -> Game {
         defeat: None,
         return_to,
         orbit: false,
+        mouse_steer: false,
+        mouse_run: false,
+        zoom_target: Rig::default().distance,
         npcs: vec![],
         foe_names: std::collections::HashMap::new(),
         foe_records: std::collections::HashMap::new(),
@@ -6610,11 +6613,28 @@ fn read_input(
     mut exit: MessageWriter<AppExit>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
-    motion: Res<AccumulatedMouseMotion>,
+    (motion, scroll): (
+        Res<AccumulatedMouseMotion>,
+        Res<bevy::input::mouse::AccumulatedMouseScroll>,
+    ),
     pads: Query<&Gamepad>,
     time: Res<Time>,
 ) {
     let g = &mut *game;
+    // The mouse wheel zooms the camera, as in SWTOR, unless the cursor is
+    // over the HUD (which scrolls its own lists and the minimap's zoom).
+    if scroll.delta.y != 0.0 && !g.hud_pointer && !g.menu.open && g.talk.is_none() {
+        let tuned = viewer::tune::Movement::current();
+        let notches = match scroll.unit {
+            bevy::input::mouse::MouseScrollUnit::Line => scroll.delta.y,
+            bevy::input::mouse::MouseScrollUnit::Pixel => scroll.delta.y / 100.0,
+        };
+        let step = (1.0 + tuned.camera_zoom_step.max(0.0)).powf(-notches);
+        g.zoom_target = (g.zoom_target * step).clamp(
+            tuned.camera_zoom_min.max(0.0),
+            tuned.camera_zoom_max.max(tuned.camera_zoom_min),
+        );
+    }
     if g.creating {
         // The creator reads its own keys ([`creator::update`]).
         return;
@@ -6759,7 +6779,20 @@ fn read_input(
             pad.get(GamepadButton::RightTrigger2).unwrap_or(0.0),
         );
     }
-    g.orbit = mouse.pressed(MouseButton::Right) && !g.hud_pointer;
+    // SWTOR's mouse in the classic camera: the right button turns the
+    // camera and the character with it (the turn keys strafe), the left
+    // button turns only the camera, and both together run forward. A press
+    // that began on the HUD stays the HUD's.
+    let held = |b: MouseButton| mouse.pressed(b) && !g.hud_pointer;
+    let (left, right) = (held(MouseButton::Left), held(MouseButton::Right));
+    g.mouse_steer = right;
+    if g.rig.mode == Mode::Classic {
+        g.orbit = left || right;
+        g.mouse_run = left && right;
+    } else {
+        g.orbit = right;
+        g.mouse_run = false;
+    }
     let frame = g.mapper.finish(time.delta_secs());
     act(g, &frame);
     // A slot clicked on the SWTOR HUD fires like its key. The HUD already
@@ -7280,15 +7313,30 @@ const CLICK_PICK_ANGLE: f32 = 0.045;
 /// in SWTOR: an enemy or another unit becomes the target, and an NPC or an
 /// interactable becomes the one Interact talks to. The action camera's
 /// left button attacks, so it picks nothing there.
+///
+/// The left button also turns the camera while it is held, so a click is a
+/// press and release with the mouse kept still: a drag turns the camera and
+/// picks nothing, as in SWTOR.
 fn click_target(
     mut game: ResMut<Game>,
     mouse: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    mut press: Local<Option<f32>>,
     walk: Res<Walk>,
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
 ) {
+    /// How far the mouse may travel during a click, in pixels.
+    const CLICK_SLOP: f32 = 6.0;
     let g = &mut *game;
-    if !mouse.just_pressed(MouseButton::Left)
+    if mouse.just_pressed(MouseButton::Left) && !g.hud_pointer {
+        *press = Some(0.0);
+    } else if let Some(travel) = press.as_mut() {
+        *travel += motion.delta.length();
+    }
+    let clicked = mouse.just_released(MouseButton::Left)
+        && press.take().is_some_and(|travel| travel <= CLICK_SLOP);
+    if !clicked
         || g.hud_pointer
         || g.rig.mode != Mode::Classic
         || g.menu.open
@@ -7648,16 +7696,30 @@ fn steer(g: &mut Game, f: &Frame, dt: f32) {
         return;
     }
     let tuned = viewer::tune::Movement::current();
+    // The camera eases to the distance the wheel asked for.
+    let k = if tuned.camera_zoom_rate > 0.0 {
+        1.0 - (-tuned.camera_zoom_rate * dt).exp()
+    } else {
+        1.0
+    };
+    g.rig.distance += (g.zoom_target - g.rig.distance) * k;
     let rates = Rates {
         turn: tuned.keyboard_turn_degrees.to_radians(),
         backpedal: tuned.backpedal_share,
-        follow: tuned.camera_follow_rate,
+        // While a mouse button turns the camera, the player holds it where
+        // they put it; it does not swing back behind the character.
+        follow: if g.orbit { 0.0 } else { tuned.camera_follow_rate },
     };
     g.steered = false;
     g.turn_rate = 0.0;
     let from_pad = f.last_device == Device::Gamepad && f.movement != (0.0, 0.0);
     if g.rig.mode == Mode::Classic && !from_pad {
-        let s = steer_keys(g.steer_keys, g.orbit, g.facing, g.rig.yaw, rates, dt);
+        let mut keys = g.steer_keys;
+        // Both mouse buttons run forward.
+        if g.mouse_run && keys.forward == 0.0 {
+            keys.forward = 1.0;
+        }
+        let s = steer_keys(keys, g.mouse_steer, g.facing, g.rig.yaw, rates, dt);
         g.facing = s.facing;
         g.rig.yaw = s.camera_yaw;
         g.movement = s.movement;
@@ -9154,8 +9216,10 @@ fn cursor(game: Res<Game>, mut windows: Query<&mut CursorOptions, With<PrimaryWi
     let Ok(mut c) = windows.single_mut() else {
         return;
     };
-    let grab = game.rig.mode == Mode::Action
-        && !game.rig.cursor_free
+    // The action camera keeps the cursor; the classic camera hides and holds
+    // it while a mouse button turns the camera, as SWTOR does.
+    let grab = ((game.rig.mode == Mode::Action && !game.rig.cursor_free)
+        || (game.rig.mode == Mode::Classic && game.orbit))
         && !game.menu.open
         && !game.flash_prefs_open
         && !game.creating

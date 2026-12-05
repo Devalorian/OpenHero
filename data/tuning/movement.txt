@@ -26,3 +26,15 @@ sprint_clip_speedup 1.0
 # the camera closes about 86% of the gap in one second. 0 leaves the camera
 # where the player put it. A backpedal never swings it.
 camera_follow_rate 2.0
+
+# The mouse wheel zooms the camera between these distances, in metres.
+# The game's own limits are not in its data, so these are set by eye.
+camera_zoom_min 1.5
+camera_zoom_max 12.0
+
+# How much one wheel notch changes the distance, as a share of it.
+camera_zoom_step 0.15
+
+# How fast the camera eases to the new distance, as a rate a second. At 12
+# it gets most of the way in a quarter of a second. 0 jumps at once.
+camera_zoom_rate 12.0

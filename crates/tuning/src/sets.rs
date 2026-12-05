@@ -165,6 +165,18 @@ crate::tunables! {
         /// character, as a rate a second. 0 leaves the camera where the
         /// player put it.
         camera_follow_rate: f32 = 2.0,
+        /// The nearest the mouse wheel brings the camera, in metres
+        /// ([verify]: the game's limits are client-script values).
+        camera_zoom_min: f32 = 1.5,
+        /// The farthest the mouse wheel takes the camera, in metres
+        /// ([verify]).
+        camera_zoom_max: f32 = 12.0,
+        /// How much one wheel notch changes the camera's distance, as a
+        /// share of it ([verify]).
+        camera_zoom_step: f32 = 0.15,
+        /// How fast the camera eases to the distance the wheel asked for,
+        /// as a rate a second. 0 jumps there at once.
+        camera_zoom_rate: f32 = 12.0,
     }
 }
 
