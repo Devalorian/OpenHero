@@ -197,6 +197,16 @@ pub fn area_models_from(
             cache.insert(id, res.map(Rc::new));
         }
     }
+    // Every instance by id: a model may be placed relative to a parent
+    // (bridge ramps on their bridge, railings, room dressing on a shell),
+    // nearly always in its own room.
+    let objects: std::collections::HashMap<u64, &area::Instance> = parsed
+        .rooms
+        .iter()
+        .filter_map(|(_, i)| i.as_ref().and_then(|r| r.as_ref().ok()))
+        .flatten()
+        .map(|i| (i.id, i))
+        .collect();
     for (room, instances) in &parsed.rooms {
         let Some(Ok(instances)) = instances else {
             continue;
@@ -216,13 +226,22 @@ pub fn area_models_from(
                 }
                 None => continue,
             };
-            let p = inst.position().unwrap_or([0.0; 3]);
+            let (position, rotation, scale) = if inst.parent().is_some_and(|p| p != 0) {
+                let (at, turn, scale) = crate::spawners::world_placement(&objects, inst);
+                (at.to_array(), crate::spawners::turn_degrees(turn), scale)
+            } else {
+                (
+                    inst.position().unwrap_or([0.0; 3]),
+                    inst.rotation().unwrap_or([0.0; 3]),
+                    inst.scale().unwrap_or([1.0; 3]),
+                )
+            };
             placed.push(Placed {
                 room: room.clone(),
                 path: path.to_string(),
-                position: p.map(|x| x * GR2_TO_METRES),
-                scale: inst.scale().unwrap_or([1.0; 3]),
-                rotation: inst.rotation().unwrap_or([0.0; 3]),
+                position: position.map(|x| x * GR2_TO_METRES),
+                scale,
+                rotation,
                 model,
             });
         }

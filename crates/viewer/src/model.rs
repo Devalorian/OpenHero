@@ -66,6 +66,9 @@ pub struct ModelMesh {
     /// occlusion test and its box as an occluder are built from.
     pub bounds: Box3,
     pub mesh: Mesh,
+    /// (level, coarsest level) when the model stores levels of detail as
+    /// separate meshes (`swtor_world::models::lod_levels`).
+    pub lod: Option<(u32, u32)>,
 }
 
 /// Every face of every mesh, split by the material its piece uses, in
@@ -75,7 +78,8 @@ pub struct ModelMesh {
 /// out (see `swtor_world::models::drawn`, which `placed_parts` asks too).
 pub fn submeshes(model: &gr2::Model) -> Vec<ModelMesh> {
     let mut out = Vec::new();
-    for m in &model.meshes {
+    let lods = swtor_world::models::lod_levels(model);
+    for (mi, m) in model.meshes.iter().enumerate() {
         if !swtor_world::models::drawn(m) {
             continue;
         }
@@ -96,6 +100,7 @@ pub fn submeshes(model: &gr2::Model) -> Vec<ModelMesh> {
                     .cloned(),
                 bounds: part_bounds(m, &part.indices),
                 mesh: bevy_mesh(m, part.indices, counter_clockwise),
+                lod: lods[mi],
             });
         }
     }

@@ -3269,6 +3269,23 @@ struct PropBlueprint {
     occluder: Option<Occluder>,
     material_name: Option<String>,
     no_shadow_caster: bool,
+    /// For one level of a model that stores several (`lod_range`).
+    lod_range: Option<bevy::camera::visibility::VisibilityRange>,
+}
+
+/// The camera distances (metres) between which one level of detail of a
+/// model is drawn: the finest level up to 30 m, the next to 80 m, the
+/// coarsest beyond. SWTOR's own switch distances are not known; these are
+/// chosen by eye [verify]. Abrupt, because a crossfade draws both levels.
+fn lod_range(level: u32, coarsest: u32) -> bevy::camera::visibility::VisibilityRange {
+    const SWITCH: [f32; 3] = [0.0, 30.0, 80.0];
+    let start = SWITCH.get(level as usize).copied().unwrap_or(80.0);
+    let end = if level >= coarsest {
+        f32::MAX
+    } else {
+        SWITCH.get(level as usize + 1).copied().unwrap_or(f32::MAX)
+    };
+    bevy::camera::visibility::VisibilityRange::abrupt(start, end)
 }
 
 /// One spatial XZ tier of static area props streamed around the camera.
@@ -4145,6 +4162,39 @@ fn choose_start(
     drawn: Res<viewer::drawn::DrawnFrames>,
 ) {
     match start_choice() {
+        // `OPENHERO_TAXI=<part of a name>`: arrive at that taxi point of the
+        // area instead of its arrival point (`Jeditemple` on Tython).
+        Some(AreaChoice::Area { id, spawn: None })
+            if std::env::var("OPENHERO_TAXI").is_ok_and(|t| !t.trim().is_empty()) =>
+        {
+            let want = std::env::var("OPENHERO_TAXI").unwrap_or_default().trim().to_ascii_lowercase();
+            let spawn = open_or_shared_install(&mut commands, shared_install.as_deref()).and_then(|install| {
+                // The exact name first: "Jeditemple" is also part of
+                // "Gnarlsoutpost To Jeditemple".
+                let taxis = swtor_world::areas::taxi_points(&install, &id);
+                let squash = |s: &str| s.to_ascii_lowercase().replace([' ', '_'], "");
+                let want = squash(&want);
+                let pick = taxis
+                    .iter()
+                    .position(|t| squash(&t.name) == want)
+                    .or_else(|| taxis.iter().position(|t| squash(&t.name).starts_with(&want)))
+                    .or_else(|| taxis.iter().position(|t| squash(&t.name).contains(&want)));
+                pick.map(|i| taxis[i].clone())
+            });
+            if spawn.is_none() {
+                game.log.push(format!("no taxi point named like {want:?} in area {id}"));
+            }
+            // `OPENHERO_SPAWN_TURN=<degrees>`: turn the arrival about the
+            // vertical, to face somewhere other than the pad's own way.
+            let mut spawn = spawn;
+            if let (Some(taxi), Some(turn)) = (
+                spawn.as_mut(),
+                std::env::var("OPENHERO_SPAWN_TURN").ok().and_then(|t| t.trim().parse::<f32>().ok()),
+            ) {
+                taxi.rotation[1] += turn;
+            }
+            begin_load(&mut commands, &drawn, AreaChoice::Area { id, spawn }, None);
+        }
         Some(choice) => begin_load(&mut commands, &drawn, choice, None),
         None => {
             open_picker(&mut commands, shared_install.as_deref(), &mut game);
@@ -4729,14 +4779,15 @@ fn show_area(
                     }
                     slots.into_iter().map(|s| s.expect("submeshes")).collect()
                 };
-            let handles_by_model: Vec<Vec<(Handle<Mesh>, Option<bevy::camera::primitives::Aabb>)>> =
+            let handles_by_model: Vec<Vec<(Handle<Mesh>, Option<bevy::camera::primitives::Aabb>, Option<bevy::camera::visibility::VisibilityRange>)>> =
                 built_submeshes
                     .into_iter()
                     .map(|sub| {
                         sub.into_iter()
                             .map(|drawn| {
                                 let aabb = bevy::camera::primitives::MeshAabb::compute_aabb(&drawn.mesh);
-                                (meshes.add(drawn.mesh), aabb)
+                                let range = drawn.lod.map(|(level, coarsest)| lod_range(level, coarsest));
+                                (meshes.add(drawn.mesh), aabb, range)
                             })
                             .collect()
                     })
@@ -4796,7 +4847,7 @@ fn show_area(
                     };
                     let local_offset = raw_offset * sky_scale;
                     let visible = active_sky.as_deref() == Some(room_lower.as_str());
-                    let (mesh_handle, mesh_aabb) = &hs[part.index];
+                    let (mesh_handle, mesh_aabb, _) = &hs[part.index];
                     let mut sky_ent = commands.spawn((
                         Mesh3d(mesh_handle.clone()),
                         MeshMaterial3d(material),
@@ -4821,7 +4872,7 @@ fn show_area(
                     continue;
                 }
                 solids += usize::from(part.occluder.is_some());
-                let (mesh_handle, mesh_aabb) = &hs[part.index];
+                let (mesh_handle, mesh_aabb, lod_range) = &hs[part.index];
                 let transform = Transform::from_translation(Vec3::from(placement.position))
                     .with_rotation(viewer::model::placement_rotation(placement.rotation))
                     .with_scale(Vec3::from(placement.scale));
@@ -4840,6 +4891,9 @@ fn show_area(
                     if let Some(aabb) = *mesh_aabb {
                         ent.insert((aabb, bevy::camera::visibility::NoAutoAabb));
                     }
+                    if let Some(range) = lod_range {
+                        ent.insert(range.clone());
+                    }
                     continue;
                 }
                 let b = &part.bounds;
@@ -4857,6 +4911,7 @@ fn show_area(
                         occluder: part.occluder,
                         material_name: part.material.clone(),
                         no_shadow_caster,
+                        lod_range: lod_range.clone(),
                     };
                     if diag_sq < LARGE_PROP_DIAG * LARGE_PROP_DIAG {
                         let key = prop_chunk_key(&part.bounds, PROP_CHUNK_SIZE);
@@ -4888,6 +4943,9 @@ fn show_area(
                 ));
                 if let Some(aabb) = *mesh_aabb {
                     spawned.insert((aabb, bevy::camera::visibility::NoAutoAabb));
+                }
+                if let Some(range) = lod_range {
+                    spawned.insert(range.clone());
                 }
                 let tiny_clutter = mesh_aabb
                     .is_some_and(|aabb| aabb.half_extents.length() < 0.30);
@@ -5543,6 +5601,9 @@ fn stream_prop_tier(
             ));
             if let Some(aabb) = bp.aabb {
                 spawned.insert((aabb, bevy::camera::visibility::NoAutoAabb));
+            }
+            if let Some(range) = &bp.lod_range {
+                spawned.insert(range.clone());
             }
             let tiny_clutter = bp
                 .aabb

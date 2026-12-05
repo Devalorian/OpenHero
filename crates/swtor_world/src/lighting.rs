@@ -462,6 +462,22 @@ pub struct Lamp {
 pub const DEFAULT_LAMP_RANGE: f32 = 12.0;
 
 impl Lamp {
+    /// Moves a lamp placed relative to a parent instance (a fixture on a
+    /// lamp post model, say) into the area: its stored position and turn are
+    /// in the parent's frame. Its range keeps its own scale.
+    pub fn follow_parent(
+        &mut self,
+        objects: &std::collections::HashMap<u64, &area::Instance>,
+        instance: &area::Instance,
+    ) {
+        if !instance.parent().is_some_and(|p| p != 0) {
+            return;
+        }
+        let (at, turn, _) = crate::spawners::world_placement(objects, instance);
+        self.position = at.to_array().map(|v| v * GR2_TO_METRES);
+        self.rotation = crate::spawners::turn_degrees(turn);
+    }
+
     /// The lamp one instance places, or `None` when the instance does not
     /// place a light at all.
     pub fn of(room: &str, asset: &str, instance: &area::Instance) -> Option<Lamp> {
@@ -552,11 +568,14 @@ pub fn lamps(files: &dyn Files, area_id: &str) -> Result<Vec<Lamp>, String> {
         let Ok(instances) = area::read_room(&bytes) else {
             continue;
         };
+        let objects: std::collections::HashMap<u64, &area::Instance> =
+            instances.iter().map(|i| (i.id, i)).collect();
         for instance in &instances {
             let Some(&asset) = assets.get(&instance.asset) else {
                 continue;
             };
-            if let Some(lamp) = Lamp::of(room, asset, instance) {
+            if let Some(mut lamp) = Lamp::of(room, asset, instance) {
+                lamp.follow_parent(&objects, instance);
                 out.push(lamp);
             }
         }
@@ -567,6 +586,13 @@ pub fn lamps(files: &dyn Files, area_id: &str) -> Result<Vec<Lamp>, String> {
 /// Extracts all placed lamps from an already-parsed area.
 pub fn lamps_from(parsed: &crate::areas::ParsedArea) -> Vec<Lamp> {
     let assets = parsed.area.asset_map();
+    let objects: std::collections::HashMap<u64, &area::Instance> = parsed
+        .rooms
+        .iter()
+        .filter_map(|(_, i)| i.as_ref().and_then(|r| r.as_ref().ok()))
+        .flatten()
+        .map(|i| (i.id, i))
+        .collect();
     let mut out = Vec::new();
     for (room, instances) in &parsed.rooms {
         let Some(Ok(instances)) = instances else {
@@ -576,7 +602,8 @@ pub fn lamps_from(parsed: &crate::areas::ParsedArea) -> Vec<Lamp> {
             let Some(&asset) = assets.get(&instance.asset) else {
                 continue;
             };
-            if let Some(lamp) = Lamp::of(room, asset, instance) {
+            if let Some(mut lamp) = Lamp::of(room, asset, instance) {
+                lamp.follow_parent(&objects, instance);
                 out.push(lamp);
             }
         }
