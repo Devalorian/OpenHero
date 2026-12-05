@@ -954,7 +954,8 @@ impl Library {
             ShaderKind::Skin
         } else if material.is(&["Eye"]) {
             ShaderKind::Eye
-        } else if material.is(&["Vegetation", "Grass"]) {
+        } else if material.is(&["Vegetation", "VegetationHighQuality", "Grass"]) {
+            // Tython's SpeedTree leaves are `VegetationHighQuality`.
             ShaderKind::Vegetation
         } else {
             ShaderKind::Other
@@ -1084,9 +1085,17 @@ impl Library {
         }
         let made = self.raw(files, &path, max_side).and_then(|diffuse| {
             let merged = match opacity {
+                // A rotation map whose red channel is empty carries no
+                // opacity (`tyt_speedtree_main_pine02_leaf_n` is all zero
+                // there): its "255 - red" would make the whole card solid,
+                // and the diffuse's own alpha holds the cut-out instead.
                 Some(opacity) => {
                     let opacity = self.raw(files, &mat::full_path(opacity), max_side)?;
-                    dds::with_opacity(&diffuse, &opacity)?
+                    if carries_opacity(&opacity) {
+                        dds::with_opacity(&diffuse, &opacity)?
+                    } else {
+                        (*diffuse).clone()
+                    }
                 }
                 None => dds::Decoded {
                     ..(*diffuse).clone()
@@ -1420,6 +1429,12 @@ impl Library {
     }
 }
 
+/// Whether a packed rotation map holds an opacity in its red channel: any
+/// texel's red above the noise floor. An all-zero red is no opacity at all.
+fn carries_opacity(rotation: &Decoded) -> bool {
+    rotation.rgba.chunks_exact(4).any(|p| p[0] > 8)
+}
+
 /// The opacity a `look` draws with.
 fn alpha(look: &mat::MaterialLook) -> Alpha {
     match (look.blended, look.cut) {
@@ -1702,6 +1717,13 @@ pub fn upscale_2x_deposterize(map: &Decoded) -> Decoded {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_empty_rotation_red_keeps_the_diffuse_alpha() {
+        let map = |rgba: Vec<u8>| super::Decoded { width: 2, height: 1, rgba };
+        assert!(!super::carries_opacity(&map(vec![0, 120, 0, 110, 0, 90, 0, 100])));
+        assert!(super::carries_opacity(&map(vec![0, 120, 0, 110, 200, 90, 0, 100])));
+    }
 
     #[test]
     fn srgb_tables_match_the_curve() {

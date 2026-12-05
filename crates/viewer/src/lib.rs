@@ -193,8 +193,10 @@ pub fn occlusion_enabled() -> bool {
 
 /// Default maximum draw distance in metres for placed area props.
 pub const DEFAULT_DRAW_DISTANCE: f32 = 200.0;
-/// Default maximum number of placed props kept visible in one frame.
-pub const DEFAULT_PROP_BUDGET: usize = 1000;
+/// Default maximum number of placed props kept visible in one frame. At
+/// 1,000 a dense spot (Tython's Gnarls outpost asks for ~14,000) dropped
+/// walls; the GPU had room for more.
+pub const DEFAULT_PROP_BUDGET: usize = 3000;
 /// Default maximum number of deferred prop materials decoded per frame.
 pub const DEFAULT_DECODE_BUDGET: usize = 32;
 

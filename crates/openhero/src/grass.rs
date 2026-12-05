@@ -153,6 +153,7 @@ pub fn stream(
     camera: Query<&Transform, With<viewer::MainCamera>>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
+    let _slow = crate::SlowSystem::new("grass::stream");
     let Some(mut field) = field else { return };
     let Ok(cam) = camera.single() else { return };
     let eye = Vec2::new(cam.translation.x, cam.translation.z);

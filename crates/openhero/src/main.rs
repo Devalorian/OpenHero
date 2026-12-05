@@ -470,6 +470,20 @@ fn main() {
     if let Some(socket_path) = control::socket_path_from_env() {
         app.add_plugins(control::ControlPlugin { socket_path });
     }
+    // `OPENHERO_RENDER_STATS=1`: Bevy's per-pass render timings (CPU and
+    // GPU) and a count of what the frame draws, every five seconds, to see
+    // where frame time goes and how well props batch.
+    if std::env::var("OPENHERO_RENDER_STATS").is_ok_and(|v| v == "1") {
+        app.add_plugins((
+            bevy::render::diagnostic::RenderDiagnosticsPlugin,
+            bevy::diagnostic::FrameTimeDiagnosticsPlugin::default(),
+            bevy::diagnostic::LogDiagnosticsPlugin {
+                wait_duration: std::time::Duration::from_secs(5),
+                ..default()
+            },
+        ))
+        .add_systems(Last, log_draw_stats);
+    }
     if let Some(path) = shot {
         let at = std::env::var("OPENHERO_SHOT_FRAME")
             .ok()
@@ -1572,6 +1586,7 @@ fn finish_sounds_build(
     mut audio: ResMut<Assets<AudioSource>>,
     mut game: ResMut<Game>,
 ) {
+    let _slow = SlowSystem::new("finish_sounds_build");
     let Some(mut build) = build else { return };
     let Some(answer) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) else { return };
     commands.remove_resource::<SoundsBuild>();
@@ -2552,6 +2567,7 @@ fn play_fx_sounds(
     tagged: Query<(Entity, &FxSoundTag)>,
     mut pending: Query<(Entity, &mut PendingFxSound)>,
 ) {
+    let _slow = SlowSystem::new("play_fx_sounds");
     let tune = viewer::tune::Music::current();
     let mut count = playing.iter().count();
 
@@ -2732,6 +2748,74 @@ fn log_hitches(time: Res<Time<Real>>, game: Res<Game>, mut frame: Local<u64>) {
             me.is_some_and(|u| u.target.is_some()),
             game.world.now,
         );
+    }
+}
+
+/// Every five seconds with `OPENHERO_RENDER_STATS=1`: how many meshes the
+/// frame can see, and how many distinct meshes, materials and (mesh,
+/// material) pairs they use. Bevy batches draws of one pair, so the pair
+/// count is roughly the draw count; a prop with its own copy of a mesh or a
+/// material breaks its batch.
+fn log_draw_stats(
+    time: Res<Time<Real>>,
+    mut last: Local<f32>,
+    standard: Query<(&Mesh3d, &MeshMaterial3d<StandardMaterial>, &ViewVisibility)>,
+    vegetation: Query<(&Mesh3d, &MeshMaterial3d<viewer::vegetation::VegetationMaterial>, &ViewVisibility)>,
+    props: Query<&ViewVisibility, With<AreaProp>>,
+) {
+    let now = time.elapsed_secs();
+    if now - *last < 5.0 {
+        return;
+    }
+    *last = now;
+    let mut meshes = std::collections::HashSet::new();
+    let mut materials = std::collections::HashSet::new();
+    let mut pairs = std::collections::HashSet::new();
+    let mut visible = 0usize;
+    for (mesh, material, seen) in &standard {
+        if seen.get() {
+            visible += 1;
+            meshes.insert(mesh.0.id());
+            materials.insert(format!("s{:?}", material.0.id()));
+            pairs.insert((mesh.0.id(), format!("s{:?}", material.0.id())));
+        }
+    }
+    for (mesh, material, seen) in &vegetation {
+        if seen.get() {
+            visible += 1;
+            meshes.insert(mesh.0.id());
+            materials.insert(format!("v{:?}", material.0.id()));
+            pairs.insert((mesh.0.id(), format!("v{:?}", material.0.id())));
+        }
+    }
+    let props_seen = props.iter().filter(|v| v.get()).count();
+    info!(
+        "draw stats: {visible} visible meshes (standard + vegetation; {props_seen} area props), {} distinct meshes, {} distinct materials, {} distinct mesh+material pairs",
+        meshes.len(),
+        materials.len(),
+        pairs.len()
+    );
+}
+
+/// With `OPENHERO_HITCHES=1`, a system that took more than 12 ms in one
+/// frame says so when it returns (`let _slow = SlowSystem::new("name");`
+/// at its top), so a hitch while walking names its cause.
+pub(crate) struct SlowSystem(&'static str, std::time::Instant);
+
+impl SlowSystem {
+    pub(crate) fn new(name: &'static str) -> Self {
+        SlowSystem(name, std::time::Instant::now())
+    }
+}
+
+impl Drop for SlowSystem {
+    fn drop(&mut self) {
+        if viewer_bodies::hitch_log() {
+            let ms = self.1.elapsed().as_secs_f64() * 1000.0;
+            if ms > 12.0 {
+                eprintln!("slow: {} took {ms:.0} ms", self.0);
+            }
+        }
     }
 }
 
@@ -3709,6 +3793,18 @@ struct PendingAreaNpcs {
     placed_looks: Vec<(String, Vec3, String)>,
     look_library: viewer::materials::Library,
     mesh_cache: viewer_bodies::OutfitMeshCache,
+    /// Looks being read, and their materials decoded, on a worker for the
+    /// NPCs the player is nearing, by spawner name; dressing one waits for
+    /// its look instead of reading it in the frame (220-300 ms an NPC).
+    reading: std::collections::HashMap<String, bevy::tasks::Task<NpcLookRead>>,
+    /// Looks the workers have read, by spawner name.
+    read: std::collections::HashMap<String, Result<viewer_bodies::AreaLook, String>>,
+}
+
+/// One NPC's look, read on a worker, with its materials' decoded maps.
+struct NpcLookRead {
+    look: Result<viewer_bodies::AreaLook, String>,
+    libraries: Vec<(swtor_world::materials::Library, usize)>,
 }
 
 /// Builds a tiled ground material for outdoor `.hms` terrain tiles, preferring
@@ -3725,6 +3821,7 @@ fn animate_water(
     water: Query<&WaterSurface>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
+    let _slow = SlowSystem::new("animate_water");
     let t = time.elapsed_secs();
     for surface in &water {
         if let Some(mut m) = materials.get_mut(&surface.0) {
@@ -4747,6 +4844,7 @@ fn reveal_area(
     drawn: Res<viewer::drawn::DrawnFrames>,
     screens: Query<Entity, Or<(With<LoadingScreen>, With<LoadingCamera>)>>,
 ) {
+    let _slow = SlowSystem::new("reveal_area");
     let Some(reveal) = reveal else {
         return;
     };
@@ -5801,6 +5899,8 @@ fn show_area(
                             placed_looks,
                             look_library,
                             mesh_cache,
+                            reading: Default::default(),
+                            read: Default::default(),
                         });
                     }
                     if music_enabled() {
@@ -5908,9 +6008,18 @@ fn show_area(
                 counts: (0, 0, 0),
                 cost: viewer::PassCost::default(),
                 last_report: std::time::Instant::now(),
+                decoding: Default::default(),
+                decoded: Default::default(),
             });
         }
     }
+}
+
+/// `OPENHERO_SYNC_MATERIALS=1`: decode a prop's materials in the frame
+/// that first sees it, as before the workers did it.
+fn sync_materials() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OPENHERO_SYNC_MATERIALS").is_ok_and(|v| v == "1"))
 }
 
 /// Hides the props the frame cannot see, and decodes the ones it can.
@@ -6048,6 +6157,7 @@ fn stream_prop_chunks(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
+    let _slow = SlowSystem::new("stream_prop_chunks");
     let (Ok(cam), Some(chunks)) = (camera.single(), chunks.as_deref_mut()) else {
         return;
     };
@@ -6112,6 +6222,7 @@ fn occlude(
     mut had_pending_reveals: Local<bool>,
     mut last_occluder_count: Local<usize>,
 ) {
+    let _slow = SlowSystem::new("occlude");
     let started = std::time::Instant::now();
     let (Ok((transform, projection)), Some(area)) = (camera.single(), area.as_mut()) else {
         return;
@@ -6251,8 +6362,24 @@ fn occlude(
         counts,
         cost,
         last_report,
+        decoding: decoding_tasks,
+        decoded: decoded_names,
         ..
     } = &mut **area;
+    // Materials the workers have finished: their maps join the library.
+    let finished: Vec<String> = decoding_tasks
+        .iter_mut()
+        .filter_map(|(name, task)| {
+            bevy::tasks::block_on(bevy::tasks::poll_once(task)).map(|mut made| {
+                library.absorb(&mut made);
+                name.clone()
+            })
+        })
+        .collect();
+    for name in finished {
+        decoding_tasks.remove(&name);
+        decoded_names.insert(name);
+    }
     let remaining_after_budget = *decode_budget > 0 && to_reveal.len() > *decode_budget;
     if remaining_after_budget {
         to_reveal.select_nth_unstable_by(*decode_budget - 1, |a, b| a.1.total_cmp(&b.1));
@@ -6269,6 +6396,21 @@ fn occlude(
             continue;
         };
         let name = name.clone();
+        // Not decoded yet: a worker decodes its maps, and the prop stays as
+        // it is until then (`OPENHERO_SYNC_MATERIALS=1` decodes here, as
+        // before).
+        if !decoded_names.contains(&name) && !sync_materials() {
+            if !decoding_tasks.contains_key(&name) && decoding_tasks.len() < 24 {
+                let (install, wanted) = (install.clone(), name.clone());
+                decoding_tasks.insert(
+                    name.clone(),
+                    bevy::tasks::AsyncComputeTaskPool::get()
+                        .spawn(async move { viewer::materials::decode_named_maps(&install, &wanted) }),
+                );
+            }
+            *had_pending_reveals = true;
+            continue;
+        }
         let before = library.textures_read();
         let look = std::time::Instant::now();
         if let Some(material) = library.named(install, &name, &mut materials, &mut images) {
@@ -6325,6 +6467,7 @@ fn update_terrain_lod(
     mut tiles: Query<(&mut TerrainTile, &mut Mesh3d, &mut Visibility)>,
     mut last_eye: Local<Option<Vec3>>,
 ) {
+    let _slow = SlowSystem::new("update_terrain_lod");
     let Ok(cam) = camera.single() else {
         return;
     };
@@ -6385,6 +6528,7 @@ fn stream_area_npcs(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
+    let _slow = SlowSystem::new("stream_area_npcs");
     let Some(pending) = pending.as_deref_mut() else {
         return;
     };
@@ -6412,7 +6556,10 @@ fn stream_area_npcs(
         return;
     }
     ready_indices.sort_by(|a, b| a.1.total_cmp(&b.1));
-    const MAX_PER_FRAME: usize = 2;
+    // One a frame: with its look read on a worker, dressing an NPC still
+    // costs 30-50 ms (its meshes, images and handles), so two a frame
+    // doubled the hitch.
+    const MAX_PER_FRAME: usize = 1;
     const BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
     let started = std::time::Instant::now();
     let mut to_remove: Vec<usize> = Vec::new();
@@ -6431,10 +6578,55 @@ fn stream_area_npcs(
         placed_looks,
         look_library,
         mesh_cache,
+        reading,
+        read,
         ..
     } = pending;
-    for (idx, _) in ready_indices.into_iter().take(MAX_PER_FRAME) {
+    // Finished reads: their materials join the library.
+    let done: Vec<String> = reading
+        .iter_mut()
+        .filter_map(|(name, task)| {
+            bevy::tasks::block_on(bevy::tasks::poll_once(task)).map(|made| {
+                for (mut lib, _) in made.libraries {
+                    look_library.absorb(&mut lib);
+                }
+                read.insert(name.clone(), made.look);
+                name.clone()
+            })
+        })
+        .collect();
+    for name in done {
+        reading.remove(&name);
+    }
+    // The nearest NPCs whose look is not read yet: start their reads.
+    if *looks_enabled && !sync_materials() {
+        for (idx, _) in ready_indices.iter().take(8) {
+            let spawner = &list[*idx];
+            if read.contains_key(&spawner.name) || reading.contains_key(&spawner.name) || reading.len() >= 3 {
+                continue;
+            }
+            let (install, catalog, spawner) = (install.clone(), catalog.clone(), spawner.clone());
+            reading.insert(
+                spawner.name.clone(),
+                bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+                    let look = viewer_bodies::read_area_look(&install, &catalog, &spawner);
+                    let jobs: Vec<_> = look.as_ref().map(|l| l.material_jobs()).unwrap_or_default();
+                    let libraries = viewer_bodies::decode_look_materials(&install, &jobs);
+                    NpcLookRead { look, libraries }
+                }),
+            );
+        }
+    }
+    for (idx, _) in ready_indices.into_iter().take(8) {
+        if to_remove.len() >= MAX_PER_FRAME {
+            break;
+        }
         let spawner = &list[idx];
+        // Its look is still being read: dressed in a later frame.
+        let early = read.get(&spawner.name).and_then(|r| r.as_ref().ok());
+        if *looks_enabled && !sync_materials() && !read.contains_key(&spawner.name) {
+            continue;
+        }
         let dressed = *looks_enabled
             && viewer_bodies::dress_area_npc_cached(
                 &mut commands,
@@ -6442,7 +6634,7 @@ fn stream_area_npcs(
                 install,
                 catalog,
                 spawner,
-                None,
+                early,
                 sets,
                 clip_names,
                 placed_looks,
@@ -7122,31 +7314,46 @@ use viewer::tune::{Lighting, Tunable, Tuned};
 #[derive(Resource, Default)]
 struct CharacterUpscalePairs(Vec<viewer::materials::UpscalePair>);
 
-fn swap_pair(
-    mat: &mut StandardMaterial,
-    pair: &viewer::materials::UpscalePair,
-    to_2x: bool,
-) -> bool {
-    let mut changed = false;
-    if let (Some(h1), Some(h2)) = (&pair.base_1x, &pair.base_2x)
-        && let Some(tex) = &mut mat.base_color_texture
-    {
-        let (from, to) = if to_2x { (h1, h2) } else { (h2, h1) };
-        if *tex == *from {
-            *tex = to.clone();
-            changed = true;
+/// Texture swaps for the current upscale mode, keyed by the texture to
+/// replace.
+type TextureSwaps = std::collections::HashMap<AssetId<Image>, Handle<Image>>;
+
+fn wants_swap(mat: &StandardMaterial, swaps: &TextureSwaps) -> bool {
+    [&mat.base_color_texture, &mat.normal_map_texture]
+        .into_iter()
+        .any(|tex| tex.as_ref().is_some_and(|h| swaps.contains_key(&h.id())))
+}
+
+fn swap_textures(mat: &mut StandardMaterial, swaps: &TextureSwaps) {
+    for tex in [&mut mat.base_color_texture, &mut mat.normal_map_texture] {
+        if let Some(h) = tex
+            && let Some(to) = swaps.get(&h.id())
+        {
+            *h = to.clone();
         }
     }
-    if let (Some(n1), Some(n2)) = (&pair.normal_1x, &pair.normal_2x)
-        && let Some(tex) = &mut mat.normal_map_texture
-    {
-        let (from, to) = if to_2x { (n1, n2) } else { (n2, n1) };
-        if *tex == *from {
-            *tex = to.clone();
-            changed = true;
+}
+
+/// Changes only the assets that `differs` picks and returns how many.
+/// `Assets::iter_mut` would flag every asset as modified, so the render
+/// world re-prepares all of them and the collection reads as changed again
+/// next frame.
+fn set_where<A: Asset>(
+    assets: &mut ResMut<Assets<A>>,
+    differs: impl Fn(&A) -> bool,
+    mut apply: impl FnMut(&mut A),
+) -> usize {
+    let ids: Vec<AssetId<A>> = assets
+        .iter()
+        .filter(|(_, a)| differs(a))
+        .map(|(id, _)| id)
+        .collect();
+    for &id in &ids {
+        if let Some(mut a) = assets.get_mut(id) {
+            apply(&mut a);
         }
     }
-    changed
+    ids.len()
 }
 
 /// Updates the opt-in conversation CAS sharpen uniform and 2x texture swaps
@@ -7191,15 +7398,21 @@ fn sync_character_texture_options(
         || garments.is_changed()
     {
         *last_sharpen = Some(target);
-        for (_, mat) in skins.iter_mut() {
-            mat.extension.sharpen = target;
-        }
-        for (_, mat) in hairs.iter_mut() {
-            mat.extension.sharpen = target;
-        }
-        for (_, mat) in garments.iter_mut() {
-            mat.extension.sharpen = target;
-        }
+        set_where(
+            &mut skins,
+            |m| m.extension.sharpen != target,
+            |m| m.extension.sharpen = target,
+        );
+        set_where(
+            &mut hairs,
+            |m| m.extension.sharpen != target,
+            |m| m.extension.sharpen = target,
+        );
+        set_where(
+            &mut garments,
+            |m| m.extension.sharpen != target,
+            |m| m.extension.sharpen = target,
+        );
     }
 
     let upscale_active = (in_closeup && game.menu.subtitle.character_upscale_2x)
@@ -7236,32 +7449,45 @@ fn sync_character_texture_options(
         }
         let changed_mode = *last_upscale != Some(upscale_active);
         *last_upscale = Some(upscale_active);
+        let swaps: TextureSwaps = pairs
+            .0
+            .iter()
+            .flat_map(|p| [(&p.base_1x, &p.base_2x), (&p.normal_1x, &p.normal_2x)])
+            .filter_map(|(one, two)| {
+                let (one, two) = (one.as_ref()?, two.as_ref()?);
+                Some(if upscale_active {
+                    (one.id(), two.clone())
+                } else {
+                    (two.id(), one.clone())
+                })
+            })
+            .collect();
         let mut swapped = 0usize;
-        for pair in &pairs.0 {
-            for (_, mat) in standard.iter_mut() {
-                if swap_pair(mat, pair, upscale_active) {
-                    swapped += 1;
-                }
-            }
-            for (_, mat) in skins.iter_mut() {
-                if swap_pair(&mut mat.base, pair, upscale_active) {
-                    swapped += 1;
-                }
-            }
-            for (_, mat) in hairs.iter_mut() {
-                if swap_pair(&mut mat.base, pair, upscale_active) {
-                    swapped += 1;
-                }
-            }
-            for (_, mat) in garments.iter_mut() {
-                if swap_pair(&mut mat.base, pair, upscale_active) {
-                    swapped += 1;
-                }
-            }
+        if !swaps.is_empty() {
+            swapped += set_where(
+                &mut standard,
+                |m| wants_swap(m, &swaps),
+                |m| swap_textures(m, &swaps),
+            );
+            swapped += set_where(
+                &mut skins,
+                |m| wants_swap(&m.base, &swaps),
+                |m| swap_textures(&mut m.base, &swaps),
+            );
+            swapped += set_where(
+                &mut hairs,
+                |m| wants_swap(&m.base, &swaps),
+                |m| swap_textures(&mut m.base, &swaps),
+            );
+            swapped += set_where(
+                &mut garments,
+                |m| wants_swap(&m.base, &swaps),
+                |m| swap_textures(&mut m.base, &swaps),
+            );
         }
         if changed_mode && swapped > 0 {
             println!(
-                "character 2x upscale: swapped {swapped} texture(s) to {}",
+                "character 2x upscale: swapped {swapped} material(s) to {}",
                 if upscale_active { "2x" } else { "1x" }
             );
         }

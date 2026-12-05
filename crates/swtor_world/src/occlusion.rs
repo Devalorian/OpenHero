@@ -202,7 +202,8 @@ impl PropBudget {
     /// Marks which of `boxes` stay within their size-scaled draw distance and
     /// `max_visible`. Large structural props (bounding-box diagonal >= 12 m,
     /// such as floors, walls, and buildings) are kept first so small nearby
-    /// clutter never evicts rooms or floors when `max_visible` is tight.
+    /// clutter never evicts rooms or floors when `max_visible` is tight; the
+    /// rest are kept largest-looking first (diagonal over distance).
     pub fn select(&self, eye: [f32; 3], boxes: &[Box3], keep: &mut Vec<bool>) {
         keep.clear();
         keep.resize(boxes.len(), false);
@@ -226,7 +227,11 @@ impl PropBudget {
                 if diag_sq >= 12.0 * 12.0 {
                     structures.push((i, d2));
                 } else {
-                    props.push((i, d2));
+                    // Ranked by how large the prop looks, not how near it
+                    // is: an 8 m wall 20 m off outranks a cup at 5 m. By
+                    // distance alone, a dense outpost's thousand nearest
+                    // parts were all clutter and its walls went missing.
+                    props.push((i, d2 / diag_sq.max(0.25)));
                 }
             }
         }

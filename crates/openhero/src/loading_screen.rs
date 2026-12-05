@@ -30,18 +30,24 @@ struct Cut {
 /// run the picture's full width along its top and its bottom (as the game
 /// shows it; the layout lists the cut twice, its mirrors being transforms).
 const CUTS: &[Cut] = &[
-    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [0.0, 227.0, 800.0, 51.0], flip: (false, false) },
-    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [800.0, 227.0, 800.0, 51.0], flip: (true, false) },
-    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [0.0, 922.0, 800.0, 51.0], flip: (false, true) },
-    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [800.0, 922.0, 800.0, 51.0], flip: (true, true) },
+    // The halves overlap at the middle: the strip's inner end thins out,
+    // and laid edge to edge they left a gap the game's frame does not have.
+    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [0.0, 227.0, 820.0, 51.0], flip: (false, false) },
+    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [780.0, 227.0, 820.0, 51.0], flip: (true, false) },
+    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [0.0, 922.0, 820.0, 51.0], flip: (false, true) },
+    Cut { atlas: "bwa_uitexture_58", from: [0.0, 973.0, 800.0, 51.0], to: [780.0, 922.0, 820.0, 51.0], flip: (true, true) },
     // Header.
     Cut { atlas: "bwa_uitexture_42", from: [0.0, 390.0, 587.0, 190.0], to: [501.0, 21.0, 586.0, 190.0], flip: (false, false) },
 ];
 
 /// The spinner's ring, turned while the screen is up.
 const SPINNER: Cut = Cut { atlas: "bwa_uitexture_40", from: [945.0, 179.0, 77.0, 77.0], to: [1473.0, 1088.0, 77.0, 77.0], flip: (false, false) };
+/// The spinner's still layers: its glow behind the ring and the emblem in
+/// its middle (the movie's three spinner cuts, only the ring turning).
+const SPINNER_GLOW: Cut = Cut { atlas: "bwa_uitexture_23", from: [868.0, 927.0, 97.0, 97.0], to: [1463.0, 1078.0, 97.0, 97.0], flip: (false, false) };
+const SPINNER_EMBLEM: Cut = Cut { atlas: "bwa_uitexture_3", from: [43.0, 177.0, 41.0, 41.0], to: [1491.0, 1106.0, 41.0, 41.0], flip: (false, false) };
 /// The bar's fill, stretched to the bar's progress.
-const BAR_FILL: Cut = Cut { atlas: "bwa_uitexture_63", from: [733.0, 454.0, 262.0, 10.0], to: [452.0, 1155.0, 703.0, 12.0], flip: (false, false) };
+const BAR_FILL: Cut = Cut { atlas: "bwa_uitexture_63", from: [733.0, 454.0, 262.0, 10.0], to: [453.0, 1167.0, 703.0, 8.0], flip: (false, false) };
 
 /// The spinner's ring.
 #[derive(Component)]
@@ -85,6 +91,7 @@ pub fn dress(
     choice: Option<Res<crate::AreaChoice>>,
     shared_install: Option<Res<viewer::SharedInstall>>,
     mut images: ResMut<Assets<Image>>,
+    windows: Query<&Window>,
 ) {
     let Some((screen, children)) = screens.iter().next() else { return };
     commands.entity(screen).insert(Dressed);
@@ -145,6 +152,14 @@ pub fn dress(
             name.to_string()
         }
     });
+    // The tip's text is small in the game: about a 75th of the stage's
+    // height, the stage being the largest 4:3 box the window holds.
+    let tip_px = windows
+        .iter()
+        .next()
+        .map(|w| (w.height()).min(w.width() * STAGE.1 / STAGE.0) / 75.0)
+        .unwrap_or(11.0)
+        .clamp(9.0, 22.0);
     let mut pieces = Vec::new();
     if let Some(image) = backdrop {
         pieces.push(commands.spawn((place([0.0, 254.0, 1600.0, 692.0]), ImageNode::new(image))).id());
@@ -155,6 +170,9 @@ pub fn dress(
         node.rect = Some(Rect::new(x, y, x + w, y + h));
         node.flip_x = cut.flip.0;
         node.flip_y = cut.flip.1;
+        // Fill the box: the default keeps the cut's own shape and centres
+        // it, which left gaps in the frame and a bar filling from its middle.
+        node.image_mode = bevy::ui::widget::NodeImageMode::Stretch;
         node
     };
     for cut in CUTS {
@@ -169,13 +187,13 @@ pub fn dress(
                     border: UiRect::all(Val::Px(1.0)),
                     padding: UiRect::axes(Val::Percent(1.0), Val::Percent(1.2)),
                     border_radius: BorderRadius::all(Val::Px(4.0)),
-                    ..place([414.0, 985.0, 772.0, 130.0])
+                    ..place([442.0, 1003.0, 726.0, 129.0])
                 },
                 BackgroundColor(Color::srgba(0.01, 0.03, 0.05, 0.92)),
                 BorderColor::all(Color::srgba(0.16, 0.45, 0.55, 0.8)),
                 children![(
                     Text::new(tip),
-                    TextFont { font_size: bevy::text::FontSize::Px(15.0), ..default() },
+                    TextFont { font_size: bevy::text::FontSize::Px(tip_px), ..default() },
                     TextColor(Color::srgb(0.88, 0.88, 0.86)),
                 )],
             ))
@@ -188,7 +206,7 @@ pub fn dress(
                 Node {
                     border: UiRect::all(Val::Px(1.0)),
                     border_radius: BorderRadius::all(Val::Px(6.0)),
-                    ..place([449.0, 1152.0, 709.0, 18.0])
+                    ..place([449.0, 1164.0, 711.0, 14.0])
                 },
                 BackgroundColor(Color::srgba(0.02, 0.05, 0.08, 0.95)),
                 BorderColor::all(Color::srgba(0.18, 0.42, 0.55, 0.7)),
@@ -200,8 +218,14 @@ pub fn dress(
         node.width = Val::Percent(0.0);
         pieces.push(commands.spawn((node, cut_node(&BAR_FILL, atlas), Progress(std::time::Instant::now()))).id());
     }
+    if let Some(atlas) = atlas_for(SPINNER_GLOW.atlas, &mut images) {
+        pieces.push(commands.spawn((place(SPINNER_GLOW.to), cut_node(&SPINNER_GLOW, atlas))).id());
+    }
     if let Some(atlas) = atlas_for(SPINNER.atlas, &mut images) {
         pieces.push(commands.spawn((place(SPINNER.to), cut_node(&SPINNER, atlas), UiTransform::IDENTITY, Spin)).id());
+    }
+    if let Some(atlas) = atlas_for(SPINNER_EMBLEM.atlas, &mut images) {
+        pieces.push(commands.spawn((place(SPINNER_EMBLEM.to), cut_node(&SPINNER_EMBLEM, atlas))).id());
     }
     if let Some(image) = nameplate {
         // Over the picture's top left, at the nameplate's own size.
