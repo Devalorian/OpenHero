@@ -29,22 +29,27 @@ When the month ends, my contribution to this project ends and it's in everybody 
 The design rules are in [`docs/DESIGN.md`](docs/DESIGN.md); sources, and what has
 been checked against real game files, in [`docs/REFERENCES.md`](docs/REFERENCES.md);
 where an ability's facts come from, and which of them are ours, in
-[`docs/ABILITIES.md`](docs/ABILITIES.md).
+[`docs/ABILITIES.md`](docs/ABILITIES.md); and the lighting and shader findings in
+[`docs/LIGHTING-AUDIT.md`](docs/LIGHTING-AUDIT.md).
 
 ## Status
 
 Early. The archive reader, input, cameras, targeting, the rotation helper and
 a deterministic combat simulation are in place and tested. Readers for the
-game's models, skeletons, animation clips, areas and game data are in as
-well. The viewer plays them. The Republic ship is lit by its own room
-profiles, and the lamps placed in it light their rooms. Characters wear
-their records' looks, and cloth moves on their hair and skirts. A
-conversation plays on the game's stage cameras with voice, lip sync and
-gestures that crossfade, and the area's music comes from the install's own
-sound banks. Set `OPENHERO_FLASH_HUD` and the game's own HUD program runs
-over the view as well, in Ruffle, with every window where the game's GUI
-profile puts it. A model, an area or a clip from your install can still be
-shown on its own.
+game's models, skeletons, animation clips, areas, terrain tiles, visual effects
+and game data are in as well. The viewer plays them. The Republic ship is lit by
+its own room profiles, and portal-scoped lamps light their rooms without wall
+bleed. Outdoor areas such as Tython draw `.hms` terrain with `.emt` splat
+materials, heightfield collision, skyboxes and streamed props. Characters wear
+their records' looks, cloth moves on their hair and skirts, and combat plays
+real `.fxspec` and `.prt` visual effects with a dedicated lightsaber blade
+shader. A conversation plays on the game's stage cameras with voice, lip sync,
+hologram effects and gestures that crossfade, and the area's music comes from
+the install's own sound banks. The game's own Flash HUD runs over the view by
+default in Ruffle (set `OPENHERO_FLASH_HUD=0` to disable it), with 3D portraits,
+ability bars, tooltips, the Character Sheet, Inventory, Mission Log, World Map
+and Interface Layout Editor. A model, an area or a clip from your install can
+still be shown on its own.
 
 ### Data coverage
 
@@ -105,29 +110,29 @@ eye, such as a palette's colours or the direction a placement is turned,
 carries a `[verify]` note and stays out of the count until someone has
 looked at it.
 
-Together the fifteen slices come to 27%.
+Together the fifteen slices come to 38%.
 
-`█████░░░░░░░░░░░░░░░`
+`████████░░░░░░░░░░░░`
 
 | # | Milestone | Progress | Where it stands |
 |---|---|---|---|
-| 1 | **Walk the Republic ship** | `██████████████████░░` 92% | The ship loads from your install and you can walk it, with every prop in its own material, every model read in the game's current format, and each room lit by its own profile. The placed lamps light their rooms and the nearest of them throw shadows. Still to do: `[verify]` the colours, the lighting and the capsule's numbers against the game, a sky outside the windows, and terrain later. |
-| 2 | **Meet the ship's droid** | `███████████████████░` 97% | C2-N2's introduction plays with the game's own stage cameras, dialogue wheel, voice and lip sync, and `--demo-ship` runs it. Consecutive gestures crossfade, the head follows whoever speaks, and a camera pan eases across a room. Still to do: letterbox framing for unvoiced lines and companion gear. |
-| 3 | **The player character** | `████████████░░░░░░░░` 58% | A dressed player wears a saved character from the character creator (`character.look`) or a record's whole look from your install, with its skin, hair and eye colours, scars, cybernetics and face attachments, and plays its body type's idle, walk, run and backward clips, blended as it moves. Cloth moves on its hair and skirt. Still to do: `[verify]` the skin, dye, hair and eye colours. |
-| 4 | **One fight on the Esseles** | `██████░░░░░░░░░░░░░░` 30% | A fight resolves. The damage and healing tables, a character's bonus damage, the alacrity tiers, damage over time and threat are read, and the arena posts an area's own spawners as combatants. The fight's outcome is slice 6, so the two slices never count the same work. |
-| 5 | **The interface** | `██████████░░░░░░░░░░` 50% | The bars, the options screen (drawn from the game's own pictures), the player frame, the party and operations frames, 3D face portraits (`portrait.rs`), the dialogue wheel, the subtitles and the area picker are in, along with SWTOR's own fonts (`swtor_fonts.gfx` and `SWTOREuro`). Set `OPENHERO_FLASH_HUD` and the game's own HUD program runs in place of the viewer's combat panels. Still to do: target frame, cast bar, buffs, character sheet, inventory, journal, map, and (in `main`'s Flash HUD) ability icons, tooltips, class line and levels. |
+| 1 | **Walk the Republic ship** | `███████████████████░` 95% | The ship loads from your install and you can walk it, with every prop in its own material, every model read in the game's current format, skybox rooms, and each room lit by its own profile. Space-windowed rooms stay in interior lighting, doorway crossings hold interior profiles, and portal-scoped lamps light their rooms without wall bleed. Outdoor `.hms` terrain now draws with `.emt` splats and heightfield collision as well. Still to do: `[verify]` lighting colours and capsule numbers against the game, dynamic `planet_vfx` and galaxy map effects, and quest-phase hiding for later ship companions. |
+| 2 | **Meet the ship's droid** | `███████████████████░` 97% | C2-N2's introduction plays with the game's own stage cameras, dialogue wheel, voice, lip sync, hologram shader and `--demo-ship`. Consecutive gestures crossfade, the head follows whoever speaks, and a camera pan eases across a room. Still to do: letterbox framing for unvoiced lines, `[verify]` eye shader on screen, keeping the player's lightsaber extinguished in conversations, and companion gear. |
+| 3 | **The player character** | `███████████████░░░░░` 75% | A dressed player wears a saved character from the character creator (`character.look`) or a record's whole look from your install, with its skin, hair and eye colours, scars, cybernetics and face attachments, and plays its body type's idle, walk, run and backward clips, blended as it moves. Cloth moves on its hair and skirt, hair opacity and 142 garment dyes are verified, and `HairC` samples `DirectionMap` for strand highlights. Still to do: `[verify]` skin, dye, hair and eye colours on screen. |
+| 4 | **One fight on the Esseles** | `█████████████░░░░░░░` 65% | A fight resolves with real abilities, animations, sounds, `.fxspec` and `.prt` combat visual effects (soft particles, saber trails, lightning, ground projectors and projectiles) and the lightsaber blade shader. The damage and healing tables, bonus damage, alacrity tiers, damage over time and threat are read, and the arena posts an area's own spawners as combatants. Still to do: verify a live encounter inside the Esseles flashpoint, wire `Brain::swtor` to live area enemies everywhere, and verify ability animations and effects in a window. The fight's outcome is slice 6, so the two slices never count the same work. |
+| 5 | **The interface** | `█████████████████░░░` 85% | The game's own Flash HUD runs by default in Ruffle (`OPENHERO_FLASH_HUD=0` disables it) with live 3D portraits, ability icons, bar hotkeys, cooldowns, tooltips, class lines, levels, cast bar, Character Sheet, Inventory, Mission Log, World Map, Interface Layout Editor, menubar dropdowns and draggable, closeable windows. The native Bevy HUD (`viewer_hud`) also draws bars, the options screen, player and party frames, 3D portraits, the dialogue wheel, subtitles and the area picker with SWTOR's own fonts. Still to do: buff and debuff trays on the Flash HUD, target cast bar verification, and remaining native Bevy HUD fallback windows if kept. |
 | 6 | **One fight that ends** | `███░░░░░░░░░░░░░░░░░` 15% | Each enemy fights with the abilities its own record gives it, at the level and rank the record names. Its health is the install's own standard health for that level times its rank's measured share, and the avoidance and resistance it rolls are the client's own 5% against melee, ranged, tech and Force attacks. The client's rating curves are read too: a step is one item rating, and the number beside it is the value of one stat, one point of bonus damage or one point of bonus healing that rating buys. A lost fight ends in a defeat panel with a countdown, and the way back puts the player at the area's entrance with full health while the enemies let go. Still to do: accuracy and critical chance, which the install holds for no NPC, and the standard-damage key settled against one tooltip. |
-| 7 | **A mission that advances** | `██████░░░░░░░░░░░░░░` 30% | A mission is read with its title, level, flags and every step's tasks, each task's line comes from the install's string table, and the log moves to the next step when its tasks are done. A kill or an interaction ticks the tasks the record it names carries, and a conversation's start node follows the step. `tor quest` prints a mission and walks one its kills without a window. Still to do: the journal's own screen, rewards and contacts, and spawners that appear and disappear with a step. |
+| 7 | **A mission that advances** | `██████░░░░░░░░░░░░░░` 30% | A mission is read with its title, level, flags and every step's tasks, each task's line comes from the install's string table, and the log moves to the next step when its tasks are done. A kill or an interaction ticks the tasks the record it names carries, and a conversation's start node follows the step. `tor quest` prints a mission and walks one its kills without a window. Still to do: interactive journal actions, rewards and contacts, and spawners that appear and disappear with a step. |
 | 8 | **Gear and the character sheet** | `██░░░░░░░░░░░░░░░░░░` 10% | The stat sheet turns ratings into bonus damage, healing and the level 50 and 75 curves, and the client's own rating-to-stat rules are read: 17 rules over 80 levels, telling each of 73 classes which stats a rating feeds, with the install's own names for every stat. `data/combat/loadout.txt` reads real item records and feeds their `itmEquipModStats` into the sheet. No number has been checked in the game itself. Still to do: equip slots read from records instead of the file, armour, credits, a vendor, and worn gear driving the player's look. |
-| 9 | **The class's own abilities** | `██████░░░░░░░░░░░░░░` 30% | All 8 classes and 16 advanced classes can be chosen, and each ability's package and effects are read. The Trooper's energy costs the install's own numbers, an enemy uses its package's priorities and chances, stuns and slows last the duration their effects name, guards/absorbs/pulls/heals work, and each ability plays the clip its own script asks for (with channel middles repeating). Still to do: experience and level, training, remaining buffs and heals, and `.fxspec`/`.prt` visual effects. |
+| 9 | **The class's own abilities** | `██████████░░░░░░░░░░` 50% | All 8 classes and 16 advanced classes can be chosen, and each ability's package and effects are read. The Trooper's energy costs the install's own numbers, an enemy uses its package's priorities and chances, stuns and slows last the duration their effects name, guards/absorbs/pulls/heals work, each ability plays the clip its own script asks for (with channel middles repeating), and `.fxspec`/`.prt` visual effects render in combat. Still to do: experience and level, training, and remaining buffs and heals. |
 | 10 | **Two areas and the way between them** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. Place-to-place play waits on a load between areas, a mission step showing and hiding spawners, and a save that survives the trip. |
 | 11 | **The whole Esseles, then the Black Talon** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. It sits on the ten slices above. |
-| 12 | **The starting planet** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. Terrain tiles are read and placed, but no outdoor area has been drawn, so the draw distance and the prop count are unmeasured. |
+| 12 | **The starting planet** | `█████████░░░░░░░░░░░` 45% | Large outdoor areas such as Tython now load in 8 to 13 seconds and run at 52 to 60 fps on an RTX 3060, with `.hms` terrain tiles, 3-layer `.emt` splat shaders, heightfield collision, outdoor sun/skybox/fog, and two-tier prop and NPC streaming. Still to do: starting-planet class mission chains, outdoor encounter placement, and full-zone budget verification. |
 | 13 | **The content pipeline** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. `tor check` and `tor probe` are the shape its reports would take. |
 | 14 | **Companions and groups** | `█░░░░░░░░░░░░░░░░░░░` 5% | Companion records are read from the install and each wears its dressed base look. Still to do: a companion that follows, fights and wears gear, and the group side of combat. |
 | 15 | **The rest of the game** | `░░░░░░░░░░░░░░░░░░░░` 0% | Not started. |
 
-The piece in hand is combat and movement, which is slices 4, 6 and 9 worked on together. All 8 classes and 16 advanced classes can be chosen, and the player fights with real abilities while each ability plays the clip its own script asks for. The enemies use the abilities their records give them, in the priority order and with the chance their packages name, and their attacks can stun a target, slow it, or spend the Trooper's energy. Next come `.fxspec`/`.prt` visual effects and the remaining buffs and heals. A fight now ends when the player falls, and the way back is the area's entrance. Slice 5, the interface, stays open alongside it: the native Bevy HUD now draws the player frame, party and operations frames, options window and 3D face portraits from the game's own pictures and GUI profile, while `OPENHERO_FLASH_HUD` runs the game's own HUD program. Slice 6 is the encounter's own plan. An NPC's abilities, its level, its hit points and the avoidance it rolls against now come from its records and the install's tables; its accuracy and critical chance have no field in any record, so they stay the one standard enemy set. The arena already posts a fight's combatants from an area's own spawners. The standard damage and healing tables, a character's bonus damage and healing, the alacrity tiers, damage over time and threat are all read. The one open guess is which standard-damage key an attacker uses, and that is a setting to check against a single tooltip.
+The piece in hand is finishing the first five milestones alongside combat and outdoor areas. All 8 classes and 16 advanced classes can be chosen, and the player fights with real abilities, animations, sounds, and `.fxspec`/`.prt` combat visual effects. The enemies use the abilities their records give them, in the priority order and with the chance their packages name, and their attacks can stun a target, slow it, or spend the Trooper's energy. A fight ends when the player falls, and the way back is the area's entrance. In Slice 5, the Flash HUD now runs by default with 3D portraits, ability icons, hotkeys, tooltips, the Character Sheet, Inventory, Mission Log, World Map, and Layout Editor, leaving buff and debuff trays and target cast bar verification as the main open items. Large areas such as Carrick Station and Tython now load in 8 to 13 seconds and draw outdoor terrain at 52 to 60 fps. Slice 6 is the encounter's own plan. An NPC's abilities, its level, its hit points and the avoidance it rolls against now come from its records and the install's tables; its accuracy and critical chance have no field in any record, so they stay the one standard enemy set. The one open guess is which standard-damage key an attacker uses, and that is a setting to check against a single tooltip.
 
 | Classic camera, tab target | Action camera, reticle target |
 |---|---|
@@ -318,9 +323,11 @@ on its target, play when the ability hits. The rest play when it is used.
 volume and how far away a sound fades to silence. `tor sounds <ability>`
 lists an ability's sounds, and `--out <folder>` writes them as `.ogg` files.
 
-Particle effects are not shown yet. A sound that an effect file starts on
-one of its own sub-effects, such as Cryo Grenade's unfreeze, plays at once
-instead of when its sub-effect starts.
+Combat visual effects from `.fxspec` and `.prt` files now render in the viewer,
+including billboards, depth-buffer soft particles, weapon trails, chained
+lightning arcs, ground projectors, hit-flash lights, and projectiles. A sound
+that an effect file starts on one of its own sub-effects, such as Cryo
+Grenade's unfreeze, still plays at once instead of waiting for its sub-effect.
 
 **Abilities come from the game data.** Each class names only its ability
 packages, its disciplines' packages and its weapon. Everything else is read
@@ -529,10 +536,11 @@ calls `republic_fleet`:
 ./openhero --preset data/demo/carrick.txt
 ```
 
-The station has 133 rooms and about 24,000 placements. That is 45 times the
-Jedi Knight's ship, so the first load takes about three minutes and the deck
-then draws at about 20 ms a frame on an RTX 3060. `explore-carrick.sh` in a
-release folder sets the same area with the player's dressed body and clips.
+The station has 133 rooms and about 24,000 placements. With instanced two-level
+collision, static prop bounding boxes, and two-tier chunk streaming, large areas
+such as Carrick Station and Tython now load in roughly 8 to 13 seconds and run
+at 52 to 60 frames per second on an RTX 3060. `explore-carrick.sh` in a release
+folder sets the same area with the player's dressed body and clips.
 
 ## Building
 
@@ -747,7 +755,7 @@ the preset, so a one-off change stays a prefix away.
 | `OPENHERO_DEMO_SHIP=1` | The same as `--demo-ship`. |
 | `OPENHERO_PRESET` | The preset file to read, instead of the named demo's own. `tor probe` reads it too. |
 | `OPENHERO_AREA` | An area id to assemble from the install. Without it the viewer opens on the area picker ([Choosing a map](#choosing-a-map)). |
-| `OPENHERO_FLASH_HUD` | Set it (to any value) and the game's own HUD program runs over the view in place of the viewer's combat panels, with its movies and texture sheets read from the install. |
+| `OPENHERO_FLASH_HUD` | Enabled by default. The game's own HUD program runs over the view in place of the viewer's combat panels, with its movies and texture sheets read from the install. Set `OPENHERO_FLASH_HUD=0` to disable it. |
 | `OPENHERO_CNV` | A conversation to start. `OPENHERO_CNV_TEXT=1` shows its lines' text and speakers, and `OPENHERO_QUEST_STEP=<n>` puts the saved quests at step n first. |
 | `OPENHERO_CLASS` | The class an NPC's records are read for (a Jedi Knight by default). |
 | `OPENHERO_APPEARANCE` | An `npc.…` or `npp.…` record whose look the stand-in beside the mannequin wears. |

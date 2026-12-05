@@ -83,7 +83,7 @@ the UTF-16 XML group.
 | 849 | Wwise banks | `wwise` | used for sound effects and music | 100 |
 | 5 | GUI profiles | `flash_hud::parse_profile` | used by the Flash HUD | 100 |
 | 43,360 | XML, UTF-16 | `appearance_xml`, `ui_xml`, `fxnode` | not used; effect scripts arrive through GOM `epp`, and `envmat` only through `tor` reports | 50 |
-| 36,833 | particle specifications (`.prt`, `.fxspec`) | `fxspec` | not used; effect sounds are found by scanning the text | 50 |
+| 36,833 | particle specifications (`.prt`, `.fxspec`) | `fxspec` | used by combat visual effects, area FX lights (`\engine\fxplaceable.fxp`) and effect sounds | 100 |
 | 357 | character specifications | `charspec` | used for each body type's animation folder | 100 |
 | 22,595 | effect node definitions (`nodeWClasses`) | `fxnode` | not used | 50 |
 | 5,930 | texture sampler state (`.tex`) | `tex` | used for each diffuse's sampler | 100 |
@@ -100,8 +100,10 @@ Terrain is not in the table because it is not a file family. A room
 places each terrain tile as an instance of `\engine\heightmap.hms`, and the
 tile's height grid is a compressed blob inside that instance. The `hms`
 reader decodes the grid and its triangles, and `swtor_world::terrain` lays
-out an area's tiles. In Tython 309 of 310 tiles decode. Only the `tor
-terrain` command uses this today, and the viewer draws no terrain.
+out an area's tiles. In Tython 309 of 310 tiles decode. The viewer now renders
+`.hms` terrain tiles with `viewer::terrain_hms` (blending up to three `.emt`
+material layers and switching to coarser LOD meshes beyond 100 metres) and
+walks on them with heightfield colliders (`f6b5c3f` and `4d88b3f`).
 
 Each family the engine reads has its own path, and none of them needed a
 shared loader: `Library::sampler` reads a texture's `.tex`,

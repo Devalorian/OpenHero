@@ -999,15 +999,23 @@ below, grouped by slice. The numbered work list above and
 version 5.3, and `fmt_swtor::gr2` reads all 133,111 of them. Before the
 reader handled 5.3, a current install loaded no geometry, no collision and
 no heads at all. Version 4.3 is still read for the tests, and `tor scan`
-runs the reader over every model. The collision keeps its triangles in a
-grid of 2 m cells, so a query tests only the triangles near it, which took
-the ship from 20.7 ms a frame to 2.4 ms. Parts whose material name ends in
-`_hidden` are the game's collision proxies and design blockouts. They are
-walked on but never drawn. Their placeholder texture reads "Converting",
-and it covered the bridge's back wall while they were drawn. Each room takes
-the light profile and colour cube its area names, the ship's exposure is
-matched to a capture of the game, and the lamps placed in it light their
-rooms from their own fixtures, the nearest ones throwing shadows.
+runs the reader over every model. Collision now uses instanced two-level
+acceleration alongside heightfield colliders for `.hms` terrain tiles. Parts
+whose material name ends in `_hidden` are the game's collision proxies and
+design blockouts. They are walked on but never drawn. Their placeholder texture
+reads "Converting", and it covered the bridge's back wall while they were drawn.
+Each room takes the light profile and colour cube its area names, the ship's
+exposure is matched to a capture of the game, and skybox rooms load through
+`skyscene_room`. The lighting and shader audit (`docs/LIGHTING-AUDIT.md`, merged
+at `0767bbd`) fixed three room-lighting issues: space-windowed ship rooms no
+longer fall into sunlit daylight mode when the sun is below the horizon, doorway
+crossings keep interior lighting profiles through a 4.5-metre indoor margin, and
+placed lamps plus `\engine\fxplaceable.fxp` lights are scoped by
+`\engine\portal.p` room adjacency so lamps no longer bleed through bulkheads or
+pop in and out. Open: `[verify]` the lighting colours against a live capture
+with the fixed lamp shadows, `[verify]` the movement capsule dimensions, render
+the dynamic `planet_vfx` and galaxy map effects, and hide later ship companions
+by quest phase.
 
 **Meet the ship's droid.** On the Jedi Knight's ship, 9 of the 40 NPCs
 resolve to a real head. The ship demo's `face` check asks about Kira Carsen
@@ -1027,9 +1035,11 @@ choice advances on its own, and a silent cinematic beat advances the same
 way. The compact dialogue wheel stays hidden until the last 0.85 seconds of
 a choice line, and Space skips ahead to the reaction shot and the wheel. The
 wheel shows the string table's own short paraphrases. `Fade to Black` and
-`Fade from Black` run where the timeline asks for them. Room lighting and
-the room's colour cubes follow the active cutscene camera, and they snap
-rather than blend across a hard room cut in a multi-room tour. Timed
+`Fade from Black` run where the timeline asks for them, and
+`CutsceneEvent::HologramMode` applies `HologramMaterial` with Fresnel glow,
+scanlines and flicker while saving and restoring actor materials on exit. Room
+lighting and the room's colour cubes follow the active cutscene camera, and
+they snap rather than blend across a hard room cut in a multi-room tour. Timed
 gestures come from each body type's own `.jba` clip folder, with 607
 protocol-droid dialogue clips for C2-N2 and the humanoid folders for
 everyone else. When the conversation closes, the actors return to where they
@@ -1037,8 +1047,9 @@ stood. Consecutive gestures crossfade instead of snapping back through the
 idle, a queued clip waits for the active one to finish, a posture can layer
 under a gesture, and the head turns smoothly to the speaker or the listener.
 A camera pan eases within one node. Open: letterbox framing for unvoiced
-lines, the eye material's own shader settings ([verify] on screen), and
-companion gear beyond the base dressed record.
+lines, the eye material's own shader settings (`[verify]` on screen), keeping
+the player's lightsaber extinguished during conversations, and companion gear
+beyond the base dressed record.
 
 **The player character.** The player wears either the character saved by the
 character creator (`character.look`) or a record's whole look in an area,
@@ -1048,13 +1059,22 @@ and hair colours, scars, cybernetics and face attachments. The README's viewer
 section describes the blend between those clips and the side steps built from
 the forward walk. The record's skin, hair and eye colours are read from the
 colour tables beside the art indexes, and the hair and skirt are simulated as
-cloth. Open: the skin, dye, hair and eye colours need a `[verify]` pass
-against real art.
+cloth. Hair opacity has been verified against `HeroEngine_Shaders.expr.txt`,
+142 garment dyes match the saturation fit in `docs/REFERENCES.md`, and `HairC`
+now samples `DirectionMap` in `hair.wgsl` for strand-aligned highlights. Open:
+the skin, dye, hair and eye colours need a `[verify]` pass on screen against
+live game captures.
 
 **One fight on the Esseles.** The numbers, the formulas and the arena are
 recorded above under the combat item, and a fight resolves between the
-player and an area's own spawners. What the exchange still lacks is its
-outcome, which is slice 6 below.
+player and an area's own spawners. The combat visual effects pipeline
+(`615e22c`) is now merged into `main`, rendering `.fxspec` and `.prt` particles,
+depth-buffer soft particles, weapon trails, chained lightning arcs, ground
+projectors, hit-flash lights and projectiles, alongside the dedicated lightsaber
+blade shader (`2ecfab3`). Open: verify a live encounter inside the Esseles
+flashpoint area itself, wire `Brain::swtor` to live area enemies everywhere,
+and verify ability animations and combat visual effects in a window. The
+fight's outcome belongs to slice 6 below.
 
 **The interface.** `hud::Model` is built from the game each frame and the
 screen draws it, so the bars, the casting enemy's name and the refusal
@@ -1062,30 +1082,33 @@ messages are tested without a window. The options screen reads and writes
 profiles as text, the dialogue wheel has six bearings and a compact form,
 and the subtitles have their own style settings.
 
-The game's own HUD now runs over the view when `OPENHERO_FLASH_HUD` is set.
-Its Scaleform program is called `ui_hud` and it loads 42 smaller movies.
-`flash_hud` serves each movie from `/resources/gfx/gfx_production/`, cuts
-the regions it uses out of its `bwa_uitexture_<n>.dds` sheets and converts
-it to a plain Flash file, answers the program's calls for the 164 interface
-colours, the `str/gui` strings and the number formats, then replays the
-default GUI profile, which places every window. Ruffle, trimmed in
-`third_party/ruffle`, plays it on a thread of its own, about 13 ms a step
-and 13 ms a drawn frame at 2240 by 1260. The viewer sends the player and the
-target as the game's own events, and only when they change. When the HUD
-runs, the viewer's own combat panels hide; conversations, menus and the
-area picker stay the viewer's own.
+The game's own Flash HUD now runs over the view by default (disable with
+`OPENHERO_FLASH_HUD=0`). Its Scaleform program is called `ui_hud` and it loads
+42 smaller movies. `flash_hud` serves each movie from
+`/resources/gfx/gfx_production/`, cuts the regions it uses out of its
+`bwa_uitexture_<n>.dds` sheets and converts it to a plain Flash file, answers
+the program's calls for the 164 interface colours, the `str/gui` strings and the
+number formats, then replays the GUI profile, which places every window. Ruffle,
+trimmed in `third_party/ruffle`, plays it on a thread of its own. The `flash-hud`
+merge (`a6df93d`) wired live 3D portraits, ability icons, bar hotkeys,
+cooldowns, `GetsAbility` tooltips, class lines, levels, cast bars, the Character
+Sheet (with equipment slots), the Inventory (with its 80-slot bag grid), the
+Mission Log, the World Map, the Interface Layout Editor, menubar dropdowns, and
+draggable, closeable secondary windows. When the HUD runs, the viewer's own
+combat panels hide; conversations, menus and the area picker stay the viewer's
+own.
 
-Open: in `main`'s Flash HUD, portraits and ability icons, bar input and
-cooldowns, the class line (it reads `null`), levels, and the data behind
-casts, buffs, the character sheet, the inventory, the journal and the map.
-SWTOR's own vector fonts now load from `/resources/gfx/fonts/swtor_fonts.gfx`
-into Ruffle's device-font table for the Flash HUD, and `SWTOREuro` is encoded
-to TrueType in memory for Bevy's own UI panels. On `main`'s native Bevy HUD
-(`viewer_hud`), live 3D face portraits (`portrait.rs`, not yet checked in a
-window), the player frame, the party and operations frames, and the options
-window now draw from the game's own pictures and GUI profile placement. The
-remaining native HUD windows are the target frame, cast bar, buff trays,
-character sheet, inventory, journal and map.
+Open: in `main`'s Flash HUD, buff and debuff trays with remaining durations on
+the player and target frames, plus live verification of target cast bars and
+interrupt feedback. SWTOR's own vector fonts load from
+`/resources/gfx/fonts/swtor_fonts.gfx` into Ruffle's device-font table for the
+Flash HUD, and `SWTOREuro` is encoded to TrueType in memory for Bevy's own UI
+panels. On `main`'s native Bevy HUD (`viewer_hud`), live 3D face portraits
+(`portrait.rs`), the player frame, the party and operations frames, and the
+options window draw from the game's own pictures and GUI profile placement. If
+the native Bevy HUD is kept as a full fallback alongside the Flash HUD, its
+remaining windows are the target frame, cast bar, buff trays, character sheet,
+inventory, journal and map.
 
 Menus are the next piece of the interface and have their own design:
 [`docs/UI-PARTS.md`](UI-PARTS.md) works out drawing one from the interface's
@@ -1222,10 +1245,10 @@ into a clip, and a body plays the first clip its own animation folder holds
 that fits its weapon. An ability whose clip comes in parts, such as Saber
 Throw or Blade Barrage, repeats its middle part for the length of the channel.
 
-Open: experience and level, training, the remaining buffs and heals, and
-`.fxspec`/`.prt` visual effects. The tests for the stuns, slows, chances and
-energy pass. Nobody has seen the ability animations in a window yet, which is
-why the bar stays short of half.
+Open: experience and level, training, and the remaining buffs and heals.
+`.fxspec` and `.prt` combat visual effects now render in the viewer (`615e22c`).
+The tests for the stuns, slows, chances and energy pass. Ability animations
+still need an in-window verification pass.
 
 **Two areas and the way between them.** Nothing is built. The area reader
 assembles any area by id, and the viewer leaves and starts itself again
@@ -1234,10 +1257,16 @@ when a map is picked, which is not a transition a player can play through.
 **The whole Esseles, then the Black Talon.** Nothing is built. It sits on
 the ten slices above.
 
-**The starting planet.** Terrain tiles are read, decoded and placed.
-`fmt_swtor::hms` reads Tython's 310 tiles and both codecs, and `tor terrain`
-prints what an area places. Open: the tile draw, the sky, the outdoor prop
-budget and the frame cost at draw distance.
+**The starting planet.** Outdoor areas such as Tython now load in 8 to 13
+seconds and run at 52 to 60 frames per second on an RTX 3060 (`f6b5c3f` and
+`4d88b3f`). `fmt_swtor::hms` reads Tython's 310 tiles and both codecs,
+`viewer::terrain_hms` draws them with up to three `.emt` material layers and
+coarser LOD meshes beyond 100 metres, and heightfield colliders make the ground
+walkable. Outdoor rooms receive a daylight directional sun, skybox rooms,
+dynamic distance fog, scrolling cloud lighting, backlit vegetation shaders, and
+two-tier XZ prop and lazy NPC streaming. Open: starting-planet class mission
+chains, outdoor encounter placement, and full-zone draw-distance and prop budget
+verification.
 
 **The content pipeline.** `tor check` sweeps an install for patches,
 unknown versions and mod problems, and `tor probe` writes a session's

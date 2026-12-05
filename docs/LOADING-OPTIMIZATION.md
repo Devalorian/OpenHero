@@ -91,3 +91,24 @@ external SSD rather than arithmetic.
   so it could join that pass.
 - **NPC meshes are not shared.** Two NPCs wearing the same armour parse the
   same `.gr2` and build the same skinned mesh twice.
+
+## Large area optimization update (4 December 2026)
+
+Commit `f6b5c3f` added large-area loading and frame-rate optimizations on top
+of the startup cuts above, bringing large areas such as Carrick Station and
+Tython from several minutes down to roughly 8 to 13 seconds at 52 to 60 frames
+per second on an RTX 3060.
+
+- **Instanced two-level collision** replaces upfront triangle expansion and adds
+  heightfield colliders for `.hms` terrain tiles.
+- **Terrain LOD switching** keeps coarse `.hms` meshes and switches distant
+  tiles to coarse geometry beyond 100 metres.
+- **Static bounding boxes** (`NoAutoAabb`) compute bounds once at load time for
+  props, terrain tiles, and skybox parts instead of scanning tens of thousands
+  of meshes each frame.
+- **Two-tier prop and NPC streaming** streams static props in two XZ chunk tiers
+  around the camera and streams distant NPCs lazily as the player approaches.
+- **Portal-scoped room lighting** (`0767bbd`) scopes placed lamps and area FX
+  lights by `\engine\portal.p` room adjacency, keeps simultaneous shadow casters
+  at 4 with distance hysteresis, and tags clutter props smaller than 0.30 metres
+  with `NotShadowCaster`.
