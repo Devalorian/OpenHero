@@ -71,6 +71,10 @@ pub struct Game {
     pub mouse_run: bool,
     /// The camera distance the mouse wheel asked for; the rig eases to it.
     pub zoom_target: f32,
+    /// The yaw the player's body is drawn at (sim yaw, as `facing`). In the
+    /// classic camera it turns toward the way the body moves, as SWTOR's
+    /// does, while `facing` stays the steering direction.
+    pub body_yaw: f32,
     /// NPC anchors read from the area's spawners.
     pub npcs: Vec<Npc>,
     /// What each dressed practice foe is called on the target frame, from

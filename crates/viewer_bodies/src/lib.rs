@@ -2800,7 +2800,7 @@ pub fn aim_twist(g: &Game) -> f32 {
         None if g.rig.mode == Mode::Action => g.rig.yaw,
         None => return 0.0,
     };
-    aim_offset(want, g.facing)
+    aim_offset(want, g.body_yaw)
 }
 
 pub fn is_descendant(skeleton: &fmt_swtor::gr2::Model, mut bone: usize, ancestor: usize) -> bool {
@@ -3178,7 +3178,10 @@ pub fn animate_skinned_bodies(
             .and_then(|b| walk.foes.get(&b.0))
             .is_some_and(|fw| fw.moving);
         let target = if player && !in_cutscene {
-            locomotion_weights(game.movement, game.facing, !game.walking)
+            // Against the drawn body's yaw: in the classic camera the body
+            // turns to the way it moves, so it runs straight ahead (or backs
+            // straight away) rather than side-stepping.
+            locomotion_weights(game.movement, game.body_yaw, !game.walking)
         } else if foe_moving && !in_cutscene {
             // A foe faces where it goes, so it runs straight ahead.
             locomotion_weights((0.0, 1.0), 0.0, true)
@@ -3374,7 +3377,8 @@ pub fn animate_skinned_bodies(
                     ..Default::default()
                 }
             };
-            let facing = player.then_some(game.facing);
+            // The drawn body's yaw, so a turn in place follows what is seen.
+            let facing = player.then_some(game.body_yaw);
             set = d.step(dt, motion, facing, &mut bank, install, &body.set);
             // What each due defence did, for the log.
             let done = std::mem::take(&mut d.driver.defences);

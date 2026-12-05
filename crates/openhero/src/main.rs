@@ -1062,6 +1062,7 @@ fn new_game(scripted: bool) -> Game {
         mouse_steer: false,
         mouse_run: false,
         zoom_target: Rig::default().distance,
+        body_yaw: 0.0,
         npcs: vec![],
         foe_names: std::collections::HashMap::new(),
         foe_records: std::collections::HashMap::new(),
@@ -7743,6 +7744,43 @@ fn steer(g: &mut Game, f: &Frame, dt: f32) {
     }
 }
 
+/// Turns the drawn body toward the way the player moves, as SWTOR's
+/// classic controls do: a strafe or a forward diagonal runs that way, and a
+/// backward diagonal backs away facing the opposite way. The steering
+/// facing (`g.facing`) is left alone, so the keys keep steering as before.
+/// The action camera, and `strafe_body_turn 0`, keep the body on the facing
+/// and play the synthesized side-steps instead.
+fn update_body_yaw(g: &mut Game, dt: f32) {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    let wrap = |a: f32| (a + PI).rem_euclid(TAU) - PI;
+    let tuned = viewer::tune::Movement::current();
+    let moving = g.movement != (0.0, 0.0);
+    let turns = g.rig.mode == Mode::Classic && tuned.strafe_body_turn > 0.5 && g.talk.is_none();
+    let target = if turns && moving {
+        let way = g.movement.0.atan2(g.movement.1);
+        if wrap(way - g.facing).abs() <= FRAC_PI_2 + 0.01 {
+            way
+        } else {
+            way + PI
+        }
+    } else {
+        g.facing
+    };
+    // Following the facing itself (standing, turning in place, running
+    // straight) tracks it exactly, so those stay as they were; only turning
+    // into and out of a strafe or a diagonal eases.
+    let on_facing = wrap(target - g.facing).abs() < 1e-3;
+    if !turns
+        || tuned.body_turn_rate <= 0.0
+        || (on_facing && wrap(target - g.body_yaw).abs() < 0.5)
+    {
+        g.body_yaw = target.rem_euclid(TAU);
+        return;
+    }
+    let k = 1.0 - (-tuned.body_turn_rate * dt).exp();
+    g.body_yaw = (g.body_yaw + wrap(target - g.body_yaw) * k).rem_euclid(TAU);
+}
+
 /// When the player is next free to use an ability on the GCD: the end of
 /// the global cooldown or of a cast, whichever is later.
 fn busy_until(w: &World) -> u64 {
@@ -7988,6 +8026,11 @@ fn step(
                     ..Default::default()
                 };
             } else {
+                // The jump's speed and gravity are tuning values, set so the
+                // time in the air matches the game's own jump clips.
+                let tuned = viewer::tune::Movement::current();
+                walk.body.jump = tuned.jump_speed.max(0.0);
+                walk.body.gravity = tuned.gravity.max(0.1);
                 if jumping {
                     walk.jump();
                 }
@@ -8293,6 +8336,7 @@ fn sync(
             g.facing = g.movement.0.atan2(g.movement.1);
         }
     }
+    update_body_yaw(g, time.delta_secs());
     let feet = walk.feet(&g.world).unwrap_or(Vec3::ZERO);
     // A conversation films itself from its cutscene director's camera shot
     // (or the older stage fallback when no director shot exists), and the
@@ -8345,7 +8389,7 @@ fn sync(
             } else {
                 // The character models face +Z in their rest pose, while the
                 // sim's facing and the camera measure forward as -Z.
-                t.rotation = Quat::from_rotation_y(-g.facing + std::f32::consts::PI);
+                t.rotation = Quat::from_rotation_y(-g.body_yaw + std::f32::consts::PI);
             }
         } else if let Some(goal) = u.target.and_then(|t| g.world.unit(t))
             && u.alive()

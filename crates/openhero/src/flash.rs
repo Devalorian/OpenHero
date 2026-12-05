@@ -2037,11 +2037,14 @@ fn sync_panels(
                 Value::Number(f64::from(player_feet.z + range)),
             ],
         );
-        // The arrow's turn in degrees, clockwise on screen with north (-z)
-        // up: the facing yaw, which is 0 along -z and grows toward +x.
+        // The arrow's turn. The HUD's `MapContainer.setPlayerRotationY`
+        // turns the arrow by minus the angle it is given (the game's yaw
+        // turns the other way from screen clockwise), so the facing yaw (0
+        // along -z, growing toward +x, which is clockwise on the north-up
+        // map) goes negated.
         overlay.thread.invoke_function(
             "setPlayerRotationY",
-            vec![Value::Number(f64::from(facing.to_degrees()))],
+            vec![Value::Number(f64::from(-facing.to_degrees()))],
         );
     }
 
