@@ -302,6 +302,70 @@ impl PlacedTile {
     }
 }
 
+/// One entry of an area's terrain palette, resolved to what draws it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainLayerMaterial {
+    /// The id a tile's layer table names it by.
+    pub id: u32,
+    /// The palette's name, which is the material's file name.
+    pub name: String,
+    /// The diffuse texture, as an archive path (`/resources/....dds`).
+    pub diffuse: Option<String>,
+    /// The normal map (`RotationMap1`), as an archive path.
+    pub normal: Option<String>,
+    /// The material's `UvScaling`: repeats per game unit (10 m) of ground
+    /// ([verify] the unit).
+    pub uv_scale: [f32; 2],
+}
+
+/// A `.mat` texture reference (`art\...\name_d`) as an archive path.
+fn texture_path(reference: &str) -> String {
+    let p = reference.replace('\\', "/").to_ascii_lowercase();
+    let p = p.trim_start_matches('/');
+    let p = p.strip_prefix("resources/").unwrap_or(p);
+    let p = p.strip_suffix(".dds").unwrap_or(p);
+    let p = p.strip_suffix(".tex").unwrap_or(p);
+    format!("/resources/{p}.dds")
+}
+
+/// An area's terrain palette (`area.dat` section 4), each name resolved to
+/// its material (`/resources/art/shaders/materials/<name>.mat`). A name with
+/// no material, or a material with no diffuse, is kept with `diffuse` empty,
+/// so the ids still line up.
+pub fn area_terrain_materials(install: &tor_vfs::Install, area_id: &str) -> Vec<TerrainLayerMaterial> {
+    let Some(Ok(dat)) = install.read(&format!("/resources/world/areas/{area_id}/area.dat")) else {
+        return vec![];
+    };
+    let Ok(palette) = area::terrain_palette(&dat) else {
+        return vec![];
+    };
+    palette
+        .into_iter()
+        .map(|(id, name)| {
+            let mat = install
+                .read(&format!("/resources/art/shaders/materials/{name}.mat"))
+                .and_then(Result::ok)
+                .and_then(|bytes| fmt_swtor::mat::decode_text(&bytes).ok())
+                .and_then(|text| fmt_swtor::mat::Material::read(&text).ok());
+            let (diffuse, normal, uv_scale) = match &mat {
+                Some(m) => (
+                    m.texture("DiffuseMap").map(texture_path),
+                    m.texture("RotationMap1").map(texture_path),
+                    m.vector::<2>("UvScaling", 1.0).unwrap_or([1.0, 1.0]),
+                ),
+                None => (None, None, [1.0, 1.0]),
+            };
+            TerrainLayerMaterial {
+                id,
+                name,
+                diffuse,
+                normal,
+                uv_scale,
+            }
+        })
+        .collect()
+}
+
 /// An area's terrain tiles, read from the install. Rooms that do not parse
 /// and tiles that do not decode are named in the problems rather than
 /// silently skipped.

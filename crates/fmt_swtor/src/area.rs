@@ -264,6 +264,39 @@ pub fn section(file: &[u8], index: usize) -> Result<&[u8], Error> {
     Ok(&file[start..end])
 }
 
+/// An area's terrain material palette: `area.dat` section 4, which the Jedi
+/// Knight's ship (no terrain) leaves empty. A terrain tile's layer table
+/// ([`crate::hms::Field::layers`]) holds these ids; each name is a material
+/// at `/resources/art/shaders/materials/<name>.mat`.
+///
+/// ```text
+/// u32 count, then per entry: u32 id | u32 (0 in every entry seen) |
+///                            u32 byte length | name, NUL-terminated
+/// ```
+///
+/// Assault on Tython lists 29 (`ter_tyt_grass_01` is id 1,
+/// `ter_tyt_rock_02` 6, `ter_tyt_rock_03` 7, ...), overworld Tython 31.
+pub fn terrain_palette(file: &[u8]) -> Result<Vec<(u32, String)>, Error> {
+    let s = section(file, 4)?;
+    let r = R { b: s };
+    if s.len() < 4 {
+        return Ok(vec![]);
+    }
+    let count = r.u32(0)? as usize;
+    let mut out = Vec::with_capacity(count.min(1024));
+    let mut at = 4;
+    for _ in 0..count {
+        let id = r.u32(at)?;
+        let len = r.u32(at + 8)? as usize;
+        at += 12;
+        let bytes = s.get(at..at + len).ok_or(Error::Short { at })?;
+        let name = bytes.split(|b| *b == 0).next().unwrap_or(&[]);
+        out.push((id, String::from_utf8_lossy(name).into_owned()));
+        at += len;
+    }
+    Ok(out)
+}
+
 /// The printable runs of `bytes`, each at least four characters long: how
 /// a section whose layout is not worked out yet is read, one string at a
 /// time; that is how a room's settings blob is found before its own reader

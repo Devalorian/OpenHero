@@ -220,6 +220,7 @@ fn main() {
     .add_plugins(viewer::hologram::HologramPlugin)
     .add_plugins(viewer::saber::SaberPlugin)
     .add_plugins(viewer::terrain_hms::HmsTerrainPlugin)
+    .add_plugins(viewer::terrain_splat::TerrainSplatPlugin)
     .add_plugins(viewer::vegetation::VegetationPlugin)
     .add_plugins(viewer::tune::TuningPlugin)
     .add_plugins(StagesPlugin)
@@ -3511,6 +3512,117 @@ fn build_terrain_material(
     )
 }
 
+/// An area's terrain layers on the GPU: every palette material's diffuse in
+/// one array, and where each palette id sits in it with its tiling.
+struct TerrainLayers {
+    array: Handle<Image>,
+    /// Palette id -> (array layer, repeats per metre).
+    slot: std::collections::HashMap<u8, (i32, f32)>,
+}
+
+/// The side every terrain layer texture is drawn at.
+const TERRAIN_LAYER_SIDE: u32 = 512;
+
+/// Reads an area's terrain palette (`area.dat` section 4) and decodes each
+/// material's diffuse into one mipmapped texture array. `None` when the
+/// area has no palette or none of its textures decode.
+fn build_terrain_layers(
+    install: &tor_vfs::Install,
+    area_id: &str,
+    images: &mut Assets<Image>,
+) -> Option<TerrainLayers> {
+    let palette = swtor_world::terrain::area_terrain_materials(install, area_id);
+    let side = TERRAIN_LAYER_SIDE;
+    let mut layers: Vec<Vec<u8>> = Vec::new();
+    let mut by_path: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
+    let mut slot = std::collections::HashMap::new();
+    for m in &palette {
+        let Some(path) = &m.diffuse else { continue };
+        let index = if let Some(&i) = by_path.get(path) {
+            i
+        } else {
+            let Some(Ok(bytes)) = install.read(path) else { continue };
+            let Ok(d) = fmt_swtor::dds::read_capped(&bytes, side) else { continue };
+            // Every layer the same size: resample to `side` (nearest).
+            let mut rgba = vec![0u8; (side * side * 4) as usize];
+            for y in 0..side {
+                for x in 0..side {
+                    let sx = (x * d.width / side).min(d.width - 1);
+                    let sy = (y * d.height / side).min(d.height - 1);
+                    let s = ((sy * d.width + sx) * 4) as usize;
+                    let o = ((y * side + x) * 4) as usize;
+                    rgba[o..o + 4].copy_from_slice(&d.rgba[s..s + 4]);
+                }
+            }
+            layers.push(rgba);
+            let i = (layers.len() - 1) as i32;
+            by_path.insert(path.clone(), i);
+            i
+        };
+        // `UvScaling` repeats per game unit of ground, and a game unit is
+        // 10 m ([verify] against the game's ground).
+        let scale = m.uv_scale[0].max(0.01) / viewer::model::GR2_TO_METRES;
+        if let Ok(id) = u8::try_from(m.id) {
+            slot.insert(id, (index, scale));
+        }
+    }
+    if layers.is_empty() {
+        return None;
+    }
+    info!(
+        "terrain: {} palette entries, {} layer textures",
+        palette.len(),
+        layers.len()
+    );
+    let array = images.add(viewer::terrain_splat::layer_array(side, &layers, true));
+    Some(TerrainLayers { array, slot })
+}
+
+/// A tile's own terrain material: its layer slots mapped into the area's
+/// array, and its weights as a texture. `None` when the tile has no field.
+fn terrain_splat_material(
+    tile: &swtor_world::terrain::PlacedTile,
+    layers: &TerrainLayers,
+    images: &mut Assets<Image>,
+    base: &StandardMaterial,
+) -> Option<viewer::terrain_splat::TerrainSplatMaterial> {
+    use viewer::terrain_splat::{MAX_SLOTS, TerrainSplatExt, TerrainSplatUniform};
+    let f = tile.tile.field.as_ref()?;
+    let slots = f.layers.len().min(MAX_SLOTS);
+    let mut uniform = TerrainSplatUniform {
+        layer: [IVec4::splat(-1); 3],
+        scale: [Vec4::ONE; 3],
+        weights_size: Vec4::new(
+            f.weight_width() as f32,
+            f.weight_depth() as f32,
+            slots as f32,
+            0.0,
+        ),
+    };
+    for k in 0..slots {
+        // Unused slots (255) and ids the palette lacks (id 0 on Tython)
+        // draw nothing; the other layers' weights are renormalised.
+        if let Some(&(index, scale)) = layers.slot.get(&f.layers[k]) {
+            uniform.layer[k / 4][k % 4] = index;
+            uniform.scale[k / 4][k % 4] = scale;
+        }
+    }
+    let weights = images.add(viewer::terrain_splat::weight_array(
+        f.weight_width() as u32,
+        f.weight_depth() as u32,
+        f.layers.len(),
+        &f.weights,
+    ));
+    Some(viewer::terrain_splat::TerrainSplatMaterial {
+        base: base.clone(),
+        extension: TerrainSplatExt {
+            uniform,
+            layers: layers.array.clone(),
+            weights,
+        },
+    })
+}
+
 /// The material a placed prop names, read and decoded the first time the
 /// prop comes into view. An area's props are not all decoded up front, so a
 /// room the player never enters costs no texels.
@@ -4179,6 +4291,7 @@ fn show_area(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    mut splats: ResMut<Assets<viewer::terrain_splat::TerrainSplatMaterial>>,
 ) {
     let show_started = std::time::Instant::now();
     let mut marks = Marks::new();
@@ -4308,22 +4421,37 @@ fn show_area(
                     walk.collision.add_terrain_tiles(&terrain_tiles);
                     let (terrain_mat, terrain_hms) =
                         build_terrain_material(&install, &id, &mut materials, &mut images);
+                    // The game's own painting: the area's palette, and each
+                    // tile's layers and weights (`terrain_splat`).
+                    let terrain_layers = build_terrain_layers(&install, &id, &mut images);
+                    let splat_base = materials
+                        .get(&terrain_mat)
+                        .cloned()
+                        .map(|mut m| {
+                            m.base_color = Color::WHITE;
+                            m.base_color_texture = None;
+                            m.normal_map_texture = None;
+                            m.uv_transform = bevy::math::Affine2::IDENTITY;
+                            m
+                        })
+                        .unwrap_or_default();
                     let n_tiles = terrain_tiles.len();
                     let t_workers = std::thread::available_parallelism()
                         .map(|p| p.get())
                         .unwrap_or(4)
                         .min(n_tiles.max(1));
-                    let built_tiles: Vec<(Box3, swtor_world::terrain::TerrainMesh, Option<swtor_world::terrain::TerrainMesh>)> =
+                    let built_tiles: Vec<(usize, Box3, swtor_world::terrain::TerrainMesh, Option<swtor_world::terrain::TerrainMesh>)> =
                         if t_workers <= 1 || n_tiles <= 4 {
                             terrain_tiles
                                 .iter()
-                                .filter_map(|t| {
+                                .enumerate()
+                                .filter_map(|(i, t)| {
                                     let (low, high) = t.bounds()?;
                                     let bounds = Box3::new(low.to_array(), high.to_array());
                                     let fine = t.to_mesh_lod(0);
                                     let coarse = (!t.tile.lod_triangles.is_empty())
                                         .then(|| t.to_mesh_lod(t.tile.lod_triangles.len()));
-                                    Some((bounds, fine, coarse))
+                                    Some((i, bounds, fine, coarse))
                                 })
                                 .collect()
                         } else {
@@ -4348,7 +4476,7 @@ fn show_area(
                                                     .then(|| {
                                                         t.to_mesh_lod(t.tile.lod_triangles.len())
                                                     });
-                                                out.push((bounds, fine, coarse));
+                                                out.push((i, bounds, fine, coarse));
                                             }
                                         }
                                         out
@@ -4362,7 +4490,8 @@ fn show_area(
                         };
                     let mut terrain_tris = 0usize;
                     let spawned_tiles = built_tiles.len();
-                    for (bounds, fine_tm, coarse_tm) in built_tiles {
+                    let mut painted = 0usize;
+                    for (ti, bounds, fine_tm, coarse_tm) in built_tiles {
                         terrain_tris += fine_tm.indices.len() / 3;
                         let fine = meshes.add(viewer::terrain::terrain_bevy_mesh(&fine_tm));
                         let coarse = coarse_tm
@@ -4371,10 +4500,20 @@ fn show_area(
                             Vec3::from(bounds.min),
                             Vec3::from(bounds.max),
                         );
-                        commands.spawn((
-                            Mesh3d(fine.clone()),
-                            MeshMaterial3d(terrain_mat.clone()),
-                            terrain_hms.clone(),
+                        let splat = terrain_layers.as_ref().and_then(|layers| {
+                            terrain_splat_material(&terrain_tiles[ti], layers, &mut images, &splat_base)
+                        });
+                        let mut entity = commands.spawn(Mesh3d(fine.clone()));
+                        match splat {
+                            Some(m) => {
+                                painted += 1;
+                                entity.insert(MeshMaterial3d(splats.add(m)));
+                            }
+                            None => {
+                                entity.insert((MeshMaterial3d(terrain_mat.clone()), terrain_hms.clone()));
+                            }
+                        }
+                        entity.insert((
                             Transform::IDENTITY,
                             aabb,
                             bevy::camera::visibility::NoAutoAabb,
@@ -4391,7 +4530,7 @@ fn show_area(
                         ));
                     }
                     let line = format!(
-                        "terrain: {spawned_tiles} tile(s) placed ({terrain_tris} triangles, {} problem(s)) in {:.1} ms",
+                        "terrain: {spawned_tiles} tile(s) placed ({terrain_tris} triangles, {painted} painted with their own layers, {} problem(s)) in {:.1} ms",
                         terrain_problems.len(),
                         terrain_started.elapsed().as_secs_f64() * 1000.0
                     );

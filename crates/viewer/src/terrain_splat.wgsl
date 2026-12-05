@@ -1,0 +1,93 @@
+// SWTOR terrain painting: a tile's up to 12 layers, each one of its area's
+// terrain materials, blended by the weights the tile stores per point.
+
+#import bevy_pbr::{
+    pbr_fragment::pbr_input_from_standard_material,
+    pbr_functions::alpha_discard,
+}
+
+#ifdef PREPASS_PIPELINE
+#import bevy_pbr::{
+    prepass_io::{VertexOutput, FragmentOutput},
+    pbr_deferred_functions::deferred_output,
+}
+#else
+#import bevy_pbr::{
+    forward_io::{VertexOutput, FragmentOutput},
+    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
+    pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
+}
+#endif
+
+struct TerrainSplatUniform {
+    layer: array<vec4<i32>, 3>,
+    scale: array<vec4<f32>, 3>,
+    weights_size: vec4<f32>,
+}
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(100)
+var<uniform> splat: TerrainSplatUniform;
+@group(#{MATERIAL_BIND_GROUP}) @binding(101)
+var layer_texture: texture_2d_array<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(102)
+var layer_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(103)
+var weight_texture: texture_2d_array<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(104)
+var weight_sampler: sampler;
+
+@fragment
+fn fragment(
+    vertex_output: VertexOutput,
+    @builtin(front_facing) is_front: bool,
+) -> FragmentOutput {
+    var pbr_input = pbr_input_from_standard_material(vertex_output, is_front);
+    pbr_input.material.base_color = alpha_discard(pbr_input.material, pbr_input.material.base_color);
+
+    // The mesh's UV runs 0..1 over the tile; weight point centres sit on
+    // texel centres.
+    let size = splat.weights_size.xy;
+    let wuv = (vertex_output.uv * (size - vec2<f32>(1.0)) + vec2<f32>(0.5)) / size;
+    let slots = i32(splat.weights_size.z);
+    let world_xz = vertex_output.world_position.xz;
+
+    var albedo = vec3<f32>(0.0);
+    var total = 0.0;
+    for (var g = 0; g < 3; g = g + 1) {
+        if g * 4 >= slots {
+            break;
+        }
+        let w = textureSample(weight_texture, weight_sampler, wuv, g);
+        let ids = splat.layer[g];
+        let sc = splat.scale[g];
+        for (var c = 0; c < 4; c = c + 1) {
+            let layer = ids[c];
+            let weight = w[c];
+            if layer < 0 || weight <= 0.001 {
+                continue;
+            }
+            let colour = textureSample(layer_texture, layer_sampler, world_xz * sc[c], layer).rgb;
+            albedo = albedo + colour * weight;
+            total = total + weight;
+        }
+    }
+    if total > 0.001 {
+        albedo = albedo / total;
+    } else {
+        albedo = pbr_input.material.base_color.rgb;
+    }
+    pbr_input.material.base_color = vec4<f32>(albedo, 1.0);
+
+#ifdef PREPASS_PIPELINE
+    return deferred_output(vertex_output, pbr_input);
+#else
+    var out: FragmentOutput;
+    if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
+        out.color = pbr_input.material.base_color;
+    } else {
+        out.color = apply_pbr_lighting(pbr_input);
+    }
+    out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+    return out;
+#endif
+}

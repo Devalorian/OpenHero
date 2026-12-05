@@ -1,0 +1,178 @@
+//! SWTOR's own terrain painting for `.hms` tiles: each tile blends up to 12
+//! of its area's terrain materials by the per-point weights stored in the
+//! tile (`fmt_swtor::hms::Field`), each material tiled at its own
+//! `UvScaling`.
+//!
+//! The area's layer textures share one `texture_2d_array` (built once, with
+//! mipmaps); each tile has its own small weight texture array (one RGBA
+//! layer per four weight slots) and a uniform naming which array layer each
+//! slot draws and at what scale.
+
+use bevy::asset::embedded_asset;
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::prelude::*;
+use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::shader::ShaderRef;
+
+/// A `StandardMaterial` whose albedo comes from the tile's terrain layers.
+pub type TerrainSplatMaterial = ExtendedMaterial<StandardMaterial, TerrainSplatExt>;
+
+/// Up to 12 weight slots, in three groups of four.
+pub const MAX_SLOTS: usize = 12;
+
+#[derive(ShaderType, Reflect, Debug, Clone, Copy, Default)]
+pub struct TerrainSplatUniform {
+    /// The array layer each slot draws, or -1 for an unused slot.
+    pub layer: [IVec4; 3],
+    /// Repeats per metre of ground, for each slot.
+    pub scale: [Vec4; 3],
+    /// Weight texture size in texels (x, y), then the slot count.
+    pub weights_size: Vec4,
+}
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+#[uniform(100, TerrainSplatUniform)]
+pub struct TerrainSplatExt {
+    pub uniform: TerrainSplatUniform,
+    /// The area's layer diffuse textures, one array layer each.
+    #[texture(101, dimension = "2d_array")]
+    #[sampler(102)]
+    pub layers: Handle<Image>,
+    /// This tile's weights: array layer g holds slots 4g..4g+3 in RGBA.
+    #[texture(103, dimension = "2d_array")]
+    #[sampler(104)]
+    pub weights: Handle<Image>,
+}
+
+impl From<&TerrainSplatExt> for TerrainSplatUniform {
+    fn from(ext: &TerrainSplatExt) -> Self {
+        ext.uniform
+    }
+}
+
+impl MaterialExtension for TerrainSplatExt {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://viewer/terrain_splat.wgsl".into()
+    }
+
+    fn deferred_fragment_shader() -> ShaderRef {
+        "embedded://viewer/terrain_splat.wgsl".into()
+    }
+}
+
+/// Registers the terrain splat shader and material.
+pub struct TerrainSplatPlugin;
+
+impl Plugin for TerrainSplatPlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "terrain_splat.wgsl");
+        app.add_plugins(MaterialPlugin::<TerrainSplatMaterial>::default());
+    }
+}
+
+/// An RGBA8 2D array image with a full mip chain, built on the CPU (box
+/// filter) so tiled ground does not shimmer at a distance. `layers` are
+/// `side` x `side` RGBA8 each.
+pub fn layer_array(side: u32, layers: &[Vec<u8>], srgb: bool) -> Image {
+    use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
+    use bevy::render::render_resource::{
+        Extent3d, TextureDataOrder, TextureDimension, TextureFormat,
+    };
+    let levels = 32 - side.leading_zeros();
+    let mut data = Vec::new();
+    for layer in layers {
+        let mut level = layer.clone();
+        let mut s = side as usize;
+        data.extend_from_slice(&level);
+        for _ in 1..levels {
+            let half = (s / 2).max(1);
+            let mut next = vec![0u8; half * half * 4];
+            for y in 0..half {
+                for x in 0..half {
+                    for c in 0..4 {
+                        let px = |xx: usize, yy: usize| u32::from(level[((yy.min(s - 1)) * s + xx.min(s - 1)) * 4 + c]);
+                        let sum = px(2 * x, 2 * y) + px(2 * x + 1, 2 * y) + px(2 * x, 2 * y + 1) + px(2 * x + 1, 2 * y + 1);
+                        next[(y * half + x) * 4 + c] = (sum / 4) as u8;
+                    }
+                }
+            }
+            data.extend_from_slice(&next);
+            level = next;
+            s = half;
+        }
+    }
+    let mut image = Image::new(
+        Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: layers.len().max(1) as u32,
+        },
+        TextureDimension::D2,
+        data,
+        if srgb {
+            TextureFormat::Rgba8UnormSrgb
+        } else {
+            TextureFormat::Rgba8Unorm
+        },
+        bevy::asset::RenderAssetUsages::RENDER_WORLD,
+    );
+    image.texture_descriptor.mip_level_count = levels;
+    image.texture_view_descriptor = Some(array_view());
+    image.data_order = TextureDataOrder::LayerMajor;
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: 8,
+        ..default()
+    });
+    image
+}
+
+/// A tile's weights as an RGBA8 array: `slots` weights per point
+/// (`fmt_swtor::hms::Field::weights`), packed four to a layer, clamped and
+/// linearly filtered between points.
+pub fn weight_array(width: u32, height: u32, slots: usize, weights: &[u8]) -> Image {
+    use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+    let groups = slots.div_ceil(4).max(1);
+    let points = (width * height) as usize;
+    let mut data = vec![0u8; groups * points * 4];
+    for p in 0..points {
+        for k in 0..slots {
+            let w = weights.get(p * slots + k).copied().unwrap_or(0);
+            data[((k / 4) * points + p) * 4 + k % 4] = w;
+        }
+    }
+    let mut image = Image::new(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: groups as u32,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8Unorm,
+        bevy::asset::RenderAssetUsages::RENDER_WORLD,
+    );
+    image.texture_view_descriptor = Some(array_view());
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        ..default()
+    });
+    image
+}
+
+/// A view that is always a 2D array, even with one layer (wgpu would
+/// otherwise make a one-layer image a plain 2D view).
+fn array_view() -> bevy::render::render_resource::TextureViewDescriptor<'static> {
+    bevy::render::render_resource::TextureViewDescriptor {
+        dimension: Some(bevy::render::render_resource::TextureViewDimension::D2Array),
+        ..Default::default()
+    }
+}

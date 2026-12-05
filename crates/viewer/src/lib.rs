@@ -24,6 +24,7 @@ pub mod state;
 pub mod talk;
 pub mod terrain;
 pub mod terrain_hms;
+pub mod terrain_splat;
 pub mod tune;
 pub mod vegetation;
 
