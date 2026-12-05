@@ -392,8 +392,17 @@ pub fn update_character_rim(
 /// The share of a room's cubemap that lights it. A room with a sky over it
 /// takes the whole map; an interior takes the tuned `environment_light_interior`
 /// share of it.
+/// Whether a room has an actual outdoor daylight sun rather than being an
+/// interior room (such as a starship cockpit) that sets `is_outdoor = true`
+/// only to display a space skyscene outside its windows. In HeroEngine, a
+/// `light_polar` past the horizon (`toward.y <= 0`) with directional shadows
+/// off signals that the room has no sun.
+pub fn has_outdoor_sun(lighting: &swtor_world::lighting::Lighting) -> bool {
+    lighting.outdoor && (lighting.shadows || viewer::dir_to_bevy(lighting.toward()).y > 0.05)
+}
+
 pub fn environment_share(lighting: &swtor_world::lighting::Lighting) -> f32 {
-    if lighting.outdoor {
+    if has_outdoor_sun(lighting) {
         1.0
     } else {
         Lighting::current().environment_light_interior
@@ -747,7 +756,8 @@ pub fn update_room_lighting(
     }
 
     // Smoothly blend ambient fill.
-    let interior_share = if target.zone.lighting.outdoor {
+    let outdoor_sun = has_outdoor_sun(&target.zone.lighting);
+    let interior_share = if outdoor_sun {
         1.0
     } else {
         tune.ambient_interior
@@ -795,7 +805,7 @@ pub fn update_room_lighting(
     if let Some(mut fog) = fog {
         let c = target.zone.lighting.fog_colour;
         let f_cur = fog.color.to_srgba();
-        let max_alpha = if target.zone.lighting.outdoor {
+        let max_alpha = if outdoor_sun {
             0.45
         } else {
             0.65
@@ -811,12 +821,12 @@ pub fn update_room_lighting(
         // (10 m game units) so indoor fog distances never carry over outdoors.
         // Outdoor planets keep foreground cliffs crisp and fade distant peaks
         // gently into sky haze.
-        let min_start = if target.zone.lighting.outdoor {
+        let min_start = if outdoor_sun {
             120.0
         } else {
             15.0
         };
-        let min_ramp = if target.zone.lighting.outdoor {
+        let min_ramp = if outdoor_sun {
             500.0
         } else {
             60.0
@@ -830,7 +840,7 @@ pub fn update_room_lighting(
     }
 
     // Smoothly adjust clear colour between indoor space and outdoor sky.
-    let dark_sky = !target.zone.lighting.outdoor;
+    let dark_sky = !outdoor_sun;
     let tgt_clear = if dark_sky {
         [0.02, 0.03, 0.05]
     } else {
@@ -987,7 +997,7 @@ pub fn room_light(
                 shadows: false,
             });
         }
-    } else if lighting.outdoor {
+    } else if has_outdoor_sun(lighting) {
         // Outdoor planets (such as Tython) use `static_light_model = textured`
         // with a daytime light ramp (`tyt_exterior_lightramp`) and a real sun
         // direction (`light_azimuth`/`light_polar`). Use the ramp's bright end
