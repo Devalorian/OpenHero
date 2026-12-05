@@ -659,6 +659,9 @@ pub const FORWARDED: &[&str] = &[
     "cmdOnWorldMapOpened",
     "cmdOnWorldMapClosed",
     "cmdToggleLayoutWindow",
+    "cmdEditWindowClosed",
+    "cmdWindowStatusCallback",
+    "cmdSetCrewSkillsWindowEnabled",
     "cmdPlaySound",
 ];
 
@@ -934,6 +937,9 @@ impl Bridge {
                 Value::Number(0.0),
             ]),
             "getsOnlineFriendCount" => Value::Number(0.0),
+            "getsGroupMemberCount" => Value::Number(0.0),
+            "getsInstanceGroupMembers" => Value::List(Vec::new()),
+            "getsIsEligibleForWelcomeWindow" => Value::Bool(false),
             "getsGuildMemberCounts" => Value::List(vec![Value::Number(0.0), Value::Number(0.0)]),
             // Inventory & Equipment items (`as.GetsItem`).
             "getsItemOwner" => number(0)
@@ -1312,6 +1318,8 @@ impl FlashHud {
                 if let Some(xml) = initial_profile_xml(&self.game) {
                     self.apply_profile_xml(&xml);
                 }
+                self.enable_movable_windows();
+                self.hide_empty_party_frames();
                 while let Some((direct, name, args)) = self.queued.pop_front() {
                     if direct {
                         self.call(INVOKE_FUNCTIONS, &name, args);
@@ -1690,6 +1698,43 @@ impl FlashHud {
                 ],
             );
         }
+        self.enable_movable_windows();
+    }
+
+    /// Enable SWTOR's "Enable Movable Secondary Windows" option so secondary
+    /// windows (Character Sheet, Inventory, Abilities, Mission Log, etc.) can
+    /// be dragged by their title bars like PreferencesWindow.
+    fn enable_movable_windows(&mut self) {
+        self.bridge.borrow_mut().profile_edits.insert(
+            ("Global".to_string(), "EnableMovableWindows".to_string()),
+            "true".to_string(),
+        );
+        self.call(
+            PROFILE_MANAGER,
+            "handleGUIOptionChange",
+            vec![
+                Value::String("Global".into()),
+                Value::String("EnableMovableWindows".into()),
+                Value::Bool(true),
+                Value::Bool(false),
+            ],
+        );
+        if let Ok(mut player) = self.player.lock() {
+            player.mutate_with_update_context(|ctx| {
+                ruffle_core::external::set_avm1_windows_movable(ctx, true);
+            });
+        }
+    }
+
+    /// Hide empty party member frames (`PartyMember28..30`, `PartyTarget3`)
+    /// when the player is solo so they do not stack in the top-left corner.
+    fn hide_empty_party_frames(&mut self) {
+        if let Ok(mut player) = self.player.lock() {
+            player.mutate_with_update_context(
+                ruffle_core::external::hide_avm1_empty_party_frames,
+            );
+        }
+        self.dispatch("onGroupCompositionChanged", vec![Value::List(Vec::new())]);
     }
 
     /// Put an ability on the HUD under `id`, so its icon and name can be

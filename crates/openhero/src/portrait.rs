@@ -74,10 +74,13 @@ impl Plugin for PortraitPlugin {
             .add_systems(Startup, start)
             .add_systems(
                 Update,
-                (mark_pieces, aim)
-                    .chain()
+                mark_pieces
                     .in_set(Stage::Animation)
                     .after(animate_skinned_bodies),
+            )
+            .add_systems(
+                PostUpdate,
+                aim.after(bevy::transform::TransformSystems::Propagate),
             );
     }
 }
@@ -193,9 +196,9 @@ fn mark_pieces(
         }
         if added {
             if body.0 == viewer::PLAYER {
-                snap.player_frames_left = snap.player_frames_left.max(6);
+                snap.player_frames_left = snap.player_frames_left.max(12);
             } else if snap.target_entity == Some(root) {
-                snap.target_frames_left = snap.target_frames_left.max(6);
+                snap.target_frames_left = snap.target_frames_left.max(12);
             }
         }
     }
@@ -238,8 +241,8 @@ fn aim(
         };
         if *tracked != Some(entity) {
             *tracked = Some(entity);
-            // Render a few frames after spawn so skinning and RenderLayers settle.
-            *frames_left = 6;
+            // Render several frames after spawn so skinning, textures, and RenderLayers settle.
+            *frames_left = 12;
         }
         if *frames_left == 0 {
             camera.is_active = false;

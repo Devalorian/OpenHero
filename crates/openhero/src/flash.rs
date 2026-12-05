@@ -182,6 +182,9 @@ pub(crate) struct Overlay {
     /// Scheduled panel-data replay timestamps after a lazy panel SWF opens.
     panel_sync_due: Option<std::time::Instant>,
     panel_sync_follow_up: Option<std::time::Instant>,
+    /// While set and in the future, `pointer()` skips forwarding the OS cursor
+    /// so control-socket `ui_click`/`ui_hover`/`ui_drag` events are not overwritten.
+    pub(crate) synthetic_mouse_until: Option<std::time::Instant>,
 }
 
 impl Overlay {
@@ -597,6 +600,7 @@ fn start(
         inventory_init_sent: false,
         panel_sync_due: None,
         panel_sync_follow_up: None,
+        synthetic_mouse_until: None,
     });
 }
 
@@ -622,6 +626,8 @@ fn pointer(
     wheel: Res<bevy::input::mouse::AccumulatedMouseScroll>,
     windows: Query<(&Window, &bevy::window::CursorOptions), With<PrimaryWindow>>,
     profiles: Option<Res<SavedProfiles>>,
+    picker: Option<Res<viewer::chooser::Picker>>,
+    enemy_list: Option<Res<crate::spawner::EnemyList>>,
 ) {
     let opts = build_options(&game);
     if overlay.last_options.as_ref() != Some(&opts) {
@@ -647,7 +653,12 @@ fn pointer(
     if game.talk.is_some() && keys.just_pressed(KeyCode::Space) {
         overlay.thread.skip_dialog(true);
     }
-    let free_keys = game.talk.is_none() && !game.creating && !game.flash_prefs_open;
+    let free_keys = game.talk.is_none()
+        && !game.creating
+        && !game.flash_prefs_open
+        && !game.menu.open
+        && picker.is_none()
+        && enemy_list.is_none();
     let kb_profile = &game.mapper.profiles[input::options::KEYBOARD];
     let action_just_pressed = |action: input::Action| -> bool {
         kb_profile.binds.iter().any(|(binding, &act)| {
@@ -950,6 +961,20 @@ fn pointer(
                     vec![Value::Bool(o.layout_editor_open)],
                 );
             }
+            ("cmdEditWindowClosed", _) => {
+                o.layout_editor_open = false;
+            }
+            ("cmdOnWorldMapOpened", _) => {
+                o.map_open = true;
+            }
+            ("cmdOnWorldMapClosed", _) => {
+                o.map_open = false;
+            }
+            ("cmdSetCrewSkillsWindowEnabled", _) => {
+                if let Some(Value::Bool(b)) = args.first() {
+                    o.crew_skills_open = *b;
+                }
+            }
             ("cmdToggleCharacterSheetWindow" | "cmdToggleDisciplinesWindow", _) => {
                 o.char_sheet_open = !o.char_sheet_open;
                 o.thread.invoke(
@@ -1120,6 +1145,9 @@ fn pointer(
             }
             _ => debug!("SWTOR HUD sent {name} {args:?}, which nothing answers yet"),
         }
+    }
+    if o.synthetic_mouse_until.is_some_and(|t| std::time::Instant::now() < t) {
+        return;
     }
     let Ok((window, cursor)) = windows.single() else {
         return;

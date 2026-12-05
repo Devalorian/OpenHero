@@ -1176,24 +1176,52 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
     let win_set_src_key = AvmString::new_utf8(activation.gc(), "panelSources");
     let pg_key = AvmString::new_utf8(activation.gc(), "panelGroup");
     let content_key = AvmString::new_utf8(activation.gc(), "content");
-    // Ensure `window.panelGroup` is bound from `window.content.panelGroup` on
-    // `bwaui_panel_small_window.swf` if `SWTORWindow.configUI` ran before
-    // `content.panelGroup` existed.
+    let btn_close_key = AvmString::new_utf8(activation.gc(), "btnClose");
+    let hit_key = AvmString::new_utf8(activation.gc(), "hit");
+    let close_wired_key = AvmString::new_utf8(activation.gc(), "_ohCloseWired");
+    let add_ev_key = AvmString::new_utf8(activation.gc(), "addEventListener");
+    let click_val = Avm1Value::String(AvmString::new_utf8(activation.gc(), "click"));
+    let on_click_close_val =
+        Avm1Value::String(AvmString::new_utf8(activation.gc(), "onClickBtnClose"));
+    // Ensure `window.panelGroup`, `window.btnClose`, and `window.hit` are bound
+    // from `window.content` on `bwaui_panel_window.swf` / `bwaui_panel_small_window.swf`
+    // if `SWTORWindow.configUI` ran before `content`'s children finished loading.
     for win in &swtor_windows {
+        let Some(c) = win
+            .get(content_key, &mut activation)
+            .ok()
+            .and_then(|v| v.as_object(&mut activation))
+        else {
+            continue;
+        };
         let has_pg = win
             .get(pg_key, &mut activation)
             .ok()
             .and_then(|v| v.as_object(&mut activation))
             .is_some();
         if !has_pg
-            && let Some(c) = win
-                .get(content_key, &mut activation)
-                .ok()
-                .and_then(|v| v.as_object(&mut activation))
             && let Ok(pg_val) = c.get(pg_key, &mut activation)
             && pg_val.as_object(&mut activation).is_some()
         {
             let _ = win.set(pg_key, pg_val, &mut activation);
+        }
+        if !matches!(c.get(close_wired_key, &mut activation), Ok(Avm1Value::Bool(true)))
+            && let Ok(btn_val) = c.get(btn_close_key, &mut activation)
+            && let Some(btn_obj) = btn_val.as_object(&mut activation)
+        {
+            let _ = win.set(btn_close_key, btn_val, &mut activation);
+            let _ = btn_obj.call_method(
+                add_ev_key,
+                &[click_val, Avm1Value::Object(*win), on_click_close_val],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+            let _ = c.set(close_wired_key, Avm1Value::Bool(true), &mut activation);
+        }
+        if let Ok(hit_val) = c.get(hit_key, &mut activation)
+            && hit_val.as_object(&mut activation).is_some()
+        {
+            let _ = win.set(hit_key, hit_val, &mut activation);
         }
     }
     if let Some(new_windows) =
@@ -1202,6 +1230,13 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
         let inv_key = AvmString::new_utf8(activation.gc(), "invalidateData");
         let loaded_key = AvmString::new_utf8(activation.gc(), "m_loaded");
         let win_key = AvmString::new_utf8(activation.gc(), "window");
+        let drag_area_key = AvmString::new_utf8(activation.gc(), "m_dragAreaMC");
+        let drag_wired_key = AvmString::new_utf8(activation.gc(), "_ohDragWired");
+        let update_drag_key = AvmString::new_utf8(activation.gc(), "updateDrag");
+        let close_win_val =
+            Avm1Value::String(AvmString::new_utf8(activation.gc(), "closeWindow"));
+        let on_close_rel_val =
+            Avm1Value::String(AvmString::new_utf8(activation.gc(), "onCloseButtonReleased"));
         let keys = new_windows.get_keys(&mut activation, false);
         for k in keys {
             if let Some(w) = new_windows
@@ -1209,6 +1244,73 @@ pub fn reveal_loaded_panel_windows(context: &mut UpdateContext<'_>) {
                 .ok()
                 .and_then(|v| v.as_object(&mut activation))
             {
+                // Always ensure `w.m_dragAreaMC` is wired to `window.content.hit`
+                // and `window` close events reach `w.onCloseButtonReleased`.
+                if let Some(win) = w
+                    .get(win_key, &mut activation)
+                    .ok()
+                    .and_then(|v| v.as_object(&mut activation))
+                    && let Some(c) = win
+                        .get(content_key, &mut activation)
+                        .ok()
+                        .and_then(|v| v.as_object(&mut activation))
+                    && !matches!(c.get(drag_wired_key, &mut activation), Ok(Avm1Value::Bool(true)))
+                    && let Ok(hit_val) = c.get(hit_key, &mut activation)
+                    && hit_val.as_object(&mut activation).is_some()
+                {
+                    let _ = w.set(drag_area_key, hit_val, &mut activation);
+                    let _ = w.call_method(
+                        update_drag_key,
+                        &[],
+                        &mut activation,
+                        crate::avm1::ExecutionReason::Special,
+                    );
+                    // PanelWindow / PanelSmallWindow default to `ANCHOR_TYPE_FULL` (4),
+                    // which WindowManagerFullAnchor pins to (0, 0) even when
+                    // `m_isMoveable` is true. Switching to `ANCHOR_TYPE_EDGE` (2)
+                    // with `m_useGlobalScale = false` and TOP_LEFT alignment lets
+                    // WindowLayout + WindowManagerEdgeAnchor drag them smoothly
+                    // while keeping their native 100% scale and on-screen origin.
+                    if let Some(edge_val) = avm1_object_at_path(
+                        &mut activation,
+                        "as.UI.Window.WindowManager.WindowManagerAnchorTypes",
+                    )
+                    .and_then(|t| {
+                        let k = AvmString::new_utf8(activation.gc(), "ANCHOR_TYPE_EDGE");
+                        t.get(k, &mut activation).ok()
+                    }) {
+                        let use_gs_k = AvmString::new_utf8(activation.gc(), "m_useGlobalScale");
+                        let _ = w.set(use_gs_k, Avm1Value::Bool(false), &mut activation);
+                        let set_at = AvmString::new_utf8(activation.gc(), "setAnchorType");
+                        let _ = w.call_method(
+                            set_at,
+                            &[edge_val],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        );
+                        let set_align = AvmString::new_utf8(activation.gc(), "setAnchorAlignment");
+                        let _ = w.call_method(
+                            set_align,
+                            &[Avm1Value::Number(1.0)],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        );
+                        let set_off = AvmString::new_utf8(activation.gc(), "setAnchorOffset");
+                        let _ = w.call_method(
+                            set_off,
+                            &[Avm1Value::Number(80.0), Avm1Value::Number(60.0)],
+                            &mut activation,
+                            crate::avm1::ExecutionReason::Special,
+                        );
+                    }
+                    let _ = win.call_method(
+                        add_ev_key,
+                        &[close_win_val, Avm1Value::Object(w), on_close_rel_val],
+                        &mut activation,
+                        crate::avm1::ExecutionReason::Special,
+                    );
+                    let _ = c.set(drag_wired_key, Avm1Value::Bool(true), &mut activation);
+                }
                 if matches!(w.get(win_flag_key, &mut activation), Ok(Avm1Value::Bool(true))) {
                     continue;
                 }
@@ -1772,6 +1874,96 @@ pub fn apply_avm1_menubar(
         crate::avm1::ExecutionReason::Special,
     );
     true
+}
+
+/// Enable or disable SWTOR's movable secondary windows via
+/// `LayoutManager.getLayoutManager().setWindowsMovable(movable)`.
+pub fn set_avm1_windows_movable(context: &mut UpdateContext<'_>, movable: bool) {
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    let mut activation = Avm1Activation::from_nothing(
+        context,
+        Avm1ActivationIdentifier::root("[SetWindowsMovable]"),
+        base_clip,
+    );
+    if let Some(cls) = avm1_object_at_path(
+        &mut activation,
+        "as.UI.Window.LayoutManager.LayoutManager",
+    ) {
+        let get_k = AvmString::new_utf8(activation.gc(), "getLayoutManager");
+        if let Ok(lm_val) = cls.call_method(
+            get_k,
+            &[],
+            &mut activation,
+            crate::avm1::ExecutionReason::Special,
+        ) && let Some(lm) = lm_val.as_object(&mut activation)
+        {
+            let set_k = AvmString::new_utf8(activation.gc(), "setWindowsMovable");
+            let _ = lm.call_method(
+                set_k,
+                &[Avm1Value::Bool(movable)],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            );
+        }
+    }
+}
+
+/// Hide empty party member and party target frames when the player is solo.
+pub fn hide_avm1_empty_party_frames(context: &mut UpdateContext<'_>) {
+    use crate::display_object::{TDisplayObject, TDisplayObjectContainer};
+    let Some(base_clip) = context.stage.root_clip() else {
+        return;
+    };
+    // First ask CharacterDataManager cleanly.
+    {
+        let mut activation = Avm1Activation::from_nothing(
+            context,
+            Avm1ActivationIdentifier::root("[HideEmptyParty]"),
+            base_clip,
+        );
+        if let Some(cls) =
+            avm1_object_at_path(&mut activation, "as.UI.Managers.CharacterDataManager")
+        {
+            let get_k = AvmString::new_utf8(activation.gc(), "getCharacterDataManager");
+            if let Ok(cdm_val) = cls.call_method(
+                get_k,
+                &[],
+                &mut activation,
+                crate::avm1::ExecutionReason::Special,
+            ) && let Some(cdm) = cdm_val.as_object(&mut activation)
+            {
+                let vis_k = AvmString::new_utf8(activation.gc(), "setPartyVisible");
+                let _ = cdm.call_method(
+                    vis_k,
+                    &[Avm1Value::Bool(false)],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+                let comp_k = AvmString::new_utf8(activation.gc(), "setPartyComposition");
+                let empty_arr = Avm1ArrayBuilder::new(&mut activation).with(Vec::new());
+                let _ = cdm.call_method(
+                    comp_k,
+                    &[Avm1Value::Number(0.0), Avm1Value::Object(empty_arr.into())],
+                    &mut activation,
+                    crate::avm1::ExecutionReason::Special,
+                );
+            }
+        }
+    }
+    // Also hide any stray top-level PartyMember* / PartyTarget* clips directly
+    // on `_level0` that were spawned before party data arrived.
+    if let Some(c) = base_clip.as_container() {
+        for ch in c.iter_render_list() {
+            if let Some(name) = ch.name() {
+                let s = name.to_utf8_lossy();
+                if s.starts_with("PartyMember") || s.starts_with("PartyTarget") {
+                    ch.set_visible(context, false);
+                }
+            }
+        }
+    }
 }
 
 /// Read `name` on the object at `path`. A movie clip reference comes back as
