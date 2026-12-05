@@ -58,7 +58,7 @@ crate::tunables! {
         lamp_outer_angle: f32 = 1.4,
         /// How many lamps near the camera cast shadows. Each one is a shadow
         /// map redrawn every frame. `OPENHERO_LAMP_SHADOWS` overrides it.
-        lamp_shadows_near: usize = 4,
+        lamp_shadows_near: usize = 8,
         /// How near a lamp must be to the camera to cast a shadow, in metres.
         lamp_shadow_reach: f32 = 45.0,
         /// How far the camera's light clusters reach, in metres.

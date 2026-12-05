@@ -473,7 +473,7 @@ pub fn shadow_near_lamps(
     focus: Res<LightFocus>,
     camera: Query<&GlobalTransform, With<MainCamera>>,
     mut lights: Query<(Entity, &GlobalTransform, &mut SpotLight, &mut Visibility), With<RoomLamp>>,
-    mut distances: Local<Vec<(f32, Entity)>>,
+    mut distances: Local<Vec<(f32, bool, Entity)>>,
     mut active_set: Local<Vec<Entity>>,
     mut casters: Local<Vec<Entity>>,
     mut last_eye: Local<Option<(Vec3, usize)>>,
@@ -506,23 +506,34 @@ pub fn shadow_near_lamps(
             true
         };
         if in_active {
-            distances.push((d2, entity));
+            distances.push((d2, light.shadow_maps_enabled, entity));
         }
     }
     distances.sort_by(|a, b| a.0.total_cmp(&b.0));
     if active_reach > 0.0 && distances.len() > DEFAULT_MAX_ACTIVE_LAMPS {
         distances.truncate(DEFAULT_MAX_ACTIVE_LAMPS);
     }
-    active_set.extend(distances.iter().map(|&(_, entity)| entity));
+    active_set.extend(distances.iter().map(|&(_, _, entity)| entity));
     if count > 0 && reach > 0.0 {
+        // Give currently shadow-casting lamps a 2.5 m distance hysteresis bonus
+        // so lamps on opposite sides of a doorway do not ping-pong shadow slots.
+        const SHADOW_HYSTERESIS_M: f32 = 2.5;
         let reach_sq = reach * reach;
-        casters.extend(
-            distances
-                .iter()
-                .filter(|&&(d2, _)| d2 <= reach_sq)
-                .take(count)
-                .map(|&(_, entity)| entity),
-        );
+        let mut ranked: Vec<(f32, Entity)> = distances
+            .iter()
+            .filter(|&&(d2, _, _)| d2 <= reach_sq)
+            .map(|&(d2, was_caster, entity)| {
+                let d = d2.sqrt();
+                let score = if was_caster {
+                    (d - SHADOW_HYSTERESIS_M).max(0.0)
+                } else {
+                    d
+                };
+                (score, entity)
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        casters.extend(ranked.into_iter().take(count).map(|(_, entity)| entity));
     }
     for (entity, _, mut light, mut visibility) in &mut lights {
         let active = active_set.contains(&entity);
@@ -567,10 +578,12 @@ pub fn update_room_lighting(
         With<MainCamera>,
     >,
     mut dir_lights: Query<(&RoomLightSlot, &mut DirectionalLight, &mut Transform)>,
+    mut last_env: Local<Option<(AssetId<Image>, u32)>>,
 ) {
     if let Some(studio) = studio.as_deref()
         && studio.active
     {
+        *last_env = None;
         if let Some(mut transition) = transition {
             // Force a clean room-resource reapply when the creator closes.
             transition.active_zone = None;
@@ -691,25 +704,32 @@ pub fn update_room_lighting(
             .as_deref()
             .map(str::to_ascii_lowercase);
         if let Some((env, mean)) = &target.environment {
-            commands
-                .entity(cam_entity)
-                .insert(bevy::light::GeneratedEnvironmentMapLight {
-                    environment_map: env.clone(),
-                    intensity: tune.environment_light
-                        * environment_share(&target.zone.lighting)
-                        * environment_light()
-                        / mean.max(0.0001),
-                    ..default()
-                });
+            let intensity = tune.environment_light
+                * environment_share(&target.zone.lighting)
+                * environment_light()
+                / mean.max(0.0001);
+            let env_key = (env.id(), (intensity * 100.0).round() as u32);
+            if *last_env != Some(env_key) {
+                *last_env = Some(env_key);
+                commands
+                    .entity(cam_entity)
+                    .insert(bevy::light::GeneratedEnvironmentMapLight {
+                        environment_map: env.clone(),
+                        intensity,
+                        ..default()
+                    });
+            }
         }
         if let Some(mut cc) = cube {
             let next_lut = target
                 .color_cube
                 .clone()
                 .unwrap_or_else(|| area_lighting.identity_lut.clone());
-            cc.lut_a = cc.lut_b.clone();
-            cc.lut_b = next_lut;
-            transition.lut_blend = if snap_cutscene_cut { 1.0 } else { 0.0 };
+            if cc.lut_b.id() != next_lut.id() {
+                cc.lut_a = cc.lut_b.clone();
+                cc.lut_b = next_lut;
+                transition.lut_blend = if snap_cutscene_cut { 1.0 } else { 0.0 };
+            }
         }
     }
 
