@@ -7314,31 +7314,46 @@ use viewer::tune::{Lighting, Tunable, Tuned};
 #[derive(Resource, Default)]
 struct CharacterUpscalePairs(Vec<viewer::materials::UpscalePair>);
 
-fn swap_pair(
-    mat: &mut StandardMaterial,
-    pair: &viewer::materials::UpscalePair,
-    to_2x: bool,
-) -> bool {
-    let mut changed = false;
-    if let (Some(h1), Some(h2)) = (&pair.base_1x, &pair.base_2x)
-        && let Some(tex) = &mut mat.base_color_texture
-    {
-        let (from, to) = if to_2x { (h1, h2) } else { (h2, h1) };
-        if *tex == *from {
-            *tex = to.clone();
-            changed = true;
+/// Texture swaps for the current upscale mode, keyed by the texture to
+/// replace.
+type TextureSwaps = std::collections::HashMap<AssetId<Image>, Handle<Image>>;
+
+fn wants_swap(mat: &StandardMaterial, swaps: &TextureSwaps) -> bool {
+    [&mat.base_color_texture, &mat.normal_map_texture]
+        .into_iter()
+        .any(|tex| tex.as_ref().is_some_and(|h| swaps.contains_key(&h.id())))
+}
+
+fn swap_textures(mat: &mut StandardMaterial, swaps: &TextureSwaps) {
+    for tex in [&mut mat.base_color_texture, &mut mat.normal_map_texture] {
+        if let Some(h) = tex
+            && let Some(to) = swaps.get(&h.id())
+        {
+            *h = to.clone();
         }
     }
-    if let (Some(n1), Some(n2)) = (&pair.normal_1x, &pair.normal_2x)
-        && let Some(tex) = &mut mat.normal_map_texture
-    {
-        let (from, to) = if to_2x { (n1, n2) } else { (n2, n1) };
-        if *tex == *from {
-            *tex = to.clone();
-            changed = true;
+}
+
+/// Changes only the assets that `differs` picks and returns how many.
+/// `Assets::iter_mut` would flag every asset as modified, so the render
+/// world re-prepares all of them and the collection reads as changed again
+/// next frame.
+fn set_where<A: Asset>(
+    assets: &mut ResMut<Assets<A>>,
+    differs: impl Fn(&A) -> bool,
+    mut apply: impl FnMut(&mut A),
+) -> usize {
+    let ids: Vec<AssetId<A>> = assets
+        .iter()
+        .filter(|(_, a)| differs(a))
+        .map(|(id, _)| id)
+        .collect();
+    for &id in &ids {
+        if let Some(mut a) = assets.get_mut(id) {
+            apply(&mut a);
         }
     }
-    changed
+    ids.len()
 }
 
 /// Updates the opt-in conversation CAS sharpen uniform and 2x texture swaps
@@ -7383,15 +7398,21 @@ fn sync_character_texture_options(
         || garments.is_changed()
     {
         *last_sharpen = Some(target);
-        for (_, mat) in skins.iter_mut() {
-            mat.extension.sharpen = target;
-        }
-        for (_, mat) in hairs.iter_mut() {
-            mat.extension.sharpen = target;
-        }
-        for (_, mat) in garments.iter_mut() {
-            mat.extension.sharpen = target;
-        }
+        set_where(
+            &mut skins,
+            |m| m.extension.sharpen != target,
+            |m| m.extension.sharpen = target,
+        );
+        set_where(
+            &mut hairs,
+            |m| m.extension.sharpen != target,
+            |m| m.extension.sharpen = target,
+        );
+        set_where(
+            &mut garments,
+            |m| m.extension.sharpen != target,
+            |m| m.extension.sharpen = target,
+        );
     }
 
     let upscale_active = (in_closeup && game.menu.subtitle.character_upscale_2x)
@@ -7428,32 +7449,45 @@ fn sync_character_texture_options(
         }
         let changed_mode = *last_upscale != Some(upscale_active);
         *last_upscale = Some(upscale_active);
+        let swaps: TextureSwaps = pairs
+            .0
+            .iter()
+            .flat_map(|p| [(&p.base_1x, &p.base_2x), (&p.normal_1x, &p.normal_2x)])
+            .filter_map(|(one, two)| {
+                let (one, two) = (one.as_ref()?, two.as_ref()?);
+                Some(if upscale_active {
+                    (one.id(), two.clone())
+                } else {
+                    (two.id(), one.clone())
+                })
+            })
+            .collect();
         let mut swapped = 0usize;
-        for pair in &pairs.0 {
-            for (_, mat) in standard.iter_mut() {
-                if swap_pair(mat, pair, upscale_active) {
-                    swapped += 1;
-                }
-            }
-            for (_, mat) in skins.iter_mut() {
-                if swap_pair(&mut mat.base, pair, upscale_active) {
-                    swapped += 1;
-                }
-            }
-            for (_, mat) in hairs.iter_mut() {
-                if swap_pair(&mut mat.base, pair, upscale_active) {
-                    swapped += 1;
-                }
-            }
-            for (_, mat) in garments.iter_mut() {
-                if swap_pair(&mut mat.base, pair, upscale_active) {
-                    swapped += 1;
-                }
-            }
+        if !swaps.is_empty() {
+            swapped += set_where(
+                &mut standard,
+                |m| wants_swap(m, &swaps),
+                |m| swap_textures(m, &swaps),
+            );
+            swapped += set_where(
+                &mut skins,
+                |m| wants_swap(&m.base, &swaps),
+                |m| swap_textures(&mut m.base, &swaps),
+            );
+            swapped += set_where(
+                &mut hairs,
+                |m| wants_swap(&m.base, &swaps),
+                |m| swap_textures(&mut m.base, &swaps),
+            );
+            swapped += set_where(
+                &mut garments,
+                |m| wants_swap(&m.base, &swaps),
+                |m| swap_textures(&mut m.base, &swaps),
+            );
         }
         if changed_mode && swapped > 0 {
             println!(
-                "character 2x upscale: swapped {swapped} texture(s) to {}",
+                "character 2x upscale: swapped {swapped} material(s) to {}",
                 if upscale_active { "2x" } else { "1x" }
             );
         }
