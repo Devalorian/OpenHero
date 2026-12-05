@@ -537,8 +537,10 @@ pub fn lamp_active_reach() -> f32 {
 }
 
 /// Maximum number of placed `RoomLamp` spotlights kept active simultaneously
-/// around the camera so dense hubs never overflow Bevy's GPU light clusters.
-pub const DEFAULT_MAX_ACTIVE_LAMPS: usize = 32;
+/// around the camera. Non-shadowed clustered spotlights are cheap on the GPU
+/// (shadow maps are capped separately by `lamp_shadows_near`), so 96 keeps
+/// the active room and all portal-visible adjacent rooms lit without eviction.
+pub const DEFAULT_MAX_ACTIVE_LAMPS: usize = 96;
 
 /// Turns shadows on for the lamps nearest the camera, activates the closest
 /// `DEFAULT_MAX_ACTIVE_LAMPS` (prioritizing lamps in the player's current room
@@ -602,11 +604,11 @@ pub fn shadow_near_lamps(
 
         const ACTIVE_HYSTERESIS_M: f32 = 4.0;
         const VIEW_FORWARD_BONUS_M: f32 = 10.0;
-        // Lamps in portal-connected adjacent rooms stay visible through open
-        // doorways up to 18 m; lamps in rooms with no portal connection (behind
-        // solid bulkheads) stay off so they never bleed through walls.
-        const PORTAL_ROOM_FADE_START_M: f32 = 10.0;
-        const PORTAL_ROOM_MAX_REACH_M: f32 = 18.0;
+        // Lamps in rooms with no portal connection (when an area has no portal
+        // data at all) fade out beyond short doorway reach. When an area has
+        // `\engine\portal.p` doorways, the active room and all portal-connected
+        // rooms share full active reach so visible adjoining rooms are already
+        // lit before you walk into them, while non-connected rooms stay off.
         const UNLINKED_ROOM_FADE_START_M: f32 = 3.5;
         const UNLINKED_ROOM_MAX_REACH_M: f32 = 7.5;
 
@@ -632,15 +634,13 @@ pub fn shadow_near_lamps(
             if !same_room && !portal_adjacent && has_portals {
                 continue;
             }
-            let (fade_start, limit) = if same_room {
+            let (fade_start, limit) = if same_room || portal_adjacent {
                 if active_reach > 0.0 {
                     let lim = active_reach + light.range;
                     (lim * 0.75, lim)
                 } else {
                     (f32::INFINITY, f32::INFINITY)
                 }
-            } else if portal_adjacent {
-                (PORTAL_ROOM_FADE_START_M, PORTAL_ROOM_MAX_REACH_M)
             } else {
                 (UNLINKED_ROOM_FADE_START_M, UNLINKED_ROOM_MAX_REACH_M)
             };
