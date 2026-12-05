@@ -89,6 +89,16 @@ pub struct UpscalePair {
     pub normal_2x: Option<Handle<Image>>,
 }
 
+/// Animation parameters for an `AnimatedUV` material ticked each frame.
+#[derive(Debug, Clone)]
+pub struct AnimatedMaterial {
+    pub handle: Handle<StandardMaterial>,
+    pub scroll: Vec2,
+    pub rotation_speed: f32,
+    pub pivot: Vec2,
+    pub scale: Vec2,
+}
+
 /// The handles one run has made: each material and each image once, by the
 /// file and cap it came from.
 #[derive(Default)]
@@ -98,8 +108,8 @@ pub struct Library {
     character_shaders: HashMap<AssetId<StandardMaterial>, CharacterShader>,
     vegetation_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
     images: HashMap<(usize, bool), Handle<Image>>,
-    /// Materials with `AnimatedUV` scroll speeds, updated each frame.
-    pub animated: Vec<(Handle<StandardMaterial>, Vec2)>,
+    /// Materials with `AnimatedUV` scroll or rotation speeds, updated each frame.
+    pub animated: Vec<AnimatedMaterial>,
     /// Track 1x image handles for `HEAD_MAX_SIDE` character materials so
     /// conversations and the character creator can lazily upscale them 2x on demand.
     pub track_upscale: bool,
@@ -405,6 +415,9 @@ impl Library {
                 out.emissive_exposure_weight = 0.0;
                 out.emissive_texture = Some(self.image(emissive, images, false, None));
             }
+            if let Some(scale) = resolved.uv_scale {
+                out.uv_transform = bevy::math::Affine2::from_scale(Vec2::new(scale[0], scale[1]));
+            }
             let handle = materials.add(out);
             if is_eye {
                 self.character_shaders
@@ -436,9 +449,26 @@ impl Library {
                 self.character_shaders
                     .insert(handle.id(), CharacterShader::Garment);
             }
-            if let Some(scroll) = resolved.uv_scroll {
-                self.animated
-                    .push((handle.clone(), Vec2::new(scroll[0], scroll[1])));
+            if resolved.uv_scroll.is_some() || resolved.uv_rotation.is_some() {
+                let scroll = resolved
+                    .uv_scroll
+                    .map(|s| Vec2::new(s[0], s[1]))
+                    .unwrap_or(Vec2::ZERO);
+                let (rotation_speed, pivot) = resolved
+                    .uv_rotation
+                    .map(|(r, p)| (r, Vec2::new(p[0], p[1])))
+                    .unwrap_or((0.0, Vec2::splat(0.5)));
+                let scale = resolved
+                    .uv_scale
+                    .map(|s| Vec2::new(s[0], s[1]))
+                    .unwrap_or(Vec2::ONE);
+                self.animated.push(AnimatedMaterial {
+                    handle: handle.clone(),
+                    scroll,
+                    rotation_speed,
+                    pivot,
+                    scale,
+                });
             }
             handle
         });

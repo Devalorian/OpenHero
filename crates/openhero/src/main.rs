@@ -3217,12 +3217,14 @@ fn load_area_play(
         started.elapsed().as_secs_f64() * 1000.0
     );
     let portals = swtor_world::lighting::room_portals_from(&parsed);
+    let fx_lights = swtor_world::lighting::area_fx_lights_from(&install, &parsed);
     commands.insert_resource(ParsedAreaCache(parsed));
     commands.insert_resource(AreaPlay { id, area });
     if let Some(lighting) = lighting {
         commands.insert_resource(AreaLighting {
             lighting,
             lamps,
+            fx_lights,
             ramp,
             environment,
             color_cube,
@@ -5639,8 +5641,9 @@ fn setup(
             // A spot shines along its own -Z, so the fixture's +Z becomes that.
             let shines = viewer::model::placement_rotation(lamp.rotation) * Vec3::Z;
             let turn = Quat::from_rotation_arc(Vec3::NEG_Z, shines.normalize_or(Vec3::NEG_Y));
-            let falloff_scale =
-                viewer_lighting::falloff_inner_scale(lamp.falloff.as_deref());
+            let falloff_scale = lamp
+                .penumbra
+                .unwrap_or_else(|| viewer_lighting::falloff_inner_scale(lamp.falloff.as_deref()));
             let outer_raw = lamp.cone_angle.unwrap_or(tune.lamp_outer_angle);
             let (inner_angle, outer_angle) = viewer_lighting::lamp_cone(
                 (tune.lamp_inner_angle * falloff_scale).min(outer_raw),
@@ -5663,11 +5666,34 @@ fn setup(
                 Visibility::Hidden,
                 RoomLamp {
                     room: lamp.room.to_ascii_lowercase(),
-                    strength: lamp.intensity * reach_scale,
+                    strength: lamp.intensity * lamp.secondary_intensity * reach_scale,
                     falloff_inner_scale: falloff_scale,
                     authored_outer_angle: lamp.cone_angle,
                     fade: 0.0,
                     target_fade: 0.0,
+                },
+            ));
+        }
+        // Spawn dynamic `_fxLightList` point lights declared by area
+        // `\engine\fxplaceable.fxp` nodes (torches, braziers, holo consoles).
+        for fx_light in &lighting.fx_lights {
+            let base_intensity =
+                (fx_light.intensity * 180_000.0 * lamp_light()).clamp(5_000.0, 2_500_000.0);
+            commands.spawn((
+                PointLight {
+                    color: Color::srgb(fx_light.colour[0], fx_light.colour[1], fx_light.colour[2]),
+                    intensity: 0.0,
+                    range: fx_light.range,
+                    radius: 0.2,
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                Transform::from_translation(Vec3::from(fx_light.position)),
+                Visibility::Hidden,
+                viewer_lighting::FxAreaLamp {
+                    room: fx_light.room.clone(),
+                    base_intensity,
+                    fade: 0.0,
                 },
             ));
         }
@@ -5951,7 +5977,7 @@ fn light_focus(
     };
 }
 
-/// Scrolls `uv_transform` on all `AnimatedUV` displays and holograms.
+/// Scrolls and rotates `uv_transform` on all `AnimatedUV` displays and holograms.
 fn animate_materials(
     time: Res<Time>,
     area: Option<Res<AreaMaterials>>,
@@ -5962,10 +5988,22 @@ fn animate_materials(
         return;
     }
     let elapsed = time.elapsed_secs();
-    for (handle, speed) in &area.library.animated {
-        if let Some(mut mat) = materials.get_mut(handle) {
-            let offset = Vec2::new((speed.x * elapsed).fract(), (speed.y * elapsed).fract());
-            mat.uv_transform = bevy::math::Affine2::from_translation(offset);
+    for anim in &area.library.animated {
+        if let Some(mut mat) = materials.get_mut(&anim.handle) {
+            let offset = Vec2::new(
+                (anim.scroll.x * elapsed).fract(),
+                (anim.scroll.y * elapsed).fract(),
+            );
+            let scale = bevy::math::Affine2::from_scale(anim.scale);
+            let translate = bevy::math::Affine2::from_translation(offset);
+            mat.uv_transform = if anim.rotation_speed.abs() > 1e-5 {
+                let to_origin = bevy::math::Affine2::from_translation(-anim.pivot);
+                let rot = bevy::math::Affine2::from_angle(anim.rotation_speed * elapsed);
+                let from_origin = bevy::math::Affine2::from_translation(anim.pivot);
+                translate * from_origin * rot * to_origin * scale
+            } else {
+                translate * scale
+            };
         }
     }
 }

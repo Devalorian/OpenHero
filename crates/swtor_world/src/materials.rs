@@ -609,6 +609,10 @@ pub struct Resolved {
     pub tint: [f32; 4],
     /// UV scroll speed in cycles per second for `AnimatedUV` materials.
     pub uv_scroll: Option<[f32; 2]>,
+    /// UV rotation speed (radians/sec) and pivot for `AnimatedUV` materials.
+    pub uv_rotation: Option<(f32, [f32; 2])>,
+    /// Authored UV tiling scale (`UvScaling` / `UVScaling`), when non-unit.
+    pub uv_scale: Option<[f32; 2]>,
     /// HDR brightness multiplier for unlit glowing displays and holograms.
     pub hdr_gain: f32,
     pub alpha: Alpha,
@@ -945,6 +949,10 @@ impl Library {
         let uv_scroll = anim
             .map(|a| a.scroll)
             .filter(|s| s[0].abs() > 1e-5 || s[1].abs() > 1e-5);
+        let uv_rotation = anim
+            .filter(|a| a.rotation_speed.abs() > 1e-5)
+            .map(|a| (a.rotation_speed, a.rotation_pivot));
+        let uv_scale = material.uv_scale();
         let is_skydome = material.is(&["Skydome"]);
         let hdr_gain = if let Some(a) = anim {
             (a.bloom_gain * 1.6).clamp(1.0, 3.0)
@@ -989,6 +997,8 @@ impl Library {
             reflection_spec,
             tint,
             uv_scroll,
+            uv_rotation,
+            uv_scale,
             hdr_gain,
             alpha: alpha_mode,
             two_sided: look.two_sided,

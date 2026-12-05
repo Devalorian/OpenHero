@@ -560,11 +560,36 @@ impl Material {
             .vector::<4>("BloomMaterialParams", 0.0)
             .map(|p| p[0].max(0.5))
             .unwrap_or(1.1);
+        let rotation_speed = self
+            .float("animTexRotationSpeed0")
+            .unwrap_or(0.0);
+        let rotation_pivot = self
+            .uv_pair("animTexRotationPivot0")
+            .unwrap_or([0.5, 0.5]);
         Some(AnimUv {
             tint,
             scroll,
             bloom_gain,
+            rotation_speed,
+            rotation_pivot,
         })
+    }
+
+    /// Optional UV tiling scale from `UvScaling` or `UVScaling`.
+    pub fn uv_scale(&self) -> Option<[f32; 2]> {
+        let pair = self
+            .uv_pair("UvScaling")
+            .or_else(|| self.uv_pair("UVScaling"))?;
+        if pair[0].is_finite()
+            && pair[1].is_finite()
+            && pair[0].abs() > 1e-4
+            && pair[1].abs() > 1e-4
+            && ((pair[0] - 1.0).abs() > 1e-3 || (pair[1] - 1.0).abs() > 1e-3)
+        {
+            Some(pair)
+        } else {
+            None
+        }
     }
 
     /// Parses a comma-separated 2D vector such as `"0.02,0"` from a uvscale
@@ -867,6 +892,8 @@ pub struct AnimUv {
     pub tint: [f32; 4],
     pub scroll: [f32; 2],
     pub bloom_gain: f32,
+    pub rotation_speed: f32,
+    pub rotation_pivot: [f32; 2],
 }
 
 /// What a material asks of a mesh's look, beyond its texture maps.

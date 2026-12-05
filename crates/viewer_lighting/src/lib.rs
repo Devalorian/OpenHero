@@ -161,6 +161,7 @@ pub struct LoadedZone {
 pub struct AreaLighting {
     pub lighting: swtor_world::lighting::Lighting,
     pub lamps: Vec<swtor_world::lighting::Lamp>,
+    pub fx_lights: Vec<swtor_world::lighting::FxAreaLight>,
     pub ramp: Option<Vec<[f32; 3]>>,
     /// The room's cubemap, with the average radiance its texels hold.
     pub environment: Option<(Handle<Image>, f32)>,
@@ -251,6 +252,15 @@ pub struct RoomLamp {
     pub fade: f32,
     /// Target fade computed on the last selection pass (`0.0..=1.0`).
     pub target_fade: f32,
+}
+
+/// A dynamic point light spawned from an area `\engine\fxplaceable.fxp`
+/// `.fxspec` (`_fxLightList`), smoothly faded by room and portal adjacency.
+#[derive(Component)]
+pub struct FxAreaLamp {
+    pub room: String,
+    pub base_intensity: f32,
+    pub fade: f32,
 }
 
 /// The practice arena's sun, so a change to its tuned strength reaches it.
@@ -561,7 +571,11 @@ pub fn shadow_near_lamps(
             &mut Visibility,
             &mut RoomLamp,
         ),
-        With<RoomLamp>,
+        (With<RoomLamp>, Without<FxAreaLamp>),
+    >,
+    mut fx_lamps: Query<
+        (&GlobalTransform, &mut PointLight, &mut Visibility, &mut FxAreaLamp),
+        (With<FxAreaLamp>, Without<RoomLamp>),
     >,
     mut candidates: Local<Vec<(f32, f32, f32, bool, Entity)>>,
     mut active_fades: Local<std::collections::HashMap<Entity, f32>>,
@@ -733,6 +747,51 @@ pub fn shadow_near_lamps(
         }
         let wanted_intensity = if visible {
             lumens_scale * lamp.strength * lamp.fade
+        } else {
+            0.0
+        };
+        if (light.intensity - wanted_intensity).abs() > 1.0 {
+            light.intensity = wanted_intensity;
+        }
+    }
+
+    // Smoothly fade area `_fxLightList` point lights by room/portal adjacency.
+    let active_room_lower = active_room.map(str::to_ascii_lowercase);
+    let has_portals = area_lighting
+        .as_deref()
+        .is_some_and(|al| !al.portals.is_empty());
+    let connected_rooms = active_room_lower
+        .as_deref()
+        .and_then(|r| area_lighting.as_deref()?.portals.get(r));
+    for (tf, mut light, mut visibility, mut fx) in &mut fx_lamps {
+        let d = tf.translation().distance(eye);
+        let same_room = active_room_lower
+            .as_deref()
+            .is_none_or(|room| fx.room == room);
+        let portal_adjacent = !same_room
+            && connected_rooms.is_some_and(|set| set.contains(&fx.room));
+        let in_scope = same_room || portal_adjacent || (!has_portals && d <= 12.0);
+        let target = if in_scope && d <= light.range + 35.0 {
+            1.0
+        } else {
+            0.0
+        };
+        if (fx.fade - target).abs() > 0.002 {
+            fx.fade += (target - fx.fade) * step;
+        } else {
+            fx.fade = target;
+        }
+        let visible = fx.fade > 0.004;
+        let wanted_vis = if visible {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *visibility != wanted_vis {
+            *visibility = wanted_vis;
+        }
+        let wanted_intensity = if visible {
+            fx.base_intensity * fx.fade
         } else {
             0.0
         };
@@ -963,10 +1022,27 @@ pub fn update_room_lighting(
 
     // Smoothly blend directional room lights and sync shadow-casting state so
     // moving between outdoor and indoor zones toggles sun cascades properly.
+    // When `enable_scrolling_light_textures` is enabled on an outdoor room,
+    // apply gentle drifting cloud-shadow modulation to the primary sun.
+    let cloud_mod = if outdoor_sun && target.zone.lighting.scrolling.enabled {
+        let sc = &target.zone.lighting.scrolling;
+        let speed = (sc.u_speed.hypot(sc.v_speed)).max(0.05);
+        let phase = time.elapsed_secs() * speed * 0.65;
+        let drift = 0.5 + 0.5 * (phase.sin() * 0.6 + (phase * 0.43 + 1.3).cos() * 0.4);
+        let contrast = sc.final_contrast.clamp(0.5, 3.0) * 0.04;
+        1.0 - contrast * (1.0 - drift)
+    } else {
+        1.0
+    };
     for (slot, mut light, mut transform) in &mut dir_lights {
         if let Some(tgt) = target.room.lights.get(slot.0) {
-            if (light.illuminance - tgt.illuminance).abs() > 0.1 {
-                light.illuminance += (tgt.illuminance - light.illuminance) * alpha;
+            let desired_illum = if slot.0 == 0 {
+                tgt.illuminance * cloud_mod
+            } else {
+                tgt.illuminance
+            };
+            if (light.illuminance - desired_illum).abs() > 0.1 {
+                light.illuminance += (desired_illum - light.illuminance) * alpha;
             }
             let wanted_shadows = tgt.shadows && light.illuminance > 5.0;
             if light.shadow_maps_enabled != wanted_shadows {
@@ -1001,12 +1077,19 @@ pub fn update_room_lighting(
         }
     }
 
-    // Smoothly blend bloom and fog.
+    // Smoothly blend bloom and fog, applying room bloom layer weights and cutoff.
     if let Some(mut bloom) = bloom {
-        let target_bloom = (tune.bloom * target.zone.lighting.bloom_intensity * bloom_light())
-            .clamp(0.0, tune.bloom_max);
+        let layers = target.zone.lighting.bloom_layers;
+        let layer_weight = ((layers[0] + layers[1] + layers[2]) / 2.1).clamp(0.5, 1.5);
+        let target_bloom =
+            (tune.bloom * target.zone.lighting.bloom_intensity * layer_weight * bloom_light())
+                .clamp(0.0, tune.bloom_max);
         if (bloom.intensity - target_bloom).abs() > 0.001 {
             bloom.intensity += (target_bloom - bloom.intensity) * alpha;
+        }
+        let target_thresh = target.zone.lighting.bloom_cutoff.clamp(0.25, 2.0);
+        if (bloom.prefilter.threshold - target_thresh).abs() > 0.01 {
+            bloom.prefilter.threshold += (target_thresh - bloom.prefilter.threshold) * alpha;
         }
     }
     if let Some(mut fog) = fog {
@@ -1017,7 +1100,12 @@ pub fn update_room_lighting(
         } else {
             0.65
         };
-        let tgt_a = target.zone.lighting.fog_max.clamp(0.0, max_alpha);
+        let tgt_a = target
+            .zone
+            .lighting
+            .fog_max
+            .max(target.zone.lighting.fog_min)
+            .clamp(0.0, max_alpha);
         if (f_cur.red - c[0]).abs()
             + (f_cur.green - c[1]).abs()
             + (f_cur.blue - c[2]).abs()

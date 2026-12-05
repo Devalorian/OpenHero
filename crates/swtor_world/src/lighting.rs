@@ -250,21 +250,57 @@ pub struct Lighting {
     pub color_lookup_table: Option<String>,
     /// The room holding this profile's skybox / space scene, when named.
     pub skyscene_room: Option<String>,
-    /// Distance fog settings from the room profile. `fog_start` is where the
-    /// haze begins and `fog_ramp` is how far it takes to reach `fog_max`, which
-    /// caps its opacity (0 disables the fog). [verify] the unit: the ship's
-    /// interiors give 9 and 12 at 0.52, which reads as one room's own depth in
-    /// metres and as scenery in 10-metre game units. The viewer still scales
-    /// them as game units, because metres wash an interior out white and the
-    /// game's own footage shows no such haze.
+    /// Distance fog settings from the room profile.
     pub fog_start: f32,
     pub fog_ramp: f32,
+    pub fog_min: f32,
     pub fog_max: f32,
     pub fog_colour: [f32; 3],
-    /// Bloom intensities from the room profile.
+    /// Bloom intensities and threshold cutoffs from the room profile.
     pub bloom_intensity: f32,
     pub emissive_bloom: f32,
     pub specular_bloom: f32,
+    pub bloom_cutoff: f32,
+    pub bloom_layers: [f32; 3],
+    /// Sky specular intensity and view clip distance from the room profile.
+    pub skyspec_intensity: f32,
+    pub clip_distance: f32,
+    /// Scrolling cloud / projected gobo light texture settings, when enabled.
+    pub scrolling: ScrollingLight,
+}
+
+/// Scrolling cloud-shadow or projected gobo light settings from `area.dat`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScrollingLight {
+    pub enabled: bool,
+    pub texture_map: Option<String>,
+    pub tile_rate: f32,
+    pub u_speed: f32,
+    pub v_speed: f32,
+    pub mask_map: Option<String>,
+    pub mask_tile_rate: f32,
+    pub mask_u_speed: f32,
+    pub mask_v_speed: f32,
+    pub final_brightness: f32,
+    pub final_contrast: f32,
+}
+
+impl Default for ScrollingLight {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            texture_map: None,
+            tile_rate: 17.0,
+            u_speed: 0.0,
+            v_speed: 0.0,
+            mask_map: None,
+            mask_tile_rate: 27.0,
+            mask_u_speed: 0.0,
+            mask_v_speed: 0.0,
+            final_brightness: 0.5,
+            final_contrast: 1.0,
+        }
+    }
 }
 
 impl Lighting {
@@ -293,6 +329,7 @@ impl Lighting {
             skyscene_room: non_empty(profile.text("skyscene_room")),
             fog_start: profile.number("static_fog_start").unwrap_or(10.0),
             fog_ramp: profile.number("static_fog_ramp").unwrap_or(30.0),
+            fog_min: profile.number("static_fog_min").unwrap_or(0.0),
             fog_max: profile.number("static_fog_max").unwrap_or(0.0),
             // Outdoor areas store a near|far fog gradient in `static_fog_colors`
             // and a sky-matched horizon fog in `static_fog_color_sky`. Using the
@@ -311,6 +348,32 @@ impl Lighting {
             bloom_intensity: profile.number("bloom_intensity").unwrap_or(1.0),
             emissive_bloom: profile.number("emissive_bloom_intensity").unwrap_or(1.0),
             specular_bloom: profile.number("specular_bloom_intensity").unwrap_or(1.0),
+            bloom_cutoff: profile
+                .number("specular_bloom_cutoff")
+                .or_else(|| profile.number("diffuse_bloom_cutoff"))
+                .unwrap_or(0.75),
+            bloom_layers: [
+                profile.number("bloom_layer0_intensity").unwrap_or(0.4),
+                profile.number("bloom_layer1_intensity").unwrap_or(0.7),
+                profile.number("bloom_layer2_intensity").unwrap_or(1.0),
+            ],
+            skyspec_intensity: profile.number("skyspec_intensity").unwrap_or(1.0),
+            clip_distance: profile.number("static_clip_distance").unwrap_or(100.0),
+            scrolling: ScrollingLight {
+                enabled: profile
+                    .flag("enable_scrolling_light_textures")
+                    .unwrap_or(false),
+                texture_map: non_empty(profile.text("texture_scrolling_map")),
+                tile_rate: profile.number("texture_tile_rate").unwrap_or(17.0),
+                u_speed: profile.number("texture_u_scroll_speed").unwrap_or(0.0),
+                v_speed: profile.number("texture_v_scroll_speed").unwrap_or(0.0),
+                mask_map: non_empty(profile.text("mask_scrolling_map")),
+                mask_tile_rate: profile.number("mask_tile_rate").unwrap_or(27.0),
+                mask_u_speed: profile.number("mask_u_scroll_speed").unwrap_or(0.0),
+                mask_v_speed: profile.number("mask_v_scroll_speed").unwrap_or(0.0),
+                final_brightness: profile.number("final_brightness").unwrap_or(0.5),
+                final_contrast: profile.number("final_contrast").unwrap_or(1.0),
+            },
         }
     }
 
@@ -347,6 +410,13 @@ pub const LAMP_PROFILE: u32 = 0x429c_878a;
 pub const LAMP_FALLOFF: u32 = 0x3b92_d7b4;
 pub const LAMP_LENS: u32 = 0x6c84_a1cd;
 pub const LAMP_CONE_ANGLE: u32 = 0xea6e_4f13;
+pub const LAMP_PENUMBRA: u32 = 0x6cb2_80ce;
+pub const LAMP_SECONDARY_INTENSITY: u32 = 0x16e9_29fd;
+
+/// The asset a placed area FX node uses (`\engine\fxplaceable.fxp`) and its
+/// `.fxspec` name property (`0xc2676f38`).
+pub const FX_PLACEABLE_ASSET: &str = "\\engine\\fxplaceable.fxp";
+pub const FX_PLACEABLE_SPEC: u32 = 0xc267_6f38;
 
 /// The asset a room-to-room visibility and lighting portal places, and its
 /// target room property (`"<room_id> <room_name>"`).
@@ -382,6 +452,10 @@ pub struct Lamp {
     /// The lamp's authored outer cone half-angle in radians (`0xea6e4f13`),
     /// when present and within `(0.15..=1.45)`.
     pub cone_angle: Option<f32>,
+    /// Softness / penumbra ratio (`0x6cb280ce`) when non-zero (`0.05..=1.0`).
+    pub penumbra: Option<f32>,
+    /// Secondary intensity multiplier (`0x16e929fd`) when present as a string.
+    pub secondary_intensity: f32,
 }
 
 /// Default reach of a lamp in metres when its instance carries no scale.
@@ -426,6 +500,22 @@ impl Lamp {
                     (rad.is_finite() && (0.15..=1.45).contains(&rad)).then_some(rad)
                 }
                 _ => None,
+            },
+            penumbra: match prop(instance, LAMP_PENUMBRA) {
+                Some(area::Prop::Word(bytes)) => {
+                    let v = f32::from_le_bytes(*bytes);
+                    (v.is_finite() && (0.05..=1.0).contains(&v)).then_some(v)
+                }
+                _ => None,
+            },
+            secondary_intensity: match prop(instance, LAMP_SECONDARY_INTENSITY) {
+                Some(area::Prop::Str(text)) => text
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.05..=2.0).contains(v))
+                    .unwrap_or(1.0),
+                _ => 1.0,
             },
         })
     }
@@ -680,6 +770,80 @@ pub fn room_zones_from(parsed: &crate::areas::ParsedArea) -> Result<Vec<RoomZone
         }
     }
     Ok(zones)
+}
+
+/// A dynamic point light declared inside an area's `\engine\fxplaceable.fxp`
+/// `.fxspec` (`_fxLightList`), placed in Bevy metres and scoped to its room.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FxAreaLight {
+    pub room: String,
+    pub position: [f32; 3],
+    pub colour: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+}
+
+/// Resolves dynamic `_fxLightList` point lights from `\engine\fxplaceable.fxp`
+/// instances in `parsed`, caching each unique `.fxspec` once.
+pub fn area_fx_lights_from(
+    install: &Install,
+    parsed: &crate::areas::ParsedArea,
+) -> Vec<FxAreaLight> {
+    let mut out = Vec::new();
+    let mut spec_cache: std::collections::HashMap<String, Vec<crate::fx::ResolvedLight>> =
+        std::collections::HashMap::new();
+    let assets = parsed.area.asset_map();
+    for (room, instances) in &parsed.rooms {
+        let Some(Ok(instances)) = instances else {
+            continue;
+        };
+        let objects: std::collections::HashMap<u64, &area::Instance> =
+            instances.iter().map(|i| (i.id, i)).collect();
+        for inst in instances {
+            let Some(&asset) = assets.get(&inst.asset) else {
+                continue;
+            };
+            if !asset.eq_ignore_ascii_case(FX_PLACEABLE_ASSET) {
+                continue;
+            }
+            let Some(spec_name) = text_prop(inst, FX_PLACEABLE_SPEC) else {
+                continue;
+            };
+            let spec_key = spec_name.trim().to_ascii_lowercase();
+            if spec_key.is_empty() {
+                continue;
+            }
+            let fx_lights = spec_cache.entry(spec_key).or_insert_with(|| {
+                crate::fx::resolve(install, spec_name.trim(), false)
+                    .map(|fx| fx.lights)
+                    .unwrap_or_default()
+            });
+            if fx_lights.is_empty() {
+                continue;
+            }
+            let Some((world_pos, _)) = crate::spawners::world_transform(&objects, inst.id) else {
+                continue;
+            };
+            let pos = [
+                world_pos.x * GR2_TO_METRES,
+                world_pos.y * GR2_TO_METRES,
+                world_pos.z * GR2_TO_METRES,
+            ];
+            for l in fx_lights {
+                if l.intensity <= 0.01 || l.range <= 0.1 {
+                    continue;
+                }
+                out.push(FxAreaLight {
+                    room: room.to_ascii_lowercase(),
+                    position: pos,
+                    colour: [l.color[0], l.color[1], l.color[2]],
+                    intensity: l.intensity,
+                    range: (l.range * GR2_TO_METRES).clamp(2.0, 35.0),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Builds a bidirectional room-to-room portal adjacency map (lowercased room
