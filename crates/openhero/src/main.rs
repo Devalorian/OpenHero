@@ -3216,6 +3216,7 @@ fn load_area_play(
         "perf: load_area_play({id}) took {:.1} ms",
         started.elapsed().as_secs_f64() * 1000.0
     );
+    let portals = swtor_world::lighting::room_portals_from(&parsed);
     commands.insert_resource(ParsedAreaCache(parsed));
     commands.insert_resource(AreaPlay { id, area });
     if let Some(lighting) = lighting {
@@ -3227,6 +3228,7 @@ fn load_area_play(
             color_cube,
             identity_lut,
             zones,
+            portals,
             sky_anchors,
         });
     }
@@ -5639,9 +5641,10 @@ fn setup(
             let turn = Quat::from_rotation_arc(Vec3::NEG_Z, shines.normalize_or(Vec3::NEG_Y));
             let falloff_scale =
                 viewer_lighting::falloff_inner_scale(lamp.falloff.as_deref());
+            let outer_raw = lamp.cone_angle.unwrap_or(tune.lamp_outer_angle);
             let (inner_angle, outer_angle) = viewer_lighting::lamp_cone(
-                tune.lamp_inner_angle * falloff_scale,
-                tune.lamp_outer_angle,
+                (tune.lamp_inner_angle * falloff_scale).min(outer_raw),
+                outer_raw,
             );
             commands.spawn((
                 SpotLight {
@@ -5662,6 +5665,7 @@ fn setup(
                     room: lamp.room.to_ascii_lowercase(),
                     strength: lamp.intensity * reach_scale,
                     falloff_inner_scale: falloff_scale,
+                    authored_outer_angle: lamp.cone_angle,
                     fade: 0.0,
                     target_fade: 0.0,
                 },

@@ -170,6 +170,8 @@ pub struct AreaLighting {
     pub identity_lut: Handle<Image>,
     /// All room zones with matched profiles for dynamic room transitions.
     pub zones: Vec<LoadedZone>,
+    /// Bidirectional room-to-room portal adjacency from `\engine\portal.p`.
+    pub portals: std::collections::HashMap<String, std::collections::HashSet<String>>,
     /// Camera anchor (Bevy metres) for each skyscene room, keyed by lowercase name.
     pub sky_anchors: std::collections::HashMap<String, Vec3>,
 }
@@ -242,6 +244,8 @@ pub struct RoomLamp {
     pub strength: f32,
     /// Per-lamp inner-cone multiplier derived from the `.lit` `falloff` curve.
     pub falloff_inner_scale: f32,
+    /// Optional authored outer cone half-angle in radians from `.lit` `0xea6e4f13`.
+    pub authored_outer_angle: Option<f32>,
     /// Smooth fade factor (`0.0` = hidden, `1.0` = full brightness) so lamps
     /// never pop in or out when entering or leaving active range.
     pub fade: f32,
@@ -269,9 +273,10 @@ pub fn retune_lights(
     }
     for (lamp, mut light) in &mut lamps {
         light.intensity = tune.lamp_lumens * lamp.strength * lamp_light() * lamp.fade;
+        let outer_raw = lamp.authored_outer_angle.unwrap_or(tune.lamp_outer_angle);
         let (inner, outer) = lamp_cone(
-            tune.lamp_inner_angle * lamp.falloff_inner_scale,
-            tune.lamp_outer_angle,
+            (tune.lamp_inner_angle * lamp.falloff_inner_scale).min(outer_raw),
+            outer_raw,
         );
         light.inner_angle = inner;
         light.outer_angle = outer;
@@ -597,41 +602,53 @@ pub fn shadow_near_lamps(
 
         const ACTIVE_HYSTERESIS_M: f32 = 4.0;
         const VIEW_FORWARD_BONUS_M: f32 = 10.0;
-        // Lamps belonging to a different room fade out beyond doorway reach
-        // so bright lights behind solid walls (like reactor/engine room lamps)
-        // never bleed through bulkheads into adjacent rooms.
-        const OTHER_ROOM_FADE_START_M: f32 = 3.5;
-        const OTHER_ROOM_MAX_REACH_M: f32 = 7.5;
+        // Lamps in portal-connected adjacent rooms stay visible through open
+        // doorways up to 18 m; lamps in rooms with no portal connection (behind
+        // solid bulkheads) stay off so they never bleed through walls.
+        const PORTAL_ROOM_FADE_START_M: f32 = 10.0;
+        const PORTAL_ROOM_MAX_REACH_M: f32 = 18.0;
+        const UNLINKED_ROOM_FADE_START_M: f32 = 3.5;
+        const UNLINKED_ROOM_MAX_REACH_M: f32 = 7.5;
+
+        let active_room_lower = active_room.map(str::to_ascii_lowercase);
+        let has_portals = area_lighting
+            .as_deref()
+            .is_some_and(|al| !al.portals.is_empty());
+        let connected_rooms = active_room_lower
+            .as_deref()
+            .and_then(|r| area_lighting.as_deref()?.portals.get(r));
 
         for (entity, transform, light, _, lamp) in &lights {
             let delta = transform.translation() - eye;
             let d = delta.length();
-            let same_room = active_room.is_none_or(|room| lamp.room.eq_ignore_ascii_case(room));
-            let limit = if !same_room {
-                OTHER_ROOM_MAX_REACH_M
-            } else if active_reach > 0.0 {
-                active_reach + light.range
+            let same_room = active_room_lower
+                .as_deref()
+                .is_none_or(|room| lamp.room == room);
+            let portal_adjacent = !same_room
+                && connected_rooms.is_some_and(|set| set.contains(&lamp.room));
+            // When the area has explicit `\engine\portal.p` doorways, rooms
+            // with no portal link to the active room are behind solid walls
+            // and should not bleed light into the active room.
+            if !same_room && !portal_adjacent && has_portals {
+                continue;
+            }
+            let (fade_start, limit) = if same_room {
+                if active_reach > 0.0 {
+                    let lim = active_reach + light.range;
+                    (lim * 0.75, lim)
+                } else {
+                    (f32::INFINITY, f32::INFINITY)
+                }
+            } else if portal_adjacent {
+                (PORTAL_ROOM_FADE_START_M, PORTAL_ROOM_MAX_REACH_M)
             } else {
-                f32::INFINITY
+                (UNLINKED_ROOM_FADE_START_M, UNLINKED_ROOM_MAX_REACH_M)
             };
             if d > limit {
                 continue;
             }
-            let dist_fade = if !same_room {
-                if d <= OTHER_ROOM_FADE_START_M {
-                    1.0
-                } else {
-                    1.0 - ((d - OTHER_ROOM_FADE_START_M)
-                        / (OTHER_ROOM_MAX_REACH_M - OTHER_ROOM_FADE_START_M))
-                        .clamp(0.0, 1.0)
-                }
-            } else if active_reach > 0.0 {
-                let fade_start = limit * 0.75;
-                if d <= fade_start {
-                    1.0
-                } else {
-                    1.0 - ((d - fade_start) / (limit - fade_start).max(0.01)).clamp(0.0, 1.0)
-                }
+            let dist_fade = if limit.is_finite() && d > fade_start {
+                1.0 - ((d - fade_start) / (limit - fade_start).max(0.01)).clamp(0.0, 1.0)
             } else {
                 1.0
             };
@@ -643,7 +660,7 @@ pub fn shadow_near_lamps(
             } else {
                 1.0
             };
-            let room_penalty = if same_room { 0.0 } else { 15.0 };
+            let room_penalty = if same_room { 0.0 } else { 10.0 };
             let active_score = d + room_penalty
                 - dir_dot * VIEW_FORWARD_BONUS_M
                 - if lamp.target_fade > 0.01 {

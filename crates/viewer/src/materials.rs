@@ -368,6 +368,15 @@ impl Library {
             if !is_eye && let Some(roughness) = &resolved.roughness {
                 out.metallic_roughness_texture = Some(self.image(roughness, images, true, None));
             }
+            if !is_eye && !is_hair && !use_skin && resolved.metallic {
+                if resolved.reflection_blur > 0.01 {
+                    let floor = (resolved.reflection_blur * 0.25).clamp(0.0, 0.85);
+                    out.perceptual_roughness = out.perceptual_roughness.max(floor);
+                }
+                if (resolved.reflection_spec - 1.0).abs() > 0.01 {
+                    out.reflectance = (out.reflectance * resolved.reflection_spec).clamp(0.1, 1.0);
+                }
+            }
             if let Some(normal) = &resolved.normal {
                 // A scar's bumps are added to a face's own normal map.
                 let scar = face

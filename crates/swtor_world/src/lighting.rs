@@ -339,12 +339,19 @@ impl Lighting {
 pub const LIGHT_ASSET: &str = "\\engine\\light.lit";
 
 /// The property ids a `.lit` instance carries: its colour, its strength, the
-/// light ramp it shines with and the curve its light falls off along.
+/// light ramp it shines with, the curve its light falls off along, its lens
+/// mask, and its cone half-angle in radians (`0xea6e4f13`).
 pub const LAMP_COLOUR: u32 = 0xa67a_e663;
 pub const LAMP_INTENSITY: u32 = 0xbc68_cff3;
 pub const LAMP_PROFILE: u32 = 0x429c_878a;
 pub const LAMP_FALLOFF: u32 = 0x3b92_d7b4;
 pub const LAMP_LENS: u32 = 0x6c84_a1cd;
+pub const LAMP_CONE_ANGLE: u32 = 0xea6e_4f13;
+
+/// The asset a room-to-room visibility and lighting portal places, and its
+/// target room property (`"<room_id> <room_name>"`).
+pub const PORTAL_ASSET: &str = "\\engine\\portal.p";
+pub const PORTAL_TARGET: u32 = 0xb041_39fd;
 
 /// One light placed in a room, as its instance names it.
 #[derive(Debug, Clone, PartialEq)]
@@ -372,6 +379,9 @@ pub struct Lamp {
     /// direction points down for 92% of its 121 lamps. [verify] that the turn
     /// means the same thing on other areas.
     pub rotation: [f32; 3],
+    /// The lamp's authored outer cone half-angle in radians (`0xea6e4f13`),
+    /// when present and within `(0.15..=1.45)`.
+    pub cone_angle: Option<f32>,
 }
 
 /// Default reach of a lamp in metres when its instance carries no scale.
@@ -410,6 +420,13 @@ impl Lamp {
             falloff: text_prop(instance, LAMP_FALLOFF),
             lens: text_prop(instance, LAMP_LENS),
             rotation: instance.rotation().unwrap_or([0.0; 3]),
+            cone_angle: match prop(instance, LAMP_CONE_ANGLE) {
+                Some(area::Prop::Word(bytes)) => {
+                    let rad = f32::from_le_bytes(*bytes);
+                    (rad.is_finite() && (0.15..=1.45).contains(&rad)).then_some(rad)
+                }
+                _ => None,
+            },
         })
     }
 }
@@ -663,6 +680,44 @@ pub fn room_zones_from(parsed: &crate::areas::ParsedArea) -> Result<Vec<RoomZone
         }
     }
     Ok(zones)
+}
+
+/// Builds a bidirectional room-to-room portal adjacency map (lowercased room
+/// names) from `\engine\portal.p` instances in `parsed`.
+pub fn room_portals_from(
+    parsed: &crate::areas::ParsedArea,
+) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
+    let mut adj: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    let assets = parsed.area.asset_map();
+    for (room, instances) in &parsed.rooms {
+        let Some(Ok(instances)) = instances else {
+            continue;
+        };
+        let from = room.to_ascii_lowercase();
+        for inst in instances {
+            let Some(&asset) = assets.get(&inst.asset) else {
+                continue;
+            };
+            if !asset.eq_ignore_ascii_case(PORTAL_ASSET) {
+                continue;
+            }
+            let Some(target) = text_prop(inst, PORTAL_TARGET) else {
+                continue;
+            };
+            // Portal target strings have the form `"<room_id> <room_name>"`.
+            let Some(to) = target.split_whitespace().last() else {
+                continue;
+            };
+            let to = to.to_ascii_lowercase();
+            if to.is_empty() || to == from {
+                continue;
+            }
+            adj.entry(from.clone()).or_default().insert(to.clone());
+            adj.entry(to).or_default().insert(from.clone());
+        }
+    }
+    adj
 }
 
 /// Every room in `area_id` that carries a matched lighting profile and placed

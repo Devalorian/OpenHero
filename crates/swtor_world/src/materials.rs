@@ -600,6 +600,10 @@ pub struct Resolved {
     pub direction: Option<Arc<Decoded>>,
     /// Whether `roughness` carries metallic reflectivity in its blue channel.
     pub metallic: bool,
+    /// `ReflectionBlurIntensity` scalar from `.mat` (0 = sharp, higher = softer).
+    pub reflection_blur: f32,
+    /// `ReflectionSpecInfluence` scalar from `.mat` (1.0 default).
+    pub reflection_spec: f32,
     /// Colour tint applied to `base_color` (from `animTexTint0` on `AnimatedUV`
     /// displays, white otherwise).
     pub tint: [f32; 4],
@@ -848,6 +852,10 @@ impl Library {
             .and_then(|diffuse| self.sampler(files, &mat::full_path(diffuse)));
         let uses_reflection = material.uses_reflection();
         let reflection_intensity = material.reflection_intensity();
+        let reflection_blur = material.reflection_blur_intensity();
+        let reflection_contrast = material.reflection_contrast();
+        let reflection_spec = material.reflection_spec_influence();
+        let effective_reflection = reflection_intensity * reflection_contrast.clamp(0.25, 2.5);
         let roughness = all
             .then(|| {
                 material.texture("GlossMap").and_then(|gloss| {
@@ -856,7 +864,7 @@ impl Library {
                         &mat::full_path(gloss),
                         max_side,
                         uses_reflection,
-                        reflection_intensity,
+                        effective_reflection,
                     )
                 })
             })
@@ -977,6 +985,8 @@ impl Library {
             emissive,
             direction,
             metallic: uses_reflection,
+            reflection_blur,
+            reflection_spec,
             tint,
             uv_scroll,
             hdr_gain,

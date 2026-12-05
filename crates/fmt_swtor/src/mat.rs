@@ -516,6 +516,22 @@ impl Material {
         self.float("ReflectionIntensity").unwrap_or(0.0).max(0.0)
     }
 
+    /// `ReflectionBlurIntensity` scalar controlling how soft environment
+    /// reflections appear on glossy and metallic props.
+    pub fn reflection_blur_intensity(&self) -> f32 {
+        self.float("ReflectionBlurIntensity").unwrap_or(0.0).max(0.0)
+    }
+
+    /// `ReflectionContrast` scalar controlling reflection intensity contrast.
+    pub fn reflection_contrast(&self) -> f32 {
+        self.float("ReflectionContrast").unwrap_or(1.0).max(0.0)
+    }
+
+    /// `ReflectionSpecInfluence` scalar weighting specular reflection strength.
+    pub fn reflection_spec_influence(&self) -> f32 {
+        self.float("ReflectionSpecInfluence").unwrap_or(1.0).max(0.0)
+    }
+
     /// Whether the material blends additively (`AlphaMode = Add`), used for
     /// cockpit glass, glowing holograms and animated terminal screens.
     pub fn additive(&self) -> bool {
