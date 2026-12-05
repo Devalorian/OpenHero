@@ -264,6 +264,146 @@ pub fn section(file: &[u8], index: usize) -> Result<&[u8], Error> {
     Ok(&file[start..end])
 }
 
+/// An area's terrain material palette: `area.dat` section 4, which the Jedi
+/// Knight's ship (no terrain) leaves empty. A terrain tile's layer table
+/// ([`crate::hms::Field::layers`]) holds these ids; each name is a material
+/// at `/resources/art/shaders/materials/<name>.mat`.
+///
+/// ```text
+/// u32 count, then per entry: u32 id | u32 (0 in every entry seen) |
+///                            u32 byte length | name, NUL-terminated
+/// ```
+///
+/// Assault on Tython lists 29 (`ter_tyt_grass_01` is id 1,
+/// `ter_tyt_rock_02` 6, `ter_tyt_rock_03` 7, ...), overworld Tython 31.
+pub fn terrain_palette(file: &[u8]) -> Result<Vec<(u32, String)>, Error> {
+    let s = section(file, 4)?;
+    let r = R { b: s };
+    if s.len() < 4 {
+        return Ok(vec![]);
+    }
+    let count = r.u32(0)? as usize;
+    let mut out = Vec::with_capacity(count.min(1024));
+    let mut at = 4;
+    for _ in 0..count {
+        let id = r.u32(at)?;
+        let len = r.u32(at + 8)? as usize;
+        at += 12;
+        let bytes = s.get(at..at + len).ok_or(Error::Short { at })?;
+        let name = bytes.split(|b| *b == 0).next().unwrap_or(&[]);
+        out.push((id, String::from_utf8_lossy(name).into_owned()));
+        at += len;
+    }
+    Ok(out)
+}
+
+/// An area's own name (`tython_blockout`, `story_flashpoint_tython`), from
+/// the section the header's last offset (0x3c) points at: the area's
+/// object id, then a u32 length and the name.
+pub fn internal_name(file: &[u8]) -> Option<String> {
+    let at = u32::from_le_bytes(file.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    let len = u32::from_le_bytes(file.get(at + 8..at + 12)?.try_into().ok()?) as usize;
+    let bytes = file.get(at + 12..at + 12 + len.min(256))?;
+    let name = bytes.split(|b| *b == 0).next()?;
+    (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+}
+
+/// An area's detail assets (`area.dat` section 5, `dydtex`): per id, a
+/// billboard's material name (grass and flower sprites, low ids) or a
+/// model path (scattered rocks and shrubs, ids 32 on). The ids are the
+/// ones a terrain tile's detail paint names (`hms::Field::detail`).
+///
+/// ```text
+/// u32 count, then per entry: u32 id | u32 byte length | name, NUL-terminated
+/// ```
+///
+/// Layout as Jedipedia's `readAreaDat.mjs` gives it (via SWTOR IO Tools).
+pub fn detail_assets(file: &[u8]) -> Result<Vec<(u32, String)>, Error> {
+    let s = section(file, 5)?;
+    let r = R { b: s };
+    if s.len() < 4 {
+        return Ok(vec![]);
+    }
+    let count = r.u32(0)? as usize;
+    let mut out = Vec::with_capacity(count.min(1024));
+    let mut at = 4;
+    for _ in 0..count {
+        let id = r.u32(at)?;
+        let len = r.u32(at + 4)? as usize;
+        at += 8;
+        let bytes = s.get(at..at + len).ok_or(Error::Short { at })?;
+        let name = bytes.split(|b| *b == 0).next().unwrap_or(&[]);
+        out.push((id, String::from_utf8_lossy(name).into_owned()));
+        at += len;
+    }
+    Ok(out)
+}
+
+/// One detail channel's placement settings (`area.dat` section 6,
+/// `dydchannel`, a type-0 record): fifteen u32 values. Their meanings
+/// (from Jedipedia's reference viewer, as SWTOR IO Tools decodes them):
+/// 0 sprite-sheet layout (billboards: 0 whole, 1 two by two, 2 two
+/// across), 1 density, 2 noise frequency (/25), 3-8 hue, saturation and
+/// brightness with their variations (/100), 10 base scale, 11 scale
+/// variation (/100), 12 how much thin paint shrinks an instance (/100),
+/// 13 wind, 14 a mesh's rotation mode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetailChannel {
+    pub id: u32,
+    pub values: [u32; 15],
+}
+
+/// The type-0 records of an area's `dydchannel` section. Type 2 (one i32)
+/// and type 3 (a mesh reference) records are stepped over.
+///
+/// ```text
+/// u32 count, then per record: u32 type | u32 id | type 0: 15 x u32
+///                                                | type 2: i32
+///                                                | type 3: u32 len, name, 7 x f32,
+///                                                    u32 n, n x (u32, f32, u32 len,
+///                                                    name, 35 bytes)
+/// ```
+pub fn detail_channels(file: &[u8]) -> Result<Vec<DetailChannel>, Error> {
+    let s = section(file, 6)?;
+    let r = R { b: s };
+    if s.len() < 4 {
+        return Ok(vec![]);
+    }
+    let count = r.u32(0)? as usize;
+    let mut out = Vec::new();
+    let mut at = 4;
+    for _ in 0..count {
+        let kind = r.u32(at)?;
+        let id = r.u32(at + 4)?;
+        at += 8;
+        match kind {
+            0 => {
+                let mut values = [0u32; 15];
+                for (k, v) in values.iter_mut().enumerate() {
+                    *v = r.u32(at + 4 * k)?;
+                }
+                at += 60;
+                out.push(DetailChannel { id, values });
+            }
+            2 => at += 4,
+            3 => {
+                at += 4 + r.u32(at)? as usize;
+                at += 28;
+                let n = r.u32(at)? as usize;
+                at += 4;
+                for _ in 0..n {
+                    at += 8;
+                    at += 4 + r.u32(at)? as usize;
+                    at += 0x23;
+                }
+            }
+            // An unknown record's size is unknown: stop with what was read.
+            _ => break,
+        }
+    }
+    Ok(out)
+}
+
 /// The printable runs of `bytes`, each at least four characters long: how
 /// a section whose layout is not worked out yet is read, one string at a
 /// time; that is how a room's settings blob is found before its own reader

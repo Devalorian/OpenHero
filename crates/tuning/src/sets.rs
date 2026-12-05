@@ -77,6 +77,15 @@ crate::tunables! {
         arena_sun: f32 = 2_400.0,
         /// The ambient fill of the practice arena.
         arena_ambient: f32 = 260.0,
+        /// The sun of an outdoor `textured` room (Tython), in lux, in the
+        /// sunlit end of its ramp.
+        outdoor_sun: f32 = 2_300.0,
+        /// The fill from the sun's opposite side in such a room, in lux, in
+        /// the dark end of its ramp.
+        outdoor_fill: f32 = 900.0,
+        /// A multiplier on an outdoor room's environment light, which is
+        /// what lights the shade.
+        outdoor_environment: f32 = 1.7,
     }
 }
 
@@ -165,6 +174,32 @@ crate::tunables! {
         /// character, as a rate a second. 0 leaves the camera where the
         /// player put it.
         camera_follow_rate: f32 = 2.0,
+        /// The nearest the mouse wheel brings the camera, in metres
+        /// ([verify]: the game's limits are client-script values).
+        camera_zoom_min: f32 = 1.5,
+        /// The farthest the mouse wheel takes the camera, in metres
+        /// ([verify]).
+        camera_zoom_max: f32 = 12.0,
+        /// How much one wheel notch changes the camera's distance, as a
+        /// share of it ([verify]).
+        camera_zoom_step: f32 = 0.15,
+        /// How fast the camera eases to the distance the wheel asked for,
+        /// as a rate a second. 0 jumps there at once.
+        camera_zoom_rate: f32 = 12.0,
+        /// 1: in the classic camera the body turns to the way it moves, as
+        /// SWTOR's does (a strafe runs sideways, a back-diagonal backs away).
+        /// 0: the body keeps the facing and the side-steps synthesized from
+        /// the walk play instead.
+        strafe_body_turn: f32 = 1.0,
+        /// How fast the body turns to the way it moves, as a rate a second.
+        body_turn_rate: f32 = 12.0,
+        /// Upward speed a jump leaves the feet with, in metres a second.
+        jump_speed: f32 = 5.0,
+        /// Gravity, in metres a second squared. With the jump speed it sets
+        /// the time in the air: 2 x 5.0 / 10.3 = 0.97 s, the length of the
+        /// game's own mid-air clip (`mv_jump_mid`, 30 frames), and a jump
+        /// about 1.2 m high ([verify] the height).
+        gravity: f32 = 10.3,
     }
 }
 

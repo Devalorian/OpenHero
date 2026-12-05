@@ -224,10 +224,14 @@ pub(crate) struct Overlay {
     inventory_init_sent: bool,
     /// Cached real SWTOR area map texture + world-space bounds for the active area.
     area_map: Option<AreaMapCache>,
-    /// True when the world map texture needs re-rendering before display.
-    worldmap_dirty: bool,
     /// Background loader channel for the active area's SWTOR map `.dds`.
     area_map_rx: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Option<AreaMapCache>>>>,
+    /// The map page the player is on (an index into the cache's pages).
+    map_page: Option<usize>,
+    /// The minimap zoom the HUD last asked for (`cmdSetMiniMapZoom`).
+    minimap_zoom: f32,
+    /// What the minimap was last drawn for: feet, facing, page and zoom.
+    last_minimap: Option<(Vec3, f32, Option<usize>, f32)>,
     /// Scheduled panel-data replay timestamps after a lazy panel SWF opens.
     panel_sync_due: Option<std::time::Instant>,
     panel_sync_follow_up: Option<std::time::Instant>,
@@ -236,14 +240,46 @@ pub(crate) struct Overlay {
     pub(crate) synthetic_mouse_until: Option<std::time::Instant>,
 }
 
+/// The active area's map pages (`swtor_world::minimap`) with each page's
+/// texture decoded, in page order.
 struct AreaMapCache {
-    image: flash_hud::game::Image,
-    /// Pre-scaled 1024×1024 RGBA base for `rtt_worldmap` so walking does not
-    /// re-run a million bilinear samples on the main thread.
-    worldmap_base: Vec<u8>,
+    maps: swtor_world::minimap::AreaMaps,
+    images: Vec<Option<flash_hud::game::Image>>,
+}
+
+impl AreaMapCache {
+    /// The page's texture and its world bounds (metres, x and z).
+    fn page(&self, page: usize) -> Option<MapPageView<'_>> {
+        let p = self.maps.pages.get(page)?;
+        Some(MapPageView {
+            image: self.images.get(page)?.as_ref()?,
+            min_xz: p.min_xz,
+            max_xz: p.max_xz,
+        })
+    }
+}
+
+/// One page's texture and where it lies.
+struct MapPageView<'a> {
+    image: &'a flash_hud::game::Image,
     min_xz: [f32; 2],
     max_xz: [f32; 2],
 }
+
+/// The minimap's zoom as SWTOR's HUD keeps it (`Map.ZOOM_MIN` 0.843 to
+/// `Map.ZOOM_MAX` 2.2; buttons step 0.152, the wheel 0.1).
+const MINIMAP_ZOOM_DEFAULT: f32 = 0.843;
+/// Metres from the minimap's centre to its edge at zoom 1; the range is this
+/// over the zoom. The engine's own figure is not in the game's data, so this
+/// is set by eye: [verify] against the game's minimap.
+const MINIMAP_RANGE_AT_ZOOM_1: f32 = 40.0;
+/// The size of the `img://rtt_minimap` render, in pixels.
+const MINIMAP_SIZE: u32 = 256;
+/// The whole current page, for the overlay map and the World Map
+/// (`img://rtt_worldmap`), and for the World Map's small panel
+/// (`img://rtt_smallmap`).
+const WORLDMAP_SIZE: u32 = 1024;
+const SMALLMAP_SIZE: u32 = 256;
 
 impl Overlay {
     pub(crate) fn schedule_panel_sync(&mut self) {
@@ -608,6 +644,26 @@ fn start(
     if (saved_scale - 1.0).abs() > 0.001 {
         thread.set_scale(f64::from(saved_scale));
     }
+    // Ruffle keeps a render target at the size it first had, and one the
+    // HUD asks for before the host has drawn it is reserved at 64 by 64, so
+    // every later picture would be squeezed into that. The map targets are
+    // registered at their full sizes before the HUD's map windows load them:
+    // the minimap (`Map`), the overlay map (`HudWorldMap`) and the World
+    // Map's views (`WorldMap`, `ZoomMapContainer`, `WorldMapLeftPanel`).
+    for (address, side) in [
+        ("img://rtt_minimap", MINIMAP_SIZE),
+        ("img://rtt_worldmap", WORLDMAP_SIZE),
+        ("img://rtt_smallmap", SMALLMAP_SIZE),
+    ] {
+        thread.set_dynamic_image(
+            address,
+            flash_hud::game::Image {
+                width: side,
+                height: side,
+                rgba: vec![0; (side * side * 4) as usize],
+            },
+        );
+    }
     let image = images.add(blank(1, 1));
     commands.spawn((
         Node {
@@ -662,8 +718,10 @@ fn start(
         crew_skills_open: false,
         inventory_init_sent: false,
         area_map: None,
-        worldmap_dirty: true,
         area_map_rx: None,
+        map_page: None,
+        minimap_zoom: MINIMAP_ZOOM_DEFAULT,
+        last_minimap: None,
         panel_sync_due: None,
         panel_sync_follow_up: None,
         synthetic_mouse_until: None,
@@ -1330,6 +1388,14 @@ fn pointer(
                     _ => {}
                 }
             }
+            // The minimap's zoom buttons and wheel (`Map.onMiniMapZoomChanged`).
+            ("cmdSetMiniMapZoom", _) => {
+                if let Some(Value::Number(z)) = args.first()
+                    && z.is_finite()
+                {
+                    o.minimap_zoom = (*z as f32).clamp(0.25, 4.0);
+                }
+            }
             ("cmdPlaySound", _) => {
                 if let Some(Value::String(sound)) = args.first()
                     && o.prefs_open
@@ -1814,7 +1880,8 @@ fn sync_panels(
         );
         overlay.thread.invoke("setLocalMapID", vec![Value::String(area_id.clone())]);
         overlay.area_map = None;
-        overlay.worldmap_dirty = true;
+        overlay.map_page = None;
+        overlay.last_minimap = None;
         overlay.area_map_rx = if area_id.bytes().all(|b| b.is_ascii_digit()) {
             let (tx, rx) = std::sync::mpsc::channel();
             let area_name_hint = area.as_deref().map(|a| a.area.name.clone());
@@ -1864,36 +1931,121 @@ fn sync_panels(
                 .unit(viewer::PLAYER)
                 .map_or(Vec3::ZERO, |u| viewer::to_bevy(u.position))
         });
-    let pos = (player_feet.x.round() as i32, (-player_feet.z).round() as i32);
+    // The page the player is on: the game's own trigger boxes decide it
+    // (`swtor_world::minimap`), so each floor shows its own map.
+    let mut page_changed = false;
+    if let Some(cached) = overlay.area_map.as_ref() {
+        let at = fmt_swtor::math::V3::new(player_feet.x, player_feet.y, player_feet.z);
+        let page = cached.maps.page_at(at, overlay.map_page);
+        if page != overlay.map_page {
+            if let Some(p) = page.and_then(|i| cached.maps.pages.get(i)) {
+                info!("minimap: page {}", p.name);
+            }
+            overlay.map_page = page;
+            page_changed = true;
+        }
+    }
+    // The map's own axes are the area's: x, then z (the HUD's
+    // `MapContainer.getLocalPoint` places icons by x and z, no flip).
+    let pos = (player_feet.x.round() as i32, player_feet.z.round() as i32);
     let pos_y = player_feet.y.round() as i32;
-    if area_changed || map_loaded || overlay.last_pos != Some(pos) {
+    if area_changed || map_loaded || page_changed || overlay.last_pos != Some(pos) {
         overlay.last_pos = Some(pos);
-        overlay.worldmap_dirty = true;
         overlay.thread.invoke_function(
             "setPlayerPosition",
             vec![
-                Value::Number(f64::from(pos.0)),
-                Value::Number(f64::from(pos_y)),
-                Value::Number(f64::from(pos.1)),
+                Value::Number(f64::from(player_feet.x)),
+                Value::Number(f64::from(player_feet.y)),
+                Value::Number(f64::from(player_feet.z)),
             ],
         );
-        let minimap = match overlay.area_map.as_ref() {
-            Some(cached) => render_area_minimap(cached, &game, &walk, player_feet),
-            None => render_radar(&game, &walk, player_feet, 256),
+    }
+    // The overlay map (`HudWorldMap`) and the World Map show the whole page
+    // the player is on, and place the player's arrow on it themselves from
+    // the page's bounds, so the pictures change only with the page.
+    if area_changed || map_loaded || page_changed {
+        let page = overlay
+            .area_map
+            .as_ref()
+            .zip(overlay.map_page)
+            .and_then(|(cached, i)| cached.page(i));
+        let (smallmap, worldmap) = match &page {
+            Some(view) => (
+                render_area_worldmap(view, &game, &walk, SMALLMAP_SIZE),
+                render_area_worldmap(view, &game, &walk, WORLDMAP_SIZE),
+            ),
+            None => (
+                render_radar(&game, &walk, player_feet, SMALLMAP_SIZE),
+                render_radar(&game, &walk, player_feet, WORLDMAP_SIZE),
+            ),
         };
         overlay
             .thread
-            .set_dynamic_image("img://rtt_smallmap", minimap);
-    }
-    if overlay.worldmap_dirty && (overlay.map_open || area_changed || map_loaded) {
-        overlay.worldmap_dirty = false;
-        let worldmap = match overlay.area_map.as_ref() {
-            Some(cached) => render_area_worldmap(cached, &game, &walk, player_feet),
-            None => render_radar(&game, &walk, player_feet, 1024),
-        };
+            .set_dynamic_image("img://rtt_smallmap", smallmap);
         overlay
             .thread
             .set_dynamic_image("img://rtt_worldmap", worldmap);
+        // The HUD's map data keeps one rectangle for every map but the
+        // minimap (`MapDataProvider.setWorldMapBounds(minX, minY, maxX,
+        // maxY)`, where its "y" is the world's z).
+        if let Some(view) = &page {
+            overlay.thread.invoke(
+                "onSetWorldMapBounds",
+                vec![
+                    Value::Number(f64::from(view.min_xz[0])),
+                    Value::Number(f64::from(view.min_xz[1])),
+                    Value::Number(f64::from(view.max_xz[0])),
+                    Value::Number(f64::from(view.max_xz[1])),
+                ],
+            );
+        }
+    }
+
+    // The HUD's minimap (`Map`, `img://rtt_minimap`): the engine draws the
+    // map around the player at the HUD's zoom, north up, and tells the HUD
+    // the world rectangle it drew, so the HUD's arrow and icons sit on it.
+    let facing = game.facing;
+    let state = (player_feet, facing, overlay.map_page, overlay.minimap_zoom);
+    let redraw = match overlay.last_minimap {
+        None => true,
+        Some((feet, f, page, zoom)) => {
+            feet.distance(player_feet) > 0.05
+                || (f - facing).abs() > 0.5_f32.to_radians()
+                || page != overlay.map_page
+                || zoom != overlay.minimap_zoom
+                || area_changed
+                || map_loaded
+        }
+    };
+    if redraw {
+        overlay.last_minimap = Some(state);
+        let range = MINIMAP_RANGE_AT_ZOOM_1 / overlay.minimap_zoom.max(0.1);
+        let page = overlay
+            .area_map
+            .as_ref()
+            .zip(overlay.map_page)
+            .and_then(|(cached, i)| cached.page(i));
+        let image = render_minimap(page.as_ref(), &game, &walk, player_feet, range);
+        overlay.thread.set_dynamic_image("img://rtt_minimap", image);
+        // The minimap's own rectangle (`MapDataProvider.setMiniMapBounds`).
+        overlay.thread.invoke(
+            "onSetMiniMapBounds",
+            vec![
+                Value::Number(f64::from(player_feet.x - range)),
+                Value::Number(f64::from(player_feet.z - range)),
+                Value::Number(f64::from(player_feet.x + range)),
+                Value::Number(f64::from(player_feet.z + range)),
+            ],
+        );
+        // The arrow's turn. The HUD's `MapContainer.setPlayerRotationY`
+        // turns the arrow by minus the angle it is given (the game's yaw
+        // turns the other way from screen clockwise), so the facing yaw (0
+        // along -z, growing toward +x, which is clockwise on the north-up
+        // map) goes negated.
+        overlay.thread.invoke_function(
+            "setPlayerRotationY",
+            vec![Value::Number(f64::from(-facing.to_degrees()))],
+        );
     }
 
     // 4. Character Sheet summary tooltips from live sim stats.
@@ -2070,7 +2222,8 @@ fn load_area_map_cache(
         return None;
     }
     let area_num: u64 = area_id.parse().ok()?;
-    let mut candidates: Vec<(String, Option<[f32; 3]>, Option<[f32; 3]>)> = Vec::new();
+    // The run's shared catalog when there is one (building one here walked
+    // the whole install again on this thread).
     let owned_gom;
     let gom = match catalog {
         Some(c) => c,
@@ -2079,6 +2232,34 @@ fn load_area_map_cache(
             &owned_gom
         }
     };
+    // The area's own map pages, textures and floor triggers.
+    if let Some(maps) = swtor_world::minimap::AreaMaps::load(install, gom, area_num) {
+        // Large open areas carry dozens of pages; keep their memory in check.
+        let side = if maps.pages.len() > 8 { 512 } else { 1024 };
+        let images: Vec<Option<flash_hud::game::Image>> = maps
+            .pages
+            .iter()
+            .map(|p| {
+                let bytes = install.read(&p.texture)?.ok()?;
+                let d = fmt_swtor::dds::read_capped(&bytes, side).ok()?;
+                Some(flash_hud::game::Image {
+                    width: d.width,
+                    height: d.height,
+                    rgba: d.rgba,
+                })
+            })
+            .collect();
+        if images.iter().any(Option::is_some) {
+            info!(
+                "minimap: {} map pages, {} floor triggers",
+                maps.pages.len(),
+                maps.triggers.len()
+            );
+            return Some(AreaMapCache { maps, images });
+        }
+    }
+    // No map pages: the older guesses at a texture name, as one page.
+    let mut candidates: Vec<(String, Option<[f32; 3]>, Option<[f32; 3]>)> = Vec::new();
     for (_, _, fields) in gom.records_starting_with(install, "world.") {
         let meta = fmt_swtor::gom::known::WorldAreaMeta::from_fields(&fields);
         if meta.area_id == Some(area_num) {
@@ -2117,31 +2298,21 @@ fn load_area_map_cache(
                     }
                     _ => ([-250.0, -250.0], [250.0, 250.0]),
                 };
-                let image = flash_hud::game::Image {
-                    width: decoded.width,
-                    height: decoded.height,
-                    rgba: decoded.rgba,
-                };
-                const OUT: u32 = 1024;
-                let mut worldmap_base = vec![0u8; (OUT * OUT * 4) as usize];
-                let sw = image.width.max(1) as f32;
-                let sh = image.height.max(1) as f32;
-                let scale_x = (sw - 1.0) / (OUT - 1) as f32;
-                let scale_y = (sh - 1.0) / (OUT - 1) as f32;
-                for y in 0..OUT {
-                    let fy = y as f32 * scale_y;
-                    for x in 0..OUT {
-                        let fx = x as f32 * scale_x;
-                        let d_idx = ((y * OUT + x) * 4) as usize;
-                        worldmap_base[d_idx..d_idx + 4]
-                            .copy_from_slice(&sample_bilinear(&image, fx, fy));
-                    }
-                }
                 return Some(AreaMapCache {
-                    image,
-                    worldmap_base,
-                    min_xz,
-                    max_xz,
+                    maps: swtor_world::minimap::AreaMaps {
+                        pages: vec![swtor_world::minimap::Page {
+                            name: lower.clone(),
+                            min_xz,
+                            max_xz,
+                            texture: path.clone(),
+                        }],
+                        triggers: vec![],
+                    },
+                    images: vec![Some(flash_hud::game::Image {
+                        width: decoded.width,
+                        height: decoded.height,
+                        rgba: decoded.rgba,
+                    })],
                 });
             }
         }
@@ -2191,15 +2362,57 @@ fn sample_bilinear(img: &flash_hud::game::Image, fx: f32, fy: f32) -> [u8; 4] {
     out
 }
 
-/// Render the full SWTOR area map at 1024x1024 with bilinear filtering and live pins.
+/// Render a whole map page at `out` x `out` with its area NPCs (gold) and
+/// living foes (red). The HUD draws the player's arrow itself, from the
+/// page's bounds. A page larger than `out` is averaged down, so it stays
+/// clean rather than aliased.
 fn render_area_worldmap(
-    cached: &AreaMapCache,
+    cached: &MapPageView<'_>,
     game: &crate::Game,
     walk: &crate::Walk,
-    player_feet: Vec3,
+    out: u32,
 ) -> flash_hud::game::Image {
-    const OUT: u32 = 1024;
-    let mut rgba = cached.worldmap_base.clone();
+    const OUT_MAX: u32 = 4096;
+    let out = out.clamp(1, OUT_MAX);
+    #[allow(non_snake_case)]
+    let OUT = out;
+    let mut rgba = vec![0u8; (OUT * OUT * 4) as usize];
+    let img = cached.image;
+    let (sw, sh) = (img.width.max(1), img.height.max(1));
+    if sw >= OUT * 2 && sh >= OUT * 2 {
+        // Box filter: each output pixel is the mean of its source block.
+        let (kx, ky) = (sw / OUT, sh / OUT);
+        for y in 0..OUT {
+            for x in 0..OUT {
+                let mut acc = [0u32; 4];
+                for sy in y * ky..(y + 1) * ky {
+                    for sx in x * kx..(x + 1) * kx {
+                        let i = ((sy * sw + sx) * 4) as usize;
+                        for c in 0..4 {
+                            acc[c] += u32::from(img.rgba[i + c]);
+                        }
+                    }
+                }
+                let n = kx * ky;
+                let d = ((y * OUT + x) * 4) as usize;
+                for c in 0..4 {
+                    rgba[d + c] = (acc[c] / n) as u8;
+                }
+            }
+        }
+    } else {
+        let scale_x = (sw as f32 - 1.0) / (OUT - 1).max(1) as f32;
+        let scale_y = (sh as f32 - 1.0) / (OUT - 1).max(1) as f32;
+        for y in 0..OUT {
+            let fy = y as f32 * scale_y;
+            for x in 0..OUT {
+                let fx = x as f32 * scale_x;
+                let d_idx = ((y * OUT + x) * 4) as usize;
+                rgba[d_idx..d_idx + 4].copy_from_slice(&sample_bilinear(img, fx, fy));
+            }
+        }
+    }
+    let dot_r = (OUT as i32 / 170).max(2);
     let span_x = (cached.max_xz[0] - cached.min_xz[0]).max(1.0);
     let span_z = (cached.max_xz[1] - cached.min_xz[1]).max(1.0);
     let to_px = |wx: f32, wz: f32| -> (i32, i32) {
@@ -2213,7 +2426,7 @@ fn render_area_worldmap(
     for npc in &game.npcs {
         let p = viewer::to_bevy(npc.position);
         let (cx, cy) = to_px(p.x, p.z);
-        draw_map_dot(&mut rgba, OUT, OUT, cx, cy, 6, [242, 204, 89, 255]);
+        draw_map_dot(&mut rgba, OUT, OUT, cx, cy, dot_r, [242, 204, 89, 255]);
     }
     for (id, _) in &game.foe_names {
         if let Some(u) = game.world.unit(*id)
@@ -2225,11 +2438,9 @@ fn render_area_worldmap(
                 .map(|f| viewer::area_to_bevy(f.motion.feet))
                 .unwrap_or_else(|| viewer::to_bevy(u.position));
             let (cx, cy) = to_px(p.x, p.z);
-            draw_map_dot(&mut rgba, OUT, OUT, cx, cy, 6, [235, 72, 72, 255]);
+            draw_map_dot(&mut rgba, OUT, OUT, cx, cy, dot_r, [235, 72, 72, 255]);
         }
     }
-    let (px, py) = to_px(player_feet.x, player_feet.z);
-    draw_map_dot(&mut rgba, OUT, OUT, px, py, 9, [110, 225, 255, 255]);
     flash_hud::game::Image {
         width: OUT,
         height: OUT,
@@ -2237,45 +2448,57 @@ fn render_area_worldmap(
     }
 }
 
-/// Crop a 256x256 local minimap centered on the player from the real SWTOR area map.
-fn render_area_minimap(
-    cached: &AreaMapCache,
+/// The HUD minimap's picture (`img://rtt_minimap`): the page's map around
+/// the player, `range` metres to each edge, north (-z) up, with area NPCs
+/// (gold) and living foes (red). The HUD draws the player's arrow on top,
+/// at the centre, from `setMinimapBounds` and `setPlayerPosition`. Off the
+/// page, or with no page, the ground is the HUD's dark blue.
+fn render_minimap(
+    page: Option<&MapPageView<'_>>,
     game: &crate::Game,
     walk: &crate::Walk,
     player_feet: Vec3,
+    range: f32,
 ) -> flash_hud::game::Image {
-    const SIZE: u32 = 256;
-    const HALF: f32 = (SIZE as f32) * 0.5;
-    const RANGE_M: f32 = 55.0;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    let sw = cached.image.width.max(1) as f32;
-    let sh = cached.image.height.max(1) as f32;
-    let span_x = (cached.max_xz[0] - cached.min_xz[0]).max(1.0);
-    let span_z = (cached.max_xz[1] - cached.min_xz[1]).max(1.0);
-    for y in 0..SIZE {
-        let wz = player_feet.z + ((y as f32 - HALF) / HALF) * RANGE_M;
-        let v = (wz - cached.min_xz[1]) / span_z;
-        for x in 0..SIZE {
-            let wx = player_feet.x + ((x as f32 - HALF) / HALF) * RANGE_M;
-            let u = (wx - cached.min_xz[0]) / span_x;
-            let d_idx = ((y * SIZE + x) * 4) as usize;
-            if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
-                let fx = u * (sw - 1.0);
-                let fy = v * (sh - 1.0);
-                rgba[d_idx..d_idx + 4].copy_from_slice(&sample_bilinear(&cached.image, fx, fy));
-            } else {
-                rgba[d_idx..d_idx + 4].copy_from_slice(&[10, 22, 36, 220]);
-            }
+    const OFF_MAP: [u8; 4] = [10, 22, 36, 220];
+    let size = MINIMAP_SIZE;
+    let half = size as f32 * 0.5;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        let wz = player_feet.z + ((y as f32 + 0.5 - half) / half) * range;
+        for x in 0..size {
+            let wx = player_feet.x + ((x as f32 + 0.5 - half) / half) * range;
+            let i = ((y * size + x) * 4) as usize;
+            let colour = page.and_then(|p| {
+                let u = (wx - p.min_xz[0]) / (p.max_xz[0] - p.min_xz[0]).max(1e-3);
+                let v = (wz - p.min_xz[1]) / (p.max_xz[1] - p.min_xz[1]).max(1e-3);
+                ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then(|| {
+                    let w = p.image.width.max(1) as f32;
+                    let h = p.image.height.max(1) as f32;
+                    sample_bilinear(p.image, u * (w - 1.0), v * (h - 1.0))
+                })
+            });
+            // The map's see-through parts (outside its rooms) show the
+            // HUD's ground, as off the page does.
+            let colour = match colour {
+                Some(c) if c[3] > 8 => {
+                    let a = u32::from(c[3]);
+                    let mix = |m: u8, g: u8| ((u32::from(m) * a + u32::from(g) * (255 - a)) / 255) as u8;
+                    [mix(c[0], OFF_MAP[0]), mix(c[1], OFF_MAP[1]), mix(c[2], OFF_MAP[2]), 240]
+                }
+                _ => OFF_MAP,
+            };
+            rgba[i..i + 4].copy_from_slice(&colour);
         }
     }
-    let mut dot = |wx: f32, wz: f32, radius: i32, color: [u8; 4]| {
-        let cx = (HALF + ((wx - player_feet.x) / RANGE_M) * HALF).round() as i32;
-        let cy = (HALF + ((wz - player_feet.z) / RANGE_M) * HALF).round() as i32;
-        draw_map_dot(&mut rgba, SIZE, SIZE, cx, cy, radius, color);
+    let mut dot = |wx: f32, wz: f32, colour: [u8; 4]| {
+        let cx = (half + ((wx - player_feet.x) / range) * half).round() as i32;
+        let cy = (half + ((wz - player_feet.z) / range) * half).round() as i32;
+        draw_map_dot(&mut rgba, size, size, cx, cy, 3, colour);
     };
     for npc in &game.npcs {
         let p = viewer::to_bevy(npc.position);
-        dot(p.x, p.z, 4, [242, 204, 89, 255]);
+        dot(p.x, p.z, [242, 204, 89, 255]);
     }
     for (id, _) in &game.foe_names {
         if let Some(u) = game.world.unit(*id)
@@ -2286,13 +2509,12 @@ fn render_area_minimap(
                 .get(id)
                 .map(|f| viewer::area_to_bevy(f.motion.feet))
                 .unwrap_or_else(|| viewer::to_bevy(u.position));
-            dot(p.x, p.z, 4, [235, 72, 72, 255]);
+            dot(p.x, p.z, [235, 72, 72, 255]);
         }
     }
-    dot(player_feet.x, player_feet.z, 5, [110, 225, 255, 255]);
     flash_hud::game::Image {
-        width: SIZE,
-        height: SIZE,
+        width: size,
+        height: size,
         rgba,
     }
 }

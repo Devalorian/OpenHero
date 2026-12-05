@@ -1,0 +1,298 @@
+//! Terrain grass: the area's painted billboard detail
+//! (`swtor_world::detail`), built in chunks around the camera on worker
+//! threads and dropped again behind it.
+//!
+//! Each blade is drawn as three crossed cards (a star seen from above) cut
+//! from its kind's sprite sheet, with an upward normal so it shades like the
+//! ground it stands on. The game draws camera-facing billboards; crossed
+//! cards need no shader of their own and read the same from the side.
+//!
+//! `OPENHERO_GRASS_DENSITY` scales the blade count (1 is the game's own,
+//! 0 turns grass off) and `OPENHERO_GRASS_DISTANCE` the reach in metres.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use bevy::prelude::*;
+use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
+
+use swtor_world::detail::{BillboardKind, Blade, scatter};
+use swtor_world::terrain::PlacedTile;
+
+/// Grid cells a chunk spans on a side (a tile has 63): 32 m.
+const CHUNK_CELLS: usize = 16;
+/// Chunks started a frame, and at most in flight at once.
+const STARTS_PER_FRAME: usize = 3;
+const IN_FLIGHT: usize = 6;
+
+fn density() -> f32 {
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("OPENHERO_GRASS_DENSITY")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1.0f32)
+            .clamp(0.0, 4.0)
+    })
+}
+
+fn reach() -> f32 {
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("OPENHERO_GRASS_DISTANCE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(60.0f32)
+            .clamp(10.0, 300.0)
+    })
+}
+
+/// One grass kind as the viewer draws it.
+#[derive(Clone)]
+struct Kind {
+    detail: BillboardKind,
+    material: Handle<StandardMaterial>,
+    /// A sprite cell's width over its height.
+    aspect: f32,
+}
+
+/// A chunk: tile index and chunk column and row.
+type ChunkKey = (usize, usize, usize);
+
+/// The built geometry of one chunk, one mesh per kind.
+struct ChunkMeshes(Vec<(usize, Mesh)>);
+
+/// The area's grass, and which chunks are drawn.
+#[derive(Resource)]
+pub struct GrassField {
+    tiles: Arc<Vec<PlacedTile>>,
+    kinds: Arc<Vec<Kind>>,
+    /// Each chunk's centre on the ground plane (x, z), metres.
+    centres: Vec<(ChunkKey, Vec2)>,
+    loaded: HashMap<ChunkKey, Vec<Entity>>,
+    pending: HashMap<ChunkKey, Task<ChunkMeshes>>,
+    /// Chunks that turned out to hold no grass at all.
+    empty: HashSet<ChunkKey>,
+}
+
+/// Sets up an area's grass from its terrain tiles. `load_texture` reads one
+/// texture as an sRGB image. Returns a log line, or `None` when the area
+/// paints no billboard grass (or grass is turned off).
+pub fn setup(
+    commands: &mut Commands,
+    install: &tor_vfs::Install,
+    area_bytes: &[u8],
+    tiles: &[PlacedTile],
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    mut load_texture: impl FnMut(&str, &mut Assets<Image>) -> Option<Handle<Image>>,
+) -> Option<String> {
+    if density() <= 0.0 || tiles.is_empty() {
+        return None;
+    }
+    let mut kinds = Vec::new();
+    for detail in swtor_world::detail::area_billboards(install, area_bytes) {
+        let Some(path) = detail.diffuse.as_deref() else { continue };
+        let Some(texture) = load_texture(path, images) else { continue };
+        let size = images.get(&texture).map(|i| i.size()).unwrap_or(UVec2::new(256, 256));
+        let aspect = (size.x as f32 / detail.cells.0 as f32) / (size.y as f32 / detail.cells.1 as f32).max(1.0);
+        let material = materials.add(StandardMaterial {
+            base_color_texture: Some(texture),
+            alpha_mode: AlphaMode::Mask(0.4),
+            // Not double-sided: that would turn the back face's normal
+            // down and darken half of every blade. Both faces are drawn.
+            double_sided: false,
+            cull_mode: None,
+            perceptual_roughness: 0.95,
+            reflectance: 0.05,
+            ..default()
+        });
+        kinds.push(Kind { detail, material, aspect });
+    }
+    if kinds.is_empty() {
+        return None;
+    }
+    let mut centres = Vec::new();
+    for (ti, tile) in tiles.iter().enumerate() {
+        let Some(f) = &tile.tile.field else { continue };
+        if !f.detail.iter().any(|(id, _)| kinds.iter().any(|k| k.detail.id == *id)) {
+            continue;
+        }
+        let cells = (f.width.saturating_sub(1), f.depth.saturating_sub(1));
+        for cy in 0..cells.1.div_ceil(CHUNK_CELLS) {
+            for cx in 0..cells.0.div_ceil(CHUNK_CELLS) {
+                let mid = |c: usize, n: usize| (c * CHUNK_CELLS) as f32 + (CHUNK_CELLS.min(n - c * CHUNK_CELLS)) as f32 * 0.5;
+                let p = tile.place_point(mid(cx, cells.0), 0.0, mid(cy, cells.1));
+                centres.push(((ti, cx, cy), Vec2::new(p.x, p.z)));
+            }
+        }
+    }
+    let line = format!(
+        "grass: {} kind(s) over {} chunk(s), density x{}, reach {} m",
+        kinds.len(),
+        centres.len(),
+        density(),
+        reach()
+    );
+    commands.insert_resource(GrassField {
+        tiles: Arc::new(tiles.to_vec()),
+        kinds: Arc::new(kinds),
+        centres,
+        loaded: HashMap::new(),
+        pending: HashMap::new(),
+        empty: HashSet::new(),
+    });
+    Some(line)
+}
+
+/// Starts building the chunks the camera has come near, adds the ones that
+/// are built, and drops the ones it has left.
+pub fn stream(
+    mut commands: Commands,
+    field: Option<ResMut<GrassField>>,
+    camera: Query<&Transform, With<viewer::MainCamera>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let Some(mut field) = field else { return };
+    let Ok(cam) = camera.single() else { return };
+    let eye = Vec2::new(cam.translation.x, cam.translation.z);
+    // A chunk is 32 m across: count its half-diagonal into the reach.
+    let near = reach() + 23.0;
+    let far = near + 30.0;
+
+    // Finished builds.
+    let done: Vec<(ChunkKey, ChunkMeshes)> = field
+        .pending
+        .iter_mut()
+        .filter_map(|(key, task)| block_on(poll_once(task)).map(|built| (*key, built)))
+        .collect();
+    for (key, built) in done {
+        field.pending.remove(&key);
+        let mut entities = Vec::new();
+        for (kind, mesh) in built.0 {
+            let material = field.kinds[kind].material.clone();
+            entities.push(
+                commands
+                    .spawn((
+                        Mesh3d(meshes.add(mesh)),
+                        MeshMaterial3d(material),
+                        Transform::IDENTITY,
+                        bevy::light::NotShadowCaster,
+                    ))
+                    .id(),
+            );
+        }
+        if entities.is_empty() {
+            field.empty.insert(key);
+        } else {
+            field.loaded.insert(key, entities);
+        }
+    }
+
+    // Chunks left behind.
+    let far_sq = far * far;
+    let centres: HashMap<ChunkKey, Vec2> = field.centres.iter().copied().collect();
+    let gone: Vec<ChunkKey> = field
+        .loaded
+        .keys()
+        .filter(|k| centres.get(k).is_none_or(|c| c.distance_squared(eye) > far_sq))
+        .copied()
+        .collect();
+    for key in gone {
+        if let Some(entities) = field.loaded.remove(&key) {
+            for e in entities {
+                commands.entity(e).despawn();
+            }
+        }
+    }
+
+    // Chunks to start, nearest first.
+    if field.pending.len() >= IN_FLIGHT {
+        return;
+    }
+    let near_sq = near * near;
+    let mut wanted: Vec<(f32, ChunkKey)> = field
+        .centres
+        .iter()
+        .filter(|(k, _)| !field.loaded.contains_key(k) && !field.pending.contains_key(k) && !field.empty.contains(k))
+        .map(|(k, c)| (c.distance_squared(eye), *k))
+        .filter(|(d, _)| *d <= near_sq)
+        .collect();
+    wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let room = (IN_FLIGHT - field.pending.len()).min(STARTS_PER_FRAME);
+    let pool = AsyncComputeTaskPool::get();
+    for (_, key) in wanted.into_iter().take(room) {
+        let tiles = field.tiles.clone();
+        let kinds = field.kinds.clone();
+        let task = pool.spawn(async move { build_chunk(&tiles[key.0], &kinds, key.1, key.2) });
+        field.pending.insert(key, task);
+    }
+}
+
+/// Scatters and meshes every kind in one chunk of one tile.
+fn build_chunk(tile: &PlacedTile, kinds: &[Kind], cx: usize, cy: usize) -> ChunkMeshes {
+    let xs = cx * CHUNK_CELLS..(cx + 1) * CHUNK_CELLS;
+    let ys = cy * CHUNK_CELLS..(cy + 1) * CHUNK_CELLS;
+    let mut out = Vec::new();
+    for (k, kind) in kinds.iter().enumerate() {
+        let blades = scatter(tile, &kind.detail, xs.clone(), ys.clone(), density());
+        if blades.is_empty() {
+            continue;
+        }
+        out.push((k, blade_mesh(&blades, kind)));
+    }
+    ChunkMeshes(out)
+}
+
+/// Three crossed cards a blade, standing on its foot.
+fn blade_mesh(blades: &[Blade], kind: &Kind) -> Mesh {
+    const CARDS: usize = 3;
+    let n = blades.len() * CARDS * 4;
+    let mut positions = Vec::with_capacity(n);
+    let mut uvs = Vec::with_capacity(n);
+    let mut colours = Vec::with_capacity(n);
+    let mut indices = Vec::with_capacity(blades.len() * CARDS * 6);
+    let (cols, rows) = (kind.detail.cells.0.max(1), kind.detail.cells.1.max(1));
+    for b in blades {
+        let half = b.height * kind.aspect * 0.5;
+        let (col, row) = (b.cell % cols, (b.cell / cols) % rows);
+        let (mut u0, mut u1) = (col as f32 / cols as f32, (col + 1) as f32 / cols as f32);
+        if b.flip {
+            std::mem::swap(&mut u0, &mut u1);
+        }
+        let (v_top, v_bottom) = (row as f32 / rows as f32, (row + 1) as f32 / rows as f32);
+        let foot = Vec3::new(b.foot.x, b.foot.y, b.foot.z);
+        // The kind's brightness varies blades around white rather than
+        // darkening them all: its meaning in the game's shader is not
+        // known [verify].
+        let shade = 0.55 + 0.45 * b.shade;
+        for c in 0..CARDS {
+            let yaw = b.yaw + c as f32 * std::f32::consts::PI / CARDS as f32;
+            let side = Vec3::new(yaw.cos(), 0.0, yaw.sin()) * half;
+            let up = Vec3::Y * b.height;
+            let base = positions.len() as u32;
+            positions.extend([
+                (foot - side).to_array(),
+                (foot + side).to_array(),
+                (foot + side + up).to_array(),
+                (foot - side + up).to_array(),
+            ]);
+            uvs.extend([[u0, v_bottom], [u1, v_bottom], [u1, v_top], [u0, v_top]]);
+            // Darker at the root, as grass is.
+            let root = shade * 0.75;
+            colours.extend([[root, root, root, 1.0], [root, root, root, 1.0], [shade, shade, shade, 1.0], [shade, shade, shade, 1.0]]);
+            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    let count = positions.len();
+    let mut mesh = Mesh::new(
+        bevy::render::render_resource::PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::RENDER_WORLD,
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 1.0, 0.0]; count]);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colours);
+    mesh.insert_indices(bevy::mesh::Indices::U32(indices));
+    mesh
+}

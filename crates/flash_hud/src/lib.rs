@@ -665,6 +665,7 @@ pub const FORWARDED: &[&str] = &[
     "cmdWindowStatusCallback",
     "cmdSetCrewSkillsWindowEnabled",
     "cmdPlaySound",
+    "cmdSetMiniMapZoom",
 ];
 
 /// Mouse input for the HUD, in pixels from the HUD's top left corner.

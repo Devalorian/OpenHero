@@ -66,5 +66,6 @@ pub mod stb;
 pub mod stg;
 pub mod swf;
 pub mod tex;
+pub mod wtr;
 pub mod ui_xml;
 pub mod wwise;

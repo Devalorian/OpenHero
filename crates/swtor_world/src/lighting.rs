@@ -462,6 +462,22 @@ pub struct Lamp {
 pub const DEFAULT_LAMP_RANGE: f32 = 12.0;
 
 impl Lamp {
+    /// Moves a lamp placed relative to a parent instance (a fixture on a
+    /// lamp post model, say) into the area: its stored position and turn are
+    /// in the parent's frame. Its range keeps its own scale.
+    pub fn follow_parent(
+        &mut self,
+        objects: &std::collections::HashMap<u64, &area::Instance>,
+        instance: &area::Instance,
+    ) {
+        if !instance.parent().is_some_and(|p| p != 0) {
+            return;
+        }
+        let (at, turn, _) = crate::spawners::world_placement(objects, instance);
+        self.position = at.to_array().map(|v| v * GR2_TO_METRES);
+        self.rotation = crate::spawners::turn_degrees(turn);
+    }
+
     /// The lamp one instance places, or `None` when the instance does not
     /// place a light at all.
     pub fn of(room: &str, asset: &str, instance: &area::Instance) -> Option<Lamp> {
@@ -552,11 +568,14 @@ pub fn lamps(files: &dyn Files, area_id: &str) -> Result<Vec<Lamp>, String> {
         let Ok(instances) = area::read_room(&bytes) else {
             continue;
         };
+        let objects: std::collections::HashMap<u64, &area::Instance> =
+            instances.iter().map(|i| (i.id, i)).collect();
         for instance in &instances {
             let Some(&asset) = assets.get(&instance.asset) else {
                 continue;
             };
-            if let Some(lamp) = Lamp::of(room, asset, instance) {
+            if let Some(mut lamp) = Lamp::of(room, asset, instance) {
+                lamp.follow_parent(&objects, instance);
                 out.push(lamp);
             }
         }
@@ -567,6 +586,13 @@ pub fn lamps(files: &dyn Files, area_id: &str) -> Result<Vec<Lamp>, String> {
 /// Extracts all placed lamps from an already-parsed area.
 pub fn lamps_from(parsed: &crate::areas::ParsedArea) -> Vec<Lamp> {
     let assets = parsed.area.asset_map();
+    let objects: std::collections::HashMap<u64, &area::Instance> = parsed
+        .rooms
+        .iter()
+        .filter_map(|(_, i)| i.as_ref().and_then(|r| r.as_ref().ok()))
+        .flatten()
+        .map(|i| (i.id, i))
+        .collect();
     let mut out = Vec::new();
     for (room, instances) in &parsed.rooms {
         let Some(Ok(instances)) = instances else {
@@ -576,7 +602,8 @@ pub fn lamps_from(parsed: &crate::areas::ParsedArea) -> Vec<Lamp> {
             let Some(&asset) = assets.get(&instance.asset) else {
                 continue;
             };
-            if let Some(lamp) = Lamp::of(room, asset, instance) {
+            if let Some(mut lamp) = Lamp::of(room, asset, instance) {
+                lamp.follow_parent(&objects, instance);
                 out.push(lamp);
             }
         }
@@ -598,21 +625,28 @@ pub fn art_texture(name: &str) -> String {
 /// The colours along a light ramp, from its darkest end to its brightest.
 ///
 /// A ramp is a 32 by 2 texture in the game's art, named `art/lights/...`
-/// with no extension. Both rows hold the same gradient on every ramp that
-/// was checked. The ship's interior ramp runs from a dark blue to a lighter
-/// one, and `fill_warm_space` from black to a warm grey.
+/// with no extension. On the interior ramps checked both rows hold the same
+/// gradient: the ship's runs from a dark blue to a lighter one, and
+/// `fill_warm_space` from black to a warm grey. An outdoor ramp's rows
+/// differ at the bright end: `tyt_exterior_lightramp` ends in a blue-grey
+/// (`8396a9`) on its first row and a warm cream (`fcfcf1`) on its second,
+/// read here as the shadowed and the sunlit row [verify against the game's
+/// shader]. This returns the last row, the sunlit one.
 pub fn ramp(files: &dyn Files, name: &str) -> Result<Vec<[f32; 3]>, String> {
     let path = art_texture(name);
     let bytes = files
         .read(&path)
         .ok_or_else(|| format!("{path}: not in the install"))??;
     let image = fmt_swtor::dds::read(&bytes)?;
+    let width = image.width as usize;
+    let last_row = (image.height as usize).saturating_sub(1);
     Ok(image
         .rgba
         .as_chunks::<4>()
         .0
         .iter()
-        .take(image.width as usize)
+        .skip(last_row * width)
+        .take(width)
         .map(|pixel| {
             [
                 f32::from(pixel[0]) / 255.0,

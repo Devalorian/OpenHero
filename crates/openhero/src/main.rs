@@ -111,8 +111,29 @@ use viewer_talk::*;
 
 #[cfg(feature = "flash_hud")]
 mod flash;
+mod grass;
+mod loading_screen;
+
+/// Keeps Windows from replacing the window with its greyed "Not
+/// Responding" ghost while an area builds. The build runs on the main
+/// thread for several seconds, and Windows ghosts a window that has not
+/// taken its messages for five; with ghosting off, the loading screen
+/// stays up until the area is ready. (`DisableProcessWindowsGhosting`,
+/// user32, process-wide.)
+#[cfg(windows)]
+fn keep_window_during_builds() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn DisableProcessWindowsGhosting();
+    }
+    // SAFETY: takes no arguments, returns nothing, and only changes how
+    // the window manager treats this process's windows.
+    unsafe { DisableProcessWindowsGhosting() };
+}
 
 fn main() {
+    #[cfg(windows)]
+    keep_window_during_builds();
     viewer::setup::apply_saved_game_dir();
     // The setup screen asks for the game's folder. It opens when asked for,
     // and on a run that needs the game's files but cannot find them.
@@ -220,6 +241,7 @@ fn main() {
     .add_plugins(viewer::hologram::HologramPlugin)
     .add_plugins(viewer::saber::SaberPlugin)
     .add_plugins(viewer::terrain_hms::HmsTerrainPlugin)
+    .add_plugins(viewer::terrain_splat::TerrainSplatPlugin)
     .add_plugins(viewer::vegetation::VegetationPlugin)
     .add_plugins(viewer::tune::TuningPlugin)
     .add_plugins(StagesPlugin)
@@ -262,6 +284,7 @@ fn main() {
     .add_systems(Startup, creator::ask_at_start)
     .init_resource::<Walk>()
     .init_resource::<QuestIndex>()
+    .init_resource::<StartupClock>()
     // Start-up builds only the camera and the HUD, then opens the area
     // picker or starts loading what the run asked for. The area's own
     // start-up work runs in `AreaStartup` once the loading screen is up.
@@ -269,12 +292,19 @@ fn main() {
     .add_systems(
         AreaStartup,
         (
+            perf_mark::<0>,
             load_animations,
+            perf_mark::<1>,
             load_area_play,
             arm,
+            perf_mark::<2>,
             prepare_missions,
+            perf_mark::<3>,
             setup,
+            perf_mark::<4>,
             show_model,
+            perf_mark::<5>,
+            start_spawner_walk,
         )
             .chain(),
     )
@@ -295,6 +325,10 @@ fn main() {
             .in_set(Stage::Loading)
             .after(tick_loading_screen),
     )
+    .add_systems(Update, (loading_screen::dress, loading_screen::animate).in_set(Stage::Loading).before(run_area_startup))
+    .add_systems(Update, (finish_catalog_build, finish_clips_build).in_set(Stage::Loading).before(run_area_startup))
+    .add_systems(Update, (start_pending_sounds, finish_sounds_build))
+    .add_systems(Update, (finish_spawner_walk, finish_look_prefetch).in_set(Stage::Loading).before(show_area))
     .add_systems(
         Update,
         (
@@ -322,7 +356,7 @@ fn main() {
     )
     .add_systems(
         Update,
-        (sync, stream_prop_chunks, occlude, update_terrain_lod, stream_area_npcs)
+        (sync, stream_prop_chunks, occlude, update_terrain_lod, grass::stream, animate_water, stream_area_npcs)
             .chain()
             .in_set(Stage::World),
     )
@@ -1059,6 +1093,10 @@ fn new_game(scripted: bool) -> Game {
         defeat: None,
         return_to,
         orbit: false,
+        mouse_steer: false,
+        mouse_run: false,
+        zoom_target: Rig::default().distance,
+        body_yaw: 0.0,
         npcs: vec![],
         foe_names: std::collections::HashMap::new(),
         foe_records: std::collections::HashMap::new(),
@@ -1405,6 +1443,311 @@ fn open_or_shared_install(
     Some(install)
 }
 
+/// Logs how long each step of an area's start-up took (marks 0..5 between
+/// `load_animations`, `load_area_play` + `arm`, `prepare_missions`, `setup`
+/// and `show_model`).
+fn perf_mark<const N: usize>(mut last: Local<Option<std::time::Instant>>, mut since: bevy::ecs::system::ResMut<StartupClock>) {
+    let _ = &mut last;
+    let now = std::time::Instant::now();
+    if N > 0 && let Some(t) = since.0 {
+        let step = ["", "load_animations", "load_area_play + arm", "prepare_missions", "setup", "show_model"][N];
+        info!("perf: start-up step {step} took {:.0} ms", (now - t).as_secs_f64() * 1000.0);
+    }
+    since.0 = Some(now);
+}
+
+/// When the last start-up step ended (`perf_mark`).
+#[derive(Resource, Default)]
+struct StartupClock(Option<std::time::Instant>);
+
+/// The record catalog being built on a worker (`start_catalog_build`). While
+/// it is present, an area's start-up waits for it with the loading screen
+/// drawing, instead of building it again on the main thread.
+#[derive(Resource)]
+struct CatalogBuild(bevy::tasks::Task<std::sync::Arc<swtor_world::catalog::PrototypeCatalog>>);
+
+fn start_catalog_build(commands: &mut Commands, install: std::sync::Arc<tor_vfs::Install>) {
+    let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+        let started = std::time::Instant::now();
+        let catalog = std::sync::Arc::new(swtor_world::catalog::PrototypeCatalog::with_abilities(&install));
+        info!(
+            "perf: PrototypeCatalog::with_abilities took {:.1} ms (on a worker)",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        catalog
+    });
+    commands.insert_resource(CatalogBuild(task));
+}
+
+/// The run's clips being read on a worker (`viewer_bodies::prepare_clips`).
+#[derive(Resource)]
+struct ClipsBuild(
+    bevy::tasks::Task<Option<(Result<viewer_bodies::PreparedClips, String>, Vec<String>)>>,
+);
+
+/// Hands the clips to `load_animations` once their worker is done.
+fn finish_clips_build(mut commands: Commands, build: Option<ResMut<ClipsBuild>>) {
+    let Some(mut build) = build else { return };
+    if let Some(answer) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        commands.insert_resource(viewer_bodies::PreparedAnimations(answer));
+        commands.remove_resource::<ClipsBuild>();
+    }
+}
+
+/// Ability sounds read on a worker: the banks, each ability's sound sets,
+/// and every sound file's Ogg bytes (or `None` where it could not be read).
+struct SoundsRead {
+    banks: swtor_world::sfx::SoundBanks,
+    abilities: Vec<(
+        play::AbilityId,
+        Vec<Vec<swtor_world::sfx::SoundRef>>,
+        Vec<Vec<swtor_world::sfx::SoundRef>>,
+    )>,
+    files: Vec<(swtor_world::sfx::SoundRef, Option<Vec<u8>>)>,
+    started: std::time::Instant,
+}
+
+#[derive(Resource)]
+struct SoundsBuild(bevy::tasks::Task<Result<SoundsRead, String>>);
+
+/// The abilities whose sounds are read once the area is up.
+#[derive(Resource)]
+struct PendingSounds {
+    install: std::sync::Arc<tor_vfs::Install>,
+    catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
+    wanted: Vec<(play::AbilityId, String)>,
+}
+
+/// Starts the sound worker when no area is loading.
+fn start_pending_sounds(
+    mut commands: Commands,
+    pending: Option<Res<PendingSounds>>,
+    loading: (Option<Res<AreaLoad>>, Option<Res<PendingAreaBuild>>, Option<Res<RevealArea>>),
+) {
+    let Some(pending) = pending else { return };
+    if loading.0.is_some() || loading.1.is_some() || loading.2.is_some() {
+        return;
+    }
+    start_sounds_build(&mut commands, pending.install.clone(), pending.catalog.clone(), pending.wanted.clone());
+    commands.remove_resource::<PendingSounds>();
+}
+
+fn start_sounds_build(
+    commands: &mut Commands,
+    install: std::sync::Arc<tor_vfs::Install>,
+    catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
+    wanted: Vec<(play::AbilityId, String)>,
+) {
+    let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+        let started = std::time::Instant::now();
+        let banks = swtor_world::sfx::SoundBanks::load(&install.root)?;
+        let source = swtor_world::catalog::InstallSource { catalog: &catalog, install: &install };
+        let mut abilities = Vec::new();
+        let mut seen_ability = std::collections::HashSet::new();
+        let mut seen_file = std::collections::HashSet::new();
+        let mut files = Vec::new();
+        for (id, name) in wanted {
+            if !seen_ability.insert(id) {
+                continue;
+            }
+            let (used, hit) = ability_sounds(&install, &catalog, &source, &name, &banks);
+            for s in used.iter().chain(hit.iter()).flatten() {
+                if seen_file.insert(*s) {
+                    files.push((*s, banks.ogg(&install, *s).ok()));
+                }
+            }
+            abilities.push((id, used, hit));
+        }
+        Ok(SoundsRead { banks, abilities, files, started })
+    });
+    commands.insert_resource(SoundsBuild(task));
+}
+
+/// Turns the worker's sound files into audio sources and gives each ability
+/// its sounds, once the worker is done.
+fn finish_sounds_build(
+    mut commands: Commands,
+    build: Option<ResMut<SoundsBuild>>,
+    mut sounds: ResMut<viewer_music::sfx::AbilitySounds>,
+    mut audio: ResMut<Assets<AudioSource>>,
+    mut game: ResMut<Game>,
+) {
+    let Some(mut build) = build else { return };
+    let Some(answer) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) else { return };
+    commands.remove_resource::<SoundsBuild>();
+    let read = match answer {
+        Ok(read) => read,
+        Err(error) => return game.log.push(format!("sounds: {error}")),
+    };
+    for (s, ogg) in read.files {
+        if sounds.files.contains_key(&s) {
+            continue;
+        }
+        let handle = match ogg {
+            Some(ogg) => Some(audio.add(AudioSource { bytes: ogg.into() })),
+            None => {
+                sounds.failed += 1;
+                None
+            }
+        };
+        sounds.files.insert(s, handle);
+    }
+    for (id, used, hit) in read.abilities {
+        if sounds.by_ability.contains_key(&id) {
+            continue;
+        }
+        let to_handles = |sets: Vec<Vec<swtor_world::sfx::SoundRef>>| {
+            sets.into_iter()
+                .map(|set| set.into_iter().filter_map(|s| sounds.files.get(&s).cloned().flatten()).collect::<Vec<_>>())
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let entry = (to_handles(used), to_handles(hit));
+        sounds.by_ability.insert(id, entry);
+    }
+    let voiced = sounds.by_ability.values().filter(|(u, h)| !u.is_empty() || !h.is_empty()).count();
+    let line = format!(
+        "sounds: {voiced} abilities have sounds, {} sound files read in {:.1} s on a worker{}",
+        sounds.files.values().filter(|h| h.is_some()).count(),
+        read.started.elapsed().as_secs_f32(),
+        if sounds.failed > 0 { format!(", {} could not be read", sounds.failed) } else { String::new() }
+    );
+    println!("{line}");
+    game.log.push(line);
+    commands.insert_resource(viewer_music::sfx::SfxBanks(std::sync::Arc::new(read.banks)));
+}
+
+/// Each of an area's spawners' conversation (as `area_spawners_from` lists
+/// them), looked up on a worker during the loading screen: the walk took
+/// seconds of `show_area`'s frame.
+#[derive(Resource)]
+struct SpawnerWalk {
+    area_id: String,
+    conversations: Vec<Option<String>>,
+}
+
+#[derive(Resource)]
+struct SpawnerWalkBuild(bevy::tasks::Task<SpawnerWalk>);
+
+fn start_spawner_walk(
+    mut commands: Commands,
+    parsed: Option<Res<ParsedAreaCache>>,
+    catalog: Option<Res<viewer::SharedCatalog>>,
+    install: Option<Res<viewer::SharedInstall>>,
+    area_play: Option<Res<AreaPlay>>,
+) {
+    let (Some(parsed), Some(catalog), Some(install)) = (parsed, catalog, install) else { return };
+    let (parsed, catalog, install) = (parsed.0.clone(), catalog.0.clone(), install.0.clone());
+    // The looks of the NPCs by the arrival point, and their materials,
+    // read on a worker too (`LookPrefetch`).
+    if let Some(arrival) = area_play
+        .as_deref()
+        .and_then(|play| play.area.arrival().and_then(|p| p.points.first()).map(|p| p.position))
+        .filter(|_| std::env::var("OPENHERO_LOOKS").map_or(true, |v| v != "0"))
+    {
+        start_look_prefetch(
+            &mut commands,
+            parsed.clone(),
+            catalog.clone(),
+            install.clone(),
+            Vec3::from(arrival) * viewer::model::GR2_TO_METRES,
+        );
+    }
+    let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+        let started = std::time::Instant::now();
+        let spawners = swtor_world::spawners::area_spawners_from(&parsed).1;
+        let conversations = spawners
+            .iter()
+            .map(|s| catalog.conversation_spec_for_spawner(&install, s).ok())
+            .collect();
+        info!(
+            "perf: spawner walk ({} spawners) took {:.0} ms on a worker",
+            spawners.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        SpawnerWalk { area_id: parsed.area_id.clone(), conversations }
+    });
+    commands.insert_resource(SpawnerWalkBuild(task));
+}
+
+/// NPC looks read and their materials decoded on a worker for the creature
+/// spawners within the NPC stream radius (and 10 m more) of the arrival
+/// point: a superset of the ones `show_area` dresses up front.
+#[derive(Resource)]
+struct LookPrefetch {
+    area_id: String,
+    looks: std::collections::HashMap<String, Result<viewer_bodies::AreaLook, String>>,
+    libraries: Vec<(swtor_world::materials::Library, usize)>,
+    jobs: usize,
+}
+
+#[derive(Resource)]
+struct LookPrefetchBuild(bevy::tasks::Task<LookPrefetch>);
+
+fn start_look_prefetch(
+    commands: &mut Commands,
+    parsed: std::sync::Arc<swtor_world::areas::ParsedArea>,
+    catalog: std::sync::Arc<swtor_world::catalog::PrototypeCatalog>,
+    install: std::sync::Arc<tor_vfs::Install>,
+    arrival: Vec3,
+) {
+    let radius = npc_stream_radius() + 10.0;
+    let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+        let started = std::time::Instant::now();
+        let spawners = swtor_world::spawners::area_spawners_from(&parsed).1;
+        let near: Vec<&viewer::model::Spawner> = spawners
+            .iter()
+            .filter(|s| s.kind == viewer::model::SpawnerKind::Creature)
+            .filter(|s| Vec3::from(s.position).distance_squared(arrival) <= radius * radius)
+            .collect();
+        let mut looks = std::collections::HashMap::new();
+        for spawner in near {
+            looks
+                .entry(spawner.name.clone())
+                .or_insert_with(|| viewer_bodies::read_area_look(&install, &catalog, spawner));
+        }
+        let jobs: Vec<_> = looks
+            .values()
+            .filter_map(|l| l.as_ref().ok())
+            .flat_map(|look| look.material_jobs())
+            .collect();
+        let libraries = viewer_bodies::decode_look_materials(&install, &jobs);
+        info!(
+            "perf: {} NPC looks and {} materials read in {:.0} ms on a worker",
+            looks.len(),
+            jobs.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        LookPrefetch { area_id: parsed.area_id.clone(), looks, libraries, jobs: jobs.len() }
+    });
+    commands.insert_resource(LookPrefetchBuild(task));
+}
+
+fn finish_look_prefetch(mut commands: Commands, build: Option<ResMut<LookPrefetchBuild>>) {
+    let Some(mut build) = build else { return };
+    if let Some(done) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        commands.insert_resource(done);
+        commands.remove_resource::<LookPrefetchBuild>();
+    }
+}
+
+fn finish_spawner_walk(mut commands: Commands, build: Option<ResMut<SpawnerWalkBuild>>) {
+    let Some(mut build) = build else { return };
+    if let Some(walk) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        commands.insert_resource(walk);
+        commands.remove_resource::<SpawnerWalkBuild>();
+    }
+}
+
+/// Hands the catalog to the run once its worker is done.
+fn finish_catalog_build(mut commands: Commands, build: Option<ResMut<CatalogBuild>>) {
+    let Some(mut build) = build else { return };
+    if let Some(catalog) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) {
+        commands.insert_resource(viewer::SharedCatalog(catalog));
+        commands.remove_resource::<CatalogBuild>();
+    }
+}
+
 fn build_or_shared_catalog(
     commands: &mut Commands,
     shared: Option<&viewer::SharedCatalog>,
@@ -1434,7 +1777,6 @@ fn arm(
     shared_install: Option<Res<viewer::SharedInstall>>,
     shared_catalog: Option<Res<viewer::SharedCatalog>>,
     mut game: ResMut<Game>,
-    mut audio: ResMut<Assets<AudioSource>>,
 ) {
     let started = std::time::Instant::now();
     let Some(install) = open_or_shared_install(&mut commands, shared_install.as_deref()) else {
@@ -1577,10 +1919,6 @@ fn arm(
         actions: action_table,
         catalog,
     };
-    let source = swtor_world::catalog::InstallSource {
-        catalog: &armory.catalog,
-        install: &install,
-    };
     // The player's own kit, read now: the fight it is armed for starts before
     // any options screen is opened.
     let armed = armory.player_kit(&install, class, &discipline);
@@ -1589,38 +1927,24 @@ fn arm(
     // of every class's kit cost 5 s of the launch, and only the kit in hand
     // and the foes can play one, so a loadout switch reads its sounds when it
     // arms them (`swap_loadout`).
-    let sound_started = std::time::Instant::now();
-    match swtor_world::sfx::SoundBanks::load(&install.root) {
-        Ok(banks) => {
-            let mut sounds = viewer_music::sfx::AbilitySounds::default();
-            if let Some(kit) = &armed {
-                load_kit_sounds(&install, &source, &banks, &mut audio, &mut sounds, kit);
-            }
-            for (fight, _) in armory.foes.values() {
-                load_kit_sounds(&install, &source, &banks, &mut audio, &mut sounds, &fight.kit);
-            }
-            let voiced = sounds
-                .by_ability
-                .values()
-                .filter(|(u, h)| !u.is_empty() || !h.is_empty())
-                .count();
-            let line = format!(
-                "sounds: {voiced} abilities have sounds, {} sound files read in {:.1} s{}",
-                sounds.files.values().filter(|h| h.is_some()).count(),
-                sound_started.elapsed().as_secs_f32(),
-                if sounds.failed > 0 {
-                    format!(", {} could not be read", sounds.failed)
-                } else {
-                    String::new()
-                }
-            );
-            println!("{line}");
-            game.log.push(line);
-            commands.insert_resource(sounds);
-            commands.insert_resource(viewer_music::sfx::SfxBanks(std::sync::Arc::new(banks)));
-        }
-        Err(error) => game.log.push(format!("sounds: {error}")),
+    // The sound files are read and converted on a worker (`SoundsBuild`):
+    // seconds of work the area does not wait for. They join the player's
+    // abilities when ready.
+    let mut wanted: Vec<(play::AbilityId, String)> = Vec::new();
+    if let Some(kit) = &armed {
+        wanted.extend(kit.abilities.iter().map(|(def, name)| (def.id, name.clone())));
     }
+    for (fight, _) in armory.foes.values() {
+        wanted.extend(fight.kit.abilities.iter().map(|(def, name)| (def.id, name.clone())));
+    }
+    // Started once the area is up (`start_pending_sounds`): run beside the
+    // area's build, the reading competed with it for the disk and the cores
+    // and slowed it by seconds.
+    commands.insert_resource(PendingSounds {
+        install: install.clone(),
+        catalog: armory.catalog.clone(),
+        wanted,
+    });
     marks.mark("sounds");
     arm_player(&mut game, &armory, &install, loadout, &discipline);
     arm_foes(&mut game, &armory);
@@ -3264,6 +3588,23 @@ struct PropBlueprint {
     occluder: Option<Occluder>,
     material_name: Option<String>,
     no_shadow_caster: bool,
+    /// For one level of a model that stores several (`lod_range`).
+    lod_range: Option<bevy::camera::visibility::VisibilityRange>,
+}
+
+/// The camera distances (metres) between which one level of detail of a
+/// model is drawn: the finest level up to 30 m, the next to 80 m, the
+/// coarsest beyond. SWTOR's own switch distances are not known; these are
+/// chosen by eye [verify]. Abrupt, because a crossfade draws both levels.
+fn lod_range(level: u32, coarsest: u32) -> bevy::camera::visibility::VisibilityRange {
+    const SWITCH: [f32; 3] = [0.0, 30.0, 80.0];
+    let start = SWITCH.get(level as usize).copied().unwrap_or(80.0);
+    let end = if level >= coarsest {
+        f32::MAX
+    } else {
+        SWITCH.get(level as usize + 1).copied().unwrap_or(f32::MAX)
+    };
+    bevy::camera::visibility::VisibilityRange::abrupt(start, end)
 }
 
 /// One spatial XZ tier of static area props streamed around the camera.
@@ -3373,6 +3714,116 @@ struct PendingAreaNpcs {
 /// Builds a tiled ground material for outdoor `.hms` terrain tiles, preferring
 /// the area's first non-blank `.emt` environment blend texture when present
 /// and falling back to an earthy matte surface.
+/// One of an area's water surfaces (`swtor_world::water`), with the
+/// material its ripples scroll on.
+#[derive(Component)]
+struct WaterSurface(Handle<StandardMaterial>);
+
+/// Scrolls each water surface's normal map slowly, so it ripples.
+fn animate_water(
+    time: Res<Time>,
+    water: Query<&WaterSurface>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let t = time.elapsed_secs();
+    for surface in &water {
+        if let Some(mut m) = materials.get_mut(&surface.0) {
+            m.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(t * 0.011, t * 0.007));
+        }
+    }
+}
+
+/// Spawns an area's water bodies as flat, translucent, glossy surfaces in
+/// each body's own deep colour, rippled by the normal map the body names
+/// (`rt\water\water_bump_map_n.dds`), scrolled by [`animate_water`]. The
+/// game's water shader (shallow colour, its own scroll and wave numbers,
+/// the per-body byte map) is not reproduced. Returns a log line when the
+/// area has water.
+fn spawn_area_water(
+    commands: &mut Commands,
+    install: &tor_vfs::Install,
+    parsed: Option<&swtor_world::areas::ParsedArea>,
+    area_id: &str,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> Option<String> {
+    let started = std::time::Instant::now();
+    let read;
+    let parsed = match parsed {
+        Some(p) => p,
+        None => {
+            read = swtor_world::areas::ParsedArea::read(install, area_id).ok()?;
+            &read
+        }
+    };
+    let (bodies, problems) = swtor_world::water::area_water(parsed);
+    if bodies.is_empty() && problems.is_empty() {
+        return None;
+    }
+    // The bodies' ripple map, packed as the game packs normal maps.
+    let mut normal_maps: std::collections::HashMap<String, Option<Handle<Image>>> = Default::default();
+    let mut tris = 0usize;
+    for body in &bodies {
+        let points = body.world_points();
+        let indices = body.upward_indices();
+        if points.is_empty() || indices.is_empty() {
+            continue;
+        }
+        tris += indices.len() / 3;
+        // World-space UVs, so a later wave texture tiles evenly across
+        // bodies (one repeat per 10 m [verify] against the game).
+        let uvs: Vec<[f32; 2]> = points.iter().map(|p| [p.x / 8.0, p.z / 8.0]).collect();
+        let n = points.len();
+        let mut mesh = Mesh::new(
+            bevy::render::render_resource::PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::default(),
+        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, points.iter().map(|p| p.to_array()).collect::<Vec<_>>());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32, 1.0, 0.0]; n]);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, vec![[1.0f32, 0.0, 0.0, 1.0]; n]);
+        mesh.insert_indices(bevy::mesh::Indices::U32(indices));
+        let normal_map = body.normal_map.as_ref().and_then(|path| {
+            normal_maps
+                .entry(path.clone())
+                .or_insert_with(|| load_terrain_image(install, path, false, true, images))
+                .clone()
+        });
+        let (min, max) = points.iter().fold(
+            (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+            |(lo, hi), p| (lo.min(Vec3::from(p.to_array())), hi.max(Vec3::from(p.to_array()))),
+        );
+        let [r, g, b, _] = body.deep;
+        let material = StandardMaterial {
+            base_color: Color::srgba(r, g, b, 0.8),
+            perceptual_roughness: 0.06,
+            reflectance: 0.6,
+            metallic: 0.0,
+            alpha_mode: AlphaMode::Blend,
+            double_sided: true,
+            cull_mode: None,
+            normal_map_texture: normal_map,
+            ..default()
+        };
+        let material = materials.add(material);
+        commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(material.clone()),
+            Transform::IDENTITY,
+            bevy::camera::primitives::Aabb::from_min_max(min - Vec3::Y * 0.1, max + Vec3::Y * 0.1),
+            bevy::light::NotShadowCaster,
+            WaterSurface(material),
+        ));
+    }
+    Some(format!(
+        "water: {} bod(ies) placed ({tris} triangles, {} problem(s)) in {:.1} ms",
+        bodies.len(),
+        problems.len(),
+        started.elapsed().as_secs_f64() * 1000.0
+    ))
+}
+
 fn load_terrain_image(
     install: &tor_vfs::Install,
     path: &str,
@@ -3390,6 +3841,9 @@ fn load_terrain_image(
     } else {
         bevy::render::render_resource::TextureFormat::Rgba8Unorm
     };
+    // Mipped (`viewer::mips`); grass and other cut-outs keep coverage.
+    let keep = srgb && viewer::mips::is_cutout(&decoded.rgba);
+    let (data, levels) = viewer::mips::chain(decoded.width, decoded.height, &decoded.rgba, keep);
     let mut img = Image::new(
         bevy::render::render_resource::Extent3d {
             width: decoded.width,
@@ -3397,10 +3851,11 @@ fn load_terrain_image(
             depth_or_array_layers: 1,
         },
         bevy::render::render_resource::TextureDimension::D2,
-        decoded.rgba,
+        data,
         format,
         bevy::asset::RenderAssetUsages::default(),
     );
+    img.texture_descriptor.mip_level_count = levels;
     img.sampler = bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
         address_mode_u: bevy::image::ImageAddressMode::Repeat,
         address_mode_v: bevy::image::ImageAddressMode::Repeat,
@@ -3505,6 +3960,117 @@ fn build_terrain_material(
             accent_texture,
         },
     )
+}
+
+/// An area's terrain layers on the GPU: every palette material's diffuse in
+/// one array, and where each palette id sits in it with its tiling.
+struct TerrainLayers {
+    array: Handle<Image>,
+    /// Palette id -> (array layer, repeats per metre).
+    slot: std::collections::HashMap<u8, (i32, f32)>,
+}
+
+/// The side every terrain layer texture is drawn at.
+const TERRAIN_LAYER_SIDE: u32 = 512;
+
+/// Reads an area's terrain palette (`area.dat` section 4) and decodes each
+/// material's diffuse into one mipmapped texture array. `None` when the
+/// area has no palette or none of its textures decode.
+fn build_terrain_layers(
+    install: &tor_vfs::Install,
+    area_id: &str,
+    images: &mut Assets<Image>,
+) -> Option<TerrainLayers> {
+    let palette = swtor_world::terrain::area_terrain_materials(install, area_id);
+    let side = TERRAIN_LAYER_SIDE;
+    let mut layers: Vec<Vec<u8>> = Vec::new();
+    let mut by_path: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
+    let mut slot = std::collections::HashMap::new();
+    for m in &palette {
+        let Some(path) = &m.diffuse else { continue };
+        let index = if let Some(&i) = by_path.get(path) {
+            i
+        } else {
+            let Some(Ok(bytes)) = install.read(path) else { continue };
+            let Ok(d) = fmt_swtor::dds::read_capped(&bytes, side) else { continue };
+            // Every layer the same size: resample to `side` (nearest).
+            let mut rgba = vec![0u8; (side * side * 4) as usize];
+            for y in 0..side {
+                for x in 0..side {
+                    let sx = (x * d.width / side).min(d.width - 1);
+                    let sy = (y * d.height / side).min(d.height - 1);
+                    let s = ((sy * d.width + sx) * 4) as usize;
+                    let o = ((y * side + x) * 4) as usize;
+                    rgba[o..o + 4].copy_from_slice(&d.rgba[s..s + 4]);
+                }
+            }
+            layers.push(rgba);
+            let i = (layers.len() - 1) as i32;
+            by_path.insert(path.clone(), i);
+            i
+        };
+        // `UvScaling` repeats per game unit of ground, and a game unit is
+        // 10 m ([verify] against the game's ground).
+        let scale = m.uv_scale[0].max(0.01) / viewer::model::GR2_TO_METRES;
+        if let Ok(id) = u8::try_from(m.id) {
+            slot.insert(id, (index, scale));
+        }
+    }
+    if layers.is_empty() {
+        return None;
+    }
+    info!(
+        "terrain: {} palette entries, {} layer textures",
+        palette.len(),
+        layers.len()
+    );
+    let array = images.add(viewer::terrain_splat::layer_array(side, &layers, true));
+    Some(TerrainLayers { array, slot })
+}
+
+/// A tile's own terrain material: its layer slots mapped into the area's
+/// array, and its weights as a texture. `None` when the tile has no field.
+fn terrain_splat_material(
+    tile: &swtor_world::terrain::PlacedTile,
+    layers: &TerrainLayers,
+    images: &mut Assets<Image>,
+    base: &StandardMaterial,
+) -> Option<viewer::terrain_splat::TerrainSplatMaterial> {
+    use viewer::terrain_splat::{MAX_SLOTS, TerrainSplatExt, TerrainSplatUniform};
+    let f = tile.tile.field.as_ref()?;
+    let slots = f.layers.len().min(MAX_SLOTS);
+    let mut uniform = TerrainSplatUniform {
+        layer: [IVec4::splat(-1); 4],
+        scale: [Vec4::ONE; 4],
+        weights_size: Vec4::new(
+            f.weight_width() as f32,
+            f.weight_depth() as f32,
+            slots as f32,
+            0.0,
+        ),
+    };
+    for k in 0..slots {
+        // Unused slots (255) and ids the palette lacks (id 0 on Tython)
+        // draw nothing; the other layers' weights are renormalised.
+        if let Some(&(index, scale)) = layers.slot.get(&f.layers[k]) {
+            uniform.layer[k / 4][k % 4] = index;
+            uniform.scale[k / 4][k % 4] = scale;
+        }
+    }
+    let weights = images.add(viewer::terrain_splat::weight_array(
+        f.weight_width() as u32,
+        f.weight_depth() as u32,
+        f.layers.len(),
+        &f.weights,
+    ));
+    Some(viewer::terrain_splat::TerrainSplatMaterial {
+        base: base.clone(),
+        extension: TerrainSplatExt {
+            uniform,
+            layers: layers.array.clone(),
+            weights,
+        },
+    })
 }
 
 /// The material a placed prop names, read and decoded the first time the
@@ -3902,8 +4468,14 @@ struct PendingAreaBuild {
     wait_frames: u8,
 }
 
-fn area_build_ready(pending: Option<Res<PendingAreaBuild>>) -> bool {
-    pending.is_some_and(|p| p.wait_frames == 0)
+fn area_build_ready(
+    pending: Option<Res<PendingAreaBuild>>,
+    walk: Option<Res<SpawnerWalkBuild>>,
+    looks: Option<Res<LookPrefetchBuild>>,
+) -> bool {
+    // The workers (spawner walk, NPC looks) are done first; the loading
+    // screen draws meanwhile.
+    pending.is_some_and(|p| p.wait_frames == 0) && walk.is_none() && looks.is_none()
 }
 
 fn tick_loading_screen(pending: Option<ResMut<PendingAreaBuild>>) {
@@ -3947,6 +4519,39 @@ fn choose_start(
     drawn: Res<viewer::drawn::DrawnFrames>,
 ) {
     match start_choice() {
+        // `OPENHERO_TAXI=<part of a name>`: arrive at that taxi point of the
+        // area instead of its arrival point (`Jeditemple` on Tython).
+        Some(AreaChoice::Area { id, spawn: None })
+            if std::env::var("OPENHERO_TAXI").is_ok_and(|t| !t.trim().is_empty()) =>
+        {
+            let want = std::env::var("OPENHERO_TAXI").unwrap_or_default().trim().to_ascii_lowercase();
+            let spawn = open_or_shared_install(&mut commands, shared_install.as_deref()).and_then(|install| {
+                // The exact name first: "Jeditemple" is also part of
+                // "Gnarlsoutpost To Jeditemple".
+                let taxis = swtor_world::areas::taxi_points(&install, &id);
+                let squash = |s: &str| s.to_ascii_lowercase().replace([' ', '_'], "");
+                let want = squash(&want);
+                let pick = taxis
+                    .iter()
+                    .position(|t| squash(&t.name) == want)
+                    .or_else(|| taxis.iter().position(|t| squash(&t.name).starts_with(&want)))
+                    .or_else(|| taxis.iter().position(|t| squash(&t.name).contains(&want)));
+                pick.map(|i| taxis[i].clone())
+            });
+            if spawn.is_none() {
+                game.log.push(format!("no taxi point named like {want:?} in area {id}"));
+            }
+            // `OPENHERO_SPAWN_TURN=<degrees>`: turn the arrival about the
+            // vertical, to face somewhere other than the pad's own way.
+            let mut spawn = spawn;
+            if let (Some(taxi), Some(turn)) = (
+                spawn.as_mut(),
+                std::env::var("OPENHERO_SPAWN_TURN").ok().and_then(|t| t.trim().parse::<f32>().ok()),
+            ) {
+                taxi.rotation[1] += turn;
+            }
+            begin_load(&mut commands, &drawn, AreaChoice::Area { id, spawn }, None);
+        }
         Some(choice) => begin_load(&mut commands, &drawn, choice, None),
         None => {
             open_picker(&mut commands, shared_install.as_deref(), &mut game);
@@ -4042,6 +4647,11 @@ struct LoadingTitle;
 /// The program does not answer the window while this runs, but the loading
 /// screen stays on it.
 fn run_area_startup(world: &mut bevy::ecs::world::World) {
+    // The catalog's worker is still going: the loading screen keeps
+    // drawing until it is done.
+    if world.contains_resource::<CatalogBuild>() || world.contains_resource::<ClipsBuild>() {
+        return;
+    }
     let drawn = world.resource::<viewer::drawn::DrawnFrames>().count();
     let Some(load) = world.get_resource::<AreaLoad>() else {
         return;
@@ -4175,6 +4785,9 @@ fn show_area(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    mut splats: ResMut<Assets<viewer::terrain_splat::TerrainSplatMaterial>>,
+    spawner_walk: Option<Res<SpawnerWalk>>,
+    mut look_prefetch: Option<ResMut<LookPrefetch>>,
 ) {
     let show_started = std::time::Instant::now();
     let mut marks = Marks::new();
@@ -4304,22 +4917,37 @@ fn show_area(
                     walk.collision.add_terrain_tiles(&terrain_tiles);
                     let (terrain_mat, terrain_hms) =
                         build_terrain_material(&install, &id, &mut materials, &mut images);
+                    // The game's own painting: the area's palette, and each
+                    // tile's layers and weights (`terrain_splat`).
+                    let terrain_layers = build_terrain_layers(&install, &id, &mut images);
+                    let splat_base = materials
+                        .get(&terrain_mat)
+                        .cloned()
+                        .map(|mut m| {
+                            m.base_color = Color::WHITE;
+                            m.base_color_texture = None;
+                            m.normal_map_texture = None;
+                            m.uv_transform = bevy::math::Affine2::IDENTITY;
+                            m
+                        })
+                        .unwrap_or_default();
                     let n_tiles = terrain_tiles.len();
                     let t_workers = std::thread::available_parallelism()
                         .map(|p| p.get())
                         .unwrap_or(4)
                         .min(n_tiles.max(1));
-                    let built_tiles: Vec<(Box3, swtor_world::terrain::TerrainMesh, Option<swtor_world::terrain::TerrainMesh>)> =
+                    let built_tiles: Vec<(usize, Box3, swtor_world::terrain::TerrainMesh, Option<swtor_world::terrain::TerrainMesh>)> =
                         if t_workers <= 1 || n_tiles <= 4 {
                             terrain_tiles
                                 .iter()
-                                .filter_map(|t| {
+                                .enumerate()
+                                .filter_map(|(i, t)| {
                                     let (low, high) = t.bounds()?;
                                     let bounds = Box3::new(low.to_array(), high.to_array());
                                     let fine = t.to_mesh_lod(0);
                                     let coarse = (!t.tile.lod_triangles.is_empty())
                                         .then(|| t.to_mesh_lod(t.tile.lod_triangles.len()));
-                                    Some((bounds, fine, coarse))
+                                    Some((i, bounds, fine, coarse))
                                 })
                                 .collect()
                         } else {
@@ -4344,7 +4972,7 @@ fn show_area(
                                                     .then(|| {
                                                         t.to_mesh_lod(t.tile.lod_triangles.len())
                                                     });
-                                                out.push((bounds, fine, coarse));
+                                                out.push((i, bounds, fine, coarse));
                                             }
                                         }
                                         out
@@ -4358,7 +4986,8 @@ fn show_area(
                         };
                     let mut terrain_tris = 0usize;
                     let spawned_tiles = built_tiles.len();
-                    for (bounds, fine_tm, coarse_tm) in built_tiles {
+                    let mut painted = 0usize;
+                    for (ti, bounds, fine_tm, coarse_tm) in built_tiles {
                         terrain_tris += fine_tm.indices.len() / 3;
                         let fine = meshes.add(viewer::terrain::terrain_bevy_mesh(&fine_tm));
                         let coarse = coarse_tm
@@ -4367,10 +4996,20 @@ fn show_area(
                             Vec3::from(bounds.min),
                             Vec3::from(bounds.max),
                         );
-                        commands.spawn((
-                            Mesh3d(fine.clone()),
-                            MeshMaterial3d(terrain_mat.clone()),
-                            terrain_hms.clone(),
+                        let splat = terrain_layers.as_ref().and_then(|layers| {
+                            terrain_splat_material(&terrain_tiles[ti], layers, &mut images, &splat_base)
+                        });
+                        let mut entity = commands.spawn(Mesh3d(fine.clone()));
+                        match splat {
+                            Some(m) => {
+                                painted += 1;
+                                entity.insert(MeshMaterial3d(splats.add(m)));
+                            }
+                            None => {
+                                entity.insert((MeshMaterial3d(terrain_mat.clone()), terrain_hms.clone()));
+                            }
+                        }
+                        entity.insert((
                             Transform::IDENTITY,
                             aabb,
                             bevy::camera::visibility::NoAutoAabb,
@@ -4386,8 +5025,22 @@ fn show_area(
                             bevy::light::NotShadowCaster,
                         ));
                     }
+                    if let Some(parsed) = parsed_area.as_deref().filter(|p| p.0.area_id == id)
+                        && let Some(line) = grass::setup(
+                            &mut commands,
+                            &install,
+                            &parsed.0.area_bytes,
+                            &terrain_tiles,
+                            &mut materials,
+                            &mut images,
+                            |path, images| load_terrain_image(&install, path, true, false, images),
+                        )
+                    {
+                        println!("{line}");
+                        game.log.push(line);
+                    }
                     let line = format!(
-                        "terrain: {spawned_tiles} tile(s) placed ({terrain_tris} triangles, {} problem(s)) in {:.1} ms",
+                        "terrain: {spawned_tiles} tile(s) placed ({terrain_tris} triangles, {painted} painted with their own layers, {} problem(s)) in {:.1} ms",
                         terrain_problems.len(),
                         terrain_started.elapsed().as_secs_f64() * 1000.0
                     );
@@ -4395,10 +5048,36 @@ fn show_area(
                     game.log.push(line);
                 }
             }
+            {
+                let line = spawn_area_water(
+                    &mut commands,
+                    &install,
+                    parsed_area.as_deref().map(|p| &*p.0).filter(|p| p.area_id == id),
+                    &id,
+                    &mut meshes,
+                    &mut materials,
+                    &mut images,
+                );
+                if let Some(line) = line {
+                    println!("{line}");
+                    game.log.push(line);
+                }
+            }
             let coll_ms = coll_started.elapsed().as_secs_f64() * 1000.0;
             let mut arrival_at = None;
             if let Some(point) = area_play.area.arrival().and_then(|p| p.points.first()) {
-                let at = Vec3::from(point.position) * viewer::model::GR2_TO_METRES;
+                let placed = Vec3::from(point.position) * viewer::model::GR2_TO_METRES;
+                // An arrival point under the ground (some areas place theirs
+                // below the terrain) stands on the nearest floor above it.
+                let at = area_to_bevy(
+                    walk.collision
+                        .spawn_feet(&walk.body, bevy_to_area(placed)),
+                );
+                if at != placed {
+                    info!(
+                        "spawn: arrival point {placed:?} is under the ground; standing at {at:?}"
+                    );
+                }
                 let sim = viewer::from_bevy(at).map(|x| x.round() as i32);
                 if let Some(player) = game.world.units.iter_mut().find(|u| u.id == PLAYER) {
                     player.position = sim;
@@ -4479,14 +5158,15 @@ fn show_area(
                     }
                     slots.into_iter().map(|s| s.expect("submeshes")).collect()
                 };
-            let handles_by_model: Vec<Vec<(Handle<Mesh>, Option<bevy::camera::primitives::Aabb>)>> =
+            let handles_by_model: Vec<Vec<(Handle<Mesh>, Option<bevy::camera::primitives::Aabb>, Option<bevy::camera::visibility::VisibilityRange>)>> =
                 built_submeshes
                     .into_iter()
                     .map(|sub| {
                         sub.into_iter()
                             .map(|drawn| {
                                 let aabb = bevy::camera::primitives::MeshAabb::compute_aabb(&drawn.mesh);
-                                (meshes.add(drawn.mesh), aabb)
+                                let range = drawn.lod.map(|(level, coarsest)| lod_range(level, coarsest));
+                                (meshes.add(drawn.mesh), aabb, range)
                             })
                             .collect()
                     })
@@ -4546,7 +5226,7 @@ fn show_area(
                     };
                     let local_offset = raw_offset * sky_scale;
                     let visible = active_sky.as_deref() == Some(room_lower.as_str());
-                    let (mesh_handle, mesh_aabb) = &hs[part.index];
+                    let (mesh_handle, mesh_aabb, _) = &hs[part.index];
                     let mut sky_ent = commands.spawn((
                         Mesh3d(mesh_handle.clone()),
                         MeshMaterial3d(material),
@@ -4571,7 +5251,7 @@ fn show_area(
                     continue;
                 }
                 solids += usize::from(part.occluder.is_some());
-                let (mesh_handle, mesh_aabb) = &hs[part.index];
+                let (mesh_handle, mesh_aabb, lod_range) = &hs[part.index];
                 let transform = Transform::from_translation(Vec3::from(placement.position))
                     .with_rotation(viewer::model::placement_rotation(placement.rotation))
                     .with_scale(Vec3::from(placement.scale));
@@ -4590,6 +5270,9 @@ fn show_area(
                     if let Some(aabb) = *mesh_aabb {
                         ent.insert((aabb, bevy::camera::visibility::NoAutoAabb));
                     }
+                    if let Some(range) = lod_range {
+                        ent.insert(range.clone());
+                    }
                     continue;
                 }
                 let b = &part.bounds;
@@ -4607,6 +5290,7 @@ fn show_area(
                         occluder: part.occluder,
                         material_name: part.material.clone(),
                         no_shadow_caster,
+                        lod_range: lod_range.clone(),
                     };
                     if diag_sq < LARGE_PROP_DIAG * LARGE_PROP_DIAG {
                         let key = prop_chunk_key(&part.bounds, PROP_CHUNK_SIZE);
@@ -4638,6 +5322,9 @@ fn show_area(
                 ));
                 if let Some(aabb) = *mesh_aabb {
                     spawned.insert((aabb, bevy::camera::visibility::NoAutoAabb));
+                }
+                if let Some(range) = lod_range {
+                    spawned.insert(range.clone());
                 }
                 let tiny_clutter = mesh_aabb
                     .is_some_and(|aabb| aabb.half_extents.length() < 0.30);
@@ -4740,10 +5427,15 @@ fn show_area(
                     let mut creatures = 0;
                     let mut placeables = 0;
                     let mut npcs = vec![];
-                    for spawner in &spawners {
-                        let conversation = catalog
-                            .conversation_spec_for_spawner(&install, spawner)
-                            .ok();
+                    // The worker's walk, when it was of this area and list.
+                    let walked = spawner_walk
+                        .as_deref()
+                        .filter(|w| w.area_id == id && w.conversations.len() == spawners.len());
+                    for (at, spawner) in spawners.iter().enumerate() {
+                        let conversation = match walked {
+                            Some(w) => w.conversations[at].clone(),
+                            None => catalog.conversation_spec_for_spawner(&install, spawner).ok(),
+                        };
                         linked += usize::from(conversation.is_some());
                         if spawner.kind == viewer::model::SpawnerKind::Creature {
                             creatures += 1;
@@ -4903,13 +5595,23 @@ fn show_area(
                         .collect();
                     let use_streaming = stream_radius > 0.0
                         && arrival_at.is_some()
-                        && creature_spawners.len() > NPC_STREAM_THRESHOLD;
-                    let stream_r2 = stream_radius * stream_radius;
+                        && !creature_spawners.is_empty();
+                    // The NPCs by the arrival point are dressed here, behind
+                    // the loading screen, with their materials decoded in
+                    // parallel first. `OPENHERO_NPC_STREAM_ALL=1` leaves them
+                    // all to the streamer instead: the loading frame is
+                    // shorter, but the streamer decodes one NPC's materials
+                    // at a time on the main thread, and the first seconds of
+                    // play stall for it (2.3 s, 4.3 s, 1.3 s frames on
+                    // Tython), so it is off by default.
+                    let upfront = !std::env::var("OPENHERO_NPC_STREAM_ALL").is_ok_and(|v| v == "1")
+                        || creature_spawners.len() <= NPC_STREAM_THRESHOLD;
+                    let stream_r2 = if upfront { stream_radius * stream_radius } else { -1.0 };
                     let mut immediate_spawners: Vec<&viewer::model::Spawner> = Vec::new();
                     let mut deferred_spawners: Vec<viewer::model::Spawner> = Vec::new();
                     for spawner in creature_spawners {
                         let near = !use_streaming
-                            || arrival_at.is_none_or(|origin| {
+                            || upfront && arrival_at.is_none_or(|origin| {
                                 Vec3::from(spawner.position).distance_squared(origin) <= stream_r2
                             });
                         if near {
@@ -4920,8 +5622,30 @@ fn show_area(
                     }
                     let mut area_looks: std::collections::HashMap<String, viewer_bodies::AreaLook> =
                         std::collections::HashMap::new();
+                    // The worker's looks and decoded materials, when it read
+                    // this area: only the looks it did not read are read here.
+                    let mut ahead = look_prefetch
+                        .as_deref_mut()
+                        .filter(|p| p.area_id == id)
+                        .map(|p| (std::mem::take(&mut p.looks), std::mem::take(&mut p.libraries), p.jobs));
+                    let mut prefetched = 0;
+                    let mut read_here = Vec::new();
+                    if let Some((_, libraries, _)) = ahead.as_mut() {
+                        for (mut made, count) in libraries.drain(..) {
+                            look_library.absorb(&mut made);
+                            prefetched += count;
+                        }
+                    }
                     for spawner in &immediate_spawners {
-                        match viewer_bodies::read_area_look(&install, &catalog, spawner) {
+                        let early = ahead.as_mut().and_then(|(looks, _, _)| looks.remove(&spawner.name));
+                        let answer = match early {
+                            Some(answer) => answer,
+                            None => {
+                                read_here.push(spawner.name.clone());
+                                viewer_bodies::read_area_look(&install, &catalog, spawner)
+                            }
+                        };
+                        match answer {
                             Ok(look) => {
                                 area_looks.insert(spawner.name.clone(), look);
                             }
@@ -4929,10 +5653,11 @@ fn show_area(
                         }
                     }
                     let jobs: Vec<_> = area_looks
-                        .values()
-                        .flat_map(|look| look.material_jobs())
+                        .iter()
+                        .filter(|(name, _)| ahead.is_none() || read_here.contains(name))
+                        .flat_map(|(_, look)| look.material_jobs())
                         .collect();
-                    let prefetched =
+                    prefetched +=
                         viewer_bodies::prefetch_look_materials(&install, &jobs, &mut look_library);
                     marks.mark("look materials");
                     let line = format!(
@@ -5293,6 +6018,9 @@ fn stream_prop_tier(
             ));
             if let Some(aabb) = bp.aabb {
                 spawned.insert((aabb, bevy::camera::visibility::NoAutoAabb));
+            }
+            if let Some(range) = &bp.lod_range {
+                spawned.insert(range.clone());
             }
             let tiny_clutter = bp
                 .aabb
@@ -5944,6 +6672,16 @@ fn setup_base(
         MainCamera,
     ));
     let install = open_or_shared_install(&mut commands, shared_install.as_deref());
+    // The record catalog takes seconds to build and every area needs it:
+    // start it now, on a worker, while the picker or the loading screen is
+    // up (`CatalogBuild`).
+    if let Some(install) = &install {
+        start_catalog_build(&mut commands, install.clone());
+    }
+    // The run's clips and skeleton likewise (`viewer_bodies::prepare_clips`).
+    commands.insert_resource(ClipsBuild(
+        bevy::tasks::AsyncComputeTaskPool::get().spawn(async { viewer_bodies::prepare_clips() }),
+    ));
     let art = hud::uiart::load_with_install(install.as_deref(), &mut images);
     info!(
         "perf: setup_base (uiart) took {:.1} ms",
@@ -6610,11 +7348,28 @@ fn read_input(
     mut exit: MessageWriter<AppExit>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
-    motion: Res<AccumulatedMouseMotion>,
+    (motion, scroll): (
+        Res<AccumulatedMouseMotion>,
+        Res<bevy::input::mouse::AccumulatedMouseScroll>,
+    ),
     pads: Query<&Gamepad>,
     time: Res<Time>,
 ) {
     let g = &mut *game;
+    // The mouse wheel zooms the camera, as in SWTOR, unless the cursor is
+    // over the HUD (which scrolls its own lists and the minimap's zoom).
+    if scroll.delta.y != 0.0 && !g.hud_pointer && !g.menu.open && g.talk.is_none() {
+        let tuned = viewer::tune::Movement::current();
+        let notches = match scroll.unit {
+            bevy::input::mouse::MouseScrollUnit::Line => scroll.delta.y,
+            bevy::input::mouse::MouseScrollUnit::Pixel => scroll.delta.y / 100.0,
+        };
+        let step = (1.0 + tuned.camera_zoom_step.max(0.0)).powf(-notches);
+        g.zoom_target = (g.zoom_target * step).clamp(
+            tuned.camera_zoom_min.max(0.0),
+            tuned.camera_zoom_max.max(tuned.camera_zoom_min),
+        );
+    }
     if g.creating {
         // The creator reads its own keys ([`creator::update`]).
         return;
@@ -6759,7 +7514,20 @@ fn read_input(
             pad.get(GamepadButton::RightTrigger2).unwrap_or(0.0),
         );
     }
-    g.orbit = mouse.pressed(MouseButton::Right) && !g.hud_pointer;
+    // SWTOR's mouse in the classic camera: the right button turns the
+    // camera and the character with it (the turn keys strafe), the left
+    // button turns only the camera, and both together run forward. A press
+    // that began on the HUD stays the HUD's.
+    let held = |b: MouseButton| mouse.pressed(b) && !g.hud_pointer;
+    let (left, right) = (held(MouseButton::Left), held(MouseButton::Right));
+    g.mouse_steer = right;
+    if g.rig.mode == Mode::Classic {
+        g.orbit = left || right;
+        g.mouse_run = left && right;
+    } else {
+        g.orbit = right;
+        g.mouse_run = false;
+    }
     let frame = g.mapper.finish(time.delta_secs());
     act(g, &frame);
     // A slot clicked on the SWTOR HUD fires like its key. The HUD already
@@ -7280,15 +8048,30 @@ const CLICK_PICK_ANGLE: f32 = 0.045;
 /// in SWTOR: an enemy or another unit becomes the target, and an NPC or an
 /// interactable becomes the one Interact talks to. The action camera's
 /// left button attacks, so it picks nothing there.
+///
+/// The left button also turns the camera while it is held, so a click is a
+/// press and release with the mouse kept still: a drag turns the camera and
+/// picks nothing, as in SWTOR.
 fn click_target(
     mut game: ResMut<Game>,
     mouse: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    mut press: Local<Option<f32>>,
     walk: Res<Walk>,
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
 ) {
+    /// How far the mouse may travel during a click, in pixels.
+    const CLICK_SLOP: f32 = 6.0;
     let g = &mut *game;
-    if !mouse.just_pressed(MouseButton::Left)
+    if mouse.just_pressed(MouseButton::Left) && !g.hud_pointer {
+        *press = Some(0.0);
+    } else if let Some(travel) = press.as_mut() {
+        *travel += motion.delta.length();
+    }
+    let clicked = mouse.just_released(MouseButton::Left)
+        && press.take().is_some_and(|travel| travel <= CLICK_SLOP);
+    if !clicked
         || g.hud_pointer
         || g.rig.mode != Mode::Classic
         || g.menu.open
@@ -7648,16 +8431,30 @@ fn steer(g: &mut Game, f: &Frame, dt: f32) {
         return;
     }
     let tuned = viewer::tune::Movement::current();
+    // The camera eases to the distance the wheel asked for.
+    let k = if tuned.camera_zoom_rate > 0.0 {
+        1.0 - (-tuned.camera_zoom_rate * dt).exp()
+    } else {
+        1.0
+    };
+    g.rig.distance += (g.zoom_target - g.rig.distance) * k;
     let rates = Rates {
         turn: tuned.keyboard_turn_degrees.to_radians(),
         backpedal: tuned.backpedal_share,
-        follow: tuned.camera_follow_rate,
+        // While a mouse button turns the camera, the player holds it where
+        // they put it; it does not swing back behind the character.
+        follow: if g.orbit { 0.0 } else { tuned.camera_follow_rate },
     };
     g.steered = false;
     g.turn_rate = 0.0;
     let from_pad = f.last_device == Device::Gamepad && f.movement != (0.0, 0.0);
     if g.rig.mode == Mode::Classic && !from_pad {
-        let s = steer_keys(g.steer_keys, g.orbit, g.facing, g.rig.yaw, rates, dt);
+        let mut keys = g.steer_keys;
+        // Both mouse buttons run forward.
+        if g.mouse_run && keys.forward == 0.0 {
+            keys.forward = 1.0;
+        }
+        let s = steer_keys(keys, g.mouse_steer, g.facing, g.rig.yaw, rates, dt);
         g.facing = s.facing;
         g.rig.yaw = s.camera_yaw;
         g.movement = s.movement;
@@ -7679,6 +8476,43 @@ fn steer(g: &mut Game, f: &Frame, dt: f32) {
     } else {
         g.movement = camera_relative(f.movement.0, f.movement.1, g.rig.yaw);
     }
+}
+
+/// Turns the drawn body toward the way the player moves, as SWTOR's
+/// classic controls do: a strafe or a forward diagonal runs that way, and a
+/// backward diagonal backs away facing the opposite way. The steering
+/// facing (`g.facing`) is left alone, so the keys keep steering as before.
+/// The action camera, and `strafe_body_turn 0`, keep the body on the facing
+/// and play the synthesized side-steps instead.
+fn update_body_yaw(g: &mut Game, dt: f32) {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    let wrap = |a: f32| (a + PI).rem_euclid(TAU) - PI;
+    let tuned = viewer::tune::Movement::current();
+    let moving = g.movement != (0.0, 0.0);
+    let turns = g.rig.mode == Mode::Classic && tuned.strafe_body_turn > 0.5 && g.talk.is_none();
+    let target = if turns && moving {
+        let way = g.movement.0.atan2(g.movement.1);
+        if wrap(way - g.facing).abs() <= FRAC_PI_2 + 0.01 {
+            way
+        } else {
+            way + PI
+        }
+    } else {
+        g.facing
+    };
+    // Following the facing itself (standing, turning in place, running
+    // straight) tracks it exactly, so those stay as they were; only turning
+    // into and out of a strafe or a diagonal eases.
+    let on_facing = wrap(target - g.facing).abs() < 1e-3;
+    if !turns
+        || tuned.body_turn_rate <= 0.0
+        || (on_facing && wrap(target - g.body_yaw).abs() < 0.5)
+    {
+        g.body_yaw = target.rem_euclid(TAU);
+        return;
+    }
+    let k = 1.0 - (-tuned.body_turn_rate * dt).exp();
+    g.body_yaw = (g.body_yaw + wrap(target - g.body_yaw) * k).rem_euclid(TAU);
 }
 
 /// When the player is next free to use an ability on the GCD: the end of
@@ -7926,6 +8760,11 @@ fn step(
                     ..Default::default()
                 };
             } else {
+                // The jump's speed and gravity are tuning values, set so the
+                // time in the air matches the game's own jump clips.
+                let tuned = viewer::tune::Movement::current();
+                walk.body.jump = tuned.jump_speed.max(0.0);
+                walk.body.gravity = tuned.gravity.max(0.1);
                 if jumping {
                     walk.jump();
                 }
@@ -8231,6 +9070,7 @@ fn sync(
             g.facing = g.movement.0.atan2(g.movement.1);
         }
     }
+    update_body_yaw(g, time.delta_secs());
     let feet = walk.feet(&g.world).unwrap_or(Vec3::ZERO);
     // A conversation films itself from its cutscene director's camera shot
     // (or the older stage fallback when no director shot exists), and the
@@ -8283,7 +9123,7 @@ fn sync(
             } else {
                 // The character models face +Z in their rest pose, while the
                 // sim's facing and the camera measure forward as -Z.
-                t.rotation = Quat::from_rotation_y(-g.facing + std::f32::consts::PI);
+                t.rotation = Quat::from_rotation_y(-g.body_yaw + std::f32::consts::PI);
             }
         } else if let Some(goal) = u.target.and_then(|t| g.world.unit(t))
             && u.alive()
@@ -9154,8 +9994,10 @@ fn cursor(game: Res<Game>, mut windows: Query<&mut CursorOptions, With<PrimaryWi
     let Ok(mut c) = windows.single_mut() else {
         return;
     };
-    let grab = game.rig.mode == Mode::Action
-        && !game.rig.cursor_free
+    // The action camera keeps the cursor; the classic camera hides and holds
+    // it while a mouse button turns the camera, as SWTOR does.
+    let grab = ((game.rig.mode == Mode::Action && !game.rig.cursor_free)
+        || (game.rig.mode == Mode::Classic && game.orbit))
         && !game.menu.open
         && !game.flash_prefs_open
         && !game.creating

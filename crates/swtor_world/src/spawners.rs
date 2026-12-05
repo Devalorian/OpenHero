@@ -238,6 +238,59 @@ pub(crate) fn world_transform(
     Some((at, turn))
 }
 
+/// An instance's placement in the area, following its parent chain
+/// (`fmt_swtor::area::PARENT`): position in game units, turn, and scale.
+/// A child's position is in its parent's frame, scaled by the parent's
+/// scale and turned by its turn; turns and scales compose. A parent that is
+/// not in `objects` ends the chain there.
+pub fn world_placement(
+    objects: &std::collections::HashMap<u64, &fmt_swtor::area::Instance>,
+    inst: &fmt_swtor::area::Instance,
+) -> (V3, Quat, [f32; 3]) {
+    let mut at = V3::from_array(inst.position().unwrap_or([0.0; 3]));
+    let mut turn = placement_turn(inst.rotation().unwrap_or([0.0; 3]));
+    let mut scale = inst.scale().unwrap_or([1.0; 3]);
+    let mut seen = std::collections::HashSet::from([inst.id]);
+    let mut next = inst.parent();
+    while let Some(parent_id) = next {
+        if parent_id == 0 || !seen.insert(parent_id) {
+            break;
+        }
+        let Some(parent) = objects.get(&parent_id) else { break };
+        let parent_turn = placement_turn(parent.rotation().unwrap_or([0.0; 3]));
+        let ps = parent.scale().unwrap_or([1.0; 3]);
+        let moved = parent_turn.rotate(V3::new(at.x * ps[0], at.y * ps[1], at.z * ps[2]));
+        at = V3::from_array(parent.position().unwrap_or([0.0; 3])) + moved;
+        turn = turn_product(parent_turn, turn).normalized();
+        scale = [scale[0] * ps[0], scale[1] * ps[1], scale[2] * ps[2]];
+        next = parent.parent();
+    }
+    (at, turn, scale)
+}
+
+/// The rotation property (degrees: pitch about x, yaw about y, roll about z)
+/// that [`placement_turn`] turns into `q`: the inverse of yaw, then pitch,
+/// then roll.
+pub fn turn_degrees(q: Quat) -> [f32; 3] {
+    let [x, y, z, w] = q.to_xyzw();
+    // Rotation matrix entries of R = Ry(yaw) Rx(pitch) Rz(roll).
+    let m12 = 2.0 * (y * z - w * x);
+    let m02 = 2.0 * (x * z + w * y);
+    let m22 = 1.0 - 2.0 * (x * x + y * y);
+    let m10 = 2.0 * (x * y + w * z);
+    let m11 = 1.0 - 2.0 * (x * x + z * z);
+    let pitch = (-m12).clamp(-1.0, 1.0).asin();
+    let (yaw, roll) = if m12.abs() < 0.999_999 {
+        (m02.atan2(m22), m10.atan2(m11))
+    } else {
+        // Gimbal lock: put it all in yaw.
+        let m00 = 1.0 - 2.0 * (y * y + z * z);
+        let m20 = 2.0 * (x * z - w * y);
+        ((-m20).atan2(m00), 0.0)
+    };
+    [pitch.to_degrees(), yaw.to_degrees(), roll.to_degrees()]
+}
+
 /// `a` then `b`: the turn `b` makes of `a`'s result (Hamilton product).
 pub(crate) fn turn_product(a: Quat, b: Quat) -> Quat {
     Quat {
@@ -266,6 +319,44 @@ pub fn placement_turn(r: [f32; 3]) -> Quat {
 mod tests {
     use super::*;
     use fmt_swtor::area::{Instance, PARENT, POSITION, Prop, ROTATION};
+
+    #[test]
+    fn turn_degrees_inverts_placement_turn() {
+        for r in [[0.0, 0.0, 0.0], [0.0, 90.0, 0.0], [17.8, 88.1, -0.6], [3.3, -81.6, 7.5], [-40.0, 170.0, 25.0]] {
+            let back = turn_degrees(placement_turn(r));
+            let (a, b) = (placement_turn(r), placement_turn(back));
+            let dot = (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w).abs();
+            assert!(dot > 0.99999, "{r:?} -> {back:?}");
+            for k in 0..3 {
+                assert!((back[k] - r[k]).abs() < 0.01, "{r:?} -> {back:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_child_is_placed_in_its_parents_frame() {
+        let parent = Instance {
+            id: 1,
+            asset: 0,
+            props: vec![
+                (POSITION, Prop::Vec3([10.0, 0.0, 0.0])),
+                (ROTATION, Prop::Vec3([0.0, 90.0, 0.0])),
+                (fmt_swtor::area::SCALE, Prop::Vec3([0.5; 3])),
+            ],
+        };
+        let child = Instance {
+            id: 2,
+            asset: 0,
+            props: vec![(POSITION, Prop::Vec3([0.0, 0.0, 2.0])), (PARENT, Prop::Long(1))],
+        };
+        let objects = std::collections::HashMap::from([(1u64, &parent), (2u64, &child)]);
+        let (at, turn, scale) = world_placement(&objects, &child);
+        // 2 units along the parent's z, halved, turned 90 degrees about y.
+        let want = V3::from_array([10.0, 0.0, 0.0]) + placement_turn([0.0, 90.0, 0.0]).rotate(V3::new(0.0, 0.0, 1.0));
+        assert!((at - want).length() < 1e-5, "{at:?}");
+        assert_eq!(scale, [0.5; 3]);
+        assert!((turn_degrees(turn)[1] - 90.0).abs() < 1e-3);
+    }
 
     #[test]
     fn spawner_paths_keep_direct_and_encounter_identity() {

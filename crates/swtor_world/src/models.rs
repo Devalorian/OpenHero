@@ -50,6 +50,35 @@ pub fn drawn(m: &gr2::Mesh) -> bool {
     !m.vertices.is_empty() && m.vertex_size >= 24
 }
 
+/// A mesh's level of detail when its model stores several as separate
+/// meshes: the number after a final `_l` or `_lod` in its name (`_l0` is
+/// the finest). SWTOR's SpeedTree trees carry `_l0`, `_l1` and `_l2`, each a
+/// whole tree; drawn together they cost 35% of Tython's vertices.
+pub fn lod_level(name: &str) -> Option<u32> {
+    let lower = name.to_ascii_lowercase();
+    for tag in ["_lod", "_l"] {
+        if let Some(at) = lower.rfind(tag) {
+            let digits = &lower[at + tag.len()..];
+            if !digits.is_empty() && digits.len() <= 2 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return digits.parse().ok();
+            }
+        }
+    }
+    None
+}
+
+/// For each drawn mesh of a model that stores levels of detail, its level
+/// and the model's coarsest level; `None` for a mesh of a model with only
+/// one level.
+pub fn lod_levels(model: &gr2::Model) -> Vec<Option<(u32, u32)>> {
+    let levels: Vec<Option<u32>> = model.meshes.iter().map(|m| lod_level(&m.name)).collect();
+    let coarsest = levels.iter().flatten().copied().max().unwrap_or(0);
+    levels
+        .into_iter()
+        .map(|l| l.filter(|_| coarsest > 0).map(|l| (l, coarsest)))
+        .collect()
+}
+
 pub fn part_bounds(m: &gr2::Mesh, indices: &[u16]) -> Box3 {
     Box3::of_points(
         indices
@@ -108,6 +137,14 @@ pub fn mannequin_joints(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lod_names() {
+        assert_eq!(lod_level("tyt_speedtree_main_pine02_l2"), Some(2));
+        assert_eq!(lod_level("rock_lod1"), Some(1));
+        assert_eq!(lod_level("wall_large"), None);
+        assert_eq!(lod_level("all_arch_l"), None);
+    }
     use fmt_swtor::gr2::{Mesh as GMesh, Vertex};
 
     fn quad(indices: Vec<u16>) -> GMesh {

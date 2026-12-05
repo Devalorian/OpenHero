@@ -96,3 +96,14 @@ arena_sun 2400.0
 
 # The ambient fill of the practice arena.
 arena_ambient 260.0
+
+# The sun of an outdoor `textured` room (Tython), in lux. Its colour is
+# the sunlit end of the room's light ramp.
+outdoor_sun 2300.0
+
+# The fill from the side away from that sun, in lux, in the ramp's dark
+# end. It and the environment light carry the shade.
+outdoor_fill 900.0
+
+# A multiplier on an outdoor room's environment light.
+outdoor_environment 1.7

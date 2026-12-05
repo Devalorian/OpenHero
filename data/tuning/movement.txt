@@ -26,3 +26,29 @@ sprint_clip_speedup 1.0
 # the camera closes about 86% of the gap in one second. 0 leaves the camera
 # where the player put it. A backpedal never swings it.
 camera_follow_rate 2.0
+
+# The mouse wheel zooms the camera between these distances, in metres.
+# The game's own limits are not in its data, so these are set by eye.
+camera_zoom_min 1.5
+camera_zoom_max 12.0
+
+# How much one wheel notch changes the distance, as a share of it.
+camera_zoom_step 0.15
+
+# How fast the camera eases to the new distance, as a rate a second. At 12
+# it gets most of the way in a quarter of a second. 0 jumps at once.
+camera_zoom_rate 12.0
+
+# 1: in the classic camera the body turns toward the way it moves, as in
+# SWTOR (a strafe runs sideways, a back-diagonal backs away). 0: the body
+# keeps facing forward and plays side-steps built from the walk.
+strafe_body_turn 1
+
+# How fast the body turns toward the way it moves, as a rate a second.
+body_turn_rate 12.0
+
+# Jump launch speed (m/s) and gravity (m/s^2). Together they set the time
+# in the air: 2 x 5.0 / 10.3 = 0.97 s, the length of the game's own mid-air
+# jump clip (mv_jump_mid), about 1.2 m high.
+jump_speed 5.0
+gravity 10.3

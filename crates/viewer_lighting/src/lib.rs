@@ -460,7 +460,7 @@ pub fn has_outdoor_sun(lighting: &swtor_world::lighting::Lighting) -> bool {
 
 pub fn environment_share(lighting: &swtor_world::lighting::Lighting) -> f32 {
     if has_outdoor_sun(lighting) {
-        1.0
+        Lighting::current().outdoor_environment
     } else {
         Lighting::current().environment_light_interior
     }
@@ -1323,6 +1323,11 @@ pub fn room_light(
         // outdoor terrain and ruins are sunlit instead of lit like an indoor
         // ship corridor.
         let (low, high) = ramp_ends(ramp, lighting.front);
+        // Outdoor profiles give the sun past the horizon (Tython's polar is
+        // 139 degrees): read as the way the light travels, the sun stands
+        // the other way round, 49 degrees up, which lights the faces the
+        // game's own screenshots show lit (the Jedi Temple's front).
+        let toward = if toward.y < 0.0 { -toward } else { toward };
         let sun_dir = if toward.y < 0.35 {
             Vec3::new(toward.x, 0.55, toward.z).normalize_or(Vec3::new(0.4, 0.75, 0.5).normalize())
         } else {
@@ -1330,13 +1335,13 @@ pub fn room_light(
         };
         lights.push(OneLight {
             colour: colour(high),
-            illuminance: tune.arena_sun.max(tune.key_light * 2.5) * lighting.intensity,
+            illuminance: tune.outdoor_sun * lighting.intensity,
             toward: sun_dir,
             shadows: lighting.shadows,
         });
         lights.push(OneLight {
             colour: colour(low),
-            illuminance: tune.fill_light * 1.4 * lighting.intensity,
+            illuminance: tune.outdoor_fill * lighting.intensity,
             toward: Vec3::new(-sun_dir.x, 0.45, -sun_dir.z).normalize_or(Vec3::Y),
             shadows: false,
         });

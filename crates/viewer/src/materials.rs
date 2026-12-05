@@ -306,7 +306,10 @@ impl Library {
                         // A head's colour map is painted in one neutral tone and
                         // the game paints the character's skin over it.
                         Some(colour) => {
+                            let timing = std::env::var_os("OPENHERO_LOOK_TIMING").is_some();
+                            let t0 = std::time::Instant::now();
                             let mut tinted = swtor_world::materials::tinted_skin(diffuse, colour);
+                            let t_tint = t0.elapsed();
                             // A face's complexion, scar and makeup are painted
                             // over its skin: eyebrows, blush, eyeshadow, lips and
                             // the shading in a scar's grooves.
@@ -315,19 +318,36 @@ impl Library {
                                     path.as_deref()
                                         .and_then(|path| self.inner.texture(install, path, max_side))
                                 };
+                                let t1 = std::time::Instant::now();
                                 let complexion = layer(&face.complexion);
                                 let scar = layer(&face.scar);
                                 let facepaint = layer(&face.facepaint);
+                                let t_layers = t1.elapsed();
+                                let t2 = std::time::Instant::now();
                                 tinted = swtor_world::materials::painted_face(
                                     &tinted,
                                     complexion.as_deref(),
                                     scar.as_deref(),
                                     facepaint.as_deref(),
                                 );
+                                if timing {
+                                    eprintln!(
+                                        "head timing: {}x{} tint {:.0} ms, layers {:.0} ms, paint {:.0} ms",
+                                        tinted.width, tinted.height,
+                                        t_tint.as_secs_f64() * 1000.0,
+                                        t_layers.as_secs_f64() * 1000.0,
+                                        t2.elapsed().as_secs_f64() * 1000.0
+                                    );
+                                }
+                            }
+                            let t3 = std::time::Instant::now();
+                            let handle = into_image(tinted, images, false, resolved.sampler);
+                            if timing {
+                                eprintln!("head timing: image {:.0} ms", t3.elapsed().as_secs_f64() * 1000.0);
                             }
                             // `SkinPlugin` / `skin.wgsl` applies wrapped subsurface scattering
                             // instead of a flat emissive lift so shadow contrast stays intact.
-                            into_image(tinted, images, false, resolved.sampler)
+                            handle
                         }
                         None => self.image(diffuse, images, false, resolved.sampler),
                     }
@@ -621,6 +641,10 @@ fn into_image(
     } else {
         TextureFormat::Rgba8UnormSrgb
     };
+    // A full mip chain (`crate::mips`): the decoder keeps the top level
+    // only. A colour texture that looks like a cut-out keeps its coverage.
+    let keep = !linear && crate::mips::is_cutout(&decoded.rgba);
+    let (data, levels) = crate::mips::chain(decoded.width, decoded.height, &decoded.rgba, keep);
     let mut image = Image::new(
         Extent3d {
             width: decoded.width,
@@ -628,10 +652,11 @@ fn into_image(
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        decoded.rgba,
+        data,
         format,
         RenderAssetUsages::default(),
     );
+    image.texture_descriptor.mip_level_count = levels;
     image.sampler = ImageSampler::Descriptor(sampler_descriptor(sampler));
     images.add(image)
 }
