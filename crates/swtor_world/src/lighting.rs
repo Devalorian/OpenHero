@@ -626,12 +626,17 @@ pub fn room_zones_from(parsed: &crate::areas::ParsedArea) -> Result<Vec<RoomZone
     }
     // Outdoor planets (such as Tython) store their planet-wide daylight
     // profile (`is_outdoor = true`, typically named `Area`) without a matching
-    // room name. Add it as an area-wide outdoor fallback zone so stepping
-    // outside any interior room transitions to real outdoor daylight instead
-    // of staying on the nearest interior room's profile.
+    // room name. Add it as an area-wide outdoor fallback zone only when that
+    // profile is not already matched to a specific room (such as a starship's
+    // exterior hull room), so stepping outside any interior room on a planet
+    // transitions to real outdoor daylight without wrapping ship interiors.
+    let matched_slots: std::collections::HashSet<usize> =
+        mapped.iter().filter_map(|&slot| slot).collect();
     if let Some(outdoor_profile) = profiles
         .iter()
-        .find(|p| p.flag("is_outdoor").unwrap_or(false))
+        .enumerate()
+        .find(|(idx, p)| !matched_slots.contains(idx) && p.flag("is_outdoor").unwrap_or(false))
+        .map(|(_, p)| p)
     {
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
@@ -681,10 +686,23 @@ pub fn zone_at_iter<'a>(
     zones: impl IntoIterator<Item = &'a RoomZone>,
     point: [f32; 3],
 ) -> Option<usize> {
+    // `props_box` trims 5% off each side of a room's placed props, so a
+    // doorway or stairwell between two interior rooms can sit a few metres
+    // outside both trimmed boxes while still inside an enclosing outdoor hull
+    // box. Give indoor rooms a doorway margin against outdoor fallback zones
+    // while still ranking indoor rooms against each other by true distance.
+    const INDOOR_DOORWAY_MARGIN_M: f32 = 4.5;
     let rank = |zone: &RoomZone| {
+        let d = zone.distance(point);
+        let effective = if !zone.lighting.outdoor && d <= INDOOR_DOORWAY_MARGIN_M {
+            0.0
+        } else {
+            d
+        };
         (
-            (zone.distance(point) * 20.0).round() as i32,
+            (effective * 20.0).round() as i32,
             zone.lighting.outdoor,
+            (d * 20.0).round() as i32,
             (zone.volume() * 100.0) as i64,
         )
     };
