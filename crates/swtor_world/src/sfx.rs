@@ -325,8 +325,8 @@ fn is_bank(bytes: &[u8], e: &tor_vfs::myp::Entry) -> bool {
     tor_vfs::myp::read_prefix(bytes, e, 4).is_ok_and(|h| &h[..] == b"BKHD")
 }
 
-/// The Wwise events an effect file's sound list names (`_fxResourceName`).
-/// The file is UTF-16 text, or UTF-8 in a few.
+/// The Wwise events an effect file's sound list names (`_fxResourceName` or
+/// `_fxAudioStartEvent`).
 pub fn fxspec_sounds(install: &tor_vfs::Install, fx: &str) -> Vec<String> {
     let path = format!(
         "/resources/art/fx/fxspec/{}.fxspec",
@@ -335,42 +335,15 @@ pub fn fxspec_sounds(install: &tor_vfs::Install, fx: &str) -> Vec<String> {
     let Some(Ok(bytes)) = install.read(&path) else {
         return vec![];
     };
-    let text = if bytes.len() >= 2 && bytes[1] == 0 {
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
+    let Ok(xml) = fmt_swtor::fxspec::read_fxspec_xml(&bytes) else {
+        return vec![];
     };
     let mut out = vec![];
-    // Each sound sits in its own `<e>` element, with `_fxWhenToStart`
-    // saying when it starts. Only those that start with the effect
-    // (`ONFXSTART`) are kept: Cryo Grenade's unfreeze sound waits for the
-    // effect to stop.
-    for element in text.split("<e>") {
-        let element = element.split("</e>").next().unwrap_or("");
-        let value = |name: &str| {
-            let tag = format!("name='{name}'>");
-            element.find(&tag).map(|at| {
-                element[at + tag.len()..]
-                    .split('<')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-            })
-        };
-        if value("_fxWhenToStart").is_some_and(|w| !w.eq_ignore_ascii_case("ONFXSTART")) {
+    for s in &xml.sounds {
+        if !s.when_to_start.is_empty() && !s.when_to_start.eq_ignore_ascii_case("ONFXSTART") {
             continue;
         }
-        for field_name in ["_fxResourceName", "_fxAudioStartEvent"] {
-            let Some(resource) = value(field_name) else {
-                continue;
-            };
-            // The field also names particle files, and a looping sound as its
-            // play and stop events (`Play_…_castloop,Stop_…_castloop`). Only
-            // play events are kept; a loop plays once.
+        for resource in [s.resource.as_str(), s.audio_start_event.as_str()] {
             for part in resource.split(',').map(str::trim) {
                 let is_event = part.len() > 5
                     && part[..5].eq_ignore_ascii_case("play_")

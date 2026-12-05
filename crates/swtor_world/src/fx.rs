@@ -200,6 +200,8 @@ pub struct ResolvedDummy {
     pub move_speed: [f32; 3],
     pub move_mode_none: [bool; 3],
     pub max_drift_distance: [f32; 3],
+    pub drift_min: [f32; 3],
+    pub drift_max: [f32; 3],
     pub rotation_mode_none: bool,
     pub velocity_curve: Option<TransformCurve>,
     pub velocity_curve_radius: f32,
@@ -299,6 +301,10 @@ pub struct ResolvedEmitter {
     pub rotation: [f32; 3],
     pub local_rotation: [f32; 3],
     pub scale: [f32; 3],
+    pub offset_scale_influence: f32,
+    pub uniform_offset_scale: bool,
+    pub use_body_type_scale: bool,
+    pub use_group_scale: bool,
     pub facing: bool,
     pub link_children: bool,
     pub count: u32,
@@ -365,11 +371,17 @@ pub struct ResolvedEmitter {
     pub distance_rate_adj: f32,
     pub update_rate_mult: f32,
     pub use_lighting: bool,
+    pub light_multiplier: f32,
+    pub normal_curvature: f32,
     pub fog_enabled: bool,
     pub sort: bool,
+    pub slow_z_sort: bool,
+    pub is_sortable: bool,
     pub blur_factor: f32,
     pub alpha_test_ref: Option<Curve<f32>>,
     pub alpha_threshold_range: f32,
+    pub texture2_atlassed: bool,
+    pub weapon_color_texture_nums: Vec<(String, u32)>,
     pub grid: [u32; 2],
     pub texture_number: u32,
     pub start_frame: f32,
@@ -527,6 +539,11 @@ pub struct ResolvedModel {
     pub rotation: [f32; 3],
     pub local_rotation: [f32; 3],
     pub scale: [f32; 3],
+    pub offset_scale_influence: f32,
+    pub uniform_offset_scale: bool,
+    pub use_body_type_scale: bool,
+    pub use_group_scale: bool,
+    pub ignore_external_projectors: bool,
     pub facing: bool,
     pub cast_shadows: bool,
     pub color: Option<Curve<[f32; 4]>>,
@@ -555,6 +572,10 @@ pub struct ResolvedModel {
 pub struct ResolvedProjectorLayer {
     pub texture: Option<String>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
+    pub use_hueing: bool,
+    pub use_external_hue: bool,
+    pub falloff_angle_start: f32,
+    pub falloff_angle_stop: f32,
     pub animated_position: Option<Curve<[f32; 3]>>,
     pub animated_scale: Option<Curve<[f32; 3]>>,
     pub animated_rotation: Option<Curve<f32>>,
@@ -575,6 +596,10 @@ pub struct ResolvedProjector {
     pub owner_name: String,
     pub texture: Option<String>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
+    pub use_hueing: bool,
+    pub use_external_hue: bool,
+    pub falloff_angle_start: f32,
+    pub falloff_angle_stop: f32,
     pub attach_target: AttachTarget,
     pub attach_bone: String,
     pub attach_to_node: Option<String>,
@@ -608,6 +633,8 @@ pub struct ResolvedProjector {
     pub v_tile: f32,
     pub project_on_world: bool,
     pub project_two_sided: bool,
+    pub project_on_speed_tree: bool,
+    pub project_on_water: bool,
     pub transformer: Option<ResolvedTransformer>,
     pub layer1: Option<ResolvedProjectorLayer>,
 }
@@ -635,6 +662,19 @@ pub struct ResolvedLight {
     pub is_spot: bool,
     pub inner_angle: f32,
     pub outer_angle: f32,
+    pub do_caster: bool,
+    pub do_target: bool,
+    pub do_characters: bool,
+    pub do_specular: bool,
+    pub do_bump: bool,
+    pub do_granny: bool,
+    pub do_heightmaps: bool,
+    pub do_water: bool,
+    pub do_speed_tree: bool,
+    pub reflect: bool,
+    pub falloff_map: Option<String>,
+    pub illum_map: Option<String>,
+    pub ramp_map: Option<String>,
     pub fade_in: Option<Curve<f32>>,
     pub fade_out: Option<Curve<f32>>,
 }
@@ -672,7 +712,9 @@ pub struct ResolvedLightning {
     pub tile_dist: f32,
     pub envelope_min_radius: f32,
     pub envelope_max_radius: f32,
+    pub envelope_length: f32,
     pub envelope_shape: Option<Curve<f32>>,
+    pub cpoint_tension: f32,
     pub tessellation_dist: f32,
     pub cpoint_spacing: f32,
     pub cpoint_recreate_time: f32,
@@ -690,6 +732,8 @@ pub struct ResolvedLightning {
     pub light_name: Option<String>,
     pub additional_light_range: f32,
     pub eval_random_width_per_frame: bool,
+    pub eval_uv_scroll_per_frame: bool,
+    pub eval_cpoint_rotate_per_frame: bool,
     pub uv_scroll_rate: f32,
     pub bloom_boost: f32,
 }
@@ -703,15 +747,40 @@ pub enum FxTimerType {
     Ticker,
 }
 
+/// A resolved 3D sound cue from `_fx3DSoundList` or `_fxSoundList`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedSound {
+    pub name: String,
+    pub owner_name: String,
+    pub audio_start_event: String,
+    pub audio_stop_event: String,
+    pub attach_target: AttachTarget,
+    pub attach_bone: String,
+    pub when_to_start: FxTrigger,
+    pub start_delay: f32,
+    pub volume: f32,
+    pub is_3d: bool,
+    pub sound_size: String,
+    pub listener: String,
+    pub fade_in_length: f32,
+    pub fade_out_length: f32,
+    pub min_distance: f32,
+    pub max_distance: f32,
+    pub cutoff_distance: f32,
+}
+
 /// All visual components and scene-graph rules resolved from one `.fxspec` file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ResolvedFx {
     pub name: String,
+    pub display_name: String,
     pub master_name: String,
     pub master_timeout: f32,
     pub master_timer_type: FxTimerType,
     pub master_fire_rate: f32,
     pub master_control_script: Option<String>,
+    pub master_clone_start_delay: f32,
+    pub master_clone_start_method: String,
     pub chained_multi_target: bool,
     /// Extra delay before the whole effect starts (from `epp` `@fxStartDelay`
     /// or a clip's `anim_library.mph` event timestamp).
@@ -740,6 +809,7 @@ pub struct ResolvedFx {
     pub attachers: Vec<ResolvedAttacher>,
     pub model_faders: Vec<ResolvedModelFader>,
     pub sub_spawners: Vec<ResolvedSubFxSpawner>,
+    pub sounds: Vec<ResolvedSound>,
 }
 
 impl ResolvedFx {
@@ -932,10 +1002,46 @@ impl ResolvedFx {
                     });
                     if let Some(s) = s {
                         for m in &mut self.models {
-                            m.scale = [m.scale[0] * s[0], m.scale[1] * s[1], m.scale[2] * s[2]];
+                            if m.use_group_scale {
+                                m.scale = [m.scale[0] * s[0], m.scale[1] * s[1], m.scale[2] * s[2]];
+                            }
+                            let inf = m.offset_scale_influence.clamp(0.0, 4.0);
+                            if inf > 1e-4 {
+                                let os = if m.uniform_offset_scale {
+                                    let avg = (s[0] + s[1] + s[2]) / 3.0;
+                                    let u = 1.0 + (avg - 1.0) * inf;
+                                    [u, u, u]
+                                } else {
+                                    [
+                                        1.0 + (s[0] - 1.0) * inf,
+                                        1.0 + (s[1] - 1.0) * inf,
+                                        1.0 + (s[2] - 1.0) * inf,
+                                    ]
+                                };
+                                m.offset = [m.offset[0] * os[0], m.offset[1] * os[1], m.offset[2] * os[2]];
+                                m.local_offset = [m.local_offset[0] * os[0], m.local_offset[1] * os[1], m.local_offset[2] * os[2]];
+                            }
                         }
                         for e in &mut self.emitters {
-                            e.scale = [e.scale[0] * s[0], e.scale[1] * s[1], e.scale[2] * s[2]];
+                            if e.use_group_scale {
+                                e.scale = [e.scale[0] * s[0], e.scale[1] * s[1], e.scale[2] * s[2]];
+                            }
+                            let inf = e.offset_scale_influence.clamp(0.0, 4.0);
+                            if inf > 1e-4 {
+                                let os = if e.uniform_offset_scale {
+                                    let avg = (s[0] + s[1] + s[2]) / 3.0;
+                                    let u = 1.0 + (avg - 1.0) * inf;
+                                    [u, u, u]
+                                } else {
+                                    [
+                                        1.0 + (s[0] - 1.0) * inf,
+                                        1.0 + (s[1] - 1.0) * inf,
+                                        1.0 + (s[2] - 1.0) * inf,
+                                    ]
+                                };
+                                e.offset = [e.offset[0] * os[0], e.offset[1] * os[1], e.offset[2] * os[2]];
+                                e.local_offset = [e.local_offset[0] * os[0], e.local_offset[1] * os[1], e.local_offset[2] * os[2]];
+                            }
                         }
                         for p in &mut self.projectors {
                             p.scale = [p.scale[0] * s[0], p.scale[1] * s[1], p.scale[2] * s[2]];
@@ -1152,6 +1258,8 @@ pub fn resolve_projectile_fallback(
         move_speed: [0.0; 3],
         move_mode_none: [false; 3],
         max_drift_distance: [0.0; 3],
+        drift_min: [0.0; 3],
+        drift_max: [0.0; 3],
         rotation_mode_none: false,
         velocity_curve: None,
         velocity_curve_radius: 0.0,
@@ -1209,6 +1317,10 @@ pub fn resolve_projectile_fallback(
         rotation: [0.0; 3],
         local_rotation: [0.0; 3],
         scale: [1.0; 3],
+        offset_scale_influence: 1.0,
+        uniform_offset_scale: false,
+        use_body_type_scale: false,
+        use_group_scale: true,
         facing: false,
         link_children: true,
         count: 1,
@@ -1279,11 +1391,17 @@ pub fn resolve_projectile_fallback(
         distance_rate_adj: 1.0,
         update_rate_mult: 1.0,
         use_lighting: false,
+        light_multiplier: 1.0,
+        normal_curvature: 0.0,
         fog_enabled: true,
         sort: true,
+        slow_z_sort: false,
+        is_sortable: false,
         blur_factor: 0.0,
         alpha_test_ref: None,
         alpha_threshold_range: 0.1,
+        texture2_atlassed: false,
+        weapon_color_texture_nums: Vec::new(),
         grid: [1, 1],
         texture_number: 0,
         start_frame: 0.0,
@@ -1857,12 +1975,15 @@ where
     };
     let mut out = ResolvedFx {
         name: fx_name.to_string(),
+        display_name: xml.display_name.clone(),
         master_name: xml.master_name.clone(),
         master_timeout: xml.master_timeout,
         master_timer_type,
         master_fire_rate: xml.master_fire_rate,
         master_control_script: (!xml.master_control_script.is_empty())
             .then(|| xml.master_control_script.clone()),
+        master_clone_start_delay: xml.master_clone_start_delay,
+        master_clone_start_method: xml.master_clone_start_method.clone(),
         chained_multi_target: xml.master_multi_target_chained,
         ..Default::default()
     };
@@ -2017,6 +2138,8 @@ where
                     move_speed: [0.0; 3],
                     move_mode_none: [false; 3],
                     max_drift_distance: [0.0; 3],
+                    drift_min: [0.0; 3],
+                    drift_max: [0.0; 3],
                     rotation_mode_none: false,
                     velocity_curve: None,
                     velocity_curve_radius: 0.0,
@@ -2195,6 +2318,11 @@ where
                         e.scale[1] * s3[1] * u_scale,
                         e.scale[2] * s3[2] * u_scale,
                     ],
+                    offset_scale_influence: e.offset_scale_influence,
+                    uniform_offset_scale: e.uniform_offset_scale,
+                    use_body_type_scale: e.use_body_type_scale,
+                    use_group_scale: e.use_group_scale,
+                    ignore_external_projectors: true,
                     facing,
                     cast_shadows: g_cast_shadows,
                     color: prop(particle, ".DiffuseColor").and_then(fxspec::parse_color_curve),
@@ -2556,6 +2684,30 @@ where
                 }
             }
         }
+        let light_multiplier = prop(particle, ".LightMultiplier")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().clamp(0.1, 20.0))
+            .unwrap_or(1.0);
+        let normal_curvature = prop(particle, ".NormalCurvature")
+            .and_then(fxspec::parse_range)
+            .map(|r| r.midpoint().clamp(0.0, 4.0))
+            .unwrap_or(0.0);
+        let texture2_atlassed = prop(particle, ".Texture2Atlassed")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let mut weapon_color_texture_nums = Vec::new();
+        for (color_name, key) in [
+            ("red", ".TextureNum_Red"),
+            ("orange", ".TextureNum_Orange"),
+            ("yellow", ".TextureNum_Yellow"),
+            ("green", ".TextureNum_Green"),
+            ("blue", ".TextureNum_Blue"),
+            ("purple", ".TextureNum_Purple"),
+            ("white", ".TextureNum_White"),
+        ] {
+            if let Some(num) = prop(particle, key).and_then(|s| s.parse::<u32>().ok()) {
+                weapon_color_texture_nums.push((color_name.to_string(), num));
+            }
+        }
         let texture_number = prop(particle, ".TextureNumber")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
@@ -2760,6 +2912,10 @@ where
             rotation: chained_rot,
             local_rotation: raw_local_rot,
             scale: eff_scale,
+            offset_scale_influence: e.offset_scale_influence,
+            uniform_offset_scale: e.uniform_offset_scale,
+            use_body_type_scale: e.use_body_type_scale,
+            use_group_scale: e.use_group_scale,
             facing,
             link_children,
             count,
@@ -2823,11 +2979,17 @@ where
             distance_rate_adj,
             update_rate_mult,
             use_lighting,
+            light_multiplier,
+            normal_curvature,
             fog_enabled,
-            sort,
+            sort: sort || e.slow_z_sort || e.is_sortable,
+            slow_z_sort: e.slow_z_sort,
+            is_sortable: e.is_sortable,
             blur_factor,
             alpha_test_ref,
             alpha_threshold_range,
+            texture2_atlassed,
+            weapon_color_texture_nums,
             grid: [cols, rows],
             texture_number,
             start_frame,
@@ -2967,6 +3129,11 @@ where
             rotation: chained_rot,
             local_rotation: raw_local_rot,
             scale: m.scale,
+            offset_scale_influence: m.offset_scale_influence,
+            uniform_offset_scale: m.uniform_offset_scale,
+            use_body_type_scale: m.use_body_type_scale,
+            use_group_scale: m.use_group_scale,
+            ignore_external_projectors: m.ignore_external_projectors,
             facing: m.facing,
             cast_shadows: m.cast_shadows,
             color: m.color.clone(),
@@ -3036,6 +3203,10 @@ where
             owner_name: p.owner_name.clone(),
             texture,
             hue_ramp: p.hue_ramp.clone(),
+            use_hueing: p.use_hueing,
+            use_external_hue: p.use_external_hue,
+            falloff_angle_start: p.falloff_angle_start,
+            falloff_angle_stop: p.falloff_angle_stop,
             attach_target,
             attach_bone,
             attach_to_node: internal_attach_node(&p.attach_to),
@@ -3084,8 +3255,12 @@ where
                     || (p.project_on_objects
                         && !p.project_on_characters
                         && !p.project_on_caster
-                        && !p.project_on_target)),
+                        && !p.project_on_target
+                        && !p.project_on_water
+                        && !p.project_on_speed_tree)),
             project_two_sided: p.project_two_sided,
+            project_on_speed_tree: p.project_on_speed_tree,
+            project_on_water: p.project_on_water,
             transformer,
             layer1: p.layer1.as_ref().map(|l1| {
                 let tex1 = fxspec::normalize_fx_path(&l1.texture, "/resources/art/fx/texture");
@@ -3101,6 +3276,10 @@ where
                 ResolvedProjectorLayer {
                     texture: tex1,
                     hue_ramp: l1.hue_ramp.clone(),
+                    use_hueing: l1.use_hueing,
+                    use_external_hue: l1.use_external_hue,
+                    falloff_angle_start: l1.falloff_angle_start,
+                    falloff_angle_stop: l1.falloff_angle_stop,
                     animated_position: l1.animated_position.as_ref().map(|c| Curve {
                         keys: c
                             .keys
@@ -3134,6 +3313,16 @@ where
         if when_to_start == FxTrigger::Never {
             continue;
         }
+        let any_surface = l.do_caster
+            || l.do_target
+            || l.do_characters
+            || l.do_granny
+            || l.do_heightmaps
+            || l.do_water
+            || l.do_speed_tree;
+        if !any_surface {
+            continue;
+        }
         let (attach_target, attach_bone, _, _, _) = resolve_chain(
             &l.attach_to,
             &l.attach_bone,
@@ -3143,7 +3332,23 @@ where
             &anchors,
             default_target,
         );
-        let intensity = l.intensity.as_ref().map(|c| c.sample(0.5)).unwrap_or(1.0);
+        let mut intensity = l.intensity.as_ref().map(|c| c.sample(0.5)).unwrap_or(1.0);
+        if !l.do_specular {
+            intensity *= 0.85;
+        }
+        let ramp_map = (!l.ramp_map.trim().is_empty()).then(|| l.ramp_map.clone());
+        let falloff_map = (!l.falloff_map.trim().is_empty()).then(|| l.falloff_map.clone());
+        let illum_map = (!l.illum_map.trim().is_empty()).then(|| l.illum_map.clone());
+        if ramp_map
+            .as_deref()
+            .is_some_and(|r| r.to_ascii_lowercase().contains("edge"))
+        {
+            intensity *= 1.15;
+        }
+        let mut range = l.range.max(0.25);
+        if (l.do_characters || l.do_caster || l.do_target) && !l.do_granny && !l.do_heightmaps {
+            range = range.min(4.5);
+        }
         let color = l
             .color
             .as_ref()
@@ -3176,11 +3381,24 @@ where
             stop_tick: l.stop_tick,
             duration,
             intensity,
-            range: l.range.max(0.25),
+            range,
             color,
             is_spot: l.light_type.eq_ignore_ascii_case("SPOT"),
             inner_angle: l.inner_angle,
             outer_angle: l.outer_angle,
+            do_caster: l.do_caster,
+            do_target: l.do_target,
+            do_characters: l.do_characters,
+            do_specular: l.do_specular,
+            do_bump: l.do_bump,
+            do_granny: l.do_granny,
+            do_heightmaps: l.do_heightmaps,
+            do_water: l.do_water,
+            do_speed_tree: l.do_speed_tree,
+            reflect: l.reflect,
+            falloff_map,
+            illum_map,
+            ramp_map,
             fade_in: l.fade_in.clone(),
             fade_out: l.fade_out.clone(),
         });
@@ -3275,7 +3493,9 @@ where
             },
             envelope_min_radius: zap.envelope_min_radius * FX_TO_METRES,
             envelope_max_radius: zap.envelope_max_radius * FX_TO_METRES,
+            envelope_length: (zap.envelope_length * FX_TO_METRES).max(0.0),
             envelope_shape: zap.envelope_shape.clone(),
+            cpoint_tension: zap.cpoint_tension.clamp(0.0, 10.0),
             tessellation_dist: (zap.tessellation_dist * FX_TO_METRES).clamp(0.15, 5.0),
             cpoint_spacing: (zap.cpoint_spacing * FX_TO_METRES).clamp(0.25, 10.0),
             cpoint_recreate_time: zap
@@ -3315,6 +3535,8 @@ where
                 .fold(0.0f32, f32::max)
                 * FX_TO_METRES,
             eval_random_width_per_frame: zap.eval_random_width_per_frame,
+            eval_uv_scroll_per_frame: zap.eval_uv_scroll_per_frame,
+            eval_cpoint_rotate_per_frame: zap.eval_cpoint_rotate_per_frame,
             uv_scroll_rate: zap.uv_scroll_rate.map(|r| r.midpoint()).unwrap_or(0.0),
             bloom_boost: match zap.bloom_mode.trim().to_ascii_uppercase().as_str() {
                 "GLOWONLY" => 2.5,
@@ -3396,6 +3618,8 @@ where
                 if f.limit_drift[1] { f.max_drift_distance[1] * FX_TO_METRES } else { 0.0 },
                 if f.limit_drift[2] { f.max_drift_distance[2] * FX_TO_METRES } else { 0.0 },
             ],
+            drift_min: f.drift_min,
+            drift_max: f.drift_max,
             rotation_mode_none: f
                 .rotation_mode
                 .iter()
@@ -3420,6 +3644,49 @@ where
             stop_delay: f.stop_delay,
             start_tick: f.start_tick,
             stop_tick: f.stop_tick,
+        });
+    }
+
+    for s in &xml.sounds {
+        let when_to_start = parse_trigger(&s.when_to_start);
+        if when_to_start == FxTrigger::Never {
+            continue;
+        }
+        let start_event = if !s.audio_start_event.trim().is_empty() {
+            s.audio_start_event.trim().to_string()
+        } else {
+            s.resource.trim().to_string()
+        };
+        if start_event.is_empty() {
+            continue;
+        }
+        let (attach_target, attach_bone, _, _, _) = resolve_chain(
+            &s.attach_to,
+            &s.attach_bone,
+            [0.0; 3],
+            [0.0; 3],
+            false,
+            &anchors,
+            default_target,
+        );
+        out.sounds.push(ResolvedSound {
+            name: s.name.clone(),
+            owner_name: s.owner_name.clone(),
+            audio_start_event: start_event,
+            audio_stop_event: s.audio_stop_event.trim().to_string(),
+            attach_target,
+            attach_bone,
+            when_to_start,
+            start_delay: s.start_delay,
+            volume: s.volume.clamp(0.0, 20.0),
+            is_3d: s.is_3d,
+            sound_size: s.sound_size.clone(),
+            listener: s.listener.clone(),
+            fade_in_length: s.fade_in_length.max(0.0),
+            fade_out_length: s.fade_out_length.max(0.0),
+            min_distance: s.min_distance.max(0.0) * FX_TO_METRES,
+            max_distance: s.max_distance.max(0.0) * FX_TO_METRES,
+            cutoff_distance: s.cutoff_distance.max(0.0) * FX_TO_METRES,
         });
     }
 

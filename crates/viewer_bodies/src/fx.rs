@@ -556,6 +556,8 @@ struct ActiveMover {
     move_speed: [f32; 3],
     move_mode_none: [bool; 3],
     max_drift_distance: [f32; 3],
+    drift_min: [f32; 3],
+    drift_max: [f32; 3],
     rotation_mode_none: bool,
     velocity_curve: Option<TransformCurve>,
     velocity_curve_radius: f32,
@@ -826,7 +828,9 @@ pub struct FxBeam {
     tile_dist: f32,
     envelope_min_radius: f32,
     envelope_max_radius: f32,
+    envelope_length: f32,
     envelope_shape: Option<Curve<f32>>,
+    cpoint_tension: f32,
     tessellation_dist: f32,
     cpoint_spacing: f32,
     cpoint_recreate_time: f32,
@@ -835,6 +839,9 @@ pub struct FxBeam {
     cpoint_travel_dist_per_sec: f32,
     cpoint_simulation_influence: Option<Curve<f32>>,
     random_width_percent: f32,
+    eval_uv_scroll_per_frame: bool,
+    eval_cpoint_rotate_per_frame: bool,
+    start_delay: f32,
     uv_offset: f32,
     animate_texture: bool,
     texture_anim_timer: f32,
@@ -1822,9 +1829,28 @@ pub fn step_fx_instances(
                     }
                     if !m.rotation_mode_none {
                         let dir = delta / dist;
-                        let target_rot = Transform::from_translation(tf.translation)
+                        let mut target_rot = Transform::from_translation(tf.translation)
                             .looking_to(-dir, Vec3::Y)
                             .rotation;
+                        if m.drift_min.iter().any(|&v| v.abs() > 1e-3)
+                            || m.drift_max.iter().any(|&v| v.abs() > 1e-3)
+                        {
+                            let (mut y, mut x, mut z) = target_rot.to_euler(EulerRot::YXZ);
+                            let (cy, cx, cz) = tf.rotation.to_euler(EulerRot::YXZ);
+                            if m.drift_min[0].abs() > 1e-3 || m.drift_max[0].abs() > 1e-3 {
+                                let dx = (x - cx).clamp(m.drift_min[0].to_radians(), m.drift_max[0].to_radians());
+                                x = cx + dx;
+                            }
+                            if m.drift_min[1].abs() > 1e-3 || m.drift_max[1].abs() > 1e-3 {
+                                let dy = (y - cy).clamp(m.drift_min[1].to_radians(), m.drift_max[1].to_radians());
+                                y = cy + dy;
+                            }
+                            if m.drift_min[2].abs() > 1e-3 || m.drift_max[2].abs() > 1e-3 {
+                                let dz = (z - cz).clamp(m.drift_min[2].to_radians(), m.drift_max[2].to_radians());
+                                z = cz + dz;
+                            }
+                            target_rot = Quat::from_euler(EulerRot::YXZ, y, x, z);
+                        }
                         if m.rotation_speed > 1e-3 {
                             let max_angle = (m.rotation_speed * dt).clamp(0.0, std::f32::consts::PI);
                             let angle = tf.rotation.angle_between(target_rot);
@@ -2582,6 +2608,8 @@ pub fn step_fx_instances(
                             &mut images,
                             &bodies,
                             &places,
+                            &children,
+                            &blades,
                         );
                         let p = &spec.projectors[i];
                         if !p.name.is_empty() && p.duration > 0.0 {
@@ -2965,6 +2993,8 @@ fn spawn_dummy_node(
             move_speed: d.move_speed,
             move_mode_none: d.move_mode_none,
             max_drift_distance: d.max_drift_distance,
+            drift_min: d.drift_min,
+            drift_max: d.drift_max,
             rotation_mode_none: d.rotation_mode_none,
             velocity_curve: d.velocity_curve,
             velocity_curve_radius: d.velocity_curve_radius,
@@ -3050,7 +3080,21 @@ fn spawn_model_node(
             (
                 Transform::from_translation(wp)
                     .with_rotation(wr)
-                    .with_scale(Vec3::from_array(m.scale)),
+                    .with_scale(if m.use_body_type_scale {
+                        let body_s = bodies
+                            .iter()
+                            .find(|(_, b, _, _)| {
+                                b.0 == match m.attach_target {
+                                    AttachTarget::Target => inst.target.unwrap_or(inst.caster),
+                                    AttachTarget::Caster => inst.caster,
+                                }
+                            })
+                            .map(|(_, _, _, xf)| xf.to_scale_rotation_translation().0)
+                            .unwrap_or(Vec3::ONE);
+                        Vec3::from_array(m.scale) * body_s
+                    } else {
+                        Vec3::from_array(m.scale)
+                    }),
                 wp,
                 wr,
                 body_rot,
@@ -3478,7 +3522,10 @@ fn spawn_emitter_node(
     {
         return;
     }
-    let blade_rgb = if e.use_weapon_color || !e.weapon_color_textures.is_empty() {
+    let blade_rgb = if e.use_weapon_color
+        || !e.weapon_color_textures.is_empty()
+        || !e.weapon_color_texture_nums.is_empty()
+    {
         bodies
             .iter()
             .find(|(_, b, _, _)| b.0 == inst.owner_caster)
@@ -3490,7 +3537,20 @@ fn spawn_emitter_node(
     } else {
         None
     };
-    let (resolved_tex_path, weapon_tint) = resolve_emitter_texture_and_tint(e, blade_rgb);
+    let (resolved_tex_path, mut weapon_tint) = resolve_emitter_texture_and_tint(e, blade_rgb);
+    if e.use_lighting && (e.light_multiplier - 1.0).abs() > 1e-3 {
+        let lm = e.light_multiplier.clamp(0.1, 4.0);
+        weapon_tint = [weapon_tint[0] * lm, weapon_tint[1] * lm, weapon_tint[2] * lm];
+    }
+    let eff_texture_number = blade_rgb
+        .and_then(|rgb| {
+            let bucket = classify_weapon_color(rgb);
+            e.weapon_color_texture_nums
+                .iter()
+                .find(|(k, _)| k == bucket)
+                .map(|(_, n)| *n)
+        })
+        .unwrap_or(e.texture_number);
     if resolved_tex_path.is_some_and(|t| t.ends_with("/black.dds")) {
         return;
     }
@@ -3549,16 +3609,30 @@ fn spawn_emitter_node(
     };
     let uv_transform = flipbook_uv(
         e.grid,
-        e.texture_number,
+        eff_texture_number,
         e.start_frame,
         e.frame_move_dir,
         e.anim_speed,
         0.0,
         0.0,
     );
+    let body_scale = if e.use_body_type_scale {
+        bodies
+            .iter()
+            .find(|(_, b, _, _)| {
+                b.0 == match e.attach_target {
+                    AttachTarget::Target => inst.target.unwrap_or(inst.caster),
+                    AttachTarget::Caster => inst.caster,
+                }
+            })
+            .map(|(_, _, _, xf)| xf.to_scale_rotation_translation().0)
+            .unwrap_or(Vec3::ONE)
+    } else {
+        Vec3::ONE
+    };
     let s0 = e.size.sample(0.0).max(0.01);
-    let w0 = (e.x_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[0]).clamp(0.02, 16.0);
-    let h0 = (e.y_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[1]).clamp(0.02, 16.0);
+    let w0 = (e.x_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[0] * body_scale.x).clamp(0.02, 16.0);
+    let h0 = (e.y_scale.sample(0.0).max(0.01) * s0 * 10.0 * e.scale[1] * body_scale.y).clamp(0.02, 16.0);
     let death_tex = cache.texture_opt(e.death_burst_texture.as_deref(), None, install, images);
     let attractor_pos = pos + offset_vec + body_rot * Vec3::from_array(e.attractor_position);
     let chase_target = if e.use_chase_target {
@@ -3987,6 +4061,8 @@ fn spawn_projector_node(
     images: &mut Assets<Image>,
     bodies: &Query<(Entity, &Body, Option<&SkinnedBody>, &GlobalTransform)>,
     places: &Query<&GlobalTransform>,
+    children: &Query<&Children>,
+    blades: &Query<&SaberBlade>,
 ) {
     if !p.name.is_empty() {
         inst.events.push(FxEvent::Started(p.name.clone()));
@@ -4082,8 +4158,28 @@ fn spawn_projector_node(
         };
         (pos, body_rot, body_rot * Vec3::from_array(p.offset))
     };
-    let c0 = p.color.sample(0.0);
-    let ci = p.color_intensity;
+    let mut c0 = p.color.sample(0.0);
+    if p.use_external_hue
+        && let Some(rgb) = bodies
+            .iter()
+            .find(|(_, b, _, _)| b.0 == inst.owner_caster)
+            .and_then(|(body_ent, _, _, _)| {
+                children
+                    .iter_descendants(body_ent)
+                    .find_map(|c| blades.get(c).ok().map(|sb| sb.color))
+            })
+    {
+        c0 = [c0[0] * rgb[0], c0[1] * rgb[1], c0[2] * rgb[2], c0[3]];
+    }
+    let proj_normal = (body_rot * rot_deg_yxz(p.rotation) * Vec3::Y).normalize_or_zero();
+    let angle_deg = proj_normal.dot(Vec3::Y).clamp(-1.0, 1.0).acos().to_degrees();
+    let angle_falloff = if p.falloff_angle_stop > p.falloff_angle_start + 0.5 && angle_deg > p.falloff_angle_start {
+        (1.0 - (angle_deg - p.falloff_angle_start) / (p.falloff_angle_stop - p.falloff_angle_start))
+            .clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let ci = p.color_intensity * angle_falloff;
     let mat = materials.add(StandardMaterial {
         base_color: Color::srgba(c0[0] * ci, c0[1] * ci, c0[2] * ci, c0[3]),
         base_color_texture: Some(tex),
@@ -4411,7 +4507,9 @@ fn build_lightning_mesh(
     tile_dist: f32,
     envelope_min_radius: f32,
     envelope_max_radius: f32,
+    envelope_length: f32,
     envelope_shape: Option<&Curve<f32>>,
+    cpoint_tension: f32,
     envelope_width_amt: f32,
     envelope_height_amt: f32,
     envelope_depth_amt: f32,
@@ -4460,8 +4558,13 @@ fn build_lightning_mesh(
         let u = i as f32 / segs as f32;
         let mut p = from.lerp(to, u);
         if i > 0 && i < segs {
+            let u_env = if envelope_length > 0.01 {
+                (u * len / envelope_length).clamp(0.0, 1.0)
+            } else {
+                u
+            };
             let env_mult = envelope_shape
-                .map(|c| c.sample(u).clamp(0.0, 2.0))
+                .map(|c| c.sample(u_env).clamp(0.0, 2.0))
                 .unwrap_or_else(|| (u * std::f32::consts::PI).sin());
             let sim_mult = sim_influence
                 .map(|c| c.sample(u).clamp(0.0, 2.0))
@@ -4475,6 +4578,14 @@ fn build_lightning_mesh(
                 + dir * ((h3 * jitter_amp * 0.35 * envelope_depth_amt) + travel_offset * env_mult * sim_mult);
         }
         pts.push(p);
+    }
+    if cpoint_tension > 0.05 && pts.len() >= 4 {
+        let smooth = (cpoint_tension / (1.0 + cpoint_tension)).clamp(0.0, 0.65);
+        let orig = pts.clone();
+        for i in 1..(pts.len() - 1) {
+            let avg = (orig[i - 1] + orig[i + 1]) * 0.5;
+            pts[i] = orig[i].lerp(avg, smooth * 0.5);
+        }
     }
 
     let mut positions = Vec::with_capacity((segs + 1) * 4);
@@ -4715,7 +4826,9 @@ fn spawn_lightning_node(
         zap.tile_dist,
         zap.envelope_min_radius,
         zap.envelope_max_radius,
+        zap.envelope_length,
         zap.envelope_shape.as_ref(),
+        zap.cpoint_tension,
         zap.envelope_width_amt,
         zap.envelope_height_amt,
         zap.envelope_depth_amt,
@@ -4751,7 +4864,9 @@ fn spawn_lightning_node(
                 tile_dist: zap.tile_dist,
                 envelope_min_radius: zap.envelope_min_radius,
                 envelope_max_radius: zap.envelope_max_radius,
+                envelope_length: zap.envelope_length,
                 envelope_shape: zap.envelope_shape.clone(),
+                cpoint_tension: zap.cpoint_tension,
                 tessellation_dist: zap.tessellation_dist,
                 cpoint_spacing: zap.cpoint_spacing,
                 cpoint_recreate_time: zap.cpoint_recreate_time,
@@ -4760,6 +4875,9 @@ fn spawn_lightning_node(
                 cpoint_travel_dist_per_sec: zap.cpoint_travel_dist_per_sec,
                 cpoint_simulation_influence: zap.cpoint_simulation_influence.clone(),
                 random_width_percent: zap.random_width_percent,
+                eval_uv_scroll_per_frame: zap.eval_uv_scroll_per_frame,
+                eval_cpoint_rotate_per_frame: zap.eval_cpoint_rotate_per_frame,
+                start_delay: 0.0,
                 uv_offset,
                 animate_texture: zap.animate_texture,
                 texture_anim_timer: zap.texture_anim_timer,
@@ -4860,7 +4978,9 @@ fn spawn_lightning_node(
                         tile_dist: zap.tile_dist,
                         envelope_min_radius: zap.envelope_min_radius,
                         envelope_max_radius: zap.envelope_max_radius,
+                        envelope_length: zap.envelope_length,
                         envelope_shape: zap.envelope_shape.clone(),
+                        cpoint_tension: zap.cpoint_tension,
                         tessellation_dist: zap.tessellation_dist,
                         cpoint_spacing: zap.cpoint_spacing,
                         cpoint_recreate_time: zap.cpoint_recreate_time,
@@ -4869,6 +4989,18 @@ fn spawn_lightning_node(
                         cpoint_travel_dist_per_sec: zap.cpoint_travel_dist_per_sec,
                         cpoint_simulation_influence: zap.cpoint_simulation_influence.clone(),
                         random_width_percent: zap.random_width_percent,
+                        eval_uv_scroll_per_frame: zap.eval_uv_scroll_per_frame,
+                        eval_cpoint_rotate_per_frame: zap.eval_cpoint_rotate_per_frame,
+                        start_delay: if inst
+                            .spec
+                            .master_clone_start_method
+                            .eq_ignore_ascii_case("AFTERDELAY")
+                            && inst.spec.master_clone_start_delay > 0.0
+                        {
+                            (hop as f32 + 1.0) * inst.spec.master_clone_start_delay
+                        } else {
+                            0.0
+                        },
                         uv_offset,
                         animate_texture: zap.animate_texture,
                         texture_anim_timer: zap.texture_anim_timer,
@@ -5388,8 +5520,11 @@ pub fn step_fx(
 
     for (entity, mut beam, mesh3d) in &mut beams {
         beam.age += dt;
+        if beam.age < beam.start_delay {
+            continue;
+        }
         beam.dyn_color_age += dt;
-        if beam.age >= beam.duration {
+        if beam.age >= beam.start_delay + beam.duration {
             commands.entity(entity).try_despawn();
             continue;
         }
@@ -5401,10 +5536,17 @@ pub fn step_fx(
             }
         }
         if let Some(mut mat) = materials.get_mut(&beam.material) {
-            if beam.uv_scroll_rate.abs() > 1e-4 || beam.uv_offset.abs() > 1e-4 {
+            if (beam.eval_uv_scroll_per_frame && beam.uv_scroll_rate.abs() > 1e-4)
+                || beam.uv_offset.abs() > 1e-4
+            {
+                let scroll = if beam.eval_uv_scroll_per_frame {
+                    beam.uv_scroll_rate * (beam.age - beam.start_delay)
+                } else {
+                    0.0
+                };
                 mat.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(
                     0.0,
-                    beam.uv_offset + beam.uv_scroll_rate * beam.age,
+                    beam.uv_offset + scroll,
                 ));
             }
             if let Some(dc) = &beam.dynamic_color {
@@ -5458,7 +5600,9 @@ pub fn step_fx(
                     beam.tile_dist,
                     beam.envelope_min_radius,
                     beam.envelope_max_radius,
+                    beam.envelope_length,
                     beam.envelope_shape.as_ref(),
+                    beam.cpoint_tension,
                     beam.envelope_width_amt,
                     beam.envelope_height_amt,
                     beam.envelope_depth_amt,
@@ -5467,7 +5611,11 @@ pub fn step_fx(
                     (beam.cpoint_rise_per_sec * beam.age).clamp(-1.5, 1.5),
                     (beam.cpoint_travel_dist_per_sec * beam.age).clamp(-1.5, 1.5),
                     beam.cpoint_simulation_influence.as_ref(),
-                    (beam.cpoint_rotate_deg_per_sec * beam.age).to_radians(),
+                    if beam.eval_cpoint_rotate_per_frame {
+                        (beam.cpoint_rotate_deg_per_sec * beam.age).to_radians()
+                    } else {
+                        0.0
+                    },
                     beam.random_width_percent,
                     beam.color.as_ref(),
                     beam.color_ramp_start,
