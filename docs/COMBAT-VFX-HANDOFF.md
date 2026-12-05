@@ -3,11 +3,10 @@
 ## Worktree and Build State
 
 - **Worktree**: `/run/media/system/HD2/working files/OpenHero-combat-vfx`
-- **Branch**: `combat-visuals-complete` (branched from `main` at `883799b`; uncommitted, not merged)
-- **Main checkout warning**: `/run/media/system/HD2/working files/OpenHero` currently has an unrelated in-progress merge conflict on `flash-hud`. Do not modify that checkout.
-- **Incremental build**: Run `./scripts/viewer-quick.sh` from `/run/media/system/HD2/working files/OpenHero-combat-vfx`. That script builds inside the `kjk-dev` distrobox container in 15 to 42 seconds without recompiling Bevy.
+- **Branch**: `combat-visuals-complete` (branched from `main` at `883799b`; committed, not merged)
+- **Incremental build**: Run `./scripts/viewer-quick.sh` from `/run/media/system/HD2/working files/OpenHero-combat-vfx`. That script builds inside the `kjk-dev` distrobox container in 15 to 43 seconds without recompiling Bevy.
 - **Launching the viewer**: Run `./target-box/release/openhero` directly on the host so it uses the NVIDIA RTX 3060 Vulkan driver. Launching inside `distrobox enter kjk-dev` falls back to `llvmpipe` and exits.
-- **Unit tests**: Run `cargo test --release -p fmt_swtor -p swtor_world -- fx gom::epp actions sfx`. All 52 tests currently pass.
+- **Unit tests**: Run `cargo test --release -p fmt_swtor -p swtor_world -- fx gom::epp actions sfx`. All 53 tests pass.
 - **Reference specification**: Full SWTOR archive and binary census results are documented in `docs/COMBAT-VFX-REFERENCE.md`.
 - **Diagnostic tools**: `crates/cli/examples/vfx_census.rs` re-runs the full archive census, and `crates/cli/examples/vfx_inspect.rs` inspects a single ability's resolved scripts and `.fxspec` nodes.
 
@@ -24,63 +23,32 @@
 
 ---
 
-## Remaining Ignored Fields and Runtime Assumptions
+## Completed Follow-Up Items (2026-12-05)
 
-The list below comes from an automated diff of all 22,595 `.fxspec` files, all 36,804 `.prt` files, and all `Fx*` / `Resolved*` structs against the current renderer.
+All 17 Priority 1 and Priority 2 items from the archive diff have now been implemented on `combat-visuals-complete`:
 
-### Priority 1: Highest Visual Impact
+1. **Per-particle random range sampling** — Added `Range::sample` (supporting HeroEngine `bias`) and `Range::map` in `fmt_swtor::fxspec`, stored full ranges on `ResolvedEmitter` (`.InitialRotation2D`, `.DeltaRotation2D`, `.LifeSpan`, `.InitialParticleVelocity`, `.Trajectory`, `.NumberToEmit`), and sampled them per particle with a deterministic hash seed in both burst and continuous emitters.
+2. **Animated `.XScale2D` and `.YScale2D` curves** — Stored full `Curve<f32>` curves on `ResolvedEmitter` and `FxBillboard` and evaluated both axes every frame in `step_fx`.
+3. **Lightning UV scrolling and bloom tier** — Wired `uv_scroll_rate` and `bloom_boost` (mapped from `_fxBloomMode`) through `ResolvedLightning` and `FxBeam`, scrolling `mat.uv_transform` along V each frame.
+4. **`FxTransformArc` target overrides** — Wired `target_loc`, `target_loc_node`, `target_loc_bone`, and `target_offset` into `ResolvedArc` and `ActionKind::StartArc`.
+5. **`.InitialRotation3D` for `GRANNY` 3D mesh bursts** — Parsed per-axis degree ranges in `swtor_world::fx` and applied sampled starting rotations to each `GRANNY` piece in `spawn_model_node`.
+6. **Model fade-in and fade-out curves** — Wired `FxModel.fade_in` and `fade_out` (gated by `how_to_start`/`how_to_stop`) into `ResolvedModel` and converted them into `FxTimedMesh` fade curves.
+7. **Remaining `FxTrigger` events** — Emitted `TransformStart`, `TransformStop`, `TransformReverse`, `TransformRepeat`, `TransformArcApex` (at `u >= 0.5`), `ModelFaderRepeat`, `ModelFaderReverse`, and `Expired` in `step_fx_instances`.
+8. **`.UseSoftParticles` boolean gate** — Disabled soft-particle depth fading whenever `.UseSoftParticles=false`.
+9. **`_fxUseHue` XML gate** — Parsed `_fxUseHue` on `FxEmitter` and combined it with `.UseParticleHueing`.
+10. **Spot lights** — Wired `inner_angle` and `outer_angle` into `ResolvedLight`, spawned Bevy `SpotLight` when `is_spot` is true, and updated both `PointLight` and `SpotLight` intensities in `step_fx`.
+11. **Transformer reverse curves and extra curve shapes** — Added `TransformCurve` (`Linear`, `EaseIn`, `EaseOut`, `Smooth`, `Square`, `InvSquare`, `Twist`, `Hold`) and `_trUseOneReverseCurve`/`_trReverseCurveType` support in `ActiveTransformer` and `ActiveFader`.
+12. **`FxFollower` 3-axis movement speed and rotation speed** — Passed `move_speed` and `rotation_speed` into `ResolvedDummy` and `ActiveMover`, stepping per axis and slerping rotation at `rotation_speed`.
+13. **`_fxStartTick` and `_fxStopTick`** — Parsed both fields across all XML node lists, tracked `tick_count` on `FxInstance`, and filtered `OnFxTick` triggers against the requested tick number.
+14. **`epp` `StopFx` (`COMMAND_KIND = 11`)** — Matched `script.stop_effects` handles against `PlayFx.handle` in `openhero/src/main.rs` and capped `FxInstance.max_age` via `ResolvedFx.stop_after`.
+15. **Cast-time implicit bindings and clip length** — Replaced the hardcoded `0.6 s` `on_appearance_end` delay with actual `.jba` clip length (`clip_length`), and resolved `ServerTravelTime` and weapon crystal color at cast time in `step_fx_instances` using live caster-to-target distance and equipped `SaberBlade` color.
+16. **Burst caps and attached UVSPACE rim lights** — Raised burst caps from `12 / 8 / 4` to `24 / 12 / 8`, scaled `UVSPACE`/character rim `PointLight` intensity by `p.color_intensity`, and attached it to the target joint so it tracks moving combatants.
+17. **Minor rendering flags** — Wired `_fxDrawOrder`, `.DepthBias`, `.BackFace`, `.AlphaFalloff`, `.FarAlphaFalloff`, `.CollisionResponse` (`Bounce`/`Stop`/`Die`), and `_fxCollidable` into `ResolvedEmitter` and `FxBillboard`.
 
-1. **Per-particle random range sampling**
-   - `.InitialRotation2D` (2,401 files use `<-180,180,360,0>`), `.DeltaRotation2D` (569 files use `<-1,1,0.5,0>`), `.LifeSpan`, `.InitialParticleVelocity`, `.Trajectory`, and `.NumberToEmit` currently call `.midpoint()`.
-   - Symmetric ranges like `<-180,180>` and `<-1,1>` collapse to `0.0`, so particles in a burst all spawn upright with zero spin.
-   - Store the full `Range` (min, max, mid, bias) on `ResolvedEmitter` and sample per particle using a deterministic hash seed.
+### Still Pending
 
-2. **Animated `.XScale2D` and `.YScale2D` curves**
-   - Both properties are full `Curve<f32>` timelines in `.prt` files, but `swtor_world/src/fx.rs` samples them once at `t = 0.25` and freezes them as `base_scale: [f32; 2]`.
-   - Particles that squash or stretch over their lifetime stay locked to their `t = 0.25` aspect ratio.
-   - Store `Curve<f32>` for both axes on `ResolvedEmitter` and `FxBillboard`, and sample them at `(elapsed, lifespan)` each frame.
-
-3. **Lightning UV scrolling and bloom tier**
-   - `FxLightning.uv_scroll_rate` and `FxLightning.bloom_mode` are already parsed in `fmt_swtor/src/fxspec.rs`, but `swtor_world/src/fx.rs` does not copy them into `ResolvedLightning`.
-   - Copy both fields into `ResolvedLightning` and `FxBeam`, scroll `mat.uv_transform` each frame in `step_fx`, and derive the lightning HDR multiplier from `bloom_mode`.
-
-4. **`FxTransformArc` target overrides**
-   - `FxTransformArc.target_loc`, `target_loc_bone`, and `target_offset` are already parsed in `fmt_swtor/src/fxspec.rs`, but `viewer_bodies/src/fx.rs` hardcodes `AttachTarget::Target` and `"vfx_aim01"` for every arc.
-   - Copy those three fields into `ResolvedArc` and resolve the arc endpoint from them in `ActionKind::StartArc`.
-
-5. **`.InitialRotation3D` for `GRANNY` 3D mesh bursts**
-   - 1,312 `.prt` files author `.InitialRotation3D` (for example `(90,0,0)`, `(0,90,0)`, `(90,90,180)`, or per-axis ranges).
-   - `swtor_world/src/fx.rs` ignores this property, so 3D mesh bursts always spawn unrotated.
-   - Parse `.InitialRotation3D` in `swtor_world/src/fx.rs` and apply it as the starting rotation of each `GRANNY` piece in `spawn_model_node`.
-
-6. **Model fade-in and fade-out curves**
-   - `FxModel.fade_in`, `fade_out`, `how_to_start`, and `how_to_stop` are parsed in `fmt_swtor/src/fxspec.rs`.
-   - `swtor_world/src/fx.rs` only uses `fade_in + fade_out` as a duration fallback, and `spawn_model_node` passes `fade_in: None` and `fade_out: None` into `FxTimedMesh`.
-   - Pass model fade durations or curves into `ResolvedModel` and `FxTimedMesh` so 3D models fade smoothly on start and stop.
-
-7. **Unemitted `FxTrigger` events**
-   - All 17 `FxTrigger` variants are parsed so none misfire at `t = 0`.
-   - Eleven variants do not yet emit matching `FxEvent`s in `step_fx_instances`: `OnExpire`, `OnCollide`, `OnLostTarget`, `OnAnimationNote`, `OnTransformStart`, `OnTransformStop`, `OnTransformReverse`, `OnTransformRepeat`, `OnTransformArcApex`, `OnModelFaderRepeat`, and `OnModelFaderReverse`.
-   - Emit `TransformStart`, `TransformStop`, `TransformReverse`, `TransformRepeat`, `TransformArcApex` (at `u >= 0.5`), `ModelFaderRepeat`, and `ModelFaderReverse` from the existing `ActiveTransformer`, `ActiveArc`, and `ActiveFader` loops.
-
-### Priority 2: Medium Visual Impact and Runtime Assumptions
-
-8. **`.UseSoftParticles` boolean gate** — 1,011 `.prt` files set `.UseSoftParticles` (`813` false, `198` true). Currently soft particles activate whenever `.SoftParticle_MaxDepth > 0`, even when `.UseSoftParticles=false`.
-9. **`_fxUseHue` XML gate** — 24,048 XML emitters carry `_fxUseHue=true`. Currently only `.UseParticleHueing` in `.prt` is checked.
-10. **Spot lights (`FxLight.is_spot`, `inner_angle`, `outer_angle`)** — Already parsed, but `spawn_light_node` spawns every light as a `PointLight` instead of a `SpotLight` when `is_spot` is true.
-11. **Transformer reverse curves and extra curve shapes** — 13,808 transformers set `_trUseOneReverseCurve=true` with `_trReverseCurveType`, and some use `SQUARE`, `INV_SQUARE`, `TWIST`, or `HOLD`. `ActiveTransformer` currently reuses the forward curve and only implements linear, ease-in, ease-out, and smooth.
-12. **`FxFollower` 3-axis movement speed and rotation speed** — `FxFollower.move_speed` and `rotation_speed` are parsed in `fxspec.rs` but ignored in `swtor_world/src/fx.rs`.
-13. **`_fxStartTick` and `_fxStopTick`** — Not tracked on `ONFXTICK` nodes, so nodes meant to start or stop on a specific tick number trigger on every tick.
-14. **`epp` `StopFx` (`COMMAND_KIND = 11`)** — Parsed into `ScriptPlays.stop_effects`, but `crates/openhero/src/main.rs` does not yet queue timed stop actions from it.
-15. **Kit-load-time assumptions in `crates/openhero/src/main.rs`**
-    - `ServerTravelTime` (`@trDuration`) is estimated at kit-load time using a fixed `12.0 m` distance instead of the live caster-to-target distance at cast time.
-    - `fx.on_appearance_end` adds a fixed `0.6 s` delay instead of using the actual animation clip length.
-    - `apply_implicit_bindings` passes `None` for weapon crystal color at kit-load time, so `@param` bindings using `PrimaryMeleeData` do not receive the player's equipped saber color at cast time.
-16. **Particle burst caps and mesh-projector approximations**
-    - Bursts are capped at 12 billboards (`GRANNY` at 8, continuous bursts at 4).
-    - Character and FX-model projectors (`UVSPACE`, `_fxProjectOnModelsInFxOnly`, character-only) are approximated with a `PointLight` flash rather than projecting a texture onto the character or FX mesh.
-17. **Minor rendering flags not wired**
-    - `FxEmitter.draw_order`, `.DepthBias` (6,866 non-1.0), `.BackFace` (579 false), `.AlphaFalloff` (1,064 non-zero), `.FarAlphaFalloff` (1,420 non-zero), `.CollisionResponse` (`COLLIDE_BOUNCE`/`STOP`/`DIE`), and `_fxCollidable` (18,081 true).
+- Interactive visual verification in the viewer (`./target-box/release/openhero`) on Tatooine Canyon and ship interiors.
+- True mesh-projected decal shaders for `UVSPACE` / character-only projectors (currently approximated by the attached `PointLight` rim flash).
 
 ## Verified Unit Rules (Do Not Regress)
 

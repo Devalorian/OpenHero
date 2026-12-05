@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use fmt_swtor::fxspec::{self, Curve, FxSpec, FxSpecXml, Interp, Keyframe};
+use fmt_swtor::fxspec::{self, Curve, FxSpec, FxSpecXml, Interp, Keyframe, Range};
 
 /// Billboard orientation mode from `.OrientationAxis`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,6 +37,27 @@ pub enum EmitterShape {
     Ellipsoid,
     Spray,
     Capsule,
+}
+
+/// Ground/surface collision behaviour for billboard particles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CollisionResponse {
+    #[default]
+    None,
+    Bounce,
+    Stop,
+    Die,
+}
+
+fn parse_collision_response(raw: Option<&str>, collidable: bool) -> CollisionResponse {
+    match raw.map(|s| s.trim().to_ascii_uppercase()).as_deref() {
+        Some("COLLIDE_BOUNCE") | Some("BOUNCE") => CollisionResponse::Bounce,
+        Some("COLLIDE_STOP") | Some("STOP") => CollisionResponse::Stop,
+        Some("COLLIDE_DIE") | Some("DIE") => CollisionResponse::Die,
+        Some("COLLIDE_IGNORE") | Some("IGNORE") | Some("NONE") => CollisionResponse::None,
+        _ if collidable => CollisionResponse::Bounce,
+        _ => CollisionResponse::None,
+    }
 }
 
 /// Blend mode for a 3D `.gr2` effect model derived from its `.mat` shader.
@@ -111,6 +132,41 @@ fn internal_attach_node(attach_to: &str) -> Option<String> {
     }
 }
 
+/// Easing curve shape for `_fxTransformerList` and `_fxModelFaderList`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransformCurve {
+    #[default]
+    Linear,
+    EaseIn,
+    EaseOut,
+    Smooth,
+    Square,
+    InvSquare,
+    Twist,
+    Hold,
+}
+
+fn parse_transform_curve(raw: &str) -> TransformCurve {
+    let u = raw.trim().to_ascii_uppercase();
+    if u.contains("INV_SQUARE") || u.contains("INVSQUARE") {
+        TransformCurve::InvSquare
+    } else if u.contains("SQUARE") {
+        TransformCurve::Square
+    } else if u.contains("TWIST") {
+        TransformCurve::Twist
+    } else if u.contains("HOLD") {
+        TransformCurve::Hold
+    } else if u.contains("SMOOTH") || (u.contains("EASE_IN") && u.contains("EASE_OUT")) {
+        TransformCurve::Smooth
+    } else if u.contains("EASE_IN") {
+        TransformCurve::EaseIn
+    } else if u.contains("EASE_OUT") {
+        TransformCurve::EaseOut
+    } else {
+        TransformCurve::Linear
+    }
+}
+
 /// A resolved `_fxList` lifecycle group.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedGroup {
@@ -122,6 +178,8 @@ pub struct ResolvedGroup {
     pub when_to_stop: FxTrigger,
     pub stop_fx_name: String,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
     pub time_out: f32,
 }
 
@@ -138,6 +196,8 @@ pub struct ResolvedDummy {
     pub target_node: String,
     pub target_bone: String,
     pub speed: f32,
+    pub move_speed: [f32; 3],
+    pub rotation_speed: f32,
     pub offset: [f32; 3],
     pub rotation: [f32; 3],
     pub scale: [f32; 3],
@@ -148,6 +208,8 @@ pub struct ResolvedDummy {
     pub when_to_stop: FxTrigger,
     pub stop_fx_name: String,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
 }
 
 /// A resolved dynamic re-parenting action from `_fxAttacherList`.
@@ -177,8 +239,9 @@ pub struct ResolvedModelFader {
     pub duration: f32,
     pub start: f32,
     pub target: f32,
-    pub ease_in: bool,
-    pub ease_out: bool,
+    pub repeat_count: u32,
+    pub reverse: bool,
+    pub curve: TransformCurve,
 }
 
 /// A periodic sub-`.fxspec` spawner from a `.prt` with `.ParticleType=FXSPEC`
@@ -197,6 +260,8 @@ pub struct ResolvedSubFxSpawner {
     pub stop_fx_name: String,
     pub start_delay: f32,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
     pub emit_frequency: f32,
     pub radius: [f32; 3],
     pub group_timeout: f32,
@@ -216,6 +281,8 @@ pub struct ResolvedEmitter {
     pub stop_fx_name: String,
     pub start_delay: f32,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
     pub on_fx_start: bool,
     pub speed: f32,
     pub target_node: String,
@@ -228,8 +295,10 @@ pub struct ResolvedEmitter {
     pub facing: bool,
     pub link_children: bool,
     pub count: u32,
+    pub count_range: Range,
     pub emit_frequency: f32,
     pub lifespan: f32,
+    pub lifespan_range: Range,
     pub texture: Option<String>,
     pub mask_texture: Option<String>,
     pub additive: bool,
@@ -238,9 +307,13 @@ pub struct ResolvedEmitter {
     pub orientation: OrientationAxis,
     pub align_to_trajectory: bool,
     pub initial_rot_2d: f32,
+    pub initial_rot_2d_range: Range,
     pub delta_rot_2d: f32,
+    pub delta_rot_2d_range: Range,
     pub size: Curve<f32>,
     pub base_scale: [f32; 2],
+    pub x_scale: Curve<f32>,
+    pub y_scale: Curve<f32>,
     pub color: Curve<[f32; 4]>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
     pub bloom_boost: f32,
@@ -252,6 +325,7 @@ pub struct ResolvedEmitter {
     pub weapon_color_tints: Vec<(String, [f32; 4])>,
     pub use_chase_target: bool,
     pub trajectory: [f32; 3],
+    pub trajectory_range: [Range; 3],
     pub motion: Option<Curve<[f32; 3]>>,
     pub buoyancy: f32,
     pub drag: f32,
@@ -266,6 +340,7 @@ pub struct ResolvedEmitter {
     pub emitter_radius: [f32; 3],
     pub spray_angle: f32,
     pub initial_speed: f32,
+    pub initial_speed_range: Range,
     pub grid: [u32; 2],
     pub texture_number: u32,
     pub start_frame: f32,
@@ -289,6 +364,18 @@ pub struct ResolvedEmitter {
     pub soft_particle_depth: f32,
     /// Soft-particle contrast/sharpness exponent (from `.SoftParticle_Sharpness`).
     pub soft_particle_sharpness: f32,
+    /// XML `_fxDrawOrder` priority bias.
+    pub draw_order: i32,
+    /// `.DepthBias` multiplier (1.0 = neutral).
+    pub depth_bias: f32,
+    /// `.BackFace` two-sided rendering flag (true = double-sided).
+    pub back_face: bool,
+    /// `.AlphaFalloff` near-camera fade distance in metres.
+    pub alpha_falloff: f32,
+    /// `.FarAlphaFalloff` far-camera fade distance in metres.
+    pub far_alpha_falloff: f32,
+    /// Ground collision response from `.CollisionResponse` / `_fxCollidable`.
+    pub collision_response: CollisionResponse,
     pub group_timeout: f32,
     pub transformer: Option<ResolvedTransformer>,
 }
@@ -305,8 +392,8 @@ pub struct ResolvedTransformer {
     pub duration: f32,
     pub repeat_count: u32,
     pub reverse: bool,
-    pub ease_in: bool,
-    pub ease_out: bool,
+    pub forward_curve: TransformCurve,
+    pub reverse_curve: Option<TransformCurve>,
     pub ignore_position: bool,
     pub use_offset_position: bool,
     pub start_position: [f32; 3],
@@ -334,6 +421,10 @@ pub struct ResolvedArc {
     pub start_fx_name: String,
     pub start_delay: f32,
     pub duration: f32,
+    pub target_loc: AttachTarget,
+    pub target_loc_node: Option<String>,
+    pub target_loc_bone: String,
+    pub target_offset: [f32; 3],
     pub arc_size: f32,
     pub rotate_with_arc: bool,
 }
@@ -384,6 +475,10 @@ pub struct ResolvedModel {
     pub stop_fx_name: String,
     pub start_delay: f32,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
+    pub fade_in: f32,
+    pub fade_out: f32,
     pub duration: f32,
     pub offset: [f32; 3],
     pub local_offset: [f32; 3],
@@ -400,7 +495,9 @@ pub struct ResolvedModel {
     pub initial_speed: f32,
     /// Emission radius in HeroEngine units for `GRANNY` `.prt` bursts.
     pub emitter_radius: [f32; 3],
-    /// Angular spin velocity in degrees/sec for `GRANNY` `.prt` bursts.
+    /// Starting 3D Euler rotation ranges (degrees) for `GRANNY` `.prt` bursts.
+    pub initial_rot_3d: [Range; 3],
+    /// Angular spin velocity in radians/sec for `GRANNY` `.prt` bursts.
     pub delta_rot_3d: [f32; 3],
     /// Vertical buoyancy acceleration for `GRANNY` `.prt` bursts.
     pub buoyancy: f32,
@@ -440,6 +537,8 @@ pub struct ResolvedProjector {
     pub stop_fx_name: String,
     pub start_delay: f32,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
     pub duration: f32,
     pub offset: [f32; 3],
     pub local_offset: [f32; 3],
@@ -477,11 +576,14 @@ pub struct ResolvedLight {
     pub stop_fx_name: String,
     pub start_delay: f32,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
     pub duration: f32,
     pub intensity: f32,
     pub range: f32,
     pub color: [f32; 4],
     pub is_spot: bool,
+    pub inner_angle: f32,
     pub outer_angle: f32,
     pub fade_in: Option<Curve<f32>>,
     pub fade_out: Option<Curve<f32>>,
@@ -504,6 +606,8 @@ pub struct ResolvedLightning {
     pub stop_fx_name: String,
     pub start_delay: f32,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
     pub duration: f32,
     pub texture: Option<String>,
     pub hue_ramp: Option<Curve<[f32; 4]>>,
@@ -514,6 +618,8 @@ pub struct ResolvedLightning {
     pub use_alpha_blend: bool,
     pub tile_dist: f32,
     pub envelope_max_radius: f32,
+    pub uv_scroll_rate: f32,
+    pub bloom_boost: f32,
 }
 
 /// Master group timer mode from `_fxMasterGroup._fxTimerType`.
@@ -538,6 +644,12 @@ pub struct ResolvedFx {
     /// Extra delay before the whole effect starts (from `epp` `@fxStartDelay`
     /// or a clip's `anim_library.mph` event timestamp).
     pub instance_start_delay: f32,
+    /// Optional timed stop (seconds from cast start) from an `epp` `StopFx` command.
+    pub stop_after: Option<f32>,
+    /// Projectile travel speed in metres/sec for cast-time `ServerTravelTime` resolution.
+    pub dynamic_travel_speed: Option<f32>,
+    /// Unresolved `epp` implicit bindings applied at cast time with live distance & saber color.
+    pub implicit_bindings: Vec<(String, fmt_swtor::gom::epp::ImplicitVar)>,
     /// Optional `epp` role override for the `.fxspec`'s `CASTER` slot (`Enum(26)`).
     pub caster_override: Option<AttachTarget>,
     /// Optional `epp` role override for the `.fxspec`'s `TARGET` slot (`Enum(27)`).
@@ -631,6 +743,7 @@ impl ResolvedFx {
                     {
                         for e in &mut self.emitters {
                             e.lifespan = (e.lifespan * mult).clamp(0.05, 5.0);
+                            e.lifespan_range = e.lifespan_range.map(|v| (v * mult).clamp(0.05, 5.0));
                         }
                     }
                 }
@@ -849,6 +962,8 @@ pub fn resolve_projectile_fallback(
         target_node: "TARGET".to_string(),
         target_bone: target_bone.to_string(),
         speed: speed_m,
+        move_speed: [0.0; 3],
+        rotation_speed: 0.0,
         offset: [0.0; 3],
         rotation: [0.0; 3],
         scale: [1.0; 3],
@@ -859,6 +974,8 @@ pub fn resolve_projectile_fallback(
         when_to_stop: FxTrigger::OnTargetComplete,
         stop_fx_name: "epp_proj".to_string(),
         stop_delay: 0.0,
+        start_tick: 0,
+        stop_tick: 0,
     });
     if arc > 0.01 {
         out.arcs.push(ResolvedArc {
@@ -869,6 +986,10 @@ pub fn resolve_projectile_fallback(
             start_fx_name: "epp_proj".to_string(),
             start_delay: 0.0,
             duration: (12.0 / speed_m).clamp(0.15, 1.2),
+            target_loc: AttachTarget::Target,
+            target_loc_node: None,
+            target_loc_bone: target_bone.to_string(),
+            target_offset: [0.0; 3],
             arc_size: (arc * FX_TO_METRES).clamp(0.3, 4.0),
             rotate_with_arc: true,
         });
@@ -885,6 +1006,8 @@ pub fn resolve_projectile_fallback(
         stop_fx_name: "epp_proj".to_string(),
         start_delay: 0.0,
         stop_delay: 0.0,
+        start_tick: 0,
+        stop_tick: 0,
         on_fx_start: true,
         speed: 0.0,
         target_node: String::new(),
@@ -897,8 +1020,10 @@ pub fn resolve_projectile_fallback(
         facing: false,
         link_children: true,
         count: 1,
+        count_range: Range::fixed(1.0),
         emit_frequency: 0.04,
         lifespan: 0.14,
+        lifespan_range: Range::fixed(0.14),
         texture: Some("/resources/art/fx/texture/glow/bw_flare_gray.dds".to_string()),
         mask_texture: None,
         additive: true,
@@ -907,7 +1032,9 @@ pub fn resolve_projectile_fallback(
         orientation: OrientationAxis::Xyz,
         align_to_trajectory: false,
         initial_rot_2d: 0.0,
+        initial_rot_2d_range: Range::fixed(0.0),
         delta_rot_2d: 0.0,
+        delta_rot_2d_range: Range::fixed(0.0),
         size: Curve {
             keys: vec![
                 Keyframe { t: 0.0, value: 1.0, interp: Interp::Linear },
@@ -917,6 +1044,8 @@ pub fn resolve_projectile_fallback(
             cycle_duration: None,
         },
         base_scale: [0.035, 0.035],
+        x_scale: Curve::constant(0.035),
+        y_scale: Curve::constant(0.035),
         color: Curve::constant(tint),
         hue_ramp: None,
         bloom_boost: 1.6,
@@ -925,6 +1054,7 @@ pub fn resolve_projectile_fallback(
         weapon_color_tints: Vec::new(),
         use_chase_target: false,
         trajectory: [0.0; 3],
+        trajectory_range: [Range::fixed(0.0); 3],
         motion: None,
         buoyancy: 0.0,
         drag: 0.0,
@@ -939,6 +1069,7 @@ pub fn resolve_projectile_fallback(
         emitter_radius: [0.0; 3],
         spray_angle: 30.0,
         initial_speed: 0.0,
+        initial_speed_range: Range::fixed(0.0),
         grid: [1, 1],
         texture_number: 0,
         start_frame: 0.0,
@@ -960,6 +1091,12 @@ pub fn resolve_projectile_fallback(
         secondary_trail_width: 0.0,
         soft_particle_depth: 0.0,
         soft_particle_sharpness: 0.5,
+        draw_order: 0,
+        depth_bias: 1.0,
+        back_face: true,
+        alpha_falloff: 0.0,
+        far_alpha_falloff: 0.0,
+        collision_response: CollisionResponse::None,
         group_timeout: 1.2,
         transformer: None,
     });
@@ -1063,12 +1200,10 @@ fn prop<'a>(spec: &'a FxSpec, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn parse_trajectory(raw: &str) -> [f32; 3] {
+fn parse_vec3_ranges(raw: &str) -> Option<[Range; 3]> {
     let s = raw.trim();
-    let Some(inner) = s.strip_prefix('(').and_then(|v| v.strip_suffix(')')) else {
-        return [0.0; 3];
-    };
-    let mut vals = [0.0f32; 3];
+    let inner = s.strip_prefix('(').and_then(|v| v.strip_suffix(')'))?;
+    let mut vals = [Range::fixed(0.0); 3];
     let mut idx = 0usize;
     let mut depth = 0usize;
     let mut start = 0usize;
@@ -1077,9 +1212,7 @@ fn parse_trajectory(raw: &str) -> [f32; 3] {
             '<' => depth += 1,
             '>' => depth = depth.saturating_sub(1),
             ',' if depth == 0 && idx < 2 => {
-                vals[idx] = fxspec::parse_range(&inner[start..i])
-                    .map(|r| r.midpoint())
-                    .unwrap_or(0.0);
+                vals[idx] = fxspec::parse_range(&inner[start..i]).unwrap_or(Range::fixed(0.0));
                 idx += 1;
                 start = i + 1;
             }
@@ -1087,14 +1220,17 @@ fn parse_trajectory(raw: &str) -> [f32; 3] {
         }
     }
     if idx < 3 {
-        vals[idx] = fxspec::parse_range(&inner[start..])
-            .map(|r| r.midpoint())
-            .unwrap_or(0.0);
+        vals[idx] = fxspec::parse_range(&inner[start..]).unwrap_or(Range::fixed(0.0));
     }
+    Some(vals)
+}
+
+fn parse_trajectory_ranges(raw: &str) -> [Range; 3] {
+    let raw_ranges = parse_vec3_ranges(raw).unwrap_or([Range::fixed(0.0); 3]);
     [
-        (vals[0] * FX_TO_METRES).clamp(-25.0, 25.0),
-        (vals[1] * FX_TO_METRES).clamp(-25.0, 25.0),
-        (vals[2] * FX_TO_METRES).clamp(-25.0, 25.0),
+        raw_ranges[0].map(|v| (v * FX_TO_METRES).clamp(-25.0, 25.0)),
+        raw_ranges[1].map(|v| (v * FX_TO_METRES).clamp(-25.0, 25.0)),
+        raw_ranges[2].map(|v| (v * FX_TO_METRES).clamp(-25.0, 25.0)),
     ]
 }
 
@@ -1175,7 +1311,12 @@ fn parse_orientation_axis(raw: Option<&str>) -> OrientationAxis {
 }
 
 fn resolve_transformer(tr: &fxspec::FxTransformer) -> ResolvedTransformer {
-    let curve_upper = tr.curve_type.to_ascii_uppercase();
+    let forward_curve = parse_transform_curve(&tr.curve_type);
+    let reverse_curve = if tr.use_one_reverse_curve && !tr.reverse_curve_type.trim().is_empty() {
+        Some(parse_transform_curve(&tr.reverse_curve_type))
+    } else {
+        None
+    };
     ResolvedTransformer {
         name: tr.name.clone(),
         owner_name: tr.owner_name.clone(),
@@ -1186,8 +1327,8 @@ fn resolve_transformer(tr: &fxspec::FxTransformer) -> ResolvedTransformer {
         duration: tr.duration.max(0.05),
         repeat_count: tr.repeat_count.max(1),
         reverse: tr.reverse,
-        ease_in: curve_upper.contains("EASE_IN") || curve_upper.contains("SMOOTH"),
-        ease_out: curve_upper.contains("EASE_OUT") || curve_upper.contains("SMOOTH"),
+        forward_curve,
+        reverse_curve,
         ignore_position: tr.ignore_position,
         use_offset_position: tr.use_offset_position,
         start_position: mul_scale3(tr.start_position, FX_TO_METRES),
@@ -1475,6 +1616,8 @@ where
             when_to_stop: parse_trigger(&g.when_to_stop),
             stop_fx_name: g.stop_fx_name.clone(),
             stop_delay: g.stop_delay,
+            start_tick: g.start_tick,
+            stop_tick: g.stop_tick,
             time_out: g.time_out,
         });
     }
@@ -1486,20 +1629,33 @@ where
         }
     }
 
+    let resolve_arc_entry = |a: &fxspec::FxTransformArc| -> ResolvedArc {
+        let target_loc = if a.target_loc.eq_ignore_ascii_case("CASTER") {
+            AttachTarget::Caster
+        } else {
+            AttachTarget::Target
+        };
+        ResolvedArc {
+            name: a.name.clone(),
+            owner_name: a.owner_name.clone(),
+            asset_name: a.asset_name.clone(),
+            when_to_start: parse_trigger(&a.when_to_start),
+            start_fx_name: a.start_fx_name.clone(),
+            start_delay: a.start_delay,
+            duration: a.duration.max(0.05),
+            target_loc,
+            target_loc_node: internal_attach_node(&a.target_loc),
+            target_loc_bone: a.target_loc_bone.clone(),
+            target_offset: mul_scale3(a.target_offset, FX_TO_METRES),
+            arc_size: a.arc_size * FX_TO_METRES,
+            rotate_with_arc: a.rotate_with_arc,
+        }
+    };
+
     for a in &xml.arcs {
         let trig = parse_trigger(&a.when_to_start);
         if trig != FxTrigger::Never {
-            out.arcs.push(ResolvedArc {
-                name: a.name.clone(),
-                owner_name: a.owner_name.clone(),
-                asset_name: a.asset_name.clone(),
-                when_to_start: trig,
-                start_fx_name: a.start_fx_name.clone(),
-                start_delay: a.start_delay,
-                duration: a.duration.max(0.05),
-                arc_size: a.arc_size * FX_TO_METRES,
-                rotate_with_arc: a.rotate_with_arc,
-            });
+            out.arcs.push(resolve_arc_entry(a));
         }
     }
 
@@ -1524,7 +1680,6 @@ where
     for mf in &xml.model_faders {
         let trig = parse_trigger(&mf.when_to_start);
         if trig != FxTrigger::Never && !mf.asset_name.is_empty() {
-            let cu = mf.curve_type.to_ascii_uppercase();
             out.model_faders.push(ResolvedModelFader {
                 name: mf.name.clone(),
                 owner_name: mf.owner_name.clone(),
@@ -1535,8 +1690,9 @@ where
                 duration: mf.duration.max(0.05),
                 start: mf.start,
                 target: mf.target,
-                ease_in: cu.contains("EASE_IN") || cu.contains("SMOOTH"),
-                ease_out: cu.contains("EASE_OUT") || cu.contains("SMOOTH"),
+                repeat_count: mf.repeat_count.max(1),
+                reverse: mf.reverse,
+                curve: parse_transform_curve(&mf.curve_type),
             });
         }
     }
@@ -1594,6 +1750,8 @@ where
                     target_node: e.target_name.clone(),
                     target_bone: e.target_bone_name.clone(),
                     speed: e.speed * FX_TO_METRES,
+                    move_speed: [0.0; 3],
+                    rotation_speed: 0.0,
                     offset: raw_local_pos,
                     rotation: raw_local_rot,
                     scale: e.scale,
@@ -1604,6 +1762,8 @@ where
                     when_to_stop,
                     stop_fx_name: e.stop_fx_name.clone(),
                     stop_delay: e.stop_delay,
+                    start_tick: e.start_tick,
+                    stop_tick: e.stop_tick,
                 });
             }
             continue;
@@ -1641,6 +1801,8 @@ where
                     stop_fx_name: e.stop_fx_name.clone(),
                     start_delay: e.start_delay,
                     stop_delay: e.stop_delay,
+                    start_tick: e.start_tick,
+                    stop_tick: e.stop_tick,
                     emit_frequency,
                     radius,
                     group_timeout,
@@ -1685,17 +1847,7 @@ where
                     .unwrap_or_default();
                 let transformer =
                     find_transformer(&e.name, &e.attach_to, &anchors, &transformers_by_asset);
-                let arc = arcs_by_asset.get(e.name.as_str()).map(|a| ResolvedArc {
-                    name: a.name.clone(),
-                    owner_name: a.owner_name.clone(),
-                    asset_name: a.asset_name.clone(),
-                    when_to_start: parse_trigger(&a.when_to_start),
-                    start_fx_name: a.start_fx_name.clone(),
-                    start_delay: a.start_delay,
-                    duration: a.duration.max(0.05),
-                    arc_size: a.arc_size * FX_TO_METRES,
-                    rotate_with_arc: a.rotate_with_arc,
-                });
+                let arc = arcs_by_asset.get(e.name.as_str()).map(|a| resolve_arc_entry(a));
                 let burst_count = prop(&emitter_prt, ".NumberToEmit")
                     .and_then(fxspec::parse_range)
                     .map(|r| r.midpoint().round().clamp(1.0, 10.0) as u32)
@@ -1705,6 +1857,10 @@ where
                     .map(|r| r.midpoint() * FX_TO_METRES)
                     .unwrap_or(0.0);
                 let g_radius = mul_scale3(parse_radius_vec(&emitter_prt), FX_TO_METRES);
+                let g_initial_rot_3d = prop(particle, ".InitialRotation3D")
+                    .or_else(|| prop(&emitter_prt, ".InitialRotation3D"))
+                    .and_then(parse_vec3_ranges)
+                    .unwrap_or([Range::fixed(0.0); 3]);
                 let g_delta_rot_3d = prop(particle, ".DeltaRotation3D")
                     .or_else(|| prop(&emitter_prt, ".DeltaRotation3D"))
                     .and_then(fxspec::parse_vec3)
@@ -1737,6 +1893,10 @@ where
                     stop_fx_name: e.stop_fx_name.clone(),
                     start_delay: e.start_delay,
                     stop_delay: e.stop_delay,
+                    start_tick: e.start_tick,
+                    stop_tick: e.stop_tick,
+                    fade_in: 0.0,
+                    fade_out: 0.0,
                     duration,
                     offset: chained_offset,
                     local_offset: raw_local_pos,
@@ -1754,6 +1914,7 @@ where
                     burst_count,
                     initial_speed: g_initial_speed,
                     emitter_radius: g_radius,
+                    initial_rot_3d: g_initial_rot_3d,
                     delta_rot_3d: g_delta_rot_3d,
                     buoyancy: g_buoyancy,
                     drag: g_drag,
@@ -1762,18 +1923,20 @@ where
             continue;
         }
 
-        let count = prop(&emitter_prt, ".NumberToEmit")
+        let count_range = prop(&emitter_prt, ".NumberToEmit")
             .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint().round().max(1.0) as u32)
-            .unwrap_or(1);
+            .map(|r| r.map(|v| v.max(1.0)))
+            .unwrap_or(Range::fixed(1.0));
+        let count = count_range.midpoint().round().max(1.0) as u32;
         let emit_frequency = prop(&emitter_prt, ".EmitFrequency")
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().max(0.0))
             .unwrap_or(0.0);
-        let lifespan = prop(particle, ".LifeSpan")
+        let lifespan_range_raw = prop(particle, ".LifeSpan")
             .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint().clamp(0.05, 5.0))
-            .unwrap_or(0.25);
+            .map(|r| r.map(|v| v.clamp(0.05, 5.0)))
+            .unwrap_or(Range::fixed(0.25));
+        let lifespan = lifespan_range_raw.midpoint();
 
         let specify_weapon_tex = prop(particle, ".SpecifyTexturePerWeaponColor")
             .or_else(|| prop(&emitter_prt, ".SpecifyTexturePerWeaponColor"))
@@ -1829,31 +1992,34 @@ where
         let link_children = prop(&emitter_prt, ".LinkChildren")
             .is_some_and(|s| s.eq_ignore_ascii_case("true"))
             || e.attach_relative;
-        let initial_rot_2d = prop(&emitter_prt, ".InitialRotation2D")
+        let initial_rot_2d_range = prop(&emitter_prt, ".InitialRotation2D")
             .or_else(|| prop(particle, ".InitialRotation2D"))
             .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint().to_radians())
-            .unwrap_or(0.0);
+            .map(|r| r.map(f32::to_radians))
+            .unwrap_or(Range::fixed(0.0));
+        let initial_rot_2d = initial_rot_2d_range.midpoint();
         // `.DeltaRotation2D` is authored in radians/sec (e.g. `<-1,1,0.5,0>`, `<-2,2,0.5,0>`).
-        let delta_rot_2d = prop(particle, ".DeltaRotation2D")
+        let delta_rot_2d_range = prop(particle, ".DeltaRotation2D")
             .and_then(fxspec::parse_range)
-            .map(|r| r.midpoint())
-            .unwrap_or(0.0);
+            .unwrap_or(Range::fixed(0.0));
+        let delta_rot_2d = delta_rot_2d_range.midpoint();
 
         let size = prop(particle, ".Size2D")
             .and_then(fxspec::parse_scalar_curve)
             .unwrap_or_else(|| Curve::constant(1.0));
-        let sx = prop(particle, ".XScale2D")
+        let x_scale = prop(particle, ".XScale2D")
             .and_then(fxspec::parse_scalar_curve)
-            .map(|c| c.sample(0.25).max(0.01))
-            .unwrap_or(1.0);
-        let sy = prop(particle, ".YScale2D")
+            .unwrap_or_else(|| Curve::constant(1.0));
+        let y_scale = prop(particle, ".YScale2D")
             .and_then(fxspec::parse_scalar_curve)
-            .map(|c| c.sample(0.25).max(0.01))
-            .unwrap_or(sx);
+            .unwrap_or_else(|| x_scale.clone());
+        let sx = x_scale.sample(0.25).max(0.01);
+        let sy = y_scale.sample(0.25).max(0.01);
 
-        let use_hueing = prop(particle, ".UseParticleHueing")
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let use_hueing = e.use_hue.unwrap_or(false)
+            || (e.use_hue != Some(false)
+                && prop(particle, ".UseParticleHueing")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true")));
         let hue_ramp = if use_hueing {
             prop(particle, ".ParticleHueColors").and_then(fxspec::parse_color_curve)
         } else {
@@ -1911,9 +2077,14 @@ where
             .or_else(|| prop(&emitter_prt, ".UseChaseTarget"))
             .is_some_and(|s| s.eq_ignore_ascii_case("true"));
 
-        let trajectory = prop(particle, ".Trajectory")
-            .map(parse_trajectory)
-            .unwrap_or([0.0; 3]);
+        let trajectory_range = prop(particle, ".Trajectory")
+            .map(parse_trajectory_ranges)
+            .unwrap_or([Range::fixed(0.0); 3]);
+        let trajectory = [
+            trajectory_range[0].midpoint(),
+            trajectory_range[1].midpoint(),
+            trajectory_range[2].midpoint(),
+        ];
         let motion = prop(particle, ".Motion").and_then(|s| {
             fxspec::parse_vec3_curve(s).or_else(|| fxspec::parse_vec3(s).map(Curve::constant))
         });
@@ -1989,10 +2160,11 @@ where
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().clamp(5.0, 180.0))
             .unwrap_or(30.0);
-        let initial_speed = prop(&emitter_prt, ".InitialParticleVelocity")
+        let initial_speed_range = prop(&emitter_prt, ".InitialParticleVelocity")
             .and_then(fxspec::parse_range)
-            .map(|r| (r.midpoint() * FX_TO_METRES).clamp(-25.0, 25.0))
-            .unwrap_or(0.0);
+            .map(|r| r.map(|v| (v * FX_TO_METRES).clamp(-25.0, 25.0)))
+            .unwrap_or(Range::fixed(0.0));
+        let initial_speed = initial_speed_range.midpoint();
 
         let mut rows = prop(particle, ".RowSize")
             .and_then(|s| s.parse::<u32>().ok())
@@ -2043,6 +2215,7 @@ where
             .map(|r| r.midpoint().clamp(-1.0, 1.0))
             .unwrap_or(0.0);
 
+        let lifespan_range = lifespan_range_raw.map(|v| (v * e.lifespan_modifier).clamp(0.04, 12.0));
         let lifespan = (lifespan * e.lifespan_modifier).clamp(0.04, 12.0);
 
         let do_trail = prop(particle, ".DoTrail")
@@ -2124,16 +2297,42 @@ where
         } else {
             0.0
         };
-        let soft_particle_depth = prop(particle, ".SoftParticle_MaxDepth")
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| *v > 0.0)
-            .map(|v| (v * FX_TO_METRES).clamp(0.05, 2.0))
-            .unwrap_or(0.0);
+        let use_soft_particles = prop(particle, ".UseSoftParticles")
+            .is_none_or(|s| s.eq_ignore_ascii_case("true"));
+        let soft_particle_depth = if use_soft_particles {
+            prop(particle, ".SoftParticle_MaxDepth")
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| *v > 0.0)
+                .map(|v| (v * FX_TO_METRES).clamp(0.05, 2.0))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let soft_particle_sharpness = prop(particle, ".SoftParticle_Sharpness")
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| *v > 0.0)
             .map(|v| v.clamp(0.05, 4.0))
             .unwrap_or(0.5);
+        let depth_bias = prop(particle, ".DepthBias")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(1.0);
+        let back_face = prop(particle, ".BackFace")
+            .is_none_or(|s| !s.eq_ignore_ascii_case("false"));
+        let alpha_falloff = prop(particle, ".AlphaFalloff")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| *v > 0.0)
+            .map(|v| (v * FX_TO_METRES).clamp(0.0, 20.0))
+            .unwrap_or(0.0);
+        let far_alpha_falloff = prop(particle, ".FarAlphaFalloff")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| *v > 0.0)
+            .map(|v| (v * FX_TO_METRES).clamp(0.0, 100.0))
+            .unwrap_or(0.0);
+        let collision_response = parse_collision_response(
+            prop(particle, ".CollisionResponse")
+                .or_else(|| prop(&emitter_prt, ".CollisionResponse")),
+            e.collidable,
+        );
 
         let group_timeout = group_timeouts
             .get(e.owner_name.as_str())
@@ -2154,6 +2353,8 @@ where
             stop_fx_name: e.stop_fx_name.clone(),
             start_delay: e.start_delay,
             stop_delay: e.stop_delay,
+            start_tick: e.start_tick,
+            stop_tick: e.stop_tick,
             on_fx_start: when_to_start == FxTrigger::OnFxStart,
             speed: e.speed * FX_TO_METRES,
             target_node: e.target_name.clone(),
@@ -2166,8 +2367,10 @@ where
             facing,
             link_children,
             count,
+            count_range,
             emit_frequency,
             lifespan,
+            lifespan_range,
             texture,
             mask_texture,
             additive,
@@ -2176,9 +2379,13 @@ where
             orientation,
             align_to_trajectory,
             initial_rot_2d,
+            initial_rot_2d_range,
             delta_rot_2d,
+            delta_rot_2d_range,
             size,
             base_scale: [sx, sy],
+            x_scale,
+            y_scale,
             color,
             hue_ramp,
             bloom_boost,
@@ -2187,6 +2394,7 @@ where
             weapon_color_tints,
             use_chase_target,
             trajectory,
+            trajectory_range,
             motion,
             buoyancy,
             drag,
@@ -2201,6 +2409,7 @@ where
             emitter_radius,
             spray_angle,
             initial_speed,
+            initial_speed_range,
             grid: [cols, rows],
             texture_number,
             start_frame,
@@ -2222,6 +2431,12 @@ where
             secondary_trail_width,
             soft_particle_depth,
             soft_particle_sharpness,
+            draw_order: e.draw_order,
+            depth_bias,
+            back_face,
+            alpha_falloff,
+            far_alpha_falloff,
+            collision_response,
             group_timeout,
             transformer,
         });
@@ -2268,17 +2483,7 @@ where
             .unwrap_or_default();
         let transformer =
             find_transformer(&m.name, &m.attach_to, &anchors, &transformers_by_asset);
-        let arc = arcs_by_asset.get(m.name.as_str()).map(|a| ResolvedArc {
-            name: a.name.clone(),
-            owner_name: a.owner_name.clone(),
-            asset_name: a.asset_name.clone(),
-            when_to_start: parse_trigger(&a.when_to_start),
-            start_fx_name: a.start_fx_name.clone(),
-            start_delay: a.start_delay,
-            duration: a.duration.max(0.05),
-            arc_size: a.arc_size * FX_TO_METRES,
-            rotate_with_arc: a.rotate_with_arc,
-        });
+        let arc = arcs_by_asset.get(m.name.as_str()).map(|a| resolve_arc_entry(a));
         out.models.push(ResolvedModel {
             name: m.name.clone(),
             owner_name: m.owner_name.clone(),
@@ -2298,6 +2503,18 @@ where
             stop_fx_name: m.stop_fx_name.clone(),
             start_delay: m.start_delay,
             stop_delay: m.stop_delay,
+            start_tick: m.start_tick,
+            stop_tick: m.stop_tick,
+            fade_in: if m.how_to_start.is_empty() || m.how_to_start.to_ascii_uppercase().contains("FADE") {
+                m.fade_in.max(0.0)
+            } else {
+                0.0
+            },
+            fade_out: if m.how_to_stop.is_empty() || m.how_to_stop.to_ascii_uppercase().contains("FADE") {
+                m.fade_out.max(0.0)
+            } else {
+                0.0
+            },
             duration,
             offset: chained_offset,
             local_offset: raw_local_pos,
@@ -2311,6 +2528,7 @@ where
             burst_count: 1,
             initial_speed: 0.0,
             emitter_radius: [0.0; 3],
+            initial_rot_3d: [Range::fixed(0.0); 3],
             delta_rot_3d: [0.0; 3],
             buoyancy: 0.0,
             drag: 0.0,
@@ -2370,6 +2588,8 @@ where
             stop_fx_name: p.stop_fx_name.clone(),
             start_delay: p.start_delay,
             stop_delay: p.stop_delay,
+            start_tick: p.start_tick,
+            stop_tick: p.stop_tick,
             duration,
             offset: chained_offset,
             local_offset: raw_local_pos,
@@ -2466,11 +2686,14 @@ where
             stop_fx_name: l.stop_fx_name.clone(),
             start_delay: l.start_delay,
             stop_delay: l.stop_delay,
+            start_tick: l.start_tick,
+            stop_tick: l.stop_tick,
             duration,
             intensity,
             range: l.range.max(0.25),
             color,
             is_spot: l.light_type.eq_ignore_ascii_case("SPOT"),
+            inner_angle: l.inner_angle,
             outer_angle: l.outer_angle,
             fade_in: l.fade_in.clone(),
             fade_out: l.fade_out.clone(),
@@ -2506,6 +2729,7 @@ where
         } else {
             None
         };
+        let has_hue_ramp = hue_ramp.is_some();
         let color = zap
             .color
             .clone()
@@ -2536,6 +2760,8 @@ where
             stop_fx_name: zap.stop_fx_name.clone(),
             start_delay: zap.start_delay,
             stop_delay: zap.stop_delay,
+            start_tick: zap.start_tick,
+            stop_tick: zap.stop_tick,
             duration,
             texture,
             hue_ramp,
@@ -2550,6 +2776,22 @@ where
                 0.0
             },
             envelope_max_radius: zap.envelope_max_radius * FX_TO_METRES,
+            uv_scroll_rate: zap.uv_scroll_rate.map(|r| r.midpoint()).unwrap_or(0.0),
+            bloom_boost: match zap.bloom_mode.trim().to_ascii_uppercase().as_str() {
+                "GLOWONLY" => 2.5,
+                "HIGH" => 2.2,
+                "FULLBASE_MEDIUM" => 1.8,
+                "MEDIUM" => 1.5,
+                "LOW" => 1.2,
+                "NONE" => 1.0,
+                _ => {
+                    if has_hue_ramp {
+                        1.5
+                    } else {
+                        2.5
+                    }
+                }
+            },
         });
     }
 
@@ -2603,6 +2845,8 @@ where
             } else {
                 12.0
             },
+            move_speed: mul_scale3(f.move_speed, FX_TO_METRES),
+            rotation_speed: f.rotation_speed,
             offset: chained_offset,
             rotation: chained_rot,
             scale: f.scale,
@@ -2613,6 +2857,8 @@ where
             when_to_stop: parse_trigger(&f.when_to_stop),
             stop_fx_name: f.stop_fx_name.clone(),
             stop_delay: f.stop_delay,
+            start_tick: f.start_tick,
+            stop_tick: f.stop_tick,
         });
     }
 
@@ -2707,5 +2953,104 @@ mod tests {
         ]);
         assert!((with_params.instance_start_delay - 0.4).abs() < 1e-4);
         assert!((with_params.master_timeout - 0.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn resolves_ranges_curves_gates_spotlights_and_rendering_flags() {
+        let fxspec_xml = br#"<nodeWClasses><classes><class>_FxSpec</class></classes><marshalData><node id='0'>
+            <f name='_fxEmitterList'>
+                <e>
+                    <f name='_fxName'>spark</f>
+                    <f name='_fxResourceName'>\art\fx\particles\spark.prt</f>
+                    <f name='_fxUseHue'>true</f>
+                    <f name='_fxStartTick'>2</f>
+                    <f name='_fxStopTick'>5</f>
+                    <f name='_fxDrawOrder'>3</f>
+                    <f name='_fxCollidable'>true</f>
+                </e>
+            </f>
+            <f name='_fxLightList'>
+                <e>
+                    <f name='_fxName'>spot1</f>
+                    <f name='_fxLightType'>SPOT</f>
+                    <f name='_fxInnerAngle'>15</f>
+                    <f name='_fxOuterAngle'>45</f>
+                </e>
+            </f>
+            <f name='_fxLightningList'>
+                <e>
+                    <f name='_fxName'>zap1</f>
+                    <f name='_fxBloomMode'>HIGH</f>
+                    <f name='_fxUVScrollRate'>&lt;1.0,3.0,2.0,0.0&gt;</f>
+                </e>
+            </f>
+            <f name='_fxTransformerList'>
+                <e>
+                    <f name='_fxName'>tr1</f>
+                    <f name='_fxAssetName'>spark</f>
+                    <f name='_trCurveType'>SQUARE</f>
+                    <f name='_trReverse'>true</f>
+                    <f name='_trUseOneReverseCurve'>true</f>
+                    <f name='_trReverseCurveType'>INV_SQUARE</f>
+                </e>
+            </f>
+            <f name='_fxTransformArcList'>
+                <e>
+                    <f name='_fxName'>arc1</f>
+                    <f name='_fxAssetName'>spark</f>
+                    <f name='_fxTargetLoc'>CASTER</f>
+                    <f name='_fxTargetLocBone'>vfx_hand_left</f>
+                    <f name='_fxTargetOffset'>(0,0.2,0)</f>
+                </e>
+            </f>
+        </node></marshalData></nodeWClasses>"#;
+        let spark_prt = b"!\n! Particle Specification\n[SETTINGS]\n.NumberToEmit=<2,6,4,0>\n.LifeSpan=<0.4,1.2,0.8,0>\n.InitialRotation2D=<-180,180,360,0>\n.DeltaRotation2D=<-1,1,0.5,0>\n.XScale2D=[0:0.1:L][1:0.5:L]O\n.YScale2D=[0:0.2:L][1:0.8:L]O\n.ParticleHueColors=[0:#1,0,0,1:L][1:#0,0,1,1:L]O\n.UseSoftParticles=false\n.SoftParticle_MaxDepth=0.5\n.BackFace=false\n.DepthBias=2.0\n.AlphaFalloff=0.5\n.FarAlphaFalloff=4.0\n.CollisionResponse=COLLIDE_STOP\n";
+        let resolved = resolve_with("abilities/test/flags", |path| match path {
+            "/resources/art/fx/fxspec/abilities/test/flags.fxspec" => Some(fxspec_xml.to_vec()),
+            "/resources/art/fx/particles/spark.prt" => Some(spark_prt.to_vec()),
+            _ => None,
+        })
+        .unwrap();
+
+        let e = &resolved.emitters[0];
+        assert_eq!(e.start_tick, 2);
+        assert_eq!(e.stop_tick, 5);
+        assert_eq!(e.draw_order, 3);
+        assert!(!e.back_face);
+        assert!((e.depth_bias - 2.0).abs() < 1e-5);
+        assert!((e.alpha_falloff - 5.0).abs() < 1e-4);
+        assert!((e.far_alpha_falloff - 40.0).abs() < 1e-4);
+        assert_eq!(e.collision_response, CollisionResponse::Stop);
+        // `.UseSoftParticles=false` gates off `.SoftParticle_MaxDepth`.
+        assert!((e.soft_particle_depth - 0.0).abs() < 1e-6);
+        // `_fxUseHue=true` enables `.ParticleHueColors` even without `.UseParticleHueing=true`.
+        assert!(e.hue_ramp.is_some());
+        // Ranges preserve full min/max instead of collapsing symmetric ranges to 0.
+        assert!((e.initial_rot_2d_range.min - (-180.0f32).to_radians()).abs() < 1e-4);
+        assert!((e.initial_rot_2d_range.max - 180.0f32.to_radians()).abs() < 1e-4);
+        assert!((e.delta_rot_2d_range.sample(0.0) - (-1.0)).abs() < 1e-4);
+        assert!((e.delta_rot_2d_range.sample(1.0) - 1.0).abs() < 1e-4);
+        // Animated scale curves are preserved.
+        assert!((e.x_scale.sample(0.0) - 0.1).abs() < 1e-5);
+        assert!((e.x_scale.sample(1.0) - 0.5).abs() < 1e-5);
+        assert!((e.y_scale.sample(1.0) - 0.8).abs() < 1e-5);
+
+        let l = &resolved.lights[0];
+        assert!(l.is_spot);
+        assert!((l.inner_angle - 15.0).abs() < 1e-5);
+        assert!((l.outer_angle - 45.0).abs() < 1e-5);
+
+        let z = &resolved.lightning[0];
+        assert!((z.uv_scroll_rate - 2.0).abs() < 1e-5);
+        assert!((z.bloom_boost - 2.2).abs() < 1e-5);
+
+        let tr = &resolved.transformers[0];
+        assert_eq!(tr.forward_curve, TransformCurve::Square);
+        assert_eq!(tr.reverse_curve, Some(TransformCurve::InvSquare));
+
+        let arc = &resolved.arcs[0];
+        assert_eq!(arc.target_loc, AttachTarget::Caster);
+        assert_eq!(arc.target_loc_bone, "vfx_hand_left");
+        assert!((arc.target_offset[1] - 2.0).abs() < 1e-4);
     }
 }

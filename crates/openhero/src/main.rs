@@ -1655,6 +1655,24 @@ fn clip_trigger_times(
     Vec::new()
 }
 
+fn clip_length(install: &tor_vfs::Install, clip_candidates: &[String]) -> Option<f32> {
+    let folder = swtor_world::clips::body_folder(install, "bmn")
+        .unwrap_or_else(|| "/resources/anim/humanoid/bmnnew".to_string());
+    for clip_name in clip_candidates {
+        let jba_path = format!("{folder}/{}.jba", clip_name.trim_end_matches(".jba"));
+        if let Some(len) = install
+            .read(&jba_path)
+            .and_then(Result::ok)
+            .and_then(|bytes| fmt_swtor::jba::read(&bytes).ok())
+            .map(|c| c.length)
+            .filter(|&l| l > 0.05)
+        {
+            return Some(len);
+        }
+    }
+    None
+}
+
 fn ability_clips_and_fx(
     install: &tor_vfs::Install,
     catalog: &swtor_world::catalog::PrototypeCatalog,
@@ -1852,6 +1870,11 @@ fn ability_clips_and_fx(
                     .filter(|&s| s > 0.01)
                     .map(|s| (12.0 / (s * 10.0)).clamp(0.12, 1.5))
             });
+            resolved.dynamic_travel_speed = fx
+                .projectile_speed
+                .filter(|&s| s > 0.01)
+                .map(|s| s * 10.0);
+            resolved.implicit_bindings = fx.implicit_bindings.clone();
             resolved.apply_implicit_bindings(&fx.implicit_bindings, travel_time, None);
             let eff_caster_bone = fx
                 .caster_bone
@@ -1868,8 +1891,24 @@ fn ability_clips_and_fx(
             };
             resolved.caster_override = fx.fx_caster.map(map_who);
             resolved.target_override = fx.fx_target.map(map_who);
+            let script_clip_len = clip_length(install, &script_clips);
             if fx.on_appearance_end {
-                resolved.instance_start_delay += 0.6;
+                resolved.instance_start_delay += script_clip_len.unwrap_or(0.6);
+            }
+            if let Some(handle) = fx.handle.as_deref().filter(|h| !h.is_empty())
+                && let Some(stop_cmd) = script
+                    .stop_effects
+                    .iter()
+                    .find(|s| s.handle.eq_ignore_ascii_case(handle) && step_passes(s.step))
+            {
+                let stop_time = stop_cmd
+                    .trigger
+                    .filter(|&t| t != 0)
+                    .and_then(|t| clip_trigger_times(install, &script_clips, t).into_iter().next())
+                    .or(script_clip_len);
+                if let Some(st) = stop_time.filter(|&t| t > 0.05) {
+                    resolved.stop_after = Some(st);
+                }
             }
             let cb_key = eff_caster_bone.map(|s| s.to_ascii_lowercase());
             let tb_key = eff_target_bone.map(|s| s.to_ascii_lowercase());

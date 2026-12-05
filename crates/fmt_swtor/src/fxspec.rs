@@ -111,6 +111,36 @@ impl Range {
     pub fn midpoint(&self) -> f32 {
         (self.min + self.max) * 0.5
     }
+
+    /// Samples a value in `[min, max]` for a normalized parameter `u` in `0.0..=1.0`,
+    /// applying HeroEngine's `bias` (`-1..1`) skew when non-zero.
+    pub fn sample(&self, u: f32) -> f32 {
+        if (self.max - self.min).abs() < 1e-6 {
+            return self.min;
+        }
+        let t = u.clamp(0.0, 1.0);
+        let b = self.bias.clamp(-0.95, 0.95);
+        let skewed = if b.abs() > 1e-4 {
+            let exp = ((1.0 - b) / (1.0 + b)).clamp(0.1, 10.0);
+            t.powf(exp)
+        } else {
+            t
+        };
+        self.min + (self.max - self.min) * skewed
+    }
+
+    /// Transforms `min`, `max`, and `mid` by a monotonic mapping function.
+    pub fn map(self, f: impl Fn(f32) -> f32) -> Self {
+        let a = f(self.min);
+        let b = f(self.max);
+        let (min, max) = if a <= b { (a, b) } else { (b, a) };
+        Self {
+            min,
+            max,
+            mid: f(self.mid),
+            bias: self.bias,
+        }
+    }
 }
 
 /// Interpolation mode for a HeroEngine keyframe (`L`, `S`, `I`, `O`, `H`).
@@ -551,6 +581,8 @@ pub struct FxEmitter {
     pub stop_fx_name: String,
     pub start_delay: f32,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
     pub speed: f32,
     pub offset: [f32; 3],
     pub attach_position: [f32; 3],
@@ -563,10 +595,12 @@ pub struct FxEmitter {
     pub facing: bool,
     pub attach_relative: bool,
     pub tint_color: Option<[f32; 4]>,
+    pub use_hue: Option<bool>,
     pub hide_on_stop: bool,
     pub lifespan_modifier: f32,
     pub trail_decay_modifier: f32,
     pub draw_order: i32,
+    pub collidable: bool,
 }
 
 /// A point-light entry in `_fxLightList` inside an `_FxSpec` XML file.
@@ -582,6 +616,8 @@ pub struct FxLight {
     pub stop_fx_name: String,
     pub start_delay: f32,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
     pub intensity: Option<Curve<f32>>,
     pub range: f32,
     pub color: Option<Curve<[f32; 4]>>,
@@ -609,6 +645,8 @@ pub struct FxLightning {
     pub stop_fx_name: String,
     pub start_delay: f32,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
     pub texture: String,
     pub min_width: f32,
     pub max_width: f32,
@@ -639,6 +677,8 @@ pub struct FxModel {
     pub stop_fx_name: String,
     pub start_delay: f32,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
     pub fade_in: f32,
     pub fade_out: f32,
     pub how_to_start: String,
@@ -684,6 +724,8 @@ pub struct FxProjector {
     pub stop_fx_name: String,
     pub start_delay: f32,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
     pub offset: [f32; 3],
     pub attach_position: [f32; 3],
     pub rotation: [f32; 3],
@@ -725,6 +767,8 @@ pub struct FxTransformer {
     pub repeat_count: u32,
     pub reverse: bool,
     pub curve_type: String,
+    pub use_one_reverse_curve: bool,
+    pub reverse_curve_type: String,
     pub ignore_position: bool,
     pub use_offset_position: bool,
     pub start_position: [f32; 3],
@@ -789,6 +833,8 @@ pub struct FxModelFader {
     pub duration: f32,
     pub start: f32,
     pub target: f32,
+    pub repeat_count: u32,
+    pub reverse: bool,
     pub curve_type: String,
 }
 
@@ -803,6 +849,8 @@ pub struct FxGroup {
     pub stop_fx_name: String,
     pub start_delay: f32,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
     pub time_out: f32,
 }
 
@@ -845,6 +893,8 @@ pub struct FxFollower {
     pub stop_fx_name: String,
     pub start_delay: f32,
     pub stop_delay: f32,
+    pub start_tick: u32,
+    pub stop_tick: u32,
     pub offset: [f32; 3],
     pub rotation: [f32; 3],
     pub scale: [f32; 3],
@@ -927,6 +977,8 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         stop_fx_name: str_field(&m, "_fxStopFxName"),
                         start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        start_tick: m.get("_fxStartTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
+                        stop_tick: m.get("_fxStopTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
                         speed: m.get("_fxSpeed").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
                         offset: m.get("_fxOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
                         attach_position: m.get("_fxAttachPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
@@ -939,6 +991,15 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         facing: m.get("_fxFacing").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         attach_relative: m.get("_fxAttachRelative").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         tint_color: m.get("_fxTintColor").and_then(|s| parse_color(s)),
+                        use_hue: m.get("_fxUseHue").and_then(|s| {
+                            if s.eq_ignore_ascii_case("true") {
+                                Some(true)
+                            } else if s.eq_ignore_ascii_case("false") {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        }),
                         hide_on_stop: m.get("_fxHowToStop").is_some_and(|s| s.eq_ignore_ascii_case("HIDE")),
                         lifespan_modifier: m
                             .get("_fxParticleLifeSpanModifier")
@@ -951,6 +1012,9 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                             .filter(|&v| v > 0.0)
                             .unwrap_or(1.0),
                         draw_order: m.get("_fxDrawOrder").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0),
+                        collidable: m
+                            .get("_fxCollidable")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
                     });
                 }
             }
@@ -968,6 +1032,8 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         stop_fx_name: str_field(&m, "_fxStopFxName"),
                         start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        start_tick: m.get("_fxStartTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
+                        stop_tick: m.get("_fxStopTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
                         intensity: m.get("_fxIntensity").and_then(|s| parse_scalar_curve(s)),
                         range: m.get("_fxRange").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
                         color: m.get("_fxColor").and_then(|s| parse_color_curve(s)),
@@ -997,6 +1063,8 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         stop_fx_name: str_field(&m, "_fxStopFxName"),
                         start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        start_tick: m.get("_fxStartTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
+                        stop_tick: m.get("_fxStopTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
                         texture: str_field(&m, "_fxTextureName"),
                         min_width: m.get("_fxLightningMinWidth").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.1),
                         max_width: m.get("_fxLightningMaxWidth").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.2),
@@ -1042,6 +1110,8 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         stop_fx_name: str_field(&m, "_fxStopFxName"),
                         start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        start_tick: m.get("_fxStartTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
+                        stop_tick: m.get("_fxStopTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
                         fade_in: m.get("_fxFadeInTime").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         fade_out: m.get("_fxFadeOutTime").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         how_to_start: str_field(&m, "_fxHowToStartModel"),
@@ -1101,6 +1171,8 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         stop_fx_name: str_field(&m, "_fxStopFxName"),
                         start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        start_tick: m.get("_fxStartTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
+                        stop_tick: m.get("_fxStopTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
                         offset: m.get("_fxOffset").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
                         attach_position: m.get("_fxAttachPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
                         rotation: m.get("_fxRotation").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
@@ -1222,6 +1294,10 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         repeat_count: m.get("_trRepeatCount").and_then(|s| s.parse::<u32>().ok()).unwrap_or(1),
                         reverse: m.get("_trReverse").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         curve_type: str_field(&m, "_trCurveType"),
+                        use_one_reverse_curve: m
+                            .get("_trUseOneReverseCurve")
+                            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+                        reverse_curve_type: str_field(&m, "_trReverseCurveType"),
                         ignore_position: m.get("_trIgnorePosition").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         use_offset_position: m.get("_trUseOffsetPosition").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         start_position: m.get("_trStartPosition").and_then(|s| parse_vec3(s)).unwrap_or([0.0; 3]),
@@ -1316,6 +1392,8 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         stop_fx_name: str_field(&m, "_fxStopFxName"),
                         start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        start_tick: m.get("_fxStartTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
+                        stop_tick: m.get("_fxStopTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
                         offset: m
                             .get("Position_Offset")
                             .or_else(|| m.get("_fxOffset"))
@@ -1344,6 +1422,8 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         duration: m.get("_mfDuration").and_then(|s| parse_duration(s)).unwrap_or(0.25),
                         start: m.get("_mfStart").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0),
                         target: m.get("_mfTarget").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0),
+                        repeat_count: m.get("_mfRepeatCount").and_then(|s| s.parse::<u32>().ok()).unwrap_or(1),
+                        reverse: m.get("_mfReverse").is_some_and(|s| s.eq_ignore_ascii_case("true")),
                         curve_type: str_field(&m, "_mfCurveType"),
                     });
                 }
@@ -1360,6 +1440,8 @@ pub fn read_fxspec_xml(bytes: &[u8]) -> Result<FxSpecXml, String> {
                         stop_fx_name: str_field(&m, "_fxStopFxName"),
                         start_delay: m.get("_fxStartDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                         stop_delay: m.get("_fxStopDelay").and_then(|s| parse_duration(s)).unwrap_or(0.0),
+                        start_tick: m.get("_fxStartTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
+                        stop_tick: m.get("_fxStopTick").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0),
                         time_out: m.get("_fxTimeOut").and_then(|s| parse_duration(s)).unwrap_or(0.0),
                     });
                 }
