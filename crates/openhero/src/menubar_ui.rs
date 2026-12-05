@@ -419,8 +419,12 @@ pub fn update_dock(
     };
 
     if !active {
-        *dock_vis = Visibility::Hidden;
-        if let Ok((_, _, mut g_vis)) = ghost_q.single_mut() {
+        if *dock_vis != Visibility::Hidden {
+            *dock_vis = Visibility::Hidden;
+        }
+        if let Ok((_, _, mut g_vis)) = ghost_q.single_mut()
+            && *g_vis != Visibility::Hidden
+        {
             *g_vis = Visibility::Hidden;
         }
         state.dragging = None;

@@ -224,6 +224,8 @@ pub(crate) struct Overlay {
     inventory_init_sent: bool,
     /// Cached real SWTOR area map texture + world-space bounds for the active area.
     area_map: Option<AreaMapCache>,
+    /// True when the world map texture needs re-rendering before display.
+    worldmap_dirty: bool,
     /// Background loader channel for the active area's SWTOR map `.dds`.
     area_map_rx: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Option<AreaMapCache>>>>,
     /// Scheduled panel-data replay timestamps after a lazy panel SWF opens.
@@ -236,6 +238,9 @@ pub(crate) struct Overlay {
 
 struct AreaMapCache {
     image: flash_hud::game::Image,
+    /// Pre-scaled 1024×1024 RGBA base for `rtt_worldmap` so walking does not
+    /// re-run a million bilinear samples on the main thread.
+    worldmap_base: Vec<u8>,
     min_xz: [f32; 2],
     max_xz: [f32; 2],
 }
@@ -657,6 +662,7 @@ fn start(
         crew_skills_open: false,
         inventory_init_sent: false,
         area_map: None,
+        worldmap_dirty: true,
         area_map_rx: None,
         panel_sync_due: None,
         panel_sync_follow_up: None,
@@ -1681,6 +1687,8 @@ fn sync_panels(
     walk: Res<crate::Walk>,
     area: Option<Res<viewer::AreaPlay>>,
     quest_index: Option<Res<crate::QuestIndex>>,
+    install: Option<Res<viewer::SharedInstall>>,
+    catalog: Option<Res<viewer::SharedCatalog>>,
 ) {
     let Some(mut overlay) = overlay else { return };
     if !overlay.shown {
@@ -1806,16 +1814,28 @@ fn sync_panels(
         );
         overlay.thread.invoke("setLocalMapID", vec![Value::String(area_id.clone())]);
         overlay.area_map = None;
+        overlay.worldmap_dirty = true;
         overlay.area_map_rx = if area_id.bytes().all(|b| b.is_ascii_digit()) {
             let (tx, rx) = std::sync::mpsc::channel();
             let area_name_hint = area.as_deref().map(|a| a.area.name.clone());
+            let shared_install = install.as_deref().map(|i| i.0.clone());
+            let shared_catalog = catalog.as_deref().map(|c| c.0.clone());
             std::thread::Builder::new()
                 .name("area map loader".into())
                 .spawn(move || {
-                    let loaded = tor_vfs::Install::find()
-                        .and_then(|root| tor_vfs::Install::open(&root).ok())
-                        .and_then(|install| {
-                            load_area_map_cache(&install, &area_id, area_name_hint.as_deref())
+                    let loaded = shared_install
+                        .or_else(|| {
+                            tor_vfs::Install::find()
+                                .and_then(|root| tor_vfs::Install::open(&root).ok())
+                                .map(std::sync::Arc::new)
+                        })
+                        .and_then(|inst| {
+                            load_area_map_cache(
+                                &inst,
+                                shared_catalog.as_deref(),
+                                &area_id,
+                                area_name_hint.as_deref(),
+                            )
                         });
                     let _ = tx.send(loaded);
                 })
@@ -1848,6 +1868,7 @@ fn sync_panels(
     let pos_y = player_feet.y.round() as i32;
     if area_changed || map_loaded || overlay.last_pos != Some(pos) {
         overlay.last_pos = Some(pos);
+        overlay.worldmap_dirty = true;
         overlay.thread.invoke_function(
             "setPlayerPosition",
             vec![
@@ -1856,19 +1877,20 @@ fn sync_panels(
                 Value::Number(f64::from(pos.1)),
             ],
         );
-        let (minimap, worldmap) = match overlay.area_map.as_ref() {
-            Some(cached) => (
-                render_area_minimap(cached, &game, &walk, player_feet),
-                render_area_worldmap(cached, &game, &walk, player_feet),
-            ),
-            None => (
-                render_radar(&game, &walk, player_feet, 256),
-                render_radar(&game, &walk, player_feet, 1024),
-            ),
+        let minimap = match overlay.area_map.as_ref() {
+            Some(cached) => render_area_minimap(cached, &game, &walk, player_feet),
+            None => render_radar(&game, &walk, player_feet, 256),
         };
         overlay
             .thread
             .set_dynamic_image("img://rtt_smallmap", minimap);
+    }
+    if overlay.worldmap_dirty && (overlay.map_open || area_changed || map_loaded) {
+        overlay.worldmap_dirty = false;
+        let worldmap = match overlay.area_map.as_ref() {
+            Some(cached) => render_area_worldmap(cached, &game, &walk, player_feet),
+            None => render_radar(&game, &walk, player_feet, 1024),
+        };
         overlay
             .thread
             .set_dynamic_image("img://rtt_worldmap", worldmap);
@@ -2040,6 +2062,7 @@ fn sync_panels(
 /// Try to load SWTOR's real area map `.dds` texture and bounds for `area_id`.
 fn load_area_map_cache(
     install: &tor_vfs::Install,
+    catalog: Option<&swtor_world::catalog::PrototypeCatalog>,
     area_id: &str,
     area_name_hint: Option<&str>,
 ) -> Option<AreaMapCache> {
@@ -2048,7 +2071,14 @@ fn load_area_map_cache(
     }
     let area_num: u64 = area_id.parse().ok()?;
     let mut candidates: Vec<(String, Option<[f32; 3]>, Option<[f32; 3]>)> = Vec::new();
-    let gom = swtor_world::catalog::PrototypeCatalog::new(install);
+    let owned_gom;
+    let gom = match catalog {
+        Some(c) => c,
+        None => {
+            owned_gom = swtor_world::catalog::PrototypeCatalog::new(install);
+            &owned_gom
+        }
+    };
     for (_, _, fields) in gom.records_starting_with(install, "world.") {
         let meta = fmt_swtor::gom::known::WorldAreaMeta::from_fields(&fields);
         if meta.area_id == Some(area_num) {
@@ -2087,12 +2117,29 @@ fn load_area_map_cache(
                     }
                     _ => ([-250.0, -250.0], [250.0, 250.0]),
                 };
+                let image = flash_hud::game::Image {
+                    width: decoded.width,
+                    height: decoded.height,
+                    rgba: decoded.rgba,
+                };
+                const OUT: u32 = 1024;
+                let mut worldmap_base = vec![0u8; (OUT * OUT * 4) as usize];
+                let sw = image.width.max(1) as f32;
+                let sh = image.height.max(1) as f32;
+                let scale_x = (sw - 1.0) / (OUT - 1) as f32;
+                let scale_y = (sh - 1.0) / (OUT - 1) as f32;
+                for y in 0..OUT {
+                    let fy = y as f32 * scale_y;
+                    for x in 0..OUT {
+                        let fx = x as f32 * scale_x;
+                        let d_idx = ((y * OUT + x) * 4) as usize;
+                        worldmap_base[d_idx..d_idx + 4]
+                            .copy_from_slice(&sample_bilinear(&image, fx, fy));
+                    }
+                }
                 return Some(AreaMapCache {
-                    image: flash_hud::game::Image {
-                        width: decoded.width,
-                        height: decoded.height,
-                        rgba: decoded.rgba,
-                    },
+                    image,
+                    worldmap_base,
                     min_xz,
                     max_xz,
                 });
@@ -2152,19 +2199,7 @@ fn render_area_worldmap(
     player_feet: Vec3,
 ) -> flash_hud::game::Image {
     const OUT: u32 = 1024;
-    let mut rgba = vec![0u8; (OUT * OUT * 4) as usize];
-    let sw = cached.image.width.max(1) as f32;
-    let sh = cached.image.height.max(1) as f32;
-    let scale_x = (sw - 1.0) / (OUT - 1) as f32;
-    let scale_y = (sh - 1.0) / (OUT - 1) as f32;
-    for y in 0..OUT {
-        let fy = y as f32 * scale_y;
-        for x in 0..OUT {
-            let fx = x as f32 * scale_x;
-            let d_idx = ((y * OUT + x) * 4) as usize;
-            rgba[d_idx..d_idx + 4].copy_from_slice(&sample_bilinear(&cached.image, fx, fy));
-        }
-    }
+    let mut rgba = cached.worldmap_base.clone();
     let span_x = (cached.max_xz[0] - cached.min_xz[0]).max(1.0);
     let span_z = (cached.max_xz[1] - cached.min_xz[1]).max(1.0);
     let to_px = |wx: f32, wz: f32| -> (i32, i32) {
@@ -2547,7 +2582,7 @@ fn hide_own_combat_panels(overlay: Res<Overlay>, mut parts: Query<(&hud::Part, &
         return;
     }
     for (part, mut v) in &mut parts {
-        if part.0 == hud::Kind::Combat {
+        if part.0 == hud::Kind::Combat && *v != Visibility::Hidden {
             *v = Visibility::Hidden;
         }
     }

@@ -237,6 +237,9 @@ pub struct Model {
     pub creator: Option<CreatorPanel>,
     /// The player's defeat, while the way back is still closed.
     pub defeat: Option<Defeat>,
+    /// True when the Scaleform Flash HUD is drawing the combat panels,
+    /// so `viewer_hud` keeps `Kind::Combat` hidden without ping-ponging.
+    pub hide_combat: bool,
 }
 
 /// A panel or a piece inside one, so one query can update everything.
@@ -1779,7 +1782,8 @@ pub fn apply(
     photos: &mut Query<(&Part, &mut ImageNode)>,
     fonts: &mut Query<(&Part, &mut TextFont)>,
 ) {
-    let combat = model.talk.is_none()
+    let combat = !model.hide_combat
+        && model.talk.is_none()
         && model.menu.is_none()
         && model.picker.is_none()
         && model.creator.is_none();
@@ -1836,11 +1840,14 @@ pub fn apply(
             Kind::InteractPrompt => combat && model.interact.is_some(),
             _ => continue,
         };
-        *v = if show {
+        let target_vis = if show {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         };
+        if *v != target_vis {
+            *v = target_vis;
+        }
     }
 
     for (part, mut t) in text.iter_mut() {
@@ -2012,17 +2019,23 @@ pub fn apply(
         // when subtitles sit above it, and lift it above the subtitle strip
         // when the player places subtitles at the bottom.
         if part.0 == Kind::TalkWheel || part.0 == Kind::TalkFallback {
-            n.bottom = Val::Px(if model.subtitle.above { 10.0 } else { 96.0 });
+            let target = Val::Px(if model.subtitle.above { 10.0 } else { 96.0 });
+            if n.bottom != target {
+                n.bottom = target;
+            }
             continue;
         }
         // Subtitles sit above the wheel when the player asked for that and
         // there are choices; otherwise cleanly at the bottom.
         if part.0 == Kind::TalkSubtitle {
-            n.bottom = Val::Px(if wheel && model.subtitle.above {
+            let target = Val::Px(if wheel && model.subtitle.above {
                 162.0
             } else {
                 20.0
             });
+            if n.bottom != target {
+                n.bottom = target;
+            }
             continue;
         }
         let percent = match part.0 {
@@ -2042,7 +2055,10 @@ pub fn apply(
             ),
             _ => continue,
         };
-        n.width = Val::Percent(percent);
+        let target_w = Val::Percent(percent);
+        if n.width != target_w {
+            n.width = target_w;
+        }
     }
 
     for (part, mut b) in background.iter_mut() {

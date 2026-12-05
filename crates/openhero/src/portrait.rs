@@ -46,6 +46,10 @@ const SIGHT: f32 = 1.15;
 pub struct Portraits {
     pub player: Option<Handle<Image>>,
     pub target: Option<Handle<Image>>,
+    /// Incremented each time the player portrait camera finishes a 12-frame capture.
+    pub player_capture_gen: u64,
+    /// Incremented each time the target portrait camera finishes a 12-frame capture.
+    pub target_capture_gen: u64,
 }
 
 /// Which character a portrait camera draws.
@@ -175,8 +179,18 @@ fn mark_pieces(
     mut snap: ResMut<SnapshotState>,
     bodies: Query<(Entity, &Body)>,
     children: Query<&Children>,
-    meshes: Query<Entity, (With<Mesh3d>, Without<RenderLayers>)>,
+    meshes: Query<
+        Entity,
+        (
+            With<Mesh3d>,
+            Without<RenderLayers>,
+            Without<viewer_bodies::fx::FxNode>,
+        ),
+    >,
 ) {
+    if meshes.is_empty() {
+        return;
+    }
     let layers = RenderLayers::from_layers(&[0, PORTRAIT_LAYER, 2]);
     let mut stack = Vec::new();
     for (root, body) in &bodies {
@@ -209,6 +223,7 @@ fn mark_pieces(
 fn aim(
     game: Res<Game>,
     mut snap: ResMut<SnapshotState>,
+    mut portraits: ResMut<Portraits>,
     mut views: Query<(&Portrait, &mut Transform, &mut Camera)>,
     bodies: Query<(Entity, &Body, &SkinnedBody, &GlobalTransform)>,
     joints: Query<&GlobalTransform>,
@@ -267,6 +282,16 @@ fn aim(
         transform.look_at(look, Vec3::Y);
         camera.is_active = true;
         *frames_left -= 1;
+        if *frames_left == 0 {
+            match kind {
+                Portrait::Player => {
+                    portraits.player_capture_gen = portraits.player_capture_gen.wrapping_add(1);
+                }
+                Portrait::Target => {
+                    portraits.target_capture_gen = portraits.target_capture_gen.wrapping_add(1);
+                }
+            }
+        }
     }
 }
 

@@ -327,74 +327,68 @@ fn main() {
             .in_set(Stage::World),
     )
     .add_systems(Last, log_hitches.run_if(|| viewer_bodies::hitch_log()))
-    .add_systems(
-        First,
-        stage_mark_start.run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
-    )
+    .add_systems(First, stage_mark_start.run_if(fps_log_enabled))
     .add_systems(
         Update,
         stage_mark_pre
             .before(Stage::Window)
-            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+            .run_if(fps_log_enabled),
     )
     .add_systems(
         Update,
         stage_mark_world
             .after(Stage::World)
             .before(Stage::Lighting)
-            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+            .run_if(fps_log_enabled),
     )
     .add_systems(
         Update,
         stage_mark_light
             .after(Stage::Lighting)
             .before(Stage::Hud)
-            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+            .run_if(fps_log_enabled),
     )
     .add_systems(
         Update,
         stage_mark_hud
             .after(Stage::Hud)
             .before(Stage::Animation)
-            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+            .run_if(fps_log_enabled),
     )
     .add_systems(
         Update,
         stage_mark_anim
             .after(Stage::Animation)
             .before(Stage::Audio)
-            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+            .run_if(fps_log_enabled),
     )
     .add_systems(
         Update,
         stage_mark_audio
             .after(Stage::Audio)
-            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+            .run_if(fps_log_enabled),
     )
     .add_systems(
         PostUpdate,
         stage_mark_post_xform
             .after(bevy::transform::TransformSystems::Propagate)
             .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
-            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+            .run_if(fps_log_enabled),
     )
     .add_systems(
         PostUpdate,
         stage_mark_post_vis
             .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
             .before(bevy::light::SimulationLightSystems::CheckLightVisibility)
-            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+            .run_if(fps_log_enabled),
     )
     .add_systems(
         PostUpdate,
         stage_mark_post_light
             .after(bevy::light::SimulationLightSystems::CheckLightVisibility)
-            .run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
+            .run_if(fps_log_enabled),
     )
-    .add_systems(
-        Last,
-        log_fps.run_if(|| std::env::var_os("OPENHERO_FPS_LOG").is_some()),
-    )
+    .add_systems(Last, log_fps.run_if(fps_log_enabled))
     .add_systems(
         Update,
         (spawn_enemy, spawner::remove_enemies)
@@ -1623,7 +1617,7 @@ fn arm(
             println!("{line}");
             game.log.push(line);
             commands.insert_resource(sounds);
-            commands.insert_resource(viewer_music::sfx::SfxBanks(banks));
+            commands.insert_resource(viewer_music::sfx::SfxBanks(std::sync::Arc::new(banks)));
         }
         Err(error) => game.log.push(format!("sounds: {error}")),
     }
@@ -1876,6 +1870,8 @@ fn ability_clips_and_fx(
             .iter()
             .any(|s| s.eq_ignore_ascii_case(&script.script));
         let mut cached_clip_len: Option<Option<f32>> = None;
+        let mut cached_triggers: std::collections::HashMap<u32, Vec<f32>> =
+            std::collections::HashMap::new();
         for fx in &script.effects {
             if !step_passes(fx.step) {
                 continue;
@@ -1980,7 +1976,13 @@ fn ability_clips_and_fx(
                 let stop_time = stop_cmd
                     .trigger
                     .filter(|&t| t != 0)
-                    .and_then(|t| clip_trigger_times(install, &script_clips, t).into_iter().next())
+                    .and_then(|t| {
+                        cached_triggers
+                            .entry(t)
+                            .or_insert_with(|| clip_trigger_times(install, &script_clips, t))
+                            .first()
+                            .copied()
+                    })
                     .or_else(|| {
                         *cached_clip_len.get_or_insert_with(|| clip_length(install, &script_clips))
                     });
@@ -1991,7 +1993,10 @@ fn ability_clips_and_fx(
             let cb_key = eff_caster_bone.map(|s| s.to_ascii_lowercase());
             let tb_key = eff_target_bone.map(|s| s.to_ascii_lowercase());
             let mut trigger_delays = match fx.trigger {
-                Some(t) if t != 0 && !on_hit => clip_trigger_times(install, &script_clips, t),
+                Some(t) if t != 0 && !on_hit => cached_triggers
+                    .entry(t)
+                    .or_insert_with(|| clip_trigger_times(install, &script_clips, t))
+                    .clone(),
                 _ => Vec::new(),
             };
             if trigger_delays.is_empty()
@@ -2004,7 +2009,13 @@ fn ability_clips_and_fx(
                 let hn_delay = hn
                     .trigger
                     .filter(|&ht| ht != 0)
-                    .and_then(|ht| clip_trigger_times(install, &script_clips, ht).into_iter().next())
+                    .and_then(|ht| {
+                        cached_triggers
+                            .entry(ht)
+                            .or_insert_with(|| clip_trigger_times(install, &script_clips, ht))
+                            .first()
+                            .copied()
+                    })
                     .unwrap_or(0.0);
                 trigger_delays.push(hn_delay);
             }
@@ -2083,7 +2094,13 @@ fn ability_clips_and_fx(
                 let d = we
                     .trigger
                     .filter(|&t| t != 0)
-                    .and_then(|t| clip_trigger_times(install, &script_clips, t).into_iter().next())
+                    .and_then(|t| {
+                        cached_triggers
+                            .entry(t)
+                            .or_insert_with(|| clip_trigger_times(install, &script_clips, t))
+                            .first()
+                            .copied()
+                    })
                     .unwrap_or(0.0);
                 (we.kind, d)
             })
@@ -2109,7 +2126,13 @@ fn ability_clips_and_fx(
                 let d = vc
                     .trigger
                     .filter(|&t| t != 0)
-                    .and_then(|t| clip_trigger_times(install, &script_clips, t).into_iter().next())
+                    .and_then(|t| {
+                        cached_triggers
+                            .entry(t)
+                            .or_insert_with(|| clip_trigger_times(install, &script_clips, t))
+                            .first()
+                            .copied()
+                    })
                     .unwrap_or(0.0);
                 Some((evt, d))
             })
@@ -2144,8 +2167,56 @@ struct FxSoundFade {
     fade_out: f32,
 }
 
+/// Tags a playing FX sound with its Wwise `stop_event` so it can be stopped early.
+#[derive(Component)]
+struct FxSoundTag {
+    stop_event: String,
+}
+
+/// Background WEM→OGG decode task for a first-time FX sound event.
+#[derive(Component)]
+struct PendingFxSound {
+    event_key: String,
+    sref: swtor_world::sfx::SoundRef,
+    ev: viewer_bodies::fx::AttenuatedSoundEvent,
+    task: bevy::tasks::Task<Option<Vec<u8>>>,
+}
+
+fn spawn_fx_sound_entity(
+    commands: &mut Commands,
+    handle: Handle<AudioSource>,
+    ev: &viewer_bodies::fx::AttenuatedSoundEvent,
+    effects_volume: f32,
+) -> bool {
+    let target_vol = (effects_volume * ev.gain).clamp(0.0, 2.0);
+    if target_vol <= 0.01 {
+        return false;
+    }
+    let start_vol = if ev.fade_in > 0.02 { 0.01 } else { target_vol };
+    let mut ec = commands.spawn((
+        viewer_music::sfx::AbilitySound,
+        AudioPlayer(handle),
+        PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(start_vol)),
+    ));
+    if !ev.stop_event.is_empty() {
+        ec.insert(FxSoundTag {
+            stop_event: ev.stop_event.clone(),
+        });
+    }
+    if ev.fade_in > 0.02 || ev.fade_out > 0.02 {
+        ec.insert(FxSoundFade {
+            age: 0.0,
+            target_vol,
+            fade_in: ev.fade_in,
+            fade_out: ev.fade_out,
+        });
+    }
+    true
+}
+
 /// Drains `viewer_bodies::fx::FxSoundQueue` and plays 3D-attenuated `_fx3DSoundList`
-/// / `_fxSoundList` events through Bevy's audio player with per-event gain and fade.
+/// / `_fxSoundList` events through Bevy's audio player with async WEM decoding.
+#[allow(clippy::too_many_arguments)]
 fn play_fx_sounds(
     mut commands: Commands,
     mut queue: ResMut<viewer_bodies::fx::FxSoundQueue>,
@@ -2154,81 +2225,130 @@ fn play_fx_sounds(
     sounds: Option<ResMut<viewer_music::sfx::AbilitySounds>>,
     mut audio: ResMut<Assets<AudioSource>>,
     playing: Query<(), With<viewer_music::sfx::AbilitySound>>,
+    tagged: Query<(Entity, &FxSoundTag)>,
+    mut pending: Query<(Entity, &mut PendingFxSound)>,
 ) {
-    if queue.0.is_empty() {
-        return;
-    }
-    let events = std::mem::take(&mut queue.0);
-    let (Some(install), Some(banks), Some(mut sounds)) = (install, banks, sounds) else {
-        return;
-    };
     let tune = viewer::tune::Music::current();
     let mut count = playing.iter().count();
-    for ev in events {
-        if count >= viewer_music::sfx::MOST_SOUNDS || ev.start_event.is_empty() {
-            continue;
-        }
-        let key = ev.start_event.to_ascii_lowercase();
-        if !sounds.by_event.contains_key(&key) {
-            let mut choices = Vec::new();
-            for sref in banks.0.event(&ev.start_event).into_iter().flatten() {
-                if !sounds.files.contains_key(&sref) {
-                    let handle = banks
-                        .0
-                        .ogg(&install.0, sref)
-                        .ok()
-                        .map(|ogg| audio.add(AudioSource { bytes: ogg.into() }));
-                    sounds.files.insert(sref, handle);
+
+    // Poll any in-flight async FX sound decode tasks first.
+    if let Some(mut sounds) = sounds {
+        for (ent, mut p) in &mut pending {
+            if let Some(decoded) =
+                bevy::tasks::futures_lite::future::block_on(bevy::tasks::poll_once(&mut p.task))
+            {
+                let handle = decoded.map(|ogg| audio.add(AudioSource { bytes: ogg.into() }));
+                sounds.files.insert(p.sref, handle.clone());
+                let entry = sounds.by_event.entry(p.event_key.clone()).or_default();
+                if let Some(h) = handle {
+                    entry.push(h.clone());
+                    if count < viewer_music::sfx::MOST_SOUNDS
+                        && spawn_fx_sound_entity(&mut commands, h, &p.ev, tune.effects_volume)
+                    {
+                        count += 1;
+                    }
                 }
-                if let Some(Some(h)) = sounds.files.get(&sref) {
-                    choices.push(h.clone());
-                }
+                commands.entity(ent).try_despawn();
             }
-            sounds.by_event.insert(key.clone(), choices);
         }
-        let Some(choices) = sounds.by_event.get(&key) else {
-            continue;
+
+        if queue.0.is_empty() {
+            return;
+        }
+        let events = std::mem::take(&mut queue.0);
+        let (Some(install), Some(banks)) = (install, banks) else {
+            return;
         };
-        if choices.is_empty() {
-            continue;
-        }
-        let target_vol = (tune.effects_volume * ev.gain).clamp(0.0, 2.0);
-        if target_vol <= 0.01 {
-            continue;
-        }
-        let start_vol = if ev.fade_in > 0.02 { 0.01 } else { target_vol };
-        let mut ec = commands.spawn((
-            viewer_music::sfx::AbilitySound,
-            AudioPlayer(choices[0].clone()),
-            PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(start_vol)),
-        ));
-        if ev.fade_in > 0.02 || ev.fade_out > 0.02 {
-            ec.insert(FxSoundFade {
-                age: 0.0,
-                target_vol,
-                fade_in: ev.fade_in,
-                fade_out: ev.fade_out,
+        for ev in events {
+            // Stop-only cue emitted when an FxInstance ends or is cancelled.
+            if ev.start_event.is_empty() {
+                if !ev.stop_event.is_empty() {
+                    for (ent, tag) in &tagged {
+                        if tag.stop_event.eq_ignore_ascii_case(&ev.stop_event) {
+                            commands.entity(ent).try_despawn();
+                        }
+                    }
+                }
+                continue;
+            }
+            if count >= viewer_music::sfx::MOST_SOUNDS {
+                continue;
+            }
+            let key = ev.start_event.to_ascii_lowercase();
+            if let Some(choices) = sounds.by_event.get(&key) {
+                if let Some(h) = choices.first()
+                    && spawn_fx_sound_entity(&mut commands, h.clone(), &ev, tune.effects_volume)
+                {
+                    count += 1;
+                }
+                continue;
+            }
+            // Pick only one variation to decode instead of decoding every variation.
+            let Some(sref) = banks
+                .0
+                .event(&ev.start_event)
+                .into_iter()
+                .flatten()
+                .next()
+            else {
+                sounds.by_event.insert(key, Vec::new());
+                continue;
+            };
+            if let Some(cached) = sounds.files.get(&sref).cloned() {
+                let choices = cached.into_iter().collect::<Vec<_>>();
+                if let Some(h) = choices.first()
+                    && spawn_fx_sound_entity(&mut commands, h.clone(), &ev, tune.effects_volume)
+                {
+                    count += 1;
+                }
+                sounds.by_event.insert(key, choices);
+                continue;
+            }
+            // Skip duplicate in-flight decode for the same event key.
+            if pending.iter().any(|(_, p)| p.event_key == key) {
+                continue;
+            }
+            let install_arc = install.0.clone();
+            let banks_arc = banks.0.clone();
+            let task = bevy::tasks::AsyncComputeTaskPool::get()
+                .spawn(async move { banks_arc.ogg(&install_arc, sref).ok() });
+            commands.spawn(PendingFxSound {
+                event_key: key,
+                sref,
+                ev,
+                task,
             });
         }
-        count += 1;
+    } else {
+        queue.0.clear();
     }
 }
 
 fn step_fx_sound_fades(
+    mut commands: Commands,
     time: Res<Time>,
-    mut sinks: Query<(&mut FxSoundFade, &mut AudioSink)>,
+    mut sinks: Query<(Entity, &mut FxSoundFade, &mut AudioSink)>,
 ) {
     let dt = time.delta_secs();
-    for (mut fade, mut sink) in &mut sinks {
+    for (entity, mut fade, mut sink) in &mut sinks {
         fade.age += dt;
         let mut vol = fade.target_vol;
-        if fade.fade_in > 0.02 && fade.age < fade.fade_in {
+        let fading_in = fade.fade_in > 0.02 && fade.age < fade.fade_in;
+        let has_fade_out = fade.fade_out > 0.02;
+        if fading_in {
             vol *= (fade.age / fade.fade_in).clamp(0.0, 1.0);
-        } else if fade.fade_out > 0.02 && fade.age > fade.fade_in + 0.5 {
+        } else if has_fade_out && fade.age > fade.fade_in + 0.5 {
             let fo_t = ((fade.age - (fade.fade_in + 0.5)) / fade.fade_out).clamp(0.0, 1.0);
             vol *= 1.0 - fo_t;
+            if fo_t >= 1.0 {
+                commands.entity(entity).try_despawn();
+                continue;
+            }
         }
         sink.set_volume(bevy::audio::Volume::Linear(vol));
+        if !fading_in && !has_fade_out {
+            commands.entity(entity).remove::<FxSoundFade>();
+        }
     }
 }
 
@@ -2307,6 +2427,11 @@ struct StageTimings {
     post_light_ms: f64,
     post_ms: f64,
     samples: u32,
+}
+
+fn fps_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("OPENHERO_FPS_LOG").is_some())
 }
 
 fn stage_mark_start(mut commands: Commands, timings: Option<ResMut<StageTimings>>) {
@@ -6575,18 +6700,25 @@ fn read_input(
         };
         // `OPENHERO_SHOT_KEYS="<forward> <turn> <strafe>"` holds the keys for
         // a test run without a keyboard, such as "-1 0 0" for a backpedal.
-        if let Ok(held) = std::env::var("OPENHERO_SHOT_KEYS") {
-            let v: Vec<f32> = held
+        static SHOT_KEYS: std::sync::OnceLock<Option<play::steer::Keys>> =
+            std::sync::OnceLock::new();
+        if let Some(held) = *SHOT_KEYS.get_or_init(|| {
+            let text = std::env::var("OPENHERO_SHOT_KEYS").ok()?;
+            let v: Vec<f32> = text
                 .split_whitespace()
                 .filter_map(|n| n.parse().ok())
                 .collect();
             if let [forward, turn, strafe] = v[..] {
-                g.steer_keys = play::steer::Keys {
+                Some(play::steer::Keys {
                     forward,
                     turn,
                     strafe,
-                };
+                })
+            } else {
+                None
             }
+        }) {
+            g.steer_keys = held;
         }
         g.mapper.key_movement(0.0, 0.0);
     } else {
@@ -7395,7 +7527,13 @@ fn interact(
         shared_install.as_deref().map(|s| &s.0),
         shared_catalog.as_deref().map(|c| &c.0),
     );
-    open_npc_conversation(&mut game, &npc.name, npc.conversation.as_deref());
+    viewer_talk::open_npc_conversation_with(
+        &mut game,
+        &npc.name,
+        npc.conversation.as_deref(),
+        shared_install.as_deref().map(|s| &*s.0),
+        shared_catalog.as_deref().map(|c| &*c.0),
+    );
 }
 
 /// A frame's actions, as intents and camera changes.
@@ -7525,7 +7663,10 @@ fn steer(g: &mut Game, f: &Frame, dt: f32) {
         g.movement = s.movement;
         g.turn_rate = s.turn_rate;
         g.steered = true;
-        if std::env::var("OPENHERO_STEER_LOG").is_ok_and(|v| v == "1") {
+        static STEER_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *STEER_LOG
+            .get_or_init(|| std::env::var("OPENHERO_STEER_LOG").is_ok_and(|v| v == "1"))
+        {
             let at = g.world.unit(PLAYER).map(|u| u.position);
             info!(
                 "steer: facing {:.2} camera {:.2} movement ({:.2}, {:.2}) turn {:.2} at {at:?}",
@@ -8961,6 +9102,7 @@ fn hud(
     creating: Option<Res<creator::CreatorScreen>>,
     enemy_picker: Option<Res<spawner::EnemyPicker>>,
     #[cfg(feature = "flash_hud")] feed: Option<ResMut<flash::Feed>>,
+    #[cfg(feature = "flash_hud")] overlay: Option<Res<flash::Overlay>>,
 ) {
     let g = &*game;
     #[cfg(feature = "flash_hud")]
@@ -8971,6 +9113,10 @@ fn hud(
         }
     }
     let mut model = build_hud(g, picker.as_deref());
+    #[cfg(feature = "flash_hud")]
+    {
+        model.hide_combat = overlay.as_deref().is_some_and(|o| o.shown);
+    }
     portrait::faces(&portraits, &mut model);
     if let Some(enemies) = enemy_picker.as_deref() {
         model.picker = Some(spawner::pick_list(enemies));
@@ -8988,7 +9134,7 @@ fn hud(
         &mut fonts,
     );
     if let Ok(mut v) = reticle.single_mut() {
-        *v = if g.rig.mode == Mode::Action
+        let target_vis = if g.rig.mode == Mode::Action
             && !g.menu.open
             && !g.flash_prefs_open
             && !g.creating
@@ -8998,6 +9144,9 @@ fn hud(
         } else {
             Visibility::Hidden
         };
+        if *v != target_vis {
+            *v = target_vis;
+        }
     }
 }
 

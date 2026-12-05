@@ -701,7 +701,7 @@ impl Collision {
         use std::cmp::Ordering;
         use std::collections::BinaryHeap;
 
-        if self.solids.is_empty() {
+        if self.solids.is_empty() && self.instances.is_empty() {
             return Some(vec![goal]);
         }
 

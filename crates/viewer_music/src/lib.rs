@@ -53,15 +53,22 @@ pub struct MusicPlayer {
 }
 
 pub fn music_enabled() -> bool {
-    !std::env::var("OPENHERO_MUSIC").is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off"))
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("OPENHERO_MUSIC").is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off"))
+    })
 }
 
 /// The music volume: `OPENHERO_MUSIC_VOLUME` when it is set, else the
 /// `volume` in `data/tuning/music.txt`.
 pub fn music_base_volume() -> f32 {
-    std::env::var("OPENHERO_MUSIC_VOLUME")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
+    static ENV_VOL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    let env_vol = *ENV_VOL.get_or_init(|| {
+        std::env::var("OPENHERO_MUSIC_VOLUME")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+    });
+    env_vol
         .unwrap_or_else(|| viewer::tune::Music::current().volume)
         .clamp(0.0, 1.0)
 }
@@ -104,6 +111,9 @@ pub fn step_music(
                 match swtor_world::music::read_track_ogg(&area.install, source) {
                     Ok(ogg) => {
                         let h = sources.add(AudioSource { bytes: ogg.into() });
+                        if music.cache.len() >= 16 {
+                            music.cache.clear();
+                        }
                         music.cache.insert(source.source_id, h.clone());
                         Some(h)
                     }

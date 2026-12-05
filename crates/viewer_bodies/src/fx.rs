@@ -665,11 +665,13 @@ pub struct FxInstance {
     tick_accum: f32,
     tick_count: u32,
     oneshot_fired: bool,
+    sounds_fired: bool,
     start_delay: f32,
     started: bool,
     implicit_applied: bool,
     stopping: bool,
     max_age: f32,
+    target_bone_override: Option<String>,
     nodes: HashMap<String, Entity>,
     /// Cached world `(pos, rot, prefer_over_places)` for newly spawned or just-arrived nodes.
     node_world: HashMap<String, (Vec3, Quat, bool)>,
@@ -714,6 +716,13 @@ impl FxInstance {
     }
     pub fn owned_count(&self) -> usize {
         self.owned.len()
+    }
+    fn effective_bone<'a>(&'a self, target: AttachTarget, bone: &'a str) -> &'a str {
+        if bone.is_empty() && target == AttachTarget::Target {
+            self.target_bone_override.as_deref().unwrap_or(bone)
+        } else {
+            bone
+        }
     }
 }
 
@@ -821,7 +830,7 @@ impl MaterialExtension for ProjectorDecalExt {
     }
 }
 
-/// Active Fresnel character-decal shell from a `UVSPACE` or character-only projector.
+/// Active Fresnel character-decal shell controller from a `UVSPACE` or character-only projector.
 #[derive(Component)]
 pub struct FxDecalShell {
     age: f32,
@@ -834,7 +843,12 @@ pub struct FxDecalShell {
     fade_in: Option<Curve<f32>>,
     fade_out: Option<Curve<f32>>,
     material: Handle<ProjectorDecalMaterial>,
+    overlays: Vec<Entity>,
 }
+
+/// Tag placed on skinned decal overlay entities pointing back to their [`FxDecalShell`] controller.
+#[derive(Component)]
+pub struct FxDecalOverlay(Entity);
 
 enum BillboardMat {
     Standard(Handle<StandardMaterial>),
@@ -933,7 +947,7 @@ pub struct FxTimedMesh {
     v_tile: f32,
     is_opaque: bool,
     additive: bool,
-    material: Handle<StandardMaterial>,
+    material: Option<Handle<StandardMaterial>>,
 }
 
 /// An active temporary point light from `_fxLightList`.
@@ -1024,6 +1038,7 @@ pub struct FxContinuousEmitter {
     offset_vec: Vec3,
     texture: Handle<Image>,
     death_tex: Option<Handle<Image>>,
+    gpu_mask_tex: Option<Handle<Image>>,
     quad: Handle<Mesh>,
     emitted_total: u32,
     seq: u32,
@@ -1503,6 +1518,7 @@ pub fn spawn_fx(
     mut cues: ResMut<FxCues>,
     mut stops: ResMut<FxStops>,
     mut shake: ResMut<FxCameraShake>,
+    mut sound_queue: ResMut<FxSoundQueue>,
     mut instances: Query<(Entity, &mut FxInstance)>,
     beams: Query<(Entity, &FxBeam)>,
     cont_emitters: Query<(Entity, &FxContinuousEmitter)>,
@@ -1515,6 +1531,19 @@ pub fn spawn_fx(
                     && inst.channel.is_some()
                     && ability.is_none_or(|a| a == inst.ability)
                 {
+                    if inst.sounds_fired {
+                        for snd in &inst.spec.sounds {
+                            if !snd.audio_stop_event.is_empty() {
+                                sound_queue.0.push(AttenuatedSoundEvent {
+                                    start_event: String::new(),
+                                    stop_event: snd.audio_stop_event.clone(),
+                                    gain: 0.0,
+                                    fade_in: 0.0,
+                                    fade_out: snd.fade_out_length,
+                                });
+                            }
+                        }
+                    }
                     for child in inst.owned.drain(..) {
                         commands.entity(child).try_despawn();
                     }
@@ -1569,7 +1598,7 @@ pub fn spawn_fx(
             let seed = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // If the epp script used `ROLL` on `varTargetBone`, pick a weighted
             // bone per cast so multi-hit/barrage abilities distribute impacts.
-            let spec = if !spec.rolled_target_bones.is_empty() {
+            let target_bone_override = if !spec.rolled_target_bones.is_empty() {
                 let total_w: i64 = spec
                     .rolled_target_bones
                     .iter()
@@ -1585,11 +1614,9 @@ pub fn spawn_fx(
                         break;
                     }
                 }
-                let mut cloned = (*spec).clone();
-                cloned.apply_bone_overrides(None, Some(chosen));
-                Arc::new(cloned)
+                Some(chosen.to_string())
             } else {
-                spec
+                None
             };
             for &(mag, dur) in &spec.camera_shakes {
                 shake.active.push(ActiveShake {
@@ -1660,11 +1687,13 @@ pub fn spawn_fx(
                 tick_accum: 0.0,
                 tick_count: 0,
                 oneshot_fired: false,
+                sounds_fired: false,
                 start_delay,
                 started,
                 implicit_applied: false,
                 stopping: false,
                 max_age,
+                target_bone_override,
                 nodes: HashMap::new(),
                 node_world: HashMap::new(),
                 node_materials: HashMap::new(),
@@ -1794,7 +1823,8 @@ pub fn step_fx_instances(
                 });
             }
         }
-        if inst.age <= dt * 1.5 && !inst.spec.sounds.is_empty() {
+        if !inst.sounds_fired && !inst.spec.sounds.is_empty() {
+            inst.sounds_fired = true;
             let src_pos = bodies
                 .iter()
                 .find(|(_, b, _, _)| b.0 == inst.caster)
@@ -1921,6 +1951,19 @@ pub fn step_fx_instances(
                 inst.events.push(FxEvent::Stopped(master));
                 inst.max_age = inst.age + 1.5;
             } else {
+                if inst.sounds_fired {
+                    for snd in &inst.spec.sounds {
+                        if !snd.audio_stop_event.is_empty() {
+                            sound_queue.0.push(AttenuatedSoundEvent {
+                                start_event: String::new(),
+                                stop_event: snd.audio_stop_event.clone(),
+                                gain: 0.0,
+                                fade_in: 0.0,
+                                fade_out: snd.fade_out_length,
+                            });
+                        }
+                    }
+                }
                 for e in inst.owned.drain(..) {
                     commands.entity(e).try_despawn();
                 }
@@ -3174,7 +3217,7 @@ fn spawn_dummy_node(
     } else {
         let Some((pos, joint_ent, _, body_rot)) = find_attach(
             d.start_loc,
-            &d.attach_bone,
+            inst.effective_bone(d.start_loc, &d.attach_bone),
             inst.caster,
             inst.target,
             bodies,
@@ -3316,7 +3359,7 @@ fn spawn_model_node(
     } else {
         let Some((pos, joint_ent, _, body_rot)) = find_attach(
             m.attach_target,
-            &m.attach_bone,
+            inst.effective_bone(m.attach_target, &m.attach_bone),
             inst.caster,
             inst.target,
             bodies,
@@ -3580,7 +3623,7 @@ fn spawn_model_node(
                     v_tile: 1.0,
                     is_opaque: primary_opaque,
                     additive: primary_additive,
-                    material: primary_mat.clone(),
+                    material: Some(primary_mat.clone()),
                 },
             ))
             .id();
@@ -3635,7 +3678,7 @@ fn spawn_model_node(
                     v_tile: 1.0,
                     is_opaque: *is_opaque,
                     additive: *additive,
-                    material: child_mat,
+                    material: Some(child_mat),
                 });
             }
             let child = child_cmd.id();
@@ -4187,6 +4230,7 @@ fn spawn_emitter_node(
                 offset_vec,
                 texture: tex,
                 death_tex,
+                gpu_mask_tex,
                 quad: quad.clone(),
                 emitted_total: count,
                 seq: count,
@@ -4232,11 +4276,13 @@ fn spawn_sub_fx_instance(
         tick_accum: 0.0,
         tick_count: 0,
         oneshot_fired: false,
+        sounds_fired: false,
         start_delay: 0.0,
         started: true,
         implicit_applied: true,
         stopping: false,
         max_age: run_time,
+        target_bone_override: None,
         nodes: HashMap::new(),
         node_world: HashMap::new(),
         node_materials: HashMap::new(),
@@ -4289,7 +4335,7 @@ fn spawn_sub_fx_spawner(
         gp
     } else if let Some((pos, _, _, _)) = find_attach(
         sp.attach_target,
-        &sp.attach_bone,
+        inst.effective_bone(sp.attach_target, &sp.attach_bone),
         inst.caster,
         inst.target,
         bodies,
@@ -4400,6 +4446,7 @@ fn spawn_projector_node(
                     },
                     local_tf,
                     FxNode,
+                    bevy::camera::visibility::RenderLayers::layer(2),
                     FxPointLight {
                         age: 0.0,
                         delay: 0.0,
@@ -4463,7 +4510,30 @@ fn spawn_projector_node(
                 let fade_out = p.fade_out.clone();
                 // Project directly onto the target/caster's actual skinned armor/body meshes
                 // (reusing their exact `Mesh3d` and `SkinnedMesh` handles, zero capsule approximation).
+                // One controller entity drives the shared material and is registered in `inst.owned`.
+                let controller_ent = commands
+                    .spawn((
+                        FxNode,
+                        FxDecalShell {
+                            age: 0.0,
+                            duration: shell_dur,
+                            u_scroll,
+                            v_scroll,
+                            u_tile,
+                            v_tile,
+                            base_intensity,
+                            fade_in,
+                            fade_out,
+                            material: shell_mat.clone(),
+                            overlays: Vec::new(),
+                        },
+                    ))
+                    .id();
+                inst.owned.push(controller_ent);
                 commands.queue(move |world: &mut World| {
+                    if world.get_entity(controller_ent).is_err() {
+                        return;
+                    }
                     let pieces: Vec<Entity> = world
                         .get::<SkinnedBody>(body)
                         .map(|sb| sb.pieces.clone())
@@ -4478,6 +4548,8 @@ fn spawn_projector_node(
                             overlays.push((m, skin));
                         }
                     }
+                    let mut spawned_overlays = Vec::with_capacity(overlays.len());
+                    let decal_layers = bevy::camera::visibility::RenderLayers::from_layers(&[0, 2]);
                     for (m, skin) in overlays {
                         let mut ec = world.spawn((
                             m,
@@ -4485,26 +4557,20 @@ fn spawn_projector_node(
                             Transform::IDENTITY,
                             NotShadowCaster,
                             FxNode,
-                            FxDecalShell {
-                                age: 0.0,
-                                duration: shell_dur,
-                                u_scroll,
-                                v_scroll,
-                                u_tile,
-                                v_tile,
-                                base_intensity,
-                                fade_in: fade_in.clone(),
-                                fade_out: fade_out.clone(),
-                                material: shell_mat.clone(),
-                            },
+                            decal_layers.clone(),
+                            FxDecalOverlay(controller_ent),
                         ));
                         if let Some(s) = skin {
                             ec.insert(s);
                         }
                         let overlay_ent = ec.id();
+                        spawned_overlays.push(overlay_ent);
                         if let Ok(mut body_mut) = world.get_entity_mut(body) {
                             body_mut.add_child(overlay_ent);
                         }
+                    }
+                    if let Some(mut shell) = world.get_mut::<FxDecalShell>(controller_ent) {
+                        shell.overlays = spawned_overlays;
                     }
                 });
             }
@@ -4536,7 +4602,7 @@ fn spawn_projector_node(
     } else {
         let Some((pos, _, _, body_rot)) = find_attach(
             p.attach_target,
-            &p.attach_bone,
+            inst.effective_bone(p.attach_target, &p.attach_bone),
             inst.caster,
             inst.target,
             bodies,
@@ -4644,7 +4710,7 @@ fn spawn_projector_node(
                 v_tile: p.v_tile,
                 is_opaque: false,
                 additive: p.additive,
-                material: mat.clone(),
+                material: Some(mat.clone()),
             },
         ))
         .id();
@@ -4692,7 +4758,7 @@ fn spawn_projector_node(
                     v_tile: p.v_tile,
                     is_opaque: false,
                     additive: p.additive,
-                    material: mat,
+                    material: None,
                 },
             ))
             .id();
@@ -4771,7 +4837,7 @@ fn spawn_projector_node(
                     v_tile: l1.v_tile,
                     is_opaque: false,
                     additive: l1.additive,
-                    material: mat1,
+                    material: Some(mat1),
                 },
             ))
             .id();
@@ -5444,11 +5510,20 @@ pub fn step_decal_shells(
     time: Res<Time>,
     mut decal_materials: ResMut<Assets<ProjectorDecalMaterial>>,
     mut decal_shells: Query<(Entity, &mut FxDecalShell)>,
+    decal_overlays: Query<(Entity, &FxDecalOverlay)>,
 ) {
     let dt = time.delta_secs();
+    for (ov_ent, ov) in &decal_overlays {
+        if decal_shells.get(ov.0).is_err() {
+            commands.entity(ov_ent).try_despawn();
+        }
+    }
     for (entity, mut shell) in &mut decal_shells {
         shell.age += dt;
         if shell.age >= shell.duration {
+            for ov in shell.overlays.drain(..) {
+                commands.entity(ov).try_despawn();
+            }
             commands.entity(entity).try_despawn();
             continue;
         }
@@ -5910,7 +5985,9 @@ pub fn step_fx(
             let angle = anim_r.sample_at(elapsed, tm.duration);
             tf.rotation = tm.base_rot * Quat::from_rotation_z(angle);
         }
-        if let Some(mut mat) = materials.get_mut(&tm.material) {
+        if let Some(ref handle) = tm.material
+            && let Some(mut mat) = materials.get_mut(handle)
+        {
             if !tm.is_opaque {
                 let mut c = tm
                     .color
@@ -6248,8 +6325,13 @@ pub fn step_fx(
             let needs_soft_ext = e.soft_particle_depth > 0.0
                 || e.blur_factor > 0.01
                 || e.normal_curvature > 0.01
-                || e.reflect;
+                || e.reflect
+                || ce.gpu_mask_tex.is_some();
             let bb_mat = if needs_soft_ext {
+                let mask_scale = Vec2::new(
+                    1.0 / e.grid[0].max(1) as f32,
+                    1.0 / e.grid[1].max(1) as f32,
+                );
                 BillboardMat::Soft(soft_materials.add(SoftParticleMaterial {
                     base: base_mat,
                     extension: SoftParticleExt {
@@ -6259,11 +6341,11 @@ pub fn step_fx(
                         blur_factor: e.blur_factor,
                         normal_curvature: e.normal_curvature,
                         reflect_strength: if e.reflect { 1.0 } else { 0.0 },
-                        has_mask: 0,
+                        has_mask: u32::from(ce.gpu_mask_tex.is_some()),
                         tex2_atlassed: u32::from(e.texture2_atlassed),
-                        mask_uv_scale: Vec2::ONE,
-                        mask_uv_offset: Vec2::ZERO,
-                        mask_texture: None,
+                        mask_uv_scale: mask_scale,
+                        mask_uv_offset: uv_transform.translation,
+                        mask_texture: ce.gpu_mask_tex.clone(),
                     },
                 }))
             } else {

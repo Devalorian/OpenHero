@@ -98,16 +98,24 @@ pub fn keys(
     // `OPENHERO_SPAWN=<words>`: a test run places the first enemy whose
     // record holds every word, once the list has been read, and again every
     // `OPENHERO_SPAWN_EVERY` frames (default never).
-    if let (Ok(words), Some(list)) = (std::env::var("OPENHERO_SPAWN"), list.as_deref())
+    static SPAWN_WORDS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    static SPAWN_EVERY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let spawn_words = SPAWN_WORDS.get_or_init(|| {
+        std::env::var("OPENHERO_SPAWN")
+            .ok()
+            .map(|w| w.split_whitespace().map(str::to_lowercase).collect())
+    });
+    if let (Some(words), Some(list)) = (spawn_words.as_deref(), list.as_deref())
         && !list.records.is_empty()
     {
         *frames += 1;
-        let every: u32 = std::env::var("OPENHERO_SPAWN_EVERY")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let every = *SPAWN_EVERY.get_or_init(|| {
+            std::env::var("OPENHERO_SPAWN_EVERY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        });
         if *frames == 120 || (every > 0 && *frames > 120 && (*frames - 120) % every == 0) {
-            let words: Vec<String> = words.split_whitespace().map(str::to_lowercase).collect();
             if let Some(record) = list
                 .records
                 .iter()

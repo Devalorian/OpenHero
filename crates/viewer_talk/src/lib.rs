@@ -88,28 +88,43 @@ pub fn node_lines(
     std::collections::HashMap<i64, String>,
 ) {
     let lang = active_lang();
-    let mut tables: std::collections::HashMap<String, Option<Vec<u8>>> = Default::default();
+    type ParsedTable = std::collections::HashMap<u64, (String, Option<String>)>;
+    let mut tables: std::collections::HashMap<String, Option<ParsedTable>> = Default::default();
     let mut spoken_out = std::collections::HashMap::new();
     let mut wheel_out = std::collections::HashMap::new();
     for n in &c.nodes {
         let Some((table, id)) = &n.line else { continue };
         let t = table.strip_prefix("str.").unwrap_or(table).to_string();
-        let bytes = tables.entry(t.clone()).or_insert_with(|| {
-            install
+        let parsed = tables.entry(t.clone()).or_insert_with(|| {
+            let bytes = install
                 .read(&fmt_swtor::stb::path(&lang, &t))
-                .and_then(|b| b.ok())
-                .map(|b| b.to_vec())
+                .and_then(|b| b.ok())?;
+            let entries = fmt_swtor::stb::read(&bytes).ok()?;
+            let mut map: ParsedTable = std::collections::HashMap::new();
+            for entry in entries {
+                match map.entry(entry.id) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert((entry.text.to_string(), None));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        if o.get().1.is_none() && !entry.text.is_empty() {
+                            o.get_mut().1 = Some(entry.text.to_string());
+                        }
+                    }
+                }
+            }
+            Some(map)
         });
-        match bytes.as_deref().map(fmt_swtor::stb::read) {
-            Some(Ok(entries)) => match fmt_swtor::stb::dialogue_line(&entries, *id) {
+        match parsed.as_ref() {
+            Some(map) => match map.get(id) {
                 Some((spoken, paraphrase)) => {
                     let shown = if show_text {
-                        spoken.to_string()
+                        spoken.clone()
                     } else {
                         format!("(line {id}, {} characters)", spoken.chars().count())
                     };
                     spoken_out.insert(n.id, shown);
-                    if let Some(short) = paraphrase {
+                    if let Some(short) = paraphrase.as_deref() {
                         let shown_short = if show_text {
                             short.to_string()
                         } else {
@@ -201,29 +216,60 @@ pub fn report_conversation(game: &mut Game) {
 /// Open the conversation the spawner's data linked to, in the same Talk
 /// panel the environment path uses.
 pub fn open_npc_conversation(game: &mut Game, npc: &str, spec: Option<&str>) {
+    open_npc_conversation_with(game, npc, spec, None, None);
+}
+
+/// Open an NPC conversation reusing an already-opened install and prototype catalog.
+pub fn open_npc_conversation_with(
+    game: &mut Game,
+    npc: &str,
+    spec: Option<&str>,
+    shared_install: Option<&tor_vfs::Install>,
+    shared_catalog: Option<&viewer::talk::PrototypeCatalog>,
+) {
     let Some(spec) = spec else {
         return game
             .log
             .push(format!("interact {npc}: no conversation link"));
     };
-    open_conversation(game, spec);
+    open_conversation_with(game, spec, shared_install, shared_catalog);
     if let Some(talk) = &mut game.talk {
         talk.npc = Some(npc.to_string());
     }
 }
 
 pub fn open_conversation(game: &mut Game, spec: &str) {
-    let root = match tor_vfs::Install::find() {
-        Some(r) => r,
-        None => return game.log.push("conversation: no game install found".into()),
+    open_conversation_with(game, spec, None, None);
+}
+
+pub fn open_conversation_with(
+    game: &mut Game,
+    spec: &str,
+    shared_install: Option<&tor_vfs::Install>,
+    shared_catalog: Option<&viewer::talk::PrototypeCatalog>,
+) {
+    let owned_install;
+    let install: &tor_vfs::Install = if let Some(inst) = shared_install {
+        inst
+    } else {
+        let root = match tor_vfs::Install::find() {
+            Some(r) => r,
+            None => return game.log.push("conversation: no game install found".into()),
+        };
+        owned_install = match tor_vfs::Install::open(&root) {
+            Ok(i) => i,
+            Err(e) => return game.log.push(format!("conversation: {e}")),
+        };
+        &owned_install
     };
-    let install = match tor_vfs::Install::open(&root) {
-        Ok(i) => i,
-        Err(e) => return game.log.push(format!("conversation: {e}")),
+    let owned_catalog;
+    let catalog: &viewer::talk::PrototypeCatalog = if let Some(cat) = shared_catalog {
+        cat
+    } else {
+        owned_catalog = viewer::talk::PrototypeCatalog::new(install);
+        &owned_catalog
     };
-    // One walk of the install finds the conversation and its stage's record.
-    let catalog = viewer::talk::PrototypeCatalog::new(&install);
-    let (name, c) = match catalog.find_conversation(&install, spec) {
+    let (name, c) = match catalog.find_conversation(install, spec) {
         Ok(x) => x,
         Err(e) => return game.log.push(format!("conversation {spec}: {e}")),
     };
@@ -248,7 +294,7 @@ pub fn open_conversation(game: &mut Game, spec: &str) {
     }
     let mut wanted = checked.clone();
     wanted.extend(c.nodes.iter().filter_map(|n| n.speaker));
-    let objects = catalog.objects(&install, &wanted);
+    let objects = catalog.objects(install, &wanted);
     let (quests, names) = (&objects.quests, &objects.names);
     let short = |id: u64| {
         names.get(&id).map_or_else(
@@ -560,6 +606,7 @@ pub fn film(
     mut music: ResMut<MusicPlayer>,
     area: Option<Res<AreaMaterials>>,
     aliases: Option<Res<SpeakerAliases>>,
+    shared_catalog: Option<Res<viewer::SharedCatalog>>,
     mut builder: Option<ResMut<TestBodyBuilder>>,
     mut actors: Query<(
         Entity,
@@ -690,6 +737,16 @@ pub fn film(
             let director = if let Some(b) = builder.as_deref() {
                 swtor_world::cutscene::Director::load(
                     &b.catalog,
+                    &area.install,
+                    &t.walk.conversation,
+                    &stages.0,
+                    player_pose,
+                    npc_pose,
+                    primary_fqn,
+                )
+            } else if let Some(cat) = shared_catalog.as_deref() {
+                swtor_world::cutscene::Director::load(
+                    &cat.0,
                     &area.install,
                     &t.walk.conversation,
                     &stages.0,
