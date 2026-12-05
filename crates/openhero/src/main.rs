@@ -470,6 +470,20 @@ fn main() {
     if let Some(socket_path) = control::socket_path_from_env() {
         app.add_plugins(control::ControlPlugin { socket_path });
     }
+    // `OPENHERO_RENDER_STATS=1`: Bevy's per-pass render timings (CPU and
+    // GPU) and a count of what the frame draws, every five seconds, to see
+    // where frame time goes and how well props batch.
+    if std::env::var("OPENHERO_RENDER_STATS").is_ok_and(|v| v == "1") {
+        app.add_plugins((
+            bevy::render::diagnostic::RenderDiagnosticsPlugin,
+            bevy::diagnostic::FrameTimeDiagnosticsPlugin::default(),
+            bevy::diagnostic::LogDiagnosticsPlugin {
+                wait_duration: std::time::Duration::from_secs(5),
+                ..default()
+            },
+        ))
+        .add_systems(Last, log_draw_stats);
+    }
     if let Some(path) = shot {
         let at = std::env::var("OPENHERO_SHOT_FRAME")
             .ok()
@@ -2735,6 +2749,52 @@ fn log_hitches(time: Res<Time<Real>>, game: Res<Game>, mut frame: Local<u64>) {
             game.world.now,
         );
     }
+}
+
+/// Every five seconds with `OPENHERO_RENDER_STATS=1`: how many meshes the
+/// frame can see, and how many distinct meshes, materials and (mesh,
+/// material) pairs they use. Bevy batches draws of one pair, so the pair
+/// count is roughly the draw count; a prop with its own copy of a mesh or a
+/// material breaks its batch.
+fn log_draw_stats(
+    time: Res<Time<Real>>,
+    mut last: Local<f32>,
+    standard: Query<(&Mesh3d, &MeshMaterial3d<StandardMaterial>, &ViewVisibility)>,
+    vegetation: Query<(&Mesh3d, &MeshMaterial3d<viewer::vegetation::VegetationMaterial>, &ViewVisibility)>,
+    props: Query<&ViewVisibility, With<AreaProp>>,
+) {
+    let now = time.elapsed_secs();
+    if now - *last < 5.0 {
+        return;
+    }
+    *last = now;
+    let mut meshes = std::collections::HashSet::new();
+    let mut materials = std::collections::HashSet::new();
+    let mut pairs = std::collections::HashSet::new();
+    let mut visible = 0usize;
+    for (mesh, material, seen) in &standard {
+        if seen.get() {
+            visible += 1;
+            meshes.insert(mesh.0.id());
+            materials.insert(format!("s{:?}", material.0.id()));
+            pairs.insert((mesh.0.id(), format!("s{:?}", material.0.id())));
+        }
+    }
+    for (mesh, material, seen) in &vegetation {
+        if seen.get() {
+            visible += 1;
+            meshes.insert(mesh.0.id());
+            materials.insert(format!("v{:?}", material.0.id()));
+            pairs.insert((mesh.0.id(), format!("v{:?}", material.0.id())));
+        }
+    }
+    let props_seen = props.iter().filter(|v| v.get()).count();
+    info!(
+        "draw stats: {visible} visible meshes (standard + vegetation; {props_seen} area props), {} distinct meshes, {} distinct materials, {} distinct mesh+material pairs",
+        meshes.len(),
+        materials.len(),
+        pairs.len()
+    );
 }
 
 /// With `OPENHERO_HITCHES=1`, a system that took more than 12 ms in one
