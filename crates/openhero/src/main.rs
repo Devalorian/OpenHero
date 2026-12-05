@@ -1917,6 +1917,18 @@ fn ability_clips_and_fx(
                 continue;
             };
             resolved.apply_params(&fx.params);
+            resolved.is_looping = fx.is_looping;
+            resolved.projectile_start_offset = (fx.projectile_start_offset * 10.0).clamp(0.0, 20.0);
+            if fx.projectile_trajectory == fmt_swtor::gom::epp::ProjectileTrajectory::Straight {
+                for arc in &mut resolved.arcs {
+                    arc.arc_size = 0.0;
+                }
+                for m in &mut resolved.models {
+                    if let Some(arc) = &mut m.arc {
+                        arc.arc_size = 0.0;
+                    }
+                }
+            }
             let travel_time = fx.projectile_constant_time.or_else(|| {
                 fx.projectile_speed
                     .filter(|&s| s > 0.01)
@@ -1932,10 +1944,13 @@ fn ability_clips_and_fx(
                 .caster_bone
                 .as_deref()
                 .or_else(|| role_default_bone(fx.fx_caster_role));
-            let eff_target_bone = fx
-                .target_bone
-                .as_deref()
-                .or_else(|| role_default_bone(fx.fx_target_role));
+            let eff_target_bone = if fx.projectile_trajectory == fmt_swtor::gom::epp::ProjectileTrajectory::Ground {
+                Some("root")
+            } else {
+                fx.target_bone
+                    .as_deref()
+                    .or_else(|| role_default_bone(fx.fx_target_role))
+            };
             resolved.apply_bone_overrides(eff_caster_bone, eff_target_bone);
             let map_who = |w: fmt_swtor::gom::epp::Who| match w {
                 fmt_swtor::gom::epp::Who::Caster => swtor_world::fx::AttachTarget::Caster,

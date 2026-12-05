@@ -2931,6 +2931,10 @@ fn spawn_dummy_node(
         if d.facing {
             wr = facing_toward_target(wp, inst, bodies, places, wr);
         }
+        let mut wp = wp;
+        if d.speed > 0.01 && inst.spec.projectile_start_offset > 0.01 {
+            wp += (wr * Vec3::Z) * inst.spec.projectile_start_offset;
+        }
         if d.speed <= 0.01
             && !d.facing
             && let Some(joint) = joint_ent

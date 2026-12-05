@@ -47,8 +47,9 @@ All 17 Priority 1 and Priority 2 items from the archive diff have now been imple
 
 ### Final Census Coverage (2026-12-05)
 
-- `_FxSpec` list fields: `512` of `722` handled. The remaining `210` fields are HeroEngine runtime-state fields (such as `_fxRunState`, `_fxTickCounter`, `_fxCheckDynData`, `_fxCurrentlyAttachedTo`, `_fxCollided*`, `_mfCounter`, `_mfTimer`) or deprecated editor fields.
-- `.prt` properties: `133` of `152` handled. The remaining `19` properties are editor metadata (`.Folder`, `.Name`), a constant-false flag (`.AlphaRefUsesEmitterLifeSpan`), or rare legacy flags (`.Reflect`, `.WindMultiplier`, `.LightMultiplier`, `.NormalCurvature`, `.Texture2Atlassed`, `.TextureNum_*`, `.Min*Rotation3D`, `.UseRandom*Rotation3D`).
+- `_FxSpec` list fields: `512` of `722` handled (`0` non-constant, non-runtime fields remain across all `22,595` `.fxspec` files, and `0` unreferenced parsed XML fields remain). All four unused top-level lists (`_fxAnimationCmdList`, `_fxFlareList`, `_fxMirrorList`, and `_fxZapList`) are empty in `100%` of archive files.
+- `.prt` properties: `150` of `152` handled across all `36,804` `.prt` files. The only `2` remaining keys are editor metadata (`.Folder` and `.Name`).
+- `epp.*` scripts: `SET_VAR` (`21`) variable substitution into `KEY_FX_VAR_PARAMS` (`43`), `projectileStartOffset` (`78`), `projectileTrajectory` (`48`), `is_looping` (`30`), `fxPriority` (`85`), `fxChannel` (`86`), and all combat `@PARAM` aliases are wired.
 
 ### Still Pending
 

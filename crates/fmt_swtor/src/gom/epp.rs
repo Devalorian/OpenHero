@@ -96,6 +96,7 @@ pub const KEY_IS_LOOPING: i64 = 30;
 pub const KEY_FX_PARAMS: i64 = 31;
 pub const KEY_FX_HANDLE: i64 = 32;
 pub const KEY_VAR_VALUES: i64 = 33;
+pub const KEY_FX_VAR_PARAMS: i64 = 43; // effAppParam_VarDynamicData
 pub const KEY_PROJ_KIND: i64 = 44; // effAppParam_ModelSpec
 pub const KEY_PROJ_TARGET_BONE: i64 = 46; // effAppParam_ToBone
 pub const KEY_PROJ_TRAJECTORY: i64 = 48; // effAppParam_ProjectileTrajectory
@@ -112,6 +113,8 @@ pub const KEY_WEAPON_SLOT: i64 = 60;
 pub const KEY_FX_DYN_BIND: i64 = 64; // effAppParam_Implicit_DynamicData
 pub const KEY_GRUNT_EVENT: i64 = 77;
 pub const KEY_PROJ_START_OFFSET: i64 = 78;
+pub const KEY_FX_PRIORITY: i64 = 85;
+pub const KEY_FX_CHANNEL: i64 = 86;
 pub const KEY_CASTER_CLIP_START: i64 = 87;
 pub const KEY_CASTER_CLIP_END: i64 = 88;
 pub const KEY_TARGET_CLIP_START: i64 = 89;
@@ -333,6 +336,10 @@ pub struct PlayFx {
     pub handle: Option<String>,
     /// True when `effAppParam_IsLooping` (key 30) is set.
     pub is_looping: bool,
+    /// Effect priority (`effAppParam_FxPriority`, key 85: 1=Low, 2=Medium, 3=High, 4=Critical).
+    pub fx_priority: i64,
+    /// Effect channel (`effAppParam_FxChannel`, key 86: 1=None, 2=Electric, 3=Fire, 4=Kinetic, 5=Freeze, 6=Heal).
+    pub fx_channel: i64,
     /// The step it sits in, counted from 1.
     pub step: usize,
     /// The trigger number that starts its step, or `None` for step 1.
@@ -365,6 +372,8 @@ pub struct PlayFx {
     pub projectile_name: Option<String>,
     /// Constant projectile flight duration in seconds (`effAppparam_ConstantTime`, key 52).
     pub projectile_constant_time: Option<f32>,
+    /// Forward launch offset in HeroEngine units (`effAppParam_ProjectileStartOffset`, key 78).
+    pub projectile_start_offset: f32,
 }
 
 impl PlayFx {
@@ -579,6 +588,28 @@ pub fn read(fields: &[Field]) -> Script {
         return script;
     };
     script.steps = steps.len();
+    let mut script_vars: Vec<(String, String)> = Vec::new();
+    for step in steps {
+        let Value::Object(step_fields) = step else {
+            continue;
+        };
+        let Some(Value::List(commands)) = field(step_fields, COMMANDS) else {
+            continue;
+        };
+        for command in commands {
+            let Value::Object(c) = command else {
+                continue;
+            };
+            if field(c, COMMAND_KIND).and_then(key) == Some(SET_VAR)
+                && let Some(Value::Str(k)) = map_get(c, COMMAND_STRINGS, KEY_VAR_NAME)
+                && let Some(Value::Str(v)) = map_get(c, COMMAND_STRINGS, KEY_VAR_VALUES)
+                && !k.trim().is_empty()
+                && !v.trim().is_empty()
+            {
+                script_vars.push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+    }
     for (at, step) in steps.iter().enumerate() {
         let number = at + 1;
         let Value::Object(step_fields) = step else {
@@ -615,19 +646,27 @@ pub fn read(fields: &[Field]) -> Script {
                         }
                     });
                     if let Some(fx) = fx {
-                        let (params, implicit_bindings) = fx_params(c);
+                        let (params, implicit_bindings) = fx_params(c, &script_vars);
                         let caster_role = role(KEY_FX_CASTER);
                         let target_role = role(KEY_FX_TARGET);
                         let is_looping = matches!(
                             map_get(c, COMMAND_BOOLS, KEY_IS_LOOPING),
                             Some(Value::Bool(true))
                         );
+                        let fx_priority = map_get(c, COMMAND_INTS, KEY_FX_PRIORITY)
+                            .and_then(key)
+                            .unwrap_or(2);
+                        let fx_channel = map_get(c, COMMAND_INTS, KEY_FX_CHANNEL)
+                            .and_then(key)
+                            .unwrap_or(1);
                         script.effects.push(PlayFx {
                             fx,
                             params,
                             implicit_bindings,
                             handle: text(KEY_VAR_NAME),
                             is_looping,
+                            fx_priority,
+                            fx_channel,
                             step: number,
                             trigger: None,
                             fx_caster: caster_role.and_then(ActorRole::to_who),
@@ -644,13 +683,14 @@ pub fn read(fields: &[Field]) -> Script {
                             projectile_trajectory: ProjectileTrajectory::Default,
                             projectile_name: None,
                             projectile_constant_time: None,
+                            projectile_start_offset: 0.0,
                         });
                     }
                 }
                 Some(LAUNCH_PROJECTILE | PLAY_FF_SHIP_PROJECTILE) => {
                     let fx_name = text(KEY_FX).or_else(|| text(KEY_PROJ_KIND));
                     if let Some(fx) = fx_name {
-                        let (params, implicit_bindings) = fx_params(c);
+                        let (params, implicit_bindings) = fx_params(c, &script_vars);
                         let caster_role = role(KEY_PROJ_CASTER);
                         let target_role = role(KEY_PROJ_TARGET);
                         let speed = match map_get(c, COMMAND_FLOATS, KEY_PROJ_SPEED) {
@@ -660,6 +700,10 @@ pub fn read(fields: &[Field]) -> Script {
                         let near_dist = match map_get(c, COMMAND_FLOATS, KEY_PROJ_NEAR_DIST) {
                             Some(Value::Float(x)) if *x > 0.0 => Some(*x),
                             _ => None,
+                        };
+                        let start_offset = match map_get(c, COMMAND_FLOATS, KEY_PROJ_START_OFFSET) {
+                            Some(Value::Float(x)) if *x > 0.0 => *x,
+                            _ => 0.0,
                         };
                         let trajectory = map_get(c, COMMAND_INTS, KEY_PROJ_TRAJECTORY)
                             .and_then(key)
@@ -676,6 +720,8 @@ pub fn read(fields: &[Field]) -> Script {
                             implicit_bindings,
                             handle: text(KEY_PROJ_NAME),
                             is_looping: false,
+                            fx_priority: 2,
+                            fx_channel: 1,
                             step: number,
                             trigger: None,
                             fx_caster: caster_role.and_then(ActorRole::to_who),
@@ -692,6 +738,7 @@ pub fn read(fields: &[Field]) -> Script {
                             projectile_trajectory: trajectory,
                             projectile_name: text(KEY_PROJ_NAME),
                             projectile_constant_time: constant_time,
+                            projectile_start_offset: start_offset,
                         });
                     }
                 }
@@ -812,7 +859,10 @@ pub fn read(fields: &[Field]) -> Script {
 /// An effect command's static parameters (`KEY_FX_PARAMS = 31`) and implicit
 /// runtime variable bindings (`KEY_FX_DYN_BIND = 64`, paired with
 /// `effAppImplicitVar_*` IDs).
-fn fx_params(c: &[Field]) -> (Vec<(String, String)>, Vec<(String, ImplicitVar)>) {
+fn fx_params(
+    c: &[Field],
+    script_vars: &[(String, String)],
+) -> (Vec<(String, String)>, Vec<(String, ImplicitVar)>) {
     let mut out = Vec::new();
     let mut bind_names: Vec<String> = Vec::new();
     let mut bind_ints: Vec<i64> = Vec::new();
@@ -837,6 +887,24 @@ fn fx_params(c: &[Field]) -> (Vec<(String, String)>, Vec<(String, ImplicitVar)>)
                         .filter(|p| p.len() == 2)
                         .map(|p| (p[0].clone(), p[1].clone())),
                 );
+            } else if key(k) == Some(KEY_FX_VAR_PARAMS)
+                && let Value::List(items) = v
+            {
+                let words: Vec<String> = items
+                    .iter()
+                    .filter_map(|i| match i {
+                        Value::Str(s) => Some(s.trim().to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                for pair in words.chunks(2).filter(|p| p.len() == 2) {
+                    if let Some((_, val)) = script_vars
+                        .iter()
+                        .find(|(vk, _)| vk.eq_ignore_ascii_case(&pair[1]))
+                    {
+                        out.push((pair[0].clone(), val.clone()));
+                    }
+                }
             } else if key(k) == Some(KEY_FX_DYN_BIND)
                 && let Value::List(items) = v
             {

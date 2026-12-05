@@ -380,6 +380,9 @@ pub struct ResolvedEmitter {
     pub blur_factor: f32,
     pub alpha_test_ref: Option<Curve<f32>>,
     pub alpha_threshold_range: f32,
+    pub alpha_ref_uses_emitter_lifespan: bool,
+    pub wind_multiplier: f32,
+    pub reflect: bool,
     pub texture2_atlassed: bool,
     pub weapon_color_texture_nums: Vec<(String, u32)>,
     pub grid: [u32; 2],
@@ -782,6 +785,9 @@ pub struct ResolvedFx {
     pub master_clone_start_delay: f32,
     pub master_clone_start_method: String,
     pub chained_multi_target: bool,
+    pub is_looping: bool,
+    /// Forward launch offset in metres (from `epp` `projectileStartOffset`).
+    pub projectile_start_offset: f32,
     /// Extra delay before the whole effect starts (from `epp` `@fxStartDelay`
     /// or a clip's `anim_library.mph` event timestamp).
     pub instance_start_delay: f32,
@@ -824,7 +830,7 @@ impl ResolvedFx {
                 continue;
             }
             match key.as_str() {
-                "@fxstartdelay" | "@start_delay" => {
+                "@fxstartdelay" | "@start_delay" | "@fxstartdelaylt" | "@fxstartdelayrt" => {
                     if let Some(d) = fxspec::parse_duration(val)
                         && d > 0.0
                     {
@@ -840,7 +846,7 @@ impl ResolvedFx {
                         self.master_timeout = d;
                     }
                 }
-                "@fxtintcolor" | "@tintcolor" | "@color" | "@fxcolor" | "weaponcolor"
+                "@fxtintcolor" | "@tintcolor" | "@color" | "color" | "@fxcolor" | "weaponcolor"
                 | "@weaponcolor" | "@fxdiffusecolorfloor" | "@fxdiffusecolorwall" => {
                     let named_color = match val.to_ascii_lowercase().as_str() {
                         "red" => Some([1.0, 0.15, 0.12, 1.0]),
@@ -986,13 +992,22 @@ impl ResolvedFx {
                         }
                     }
                 }
-                "@fxparticlelifespanmodifier" => {
+                "@fxparticlelifespanmodifier" | "@particlelifespanmodifier" => {
                     if let Ok(mult) = val.parse::<f32>()
                         && mult > 0.0
                     {
                         for e in &mut self.emitters {
                             e.lifespan = (e.lifespan * mult).clamp(0.05, 5.0);
                             e.lifespan_range = e.lifespan_range.map(|v| (v * mult).clamp(0.05, 5.0));
+                        }
+                    }
+                }
+                "@thisvaluex2equalstotalanglevalue" => {
+                    if let Ok(half_deg) = val.parse::<f32>()
+                        && half_deg > 0.0
+                    {
+                        for p in &mut self.projectors {
+                            p.falloff_angle_stop = (half_deg * 2.0).clamp(1.0, 360.0);
                         }
                     }
                 }
@@ -1400,6 +1415,9 @@ pub fn resolve_projectile_fallback(
         blur_factor: 0.0,
         alpha_test_ref: None,
         alpha_threshold_range: 0.1,
+        alpha_ref_uses_emitter_lifespan: false,
+        wind_multiplier: 1.0,
+        reflect: false,
         texture2_atlassed: false,
         weapon_color_texture_nums: Vec::new(),
         grid: [1, 1],
@@ -2260,14 +2278,42 @@ where
                     .map(|r| r.midpoint() * FX_TO_METRES)
                     .unwrap_or(0.0);
                 let g_radius = mul_scale3(parse_radius_vec(&emitter_prt), FX_TO_METRES);
-                let g_initial_rot_3d = prop(particle, ".InitialRotation3D")
+                let mut g_initial_rot_3d = prop(particle, ".InitialRotation3D")
                     .or_else(|| prop(&emitter_prt, ".InitialRotation3D"))
                     .and_then(parse_vec3_ranges)
                     .unwrap_or([Range::fixed(0.0); 3]);
-                let g_delta_rot_3d = prop(particle, ".DeltaRotation3D")
+                if prop(particle, ".UseRandomInitialRotation3D")
+                    .or_else(|| prop(&emitter_prt, ".UseRandomInitialRotation3D"))
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+                    && let Some(mins) = prop(particle, ".MinInitialRotation3D")
+                        .or_else(|| prop(&emitter_prt, ".MinInitialRotation3D"))
+                        .and_then(fxspec::parse_vec3)
+                {
+                    for i in 0..3 {
+                        let mx = g_initial_rot_3d[i].max;
+                        g_initial_rot_3d[i] = Range {
+                            min: mins[i],
+                            max: mx,
+                            mid: (mins[i] + mx) * 0.5,
+                            bias: 0.0,
+                        };
+                    }
+                }
+                let mut g_delta_rot_3d = prop(particle, ".DeltaRotation3D")
                     .or_else(|| prop(&emitter_prt, ".DeltaRotation3D"))
                     .and_then(fxspec::parse_vec3)
                     .unwrap_or([0.0; 3]);
+                if prop(particle, ".UseRandomDeltaRotation3D")
+                    .or_else(|| prop(&emitter_prt, ".UseRandomDeltaRotation3D"))
+                    .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+                    && let Some(mins) = prop(particle, ".MinDeltaRotation3D")
+                        .or_else(|| prop(&emitter_prt, ".MinDeltaRotation3D"))
+                        .and_then(fxspec::parse_vec3)
+                {
+                    for i in 0..3 {
+                        g_delta_rot_3d[i] = (mins[i] + g_delta_rot_3d[i]) * 0.5;
+                    }
+                }
                 let g_delta_rot_local = prop(particle, ".DeltaRotationUseLocalSpace")
                     .or_else(|| prop(&emitter_prt, ".DeltaRotationUseLocalSpace"))
                     .is_some_and(|s| s.eq_ignore_ascii_case("true"));
@@ -2651,6 +2697,13 @@ where
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|&v| v > 1e-4)
             .unwrap_or(0.1);
+        let alpha_ref_uses_emitter_lifespan = prop(particle, ".AlphaRefUsesEmitterLifeSpan")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let wind_multiplier = prop(particle, ".WindMultiplier")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(1.0);
+        let reflect = prop(particle, ".Reflect")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
         let spray_angle = prop(&emitter_prt, ".SprayAngle")
             .and_then(fxspec::parse_range)
             .map(|r| r.midpoint().clamp(5.0, 180.0))
@@ -2988,6 +3041,9 @@ where
             blur_factor,
             alpha_test_ref,
             alpha_threshold_range,
+            alpha_ref_uses_emitter_lifespan,
+            wind_multiplier,
+            reflect,
             texture2_atlassed,
             weapon_color_texture_nums,
             grid: [cols, rows],
