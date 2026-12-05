@@ -520,6 +520,7 @@ impl Plugin for FlashHudPlugin {
                     portraits::update_portraits,
                     show,
                     menubar_dock,
+                    issue_dock,
                     hide_own_combat_panels,
                     step_aside,
                 )
@@ -1355,11 +1356,18 @@ fn pointer(
         return;
     };
     let dock = o.thread.prefs_dock();
-    let in_dock = dock.open
+    let in_menubar_dock = dock.open
         && dock.menubar_page_active
         && dock.rect.is_some_and(|[x0, y0, x1, y1]| {
             x >= f64::from(x0) && x <= f64::from(x1) && y >= f64::from(y0) && y <= f64::from(y1)
         });
+    let in_issue_dock = dock.open
+        && dock.testing_page_active
+        && dock.rect.is_some_and(|rect| {
+            let [x0, y0, x1, y1] = menubar_ui::issue_button_rect(rect, o.size);
+            x >= f64::from(x0) && x <= f64::from(x1) && y >= f64::from(y0) && y <= f64::from(y1)
+        });
+    let in_dock = in_menubar_dock || in_issue_dock;
     if in_dock && !o.held {
         if o.cursor.take().is_some() {
             o.thread.mouse(flash_hud::Mouse::Leave);
@@ -2596,6 +2604,40 @@ fn menubar_dock(
         state.dirty = false;
         overlay.thread.set_menubar(state.config.clone());
     }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn issue_dock(
+    overlay: Res<Overlay>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    btn_q: Query<
+        (
+            &Interaction,
+            &mut Node,
+            &mut Visibility,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        ),
+        With<menubar_ui::IssueReportBtn>,
+    >,
+    label_q: Query<&mut TextFont, With<menubar_ui::IssueReportLabel>>,
+    pressed_q: Query<&Interaction, (With<menubar_ui::IssueReportBtn>, Changed<Interaction>)>,
+    ui_scale: Res<UiScale>,
+    font: Option<Res<GameUiFont>>,
+) {
+    let dock = overlay.thread.prefs_dock();
+    let active = overlay.shown && dock.open && dock.testing_page_active;
+    menubar_ui::update_issue_dock(
+        windows,
+        btn_q,
+        label_q,
+        pressed_q,
+        ui_scale.0,
+        font,
+        dock.rect,
+        active,
+        overlay.size,
+    );
 }
 
 /// While the character creator is open, the SWTOR HUD is hidden, so the

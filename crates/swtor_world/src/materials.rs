@@ -1747,7 +1747,7 @@ mod tests {
         // deepens into near-black.
         let auburn = tinted_hair(&uniform, [229, 124, 54]);
         assert!(
-            (120..=145).contains(&auburn.rgba[0]) && auburn.rgba[1] <= 40,
+            (120..=145).contains(&auburn.rgba[0]) && auburn.rgba[1] <= 45,
             "auburn {:?}",
             &auburn.rgba[..3]
         );

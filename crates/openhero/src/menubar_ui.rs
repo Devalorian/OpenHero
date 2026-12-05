@@ -50,6 +50,15 @@ pub struct ItemHideBtn(pub String);
 #[derive(Component)]
 pub struct ResetBtn;
 
+/// URL for the OpenHero GitHub issue reporter opened from the Testing page.
+pub const ISSUE_REPORTER_URL: &str = "https://github.com/Thisguyherenow/OpenHero/issues/new";
+
+#[derive(Component)]
+pub struct IssueReportBtn;
+
+#[derive(Component)]
+pub struct IssueReportLabel;
+
 fn menubar_path() -> Option<std::path::PathBuf> {
     Some(input::settings_dir()?.join("menubar.txt"))
 }
@@ -108,6 +117,36 @@ pub fn setup_dock(commands: &mut Commands) {
         GlobalZIndex(30),
         Visibility::Hidden,
     ));
+
+    commands
+        .spawn((
+            IssueReportBtn,
+            Button,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Px(0.0),
+                height: Val::Px(0.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.0)),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.06, 0.11, 0.17, 0.96)),
+            BorderColor::all(Color::srgba(0.75, 0.62, 0.25, 0.75)),
+            GlobalZIndex(20),
+            Visibility::Hidden,
+        ))
+        .with_children(|btn| {
+            btn.spawn((
+                IssueReportLabel,
+                Text::new("Report Issue on GitHub"),
+                TextFont::from_font_size(13.0),
+                TextColor(Color::srgb(0.95, 0.80, 0.35)),
+            ));
+        });
 }
 
 pub fn rebuild_dock_ui(
@@ -519,5 +558,114 @@ pub fn update_dock(
         state.dirty = true;
         save_menubar(&state.config);
         rebuild_dock_ui(&mut commands, dock_entity, &state.config, font_handle, cur_scale);
+    }
+}
+
+/// Screen-space rectangle (`[x0, y0, x1, y1]` in HUD pixels) for the docked
+/// GitHub issue reporter button in the footer strip below `mc_scrollListMask`.
+pub fn issue_button_rect(dock_rect: [f32; 4], hud_size: (u32, u32)) -> [f32; 4] {
+    let [x0, y0, x1, y1] = dock_rect;
+    let hud_w = hud_size.0.max(1) as f32;
+    let hud_h = hud_size.1.max(1) as f32;
+    let pane_w = (x1 - x0).max(1.0);
+    let pane_h = (y1 - y0).max(1.0);
+    let left = (x0 + 4.0).clamp(0.0, hud_w);
+    let top = (y1 + (pane_h * 0.036).max(8.0)).clamp(0.0, hud_h);
+    let width = (pane_w * 0.28).max(120.0);
+    let height = (pane_h * 0.056).max(20.0);
+    let right = (left + width).clamp(left, hud_w);
+    let bottom = (top + height).clamp(top, hud_h);
+    [left, top, right, bottom]
+}
+
+/// Opens the OpenHero GitHub issue reporter page in the system web browser.
+fn open_issue_reporter() {
+    #[cfg(target_os = "linux")]
+    let result = std::process::Command::new("xdg-open")
+        .arg(ISSUE_REPORTER_URL)
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open")
+        .arg(ISSUE_REPORTER_URL)
+        .spawn();
+    #[cfg(target_os = "windows")]
+    let result = std::process::Command::new("cmd")
+        .args(["/C", "start", "", ISSUE_REPORTER_URL])
+        .spawn();
+    if let Err(err) = result {
+        warn!("could not open issue reporter {ISSUE_REPORTER_URL}: {err}");
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn update_issue_dock(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut btn_q: Query<
+        (
+            &Interaction,
+            &mut Node,
+            &mut Visibility,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        ),
+        With<IssueReportBtn>,
+    >,
+    mut label_q: Query<&mut TextFont, With<IssueReportLabel>>,
+    pressed_q: Query<&Interaction, (With<IssueReportBtn>, Changed<Interaction>)>,
+    ui_scale: f32,
+    font: Option<Res<super::GameUiFont>>,
+    dock_rect: Option<[f32; 4]>,
+    active: bool,
+    hud_size: (u32, u32),
+) {
+    let Ok((interaction, mut node, mut vis, mut bg, mut border)) = btn_q.single_mut() else {
+        return;
+    };
+    if !active {
+        *vis = Visibility::Hidden;
+        return;
+    }
+    let Some(rect) = dock_rect else {
+        *vis = Visibility::Hidden;
+        return;
+    };
+    let [left, top, right, bottom] = issue_button_rect(rect, hud_size);
+    let hud_w = hud_size.0.max(1) as f32;
+    let hud_h = hud_size.1.max(1) as f32;
+    node.left = Val::Percent(left / hud_w * 100.0);
+    node.top = Val::Percent(top / hud_h * 100.0);
+    node.width = Val::Percent((right - left) / hud_w * 100.0);
+    node.height = Val::Percent((bottom - top) / hud_h * 100.0);
+    *vis = Visibility::Visible;
+
+    let win_sf = windows.single().map(|w| w.scale_factor()).unwrap_or(1.0);
+    let eff_w = (rect[2] - rect[0]).max(1.0) / win_sf.max(0.1) / ui_scale.max(0.1);
+    let cur_scale = (eff_w / 960.0).clamp(0.45, 1.5);
+    if let Ok(mut tf) = label_q.single_mut() {
+        tf.font_size = FontSize::Px(13.0 * cur_scale);
+        if let Some(handle) = font.and_then(|f| f.0.clone()) {
+            tf.font = handle.into();
+        }
+    }
+
+    match *interaction {
+        Interaction::Pressed => {
+            *bg = BackgroundColor(Color::srgba(0.18, 0.28, 0.40, 0.98));
+            *border = BorderColor::all(Color::srgba(0.98, 0.85, 0.40, 1.0));
+        }
+        Interaction::Hovered => {
+            *bg = BackgroundColor(Color::srgba(0.12, 0.20, 0.30, 0.98));
+            *border = BorderColor::all(Color::srgba(0.95, 0.80, 0.35, 0.95));
+        }
+        Interaction::None => {
+            *bg = BackgroundColor(Color::srgba(0.06, 0.11, 0.17, 0.96));
+            *border = BorderColor::all(Color::srgba(0.75, 0.62, 0.25, 0.75));
+        }
+    }
+
+    for inter in &pressed_q {
+        if *inter == Interaction::Pressed {
+            open_issue_reporter();
+        }
     }
 }

@@ -1201,6 +1201,7 @@ mod tests {
                 state: Some(state),
                 ..Default::default()
             }],
+            journal_entries: Vec::new(),
         };
         let quest = Quest {
             branches: vec![Branch {

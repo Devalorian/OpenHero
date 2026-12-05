@@ -500,6 +500,7 @@ mod tests {
                             ..Default::default()
                         })
                         .collect(),
+                    journal_text: None,
                 })
                 .collect(),
             ..Default::default()

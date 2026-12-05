@@ -647,6 +647,7 @@ pub fn dump_display_tree(context: &mut UpdateContext<'_>, max_depth: usize) -> S
 pub struct PrefsDockState {
     pub open: bool,
     pub menubar_page_active: bool,
+    pub testing_page_active: bool,
     pub rect: Option<[f32; 4]>,
 }
 
@@ -879,6 +880,7 @@ pub fn prefs_dock_state(context: &mut UpdateContext<'_>) -> PrefsDockState {
         .and_then(|v| v.coerce_to_string(&mut activation).ok())
         .map(|s| s.to_utf8_lossy().into_owned());
     let mut page_active = false;
+    let mut testing_active = false;
     if cur_tab.as_deref() == Some("OpenHero") {
         let pages_key = AvmString::new_utf8(activation.gc(), "m_currentlySelectedPage");
         if let Ok(pages_val) = win.get(pages_key, &mut activation)
@@ -888,7 +890,9 @@ pub fn prefs_dock_state(context: &mut UpdateContext<'_>) -> PrefsDockState {
             if let Ok(page_val) = pages_obj.get(oh_key, &mut activation)
                 && let Ok(page_str) = page_val.coerce_to_string(&mut activation)
             {
-                page_active = page_str.to_utf8_lossy() == "Menubar";
+                let page = page_str.to_utf8_lossy();
+                page_active = page == "Menubar";
+                testing_active = page == "Testing";
             }
         }
     }
@@ -919,6 +923,7 @@ pub fn prefs_dock_state(context: &mut UpdateContext<'_>) -> PrefsDockState {
     PrefsDockState {
         open,
         menubar_page_active: page_active,
+        testing_page_active: testing_active,
         rect,
     }
 }
