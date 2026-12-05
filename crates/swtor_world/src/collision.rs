@@ -213,10 +213,27 @@ impl HeightTile {
         let (low, high) = placed.bounds()?;
         let side = usize::from(fmt_swtor::hms::GRID_SIDE);
         let mut heights = vec![f32::NAN; side * side];
-        for s in &placed.tile.samples {
-            let (i, j) = (usize::from(s.i), usize::from(s.j));
-            if i < side && j < side && s.height.is_finite() {
-                heights[j * side + i] = s.height;
+        if let Some(f) = &placed.tile.field {
+            // The heightfield is the terrain (see `terrain::PlacedTile`), so
+            // walking follows the surface that is drawn. A hole stays absent.
+            for y in 0..f.depth.min(side) {
+                for x in 0..f.width.min(side) {
+                    // A point is ground when any cell it is a corner of is
+                    // drawn; a cell is named by its low corner.
+                    let solid = [(x, y), (x.wrapping_sub(1), y), (x, y.wrapping_sub(1)), (x.wrapping_sub(1), y.wrapping_sub(1))]
+                        .iter()
+                        .any(|&(cx, cy)| cx + 1 < f.width && cy + 1 < f.depth && f.is_solid(cx, cy));
+                    if solid {
+                        heights[y * side + x] = f.height(x, y);
+                    }
+                }
+            }
+        } else {
+            for s in &placed.tile.samples {
+                let (i, j) = (usize::from(s.i), usize::from(s.j));
+                if i < side && j < side && s.height.is_finite() {
+                    heights[j * side + i] = s.height;
+                }
             }
         }
         Some(HeightTile {
@@ -1651,6 +1668,7 @@ mod tests {
                 layers: 1,
                 lowest: 0.5,
                 unknown: 0,
+                field: None,
             },
         };
         let mut world = Collision::default();

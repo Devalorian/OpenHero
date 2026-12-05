@@ -160,6 +160,166 @@ pub struct Tile {
     pub lowest: f32,
     /// The header's third u32, whose meaning is not known.
     pub unknown: u32,
+    /// The heightfield and texture layers at the front of the stream, when
+    /// they read ([`read_field`]).
+    pub field: Option<Field>,
+}
+
+/// The front of a tile's stream: its heightfield, holes, texture layers and
+/// their blend weights. Laid out as:
+///
+/// ```text
+/// u8 flags | u32 width | u32 depth | (12 bytes when flags & 8)
+/// u8 has holes | (hole bits, (width * depth + 7) / 8 bytes, when set)
+/// border heights, f32 pairs: for x in 0..width (row 0, row depth-1),
+///                            then for y in 1..depth-1 (column 0, column width-1)
+/// inner heights, u16 x 0.0019531548, x outer then y: for x in 1..width-1,
+///                                                     for y in 1..depth-1
+/// u8 layer slots n (4, 8 or 12) | n layer ids (255 = unused)
+/// weights: (2 width - 1) x (2 depth - 1) records of n bytes, each summing
+///          to 255, row by row
+/// ```
+///
+/// The height layout and the 0.0019531548 scale are as STE2 (UltimaKaosXIII's
+/// terrain extractor) reads them; its notes credit the scale to the game
+/// client. The layer table and the weights after the heights are ours: in the
+/// Assault on Tython flashpoint every one of 95 tiles in `gnarls_new` has
+/// them, the ids are the area's terrain material palette (`area.dat` section
+/// 4, [`crate::area`]), and the number of used ids equals the texture layers
+/// the trailing mesh draws.
+///
+/// Heights are in the 10 m units models use, from the tile's own origin.
+/// Grid points are [`SAMPLE_SPACING`] apart.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub flags: u8,
+    pub width: usize,
+    pub depth: usize,
+    /// One bit per grid point, `y * width + x`... read as STE2 does (see
+    /// [`Field::is_solid`]); `None` when the tile has no holes.
+    pub holes: Option<Vec<u8>>,
+    /// `heights[y * width + x]`, game units.
+    pub heights: Vec<f32>,
+    /// The texture layer slots: palette ids, 255 for an unused slot.
+    pub layers: Vec<u8>,
+    /// `weights[(y * weight_width() + x) * layers.len() + k]`: layer `k`'s
+    /// share at weight point `(x, y)`, out of 255.
+    pub weights: Vec<u8>,
+}
+
+/// The scale of an inner height: a u16 times this is game units.
+pub const INNER_HEIGHT_SCALE: f32 = 0.001_953_154_8;
+
+impl Field {
+    /// Weight points across: twice the grid's resolution.
+    pub fn weight_width(&self) -> usize {
+        2 * self.width - 1
+    }
+
+    pub fn weight_depth(&self) -> usize {
+        2 * self.depth - 1
+    }
+
+    /// The layers in use, with their slot index.
+    pub fn used_layers(&self) -> impl Iterator<Item = (usize, u8)> + '_ {
+        self.layers
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, id)| *id != 255)
+    }
+
+    /// Whether the cell whose corner is grid point (`x`, `y`) is drawn, as
+    /// STE2's check reads the bits: index `x * depth + y`, high bit first.
+    pub fn is_solid(&self, x: usize, y: usize) -> bool {
+        let Some(map) = &self.holes else {
+            return true;
+        };
+        let index = x * self.depth + y;
+        map.get(index >> 3)
+            .is_some_and(|b| b & (1 << (7 - (index & 7))) != 0)
+    }
+
+    /// The height at grid point (`x`, `y`), in game units.
+    pub fn height(&self, x: usize, y: usize) -> f32 {
+        self.heights[y * self.width + x]
+    }
+}
+
+/// Reads the heightfield, holes, layers and weights at the front of a
+/// decompressed tile stream (see [`Field`]).
+pub fn read_field_from_stream(stream: &[u8]) -> Result<Field, Error> {
+    let byte = |o: usize| stream.get(o).copied().ok_or(Error::Short { at: o });
+    let u32_at = |o: usize| -> Result<usize, Error> {
+        let b = stream.get(o..o + 4).ok_or(Error::Short { at: o })?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    let f32_at = |o: usize| -> Result<f32, Error> {
+        let b = stream.get(o..o + 4).ok_or(Error::Short { at: o })?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let flags = byte(0)?;
+    let (width, depth) = (u32_at(1)?, u32_at(5)?);
+    if !(2..=1024).contains(&width) || !(2..=1024).contains(&depth) {
+        return Err(Error::Counts {
+            samples: width as u32,
+            indices: depth as u32,
+        });
+    }
+    let mut at = 9;
+    if flags & 8 != 0 {
+        at += 12;
+    }
+    let has_holes = byte(at)? != 0;
+    at += 1;
+    let holes = if has_holes {
+        let n = (width * depth).div_ceil(8);
+        let map = stream.get(at..at + n).ok_or(Error::Short { at })?.to_vec();
+        at += n;
+        Some(map)
+    } else {
+        None
+    };
+    let mut heights = vec![f32::NAN; width * depth];
+    for x in 0..width {
+        heights[x] = f32_at(at)?;
+        heights[(depth - 1) * width + x] = f32_at(at + 4)?;
+        at += 8;
+    }
+    for y in 1..depth - 1 {
+        heights[y * width] = f32_at(at)?;
+        heights[y * width + width - 1] = f32_at(at + 4)?;
+        at += 8;
+    }
+    let inner = (width - 2) * (depth - 2) * 2;
+    let block = stream.get(at..at + inner).ok_or(Error::Short { at })?;
+    let mut k = 0;
+    for x in 1..width - 1 {
+        for y in 1..depth - 1 {
+            let v = u16::from_le_bytes([block[k], block[k + 1]]);
+            heights[y * width + x] = f32::from(v) * INNER_HEIGHT_SCALE;
+            k += 2;
+        }
+    }
+    at += inner;
+    let slots = usize::from(byte(at)?);
+    at += 1;
+    if slots == 0 || slots > 32 {
+        return Err(Error::Short { at });
+    }
+    let layers = stream.get(at..at + slots).ok_or(Error::Short { at })?.to_vec();
+    at += slots;
+    let count = (2 * width - 1) * (2 * depth - 1) * slots;
+    let weights = stream.get(at..at + count).ok_or(Error::Short { at })?.to_vec();
+    Ok(Field {
+        flags,
+        width,
+        depth,
+        holes,
+        heights,
+        layers,
+        weights,
+    })
 }
 
 impl Tile {
@@ -245,6 +405,7 @@ pub fn read(blob: &[u8]) -> Result<Tile, Error> {
         layers,
         lowest: header.lowest,
         unknown: header.unknown,
+        field: read_field_from_stream(&stream).ok(),
     })
 }
 

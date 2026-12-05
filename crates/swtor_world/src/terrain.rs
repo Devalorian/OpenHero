@@ -60,6 +60,120 @@ impl PlacedTile {
     /// ensures every triangle winds counter-clockwise when viewed from above
     /// so back-face culling never drops the terrain surface.
     pub fn to_mesh_lod(&self, lod: usize) -> TerrainMesh {
+        // The heightfield at the front of the tile is the terrain; the
+        // trailing mesh's heights disagree with it at a quarter of the
+        // points, by up to 130 m on Tython, and drew those as spikes.
+        if let Some(field) = &self.tile.field {
+            return self.field_mesh(field, if lod == 0 { 1 } else { 4 });
+        }
+        self.sample_mesh_lod(lod)
+    }
+
+    /// A tile's local grid point `(x, y)` at height `h` (game units), in the
+    /// area's metres.
+    fn place(&self, x: f32, h: f32, y: f32) -> V3 {
+        let local = V3::new(x * hms::SAMPLE_SPACING, h, y * hms::SAMPLE_SPACING) * GR2_TO_METRES;
+        let scale = V3::from_array(self.scale);
+        let scaled = V3::new(local.x * scale.x, local.y * scale.y, local.z * scale.z);
+        V3::from_array(self.position) + self.turn.rotate(scaled)
+    }
+
+    /// The terrain as a regular grid from the tile's heightfield, every
+    /// `step`th point (and the last), two triangles a cell, the tile's holes
+    /// left open. Grid point `(x, y)` sits where the trailing mesh's sample
+    /// `(i, j) = (x, y)` sat.
+    fn field_mesh(&self, f: &hms::Field, step: usize) -> TerrainMesh {
+        let step = step.max(1);
+        let axis = |n: usize| {
+            let mut v: Vec<usize> = (0..n).step_by(step).collect();
+            if v.last() != Some(&(n - 1)) {
+                v.push(n - 1);
+            }
+            v
+        };
+        let (xs, ys) = (axis(f.width), axis(f.depth));
+        let spacing = hms::SAMPLE_SPACING;
+        let mut positions = Vec::with_capacity(xs.len() * ys.len());
+        let mut normals = Vec::with_capacity(positions.capacity());
+        let mut tangents = Vec::with_capacity(positions.capacity());
+        let mut uvs = Vec::with_capacity(positions.capacity());
+        for &y in &ys {
+            for &x in &xs {
+                let h = f.height(x, y);
+                positions.push(self.place(x as f32, h, y as f32).to_array());
+                // Slopes by central differences, in units per unit.
+                let (x0, x1) = (x.saturating_sub(1), (x + 1).min(f.width - 1));
+                let (y0, y1) = (y.saturating_sub(1), (y + 1).min(f.depth - 1));
+                let dx = (f.height(x1, y) - f.height(x0, y)) / ((x1 - x0).max(1) as f32 * spacing);
+                let dy = (f.height(x, y1) - f.height(x, y0)) / ((y1 - y0).max(1) as f32 * spacing);
+                let scale = V3::from_array(self.scale);
+                let n_local = V3::new(-dx * scale.y / scale.x.max(1e-6), 1.0, -dy * scale.y / scale.z.max(1e-6));
+                let n = self.turn.rotate(n_local).normalized().unwrap_or(V3::new(0.0, 1.0, 0.0));
+                normals.push(n.to_array());
+                let t = self
+                    .turn
+                    .rotate(V3::new(1.0, dx * scale.y / scale.x.max(1e-6), 0.0))
+                    .normalized()
+                    .unwrap_or(V3::new(1.0, 0.0, 0.0));
+                tangents.push([t.x, t.y, t.z, 1.0]);
+                uvs.push([
+                    x as f32 / (f.width - 1) as f32,
+                    y as f32 / (f.depth - 1) as f32,
+                ]);
+            }
+        }
+        let row = xs.len();
+        let mut indices = Vec::new();
+        for (cy, ys_pair) in ys.windows(2).enumerate() {
+            for (cx, xs_pair) in xs.windows(2).enumerate() {
+                let (x, x2, y, y2) = (xs_pair[0], xs_pair[1], ys_pair[0], ys_pair[1]);
+                let a = (cy * row + cx) as u32; // (x, y)
+                let b = ((cy + 1) * row + cx) as u32; // (x, y2)
+                let c = (cy * row + cx + 1) as u32; // (x2, y)
+                let d = ((cy + 1) * row + cx + 1) as u32; // (x2, y2)
+                // Holes as STE2 reads them: the cell needs its two cross
+                // corners, then each triangle its own third.
+                if !(f.is_solid(x2, y) && f.is_solid(x, y2)) {
+                    continue;
+                }
+                let mut tri = |p: u32, q: u32, r: u32| {
+                    let (pa, pb, pc) = (
+                        V3::from_array(positions[p as usize]),
+                        V3::from_array(positions[q as usize]),
+                        V3::from_array(positions[r as usize]),
+                    );
+                    let up = V3::from_array(normals[p as usize])
+                        + V3::from_array(normals[q as usize])
+                        + V3::from_array(normals[r as usize]);
+                    if (pb - pa).cross(pc - pa).dot(up) < 0.0 {
+                        indices.extend([p, r, q]);
+                    } else {
+                        indices.extend([p, q, r]);
+                    }
+                };
+                if f.is_solid(x, y) {
+                    tri(a, b, c);
+                }
+                if f.is_solid(x2, y2) {
+                    tri(c, b, d);
+                }
+            }
+        }
+        TerrainMesh {
+            room: self.room.clone(),
+            instance: self.instance,
+            positions,
+            normals,
+            tangents,
+            uvs,
+            indices,
+            layers: self.tile.layers as u32,
+        }
+    }
+
+    /// The trailing mesh's samples and triangles, for a tile whose
+    /// heightfield did not read.
+    fn sample_mesh_lod(&self, lod: usize) -> TerrainMesh {
         let at = V3::from_array(self.position);
         let scale = V3::from_array(self.scale);
         let max_i = self
@@ -152,6 +266,15 @@ impl PlacedTile {
     /// Every sample in the area's metres: the grid's own 0.2-unit steps and
     /// height, scaled, turned and moved as the room places the tile.
     pub fn world_points(&self) -> Vec<V3> {
+        if let Some(f) = &self.tile.field {
+            let mut out = Vec::with_capacity(f.width * f.depth);
+            for y in 0..f.depth {
+                for x in 0..f.width {
+                    out.push(self.place(x as f32, f.height(x, y), y as f32));
+                }
+            }
+            return out;
+        }
         let at = V3::from_array(self.position);
         let scale = V3::from_array(self.scale);
         self.tile
@@ -335,6 +458,7 @@ mod tests {
             layers: 1,
             lowest: 0.0,
             unknown: 0,
+            field: None,
         }
     }
 
