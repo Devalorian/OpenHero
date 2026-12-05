@@ -4050,7 +4050,9 @@ fn show_area(
                 if let Some(aabb) = *mesh_aabb {
                     spawned.insert((aabb, bevy::camera::visibility::NoAutoAabb));
                 }
-                if no_shadow_caster {
+                let tiny_clutter = mesh_aabb
+                    .is_some_and(|aabb| aabb.half_extents.length() < 0.30);
+                if no_shadow_caster || tiny_clutter {
                     spawned.insert(bevy::light::NotShadowCaster);
                 }
                 if defer_materials && let Some(name) = &part.material {
@@ -4703,7 +4705,10 @@ fn stream_prop_tier(
             if let Some(aabb) = bp.aabb {
                 spawned.insert((aabb, bevy::camera::visibility::NoAutoAabb));
             }
-            if bp.no_shadow_caster {
+            let tiny_clutter = bp
+                .aabb
+                .is_some_and(|aabb| aabb.half_extents.length() < 0.30);
+            if bp.no_shadow_caster || tiny_clutter {
                 spawned.insert(bevy::light::NotShadowCaster);
             }
             if defer_materials && let Some(name) = &bp.material_name {
@@ -5632,44 +5637,31 @@ fn setup(
             // A spot shines along its own -Z, so the fixture's +Z becomes that.
             let shines = viewer::model::placement_rotation(lamp.rotation) * Vec3::Z;
             let turn = Quat::from_rotation_arc(Vec3::NEG_Z, shines.normalize_or(Vec3::NEG_Y));
+            let falloff_scale =
+                viewer_lighting::falloff_inner_scale(lamp.falloff.as_deref());
+            let (inner_angle, outer_angle) = viewer_lighting::lamp_cone(
+                tune.lamp_inner_angle * falloff_scale,
+                tune.lamp_outer_angle,
+            );
             commands.spawn((
                 SpotLight {
                     color: Color::srgb(lamp.colour[0], lamp.colour[1], lamp.colour[2]),
-                    intensity: tune.lamp_lumens * lamp.intensity * reach_scale * lamp_light(),
+                    intensity: 0.0,
                     range: lamp.range,
-                    // A wide, soft cone: the game's lamps are volume lights that
-                    // fill a room rather than spotlights cutting a circle on
-                    // the deck. The inner angle keeps the cone's edge from
-                    // showing as a ring on the floor.
-                    inner_angle: viewer_lighting::lamp_cone(
-                        tune.lamp_inner_angle,
-                        tune.lamp_outer_angle,
-                    )
-                    .0,
-                    outer_angle: viewer_lighting::lamp_cone(
-                        tune.lamp_inner_angle,
-                        tune.lamp_outer_angle,
-                    )
-                    .1,
+                    inner_angle,
+                    outer_angle,
                     radius: 0.15,
-                    // A lamp without shadows shines through the bulkhead behind
-                    // it and lights the next room, which the game's baked
-                    // lighting never does. Only the lamps nearest the camera
-                    // turn theirs on, because each one is a shadow map redrawn
-                    // every frame.
                     shadow_maps_enabled: false,
                     shadow_depth_bias: 0.015,
                     shadow_normal_bias: 0.8,
                     ..default()
                 },
                 Transform::from_translation(Vec3::from(lamp.position)).with_rotation(turn),
-                // Start hidden so frame 1 does not push hundreds of distant
-                // lamps into Bevy's GPU light clusters; `shadow_near_lamps`
-                // enables the lamps within active reach of the camera.
                 Visibility::Hidden,
                 RoomLamp {
                     room: lamp.room.to_ascii_lowercase(),
                     strength: lamp.intensity * reach_scale,
+                    falloff_inner_scale: falloff_scale,
                     fade: 0.0,
                     target_fade: 0.0,
                 },
