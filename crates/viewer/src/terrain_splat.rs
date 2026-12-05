@@ -17,15 +17,16 @@ use bevy::shader::ShaderRef;
 /// A `StandardMaterial` whose albedo comes from the tile's terrain layers.
 pub type TerrainSplatMaterial = ExtendedMaterial<StandardMaterial, TerrainSplatExt>;
 
-/// Up to 12 weight slots, in three groups of four.
-pub const MAX_SLOTS: usize = 12;
+/// Up to 16 weight slots, in four groups of four (tiles carry 4, 8, 12 or
+/// 16; Assault on Tython has three 16-slot tiles).
+pub const MAX_SLOTS: usize = 16;
 
 #[derive(ShaderType, Reflect, Debug, Clone, Copy, Default)]
 pub struct TerrainSplatUniform {
     /// The array layer each slot draws, or -1 for an unused slot.
-    pub layer: [IVec4; 3],
+    pub layer: [IVec4; 4],
     /// Repeats per metre of ground, for each slot.
-    pub scale: [Vec4; 3],
+    pub scale: [Vec4; 4],
     /// Weight texture size in texels (x, y), then the slot count.
     pub weights_size: Vec4,
 }

@@ -3590,8 +3590,8 @@ fn terrain_splat_material(
     let f = tile.tile.field.as_ref()?;
     let slots = f.layers.len().min(MAX_SLOTS);
     let mut uniform = TerrainSplatUniform {
-        layer: [IVec4::splat(-1); 3],
-        scale: [Vec4::ONE; 3],
+        layer: [IVec4::splat(-1); 4],
+        scale: [Vec4::ONE; 4],
         weights_size: Vec4::new(
             f.weight_width() as f32,
             f.weight_depth() as f32,

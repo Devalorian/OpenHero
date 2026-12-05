@@ -41,7 +41,29 @@ pub struct TerrainMesh {
     pub layers: u32,
 }
 
+/// The grid point a tile of `width` x `depth` points centres on its
+/// instance position: `(ceil((width - 1) / 2), ceil((depth - 1) / 2))`.
+pub fn grid_centre(width: usize, depth: usize) -> (f32, f32) {
+    (
+        ((width.max(1) - 1) as f32 * 0.5).ceil(),
+        ((depth.max(1) - 1) as f32 * 0.5).ceil(),
+    )
+}
+
 impl PlacedTile {
+    /// This tile's [`grid_centre`]: from its heightfield, or for a tile
+    /// without one, from the trailing mesh's sample grid.
+    pub fn grid_centre(&self) -> (f32, f32) {
+        match &self.tile.field {
+            Some(f) => grid_centre(f.width, f.depth),
+            None => {
+                let max_i = self.tile.samples.iter().map(|s| s.i).max().unwrap_or(0);
+                let max_j = self.tile.samples.iter().map(|s| s.j).max().unwrap_or(0);
+                grid_centre(usize::from(max_i) + 1, usize::from(max_j) + 1)
+            }
+        }
+    }
+
     /// Builds renderer-ready positions, normals, tangents, UVs, and triangle
     /// indices for this placed terrain tile at the closest level of detail
     /// (LOD 0).
@@ -70,8 +92,17 @@ impl PlacedTile {
     }
 
     /// A tile's local grid point `(x, y)` at height `h` (game units), in the
-    /// area's metres.
+    /// area's metres. The grid is centred on the instance's position: grid
+    /// point `(c_x, c_y)` ([`grid_centre`]) sits on it. Placing grid point
+    /// (0, 0) there instead, as OpenHero first did, puts a full tile 64 m off
+    /// in x and z: then 12 of 289 creature spawners in Assault on Tython
+    /// stand within 0.5 m of the ground, against 219 of 314 centred (55 of
+    /// 2,062 against 1,522 of 2,094 on Tython). The convention is Jedipedia's
+    /// viewer's (`x_min = -0.2 * ceil((w - 1) / 2)`), as SWTOR IO Tools
+    /// ports it.
     fn place(&self, x: f32, h: f32, y: f32) -> V3 {
+        let (cx, cy) = self.grid_centre();
+        let (x, y) = (x - cx, y - cy);
         let local = V3::new(x * hms::SAMPLE_SPACING, h, y * hms::SAMPLE_SPACING) * GR2_TO_METRES;
         let scale = V3::from_array(self.scale);
         let scaled = V3::new(local.x * scale.x, local.y * scale.y, local.z * scale.z);
@@ -174,8 +205,6 @@ impl PlacedTile {
     /// The trailing mesh's samples and triangles, for a tile whose
     /// heightfield did not read.
     fn sample_mesh_lod(&self, lod: usize) -> TerrainMesh {
-        let at = V3::from_array(self.position);
-        let scale = V3::from_array(self.scale);
         let max_i = self
             .tile
             .samples
@@ -197,10 +226,10 @@ impl PlacedTile {
         let mut tangents = Vec::with_capacity(self.tile.samples.len());
         let mut uvs = Vec::with_capacity(self.tile.samples.len());
         for sample in &self.tile.samples {
-            let [x, y, z] = sample.local();
-            let local = V3::new(x, y, z) * GR2_TO_METRES;
-            let scaled = V3::new(local.x * scale.x, local.y * scale.y, local.z * scale.z);
-            positions.push((at + self.turn.rotate(scaled)).to_array());
+            positions.push(
+                self.place(f32::from(sample.i), sample.height, f32::from(sample.j))
+                    .to_array(),
+            );
 
             // Swizzle Z-up tile normal [nx, ny, nz] -> Y-up [nx, nz, ny].
             let n_local = V3::new(sample.normal[0], sample.normal[2], sample.normal[1]);
@@ -275,17 +304,10 @@ impl PlacedTile {
             }
             return out;
         }
-        let at = V3::from_array(self.position);
-        let scale = V3::from_array(self.scale);
         self.tile
             .samples
             .iter()
-            .map(|sample| {
-                let [x, y, z] = sample.local();
-                let local = V3::new(x, y, z) * GR2_TO_METRES;
-                let scaled = V3::new(local.x * scale.x, local.y * scale.y, local.z * scale.z);
-                at + self.turn.rotate(scaled)
-            })
+            .map(|sample| self.place(f32::from(sample.i), sample.height, f32::from(sample.j)))
             .collect()
     }
 
@@ -542,25 +564,26 @@ mod tests {
     fn a_sample_is_placed_in_metres() {
         let p = placed([10.0, 0.0, -4.0], [1.0; 3], Quat::IDENTITY);
         let points = p.world_points();
-        // (i, j) 1,0 at height 2 units: 2 m across, 20 m up, 0 along z.
-        assert_eq!(points[1], V3::new(12.0, 20.0, -4.0));
+        // (i, j) 1,0 at height 2 units. The 2 x 2 grid centres on point
+        // (1, 1), so this sample sits on the position in x, 2 m back in z.
+        assert_eq!(points[1], V3::new(10.0, 20.0, -6.0));
         assert_eq!(
             p.bounds(),
-            Some((V3::new(10.0, 10.0, -4.0), V3::new(12.0, 30.0, -2.0)))
+            Some((V3::new(8.0, 10.0, -6.0), V3::new(10.0, 30.0, -4.0)))
         );
     }
 
     #[test]
     fn scale_applies_before_the_move() {
         let p = placed([0.0; 3], [2.0; 3], Quat::IDENTITY);
-        assert_eq!(p.world_points()[1], V3::new(4.0, 40.0, 0.0));
+        assert_eq!(p.world_points()[1], V3::new(0.0, 40.0, -4.0));
     }
 
     #[test]
     fn a_turn_rotates_the_grid() {
         let p = placed([0.0; 3], [1.0; 3], Quat::from_axis_degrees(V3::Y, 90.0));
         let at = p.world_points()[1];
-        assert!((at - V3::new(0.0, 20.0, -2.0)).length() < 1e-5, "{at:?}");
+        assert!((at - V3::new(-2.0, 20.0, 0.0)).length() < 1e-5, "{at:?}");
     }
 
     #[test]
@@ -576,6 +599,6 @@ mod tests {
         // Winding is flipped to counter-clockwise when viewed from +Y.
         assert_eq!(mesh.indices, vec![0, 2, 1]);
         assert_eq!(mesh.layers, 1);
-        assert_eq!(mesh.positions[1], [12.0, 20.0, -4.0]);
+        assert_eq!(mesh.positions[1], [10.0, 20.0, -6.0]);
     }
 }

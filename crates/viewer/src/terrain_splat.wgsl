@@ -1,4 +1,4 @@
-// SWTOR terrain painting: a tile's up to 12 layers, each one of its area's
+// SWTOR terrain painting: a tile's up to 16 layers, each one of its area's
 // terrain materials, blended by the weights the tile stores per point.
 
 #import bevy_pbr::{
@@ -20,8 +20,8 @@
 #endif
 
 struct TerrainSplatUniform {
-    layer: array<vec4<i32>, 3>,
-    scale: array<vec4<f32>, 3>,
+    layer: array<vec4<i32>, 4>,
+    scale: array<vec4<f32>, 4>,
     weights_size: vec4<f32>,
 }
 
@@ -53,7 +53,7 @@ fn fragment(
 
     var albedo = vec3<f32>(0.0);
     var total = 0.0;
-    for (var g = 0; g < 3; g = g + 1) {
+    for (var g = 0; g < 4; g = g + 1) {
         if g * 4 >= slots {
             break;
         }

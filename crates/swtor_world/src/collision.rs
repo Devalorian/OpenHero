@@ -204,6 +204,9 @@ struct HeightTile {
     turn: Quat,
     inv_turn: Quat,
     scale: V3,
+    /// The grid point that sits on the tile's position
+    /// (`terrain::grid_centre`): tiles are centred on their instance.
+    centre: (f32, f32),
     /// Row-major `j * 64 + i` heights in game units (`f32::NAN` when absent).
     heights: Vec<f32>,
 }
@@ -245,6 +248,7 @@ impl HeightTile {
             turn: placed.turn,
             inv_turn: placed.turn.inverse(),
             scale: V3::from_array(placed.scale),
+            centre: placed.grid_centre(),
             heights,
         })
     }
@@ -262,8 +266,8 @@ impl HeightTile {
         let rel = self.inv_turn.rotate(p - self.origin);
         let ux = rel.x / self.scale.x;
         let uz = rel.z / self.scale.z;
-        let gi = ux / step_m;
-        let gj = uz / step_m;
+        let gi = ux / step_m + self.centre.0;
+        let gj = uz / step_m + self.centre.1;
         let side = usize::from(fmt_swtor::hms::GRID_SIDE);
         let max_coord = (side - 1) as f32;
         if gi < 0.0 || gj < 0.0 || gi > max_coord || gj > max_coord {
@@ -895,10 +899,12 @@ impl Collision {
         Some(smooth)
     }
 
-    /// Where a spawn point's feet should stand. An area's arrival point is not
-    /// always on the ground: in `story_flashpoint_tython` it is 4.07 m under
-    /// the terrain, and the step's floor search only looks a step above the
-    /// feet, so the player would drop through the world. A point with a floor
+    /// Where a spawn point's feet should stand. A spawn point need not sit
+    /// exactly on the ground, and the step's floor search only looks a step
+    /// above the feet, so one a little under a floor would drop through the
+    /// world. (The 4.5 m drop first seen at `story_flashpoint_tython`'s
+    /// arrival was terrain placed from its tile corner; centred, the arrival
+    /// stands 1.6 m above the ground.) A point with a floor
     /// at or a little below it stays where it is (most areas, and every
     /// interior checked). Otherwise the feet go up onto the nearest floor
     /// above, up to [`SPAWN_SEARCH_UP`]; with none there either, the point is
@@ -1676,7 +1682,8 @@ mod tests {
         assert!(!world.is_empty());
         assert_eq!(world.terrain_tile_count(), 1);
         let mut m = Motion {
-            feet: V3::new(3.0, 8.0, 3.0),
+            // The grid centres on point (2, 2): it covers -4..2 m in x and z.
+            feet: V3::new(-1.0, 8.0, -1.0),
             ..Motion::default()
         };
         walk(&world, &mut m, V3::ZERO, 120);
