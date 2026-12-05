@@ -5669,6 +5669,8 @@ fn setup(
                 Visibility::Hidden,
                 RoomLamp {
                     strength: lamp.intensity * reach_scale,
+                    fade: 0.0,
+                    target_fade: 0.0,
                 },
             ));
         }

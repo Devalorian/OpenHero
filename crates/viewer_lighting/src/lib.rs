@@ -237,6 +237,11 @@ pub fn lighting_line(lighting: &swtor_world::lighting::Lighting) -> String {
 #[derive(Component)]
 pub struct RoomLamp {
     pub strength: f32,
+    /// Smooth fade factor (`0.0` = hidden, `1.0` = full brightness) so lamps
+    /// never pop in or out when entering or leaving active range.
+    pub fade: f32,
+    /// Target fade computed on the last selection pass (`0.0..=1.0`).
+    pub target_fade: f32,
 }
 
 /// The practice arena's sun, so a change to its tuned strength reaches it.
@@ -258,7 +263,7 @@ pub fn retune_lights(
         return;
     }
     for (lamp, mut light) in &mut lamps {
-        light.intensity = tune.lamp_lumens * lamp.strength * lamp_light();
+        light.intensity = tune.lamp_lumens * lamp.strength * lamp_light() * lamp.fade;
         let (inner, outer) = lamp_cone(tune.lamp_inner_angle, tune.lamp_outer_angle);
         light.inner_angle = inner;
         light.outer_angle = outer;
@@ -467,86 +472,159 @@ pub fn lamp_active_reach() -> f32 {
 }
 
 /// Maximum number of placed `RoomLamp` spotlights kept active simultaneously
-/// around the camera so dense hubs never overflow Bevy's GPU light clusters.
-pub const DEFAULT_MAX_ACTIVE_LAMPS: usize = 24;
+/// around the camera so dense hubs never overflow Bevy's GPU light clusters
+/// while keeping entire interiors and adjoining corridors smoothly lit.
+pub const DEFAULT_MAX_ACTIVE_LAMPS: usize = 64;
 
-/// Turns shadows on for the lamps nearest the camera, activates only the
-/// closest `DEFAULT_MAX_ACTIVE_LAMPS` within active reach so light clustering
-/// skips distant rooms, and hides the rest.
-///
-/// A placed lamp lights in a wide cone, so one in the next room shines through
-/// the bulkhead between them and the room the player stands in picks up light
-/// from rooms they cannot see. A shadow map fixes that, and only the nearest
-/// handful are worth one each.
+/// Turns shadows on for the lamps nearest the camera, activates the closest
+/// `DEFAULT_MAX_ACTIVE_LAMPS` within active reach (favoring lamps in front of
+/// the camera with distance hysteresis), and smoothly fades lamp intensity in
+/// and out instead of popping visibility on or off.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn shadow_near_lamps(
+    time: Res<Time>,
     focus: Res<LightFocus>,
     camera: Query<&GlobalTransform, With<MainCamera>>,
-    mut lights: Query<(Entity, &GlobalTransform, &mut SpotLight, &mut Visibility), With<RoomLamp>>,
-    mut distances: Local<Vec<(f32, bool, Entity)>>,
-    mut active_set: Local<Vec<Entity>>,
-    mut casters: Local<Vec<Entity>>,
-    mut last_eye: Local<Option<(Vec3, usize)>>,
+    mut lights: Query<
+        (
+            Entity,
+            &GlobalTransform,
+            &mut SpotLight,
+            &mut Visibility,
+            &mut RoomLamp,
+        ),
+        With<RoomLamp>,
+    >,
+    mut candidates: Local<Vec<(f32, f32, f32, bool, Entity)>>,
+    mut active_fades: Local<std::collections::HashMap<Entity, f32>>,
+    mut casters: Local<std::collections::HashSet<Entity>>,
+    mut last_eye: Local<Option<(Vec3, Vec3, usize)>>,
 ) {
+    let cam_tf = camera.single().ok();
     let eye = if let Some((pos, _)) = focus.0 {
         pos
-    } else if let Ok(camera) = camera.single() {
-        camera.translation()
+    } else if let Some(tf) = cam_tf {
+        tf.translation()
     } else {
         return;
     };
+    let forward = cam_tf
+        .map(|tf| tf.forward().as_vec3())
+        .unwrap_or(Vec3::NEG_Z);
     let lamp_count = lights.iter().len();
-    if last_eye.is_some_and(|(prev, n)| n == lamp_count && prev.distance_squared(eye) < 1.0) {
-        return;
-    }
-    *last_eye = Some((eye, lamp_count));
+    let initial_pass = last_eye.is_none_or(|(_, _, n)| n != lamp_count);
+    let needs_reselect = initial_pass
+        || last_eye.is_none_or(|(prev_pos, prev_fwd, _)| {
+            prev_pos.distance_squared(eye) >= 0.25 || prev_fwd.dot(forward) < 0.985
+        });
 
-    let count = lamp_shadow_count();
-    let reach = Lighting::current().lamp_shadow_reach;
-    let active_reach = lamp_active_reach();
-    active_set.clear();
-    casters.clear();
-    distances.clear();
-    for (entity, transform, light, _) in &lights {
-        let d2 = transform.translation().distance_squared(eye);
-        let in_active = if active_reach > 0.0 {
-            let limit = active_reach + light.range;
-            d2 <= limit * limit
-        } else {
-            true
-        };
-        if in_active {
-            distances.push((d2, light.shadow_maps_enabled, entity));
+    if needs_reselect {
+        *last_eye = Some((eye, forward, lamp_count));
+
+        let count = lamp_shadow_count();
+        let reach = Lighting::current().lamp_shadow_reach;
+        let active_reach = lamp_active_reach();
+        active_fades.clear();
+        casters.clear();
+        candidates.clear();
+
+        const ACTIVE_HYSTERESIS_M: f32 = 4.0;
+        const VIEW_FORWARD_BONUS_M: f32 = 12.0;
+
+        for (entity, transform, light, _, lamp) in &lights {
+            let delta = transform.translation() - eye;
+            let d2 = delta.length_squared();
+            let d = d2.sqrt();
+            let limit = if active_reach > 0.0 {
+                active_reach + light.range
+            } else {
+                f32::INFINITY
+            };
+            if d > limit {
+                continue;
+            }
+            // Smooth distance rolloff over the outer 25% of active reach.
+            let dist_fade = if active_reach > 0.0 {
+                let fade_start = limit * 0.75;
+                if d <= fade_start {
+                    1.0
+                } else {
+                    1.0 - ((d - fade_start) / (limit - fade_start).max(0.01)).clamp(0.0, 1.0)
+                }
+            } else {
+                1.0
+            };
+            let dir_dot = if d > 0.01 {
+                (delta / d).dot(forward).max(0.0)
+            } else {
+                1.0
+            };
+            let active_score = d
+                - dir_dot * VIEW_FORWARD_BONUS_M
+                - if lamp.target_fade > 0.01 {
+                    ACTIVE_HYSTERESIS_M
+                } else {
+                    0.0
+                };
+            candidates.push((active_score, d, dist_fade, light.shadow_maps_enabled, entity));
+        }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if active_reach > 0.0 && candidates.len() > DEFAULT_MAX_ACTIVE_LAMPS {
+            candidates.truncate(DEFAULT_MAX_ACTIVE_LAMPS);
+        }
+        for &(_, _, dist_fade, _, entity) in candidates.iter() {
+            active_fades.insert(entity, dist_fade);
+        }
+        if count > 0 && reach > 0.0 {
+            // Favor lamps in front of the camera and give active shadow casters
+            // a 3.0 m hysteresis bonus so shadows never ping-pong across rooms.
+            const SHADOW_HYSTERESIS_M: f32 = 3.0;
+            const SHADOW_VIEW_BONUS_M: f32 = 8.0;
+            let mut ranked: Vec<(f32, Entity)> = candidates
+                .iter()
+                .filter(|&&(_, d, _, _, _)| d <= reach)
+                .map(|&(active_score, d, _, was_caster, entity)| {
+                    // Reuse view-forward preference gently alongside true distance.
+                    let view_bonus = (d - active_score).clamp(0.0, VIEW_FORWARD_BONUS_M)
+                        * (SHADOW_VIEW_BONUS_M / VIEW_FORWARD_BONUS_M);
+                    let score = d
+                        - view_bonus
+                        - if was_caster { SHADOW_HYSTERESIS_M } else { 0.0 };
+                    (score, entity)
+                })
+                .collect();
+            ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+            casters.extend(ranked.into_iter().take(count).map(|(_, entity)| entity));
+        }
+
+        for (entity, _, mut light, _, mut lamp) in &mut lights {
+            let target = active_fades.get(&entity).copied().unwrap_or(0.0);
+            lamp.target_fade = target;
+            if initial_pass {
+                lamp.fade = target;
+            }
+            let wanted_shadow = target > 0.01 && casters.contains(&entity);
+            if light.shadow_maps_enabled != wanted_shadow {
+                light.shadow_maps_enabled = wanted_shadow;
+            }
         }
     }
-    distances.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if active_reach > 0.0 && distances.len() > DEFAULT_MAX_ACTIVE_LAMPS {
-        distances.truncate(DEFAULT_MAX_ACTIVE_LAMPS);
-    }
-    active_set.extend(distances.iter().map(|&(_, _, entity)| entity));
-    if count > 0 && reach > 0.0 {
-        // Give currently shadow-casting lamps a 2.5 m distance hysteresis bonus
-        // so lamps on opposite sides of a doorway do not ping-pong shadow slots.
-        const SHADOW_HYSTERESIS_M: f32 = 2.5;
-        let reach_sq = reach * reach;
-        let mut ranked: Vec<(f32, Entity)> = distances
-            .iter()
-            .filter(|&&(d2, _, _)| d2 <= reach_sq)
-            .map(|&(d2, was_caster, entity)| {
-                let d = d2.sqrt();
-                let score = if was_caster {
-                    (d - SHADOW_HYSTERESIS_M).max(0.0)
-                } else {
-                    d
-                };
-                (score, entity)
-            })
-            .collect();
-        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-        casters.extend(ranked.into_iter().take(count).map(|(_, entity)| entity));
-    }
-    for (entity, _, mut light, mut visibility) in &mut lights {
-        let active = active_set.contains(&entity);
-        let wanted_vis = if active {
+
+    // Smoothly fade every lamp's intensity toward its target every frame so
+    // distant lamps fade in/out organically instead of popping.
+    const LAMP_FADE_RATE: f32 = 3.5;
+    let dt = time.delta_secs().min(0.1);
+    let step = 1.0 - (-dt * LAMP_FADE_RATE).exp();
+    let lumens_scale = Lighting::current().lamp_lumens * lamp_light();
+
+    for (_, _, mut light, mut visibility, mut lamp) in &mut lights {
+        if (lamp.fade - lamp.target_fade).abs() > 0.002 {
+            lamp.fade += (lamp.target_fade - lamp.fade) * step;
+        } else {
+            lamp.fade = lamp.target_fade;
+        }
+        let visible = lamp.fade > 0.004;
+        let wanted_vis = if visible {
             Visibility::Inherited
         } else {
             Visibility::Hidden
@@ -554,9 +632,13 @@ pub fn shadow_near_lamps(
         if *visibility != wanted_vis {
             *visibility = wanted_vis;
         }
-        let wanted_shadow = active && casters.contains(&entity);
-        if light.shadow_maps_enabled != wanted_shadow {
-            light.shadow_maps_enabled = wanted_shadow;
+        let wanted_intensity = if visible {
+            lumens_scale * lamp.strength * lamp.fade
+        } else {
+            0.0
+        };
+        if (light.intensity - wanted_intensity).abs() > 1.0 {
+            light.intensity = wanted_intensity;
         }
     }
 }
