@@ -12,3 +12,4 @@
 *.stb
 *.acb
 /target-box
+/target-win
