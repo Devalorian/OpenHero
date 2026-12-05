@@ -12,6 +12,9 @@
 /// The alpha cut a cut-out's coverage is kept at, out of 1.
 const CUT: f32 = 0.5;
 
+/// The most a lower level's alpha is scaled up to keep coverage.
+const MAX_BOOST: f32 = 2.0;
+
 /// Levels for a `width` x `height` image, down to 1 x 1.
 pub fn level_count(width: u32, height: u32) -> u32 {
     32 - width.max(height).max(1).leading_zeros()
@@ -113,7 +116,11 @@ pub fn chain(width: u32, height: u32, rgba: &[u8], keep_coverage: bool) -> (Vec<
         if keep_coverage && target > 0.0 {
             // Find the alpha scale that gives the top level's coverage.
             let hist = histogram(&next);
-            let (mut lo, mut hi) = (0.5f32, 8.0f32);
+            // At most double a level's alpha: blurred far levels of thin
+            // needles and blades need far more to reach the top's coverage,
+            // and scaling that far filled the gaps between them, so a pine's
+            // fronds drew as solid dark blobs on grazing cards.
+            let (mut lo, mut hi) = (0.5f32, MAX_BOOST);
             for _ in 0..10 {
                 let mid = (lo + hi) * 0.5;
                 if coverage_of(&hist, mid) < target {

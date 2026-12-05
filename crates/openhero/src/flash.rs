@@ -1756,6 +1756,7 @@ fn sync_panels(
     install: Option<Res<viewer::SharedInstall>>,
     catalog: Option<Res<viewer::SharedCatalog>>,
 ) {
+    let _slow = crate::SlowSystem::new("flash::sync_panels");
     let Some(mut overlay) = overlay else { return };
     if !overlay.shown {
         return;

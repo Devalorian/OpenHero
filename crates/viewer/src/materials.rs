@@ -99,6 +99,17 @@ pub struct AnimatedMaterial {
     pub scale: Vec2,
 }
 
+/// A prop material's maps decoded into a library of their own, for a
+/// [`Library`] to absorb: the slow half of [`Library::named`], with no Bevy
+/// assets, so it runs on a worker and the frame only makes the handles.
+pub fn decode_named_maps(install: &Install, name: &str) -> swtor_world::materials::Library {
+    let mut library = swtor_world::materials::Library::with_budget(TEXEL_BUDGET);
+    if let Some(path) = fmt_swtor::mat::install_path(name) {
+        library.capped_maps_dyed(install, &path, PROP_MAX_SIDE, swtor_world::materials::Maps::All, None);
+    }
+    library
+}
+
 /// The handles one run has made: each material and each image once, by the
 /// file and cap it came from.
 #[derive(Default)]
@@ -438,6 +449,28 @@ impl Library {
             if let Some(scale) = resolved.uv_scale {
                 out.uv_transform = bevy::math::Affine2::from_scale(Vec2::new(scale[0], scale[1]));
             }
+            // `OPENHERO_MAT_DEBUG=<part of a path>`: what a material became.
+            if let Ok(want) = std::env::var("OPENHERO_MAT_DEBUG")
+                && path.to_ascii_lowercase().contains(&want.to_ascii_lowercase())
+            {
+                eprintln!(
+                    "material {path}: shader {:?}, alpha {:?} (resolved {:?}), double-sided {}, cull {:?}, base texture {}, base colour {:?}, uv {:?}, unlit {}",
+                    resolved.shader,
+                    out.alpha_mode,
+                    resolved.alpha,
+                    out.double_sided,
+                    out.cull_mode,
+                    out.base_color_texture.is_some(),
+                    out.base_color,
+                    resolved.uv_scale,
+                    out.unlit
+                );
+                if let Some(d) = &resolved.diffuse {
+                    let n = (d.rgba.len() / 4).max(1);
+                    let solid = d.rgba.chunks_exact(4).filter(|p| p[3] >= 128).count();
+                    eprintln!("  diffuse {}x{}, {:.0}% of texels at or above alpha 0.5", d.width, d.height, 100.0 * solid as f64 / n as f64);
+                }
+            }
             let handle = materials.add(out);
             if is_eye {
                 self.character_shaders
@@ -617,6 +650,8 @@ fn sampler_descriptor(spec: Option<SamplerSpec>) -> ImageSamplerDescriptor {
         Mip::None | Mip::Nearest => ImageFilterMode::Nearest,
         Mip::Linear => ImageFilterMode::Linear,
     };
+    let all_linear =
+        spec.mag == Filter::Linear && spec.min == Filter::Linear && spec.mip == Mip::Linear;
     ImageSamplerDescriptor {
         address_mode_u: address(spec.u),
         address_mode_v: address(spec.v),
@@ -626,6 +661,10 @@ fn sampler_descriptor(spec: Option<SamplerSpec>) -> ImageSamplerDescriptor {
         mipmap_filter,
         // A file that names no mips samples the top level alone.
         lod_max_clamp: if spec.mip == Mip::None { 0.0 } else { 32.0 },
+        // Surfaces seen at a slant (leaf cards, floors, walls) keep their
+        // detail instead of taking a blurred level. Only allowed when every
+        // filter is linear.
+        anisotropy_clamp: if all_linear { 16 } else { 1 },
         ..default()
     }
 }

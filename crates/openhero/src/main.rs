@@ -1572,6 +1572,7 @@ fn finish_sounds_build(
     mut audio: ResMut<Assets<AudioSource>>,
     mut game: ResMut<Game>,
 ) {
+    let _slow = SlowSystem::new("finish_sounds_build");
     let Some(mut build) = build else { return };
     let Some(answer) = bevy::tasks::block_on(bevy::tasks::poll_once(&mut build.0)) else { return };
     commands.remove_resource::<SoundsBuild>();
@@ -2552,6 +2553,7 @@ fn play_fx_sounds(
     tagged: Query<(Entity, &FxSoundTag)>,
     mut pending: Query<(Entity, &mut PendingFxSound)>,
 ) {
+    let _slow = SlowSystem::new("play_fx_sounds");
     let tune = viewer::tune::Music::current();
     let mut count = playing.iter().count();
 
@@ -2732,6 +2734,28 @@ fn log_hitches(time: Res<Time<Real>>, game: Res<Game>, mut frame: Local<u64>) {
             me.is_some_and(|u| u.target.is_some()),
             game.world.now,
         );
+    }
+}
+
+/// With `OPENHERO_HITCHES=1`, a system that took more than 12 ms in one
+/// frame says so when it returns (`let _slow = SlowSystem::new("name");`
+/// at its top), so a hitch while walking names its cause.
+pub(crate) struct SlowSystem(&'static str, std::time::Instant);
+
+impl SlowSystem {
+    pub(crate) fn new(name: &'static str) -> Self {
+        SlowSystem(name, std::time::Instant::now())
+    }
+}
+
+impl Drop for SlowSystem {
+    fn drop(&mut self) {
+        if viewer_bodies::hitch_log() {
+            let ms = self.1.elapsed().as_secs_f64() * 1000.0;
+            if ms > 12.0 {
+                eprintln!("slow: {} took {ms:.0} ms", self.0);
+            }
+        }
     }
 }
 
@@ -3709,6 +3733,18 @@ struct PendingAreaNpcs {
     placed_looks: Vec<(String, Vec3, String)>,
     look_library: viewer::materials::Library,
     mesh_cache: viewer_bodies::OutfitMeshCache,
+    /// Looks being read, and their materials decoded, on a worker for the
+    /// NPCs the player is nearing, by spawner name; dressing one waits for
+    /// its look instead of reading it in the frame (220-300 ms an NPC).
+    reading: std::collections::HashMap<String, bevy::tasks::Task<NpcLookRead>>,
+    /// Looks the workers have read, by spawner name.
+    read: std::collections::HashMap<String, Result<viewer_bodies::AreaLook, String>>,
+}
+
+/// One NPC's look, read on a worker, with its materials' decoded maps.
+struct NpcLookRead {
+    look: Result<viewer_bodies::AreaLook, String>,
+    libraries: Vec<(swtor_world::materials::Library, usize)>,
 }
 
 /// Builds a tiled ground material for outdoor `.hms` terrain tiles, preferring
@@ -3725,6 +3761,7 @@ fn animate_water(
     water: Query<&WaterSurface>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
+    let _slow = SlowSystem::new("animate_water");
     let t = time.elapsed_secs();
     for surface in &water {
         if let Some(mut m) = materials.get_mut(&surface.0) {
@@ -4747,6 +4784,7 @@ fn reveal_area(
     drawn: Res<viewer::drawn::DrawnFrames>,
     screens: Query<Entity, Or<(With<LoadingScreen>, With<LoadingCamera>)>>,
 ) {
+    let _slow = SlowSystem::new("reveal_area");
     let Some(reveal) = reveal else {
         return;
     };
@@ -5801,6 +5839,8 @@ fn show_area(
                             placed_looks,
                             look_library,
                             mesh_cache,
+                            reading: Default::default(),
+                            read: Default::default(),
                         });
                     }
                     if music_enabled() {
@@ -5908,9 +5948,18 @@ fn show_area(
                 counts: (0, 0, 0),
                 cost: viewer::PassCost::default(),
                 last_report: std::time::Instant::now(),
+                decoding: Default::default(),
+                decoded: Default::default(),
             });
         }
     }
+}
+
+/// `OPENHERO_SYNC_MATERIALS=1`: decode a prop's materials in the frame
+/// that first sees it, as before the workers did it.
+fn sync_materials() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OPENHERO_SYNC_MATERIALS").is_ok_and(|v| v == "1"))
 }
 
 /// Hides the props the frame cannot see, and decodes the ones it can.
@@ -6048,6 +6097,7 @@ fn stream_prop_chunks(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
+    let _slow = SlowSystem::new("stream_prop_chunks");
     let (Ok(cam), Some(chunks)) = (camera.single(), chunks.as_deref_mut()) else {
         return;
     };
@@ -6112,6 +6162,7 @@ fn occlude(
     mut had_pending_reveals: Local<bool>,
     mut last_occluder_count: Local<usize>,
 ) {
+    let _slow = SlowSystem::new("occlude");
     let started = std::time::Instant::now();
     let (Ok((transform, projection)), Some(area)) = (camera.single(), area.as_mut()) else {
         return;
@@ -6251,8 +6302,24 @@ fn occlude(
         counts,
         cost,
         last_report,
+        decoding: decoding_tasks,
+        decoded: decoded_names,
         ..
     } = &mut **area;
+    // Materials the workers have finished: their maps join the library.
+    let finished: Vec<String> = decoding_tasks
+        .iter_mut()
+        .filter_map(|(name, task)| {
+            bevy::tasks::block_on(bevy::tasks::poll_once(task)).map(|mut made| {
+                library.absorb(&mut made);
+                name.clone()
+            })
+        })
+        .collect();
+    for name in finished {
+        decoding_tasks.remove(&name);
+        decoded_names.insert(name);
+    }
     let remaining_after_budget = *decode_budget > 0 && to_reveal.len() > *decode_budget;
     if remaining_after_budget {
         to_reveal.select_nth_unstable_by(*decode_budget - 1, |a, b| a.1.total_cmp(&b.1));
@@ -6269,6 +6336,21 @@ fn occlude(
             continue;
         };
         let name = name.clone();
+        // Not decoded yet: a worker decodes its maps, and the prop stays as
+        // it is until then (`OPENHERO_SYNC_MATERIALS=1` decodes here, as
+        // before).
+        if !decoded_names.contains(&name) && !sync_materials() {
+            if !decoding_tasks.contains_key(&name) && decoding_tasks.len() < 24 {
+                let (install, wanted) = (install.clone(), name.clone());
+                decoding_tasks.insert(
+                    name.clone(),
+                    bevy::tasks::AsyncComputeTaskPool::get()
+                        .spawn(async move { viewer::materials::decode_named_maps(&install, &wanted) }),
+                );
+            }
+            *had_pending_reveals = true;
+            continue;
+        }
         let before = library.textures_read();
         let look = std::time::Instant::now();
         if let Some(material) = library.named(install, &name, &mut materials, &mut images) {
@@ -6325,6 +6407,7 @@ fn update_terrain_lod(
     mut tiles: Query<(&mut TerrainTile, &mut Mesh3d, &mut Visibility)>,
     mut last_eye: Local<Option<Vec3>>,
 ) {
+    let _slow = SlowSystem::new("update_terrain_lod");
     let Ok(cam) = camera.single() else {
         return;
     };
@@ -6385,6 +6468,7 @@ fn stream_area_npcs(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
 ) {
+    let _slow = SlowSystem::new("stream_area_npcs");
     let Some(pending) = pending.as_deref_mut() else {
         return;
     };
@@ -6412,7 +6496,10 @@ fn stream_area_npcs(
         return;
     }
     ready_indices.sort_by(|a, b| a.1.total_cmp(&b.1));
-    const MAX_PER_FRAME: usize = 2;
+    // One a frame: with its look read on a worker, dressing an NPC still
+    // costs 30-50 ms (its meshes, images and handles), so two a frame
+    // doubled the hitch.
+    const MAX_PER_FRAME: usize = 1;
     const BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
     let started = std::time::Instant::now();
     let mut to_remove: Vec<usize> = Vec::new();
@@ -6431,10 +6518,55 @@ fn stream_area_npcs(
         placed_looks,
         look_library,
         mesh_cache,
+        reading,
+        read,
         ..
     } = pending;
-    for (idx, _) in ready_indices.into_iter().take(MAX_PER_FRAME) {
+    // Finished reads: their materials join the library.
+    let done: Vec<String> = reading
+        .iter_mut()
+        .filter_map(|(name, task)| {
+            bevy::tasks::block_on(bevy::tasks::poll_once(task)).map(|made| {
+                for (mut lib, _) in made.libraries {
+                    look_library.absorb(&mut lib);
+                }
+                read.insert(name.clone(), made.look);
+                name.clone()
+            })
+        })
+        .collect();
+    for name in done {
+        reading.remove(&name);
+    }
+    // The nearest NPCs whose look is not read yet: start their reads.
+    if *looks_enabled && !sync_materials() {
+        for (idx, _) in ready_indices.iter().take(8) {
+            let spawner = &list[*idx];
+            if read.contains_key(&spawner.name) || reading.contains_key(&spawner.name) || reading.len() >= 3 {
+                continue;
+            }
+            let (install, catalog, spawner) = (install.clone(), catalog.clone(), spawner.clone());
+            reading.insert(
+                spawner.name.clone(),
+                bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+                    let look = viewer_bodies::read_area_look(&install, &catalog, &spawner);
+                    let jobs: Vec<_> = look.as_ref().map(|l| l.material_jobs()).unwrap_or_default();
+                    let libraries = viewer_bodies::decode_look_materials(&install, &jobs);
+                    NpcLookRead { look, libraries }
+                }),
+            );
+        }
+    }
+    for (idx, _) in ready_indices.into_iter().take(8) {
+        if to_remove.len() >= MAX_PER_FRAME {
+            break;
+        }
         let spawner = &list[idx];
+        // Its look is still being read: dressed in a later frame.
+        let early = read.get(&spawner.name).and_then(|r| r.as_ref().ok());
+        if *looks_enabled && !sync_materials() && !read.contains_key(&spawner.name) {
+            continue;
+        }
         let dressed = *looks_enabled
             && viewer_bodies::dress_area_npc_cached(
                 &mut commands,
@@ -6442,7 +6574,7 @@ fn stream_area_npcs(
                 install,
                 catalog,
                 spawner,
-                None,
+                early,
                 sets,
                 clip_names,
                 placed_looks,
