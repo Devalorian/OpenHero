@@ -1,0 +1,111 @@
+//! Custom Bevy PBR material extension for outdoor foliage and grass
+//! (`Vegetation` and `Grass` `.mat` shaders).
+
+use std::collections::HashMap;
+
+use bevy::asset::embedded_asset;
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::prelude::*;
+use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::shader::ShaderRef;
+
+/// A `StandardMaterial` extended with backlit leaf translucency.
+pub type VegetationMaterial = ExtendedMaterial<StandardMaterial, VegetationMaterialExt>;
+
+#[derive(ShaderType, Reflect, Debug, Clone, Copy)]
+pub struct VegetationMaterialUniform {
+    pub translucency: f32,
+    pub wrap_strength: f32,
+    pub _pad0: f32,
+    pub _pad1: f32,
+}
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+#[uniform(100, VegetationMaterialUniform)]
+pub struct VegetationMaterialExt {
+    pub translucency: f32,
+    pub wrap_strength: f32,
+    pub _pad0: f32,
+    pub _pad1: f32,
+}
+
+impl Default for VegetationMaterialExt {
+    fn default() -> Self {
+        Self {
+            translucency: 0.28,
+            wrap_strength: 0.08,
+            _pad0: 0.0,
+            _pad1: 0.0,
+        }
+    }
+}
+
+impl From<&VegetationMaterialExt> for VegetationMaterialUniform {
+    fn from(ext: &VegetationMaterialExt) -> Self {
+        Self {
+            translucency: ext.translucency,
+            wrap_strength: ext.wrap_strength,
+            _pad0: 0.0,
+            _pad1: 0.0,
+        }
+    }
+}
+
+impl MaterialExtension for VegetationMaterialExt {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://viewer/vegetation.wgsl".into()
+    }
+
+    fn deferred_fragment_shader() -> ShaderRef {
+        "embedded://viewer/vegetation.wgsl".into()
+    }
+}
+
+/// Marker attached to foliage and grass mesh entities so `VegetationPlugin`
+/// upgrades their `StandardMaterial` into a `VegetationMaterial`.
+#[derive(Component, Clone, Copy, Default)]
+pub struct VegetationMesh;
+
+#[derive(Resource, Default)]
+struct UpgradedVegetation(HashMap<AssetId<StandardMaterial>, Handle<VegetationMaterial>>);
+
+/// Registers the embedded vegetation fragment shader, `VegetationMaterial`
+/// plugin, and the automatic upgrade system for tagged foliage meshes.
+pub struct VegetationPlugin;
+
+impl Plugin for VegetationPlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "vegetation.wgsl");
+        app.add_plugins(MaterialPlugin::<VegetationMaterial>::default())
+            .init_resource::<UpgradedVegetation>()
+            .add_systems(PostUpdate, upgrade_vegetation_materials);
+    }
+}
+
+fn upgrade_vegetation_materials(
+    mut commands: Commands,
+    query: Query<(Entity, &MeshMaterial3d<StandardMaterial>), Added<VegetationMesh>>,
+    standard: Res<Assets<StandardMaterial>>,
+    mut vegs: ResMut<Assets<VegetationMaterial>>,
+    mut cache: ResMut<UpgradedVegetation>,
+) {
+    for (entity, mat) in &query {
+        let id = mat.0.id();
+        let veg_handle = if let Some(cached) = cache.0.get(&id) {
+            cached.clone()
+        } else if let Some(base) = standard.get(id) {
+            let handle = vegs.add(VegetationMaterial {
+                base: base.clone(),
+                extension: VegetationMaterialExt::default(),
+            });
+            cache.0.insert(id, handle.clone());
+            handle
+        } else {
+            continue;
+        };
+        commands
+            .entity(entity)
+            .remove::<MeshMaterial3d<StandardMaterial>>()
+            .insert(MeshMaterial3d(veg_handle));
+    }
+}

@@ -28,7 +28,7 @@ use swtor_world::sampler::{Address, Filter, Mip, SamplerSpec};
 
 /// Character shader parameters recorded per `StandardMaterial` so the
 /// viewer's material plugins can upgrade `SkinB`, `HairC`, and `Eye` meshes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum CharacterShader {
     Skin {
         flush_tone: Vec3,
@@ -37,6 +37,7 @@ pub enum CharacterShader {
     Hair {
         rim_width: f32,
         rim_strength: f32,
+        direction_map: Option<Handle<Image>>,
     },
     Eye,
     Garment,
@@ -95,6 +96,7 @@ pub struct Library {
     inner: swtor_world::materials::Library,
     materials: HashMap<String, Option<Handle<StandardMaterial>>>,
     character_shaders: HashMap<AssetId<StandardMaterial>, CharacterShader>,
+    vegetation_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
     images: HashMap<(usize, bool), Handle<Image>>,
     /// Materials with `AnimatedUV` scroll speeds, updated each frame.
     pub animated: Vec<(Handle<StandardMaterial>, Vec2)>,
@@ -399,11 +401,16 @@ impl Library {
                 self.character_shaders
                     .insert(handle.id(), CharacterShader::Eye);
             } else if is_hair {
+                let direction_map = resolved
+                    .direction
+                    .as_ref()
+                    .map(|dir| self.image(dir, images, true, None));
                 self.character_shaders.insert(
                     handle.id(),
                     CharacterShader::Hair {
                         rim_width: resolved.character.rim_width,
                         rim_strength: resolved.character.rim_strength,
+                        direction_map,
                     },
                 );
             } else if use_skin {
@@ -414,6 +421,8 @@ impl Library {
                         flesh_brightness: resolved.character.flesh_brightness,
                     },
                 );
+            } else if resolved.shader == swtor_world::materials::ShaderKind::Vegetation {
+                self.vegetation_materials.insert(handle.id());
             } else if max_side == HEAD_MAX_SIDE {
                 self.character_shaders
                     .insert(handle.id(), CharacterShader::Garment);
@@ -455,7 +464,12 @@ impl Library {
 
     /// What character shader, if any, was built for `material`.
     pub fn character_shader(&self, material: &Handle<StandardMaterial>) -> Option<CharacterShader> {
-        self.character_shaders.get(&material.id()).copied()
+        self.character_shaders.get(&material.id()).cloned()
+    }
+
+    /// Whether `material` was built from a `Vegetation` or `Grass` `.mat`.
+    pub fn is_vegetation(&self, material: &Handle<StandardMaterial>) -> bool {
+        self.vegetation_materials.contains(&material.id())
     }
 
     /// Takes every material and texture a library on another thread resolved,

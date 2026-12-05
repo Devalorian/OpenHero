@@ -938,11 +938,13 @@ pub fn attach_outfit(
             } else if let Some(viewer::materials::CharacterShader::Hair {
                 rim_width,
                 rim_strength,
+                direction_map,
             }) = piece.shader
             {
                 commands.entity(drawn).insert(viewer::hair::HairMesh {
                     rim_width,
                     rim_strength,
+                    direction_map,
                 });
             } else if matches!(
                 piece.shader,

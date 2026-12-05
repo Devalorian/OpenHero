@@ -510,7 +510,10 @@ pub fn restore_cutscene(
             *vis = saved_vis;
         }
     }
-    for (_, mut body, _, _, _) in actors.iter_mut() {
+    for (entity, mut body, _, _, _) in actors.iter_mut() {
+        commands
+            .entity(entity)
+            .remove::<viewer::hologram::HologramActor>();
         body.cutscene_anim.clear();
         body.look_at_target = None;
         body.weapon_drawn = true;
@@ -1220,6 +1223,17 @@ pub fn film(
                 ));
             }
             swtor_world::cutscene::CutsceneEvent::HologramMode { target, enabled } => {
+                if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors) {
+                    if enabled {
+                        commands
+                            .entity(entity)
+                            .insert(viewer::hologram::HologramActor);
+                    } else {
+                        commands
+                            .entity(entity)
+                            .remove::<viewer::hologram::HologramActor>();
+                    }
+                }
                 g.log
                     .push(format!("cutscene hologram: {target:?} -> {enabled}"));
             }

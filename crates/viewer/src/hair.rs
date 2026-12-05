@@ -19,7 +19,7 @@ pub struct HairMaterialUniform {
     pub rim_width: f32,
     pub rim_strength: f32,
     pub sharpen: f32,
-    pub _pad1: f32,
+    pub has_direction_map: u32,
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
@@ -28,7 +28,10 @@ pub struct HairMaterialExt {
     pub rim_width: f32,
     pub rim_strength: f32,
     pub sharpen: f32,
-    pub _pad1: f32,
+    pub has_direction_map: u32,
+    #[texture(101)]
+    #[sampler(102)]
+    pub direction_map: Option<Handle<Image>>,
 }
 
 impl From<&HairMaterialExt> for HairMaterialUniform {
@@ -37,7 +40,7 @@ impl From<&HairMaterialExt> for HairMaterialUniform {
             rim_width: ext.rim_width,
             rim_strength: ext.rim_strength,
             sharpen: ext.sharpen,
-            _pad1: 0.0,
+            has_direction_map: ext.has_direction_map,
         }
     }
 }
@@ -54,10 +57,11 @@ impl MaterialExtension for HairMaterialExt {
 
 /// Marker attached to hair mesh entities so `HairPlugin` upgrades their
 /// `StandardMaterial` into a `HairMaterial`.
-#[derive(Component, Clone, Copy)]
+#[derive(Component, Clone)]
 pub struct HairMesh {
     pub rim_width: f32,
     pub rim_strength: f32,
+    pub direction_map: Option<Handle<Image>>,
 }
 
 #[derive(Resource, Default)]
@@ -95,7 +99,8 @@ fn upgrade_hair_materials(
                     rim_width: hair.rim_width,
                     rim_strength: hair.rim_strength,
                     sharpen: 0.0,
-                    _pad1: 0.0,
+                    has_direction_map: u32::from(hair.direction_map.is_some()),
+                    direction_map: hair.direction_map.clone(),
                 },
             });
             cache.0.insert(key, handle.clone());

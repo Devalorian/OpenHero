@@ -546,6 +546,7 @@ pub enum ShaderKind {
     Hair,
     Skin,
     Eye,
+    Vegetation,
     #[default]
     Other,
 }
@@ -595,6 +596,8 @@ pub struct Resolved {
     /// Self-illuminating colour map (from `EmissiveMap` or `DiffuseMap` masked
     /// by `RotationMap1.b` when `UsesEmissive` is set).
     pub emissive: Option<Arc<Decoded>>,
+    /// Hair strand direction lookup map (`DirectionMap` on `HairC` materials).
+    pub direction: Option<Arc<Decoded>>,
     /// Whether `roughness` carries metallic reflectivity in its blue channel.
     pub metallic: bool,
     /// Colour tint applied to `base_color` (from `animTexTint0` on `AnimatedUV`
@@ -883,6 +886,8 @@ impl Library {
             ShaderKind::Skin
         } else if material.is(&["Eye"]) {
             ShaderKind::Eye
+        } else if material.is(&["Vegetation", "Grass"]) {
+            ShaderKind::Vegetation
         } else {
             ShaderKind::Other
         };
@@ -954,6 +959,13 @@ impl Library {
             rim_width: material.float("RimWidth").unwrap_or(1.5),
             rim_strength: material.float("RimStrength").unwrap_or(0.5),
         };
+        let direction = if shader == ShaderKind::Hair {
+            material
+                .texture("DirectionMap")
+                .and_then(|name| self.raw(files, &mat::full_path(name), max_side))
+        } else {
+            None
+        };
         Some(Arc::new(Resolved {
             path: path.to_string(),
             cap: max_side,
@@ -963,6 +975,7 @@ impl Library {
             roughness,
             normal,
             emissive,
+            direction,
             metallic: uses_reflection,
             tint,
             uv_scroll,

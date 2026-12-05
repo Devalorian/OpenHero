@@ -12,6 +12,7 @@ pub mod drawn;
 pub mod eye;
 pub mod garment;
 pub mod hair;
+pub mod hologram;
 pub mod materials;
 pub mod model;
 pub mod options;
@@ -22,7 +23,9 @@ pub mod stages;
 pub mod state;
 pub mod talk;
 pub mod terrain;
+pub mod terrain_hms;
 pub mod tune;
+pub mod vegetation;
 
 pub use stages::{Stage, StagesPlugin};
 pub use state::*;

@@ -216,7 +216,10 @@ fn main() {
     .add_plugins(viewer::skin::SkinPlugin)
     .add_plugins(viewer::hair::HairPlugin)
     .add_plugins(viewer::garment::GarmentPlugin)
+    .add_plugins(viewer::hologram::HologramPlugin)
     .add_plugins(viewer::saber::SaberPlugin)
+    .add_plugins(viewer::terrain_hms::HmsTerrainPlugin)
+    .add_plugins(viewer::vegetation::VegetationPlugin)
     .add_plugins(viewer::tune::TuningPlugin)
     .add_plugins(StagesPlugin)
     .add_plugins(viewer::drawn::DrawnFramesPlugin)
@@ -2785,61 +2788,138 @@ struct PendingAreaNpcs {
 /// Builds a tiled ground material for outdoor `.hms` terrain tiles, preferring
 /// the area's first non-blank `.emt` environment blend texture when present
 /// and falling back to an earthy matte surface.
+fn load_terrain_image(
+    install: &tor_vfs::Install,
+    path: &str,
+    srgb: bool,
+    unpack_normal: bool,
+    images: &mut Assets<Image>,
+) -> Option<Handle<Image>> {
+    let bytes = install.read(path)?.ok()?;
+    let mut decoded = fmt_swtor::dds::read_capped(&bytes, 512).ok()?;
+    if unpack_normal {
+        decoded = fmt_swtor::dds::unpacked_normal(&decoded);
+    }
+    let format = if srgb {
+        bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb
+    } else {
+        bevy::render::render_resource::TextureFormat::Rgba8Unorm
+    };
+    let mut img = Image::new(
+        bevy::render::render_resource::Extent3d {
+            width: decoded.width,
+            height: decoded.height,
+            depth_or_array_layers: 1,
+        },
+        bevy::render::render_resource::TextureDimension::D2,
+        decoded.rgba,
+        format,
+        bevy::asset::RenderAssetUsages::default(),
+    );
+    img.sampler = bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
+        address_mode_u: bevy::image::ImageAddressMode::Repeat,
+        address_mode_v: bevy::image::ImageAddressMode::Repeat,
+        mag_filter: bevy::image::ImageFilterMode::Linear,
+        min_filter: bevy::image::ImageFilterMode::Linear,
+        mipmap_filter: bevy::image::ImageFilterMode::Linear,
+        ..default()
+    });
+    Some(images.add(img))
+}
+
 fn build_terrain_material(
     install: &tor_vfs::Install,
     area_id: &str,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
-) -> Handle<StandardMaterial> {
+) -> (Handle<StandardMaterial>, viewer::terrain_hms::HmsTerrainMesh) {
     let (blends, _) = swtor_world::materials::area_environment_blends(install, area_id);
-    for blend in blends {
-        if blend.name.to_ascii_lowercase().contains("blank") {
+    let usable: Vec<_> = blends
+        .into_iter()
+        .filter(|b| !b.name.to_ascii_lowercase().contains("blank") && b.diffuse_dds.is_some())
+        .collect();
+
+    let mut base_color_texture = None;
+    let mut normal_map_texture = None;
+    let mut base_idx = None;
+    for (idx, blend) in usable.iter().enumerate() {
+        if let Some(diff_path) = blend.diffuse_dds.as_deref()
+            && let Some(tex) = load_terrain_image(install, diff_path, true, false, images)
+        {
+            base_color_texture = Some(tex);
+            if let Some(norm_path) = blend.normal_dds.as_deref() {
+                normal_map_texture = load_terrain_image(install, norm_path, false, true, images);
+            }
+            base_idx = Some(idx);
+            break;
+        }
+    }
+
+    // Prefer a rock/cliff/stone layer for steep slopes, otherwise pick the next
+    // distinct blend layer.
+    let mut cliff_texture = None;
+    let mut cliff_idx = None;
+    let is_rock = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("rock") || lower.contains("cliff") || lower.contains("stone")
+    };
+    for prefer_rock in [true, false] {
+        if cliff_texture.is_some() {
+            break;
+        }
+        for (idx, blend) in usable.iter().enumerate() {
+            if Some(idx) == base_idx || (prefer_rock && !is_rock(&blend.name)) {
+                continue;
+            }
+            if let Some(diff_path) = blend.diffuse_dds.as_deref()
+                && let Some(tex) = load_terrain_image(install, diff_path, true, false, images)
+            {
+                cliff_texture = Some(tex);
+                cliff_idx = Some(idx);
+                break;
+            }
+        }
+    }
+
+    // Pick a third distinct blend layer for low-frequency macro ground variation.
+    let mut accent_texture = None;
+    for (idx, blend) in usable.iter().enumerate() {
+        if Some(idx) == base_idx || Some(idx) == cliff_idx {
             continue;
         }
-        let Some(diff_path) = blend.diffuse_dds.as_deref() else {
-            continue;
-        };
-        let Some(Ok(bytes)) = install.read(diff_path) else {
-            continue;
-        };
-        let Ok(decoded) = fmt_swtor::dds::read_capped(&bytes, 512) else {
-            continue;
-        };
-        let mut img = Image::new(
-            bevy::render::render_resource::Extent3d {
-                width: decoded.width,
-                height: decoded.height,
-                depth_or_array_layers: 1,
-            },
-            bevy::render::render_resource::TextureDimension::D2,
-            decoded.rgba,
-            bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
-            bevy::asset::RenderAssetUsages::default(),
-        );
-        img.sampler = bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
-            address_mode_u: bevy::image::ImageAddressMode::Repeat,
-            address_mode_v: bevy::image::ImageAddressMode::Repeat,
-            mag_filter: bevy::image::ImageFilterMode::Linear,
-            min_filter: bevy::image::ImageFilterMode::Linear,
-            mipmap_filter: bevy::image::ImageFilterMode::Linear,
-            ..default()
-        });
-        let base_color_texture = Some(images.add(img));
-        return materials.add(StandardMaterial {
+        if let Some(diff_path) = blend.diffuse_dds.as_deref()
+            && let Some(tex) = load_terrain_image(install, diff_path, true, false, images)
+        {
+            accent_texture = Some(tex);
+            break;
+        }
+    }
+
+    let mat = if base_color_texture.is_some() {
+        materials.add(StandardMaterial {
             base_color: Color::WHITE,
             base_color_texture,
+            normal_map_texture,
             perceptual_roughness: 0.92,
             reflectance: 0.15,
             uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(16.0)),
             ..default()
-        });
-    }
-    materials.add(StandardMaterial {
-        base_color: Color::srgb(0.38, 0.42, 0.30),
-        perceptual_roughness: 0.92,
-        reflectance: 0.15,
-        ..default()
-    })
+        })
+    } else {
+        materials.add(StandardMaterial {
+            base_color: Color::srgb(0.38, 0.42, 0.30),
+            perceptual_roughness: 0.92,
+            reflectance: 0.15,
+            ..default()
+        })
+    };
+    (
+        mat,
+        viewer::terrain_hms::HmsTerrainMesh {
+            cliff_texture,
+            accent_texture,
+        },
+    )
 }
 
 /// The material a placed prop names, read and decoded the first time the
@@ -3633,7 +3713,7 @@ fn show_area(
                 if !terrain_tiles.is_empty() {
                     let terrain_started = std::time::Instant::now();
                     walk.collision.add_terrain_tiles(&terrain_tiles);
-                    let terrain_mat =
+                    let (terrain_mat, terrain_hms) =
                         build_terrain_material(&install, &id, &mut materials, &mut images);
                     let n_tiles = terrain_tiles.len();
                     let t_workers = std::thread::available_parallelism()
@@ -3701,6 +3781,7 @@ fn show_area(
                         commands.spawn((
                             Mesh3d(fine.clone()),
                             MeshMaterial3d(terrain_mat.clone()),
+                            terrain_hms.clone(),
                             Transform::IDENTITY,
                             aabb,
                             bevy::camera::visibility::NoAutoAabb,
@@ -4869,6 +4950,11 @@ fn occlude(
         let before = library.textures_read();
         let look = std::time::Instant::now();
         if let Some(material) = library.named(install, &name, &mut materials, &mut images) {
+            if library.is_vegetation(&material) {
+                commands
+                    .entity(entity)
+                    .insert(viewer::vegetation::VegetationMesh);
+            }
             commands.entity(entity).insert(MeshMaterial3d(material));
         }
         decoding += look.elapsed();
