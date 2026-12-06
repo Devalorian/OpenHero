@@ -3854,6 +3854,10 @@ struct PendingAreaNpcs {
 struct NpcLookRead {
     look: Result<viewer_bodies::AreaLook, String>,
     libraries: Vec<(swtor_world::materials::Library, usize)>,
+    /// Its head and hands, painted on the worker too.
+    skins: Vec<viewer::materials::PreparedSkin>,
+    /// The images for its libraries' maps, mips and all.
+    images: Vec<((usize, bool), Image)>,
 }
 
 /// Builds a tiled ground material for outdoor `.hms` terrain tiles, preferring
@@ -6724,9 +6728,11 @@ fn stream_area_npcs(
         .iter_mut()
         .filter_map(|(name, task)| {
             bevy::tasks::block_on(bevy::tasks::poll_once(task)).map(|made| {
-                for (mut lib, _) in made.libraries {
-                    look_library.absorb(&mut lib);
-                }
+                look_library.absorb_with_images(
+                    made.libraries.into_iter().map(|(lib, _)| lib).collect(),
+                    made.images,
+                );
+                look_library.add_prepared(made.skins);
                 read.insert(name.clone(), made.look);
                 name.clone()
             })
@@ -6749,7 +6755,13 @@ fn stream_area_npcs(
                     let look = viewer_bodies::read_area_look(&install, &catalog, &spawner);
                     let jobs: Vec<_> = look.as_ref().map(|l| l.material_jobs()).unwrap_or_default();
                     let libraries = viewer_bodies::decode_look_materials(&install, &jobs);
-                    NpcLookRead { look, libraries }
+                    let skins = look
+                        .as_ref()
+                        .map(|l| viewer_bodies::prepare_look_skins(&install, l))
+                        .unwrap_or_default();
+                    let maps: Vec<_> = libraries.iter().flat_map(|(lib, _)| lib.maps()).collect();
+                    let images = viewer::materials::prebuild_images(&maps);
+                    NpcLookRead { look, libraries, skins, images }
                 }),
             );
         }

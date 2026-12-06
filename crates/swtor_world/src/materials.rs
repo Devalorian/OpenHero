@@ -222,20 +222,30 @@ pub fn tinted_skin(map: &Decoded, colour: [u8; 3]) -> Decoded {
     if texels > 0 && rgba.len() >= texels * 4 {
         // The map's own average is the tone the file was painted in, so the
         // ratio to the chosen colour is the tint.
-        let mut sum = [0.0f64; 3];
+        // Counted per byte value, then summed: the same mean as adding
+        // every texel, and a byte maps to one output per channel, so the
+        // tint is three 256-entry tables (a 1024 x 1024 head took ~11 ms
+        // converting each texel).
+        let mut counts = [[0u32; 256]; 3];
         for pixel in rgba.as_chunks::<4>().0.iter().take(texels) {
             for axis in 0..3 {
-                sum[axis] += to_linear(pixel[axis]) as f64;
+                counts[axis][pixel[axis] as usize] += 1;
             }
         }
-        let mut scale = [1.0f32; 3];
+        let mut table = [[0u8; 256]; 3];
         for axis in 0..3 {
-            let mean = (sum[axis] as f32 / texels as f32).max(0.0001);
-            scale[axis] = (to_linear(colour[axis]) / mean).clamp(0.05, 20.0);
+            let sum: f64 = (0..256)
+                .map(|b| f64::from(counts[axis][b]) * f64::from(to_linear(b as u8)))
+                .sum();
+            let mean = (sum as f32 / texels as f32).max(0.0001);
+            let scale = (to_linear(colour[axis]) / mean).clamp(0.05, 20.0);
+            for (b, out) in table[axis].iter_mut().enumerate() {
+                *out = to_srgb(to_linear(b as u8) * scale);
+            }
         }
         for pixel in rgba.as_chunks_mut::<4>().0.iter_mut().take(texels) {
             for axis in 0..3 {
-                pixel[axis] = to_srgb(to_linear(pixel[axis]) * scale[axis]);
+                pixel[axis] = table[axis][pixel[axis] as usize];
             }
         }
     }
@@ -366,34 +376,69 @@ pub fn scarred_normal(normal: &Decoded, scar: &Decoded) -> Decoded {
     if texels == 0 || rgba.len() < texels * 4 {
         return normal.clone();
     }
-    let unit = |byte: f32| byte / 127.5 - 1.0;
-    for y in 0..height {
-        let v = (y as f32 + 0.5) / height as f32;
-        for x in 0..width {
-            let u = (x as f32 + 0.5) / width as f32;
-            let at = ((y * width + x) * 4) as usize;
-            let s = bilinear_raw(scar, u, v);
-            let sx = unit(s[3]);
-            let sy = -unit(s[1]);
-            let sz = (1.0 - sx * sx - sy * sy).max(0.0).sqrt();
-            let bx = unit(f32::from(rgba[at]));
-            let by = unit(f32::from(rgba[at + 1]));
-            let bz = unit(f32::from(rgba[at + 2]));
-            let (nx, ny, nz) = (bx + sx, by + sy, bz * sz);
-            let length = (nx * nx + ny * ny + nz * nz).sqrt();
-            if length <= f32::EPSILON {
-                continue;
-            }
-            for (axis, value) in [nx, ny, nz].into_iter().enumerate() {
-                rgba[at + axis] = ((value / length * 0.5 + 0.5) * 255.0).round() as u8;
-            }
+    // Rows are independent: split them over the cores, as `painted_face`
+    // does (a 1024 x 1024 head took ~80 ms on one).
+    let row_bytes = width as usize * 4;
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+    let rows_each = (height as usize).div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        for (part, block) in rgba.chunks_mut(rows_each * row_bytes).enumerate() {
+            scope.spawn(move || {
+                let first = part * rows_each;
+                for (r, row) in block.chunks_mut(row_bytes).enumerate() {
+                    scar_row(row, (first + r) as u32, width, height, scar);
+                }
+            });
         }
-    }
+    });
     Decoded {
         width,
         height,
         rgba,
     }
+}
+
+/// One row of [`scarred_normal`].
+fn scar_row(row: &mut [u8], y: u32, width: u32, height: u32, scar: &Decoded) {
+    let unit = |byte: f32| byte / 127.5 - 1.0;
+    let v = (y as f32 + 0.5) / height as f32;
+    for x in 0..width {
+        let u = (x as f32 + 0.5) / width as f32;
+        let at = (x * 4) as usize;
+        let s = bilinear_raw(scar, u, v);
+        let sx = unit(s[3]);
+        let sy = -unit(s[1]);
+        let sz = (1.0 - sx * sx - sy * sy).max(0.0).sqrt();
+        let bx = unit(f32::from(row[at]));
+        let by = unit(f32::from(row[at + 1]));
+        let bz = unit(f32::from(row[at + 2]));
+        let (nx, ny, nz) = (bx + sx, by + sy, bz * sz);
+        let length = (nx * nx + ny * ny + nz * nz).sqrt();
+        if length <= f32::EPSILON {
+            continue;
+        }
+        for (axis, value) in [nx, ny, nz].into_iter().enumerate() {
+            row[at + axis] = ((value / length * 0.5 + 0.5) * 255.0).round() as u8;
+        }
+    }
+}
+
+fn maps_of<'a>(made: impl Iterator<Item = &'a Option<Arc<Resolved>>>) -> Vec<(Arc<Decoded>, bool)> {
+    let mut out = vec![];
+    for resolved in made.flatten() {
+        for (map, linear) in [
+            (&resolved.diffuse, false),
+            (&resolved.roughness, true),
+            (&resolved.normal, true),
+            (&resolved.emissive, false),
+            (&resolved.direction, true),
+        ] {
+            if let Some(map) = map {
+                out.push((map.clone(), linear));
+            }
+        }
+    }
+    out
 }
 
 /// A map's four channels at `u`/`v` (0 to 1) as raw byte values, blended
@@ -1360,6 +1405,25 @@ impl Library {
     /// keys it used, so work a run did on worker threads is not read or
     /// decoded again on the main one. The counts and the problems come with
     /// it, so [`report`](Self::report) still says what the whole run did.
+    /// Every map of every material this library resolved, each with whether
+    /// it holds numbers rather than colour (normal, roughness and direction
+    /// maps): what a worker can turn into images ahead of time.
+    pub fn maps(&self) -> Vec<(Arc<Decoded>, bool)> {
+        maps_of(self.materials.values())
+    }
+
+    /// The maps of the materials `other` resolved that this library does not
+    /// hold yet: the ones [`Library::absorb`] keeps from `other`.
+    pub fn new_maps(&self, other: &Library) -> Vec<(Arc<Decoded>, bool)> {
+        maps_of(
+            other
+                .materials
+                .iter()
+                .filter(|(key, _)| !self.materials.contains_key(*key))
+                .map(|(_, made)| made),
+        )
+    }
+
     pub fn absorb(&mut self, other: &mut Library) {
         for (key, made) in other.materials.drain() {
             self.materials.entry(key).or_insert(made);
