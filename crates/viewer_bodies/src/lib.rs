@@ -56,6 +56,7 @@ impl Plugin for BodiesPlugin {
                     animate_skinned_bodies,
                     saber_blades,
                     stow_weapons,
+                    holster_weapons,
                     fly_bolts,
                     fx::spawn_fx,
                 )
@@ -2133,7 +2134,9 @@ pub fn body_type_set(
         // A clip made for longer bones keeps its turns and takes this
         // skeleton's bone lengths (`swtor_world::retarget`).
         let bones = viewer::model::match_bones(&skeleton, &clip);
-        swtor_world::retarget::fit_to(&mut clip, &skeleton, &bones);
+        if !library.as_deref().is_some_and(|l| l.contains("/placeable/")) {
+            swtor_world::retarget::fit_to(&mut clip, &skeleton, &bones);
+        }
         Ok(clip)
     };
     let idle_path = swtor_world::clips::IDLE_NAMES
@@ -4700,7 +4703,12 @@ pub fn load_gesture_clip(
             clip.name_bones(&refs);
         }
         let bone_map = viewer::model::match_bones(skeleton, &clip);
-        swtor_world::retarget::fit_to(&mut clip, skeleton, &bone_map);
+        // A placeable's clips are made for its own skeleton, and its root's
+        // offset is the whole flight (the dropship starts 1.8 km out), which
+        // fitting to bone lengths shrank to a few hundred metres.
+        if !library.as_deref().is_some_and(|l| l.contains("/placeable/")) {
+            swtor_world::retarget::fit_to(&mut clip, skeleton, &bone_map);
+        }
         if bone_map.iter().any(Option::is_some) {
             loaded = Some((std::sync::Arc::new(clip), bone_map));
             break;
@@ -5196,6 +5204,45 @@ pub fn stow_weapons(
         }
         body.stowed = want_stowed;
         body.stow_wait = driven::STOW_DELAY;
+    }
+}
+
+/// Holsters weapons the way the game does outside a fight: an NPC that does
+/// not fight keeps its weapon on its hip or back, and in a conversation every
+/// actor does unless the scene's `Equip Weapon` draws it
+/// ([`SkinnedBody::weapon_drawn`], which a scene starts false). A saber
+/// lights only in hand. Derrin Weller greeted the Knight with a lit saber.
+pub fn holster_weapons(
+    mut commands: Commands,
+    time: Res<Time>,
+    game: Res<Game>,
+    mut bodies: Query<(&mut SkinnedBody, Has<driven::Driven>, &Visibility)>,
+    mut blades: Query<(&mut driven::SaberBlade, &mut Transform, &mut Visibility), Without<SkinnedBody>>,
+) {
+    let talking = game.talk.is_some();
+    let dt = time.delta_secs();
+    for (mut body, fights, shown) in &mut bodies {
+        if fights && !talking {
+            continue;
+        }
+        let in_hand = talking && body.weapon_drawn;
+        let want_stowed = !in_hand;
+        if !body.weapon_homes.is_empty() && want_stowed != body.stowed {
+            for (piece, hand, socket) in body.weapon_homes.clone() {
+                commands.entity(if want_stowed { socket } else { hand }).add_child(piece);
+            }
+            body.stowed = want_stowed;
+        }
+        // A hidden actor keeps its blade hidden with it.
+        if matches!(shown, Visibility::Hidden) {
+            continue;
+        }
+        for piece in &body.melee_pieces {
+            if let Ok((mut blade, mut transform, mut visibility)) = blades.get_mut(*piece) {
+                let lit = blade.step(in_hand, dt, &mut transform);
+                *visibility = if lit { Visibility::Inherited } else { Visibility::Hidden };
+            }
+        }
     }
 }
 

@@ -62,9 +62,9 @@ fn main() {
                 clip.name_bones(&refs);
             }
             println!("  length {:.2} s, {} bones, names {:?}", clip.length, clip.bones.len(), clip.bones.iter().take(6).map(|b| b.name.clone()).collect::<Vec<_>>());
-            for t in [0.0, clip.length] {
+            for t in [0.0, 2.0, 4.0, 7.0, 9.0, clip.length] {
                 let pose = clip.pose_at(t);
-                for (i, b) in clip.bones.iter().enumerate().take(5) {
+                for (i, b) in clip.bones.iter().enumerate().filter(|(_, b)| b.name.as_deref() == Some("Root")) {
                     println!("    t {t:.2} {:?}: rot {:?} pos {:?}", b.name, pose[i].0, pose[i].1);
                 }
             }

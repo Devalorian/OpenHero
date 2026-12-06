@@ -687,6 +687,10 @@ pub fn film(
         }
         cutscene.active = true;
         cutscene.conversation = talk_name.clone();
+        // Weapons are holstered in a conversation until the scene draws one.
+        for (_, mut body, _, _, _) in actors.iter_mut() {
+            body.weapon_drawn = false;
+        }
 
         // Match player gender to the active dressed player body when
         // `OPENHERO_FEMALE` is not explicitly set.
@@ -850,7 +854,10 @@ pub fn film(
                             d(a).total_cmp(&d(b))
                         });
                     if let Some(p) = near {
-                        let f = p.rotation.rotate(fmt_swtor::math::V3::Z);
+                        // A spawner faces its own -Z, as an NPC's does: the
+                        // dropship's flight then starts over the temple in
+                        // front of the opening shot, not behind it.
+                        let f = p.rotation.rotate(fmt_swtor::math::V3::new(0.0, 0.0, -1.0));
                         let len = (f.x * f.x + f.z * f.z).sqrt().max(1e-5);
                         let anchor = swtor_world::cutscene::ActorPose {
                             position: p.position,
@@ -1384,8 +1391,11 @@ pub fn film(
                     };
                     // A record can name a melee item and a ranged item. The
                     // action chooses which one is in hand.
+                    // Put away, a weapon stays on its hip or back
+                    // (`holster_weapons` moves it there).
                     let (show_melee, show_ranged) = if !drawn {
-                        (false, false)
+                        let melee = !body.melee_pieces.is_empty();
+                        (melee, !melee)
                     } else {
                         match weapon_kind(&name) {
                             WeaponKind::Melee => (true, false),
@@ -1478,7 +1488,7 @@ pub fn film(
             }
             swtor_world::cutscene::CutsceneEvent::HideActor { target, hidden } => {
                 if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors)
-                    && let Ok((_, _, _, transform, mut vis)) = actors.get_mut(entity)
+                    && let Ok((_, body, _, transform, mut vis)) = actors.get_mut(entity)
                 {
                     cutscene
                         .saved_npcs
@@ -1489,6 +1499,24 @@ pub fn film(
                     } else {
                         Visibility::Inherited
                     };
+                    // Weapons hang on the hands from outside the body, so
+                    // they go with it: the two Masters' sabers stayed lit on
+                    // the deck after the scene hid the Masters.
+                    let melee = !body.melee_pieces.is_empty();
+                    for piece in &body.melee_pieces {
+                        commands.entity(*piece).insert(if hidden {
+                            Visibility::Hidden
+                        } else {
+                            Visibility::Inherited
+                        });
+                    }
+                    for piece in &body.ranged_pieces {
+                        commands.entity(*piece).insert(if hidden || melee {
+                            Visibility::Hidden
+                        } else {
+                            Visibility::Inherited
+                        });
+                    }
                 }
             }
             swtor_world::cutscene::CutsceneEvent::Fade { to_black, seconds } => {
