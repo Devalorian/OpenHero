@@ -16,9 +16,15 @@ mod menubar_ui;
 #[path = "portraits.rs"]
 mod portraits;
 
+use std::sync::{Arc, Mutex};
+
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
+use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::renderer::{RenderAdapter, RenderDevice, RenderInstance, RenderQueue};
+use bevy::render::texture::GpuImage;
+use bevy::render::{Render, RenderApp, RenderSystems};
 use bevy::window::PrimaryWindow;
 use flash_hud::{HudThread, Value};
 use viewer_hud::TalkScene as _;
@@ -190,6 +196,10 @@ pub(crate) struct Overlay {
     pub(crate) prefs_open: bool,
     /// Last `PrefsDockState::open` observed from `HudThread`.
     dock_open: bool,
+    /// Dock state and HUD dimensions locked to the exact frame being presented
+    /// on screen, so docked Bevy panels never lag or drift behind Flash windows.
+    frame_dock: flash_hud::PrefsDockState,
+    frame_size: (u32, u32),
     /// Last OpenHero options snapshot pushed to `HudThread`.
     last_options: Option<flash_hud::OpenHeroOptions>,
     /// Last conversation state pushed to `HudThread`.
@@ -527,17 +537,46 @@ struct GameUiFont(Option<Handle<Font>>);
 #[derive(Resource, Default)]
 struct FontLibrarySwf(Option<Vec<u8>>);
 
+/// Shared `wgpu` handles borrowed from Bevy's `RenderApp` during `Plugin::finish`
+/// so Ruffle renders directly on Bevy's GPU device without CPU readback.
+#[derive(Resource, Default)]
+struct SharedRenderGpu(Option<flash_hud::SharedGpu>);
+
+#[derive(Default)]
+struct SharedHudGpuState {
+    active: bool,
+    image_id: Option<AssetId<Image>>,
+    /// The exact `GpuFrame` promoted by `show()` during this frame's `Update`,
+    /// waiting for `swap_hud_gpu_texture` to copy it in `RenderSystems::Prepare`.
+    pending_frame: Option<flash_hud::GpuFrame>,
+}
+
+/// Shared bridge between `HudThread`, Bevy's main world (`start`/`show`), and
+/// Bevy's `RenderApp` (`swap_hud_gpu_texture`).
+#[derive(Resource, Clone, Default)]
+struct SharedHudGpuBridge(Arc<Mutex<SharedHudGpuState>>);
+
+fn flash_hud_disabled() -> bool {
+    std::env::var("OPENHERO_FLASH_HUD")
+        .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+}
+
+fn force_cpu_readback() -> bool {
+    std::env::var("OPENHERO_FLASH_CPU_READBACK")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 pub struct FlashHudPlugin;
 
 impl Plugin for FlashHudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<GameUiFont>()
             .init_resource::<FontLibrarySwf>()
+            .init_resource::<SharedRenderGpu>()
+            .init_resource::<SharedHudGpuBridge>()
             .add_systems(Startup, load_game_ui_font)
             .add_systems(PostUpdate, apply_game_ui_font);
-        if std::env::var("OPENHERO_FLASH_HUD")
-            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
-        {
+        if flash_hud_disabled() {
             return;
         }
         app.init_resource::<Feed>()
@@ -570,6 +609,94 @@ impl Plugin for FlashHudPlugin {
                     .in_set(FlashSet),
             );
     }
+
+    fn finish(&self, app: &mut App) {
+        if flash_hud_disabled() || force_cpu_readback() {
+            return;
+        }
+        let bridge = app.world().resource::<SharedHudGpuBridge>().clone();
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        let shared_gpu = {
+            let rw = render_app.world();
+            let (Some(instance), Some(adapter), Some(device), Some(queue)) = (
+                rw.get_resource::<RenderInstance>(),
+                rw.get_resource::<RenderAdapter>(),
+                rw.get_resource::<RenderDevice>(),
+                rw.get_resource::<RenderQueue>(),
+            ) else {
+                return;
+            };
+            flash_hud::SharedGpu {
+                instance: (**instance.0).clone(),
+                adapter: (**adapter.0).clone(),
+                device: device.wgpu_device().clone(),
+                queue: (**queue.0).clone(),
+            }
+        };
+        render_app
+            .insert_resource(bridge)
+            .add_systems(Render, swap_hud_gpu_texture.in_set(RenderSystems::Prepare));
+        app.world_mut().resource_mut::<SharedRenderGpu>().0 = Some(shared_gpu);
+    }
+}
+
+/// Copies the exact GPU-resident frame promoted by `show()` during this
+/// frame's `Update` into Bevy's HUD `GpuImage` texture on the GPU, keeping
+/// Bevy UI's cached bind groups valid and locking docked Bevy panels to the
+/// same VSync frame as the Flash window.
+fn swap_hud_gpu_texture(
+    bridge: Res<SharedHudGpuBridge>,
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    gpu_images: Res<RenderAssets<GpuImage>>,
+) {
+    let image_id = {
+        let Ok(guard) = bridge.0.lock() else {
+            return;
+        };
+        let Some(id) = guard.image_id else {
+            return;
+        };
+        id
+    };
+    let Some(gpu_image) = gpu_images.get(image_id) else {
+        return;
+    };
+    let frame = {
+        let Ok(mut guard) = bridge.0.lock() else {
+            return;
+        };
+        let Some(peek) = guard.pending_frame.as_ref() else {
+            return;
+        };
+        let sz = gpu_image.texture_descriptor.size;
+        if sz.width != peek.width || sz.height != peek.height {
+            // Wait for `PrepareAssets` to recreate `GpuImage` at the resized
+            // dimensions before copying.
+            return;
+        }
+        guard.pending_frame.take()
+    };
+    let Some(frame) = frame else {
+        return;
+    };
+    let mut encoder = render_device.create_command_encoder(
+        &bevy::render::render_resource::CommandEncoderDescriptor {
+            label: Some("flash_hud_gpu_copy"),
+        },
+    );
+    encoder.copy_texture_to_texture(
+        frame.texture.as_image_copy(),
+        gpu_image.texture.as_image_copy(),
+        Extent3d {
+            width: frame.width,
+            height: frame.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    render_queue.submit(Some(encoder.finish()));
 }
 
 /// Load `SWTOREuro` from `/resources/gfx/fonts/swtor_fonts.gfx` into Bevy's
@@ -629,10 +756,14 @@ fn start(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut game: ResMut<crate::Game>,
     mut font_swf: ResMut<FontLibrarySwf>,
+    mut shared_gpu: ResMut<SharedRenderGpu>,
+    gpu_bridge: Res<SharedHudGpuBridge>,
 ) {
     game.flash_hud = true;
     let size = window_size(&windows);
-    let thread = HudThread::start_with_fonts(
+    let shared = shared_gpu.0.take();
+    let using_shared_gpu = shared.is_some();
+    let thread = HudThread::start_with_shared_gpu(
         || {
             let root = tor_vfs::Install::find().ok_or("no SWTOR install found")?;
             tor_vfs::Install::open(&root).map_err(|e| e.to_string())
@@ -640,6 +771,7 @@ fn start(
         size.0,
         size.1,
         font_swf.0.take(),
+        shared,
     );
     let saved_scale = game.menu.hud_scale_value();
     if (saved_scale - 1.0).abs() > 0.001 {
@@ -665,7 +797,13 @@ fn start(
             },
         );
     }
-    let image = images.add(blank(1, 1));
+    let image = images.add(blank(size.0, size.1));
+    if using_shared_gpu
+        && let Ok(mut guard) = gpu_bridge.0.lock()
+    {
+        guard.active = true;
+        guard.image_id = Some(image.id());
+    }
     commands.spawn((
         Node {
             position_type: PositionType::Absolute,
@@ -698,6 +836,8 @@ fn start(
         held: false,
         prefs_open: false,
         dock_open: false,
+        frame_dock: flash_hud::PrefsDockState::default(),
+        frame_size: size,
         last_options: None,
         last_dialog: flash_hud::dialog::DialogState::default(),
         last_hotkeys: std::array::from_fn(|_| String::new()),
@@ -753,6 +893,7 @@ fn pointer(
     profiles: Option<Res<SavedProfiles>>,
     picker: Option<Res<viewer::chooser::Picker>>,
     enemy_list: Option<Res<crate::spawner::EnemyList>>,
+    gpu_bridge: Res<SharedHudGpuBridge>,
 ) {
     let opts = build_options(&game);
     if overlay.last_options.as_ref() != Some(&opts) {
@@ -1461,17 +1602,22 @@ fn pointer(
         o.thread.mouse(flash_hud::Mouse::Move { x, y });
         o.cursor = Some((x, y));
     }
-    let solid = images.get(&o.image).is_some_and(|image| {
-        let (w, h) = (image.width() as usize, image.height() as usize);
-        let (px, py) = (x as usize, y as usize);
-        px < w
-            && py < h
-            && image
-                .data
-                .as_ref()
-                .and_then(|d| d.get((py * w + px) * 4 + 3))
-                .is_some_and(|&a| a >= SOLID_ALPHA)
-    });
+    let using_shared_gpu = gpu_bridge.0.lock().is_ok_and(|g| g.active);
+    let solid = if using_shared_gpu {
+        o.thread.cursor_over()
+    } else {
+        images.get(&o.image).is_some_and(|image| {
+            let (w, h) = (image.width() as usize, image.height() as usize);
+            let (px, py) = (x as usize, y as usize);
+            px < w
+                && py < h
+                && image
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get((py * w + px) * 4 + 3))
+                    .is_some_and(|&a| a >= SOLID_ALPHA)
+        })
+    };
     let over = solid || o.held;
     for (button, right) in [(MouseButton::Left, false), (MouseButton::Right, true)] {
         if over && mouse.just_pressed(button) {
@@ -2767,7 +2913,7 @@ fn send_effects(thread: &HudThread, id: f64, effects: &[EffectSlot], clock: Cloc
 fn show(
     mut overlay: ResMut<Overlay>,
     mut images: ResMut<Assets<Image>>,
-    mut node: Query<&mut Visibility, With<OverlayNode>>,
+    gpu_bridge: Res<SharedHudGpuBridge>,
 ) {
     let status = overlay.thread.status();
     if let Some(error) = status.failed.as_ref()
@@ -2783,6 +2929,29 @@ fn show(
             status.tick_ms, status.render_ms
         );
         overlay.logged = Some(std::time::Instant::now());
+    }
+    let using_shared_gpu = gpu_bridge.0.lock().is_ok_and(|g| g.active);
+    if using_shared_gpu {
+        if let Some(frame) = overlay.thread.take_gpu_frame() {
+            let (w, h) = (frame.width, frame.height);
+            overlay.frame_dock = frame.dock.clone();
+            overlay.frame_size = (w, h);
+            let handle = overlay.image.clone();
+            let fits = images
+                .get(&handle)
+                .is_some_and(|i| i.width() == w && i.height() == h);
+            if !fits {
+                let _ = images.insert(&handle, blank(w, h));
+            }
+            if let Ok(mut guard) = gpu_bridge.0.lock() {
+                guard.pending_frame = Some(frame);
+            }
+            if !overlay.shown {
+                overlay.shown = true;
+                info!("SWTOR HUD is drawing ({w} by {h}, shared GPU)");
+            }
+        }
+        return;
     }
     let Some(frame) = overlay.thread.take_frame() else {
         return;
@@ -2805,9 +2974,6 @@ fn show(
     if !overlay.shown {
         overlay.shown = true;
         info!("SWTOR HUD is drawing ({} by {})", frame.width, frame.height);
-        for mut v in &mut node {
-            *v = Visibility::Visible;
-        }
     }
 }
 
@@ -2845,12 +3011,22 @@ fn menubar_dock(
     cols: Query<(&Interaction, &menubar_ui::CategoryColumn)>,
     ui_scale: Res<UiScale>,
     font: Option<Res<GameUiFont>>,
+    gpu_bridge: Res<SharedHudGpuBridge>,
 ) {
     if overlay.shown && !state.applied_once {
         state.applied_once = true;
         overlay.thread.set_menubar(state.config.clone());
     }
-    let dock = overlay.thread.prefs_dock();
+    let dock = if gpu_bridge.0.lock().is_ok_and(|g| g.active) {
+        overlay.frame_dock.clone()
+    } else {
+        overlay.thread.prefs_dock()
+    };
+    let hud_size = if gpu_bridge.0.lock().is_ok_and(|g| g.active) {
+        overlay.frame_size
+    } else {
+        overlay.size
+    };
     let active = overlay.shown && dock.open && dock.menubar_page_active;
     menubar_ui::update_dock(
         commands,
@@ -2868,7 +3044,7 @@ fn menubar_dock(
         font,
         dock.rect,
         active,
-        overlay.size,
+        hud_size,
     );
     if state.dirty {
         state.dirty = false;
@@ -2894,8 +3070,19 @@ fn issue_dock(
     pressed_q: Query<&Interaction, (With<menubar_ui::IssueReportBtn>, Changed<Interaction>)>,
     ui_scale: Res<UiScale>,
     font: Option<Res<GameUiFont>>,
+    gpu_bridge: Res<SharedHudGpuBridge>,
 ) {
-    let dock = overlay.thread.prefs_dock();
+    let using_shared_gpu = gpu_bridge.0.lock().is_ok_and(|g| g.active);
+    let dock = if using_shared_gpu {
+        overlay.frame_dock.clone()
+    } else {
+        overlay.thread.prefs_dock()
+    };
+    let hud_size = if using_shared_gpu {
+        overlay.frame_size
+    } else {
+        overlay.size
+    };
     let active = overlay.shown && dock.open && dock.testing_page_active;
     menubar_ui::update_issue_dock(
         windows,
@@ -2906,21 +3093,28 @@ fn issue_dock(
         font,
         dock.rect,
         active,
-        overlay.size,
+        hud_size,
     );
 }
 
-/// While the character creator is open, the SWTOR HUD is hidden, so the
-/// panel and the character are all that is on screen.
+/// While the character creator, area picker, or loading screen is open, the
+/// SWTOR HUD stays hidden so it never draws over menus or loading art.
 fn step_aside(
     overlay: Res<Overlay>,
     creating: Option<Res<crate::creator::CreatorScreen>>,
+    picker: Option<Res<viewer::chooser::Picker>>,
+    picking: Option<Res<crate::Picking>>,
+    loading: Query<(), With<crate::LoadingScreen>>,
     mut node: Query<&mut Visibility, With<OverlayNode>>,
 ) {
     if !overlay.shown {
         return;
     }
-    let want = if creating.is_some() {
+    let want = if creating.is_some()
+        || picker.is_some()
+        || picking.is_some()
+        || !loading.is_empty()
+    {
         Visibility::Hidden
     } else {
         Visibility::Visible

@@ -1200,7 +1200,6 @@ pub async fn request_adapter_and_device(
         power_preference,
         compatible_surface: surface,
         force_fallback_adapter: false,
-        apply_limit_buckets: false,
     }).await
         .map_err(|_e| {
             let names = get_backend_names(backend);

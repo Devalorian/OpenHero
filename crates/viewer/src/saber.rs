@@ -1,20 +1,127 @@
-//! Custom Bevy PBR material extension for lightsaber blades.
+//! Custom Bevy PBR material extension and tapered mesh for lightsaber blades.
 //!
-//! Replaces stacked unlit aura cylinders with a single additive shader that
-//! evaluates the three eased colour ramps (white core, crystal plasma, and
-//! outer halo) from the community HeroEngine Plasma shader graph over the
-//! blade's silhouette profile `|N · V|`.
+//! Matches the `Plasma` node group from the reference Blender shader
+//! (`Lightsaber Blades - Plasma Bolts.blend`): evaluates the three eased
+//! colour ramps (white core, crystal plasma peaking at `0.1955`, and outer
+//! halo fading out at `0.3045`) over a radial glow profile on a single
+//! additive, gently tapered blade mesh.
 
 use std::collections::HashMap;
+use std::f32::consts::TAU;
 
-use bevy::asset::embedded_asset;
+use bevy::asset::{RenderAssetUsages, embedded_asset};
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
 
 /// Default HDR emission multiplier for the lightsaber blade shader.
-pub const DEFAULT_EMISSION_STRENGTH: f32 = 3.0;
+pub const DEFAULT_EMISSION_STRENGTH: f32 = 4.5;
+
+/// Outer halo envelope radius at the emitter base, in metres. The solid white
+/// core occupies the inner ~24% of this radius (~1.0 cm), with the saturated
+/// plasma sheath and soft outer corona filling the rest of the silhouette.
+pub const BLADE_BASE_RADIUS: f32 = 0.042;
+
+/// Total blade length in metres (`y` from `-0.5` at the emitter to `+0.5` at
+/// the tip), matching `SaberBlade::step`.
+pub const BLADE_LENGTH: f32 = 1.0;
+
+/// Evaluates the lightsaber blade's outer envelope radius at normalized
+/// length `t` in `[0.0, 1.0]` (`0.0` at the emitter, `1.0` at the tip).
+///
+/// Forms a straight cylinder with smooth hemispherical caps at both ends.
+pub fn blade_radius_at(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    const CAP: f32 = BLADE_BASE_RADIUS / BLADE_LENGTH;
+
+    let scale = if t < CAP {
+        let u = t / CAP;
+        (1.0 - (1.0 - u) * (1.0 - u)).max(0.0).sqrt()
+    } else if t > 1.0 - CAP {
+        let u = (t - (1.0 - CAP)) / CAP;
+        (1.0 - u * u).max(0.0).sqrt()
+    } else {
+        1.0
+    };
+    BLADE_BASE_RADIUS * scale
+}
+
+/// Builds a 1-metre straight rounded-capsule lightsaber blade mesh centered on
+/// the origin (`y` from `-0.5` at the emitter to `+0.5` at the tip) with smooth
+/// analytical normals and the local `+Y` blade axis stored in
+/// `ATTRIBUTE_TANGENT` so the fragment shader stays bright at steep viewing
+/// angles.
+pub fn blade_mesh() -> Mesh {
+    const SEGMENTS: usize = 24;
+    // Dense rings at both rounded caps and even spacing along the straight shaft.
+    const RINGS_T: &[f32] = &[
+        0.000, 0.005, 0.012, 0.022, 0.032, 0.042, 0.200, 0.400, 0.600, 0.800, 0.958, 0.968, 0.978,
+        0.988, 0.995, 1.000,
+    ];
+
+    let ring_count = RINGS_T.len();
+    let stride = SEGMENTS + 1;
+    let mut positions = Vec::with_capacity(ring_count * stride);
+    let mut normals = Vec::with_capacity(ring_count * stride);
+    let mut tangents = Vec::with_capacity(ring_count * stride);
+    let mut uvs = Vec::with_capacity(ring_count * stride);
+    let mut indices = Vec::with_capacity((ring_count - 1) * SEGMENTS * 6);
+
+    let eps = 0.0005;
+    for (ring_idx, &t) in RINGS_T.iter().enumerate() {
+        let y = (t - 0.5) * BLADE_LENGTH;
+        let r = blade_radius_at(t);
+
+        let (nr_base, ny_base) = if ring_idx == 0 {
+            (0.0, -1.0)
+        } else if ring_idx + 1 == ring_count {
+            (0.0, 1.0)
+        } else {
+            let t0 = (t - eps).max(0.0);
+            let t1 = (t + eps).min(1.0);
+            let dr_dy = (blade_radius_at(t1) - blade_radius_at(t0)) / ((t1 - t0) * BLADE_LENGTH);
+            let len = (1.0 + dr_dy * dr_dy).sqrt();
+            (1.0 / len, -dr_dy / len)
+        };
+
+        for seg in 0..=SEGMENTS {
+            let u = seg as f32 / SEGMENTS as f32;
+            let phi = u * TAU;
+            let (sin_p, cos_p) = phi.sin_cos();
+            positions.push([r * cos_p, y, r * sin_p]);
+            normals.push([nr_base * cos_p, ny_base, nr_base * sin_p]);
+            // Store the blade's local +Y axis so Bevy transforms it into
+            // `world_tangent.xyz` for angle-independent radial evaluation.
+            tangents.push([0.0, 1.0, 0.0, 1.0]);
+            uvs.push([u, t]);
+        }
+    }
+
+    for ring in 0..(ring_count - 1) {
+        let row0 = (ring * stride) as u32;
+        let row1 = ((ring + 1) * stride) as u32;
+        for seg in 0..SEGMENTS as u32 {
+            let a = row0 + seg;
+            let b = row0 + seg + 1;
+            let c = row1 + seg;
+            let d = row1 + seg + 1;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tangents);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
 
 /// A `StandardMaterial` extended with the three-ramp lightsaber blade shader.
 pub type SaberMaterial = ExtendedMaterial<StandardMaterial, SaberMaterialExt>;
@@ -164,5 +271,43 @@ mod tests {
         assert!(ext.plasma.x > 0.0 && ext.plasma.x < 0.25);
         assert!(ext.plasma.y > ext.plasma.x && ext.plasma.y < 0.45);
         assert!((ext.plasma.z - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn blade_mesh_is_untapered_with_rounded_caps_and_axis_tangents() {
+        assert!((blade_radius_at(0.0)).abs() < 1e-6);
+        assert!((blade_radius_at(1.0)).abs() < 1e-6);
+        assert!((blade_radius_at(0.10) - BLADE_BASE_RADIUS).abs() < 1e-6);
+        assert!((blade_radius_at(0.50) - BLADE_BASE_RADIUS).abs() < 1e-6);
+        assert!((blade_radius_at(0.90) - BLADE_BASE_RADIUS).abs() < 1e-6);
+        assert!(blade_radius_at(0.98) > BLADE_BASE_RADIUS * 0.5);
+
+        let mesh = blade_mesh();
+        let positions = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .expect("blade mesh has positions");
+        let normals = mesh
+            .attribute(Mesh::ATTRIBUTE_NORMAL)
+            .and_then(|a| a.as_float3())
+            .expect("blade mesh has normals");
+        assert!(
+            mesh.attribute(Mesh::ATTRIBUTE_TANGENT).is_some(),
+            "blade mesh stores axis tangents for angle-independent glow"
+        );
+        assert_eq!(positions.len(), normals.len());
+
+        let min_y = positions.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+        let max_y = positions
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_y + 0.5).abs() < 1e-5);
+        assert!((max_y - 0.5).abs() < 1e-5);
+
+        for n in normals {
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!((len - 1.0).abs() < 1e-4, "non-unit normal length {len}");
+        }
     }
 }

@@ -86,6 +86,9 @@ crate::tunables! {
         /// A multiplier on an outdoor room's environment light, which is
         /// what lights the shade.
         outdoor_environment: f32 = 1.7,
+        /// Post-tonemapping colour saturation across the 3D scene (`1.0` keeps
+        /// full PBR saturation, `0.0` is greyscale).
+        saturation: f32 = 0.78,
     }
 }
 

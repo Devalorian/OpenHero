@@ -6,11 +6,12 @@
 //! events and window sizes, and takes the newest finished frame whenever it
 //! draws. A frame the host never took is simply replaced by the next one.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::{FlashHud, Stage, Value};
+use crate::{FlashHud, GpuFrame, SharedGpu, Stage, Value};
 
 /// One drawn HUD frame: straight RGBA rows.
 pub struct Frame {
@@ -51,8 +52,10 @@ enum Command {
 pub struct HudThread {
     commands: Sender<Command>,
     latest: Arc<Mutex<Option<Frame>>>,
+    latest_gpu: Arc<Mutex<Option<GpuFrame>>>,
     recycle: Arc<Mutex<Option<Vec<u8>>>>,
     status: Arc<Mutex<Status>>,
+    cursor_over: Arc<AtomicBool>,
     prefs_dock: Arc<Mutex<crate::PrefsDockState>>,
     /// Commands the HUD sent for the host, oldest first.
     outbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
@@ -92,26 +95,56 @@ impl HudThread {
         height: u32,
         font_swf: Option<Vec<u8>>,
     ) -> Self {
+        Self::start_with_shared_gpu(open, width, height, font_swf, None)
+    }
+
+    /// Start the HUD, optionally sharing the host's `wgpu` device so rendered
+    /// frames stay on the GPU with zero CPU readback.
+    pub fn start_with_shared_gpu(
+        open: impl FnOnce() -> Result<tor_vfs::Install, String> + Send + 'static,
+        width: u32,
+        height: u32,
+        font_swf: Option<Vec<u8>>,
+        shared_gpu: Option<SharedGpu>,
+    ) -> Self {
         let (commands, receiver) = channel();
         let latest = Arc::new(Mutex::new(None));
+        let latest_gpu = Arc::new(Mutex::new(None));
         let recycle = Arc::new(Mutex::new(None));
         let status = Arc::new(Mutex::new(Status::default()));
+        let cursor_over = Arc::new(AtomicBool::new(false));
         let prefs_dock = Arc::new(Mutex::new(crate::PrefsDockState::default()));
         let outbox = Arc::new(Mutex::new(Vec::new()));
-        let (slot, pool, report, dock_slot, mail) = (
+        let (slot, gpu_slot, pool, report, over_flag, dock_slot, mail) = (
             latest.clone(),
+            latest_gpu.clone(),
             recycle.clone(),
             status.clone(),
+            cursor_over.clone(),
             prefs_dock.clone(),
             outbox.clone(),
         );
         let handle = std::thread::Builder::new()
             .name("flash hud".into())
             .spawn(move || {
-                let hud = open()
-                    .and_then(|install| FlashHud::new_with_fonts(install, width, height, font_swf));
+                let hud = open().and_then(|install| match shared_gpu {
+                    Some(gpu) => {
+                        FlashHud::new_with_shared_gpu(install, width, height, font_swf, gpu)
+                    }
+                    None => FlashHud::new_with_fonts(install, width, height, font_swf),
+                });
                 match hud {
-                    Ok(hud) => run(hud, receiver, slot, pool, report, dock_slot, mail),
+                    Ok(hud) => run(
+                        hud,
+                        receiver,
+                        slot,
+                        gpu_slot,
+                        pool,
+                        report,
+                        over_flag,
+                        dock_slot,
+                        mail,
+                    ),
                     Err(error) => {
                         eprintln!("flash hud: {error}");
                         if let Ok(mut s) = report.lock() {
@@ -124,12 +157,24 @@ impl HudThread {
         Self {
             commands,
             latest,
+            latest_gpu,
             recycle,
             status,
+            cursor_over,
             prefs_dock,
             outbox,
             handle,
         }
+    }
+
+    /// Whether the last mouse position hit a visible Flash HUD element.
+    pub fn cursor_over(&self) -> bool {
+        self.cursor_over.load(Ordering::Relaxed)
+    }
+
+    /// Take the newest GPU-resident frame drawn by Ruffle, if any.
+    pub fn take_gpu_frame(&self) -> Option<GpuFrame> {
+        self.latest_gpu.lock().ok()?.take()
     }
 
     /// Send one game event, such as `setCharacterHealth`.
@@ -295,12 +340,15 @@ impl Drop for HudThread {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     mut hud: FlashHud,
     commands: Receiver<Command>,
     latest: Arc<Mutex<Option<Frame>>>,
+    latest_gpu: Arc<Mutex<Option<GpuFrame>>>,
     recycle: Arc<Mutex<Option<Vec<u8>>>>,
     status: Arc<Mutex<Status>>,
+    cursor_over: Arc<AtomicBool>,
     prefs_dock: Arc<Mutex<crate::PrefsDockState>>,
     outbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
 ) {
@@ -376,10 +424,17 @@ fn run(
                     discrete_event = true;
                 }
                 Ok(Command::Mouse(input)) => {
+                    let is_leave = matches!(input, crate::Mouse::Leave);
                     if !matches!(input, crate::Mouse::Move { .. }) {
                         discrete_event = true;
                     }
                     hud.mouse(input);
+                    let over = if is_leave {
+                        false
+                    } else {
+                        hud.mouse_hits_stage()
+                    };
+                    cursor_over.store(over, Ordering::Relaxed);
                 }
                 Ok(Command::Profile(xml)) => {
                     hud.apply_profile("default");
@@ -476,30 +531,53 @@ fn run(
         };
         if hud.stage() == Stage::Ready && render_due {
             let started = Instant::now();
-            let mut rgba = recycle
-                .lock()
-                .ok()
-                .and_then(|mut p| p.take())
-                .unwrap_or_default();
-            if let Some((width, height)) = hud.render_into(&mut rgba, false) {
-                number += 1;
-                if let Ok(mut slot) = latest.lock()
-                    && let Some(prev) = slot.replace(Frame {
-                        width,
-                        height,
-                        rgba,
-                        number,
-                    })
-                    && let Ok(mut pool) = recycle.lock()
-                {
-                    *pool = Some(prev.rgba);
+            if hud.uses_shared_gpu() {
+                if let Some((width, height, texture, view)) = hud.render_to_gpu() {
+                    let dock = hud.prefs_dock_state();
+                    dock_open = dock.open;
+                    if let Ok(mut d) = prefs_dock.lock() {
+                        *d = dock.clone();
+                    }
+                    number += 1;
+                    if let Ok(mut slot) = latest_gpu.lock() {
+                        *slot = Some(GpuFrame {
+                            width,
+                            height,
+                            texture,
+                            view,
+                            dock,
+                            number,
+                        });
+                    }
+                    render_total += started.elapsed();
+                    renders += 1;
                 }
-                render_total += started.elapsed();
-                renders += 1;
-            } else if let Ok(mut pool) = recycle.lock()
-                && pool.is_none()
-            {
-                *pool = Some(rgba);
+            } else {
+                let mut rgba = recycle
+                    .lock()
+                    .ok()
+                    .and_then(|mut p| p.take())
+                    .unwrap_or_default();
+                if let Some((width, height)) = hud.render_into(&mut rgba, false) {
+                    number += 1;
+                    if let Ok(mut slot) = latest.lock()
+                        && let Some(prev) = slot.replace(Frame {
+                            width,
+                            height,
+                            rgba,
+                            number,
+                        })
+                        && let Ok(mut pool) = recycle.lock()
+                    {
+                        *pool = Some(prev.rgba);
+                    }
+                    render_total += started.elapsed();
+                    renders += 1;
+                } else if let Ok(mut pool) = recycle.lock()
+                    && pool.is_none()
+                {
+                    *pool = Some(rgba);
+                }
             }
             last_frame = Instant::now();
         }

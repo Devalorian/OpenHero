@@ -89,7 +89,6 @@ impl SwapChainTarget {
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
             present_mode: wgpu::PresentMode::Fifo,
@@ -162,7 +161,7 @@ impl RenderTarget for SwapChainTarget {
         frame: Self::Frame,
     ) -> wgpu::SubmissionIndex {
         let index = queue.submit(command_buffers);
-        queue.present(frame.texture);
+        frame.texture.present();
         index
     }
 }
@@ -211,6 +210,20 @@ impl RenderTargetFrame for TextureTargetFrame {
 
 impl TextureTarget {
     pub fn new(device: &wgpu::Device, size: (u32, u32)) -> Result<Self, Error> {
+        Self::new_with_readback(device, size, true)
+    }
+
+    /// Creates a GPU-only `TextureTarget` with no CPU readback staging buffer
+    /// and with both `Rgba8Unorm` and `Rgba8UnormSrgb` view formats enabled.
+    pub fn new_gpu_only(device: &wgpu::Device, size: (u32, u32)) -> Result<Self, Error> {
+        Self::new_with_readback(device, size, false)
+    }
+
+    fn new_with_readback(
+        device: &wgpu::Device,
+        size: (u32, u32),
+        with_readback: bool,
+    ) -> Result<Self, Error> {
         if size.0 > device.limits().max_texture_dimension_2d
             || size.1 > device.limits().max_texture_dimension_2d
             || size.0 < 1
@@ -225,7 +238,6 @@ impl TextureTarget {
             .into());
         }
         let format = wgpu::TextureFormat::Rgba8Unorm;
-        let buffer_dimensions = BufferDimensions::new(size.0 as usize, size.1 as usize, format);
         let size = wgpu::Extent3d {
             width: size.0,
             height: size.1,
@@ -239,26 +251,34 @@ impl TextureTarget {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            view_formats: &[format],
+            view_formats: &[format, wgpu::TextureFormat::Rgba8UnormSrgb],
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
         });
-        let buffer_label = create_debug_label!("Render target buffer");
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: buffer_label.as_deref(),
-            size: (buffer_dimensions.padded_bytes_per_row as u64 * buffer_dimensions.height as u64),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let buffer = if with_readback {
+            let buffer_dimensions =
+                BufferDimensions::new(size.width as usize, size.height as usize, format);
+            let buffer_label = create_debug_label!("Render target buffer");
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: buffer_label.as_deref(),
+                size: (buffer_dimensions.padded_bytes_per_row as u64
+                    * buffer_dimensions.height as u64),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            Some(TextureBufferInfo {
+                buffer: MaybeOwnedBuffer::Owned(buffer, buffer_dimensions),
+                copy_area: PixelRegion::for_whole_size(size.width, size.height),
+            })
+        } else {
+            None
+        };
         Ok(Self {
             size,
             texture,
             format,
-            buffer: Some(TextureBufferInfo {
-                buffer: MaybeOwnedBuffer::Owned(buffer, buffer_dimensions),
-                copy_area: PixelRegion::for_whole_size(size.width, size.height),
-            }),
+            buffer,
         })
     }
 
@@ -275,8 +295,9 @@ impl RenderTarget for TextureTarget {
     type Frame = TextureTargetFrame;
 
     fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        *self =
-            TextureTarget::new(device, (width, height)).expect("Unable to resize texture target");
+        let with_readback = self.buffer.is_some();
+        *self = TextureTarget::new_with_readback(device, (width, height), with_readback)
+            .expect("Unable to resize texture target");
     }
 
     fn format(&self) -> wgpu::TextureFormat {

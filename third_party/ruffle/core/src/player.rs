@@ -669,6 +669,14 @@ impl Player {
         }
     }
 
+    /// Returns whether the current mouse position hits any visible interactive
+    /// or non-empty display object on the stage.
+    pub fn mouse_hits_stage(&mut self) -> bool {
+        self.mutate_with_update_context(|context| {
+            context.mouse_data.hovered.is_some() || run_mouse_pick(context, false).is_some()
+        })
+    }
+
     pub fn mouse_in_stage(&self) -> bool {
         self.mouse_in_stage
     }

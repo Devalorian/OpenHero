@@ -276,10 +276,15 @@ pub fn retune_lights(
     area_lighting: Option<Res<AreaLighting>>,
     mut lamps: Query<(&RoomLamp, &mut SpotLight)>,
     mut camera: Query<(&mut ClusterConfig, &mut AmbientLight), With<MainCamera>>,
+    mut gradings: Query<&mut bevy::render::view::ColorGrading>,
     mut suns: Query<&mut DirectionalLight, With<ArenaSun>>,
 ) {
     if !tune.is_changed() || tune.is_added() {
         return;
+    }
+    let post_saturation = tune.saturation.clamp(0.0, 2.0);
+    for mut grading in &mut gradings {
+        grading.global.post_saturation = post_saturation;
     }
     for (lamp, mut light) in &mut lamps {
         light.intensity = tune.lamp_lumens * lamp.strength * lamp_light() * lamp.fade;

@@ -6,34 +6,34 @@ use crate::{PosColorVertex, PosUvVertex, PosVertex};
 use enum_map::{EnumMap, enum_map};
 use wgpu::{BlendState, PrimitiveTopology, vertex_attr_array};
 
-pub const VERTEX_BUFFERS_DESCRIPTION_POS: [Option<wgpu::VertexBufferLayout>; 1] =
-    [Some(wgpu::VertexBufferLayout {
+pub const VERTEX_BUFFERS_DESCRIPTION_POS: [wgpu::VertexBufferLayout; 1] =
+    [wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<PosVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &vertex_attr_array![
             0 => Float32x2,
         ],
-    })];
+    }];
 
-pub const VERTEX_BUFFERS_DESCRIPTION_POS_UV: [Option<wgpu::VertexBufferLayout>; 1] =
-    [Some(wgpu::VertexBufferLayout {
+pub const VERTEX_BUFFERS_DESCRIPTION_POS_UV: [wgpu::VertexBufferLayout; 1] =
+    [wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<PosUvVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &vertex_attr_array![
             0 => Float32x2,
             1 => Float32x3,
         ],
-    })];
+    }];
 
-pub const VERTEX_BUFFERS_DESCRIPTION_COLOR: [Option<wgpu::VertexBufferLayout>; 1] =
-    [Some(wgpu::VertexBufferLayout {
+pub const VERTEX_BUFFERS_DESCRIPTION_COLOR: [wgpu::VertexBufferLayout; 1] =
+    [wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<PosColorVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &vertex_attr_array![
             0 => Float32x2,
             1 => Float32x4,
         ],
-    })];
+    }];
 
 #[derive(Debug)]
 pub struct ShapePipeline {
@@ -271,7 +271,7 @@ fn create_pipeline_descriptor<'a>(
     pipeline_layout: &'a wgpu::PipelineLayout,
     depth_stencil_state: Option<wgpu::DepthStencilState>,
     color_target_state: &'a [Option<wgpu::ColorTargetState>],
-    vertex_buffer_layout: &'a [Option<wgpu::VertexBufferLayout<'a>>],
+    vertex_buffer_layout: &'a [wgpu::VertexBufferLayout<'a>],
     msaa_sample_count: u32,
     fragment_constants: &'a [(&str, f64)],
     primitive_topology: PrimitiveTopology,
@@ -327,7 +327,7 @@ fn create_shape_pipeline(
     format: wgpu::TextureFormat,
     shader: &wgpu::ShaderModule,
     msaa_sample_count: u32,
-    vertex_buffers_layout: &[Option<wgpu::VertexBufferLayout<'_>>],
+    vertex_buffers_layout: &[wgpu::VertexBufferLayout<'_>],
     bind_group_layouts: &[Option<&wgpu::BindGroupLayout>],
     blend: BlendState,
     immediate_size: u32,

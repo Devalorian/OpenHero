@@ -21,6 +21,7 @@ use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use viewer::Stage;
+use viewer::tune::Tunable;
 use viewer_bodies::{Body, SkinnedBody, animate_skinned_bodies, head_joint};
 use viewer_hud as hud;
 
@@ -134,6 +135,13 @@ fn camera(commands: &mut Commands, image: Handle<Image>, order: isize, kind: Por
         RenderLayers::layer(PORTRAIT_LAYER),
         Msaa::Off,
         Tonemapping::KhronosPbrNeutral,
+        bevy::render::view::ColorGrading {
+            global: bevy::render::view::ColorGradingGlobal {
+                post_saturation: viewer::tune::Lighting::current().saturation.clamp(0.0, 2.0),
+                ..default()
+            },
+            ..default()
+        },
         kind,
     ));
 }

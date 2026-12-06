@@ -540,11 +540,11 @@ impl CurrentPipeline {
                 }
 
                 let attrs = &data.attrs;
-                Some(wgpu::VertexBufferLayout {
+                wgpu::VertexBufferLayout {
                     array_stride: data_bytes_per_vertex,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: attrs,
-                })
+                }
             })
             .collect::<Vec<_>>();
 

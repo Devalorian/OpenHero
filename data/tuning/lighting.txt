@@ -107,3 +107,7 @@ outdoor_fill 900.0
 
 # A multiplier on an outdoor room's environment light.
 outdoor_environment 1.7
+
+# Post-tonemapping colour saturation across the 3D scene. 1.0 keeps full
+# linear PBR saturation and lower values soften colours toward retail SWTOR.
+saturation 0.78

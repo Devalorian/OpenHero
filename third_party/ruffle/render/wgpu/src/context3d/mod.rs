@@ -1046,10 +1046,7 @@ impl Context3D for WgpuContext3D {
                     mapped_at_creation: true,
                 });
 
-                let mut texture_buffer_view = texture_buffer
-                    .slice(..)
-                    .get_mapped_range_mut()
-                    .expect("Texture buffer must be mappable");
+                let mut texture_buffer_view = texture_buffer.slice(..).get_mapped_range_mut();
                 if dest_bytes_per_row == src_bytes_per_row {
                     // No padding, we can copy everything in one go.
                     texture_buffer_view.copy_from_slice(source);

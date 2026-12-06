@@ -708,7 +708,7 @@ pub fn weapon_assets(
             alpha_mode: AlphaMode::Add,
             ..default()
         });
-        let blade_mesh = meshes.add(Mesh::from(Capsule3d::new(0.018, 0.964)));
+        let blade_mesh = meshes.add(viewer::saber::blade_mesh());
         for attachment in &model.attachments {
             if attachment.name != "fx_saber" && !attachment.name.starts_with("fx_saber_") {
                 continue;

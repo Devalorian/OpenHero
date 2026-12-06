@@ -137,7 +137,7 @@ fn main() {
     viewer::setup::apply_saved_game_dir();
     // The setup screen asks for the game's folder. It opens when asked for,
     // and on a run that needs the game's files but cannot find them.
-    let no_install = tor_vfs::Install::find().is_none() && !arena_requested();
+    let no_install = tor_vfs::Install::find().is_none();
     if no_install {
         eprintln!("No SWTOR install was found, so the setup screen opens.");
     }
@@ -4345,9 +4345,7 @@ fn load_area_play(
     choice: Res<AreaChoice>,
 ) {
     let started = std::time::Instant::now();
-    let AreaChoice::Area { id, spawn } = &*choice else {
-        return;
-    };
+    let AreaChoice { id, spawn } = &*choice;
     let id = id.trim().to_string();
     let spawn = spawn.clone();
     let Some(install) = open_or_shared_install(&mut commands, shared_install.as_deref()) else {
@@ -4643,45 +4641,23 @@ fn load_area_play(
     }
 }
 
-/// The id the area picker gives its "Practice arena" entry. No area in the
-/// install has an id like it.
-const ARENA_ID: &str = "practice-arena";
-
-/// Whether the run asked for the practice arena: `--arena` or
-/// `OPENHERO_ARENA=1`, the self-playing tour (`--demo` or `OPENHERO_DEMO=1`),
-/// or a console script (`--cmds` or `OPENHERO_CMDS`), whose fights are set in
-/// the arena.
-fn arena_requested() -> bool {
-    let args: Vec<String> = std::env::args().collect();
-    let flag = |name: &str| args.iter().any(|a| a == name);
-    let on = |var: &str| std::env::var(var).is_ok_and(|v| v.trim() == "1");
-    flag("--arena")
-        || on("OPENHERO_ARENA")
-        || flag("--demo")
-        || on("OPENHERO_DEMO")
-        || flag("--cmds")
-        || std::env::var("OPENHERO_CMDS").is_ok_and(|v| !v.trim().is_empty())
-}
-
 /// Present while the program shows the area picker. Nothing is built behind
 /// the picker, so the window shows a plain dark background, and the sim does
 /// not run.
 #[derive(Resource)]
-struct Picking;
+pub(crate) struct Picking;
 
-/// The area list, when the run named no area and did not ask for the
-/// practice arena: the program opens on a picker over a plain background, so
-/// any map the install holds can be tried without knowing its folder id. The
-/// list is `data/areas.txt`, each id checked against the install, with the
-/// practice arena as its first entry.
+/// The area list, when the run named no area: the program opens on a picker
+/// over a plain background, so any map the install holds can be tried without
+/// knowing its folder id. The list is `data/areas.txt`, each id checked
+/// against the install.
 fn open_picker(
     commands: &mut Commands,
     shared_install: Option<&viewer::SharedInstall>,
     g: &mut Game,
 ) {
     let Some(install) = open_or_shared_install(commands, shared_install) else {
-        g.log
-            .push("picker: no game install found; using the practice arena".into());
+        g.log.push("picker: no game install found".into());
         return;
     };
     let path = swtor_world::arealist::path();
@@ -4705,17 +4681,12 @@ fn open_picker(
         areas.len(),
         listed.len()
     ));
-    let mut rows = vec![swtor_world::arealist::Area {
-        id: ARENA_ID.to_string(),
-        name: "Practice arena".to_string(),
-    }];
-    rows.extend(areas);
-    commands.insert_resource(viewer::chooser::Picker::new(&rows));
+    commands.insert_resource(viewer::chooser::Picker::new(&areas));
 }
 
 /// Marker for the fullscreen loading overlay shown while an area builds.
 #[derive(Component)]
-struct LoadingScreen;
+pub(crate) struct LoadingScreen;
 
 /// Defers `show_area` and `show_conversation` until the loading screen shows
 /// the area's name, before decoding meshes, textures and characters.
@@ -4742,27 +4713,22 @@ fn tick_loading_screen(pending: Option<ResMut<PendingAreaBuild>>) {
     }
 }
 
-/// What a run loads: an area by its id (with an optional taxi spawn point),
-/// or the practice arena. A plain run chooses in the area picker;
-/// `OPENHERO_AREA`, `--arena` and the presets choose at start-up.
+/// What a run loads: an area by its id (with an optional taxi spawn point).
+/// A plain run chooses in the area picker; `OPENHERO_AREA` chooses at start-up.
 #[derive(Resource, Clone, Debug, PartialEq)]
-enum AreaChoice {
-    Area {
-        id: String,
-        spawn: Option<swtor_world::areas::TaxiPoint>,
-    },
-    Arena,
+struct AreaChoice {
+    id: String,
+    spawn: Option<swtor_world::areas::TaxiPoint>,
 }
 
-/// What the run asked for at start-up, if anything: `OPENHERO_AREA`, then
-/// the practice arena. `None` opens the area picker.
+/// What the run asked for at start-up, if anything: `OPENHERO_AREA`.
+/// `None` opens the area picker.
 fn start_choice() -> Option<AreaChoice> {
     match std::env::var("OPENHERO_AREA") {
-        Ok(id) if !id.trim().is_empty() => Some(AreaChoice::Area {
+        Ok(id) if !id.trim().is_empty() => Some(AreaChoice {
             id: id.trim().to_string(),
             spawn: None,
         }),
-        _ if arena_requested() => Some(AreaChoice::Arena),
         _ => None,
     }
 }
@@ -4777,7 +4743,7 @@ fn choose_start(
     match start_choice() {
         // `OPENHERO_TAXI=<part of a name>`: arrive at that taxi point of the
         // area instead of its arrival point (`Jeditemple` on Tython).
-        Some(AreaChoice::Area { id, spawn: None })
+        Some(AreaChoice { id, spawn: None })
             if std::env::var("OPENHERO_TAXI").is_ok_and(|t| !t.trim().is_empty()) =>
         {
             let want = std::env::var("OPENHERO_TAXI").unwrap_or_default().trim().to_ascii_lowercase();
@@ -4817,7 +4783,7 @@ fn choose_start(
                     }
                 }
             }
-            begin_load(&mut commands, &drawn, AreaChoice::Area { id, spawn }, None);
+            begin_load(&mut commands, &drawn, AreaChoice { id, spawn }, None);
         }
         Some(choice) => begin_load(&mut commands, &drawn, choice, None),
         None => {
@@ -4836,13 +4802,10 @@ fn begin_load(
     choice: AreaChoice,
     name: Option<&str>,
 ) {
-    let title = match (&choice, name) {
-        (AreaChoice::Arena, _) => "Loading the practice arena...".to_string(),
-        (AreaChoice::Area { spawn: Some(taxi), .. }, Some(name)) => {
-            format!("Loading {name} ({})...", taxi.name)
-        }
-        (AreaChoice::Area { .. }, Some(name)) => format!("Loading {name}..."),
-        (AreaChoice::Area { id, .. }, None) => format!("Loading area {id}..."),
+    let title = match (&choice.spawn, name) {
+        (Some(taxi), Some(name)) => format!("Loading {name} ({})...", taxi.name),
+        (None, Some(name)) => format!("Loading {name}..."),
+        (_, None) => format!("Loading area {}...", choice.id),
     };
     let camera = commands
         .spawn((
@@ -7130,6 +7093,13 @@ fn setup_base(
         // Reinhard, which greyed midtones) and smoothly compresses HDR
         // highlights and emissive strips into bloom instead of clipping.
         Tonemapping::KhronosPbrNeutral,
+        bevy::render::view::ColorGrading {
+            global: bevy::render::view::ColorGradingGlobal {
+                post_saturation: tune.saturation.clamp(0.0, 2.0),
+                ..default()
+            },
+            ..default()
+        },
         DebandDither::Enabled,
         // SSAO requires MSAA off; FXAA keeps edges smooth at low cost.
         Msaa::Off,
@@ -7501,29 +7471,6 @@ fn setup(
                     base_intensity,
                     fade: 0.0,
                 },
-            ));
-        }
-    }
-    if !area_mode {
-        commands.spawn((
-            Mesh3d(meshes.add(Plane3d::default().mesh().size(80.0, 80.0))),
-            MeshMaterial3d(materials.add(Color::srgb(0.36, 0.42, 0.33))),
-        ));
-        // A few pillars, so movement and the camera have something to read
-        // against. An area brings its own room shapes instead.
-        let pillar = meshes.add(Cuboid::new(0.8, 4.0, 0.8));
-        let stone = materials.add(Color::srgb(0.6, 0.58, 0.55));
-        for (x, z) in [
-            (-12.0, -12.0),
-            (12.0, -12.0),
-            (-12.0, 12.0),
-            (12.0, 12.0),
-            (0.0, -20.0),
-        ] {
-            commands.spawn((
-                Mesh3d(pillar.clone()),
-                MeshMaterial3d(stone.clone()),
-                Transform::from_xyz(x, 2.0, z),
             ));
         }
     }
@@ -8436,7 +8383,7 @@ fn picker(
                 begin_load(
                     &mut commands,
                     &drawn,
-                    AreaChoice::Area {
+                    AreaChoice {
                         id: area.id,
                         spawn: taxi,
                     },
@@ -8444,7 +8391,7 @@ fn picker(
                 );
             }
         } else if let Some(area) = picker.chosen().cloned() {
-            if !scripted && area.id != ARENA_ID {
+            if !scripted {
                 let taxis = shared_install
                     .as_deref()
                     .map(|install| swtor_world::areas::taxi_points(&install.0, &area.id))
@@ -8458,13 +8405,9 @@ fn picker(
             // screen comes up in its place.
             commands.remove_resource::<viewer::chooser::Picker>();
             commands.remove_resource::<Picking>();
-            let choice = if area.id == ARENA_ID {
-                AreaChoice::Arena
-            } else {
-                AreaChoice::Area {
-                    id: area.id.clone(),
-                    spawn: None,
-                }
+            let choice = AreaChoice {
+                id: area.id.clone(),
+                spawn: None,
             };
             game.log.push(format!("Opening {}", area.label()));
             begin_load(&mut commands, &drawn, choice, Some(&area.name));
