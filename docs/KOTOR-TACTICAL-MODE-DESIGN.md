@@ -1,0 +1,68 @@
+# Optional KOTOR-Style Tactical Mode Design
+
+Design plan for an optional, opt-in **KOTOR-style real-time-with-pause (RTwP) tactical mode** (`docs/DESIGN.md §8`) built as an alternative front end over OpenHero's existing deterministic `play` → `sim` pipeline, with its HUD constructed directly from SWTOR's own `main_gfx` sprite slices and nine-slices (`data/ui/*.txt`, `crates/viewer_hud/src/uiart.rs`) rather than Bevy's `bevy_ui` / Taffy layout engine.
+
+---
+
+## 1. Opt-In Controls & Core Gameplay Rules
+
+Selectable in Options under **Combat style** (`Classic / Action / KOTOR Tactical`) or via `OPENHERO_COMBAT_STYLE=kotor` (parsed once in `Config`, `OPT-06`):
+
+- **Zero-cost pause:** Because `sim::World` is deterministic and tick-driven, pausing (`Space` by default, or Pause button) simply skips `World::step` while keeping camera orbit/pan, target selection, party switching, and action-queue editing live. *(In co-op, pause requires host policy or unanimous peer toggle so lockstep stays intact.)*
+- **Auto-Pause triggers** (individually toggleable in Options / `gameplay.txt`):
+  - `auto_pause_enemy_sighted` — when a hostile first enters combat/aggro
+  - `auto_pause_low_hp` — when any party member drops below a configurable HP % (default `30%`)
+  - `auto_pause_queue_empty` — when the controlled character finishes their last queued action in combat
+  - `auto_pause_target_defeated` — when the active target dies
+  - `auto_pause_party_down` — when a party member is defeated
+- **Per-character action queue:** Up to 4–6 queued abilities per party member, editable while paused or running, executing strictly through the standard `play` → `sim::World::use_ability` path (preserving 100% faithful SWTOR cooldown, GCD, cast, and resource rules).
+- **Party control:** Click a party portrait or press `F1`–`F4` to switch `controlled_unit` (player + active companion, or player + §12 alt-character companions). Non-controlled party members execute their queued actions first, falling back to `ai::Brain` (or holding position when **Solo Mode** is toggled).
+- **Optional §16 Umbrella Abilities:** Target-menu slots can either cycle concrete class abilities by category or bind to role-scoped umbrella abilities (`play::rotation`).
+
+---
+
+## 2. Attachment Points in Existing Code
+
+### A. Multi-Step Queue & Tactical State (`crates/play`, `crates/sim`)
+- **Extend `crates/play/src/queue.rs`:**
+  - Keep `play::queue::Queue` (single 400 ms pre-GCD buffer) intact for Classic/Action styles.
+  - Add `TacticalQueue` (a fixed-capacity ring buffer, e.g. `[Option<QueuedAction>; 6]`, zero heap allocations) storing `QueuedAction { press: Press, target: Option<EntityId> }`.
+  - On each unpaused sim tick when `busy_until <= now`, `TacticalQueue::pop_ready()` emits the next `Intent` using the exact same `World::use_ability` path.
+- **Pause & Auto-Pause Observer (`crates/sim` / `crates/play/src/tactical.rs`):**
+  - Gate `World::step` on `!tactical.paused`.
+  - Inspect `World::step` events (new combat engagement, HP threshold crossings, unit death, empty queue) to trigger `tactical.paused = true` and emit a short auto-pause reason (`PauseReason`) for the HUD banner.
+- **Party Control (`crates/sim/src/lib.rs`, `crates/openhero/src/main.rs`):**
+  - Track `PartyControl { active: EntityId, members: Vec<EntityId>, solo_mode: bool }`.
+  - Route `input` intents to `party.active`, and let `ai::act` skip any party member that currently has a non-empty `TacticalQueue` (or is `party.active`).
+
+### B. Sprite-Slice HUD (Minimal Bevy UI)
+Instead of building a nested `bevy_ui` / Taffy flexbox hierarchy, render the KOTOR tactical interface on a dedicated 2D overlay camera (`Camera2d` + HUD `RenderLayer`) using **`Sprite` + `TextureSlicer` (nine-slice) quads** backed by the SWTOR UI art already loaded by `crates/viewer_hud/src/uiart.rs` from `data/ui/sprites.txt`, `data/ui/slices.txt`, and `data/ui/pictures.txt`:
+
+| KOTOR HUD Element | Existing SWTOR Art Slice (`data/ui/*.txt`) | Layout & Interaction |
+| :--- | :--- | :--- |
+| **Target-Centered Action Carousel** (3–4 category cards above selected target: Attack / Special / Force-Tech / Buff-Heal) | `slot.frame` (`28x28` rounded slot) + `btn.icon.frame` (`9 9 9 9` nine-slice) + `tab.point` (`33x28` up/down cycle arrows) + ability `.dds` icons | Projected to target's screen position via `Camera::world_to_viewport` with a single `Transform` update per frame (clamped to screen bounds). Scroll/arrows cycle abilities in each card; click queues into active `TacticalQueue`. |
+| **Active Action Queue Strip** (4–6 slots showing current + queued actions) | `frame.slots` + `slot.frame` + `tab.point` (active slot marker) + ability `.dds` icons | Anchored bottom-center/bottom-left in fixed screen-pixel coords. Click any queued slot to cancel it; shows live GCD/cast progress sweep via tinted `bar.hueable`. |
+| **Party Portrait Cluster** (bottom-left character switcher) | `frame.portrait` (`151x144` metal ring) + live 3D portrait texture from `crates/openhero/src/portrait.rs` + `bar.health` + `bar.hueable` | Fixed screen-pixel coords; click or `F1`–`F4` switches `PartyControl::active`; displays active queued icon beside each portrait. |
+| **Pause Banner & Auto-Pause Toast** (`PAUSED — Enemy Sighted`) | `window.body` (`9 9 9 9` nine-slice) + `btn.frame` (`9 9 9 9` nine-slice) + `row.strip` (`6 6 6 6`) | Shown top-center only while `tactical.paused` (or for 2 s on auto-pause). Uses `Text2d` with `SWTOREuro` TTF for crisp labels. |
+| **Hit-Testing (Zero `bevy_ui` Required)** | Screen-space 2D AABB checks against sprite rects | One lightweight pointer system checks cursor pixel coords against the ~15–20 active sprite rectangles (`target_cards`, `queue_slots`, `party_portraits`, `pause_btn`), completely avoiding Taffy layout passes and `bevy_ui::Interaction` entity churn. |
+
+- **Isolation:** Place the overlay renderer and input router in a dedicated plugin crate `crates/viewer_kotor/` (adding `--config profile.release.package.viewer_kotor.incremental=true` to `scripts/viewer-quick.sh`).
+
+---
+
+## 3. Interaction with the Optimization Pass (`docs/OPTIMIZATION-AUDIT.md`)
+
+- **`OPT-03` (Bevy UI / Taffy layout thrashing — BYPASSED):** Because the KOTOR HUD uses `Camera2d` `Sprite` + `TextureSlicer` quads and direct screen-space AABB hit-testing instead of `bevy_ui::Node`, moving the target-centered carousel every frame updates only `Transform` (zero Taffy layout solver runs).
+- **`RW-03` (Flash HUD Render Transport — BIG WIN):** While KOTOR tactical mode is active, `flash_hud`'s combat bars and Ruffle rendering can be suspended/hidden — avoiding Ruffle's 15–45 ms GPU→CPU→GPU readback and ~20 ms ActionScript VM cost while still rendering 100% authentic SWTOR `main_gfx` art directly on Bevy's GPU device.
+- **`OPT-02` (Portrait Readbacks — DONE in `8bd4900`):** Party portrait rings reuse the one-shot portrait capture pipeline in `crates/openhero/src/portraits.rs` without per-frame readbacks.
+- **`RW-01` (GPU-Compressed DDS):** `crates/viewer_hud/src/uiart.rs` currently decodes `main_gfx` `.dds` atlases on CPU to RGBA8 (`MAX_SIDE = 1024`). Once `RW-01` lands, UI sprite atlases can upload as BC3/DXT5 (`RENDER_WORLD`), cutting UI texture memory and load time.
+- **`OPT-32` (`crates/sim` Indexing & Zero-Clone AI):** Multi-party queue checks and 40 Hz auto-pause triggers (`on_enemy_sighted`, `on_party_low_hp`) benefit directly from `OPT-32`'s `EntityId -> usize` index map and zero-clone `ai::turn`.
+- **`RW-08` (`main.rs` Split):** Keeping tactical mode in `crates/play/src/tactical.rs` and `crates/viewer_kotor/` avoids adding to `crates/openhero/src/main.rs`.
+
+---
+
+## 4. Suggested Rollout Order
+
+1. **Phase A (pure Rust, unit-testable without SWTOR):** Implement `TacticalQueue`, `TacticalState` (pause + auto-pause triggers), and `PartyControl` in `crates/play` + `crates/sim` alongside `OPT-32`.
+2. **Phase B (SWTOR slice HUD):** Build `crates/viewer_kotor` using `viewer_hud::uiart::Art` (`slot.frame`, `btn.icon.frame`, `frame.portrait`, `window.body`, `tab.point`, `bar.health`/`bar.hueable`) on a `Camera2d` sprite layer with screen-space AABB hit-testing, suspending Flash combat panels when active.
+3. **Phase C (Party & §16 Umbrella integration):** Wire companion / §12 alt-character party switching, Solo Mode toggle, and optional §16 umbrella-ability cards into the target carousel.
