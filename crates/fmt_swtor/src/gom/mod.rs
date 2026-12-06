@@ -145,7 +145,45 @@ impl Node<'_> {
             at: 0,
             what: "field layout not known for this kind of file".into(),
         })?;
-        fields::decode(&self.stream()?, data_at, ids)
+        fields::decode(&self.stream_cow()?, data_at, ids)
+    }
+
+    /// The field values' bytes, borrowing directly when uncompressed to avoid
+    /// copying raw payloads.
+    pub fn stream_cow(&self) -> Result<std::borrow::Cow<'_, [u8]>, Error> {
+        if !self.compressed {
+            return Ok(std::borrow::Cow::Borrowed(self.raw));
+        }
+        if !self.raw.starts_with(&[0x78]) && !self.raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+            return Ok(std::borrow::Cow::Borrowed(self.raw));
+        }
+        if self.raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+            use std::io::Read;
+            let mut decoder = ruzstd::decoding::StreamingDecoder::new(self.raw)
+                .map_err(|e| Error::Inflate(format!("zstd: {e}")))?;
+            let mut out = Vec::with_capacity(self.raw.len().saturating_mul(2));
+            decoder
+                .read_to_end(&mut out)
+                .map_err(|e| Error::Inflate(format!("zstd: {e}")))?;
+            return Ok(std::borrow::Cow::Owned(out));
+        }
+        miniz_oxide::inflate::decompress_to_vec_zlib(self.raw)
+            .map(std::borrow::Cow::Owned)
+            .map_err(|e| {
+                // Naming the first bytes says which compressor the record uses
+                // when it is neither zlib nor zstd.
+                let head: Vec<String> = self
+                    .raw
+                    .iter()
+                    .take(4)
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                Error::Inflate(format!(
+                    "{e:?}, {} bytes starting {}",
+                    self.raw.len(),
+                    head.join(" ")
+                ))
+            })
     }
 
     /// The field values' bytes, decompressed. Buckets in the current
@@ -154,37 +192,7 @@ impl Node<'_> {
     /// A zlib stream always starts with 0x78, so a record whose bytes start
     /// with neither that nor a zstd frame is stored already.
     pub fn stream(&self) -> Result<Vec<u8>, Error> {
-        if !self.compressed {
-            return Ok(self.raw.to_vec());
-        }
-        if !self.raw.starts_with(&[0x78]) && !self.raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-            return Ok(self.raw.to_vec());
-        }
-        if self.raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-            use std::io::Read;
-            let mut decoder = ruzstd::decoding::StreamingDecoder::new(self.raw)
-                .map_err(|e| Error::Inflate(format!("zstd: {e}")))?;
-            let mut out = Vec::new();
-            decoder
-                .read_to_end(&mut out)
-                .map_err(|e| Error::Inflate(format!("zstd: {e}")))?;
-            return Ok(out);
-        }
-        miniz_oxide::inflate::decompress_to_vec_zlib(self.raw).map_err(|e| {
-            // Naming the first bytes says which compressor the record uses
-            // when it is neither zlib nor zstd.
-            let head: Vec<String> = self
-                .raw
-                .iter()
-                .take(4)
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            Error::Inflate(format!(
-                "{e:?}, {} bytes starting {}",
-                self.raw.len(),
-                head.join(" ")
-            ))
-        })
+        self.stream_cow().map(std::borrow::Cow::into_owned)
     }
 }
 

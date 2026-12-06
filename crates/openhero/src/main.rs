@@ -1144,6 +1144,10 @@ static ABILITY_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityI
 /// [`arm`]. A name missing here falls back to the record name, tidied.
 static GAME_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
     std::sync::Mutex::new(None);
+/// Incremented whenever `GAME_NAMES`, `GAME_DESCRIPTIONS`, `ABILITY_ICONS`, or
+/// `GAME_DESC_TOKENS` is updated so `flash_feed`'s bar cache invalidates cleanly
+/// once background ability loading finishes.
+static ABILITY_META_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The game's own English tooltip description for each ability read, filled
 /// once by [`arm`] from `str.abl` variant 1.
@@ -1300,6 +1304,7 @@ impl Armory {
                 .get_or_insert_with(Default::default)
                 .extend(swtor_world::abilities::localized_descriptions(install, &lang, &refs));
         }
+        ABILITY_META_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         if let Some(table) = &self.actions {
             register_kit_clips(
                 install,
@@ -1890,6 +1895,7 @@ fn prepare_arm(
     if let Ok(mut descs) = GAME_DESCRIPTIONS.lock() {
         descs.get_or_insert_with(Default::default).extend(described);
     }
+    ABILITY_META_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     marks.mark("names");
     // Each of the foes' abilities' own clips, from its effect scripts. The
     // player's kit registers its own when it is built.
@@ -3480,6 +3486,7 @@ fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
             .get_or_insert_with(Default::default)
             .extend(kit.desc_tokens.iter().cloned());
     }
+    ABILITY_META_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     for (def, name) in &kit.abilities {
         remember_name(
             def.id,
@@ -9995,126 +10002,174 @@ fn flash_feed(g: &Game) -> flash::Feed {
     }
     // The HUD knows each ability by a small whole number. The low half of
     // its install id is whole, above 0 for any real ability, and stays the
-    // same for the same ability.
+    // same for the same ability. Static ability metadata (names, icons,
+    // formatted descriptions, costs, cast times) is cached per `(bar, loadout,
+    // discipline)` so per-frame HUD feeds avoid locking global ability tables
+    // or reformatting descriptions every frame.
     let target_distance = target.as_ref().and_then(|t| t.distance);
-    let bar = g
-        .bar
-        .iter()
-        // An ability with no icon keeps its slot, so the slots after it
-        // still match their keys.
-        .map(|&a| {
-            let def = w.ability(a);
-            let (
-                gcd,
-                cooldown,
-                range_max,
-                energy_cost,
-                force_cost,
-                action_point_cost,
-                cast_time,
-                channel_time,
-                damage_type,
-                in_range,
-            ) = match def {
-                Some(d) => {
-                    let (cast, chan) = match d.activation {
-                        Some(swtor_prep::combat::Activation::Cast { ms }) => {
-                            (ms as f64 / 1000.0, 0.0)
-                        }
-                        Some(swtor_prep::combat::Activation::Channel { interval, ticks }) => {
-                            (0.0, (interval * u64::from(ticks)) as f64 / 1000.0)
-                        }
-                        None => (0.0, 0.0),
-                    };
-                    let dtype = match d.damage_type {
-                        sim::resolve::DamageType::Kinetic => "Kinetic",
-                        sim::resolve::DamageType::Energy => "Energy",
-                        sim::resolve::DamageType::Internal => "Internal",
-                        sim::resolve::DamageType::Elemental => "Elemental",
-                    };
-                    let cost = d.cost as f64 / 100.0;
-                    let (energy_cost, force_cost, action_point_cost) = match player_resource {
-                        swtor_world::arsenal::Resource::Energy => (cost, 0.0, 0.0),
-                        swtor_world::arsenal::Resource::Force => (0.0, cost, 0.0),
-                        swtor_world::arsenal::Resource::Focus => (0.0, 0.0, cost),
-                    };
-                    let in_range = match target_distance {
-                        Some(dist) if d.range > 0 => dist <= d.range as f64 / 100.0,
-                        _ => true,
-                    };
-                    (
-                        if d.on_gcd {
-                            sim::GCD as f64 / 1000.0
-                        } else {
-                            0.0
-                        },
-                        d.cooldown as f64 / 1000.0,
-                        // IconButtonIdAbility multiplies range by 10 to show metres.
-                        d.range as f64 / 1000.0,
+    #[derive(Clone)]
+    struct CachedBarSlot {
+        id: u32,
+        range_cm: i32,
+        ability: flash_hud::game::Ability,
+    }
+    struct BarCache {
+        key: (Vec<play::AbilityId>, usize, usize, u64),
+        slots: Vec<CachedBarSlot>,
+    }
+    thread_local! {
+        static BAR_CACHE: std::cell::RefCell<Option<BarCache>> = const { std::cell::RefCell::new(None) };
+    }
+    let bar_key = (
+        g.bar.clone(),
+        g.menu.gameplay.loadout,
+        g.menu.gameplay.discipline,
+        ABILITY_META_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+    );
+    let bar = BAR_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let needs_rebuild = cache.as_ref().is_none_or(|c| c.key != bar_key);
+        if needs_rebuild {
+            let slots = g
+                .bar
+                .iter()
+                .map(|&a| {
+                    let def = w.ability(a);
+                    let (
+                        gcd,
+                        cooldown,
+                        range_cm,
+                        range_max,
                         energy_cost,
                         force_cost,
                         action_point_cost,
-                        cast,
-                        chan,
-                        dtype.to_string(),
-                        in_range,
-                    )
-                }
-                None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, String::new(), true),
-            };
-            let resolved_desc = {
-                let raw = game_description(a);
-                let (dmg, heal, dur) = match def {
-                    Some(d) => {
-                        let dmg = (d.damage > 0).then_some(d.damage / 100);
-                        let heal = d.heal.as_ref().map(|h| (h.standard_health * 100.0).round() as i64);
-                        let dur = d
-                            .guard
-                            .map(|g| g.ms as f64 / 1000.0)
-                            .or_else(|| (d.stun > 0).then(|| d.stun as f64 / 1000.0))
-                            .or_else(|| d.slow.map(|(_, ms)| ms as f64 / 1000.0));
-                        (dmg, heal, dur)
+                        cast_time,
+                        channel_time,
+                        damage_type,
+                    ) = match def {
+                        Some(d) => {
+                            let (cast, chan) = match d.activation {
+                                Some(swtor_prep::combat::Activation::Cast { ms }) => {
+                                    (ms as f64 / 1000.0, 0.0)
+                                }
+                                Some(swtor_prep::combat::Activation::Channel {
+                                    interval,
+                                    ticks,
+                                }) => (0.0, (interval * u64::from(ticks)) as f64 / 1000.0),
+                                None => (0.0, 0.0),
+                            };
+                            let dtype = match d.damage_type {
+                                sim::resolve::DamageType::Kinetic => "Kinetic",
+                                sim::resolve::DamageType::Energy => "Energy",
+                                sim::resolve::DamageType::Internal => "Internal",
+                                sim::resolve::DamageType::Elemental => "Elemental",
+                            };
+                            let cost = d.cost as f64 / 100.0;
+                            let (energy_cost, force_cost, action_point_cost) = match player_resource
+                            {
+                                swtor_world::arsenal::Resource::Energy => (cost, 0.0, 0.0),
+                                swtor_world::arsenal::Resource::Force => (0.0, cost, 0.0),
+                                swtor_world::arsenal::Resource::Focus => (0.0, 0.0, cost),
+                            };
+                            (
+                                if d.on_gcd {
+                                    sim::GCD as f64 / 1000.0
+                                } else {
+                                    0.0
+                                },
+                                d.cooldown as f64 / 1000.0,
+                                d.range,
+                                // IconButtonIdAbility multiplies range by 10 to show metres.
+                                d.range as f64 / 1000.0,
+                                energy_cost,
+                                force_cost,
+                                action_point_cost,
+                                cast,
+                                chan,
+                                dtype.to_string(),
+                            )
+                        }
+                        None => (0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, String::new()),
+                    };
+                    let resolved_desc = {
+                        let raw = game_description(a);
+                        let (dmg, heal, dur) = match def {
+                            Some(d) => {
+                                let dmg = (d.damage > 0).then_some(d.damage / 100);
+                                let heal = d
+                                    .heal
+                                    .as_ref()
+                                    .map(|h| (h.standard_health * 100.0).round() as i64);
+                                let dur = d
+                                    .guard
+                                    .map(|g| g.ms as f64 / 1000.0)
+                                    .or_else(|| (d.stun > 0).then(|| d.stun as f64 / 1000.0))
+                                    .or_else(|| d.slow.map(|(_, ms)| ms as f64 / 1000.0));
+                                (dmg, heal, dur)
+                            }
+                            None => (None, None, None),
+                        };
+                        let tokens = desc_tokens_of(a);
+                        swtor_world::abilities::format_description(
+                            &raw,
+                            &tokens,
+                            dmg,
+                            heal,
+                            dur,
+                            (cooldown > 0.0).then_some(cooldown),
+                        )
+                    };
+                    CachedBarSlot {
+                        id: (a.0 as u32).max(1),
+                        range_cm,
+                        ability: flash_hud::game::Ability {
+                            icon: icon_of(a).unwrap_or_default(),
+                            name: name_of(a),
+                            description: resolved_desc,
+                            level: 0,
+                            damage_type,
+                            gcd,
+                            cooldown,
+                            cooldown_charge: 0.0,
+                            range_min: 0.0,
+                            range_max,
+                            energy_cost,
+                            force_cost,
+                            action_point_cost,
+                            is_passive: false,
+                            cast_time,
+                            channel_time,
+                            is_modal: false,
+                            is_auto_cast: false,
+                            on_equip: String::new(),
+                            has_effect_proc_visuals: false,
+                        },
                     }
-                    None => (None, None, None),
+                })
+                .collect();
+            *cache = Some(BarCache {
+                key: bar_key,
+                slots,
+            });
+        }
+        cache
+            .as_ref()
+            .unwrap()
+            .slots
+            .iter()
+            .map(|slot| {
+                let in_range = match target_distance {
+                    Some(dist) if slot.range_cm > 0 => dist <= slot.range_cm as f64 / 100.0,
+                    _ => true,
                 };
-                let tokens = desc_tokens_of(a);
-                swtor_world::abilities::format_description(
-                    &raw,
-                    &tokens,
-                    dmg,
-                    heal,
-                    dur,
-                    (cooldown > 0.0).then_some(cooldown),
-                )
-            };
-            flash::Slot {
-                id: (a.0 as u32).max(1),
-                in_range,
-                ability: flash_hud::game::Ability {
-                    icon: icon_of(a).unwrap_or_default(),
-                    name: name_of(a),
-                    description: resolved_desc,
-                    level: 0,
-                    damage_type,
-                    gcd,
-                    cooldown,
-                    cooldown_charge: 0.0,
-                    range_min: 0.0,
-                    range_max,
-                    energy_cost,
-                    force_cost,
-                    action_point_cost,
-                    is_passive: false,
-                    cast_time,
-                    channel_time,
-                    is_modal: false,
-                    is_auto_cast: false,
-                    on_equip: String::new(),
-                    has_effect_proc_visuals: false,
-                },
-            }
-        })
-        .collect();
+                flash::Slot {
+                    id: slot.id,
+                    in_range,
+                    ability: slot.ability.clone(),
+                }
+            })
+            .collect()
+    });
     flash::Feed {
         player: Some(unit(me, None)),
         target,

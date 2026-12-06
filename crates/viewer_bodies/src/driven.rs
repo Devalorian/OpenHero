@@ -603,6 +603,11 @@ mod tests {
 }
 
 /// One body's driver, its clip sets and its stance blend.
+pub(crate) fn driver_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OPENHERO_DRIVER_LOG").is_ok_and(|v| v == "1"))
+}
+
 #[derive(Component)]
 pub struct Driven {
     pub driver: Driver,
@@ -610,6 +615,9 @@ pub struct Driven {
     /// The movement set for each stance used so far. The plain stance uses
     /// the body's own set.
     stance_sets: HashMap<Stance, Option<Arc<AnimationSet>>>,
+    /// Pre-resolved locomotion/turn/sheathe clip lengths per stance so
+    /// `Driven::step` does zero allocations and zero `Model` clones per frame.
+    role_lengths: HashMap<Stance, HashMap<String, Option<f32>>>,
     stance: Stance,
     /// The pose the legs had before a stance change, and how far through
     /// its fade they are.
@@ -666,6 +674,7 @@ impl Driven {
             driver: Driver::new(weapon, seed),
             sets: Arc::new(sets),
             stance_sets: HashMap::new(),
+            role_lengths: HashMap::new(),
             stance: Stance::Normal,
             fade: None,
             last: None,
@@ -899,30 +908,31 @@ impl Driven {
             motion.turn_rate = turn / dt;
         }
         self.last_facing = facing;
-        // Load every clip the driver may name this frame before it asks.
-        let folder = base.folder.clone();
-        let skeleton = base.skeleton.clone();
+        // Load every clip the driver may name once per stance and cache its
+        // length so per-frame stepping does zero allocations and zero clones.
         let stance = self.driver.stance();
-        let mut names: Vec<String> = [
-            Role::JumpStart,
-            Role::JumpAir,
-            Role::JumpLand,
-            Role::RunJumpLand,
-            Role::Fall,
-            Role::HardLand,
-            Role::TurnLeft,
-            Role::TurnRight,
-            Role::Sheathe,
-        ]
-        .iter()
-        .filter_map(|r| self.sets.clip(stance, *r).map(str::to_string))
-        .collect();
-        names.dedup();
-        let mut known: HashMap<String, Option<f32>> = HashMap::new();
-        for name in names {
-            let length = bank.length(install, &folder, &skeleton, &name);
-            known.insert(name, length);
-        }
+        let known = self.role_lengths.entry(stance).or_insert_with(|| {
+            let mut map = HashMap::new();
+            for role in [
+                Role::JumpStart,
+                Role::JumpAir,
+                Role::JumpLand,
+                Role::RunJumpLand,
+                Role::Fall,
+                Role::HardLand,
+                Role::TurnLeft,
+                Role::TurnRight,
+                Role::Sheathe,
+            ] {
+                if let Some(name) = self.sets.clip(stance, role)
+                    && !map.contains_key(name)
+                {
+                    let length = bank.length(install, &base.folder, &base.skeleton, name);
+                    map.insert(name.to_string(), length);
+                }
+            }
+            map
+        });
         let lengths = |name: &str| known.get(name).copied().flatten();
         let pose = self.driver.step(dt, motion, &self.sets, &lengths);
         if pose.stance != self.stance {
@@ -937,7 +947,7 @@ impl Driven {
                 self.fade = None;
             }
         }
-        if std::env::var("OPENHERO_DRIVER_LOG").is_ok_and(|v| v == "1") {
+        if driver_log_enabled() {
             let name = |p: &Option<swtor_world::driver::Play>| {
                 p.as_ref().map_or("-".to_string(), |p| p.clip.clone())
             };
@@ -997,32 +1007,34 @@ impl Driven {
             let w = 1.0 - viewer::blend::smoothstep(t / STANCE_FADE);
             viewer::blend::blend_local_masked(local, before, w, None);
         }
-        let Some(pose) = self.pose.clone() else {
-            return;
-        };
-        let folder = set.folder.clone();
-        let skeleton = set.skeleton.clone();
-        let mut layer = |local: &mut Vec<viewer::model::LocalBone>,
-                         play: &swtor_world::driver::Play,
-                         mask: Option<&[bool]>| {
-            let Some(loaded) = bank.clip(install, &folder, &skeleton, &play.clip) else {
-                return;
+        if let Some(pose) = self.pose.as_ref() {
+            let folder = set.folder.as_str();
+            let skeleton = &set.skeleton;
+            let mut layer = |local: &mut Vec<viewer::model::LocalBone>,
+                             play: &swtor_world::driver::Play,
+                             mask: Option<&[bool]>| {
+                let Some(loaded) = bank.clip(install, folder, skeleton, &play.clip) else {
+                    return;
+                };
+                let t = play.time.min(loaded.clip.length.max(0.0));
+                let sampled =
+                    viewer::model::sample_local(skeleton, &loaded.clip, &loaded.bones, t);
+                viewer::blend::blend_local_masked(local, &sampled, play.weight, mask);
             };
-            let t = play.time.min(loaded.clip.length.max(0.0));
-            let sampled = viewer::model::sample_local(&skeleton, &loaded.clip, &loaded.bones, t);
-            viewer::blend::blend_local_masked(local, &sampled, play.weight, mask);
-        };
-        if let Some(turn) = &pose.turn {
-            layer(local, turn, None);
+            if let Some(turn) = &pose.turn {
+                layer(local, turn, None);
+            }
+            if let Some(full) = &pose.full {
+                layer(local, full, None);
+            }
+            if let Some(upper) = &pose.upper {
+                layer(local, upper, self.upper_mask.as_deref());
+            }
         }
-        if let Some(full) = &pose.full {
-            layer(local, full, None);
+        match &mut self.last {
+            Some(buf) => buf.clone_from(local),
+            None => self.last = Some(local.clone()),
         }
-        if let Some(upper) = &pose.upper {
-            let mask = self.upper_mask.clone();
-            layer(local, upper, mask.as_deref());
-        }
-        self.last = Some(local.clone());
     }
 }
 

@@ -73,7 +73,8 @@ pub fn objects(file: &[u8]) -> Result<Vec<Object>, Error> {
     if file.get(..4) != Some(PINF_MAGIC) {
         return Err(Error::BadMagic("PINF"));
     }
-    let mut out = Vec::new();
+    let cap = file.len().saturating_sub(PINF_RECORDS_AT) / RECORD_SIZE;
+    let mut out = Vec::with_capacity(cap);
     let mut at = PINF_RECORDS_AT;
     // A record must fit inside the file whole.
     while at + RECORD_SIZE < file.len() {
@@ -136,7 +137,8 @@ pub fn scripts(file: &[u8]) -> Result<Vec<ScriptDef>, Error> {
     if file.get(..4) != Some(SDEF_MAGIC) {
         return Err(Error::BadMagic("SDEF"));
     }
-    let mut out = Vec::new();
+    let cap = file.len().saturating_sub(SDEF_RECORDS_AT) / SDEF_RECORD_SIZE;
+    let mut out = Vec::with_capacity(cap);
     let mut at = SDEF_RECORDS_AT;
     while at + SDEF_RECORD_SIZE <= file.len() {
         let r = &file[at..at + SDEF_RECORD_SIZE];

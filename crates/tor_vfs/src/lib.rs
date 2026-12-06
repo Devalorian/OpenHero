@@ -275,8 +275,8 @@ pub struct Install {
     pub root: PathBuf,
     pub archives: Vec<Archive>,
     pub notices: Vec<Notice>,
-    index: HashMap<u64, Located>,
-    names: HashMap<u64, String>,
+    index: hash::U64Map<Located>,
+    names: hash::U64Map<String>,
     /// The mod folder, if any, and what it replaces (by name hash).
     pub override_dir: Option<PathBuf>,
     overrides: HashMap<u64, overrides::Loose>,
@@ -390,52 +390,61 @@ impl Install {
         // The tables are the expensive part of opening an install, so they
         // are cached and reused while every archive keeps its size and
         // modification time. A miss parses them again and saves the result.
-        let records = match cache::load(root, &paths) {
-            Some(records) => records,
-            None => {
-                let workers = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .min(paths.len().max(1));
-                let made: Vec<cache::Record> = if workers <= 1 {
-                    paths.iter().map(|p| cache::parse(root, p)).collect()
-                } else {
-                    let next = std::sync::atomic::AtomicUsize::new(0);
-                    let mut slots: Vec<Option<cache::Record>> = vec![None; paths.len()];
-                    let per_worker = std::thread::scope(|scope| {
-                        let mut handles = Vec::with_capacity(workers);
-                        for _ in 0..workers {
-                            handles.push(scope.spawn(|| {
-                                let mut out = Vec::new();
-                                loop {
-                                    let i =
-                                        next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if i >= paths.len() {
-                                        break;
-                                    }
-                                    out.push((i, cache::parse(root, &paths[i])));
-                                }
-                                out
-                            }));
-                        }
-                        handles
-                            .into_iter()
-                            .flat_map(|h| h.join().unwrap_or_default())
-                            .collect::<Vec<_>>()
-                    });
-                    for (i, rec) in per_worker {
-                        slots[i] = Some(rec);
-                    }
-                    slots.into_iter().map(|r| r.expect("parsed")).collect()
-                };
-                // A parse that lost an archive is used now but not kept: it
-                // would hide that archive's files from every later run.
-                if cache::worth_keeping(&made) {
-                    cache::save(root, &made);
+        let (records, mut pre_maps): (Vec<cache::Record>, Vec<Option<Mmap>>) =
+            match cache::load(root, &paths) {
+                Some(records) => {
+                    let n = records.len();
+                    (records, (0..n).map(|_| None).collect())
                 }
-                made
-            }
-        };
+                None => {
+                    let workers = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .min(paths.len().max(1));
+                    let made: Vec<(cache::Record, Option<Mmap>)> = if workers <= 1 {
+                        paths
+                            .iter()
+                            .map(|p| cache::parse_with_map(root, p))
+                            .collect()
+                    } else {
+                        let next = std::sync::atomic::AtomicUsize::new(0);
+                        let mut slots: Vec<Option<(cache::Record, Option<Mmap>)>> =
+                            (0..paths.len()).map(|_| None).collect();
+                        let per_worker = std::thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(workers);
+                            for _ in 0..workers {
+                                handles.push(scope.spawn(|| {
+                                    let mut out = Vec::new();
+                                    loop {
+                                        let i =
+                                            next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if i >= paths.len() {
+                                            break;
+                                        }
+                                        out.push((i, cache::parse_with_map(root, &paths[i])));
+                                    }
+                                    out
+                                }));
+                            }
+                            handles
+                                .into_iter()
+                                .flat_map(|h| h.join().unwrap_or_default())
+                                .collect::<Vec<_>>()
+                        });
+                        for (i, rec) in per_worker {
+                            slots[i] = Some(rec);
+                        }
+                        slots.into_iter().map(|r| r.expect("parsed")).collect()
+                    };
+                    let (recs, maps): (Vec<_>, Vec<_>) = made.into_iter().unzip();
+                    // A parse that lost an archive is used now but not kept: it
+                    // would hide that archive's files from every later run.
+                    if cache::worth_keeping(&recs) {
+                        cache::save(root, &recs);
+                    }
+                    (recs, maps)
+                }
+            };
         let total_entries: usize = records
             .iter()
             .map(|r| match r {
@@ -447,18 +456,18 @@ impl Install {
             root: root.into(),
             archives: vec![],
             notices: vec![],
-            index: HashMap::with_capacity(total_entries),
-            names: HashMap::new(),
+            index: hash::U64Map::with_capacity_and_hasher(total_entries, Default::default()),
+            names: hash::U64Map::default(),
             override_dir: overrides::default_dir(),
             overrides: HashMap::new(),
             override_notices: vec![],
             packages: vec![],
             local_overrides: None,
             overlays: vec![],
-            kinds: std::sync::Mutex::new(cache::Kinds::load(root)),
+            kinds: std::sync::Mutex::new(cache::Kinds::lazy(root)),
             look_files: vec![],
         };
-        for (p, record) in paths.iter().zip(records) {
+        for ((p, record), pre_map) in paths.iter().zip(records).zip(pre_maps.drain(..)) {
             match record {
                 cache::Record::Read {
                     len,
@@ -469,15 +478,18 @@ impl Install {
                     entries,
                     ..
                 } => {
-                    let map = match myp::map(p) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            me.notices.push(Notice::Unreadable {
-                                archive: p.clone(),
-                                error: e.to_string(),
-                            });
-                            continue;
-                        }
+                    let map = match pre_map {
+                        Some(m) => m,
+                        None => match myp::map(p) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                me.notices.push(Notice::Unreadable {
+                                    archive: p.clone(),
+                                    error: e.to_string(),
+                                });
+                                continue;
+                            }
+                        },
                     };
                     if !myp::KNOWN_VERSIONS.contains(&version) {
                         me.notices.push(Notice::UnknownArchiveVersion {
@@ -825,7 +837,7 @@ impl Install {
     /// Where a file sits. The path may be written with either slash and
     /// with or without the leading one (see [`hash::game_path`]).
     pub fn locate(&self, path: &str) -> Option<&Located> {
-        self.index.get(&hash::file_hash(&hash::game_path(path)))
+        self.index.get(&hash::game_path_hash(path))
     }
 
     /// A file's contents: the mod folder's copy if there is one, else the
@@ -840,7 +852,7 @@ impl Install {
     /// A file's contents by path. The path may be written with either
     /// slash and with or without the leading one (see [`hash::game_path`]).
     pub fn read(&self, path: &str) -> Option<Result<Cow<'_, [u8]>, myp::Error>> {
-        self.read_hash(hash::file_hash(&hash::game_path(path)))
+        self.read_hash(hash::game_path_hash(path))
     }
     /// The first `n` bytes of a file by hash (the mod folder's copy first).
     ///
@@ -854,7 +866,7 @@ impl Install {
             && l.entry.size >= 4
         {
             let (crc, size) = (l.entry.crc, l.entry.size);
-            if let Ok(kinds) = self.kinds.lock()
+            if let Ok(mut kinds) = self.kinds.lock()
                 && let Some(magic) = kinds.get(h, crc, size)
             {
                 return Some(Ok(Cow::Owned(magic[..n].to_vec())));
@@ -875,10 +887,7 @@ impl Install {
 
     fn read_hash_prefix_raw(&self, h: u64, n: usize) -> Option<Result<Cow<'_, [u8]>, myp::Error>> {
         if let Some(o) = self.overrides.get(&h) {
-            return Some(o.read().map(|mut v| {
-                v.truncate(n);
-                Cow::Owned(v)
-            }));
+            return Some(o.read_prefix(n).map(Cow::Owned));
         }
         let l = self.index.get(&h)?;
         Some(myp::read_prefix(&self.archives[l.archive].map, &l.entry, n))
@@ -886,12 +895,9 @@ impl Install {
 
     /// The first `n` bytes only: for checking a file's magic and version.
     pub fn read_prefix(&self, path: &str, n: usize) -> Option<Result<Cow<'_, [u8]>, myp::Error>> {
-        let h = hash::file_hash(&hash::game_path(path));
+        let h = hash::game_path_hash(path);
         if let Some(o) = self.overrides.get(&h) {
-            return Some(o.read().map(|mut v| {
-                v.truncate(n);
-                Cow::Owned(v)
-            }));
+            return Some(o.read_prefix(n).map(Cow::Owned));
         }
         let l = self.index.get(&h)?;
         Some(myp::read_prefix(&self.archives[l.archive].map, &l.entry, n))

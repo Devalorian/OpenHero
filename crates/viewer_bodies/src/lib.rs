@@ -3119,7 +3119,8 @@ pub fn attach_drivers(
     let Some(area) = area else {
         return;
     };
-    if std::env::var("OPENHERO_DRIVER").is_ok_and(|v| v == "0") {
+    static DRIVER_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *DRIVER_OFF.get_or_init(|| std::env::var("OPENHERO_DRIVER").is_ok_and(|v| v == "0")) {
         return;
     }
     for (entity, body, sim) in &bodies {
@@ -3141,7 +3142,11 @@ pub fn attach_drivers(
         let mut driver = driven::Driven::new(&mut bank, &area.install, &body.set, weapon, sim.0.0);
         // `OPENHERO_SHOT_COMBAT=1` starts the player with the weapon drawn,
         // for stills of the combat stance with no foe about.
-        if sim.0 == PLAYER && std::env::var("OPENHERO_SHOT_COMBAT").is_ok_and(|v| v == "1") {
+        static SHOT_COMBAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if sim.0 == PLAYER
+            && *SHOT_COMBAT
+                .get_or_init(|| std::env::var("OPENHERO_SHOT_COMBAT").is_ok_and(|v| v == "1"))
+        {
             driver.ask(driven::Ask::Fight, &mut bank, &area.install, &body.set);
         }
         commands.entity(entity).insert(driver);
@@ -3170,21 +3175,24 @@ type PosedBody = (
 pub const DEFAULT_NPC_ANIM_DISTANCE: f32 = 80.0;
 
 fn npc_anim_distance_sq() -> Option<f32> {
-    let dist = match std::env::var("OPENHERO_NPC_ANIM_DISTANCE")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-    {
-        None | Some("") => DEFAULT_NPC_ANIM_DISTANCE,
-        Some(v) if v.eq_ignore_ascii_case("off") => 0.0,
-        Some(v) => v
-            .parse::<f32>()
+    static DIST_SQ: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *DIST_SQ.get_or_init(|| {
+        let dist = match std::env::var("OPENHERO_NPC_ANIM_DISTANCE")
             .ok()
-            .filter(|d| d.is_finite())
-            .map(|d| d.max(0.0))
-            .unwrap_or(DEFAULT_NPC_ANIM_DISTANCE),
-    };
-    (dist > 0.0).then_some(dist * dist)
+            .as_deref()
+            .map(str::trim)
+        {
+            None | Some("") => DEFAULT_NPC_ANIM_DISTANCE,
+            Some(v) if v.eq_ignore_ascii_case("off") => 0.0,
+            Some(v) => v
+                .parse::<f32>()
+                .ok()
+                .filter(|d| d.is_finite())
+                .map(|d| d.max(0.0))
+                .unwrap_or(DEFAULT_NPC_ANIM_DISTANCE),
+        };
+        (dist > 0.0).then_some(dist * dist)
+    })
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -3217,7 +3225,9 @@ pub fn animate_skinned_bodies(
     mut bolts: ResMut<driven::Bolts>,
     mut stats: Local<AnimStats>,
 ) {
-    let stats_on = std::env::var("OPENHERO_ANIM_STATS").is_ok_and(|v| v == "1");
+    static STATS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let stats_on =
+        *STATS_ON.get_or_init(|| std::env::var("OPENHERO_ANIM_STATS").is_ok_and(|v| v == "1"));
     let t_all = std::time::Instant::now();
     // Asks that wait (a blow's reaction until the swing lands) count down
     // here, and the ones that are due go to their bodies this frame.
@@ -3368,7 +3378,7 @@ pub fn animate_skinned_bodies(
                     {
                         asks.0.push((*who, driven::Ask::Hurt { crit }, driven::Wait::Seconds(lands_in)));
                     }
-                    if std::env::var("OPENHERO_DRIVER_LOG").is_ok_and(|v| v == "1") {
+                    if driven::driver_log_enabled() {
                         match chosen {
                             Some((clip, after)) => eprintln!(
                                 "defend: #{} meets #{}'s {} with {clip}, starting in {after:.2} s; the blow lands in {lands_in:.2} s{}",
@@ -3402,7 +3412,7 @@ pub fn animate_skinned_bodies(
                                         && d.ability_clip.as_deref().is_some_and(|c| c.contains("_fire"))),
                             ),
                         );
-                        if std::env::var("OPENHERO_DRIVER_LOG").is_ok_and(|v| v == "1") {
+                        if driven::driver_log_enabled() {
                             let clip = d.ability_clip.as_deref().unwrap_or("no clip");
                             match d.strike {
                                 Some(at) => {
@@ -3446,7 +3456,7 @@ pub fn animate_skinned_bodies(
                         if d.strike.is_none() {
                             let arrives = fire + start.distance(to) / driven::BOLT_SPEED;
                             pending.strike(*who, Some(arrives));
-                            if std::env::var("OPENHERO_DRIVER_LOG").is_ok_and(|v| v == "1") {
+                            if driven::driver_log_enabled() {
                                 eprintln!(
                                     "strike: #{} fires {fire:.2} s in; the bolt arrives {arrives:.2} s in",
                                     who.0
@@ -3486,7 +3496,7 @@ pub fn animate_skinned_bodies(
             set = d.step(dt, motion, facing, &mut bank, install, &body.set);
             // What each due defence did, for the log.
             let done = std::mem::take(&mut d.driver.defences);
-            if !done.is_empty() && std::env::var("OPENHERO_DRIVER_LOG").is_ok_and(|v| v == "1") {
+            if !done.is_empty() && driven::driver_log_enabled() {
                 for (clip, played) in done {
                     let me = sim.map_or(0, |b| b.0.0);
                     if played {
@@ -3590,7 +3600,9 @@ pub fn animate_skinned_bodies(
                 // `OPENHERO_POSE_LOG=1` logs, for each conversation body,
                 // the largest turn any bone makes in one frame, in degrees.
                 // A snap back to the idle shows as a spike.
-                let pose_log = std::env::var("OPENHERO_POSE_LOG").is_ok_and(|v| v == "1");
+                static POSE_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let pose_log = *POSE_LOG
+                    .get_or_init(|| std::env::var("OPENHERO_POSE_LOG").is_ok_and(|v| v == "1"));
                 let before = if pose_log { body.cutscene_anim.last_pose.clone() } else { None };
                 body.cutscene_anim.finish_pose(&mut base);
                 if let (Some(last), Some(now)) = (&before, &body.cutscene_anim.last_pose)
@@ -5045,7 +5057,10 @@ pub fn stow_weapons(
     game: Res<Game>,
     mut bodies: Query<(&mut SkinnedBody, &driven::Driven)>,
 ) {
-    if game.talk.is_some() || std::env::var("OPENHERO_STOW").is_ok_and(|v| v == "0") {
+    static STOW_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if game.talk.is_some()
+        || *STOW_OFF.get_or_init(|| std::env::var("OPENHERO_STOW").is_ok_and(|v| v == "0"))
+    {
         return;
     }
     for (mut body, d) in &mut bodies {
