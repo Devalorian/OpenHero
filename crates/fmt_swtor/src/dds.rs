@@ -14,6 +14,120 @@ pub struct Decoded {
     pub rgba: Vec<u8>,
 }
 
+/// GPU-native block-compressed texture format read directly from a `.dds` file
+/// without CPU decompression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GpuFormat {
+    /// DXT1 / BC1 (8 bytes per 4x4 block).
+    Bc1,
+    /// DXT5 / BC3 (16 bytes per 4x4 block).
+    Bc3,
+    /// ATI2 / BC5 (16 bytes per 4x4 block).
+    Bc5,
+}
+
+impl GpuFormat {
+    #[inline]
+    pub fn block_bytes(self) -> usize {
+        match self {
+            GpuFormat::Bc1 => 8,
+            GpuFormat::Bc3 | GpuFormat::Bc5 => 16,
+        }
+    }
+
+    #[inline]
+    pub fn level_bytes(self, width: u32, height: u32) -> usize {
+        width.div_ceil(4).max(1) as usize
+            * height.div_ceil(4).max(1) as usize
+            * self.block_bytes()
+    }
+}
+
+/// A GPU-compressed `.dds` mip chain ready for direct upload to `wgpu` with
+/// zero CPU decompression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuTexture {
+    pub width: u32,
+    pub height: u32,
+    pub mip_count: u32,
+    pub format: GpuFormat,
+    /// Contiguous raw compressed mip bytes from mip 0 through `mip_count - 1`.
+    pub data: Vec<u8>,
+}
+
+/// Reads a block-compressed `.dds` file (`BC1`/`DXT1`, `BC3`/`DXT5`, or
+/// `BC5`/`ATI2`) as a raw GPU mip chain without CPU decompression.
+///
+/// When `max_side` is `Some(cap)`, leading mip levels larger than `cap` are
+/// skipped in O(1) as long as the resulting base level remains a valid 4x4
+/// block multiple. Returns `Err` for uncompressed or unsupported formats so
+/// callers can fall back to [`read_capped`].
+pub fn read_gpu(bytes: &[u8], max_side: Option<u32>) -> Result<GpuTexture, String> {
+    let (mut width, mut height) = size(bytes)?;
+    let layout = Layout::read(bytes)?;
+    let format = match layout.format {
+        Format::FourCC(f) if f == *b"DXT1" => GpuFormat::Bc1,
+        Format::FourCC(f) if f == *b"DXT5" => GpuFormat::Bc3,
+        Format::FourCC(f) if f == *b"ATI2" || f == *b"BC5U" => GpuFormat::Bc5,
+        Format::Dxgi(71 | 72) => GpuFormat::Bc1,
+        Format::Dxgi(77 | 78) => GpuFormat::Bc3,
+        Format::Dxgi(83 | 84) => GpuFormat::Bc5,
+        _ => return Err("DDS is not BC1/BC3/BC5".into()),
+    };
+    if width < 4 || height < 4 || !width.is_multiple_of(4) || !height.is_multiple_of(4) {
+        return Err(format!(
+            "compressed DDS {width}x{height} is not a 4x4 block multiple"
+        ));
+    }
+    let declared_mips = u32_at(bytes, 28).unwrap_or(1).max(1);
+    let mut at = layout.data_at;
+    let mut skip = 0u32;
+    if let Some(cap) = max_side {
+        while skip + 1 < declared_mips && (width > cap || height > cap) {
+            let next_w = (width / 2).max(1);
+            let next_h = (height / 2).max(1);
+            if next_w < 4 || next_h < 4 || !next_w.is_multiple_of(4) || !next_h.is_multiple_of(4) {
+                break;
+            }
+            let lvl = format.level_bytes(width, height);
+            if at.saturating_add(lvl) > bytes.len() {
+                break;
+            }
+            at += lvl;
+            width = next_w;
+            height = next_h;
+            skip += 1;
+        }
+    }
+    let remaining_mips = declared_mips - skip;
+    let mut total = 0usize;
+    let mut actual_mips = 0u32;
+    let (mut mw, mut mh) = (width, height);
+    for _ in 0..remaining_mips {
+        let lvl = format.level_bytes(mw, mh);
+        if at.saturating_add(total).saturating_add(lvl) > bytes.len() {
+            break;
+        }
+        total += lvl;
+        actual_mips += 1;
+        if mw == 1 && mh == 1 {
+            break;
+        }
+        mw = (mw / 2).max(1);
+        mh = (mh / 2).max(1);
+    }
+    if actual_mips == 0 {
+        return Err("DDS pixel data is truncated".into());
+    }
+    Ok(GpuTexture {
+        width,
+        height,
+        mip_count: actual_mips,
+        format,
+        data: bytes[at..at + total].to_vec(),
+    })
+}
+
 /// The largest side a texture is decoded at, in texels. The game's art goes
 /// up to 4096; a 512 texel map is still sharp on a prop a few metres across
 /// and is 64 times cheaper to decode, upload and keep.
@@ -1050,5 +1164,33 @@ mod tests {
         assert_eq!(&vol.rgba[4..8], &[255, 0, 0, 255]); // (1,0,0) -> Red
         assert_eq!(&vol.rgba[16..20], &[0, 0, 255, 255]); // (0,0,1) -> Blue
         assert_eq!(&vol.rgba[28..32], &[255, 255, 255, 255]); // (1,1,1) -> White
+    }
+
+    #[test]
+    fn read_gpu_slices_bc1_mip_chain_without_decoding() {
+        let mut bytes = vec![0u8; 128];
+        bytes[0..4].copy_from_slice(b"DDS ");
+        bytes[4..8].copy_from_slice(&124u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&16u32.to_le_bytes()); // height
+        bytes[16..20].copy_from_slice(&16u32.to_le_bytes()); // width
+        bytes[28..32].copy_from_slice(&3u32.to_le_bytes()); // 3 mips: 16x16, 8x8, 4x4
+        bytes[84..88].copy_from_slice(b"DXT1");
+        // Mip 0: 4x4 blocks = 16 * 8 = 128 bytes
+        bytes.extend(vec![0x11u8; 128]);
+        // Mip 1: 2x2 blocks = 4 * 8 = 32 bytes
+        bytes.extend(vec![0x22u8; 32]);
+        // Mip 2: 1x1 block = 8 bytes
+        bytes.extend(vec![0x33u8; 8]);
+
+        let full = read_gpu(&bytes, None).unwrap();
+        assert_eq!((full.width, full.height, full.mip_count), (16, 16, 3));
+        assert_eq!(full.format, GpuFormat::Bc1);
+        assert_eq!(full.data.len(), 128 + 32 + 8);
+        assert_eq!(full.data[0], 0x11);
+
+        let capped = read_gpu(&bytes, Some(8)).unwrap();
+        assert_eq!((capped.width, capped.height, capped.mip_count), (8, 8, 2));
+        assert_eq!(capped.data.len(), 32 + 8);
+        assert_eq!(capped.data[0], 0x22);
     }
 }

@@ -789,9 +789,10 @@ impl Index {
         let mut found: Vec<IndexEntry> = vec![];
         collect(&root, &mut vec![], &mut found);
         attachment_only(&root, &mut found);
-        let mut entries: Vec<IndexEntry> = vec![];
+        let mut entries: Vec<IndexEntry> = Vec::with_capacity(found.len());
+        let mut seen_models = std::collections::HashSet::with_capacity(found.len());
         for entry in found {
-            if !entries.iter().any(|e| e.model == entry.model) {
+            if seen_models.insert(entry.model) {
                 entries.push(entry);
             }
         }

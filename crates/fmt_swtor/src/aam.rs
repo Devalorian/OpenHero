@@ -139,6 +139,8 @@ pub struct ActionTable {
     pub events: Vec<Event>,
     /// The animation network files the table names, without duplicates.
     pub networks: Vec<String>,
+    /// Case-folded action name -> indices in `actions` for O(1) lookup.
+    by_name: std::collections::HashMap<String, Vec<usize>>,
 }
 
 impl ActionTable {
@@ -146,29 +148,33 @@ impl ActionTable {
     /// case. Effect scripts write some names in a different case from the
     /// table (`overlayCritDamage` against `OverlayCritDamage`).
     pub fn all(&self, name: &str) -> impl Iterator<Item = &Action> {
-        self.actions
-            .iter()
-            .filter(move |a| a.name.eq_ignore_ascii_case(name))
+        let lower = name.to_ascii_lowercase();
+        let indices = self.by_name.get(&lower).map(Vec::as_slice).unwrap_or(&[]);
+        indices.iter().map(|&i| &self.actions[i])
     }
 
     /// The first copy of `name` whose weapon condition matches `weapon`, or
     /// that has no weapon condition, else the first copy of all.
     pub fn find(&self, name: &str, weapon: Option<&str>) -> Option<&Action> {
-        let copies: Vec<&Action> = self.all(name).collect();
+        let lower = name.to_ascii_lowercase();
+        let indices = self.by_name.get(&lower)?;
         if let Some(weapon) = weapon {
-            let fits = copies.iter().find(|a| {
-                a.requires("Weapon")
+            for &i in indices {
+                let a = &self.actions[i];
+                if a.requires("Weapon")
                     .is_some_and(|w| w.eq_ignore_ascii_case(weapon))
-            });
-            if let Some(action) = fits {
-                return Some(action);
+                {
+                    return Some(a);
+                }
             }
         }
-        copies
-            .iter()
-            .find(|a| a.requires("Weapon").is_none())
-            .or(copies.first())
-            .copied()
+        for &i in indices {
+            let a = &self.actions[i];
+            if a.requires("Weapon").is_none() {
+                return Some(a);
+            }
+        }
+        indices.first().map(|&i| &self.actions[i])
     }
 
     /// The name of the event with id `id`.
@@ -255,7 +261,14 @@ pub fn read(bytes: &[u8]) -> Result<ActionTable, MatError> {
     }
     if let Some(actions) = root.child("actions") {
         for element in actions.children.iter().filter(|e| e.name == "action") {
-            table.actions.push(action(element));
+            let act = action(element);
+            let idx = table.actions.len();
+            table
+                .by_name
+                .entry(act.name.to_ascii_lowercase())
+                .or_default()
+                .push(idx);
+            table.actions.push(act);
         }
     }
     Ok(table)

@@ -691,6 +691,9 @@ pub struct Resolved {
     /// Its colour map, with the game's opacity already taken from the
     /// rotation map when the material is tested or blended.
     pub diffuse: Option<Arc<Decoded>>,
+    /// GPU-compressed (`BC1`/`BC3`) diffuse mip chain when no CPU compositing
+    /// (palette dye, skin tint, hair tint, or rotation opacity merge) is needed.
+    pub diffuse_gpu: Option<Arc<dds::GpuTexture>>,
     /// Its gloss, as the inverse a renderer reads as roughness (green) and
     /// reflection-driven metallic strength (blue).
     pub roughness: Option<Arc<Decoded>>,
@@ -699,6 +702,8 @@ pub struct Resolved {
     /// Self-illuminating colour map (from `EmissiveMap` or `DiffuseMap` masked
     /// by `RotationMap1.b` when `UsesEmissive` is set).
     pub emissive: Option<Arc<Decoded>>,
+    /// GPU-compressed (`BC1`/`BC3`) standalone `EmissiveMap` mip chain.
+    pub emissive_gpu: Option<Arc<dds::GpuTexture>>,
     /// Hair strand direction lookup map (`DirectionMap` on `HairC` materials).
     pub direction: Option<Arc<Decoded>>,
     /// Whether `roughness` carries metallic reflectivity in its blue channel.
@@ -742,6 +747,12 @@ pub struct Resolved {
 pub struct Library {
     materials: HashMap<String, Option<Arc<Resolved>>>,
     textures: HashMap<String, Option<Arc<Decoded>>>,
+    gpu_textures: HashMap<String, Option<Arc<dds::GpuTexture>>>,
+    /// When true, static world/prop diffuse and standalone emissive maps bypass
+    /// CPU decoding and return raw BC1/BC3 mip chains in `diffuse_gpu` /
+    /// `emissive_gpu`. Defaults to `false` so software tools (such as `looktool`)
+    /// continue receiving CPU-decoded RGBA pixels.
+    prefer_gpu_textures: bool,
     /// The sampler state each texture's `.tex` names, by its `.dds` path. A
     /// texture with no `.tex` beside it, or one that cannot be read, is
     /// remembered as none, so a run looks for a missing file once.
@@ -777,6 +788,8 @@ impl Default for Library {
         Library {
             materials: HashMap::new(),
             textures: HashMap::new(),
+            gpu_textures: HashMap::new(),
+            prefer_gpu_textures: false,
             samplers: HashMap::new(),
             materials_read: 0,
             textures_read: 0,
@@ -804,6 +817,12 @@ struct RecolourRequest<'a> {
 }
 
 impl Library {
+    /// Enables or disables zero-decode GPU-compressed (`BC1`/`BC3`) texture
+    /// loading for static world/prop diffuses and standalone emissive maps.
+    pub fn set_prefer_gpu_textures(&mut self, prefer: bool) {
+        self.prefer_gpu_textures = prefer;
+    }
+
     /// A library that may decode `budget` texels: a run keeps the default,
     /// a report can project a smaller run.
     pub fn with_budget(budget: usize) -> Self {
@@ -946,12 +965,53 @@ impl Library {
                 rotation.and_then(|packed| self.normal(files, &mat::full_path(packed), max_side))
             })
             .flatten();
-        let mut diffuse = material.diffuse().and_then(|diffuse| {
-            let opacity = (look.cut.is_some() || look.blended)
-                .then(|| rotation.map(mat::full_path))
-                .flatten();
-            self.diffuse(files, diffuse, opacity.as_deref(), max_side)
-        });
+        // Determine shader and recolour needs up front so static world/prop
+        // diffuses that do not need CPU pixel compositing can upload directly
+        // as GPU-compressed BC1/BC3 mip chains with zero CPU decompression.
+        let recolour = all
+            .then(|| material.surface_maps().recolour)
+            .flatten()
+            .filter(|settings| {
+                if settings.skin {
+                    self.skin_kept += 1;
+                }
+                !settings.skin
+            });
+        let shader = if material.is(&["HairC"]) {
+            ShaderKind::Hair
+        } else if material.is(&["SkinB"]) {
+            ShaderKind::Skin
+        } else if material.is(&["Eye"]) {
+            ShaderKind::Eye
+        } else if material.is(&["Vegetation", "VegetationHighQuality", "Grass"]) {
+            ShaderKind::Vegetation
+        } else {
+            ShaderKind::Other
+        };
+        let opacity_path = (look.cut.is_some() || look.blended)
+            .then(|| rotation.map(mat::full_path))
+            .flatten();
+        let needs_emissive_mask =
+            all && material.emissive_map().is_none() && material.uses_emissive() && rotation.is_some();
+        let needs_cpu_diffuse = max_side >= HEAD_MAX_SIDE
+            || recolour.is_some()
+            || opacity_path.is_some()
+            || needs_emissive_mask
+            || matches!(shader, ShaderKind::Skin | ShaderKind::Hair | ShaderKind::Eye);
+        let diffuse_gpu = if self.prefer_gpu_textures && !needs_cpu_diffuse {
+            material
+                .diffuse()
+                .and_then(|d| self.raw_gpu(files, &mat::full_path(d), None))
+        } else {
+            None
+        };
+        let mut diffuse = if diffuse_gpu.is_none() {
+            material
+                .diffuse()
+                .and_then(|d| self.diffuse(files, d, opacity_path.as_deref(), max_side))
+        } else {
+            None
+        };
         // The sampler comes from the `.tex` beside the diffuse, and the maps
         // beside it share its sampler in the install.
         let sampler = material
@@ -976,37 +1036,6 @@ impl Library {
                 })
             })
             .flatten();
-        // A recolourable material shifts its own diffuse with its palette,
-        // so a head or a garment wears its hues rather than the flat colour
-        // the texture was painted in.
-        // A picture that never shows a recolour does not pay for its maps.
-        let recolour = all
-            .then(|| material.surface_maps().recolour)
-            .flatten()
-            // A `SkinB` head takes its palette numbers from the character's
-            // own skin colour at run time, and every material in the install
-            // ships the neutral set instead. Applying the palette map there
-            // would paint every face the map's one flat tone, which is not
-            // what the game shows, so the skin stays as it was painted until
-            // the character's colour slot is read.
-            .filter(|settings| {
-                if settings.skin {
-                    self.skin_kept += 1;
-                }
-                !settings.skin
-            });
-        let shader = if material.is(&["HairC"]) {
-            ShaderKind::Hair
-        } else if material.is(&["SkinB"]) {
-            ShaderKind::Skin
-        } else if material.is(&["Eye"]) {
-            ShaderKind::Eye
-        } else if material.is(&["Vegetation", "VegetationHighQuality", "Grass"]) {
-            // Tython's SpeedTree leaves are `VegetationHighQuality`.
-            ShaderKind::Vegetation
-        } else {
-            ShaderKind::Other
-        };
         let mut recoloured = false;
         // Read the palette against the diffuse before it is replaced, so a
         // material whose maps are missing keeps the texture's own colours.
@@ -1032,14 +1061,27 @@ impl Library {
             diffuse = palette;
             recoloured = true;
         }
+        let mut emissive_gpu = None;
         let emissive = if all {
             if let Some(map) = material.emissive_map() {
-                self.raw(files, &mat::full_path(map), max_side)
+                let full = mat::full_path(map);
+                if self.prefer_gpu_textures {
+                    emissive_gpu = self.raw_gpu(files, &full, None);
+                }
+                if emissive_gpu.is_none() {
+                    self.raw(files, &full, max_side)
+                } else {
+                    None
+                }
             } else if material.uses_emissive() {
-                match (&diffuse, rotation) {
-                    (Some(diffuse), Some(packed)) => {
-                        self.emissive_masked(files, diffuse, &mat::full_path(packed), max_side)
-                    }
+                match (&diffuse, rotation, material.diffuse()) {
+                    (Some(diffuse), Some(packed), Some(diff_name)) => self.emissive_masked(
+                        files,
+                        diffuse,
+                        &mat::full_path(diff_name),
+                        &mat::full_path(packed),
+                        max_side,
+                    ),
                     _ => None,
                 }
             } else {
@@ -1094,9 +1136,11 @@ impl Library {
             shader,
             character,
             diffuse,
+            diffuse_gpu,
             roughness,
             normal,
             emissive,
+            emissive_gpu,
             direction,
             metallic: uses_reflection,
             reflection_blur,
@@ -1135,7 +1179,7 @@ impl Library {
             return cached.clone();
         }
         let made = self.raw(files, &path, max_side).and_then(|diffuse| {
-            let merged = match opacity {
+            match opacity {
                 // A rotation map whose red channel is empty carries no
                 // opacity (`tyt_speedtree_main_pine02_leaf_n` is all zero
                 // there): its "255 - red" would make the whole card solid,
@@ -1143,16 +1187,13 @@ impl Library {
                 Some(opacity) => {
                     let opacity = self.raw(files, &mat::full_path(opacity), max_side)?;
                     if carries_opacity(&opacity) {
-                        dds::with_opacity(&diffuse, &opacity)?
+                        dds::with_opacity(&diffuse, &opacity).map(Arc::new)
                     } else {
-                        (*diffuse).clone()
+                        Some(Arc::clone(&diffuse))
                     }
                 }
-                None => dds::Decoded {
-                    ..(*diffuse).clone()
-                },
-            };
-            Some(Arc::new(merged))
+                None => Some(Arc::clone(&diffuse)),
+            }
         });
         self.textures.insert(key, made.clone());
         made
@@ -1193,13 +1234,11 @@ impl Library {
         &mut self,
         files: &dyn Files,
         diffuse: &Arc<Decoded>,
+        diffuse_path: &str,
         rotation_path: &str,
         max_side: u32,
     ) -> Option<Arc<Decoded>> {
-        let key = format!(
-            "emissive:{max_side}:{}:{rotation_path}",
-            Arc::as_ptr(diffuse) as usize
-        );
+        let key = format!("emissive:{max_side}:{diffuse_path}:{rotation_path}");
         if let Some(cached) = self.textures.get(&key) {
             return cached.clone();
         }
@@ -1237,11 +1276,7 @@ impl Library {
             dye,
             is_eye,
         } = *request;
-        let key = format!(
-            "recolour:{max_side}:{is_eye}:{:?}:{}",
-            dye,
-            Arc::as_ptr(diffuse) as usize
-        );
+        let key = format!("recolour:{max_side}:{is_eye}:{:?}:{diffuse_path}", dye);
         if let Some(cached) = self.textures.get(&key) {
             return cached.clone();
         }
@@ -1352,6 +1387,28 @@ impl Library {
         self.raw(files, path, max_side)
     }
 
+    fn raw_gpu(
+        &mut self,
+        files: &dyn Files,
+        path: &str,
+        max_side: Option<u32>,
+    ) -> Option<Arc<dds::GpuTexture>> {
+        let key = match max_side {
+            Some(cap) => format!("gpu:{cap}:{path}"),
+            None => format!("gpu:full:{path}"),
+        };
+        if let Some(cached) = self.gpu_textures.get(&key) {
+            return cached.clone();
+        }
+        let bytes = files.read(path)?.ok()?;
+        let made = dds::read_gpu(&bytes, max_side).ok().map(|tex| {
+            self.textures_read += 1;
+            Arc::new(tex)
+        });
+        self.gpu_textures.insert(key, made.clone());
+        made
+    }
+
     fn raw(&mut self, files: &dyn Files, path: &str, max_side: u32) -> Option<Arc<Decoded>> {
         let key = format!("raw:{max_side}:{path}");
         if let Some(cached) = self.textures.get(&key) {
@@ -1430,6 +1487,9 @@ impl Library {
         }
         for (key, made) in other.textures.drain() {
             self.textures.entry(key).or_insert(made);
+        }
+        for (key, made) in other.gpu_textures.drain() {
+            self.gpu_textures.entry(key).or_insert(made);
         }
         for (key, made) in other.samplers.drain() {
             self.samplers.entry(key).or_insert(made);

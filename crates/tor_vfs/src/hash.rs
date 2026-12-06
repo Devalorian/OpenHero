@@ -100,11 +100,77 @@ pub fn game_path(path: &str) -> String {
     }
 }
 
+/// Identity hasher for already-uniform 64-bit `lookup3` file hashes.
+/// Eliminates SipHash-1-3 overhead across 800,000+ archive index entries.
+#[derive(Default)]
+pub struct IdentityU64Hasher(u64);
+
+impl std::hash::Hasher for IdentityU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut buf = [0u8; 8];
+        let len = bytes.len().min(8);
+        buf[..len].copy_from_slice(&bytes[..len]);
+        self.0 = u64::from_le_bytes(buf);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+/// A `HashMap<u64, V>` keyed by pre-hashed 64-bit archive hashes with no
+/// redundant SipHash pass.
+pub type U64Map<V> =
+    std::collections::HashMap<u64, V, std::hash::BuildHasherDefault<IdentityU64Hasher>>;
+
 /// The 64-bit key an archive entry is filed under: primary in the high half.
 pub fn file_hash(path: &str) -> u64 {
+    let bytes = path.as_bytes();
+    if bytes.len() <= 512 {
+        let mut buf = [0u8; 512];
+        for (dst, &b) in buf[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = b.to_ascii_lowercase();
+        }
+        let (c, b) = hashlittle2(&buf[..bytes.len()], SEED, SEED);
+        return ((b as u64) << 32) | c as u64;
+    }
     let lower = path.to_ascii_lowercase();
     let (c, b) = hashlittle2(lower.as_bytes(), SEED, SEED);
     ((b as u64) << 32) | c as u64
+}
+
+/// Normalizes `path` (leading `/`, forward slashes, ASCII lowercase) and hashes
+/// it without heap allocation for paths up to 512 bytes.
+pub fn game_path_hash(path: &str) -> u64 {
+    let bytes = path.as_bytes();
+    let needs_slash = !matches!(bytes.first(), Some(b'/' | b'\\'));
+    let len = bytes.len() + usize::from(needs_slash);
+    if len <= 512 {
+        let mut buf = [0u8; 512];
+        let mut at = 0usize;
+        if needs_slash {
+            buf[0] = b'/';
+            at = 1;
+        }
+        for &b in bytes {
+            buf[at] = if b == b'\\' {
+                b'/'
+            } else {
+                b.to_ascii_lowercase()
+            };
+            at += 1;
+        }
+        let (c, b) = hashlittle2(&buf[..at], SEED, SEED);
+        return ((b as u64) << 32) | c as u64;
+    }
+    file_hash(&game_path(path))
 }
 
 #[cfg(test)]

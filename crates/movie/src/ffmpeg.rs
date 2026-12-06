@@ -126,6 +126,23 @@ fn number(stream: &Stream, key: &str) -> Result<u32, String> {
         .ok_or(format!("no {key}"))
 }
 
+/// Probes `input` with `ffprobe` and returns `(width, height, (rate_num, rate_den))`.
+pub(crate) fn probe_video(input: &Path) -> Result<(u32, u32, (u32, u32)), String> {
+    let streams = probe(input)?;
+    let video = streams
+        .iter()
+        .find(|s| s.get("codec_type") == Some("video"))
+        .ok_or("no picture")?;
+    let (w, h) = (number(video, "width")?, number(video, "height")?);
+    let rate = video
+        .get("r_frame_rate")
+        .and_then(|rate| rate.split_once('/'))
+        .and_then(|(n, d)| Some((n.parse().ok()?, d.parse().ok()?)))
+        .filter(|(n, d): &(u32, u32)| *n > 0 && *d > 0)
+        .ok_or("no frame rate")?;
+    Ok((w, h, rate))
+}
+
 fn probe(input: &Path) -> Result<Vec<Stream>, String> {
     let out = run(Command::new(program("ffprobe"))
         .args(["-v", "error", "-show_entries"])

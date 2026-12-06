@@ -126,69 +126,305 @@ fn greatest(a: V3, b: V3) -> V3 {
     V3::new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z))
 }
 
-/// The side of one cell of [`Collision`]'s fine triangle grid, in metres.
-const CELL: f32 = 2.0;
-
-/// The side of one cell of [`Collision`]'s coarse placed-model grid, in metres.
-const INSTANCE_CELL: f32 = 16.0;
-
-/// One placed model's transform and world AABB on the ground plane, referencing
-/// its shared local-space triangle list in `Collision::models`. Its world
-/// triangles are only expanded on demand when a query enters its bounding box.
-#[derive(Clone, Debug)]
-struct PlacedCollider {
-    min_x: f32,
-    max_x: f32,
-    min_z: f32,
-    max_z: f32,
-    model_idx: u32,
-    origin: V3,
-    turn: Quat,
-    scale: V3,
+/// A 3D axis-aligned bounding box in metres.
+#[derive(Debug, Clone, Copy)]
+struct Aabb3 {
+    min: V3,
+    max: V3,
 }
 
-impl PlacedCollider {
-    fn overlaps_xz(&self, low: (f32, f32), high: (f32, f32)) -> bool {
-        self.max_x >= low.0 && self.min_x <= high.0 && self.max_z >= low.1 && self.min_z <= high.1
+impl Aabb3 {
+    const EMPTY: Self = Self {
+        min: V3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY),
+        max: V3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
+    };
+
+    #[inline]
+    fn from_min_max(min: V3, max: V3) -> Self {
+        Self { min, max }
     }
-}
 
-fn instance_cell_of(x: f32, z: f32) -> (i32, i32) {
-    (
-        (x / INSTANCE_CELL).floor() as i32,
-        (z / INSTANCE_CELL).floor() as i32,
-    )
-}
-
-fn local_bounds(triangles: &[Triangle]) -> Option<(V3, V3)> {
-    let first = triangles.first()?;
-    let mut lo = least(first.a, least(first.b, first.c));
-    let mut hi = greatest(first.a, greatest(first.b, first.c));
-    for t in &triangles[1..] {
-        lo = least(lo, least(t.a, least(t.b, t.c)));
-        hi = greatest(hi, greatest(t.a, greatest(t.b, t.c)));
-    }
-    Some((lo, hi))
-}
-
-fn world_aabb_xz(lo: V3, hi: V3, origin: V3, turn: Quat, scale: V3) -> (f32, f32, f32, f32) {
-    let xs = [lo.x, hi.x];
-    let ys = [lo.y, hi.y];
-    let zs = [lo.z, hi.z];
-    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
-    let (mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY);
-    for x in xs {
-        for y in ys {
-            for z in zs {
-                let p = origin + turn.rotate(V3::new(x * scale.x, y * scale.y, z * scale.z));
-                min_x = min_x.min(p.x);
-                max_x = max_x.max(p.x);
-                min_z = min_z.min(p.z);
-                max_z = max_z.max(p.z);
-            }
+    #[inline]
+    fn from_triangle(tri: &Triangle) -> Self {
+        Self {
+            min: least(tri.a, least(tri.b, tri.c)),
+            max: greatest(tri.a, greatest(tri.b, tri.c)),
         }
     }
-    (min_x, max_x, min_z, max_z)
+
+    #[inline]
+    fn union(&self, other: &Self) -> Self {
+        Self {
+            min: least(self.min, other.min),
+            max: greatest(self.max, other.max),
+        }
+    }
+
+    #[inline]
+    fn overlaps(&self, other: &Self) -> bool {
+        self.max.x >= other.min.x
+            && self.min.x <= other.max.x
+            && self.max.y >= other.min.y
+            && self.min.y <= other.max.y
+            && self.max.z >= other.min.z
+            && self.min.z <= other.max.z
+    }
+
+    #[inline]
+    fn intersect(&self, other: &Self) -> Self {
+        Self {
+            min: greatest(self.min, other.min),
+            max: least(self.max, other.max),
+        }
+    }
+
+    #[inline]
+    fn centroid_axis(&self, axis: usize) -> f32 {
+        match axis {
+            0 => (self.min.x + self.max.x) * 0.5,
+            1 => (self.min.y + self.max.y) * 0.5,
+            _ => (self.min.z + self.max.z) * 0.5,
+        }
+    }
+
+    #[inline]
+    fn longest_axis(&self) -> usize {
+        let dx = self.max.x - self.min.x;
+        let dy = self.max.y - self.min.y;
+        let dz = self.max.z - self.min.z;
+        if dx >= dy && dx >= dz {
+            0
+        } else if dy >= dz {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Transforms a local-space AABB into world space.
+    fn transform(&self, origin: V3, turn: Quat, scale: V3) -> Self {
+        let xs = [self.min.x, self.max.x];
+        let ys = [self.min.y, self.max.y];
+        let zs = [self.min.z, self.max.z];
+        let mut out = Self::EMPTY;
+        for x in xs {
+            for y in ys {
+                for z in zs {
+                    let p = origin + turn.rotate(V3::new(x * scale.x, y * scale.y, z * scale.z));
+                    out.min = least(out.min, p);
+                    out.max = greatest(out.max, p);
+                }
+            }
+        }
+        out
+    }
+
+    /// Transforms a finite world-space query AABB into an instance's local space.
+    fn inverse_transform(&self, origin: V3, inv_turn: Quat, inv_scale: V3) -> Self {
+        let xs = [self.min.x, self.max.x];
+        let ys = [self.min.y, self.max.y];
+        let zs = [self.min.z, self.max.z];
+        let mut out = Self::EMPTY;
+        for x in xs {
+            for y in ys {
+                for z in zs {
+                    let rel = inv_turn.rotate(V3::new(x, y, z) - origin);
+                    let local = V3::new(
+                        rel.x * inv_scale.x,
+                        rel.y * inv_scale.y,
+                        rel.z * inv_scale.z,
+                    );
+                    out.min = least(out.min, local);
+                    out.max = greatest(out.max, local);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// One flat node in an immutable 3D BVH.
+#[derive(Debug, Clone, Copy)]
+struct BvhNode {
+    min: V3,
+    max: V3,
+    /// When `count > 0`, leaf starting at `left_or_first` with `count` items.
+    /// When `count == 0`, internal node with left child `left_or_first` and
+    /// right child `left_or_first + 1`.
+    left_or_first: u32,
+    count: u32,
+}
+
+impl BvhNode {
+    #[inline]
+    fn bounds(&self) -> Aabb3 {
+        Aabb3 {
+            min: self.min,
+            max: self.max,
+        }
+    }
+}
+
+/// Immutable flat 3D BVH supporting zero-allocation stack traversal.
+#[derive(Debug, Clone, Default)]
+struct Bvh {
+    nodes: Vec<BvhNode>,
+}
+
+impl Bvh {
+    const LEAF_SIZE: usize = 4;
+
+    fn build<T>(items: &mut [T], bounds_of: impl Fn(&T) -> Aabb3) -> Self {
+        if items.is_empty() {
+            return Self::default();
+        }
+        let mut nodes = Vec::with_capacity(items.len() * 2);
+        nodes.push(BvhNode {
+            min: V3::ZERO,
+            max: V3::ZERO,
+            left_or_first: 0,
+            count: 0,
+        });
+        Self::build_node(&mut nodes, 0, items, 0, &bounds_of);
+        Self { nodes }
+    }
+
+    fn build_node<T>(
+        nodes: &mut Vec<BvhNode>,
+        node_idx: usize,
+        slice: &mut [T],
+        offset: usize,
+        bounds_of: &impl Fn(&T) -> Aabb3,
+    ) {
+        let mut bounds = Aabb3::EMPTY;
+        for item in slice.iter() {
+            bounds = bounds.union(&bounds_of(item));
+        }
+        if slice.len() <= Self::LEAF_SIZE {
+            nodes[node_idx] = BvhNode {
+                min: bounds.min,
+                max: bounds.max,
+                left_or_first: offset as u32,
+                count: slice.len() as u32,
+            };
+            return;
+        }
+        let axis = bounds.longest_axis();
+        let mid = slice.len() / 2;
+        slice.select_nth_unstable_by(mid, |a, b| {
+            bounds_of(a)
+                .centroid_axis(axis)
+                .total_cmp(&bounds_of(b).centroid_axis(axis))
+        });
+        let left_idx = nodes.len();
+        nodes.push(BvhNode {
+            min: V3::ZERO,
+            max: V3::ZERO,
+            left_or_first: 0,
+            count: 0,
+        });
+        nodes.push(BvhNode {
+            min: V3::ZERO,
+            max: V3::ZERO,
+            left_or_first: 0,
+            count: 0,
+        });
+        nodes[node_idx] = BvhNode {
+            min: bounds.min,
+            max: bounds.max,
+            left_or_first: left_idx as u32,
+            count: 0,
+        };
+        let (left_slice, right_slice) = slice.split_at_mut(mid);
+        Self::build_node(nodes, left_idx, left_slice, offset, bounds_of);
+        Self::build_node(nodes, left_idx + 1, right_slice, offset + mid, bounds_of);
+    }
+
+    #[inline]
+    fn root_bounds(&self) -> Option<Aabb3> {
+        self.nodes.first().map(BvhNode::bounds)
+    }
+
+    /// Visits every item index whose leaf AABB overlaps `query`, using a fixed
+    /// stack array with zero heap allocations. Returning `false` from `visit`
+    /// stops traversal immediately.
+    #[inline]
+    fn visit_aabb(&self, query: &Aabb3, mut visit: impl FnMut(usize) -> bool) -> bool {
+        if self.nodes.is_empty() {
+            return true;
+        }
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+        while sp > 0 {
+            sp -= 1;
+            let node = self.nodes[stack[sp] as usize];
+            if !node.bounds().overlaps(query) {
+                continue;
+            }
+            if node.count > 0 {
+                let first = node.left_or_first as usize;
+                let end = first + node.count as usize;
+                for i in first..end {
+                    if !visit(i) {
+                        return false;
+                    }
+                }
+            } else {
+                let left = node.left_or_first;
+                if sp + 2 <= stack.len() {
+                    stack[sp] = left + 1;
+                    stack[sp + 1] = left;
+                    sp += 2;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// One unique model's local-space triangles indexed by an immutable 3D BVH.
+#[derive(Clone, Debug)]
+struct ModelBvh {
+    tris: Vec<Triangle>,
+    bvh: Bvh,
+    bounds: Aabb3,
+}
+
+impl ModelBvh {
+    fn build(mut tris: Vec<Triangle>) -> Option<Self> {
+        if tris.is_empty() {
+            return None;
+        }
+        let bvh = Bvh::build(&mut tris, Aabb3::from_triangle);
+        let bounds = bvh.root_bounds()?;
+        Some(Self { tris, bvh, bounds })
+    }
+}
+
+/// One placed model's transform and exact 3D world AABB, referencing its shared
+/// local-space [`ModelBvh`] in `Collision::models`.
+#[derive(Clone, Debug)]
+struct PlacedCollider {
+    bounds: Aabb3,
+    model_idx: u32,
+    source_idx: u32,
+    origin: V3,
+    turn: Quat,
+    inv_turn: Quat,
+    scale: V3,
+    inv_scale: V3,
+    active: bool,
+}
+
+/// The side of one cell of [`Collision`]'s 2D terrain tile grid, in metres.
+const TERRAIN_CELL: f32 = 64.0;
+
+fn terrain_cell_of(x: f32, z: f32) -> (i32, i32) {
+    (
+        (x / TERRAIN_CELL).floor() as i32,
+        (z / TERRAIN_CELL).floor() as i32,
+    )
 }
 
 /// One terrain heightmap tile stored as a compact 64x64 height grid for O(1)
@@ -317,88 +553,26 @@ impl HeightTile {
     }
 }
 
-/// Everything solid in an area: the triangles of every model placed in it,
-/// plus any terrain heightmap tiles, in world metres.
+/// Everything solid in an area: placed models indexed by a two-level immutable
+/// 3D BVH (one top-level BVH over placed instances and one local-space BVH per
+/// unique model), raw synthetic triangles indexed by a flat 3D BVH, and `.hms`
+/// terrain heightmap tiles indexed by a 2D 64 m grid.
 ///
-/// A grid of 2 m cells across the ground plane (x and z) lists the triangles
-/// whose bounds reach into each cell, so a query tests only the triangles
-/// near it. The Jedi Knight's ship has 141,774 triangles. Testing all of them
-/// for every query cost about 20 ms of processor time a frame, because the
-/// camera's boom alone asks about 40 times a check.
-/// Lazily expanded world triangles for one placed model instance, indexed by a
-/// local 2-metre cell grid whenever the instance has more than 32 triangles so
-/// huge room shells (tens of thousands of triangles) are queried in O(1) per
-/// frame instead of linearly scanned.
-#[derive(Debug)]
-struct InstanceSolids {
-    solids: Vec<Solid>,
-    cells: HashMap<(i32, i32), Vec<u32>>,
-}
-
-impl InstanceSolids {
-    fn build(tris: &[Triangle], origin: V3, turn: Quat, scale: V3) -> Self {
-        let solids: Vec<Solid> = tris
-            .iter()
-            .filter_map(|t| Solid::new(t.placed(origin, turn, scale)))
-            .collect();
-        let mut cells: HashMap<(i32, i32), Vec<u32>> = HashMap::default();
-        if solids.len() > 32 {
-            for (i, s) in solids.iter().enumerate() {
-                let (x0, z0) = cell_of(s.min.x, s.min.z);
-                let (x1, z1) = cell_of(s.max.x, s.max.z);
-                for x in x0..=x1 {
-                    for z in z0..=z1 {
-                        cells.entry((x, z)).or_default().push(i as u32);
-                    }
-                }
-            }
-        }
-        InstanceSolids { solids, cells }
-    }
-
-    fn collect_near(&self, low: (f32, f32), high: (f32, f32), out: &mut Vec<Solid>) {
-        if self.cells.is_empty() {
-            for s in &self.solids {
-                if s.max.x >= low.0 && s.min.x <= high.0 && s.max.z >= low.1 && s.min.z <= high.1 {
-                    out.push(*s);
-                }
-            }
-            return;
-        }
-        let (x0, z0) = cell_of(low.0, low.1);
-        let (x1, z1) = cell_of(high.0, high.1);
-        let mut found: Vec<u32> = Vec::new();
-        for x in x0..=x1 {
-            for z in z0..=z1 {
-                if let Some(list) = self.cells.get(&(x, z)) {
-                    found.extend_from_slice(list);
-                }
-            }
-        }
-        found.sort_unstable();
-        found.dedup();
-        for i in found {
-            let s = self.solids[i as usize];
-            if s.max.x >= low.0 && s.min.x <= high.0 && s.max.z >= low.1 && s.min.z <= high.1 {
-                out.push(s);
-            }
-        }
-    }
-}
-
+/// Queries traverse the BVH with fixed-size stack arrays and transform query
+/// AABBs into each candidate instance's local space, requiring zero mutex locks
+/// and zero heap allocations per query.
 #[derive(Clone, Debug, Default)]
 pub struct Collision {
     solids: Vec<Solid>,
-    cells: HashMap<(i32, i32), Vec<u32>>,
-    models: Vec<Vec<Triangle>>,
+    solid_bvh: Bvh,
+    models: Vec<ModelBvh>,
     instances: Vec<PlacedCollider>,
-    instance_cells: HashMap<(i32, i32), Vec<u32>>,
+    /// Maps original placement order to the BVH-reordered index in `instances`.
+    instance_map: Vec<u32>,
+    instance_bvh: Bvh,
     total_instance_tris: usize,
-    /// Lazily expanded world triangles (with per-instance 2 m cell grids for
-    /// large shells) keyed by `PlacedCollider` index.
-    cached_instances:
-        std::sync::Arc<std::sync::Mutex<HashMap<u32, std::sync::Arc<InstanceSolids>>>>,
     terrain: Vec<HeightTile>,
+    terrain_cells: HashMap<(i32, i32), Vec<u32>>,
 }
 
 impl Collision {
@@ -414,19 +588,43 @@ impl Collision {
         self.terrain.len()
     }
 
+    /// Toggles a placed collider instance active/inactive without rebuilding
+    /// the top-level BVH (used by dynamic doors and phase gates). `index` is
+    /// the placement's original index in the input slice.
+    pub fn set_instance_active(&mut self, index: usize, active: bool) {
+        if let Some(&bvh_idx) = self.instance_map.get(index)
+            && let Some(inst) = self.instances.get_mut(bvh_idx as usize)
+        {
+            inst.active = active;
+        }
+    }
+
     /// Adds decoded `.hms` terrain tiles as O(1) heightfield colliders.
     pub fn add_terrain_tiles(&mut self, tiles: &[crate::terrain::PlacedTile]) {
         for tile in tiles {
             if let Some(ht) = HeightTile::from_placed(tile) {
+                let id = self.terrain.len() as u32;
+                let (x0, z0) = terrain_cell_of(ht.min_x, ht.min_z);
+                let (x1, z1) = terrain_cell_of(ht.max_x, ht.max_z);
+                for cx in x0..=x1 {
+                    for cz in z0..=z1 {
+                        self.terrain_cells.entry((cx, cz)).or_default().push(id);
+                    }
+                }
                 self.terrain.push(ht);
             }
         }
     }
 
     fn terrain_height_at(&self, p: V3) -> Option<(f32, f32)> {
+        if self.terrain.is_empty() {
+            return None;
+        }
+        let cell = terrain_cell_of(p.x, p.z);
+        let list = self.terrain_cells.get(&cell)?;
         let mut best: Option<(f32, f32)> = None;
-        for tile in &self.terrain {
-            if let Some((y, upright)) = tile.sample(p)
+        for &id in list {
+            if let Some((y, upright)) = self.terrain[id as usize].sample(p)
                 && best.is_none_or(|(by, _)| y > by)
             {
                 best = Some((y, upright));
@@ -442,84 +640,68 @@ impl Collision {
     }
 
     pub fn add_triangles(&mut self, triangles: impl IntoIterator<Item = Triangle>) {
-        for solid in triangles.into_iter().filter_map(Solid::new) {
-            let index = self.solids.len() as u32;
-            let (x0, z0) = cell_of(solid.min.x, solid.min.z);
-            let (x1, z1) = cell_of(solid.max.x, solid.max.z);
-            for x in x0..=x1 {
-                for z in z0..=z1 {
-                    self.cells.entry((x, z)).or_default().push(index);
-                }
-            }
-            self.solids.push(solid);
-        }
+        self.solids
+            .extend(triangles.into_iter().filter_map(Solid::new));
+        self.solid_bvh = Bvh::build(&mut self.solids, |s| Aabb3::from_min_max(s.min, s.max));
     }
 
-    /// The triangles whose cells reach the box from `low` to `high` on the
-    /// ground plane, each once, in the order they were added. That order
-    /// keeps a query's answer the same as a test of every triangle.
-    fn near_box(&self, low: (f32, f32), high: (f32, f32)) -> Vec<Solid> {
-        let mut out: Vec<Solid> = Vec::new();
-        if !self.solids.is_empty() {
-            let (x0, z0) = cell_of(low.0, low.1);
-            let (x1, z1) = cell_of(high.0, high.1);
-            let mut found: Vec<u32> = Vec::new();
-            for x in x0..=x1 {
-                for z in z0..=z1 {
-                    if let Some(list) = self.cells.get(&(x, z)) {
-                        found.extend_from_slice(list);
-                    }
+    /// Visits every world-space `Solid` whose bounds overlap `query`, using
+    /// zero heap allocations and zero locks. Returning `false` from `visit`
+    /// stops traversal early.
+    fn visit_solids_in_aabb(&self, query: &Aabb3, mut visit: impl FnMut(Solid) -> bool) -> bool {
+        if !self.solids.is_empty()
+            && !self.solid_bvh.visit_aabb(query, |i| {
+                let s = self.solids[i];
+                if Aabb3::from_min_max(s.min, s.max).overlaps(query) {
+                    visit(s)
+                } else {
+                    true
                 }
-            }
-            found.sort_unstable();
-            found.dedup();
-            out.extend(found.iter().map(|&i| self.solids[i as usize]));
+            })
+        {
+            return false;
         }
         if !self.instances.is_empty() {
-            let (x0, z0) = instance_cell_of(low.0, low.1);
-            let (x1, z1) = instance_cell_of(high.0, high.1);
-            let mut inst_ids: Vec<u32> = Vec::new();
-            for x in x0..=x1 {
-                for z in z0..=z1 {
-                    if let Some(list) = self.instance_cells.get(&(x, z)) {
-                        inst_ids.extend_from_slice(list);
+            return self.instance_bvh.visit_aabb(query, |inst_idx| {
+                let inst = &self.instances[inst_idx];
+                if !inst.active || !inst.bounds.overlaps(query) {
+                    return true;
+                }
+                // Clip query to the instance's finite world bounds before
+                // inverse-transforming so queries with `-inf` Y stay finite.
+                let clipped = query.intersect(&inst.bounds);
+                let local_query =
+                    clipped.inverse_transform(inst.origin, inst.inv_turn, inst.inv_scale);
+                let model = &self.models[inst.model_idx as usize];
+                model.bvh.visit_aabb(&local_query, |tri_idx| {
+                    let local_tri = model.tris[tri_idx];
+                    if !Aabb3::from_triangle(&local_tri).overlaps(&local_query) {
+                        return true;
                     }
-                }
-            }
-            inst_ids.sort_unstable();
-            inst_ids.dedup();
-            for id in inst_ids {
-                let inst = &self.instances[id as usize];
-                if !inst.overlaps_xz(low, high) {
-                    continue;
-                }
-                let solids = self.instance_solids(id);
-                solids.collect_near(low, high, &mut out);
-            }
+                    let world_tri = local_tri.placed(inst.origin, inst.turn, inst.scale);
+                    let Some(solid) = Solid::new(world_tri) else {
+                        return true;
+                    };
+                    if Aabb3::from_min_max(solid.min, solid.max).overlaps(query) {
+                        visit(solid)
+                    } else {
+                        true
+                    }
+                })
+            });
         }
-        out
+        true
     }
 
-    fn instance_solids(&self, id: u32) -> std::sync::Arc<InstanceSolids> {
-        if let Some(hit) = self.cached_instances.lock().unwrap().get(&id).cloned() {
-            return hit;
-        }
-        let inst = &self.instances[id as usize];
-        let tris = &self.models[inst.model_idx as usize];
-        let built = InstanceSolids::build(tris, inst.origin, inst.turn, inst.scale);
-        let arc = std::sync::Arc::new(built);
-        let mut cache = self.cached_instances.lock().unwrap();
-        // Bound the lazy cache to keep memory modest during long exploration.
-        if cache.len() >= 1024 {
-            cache.clear();
-        }
-        cache.insert(id, arc.clone());
-        arc
-    }
-
-    /// The triangles near a circle of `radius` round `p` on the ground plane.
-    fn near(&self, p: V3, radius: f32) -> Vec<Solid> {
-        self.near_box((p.x - radius, p.z - radius), (p.x + radius, p.z + radius))
+    /// Returns whether a sphere of `radius` at `p` touches any solid triangle.
+    fn sphere_blocked(&self, p: V3, radius: f32) -> bool {
+        let query = Aabb3::from_min_max(
+            V3::new(p.x - radius, p.y - radius, p.z - radius),
+            V3::new(p.x + radius, p.y + radius, p.z + radius),
+        );
+        !self.visit_solids_in_aabb(&query, |s| {
+            !(s.near(p, radius) && (s.tri.closest(p) - p).length() < radius)
+        })
     }
 
     /// Adds a model's own triangles as one placement puts them: scaled,
@@ -537,8 +719,8 @@ impl Collision {
         Self::from_placed_refs(&refs)
     }
 
-    /// Builds collision from placed model references without cloning `Placed`
-    /// structs, extracting triangles from unique models in parallel.
+    /// Builds two-level BVH collision from placed model references without
+    /// cloning `Placed` structs, building per-model local BVHs in parallel.
     pub fn from_placed_refs(placed: &[&Placed]) -> Self {
         let mut unique: Vec<&gr2::Model> = Vec::new();
         let mut index_of: HashMap<*const gr2::Model, usize> = HashMap::default();
@@ -555,11 +737,14 @@ impl Collision {
             .map(|p| p.get())
             .unwrap_or(4)
             .min(n.max(1));
-        let model_tris: Vec<Vec<Triangle>> = if workers <= 1 || n <= 4 {
-            unique.iter().map(|m| from_model(m)).collect()
+        let model_bvhs: Vec<Option<ModelBvh>> = if workers <= 1 || n <= 4 {
+            unique
+                .iter()
+                .map(|m| ModelBvh::build(from_model(m)))
+                .collect()
         } else {
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let mut slots: Vec<Option<Vec<Triangle>>> = vec![None; n];
+            let mut slots: Vec<Option<Option<ModelBvh>>> = (0..n).map(|_| None).collect();
             let per_worker = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
@@ -570,7 +755,7 @@ impl Collision {
                             if i >= n {
                                 break;
                             }
-                            out.push((i, from_model(unique[i])));
+                            out.push((i, ModelBvh::build(from_model(unique[i]))));
                         }
                         out
                     }));
@@ -580,54 +765,67 @@ impl Collision {
                     .flat_map(|h| h.join().unwrap_or_default())
                     .collect::<Vec<_>>()
             });
-            for (i, tris) in per_worker {
-                slots[i] = Some(tris);
+            for (i, bvh) in per_worker {
+                slots[i] = Some(bvh);
             }
-            slots.into_iter().map(|t| t.expect("triangles")).collect()
+            slots.into_iter().map(|s| s.expect("model bvh")).collect()
         };
-        let model_bounds: Vec<Option<(V3, V3)>> =
-            model_tris.iter().map(|t| local_bounds(t)).collect();
+
+        let mut models = Vec::with_capacity(n);
+        let mut compacted_idx: Vec<Option<u32>> = vec![None; n];
+        for (i, bvh) in model_bvhs.into_iter().enumerate() {
+            if let Some(m) = bvh {
+                compacted_idx[i] = Some(models.len() as u32);
+                models.push(m);
+            }
+        }
+
         let mut instances = Vec::with_capacity(placed.len());
-        let mut instance_cells: HashMap<(i32, i32), Vec<u32>> = HashMap::default();
         let mut total_instance_tris = 0usize;
         for p in placed {
-            let model_idx = index_of[&Rc::as_ptr(&p.model)];
-            let Some((lo, hi)) = model_bounds[model_idx] else {
+            let orig_idx = index_of[&Rc::as_ptr(&p.model)];
+            let Some(model_idx) = compacted_idx[orig_idx] else {
                 continue;
             };
+            let scale = V3::from_array(p.scale);
+            if scale.x.abs() < 1e-6 || scale.y.abs() < 1e-6 || scale.z.abs() < 1e-6 {
+                continue;
+            }
             let origin = V3::from_array(p.position);
             let turn = placement_turn(p.rotation);
-            let scale = V3::from_array(p.scale);
-            let (min_x, max_x, min_z, max_z) = world_aabb_xz(lo, hi, origin, turn, scale);
-            let id = instances.len() as u32;
-            let (cx0, cz0) = instance_cell_of(min_x, min_z);
-            let (cx1, cz1) = instance_cell_of(max_x, max_z);
-            for cx in cx0..=cx1 {
-                for cz in cz0..=cz1 {
-                    instance_cells.entry((cx, cz)).or_default().push(id);
-                }
-            }
-            total_instance_tris += model_tris[model_idx].len();
+            let inv_turn = turn.inverse();
+            let inv_scale = V3::new(1.0 / scale.x, 1.0 / scale.y, 1.0 / scale.z);
+            let model = &models[model_idx as usize];
+            let bounds = model.bounds.transform(origin, turn, scale);
+            total_instance_tris += model.tris.len();
+            let source_idx = instances.len() as u32;
             instances.push(PlacedCollider {
-                min_x,
-                max_x,
-                min_z,
-                max_z,
-                model_idx: model_idx as u32,
+                bounds,
+                model_idx,
+                source_idx,
                 origin,
                 turn,
+                inv_turn,
                 scale,
+                inv_scale,
+                active: true,
             });
+        }
+        let instance_bvh = Bvh::build(&mut instances, |inst| inst.bounds);
+        let mut instance_map = vec![0u32; instances.len()];
+        for (bvh_idx, inst) in instances.iter().enumerate() {
+            instance_map[inst.source_idx as usize] = bvh_idx as u32;
         }
         Collision {
             solids: Vec::new(),
-            cells: HashMap::default(),
-            models: model_tris,
+            solid_bvh: Bvh::default(),
+            models,
             instances,
-            instance_cells,
+            instance_map,
+            instance_bvh,
             total_instance_tris,
-            cached_instances: Default::default(),
             terrain: Vec::new(),
+            terrain_cells: HashMap::default(),
         }
     }
 
@@ -673,18 +871,13 @@ impl Collision {
         let back = -forward;
         let stride = (radius * 0.5).max(0.05);
         let mut free = wanted;
-        let end = focus + back * wanted;
-        let nearby = self.near_box(
-            (focus.x.min(end.x) - radius, focus.z.min(end.z) - radius),
-            (focus.x.max(end.x) + radius, focus.z.max(end.z) + radius),
-        );
         let mut t = 0.0;
         while t <= wanted {
             let probe = focus + back * t;
             let hit_terrain = self
                 .terrain_height_at(probe)
                 .is_some_and(|(y, _)| probe.y < y + radius);
-            if hit_terrain || blocked(&nearby, probe, radius) {
+            if hit_terrain || self.sphere_blocked(probe, radius) {
                 free = (t - stride).max(0.0);
                 break;
             }
@@ -932,20 +1125,25 @@ impl Collision {
     /// could step onto it.
     fn floor_under(&self, feet: V3, body: &Body) -> Option<f32> {
         let mut best: Option<f32> = None;
-        for solid in self.near(feet, body.radius) {
-            if solid.upright() < body.stand {
-                continue;
-            }
-            let Some((y, across)) = solid.tri.over(feet) else {
-                continue;
-            };
-            if across > body.radius || y > feet.y + body.step + LIP {
-                continue;
-            }
-            if best.is_none_or(|b| y > b) {
+        let query = Aabb3::from_min_max(
+            V3::new(feet.x - body.radius, f32::NEG_INFINITY, feet.z - body.radius),
+            V3::new(
+                feet.x + body.radius,
+                feet.y + body.step + LIP,
+                feet.z + body.radius,
+            ),
+        );
+        self.visit_solids_in_aabb(&query, |solid| {
+            if solid.upright() >= body.stand
+                && let Some((y, across)) = solid.tri.over(feet)
+                && across <= body.radius
+                && y <= feet.y + body.step + LIP
+                && best.is_none_or(|b| y > b)
+            {
                 best = Some(y);
             }
-        }
+            true
+        });
         if let Some((y, upright)) = self.terrain_height_at(feet)
             && upright >= body.stand
             && y <= feet.y + body.step + LIP
@@ -966,11 +1164,14 @@ impl Collision {
         for _ in 0..PUSHES {
             let mut moved = false;
             let low = feet.y + radius;
-            // A push moves the feet at most a radius, so the triangles near
-            // the start of this pass cover every place it can reach.
-            for solid in self.near(*feet, radius * 2.0) {
+            let reach = radius * 2.0;
+            let query = Aabb3::from_min_max(
+                V3::new(feet.x - reach, feet.y, feet.z - reach),
+                V3::new(feet.x + reach, feet.y + body.height, feet.z + reach),
+            );
+            self.visit_solids_in_aabb(&query, |solid| {
                 if solid.upright() >= body.stand || solid.steppable(feet.y, body.step) {
-                    continue;
+                    return true;
                 }
                 // The sphere that is in deepest decides how far out to go.
                 let mut deepest: Option<(f32, V3)> = None;
@@ -993,34 +1194,23 @@ impl Collision {
                     deepest = Some((d, push));
                 }
                 let Some((_, mut push)) = deepest else {
-                    continue;
+                    return true;
                 };
                 // Only sideways: the floor decides the height.
                 push.y = 0.0;
                 if push.length() < 1e-6 {
-                    continue;
+                    return true;
                 }
                 feet.x += push.x;
                 feet.z += push.z;
                 moved = true;
-            }
+                true
+            });
             if !moved {
                 return;
             }
         }
     }
-}
-
-/// The grid cell a point on the ground plane falls in.
-fn cell_of(x: f32, z: f32) -> (i32, i32) {
-    ((x / CELL).floor() as i32, (z / CELL).floor() as i32)
-}
-
-/// Whether a sphere of `radius` at `p` touches any of `solids`.
-fn blocked(solids: &[Solid], p: V3, radius: f32) -> bool {
-    solids
-        .iter()
-        .any(|s| s.near(p, radius) && (s.tri.closest(p) - p).length() < radius)
 }
 
 /// A capsule: how wide, how tall, what it can step over and stand on.
@@ -1689,5 +1879,45 @@ mod tests {
         walk(&world, &mut m, V3::ZERO, 120);
         assert!(m.grounded, "landed on terrain: {m:?}");
         assert!((m.feet.y - 5.0).abs() < 0.02, "at terrain height: {m:?}");
+    }
+
+    #[test]
+    fn two_level_bvh_toggles_instance_active_without_rebuild() {
+        let model = Rc::new(floor_model());
+        let placed = Placed {
+            room: "corridor".into(),
+            path: "door.gr2".into(),
+            position: [0.0, 2.0, -3.0],
+            rotation: [90.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            model,
+        };
+        let mut world = Collision::from_placed(&[placed]);
+        world.add_triangles(floor(0.0, 10.0));
+        let mut m = Motion {
+            feet: V3::new(0.0, 0.0, 0.0),
+            grounded: true,
+            ..Motion::default()
+        };
+        walk(&world, &mut m, V3::new(0.0, 0.0, -0.1), 60);
+        assert!(m.feet.z > -3.0, "closed door stops walking: {m:?}");
+        // Open the door without rebuilding the BVH.
+        world.set_instance_active(0, false);
+        walk(&world, &mut m, V3::new(0.0, 0.0, -0.1), 60);
+        assert!(m.feet.z < -4.0, "open door lets capsule pass: {m:?}");
+    }
+
+    #[test]
+    fn vertical_3d_bvh_ignores_upper_floor_wall() {
+        let mut world = Collision::from_triangles(floor(0.0, 10.0));
+        // A wall on the second deck (y = 6..10 m) directly above the player.
+        world.add_triangles(wall(-2.0, 6.0, 10.0, 5.0));
+        let mut m = Motion {
+            feet: V3::new(0.0, 0.0, 0.0),
+            grounded: true,
+            ..Motion::default()
+        };
+        walk(&world, &mut m, V3::new(0.0, 0.0, -0.1), 60);
+        assert!(m.feet.z < -4.0, "upper-floor wall does not block ground deck: {m:?}");
     }
 }

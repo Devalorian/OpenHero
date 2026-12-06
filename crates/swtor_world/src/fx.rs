@@ -1789,11 +1789,11 @@ where
     let Some(bytes) = read_file(gr2_path) else {
         return Vec::new();
     };
-    let Ok(model) = fmt_swtor::gr2::read(&bytes) else {
+    let Ok(materials) = fmt_swtor::gr2::materials(&bytes) else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(model.materials.len());
-    for mat_name in &model.materials {
+    let mut out = Vec::with_capacity(materials.len());
+    for mat_name in &materials {
         let mat_path = fmt_swtor::mat::install_path(mat_name)
             .map(|p| format!("/{p}"))
             .unwrap_or_else(|| {

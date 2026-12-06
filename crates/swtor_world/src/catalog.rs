@@ -7,11 +7,12 @@
 
 use fmt_swtor::cnv::Conversation;
 use fmt_swtor::gom::fields::{Fields, Value};
-use fmt_swtor::gom::{bucket, prototype};
+use fmt_swtor::gom::{bucket, pack, prototype};
 use fmt_swtor::qst::Quest;
 use fmt_swtor::stg;
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use tor_vfs::hash::U64Map;
 
 use crate::spawners::{Spawner, SpawnerKind};
 
@@ -37,6 +38,21 @@ pub const HYD_GUARDS: [u64; 3] = [
     0x4000_0034_bc12_6750,
 ];
 
+/// Maximum number of decompressed `PBUK` buckets kept in memory simultaneously.
+const MAX_CACHED_BUCKETS: usize = 64;
+
+#[derive(Default)]
+struct BucketCache {
+    entries: U64Map<Arc<[u8]>>,
+    order: VecDeque<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum NameTarget {
+    Prototype(u64),
+    Bucket(BucketRecord),
+}
+
 #[derive(Default)]
 pub struct PrototypeCatalog {
     by_name: HashMap<String, u64>,
@@ -44,13 +60,18 @@ pub struct PrototypeCatalog {
     /// read again on lookup; keeping only its hash and the record's slice
     /// avoids copying all of `global` into the catalog.
     bucket_names: HashMap<String, BucketRecord>,
+    /// Sorted `(lowercase_name, original_name, target)` table so prefix queries
+    /// (`names_starting_with`, `records_starting_with`) run in O(log N) with
+    /// zero per-key lowercasing.
+    sorted_names: Vec<(String, String, NameTarget)>,
     /// Every named bucket object by id, whatever its kind: a conversation's
     /// speakers and the quests it checks are found here, in this same walk,
     /// not by walking the install again when one opens.
-    objects_by_id: HashMap<u64, BucketRecord>,
-    /// Decompressed `PBUK` bucket bytes cached across lookups so repeated
-    /// spawner/NPC/conversation queries do not re-decompress the same bucket.
-    bucket_cache: std::sync::Mutex<HashMap<u64, std::sync::Arc<[u8]>>>,
+    objects_by_id: U64Map<BucketRecord>,
+    /// Bounded LRU of decompressed `PBUK` bucket bytes shared across lookups so
+    /// repeated spawner/NPC/conversation queries do not re-decompress the same
+    /// bucket and full mission scans cannot balloon memory.
+    bucket_cache: std::sync::Mutex<BucketCache>,
 }
 
 /// Where one field record sits inside its bucket: the bucket entry hash, the
@@ -74,18 +95,29 @@ impl BucketRecord {
     fn bucket_bytes(
         self,
         install: &tor_vfs::Install,
-        cache: &std::sync::Mutex<HashMap<u64, std::sync::Arc<[u8]>>>,
-    ) -> Result<std::sync::Arc<[u8]>, String> {
-        if let Some(bytes) = cache.lock().unwrap().get(&self.bucket).cloned() {
-            return Ok(bytes);
+        cache: &std::sync::Mutex<BucketCache>,
+    ) -> Result<Arc<[u8]>, String> {
+        // Check cache under lock first; on miss, decompress outside the lock
+        // so concurrent threads are not serialized on archive I/O.
+        if let Some(bytes) = cache.lock().unwrap().entries.get(&self.bucket) {
+            return Ok(Arc::clone(bytes));
         }
-        let bytes: std::sync::Arc<[u8]> = install
+        let bytes: Arc<[u8]> = install
             .read_hash(self.bucket)
             .ok_or_else(|| "bucket is not in the install".to_string())?
             .map_err(|e| e.to_string())?
             .into_owned()
             .into();
-        cache.lock().unwrap().insert(self.bucket, bytes.clone());
+        let mut guard = cache.lock().unwrap();
+        if !guard.entries.contains_key(&self.bucket) {
+            if guard.entries.len() >= MAX_CACHED_BUCKETS
+                && let Some(evict) = guard.order.pop_front()
+            {
+                guard.entries.remove(&evict);
+            }
+            guard.entries.insert(self.bucket, Arc::clone(&bytes));
+            guard.order.push_back(self.bucket);
+        }
         Ok(bytes)
     }
 
@@ -119,7 +151,7 @@ impl BucketRecord {
     fn fields(
         self,
         install: &tor_vfs::Install,
-        cache: &std::sync::Mutex<HashMap<u64, std::sync::Arc<[u8]>>>,
+        cache: &std::sync::Mutex<BucketCache>,
     ) -> Result<Fields, String> {
         self.fields_in(&self.bucket_bytes(install, cache)?)
     }
@@ -128,7 +160,7 @@ impl BucketRecord {
     fn object(
         self,
         install: &tor_vfs::Install,
-        cache: &std::sync::Mutex<HashMap<u64, std::sync::Arc<[u8]>>>,
+        cache: &std::sync::Mutex<BucketCache>,
     ) -> Result<(String, Fields), String> {
         let bytes = self.bucket_bytes(install, cache)?;
         Ok((self.name_in(&bytes)?, self.fields_in(&bytes)?))
@@ -167,6 +199,12 @@ impl PrototypeCatalog {
     /// from the install does.
     pub fn index_name(&mut self, name: &str, id: u64) {
         self.by_name.insert(name.to_string(), id);
+        let lower = name.to_ascii_lowercase();
+        let entry = (lower, name.to_string(), NameTarget::Prototype(id));
+        let pos = self
+            .sorted_names
+            .partition_point(|(k, _, _)| k.as_str() < entry.0.as_str());
+        self.sorted_names.insert(pos, entry);
     }
     /// The install's names, for the viewer and the area tools: every record
     /// kind they ask for by name, but not the ~131,000 ability names, which
@@ -186,33 +224,26 @@ impl PrototypeCatalog {
     }
 
     fn build(install: &tor_vfs::Install, abilities: bool) -> Self {
-        let mut by_name = HashMap::new();
-        let mut bucket_names = HashMap::new();
-        let mut objects_by_id = HashMap::new();
-        for hash in install.sweep_order() {
-            let Some(Ok(head)) = install.read_hash_prefix(hash, 4) else {
-                continue;
-            };
-            if &head[..] == prototype::MAGIC {
-                let Some(Ok(bytes)) = install.read_hash(hash) else {
-                    continue;
-                };
-                let Ok(node) = prototype::read(&bytes) else {
-                    continue;
-                };
-                by_name.entry(node.name.to_string()).or_insert(hash);
-                continue;
-            }
-            if &head[..] != bucket::MAGIC {
-                continue;
-            }
+        // Fast path: locate `PINF` and `PBCK` inside `swtor_main_global*`
+        // archives instead of sweeping all 812,754 entries across every `.tor`.
+        let (proto_hashes, bucket_hashes) = Self::discover_sources(install);
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8);
+
+        let parse_bucket = |hash: u64| -> (Vec<(u64, BucketRecord)>, Vec<(String, BucketRecord)>) {
+            let mut ids = Vec::new();
+            let mut names = Vec::new();
             let Some(Ok(bytes)) = install.read_hash(hash) else {
-                continue;
+                return (ids, names);
             };
             let Ok(nodes) = bucket::read(&bytes) else {
-                continue;
+                return (ids, names);
             };
             let base = bytes.as_ptr() as usize;
+            ids.reserve(nodes.len());
             for node in nodes {
                 let Some((data_at, header_ids)) = node.layout else {
                     continue;
@@ -223,7 +254,6 @@ impl PrototypeCatalog {
                 let Ok(raw_len) = u32::try_from(node.raw.len()) else {
                     continue;
                 };
-                // The name sits in the record's header, before its payload.
                 let Ok(name_at) = u32::try_from(node.name.as_ptr() as usize - base) else {
                     continue;
                 };
@@ -240,23 +270,7 @@ impl PrototypeCatalog {
                     name_at,
                     name_len,
                 };
-                // Every named object is here by id, whatever its kind, so a
-                // conversation's speakers and the quests it checks are a
-                // lookup rather than another walk of the install.
-                objects_by_id.entry(node.id).or_insert(record);
-                // These are the records asked for by name: the spawner chain,
-                // `hyd` placeable programs, `cnv` (some conversations are in
-                // buckets, not prototypes), `stg` (a conversation's stage),
-                // `dyn` (the visuals a placeable's `plcModel` names) and
-                // `qst` (the mission reader walks every quest once).
-                // `abl` names are indexed only when the ability reader asked
-                // for them: there are far more of them than of the rest, and
-                // the viewer and the area tools never look one up.
-                //
-                // Undotted names are the game's own tables —
-                // `cbtStandardDamageInfo`, `cbtArmorPerLevel` and the rest —
-                // which are asked for by their whole name, so they are kept
-                // whatever the bucket's kind prefix would say.
+                ids.push((node.id, record));
                 let wanted = matches!(
                     node.kind(),
                     "npc"
@@ -274,18 +288,190 @@ impl PrototypeCatalog {
                         | "world"
                 ) || (abilities && matches!(node.kind(), "abl" | "epp" | "apc" | "apn"))
                     || !node.name.contains('.');
-                if !wanted {
-                    continue;
+                if wanted {
+                    names.push((node.name.to_string(), record));
                 }
-                bucket_names.entry(node.name.to_string()).or_insert(record);
+            }
+            (ids, names)
+        };
+
+        let parse_proto = |hash: u64| -> Option<(String, u64)> {
+            let bytes = install.read_hash(hash)?.ok()?;
+            let node = prototype::read(&bytes).ok()?;
+            Some((node.name.to_string(), hash))
+        };
+
+        let (proto_pairs, bucket_parts) = if workers <= 1
+            || (proto_hashes.len() + bucket_hashes.len() < 32)
+        {
+            let protos: Vec<(String, u64)> =
+                proto_hashes.iter().filter_map(|&h| parse_proto(h)).collect();
+            let buckets: Vec<_> = bucket_hashes.iter().map(|&h| parse_bucket(h)).collect();
+            (protos, buckets)
+        } else {
+            let next_p = std::sync::atomic::AtomicUsize::new(0);
+            let next_b = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    handles.push(scope.spawn(|| {
+                        let mut local_p = Vec::new();
+                        loop {
+                            let i = next_p.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= proto_hashes.len() {
+                                break;
+                            }
+                            if let Some(pair) = parse_proto(proto_hashes[i]) {
+                                local_p.push(pair);
+                            }
+                        }
+                        let mut local_b = Vec::new();
+                        loop {
+                            let i = next_b.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= bucket_hashes.len() {
+                                break;
+                            }
+                            local_b.push(parse_bucket(bucket_hashes[i]));
+                        }
+                        (local_p, local_b)
+                    }));
+                }
+                let mut all_p = Vec::with_capacity(proto_hashes.len());
+                let mut all_b = Vec::with_capacity(bucket_hashes.len());
+                for h in handles {
+                    if let Ok((lp, lb)) = h.join() {
+                        all_p.extend(lp);
+                        all_b.extend(lb);
+                    }
+                }
+                (all_p, all_b)
+            })
+        };
+
+        let mut by_name = HashMap::with_capacity(proto_pairs.len());
+        for (name, hash) in proto_pairs {
+            by_name.entry(name).or_insert(hash);
+        }
+        let total_ids: usize = bucket_parts.iter().map(|(ids, _)| ids.len()).sum();
+        let total_names: usize = bucket_parts.iter().map(|(_, names)| names.len()).sum();
+        let mut objects_by_id = U64Map::with_capacity_and_hasher(total_ids, Default::default());
+        let mut bucket_names = HashMap::with_capacity(total_names);
+        for (ids, names) in bucket_parts {
+            for (id, rec) in ids {
+                objects_by_id.entry(id).or_insert(rec);
+            }
+            for (name, rec) in names {
+                bucket_names.entry(name).or_insert(rec);
             }
         }
+        let mut sorted_names = Vec::with_capacity(by_name.len() + bucket_names.len());
+        for (name, &hash) in &by_name {
+            sorted_names.push((
+                name.to_ascii_lowercase(),
+                name.clone(),
+                NameTarget::Prototype(hash),
+            ));
+        }
+        for (name, &rec) in &bucket_names {
+            sorted_names.push((
+                name.to_ascii_lowercase(),
+                name.clone(),
+                NameTarget::Bucket(rec),
+            ));
+        }
+        sorted_names.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
         Self {
             by_name,
             bucket_names,
+            sorted_names,
             objects_by_id,
-            bucket_cache: std::sync::Mutex::new(HashMap::new()),
+            bucket_cache: std::sync::Mutex::new(BucketCache::default()),
         }
+    }
+
+    /// Locates prototype and bucket archive hashes using `PINF`/`PBCK` from
+    /// `swtor_main_global*` when present, falling back to a full sweep only
+    /// for synthetic test installs that lack `PINF`/`PBCK`.
+    fn discover_sources(install: &tor_vfs::Install) -> (Vec<u64>, Vec<u64>) {
+        // Try known `PINF`/`PBCK` paths first so normal launches never need to
+        // load `kinds-*.bin` or probe `swtor_main_global*` entries.
+        let mut pinf = None;
+        let mut pbck = None;
+        for path in [
+            "/resources/systemgenerated/prototypes.info",
+            "/resources/systemgenerated/client.gom.pinf",
+        ] {
+            let h = tor_vfs::hash::game_path_hash(path);
+            if let Some(Ok(p)) = install.read_prefix(path, 4)
+                && p.starts_with(pack::PINF_MAGIC)
+            {
+                pinf = Some(h);
+                break;
+            }
+        }
+        for path in [
+            "/resources/systemgenerated/buckets.info",
+            "/resources/systemgenerated/client.gom.pbck",
+        ] {
+            let h = tor_vfs::hash::game_path_hash(path);
+            if let Some(Ok(p)) = install.read_prefix(path, 4)
+                && p.starts_with(pack::PBCK_MAGIC)
+            {
+                pbck = Some(h);
+                break;
+            }
+        }
+        if pinf.is_none() || pbck.is_none() {
+            for (h, l) in install.iter() {
+                let name = install
+                    .archive_path(l.archive)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                if !name.starts_with("swtor_main_global") {
+                    continue;
+                }
+                match install.read_hash_prefix(*h, 4) {
+                    Some(Ok(p)) if p.starts_with(pack::PINF_MAGIC) => pinf = Some(*h),
+                    Some(Ok(p)) if p.starts_with(pack::PBCK_MAGIC) => pbck = Some(*h),
+                    _ => {}
+                }
+                if pinf.is_some() && pbck.is_some() {
+                    break;
+                }
+            }
+        }
+        if let (Some(p), Some(b)) = (pinf, pbck)
+            && let Some(Ok(objects_bytes)) = install.read_hash(p)
+            && let Some(Ok(buckets_bytes)) = install.read_hash(b)
+            && let Ok(objects) = pack::objects(&objects_bytes)
+            && let Ok(buckets) = pack::buckets(&buckets_bytes)
+        {
+            let bucket_hashes: Vec<u64> = buckets
+                .iter()
+                .map(|name| tor_vfs::hash::game_path_hash(&pack::bucket_path(name)))
+                .collect();
+            let proto_hashes: Vec<u64> = objects
+                .iter()
+                .filter(|o| o.is_prototype())
+                .map(|o| tor_vfs::hash::game_path_hash(&pack::prototype_path(o.id)))
+                .collect();
+            return (proto_hashes, bucket_hashes);
+        }
+        let mut proto_hashes = Vec::new();
+        let mut bucket_hashes = Vec::new();
+        for hash in install.sweep_order() {
+            let Some(Ok(head)) = install.read_hash_prefix(hash, 4) else {
+                continue;
+            };
+            if &head[..] == prototype::MAGIC {
+                proto_hashes.push(hash);
+            } else if &head[..] == bucket::MAGIC {
+                bucket_hashes.push(hash);
+            }
+        }
+        (proto_hashes, bucket_hashes)
     }
 
     /// A record by name, decoded.
@@ -405,32 +591,42 @@ impl PrototypeCatalog {
         prefix: &str,
     ) -> Vec<(u64, String, Fields)> {
         let prefix = prefix.to_ascii_lowercase();
-        let wanted = |name: &String| name.to_ascii_lowercase().starts_with(&prefix);
+        let start = self
+            .sorted_names
+            .partition_point(|(k, _, _)| k.as_str() < prefix.as_str());
         let mut out = Vec::new();
-        for (_name, hash) in self.by_name.iter().filter(|(name, _)| wanted(name)) {
-            let Some(Ok(bytes)) = install.read_hash(*hash) else {
-                continue;
-            };
-            let Ok(node) = prototype::read(&bytes) else {
-                continue;
-            };
-            let (id, name) = (node.id, node.name.to_string());
-            let Ok(fields) = node.decode() else {
-                continue;
-            };
-            out.push((id, name, fields));
-        }
-        let mut by_bucket: HashMap<u64, Vec<&BucketRecord>> = HashMap::new();
-        for (_, record) in self.bucket_names.iter().filter(|(name, _)| wanted(name)) {
-            by_bucket.entry(record.bucket).or_default().push(record);
+        let mut by_bucket: U64Map<Vec<BucketRecord>> = U64Map::default();
+        for (lower, _, target) in &self.sorted_names[start..] {
+            if !lower.starts_with(&prefix) {
+                break;
+            }
+            match *target {
+                NameTarget::Prototype(hash) => {
+                    let Some(Ok(bytes)) = install.read_hash(hash) else {
+                        continue;
+                    };
+                    let Ok(node) = prototype::read(&bytes) else {
+                        continue;
+                    };
+                    let (id, name) = (node.id, node.name.to_string());
+                    let Ok(fields) = node.decode() else {
+                        continue;
+                    };
+                    out.push((id, name, fields));
+                }
+                NameTarget::Bucket(record) => {
+                    by_bucket.entry(record.bucket).or_default().push(record);
+                }
+            }
         }
         let mut buckets: Vec<u64> = by_bucket.keys().copied().collect();
-        buckets.sort();
+        buckets.sort_unstable();
         for bucket in buckets {
-            let Some(Ok(bytes)) = install.read_hash(bucket) else {
+            let records = &by_bucket[&bucket];
+            let Ok(bytes) = records[0].bucket_bytes(install, &self.bucket_cache) else {
                 continue;
             };
-            for record in &by_bucket[&bucket] {
+            for record in records {
                 let (Ok(name), Ok(fields)) = (record.name_in(&bytes), record.fields_in(&bytes))
                 else {
                     continue;
@@ -447,13 +643,16 @@ impl PrototypeCatalog {
     /// (`npc.companion.`), from the catalog's one walk of the install.
     pub fn names_starting_with(&self, prefix: &str) -> Vec<String> {
         let prefix = prefix.to_ascii_lowercase();
-        let mut out: Vec<String> = self
-            .by_name
-            .keys()
-            .chain(self.bucket_names.keys())
-            .filter(|name| name.to_ascii_lowercase().starts_with(&prefix))
-            .cloned()
-            .collect();
+        let start = self
+            .sorted_names
+            .partition_point(|(k, _, _)| k.as_str() < prefix.as_str());
+        let mut out = Vec::new();
+        for (lower, orig, _) in &self.sorted_names[start..] {
+            if !lower.starts_with(&prefix) {
+                break;
+            }
+            out.push(orig.clone());
+        }
         out.sort();
         out.dedup();
         out
@@ -467,19 +666,16 @@ impl PrototypeCatalog {
         if wanted.is_empty() {
             return vec![];
         }
-        let matches = |name: &&String| {
-            let lower = name.to_ascii_lowercase();
-            lower == wanted
-                || lower
-                    .strip_suffix(&wanted)
-                    .is_some_and(|head| head.ends_with('.'))
-        };
         let mut out: Vec<String> = self
-            .by_name
-            .keys()
-            .chain(self.bucket_names.keys())
-            .filter(matches)
-            .cloned()
+            .sorted_names
+            .iter()
+            .filter(|(lower, _, _)| {
+                lower == &wanted
+                    || lower
+                        .strip_suffix(&wanted)
+                        .is_some_and(|head| head.ends_with('.'))
+            })
+            .map(|(_, orig, _)| orig.clone())
             .collect();
         out.sort();
         out.dedup();
@@ -524,15 +720,15 @@ impl PrototypeCatalog {
     /// buckets that hold them and nothing else.
     pub fn objects(&self, install: &tor_vfs::Install, wanted: &[u64]) -> Objects {
         let mut out = Objects::default();
-        // One read per bucket, however many of its objects are wanted.
-        let mut buckets: HashMap<u64, Option<Cow<'_, [u8]>>> = HashMap::new();
+        // One read per bucket through the bounded LRU cache.
+        let mut buckets: U64Map<Option<Arc<[u8]>>> = U64Map::default();
         for id in wanted {
             let Some(record) = self.objects_by_id.get(id) else {
                 continue;
             };
-            let bytes = buckets
-                .entry(record.bucket)
-                .or_insert_with(|| install.read_hash(record.bucket).and_then(Result::ok));
+            let bytes = buckets.entry(record.bucket).or_insert_with(|| {
+                record.bucket_bytes(install, &self.bucket_cache).ok()
+            });
             let Some(bytes) = bytes.as_ref() else {
                 continue;
             };

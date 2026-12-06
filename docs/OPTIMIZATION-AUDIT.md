@@ -28,11 +28,10 @@ This document records a complete, crate-by-crate performance and architecture au
 
 | Status | Items | Commits / Notes |
 | :--- | :--- | :--- |
-| **Done** | `OPT-01`, `OPT-02`, `OPT-03`, `OPT-04`, `OPT-06`, `OPT-39`, `OPT-40`, `OPT-41`, `OPT-42`, `OPT-43`, `OPT-44`, `OPT-45`, `RW-04` (`find_path` bug fix) | `8bd4900` (merged in `387466c`) |
-| **Partial** | `OPT-05`, `OPT-46` | `8bd4900` (shared `Install`/`Catalog`, `.stb` cache, music env/cache cap; flat trigger table & `.trigger` bug fix) |
-| **Partial** | `RW-01`, `RW-08`, `OPT-33` | PR #1 (`5c65814`, `b29029d`), PR #2 (`3354a1b`), PR #4 (`9fa9d58`), PR #5 (`a9016af`, `d62fb83`) |
+| **Done** | `OPT-01`, `OPT-02`, `OPT-03`, `OPT-04`, `OPT-06`, `OPT-39`, `OPT-40`, `OPT-41`, `OPT-42`, `OPT-43`, `OPT-44`, `OPT-45`, `RW-01`, `RW-02`, `RW-03`, `RW-04`, `RW-05`, `RW-06`, `RW-07`, `RW-09`, `RW-10` | `8bd4900` (Phase 0), `e2120a4` (`RW-03`), `ea43d7d` (`RW-01`, `RW-02`, `RW-04`), local `main` (Phase 2 `RW-10`/`RW-05`/`RW-06` + Phase 3 `RW-07`/`RW-08` `flash_feed` cache/`RW-09`) |
+| **Partial** | `OPT-05`, `OPT-46`, `RW-08`, `OPT-33` | `8bd4900` (`OPT-05`/`OPT-46`), PR #2/#4/#5 + local `main` (`RW-08` async streaming + `flash_feed` cache; `main.rs` file split remains), `9fa9d58` (`OPT-33`) |
 | **Extra Perf Wins (Outside Audit)** | `sync_character_texture_options` `Assets::iter_mut` fix; SpeedTree `_l0/_l1/_l2` `VisibilityRange` LODs; apparent-size prop ranking & `Prop Detail` | `4e75c03` (render thread `17.8 -> 8.8 ms`), `9165b11`, `02fdaa6`, `66772d3` |
-| **Open** | `RW-02`, `RW-03`, `RW-04` (BVH rewrite), `RW-05`, `RW-06`, `RW-07`, `RW-09`, `RW-10`, `OPT-07`..`OPT-32`, `OPT-34`..`OPT-38`, `OPT-47` | Untouched through `7981b30` |
+| **Open** | `OPT-07`..`OPT-32`, `OPT-34`..`OPT-38`, `OPT-47` | Remaining targeted optimizations |
 
 ---
 

@@ -440,15 +440,33 @@ pub fn update_dock(
         let top = (y0 + inset).clamp(0.0, hud_h);
         let right = (x1 - inset).clamp(left, hud_w);
         let bottom = (y1 - inset).clamp(top, hud_h);
-        dock_node.left = Val::Percent(left / hud_w * 100.0);
-        dock_node.top = Val::Percent(top / hud_h * 100.0);
-        dock_node.width = Val::Percent((right - left) / hud_w * 100.0);
-        dock_node.height = Val::Percent((bottom - top) / hud_h * 100.0);
+        let next_left = Val::Percent(left / hud_w * 100.0);
+        let next_top = Val::Percent(top / hud_h * 100.0);
+        let next_width = Val::Percent((right - left) / hud_w * 100.0);
+        let next_height = Val::Percent((bottom - top) / hud_h * 100.0);
+        if dock_node.left != next_left {
+            dock_node.left = next_left;
+        }
+        if dock_node.top != next_top {
+            dock_node.top = next_top;
+        }
+        if dock_node.width != next_width {
+            dock_node.width = next_width;
+        }
+        if dock_node.height != next_height {
+            dock_node.height = next_height;
+        }
         let win_sf = windows.single().map(|w| w.scale_factor()).unwrap_or(1.0);
         let eff_w = (right - left) / win_sf.max(0.1) / ui_scale.max(0.1);
         cur_scale = (eff_w / 960.0).clamp(0.35, 1.5);
-        dock_node.padding = UiRect::all(Val::Px(10.0 * cur_scale));
-        dock_node.row_gap = Val::Px(8.0 * cur_scale);
+        let next_pad = UiRect::all(Val::Px(10.0 * cur_scale));
+        let next_gap = Val::Px(8.0 * cur_scale);
+        if dock_node.padding != next_pad {
+            dock_node.padding = next_pad;
+        }
+        if dock_node.row_gap != next_gap {
+            dock_node.row_gap = next_gap;
+        }
         if *dock_vis == Visibility::Hidden || (cur_scale - state.last_scale).abs() > 0.02 {
             *dock_vis = Visibility::Visible;
             state.last_scale = cur_scale;

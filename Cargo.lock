@@ -3832,17 +3832,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "khronos-egl"
-version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6aae1df220ece3c0ada96b8153459b67eebe9ae9212258bb0134ae60416fdf76"
-dependencies = [
- "libc",
- "libloading",
- "pkg-config",
-]
-
-[[package]]
 name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4184,7 +4173,6 @@ dependencies = [
  "num-traits",
  "once_cell",
  "rustc-hash 1.1.0",
- "spirv",
  "thiserror 2.0.21",
  "unicode-ident",
 ]
@@ -4194,7 +4182,7 @@ name = "naga-agal"
 version = "0.8.0"
 dependencies = [
  "bitflags 2.13.2",
- "naga 30.0.2",
+ "naga 29.0.4",
  "num-derive 0.4.2",
  "num-traits",
 ]
@@ -4204,7 +4192,7 @@ name = "naga-pixelbender"
 version = "0.8.0"
 dependencies = [
  "anyhow",
- "naga 30.0.2",
+ "naga 29.0.4",
  "ruffle_render",
 ]
 
@@ -4761,7 +4749,6 @@ dependencies = [
  "bitflags 2.13.2",
  "objc2 0.6.5",
  "objc2-core-foundation",
- "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
 ]
@@ -5656,7 +5643,7 @@ dependencies = [
  "swf",
  "thiserror 2.0.21",
  "tracing",
- "wgpu 30.0.2",
+ "wgpu 29.0.4",
  "zune-jpeg",
 ]
 
@@ -5671,7 +5658,7 @@ dependencies = [
  "image",
  "indexmap",
  "lru",
- "naga 30.0.2",
+ "naga 29.0.4",
  "naga-agal",
  "naga-pixelbender",
  "ruffle_render",
@@ -5679,7 +5666,7 @@ dependencies = [
  "swf",
  "tracing",
  "web-sys",
- "wgpu 30.0.2",
+ "wgpu 29.0.4",
  "wgpu-profiler",
 ]
 
@@ -7081,8 +7068,6 @@ dependencies = [
  "hashbrown 0.17.2",
  "js-sys",
  "log",
- "naga 30.0.2",
- "parking_lot",
  "portable-atomic",
  "profiling",
  "raw-window-handle",
@@ -7121,7 +7106,7 @@ dependencies = [
  "rustc-hash 1.1.0",
  "smallvec",
  "thiserror 2.0.21",
- "wgpu-core-deps-apple 29.0.4",
+ "wgpu-core-deps-apple",
  "wgpu-core-deps-windows-linux-android 29.0.4",
  "wgpu-hal 29.0.4",
  "wgpu-naga-bridge 29.0.4",
@@ -7154,8 +7139,6 @@ dependencies = [
  "rustc-hash 1.1.0",
  "smallvec",
  "thiserror 2.0.21",
- "wgpu-core-deps-apple 30.0.2",
- "wgpu-core-deps-emscripten",
  "wgpu-core-deps-windows-linux-android 30.0.2",
  "wgpu-hal 30.0.2",
  "wgpu-naga-bridge 30.0.2",
@@ -7169,24 +7152,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5e39e26c4c0e07589e67d18546cf79ff45383659fc72fca4dd293358a0347f3"
 dependencies = [
  "wgpu-hal 29.0.4",
-]
-
-[[package]]
-name = "wgpu-core-deps-apple"
-version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d3f2f24aee039ffe9ef527300daf6b7428c58edeefdaa1700f4fa0fd754df16"
-dependencies = [
- "wgpu-hal 30.0.2",
-]
-
-[[package]]
-name = "wgpu-core-deps-emscripten"
-version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55ccf093bd215ae9dc4f96df293e675513ac1f2569f8293a2911cc34ca3505d1"
-dependencies = [
- "wgpu-hal 30.0.2",
 ]
 
 [[package]]
@@ -7258,54 +7223,22 @@ version = "30.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a57452fe453658e141aafdb09de1028afa498805fab518238ddf372a518813ff"
 dependencies = [
- "android_system_properties",
- "arrayvec",
- "ash",
- "bit-set 0.10.0",
  "bitflags 2.13.2",
- "block2 0.6.2",
- "bytemuck",
  "cfg-if",
  "cfg_aliases",
- "glow",
- "glutin_wgl_sys",
- "gpu-allocator",
  "hashbrown 0.17.2",
- "js-sys",
- "khronos-egl",
- "libc",
  "libloading",
  "log",
  "naga 30.0.2",
  "naga-types",
- "ndk-sys",
- "objc2 0.6.5",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
- "objc2-quartz-core 0.3.2",
- "once_cell",
- "ordered-float",
- "parking_lot",
  "portable-atomic",
  "portable-atomic-util",
- "profiling",
- "range-alloc",
  "raw-window-handle",
- "raw-window-metal",
  "renderdoc-sys",
- "smallvec",
  "static_assertions",
  "thiserror 2.0.21",
- "wasm-bindgen",
- "wayland-sys",
- "web-sys",
  "wgpu-naga-bridge 30.0.2",
  "wgpu-types 30.0.2",
- "windows",
- "windows-core",
- "windows-result",
 ]
 
 [[package]]
@@ -7330,13 +7263,13 @@ dependencies = [
 
 [[package]]
 name = "wgpu-profiler"
-version = "0.28.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a15a635a2a2ec0b9787589f17dbbffaa7960e779bcf0348a67f73c3e7665f9eb"
+checksum = "948e23cc220c021611e4de4072b20365192e861cde1f2d17437c1cdd7651bbc0"
 dependencies = [
  "parking_lot",
  "thiserror 2.0.21",
- "wgpu 30.0.2",
+ "wgpu 29.0.4",
 ]
 
 [[package]]

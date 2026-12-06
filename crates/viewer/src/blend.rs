@@ -507,6 +507,10 @@ fn rotate_chain(
     axis: Vec3,
     angle: f32,
 ) {
+    let n = places.len().min(skeleton.skeleton.len());
+    // Stack-allocated descendant mask avoids O(B^2) parent-chain walks.
+    let mut is_desc = [false; 256];
+    let mut heap_desc = Vec::new();
     for (name, share) in chain {
         let Some(index) = skeleton
             .skeleton
@@ -515,13 +519,38 @@ fn rotate_chain(
         else {
             continue;
         };
-        if index >= places.len() {
+        if index >= n {
             continue;
         }
         let pivot = places[index].translation;
         let turn = Quat::from_axis_angle(axis, angle * share);
-        for (joint, place) in places.iter_mut().enumerate() {
-            if !is_descendant(skeleton, joint, index) {
+        let mask: &mut [bool] = if n <= is_desc.len() {
+            is_desc[..n].fill(false);
+            &mut is_desc[..n]
+        } else {
+            heap_desc.clear();
+            heap_desc.resize(n, false);
+            &mut heap_desc
+        };
+        mask[index] = true;
+        // Parent bones in SWTOR skeletons precede their children, so one pass
+        // marks the entire subtree; fall back to `is_descendant` only if a
+        // bone's parent has a higher index than the bone itself.
+        for joint in 0..n {
+            if mask[joint] {
+                continue;
+            }
+            if let Some(p) = skeleton.skeleton[joint].parent {
+                let p = p as usize;
+                if p < joint {
+                    mask[joint] = mask[p];
+                } else {
+                    mask[joint] = is_descendant(skeleton, joint, index);
+                }
+            }
+        }
+        for (joint, place) in places[..n].iter_mut().enumerate() {
+            if !mask[joint] {
                 continue;
             }
             place.translation = pivot + turn * (place.translation - pivot);

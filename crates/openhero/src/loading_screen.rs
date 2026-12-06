@@ -101,7 +101,7 @@ pub fn dress(
     // The area's picture, matched by its own name and its title.
     let title = children.iter().find_map(|c| titles.get(c).ok()).map(|t| t.0.clone()).unwrap_or_default();
     let screen_name = match choice.as_deref() {
-        Some(crate::AreaChoice::Area { id, .. }) => install
+        Some(crate::AreaChoice { id, .. }) => install
             .read(&format!("/resources/world/areas/{id}/area.dat"))
             .and_then(Result::ok)
             .and_then(|dat| fmt_swtor::area::internal_name(&dat))

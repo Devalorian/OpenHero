@@ -104,6 +104,7 @@ pub struct AnimatedMaterial {
 /// assets, so it runs on a worker and the frame only makes the handles.
 pub fn decode_named_maps(install: &Install, name: &str) -> swtor_world::materials::Library {
     let mut library = swtor_world::materials::Library::with_budget(TEXEL_BUDGET);
+    library.set_prefer_gpu_textures(true);
     if let Some(path) = fmt_swtor::mat::install_path(name) {
         library.capped_maps_dyed(install, &path, PROP_MAX_SIDE, swtor_world::materials::Maps::All, None);
     }
@@ -112,13 +113,13 @@ pub fn decode_named_maps(install: &Install, name: &str) -> swtor_world::material
 
 /// The handles one run has made: each material and each image once, by the
 /// file and cap it came from.
-#[derive(Default)]
 pub struct Library {
     inner: swtor_world::materials::Library,
     materials: HashMap<String, Option<Handle<StandardMaterial>>>,
     character_shaders: HashMap<AssetId<StandardMaterial>, CharacterShader>,
     vegetation_materials: std::collections::HashSet<AssetId<StandardMaterial>>,
     images: HashMap<(usize, bool), Handle<Image>>,
+    gpu_images: HashMap<(usize, bool), Handle<Image>>,
     /// A head's normal map with a face's scar worked in, by the normal map
     /// and the scar's path: many NPCs share a head and a scar and differ
     /// only in skin colour, and the blend cost ~80 ms a head.
@@ -137,6 +138,27 @@ pub struct Library {
     pub track_upscale: bool,
     /// Pairs of 1x and (lazily populated) 2x image handles for character materials.
     pub upscale_pairs: Vec<UpscalePair>,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        let mut inner = swtor_world::materials::Library::default();
+        inner.set_prefer_gpu_textures(true);
+        Library {
+            inner,
+            materials: HashMap::new(),
+            character_shaders: HashMap::new(),
+            vegetation_materials: std::collections::HashSet::new(),
+            images: HashMap::new(),
+            gpu_images: HashMap::new(),
+            scarred: HashMap::new(),
+            prepared: HashMap::new(),
+            prebuilt: HashMap::new(),
+            animated: Vec::new(),
+            track_upscale: false,
+            upscale_pairs: Vec::new(),
+        }
+    }
 }
 
 /// What a record paints on a material beyond its own maps: the garment's
@@ -159,8 +181,10 @@ impl Library {
     /// library's. The area's NPCs get one of their own, so that the props,
     /// which are decoded first, cannot use up the textures their faces need.
     pub fn with_budget(budget: usize) -> Self {
+        let mut inner = swtor_world::materials::Library::with_budget(budget);
+        inner.set_prefer_gpu_textures(true);
         Library {
-            inner: swtor_world::materials::Library::with_budget(budget),
+            inner,
             ..Library::default()
         }
     }
@@ -321,7 +345,10 @@ impl Library {
                 normal_1x: None,
                 normal_2x: None,
             };
-            if let Some(diffuse) = &resolved.diffuse {
+            if let Some(gpu) = &resolved.diffuse_gpu {
+                let handle = self.gpu_image(gpu, images, false, resolved.sampler);
+                out.base_color_texture = Some(handle);
+            } else if let Some(diffuse) = &resolved.diffuse {
                 let handle = if is_hair {
                     match hair {
                         Some(colour) => {
@@ -488,7 +515,11 @@ impl Library {
             if track && (pair.base_1x.is_some() || pair.normal_1x.is_some()) {
                 self.upscale_pairs.push(pair);
             }
-            if let Some(emissive) = &resolved.emissive {
+            if let Some(emissive_gpu) = &resolved.emissive_gpu {
+                out.emissive = LinearRgba::rgb(3.2, 3.2, 3.2);
+                out.emissive_exposure_weight = 0.0;
+                out.emissive_texture = Some(self.gpu_image(emissive_gpu, images, false, None));
+            } else if let Some(emissive) = &resolved.emissive {
                 // Emissive strips, ceiling light panels and consoles glow into
                 // the HDR bloom pass regardless of camera exposure.
                 out.emissive = LinearRgba::rgb(3.2, 3.2, 3.2);
@@ -585,6 +616,25 @@ impl Library {
         made
     }
 
+    /// Uploads a GPU-compressed (`BC1`/`BC3`/`BC5`) mip chain once per texture,
+    /// bypassing CPU decompression and releasing CPU bytes after upload.
+    fn gpu_image(
+        &mut self,
+        tex: &Arc<fmt_swtor::dds::GpuTexture>,
+        images: &mut Assets<Image>,
+        linear: bool,
+        sampler: Option<SamplerSpec>,
+    ) -> Handle<Image> {
+        let key = (Arc::as_ptr(tex) as usize, linear);
+        if let Some(cached) = self.gpu_images.get(&key) {
+            return cached.clone();
+        }
+        let built = crate::dds::compressed_image(tex, linear);
+        let made = add_image(built, images, sampler);
+        self.gpu_images.insert(key, made.clone());
+        made
+    }
+
     /// The image for `decoded`, made once: the library's maps are shared by
     /// every material that names the same file, and so is the upload.
     fn image(
@@ -604,7 +654,15 @@ impl Library {
             return made;
         }
         let at = std::time::Instant::now();
-        let made = image(decoded, images, linear, sampler);
+        // World/prop textures do not need a permanent CPU pixel copy after GPU
+        // upload; character textures tracked for 2x conversation upscaling keep
+        // CPU data so `upscale_image_2x` can read them.
+        let usages = if self.track_upscale {
+            RenderAssetUsages::default()
+        } else {
+            RenderAssetUsages::RENDER_WORLD
+        };
+        let made = add_image(build_image_with_usages(decoded, linear, usages), images, sampler);
         if std::env::var_os("OPENHERO_LOOK_TIMING").is_some() {
             eprintln!(
                 "image built here: {}x{} linear {linear}, {:.0} ms",
@@ -796,15 +854,6 @@ pub fn prepare_skin(
     })
 }
 
-fn image(
-    decoded: &Decoded,
-    images: &mut Assets<Image>,
-    linear: bool,
-    sampler: Option<SamplerSpec>,
-) -> Handle<Image> {
-    into_image(decoded.clone(), images, linear, sampler)
-}
-
 /// The sampler a texture's `.tex` names, in Bevy's terms. A texture with no
 /// `.tex` beside it repeats and filters linearly on both axes, which is what
 /// every texture did before.
@@ -868,6 +917,10 @@ fn add_image(mut image: Image, images: &mut Assets<Image>, sampler: Option<Sampl
 
 /// A texture's image with its full mip chain, without a sampler.
 fn build_image(decoded: &Decoded, linear: bool) -> Image {
+    build_image_with_usages(decoded, linear, RenderAssetUsages::default())
+}
+
+fn build_image_with_usages(decoded: &Decoded, linear: bool, usages: RenderAssetUsages) -> Image {
     let format = if linear {
         TextureFormat::Rgba8Unorm
     } else {
@@ -886,7 +939,7 @@ fn build_image(decoded: &Decoded, linear: bool) -> Image {
         TextureDimension::D2,
         data,
         format,
-        RenderAssetUsages::default(),
+        usages,
     );
     image.texture_descriptor.mip_level_count = levels;
     image

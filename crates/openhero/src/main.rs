@@ -139,7 +139,7 @@ fn main() {
     viewer::setup::apply_saved_game_dir();
     // The setup screen asks for the game's folder. It opens when asked for,
     // and on a run that needs the game's files but cannot find them.
-    let no_install = tor_vfs::Install::find().is_none() && !arena_requested();
+    let no_install = tor_vfs::Install::find().is_none();
     if no_install {
         eprintln!("No SWTOR install was found, so the setup screen opens.");
     }
@@ -1160,6 +1160,10 @@ static ABILITY_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityI
 /// [`arm`]. A name missing here falls back to the record name, tidied.
 static GAME_NAMES: std::sync::Mutex<Option<std::collections::HashMap<AbilityId, String>>> =
     std::sync::Mutex::new(None);
+/// Incremented whenever `GAME_NAMES`, `GAME_DESCRIPTIONS`, `ABILITY_ICONS`, or
+/// `GAME_DESC_TOKENS` is updated so `flash_feed`'s bar cache invalidates cleanly
+/// once background ability loading finishes.
+static ABILITY_META_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The game's own English tooltip description for each ability read, filled
 /// once by [`arm`] from `str.abl` variant 1.
@@ -1316,6 +1320,7 @@ impl Armory {
                 .get_or_insert_with(Default::default)
                 .extend(swtor_world::abilities::localized_descriptions(install, &lang, &refs));
         }
+        ABILITY_META_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         if let Some(table) = &self.actions {
             register_kit_clips(
                 install,
@@ -1906,6 +1911,7 @@ fn prepare_arm(
     if let Ok(mut descs) = GAME_DESCRIPTIONS.lock() {
         descs.get_or_insert_with(Default::default).extend(described);
     }
+    ABILITY_META_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     marks.mark("names");
     // Each of the foes' abilities' own clips, from its effect scripts. The
     // player's kit registers its own when it is built.
@@ -3496,6 +3502,7 @@ fn add_kit(world: &mut sim::World, kit: &swtor_world::arsenal::Kit) {
             .get_or_insert_with(Default::default)
             .extend(kit.desc_tokens.iter().cloned());
     }
+    ABILITY_META_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     for (def, name) in &kit.abilities {
         remember_name(
             def.id,
@@ -4361,9 +4368,7 @@ fn load_area_play(
     choice: Res<AreaChoice>,
 ) {
     let started = std::time::Instant::now();
-    let AreaChoice::Area { id, spawn } = &*choice else {
-        return;
-    };
+    let AreaChoice { id, spawn } = &*choice;
     let id = id.trim().to_string();
     let spawn = spawn.clone();
     let Some(install) = open_or_shared_install(&mut commands, shared_install.as_deref()) else {
@@ -4659,45 +4664,23 @@ fn load_area_play(
     }
 }
 
-/// The id the area picker gives its "Practice arena" entry. No area in the
-/// install has an id like it.
-const ARENA_ID: &str = "practice-arena";
-
-/// Whether the run asked for the practice arena: `--arena` or
-/// `OPENHERO_ARENA=1`, the self-playing tour (`--demo` or `OPENHERO_DEMO=1`),
-/// or a console script (`--cmds` or `OPENHERO_CMDS`), whose fights are set in
-/// the arena.
-fn arena_requested() -> bool {
-    let args: Vec<String> = std::env::args().collect();
-    let flag = |name: &str| args.iter().any(|a| a == name);
-    let on = |var: &str| std::env::var(var).is_ok_and(|v| v.trim() == "1");
-    flag("--arena")
-        || on("OPENHERO_ARENA")
-        || flag("--demo")
-        || on("OPENHERO_DEMO")
-        || flag("--cmds")
-        || std::env::var("OPENHERO_CMDS").is_ok_and(|v| !v.trim().is_empty())
-}
-
 /// Present while the program shows the area picker. Nothing is built behind
 /// the picker, so the window shows a plain dark background, and the sim does
 /// not run.
 #[derive(Resource)]
-struct Picking;
+pub(crate) struct Picking;
 
-/// The area list, when the run named no area and did not ask for the
-/// practice arena: the program opens on a picker over a plain background, so
-/// any map the install holds can be tried without knowing its folder id. The
-/// list is `data/areas.txt`, each id checked against the install, with the
-/// practice arena as its first entry.
+/// The area list, when the run named no area: the program opens on a picker
+/// over a plain background, so any map the install holds can be tried without
+/// knowing its folder id. The list is `data/areas.txt`, each id checked
+/// against the install.
 fn open_picker(
     commands: &mut Commands,
     shared_install: Option<&viewer::SharedInstall>,
     g: &mut Game,
 ) {
     let Some(install) = open_or_shared_install(commands, shared_install) else {
-        g.log
-            .push("picker: no game install found; using the practice arena".into());
+        g.log.push("picker: no game install found".into());
         return;
     };
     let path = swtor_world::arealist::path();
@@ -4721,17 +4704,12 @@ fn open_picker(
         areas.len(),
         listed.len()
     ));
-    let mut rows = vec![swtor_world::arealist::Area {
-        id: ARENA_ID.to_string(),
-        name: "Practice arena".to_string(),
-    }];
-    rows.extend(areas);
-    commands.insert_resource(viewer::chooser::Picker::new(&rows));
+    commands.insert_resource(viewer::chooser::Picker::new(&areas));
 }
 
 /// Marker for the fullscreen loading overlay shown while an area builds.
 #[derive(Component)]
-struct LoadingScreen;
+pub(crate) struct LoadingScreen;
 
 /// Defers `show_area` and `show_conversation` until the loading screen shows
 /// the area's name, before decoding meshes, textures and characters.
@@ -4758,27 +4736,22 @@ fn tick_loading_screen(pending: Option<ResMut<PendingAreaBuild>>) {
     }
 }
 
-/// What a run loads: an area by its id (with an optional taxi spawn point),
-/// or the practice arena. A plain run chooses in the area picker;
-/// `OPENHERO_AREA`, `--arena` and the presets choose at start-up.
+/// What a run loads: an area by its id (with an optional taxi spawn point).
+/// A plain run chooses in the area picker; `OPENHERO_AREA` chooses at start-up.
 #[derive(Resource, Clone, Debug, PartialEq)]
-enum AreaChoice {
-    Area {
-        id: String,
-        spawn: Option<swtor_world::areas::TaxiPoint>,
-    },
-    Arena,
+struct AreaChoice {
+    id: String,
+    spawn: Option<swtor_world::areas::TaxiPoint>,
 }
 
-/// What the run asked for at start-up, if anything: `OPENHERO_AREA`, then
-/// the practice arena. `None` opens the area picker.
+/// What the run asked for at start-up, if anything: `OPENHERO_AREA`.
+/// `None` opens the area picker.
 fn start_choice() -> Option<AreaChoice> {
     match std::env::var("OPENHERO_AREA") {
-        Ok(id) if !id.trim().is_empty() => Some(AreaChoice::Area {
+        Ok(id) if !id.trim().is_empty() => Some(AreaChoice {
             id: id.trim().to_string(),
             spawn: None,
         }),
-        _ if arena_requested() => Some(AreaChoice::Arena),
         _ => None,
     }
 }
@@ -4823,14 +4796,14 @@ fn choose_start(
             &catalog,
             &class,
         ) {
-            begin_load(&mut commands, &drawn, AreaChoice::Area { id, spawn: Some(spawn) }, None);
+            begin_load(&mut commands, &drawn, AreaChoice { id, spawn: Some(spawn) }, None);
             return;
         }
     }
     match start_choice() {
         // `OPENHERO_TAXI=<part of a name>`: arrive at that taxi point of the
         // area instead of its arrival point (`Jeditemple` on Tython).
-        Some(AreaChoice::Area { id, spawn: None })
+        Some(AreaChoice { id, spawn: None })
             if std::env::var("OPENHERO_TAXI").is_ok_and(|t| !t.trim().is_empty()) =>
         {
             let want = std::env::var("OPENHERO_TAXI").unwrap_or_default().trim().to_ascii_lowercase();
@@ -4870,7 +4843,7 @@ fn choose_start(
                     }
                 }
             }
-            begin_load(&mut commands, &drawn, AreaChoice::Area { id, spawn }, None);
+            begin_load(&mut commands, &drawn, AreaChoice { id, spawn }, None);
         }
         Some(choice) => begin_load(&mut commands, &drawn, choice, None),
         None => {
@@ -4889,13 +4862,10 @@ fn begin_load(
     choice: AreaChoice,
     name: Option<&str>,
 ) {
-    let title = match (&choice, name) {
-        (AreaChoice::Arena, _) => "Loading the practice arena...".to_string(),
-        (AreaChoice::Area { spawn: Some(taxi), .. }, Some(name)) => {
-            format!("Loading {name} ({})...", taxi.name)
-        }
-        (AreaChoice::Area { .. }, Some(name)) => format!("Loading {name}..."),
-        (AreaChoice::Area { id, .. }, None) => format!("Loading area {id}..."),
+    let title = match (&choice.spawn, name) {
+        (Some(taxi), Some(name)) => format!("Loading {name} ({})...", taxi.name),
+        (None, Some(name)) => format!("Loading {name}..."),
+        (_, None) => format!("Loading area {}...", choice.id),
     };
     let camera = commands
         .spawn((
@@ -7205,6 +7175,13 @@ fn setup_base(
         // Reinhard, which greyed midtones) and smoothly compresses HDR
         // highlights and emissive strips into bloom instead of clipping.
         Tonemapping::KhronosPbrNeutral,
+        bevy::render::view::ColorGrading {
+            global: bevy::render::view::ColorGradingGlobal {
+                post_saturation: tune.saturation.clamp(0.0, 2.0),
+                ..default()
+            },
+            ..default()
+        },
         DebandDither::Enabled,
         // SSAO requires MSAA off; FXAA keeps edges smooth at low cost.
         Msaa::Off,
@@ -7579,29 +7556,6 @@ fn setup(
             ));
         }
     }
-    if !area_mode {
-        commands.spawn((
-            Mesh3d(meshes.add(Plane3d::default().mesh().size(80.0, 80.0))),
-            MeshMaterial3d(materials.add(Color::srgb(0.36, 0.42, 0.33))),
-        ));
-        // A few pillars, so movement and the camera have something to read
-        // against. An area brings its own room shapes instead.
-        let pillar = meshes.add(Cuboid::new(0.8, 4.0, 0.8));
-        let stone = materials.add(Color::srgb(0.6, 0.58, 0.55));
-        for (x, z) in [
-            (-12.0, -12.0),
-            (12.0, -12.0),
-            (-12.0, 12.0),
-            (12.0, 12.0),
-            (0.0, -20.0),
-        ] {
-            commands.spawn((
-                Mesh3d(pillar.clone()),
-                MeshMaterial3d(stone.clone()),
-                Transform::from_xyz(x, 2.0, z),
-            ));
-        }
-    }
     let capsule = meshes.add(Capsule3d::new(0.35, 1.1));
     let nose = meshes.add(Cuboid::new(0.2, 0.2, 0.4));
     // `show_area` builds the player's dressed body (defaulting to Vette) once
@@ -7859,10 +7813,11 @@ fn sync_character_texture_options(
     }
 }
 
-/// Tells the room lighting where to judge the room from this frame: the
-/// cutscene camera's eye during a conversation shot, the player's cutscene
-/// place while a cutscene holds them, and otherwise the player. A cutscene
-/// change of room snaps the lights at once instead of easing them.
+/// Tells the room lighting where to judge the room from this frame: always
+/// the player's position (using the cutscene pose while a cutscene holds them,
+/// and otherwise the player unit). Using the player rather than the cutscene
+/// camera's `shot.eye` prevents tight reverse-angle shots from drifting across
+/// room bounds and snapping the lighting to an adjacent room.
 fn light_focus(
     game: Res<Game>,
     cutscene: Res<CutsceneState>,
@@ -7874,22 +7829,21 @@ fn light_focus(
     if let Some(screen) = creating.as_deref() {
         studio.facing = screen.yaw;
     }
-    focus.0 = if let Some(shot) = game
-        .talk
-        .as_ref()
-        .and_then(|t| t.director.as_ref())
-        .and_then(|d| d.shot)
-    {
-        Some((Vec3::from(shot.eye), true))
-    } else if let Some(pose) = cutscene.player_pose {
-        Some((Vec3::from(pose.position), true))
-    } else {
+    let in_cutscene = cutscene.player_pose.is_some()
+        || game
+            .talk
+            .as_ref()
+            .and_then(|t| t.director.as_ref())
+            .and_then(|d| d.shot)
+            .is_some();
+    let player_pos = cutscene.player_pose.map(|pose| Vec3::from(pose.position)).or_else(|| {
         game.world
             .units
             .iter()
             .find(|u| u.id == PLAYER)
-            .map(|player| (viewer::to_bevy(player.position), false))
-    };
+            .map(|player| viewer::to_bevy(player.position))
+    });
+    focus.0 = player_pos.map(|pos| (pos, in_cutscene));
 }
 
 /// Scrolls and rotates `uv_transform` on all `AnimatedUV` displays and holograms.
@@ -8535,7 +8489,7 @@ fn picker(
                 begin_load(
                     &mut commands,
                     &drawn,
-                    AreaChoice::Area {
+                    AreaChoice {
                         id: area.id,
                         spawn: taxi,
                     },
@@ -8543,7 +8497,7 @@ fn picker(
                 );
             }
         } else if let Some(area) = picker.chosen().cloned() {
-            if !scripted && area.id != ARENA_ID {
+            if !scripted {
                 let taxis = shared_install
                     .as_deref()
                     .map(|install| swtor_world::areas::taxi_points(&install.0, &area.id))
@@ -8557,13 +8511,9 @@ fn picker(
             // screen comes up in its place.
             commands.remove_resource::<viewer::chooser::Picker>();
             commands.remove_resource::<Picking>();
-            let choice = if area.id == ARENA_ID {
-                AreaChoice::Arena
-            } else {
-                AreaChoice::Area {
-                    id: area.id.clone(),
-                    spawn: None,
-                }
+            let choice = AreaChoice {
+                id: area.id.clone(),
+                spawn: None,
             };
             game.log.push(format!("Opening {}", area.label()));
             begin_load(&mut commands, &drawn, choice, Some(&area.name));
@@ -10155,126 +10105,174 @@ fn flash_feed(g: &Game) -> flash::Feed {
     }
     // The HUD knows each ability by a small whole number. The low half of
     // its install id is whole, above 0 for any real ability, and stays the
-    // same for the same ability.
+    // same for the same ability. Static ability metadata (names, icons,
+    // formatted descriptions, costs, cast times) is cached per `(bar, loadout,
+    // discipline)` so per-frame HUD feeds avoid locking global ability tables
+    // or reformatting descriptions every frame.
     let target_distance = target.as_ref().and_then(|t| t.distance);
-    let bar = g
-        .bar
-        .iter()
-        // An ability with no icon keeps its slot, so the slots after it
-        // still match their keys.
-        .map(|&a| {
-            let def = w.ability(a);
-            let (
-                gcd,
-                cooldown,
-                range_max,
-                energy_cost,
-                force_cost,
-                action_point_cost,
-                cast_time,
-                channel_time,
-                damage_type,
-                in_range,
-            ) = match def {
-                Some(d) => {
-                    let (cast, chan) = match d.activation {
-                        Some(swtor_prep::combat::Activation::Cast { ms }) => {
-                            (ms as f64 / 1000.0, 0.0)
-                        }
-                        Some(swtor_prep::combat::Activation::Channel { interval, ticks }) => {
-                            (0.0, (interval * u64::from(ticks)) as f64 / 1000.0)
-                        }
-                        None => (0.0, 0.0),
-                    };
-                    let dtype = match d.damage_type {
-                        sim::resolve::DamageType::Kinetic => "Kinetic",
-                        sim::resolve::DamageType::Energy => "Energy",
-                        sim::resolve::DamageType::Internal => "Internal",
-                        sim::resolve::DamageType::Elemental => "Elemental",
-                    };
-                    let cost = d.cost as f64 / 100.0;
-                    let (energy_cost, force_cost, action_point_cost) = match player_resource {
-                        swtor_world::arsenal::Resource::Energy => (cost, 0.0, 0.0),
-                        swtor_world::arsenal::Resource::Force => (0.0, cost, 0.0),
-                        swtor_world::arsenal::Resource::Focus => (0.0, 0.0, cost),
-                    };
-                    let in_range = match target_distance {
-                        Some(dist) if d.range > 0 => dist <= d.range as f64 / 100.0,
-                        _ => true,
-                    };
-                    (
-                        if d.on_gcd {
-                            sim::GCD as f64 / 1000.0
-                        } else {
-                            0.0
-                        },
-                        d.cooldown as f64 / 1000.0,
-                        // IconButtonIdAbility multiplies range by 10 to show metres.
-                        d.range as f64 / 1000.0,
+    #[derive(Clone)]
+    struct CachedBarSlot {
+        id: u32,
+        range_cm: i32,
+        ability: flash_hud::game::Ability,
+    }
+    struct BarCache {
+        key: (Vec<play::AbilityId>, usize, usize, u64),
+        slots: Vec<CachedBarSlot>,
+    }
+    thread_local! {
+        static BAR_CACHE: std::cell::RefCell<Option<BarCache>> = const { std::cell::RefCell::new(None) };
+    }
+    let bar_key = (
+        g.bar.clone(),
+        g.menu.gameplay.loadout,
+        g.menu.gameplay.discipline,
+        ABILITY_META_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+    );
+    let bar = BAR_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let needs_rebuild = cache.as_ref().is_none_or(|c| c.key != bar_key);
+        if needs_rebuild {
+            let slots = g
+                .bar
+                .iter()
+                .map(|&a| {
+                    let def = w.ability(a);
+                    let (
+                        gcd,
+                        cooldown,
+                        range_cm,
+                        range_max,
                         energy_cost,
                         force_cost,
                         action_point_cost,
-                        cast,
-                        chan,
-                        dtype.to_string(),
-                        in_range,
-                    )
-                }
-                None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, String::new(), true),
-            };
-            let resolved_desc = {
-                let raw = game_description(a);
-                let (dmg, heal, dur) = match def {
-                    Some(d) => {
-                        let dmg = (d.damage > 0).then_some(d.damage / 100);
-                        let heal = d.heal.as_ref().map(|h| (h.standard_health * 100.0).round() as i64);
-                        let dur = d
-                            .guard
-                            .map(|g| g.ms as f64 / 1000.0)
-                            .or_else(|| (d.stun > 0).then(|| d.stun as f64 / 1000.0))
-                            .or_else(|| d.slow.map(|(_, ms)| ms as f64 / 1000.0));
-                        (dmg, heal, dur)
+                        cast_time,
+                        channel_time,
+                        damage_type,
+                    ) = match def {
+                        Some(d) => {
+                            let (cast, chan) = match d.activation {
+                                Some(swtor_prep::combat::Activation::Cast { ms }) => {
+                                    (ms as f64 / 1000.0, 0.0)
+                                }
+                                Some(swtor_prep::combat::Activation::Channel {
+                                    interval,
+                                    ticks,
+                                }) => (0.0, (interval * u64::from(ticks)) as f64 / 1000.0),
+                                None => (0.0, 0.0),
+                            };
+                            let dtype = match d.damage_type {
+                                sim::resolve::DamageType::Kinetic => "Kinetic",
+                                sim::resolve::DamageType::Energy => "Energy",
+                                sim::resolve::DamageType::Internal => "Internal",
+                                sim::resolve::DamageType::Elemental => "Elemental",
+                            };
+                            let cost = d.cost as f64 / 100.0;
+                            let (energy_cost, force_cost, action_point_cost) = match player_resource
+                            {
+                                swtor_world::arsenal::Resource::Energy => (cost, 0.0, 0.0),
+                                swtor_world::arsenal::Resource::Force => (0.0, cost, 0.0),
+                                swtor_world::arsenal::Resource::Focus => (0.0, 0.0, cost),
+                            };
+                            (
+                                if d.on_gcd {
+                                    sim::GCD as f64 / 1000.0
+                                } else {
+                                    0.0
+                                },
+                                d.cooldown as f64 / 1000.0,
+                                d.range,
+                                // IconButtonIdAbility multiplies range by 10 to show metres.
+                                d.range as f64 / 1000.0,
+                                energy_cost,
+                                force_cost,
+                                action_point_cost,
+                                cast,
+                                chan,
+                                dtype.to_string(),
+                            )
+                        }
+                        None => (0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, String::new()),
+                    };
+                    let resolved_desc = {
+                        let raw = game_description(a);
+                        let (dmg, heal, dur) = match def {
+                            Some(d) => {
+                                let dmg = (d.damage > 0).then_some(d.damage / 100);
+                                let heal = d
+                                    .heal
+                                    .as_ref()
+                                    .map(|h| (h.standard_health * 100.0).round() as i64);
+                                let dur = d
+                                    .guard
+                                    .map(|g| g.ms as f64 / 1000.0)
+                                    .or_else(|| (d.stun > 0).then(|| d.stun as f64 / 1000.0))
+                                    .or_else(|| d.slow.map(|(_, ms)| ms as f64 / 1000.0));
+                                (dmg, heal, dur)
+                            }
+                            None => (None, None, None),
+                        };
+                        let tokens = desc_tokens_of(a);
+                        swtor_world::abilities::format_description(
+                            &raw,
+                            &tokens,
+                            dmg,
+                            heal,
+                            dur,
+                            (cooldown > 0.0).then_some(cooldown),
+                        )
+                    };
+                    CachedBarSlot {
+                        id: (a.0 as u32).max(1),
+                        range_cm,
+                        ability: flash_hud::game::Ability {
+                            icon: icon_of(a).unwrap_or_default(),
+                            name: name_of(a),
+                            description: resolved_desc,
+                            level: 0,
+                            damage_type,
+                            gcd,
+                            cooldown,
+                            cooldown_charge: 0.0,
+                            range_min: 0.0,
+                            range_max,
+                            energy_cost,
+                            force_cost,
+                            action_point_cost,
+                            is_passive: false,
+                            cast_time,
+                            channel_time,
+                            is_modal: false,
+                            is_auto_cast: false,
+                            on_equip: String::new(),
+                            has_effect_proc_visuals: false,
+                        },
                     }
-                    None => (None, None, None),
+                })
+                .collect();
+            *cache = Some(BarCache {
+                key: bar_key,
+                slots,
+            });
+        }
+        cache
+            .as_ref()
+            .unwrap()
+            .slots
+            .iter()
+            .map(|slot| {
+                let in_range = match target_distance {
+                    Some(dist) if slot.range_cm > 0 => dist <= slot.range_cm as f64 / 100.0,
+                    _ => true,
                 };
-                let tokens = desc_tokens_of(a);
-                swtor_world::abilities::format_description(
-                    &raw,
-                    &tokens,
-                    dmg,
-                    heal,
-                    dur,
-                    (cooldown > 0.0).then_some(cooldown),
-                )
-            };
-            flash::Slot {
-                id: (a.0 as u32).max(1),
-                in_range,
-                ability: flash_hud::game::Ability {
-                    icon: icon_of(a).unwrap_or_default(),
-                    name: name_of(a),
-                    description: resolved_desc,
-                    level: 0,
-                    damage_type,
-                    gcd,
-                    cooldown,
-                    cooldown_charge: 0.0,
-                    range_min: 0.0,
-                    range_max,
-                    energy_cost,
-                    force_cost,
-                    action_point_cost,
-                    is_passive: false,
-                    cast_time,
-                    channel_time,
-                    is_modal: false,
-                    is_auto_cast: false,
-                    on_equip: String::new(),
-                    has_effect_proc_visuals: false,
-                },
-            }
-        })
-        .collect();
+                flash::Slot {
+                    id: slot.id,
+                    in_range,
+                    ability: slot.ability.clone(),
+                }
+            })
+            .collect()
+    });
     flash::Feed {
         player: Some(unit(me, None)),
         target,

@@ -91,42 +91,51 @@ fn stat(path: &Path) -> Option<(u64, u64)> {
     Some((meta.len(), modified))
 }
 
-/// Reads one archive and describes it. The mapping is dropped here; the
-/// caller maps the file again for the archives that read, which is cheap.
-pub fn parse(root: &Path, path: &Path) -> Record {
+/// Parses one archive into a cache record, also returning its memory map so
+/// `Install::open` does not mmap all archives a second time on cold cache miss.
+pub fn parse_with_map(root: &Path, path: &Path) -> (Record, Option<memmap2::Mmap>) {
     let rel = path
         .strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/");
     let Some((len, modified)) = stat(path) else {
-        return Record::Unreadable {
-            rel,
-            len: 0,
-            modified: 0,
-            error: "cannot stat the archive".into(),
-        };
+        return (
+            Record::Unreadable {
+                rel,
+                len: 0,
+                modified: 0,
+                error: "cannot stat the archive".into(),
+            },
+            None,
+        );
     };
     let map = match myp::map(path) {
         Ok(m) => m,
         Err(e) => {
-            return Record::Unreadable {
-                rel,
-                len,
-                modified,
-                error: e.to_string(),
-            };
+            return (
+                Record::Unreadable {
+                    rel,
+                    len,
+                    modified,
+                    error: e.to_string(),
+                },
+                None,
+            );
         }
     };
     let (header, entries) = match myp::open(&map) {
         Ok(v) => v,
         Err(e) => {
-            return Record::Unreadable {
-                rel,
-                len,
-                modified,
-                error: e.to_string(),
-            };
+            return (
+                Record::Unreadable {
+                    rel,
+                    len,
+                    modified,
+                    error: e.to_string(),
+                },
+                None,
+            );
         }
     };
     let end = entries
@@ -135,27 +144,38 @@ pub fn parse(root: &Path, path: &Path) -> Record {
         .max()
         .unwrap_or(0);
     if end > map.len() as u64 {
-        return Record::Incomplete {
-            rel,
-            len,
-            modified,
-            short_by: end - map.len() as u64,
-        };
+        return (
+            Record::Incomplete {
+                rel,
+                len,
+                modified,
+                short_by: end - map.len() as u64,
+            },
+            None,
+        );
     }
     let mut tables = crate::fnv(0xcbf2_9ce4_8422_2325, &map[..map.len().min(64)]);
     for e in &entries {
         tables = crate::fnv(tables, &e.hash.to_le_bytes());
         tables = crate::fnv(tables, &e.crc.to_le_bytes());
     }
-    Record::Read {
-        rel,
-        len,
-        modified,
-        version: header.version,
-        bom: header.bom,
-        tables,
-        entries,
-    }
+    (
+        Record::Read {
+            rel,
+            len,
+            modified,
+            version: header.version,
+            bom: header.bom,
+            tables,
+            entries,
+        },
+        Some(map),
+    )
+}
+
+/// Parses one archive into a cache record.
+pub fn parse(root: &Path, path: &Path) -> Record {
+    parse_with_map(root, path).0
 }
 
 /// Whether this parse is worth keeping for the next run.
@@ -270,7 +290,8 @@ pub fn save(root: &Path, records: &[Record]) {
 /// already gives us, so a patched file is read again and the rest are not.
 pub struct Kinds {
     path: Option<PathBuf>,
-    map: std::collections::HashMap<u64, (u32, u32, [u8; 4])>,
+    map: crate::hash::U64Map<(u32, u32, [u8; 4])>,
+    loaded: bool,
     dirty: bool,
     /// Entries added since the last save, so a sweep that is interrupted
     /// keeps what it had already read.
@@ -280,18 +301,34 @@ pub struct Kinds {
 const KINDS_MAGIC: &[u8; 8] = b"OHKIND01";
 
 impl Kinds {
-    pub fn load(root: &Path) -> Self {
+    /// Creates a lazy `Kinds` handle that avoids reading the multi-megabyte
+    /// `kinds-*.bin` file until a sweep actually queries it.
+    pub fn lazy(root: &Path) -> Self {
         let path = dir().map(|d| {
             let key = crate::fnv(0xcbf2_9ce4_8422_2325, root.to_string_lossy().as_bytes());
             d.join(format!("kinds-{key:016x}.bin"))
         });
-        let mut map = std::collections::HashMap::new();
+        Kinds {
+            path,
+            map: crate::hash::U64Map::default(),
+            loaded: false,
+            dirty: false,
+            since_save: 0,
+        }
+    }
+
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
         if std::env::var_os("OPENHERO_NO_CACHE").is_none()
-            && let Some(text) = path.as_ref().and_then(|p| std::fs::read(p).ok())
+            && let Some(text) = self.path.as_ref().and_then(|p| std::fs::read(p).ok())
             && text.starts_with(KINDS_MAGIC)
         {
             let mut r = Reader(&text[KINDS_MAGIC.len()..]);
             let count = r.u32().unwrap_or(0) as usize;
+            self.map.reserve(count.min(4_000_000));
             let mut ok = true;
             for _ in 0..count {
                 let (Some(h), Some(crc), Some(size), Some(m)) =
@@ -300,21 +337,22 @@ impl Kinds {
                     ok = false;
                     break;
                 };
-                map.insert(h, (crc, size, m.try_into().unwrap()));
+                self.map.insert(h, (crc, size, m.try_into().unwrap()));
             }
             if !ok {
-                map.clear();
+                self.map.clear();
             }
-        }
-        Kinds {
-            path,
-            map,
-            dirty: false,
-            since_save: 0,
         }
     }
 
-    pub fn get(&self, h: u64, crc: u32, size: u32) -> Option<[u8; 4]> {
+    pub fn load(root: &Path) -> Self {
+        let mut k = Self::lazy(root);
+        k.ensure_loaded();
+        k
+    }
+
+    pub fn get(&mut self, h: u64, crc: u32, size: u32) -> Option<[u8; 4]> {
+        self.ensure_loaded();
         self.map
             .get(&h)
             .filter(|(c, s, _)| *c == crc && *s == size)
@@ -322,6 +360,7 @@ impl Kinds {
     }
 
     pub fn put(&mut self, h: u64, crc: u32, size: u32, magic: [u8; 4]) {
+        self.ensure_loaded();
         if self.map.get(&h) == Some(&(crc, size, magic)) {
             return;
         }

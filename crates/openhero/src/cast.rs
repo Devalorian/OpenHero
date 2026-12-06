@@ -82,7 +82,7 @@ pub(crate) fn queue(
     queued
 }
 
-/// When a conversation opens, its missing cast is queued, once per
+/// When a conversation opens, its missing placeables are queued, once per
 /// conversation per run.
 pub(crate) fn spawn_conversation_cast(
     mut game: ResMut<Game>,
@@ -97,7 +97,12 @@ pub(crate) fn spawn_conversation_cast(
     }
     let Some(mut pending) = pending else { return };
     asked.insert(talk.name.clone());
-    let cast = missing_cast(&game, &talk.walk.conversation, &dressed(&bodies));
+    // NPCs the scene needs are dressed by the conversation player itself
+    // (`viewer_talk`, at once, as it opens); placeables are left to this.
+    let cast: Vec<(String, String)> = missing_cast(&game, &talk.walk.conversation, &dressed(&bodies))
+        .into_iter()
+        .filter(|(_, fqn)| fqn.starts_with("plc."))
+        .collect();
     let queued = queue(&mut pending, walk.as_deref(), &cast);
     if !queued.is_empty() {
         let line = format!("cutscene cast: {}", queued.join(", "));

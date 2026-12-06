@@ -224,6 +224,10 @@ pub struct CutsceneState {
     /// Camera shakes a scene asked for this frame: magnitude and seconds (a
     /// magnitude of 0 stops the custom shake).
     pub shakes: Vec<(f32, f32)>,
+    /// Temporary cast actors spawned for cutscene-only / holocall speakers
+    /// (such as Bengel Morr) that are not placed in the area; despawned when
+    /// the conversation ends.
+    pub spawned_cast: Vec<(String, Entity)>,
 }
 
 /// What the voice player knows about the line being played.

@@ -20,12 +20,15 @@
 pub mod convert;
 pub mod dialog;
 pub mod game;
+pub mod gpu_blit;
 pub mod menubar;
 pub mod panels;
 pub mod thread;
 pub mod ttf;
 
+pub use gpu_blit::{GpuFrame, SharedGpu};
 pub use ruffle_core::external::{PrefsDockState, Value};
+pub use ruffle_render_wgpu::wgpu;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -46,7 +49,6 @@ use ruffle_render_wgpu::backend::{
 };
 use ruffle_render_wgpu::descriptors::Descriptors;
 use ruffle_render_wgpu::target::TextureTarget;
-use ruffle_render_wgpu::wgpu;
 
 pub use game::{FONT_LIBRARY, GameData, OptionValue, ProfileOption};
 pub use thread::{Frame, HudThread, Status};
@@ -1277,6 +1279,7 @@ pub struct FlashHud {
     /// call, name, arguments). They run in order once it is.
     queued: VecDeque<(bool, String, Vec<Value>)>,
     pending_dialog: Option<(dialog::DialogState, u8)>,
+    gpu_blitter: Option<gpu_blit::GpuBlitter>,
     width: u32,
     height: u32,
 }
@@ -1293,25 +1296,61 @@ impl FlashHud {
         height: u32,
         font_swf: Option<Vec<u8>>,
     ) -> Result<Self, String> {
+        Self::new_internal(install, width, height, font_swf, None)
+    }
+
+    /// Start the HUD on a host-provided shared `wgpu` device so rendered
+    /// frames stay on the GPU with zero CPU readback.
+    pub fn new_with_shared_gpu(
+        install: tor_vfs::Install,
+        width: u32,
+        height: u32,
+        font_swf: Option<Vec<u8>>,
+        gpu: SharedGpu,
+    ) -> Result<Self, String> {
+        Self::new_internal(install, width, height, font_swf, Some(gpu))
+    }
+
+    fn new_internal(
+        install: tor_vfs::Install,
+        width: u32,
+        height: u32,
+        font_swf: Option<Vec<u8>>,
+        shared_gpu: Option<SharedGpu>,
+    ) -> Result<Self, String> {
         let game = GameData::new(install);
         install_hooks(&game)?;
 
-        let instance = create_wgpu_instance(
-            wgpu::Backends::PRIMARY,
-            wgpu::BackendOptions::default(),
-            None,
-        );
-        let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
-            wgpu::Backends::PRIMARY,
-            &instance,
-            None,
-            wgpu::PowerPreference::HighPerformance,
-        ))
-        .map_err(|e| format!("no GPU device for the HUD: {e}"))?;
-        let descriptors = Arc::new(Descriptors::new(instance, adapter, device, queue));
         let (width, height) = (width.max(1), height.max(1));
-        let target =
-            TextureTarget::new(&descriptors.device, (width, height)).map_err(|e| e.to_string())?;
+        let (descriptors, target, gpu_blitter) = if let Some(gpu) = shared_gpu {
+            let blitter = gpu_blit::GpuBlitter::new(gpu.device.clone(), gpu.queue.clone());
+            let descriptors = Arc::new(Descriptors::new(
+                gpu.instance,
+                gpu.adapter,
+                gpu.device,
+                gpu.queue,
+            ));
+            let target = TextureTarget::new_gpu_only(&descriptors.device, (width, height))
+                .map_err(|e| e.to_string())?;
+            (descriptors, target, Some(blitter))
+        } else {
+            let instance = create_wgpu_instance(
+                wgpu::Backends::PRIMARY,
+                wgpu::BackendOptions::default(),
+                None,
+            );
+            let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
+                wgpu::Backends::PRIMARY,
+                &instance,
+                None,
+                wgpu::PowerPreference::HighPerformance,
+            ))
+            .map_err(|e| format!("no GPU device for the HUD: {e}"))?;
+            let descriptors = Arc::new(Descriptors::new(instance, adapter, device, queue));
+            let target = TextureTarget::new(&descriptors.device, (width, height))
+                .map_err(|e| e.to_string())?;
+            (descriptors, target, None)
+        };
         let renderer = WgpuRenderBackend::new(descriptors, target).map_err(|e| e.to_string())?;
 
         let base = movie_folder()?;
@@ -1368,9 +1407,23 @@ impl FlashHud {
             stage: Stage::Loading,
             queued: VecDeque::new(),
             pending_dialog: None,
+            gpu_blitter,
             width,
             height,
         })
+    }
+
+    /// Whether the current mouse position hits a visible Flash HUD element.
+    pub fn mouse_hits_stage(&mut self) -> bool {
+        self.player
+            .lock()
+            .map(|mut p| p.mouse_hits_stage())
+            .unwrap_or(false)
+    }
+
+    /// Whether this HUD renders directly on a shared host GPU device.
+    pub fn uses_shared_gpu(&self) -> bool {
+        self.gpu_blitter.is_some()
     }
 
     pub fn stage(&self) -> Stage {
@@ -2050,6 +2103,27 @@ impl FlashHud {
                 scale_factor: 1.0,
             });
         }
+    }
+
+    /// Draw the HUD directly onto the shared GPU device and blit it into a
+    /// straight-alpha `Rgba8UnormSrgb` texture ready for the host UI.
+    /// Returns `None` when Ruffle's stage has not changed since the last draw.
+    pub fn render_to_gpu(
+        &mut self,
+    ) -> Option<(u32, u32, wgpu::Texture, wgpu::TextureView)> {
+        let blitter = self.gpu_blitter.as_mut()?;
+        let mut player = self.player.lock().ok()?;
+        if !player.needs_render() {
+            return None;
+        }
+        player.render();
+        let renderer = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(
+            player.renderer_mut(),
+        )?;
+        let target = renderer.target();
+        let (w, h) = (target.size.width, target.size.height);
+        let (texture, view) = blitter.blit(&target.texture, w, h);
+        Some((w, h, texture, view))
     }
 
     /// Draw the HUD and read it back into `out`, returning `(width, height)`.

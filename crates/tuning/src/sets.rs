@@ -21,9 +21,9 @@ crate::tunables! {
         /// The upper light a `textured` room's illumination ramp makes, in lux.
         /// Such a room has no sun, because the game shades it from its baked
         /// ramp and its placed lamps.
-        ramp_high_light: f32 = 12.5,
+        ramp_high_light: f32 = 260.0,
         /// The lower light a `textured` room's ramp makes, in lux.
-        ramp_low_light: f32 = 5.5,
+        ramp_low_light: f32 = 130.0,
         /// The light a room's placed lamps add to it from above, in lux per
         /// unit of the lamps' mean strength.
         lamp_room_fill: f32 = 420.0,
@@ -38,11 +38,9 @@ crate::tunables! {
         environment_light: f32 = 300.0,
         /// The share of its cubemap an interior room is lit by. Indoors the
         /// cubemap is mostly a reflection probe.
-        environment_light_interior: f32 = 0.03,
-        /// The share of the flat ambient fill an interior room keeps. On the
-        /// Jedi Knight's ship the game's walls take their colour from the
-        /// placed lamps, so the neutral fill has to stay small.
-        ambient_interior: f32 = 0.05,
+        environment_light_interior: f32 = 0.35,
+        /// The share of the flat ambient fill an interior room keeps.
+        ambient_interior: f32 = 0.55,
         /// The camera-facing rim light on characters, in lux, before the
         /// room's own rim strength multiplies it.
         character_rim_light: f32 = 160.0,
@@ -86,6 +84,9 @@ crate::tunables! {
         /// A multiplier on an outdoor room's environment light, which is
         /// what lights the shade.
         outdoor_environment: f32 = 1.7,
+        /// Post-tonemapping colour saturation across the 3D scene (`1.0` keeps
+        /// full PBR saturation, `0.0` is greyscale).
+        saturation: f32 = 0.78,
     }
 }
 

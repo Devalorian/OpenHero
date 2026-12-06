@@ -130,7 +130,9 @@ pub fn cube_image(size: u32, faces: Vec<u8>) -> Image {
         TextureDimension::D2,
         faces,
         // The art is sRGB; a sampler turns it into linear light, which is
-        // what an environment light is meant to be.
+        // what an environment light is meant to be. Keep the main-world asset
+        // because Bevy's `generate_environment_map_light` reads its descriptor
+        // in the main world when building the irradiance and specular maps.
         TextureFormat::Rgba8UnormSrgb,
         bevy::asset::RenderAssetUsages::default(),
     );
@@ -276,10 +278,15 @@ pub fn retune_lights(
     area_lighting: Option<Res<AreaLighting>>,
     mut lamps: Query<(&RoomLamp, &mut SpotLight)>,
     mut camera: Query<(&mut ClusterConfig, &mut AmbientLight), With<MainCamera>>,
+    mut gradings: Query<&mut bevy::render::view::ColorGrading>,
     mut suns: Query<&mut DirectionalLight, With<ArenaSun>>,
 ) {
     if !tune.is_changed() || tune.is_added() {
         return;
+    }
+    let post_saturation = tune.saturation.clamp(0.0, 2.0);
+    for mut grading in &mut gradings {
+        grading.global.post_saturation = post_saturation;
     }
     for (lamp, mut light) in &mut lamps {
         light.intensity = tune.lamp_lumens * lamp.strength * lamp_light() * lamp.fade;
@@ -956,6 +963,7 @@ pub fn update_room_lighting(
                 *last_env = Some(env_key);
                 commands
                     .entity(cam_entity)
+                    .remove::<bevy::light::EnvironmentMapLight>()
                     .insert(bevy::light::GeneratedEnvironmentMapLight {
                         environment_map: env.clone(),
                         intensity,

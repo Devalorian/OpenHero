@@ -44,6 +44,17 @@ impl Loose {
         std::fs::read(&self.path)
             .map_err(|e| crate::myp::Error::Io(format!("{}: {e}", self.path.display())))
     }
+
+    pub fn read_prefix(&self, n: usize) -> Result<Vec<u8>, crate::myp::Error> {
+        use std::io::Read;
+        let file = std::fs::File::open(&self.path)
+            .map_err(|e| crate::myp::Error::Io(format!("{}: {e}", self.path.display())))?;
+        let mut buf = Vec::with_capacity(n.min(self.size as usize));
+        file.take(n as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| crate::myp::Error::Io(format!("{}: {e}", self.path.display())))?;
+        Ok(buf)
+    }
 }
 
 pub fn default_dir() -> Option<PathBuf> {
@@ -189,14 +200,23 @@ pub struct Scan {
 /// Scans `dir`: what each file replaces, what each package changes, and
 /// anything to tell the player. A folder that doesn't exist is no mods,
 /// not an error.
-pub fn scan(dir: &Path, names: &HashMap<u64, String>) -> Scan {
+pub fn scan<S: std::hash::BuildHasher>(dir: &Path, names: &HashMap<u64, String, S>) -> Scan {
     let mut files = vec![];
     walk(dir, dir, None, &mut files);
-    // Basename to every known full name, for flat files.
+    if files.is_empty() {
+        return Scan::default();
+    }
+    // Only build the 800k-entry basename index if there is actually a flat
+    // non-hash override file that needs basename resolution.
+    let needs_by_base = files
+        .iter()
+        .any(|(f, rel, _)| rel.components().count() == 1 && hash_name(f).is_none());
     let mut by_base: HashMap<String, Vec<&str>> = HashMap::new();
-    for n in names.values() {
-        let base = n.rsplit('/').next().unwrap_or(n).to_ascii_lowercase();
-        by_base.entry(base).or_default().push(n);
+    if needs_by_base {
+        for n in names.values() {
+            let base = n.rsplit('/').next().unwrap_or(n).to_ascii_lowercase();
+            by_base.entry(base).or_default().push(n);
+        }
     }
     let mut map = HashMap::new();
     // Who won each hash: a package, or the folder's own loose files.

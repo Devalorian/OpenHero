@@ -440,7 +440,7 @@ pub fn weapon_mesh_from_item(
     if let Some(spec) = rec.weapon_appearance_spec {
         for stem in mesh_stems(&spec) {
             let path = format!("/resources/art/dynamic/weapon/model/{stem}.gr2");
-            if install.read(&path).is_some() {
+            if install.locate(&path).is_some() {
                 return Some(path);
             }
         }
@@ -452,7 +452,7 @@ pub fn weapon_mesh_from_item(
     for name in strings {
         for stem in mesh_stems(&name) {
             let path = format!("/resources/art/dynamic/weapon/model/{stem}.gr2");
-            if install.read(&path).is_some() {
+            if install.locate(&path).is_some() {
                 return Some(path);
             }
         }
@@ -585,36 +585,92 @@ pub fn listed(items: &BTreeSet<String>) -> String {
     }
 }
 
-/// The head index the install keeps: model ids to head meshes and their
-/// materials. Read once per area rather than once per NPC.
-pub fn head_index(install: &tor_vfs::Install) -> Result<Index, String> {
-    let folder = "resources/art/dynamic/head";
+/// Process-wide thread-safe cache of parsed `art/dynamic/<slot>/index.xml`,
+/// colour tables, dye palettes, and face layer maps keyed by each file's
+/// `tor_vfs::ContentKey` (hash + CRC + size), so mods, overrides, and synthetic
+/// test installs automatically invalidate without `PathBuf` allocations.
+#[derive(Default)]
+struct AppearanceXmlCache {
+    slots: HashMap<tor_vfs::ContentKey, Option<std::sync::Arc<Index>>>,
+    colours: HashMap<tor_vfs::ContentKey, Option<std::sync::Arc<Colours>>>,
+    dye_palettes: HashMap<tor_vfs::ContentKey, Option<fmt_swtor::mat::SurfacePalette>>,
+    face_xml: HashMap<tor_vfs::ContentKey, Option<std::sync::Arc<String>>>,
+}
+
+fn xml_cache() -> &'static std::sync::RwLock<AppearanceXmlCache> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<AppearanceXmlCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(AppearanceXmlCache::default()))
+}
+
+fn cached_slot_index(install: &tor_vfs::Install, slot: &str) -> Option<std::sync::Arc<Index>> {
+    let path = appearance::index_path(slot);
+    let key = install.content_key(tor_vfs::hash::game_path_hash(&path))?;
+    if let Ok(guard) = xml_cache().read()
+        && let Some(cached) = guard.slots.get(&key)
+    {
+        return cached.clone();
+    }
+    let folder_name = appearance::index_folder(slot);
+    let parsed = install.read(&path).and_then(Result::ok).and_then(|xml| {
+        let folder = format!("resources/art/dynamic/{folder_name}");
+        Index::read(&folder, &String::from_utf8_lossy(&xml))
+            .ok()
+            .map(std::sync::Arc::new)
+    });
+    if let Ok(mut guard) = xml_cache().write() {
+        guard.slots.insert(key, parsed.clone());
+    }
+    parsed
+}
+
+fn cached_colour_table(
+    install: &tor_vfs::Install,
+    slot: &str,
+) -> Option<std::sync::Arc<Colours>> {
+    let folder = format!("resources/art/dynamic/{slot}");
     let path = format!("{folder}/index.xml");
-    let xml = install
-        .read(&path)
-        .ok_or_else(|| format!("{path} is not in the install"))?
-        .map_err(|e| e.to_string())?;
-    let xml = String::from_utf8_lossy(&xml);
-    Index::read(folder, &xml).map_err(|e| e.to_string())
+    let key = install.content_key(tor_vfs::hash::game_path_hash(&path))?;
+    if let Ok(guard) = xml_cache().read()
+        && let Some(cached) = guard.colours.get(&key)
+    {
+        return cached.clone();
+    }
+    let parsed = install.read(&path).and_then(Result::ok).and_then(|xml| {
+        Colours::read(&folder, &String::from_utf8_lossy(&xml))
+            .ok()
+            .map(std::sync::Arc::new)
+    });
+    if let Ok(mut guard) = xml_cache().write() {
+        guard.colours.insert(key, parsed.clone());
+    }
+    parsed
+}
+
+/// The head index the install keeps: model ids to head meshes and their
+/// materials. Cached once per install rather than re-parsed per NPC.
+pub fn head_index(install: &tor_vfs::Install) -> Result<Index, String> {
+    cached_slot_index(install, "head")
+        .map(|arc| (*arc).clone())
+        .ok_or_else(|| "resources/art/dynamic/head/index.xml is not in the install".into())
 }
 
 /// The head an appearance's head slot names, read through the head index.
 pub fn head_of(install: &tor_vfs::Install, appearance: &Appearance) -> Result<Head, String> {
-    appearance::head_from(appearance, &head_index(install)?)
+    let index = cached_slot_index(install, "head")
+        .ok_or_else(|| "resources/art/dynamic/head/index.xml is not in the install".to_string())?;
+    appearance::head_from(appearance, &index)
 }
 
 /// One slot's index from the install (`resources/art/dynamic/<slot>/
 /// index.xml`), when the install has one. A colour slot has none: it shifts
 /// a texture rather than naming a mesh.
 pub fn slot_index(install: &tor_vfs::Install, slot: &str) -> Option<Index> {
-    let path = appearance::index_path(slot);
-    let xml = install.read(&path)?.ok()?;
-    let folder = format!("resources/art/dynamic/{}", appearance::index_folder(slot));
-    Index::read(&folder, &String::from_utf8_lossy(&xml)).ok()
+    cached_slot_index(install, slot).map(|arc| (*arc).clone())
 }
 
-/// A whole look assembled from every slot's own index, each index read once
-/// for the appearance. Slots with no index and models an index cannot name
+/// A whole look assembled from every slot's own index, each index cached once
+/// per install. Slots with no index and models an index cannot name
 /// are reported in the outfit, never guessed at.
 pub fn outfit_for_appearance(install: &tor_vfs::Install, appearance: &Appearance) -> Outfit {
     let mut indexes = Vec::new();
@@ -623,8 +679,8 @@ pub fn outfit_for_appearance(install: &tor_vfs::Install, appearance: &Appearance
         if !seen.insert(appearance::index_folder(&slot.slot)) {
             continue;
         }
-        if let Some(index) = slot_index(install, &slot.slot) {
-            indexes.push(index);
+        if let Some(index) = cached_slot_index(install, &slot.slot) {
+            indexes.push((*index).clone());
         }
     }
     appearance::outfit_from(appearance, &indexes)
@@ -646,9 +702,7 @@ pub fn outfit_for_record(
 /// index.xml`): every colour the slot can name, with the colour each paints.
 /// A colour slot carries no mesh, which is why its index is not one.
 pub fn colour_table(install: &tor_vfs::Install, slot: &str) -> Option<Colours> {
-    let folder = format!("resources/art/dynamic/{slot}");
-    let xml = install.read(&format!("{folder}/index.xml"))?.ok()?;
-    Colours::read(&folder, &String::from_utf8_lossy(&xml)).ok()
+    cached_colour_table(install, slot).map(|arc| (*arc).clone())
 }
 
 /// The skin colour an appearance's `skincolor` slot names, as sRGB bytes. A
@@ -656,7 +710,7 @@ pub fn colour_table(install: &tor_vfs::Install, slot: &str) -> Option<Colours> {
 /// character's own skin over it, so this is the colour a face is drawn in.
 pub fn skin_colour(install: &tor_vfs::Install, appearance: &Appearance) -> Option<[u8; 3]> {
     let id = appearance.slot("skincolor")?.model;
-    colour_table(install, "skincolor")?.get(id)
+    cached_colour_table(install, "skincolor")?.get(id)
 }
 
 /// The dye a slot's two hue ids name: the primary's colour and then the
@@ -677,8 +731,20 @@ pub fn dye_palette(
     id: u32,
 ) -> Option<fmt_swtor::mat::SurfacePalette> {
     let path = table.file(id)?;
-    let bytes = install.read(path)?.ok()?;
-    fmt_swtor::appearance::read_dye_palette(&String::from_utf8_lossy(&bytes))
+    let key = install.content_key(tor_vfs::hash::game_path_hash(path))?;
+    if let Ok(guard) = xml_cache().read()
+        && let Some(cached) = guard.dye_palettes.get(&key)
+    {
+        return *cached;
+    }
+    let parsed = install
+        .read(path)
+        .and_then(Result::ok)
+        .and_then(|bytes| fmt_swtor::appearance::read_dye_palette(&String::from_utf8_lossy(&bytes)));
+    if let Ok(mut guard) = xml_cache().write() {
+        guard.dye_palettes.insert(key, parsed);
+    }
+    parsed
 }
 
 /// The dyes an appearance's garment slots name, by our slot name (`chest`,
@@ -686,7 +752,7 @@ pub fn dye_palette(
 /// a garment with both is painted in its primary and secondary colours.
 pub fn garment_dyes(install: &tor_vfs::Install, appearance: &Appearance) -> HashMap<String, Dye> {
     let mut dyes = HashMap::new();
-    let Some(table) = colour_table(install, "garmenthue") else {
+    let Some(table) = cached_colour_table(install, "garmenthue") else {
         return dyes;
     };
     for slot in &appearance.slots {
@@ -714,7 +780,7 @@ pub fn garment_dyes(install: &tor_vfs::Install, appearance: &Appearance) -> Hash
 /// as a dye with that colour as both of its hues.
 pub fn colour_dye(install: &tor_vfs::Install, appearance: &Appearance, slot: &str) -> Option<Dye> {
     let id = appearance.slot(slot)?.model;
-    let colour = colour_table(install, slot)?.get(id)?;
+    let colour = cached_colour_table(install, slot)?.get(id)?;
     Some(Dye::colours(colour, colour))
 }
 
@@ -762,10 +828,23 @@ pub fn face_layer(
     slot: &str,
 ) -> Option<String> {
     let id = appearance.slot(slot)?.model;
-    let xml = install
-        .read(&format!("resources/art/dynamic/{slot}/index.xml"))?
-        .ok()?;
-    base_file_of(&String::from_utf8_lossy(&xml), id)
+    let path = format!("resources/art/dynamic/{slot}/index.xml");
+    let key = install.content_key(tor_vfs::hash::game_path_hash(&path))?;
+    let xml = if let Ok(guard) = xml_cache().read()
+        && let Some(cached) = guard.face_xml.get(&key)
+    {
+        cached.clone()
+    } else {
+        let loaded = install
+            .read(&path)
+            .and_then(Result::ok)
+            .map(|b| std::sync::Arc::new(String::from_utf8_lossy(&b).into_owned()));
+        if let Ok(mut guard) = xml_cache().write() {
+            guard.face_xml.insert(key, loaded.clone());
+        }
+        loaded
+    }?;
+    base_file_of(&xml, id)
 }
 
 /// The `<BaseFile>` of the asset with `<ID>id</ID>` in an `index.xml`, as an
@@ -941,10 +1020,15 @@ fn npp_by_id(
     catalog: &PrototypeCatalog,
     id: u64,
 ) -> Option<(String, Fields)> {
-    if let Some(name) = catalog
-        .name_by_id(install, id)
-        .filter(|n| n.starts_with("npp."))
-    {
+    // Plain integer fields (levels, flags, counts) are far below the GOM
+    // object ID space (>= 0xe000_0000_0000_0000); skip them without probing VFS.
+    if id < 0xe000_0000_0000_0000 {
+        return None;
+    }
+    if let Some(name) = catalog.name_by_id(install, id) {
+        if !name.starts_with("npp.") {
+            return None;
+        }
         return catalog
             .fields_by_name(install, &name)
             .ok()
