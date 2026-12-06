@@ -7390,9 +7390,7 @@ fn setup(
             commands.spawn((
                 DirectionalLight {
                     color: Color::srgb(1.0, 0.96, 0.91),
-                    // Disabled for now (see `update_character_rim` in `viewer_lighting`):
-                    // a scene-wide directional key light floods the whole room in cutscenes.
-                    illuminance: 0.0,
+                    illuminance: 180.0 * light_scale(),
                     shadow_maps_enabled: false,
                     ..default()
                 },

@@ -43,11 +43,13 @@ fn fragment(
 
 #ifdef VERTEX_TANGENTS
     // Project N and V into the plane perpendicular to the blade axis so the
-    // shaft stays at full brightness even when viewed from steep overhead or
-    // end-on angles. Scaling by `n_perp_len` fades the rounded tip's outer
-    // silhouette smoothly to zero, while `max(v_3d, ...)` keeps end-on views
-    // of the tip bright.
+    // straight shaft stays at full brightness even when viewed from steep
+    // overhead or end-on angles. On the hemispherical caps (|dot(N, A)| > 0),
+    // blend smoothly to `v_3d` and fade the radial term near `v_3d == 0` so
+    // the rounded tip silhouette fades smoothly to zero with no dark ring or
+    // hard outer crescent.
     let A = normalize(vertex_output.world_tangent.xyz);
+    let cap = abs(dot(N, A));
     let N_perp = N - A * dot(N, A);
     let V_perp = V - A * dot(V, A);
     let n_perp_len = length(N_perp);
@@ -57,7 +59,9 @@ fn fragment(
         clamp(abs(dot(N_perp / n_perp_len, V_perp / v_perp_len)), 0.0, 1.0),
         n_perp_len > 1e-4 && v_perp_len > 1e-4,
     );
-    let v = max(v_3d, v_radial * n_perp_len);
+    let shaft_weight = 1.0 - ease(0.0, 0.20, cap);
+    let v_shaft = v_radial * select(1.0, ease(0.0, 0.15, v_3d), cap > 0.005);
+    let v = mix(v_3d, max(v_3d, v_shaft), shaft_weight);
 #else
     let v = v_3d;
 #endif

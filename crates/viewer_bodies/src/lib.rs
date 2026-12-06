@@ -1651,6 +1651,55 @@ pub fn dress_player_as(
     )
 }
 
+/// Dresses and spawns a temporary cutscene-only cast actor (such as a holocall
+/// speaker who is not physically placed in the area) from its `npc.` / `npp.`
+/// record FQN, returning its root entity so `viewer_talk` can place, animate,
+/// shade as a hologram, and despawn it when the conversation ends.
+#[allow(clippy::too_many_arguments)]
+pub fn dress_cutscene_actor(
+    commands: &mut Commands,
+    game: &mut Game,
+    install: &tor_vfs::Install,
+    catalog: &viewer::talk::PrototypeCatalog,
+    sets: &mut std::collections::HashMap<String, Option<std::sync::Arc<AnimationSet>>>,
+    clip_names: &mut Option<String>,
+    library: &mut viewer::materials::Library,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    record_fqn: &str,
+    at: Vec3,
+) -> Option<Entity> {
+    let appearance = viewer::appearance::appearance_for_record(install, catalog, record_fqn).ok()?;
+    let outfit = viewer::appearance::outfit_for_appearance(install, &appearance);
+    let skin = viewer::appearance::skin_colour(install, &appearance);
+    let dyes = viewer::appearance::look_dyes(install, &appearance);
+    let face = viewer::appearance::face_layers(install, &appearance);
+    let set = body_set(install, game, sets, clip_names, &outfit.body_type)?;
+    let assets = outfit_assets(
+        install, &outfit, &set, skin, &dyes, &face, library, meshes, materials, images,
+    );
+    if assets.parts.is_empty() {
+        return None;
+    }
+    let root = commands
+        .spawn((
+            Transform::from_translation(at),
+            Visibility::Visible,
+            AreaNpc,
+        ))
+        .id();
+    attach_outfit(
+        commands,
+        &set,
+        root,
+        assets,
+        true,
+        (&outfit.body_type, Some(record_fqn)),
+    );
+    Some(root)
+}
+
 /// Builds a fighting unit's body from a whole look, and gives it the unit's
 /// sim id. The player and the area's practice foes are both built this way.
 /// `name` is the record whose weapons the body carries, when it is one, and

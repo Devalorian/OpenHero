@@ -209,6 +209,10 @@ pub struct CutsceneState {
     pub player_pose: Option<swtor_world::cutscene::ActorPose>,
     pub saved_player: Option<([i32; 3], f32)>,
     pub saved_npcs: std::collections::HashMap<Entity, (Transform, Visibility)>,
+    /// Temporary cast actors spawned for cutscene-only / holocall speakers
+    /// (such as Bengel Morr) that are not placed in the area; despawned when
+    /// the conversation ends.
+    pub spawned_cast: Vec<(String, Entity)>,
 }
 
 /// What the voice player knows about the line being played.

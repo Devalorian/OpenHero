@@ -550,6 +550,9 @@ pub fn restore_cutscene(
     if let Some((_, saved_facing)) = cutscene.saved_player.take() {
         g.facing = saved_facing;
     }
+    for (_, entity) in cutscene.spawned_cast.drain(..) {
+        commands.entity(entity).try_despawn();
+    }
     for (entity, (saved_transform, saved_vis)) in cutscene.saved_npcs.drain() {
         if let Ok((_, _, _, mut transform, mut vis)) = actors.get_mut(entity) {
             *transform = saved_transform;
@@ -608,6 +611,11 @@ pub fn film(
     aliases: Option<Res<SpeakerAliases>>,
     shared_catalog: Option<Res<viewer::SharedCatalog>>,
     mut builder: Option<ResMut<TestBodyBuilder>>,
+    (mut meshes, mut materials, mut images): (
+        ResMut<Assets<Mesh>>,
+        ResMut<Assets<StandardMaterial>>,
+        ResMut<Assets<Image>>,
+    ),
     mut actors: Query<(
         Entity,
         &mut SkinnedBody,
@@ -699,6 +707,72 @@ pub fn film(
             })
         };
         cutscene.primary_npc = primary_npc;
+
+        // Spawn temporary cutscene-only cast members (such as holocall speakers
+        // like Bengel Morr on the ship's data library) that are not physically
+        // placed in the area.
+        if let (Some(t), Some(area), Some(b)) =
+            (g.talk.as_ref(), area.as_deref(), builder.as_deref_mut())
+        {
+            let norm = |s: &str| -> String {
+                s.chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect()
+            };
+            let mut candidate_fqns: Vec<String> = Vec::new();
+            for (_, fqn) in &t.walk.conversation.cast {
+                if !fqn.is_empty() && !candidate_fqns.iter().any(|c| c.eq_ignore_ascii_case(fqn)) {
+                    candidate_fqns.push(fqn.clone());
+                }
+            }
+            for fqn in t.speaker_fqns.values() {
+                if !fqn.is_empty() && !candidate_fqns.iter().any(|c| c.eq_ignore_ascii_case(fqn)) {
+                    candidate_fqns.push(fqn.clone());
+                }
+            }
+            let fallback_pos = walk.feet(&g.world).unwrap_or(Vec3::ZERO);
+            for fqn in candidate_fqns {
+                if fqn.starts_with("unknown:") || !fqn.starts_with("npc.") {
+                    continue;
+                }
+                let short = norm(fqn.rsplit('.').next().unwrap_or(&fqn));
+                if short.is_empty() {
+                    continue;
+                }
+                let already_present = actors.iter().any(|(_, body, _, _, _)| {
+                    body.spawner
+                        .as_deref()
+                        .is_some_and(|s| norm(s) == short || norm(s).contains(&short))
+                });
+                if already_present {
+                    continue;
+                }
+                if let Some(ent) = viewer_bodies::dress_cutscene_actor(
+                    &mut commands,
+                    g,
+                    &area.install,
+                    &b.catalog,
+                    &mut b.sets,
+                    &mut b.clip_names,
+                    &mut b.library,
+                    &mut meshes,
+                    &mut materials,
+                    &mut images,
+                    &fqn,
+                    fallback_pos,
+                ) {
+                    let msg = format!("cutscene cast: spawned {fqn}");
+                    println!("{msg}");
+                    g.log.push(msg);
+                    cutscene.spawned_cast.push((fqn, ent));
+                    if cutscene.primary_npc.is_none() {
+                        cutscene.primary_npc = Some(ent);
+                    }
+                }
+            }
+        }
+        let primary_npc = cutscene.primary_npc;
 
         if let (Some(t), Some(area)) = (&mut g.talk, area.as_deref())
             && t.director.is_none()
@@ -873,6 +947,7 @@ pub fn film(
     }
 
     // Helper to locate an actor entity for a cutscene target.
+    let spawned_cast = cutscene.spawned_cast.clone();
     let find_target = |target: &swtor_world::cutscene::ActorTarget,
                        primary: Option<Entity>,
                        actors: &Query<(
@@ -906,7 +981,7 @@ pub fn film(
                 if short.is_empty() || fqn.starts_with("unknown:") {
                     return None;
                 }
-                actors
+                if let Some(ent) = actors
                     .iter()
                     .find(|(_, body, _, _, _)| {
                         body.spawner
@@ -914,6 +989,13 @@ pub fn film(
                             .is_some_and(|s| norm(s) == short || norm(s).contains(&short))
                     })
                     .map(|(e, _, _, _, _)| e)
+                {
+                    return Some(ent);
+                }
+                spawned_cast
+                    .iter()
+                    .find(|(s, _)| norm(s) == short || norm(s).contains(&short))
+                    .map(|(_, e)| *e)
             }
         }
     };
@@ -1009,23 +1091,30 @@ pub fn film(
                     g.facing = pose.sim_facing();
                 }
                 other => {
-                    if let Some(entity) = find_target(&other, cutscene.primary_npc, &actors)
-                        && let Ok((_, body, _, mut transform, vis)) = actors.get_mut(entity)
-                    {
-                        let who = body.spawner.as_deref().unwrap_or("npc");
-                        println!(
-                            "cutscene place: {who} -> [{:.2}, {:.2}, {:.2}] yaw={:.1} deg",
-                            pose.position[0],
-                            pose.position[1],
-                            pose.position[2],
-                            pose.model_yaw().to_degrees()
-                        );
-                        cutscene
-                            .saved_npcs
-                            .entry(entity)
-                            .or_insert((*transform, *vis));
-                        transform.translation = Vec3::from(pose.position);
-                        transform.rotation = Quat::from_rotation_y(pose.model_yaw());
+                    if let Some(entity) = find_target(&other, cutscene.primary_npc, &actors) {
+                        if let Ok((_, body, _, mut transform, vis)) = actors.get_mut(entity) {
+                            let who = body.spawner.as_deref().unwrap_or("npc");
+                            println!(
+                                "cutscene place: {who} -> [{:.2}, {:.2}, {:.2}] yaw={:.1} deg",
+                                pose.position[0],
+                                pose.position[1],
+                                pose.position[2],
+                                pose.model_yaw().to_degrees()
+                            );
+                            cutscene
+                                .saved_npcs
+                                .entry(entity)
+                                .or_insert((*transform, *vis));
+                            transform.translation = Vec3::from(pose.position);
+                            transform.rotation = Quat::from_rotation_y(pose.model_yaw());
+                        } else {
+                            // Newly spawned temporary cast actor whose components
+                            // have not been flushed by `ApplyDeferred` yet.
+                            commands.entity(entity).insert(
+                                Transform::from_translation(Vec3::from(pose.position))
+                                    .with_rotation(Quat::from_rotation_y(pose.model_yaw())),
+                            );
+                        }
                     }
                 }
             },
@@ -1248,18 +1337,21 @@ pub fn film(
                 }
             }
             swtor_world::cutscene::CutsceneEvent::HideActor { target, hidden } => {
-                if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors)
-                    && let Ok((_, _, _, transform, mut vis)) = actors.get_mut(entity)
-                {
-                    cutscene
-                        .saved_npcs
-                        .entry(entity)
-                        .or_insert((*transform, *vis));
-                    *vis = if hidden {
+                if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors) {
+                    let vis_val = if hidden {
                         Visibility::Hidden
                     } else {
                         Visibility::Inherited
                     };
+                    if let Ok((_, _, _, transform, mut vis)) = actors.get_mut(entity) {
+                        cutscene
+                            .saved_npcs
+                            .entry(entity)
+                            .or_insert((*transform, *vis));
+                        *vis = vis_val;
+                    } else {
+                        commands.entity(entity).insert(vis_val);
+                    }
                 }
             }
             swtor_world::cutscene::CutsceneEvent::Fade { to_black, seconds } => {
