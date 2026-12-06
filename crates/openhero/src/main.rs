@@ -4784,6 +4784,11 @@ fn start_choice() -> Option<AreaChoice> {
 }
 
 /// Opens the area picker, or starts loading what the run asked for.
+/// How far out a skyscene part is drawn, in metres: behind every area's
+/// geometry, and inside the 10,000 m far plane with room for a dome's own
+/// size.
+const SKY_DEPTH: f32 = 7000.0;
+
 fn choose_start(
     mut commands: Commands,
     shared_install: Option<Res<viewer::SharedInstall>>,
@@ -5583,8 +5588,15 @@ fn show_area(
                             .distance(Vec3::from(part.bounds.min))
                             * 0.5,
                     );
-                    let sky_scale = if part_extent > 1.0 && part_extent < 400.0 {
-                        (600.0 / part_extent).clamp(1.0, 20.0)
+                    // The game draws its skyscene behind the whole world. The
+                    // parts stay centred on the camera, so scaling them out
+                    // changes nothing but depth: each is pushed to about
+                    // SKY_DEPTH, past the farthest area geometry and inside
+                    // the far plane. At their authored few hundred metres,
+                    // Tython's blended mountain cards stood in front of the
+                    // distant temple and it showed through them.
+                    let sky_scale = if part_extent > 1.0 {
+                        (SKY_DEPTH / part_extent).clamp(1.0, SKY_DEPTH)
                     } else {
                         1.0
                     };
