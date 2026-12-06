@@ -34,6 +34,18 @@ pub fn placeable_rig(
     catalog: &PrototypeCatalog,
     record: &str,
 ) -> Result<(String, String, Option<String>, f32), String> {
+    placeable_rig_placed(install, catalog, record).map(|(b, m, mat, s, _, _)| (b, m, mat, s))
+}
+
+/// [`placeable_rig`] with the `dyn.` record's own offset (metres) and turn
+/// (degrees, pitch yaw roll) of the visual from where the placeable stands:
+/// the Bounty Hunter's transport is drawn half a turn round and 50 m aside.
+#[allow(clippy::type_complexity)]
+pub fn placeable_rig_placed(
+    install: &tor_vfs::Install,
+    catalog: &PrototypeCatalog,
+    record: &str,
+) -> Result<(String, String, Option<String>, f32, [f32; 3], [f32; 3]), String> {
     let first_text = |fields: &Fields, test: &dyn Fn(&str) -> bool| -> Option<String> {
         fn walk(v: &Value, test: &dyn Fn(&str) -> bool) -> Option<String> {
             match v {
@@ -74,8 +86,25 @@ pub fn placeable_rig(
         .get("Material")
         .map(|m| format!("resources/art/shaders/materials/{}.mat", m.trim().to_ascii_lowercase()));
     let scale = find_vec3(&dynamic.fields, DYN_SCALE).map_or(1.0, |v| v[0]).max(0.01);
-    Ok((body_type, format!("resources/{}", mesh.trim_start_matches('/')), material, scale))
+    // Its clips: the spec's own folder, else the network its prefix names.
+    let own = spec.anim_folder_path().filter(|f| crate::clips::library(install, f).is_some());
+    let network = spec.anim_network_prefix.as_deref().and_then(|prefix| {
+        let kind = spec.anim_folder_path()?;
+        let parent = kind.trim_end_matches('/').rsplit_once('/')?.0.to_string();
+        let folder = format!("{parent}/{}", prefix.trim().to_ascii_lowercase());
+        crate::clips::library(install, &folder).is_some().then_some(folder)
+    });
+    if let Some(folder) = own.or(network) {
+        crate::clips::set_body_folder(&body_type, &folder);
+    }
+    let offset = find_vec3(&dynamic.fields, DYN_OFFSET).unwrap_or([0.0; 3]);
+    let turn = find_vec3(&dynamic.fields, DYN_TURN).unwrap_or([0.0; 3]);
+    Ok((body_type, format!("resources/{}", mesh.trim_start_matches('/')), material, scale, offset, turn))
 }
+
+/// A `dyn.` record's visual offset and turn from its placeable.
+const DYN_OFFSET: u64 = 0x4000_0004_950f_6075;
+const DYN_TURN: u64 = 0x4000_0004_950f_6076;
 
 /// The scale a `dyn.` record's visual is drawn at (`[0.75, 0.75, 0.75]` on
 /// the cinematic dropship).

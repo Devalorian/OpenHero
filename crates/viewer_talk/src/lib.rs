@@ -26,7 +26,7 @@ impl Plugin for TalkPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<AreaStages>()
             .init_resource::<CutsceneState>()
-            .add_systems(Update, film.in_set(Stage::Cutscene))
+            .add_systems(Update, (film, scene_shakes).chain().in_set(Stage::Cutscene))
             .add_systems(
                 Update,
                 speak.in_set(Stage::Audio).before(MusicSet).before(lip_sync),
@@ -537,6 +537,28 @@ pub fn speak(
 
 /// The clip a conversation actor stands in between gestures.
 const DIALOGUE_IDLE: &str = "dl_idle";
+
+/// Hands the camera shakes a scene asked for to the effect camera shake
+/// (`viewer_bodies::fx::FxCameraShake`), which moves whichever camera is
+/// drawing. A custom shake lasts until its stop (magnitude 0).
+fn scene_shakes(
+    mut cutscene: ResMut<CutsceneState>,
+    mut shake: ResMut<viewer_bodies::fx::FxCameraShake>,
+    time: Res<Time>,
+) {
+    for (magnitude, seconds) in std::mem::take(&mut cutscene.shakes) {
+        if magnitude <= 0.0 {
+            shake.active.retain(|s| s.duration < 30.0);
+            continue;
+        }
+        shake.active.push(viewer_bodies::fx::ActiveShake {
+            age: 0.0,
+            duration: seconds.clamp(0.05, 30.0),
+            magnitude: magnitude.clamp(0.05, 5.0),
+            seed: time.elapsed_secs() * 1.37,
+        });
+    }
+}
 
 /// A scene's sound event for the effect sound player: a start, which its
 /// `Stop_` twin ends, or a stop.
@@ -1213,6 +1235,12 @@ pub fn film(
                         placed_now.push((Some(entity), Vec3::from(pose.position)));
                         transform.translation = Vec3::from(pose.position);
                         transform.rotation = Quat::from_rotation_y(pose.model_yaw());
+                        // A placeable's visual stands off its mark by its own
+                        // offset and turn.
+                        let p = body.placement;
+                        let shift = transform.rotation * (p.translation * transform.scale);
+                        transform.translation += shift;
+                        transform.rotation *= p.rotation;
                     }
                 }
             },
@@ -1535,6 +1563,46 @@ pub fn film(
                 g.log.push(format!(
                     "cutscene camera shake: {preset} ({intensity:.2}, {duration:.2} s)"
                 ));
+                cutscene.shakes.push((intensity, duration));
+            }
+            swtor_world::cutscene::CutsceneEvent::ScaleActor { target, scale } => {
+                if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors)
+                    && let Ok((_, _, _, mut transform, vis)) = actors.get_mut(entity)
+                {
+                    let saved = *cutscene.saved_npcs.entry(entity).or_insert((*transform, *vis));
+                    transform.scale = saved.0.scale * scale;
+                }
+            }
+            swtor_world::cutscene::CutsceneEvent::Appearance { target, script } => {
+                let (Some(area), Some(catalog)) = (area.as_deref(), shared_catalog.as_deref()) else {
+                    continue;
+                };
+                let Ok(fields) = catalog.0.fields_by_name(&area.install, &script) else {
+                    continue;
+                };
+                let parsed = fmt_swtor::gom::epp::read(&fields.fields);
+                let at = match &target {
+                    swtor_world::cutscene::ActorTarget::Player => {
+                        cutscene.player_pose.map(|p| Vec3::from(p.position) + Vec3::Y)
+                    }
+                    other => find_target(other, cutscene.primary_npc, &actors)
+                        .and_then(|e| actors.get(e).ok())
+                        .map(|(_, _, _, tr, _)| tr.translation + Vec3::Y),
+                };
+                for fx in &parsed.effects {
+                    for event in swtor_world::sfx::effect_sounds(&area.install, fx) {
+                        fx_sounds.0.push(scene_sound(&event, false));
+                    }
+                    if let Some(at) = at
+                        && let Some(spec) = swtor_world::fx::resolve(&area.install, &fx.fx, false)
+                    {
+                        let effect = viewer_bodies::fx::spawn_world_fx(&mut commands, spec, at);
+                        cutscene.effects.push((format!("{target:?}|{script}"), effect));
+                    }
+                }
+                for shake in &parsed.camera_shakes {
+                    cutscene.shakes.push((shake.magnitude, shake.duration));
+                }
             }
             swtor_world::cutscene::CutsceneEvent::HologramMode { target, enabled } => {
                 if let Some(entity) = find_target(&target, cutscene.primary_npc, &actors) {

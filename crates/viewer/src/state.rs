@@ -221,6 +221,9 @@ pub struct CutsceneState {
     /// Where marks put cast members with no body (the invisible stand-ins
     /// that carry a scene's effects), by record.
     pub marks: Vec<(String, Vec3)>,
+    /// Camera shakes a scene asked for this frame: magnitude and seconds (a
+    /// magnitude of 0 stops the custom shake).
+    pub shakes: Vec<(f32, f32)>,
 }
 
 /// What the voice player knows about the line being played.

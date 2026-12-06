@@ -339,6 +339,9 @@ pub struct ClassStart {
     /// The first mission, and the step the intro's start node asks for.
     pub quest: u64,
     pub step: i64,
+    /// Every mission the intro's start asks for, at its step (the first is
+    /// `quest` at `step`).
+    pub held: Vec<(u64, i64)>,
     /// The spawner the player meets at that step (its talk objective).
     pub spawner: Option<String>,
     /// The area the mission's tasks point to.
@@ -368,35 +371,82 @@ pub fn class_start(
         .find_map(|name| {
             let fields = catalog.fields_by_name(install, name).ok()?;
             let (conversation, actor) = ambush(&fields.fields)?;
-            let npc = cast_fqn(&fields.fields, actor).unwrap_or_default();
+            let npc = cast_fqn(&fields.fields, actor)
+                .filter(|n| n.starts_with("npc."))
+                .unwrap_or_default();
             Some((name.clone(), conversation, npc))
         })
         .ok_or_else(|| format!("no intro script for {class} (looked at {})", scripts.len()))?;
     let (_, c) = catalog.find_conversation(install, &conversation)?;
+    // A script that names no speaker (the Trooper's, the Agent's): the
+    // conversation's own first speaker.
+    let npc = if npc.is_empty() {
+        c.root
+            .iter()
+            .filter_map(|id| c.resolve(*id))
+            .chain(c.nodes.iter())
+            .filter_map(|n| n.speaker)
+            .find_map(|id| catalog.name_by_id(install, id))
+            .unwrap_or_default()
+    } else {
+        npc
+    };
     let class_tag = format!(".class.{class}.");
-    // The conversation's starts ask for the mission at several steps (Derrin
-    // Weller greets the player at step 2 and checks on them at step 5): the
-    // intro is the earliest.
-    let (quest, step) = c
-        .root
-        .iter()
-        .filter_map(|id| c.resolve(*id))
-        .flat_map(|n| n.quests.iter())
-        .filter_map(|cond| {
-            // A mission with a line to follow, not a class's variables.
-            let m = missions.get(cond.quest).filter(|m| {
-                m.name.contains(&class_tag)
-                    && m.steps.iter().flat_map(|s| &s.tasks).any(|t| t.text.is_some())
-            })?;
-            let step = m.steps.iter().find(|s| {
+    // Each start of the conversation asks for some missions at some steps.
+    // The intro is the start whose asks can all be met by holding this
+    // class's missions at a step (a mission asked for in its untaken state
+    // is left untaken): a silent cinematic beat first (Derrin Weller's node
+    // 110, Braden's 298), then the earliest step (Derrin greets the player
+    // at step 2 and checks on them at step 5).
+    let story_mission = |q: u64| {
+        missions.get(q).filter(|m| {
+            m.name.contains(&class_tag)
+                && m.steps.iter().flat_map(|s| &s.tasks).any(|t| t.text.is_some())
+        })
+    };
+    let mut best: Option<((bool, bool, i64), Vec<(u64, i64)>)> = None;
+    for n in c.root.iter().filter_map(|id| c.resolve(*id)) {
+        if n.quests.is_empty() {
+            continue;
+        }
+        let mut held = vec![];
+        let mut ok = true;
+        for cond in &n.quests {
+            if cond.steps.is_empty() || cond.steps.contains(&fmt_swtor::qst::UNSTARTED_STATE) {
+                continue;
+            }
+            let Some(m) = story_mission(cond.quest) else {
+                ok = false;
+                break;
+            };
+            match m.steps.iter().find(|s| {
                 s.tasks
                     .iter()
                     .any(|t| t.state.is_some_and(|v| cond.steps.contains(&v)))
-            })?;
-            Some((m.id, step.number))
-        })
-        .min_by_key(|(_, step)| *step)
+            }) {
+                Some(s) => held.push((m.id, s.number)),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || held.is_empty() {
+            continue;
+        }
+        let key = (
+            n.line.is_some(),
+            n.timelines.is_empty(),
+            held.iter().map(|(_, s)| *s).max().unwrap_or(0),
+        );
+        if best.as_ref().is_none_or(|(k, _)| key < *k) {
+            best = Some((key, held));
+        }
+    }
+    let held = best
+        .map(|(_, held)| held)
         .ok_or_else(|| format!("{conversation} asks for no {class} mission step"))?;
+    let (quest, step) = held[0];
     let m = missions.get(quest).ok_or("mission not read")?;
     let spawner = m
         .tasks_at(step)
@@ -404,7 +454,14 @@ pub fn class_start(
         .flat_map(|t| &t.talks)
         .filter_map(|id| catalog.fields_and_name_by_id(install, *id).ok())
         .map(|(name, _)| name)
-        .find(|n| n.starts_with("spn."));
+        .find(|n| n.starts_with("spn."))
+        // Only the speaker's own spawner: the Consular's step names a crystal
+        // formation to use, not Master Syo Bakarn.
+        .filter(|s| {
+            let squash = |t: &str| t.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+            let who = squash(npc.rsplit('.').next().unwrap_or(&npc));
+            !who.is_empty() && squash(s.rsplit('.').next().unwrap_or(s)).contains(&who)
+        });
     Ok(ClassStart {
         class: class.to_string(),
         script,
@@ -412,6 +469,7 @@ pub fn class_start(
         npc,
         quest,
         step,
+        held,
         spawner,
         area: m.areas.first().copied(),
     })
@@ -421,11 +479,14 @@ pub fn class_start(
 /// Conversation" action, found anywhere in it.
 fn ambush(fields: &[Field]) -> Option<(String, i64)> {
     let name = fields.iter().find(|f| f.id == cnv::ACTION_NAME);
+    // "Play Ambush Conversation" (the Knight's), "Play Conversation" (the
+    // Bounty Hunter's) and the like: any action that plays a `cnv.`.
     if let Some(Field {
         value: Value::Str(action),
         ..
     }) = name
-        && action == SCRIPT_ACTION
+        && (action == SCRIPT_ACTION || action.contains("Conversation"))
+        && fields.iter().any(|f| matches!(&f.value, Value::Str(s) if f.id == cnv::ACTION_ARG && s.starts_with("cnv.")))
     {
         let arg = fields.iter().find_map(|f| match (&f.value, f.id) {
             (Value::Str(s), cnv::ACTION_ARG) => Some(s.clone()),

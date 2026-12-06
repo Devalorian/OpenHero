@@ -408,6 +408,25 @@ pub fn weapon_from_model(path: &str, slot: &str) -> Weapon {
     }
 }
 
+/// Whether a melee weapon is holstered on the back: one whose model is not a
+/// lightsaber (`vibrosword`, `vibroknife`, `electrostaff`). A lightsaber
+/// hangs from the belt.
+pub fn holstered_on_back(path: &str, slot: &str) -> bool {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+    slot != "ranged"
+        && !file.contains("saber")
+        && ["vibro", "sword", "knife", "electro", "techblade", "blade", "axe", "club", "baton"]
+            .iter()
+            .any(|w| file.contains(w))
+}
+
+/// The back socket a holstered melee weapon that is not a lightsaber goes
+/// on: the right shoulder for the main hand, high on the left for the
+/// off hand.
+pub fn back_socket(off_hand: bool) -> &'static str {
+    if off_hand { "socket_weapon_back_left_upper" } else { "socket_weapon_back_right" }
+}
+
 /// The skeleton bone a weapon is stowed on out of combat. The humanoid
 /// skeletons carry these as bones of their own: two saber sockets on the
 /// pelvis, two pistol sockets on the hips, and back sockets on the chest

@@ -225,6 +225,9 @@ pub struct OutfitPart {
     pub pieces: Vec<OutfitPiece>,
     /// For a held weapon: what kind it is, read from its model's file name.
     pub weapon: Option<swtor_world::clipset::Weapon>,
+    /// A melee weapon that is not a lightsaber (a vibrosword, a vibroknife,
+    /// an electrostaff): it is holstered on the back, not the hip.
+    pub on_back: bool,
     /// For a gun: its `fx_muzzle` point under the hand bone, in metres.
     pub muzzle: Option<Vec3>,
 }
@@ -609,6 +612,7 @@ pub fn outfit_assets_cached(
         }
         assets.parts.push(OutfitPart {
             weapon: None,
+            on_back: false,
             muzzle: None,
             slot: part.slot.clone(),
             pieces,
@@ -764,6 +768,7 @@ pub fn weapon_assets(
         slot: slot.into(),
         pieces,
         weapon: Some(driven::weapon_from_model(path, slot)),
+        on_back: driven::holstered_on_back(path, slot),
         muzzle,
     })
 }
@@ -1005,7 +1010,11 @@ pub fn attach_outfit(
                     // the back for a rifle, staff or cannon.
                     if weapon
                         && let Some(kind) = part.weapon
-                        && let Some(socket) = driven::stow_socket(kind, part.slot == "offhand")
+                        && let Some(socket) = if part.on_back {
+                            Some(driven::back_socket(part.slot == "offhand"))
+                        } else {
+                            driven::stow_socket(kind, part.slot == "offhand")
+                        }
                         && let Some(at) = set
                             .skeleton
                             .skeleton
@@ -1060,6 +1069,7 @@ pub fn attach_outfit(
         melee_pieces,
         ranged_pieces,
         weapon_drawn: true,
+        placement: Transform::IDENTITY,
         head_pieces,
         helmet_pieces,
         helmet_hidden: false,
@@ -1094,6 +1104,9 @@ pub struct AreaLook {
     /// The scale the whole body is drawn at: 1 for a character, a cutscene
     /// placeable's own (the dropship's 0.75).
     pub scale: f32,
+    /// A placeable's own offset of its visual from where it stands: metres
+    /// and a turn in degrees (pitch, yaw, roll).
+    pub placement: ([f32; 3], [f32; 3]),
 }
 
 impl AreaLook {
@@ -1207,8 +1220,8 @@ pub fn placeable_look(
     catalog: &viewer::talk::PrototypeCatalog,
     record: &str,
 ) -> Result<AreaLook, String> {
-    let (body_type, mesh, material, scale) =
-        swtor_world::appearance::placeable_rig(install, catalog, record)?;
+    let (body_type, mesh, material, scale, offset, turn) =
+        swtor_world::appearance::placeable_rig_placed(install, catalog, record)?;
     Ok(AreaLook {
         outfit: viewer::appearance::Outfit {
             body_type,
@@ -1229,6 +1242,7 @@ pub fn placeable_look(
         weapons: Default::default(),
         weapon_materials: vec![],
         scale,
+        placement: (offset, turn),
     })
 }
 
@@ -1256,6 +1270,7 @@ pub fn read_area_look(
         weapons,
         outfit,
         scale: 1.0,
+        placement: ([0.0; 3], [0.0; 3]),
     })
 }
 
@@ -1418,6 +1433,7 @@ pub fn dress_area_npc_cached(
                 weapons,
                 outfit,
                 scale: 1.0,
+                placement: ([0.0; 3], [0.0; 3]),
             };
             (&late.outfit, late.skin, &late.dyes, &late.face, &late.weapons)
         }
@@ -1538,6 +1554,18 @@ pub fn dress_area_npc_cached(
         false,
         (outfit.body_type.as_str(), Some(spawner.name.as_str())),
     );
+    if let Some((offset, [pitch, yaw, roll])) = read.map(|r| r.placement)
+        && (offset != [0.0; 3] || [pitch, yaw, roll] != [0.0; 3])
+    {
+        let placement = Transform::from_translation(Vec3::from(offset)).with_rotation(
+            Quat::from_euler(EulerRot::YXZ, yaw.to_radians(), pitch.to_radians(), roll.to_radians()),
+        );
+        commands.entity(root).queue(move |mut e: EntityWorldMut| {
+            if let Some(mut body) = e.get_mut::<SkinnedBody>() {
+                body.placement = placement;
+            }
+        });
+    }
     if timing {
         eprintln!(
             "look timing {}: weapons {weapons_ms:.0} ms, attach {:.0} ms",
@@ -2738,6 +2766,9 @@ pub struct SkinnedBody {
     pub ranged_pieces: Vec<Entity>,
     /// Whether a cutscene asks for those pieces to be shown.
     pub weapon_drawn: bool,
+    /// Where the drawn body stands from its mark: a placeable's own visual
+    /// offset and turn ([`AreaLook::placement`]); identity for characters.
+    pub placement: Transform,
     /// The pieces the look draws for its head (the `head` slot).
     pub head_pieces: Vec<Entity>,
     /// The pieces the look draws for its helmet or mask (the `face` slot).

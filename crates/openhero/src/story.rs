@@ -26,6 +26,32 @@ use crate::{Game, QuestIndex};
 
 pub(crate) const STORY_ENV: &str = "OPENHERO_STORY";
 
+/// A Preferences label's class, as the data names it (`jedi_wizard` for the
+/// Jedi Consular, `spy` for the Imperial Agent).
+pub(crate) fn class_of_label(label: &str) -> Option<&'static str> {
+    Some(match label {
+        "Jedi Knight" => "jedi_knight",
+        "Jedi Consular" => "jedi_wizard",
+        "Trooper" => "trooper",
+        "Smuggler" => "smuggler",
+        "Sith Warrior" => "sith_warrior",
+        "Sith Inquisitor" => "sith_sorcerer",
+        "Bounty Hunter" => "bounty_hunter",
+        "Imperial Agent" => "spy",
+        _ => return None,
+    })
+}
+
+/// The loadout key (`input::options::LOADOUTS`) of a data class name.
+pub(crate) fn loadout_of_class(class: &str) -> &str {
+    match class {
+        "jedi_wizard" => "jedi_consular",
+        "sith_sorcerer" => "sith_inquisitor",
+        "spy" => "agent",
+        other => other,
+    }
+}
+
 /// The class story asked for from Preferences: the run restarts into it.
 #[derive(Resource)]
 pub(crate) struct StoryTestRequest(pub &'static str);
@@ -97,7 +123,7 @@ pub(crate) fn prepare(
         index.missions = Some(swtor_world::quests::Missions::load(install, catalog, "en-us"));
     }
     let missions = index.missions.as_ref()?;
-    let start = match story::class_start(install, catalog, missions, class) {
+    let mut start = match story::class_start(install, catalog, missions, class) {
         Ok(start) => start,
         Err(why) => {
             game.log.push(format!("story {class}: {why}"));
@@ -109,11 +135,32 @@ pub(crate) fn prepare(
         return None;
     };
     let spawners = swtor_world::spawners::area_spawners(install, &area).unwrap_or_default();
-    let Some(npc) = start
+    // The intro's step names whom to meet when it has a "speak to" task;
+    // an intro on the mission's first step does not, and its speaker's
+    // spawner is found in the area by name (`braden`, `overseer_harkun`).
+    let by_name = |name: &str| {
+        let key = crate::cast::norm(name.rsplit('.').next().unwrap_or(name));
+        (!key.is_empty())
+            .then(|| {
+                spawners
+                    .iter()
+                    .filter(|s| s.kind == swtor_world::spawners::SpawnerKind::Creature)
+                    .find(|s| crate::cast::norm(&s.name).contains(&key))
+            })
+            .flatten()
+    };
+    let found = start
         .spawner
         .as_deref()
         .and_then(|name| spawners.iter().find(|s| s.fqn == name))
-    else {
+        .or_else(|| by_name(&start.npc))
+        .or_else(|| by_name(&start.conversation));
+    if start.spawner.is_none()
+        && let Some(s) = found
+    {
+        start.spawner = Some(s.fqn.clone());
+    }
+    let Some(npc) = found else {
         game.log.push(format!(
             "story {class}: {} is not placed in area {area}",
             start.spawner.as_deref().unwrap_or("the intro's NPC")
@@ -141,8 +188,10 @@ pub(crate) fn prepare(
     };
     // A new character: this mission alone, at the intro's step.
     game.world.quests = sim::quests::Log::default();
-    game.world.quests.take(start.quest);
-    game.world.quests.set_step(start.quest, start.step);
+    for (quest, step) in &start.held {
+        game.world.quests.take(*quest);
+        game.world.quests.set_step(*quest, *step);
+    }
     save_quests(game);
     let title = missions
         .get(start.quest)
@@ -299,9 +348,11 @@ pub(crate) fn play_intro(
         }
     }
     // The run may have started over the log: the intro's step again.
-    if game.world.quests.progress(run.start.quest).is_none() {
-        game.world.quests.take(run.start.quest);
-        game.world.quests.set_step(run.start.quest, run.start.step);
+    for (quest, step) in &run.start.held {
+        if game.world.quests.progress(*quest).is_none() {
+            game.world.quests.take(*quest);
+            game.world.quests.set_step(*quest, *step);
+        }
     }
     let from = game.log.len();
     viewer_talk::open_npc_conversation_with(

@@ -574,6 +574,13 @@ pub fn character_spec(
 /// clip library is in the install.
 pub fn body_folder(install: &Install, body_type: &str) -> Option<String> {
     let body_type = body_type.trim().to_ascii_lowercase();
+    if let Some(folder) = BODY_FOLDER_OVERRIDES
+        .lock()
+        .ok()
+        .and_then(|held| held.as_ref().and_then(|m| m.get(&body_type).cloned()))
+    {
+        return Some(folder);
+    }
     let from_spec = character_spec(install, &body_type).and_then(|s| s.anim_folder_path());
     let listed = BODY_FOLDERS
         .lines()
@@ -632,6 +639,21 @@ pub fn action_controls(install: &Install, folder: &str, action: &str) -> Vec<(St
             Some((name, value, speed))
         })
         .collect()
+}
+
+/// Clip folders a body type takes from its character spec rather than from
+/// its name: a placeable whose own folder holds no clips plays the network
+/// its spec's `AnimNetworkPrefix` names (the Bounty Hunter's transport,
+/// `neuheavyutilityship`, flies on the `repdropship` clips).
+static BODY_FOLDER_OVERRIDES: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
+    std::sync::Mutex::new(None);
+
+/// Makes `body_type` play the clips of `folder` (an install path).
+pub fn set_body_folder(body_type: &str, folder: &str) {
+    if let Ok(mut held) = BODY_FOLDER_OVERRIDES.lock() {
+        held.get_or_insert_with(Default::default)
+            .insert(body_type.trim().to_ascii_lowercase(), folder.trim_end_matches('/').to_string());
+    }
 }
 
 /// The order a clip name is matched in a folder's library: the name itself,

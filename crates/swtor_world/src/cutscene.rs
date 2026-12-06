@@ -833,6 +833,11 @@ pub enum CutsceneEvent {
     /// start on an actor (`Play VFX`, `Play Targeted VFX`) or, with `stop`,
     /// to stop there (`Stop Character VFX`).
     Effect { target: ActorTarget, fx: String, stop: bool },
+    /// An effect script (`epp.cine.blasters.blaster_rifle_straight_shot`)
+    /// run on an actor (`Play Appearance`): its effects, sounds and shakes.
+    Appearance { target: ActorTarget, script: String },
+    /// An actor drawn at a scale (`Scale Actor`; 0 makes it vanish).
+    ScaleActor { target: ActorTarget, scale: f32 },
 }
 
 /// Tracks the current fullscreen fade-to-black / fade-from-black opacity.
@@ -1691,6 +1696,49 @@ impl Director {
                 event: action.arg.trim().to_string(),
                 stop: true,
             }),
+            "Play Appearance" => Some(CutsceneEvent::Appearance {
+                target: self.resolve_target(action.actor),
+                script: action.arg.trim().to_string(),
+            }),
+            // A cast placeable's first piece is the whole of it here.
+            "Set Dyn Piece Visible" | "Set Dyn Piece Invisible" if action.arg.trim() == "1" => {
+                Some(CutsceneEvent::HideActor {
+                    target: self.resolve_target(action.actor),
+                    hidden: action.kind == "Set Dyn Piece Invisible",
+                })
+            }
+            // Draw or holster at once.
+            "Pop Weapon In" => Some(CutsceneEvent::EquipWeapon {
+                target: self.resolve_target(action.actor),
+                weapon: match action.arg.trim() {
+                    "ALL" | "" => Weapon::Drawn(None),
+                    slot => Weapon::Drawn(Some(slot.to_string())),
+                },
+            }),
+            "Pop Weapon Out" => Some(CutsceneEvent::EquipWeapon {
+                target: self.resolve_target(action.actor),
+                weapon: Weapon::None,
+            }),
+            "Scale Actor" => action.arg.trim().parse::<f32>().ok().map(|scale| CutsceneEvent::ScaleActor {
+                target: self.resolve_target(action.actor),
+                scale: scale.max(0.0),
+            }),
+            "Start Custom Camera Shake" => Some(CutsceneEvent::CameraShake {
+                preset: "custom".into(),
+                intensity: action.param_f32("magnitude").unwrap_or(0.3).max(0.0),
+                duration: 30.0,
+            }),
+            "Stop Custom Camera Shake" => Some(CutsceneEvent::CameraShake {
+                preset: "custom".into(),
+                intensity: 0.0,
+                duration: 0.0,
+            }),
+            "Fade to Color" | "Fade from Color" => {
+                let to_black = action.kind == "Fade to Color";
+                let seconds = parse_fade_seconds(&action.arg);
+                self.fade.start(to_black, seconds);
+                Some(CutsceneEvent::Fade { to_black, seconds })
+            }
             "Play VFX" | "Play Targeted VFX" | "Stop Character VFX" => Some(CutsceneEvent::Effect {
                 target: self.resolve_target(action.actor),
                 fx: action.arg.trim().to_string(),

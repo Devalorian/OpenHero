@@ -431,15 +431,16 @@ fn option_description_data(game: &GameData, opts: &OpenHeroOptions) -> Value {
         false,
         false,
     );
-    push_bool(
+    push_enum(
         &mut out,
         &mut count,
         "Testing",
-        "openhero_story_jedi_knight",
-        "Jedi Knight Story (Restart)",
-        "Restart on Tython as a new Jedi Knight and play the class intro with Derrin Weller. The log then names each mission step and the mission the story hands on to next.",
-        false,
-        false,
+        "openhero_story_class",
+        "Class Story (Restart)",
+        "Pick a class to restart as a new character of it and play its intro, as the game does: on its starting world, beside the character its intro script brings. The log then names each mission step and the mission the story hands on to next.",
+        "-",
+        "-",
+        &["-", "Jedi Knight", "Jedi Consular", "Trooper", "Smuggler", "Sith Warrior", "Sith Inquisitor", "Bounty Hunter", "Imperial Agent"],
     );
     push_bool(
         &mut out,

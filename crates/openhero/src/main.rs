@@ -8348,7 +8348,8 @@ fn restart_into_story(
     let class = request.0;
     commands.remove_resource::<story::StoryTestRequest>();
     // The class's own fighting kit, kept for later runs too.
-    if let Some(i) = input::options::LOADOUTS.iter().position(|(key, _)| *key == class) {
+    let loadout = story::loadout_of_class(class);
+    if let Some(i) = input::options::LOADOUTS.iter().position(|(key, _)| *key == loadout) {
         game.menu.gameplay.loadout = i;
         game.menu.gameplay.discipline = 0;
         save_gameplay(&mut game);
